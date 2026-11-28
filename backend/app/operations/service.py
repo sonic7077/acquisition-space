@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import re
 import secrets
 import time
 from typing import Any
@@ -89,6 +90,15 @@ PLATFORM_CN_MAP = {
     "Bili": "哔哩哔哩",
     "GongZhongHao": "公众号",
 }
+LOGIN_LINK_CHALLENGE_TYPES = ("new_account_iframe", "account_relogin")
+CHANNELS_SUBTYPE_LABEL_MAP = {1: "视频号助手", 2: "带货助手"}
+
+
+def _is_login_expired(login_status: str | None) -> bool:
+    st = (login_status or "").strip().lower()
+    if not st:
+        return False
+    return any(k in st for k in ("失效", "过期", "未登录", "离线", "移除", "invalid", "expired"))
 
 
 def _to_shanghai_schedule(utc_iso: str) -> str:
@@ -413,6 +423,89 @@ def _extract_remote_error(item: dict[str, Any]) -> str:
     return ""
 
 
+def _extract_remote_local_id(payload: Any) -> str:
+    if isinstance(payload, dict):
+        for key in ("localId", "id", "taskId", "local_id"):
+            val = payload.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        for nested_key in ("task", "data", "result"):
+            nested = payload.get(nested_key)
+            if isinstance(nested, (dict, list)):
+                found = _extract_remote_local_id(nested)
+                if found:
+                    return found
+        for list_key in ("localIds", "tasks", "list", "items"):
+            items = payload.get(list_key)
+            if isinstance(items, list) and items:
+                first = items[0]
+                if isinstance(first, (str, int)) and str(first).strip():
+                    return str(first).strip()
+                found = _extract_remote_local_id(first)
+                if found:
+                    return found
+    elif isinstance(payload, list) and payload:
+        first = payload[0]
+        if isinstance(first, (str, int)) and str(first).strip():
+            return str(first).strip()
+        return _extract_remote_local_id(first)
+    return ""
+
+
+def _parse_remote_time(value: Any) -> datetime | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        if ts > 1e12:
+            ts /= 1000.0
+        if ts <= 0:
+            return None
+        try:
+            return datetime.fromtimestamp(ts, tz=timezone.utc)
+        except Exception:
+            return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        return _parse_remote_time(int(raw))
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=SHANGHAI_TZ)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(raw, fmt).replace(tzinfo=SHANGHAI_TZ).astimezone(timezone.utc)
+        except Exception:
+            continue
+    return None
+
+
+def _norm_text(value: Any) -> str:
+    if value is None:
+        return ""
+    return re.sub(r"\s+", " ", str(value).strip())
+
+
+def _extract_remote_media_text(item: dict[str, Any]) -> str:
+    parts: list[str] = []
+    sources: list[dict[str, Any]] = [item]
+    for nested_key in ("content", "video", "media"):
+        nested = item.get(nested_key)
+        if isinstance(nested, dict):
+            sources.append(nested)
+    for src in sources:
+        for key in ("videoPath", "videoName", "fileName", "file", "mediaPath", "path", "cover"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip().lower())
+    return " ".join(parts)
+
+
 def _match_remote_publish_task(
     tasks: list[dict[str, Any]],
     att: PublishAttempt,
@@ -423,25 +516,91 @@ def _match_remote_publish_task(
         for item in tasks:
             if not isinstance(item, dict):
                 continue
-            cand = item.get("localId") or item.get("id") or item.get("taskId")
+            cand = item.get("localId") or item.get("id") or item.get("taskId") or item.get("local_id")
             if cand is not None and str(cand) == lid:
                 return item
     if att.vendor_batch_name:
-        bname = str(att.vendor_batch_name)
+        bname = str(att.vendor_batch_name).strip()
         for item in tasks:
             if not isinstance(item, dict):
                 continue
-            cand = item.get("batchSource") or item.get("batchName")
-            if cand is not None and str(cand) == bname:
+            cand = item.get("batchSource") or item.get("batchName") or item.get("batch") or item.get("source")
+            if cand is not None and str(cand).strip() == bname:
                 return item
-    if not att.vendor_local_id and target:
-        title = str((target.approved_snapshot_json or {}).get("title") or "").strip()
-        if title:
-            for item in tasks:
-                if not isinstance(item, dict):
+        for item in tasks:
+            if not isinstance(item, dict):
+                continue
+            cand = item.get("batchSource") or item.get("batchName") or item.get("batch") or item.get("source")
+            if cand is not None and bname and bname in str(cand):
+                return item
+
+    anchor_dt = _parse_iso(att.submit_started_at) or _parse_iso(att.created_at)
+    if att.vendor_draft_id and att.state != "DRAFT_PUSHED":
+        did = str(att.vendor_draft_id).strip()
+        draft_hits: list[tuple[float, dict[str, Any]]] = []
+        for item in tasks:
+            if not isinstance(item, dict):
+                continue
+            cand = item.get("draftId") or item.get("draft_id")
+            if cand is not None and str(cand).strip() == did:
+                item_dt = _parse_remote_time(item.get("createTime") or item.get("createdAt") or item.get("create_time"))
+                if item_dt is not None and anchor_dt is not None and (item_dt - anchor_dt).total_seconds() < -120:
                     continue
-                if str(item.get("title") or "").strip() == title:
-                    return item
+                diff = abs((item_dt - anchor_dt).total_seconds()) if (item_dt is not None and anchor_dt is not None) else 10**9
+                draft_hits.append((diff, item))
+        if draft_hits:
+            draft_hits.sort(key=lambda x: x[0])
+            return draft_hits[0][1]
+
+    if not att.vendor_local_id and target:
+        snap = target.approved_snapshot_json or {}
+        snap_title = _norm_text(snap.get("title"))
+        snap_desc = _norm_text(snap.get("desc"))
+        video_asset_id = str(snap.get("video_asset_id") or "").strip().lower()
+        video_hash = str(snap.get("video_hash") or "").strip().lower()
+        scored: list[tuple[int, float, dict[str, Any]]] = []
+        for item in tasks:
+            if not isinstance(item, dict):
+                continue
+            item_dt = _parse_remote_time(
+                item.get("createTime") or item.get("createdAt") or item.get("create_time") or item.get("executeTime")
+            )
+            if item_dt is not None and anchor_dt is not None and (item_dt - anchor_dt).total_seconds() < -120:
+                continue
+
+            score = 0
+            media_text = _extract_remote_media_text(item)
+            if video_asset_id and video_hash and f"{video_asset_id}_{video_hash[:12]}" in media_text:
+                score += 100
+            elif len(video_hash) >= 12 and video_hash[:12] in media_text:
+                score += 60
+
+            item_title = _norm_text(item.get("title"))
+            if snap_title and item_title == snap_title:
+                score += 80
+
+            if snap_desc:
+                desc_cands: list[str] = []
+                for key in ("desc", "description", "content", "CAT_desc", "shortTitle", "title"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val.strip():
+                        desc_cands.append(_norm_text(val))
+                if isinstance(item.get("content"), dict):
+                    for key in ("desc", "title"):
+                        val = item["content"].get(key)
+                        if isinstance(val, str) and val.strip():
+                            desc_cands.append(_norm_text(val))
+                if any(c == snap_desc for c in desc_cands):
+                    score += 70
+                elif any(len(c) >= 12 and len(snap_desc) >= 12 and (c in snap_desc or snap_desc in c) for c in desc_cands):
+                    score += 50
+
+            if score > 0:
+                diff = abs((item_dt - anchor_dt).total_seconds()) if (item_dt is not None and anchor_dt is not None) else 10**9
+                scored.append((-score, diff, item))
+        if scored:
+            scored.sort(key=lambda x: (x[0], x[1]))
+            return scored[0][2]
     return None
 
 
@@ -2228,11 +2387,18 @@ class VcatOperationsService:
 
     # ---------- Auth Challenges & Verification ----------
 
-    def _challenge_dict(self, c: AuthChallenge, *, include_url: bool = False) -> dict[str, Any]:
+    def _challenge_dict(
+        self,
+        c: AuthChallenge,
+        *,
+        include_url: bool = False,
+        account: PlatformAccount | None = None,
+    ) -> dict[str, Any]:
         d = {
             "id": c.id,
             "node_id": c.node_id,
             "account_id": c.account_id,
+            "account_nickname": account.nickname if account else None,
             "target_id": c.target_id,
             "platform": c.platform,
             "platform_name": PLATFORM_CN_MAP.get(c.platform, c.platform),
@@ -2248,17 +2414,33 @@ class VcatOperationsService:
             d["iframe_url"] = self.app.state.secrets.decrypt(c.encrypted_url)
         return d
 
-    def create_login_link_challenge(self, actor: User, platform: str, node_id: str | None = None) -> dict[str, Any]:
+    def create_login_link_challenge(
+        self,
+        actor: User,
+        platform: str,
+        node_id: str | None = None,
+        *,
+        sub_type: int | None = None,
+        account_id: str | None = None,
+        challenge_type: str = "new_account_iframe",
+    ) -> dict[str, Any]:
         plat_code = PLATFORM_CODE_MAP.get(platform, platform)
+        plat_cn = PLATFORM_CN_MAP.get(plat_code, platform)
         if plat_code == "GongZhongHao":
             raise HTTPException(422, "公众号暂不支持渠道推广器上号链接，请在系统设置→微信生态配置公众号凭证")
+        if sub_type is not None and sub_type not in (1, 2):
+            raise HTTPException(422, "视频号登录方式仅支持 1（视频号助手）或 2（带货助手）")
+        args: dict[str, Any] = {"platform": plat_cn}
+        resolved_sub_type = int(sub_type or 1) if plat_code == "Channels" else None
+        if resolved_sub_type is not None:
+            args["subType"] = resolved_sub_type
         node, create_res = self._execute_mcp(
             actor=actor,
             node_id=node_id,
-            account_id=None,
+            account_id=account_id,
             action_type="create_login_link",
             tool_name="vcat_create_login_link",
-            arguments={"platform": platform},
+            arguments=args,
             requires_rate_limit=True,
         )
         if not create_res.ok:
@@ -2267,7 +2449,7 @@ class VcatOperationsService:
         _, list_res = self._execute_mcp(
             actor=actor,
             node_id=node.id,
-            account_id=None,
+            account_id=account_id,
             action_type="list_login_links",
             tool_name="vcat_list_login_links",
             arguments={},
@@ -2279,8 +2461,15 @@ class VcatOperationsService:
         matched = [
             x
             for x in items
-            if isinstance(x, dict) and x.get("url") and (x.get("platform") == plat_code or x.get("platformName") == platform)
+            if isinstance(x, dict)
+            and x.get("url")
+            and (x.get("platform") == plat_code or x.get("platformName") in (platform, plat_cn))
         ]
+        if resolved_sub_type is not None:
+            expected_login_type = CHANNELS_SUBTYPE_LABEL_MAP.get(resolved_sub_type)
+            typed_matched = [x for x in matched if x.get("loginType") == expected_login_type]
+            if typed_matched:
+                matched = typed_matched
         if not matched:
             raise HTTPException(502, "已创建上号链接但未能从列表回读链接地址")
         matched.sort(key=lambda x: (str(x.get("createTime") or ""), int(x.get("id") or 0)), reverse=True)
@@ -2289,12 +2478,13 @@ class VcatOperationsService:
 
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            acc = db.get(PlatformAccount, account_id) if account_id else None
             ch = AuthChallenge(
                 id=uid(),
                 node_id=node.id,
-                account_id=None,
+                account_id=account_id,
                 platform=plat_code,
-                challenge_type="new_account_iframe",
+                challenge_type=challenge_type,
                 status="WAITING_SCAN",
                 vendor_link_id=str(chosen.get("id") or ""),
                 encrypted_url=self.app.state.secrets.encrypt(str(chosen["url"])),
@@ -2303,18 +2493,51 @@ class VcatOperationsService:
             )
             db.add(ch)
             db.commit()
-            return self._challenge_dict(ch, include_url=True)
+            return self._challenge_dict(ch, include_url=True, account=acc)
+
+    def create_account_login_link_challenge(
+        self,
+        actor: User,
+        account_id: str,
+        *,
+        sub_type: int | None = None,
+    ) -> dict[str, Any]:
+        with self.Session() as db:
+            acc = db.get(PlatformAccount, account_id)
+            if not acc or not acc.active:
+                raise HTTPException(404, "平台账号不存在")
+            node = db.get(ExecutorNode, acc.node_id)
+            if not self._can_access_account(db, actor, acc, node):
+                raise HTTPException(403, "没有此账号的访问权限")
+            if acc.platform == "GongZhongHao":
+                raise HTTPException(422, "公众号暂不支持渠道推广器上号链接，请在系统设置→微信生态配置公众号凭证")
+            plat_cn = PLATFORM_CN_MAP.get(acc.platform, acc.platform_name or acc.platform)
+            node_id = acc.node_id
+            acc_id = acc.id
+        return self.create_login_link_challenge(
+            actor,
+            plat_cn,
+            node_id=node_id,
+            sub_type=sub_type,
+            account_id=acc_id,
+            challenge_type="account_relogin",
+        )
 
     def create_verify_link_challenge(self, actor: User, account_id: str, target_id: str | None = None) -> dict[str, Any]:
         with self.Session() as db:
             acc = db.get(PlatformAccount, account_id)
-            if not acc:
+            if not acc or not acc.active:
                 raise HTTPException(404, "平台账号不存在")
             node = db.get(ExecutorNode, acc.node_id)
             if not self._can_access_account(db, actor, acc, node):
                 raise HTTPException(403, "没有此账号的访问权限")
             if acc.platform != "Channels":
                 raise HTTPException(422, f"{acc.platform_name} 不支持云端扫脸验证链接，当前仅视频号支持")
+            if _is_login_expired(acc.login_status):
+                raise HTTPException(
+                    409,
+                    "该视频号当前登录已失效，扫脸验证链接仅用于已登录账号的发布核验；请先点击「扫码重登 / 获取登录链接」生成登录二维码重新登录",
+                )
             vendor_uid = acc.vendor_uid
             node_id = acc.node_id
 
@@ -2337,6 +2560,7 @@ class VcatOperationsService:
         expires = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            acc = db.get(PlatformAccount, account_id)
             ch = AuthChallenge(
                 id=uid(),
                 node_id=node_id,
@@ -2351,7 +2575,7 @@ class VcatOperationsService:
             )
             db.add(ch)
             db.commit()
-            return self._challenge_dict(ch, include_url=False)
+            return self._challenge_dict(ch, include_url=False, account=acc)
 
     def list_challenges(self, actor: User) -> list[dict[str, Any]]:
         with self.Session() as db:
@@ -2368,7 +2592,13 @@ class VcatOperationsService:
                 elif acc and self._can_access_account(db, actor, acc, node):
                     allowed = True
                 if allowed:
-                    result.append(self._challenge_dict(c, include_url=(c.challenge_type == "new_account_iframe")))
+                    result.append(
+                        self._challenge_dict(
+                            c,
+                            include_url=(c.challenge_type in LOGIN_LINK_CHALLENGE_TYPES),
+                            account=acc,
+                        )
+                    )
             return result
 
     def challenge_qr_png(self, actor: User, challenge_id: str) -> bytes:
@@ -2389,7 +2619,7 @@ class VcatOperationsService:
         return render_qr_png(url, scale=8, border=4)
 
     def _cleanup_login_link(self, actor: User, c: AuthChallenge) -> bool:
-        if c.challenge_type != "new_account_iframe" or not c.vendor_link_id:
+        if c.challenge_type not in LOGIN_LINK_CHALLENGE_TYPES or not c.vendor_link_id:
             return False
         lid: Any = int(c.vendor_link_id) if str(c.vendor_link_id).isdigit() else str(c.vendor_link_id)
         try:
@@ -2423,7 +2653,9 @@ class VcatOperationsService:
             db.commit()
         self._cleanup_login_link(actor, c)
         with self.Session() as db:
-            return self._challenge_dict(db.get(AuthChallenge, challenge_id), include_url=False)
+            ch = db.get(AuthChallenge, challenge_id)
+            acc = db.get(PlatformAccount, ch.account_id) if ch and ch.account_id else None
+            return self._challenge_dict(ch, include_url=False, account=acc)
 
     def cancel_challenge(self, actor: User, challenge_id: str) -> dict[str, Any]:
         with self.Session() as db:
@@ -2444,7 +2676,9 @@ class VcatOperationsService:
             db.commit()
         link_deleted = self._cleanup_login_link(actor, c)
         with self.Session() as db:
-            d = self._challenge_dict(db.get(AuthChallenge, challenge_id), include_url=False)
+            ch = db.get(AuthChallenge, challenge_id)
+            acc = db.get(PlatformAccount, ch.account_id) if ch and ch.account_id else None
+            d = self._challenge_dict(ch, include_url=False, account=acc)
             d["link_deleted"] = link_deleted
             return d
 
@@ -2823,7 +3057,7 @@ class VcatOperationsService:
                     target.status = "DRAFT_PUSHED"
                     verify_kind = "draft"
                 else:
-                    att.vendor_local_id = str(payload.get("localId") or payload.get("id") or payload.get("taskId") or "")
+                    att.vendor_local_id = _extract_remote_local_id(res.payload)
                     att.state = "PLATFORM_SCHEDULED" if target.schedule_owner == "platform" else "PUBLISHING"
                     att.verification_status = "verifying"
                     att.verification_detail = "已提交渠道推广器，正在查询确认平台发布结果..."
@@ -3021,7 +3255,7 @@ class VcatOperationsService:
             node = db.get(ExecutorNode, acc.node_id)
             if actor is not None and not self._can_access_account(db, actor, acc, node):
                 raise HTTPException(403, "没有此账号的操作权限")
-            if target.execution_mode == "draft" and att.vendor_draft_id and not att.vendor_local_id:
+            if (att.state == "DRAFT_PUSHED" or target.execution_mode == "draft") and att.vendor_draft_id and not att.vendor_local_id:
                 is_draft_only = True
             else:
                 is_draft_only = False
@@ -3114,7 +3348,9 @@ class VcatOperationsService:
                     continue
                 if att.state == "PLATFORM_SCHEDULED" and (att.verification_status or "pending") not in ("pending", "verifying"):
                     continue
-                if (att.verify_attempts or 0) >= 120:
+                anchor_dt = _parse_iso(att.submit_started_at) or _parse_iso(att.created_at)
+                age_sec = (now_dt - anchor_dt).total_seconds() if anchor_dt else 0.0
+                if (att.verify_attempts or 0) >= 120 and age_sec > 86400:
                     continue
                 if actor is not None and ip_id and t.ip_id != ip_id:
                     continue
@@ -3129,11 +3365,16 @@ class VcatOperationsService:
                         continue
                 last_dt = _parse_iso(att.last_verified_at)
                 if last_dt is not None:
-                    wait_sec = (
-                        min_interval_sec
-                        if actor is not None
-                        else min(30.0, max(min_interval_sec, 3.0 * ((att.verify_attempts or 0) + 1)))
-                    )
+                    attempts_cnt = att.verify_attempts or 0
+                    if actor is not None:
+                        if attempts_cnt >= 100:
+                            wait_sec = max(min_interval_sec, 30.0)
+                        elif attempts_cnt >= 30:
+                            wait_sec = max(min_interval_sec, 10.0)
+                        else:
+                            wait_sec = min_interval_sec
+                    else:
+                        wait_sec = min(30.0, max(min_interval_sec, 3.0 * (attempts_cnt + 1)))
                     if (now_dt - last_dt).total_seconds() < wait_sec:
                         continue
                 picked_ids.append(att.id)
@@ -3523,8 +3764,7 @@ class VcatOperationsService:
             promo.lease_until = None
             promo.updated_at = now()
             if res.ok:
-                payload = res.payload if isinstance(res.payload, dict) else {}
-                promo.vendor_local_id = str(payload.get("localId") or payload.get("id") or payload.get("taskId") or "")
+                promo.vendor_local_id = _extract_remote_local_id(res.payload)
                 promo.state = "PLATFORM_SCHEDULED" if schedule_owner == "platform" else "PUBLISHING"
                 promo.verification_status = "verifying"
                 promo.verification_detail = "草稿已转为发布任务，正在查询确认平台结果..."

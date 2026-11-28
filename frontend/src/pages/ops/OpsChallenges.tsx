@@ -4,6 +4,13 @@ import { api, post, type Row } from "../../api";
 import { Badge, Card, Empty, Modal, Notice, fmt } from "../../components/ui";
 import { type Ctx } from "../../context";
 
+const challengeTypeLabel = (type?: string) =>
+  type === "channels_face_verify"
+    ? "视频号发布扫脸（仅已登录核验）"
+    : type === "account_relogin"
+      ? "账号重登链接（登录助手）"
+      : "新号上号链接（登录助手）";
+
 export default function OpsChallenges(c: Ctx) {
   const [challenges, setChallenges] = useState<Row[]>([]),
     [offlineTasks, setOfflineTasks] = useState<Row[]>([]),
@@ -87,6 +94,7 @@ export default function OpsChallenges(c: Ctx) {
                 <tr>
                   <th>类型</th>
                   <th>平台</th>
+                  <th>关联账号</th>
                   <th>状态</th>
                   <th>过期时间</th>
                   <th>操作</th>
@@ -95,8 +103,9 @@ export default function OpsChallenges(c: Ctx) {
               <tbody>
                 {challenges.map((ch) => (
                   <tr key={ch.id}>
-                    <td>{ch.challenge_type === "channels_face_verify" ? "视频号云端扫脸" : "Web 内嵌上号"}</td>
+                    <td>{challengeTypeLabel(ch.challenge_type)}</td>
                     <td>{ch.platform_name}</td>
+                    <td>{ch.account_nickname || "新账号"}</td>
                     <td>
                       <Badge value={ch.status} />
                     </td>
@@ -150,19 +159,39 @@ export default function OpsChallenges(c: Ctx) {
       </Card>
 
       {qrItem && (
-        <Modal title={`${qrItem.platform_name} · 手机扫码验证`} onClose={() => setQrItem(null)}>
+        <Modal
+          title={`${qrItem.platform_name}${qrItem.account_nickname ? ` · ${qrItem.account_nickname}` : ""} · ${qrItem.challenge_type === "channels_face_verify" ? "发布扫脸核验二维码" : "登录链接二维码"}`}
+          onClose={() => setQrItem(null)}
+        >
           <div className="ops-qr-wrap">
             <img
-              src={`${qrItem.qr_endpoint}?v=${Date.now()}`}
+              src={`${qrItem.qr_endpoint}?v=${qrItem.id}`}
               alt="授权验证二维码"
               className="ops-qr-img"
             />
-            <p className="muted">请使用微信/对应平台 App 扫描上方二维码并在手机端完成确认；二维码仅限当前有权账号短期读取。</p>
+            <p className="muted">
+              {qrItem.challenge_type === "channels_face_verify"
+                ? "请使用微信扫描上方二维码完成视频号发布扫脸核验（仅适用于当前登录仍有效的视频号账号）。"
+                : "请使用微信/对应平台 App 扫描上方登录链接二维码（登录助手）完成注册或过期重登。"}
+            </p>
+            {qrItem.iframe_url && (
+              <a
+                className="button-link"
+                href={qrItem.iframe_url}
+                target="_blank"
+                rel="noreferrer"
+              >
+                新窗口打开登录助手 ↗
+              </a>
+            )}
             <button
               className="primary"
               onClick={() =>
                 c.run(async () => {
                   await post(`/ops/auth-challenges/${qrItem.id}/complete`, {});
+                  if (qrItem.challenge_type !== "channels_face_verify") {
+                    await post("/ops/accounts/sync", { node_id: qrItem.node_id }).catch(() => {});
+                  }
                   setQrItem(null);
                   load();
                 }, "已确认完成验证")
