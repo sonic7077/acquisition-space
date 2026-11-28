@@ -1044,6 +1044,115 @@ def test_agent_env_persist_instance_lock_and_cache_gc(tmp_path, monkeypatch):
     assert not old_file.exists() and new_file.exists()
 
 
+def test_agent_env_persist_preserves_venv_symlink(tmp_path, monkeypatch):
+    import os
+    import sys
+    from pathlib import Path
+    from executor.vcat_agent import persist_agent_env
+
+    monkeypatch.setenv("ACQ_SKIP_USER_ENV", "1")
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True, exist_ok=True)
+    symlink_py = venv_bin / "python"
+    real_py = Path(sys.executable).resolve()
+    try:
+        symlink_py.symlink_to(real_py)
+    except OSError:
+        pytest.skip("当前环境不支持创建符号链接")
+
+    monkeypatch.setattr(sys, "executable", str(symlink_py))
+    state_dir = tmp_path / "agent_state"
+    persisted = persist_agent_env(state_dir, "https://cloud.example.com/", sync_user_env=True)
+    expected_py = os.path.abspath(str(symlink_py))
+    assert persisted["ACQ_VCAT_AGENT_PYTHON"] == expected_py
+    if str(real_py) != expected_py:
+        assert persisted["ACQ_VCAT_AGENT_PYTHON"] != str(real_py)
+    env_text = (state_dir / "vcat_agent.env").read_text(encoding="utf-8")
+    assert f"ACQ_VCAT_AGENT_PYTHON={expected_py}" in env_text
+
+
+def test_mcp_reinitialize_does_not_send_stale_session_id(tmp_path):
+    from backend.app.operations.transport import StreamableHttpMcpClient
+
+    session_counter = {"n": 0}
+    seen_init_session_headers: list[str | None] = []
+
+    class StrictSessionHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = body.get("method")
+            req_id = body.get("id")
+            sid_hdr = self.headers.get("Mcp-Session-Id")
+
+            if method == "initialize":
+                seen_init_session_headers.append(sid_hdr)
+                if sid_hdr:
+                    err = json.dumps({
+                        "jsonrpc": "2.0",
+                        "error": {"code": -32600, "message": "Invalid Request: Server already initialized"},
+                        "id": None,
+                    }).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                session_counter["n"] += 1
+                new_sid = f"strict-sess-{session_counter['n']}"
+                res = {"protocolVersion": "2025-03-26", "serverInfo": {"name": "strict-mcp", "version": "3.1.0"}}
+            elif method == "notifications/initialized":
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            elif method == "tools/list":
+                res = {"tools": [{"name": "vcat_list_accounts"}]}
+            else:
+                res = {}
+
+            payload = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            if method == "initialize":
+                self.send_header("Mcp-Session-Id", new_sid)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), StrictSessionHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        mcp_url = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+        runner = VcatAgentRunner(
+            server_url="https://cloud.example.com",
+            mcp_url=mcp_url,
+            mcp_token="tok",
+            state_dir=tmp_path / "agent_state",
+            node_id="node-1",
+            node_secret="sec-1",
+        )
+        ok1, caps1 = runner.probe_local_mcp()
+        ok2, caps2 = runner.probe_local_mcp()
+        assert ok1 is True and caps1["tool_count"] == 1
+        assert ok2 is True and caps2["tool_count"] == 1
+
+        client = StreamableHttpMcpClient(mcp_url, "tok", min_interval_sec=0.0)
+        t1 = client.list_tools()
+        t2 = client.list_tools()
+        assert [t["name"] for t in t1] == ["vcat_list_accounts"]
+        assert [t["name"] for t in t2] == ["vcat_list_accounts"]
+        assert seen_init_session_headers == [None, None, None, None]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_publish_verification_failure_feedback_and_republish_lifecycle(tmp_path):
     mcp_srv, mcp_url, mcp_state = start_mock_mcp_server()
     try:

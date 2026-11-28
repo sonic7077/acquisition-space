@@ -216,7 +216,7 @@ class StreamableHttpMcpClient:
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
-        if self.session_id:
+        if self.session_id and payload.get("method") != "initialize":
             headers["Mcp-Session-Id"] = self.session_id
         resp = client.post(self.mcp_url, headers=headers, json=payload)
         sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
@@ -228,6 +228,7 @@ class StreamableHttpMcpClient:
         return _parse_sse_or_json(resp.headers.get("Content-Type", ""), resp.text)
 
     def initialize(self, client: httpx.Client) -> dict[str, Any]:
+        self.session_id = None
         self.req_id += 1
         res = self._post(
             client,
