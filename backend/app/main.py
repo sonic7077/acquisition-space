@@ -1115,13 +1115,25 @@ def create_app(data_dir=None):
             raise HTTPException(422, '排期时间必须包含时区')
 
         mode = data.get('mode', 'draft' if platform == '公众号' else 'publish')
+        schedule_mode = data.get('schedule_mode')
+        prepublish_lead_minutes = data.get('prepublish_lead_minutes')
         owner = data.get('schedule_owner', 'server')
         options = data.get('platform_options', {})
         if account_id:
-            if not has_feature(db, user, 'ops-tasks'):
-                raise HTTPException(403, '创建并入队需要发布任务权限')
+            if not (has_feature(db, user, 'ops-tasks') or has_feature(db, user, 'ops-calendar')):
+                raise HTTPException(403, '创建并入队需要发布任务或发布日历权限')
             if mode not in ('draft', 'publish') or owner not in ('server', 'platform'):
                 raise HTTPException(422, '请选择有效的执行动作和定时调度方式')
+            if schedule_mode is not None and schedule_mode not in ('auto_publish', 'scheduled_draft', 'immediate_draft'):
+                raise HTTPException(422, '请选择有效的发布调度策略')
+            if prepublish_lead_minutes is not None:
+                try:
+                    lead_val = int(prepublish_lead_minutes)
+                    if lead_val < 0 or lead_val > 1440:
+                        raise ValueError()
+                    prepublish_lead_minutes = lead_val
+                except (TypeError, ValueError):
+                    raise HTTPException(422, '提前推草稿分钟数须为 0~1440 的整数')
             if (mode == 'draft' and owner != 'server') or (platform == '公众号' and mode != 'draft'):
                 raise HTTPException(422, '推送草稿箱使用服务器调度，公众号仅支持草稿')
             if not isinstance(options, dict) or len(json.dumps(options, ensure_ascii=False)) > 8000:
@@ -1166,11 +1178,27 @@ def create_app(data_dir=None):
         db.flush()
         if account_id:
             task, _ = service.queue_schedule(
-                db, user, row, account_id=account_id, mode=mode, schedule_owner=owner, platform_options=options,
+                db, user, row, account_id=account_id, mode=mode, schedule_owner=owner,
+                platform_options=options, schedule_mode=schedule_mode,
+                prepublish_lead_minutes=prepublish_lead_minutes,
             )
-            row.payload = {**payload, 'publish_task_id': task['id']}
+            row.payload = {
+                **payload,
+                'publish_task_id': task['id'],
+                'schedule_mode': task.get('schedule_mode'),
+                'prepublish_at_utc': task.get('prepublish_at_utc'),
+            }
         audit(db, user, '创建发布排期', row.id)
-        return public_record(db, user, row)
+        out = public_record(db, user, row)
+        if account_id:
+            out['target_id'] = task.get('target_id')
+            out['prepublish_at_utc'] = task.get('prepublish_at_utc')
+            out['immediate_prepublish'] = bool(
+                task.get('schedule_mode') == 'auto_publish'
+                and task.get('prepublish_at_utc')
+                and task['prepublish_at_utc'] <= now()
+            )
+        return out
 
     @app.delete('/api/schedules/{key}')
     def delete_schedule(key: str, user=Depends(current), db=Depends(get_db)):

@@ -26,6 +26,7 @@ from ..db import (
     PlatformAccount,
     PromoterAccount,
     PublishAttempt,
+    PublishEvent,
     PublishTarget,
     PublishedPost,
     Record,
@@ -136,6 +137,79 @@ def _parse_iso(ts: str | None) -> datetime | None:
         return dt
     except Exception:
         return None
+
+
+def _parse_post_time_utc(raw_ts: str | None, fallback_utc: str | None = None) -> datetime | None:
+    raw = str(raw_ts or "").strip()
+    if raw:
+        if re.fullmatch(r"\d+(\.\d+)?", raw):
+            try:
+                num = float(raw)
+                if num > 1e12:
+                    num /= 1000.0
+                return datetime.fromtimestamp(num, tz=timezone.utc)
+            except Exception:
+                pass
+        dt = _parse_iso(raw.replace("Z", "+00:00")) if ("T" in raw or "+" in raw or raw.endswith("Z")) else None
+        if dt is not None:
+            return dt.astimezone(timezone.utc)
+        normalized = raw.replace("/", "-")
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                parsed = datetime.strptime(normalized, fmt)
+                return parsed.replace(tzinfo=SHANGHAI_TZ).astimezone(timezone.utc)
+            except ValueError:
+                continue
+    return _parse_iso(fallback_utc)
+
+
+def _calendar_status_for(target: PublishTarget | None, att: PublishAttempt | None) -> str:
+    state = (att.state if att else None) or (target.status if target else None) or "QUEUED"
+    if state == "PUBLISHED":
+        return "published"
+    if state == "DRAFT_PUSHED":
+        return "draft_ready"
+    if state in (
+        "REJECTED",
+        "MISSED",
+        "UNKNOWN",
+        "RETRYABLE_FAILED",
+        "WAITING_CLIENT_ONLINE",
+        "NEEDS_REVIEW",
+        "CANCELLED",
+    ):
+        return "failed"
+    return "pending"
+
+
+def _record_publish_event(
+    db,
+    *,
+    target: PublishTarget,
+    event_type: str,
+    status_after: str,
+    actor: str | None,
+    attempt_id: str | None = None,
+    from_planned_at_utc: str | None = None,
+    to_planned_at_utc: str | None = None,
+    detail: dict[str, Any] | None = None,
+    created_at: str | None = None,
+) -> PublishEvent:
+    ev = PublishEvent(
+        id=uid(),
+        schedule_id=target.schedule_id,
+        target_id=target.id,
+        attempt_id=attempt_id,
+        event_type=event_type,
+        from_planned_at_utc=from_planned_at_utc,
+        to_planned_at_utc=to_planned_at_utc,
+        status_after=status_after,
+        actor=actor or "system:publish-service",
+        detail_json=detail or {},
+        created_at=created_at or now(),
+    )
+    db.add(ev)
+    return ev
 
 
 def _clean_legacy_login_status(status: str | None) -> str:
@@ -379,6 +453,16 @@ def _attempt_dict(att: PublishAttempt, target: PublishTarget | None = None, acc:
         "content_type": target.content_type if target else None,
         "schedule_owner": target.schedule_owner if target else None,
         "execution_mode": target.execution_mode if target else None,
+        "schedule_mode": (target.schedule_mode or "auto_publish") if target else None,
+        "prepublish_lead_minutes": (target.prepublish_lead_minutes if target and target.prepublish_lead_minutes is not None else 120) if target else None,
+        "prepublish_at_utc": target.prepublish_at_utc if target else None,
+        "vcat_draft_id": (target.vcat_draft_id or att.vendor_draft_id) if target else att.vendor_draft_id,
+        "draft_pushed_at_utc": target.draft_pushed_at_utc if target else None,
+        "published_at_utc": target.published_at_utc if target else None,
+        "draft_retry_count": (target.draft_retry_count or 0) if target else 0,
+        "next_draft_retry_at_utc": target.next_draft_retry_at_utc if target else None,
+        "last_error_stage": target.last_error_stage if target else None,
+        "calendar_status": _calendar_status_for(target, att),
         "planned_at_utc": target.planned_at_utc if target else None,
         "title": snap.get("title") if target else None,
         "video_asset_id": snap.get("video_asset_id"),
@@ -3949,13 +4033,17 @@ class VcatOperationsService:
         content_type: str = "video",
         schedule_owner: str = "server",
         platform_options: dict[str, Any] | None = None,
+        schedule_mode: str | None = None,
+        prepublish_lead_minutes: int | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        if not has_feature(db, actor, "ops-tasks"):
+        if not (has_feature(db, actor, "ops-tasks") or has_feature(db, actor, "ops-calendar")):
             raise HTTPException(403, "当前角色没有发布任务权限")
         if mode not in ("draft", "publish"):
             raise HTTPException(422, "执行模式仅支持 draft 或 publish")
         if schedule_owner not in ("server", "platform"):
             raise HTTPException(422, "定时归属仅支持 server 或 platform")
+        if schedule_mode is not None and schedule_mode not in ("auto_publish", "scheduled_draft", "immediate_draft"):
+            raise HTTPException(422, "调度策略仅支持 auto_publish、scheduled_draft 或 immediate_draft")
 
         if not live_record(sched, "schedules"):
             raise HTTPException(404, "发布排期不存在")
@@ -4005,6 +4093,34 @@ class VcatOperationsService:
 
         planned_utc = datetime.fromisoformat(sp["planned_at"]).astimezone(timezone.utc).isoformat()
         is_wechat = acc.platform == "GongZhongHao"
+        if is_wechat:
+            resolved_schedule_mode = "immediate_draft"
+            effective_mode = "draft"
+            effective_owner = "server"
+        elif schedule_mode == "scheduled_draft":
+            resolved_schedule_mode = "scheduled_draft"
+            effective_mode = "draft"
+            effective_owner = "server"
+        elif schedule_mode == "immediate_draft" or (schedule_mode is None and mode == "draft"):
+            resolved_schedule_mode = "immediate_draft"
+            effective_mode = "draft"
+            effective_owner = "server"
+        else:
+            resolved_schedule_mode = "auto_publish"
+            effective_mode = "publish"
+            effective_owner = schedule_owner
+
+        ex_settings = self._settings(db).get("executor", {})
+        default_lead = int(ex_settings.get("prepublish_lead_minutes", 120))
+        lead_minutes = int(prepublish_lead_minutes) if prepublish_lead_minutes is not None else default_lead
+        lead_minutes = max(0, min(lead_minutes, 1440))
+        planned_dt = _parse_iso(planned_utc)
+        prepublish_at_utc: str | None = None
+        if resolved_schedule_mode == "auto_publish" and effective_owner == "server" and planned_dt is not None:
+            prepublish_at_utc = (planned_dt - timedelta(minutes=lead_minutes)).isoformat()
+        elif resolved_schedule_mode == "scheduled_draft":
+            prepublish_at_utc = planned_utc
+
         snapshot = {
             "title": draft.payload.get("title", ""),
             "desc": draft.payload.get("body", "") if is_wechat else video_publish_copy(draft.payload),
@@ -4017,13 +4133,14 @@ class VcatOperationsService:
             "platform_options": platform_options or {},
         }
         snap_hash = _publish_snapshot_hash(snapshot)
-        idem_key = hashlib.sha256(f"{schedule_id}|{acc.id}|{snap_hash}|{mode}".encode()).hexdigest()
+        idem_mode = effective_mode if schedule_mode is None else f"{effective_mode}:{resolved_schedule_mode}"
+        idem_key = hashlib.sha256(f"{schedule_id}|{acc.id}|{snap_hash}|{idem_mode}".encode()).hexdigest()
 
         idempotency_keys = [idem_key]
         # Older clients hashed the full script in desc. Honor their original dispatch key.
         if not is_wechat and snapshot["desc"] != draft.payload.get("body", ""):
             legacy_hash = _publish_snapshot_hash({**snapshot, "desc": draft.payload.get("body", "")})
-            idempotency_keys.append(hashlib.sha256(f"{schedule_id}|{acc.id}|{legacy_hash}|{mode}".encode()).hexdigest())
+            idempotency_keys.append(hashlib.sha256(f"{schedule_id}|{acc.id}|{legacy_hash}|{idem_mode}".encode()).hexdigest())
         existing_attempt = db.scalar(select(PublishAttempt).where(PublishAttempt.idempotency_key.in_(idempotency_keys)))
         if existing_attempt:
             t = db.get(PublishTarget, existing_attempt.target_id)
@@ -4041,11 +4158,14 @@ class VcatOperationsService:
             account_id=acc.id,
             platform=acc.platform,
             content_type="wechat_draft" if acc.platform == "GongZhongHao" else content_type,
-            schedule_owner=schedule_owner,
+            schedule_owner=effective_owner,
             approved_snapshot_json=snapshot,
             snapshot_hash=snap_hash,
             planned_at_utc=planned_utc,
-            execution_mode="draft" if acc.platform == "GongZhongHao" else mode,
+            execution_mode=effective_mode,
+            schedule_mode=resolved_schedule_mode,
+            prepublish_lead_minutes=lead_minutes,
+            prepublish_at_utc=prepublish_at_utc,
             status="QUEUED",
             created_by=actor.id,
         )
@@ -4060,9 +4180,133 @@ class VcatOperationsService:
         db.add(target)
         db.add(attempt)
         db.flush()
+        _record_publish_event(
+            db,
+            target=target,
+            attempt_id=attempt.id,
+            event_type="CREATED",
+            status_after="pending",
+            actor=actor.username or actor.id,
+            to_planned_at_utc=planned_utc,
+            detail={
+                "schedule_mode": resolved_schedule_mode,
+                "schedule_owner": effective_owner,
+                "prepublish_lead_minutes": lead_minutes,
+                "prepublish_at_utc": prepublish_at_utc,
+            },
+        )
         return _attempt_dict(attempt, target, acc), True
 
+    def _apply_draft_retry_or_fail(
+        self,
+        db,
+        att: PublishAttempt,
+        target: PublishTarget,
+        *,
+        error_class: str,
+        error_message: str,
+        actor_label: str,
+        now_dt: datetime | None = None,
+    ) -> None:
+        current_dt = now_dt or datetime.now(timezone.utc)
+        planned_dt = _parse_iso(target.planned_at_utc)
+        ex = self._settings(db).get("executor", {})
+        max_retries = int(ex.get("draft_retry_max", 2))
+        interval_min = int(ex.get("draft_retry_interval_minutes", 15))
+        retries = int(target.draft_retry_count or 0)
+        next_retry_dt = current_dt + timedelta(minutes=interval_min)
+        target.last_error_stage = "draft"
+
+        if (
+            target.schedule_mode == "auto_publish"
+            and retries < max_retries
+            and planned_dt is not None
+            and next_retry_dt < planned_dt
+        ):
+            target.draft_retry_count = retries + 1
+            target.next_draft_retry_at_utc = next_retry_dt.isoformat()
+            att.state = "RETRYABLE_FAILED"
+            target.status = "RETRYABLE_FAILED"
+            att.error_class = error_class
+            att.error_message = error_message
+            att.verification_status = "confirmed_failed"
+            att.last_verified_at = current_dt.isoformat()
+            att.verification_detail = (
+                f"草稿推送失败（{error_message}），将在 {_to_shanghai_schedule(target.next_draft_retry_at_utc)} "
+                f"自动第 {target.draft_retry_count}/{max_retries} 次重试"
+            )
+            _record_publish_event(
+                db,
+                target=target,
+                attempt_id=att.id,
+                event_type="DRAFT_RETRY_SCHEDULED",
+                status_after="failed",
+                actor=actor_label,
+                created_at=current_dt.isoformat(),
+                detail={
+                    "retry_count": target.draft_retry_count,
+                    "max_retries": max_retries,
+                    "next_retry_at_utc": target.next_draft_retry_at_utc,
+                    "error_class": error_class,
+                    "error_message": error_message,
+                },
+            )
+        else:
+            target.next_draft_retry_at_utc = None
+            att.state = "REJECTED"
+            target.status = "REJECTED"
+            att.error_class = error_class
+            att.error_message = error_message
+            att.verification_status = "confirmed_failed"
+            att.last_verified_at = current_dt.isoformat()
+            att.verification_detail = f"草稿阶段失败：{error_message}"
+            _record_publish_event(
+                db,
+                target=target,
+                attempt_id=att.id,
+                event_type="DRAFT_FAILED",
+                status_after="failed",
+                actor=actor_label,
+                created_at=current_dt.isoformat(),
+                detail={
+                    "retry_count": retries,
+                    "error_class": error_class,
+                    "error_message": error_message,
+                },
+            )
+
+    def execute_prepublish_draft(
+        self,
+        attempt_id: str,
+        *,
+        actor: User | None = None,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        return self._execute_draft_or_publish_attempt(
+            attempt_id,
+            actor=actor,
+            force_prepublish_draft=True,
+            now_dt=now_dt,
+        )
+
     def execute_attempt(self, attempt_id: str, *, actor: User | None = None) -> dict[str, Any]:
+        return self._execute_draft_or_publish_attempt(
+            attempt_id,
+            actor=actor,
+            force_prepublish_draft=False,
+        )
+
+    def _execute_draft_or_publish_attempt(
+        self,
+        attempt_id: str,
+        *,
+        actor: User | None = None,
+        force_prepublish_draft: bool = False,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        actor_label = (actor.username or actor.id) if actor else "system:publish-service"
+        current_dt = now_dt or datetime.now(timezone.utc)
+        current_utc = current_dt.isoformat()
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             att = db.get(PublishAttempt, attempt_id)
@@ -4082,8 +4326,12 @@ class VcatOperationsService:
             draft = db.get(Record, target.draft_id)
             try:
                 self._require_live_publish_schedule(db, target)
-                if (not owner or not owner.active or not has_feature(db, owner, 'ops-tasks')
-                        or not self._can_access_account(db, owner, acc, node, write=True)):
+                if (
+                    not owner
+                    or not owner.active
+                    or not (has_feature(db, owner, 'ops-tasks') or has_feature(db, owner, 'ops-calendar'))
+                    or not self._can_access_account(db, owner, acc, node, write=True)
+                ):
                     raise HTTPException(403, "提交者的发布账号权限已变更")
                 if not live_record(schedule, "schedules"):
                     raise HTTPException(409, "发布排期不存在")
@@ -4107,6 +4355,17 @@ class VcatOperationsService:
                 att.error_class = "DRAFT_INVALID"
                 att.error_message = err
                 target.status = "NEEDS_REVIEW"
+                target.last_error_stage = "draft" if (force_prepublish_draft or target.execution_mode == "draft") else "publish"
+                _record_publish_event(
+                    db,
+                    target=target,
+                    attempt_id=att.id,
+                    event_type="DRAFT_FAILED" if target.last_error_stage == "draft" else "PUBLISH_FAILED",
+                    status_after="failed",
+                    actor=actor_label,
+                    created_at=current_utc,
+                    detail={"error_class": "DRAFT_INVALID", "error_message": err},
+                )
                 db.commit()
                 return _attempt_dict(att, target, acc)
 
@@ -4117,7 +4376,7 @@ class VcatOperationsService:
                 snap = target.approved_snapshot_json or {}
                 cover_path = (self.app.state.data_dir / "assets" / snap["cover_asset_id"]) if snap.get("cover_asset_id") else None
                 att.state = "SUBMITTING"
-                att.submit_started_at = now()
+                att.submit_started_at = current_utc
                 db.commit()
                 wres = push_official_account_draft(
                     app_id=app_id,
@@ -4142,6 +4401,18 @@ class VcatOperationsService:
                         )
                         a2.last_verified_at = now()
                         t2.status = "DRAFT_PUSHED"
+                        t2.vcat_draft_id = a2.vendor_draft_id
+                        t2.draft_pushed_at_utc = now()
+                        t2.last_error_stage = None
+                        _record_publish_event(
+                            db2,
+                            target=t2,
+                            attempt_id=a2.id,
+                            event_type="DRAFT_SUCCEEDED",
+                            status_after="draft_ready",
+                            actor=actor_label,
+                            detail={"vcat_draft_id": a2.vendor_draft_id, "mode": wres.mode},
+                        )
                     else:
                         a2.state = "RETRYABLE_FAILED"
                         a2.error_class = "WECHAT_DRAFT_ERROR"
@@ -4149,12 +4420,23 @@ class VcatOperationsService:
                         a2.verification_status = "confirmed_failed"
                         a2.verification_detail = f"公众号草稿推送失败：{wres.error_message}"
                         a2.last_verified_at = now()
+                        t2.last_error_stage = "draft"
+                        _record_publish_event(
+                            db2,
+                            target=t2,
+                            attempt_id=a2.id,
+                            event_type="DRAFT_FAILED",
+                            status_after="failed",
+                            actor=actor_label,
+                            detail={"error_message": wres.error_message},
+                        )
                     a2.updated_at = now()
                     db2.commit()
                     return _attempt_dict(a2, t2, db2.get(PlatformAccount, t2.account_id))
 
             # Check node availability before SUBMITTING when client_local
             cutoff = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
+            is_draft_call = force_prepublish_draft or target.execution_mode == "draft"
             if node and node.node_scope == "client_local" and (node.status != "online" or not node.last_heartbeat_at or node.last_heartbeat_at < cutoff):
                 att.state = "WAITING_CLIENT_ONLINE"
                 att.error_class = "CLIENT_OFFLINE"
@@ -4162,13 +4444,24 @@ class VcatOperationsService:
                 att.verification_status = "confirmed_failed"
                 att.verification_detail = att.error_message
                 target.status = "WAITING_CLIENT_ONLINE"
+                target.last_error_stage = "draft" if is_draft_call else "publish"
+                _record_publish_event(
+                    db,
+                    target=target,
+                    attempt_id=att.id,
+                    event_type="DRAFT_FAILED" if is_draft_call else "PUBLISH_FAILED",
+                    status_after="failed",
+                    actor=actor_label,
+                    created_at=current_utc,
+                    detail={"error_class": "CLIENT_OFFLINE", "error_message": att.error_message},
+                )
                 db.commit()
                 return _attempt_dict(att, target, acc)
 
             att.state = "SUBMITTING"
-            att.submit_started_at = now()
+            att.submit_started_at = current_utc
             att.lease_until = (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()
-            att.updated_at = now()
+            att.updated_at = current_utc
             snap = target.approved_snapshot_json or {}
             description = video_publish_copy(draft.payload)
             if snap.get("desc") != description:
@@ -4206,20 +4499,40 @@ class VcatOperationsService:
                 args["cover"] = f"$ASSET:{snap['cover_asset_id']}"
             if snap.get("platform_options"):
                 args["platformOptions"] = snap["platform_options"]
-            if target.schedule_owner == "platform":
+            if not is_draft_call and target.schedule_owner == "platform":
                 args["scheduleType"] = "timing"
                 args["scheduleTime"] = _to_shanghai_schedule(target.planned_at_utc)
             else:
                 args["scheduleType"] = "now"
 
-            tool_name = "vcat_create_draft" if target.execution_mode == "draft" else "vcat_create_publish_task"
+            tool_name = "vcat_create_draft" if is_draft_call else "vcat_create_publish_task"
             if tool_name == "vcat_create_draft":
                 args["draftTitle"] = f"{snap.get('title', '草稿')[:30]}-{target.id[:6]}"
+                _record_publish_event(
+                    db,
+                    target=target,
+                    attempt_id=att.id,
+                    event_type="DRAFT_STARTED",
+                    status_after="pending",
+                    actor=actor_label,
+                    created_at=current_utc,
+                    detail={"schedule_mode": target.schedule_mode or "auto_publish"},
+                )
             else:
                 batch_name = f"acq-{att.id[:8]}-{att.attempt_no}"
                 att.vendor_batch_name = batch_name
                 args["batchName"] = batch_name
                 args["start"] = True
+                _record_publish_event(
+                    db,
+                    target=target,
+                    attempt_id=att.id,
+                    event_type="PUBLISH_STARTED",
+                    status_after="pending",
+                    actor=actor_label,
+                    created_at=current_utc,
+                    detail={"mode": target.execution_mode},
+                )
             attempt_no = att.attempt_no
             db.commit()
 
@@ -4245,15 +4558,21 @@ class VcatOperationsService:
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
             att.lease_until = None
-            att.updated_at = now()
+            att.updated_at = current_utc
             if res.ok:
                 payload = res.payload if isinstance(res.payload, dict) else {}
                 if tool_name == "vcat_create_draft":
+                    draft_id_val = str(payload.get("draftId") or payload.get("id") or "")
                     att.state = "DRAFT_PUSHED"
-                    att.vendor_draft_id = str(payload.get("draftId") or payload.get("id") or "")
+                    att.vendor_draft_id = draft_id_val
                     att.verification_status = "verifying"
                     att.verification_detail = "草稿已提交渠道推广器，正在回读草稿箱确认..."
                     target.status = "DRAFT_PUSHED"
+                    target.vcat_draft_id = draft_id_val
+                    target.draft_pushed_at_utc = current_utc
+                    target.draft_retry_count = 0
+                    target.next_draft_retry_at_utc = None
+                    target.last_error_stage = None
                     verify_kind = "draft"
                 else:
                     att.vendor_local_id = _extract_remote_local_id(res.payload)
@@ -4262,13 +4581,14 @@ class VcatOperationsService:
                     att.verification_detail = "已提交渠道推广器，正在查询确认平台发布结果..."
                     target.status = att.state
                     verify_kind = "publish"
-            elif res.status == "NODE_OFFLINE":
-                att.state = "WAITING_CLIENT_ONLINE" if (node and node.node_scope == "client_local") else "RETRYABLE_FAILED"
+            elif res.status == "NODE_OFFLINE" and node and node.node_scope == "client_local":
+                att.state = "WAITING_CLIENT_ONLINE"
                 att.error_class = "NODE_OFFLINE"
                 att.error_message = res.error_message
                 att.verification_status = "confirmed_failed"
                 att.verification_detail = res.error_message
                 target.status = att.state
+                target.last_error_stage = "draft" if tool_name == "vcat_create_draft" else "publish"
             elif res.status in ("TIMEOUT", "UNKNOWN"):
                 att.state = "UNKNOWN"
                 att.error_class = res.status
@@ -4276,19 +4596,49 @@ class VcatOperationsService:
                 att.verification_status = "verifying"
                 att.verification_detail = "提交超时，系统将自动核对渠道推广器任务列表确认结果"
                 target.status = "UNKNOWN"
+                target.last_error_stage = "draft" if tool_name == "vcat_create_draft" else "publish"
+            elif force_prepublish_draft:
+                self._apply_draft_retry_or_fail(
+                    db,
+                    att,
+                    target,
+                    error_class="NODE_OFFLINE" if res.status == "NODE_OFFLINE" else "DRAFT_REJECTED",
+                    error_message=res.error_message or "草稿提交失败",
+                    actor_label=actor_label,
+                    now_dt=current_dt,
+                )
+            elif res.status == "NODE_OFFLINE":
+                att.state = "RETRYABLE_FAILED"
+                att.error_class = "NODE_OFFLINE"
+                att.error_message = res.error_message
+                att.verification_status = "confirmed_failed"
+                att.verification_detail = res.error_message
+                target.status = att.state
+                target.last_error_stage = "draft" if tool_name == "vcat_create_draft" else "publish"
             else:
                 att.state = "REJECTED"
                 target.status = "REJECTED"
+                target.last_error_stage = "draft" if tool_name == "vcat_create_draft" else "publish"
                 att.error_class = "DRAFT_REJECTED" if tool_name == "vcat_create_draft" else "PLATFORM_REJECTED"
                 att.error_message = res.error_message or "提交被平台或渠道推广器拒绝"
                 att.verification_status = "confirmed_failed"
-                att.last_verified_at = now()
+                att.last_verified_at = current_utc
                 att.verification_detail = f"提交失败：{att.error_message}"
+                _record_publish_event(
+                    db,
+                    target=target,
+                    attempt_id=att.id,
+                    event_type="DRAFT_FAILED" if tool_name == "vcat_create_draft" else "PUBLISH_FAILED",
+                    status_after="failed",
+                    actor=actor_label,
+                    created_at=current_utc,
+                    detail={"error_class": att.error_class, "error_message": att.error_message},
+                )
             db.commit()
             result_dict = _attempt_dict(att, target, acc)
 
         if verify_kind == "draft":
-            return self._verify_draft_attempt(attempt_id, actor=actor, raise_on_error=False)
+            return self._verify_draft_attempt(attempt_id, actor=actor, raise_on_error=False, now_dt=current_dt)
         if verify_kind == "publish":
             return self._reconcile_publish_attempt_internal(attempt_id, actor=actor, raise_on_error=False)
         return result_dict
@@ -4330,6 +4680,7 @@ class VcatOperationsService:
         *,
         actor: User | None = None,
         raise_on_error: bool = False,
+        now_dt: datetime | None = None,
     ) -> dict[str, Any]:
         with self.Session() as db:
             att = db.get(PublishAttempt, attempt_id)
@@ -4409,35 +4760,105 @@ class VcatOperationsService:
             att = db.get(PublishAttempt, attempt_id)
             target = db.get(PublishTarget, att.target_id)
             acc = db.get(PlatformAccount, target.account_id)
-            att.last_verified_at = now()
+            actor_label = (actor.username or actor.id) if actor else "system:publish-service"
+            verify_now = (now_dt or datetime.now(timezone.utc)).isoformat()
+            att.last_verified_at = verify_now
             att.verify_attempts = (att.verify_attempts or 0) + 1
             if matched:
                 err_text = _extract_remote_error(matched)
                 if err_text:
-                    att.state = "REJECTED"
-                    target.status = "REJECTED"
+                    if (target.schedule_mode or "auto_publish") == "auto_publish" and target.execution_mode == "publish":
+                        self._apply_draft_retry_or_fail(
+                            db,
+                            att,
+                            target,
+                            error_class="DRAFT_REJECTED",
+                            error_message=err_text,
+                            actor_label=actor_label,
+                            now_dt=now_dt,
+                        )
+                    else:
+                        att.state = "REJECTED"
+                        target.status = "REJECTED"
+                        target.last_error_stage = "draft"
+                        att.error_class = "DRAFT_REJECTED"
+                        att.error_message = err_text
+                        att.verification_status = "confirmed_failed"
+                        att.verification_detail = f"草稿校验失败：{err_text}"
+                        _record_publish_event(
+                            db,
+                            target=target,
+                            attempt_id=att.id,
+                            event_type="DRAFT_FAILED",
+                            status_after="failed",
+                            actor=actor_label,
+                            created_at=verify_now,
+                            detail={"error_class": "DRAFT_REJECTED", "error_message": err_text},
+                        )
                     att.remote_status = "draft_rejected"
-                    att.verification_status = "confirmed_failed"
-                    att.error_class = "DRAFT_REJECTED"
-                    att.error_message = err_text
-                    att.verification_detail = f"草稿校验失败：{err_text}"
                 else:
                     att.state = "DRAFT_PUSHED"
                     target.status = "DRAFT_PUSHED"
+                    target.vcat_draft_id = draft_id_str or target.vcat_draft_id or att.vendor_draft_id
+                    target.draft_pushed_at_utc = target.draft_pushed_at_utc or verify_now
+                    target.draft_retry_count = 0
+                    target.next_draft_retry_at_utc = None
+                    target.last_error_stage = None
                     att.remote_status = "draft_verified"
                     att.verification_status = "confirmed_success"
                     att.error_class = None
                     att.error_message = None
                     att.verification_detail = f"已回读确认草稿 #{draft_id_str} 已保存在渠道推广器草稿箱"
+                    already_logged = db.scalar(
+                        select(PublishEvent).where(
+                            PublishEvent.target_id == target.id,
+                            PublishEvent.attempt_id == att.id,
+                            PublishEvent.event_type == "DRAFT_SUCCEEDED",
+                        )
+                    )
+                    if not already_logged:
+                        _record_publish_event(
+                            db,
+                            target=target,
+                            attempt_id=att.id,
+                            event_type="DRAFT_SUCCEEDED",
+                            status_after="draft_ready",
+                            actor=actor_label,
+                            created_at=verify_now,
+                            detail={"vcat_draft_id": target.vcat_draft_id, "schedule_mode": target.schedule_mode},
+                        )
             else:
-                att.state = "REJECTED"
-                target.status = "REJECTED"
+                missing_msg = f"草稿 #{draft_id_str or '-'} 未在渠道推广器草稿箱中查到，可能推送失败，请检查内容或重试"
+                if (target.schedule_mode or "auto_publish") == "auto_publish" and target.execution_mode == "publish":
+                    self._apply_draft_retry_or_fail(
+                        db,
+                        att,
+                        target,
+                        error_class="DRAFT_VERIFY_FAILED",
+                        error_message=missing_msg,
+                        actor_label=actor_label,
+                        now_dt=now_dt,
+                    )
+                else:
+                    att.state = "REJECTED"
+                    target.status = "REJECTED"
+                    target.last_error_stage = "draft"
+                    att.error_class = "DRAFT_VERIFY_FAILED"
+                    att.error_message = missing_msg
+                    att.verification_status = "confirmed_failed"
+                    att.verification_detail = missing_msg
+                    _record_publish_event(
+                        db,
+                        target=target,
+                        attempt_id=att.id,
+                        event_type="DRAFT_FAILED",
+                        status_after="failed",
+                        actor=actor_label,
+                        created_at=verify_now,
+                        detail={"error_class": "DRAFT_VERIFY_FAILED", "error_message": missing_msg},
+                    )
                 att.remote_status = "draft_missing"
-                att.verification_status = "confirmed_failed"
-                att.error_class = "DRAFT_VERIFY_FAILED"
-                att.error_message = f"草稿 #{draft_id_str or '-'} 未在渠道推广器草稿箱中查到，可能推送失败，请检查内容或重试"
-                att.verification_detail = att.error_message
-            att.updated_at = now()
+            att.updated_at = verify_now
             db.commit()
             return _attempt_dict(att, target, acc)
 
@@ -4501,9 +4922,43 @@ class VcatOperationsService:
             att = db.get(PublishAttempt, attempt_id)
             target = db.get(PublishTarget, att.target_id)
             acc = db.get(PlatformAccount, target.account_id)
+            prev_state = att.state
             matched = _match_remote_publish_task(tasks if isinstance(tasks, list) else [], att, target)
             if matched:
                 _apply_remote_publish_task(att, target, matched)
+                actor_label = (actor.username or actor.id) if actor else "system:publish-service"
+                if prev_state != "PUBLISHED" and att.state == "PUBLISHED":
+                    pub_ts = now()
+                    target.published_at_utc = target.published_at_utc or pub_ts
+                    target.last_error_stage = None
+                    _record_publish_event(
+                        db,
+                        target=target,
+                        attempt_id=att.id,
+                        event_type="PUBLISH_SUCCEEDED",
+                        status_after="published",
+                        actor=actor_label,
+                        detail={
+                            "platform_post_id": att.platform_post_id,
+                            "evidence_url": att.evidence_url,
+                            "remote_status": att.remote_status,
+                        },
+                    )
+                elif prev_state != "REJECTED" and att.state == "REJECTED":
+                    target.last_error_stage = "publish"
+                    _record_publish_event(
+                        db,
+                        target=target,
+                        attempt_id=att.id,
+                        event_type="PUBLISH_FAILED",
+                        status_after="failed",
+                        actor=actor_label,
+                        detail={
+                            "error_class": att.error_class,
+                            "error_message": att.error_message,
+                            "remote_status": att.remote_status,
+                        },
+                    )
             else:
                 att.last_verified_at = now()
                 att.verify_attempts = (att.verify_attempts or 0) + 1
@@ -4842,8 +5297,20 @@ class VcatOperationsService:
                 raise HTTPException(409, "仅草稿态记录可确认群发")
             att.state = "PUBLISHED"
             att.evidence_url = evidence_url.strip()
+            pub_ts = now()
             target.status = "PUBLISHED"
-            att.updated_at = now()
+            target.published_at_utc = target.published_at_utc or pub_ts
+            target.last_error_stage = None
+            _record_publish_event(
+                db,
+                target=target,
+                attempt_id=att.id,
+                event_type="PUBLISH_SUCCEEDED",
+                status_after="published",
+                actor=actor.username or actor.id,
+                detail={"evidence_url": att.evidence_url},
+            )
+            att.updated_at = pub_ts
             db.commit()
             return _attempt_dict(att, target, acc)
 
@@ -4867,19 +5334,23 @@ class VcatOperationsService:
 
     def publish_draft(
         self,
-        actor: User,
+        actor: User | None,
         attempt_id: str,
         *,
         confirm: bool = False,
         schedule_owner: str = "server",
         planned_at: str | None = None,
         platform_options: dict[str, Any] | None = None,
+        now_dt: datetime | None = None,
     ) -> dict[str, Any]:
         if not confirm:
             raise HTTPException(422, "草稿转正式发布必须显式确认 confirm=true")
         if schedule_owner not in ("server", "platform"):
             raise HTTPException(422, "定时归属仅支持 server 或 platform")
 
+        actor_label = (actor.username or actor.id) if actor else "system:publish-service"
+        current_dt = now_dt or datetime.now(timezone.utc)
+        current_utc = current_dt.isoformat()
         promo_key = f"publish-draft:{attempt_id}"
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -4891,13 +5362,19 @@ class VcatOperationsService:
                 raise HTTPException(403, "没有此发布任务的操作权限")
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
-            if not self._can_access_account(db, actor, acc, node):
+            schedule = db.get(Record, target.schedule_id)
+            owner = actor
+            if owner is None:
+                owner_id = target.created_by or (schedule.owner_id if schedule else None)
+                owner = db.get(User, owner_id) if owner_id else None
+            if not owner or not owner.active or not self._can_access_account(db, owner, acc, node, write=actor is None):
                 raise HTTPException(403, "没有此账号的操作权限")
             self._require_live_publish_schedule(db, target)
             self._ensure_account_usable_for_publish(db, acc)
             if target.platform == "GongZhongHao":
                 raise HTTPException(422, "公众号不支持经渠道推广器转正式群发，请在微信公众平台后台群发后登记公开链接")
-            if src.state != "DRAFT_PUSHED" or not src.vendor_draft_id:
+            draft_ref = str(src.vendor_draft_id or target.vcat_draft_id or "").strip()
+            if src.state != "DRAFT_PUSHED" or not draft_ref:
                 raise HTTPException(409, "仅带有远端草稿 ID 的草稿态记录可转正式发布")
             existing_promo = db.scalar(select(PublishAttempt).where(PublishAttempt.idempotency_key == promo_key))
             if existing_promo:
@@ -4926,19 +5403,30 @@ class VcatOperationsService:
                 idempotency_key=promo_key,
                 state="SUBMITTING",
                 node_id=acc.node_id,
-                vendor_draft_id=src.vendor_draft_id,
+                vendor_draft_id=draft_ref,
                 vendor_batch_name=batch_name,
                 verification_status="verifying",
-                submit_started_at=now(),
+                submit_started_at=current_utc,
                 lease_until=(datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat(),
             )
             target.execution_mode = "publish"
             target.schedule_owner = schedule_owner
             target.planned_at_utc = planned_utc
             target.status = "SUBMITTING"
+            target.last_error_stage = None
             db.add(promo)
+            _record_publish_event(
+                db,
+                target=target,
+                attempt_id=promo_id,
+                event_type="PUBLISH_STARTED",
+                status_after="pending",
+                actor=actor_label,
+                created_at=current_utc,
+                detail={"draft_id": draft_ref, "batch_name": batch_name},
+            )
             db.commit()
-            draft_id_arg: Any = int(src.vendor_draft_id) if str(src.vendor_draft_id).isdigit() else src.vendor_draft_id
+            draft_id_arg: Any = int(draft_ref) if draft_ref.isdigit() else draft_ref
             args: dict[str, Any] = {
                 "draftId": draft_id_arg,
                 "uid": acc.vendor_uid,
@@ -4971,7 +5459,7 @@ class VcatOperationsService:
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
             promo.lease_until = None
-            promo.updated_at = now()
+            promo.updated_at = current_utc
             if res.ok:
                 promo.vendor_local_id = _extract_remote_local_id(res.payload)
                 promo.state = "PLATFORM_SCHEDULED" if schedule_owner == "platform" else "PUBLISHING"
@@ -4986,6 +5474,17 @@ class VcatOperationsService:
                 promo.verification_status = "confirmed_failed"
                 promo.verification_detail = res.error_message
                 target.status = promo.state
+                target.last_error_stage = "publish"
+                _record_publish_event(
+                    db,
+                    target=target,
+                    attempt_id=promo.id,
+                    event_type="PUBLISH_FAILED",
+                    status_after="failed",
+                    actor=actor_label,
+                    created_at=current_utc,
+                    detail={"error_class": "NODE_OFFLINE", "error_message": res.error_message},
+                )
             elif res.status in ("TIMEOUT", "UNKNOWN"):
                 promo.state = "UNKNOWN"
                 promo.error_class = res.status
@@ -4993,14 +5492,26 @@ class VcatOperationsService:
                 promo.verification_status = "verifying"
                 promo.verification_detail = "草稿转正式发布超时，系统将自动核对渠道推广器任务列表确认结果"
                 target.status = "UNKNOWN"
+                target.last_error_stage = "publish"
             else:
                 promo.state = "REJECTED"
                 target.status = "REJECTED"
+                target.last_error_stage = "publish"
                 promo.error_class = "PLATFORM_REJECTED"
                 promo.error_message = res.error_message or "草稿发布被拒绝"
                 promo.verification_status = "confirmed_failed"
-                promo.last_verified_at = now()
+                promo.last_verified_at = current_utc
                 promo.verification_detail = f"草稿发布失败：{promo.error_message}"
+                _record_publish_event(
+                    db,
+                    target=target,
+                    attempt_id=promo.id,
+                    event_type="PUBLISH_FAILED",
+                    status_after="failed",
+                    actor=actor_label,
+                    created_at=current_utc,
+                    detail={"error_class": promo.error_class, "error_message": promo.error_message},
+                )
             db.commit()
             result_dict = _attempt_dict(promo, target, acc)
 
@@ -5850,3 +6361,710 @@ class VcatOperationsService:
         if not res.ok:
             raise HTTPException(502, res.error_message or "账号去重失败")
         return res.payload if isinstance(res.payload, dict) else {"ok": True}
+
+    # ---------- Publish Calendar & Lifecycle Timeline ----------
+
+    @staticmethod
+    def _to_bj_parts(utc_iso: str | None) -> tuple[str | None, str | None, str | None]:
+        dt = _parse_iso(utc_iso)
+        if not dt:
+            return None, None, None
+        bj = dt.astimezone(SHANGHAI_TZ)
+        return bj.date().isoformat(), bj.strftime("%H:%M"), bj.strftime("%Y-%m-%d %H:%M")
+
+    def _build_target_calendar_item(
+        self,
+        db,
+        actor: User,
+        t: PublishTarget,
+        attempts: list[PublishAttempt],
+        acc: PlatformAccount | None,
+        promoter: PromoterAccount | None,
+        sched: Record | None,
+        matched_post: PublishedPost | None,
+        post_snap: MetricSnapshot | None,
+    ) -> dict[str, Any]:
+        latest_att = attempts[0] if attempts else None
+        draft_att = next((a for a in attempts if a.vendor_draft_id), None)
+        snap = t.approved_snapshot_json or {}
+        planned_date_bj, planned_time_bj, planned_at_bj = self._to_bj_parts(t.planned_at_utc)
+        _, _, prepublish_at_bj = self._to_bj_parts(t.prepublish_at_utc)
+        _, _, draft_pushed_at_bj = self._to_bj_parts(t.draft_pushed_at_utc)
+        _, _, published_at_bj = self._to_bj_parts(t.published_at_utc)
+        cal_status = _calendar_status_for(t, latest_att)
+        can_write = self._can_access_target(db, actor, t, write=True)
+        vcat_draft_id = t.vcat_draft_id or (draft_att.vendor_draft_id if draft_att else None) or (latest_att.vendor_draft_id if latest_att else None)
+        latest_state = latest_att.state if latest_att else t.status
+        can_reschedule = bool(
+            can_write
+            and live_record(sched, "schedules")
+            and latest_state in ("QUEUED", "DRAFT_PUSHED")
+        )
+        can_retry_draft = bool(
+            can_write
+            and live_record(sched, "schedules")
+            and t.last_error_stage == "draft"
+            and latest_state in ("REJECTED", "RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE", "MISSED")
+            and not vcat_draft_id
+        )
+        metrics = None
+        if post_snap:
+            metrics = {
+                "views": post_snap.views,
+                "likes": post_snap.likes,
+                "comments": post_snap.comments,
+                "forwards": post_snap.forwards,
+                "favorites": post_snap.favorites,
+            }
+        return {
+            "id": f"target:{t.id}",
+            "item_kind": "scheduled_target",
+            "source_label": "排期发布",
+            "target_id": t.id,
+            "schedule_id": t.schedule_id,
+            "attempt_id": latest_att.id if latest_att else None,
+            "post_id": matched_post.id if matched_post else None,
+            "draft_id": t.draft_id,
+            "ip_id": t.ip_id,
+            "title": snap.get("title") or (sched.payload.get("title") if sched else None) or "未命名发布任务",
+            "platform": t.platform,
+            "platform_name": PLATFORM_CN_MAP.get(t.platform, t.platform),
+            "account_id": t.account_id,
+            "account_nickname": acc.nickname if acc else "",
+            "promoter_account_id": acc.promoter_account_id if acc else None,
+            "promoter_label": _promoter_display_label(promoter) if promoter else "未归组账号",
+            "schedule_mode": t.schedule_mode or "auto_publish",
+            "execution_mode": t.execution_mode,
+            "schedule_owner": t.schedule_owner,
+            "calendar_status": cal_status,
+            "raw_state": latest_state,
+            "planned_at_utc": t.planned_at_utc,
+            "planned_date_bj": planned_date_bj,
+            "planned_time_bj": planned_time_bj,
+            "planned_at_bj": planned_at_bj,
+            "prepublish_lead_minutes": t.prepublish_lead_minutes if t.prepublish_lead_minutes is not None else 120,
+            "prepublish_at_utc": t.prepublish_at_utc,
+            "prepublish_at_bj": prepublish_at_bj,
+            "draft_pushed_at_utc": t.draft_pushed_at_utc,
+            "draft_pushed_at_bj": draft_pushed_at_bj,
+            "published_at_utc": t.published_at_utc,
+            "published_at_bj": published_at_bj,
+            "vcat_draft_id": vcat_draft_id,
+            "published_post_url": (matched_post.url if matched_post and matched_post.url else None) or (latest_att.evidence_url if latest_att else None),
+            "error_message": latest_att.error_message if latest_att else None,
+            "last_error_stage": t.last_error_stage,
+            "verification_detail": latest_att.verification_detail if latest_att else None,
+            "metrics": metrics,
+            "can_reschedule": can_reschedule,
+            "can_retry_draft": can_retry_draft,
+            "created_at": t.created_at,
+        }
+
+    def _build_imported_post_calendar_item(
+        self,
+        p: PublishedPost,
+        acc: PlatformAccount | None,
+        promoter: PromoterAccount | None,
+        post_snap: MetricSnapshot | None,
+        post_dt_utc: datetime,
+    ) -> dict[str, Any]:
+        post_utc_iso = post_dt_utc.astimezone(timezone.utc).isoformat()
+        bj = post_dt_utc.astimezone(SHANGHAI_TZ)
+        date_bj = bj.date().isoformat()
+        time_bj = bj.strftime("%H:%M")
+        at_bj = bj.strftime("%Y-%m-%d %H:%M")
+        st_low = (p.publish_status or "").lower()
+        cal_status = "failed" if any(k in st_low for k in ("fail", "reject", "error", "违规", "失败")) else "published"
+        metrics = None
+        if post_snap:
+            metrics = {
+                "views": post_snap.views,
+                "likes": post_snap.likes,
+                "comments": post_snap.comments,
+                "forwards": post_snap.forwards,
+                "favorites": post_snap.favorites,
+            }
+        return {
+            "id": f"post:{p.id}",
+            "item_kind": "imported_post",
+            "source_label": "渠道导入",
+            "target_id": None,
+            "schedule_id": None,
+            "attempt_id": None,
+            "post_id": p.id,
+            "draft_id": p.draft_id,
+            "ip_id": p.ip_id or (acc.ip_id if acc else None),
+            "title": p.title or p.vendor_post_id or "导入作品",
+            "platform": p.platform,
+            "platform_name": PLATFORM_CN_MAP.get(p.platform, p.platform),
+            "account_id": p.account_id,
+            "account_nickname": acc.nickname if acc else p.vendor_uid,
+            "promoter_account_id": acc.promoter_account_id if acc else None,
+            "promoter_label": _promoter_display_label(promoter) if promoter else "未归组账号",
+            "schedule_mode": "imported",
+            "execution_mode": "imported",
+            "schedule_owner": "platform",
+            "calendar_status": cal_status,
+            "raw_state": p.publish_status or "published",
+            "planned_at_utc": post_utc_iso,
+            "planned_date_bj": date_bj,
+            "planned_time_bj": time_bj,
+            "planned_at_bj": at_bj,
+            "prepublish_lead_minutes": None,
+            "prepublish_at_utc": None,
+            "prepublish_at_bj": None,
+            "draft_pushed_at_utc": None,
+            "draft_pushed_at_bj": None,
+            "published_at_utc": post_utc_iso,
+            "published_at_bj": at_bj,
+            "vcat_draft_id": None,
+            "published_post_url": p.url,
+            "error_message": None,
+            "last_error_stage": None,
+            "verification_detail": f"从渠道推广器同步导入作品（{p.publish_status or 'published'}）",
+            "metrics": metrics,
+            "can_reschedule": False,
+            "can_retry_draft": False,
+            "created_at": p.created_at,
+        }
+
+    def get_calendar_filters(self, actor: User, ip_id: str = "") -> dict[str, Any]:
+        with self.Session() as db:
+            if ip_id:
+                require_ip(db, actor, ip_id)
+            promoters = list(db.scalars(select(PromoterAccount).order_by(PromoterAccount.created_at.desc())))
+            promoter_map = {p.id: p for p in promoters}
+            visible_promoters = [p for p in promoters if self._can_access_promoter(db, actor, p)]
+            all_accounts = list(db.scalars(select(PlatformAccount).where(PlatformAccount.active == True).order_by(PlatformAccount.created_at.desc())))
+            nodes = {n.id: n for n in db.scalars(select(ExecutorNode))}
+            visible_accounts = []
+            counts_by_promoter: dict[str, int] = {}
+            for acc in all_accounts:
+                if ip_id and acc.ip_id != ip_id:
+                    continue
+                node = nodes.get(acc.node_id)
+                promoter = promoter_map.get(acc.promoter_account_id) if acc.promoter_account_id else None
+                if not self._can_access_account(db, actor, acc, node, promoter):
+                    continue
+                if acc.promoter_account_id:
+                    counts_by_promoter[acc.promoter_account_id] = counts_by_promoter.get(acc.promoter_account_id, 0) + 1
+                visible_accounts.append({
+                    "id": acc.id,
+                    "nickname": acc.nickname,
+                    "vendor_uid": acc.vendor_uid,
+                    "platform": acc.platform,
+                    "platform_name": PLATFORM_CN_MAP.get(acc.platform, acc.platform),
+                    "ip_id": acc.ip_id,
+                    "promoter_account_id": acc.promoter_account_id,
+                    "promoter_label": _promoter_display_label(promoter) if promoter else "未归组账号",
+                    "account_status": acc.account_status or "active",
+                    "login_status": _clean_legacy_login_status(acc.login_status),
+                })
+            return {
+                "promoter_accounts": [
+                    {
+                        "id": p.id,
+                        "label": _promoter_display_label(p),
+                        "status": p.status,
+                        "remark": p.remark,
+                        "nickname": p.nickname,
+                        "account_count": counts_by_promoter.get(p.id, 0),
+                    }
+                    for p in visible_promoters
+                ],
+                "accounts": visible_accounts,
+            }
+
+    def list_calendar_items(
+        self,
+        actor: User,
+        *,
+        start_date: str,
+        end_date: str,
+        ip_id: str = "",
+        promoter_account_id: str = "",
+        account_id: str = "",
+        status: str = "",
+    ) -> dict[str, Any]:
+        try:
+            start_d = datetime.strptime(start_date, "%Y-%m-%d").date()
+            end_d = datetime.strptime(end_date, "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(422, "日期范围格式须为 YYYY-MM-DD") from None
+        if end_d < start_d or (end_d - start_d).days > 93:
+            raise HTTPException(422, "日历查询范围须为合法区间且不超过 93 天")
+
+        with self.Session() as db:
+            if ip_id:
+                require_ip(db, actor, ip_id)
+            accounts = {a.id: a for a in db.scalars(select(PlatformAccount))}
+            promoters = {p.id: p for p in db.scalars(select(PromoterAccount))}
+            nodes = {n.id: n for n in db.scalars(select(ExecutorNode))}
+            schedules = {s.id: s for s in db.scalars(select(Record).where(Record.kind == "schedules"))}
+            attempts_by_target: dict[str, list[PublishAttempt]] = {}
+            for att in db.scalars(select(PublishAttempt).order_by(PublishAttempt.attempt_no.desc(), PublishAttempt.updated_at.desc())):
+                attempts_by_target.setdefault(att.target_id, []).append(att)
+
+            posts = list(db.scalars(select(PublishedPost)))
+            post_snaps: dict[str, MetricSnapshot] = {}
+            for s in db.scalars(
+                select(MetricSnapshot)
+                .where(MetricSnapshot.subject_type == "post")
+                .order_by(MetricSnapshot.observed_date.asc())
+            ):
+                post_snaps[s.subject_id] = s
+
+            posts_by_target: dict[str, PublishedPost] = {}
+            posts_by_vendor: dict[tuple[str, str], PublishedPost] = {}
+            posts_by_url: dict[str, PublishedPost] = {}
+            for p in posts:
+                if p.target_id:
+                    posts_by_target[p.target_id] = p
+                if p.account_id and p.vendor_post_id:
+                    posts_by_vendor[(p.account_id, p.vendor_post_id)] = p
+                if p.url:
+                    posts_by_url[p.url] = p
+
+            matched_post_ids: set[str] = set()
+            all_items: list[dict[str, Any]] = []
+
+            for t in db.scalars(select(PublishTarget).order_by(PublishTarget.planned_at_utc.asc())):
+                atts = attempts_by_target.get(t.id, [])
+                latest_att = atts[0] if atts else None
+                matched_post = posts_by_target.get(t.id)
+                if not matched_post and latest_att and latest_att.platform_post_id and t.account_id:
+                    matched_post = posts_by_vendor.get((t.account_id, str(latest_att.platform_post_id)))
+                if not matched_post and latest_att and latest_att.evidence_url:
+                    matched_post = posts_by_url.get(latest_att.evidence_url)
+                if matched_post:
+                    matched_post_ids.add(matched_post.id)
+
+                if t.status == "CANCELLED" or (latest_att and latest_att.state == "CANCELLED"):
+                    continue
+                sched = schedules.get(t.schedule_id)
+                if not live_record(sched, "schedules"):
+                    continue
+                if not self._can_access_target(db, actor, t):
+                    continue
+                if ip_id and t.ip_id != ip_id:
+                    continue
+                if account_id and t.account_id != account_id:
+                    continue
+                acc = accounts.get(t.account_id)
+                if promoter_account_id and (not acc or acc.promoter_account_id != promoter_account_id):
+                    continue
+                date_bj, _, _ = self._to_bj_parts(t.planned_at_utc)
+                if not date_bj or date_bj < start_date or date_bj > end_date:
+                    continue
+                promoter = promoters.get(acc.promoter_account_id) if (acc and acc.promoter_account_id) else None
+                post_snap = post_snaps.get(matched_post.id) if matched_post else None
+                all_items.append(
+                    self._build_target_calendar_item(db, actor, t, atts, acc, promoter, sched, matched_post, post_snap)
+                )
+
+            for p in posts:
+                if p.id in matched_post_ids:
+                    continue
+                acc = accounts.get(p.account_id) if p.account_id else None
+                node = nodes.get(acc.node_id) if acc else None
+                if not self._can_access_post(db, actor, p, acc, node):
+                    continue
+                eff_ip_id = p.ip_id or (acc.ip_id if acc else None)
+                if ip_id and eff_ip_id != ip_id:
+                    continue
+                if account_id and p.account_id != account_id:
+                    continue
+                if promoter_account_id and (not acc or acc.promoter_account_id != promoter_account_id):
+                    continue
+                dt_utc = _parse_post_time_utc(p.post_time_utc, p.created_at)
+                if dt_utc is None:
+                    continue
+                date_bj = dt_utc.astimezone(SHANGHAI_TZ).date().isoformat()
+                if date_bj < start_date or date_bj > end_date:
+                    continue
+                promoter = promoters.get(acc.promoter_account_id) if (acc and acc.promoter_account_id) else None
+                all_items.append(
+                    self._build_imported_post_calendar_item(p, acc, promoter, post_snaps.get(p.id), dt_utc)
+                )
+
+            summary = {"pending": 0, "draft_ready": 0, "published": 0, "failed": 0, "total": len(all_items)}
+            for it in all_items:
+                st = it["calendar_status"]
+                if st in summary:
+                    summary[st] += 1
+
+            allowed_statuses = {s.strip() for s in status.split(",") if s.strip()} if status else set()
+            valid_statuses = {"pending", "draft_ready", "published", "failed"}
+            if allowed_statuses and not allowed_statuses <= valid_statuses:
+                raise HTTPException(422, "无效的任务状态筛选参数")
+            filtered = [it for it in all_items if not allowed_statuses or it["calendar_status"] in allowed_statuses]
+            filtered.sort(key=lambda it: (it.get("planned_at_utc") or "", it.get("created_at") or ""))
+            return {
+                "start_date": start_date,
+                "end_date": end_date,
+                "summary": summary,
+                "items": filtered,
+            }
+
+    def reschedule_target(
+        self,
+        actor: User,
+        target_id: str,
+        *,
+        planned_at: str | None = None,
+        planned_at_bj: str | None = None,
+        source: str = "manual_input",
+    ) -> dict[str, Any]:
+        if source not in ("drag_drop", "manual_input"):
+            raise HTTPException(422, "改期来源仅支持 drag_drop 或 manual_input")
+        new_dt_utc: datetime | None = None
+        if planned_at:
+            dt = _parse_iso(planned_at)
+            if dt and ("+" in planned_at or "Z" in planned_at or "-" in planned_at[10:]):
+                new_dt_utc = dt.astimezone(timezone.utc)
+        if new_dt_utc is None and planned_at_bj:
+            cleaned = planned_at_bj.strip().replace("T", " ")
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+                try:
+                    new_dt_utc = datetime.strptime(cleaned, fmt).replace(tzinfo=SHANGHAI_TZ).astimezone(timezone.utc)
+                    break
+                except ValueError:
+                    continue
+        if new_dt_utc is None:
+            raise HTTPException(422, "请提供有效的新发布时间")
+        if new_dt_utc <= datetime.now(timezone.utc) + timedelta(seconds=30):
+            raise HTTPException(422, "新的发布时间必须晚于当前时间")
+
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            target = db.get(PublishTarget, target_id)
+            if not target:
+                raise HTTPException(404, "发布目标不存在")
+            if not self._can_access_target(db, actor, target, write=True):
+                raise HTTPException(403, "没有此发布任务的操作权限")
+            self._require_live_publish_schedule(db, target)
+            acc = db.get(PlatformAccount, target.account_id)
+            if not acc:
+                raise HTTPException(404, "关联平台账号不存在")
+            self._ensure_account_usable_for_publish(db, acc)
+
+            attempts = list(
+                db.scalars(
+                    select(PublishAttempt)
+                    .where(PublishAttempt.target_id == target.id)
+                    .order_by(PublishAttempt.attempt_no.desc(), PublishAttempt.updated_at.desc())
+                )
+            )
+            latest_att = attempts[0] if attempts else None
+            if not latest_att or latest_att.state not in ("QUEUED", "DRAFT_PUSHED"):
+                raise HTTPException(409, f"当前状态 {latest_att.state if latest_att else target.status} 不允许直接改期")
+
+            new_utc_iso = new_dt_utc.isoformat()
+            self._check_daily_limit(db, acc.id, new_utc_iso, exclude_attempt_id=latest_att.id)
+            old_utc_iso = target.planned_at_utc
+            ts = now()
+            target.planned_at_utc = new_utc_iso
+            target.updated_at = ts
+
+            draft_preserved = False
+            if latest_att.state == "QUEUED":
+                mode = target.schedule_mode or ("immediate_draft" if target.execution_mode == "draft" else "auto_publish")
+                if mode == "auto_publish" and target.schedule_owner == "server":
+                    lead = int(target.prepublish_lead_minutes if target.prepublish_lead_minutes is not None else 120)
+                    target.prepublish_at_utc = (new_dt_utc - timedelta(minutes=lead)).isoformat()
+                elif mode == "scheduled_draft":
+                    target.prepublish_at_utc = new_utc_iso
+            else:
+                # DRAFT_PUSHED keeps existing vcat_draft_id untouched so no re-upload is needed.
+                draft_preserved = True
+
+            sched = db.get(Record, target.schedule_id)
+            if sched and sched.kind == "schedules":
+                sched.payload = {
+                    **sched.payload,
+                    "planned_at": new_utc_iso,
+                    "prepublish_at_utc": target.prepublish_at_utc,
+                }
+                sched.updated_at = ts
+
+            _record_publish_event(
+                db,
+                target=target,
+                attempt_id=latest_att.id,
+                event_type="RESCHEDULED",
+                status_after=_calendar_status_for(target, latest_att),
+                actor=actor.username or actor.id,
+                from_planned_at_utc=old_utc_iso,
+                to_planned_at_utc=new_utc_iso,
+                detail={
+                    "source": source,
+                    "draft_preserved": draft_preserved,
+                    "prepublish_at_utc": target.prepublish_at_utc,
+                },
+            )
+            db.commit()
+            promoter = db.get(PromoterAccount, acc.promoter_account_id) if acc.promoter_account_id else None
+            return self._build_target_calendar_item(db, actor, target, attempts, acc, promoter, sched, None, None)
+
+    def retry_draft_target(self, actor: User, target_id: str) -> dict[str, Any]:
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            target = db.get(PublishTarget, target_id)
+            if not target:
+                raise HTTPException(404, "发布目标不存在")
+            if not self._can_access_target(db, actor, target, write=True):
+                raise HTTPException(403, "没有此发布任务的操作权限")
+            self._require_live_publish_schedule(db, target)
+            acc = db.get(PlatformAccount, target.account_id)
+            if not acc:
+                raise HTTPException(404, "关联平台账号不存在")
+            self._ensure_account_usable_for_publish(db, acc)
+            attempts = list(
+                db.scalars(
+                    select(PublishAttempt)
+                    .where(PublishAttempt.target_id == target.id)
+                    .order_by(PublishAttempt.attempt_no.desc(), PublishAttempt.updated_at.desc())
+                )
+            )
+            latest = attempts[0] if attempts else None
+            if not latest:
+                raise HTTPException(404, "未找到执行记录")
+            if latest.state not in ("REJECTED", "RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE", "MISSED"):
+                raise HTTPException(409, f"当前状态 {latest.state} 不允许手动重试推草稿")
+            if target.vcat_draft_id or latest.vendor_draft_id:
+                raise HTTPException(409, "草稿已推送成功，请勿重复推送草稿")
+
+            ts = now()
+            target.draft_retry_count = 0
+            target.next_draft_retry_at_utc = None
+            target.last_error_stage = None
+            target.status = "QUEUED"
+            target.updated_at = ts
+
+            if latest.state in ("RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE"):
+                latest.attempt_no += 1
+                latest.state = "QUEUED"
+                latest.error_class = None
+                latest.error_message = None
+                latest.verification_status = "pending"
+                latest.verification_detail = None
+                latest.updated_at = ts
+                run_att_id = latest.id
+            else:
+                new_no = max((a.attempt_no for a in attempts), default=1) + 1
+                new_att = PublishAttempt(
+                    id=uid(),
+                    target_id=target.id,
+                    attempt_no=new_no,
+                    idempotency_key=f"retry-draft:{target.id}:{new_no}:{uid()[:8]}",
+                    state="QUEUED",
+                    node_id=acc.node_id,
+                    verification_status="pending",
+                )
+                db.add(new_att)
+                run_att_id = new_att.id
+
+            _record_publish_event(
+                db,
+                target=target,
+                attempt_id=run_att_id,
+                event_type="RETRY_TRIGGERED",
+                status_after="pending",
+                actor=actor.username or actor.id,
+                detail={"stage": "draft"},
+            )
+            db.commit()
+
+        return self.execute_prepublish_draft(run_att_id, actor=actor)
+
+    def get_target_timeline(self, actor: User, target_id: str) -> dict[str, Any]:
+        with self.Session() as db:
+            target = db.get(PublishTarget, target_id)
+            if not target:
+                raise HTTPException(404, "发布任务不存在")
+            if not self._can_access_target(db, actor, target):
+                raise HTTPException(403, "无权查看该发布时间流程")
+            acc = db.get(PlatformAccount, target.account_id)
+            promoter = db.get(PromoterAccount, acc.promoter_account_id) if (acc and acc.promoter_account_id) else None
+            sched = db.get(Record, target.schedule_id)
+            draft = db.get(Record, target.draft_id)
+            attempts = list(
+                db.scalars(
+                    select(PublishAttempt)
+                    .where(PublishAttempt.target_id == target.id)
+                    .order_by(PublishAttempt.attempt_no.desc(), PublishAttempt.updated_at.desc())
+                )
+            )
+            matched_post = db.scalar(select(PublishedPost).where(PublishedPost.target_id == target.id))
+            if not matched_post and attempts and attempts[0].platform_post_id:
+                matched_post = db.scalar(
+                    select(PublishedPost).where(
+                        PublishedPost.account_id == target.account_id,
+                        PublishedPost.vendor_post_id == str(attempts[0].platform_post_id),
+                    )
+                )
+            post_snap = None
+            if matched_post:
+                post_snap = db.scalar(
+                    select(MetricSnapshot)
+                    .where(MetricSnapshot.subject_type == "post", MetricSnapshot.subject_id == matched_post.id)
+                    .order_by(MetricSnapshot.observed_date.desc())
+                )
+            item = self._build_target_calendar_item(db, actor, target, attempts, acc, promoter, sched, matched_post, post_snap)
+            raw_events = list(
+                db.scalars(
+                    select(PublishEvent)
+                    .where(PublishEvent.target_id == target.id)
+                    .order_by(PublishEvent.created_at.asc())
+                )
+            )
+            events: list[dict[str, Any]] = []
+            if raw_events:
+                for ev in raw_events:
+                    _, _, ev_bj = self._to_bj_parts(ev.created_at)
+                    _, _, from_bj = self._to_bj_parts(ev.from_planned_at_utc)
+                    _, _, to_bj = self._to_bj_parts(ev.to_planned_at_utc)
+                    events.append({
+                        "id": ev.id,
+                        "event_type": ev.event_type,
+                        "status_after": ev.status_after,
+                        "actor": ev.actor,
+                        "created_at": ev.created_at,
+                        "created_at_bj": ev_bj,
+                        "from_planned_at_bj": from_bj,
+                        "to_planned_at_bj": to_bj,
+                        "detail": ev.detail_json or {},
+                    })
+            else:
+                # Fallback synthesis for historical targets created before publish_events existed
+                _, _, created_bj = self._to_bj_parts(target.created_at)
+                events.append({
+                    "id": f"synth-create-{target.id}",
+                    "event_type": "CREATED",
+                    "status_after": "pending",
+                    "actor": target.created_by or "system",
+                    "created_at": target.created_at,
+                    "created_at_bj": created_bj,
+                    "from_planned_at_bj": None,
+                    "to_planned_at_bj": item.get("planned_at_bj"),
+                    "detail": {"synthesized": True},
+                })
+                if target.draft_pushed_at_utc or any(a.vendor_draft_id for a in attempts):
+                    ts = target.draft_pushed_at_utc or next((a.last_verified_at or a.updated_at for a in attempts if a.vendor_draft_id), target.updated_at)
+                    _, _, ts_bj = self._to_bj_parts(ts)
+                    events.append({
+                        "id": f"synth-draft-{target.id}",
+                        "event_type": "DRAFT_SUCCEEDED",
+                        "status_after": "draft_ready",
+                        "actor": "system:publish-service",
+                        "created_at": ts,
+                        "created_at_bj": ts_bj,
+                        "from_planned_at_bj": None,
+                        "to_planned_at_bj": None,
+                        "detail": {"vcat_draft_id": item.get("vcat_draft_id"), "synthesized": True},
+                    })
+                latest = attempts[0] if attempts else None
+                if latest and latest.state == "PUBLISHED":
+                    ts = target.published_at_utc or latest.last_verified_at or latest.updated_at
+                    _, _, ts_bj = self._to_bj_parts(ts)
+                    events.append({
+                        "id": f"synth-pub-{target.id}",
+                        "event_type": "PUBLISH_SUCCEEDED",
+                        "status_after": "published",
+                        "actor": "system:publish-service",
+                        "created_at": ts,
+                        "created_at_bj": ts_bj,
+                        "from_planned_at_bj": None,
+                        "to_planned_at_bj": None,
+                        "detail": {"evidence_url": item.get("published_post_url"), "synthesized": True},
+                    })
+                elif latest and latest.state in ("REJECTED", "MISSED", "RETRYABLE_FAILED", "UNKNOWN"):
+                    _, _, ts_bj = self._to_bj_parts(latest.updated_at)
+                    events.append({
+                        "id": f"synth-fail-{target.id}",
+                        "event_type": "PUBLISH_FAILED" if target.last_error_stage != "draft" else "DRAFT_FAILED",
+                        "status_after": "failed",
+                        "actor": "system:publish-service",
+                        "created_at": latest.updated_at,
+                        "created_at_bj": ts_bj,
+                        "from_planned_at_bj": None,
+                        "to_planned_at_bj": None,
+                        "detail": {"error_message": latest.error_message, "synthesized": True},
+                    })
+
+            snap = target.approved_snapshot_json or {}
+            return {
+                "item": item,
+                "content": {
+                    "draft_id": target.draft_id,
+                    "draft_live": live_record(draft, "drafts"),
+                    "title": snap.get("title") or (draft.payload.get("title") if live_record(draft, "drafts") else "") or "",
+                    "desc": snap.get("desc") or "",
+                    "video_asset_id": snap.get("video_asset_id"),
+                    "video_filename": snap.get("video_filename"),
+                    "cover_asset_id": snap.get("cover_asset_id"),
+                    "cover_filename": snap.get("cover_filename"),
+                },
+                "events": events,
+            }
+
+    def get_post_timeline(self, actor: User, post_id: str) -> dict[str, Any]:
+        with self.Session() as db:
+            p = db.get(PublishedPost, post_id)
+            if not p:
+                raise HTTPException(404, "导入作品不存在")
+            acc = db.get(PlatformAccount, p.account_id) if p.account_id else None
+            node = db.get(ExecutorNode, acc.node_id) if acc else None
+            if not self._can_access_post(db, actor, p, acc, node):
+                raise HTTPException(403, "无权查看该作品时间流程")
+            if p.target_id:
+                return self.get_target_timeline(actor, p.target_id)
+            promoter = db.get(PromoterAccount, acc.promoter_account_id) if (acc and acc.promoter_account_id) else None
+            post_snap = db.scalar(
+                select(MetricSnapshot)
+                .where(MetricSnapshot.subject_type == "post", MetricSnapshot.subject_id == p.id)
+                .order_by(MetricSnapshot.observed_date.desc())
+            )
+            dt_utc = _parse_post_time_utc(p.post_time_utc, p.created_at) or datetime.now(timezone.utc)
+            item = self._build_imported_post_calendar_item(p, acc, promoter, post_snap, dt_utc)
+            _, _, pub_bj = self._to_bj_parts(dt_utc.isoformat())
+            _, _, sync_bj = self._to_bj_parts(p.last_synced_at or p.created_at)
+            events = [
+                {
+                    "id": f"post-pub-{p.id}",
+                    "event_type": "IMPORTED_POST_PUBLISHED",
+                    "status_after": item["calendar_status"],
+                    "actor": "platform",
+                    "created_at": dt_utc.isoformat(),
+                    "created_at_bj": pub_bj,
+                    "from_planned_at_bj": None,
+                    "to_planned_at_bj": None,
+                    "detail": {"url": p.url, "publish_status": p.publish_status},
+                },
+                {
+                    "id": f"post-sync-{p.id}",
+                    "event_type": "IMPORTED_POST_SYNCED",
+                    "status_after": item["calendar_status"],
+                    "actor": "system:sync",
+                    "created_at": p.last_synced_at or p.created_at,
+                    "created_at_bj": sync_bj,
+                    "from_planned_at_bj": None,
+                    "to_planned_at_bj": None,
+                    "detail": {"vendor_post_id": p.vendor_post_id},
+                },
+            ]
+            return {
+                "item": item,
+                "content": {
+                    "draft_id": p.draft_id,
+                    "draft_live": False,
+                    "title": p.title or p.vendor_post_id or "",
+                    "desc": p.desc or "",
+                    "cover_url": p.cover_url,
+                    "url": p.url,
+                    "vendor_post_id": p.vendor_post_id,
+                    "metrics": item.get("metrics"),
+                },
+                "events": events,
+            }
+

@@ -175,10 +175,34 @@ class PublishTarget(Base):
     snapshot_hash: Mapped[str] = mapped_column(String)
     planned_at_utc: Mapped[str] = mapped_column(String, index=True)
     execution_mode: Mapped[str] = mapped_column(String, default='publish')  # draft | publish | manual
+    schedule_mode: Mapped[str] = mapped_column(String, default='auto_publish')  # auto_publish | scheduled_draft | immediate_draft
+    prepublish_lead_minutes: Mapped[int] = mapped_column(Integer, default=120)
+    prepublish_at_utc: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    vcat_draft_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    draft_pushed_at_utc: Mapped[str | None] = mapped_column(String, nullable=True)
+    published_at_utc: Mapped[str | None] = mapped_column(String, nullable=True)
+    draft_retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    next_draft_retry_at_utc: Mapped[str | None] = mapped_column(String, nullable=True)
+    last_error_stage: Mapped[str | None] = mapped_column(String, nullable=True)
     status: Mapped[str] = mapped_column(String, default='QUEUED', index=True)
     created_by: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[str] = mapped_column(String, default=now)
     updated_at: Mapped[str] = mapped_column(String, default=now, onupdate=now)
+
+
+class PublishEvent(Base):
+    __tablename__ = 'publish_events'
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=uid)
+    schedule_id: Mapped[str] = mapped_column(String, index=True)
+    target_id: Mapped[str] = mapped_column(String, index=True)
+    attempt_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    event_type: Mapped[str] = mapped_column(String, index=True)
+    from_planned_at_utc: Mapped[str | None] = mapped_column(String, nullable=True)
+    to_planned_at_utc: Mapped[str | None] = mapped_column(String, nullable=True)
+    status_after: Mapped[str] = mapped_column(String, default='pending')
+    actor: Mapped[str | None] = mapped_column(String, nullable=True)
+    detail_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[str] = mapped_column(String, default=now, index=True)
 
 
 class PublishAttempt(Base):
@@ -332,6 +356,15 @@ def database(path):
             ('platform_accounts', 'remark', "TEXT DEFAULT ''"),
             ('platform_accounts', 'fans_total', 'INTEGER'),
             ('auth_challenges', 'vendor_link_id', 'TEXT'),
+            ('publish_targets', 'schedule_mode', "TEXT DEFAULT 'auto_publish'"),
+            ('publish_targets', 'prepublish_lead_minutes', 'INTEGER DEFAULT 120'),
+            ('publish_targets', 'prepublish_at_utc', 'TEXT'),
+            ('publish_targets', 'vcat_draft_id', 'TEXT'),
+            ('publish_targets', 'draft_pushed_at_utc', 'TEXT'),
+            ('publish_targets', 'published_at_utc', 'TEXT'),
+            ('publish_targets', 'draft_retry_count', 'INTEGER DEFAULT 0'),
+            ('publish_targets', 'next_draft_retry_at_utc', 'TEXT'),
+            ('publish_targets', 'last_error_stage', 'TEXT'),
             ('publish_attempts', 'vendor_batch_name', 'TEXT'),
             ('publish_attempts', 'remote_status', 'TEXT'),
             ('publish_attempts', 'verification_status', "TEXT DEFAULT 'pending'"),

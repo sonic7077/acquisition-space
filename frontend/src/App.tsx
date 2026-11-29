@@ -50,6 +50,7 @@ import Authors from "./pages/Authors";
 import Help from "./pages/Help";
 import OpsAccounts from "./pages/ops/OpsAccounts";
 import OpsChallenges from "./pages/ops/OpsChallenges";
+import OpsCalendar from "./pages/ops/OpsCalendar";
 import OpsTasks from "./pages/ops/OpsTasks";
 import OpsPosts from "./pages/ops/OpsPosts";
 import OpsInteractions from "./pages/ops/OpsInteractions";
@@ -71,6 +72,7 @@ const GROUPS = [
     items: [
       ["ops-accounts", "账号与授权", UserCheck],
       ["ops-challenges", "授权中心", ShieldAlert],
+      ["ops-calendar", "发布日历", CalendarDays],
       ["ops-tasks", "发布任务", Send],
       ["ops-posts", "作品与数据", Video],
       ["ops-interactions", "评论与私信", MessagesSquare],
@@ -123,7 +125,8 @@ export default function App() {
     [execInfo, setExecInfo] = useState<Row | null>(null),
     [execOpen, setExecOpen] = useState(false),
     [deployOpen, setDeployOpen] = useState(false);
-  const can = (feature: string) => canUseFeature(me, feature);
+  const can = (feature: string) =>
+    canUseFeature(me, feature) || (feature === "ops-calendar" && canUseFeature(me, "ops-tasks"));
   const canManageAccounts = can("ops-accounts");
   const sessionId = me?.id;
   const refresh = () => setVersion((v) => v + 1);
@@ -583,6 +586,8 @@ export default function App() {
             <OpsAccounts {...ctx} />
           ) : page === "ops-challenges" ? (
             <OpsChallenges {...ctx} />
+          ) : page === "ops-calendar" ? (
+            <OpsCalendar {...ctx} />
           ) : page === "ops-tasks" ? (
             <OpsTasks key={selectedScheduleId || "ops-tasks"} {...ctx} initialScheduleId={selectedScheduleId} />
           ) : page === "ops-posts" ? (

@@ -165,6 +165,12 @@ class HardDeleteAccountInput(BaseModel):
     confirm_nickname: str = Field(default="", max_length=120)
 
 
+class CalendarRescheduleInput(BaseModel):
+    planned_at: str | None = Field(default=None, max_length=64)
+    planned_at_bj: str | None = Field(default=None, max_length=64)
+    source: str = Field(default="manual_input", max_length=32)
+
+
 def register_operations(app, authenticated_user):
     if not hasattr(app.state, "relay_bus"):
         app.state.relay_bus = RelayEventBus()
@@ -649,3 +655,49 @@ def register_operations(app, authenticated_user):
     @app.post("/api/ops/punish-feeds/hide")
     def hide_punish_post(data: HidePunishInput, actor=Depends(actor_dep)):
         return service.hide_punish_post(actor, data.account_id, data.export_id, confirm=data.confirm)
+
+    @app.get("/api/ops/calendar/filters")
+    def get_calendar_filters(ip_id: str = "", actor=Depends(actor_dep)):
+        return service.get_calendar_filters(actor, ip_id=ip_id)
+
+    @app.get("/api/ops/calendar")
+    def list_calendar_items(
+        start_date: str,
+        end_date: str,
+        ip_id: str = "",
+        promoter_account_id: str = "",
+        account_id: str = "",
+        status: str = "",
+        actor=Depends(actor_dep),
+    ):
+        return service.list_calendar_items(
+            actor,
+            start_date=start_date,
+            end_date=end_date,
+            ip_id=ip_id,
+            promoter_account_id=promoter_account_id,
+            account_id=account_id,
+            status=status,
+        )
+
+    @app.patch("/api/ops/calendar/targets/{target_id}/reschedule")
+    def reschedule_calendar_target(target_id: str, data: CalendarRescheduleInput, actor=Depends(actor_dep)):
+        return service.reschedule_target(
+            actor,
+            target_id,
+            planned_at=data.planned_at,
+            planned_at_bj=data.planned_at_bj,
+            source=data.source,
+        )
+
+    @app.post("/api/ops/calendar/targets/{target_id}/retry-draft")
+    def retry_calendar_draft(target_id: str, actor=Depends(actor_dep)):
+        return service.retry_draft_target(actor, target_id)
+
+    @app.get("/api/ops/calendar/targets/{target_id}/timeline")
+    def get_calendar_target_timeline(target_id: str, actor=Depends(actor_dep)):
+        return service.get_target_timeline(actor, target_id)
+
+    @app.get("/api/ops/calendar/posts/{post_id}/timeline")
+    def get_calendar_post_timeline(post_id: str, actor=Depends(actor_dep)):
+        return service.get_post_timeline(actor, post_id)

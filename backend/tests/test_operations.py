@@ -2376,7 +2376,8 @@ def test_schedule_creates_one_publish_task_with_approved_content_and_waits_for_d
             row.payload = {**row.payload, "publish_copy": summary}
         payload = {
             "draft_id": draft["id"], "platform": "抖音", "account_id": account["id"],
-            "planned_at": (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+            # +3h stays outside the default 2h prepublish window so worker waits at creation.
+            "planned_at": (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat(),
             "mode": "publish", "schedule_owner": "server", "platform_options": {"visibility_type": 1},
         }
         response = admin.post("/api/schedules", json=payload)

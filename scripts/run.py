@@ -30,7 +30,9 @@ signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
 try:
     processes.append(subprocess.Popen([sys.executable, '-m', 'backend.app.worker']))
-    processes.append(subprocess.Popen([sys.executable, '-m', 'backend.app.publish_worker']))
+    enable_in_process_publish = os.environ.get('ENABLE_IN_PROCESS_PUBLISH_WORKER', 'true').strip().lower() not in ('0', 'false', 'no')
+    if enable_in_process_publish:
+        processes.append(subprocess.Popen([sys.executable, '-m', 'backend.app.publish_service.main']))
     processes.append(subprocess.Popen([sys.executable, '-m', 'uvicorn', 'backend.app.main:create_app', '--factory', '--host', '127.0.0.1', '--port', port]))
     while all(process.poll() is None for process in processes):
         time.sleep(1)
