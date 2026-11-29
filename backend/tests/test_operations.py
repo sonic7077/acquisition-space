@@ -1934,6 +1934,408 @@ def test_promoter_cross_node_migration_and_leader_shared_visibility(tmp_path):
         mcp_srv.shutdown()
 
 
+def test_promoter_activate_small_account_count_with_stats_and_job_progress(tmp_path):
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    vcat_home = tmp_path / "vcat_small"
+    _write_fake_vcat_home(
+        vcat_home,
+        active_uid="778899",
+        nickname="华南主号",
+        username="huanan_main",
+        mobile="13900001234",
+        accounts_meta=[{"user_id": "778899", "nickname": "华南主号", "username": "huanan_main", "mobile": "13900001234"}],
+    )
+    stop_evt = threading.Event()
+    poll_thread: threading.Thread | None = None
+    try:
+        app, admin, member, _, _, _, _, _ = _setup_workspace(tmp_path)
+        assert admin.put("/api/settings", json={"executor": {"mode": "hybrid"}}).status_code == 200
+        pair = admin.post("/api/ops/nodes/pair-code", json={"node_scope": "server_relay", "label": "小批量节点"}).json()
+        runner = VcatAgentRunner(
+            server_url="http://testserver",
+            mcp_url=mcp_url,
+            mcp_token="mock-mcp-token-secret",
+            state_dir=str(tmp_path / "state_small"),
+            mode="server_relay",
+            node_name="小批量节点",
+            data_home=str(vcat_home),
+            min_interval_sec=0.0,
+            server_http_client=TestClient(app),
+        )
+        node_id = runner.register(pair["pair_code"], "小批量节点")["node_id"]
+        runner.heartbeat_once()
+
+        def _agent_loop():
+            while not stop_evt.is_set():
+                try:
+                    runner.poll_once()
+                except Exception:
+                    pass
+                time.sleep(0.05)
+
+        poll_thread = threading.Thread(target=_agent_loop, daemon=True)
+        poll_thread.start()
+
+        # 1. Sync endpoint must succeed when 0 < account_count <= 20 and import_stats=True (previously crashed with TypeError)
+        sync_act = admin.post(
+            "/api/ops/promoter-accounts/activate",
+            json={
+                "node_id": node_id,
+                "remark": "华南同步验证",
+                "owner_scope": "team_shared",
+                "import_posts": True,
+                "import_verify": True,
+                "import_stats": True,
+            },
+        )
+        assert sync_act.status_code == 200, sync_act.text
+        sync_body = sync_act.json()
+        assert sync_body["import_summary"]["accounts_imported"] == 3
+        assert sync_body["import_summary"]["posts_imported"] >= 1
+        assert sync_body["import_summary"]["verify_imported"] == 1
+        assert sync_body["import_summary"]["stats_imported"] == 3
+
+        # 2. Async activate-jobs endpoint exposes step-by-step progress & final result
+        job_start = admin.post(
+            "/api/ops/promoter-accounts/activate-jobs",
+            json={
+                "node_id": node_id,
+                "remark": "华南异步任务",
+                "owner_scope": "team_shared",
+                "import_posts": True,
+                "import_verify": True,
+                "import_stats": True,
+            },
+        )
+        assert job_start.status_code == 200, job_start.text
+        job = job_start.json()
+        job_id = job["job_id"]
+        assert len(job["steps"]) == 5
+
+        # Unauthorized member cannot read admin's job; unknown job returns 404
+        assert member.get(f"/api/ops/promoter-accounts/activate-jobs/{job_id}").status_code == 403
+        assert admin.get("/api/ops/promoter-accounts/activate-jobs/not-found-id").status_code == 404
+
+        final_job = job
+        deadline = time.monotonic() + 10.0
+        while final_job["status"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.05)
+            poll_resp = admin.get(f"/api/ops/promoter-accounts/activate-jobs/{job_id}")
+            assert poll_resp.status_code == 200
+            final_job = poll_resp.json()
+
+        assert final_job["status"] == "completed", final_job
+        assert final_job["percent"] == 100
+        assert [s["status"] for s in final_job["steps"]] == ["completed"] * 5
+        assert final_job["result"]["promoter_account"]["display_label"] == "华南异步任务"
+        assert final_job["result"]["import_summary"]["accounts_imported"] == 3
+        assert final_job["result"]["import_summary"]["stats_imported"] == 3
+
+        # 3. Validation error returns 422 upfront
+        bad_mobile = admin.post(
+            "/api/ops/promoter-accounts/activate-jobs",
+            json={"node_id": node_id, "masked_mobile": "bad-mobile"},
+        )
+        assert bad_mobile.status_code == 422
+
+        # 4. Offline node transitions async job cleanly to failed with readable error
+        stop_evt.set()
+        if poll_thread is not None:
+            poll_thread.join(timeout=2)
+            poll_thread = None
+        pair_off = admin.post("/api/ops/nodes/pair-code", json={"node_scope": "server_relay", "label": "离线节点"}).json()
+        off_runner = VcatAgentRunner(
+            server_url="http://testserver",
+            mcp_url=mcp_url,
+            mcp_token="mock-mcp-token-secret",
+            state_dir=str(tmp_path / "state_offline"),
+            mode="server_relay",
+            node_name="离线节点",
+            data_home=str(vcat_home),
+            min_interval_sec=0.0,
+            server_http_client=TestClient(app),
+        )
+        off_node_id = off_runner.register(pair_off["pair_code"], "离线节点")["node_id"]
+        with app.state.Session() as db:
+            off_node = db.get(ExecutorNode, off_node_id)
+            assert off_node is not None
+            off_node.status = "offline"
+            off_node.active_promoter_user_id = "665544"
+            off_node.active_promoter_label = "离线测试号"
+            db.commit()
+
+        fail_start = admin.post(
+            "/api/ops/promoter-accounts/activate-jobs",
+            json={"node_id": off_node_id, "import_posts": False, "import_verify": False, "import_stats": False},
+        )
+        assert fail_start.status_code == 200, fail_start.text
+        fail_job = fail_start.json()
+        fail_deadline = time.monotonic() + 10.0
+        while fail_job["status"] == "running" and time.monotonic() < fail_deadline:
+            time.sleep(0.05)
+            fail_job = admin.get(f"/api/ops/promoter-accounts/activate-jobs/{fail_job['job_id']}").json()
+        assert fail_job["status"] == "failed", fail_job
+        assert fail_job["error"]
+        assert any(s["status"] == "failed" for s in fail_job["steps"])
+    finally:
+        stop_evt.set()
+        if poll_thread is not None:
+            poll_thread.join(timeout=2)
+        mcp_srv.shutdown()
+
+
+def test_promoter_offline_delete_loose_binding_and_account_lifecycle(tmp_path):
+    from backend.app.db import PromoterAccount, PublishedPost
+
+    mcp_srv, mcp_url, mcp_state = start_mock_mcp_server()
+    vcat_home_a = tmp_path / "vcat_sonic"
+    _write_fake_vcat_home(
+        vcat_home_a,
+        active_uid="100101",
+        nickname="sonic",
+        username="sonic",
+        mobile="13800001111",
+        accounts_meta=[{"user_id": "100101", "nickname": "sonic", "username": "sonic", "mobile": "13800001111"}],
+    )
+    vcat_home_b = tmp_path / "vcat_zhangsan"
+    _write_fake_vcat_home(
+        vcat_home_b,
+        active_uid="100202",
+        nickname="张三",
+        username="zhangsan",
+        mobile="13900002222",
+        accounts_meta=[{"user_id": "100202", "nickname": "张三", "username": "zhangsan", "mobile": "13900002222"}],
+    )
+    stop_evt = threading.Event()
+    poll_threads: list[threading.Thread] = []
+    try:
+        app, admin, member, ip, draft, _, _, sched = _setup_workspace(tmp_path)
+        assert admin.put("/api/settings", json={"executor": {"mode": "hybrid"}}).status_code == 200
+
+        # 1. Register & activate promoter A (sonic) and import 3 accounts
+        pair_a = admin.post("/api/ops/nodes/pair-code", json={"node_scope": "server_relay", "label": "sonic节点"}).json()
+        runner_a = VcatAgentRunner(
+            server_url="http://testserver",
+            mcp_url=mcp_url,
+            mcp_token="mock-mcp-token-secret",
+            state_dir=str(tmp_path / "state_sonic"),
+            mode="server_relay",
+            node_name="sonic节点",
+            data_home=str(vcat_home_a),
+            min_interval_sec=0.0,
+            server_http_client=TestClient(app),
+        )
+        node_a_id = runner_a.register(pair_a["pair_code"], "sonic节点")["node_id"]
+        runner_a.heartbeat_once()
+
+        def _loop(r):
+            while not stop_evt.is_set():
+                try:
+                    r.poll_once()
+                except Exception:
+                    pass
+                time.sleep(0.05)
+
+        t_a = threading.Thread(target=_loop, args=(runner_a,), daemon=True)
+        t_a.start()
+        poll_threads.append(t_a)
+
+        act_a = admin.post(
+            "/api/ops/promoter-accounts/activate",
+            json={"node_id": node_a_id, "owner_scope": "team_shared", "import_posts": True, "import_verify": False, "import_stats": True},
+        )
+        assert act_a.status_code == 200, act_a.text
+        pa_a_id = act_a.json()["promoter_account"]["id"]
+
+        accs_a = admin.get(f"/api/ops/accounts?promoter_account_id={pa_a_id}").json()
+        assert len(accs_a) == 3
+        dy_acc = next(a for a in accs_a if a["vendor_uid"] == "dy_001")
+        xhs_acc = next(a for a in accs_a if a["vendor_uid"] == "xhs_001")
+        ch_acc = next(a for a in accs_a if a["vendor_uid"] == "ch_001")
+        assert admin.post(f"/api/ops/accounts/{dy_acc['id']}/bind", json={"ip_id": ip["id"]}).status_code == 200
+        assert admin.post(f"/api/ops/accounts/{xhs_acc['id']}/bind", json={"ip_id": ip["id"]}).status_code == 200
+
+        # Seed a PublishedPost tied to dy_acc so we verify history preservation
+        with app.state.Session() as db:
+            db.add(
+                PublishedPost(
+                    id="post_hist_dy_1",
+                    platform="Douyin",
+                    account_id=dy_acc["id"],
+                    ip_id=ip["id"],
+                    vendor_uid="dy_001",
+                    vendor_post_id="dy_post_hist_1",
+                    title="历史留存作品",
+                    publish_status="published",
+                )
+            )
+            db.commit()
+
+        # 2. Offline promoter A (sonic): marks promoter disabled, accounts promoter_disabled, blocks dispatch/verify
+        off_pa = admin.post(f"/api/ops/promoter-accounts/{pa_a_id}/offline", json={})
+        assert off_pa.status_code == 200, off_pa.text
+        off_pa_body = off_pa.json()
+        assert off_pa_body["promoter_account"]["status"] == "disabled"
+        assert off_pa_body["promoter_account"]["runtime_status"] == "disabled"
+        assert off_pa_body["affected_accounts"] == 3
+
+        accs_after_off = admin.get(f"/api/ops/accounts?promoter_account_id={pa_a_id}").json()
+        assert len(accs_after_off) == 3
+        assert all(a["availability_status"] == "promoter_disabled" for a in accs_after_off)
+
+        blocked_dispatch = admin.post(
+            f"/api/ops/schedules/{sched['id']}/dispatch",
+            json={"account_id": dy_acc["id"], "mode": "draft"},
+        )
+        assert blocked_dispatch.status_code == 409
+        assert "下线失效" in blocked_dispatch.json()["detail"]
+
+        blocked_verify = admin.post(f"/api/ops/accounts/{ch_acc['id']}/verify", json={})
+        assert blocked_verify.status_code == 409
+
+        # 3. Physical delete promoter A (sonic): deletes PromoterAccount row, preserves, unlinks & disables all 3 PlatformAccounts
+        assert admin.delete(f"/api/ops/promoter-accounts/{pa_a_id}").status_code == 422
+        del_pa = admin.delete(f"/api/ops/promoter-accounts/{pa_a_id}?confirm=true")
+        assert del_pa.status_code == 200, del_pa.text
+        assert del_pa.json()["unlinked_accounts"] == 3
+        assert del_pa.json()["disabled_accounts"] == 3
+
+        with app.state.Session() as db:
+            assert db.get(PromoterAccount, pa_a_id) is None
+            dy_row = db.get(PlatformAccount, dy_acc["id"])
+            assert (
+                dy_row is not None
+                and dy_row.active is True
+                and dy_row.account_status == "disabled"
+                and dy_row.promoter_account_id is None
+                and dy_row.ip_id == ip["id"]
+            )
+            assert db.get(PublishedPost, "post_hist_dy_1") is not None
+
+        all_after_del = admin.get("/api/ops/accounts").json()
+        assert len(all_after_del) == 3
+        assert all(a["availability_status"] == "disabled" and a["account_status"] == "disabled" for a in all_after_del)
+        dy_view = next(a for a in all_after_del if a["id"] == dy_acc["id"])
+        assert dy_view["promoter_account_id"] is None
+        assert dy_view["promoter_account_label"] is None
+        assert admin.post(
+            f"/api/ops/schedules/{sched['id']}/dispatch",
+            json={"account_id": dy_acc["id"], "mode": "draft"},
+        ).status_code == 409
+
+        # 4. Register & activate promoter B (张三) with empty remote list for a moment, then transfer dy_acc to 张三
+        saved_accounts = list(mcp_state.accounts)
+        mcp_state.accounts = []
+        pair_b = admin.post("/api/ops/nodes/pair-code", json={"node_scope": "server_relay", "label": "张三节点"}).json()
+        runner_b = VcatAgentRunner(
+            server_url="http://testserver",
+            mcp_url=mcp_url,
+            mcp_token="mock-mcp-token-secret",
+            state_dir=str(tmp_path / "state_zhangsan"),
+            mode="server_relay",
+            node_name="张三节点",
+            data_home=str(vcat_home_b),
+            min_interval_sec=0.0,
+            server_http_client=TestClient(app),
+        )
+        node_b_id = runner_b.register(pair_b["pair_code"], "张三节点")["node_id"]
+        runner_b.heartbeat_once()
+        t_b = threading.Thread(target=_loop, args=(runner_b,), daemon=True)
+        t_b.start()
+        poll_threads.append(t_b)
+
+        act_b = admin.post(
+            "/api/ops/promoter-accounts/activate",
+            json={"node_id": node_b_id, "owner_scope": "team_shared", "import_posts": False, "import_verify": False, "import_stats": False},
+        )
+        assert act_b.status_code == 200, act_b.text
+        pa_b_id = act_b.json()["promoter_account"]["id"]
+        mcp_state.accounts = saved_accounts
+
+        tr_res = admin.post(
+            f"/api/ops/accounts/{dy_acc['id']}/transfer-promoter",
+            json={"promoter_account_id": pa_b_id},
+        )
+        assert tr_res.status_code == 200, tr_res.text
+        tr_body = tr_res.json()
+        assert tr_body["promoter_account_id"] == pa_b_id
+        assert tr_body["promoter_account_label"].startswith("张三")
+        assert tr_body["availability_status"] == "disabled"
+
+        # 5. Business account online -> offline -> online
+        on_after_transfer = admin.post(f"/api/ops/accounts/{dy_acc['id']}/online", json={})
+        assert on_after_transfer.status_code == 200, on_after_transfer.text
+        assert on_after_transfer.json()["availability_status"] == "ready"
+        assert on_after_transfer.json()["account_status"] == "active"
+
+        off_acc = admin.post(f"/api/ops/accounts/{dy_acc['id']}/offline", json={})
+        assert off_acc.status_code == 200, off_acc.text
+        assert off_acc.json()["availability_status"] == "disabled"
+        assert off_acc.json()["account_status"] == "disabled"
+        assert admin.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={"account_id": dy_acc["id"], "mode": "draft"}).status_code == 409
+
+        on_acc = admin.post(f"/api/ops/accounts/{dy_acc['id']}/online", json={})
+        assert on_acc.status_code == 200, on_acc.text
+        assert on_acc.json()["availability_status"] == "ready"
+        assert on_acc.json()["account_status"] == "active"
+
+        # 6. Business account logical delete (soft-delete): preserves history & does not resurrect on sync
+        assert admin.post(f"/api/ops/accounts/{dy_acc['id']}/soft-delete", json={"confirm": False}).status_code == 422
+        sd_res = admin.post(
+            f"/api/ops/accounts/{dy_acc['id']}/soft-delete",
+            json={"confirm": True, "cancel_pending": True},
+        )
+        assert sd_res.status_code == 200, sd_res.text
+        assert sd_res.json()["active"] is False
+        assert sd_res.json()["availability_status"] == "deleted"
+
+        assert all(a["id"] != dy_acc["id"] for a in admin.get("/api/ops/accounts").json())
+        removed_view = admin.get("/api/ops/accounts?include_removed=true").json()
+        dy_deleted = next(a for a in removed_view if a["id"] == dy_acc["id"])
+        assert dy_deleted["availability_status"] == "deleted"
+        assert dy_deleted["account_status"] == "deleted"
+
+        with app.state.Session() as db:
+            assert db.get(PublishedPost, "post_hist_dy_1") is not None
+
+        # Syncing promoter B must NOT resurrect the soft-deleted dy_001 account
+        sync_b = admin.post(f"/api/ops/promoter-accounts/{pa_b_id}/sync", json={})
+        assert sync_b.status_code == 200, sync_b.text
+        assert all(a["vendor_uid"] != "dy_001" for a in admin.get("/api/ops/accounts").json())
+
+        # 7. Physical delete business account (test-only gate)
+        assert admin.post(
+            f"/api/ops/accounts/{dy_acc['id']}/hard-delete",
+            json={"confirm": True, "confirm_nickname": dy_acc["nickname"]},
+        ).status_code == 403
+
+        assert admin.put("/api/settings", json={"executor": {"allow_account_hard_delete": True}}).status_code == 200
+        assert member.post(
+            f"/api/ops/accounts/{dy_acc['id']}/hard-delete",
+            json={"confirm": True, "confirm_nickname": dy_acc["nickname"]},
+        ).status_code == 403
+        assert admin.post(
+            f"/api/ops/accounts/{dy_acc['id']}/hard-delete",
+            json={"confirm": True, "confirm_nickname": "wrong-name"},
+        ).status_code == 422
+
+        hd_res = admin.post(
+            f"/api/ops/accounts/{dy_acc['id']}/hard-delete",
+            json={"confirm": True, "confirm_nickname": dy_acc["nickname"]},
+        )
+        assert hd_res.status_code == 200, hd_res.text
+        assert hd_res.json()["ok"] is True
+        assert hd_res.json()["cleaned"]["posts"] >= 1
+        with app.state.Session() as db:
+            assert db.get(PlatformAccount, dy_acc["id"]) is None
+            assert db.get(PublishedPost, "post_hist_dy_1") is None
+    finally:
+        stop_evt.set()
+        for th in poll_threads:
+            th.join(timeout=2)
+        mcp_srv.shutdown()
+
+
 def test_ui_and_backend_debranding_zero_legacy_hits():
     from pathlib import Path
 

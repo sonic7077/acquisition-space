@@ -248,6 +248,7 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
   const selectedSchedule = readySchedules.find((s) => s.id === selectedScheduleId);
   const platformAccounts = selectedSchedule && !selectedSchedule.account_id ? accounts.filter(
     (a) => a.platform === PLATFORM_CODES[selectedSchedule.platform] &&
+      !["disabled", "promoter_disabled", "deleted", "removed"].includes(String(a.availability_status || "")) &&
       (!a.ip_id || !selectedSchedule.ip_id || a.ip_id === selectedSchedule.ip_id),
   ) : [];
 

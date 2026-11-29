@@ -17,7 +17,9 @@ export async function api<T = any>(
     throw new Error(
       typeof data.detail === "string"
         ? data.detail
-        : "请检查输入字段或重新登录",
+        : response.status >= 500
+          ? `服务端异常（HTTP ${response.status}），请稍后重试或查看后端日志`
+          : "请检查输入字段或重新登录",
     );
   return data;
 }

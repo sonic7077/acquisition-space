@@ -1942,6 +1942,8 @@ footer {
 .ops-verify-tag.fail { color:#b83232; font-weight:500; }
 .ops-task-error { color:#b83232; font-size:12px; font-weight:500; line-height:1.45; max-width:340px; word-break:break-word; }
 .text-button.primary-text { color:var(--accent, #2e72f0); font-weight:600; }
+.text-button.danger-text { color:#b83232; font-weight:500; }
+.ops-danger-box { padding:10px 12px; border-radius:8px; border:1px solid #f2bcbc; background:#fff5f5; color:#9e2a2a; font-size:13px; margin-bottom:12px; line-height:1.5; }
 
 /* Promoter account management & live status differentiation */
 .badge.warn { background:#fff7e6; border-color:#f4d38c; color:#9a6108; }
@@ -2005,3 +2007,30 @@ footer {
 }
 
 .record-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
+
+/* Promoter activation progress & result modal */
+.ops-modal-error { display:flex; align-items:flex-start; gap:8px; padding:10px 12px; border-radius:8px; border:1px solid #f2bcbc; background:#fff5f5; color:#9e2a2a; font-size:13px; margin-bottom:12px; word-break:break-word; }
+.ops-import-result-wrap { display:grid; gap:12px; }
+.ops-import-progress { display:grid; gap:6px; padding:12px 14px; border-radius:10px; border:1px solid #dbe4f2; background:#f8fbff; }
+.ops-import-progress-head { display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:13px; color:#23395b; }
+.ops-import-progress progress { width:100%; height:8px; border-radius:999px; accent-color:#2e72f0; }
+.ops-import-stats-grid { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:8px; }
+.ops-import-stat-card { border:1px solid #e2e8f2; border-radius:8px; padding:9px 10px; background:#fbfdff; display:grid; gap:2px; }
+.ops-import-stat-card span { font-size:11px; color:#5a6b84; }
+.ops-import-stat-card strong { font-size:18px; color:#1f2f46; line-height:1.2; }
+.ops-import-steps { display:grid; gap:8px; }
+.ops-import-step { display:flex; align-items:flex-start; gap:10px; padding:9px 11px; border-radius:8px; border:1px solid #e6ecf5; background:#fff; }
+.ops-import-step.is-running { border-color:#bcd3fb; background:#f5f9ff; }
+.ops-import-step.is-completed { border-color:#cbe9d9; background:#f6fcf9; }
+.ops-import-step.is-failed { border-color:#f2bcbc; background:#fff5f5; }
+.ops-import-step.is-skipped { opacity:0.75; background:#fafbfd; }
+.ops-import-step-icon { margin-top:2px; flex-shrink:0; }
+.ops-import-step-body { flex:1; min-width:0; display:grid; gap:2px; }
+.ops-import-step-title { display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:13px; }
+.ops-import-warnings { border:1px solid #f0cfa0; background:#fffaf0; color:#8a5508; border-radius:8px; padding:10px 12px; font-size:12px; }
+.ops-import-warnings ul { margin:6px 0 0; padding-left:18px; display:grid; gap:3px; }
+@keyframes ops-spin { from { transform:rotate(0deg); } to { transform:rotate(360deg); } }
+.ops-spin { animation:ops-spin 1s linear infinite; }
+@media (max-width: 600px) {
+  .ops-import-stats-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+}
