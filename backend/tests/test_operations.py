@@ -31,6 +31,7 @@ class MockXiaovmaoState:
         self.fail_next_tool = False
         self.next_publish_status = "published"
         self.next_publish_error: str | None = None
+        self.custom_publish_draft_response: dict | None = None
         self.accounts = [
             {
                 "uid": "dy_001",
@@ -127,15 +128,16 @@ def start_mock_mcp_server(token: str = "mock-mcp-token-secret") -> tuple[Threadi
                     lid = 40000 + len(state.login_links) + 1
                     plat = args.get("platform", "抖音")
                     code = "Douyin" if plat == "抖音" else ("XiaoHongShu" if plat == "小红书" else "Channels")
-                    state.login_links.append(
-                        {
-                            "id": lid,
-                            "platform": code,
-                            "platformName": plat,
-                            "url": f"https://mp.c1ink.cn/xvcat/eternal-login/mockcode{lid}",
-                            "createTime": "2026-11-26 16:00:00",
-                        }
-                    )
+                    entry = {
+                        "id": lid,
+                        "platform": code,
+                        "platformName": plat,
+                        "url": f"https://mp.c1ink.cn/xvcat/eternal-login/mockcode{lid}",
+                        "createTime": "2026-11-26 16:00:00",
+                    }
+                    if code == "Channels":
+                        entry["loginType"] = "带货助手" if args.get("subType") == 2 else "视频号助手"
+                    state.login_links.append(entry)
                     res = {"content": [{"type": "text", "text": json.dumps({"success": True})}]}
                 elif tname == "vcat_list_login_links":
                     res = {"content": [{"type": "text", "text": json.dumps({"total": len(state.login_links), "list": state.login_links})}]}
@@ -256,19 +258,24 @@ def start_mock_mcp_server(token: str = "mock-mcp-token-secret") -> tuple[Threadi
                 elif tname == "vcat_list_drafts":
                     res = {"content": [{"type": "text", "text": json.dumps({"total": len(state.drafts), "list": state.drafts})}]}
                 elif tname == "vcat_publish_draft":
-                    lid = f"local_{len(state.publish_tasks) + 1}"
-                    st = state.next_publish_status
-                    err = state.next_publish_error
-                    state.next_publish_status = "published"
-                    state.next_publish_error = None
-                    entry = {"localId": lid, "uid": args.get("uid"), "draftId": args.get("draftId"), "batchName": args.get("batchName"), "status": st}
-                    if st == "published":
-                        entry["postId"] = f"post_{lid}"
-                        entry["url"] = f"https://example.org/{lid}"
-                    elif err:
-                        entry["error"] = err
-                    state.publish_tasks.append(entry)
-                    res = {"content": [{"type": "text", "text": json.dumps({"localId": lid})}]}
+                    if state.custom_publish_draft_response is not None:
+                        custom = state.custom_publish_draft_response
+                        state.custom_publish_draft_response = None
+                        res = {"content": [{"type": "text", "text": json.dumps(custom)}]}
+                    else:
+                        lid = f"local_{len(state.publish_tasks) + 1}"
+                        st = state.next_publish_status
+                        err = state.next_publish_error
+                        state.next_publish_status = "published"
+                        state.next_publish_error = None
+                        entry = {"localId": lid, "uid": args.get("uid"), "draftId": args.get("draftId"), "batchName": args.get("batchName"), "status": st}
+                        if st == "published":
+                            entry["postId"] = f"post_{lid}"
+                            entry["url"] = f"https://example.org/{lid}"
+                        elif err:
+                            entry["error"] = err
+                        state.publish_tasks.append(entry)
+                        res = {"content": [{"type": "text", "text": json.dumps({"localId": lid})}]}
                 elif tname == "vcat_list_comments":
                     res = {"content": [{"type": "text", "text": json.dumps({"total": 1, "list": [{"commentId": "cmt_1", "uid": "dy_001", "content": "怎么联系购买", "nickname": "潜在客户", "replied": False, "createTime": "2026-11-26 11:00:00"}]})}]}
                 elif tname == "vcat_get_comment_summary":
@@ -1177,6 +1184,115 @@ def test_agent_env_persist_instance_lock_and_cache_gc(tmp_path, monkeypatch):
     assert not old_file.exists() and new_file.exists()
 
 
+def test_agent_env_persist_preserves_venv_symlink(tmp_path, monkeypatch):
+    import os
+    import sys
+    from pathlib import Path
+    from executor.vcat_agent import persist_agent_env
+
+    monkeypatch.setenv("ACQ_SKIP_USER_ENV", "1")
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True, exist_ok=True)
+    symlink_py = venv_bin / "python"
+    real_py = Path(sys.executable).resolve()
+    try:
+        symlink_py.symlink_to(real_py)
+    except OSError:
+        pytest.skip("当前环境不支持创建符号链接")
+
+    monkeypatch.setattr(sys, "executable", str(symlink_py))
+    state_dir = tmp_path / "agent_state"
+    persisted = persist_agent_env(state_dir, "https://cloud.example.com/", sync_user_env=True)
+    expected_py = os.path.abspath(str(symlink_py))
+    assert persisted["ACQ_VCAT_AGENT_PYTHON"] == expected_py
+    if str(real_py) != expected_py:
+        assert persisted["ACQ_VCAT_AGENT_PYTHON"] != str(real_py)
+    env_text = (state_dir / "vcat_agent.env").read_text(encoding="utf-8")
+    assert f"ACQ_VCAT_AGENT_PYTHON={expected_py}" in env_text
+
+
+def test_mcp_reinitialize_does_not_send_stale_session_id(tmp_path):
+    from backend.app.operations.transport import StreamableHttpMcpClient
+
+    session_counter = {"n": 0}
+    seen_init_session_headers: list[str | None] = []
+
+    class StrictSessionHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = body.get("method")
+            req_id = body.get("id")
+            sid_hdr = self.headers.get("Mcp-Session-Id")
+
+            if method == "initialize":
+                seen_init_session_headers.append(sid_hdr)
+                if sid_hdr:
+                    err = json.dumps({
+                        "jsonrpc": "2.0",
+                        "error": {"code": -32600, "message": "Invalid Request: Server already initialized"},
+                        "id": None,
+                    }).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                session_counter["n"] += 1
+                new_sid = f"strict-sess-{session_counter['n']}"
+                res = {"protocolVersion": "2025-03-26", "serverInfo": {"name": "strict-mcp", "version": "3.1.0"}}
+            elif method == "notifications/initialized":
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            elif method == "tools/list":
+                res = {"tools": [{"name": "vcat_list_accounts"}]}
+            else:
+                res = {}
+
+            payload = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            if method == "initialize":
+                self.send_header("Mcp-Session-Id", new_sid)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), StrictSessionHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        mcp_url = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+        runner = VcatAgentRunner(
+            server_url="https://cloud.example.com",
+            mcp_url=mcp_url,
+            mcp_token="tok",
+            state_dir=tmp_path / "agent_state",
+            node_id="node-1",
+            node_secret="sec-1",
+        )
+        ok1, caps1 = runner.probe_local_mcp()
+        ok2, caps2 = runner.probe_local_mcp()
+        assert ok1 is True and caps1["tool_count"] == 1
+        assert ok2 is True and caps2["tool_count"] == 1
+
+        client = StreamableHttpMcpClient(mcp_url, "tok", min_interval_sec=0.0)
+        t1 = client.list_tools()
+        t2 = client.list_tools()
+        assert [t["name"] for t in t1] == ["vcat_list_accounts"]
+        assert [t["name"] for t in t2] == ["vcat_list_accounts"]
+        assert seen_init_session_headers == [None, None, None, None]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_publish_verification_failure_feedback_and_republish_lifecycle(tmp_path):
     mcp_srv, mcp_url, mcp_state = start_mock_mcp_server()
     try:
@@ -1920,5 +2036,203 @@ def test_platform_timing_dispatches_in_background_and_rejected_queue_rolls_back(
         assert args["scheduleType"] == "timing"
         assert args["scheduleTime"] == (planned + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
         assert admin.get("/api/ops/publish-tasks").json()[0]["id"] == attempt_id
+    finally:
+        mcp_srv.shutdown()
+
+
+def test_channels_login_link_relogin_and_expired_verify_guard(tmp_path):
+    mcp_srv, mcp_url, mcp_state = start_mock_mcp_server()
+    mcp_state.accounts.append(
+        {
+            "uid": "ch_expired",
+            "platform": "Channels",
+            "platformName": "视频号",
+            "nickname": "过期视频号",
+            "loginStatus": "登录失效",
+            "fansTotal": 0,
+        }
+    )
+    try:
+        app, admin, member, ip, draft, vid, cov, sched = _setup_workspace(tmp_path)
+        assert (
+            admin.put(
+                "/api/settings",
+                json={"executor": {"mode": "server_direct", "base_url": mcp_url, "token": "mock-mcp-token-secret"}},
+            ).status_code
+            == 200
+        )
+        sync = admin.post("/api/ops/accounts/sync", json={}).json()
+        accs = {a["vendor_uid"]: a for a in sync["accounts"]}
+        expired_acc = accs["ch_expired"]
+        assert admin.post(f"/api/ops/accounts/{expired_acc['id']}/bind", json={"ip_id": ip["id"]}).status_code == 200
+
+        # 1. Channels login link passes subType=1 / subType=2 and serves eternal-login QR PNG
+        assert member.post("/api/ops/login-links", json={"platform": "视频号"}).status_code == 403
+        ch1 = admin.post("/api/ops/login-links", json={"platform": "视频号", "sub_type": 1})
+        assert ch1.status_code == 200
+        d1 = ch1.json()
+        assert d1["iframe_url"].startswith("https://mp.c1ink.cn/xvcat/eternal-login/")
+        qr1 = admin.get(d1["qr_endpoint"])
+        assert qr1.status_code == 200 and qr1.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+        ch2 = admin.post("/api/ops/login-links", json={"platform": "视频号", "sub_type": 2})
+        assert ch2.status_code == 200
+        d2 = ch2.json()
+        assert d2["iframe_url"].startswith("https://mp.c1ink.cn/xvcat/eternal-login/")
+        create_calls = [args for name, args in mcp_state.calls if name == "vcat_create_login_link"]
+        assert any(c.get("platform") == "视频号" and c.get("subType") == 1 for c in create_calls)
+        assert any(c.get("platform") == "视频号" and c.get("subType") == 2 for c in create_calls)
+
+        # 2. Expired Channels account cannot request verify-link (409)
+        bad_verify = admin.post(f"/api/ops/accounts/{expired_acc['id']}/verify-link", json={})
+        assert bad_verify.status_code == 409
+        assert "登录已失效" in bad_verify.json()["detail"]
+
+        # 3. Expired Channels account uses account login-link (account_relogin) & cleans up on cancel/complete
+        relogin = admin.post(f"/api/ops/accounts/{expired_acc['id']}/login-link", json={"sub_type": 1})
+        assert relogin.status_code == 200
+        rd = relogin.json()
+        assert rd["challenge_type"] == "account_relogin"
+        assert rd["account_nickname"] == "过期视频号"
+        assert rd["iframe_url"].startswith("https://mp.c1ink.cn/xvcat/eternal-login/")
+        qr_rel = admin.get(rd["qr_endpoint"])
+        assert qr_rel.status_code == 200 and qr_rel.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+        assert member.get(rd["qr_endpoint"]).status_code == 403
+        assert all(x["id"] != rd["id"] for x in member.get("/api/ops/auth-challenges").json())
+        listed = admin.get("/api/ops/auth-challenges").json()
+        matched = next(x for x in listed if x["id"] == rd["id"])
+        assert matched["account_nickname"] == "过期视频号"
+        assert matched["iframe_url"] == rd["iframe_url"]
+
+        cancel_res = admin.post(f"/api/ops/auth-challenges/{rd['id']}/cancel")
+        assert cancel_res.status_code == 200
+        assert cancel_res.json()["link_deleted"] is True
+
+        relogin2 = admin.post(f"/api/ops/accounts/{expired_acc['id']}/login-link", json={})
+        assert relogin2.status_code == 200
+        rd2 = relogin2.json()
+        comp_res = admin.post(f"/api/ops/auth-challenges/{rd2['id']}/complete")
+        assert comp_res.status_code == 200
+        assert comp_res.json()["status"] == "VERIFIED"
+        del_calls = [args for name, args in mcp_state.calls if name == "vcat_delete_login_link"]
+        assert len(del_calls) >= 2
+    finally:
+        mcp_srv.shutdown()
+
+
+def test_channels_publish_reconcile_without_local_id_or_title(tmp_path):
+    mcp_srv, mcp_url, mcp_state = start_mock_mcp_server()
+    try:
+        app, admin, _, ip, draft, vid, cov, _ = _setup_workspace(tmp_path)
+        assert (
+            admin.put(
+                "/api/settings",
+                json={"executor": {"mode": "server_direct", "base_url": mcp_url, "token": "mock-mcp-token-secret"}},
+            ).status_code
+            == 200
+        )
+        sync = admin.post("/api/ops/accounts/sync", json={}).json()
+        ch_acc = next(a for a in sync["accounts"] if a["vendor_uid"] == "ch_001")
+        assert admin.post(f"/api/ops/accounts/{ch_acc['id']}/bind", json={"ip_id": ip["id"]}).status_code == 200
+
+        planned = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+        sched1 = admin.post(
+            "/api/schedules",
+            json={"draft_id": draft["id"], "platform": "视频号", "account": "测试视频号", "planned_at": planned},
+        ).json()
+
+        # Case 1: vcat_publish_draft returns nested task.localId
+        d1 = admin.post(
+            f"/api/ops/schedules/{sched1['id']}/dispatch",
+            json={"account_id": ch_acc["id"], "mode": "draft"},
+        ).json()
+        assert d1["state"] == "DRAFT_PUSHED"
+        mcp_state.custom_publish_draft_response = {"task": {"localId": "nested_ch_1"}}
+        mcp_state.publish_tasks.append(
+            {
+                "localId": "nested_ch_1",
+                "uid": "ch_001",
+                "status": "success",
+                "postId": "ch_post_nested_1",
+                "url": "https://channels.weixin.qq.com/post/nested1",
+            }
+        )
+        p1 = admin.post(f"/api/ops/publish-tasks/{d1['id']}/publish-draft", json={"confirm": True}).json()
+        assert p1["vendor_local_id"] == "nested_ch_1"
+        assert p1["state"] == "PUBLISHED"
+        assert p1["platform_post_id"] == "ch_post_nested_1"
+
+        # Case 2: vcat_publish_draft omits localId; list has old stale task + new Channels task without title/batchSource
+        docs = admin.get("/api/knowledge").json()
+        doc0 = next(x for x in docs if x.get("status") == "verified")
+        draft2 = admin.post(
+            "/api/drafts",
+            json={
+                "ip_id": ip["id"],
+                "title": "视频号测试标题二",
+                "body": "这是视频号第二条测试口播文案正文内容，用于核对截断正文匹配。",
+                "sources": [{"id": doc0["id"], "hash": doc0["hash"], "title": doc0["title"]}],
+            },
+        ).json()
+        draft2 = admin.post(f"/api/drafts/{draft2['id']}/approve", json={"version": draft2["version"]}).json()
+        vid2 = admin.post(
+            "/api/assets",
+            data={"draft_id": draft2["id"]},
+            files={"file": ("demo2.mp4", b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x01", "video/mp4")},
+        ).json()
+        sched2 = admin.post(
+            "/api/schedules",
+            json={"draft_id": draft2["id"], "platform": "视频号", "account": "测试视频号", "planned_at": planned},
+        ).json()
+
+        d2 = admin.post(
+            f"/api/ops/schedules/{sched2['id']}/dispatch",
+            json={"account_id": ch_acc["id"], "mode": "draft"},
+        ).json()
+        assert d2["id"] != d1["id"]
+        old_time = (datetime.now(timezone.utc) - timedelta(days=1)).astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+        mcp_state.publish_tasks.clear()
+        mcp_state.publish_tasks.append(
+            {
+                "localId": "stale_old_task",
+                "uid": "ch_001",
+                "desc": "这是视频号第二条测试口播文案正文内容，用于核对截断正文匹配。",
+                "videoPath": f"/tmp/{vid2['id']}_{vid2['hash'][:12]}.mp4",
+                "status": "failed",
+                "error": "昨日旧失败记录",
+                "createTime": old_time,
+            }
+        )
+        mcp_state.custom_publish_draft_response = {"success": True}
+        p2 = admin.post(f"/api/ops/publish-tasks/{d2['id']}/publish-draft", json={"confirm": True}).json()
+        assert p2["state"] == "PUBLISHING"
+        assert p2["verification_status"] == "verifying"
+
+        # Even if verify_attempts exceeds 120 within 24h, reconcile_active_attempts must continue polling
+        with app.state.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            att2 = db.get(PublishAttempt, p2["id"])
+            att2.verify_attempts = 130
+            att2.last_verified_at = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+            db.commit()
+
+        now_sh = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+        mcp_state.publish_tasks.append(
+            {
+                "localId": "real_ch_task_2",
+                "uid": "ch_001",
+                "desc": "这是视频号第二条测试口播文案正文",  # truncated desc, no title, no batchSource
+                "videoPath": f"/Users/demo/.acquisition-vcat-agent/media_cache/{vid2['id']}_{vid2['hash'][:12]}.mp4",
+                "status": "已发布",
+                "postId": "ch_post_2",
+                "createTime": now_sh,
+            }
+        )
+        rec = admin.post("/api/ops/publish-tasks/reconcile-active", json={}).json()
+        p2_after = next(x for x in rec["items"] if x["id"] == p2["id"])
+        assert p2_after["state"] == "PUBLISHED"
+        assert p2_after["vendor_local_id"] == "real_ch_task_2"
+        assert p2_after["platform_post_id"] == "ch_post_2"
     finally:
         mcp_srv.shutdown()

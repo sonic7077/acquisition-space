@@ -24,6 +24,9 @@ const PLATFORMS = [
   ["哔哩哔哩", "Bili"],
 ];
 
+const isLoginExpired = (status?: string) =>
+  /失效|过期|未登录|离线|移除|invalid|expired/i.test(String(status || ""));
+
 function formatTime(iso?: string | null): string {
   if (!iso) return "—";
   const d = new Date(iso);
@@ -39,6 +42,9 @@ export default function OpsAccounts(c: Ctx) {
     [filterAvailability, setFilterAvailability] = useState(""),
     [unboundOnly, setUnboundOnly] = useState(false),
     [loginModal, setLoginModal] = useState(false),
+    [reloginAccount, setReloginAccount] = useState<Row | null>(null),
+    [selectedPlatform, setSelectedPlatform] = useState("抖音"),
+    [channelsSubType, setChannelsSubType] = useState("1"),
     [challenge, setChallenge] = useState<Row | null>(null),
     [bindTarget, setBindTarget] = useState<Row | null>(null),
     [removeTarget, setRemoveTarget] = useState<Row | null>(null),
@@ -141,14 +147,20 @@ export default function OpsAccounts(c: Ctx) {
   async function createIframeLogin(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
+    const plat = reloginAccount ? reloginAccount.platform_name : String(f.get("platform") || selectedPlatform);
+    const subTypeVal = Number(f.get("sub_type") || channelsSubType || 1);
+    const isChannels = reloginAccount ? reloginAccount.platform === "Channels" : plat === "视频号";
     setBusy(true);
     await c.run(async () => {
-      const ch = await post("/ops/login-links", {
-        platform: f.get("platform"),
-        ...(f.get("node_id") ? { node_id: f.get("node_id") } : {}),
-      });
+      const ch = reloginAccount
+        ? await post(`/ops/accounts/${reloginAccount.id}/login-link`, isChannels ? { sub_type: subTypeVal } : {})
+        : await post("/ops/login-links", {
+            platform: plat,
+            ...(f.get("node_id") ? { node_id: f.get("node_id") } : {}),
+            ...(isChannels ? { sub_type: subTypeVal } : {}),
+          });
       setChallenge(ch);
-    }, "已获取上号页面，请在下方扫码确认");
+    }, "已获取登录助手链接，请扫码确认");
     setBusy(false);
   }
 
@@ -409,7 +421,16 @@ export default function OpsAccounts(c: Ctx) {
               <RefreshCw size={15} />
               同步节点账号
             </button>
-            <button className="primary" onClick={() => { setChallenge(null); setLoginModal(true); }}>
+            <button
+              className="primary"
+              onClick={() => {
+                setChallenge(null);
+                setReloginAccount(null);
+                setSelectedPlatform("抖音");
+                setChannelsSubType("1");
+                setLoginModal(true);
+              }}
+            >
               <QrCode size={15} />
               Web 扫码新增账号
             </button>
@@ -573,6 +594,32 @@ export default function OpsAccounts(c: Ctx) {
                               <MessageSquarePlus size={14} />
                               备注
                             </button>
+                            {a.platform !== "GongZhongHao" && (
+                              <button
+                                className="text-button"
+                                disabled={busy || liveDisabled}
+                                title={liveDisabled ? a.availability_reason || "当前不可实时执行" : undefined}
+                                onClick={async () => {
+                                  setBusy(true);
+                                  setReloginAccount(a);
+                                  setSelectedPlatform(a.platform_name || "视频号");
+                                  setChannelsSubType("1");
+                                  setChallenge(null);
+                                  await c.run(async () => {
+                                    const ch = await post(
+                                      `/ops/accounts/${a.id}/login-link`,
+                                      a.platform === "Channels" ? { sub_type: 1 } : {},
+                                    );
+                                    setChallenge(ch);
+                                    setLoginModal(true);
+                                  }, "已生成登录链接，请扫码完成登录");
+                                  setBusy(false);
+                                }}
+                              >
+                                <QrCode size={14} />
+                                {avail === "platform_expired" || isLoginExpired(a.login_status) ? "扫码重登" : "获取登录链接"}
+                              </button>
+                            )}
                             {a.platform === "Channels" && (
                               <>
                                 <button
@@ -591,8 +638,14 @@ export default function OpsAccounts(c: Ctx) {
                                 </button>
                                 <button
                                   className="text-button"
-                                  disabled={liveDisabled}
-                                  title={liveDisabled ? a.availability_reason || "当前不可实时执行" : undefined}
+                                  disabled={liveDisabled || avail === "platform_expired" || isLoginExpired(a.login_status)}
+                                  title={
+                                    liveDisabled
+                                      ? a.availability_reason || "当前不可实时执行"
+                                      : avail === "platform_expired" || isLoginExpired(a.login_status)
+                                        ? "当前账号登录已失效，请先点击「扫码重登」获取登录二维码；扫脸验证仅用于已登录账号的发布核验"
+                                        : "仅用于已登录视频号账号的发布扫脸核验"
+                                  }
                                   onClick={() =>
                                     c.run(async () => {
                                       await post(`/ops/accounts/${a.id}/verify-link`, {});
@@ -807,18 +860,46 @@ export default function OpsAccounts(c: Ctx) {
       )}
 
       {loginModal && (
-        <Modal title="Web 无感上号（内嵌官方登录助手）" onClose={() => setLoginModal(false)}>
+        <Modal
+          title={
+            reloginAccount
+              ? `账号扫码重登 · ${reloginAccount.nickname}（${reloginAccount.platform_name}）`
+              : "Web 无感上号（内嵌官方登录助手）"
+          }
+          onClose={() => {
+            setLoginModal(false);
+            setReloginAccount(null);
+          }}
+        >
           <form onSubmit={createIframeLogin} className="ops-inline-form">
-            <Field label="选择平台">
-              <select name="platform" defaultValue="抖音">
-                {PLATFORMS.map(([cn]) => (
-                  <option key={cn} value={cn}>
-                    {cn}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            {nonRevokedNodes.length > 0 && (
+            {!reloginAccount && (
+              <Field label="选择平台">
+                <select
+                  name="platform"
+                  value={selectedPlatform}
+                  onChange={(e) => setSelectedPlatform(e.target.value)}
+                >
+                  {PLATFORMS.map(([cn]) => (
+                    <option key={cn} value={cn}>
+                      {cn}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            )}
+            {(reloginAccount?.platform === "Channels" || (!reloginAccount && selectedPlatform === "视频号")) && (
+              <Field label="视频号登录方式">
+                <select
+                  name="sub_type"
+                  value={channelsSubType}
+                  onChange={(e) => setChannelsSubType(e.target.value)}
+                >
+                  <option value="1">视频号助手（默认）</option>
+                  <option value="2">带货助手</option>
+                </select>
+              </Field>
+            )}
+            {!reloginAccount && nonRevokedNodes.length > 0 && (
               <Field label="执行节点（可选）">
                 <select name="node_id" defaultValue="">
                   <option value="">自动按系统默认模式选择</option>
@@ -838,8 +919,31 @@ export default function OpsAccounts(c: Ctx) {
           {challenge?.iframe_url && (
             <div className="ops-iframe-box">
               <Notice>
-                请在内嵌页面点击「获取登录二维码」并用对应平台手机 App 扫码确认；完成后点击下方「检测新入库账号」。
+                {challenge.platform === "Channels"
+                  ? "请使用「登录链接 / 登录助手」二维码完成视频号注册或过期重登（注意：账号行里的「扫脸验证」仅用于已登录账号的发布核验，登录失效时扫码会报错）。"
+                  : "请扫码上方登录链接二维码，或在内嵌登录助手页面点击「获取登录二维码」并用对应平台手机 App 扫码确认；完成后点击下方「我已完成扫码 · 同步新账号」。"}
               </Notice>
+              <div className="ops-login-qr-row">
+                <img
+                  src={`${challenge.qr_endpoint}?v=${challenge.id}`}
+                  alt="登录链接二维码"
+                  className="ops-qr-img"
+                />
+                <div className="ops-login-qr-meta">
+                  <strong>登录链接二维码（登录助手）</strong>
+                  <p className="muted">
+                    可直接用手机扫码进入登录助手，也可在下方内嵌窗口点击「获取登录二维码」或在新窗口打开。
+                  </p>
+                  <a
+                    className="button-link"
+                    href={challenge.iframe_url}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    新窗口打开登录助手 ↗
+                  </a>
+                </div>
+              </div>
               <iframe
                 title="平台登录助手"
                 src={challenge.iframe_url}
@@ -854,9 +958,10 @@ export default function OpsAccounts(c: Ctx) {
                       await post(`/ops/auth-challenges/${challenge.id}/complete`, {});
                       const res = await post("/ops/accounts/sync", {
                         node_id: challenge.node_id,
-                        source: "web_iframe",
+                        ...(reloginAccount ? {} : { source: "web_iframe" }),
                       });
                       setAccounts(res.accounts || []);
+                      setReloginAccount(null);
                       setLoginModal(false);
                       load();
                     }, "已同步最新入库账号")
@@ -869,6 +974,7 @@ export default function OpsAccounts(c: Ctx) {
                     c.run(async () => {
                       await post(`/ops/auth-challenges/${challenge.id}/cancel`, {});
                       setChallenge(null);
+                      setReloginAccount(null);
                       setLoginModal(false);
                     }, "已取消待办并回收上号链接")
                   }

@@ -500,7 +500,7 @@ class VcatAgentRunner:
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
-        if self._mcp_session_id:
+        if self._mcp_session_id and payload.get("method") != "initialize":
             headers["Mcp-Session-Id"] = self._mcp_session_id
         if self._mcp_client is not None:
             resp = self._mcp_client.post(self.mcp_url, headers=headers, json=payload)
@@ -517,6 +517,7 @@ class VcatAgentRunner:
 
     def probe_local_mcp(self) -> tuple[bool, dict[str, Any]]:
         try:
+            self._mcp_session_id = None
             self._req_id += 1
             init = self._mcp_post(
                 {
@@ -538,6 +539,7 @@ class VcatAgentRunner:
             info = (init.get("result") or {}).get("serverInfo") or {}
             return True, {"tool_count": len(tools), "server_version": info.get("version", "3.1.0")}
         except Exception:
+            self._mcp_session_id = None
             self.last_mcp_ready = False
             return False, {}
 
@@ -820,7 +822,7 @@ def persist_agent_env(state_dir: Path, server_url: str, *, sync_user_env: bool =
     is_win = platform.system().lower().startswith("win")
     default_bin = state_dir / ("start-agent.cmd" if is_win else "start-agent.sh")
     agent_bin = str(default_bin.resolve() if default_bin.exists() else Path(__file__).resolve())
-    python_bin = str(Path(sys.executable).resolve())
+    python_bin = os.path.abspath(sys.executable)
     clean_server = server_url.strip().rstrip("/")
 
     updates = {

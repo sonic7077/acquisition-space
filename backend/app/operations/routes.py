@@ -39,6 +39,11 @@ class BindAccountInput(BaseModel):
 class LoginLinkInput(BaseModel):
     platform: str = Field(min_length=1, max_length=32)
     node_id: str | None = None
+    sub_type: int | None = Field(default=None, ge=1, le=2)
+
+
+class AccountLoginLinkInput(BaseModel):
+    sub_type: int | None = Field(default=None, ge=1, le=2)
 
 
 class DispatchScheduleInput(BaseModel):
@@ -344,9 +349,26 @@ def register_operations(app, authenticated_user):
     def create_verify_link(account_id: str, data: dict | None = None, actor=Depends(actor_dep)):
         return service.create_verify_link_challenge(actor, account_id, target_id=(data or {}).get("target_id"))
 
+    @app.post("/api/ops/accounts/{account_id}/login-link")
+    def create_account_login_link(
+        account_id: str,
+        data: AccountLoginLinkInput | None = None,
+        actor=Depends(actor_dep),
+    ):
+        return service.create_account_login_link_challenge(
+            actor,
+            account_id,
+            sub_type=data.sub_type if data else None,
+        )
+
     @app.post("/api/ops/login-links")
     def create_login_link(data: LoginLinkInput, actor=Depends(actor_dep)):
-        return service.create_login_link_challenge(actor, data.platform, node_id=data.node_id)
+        return service.create_login_link_challenge(
+            actor,
+            data.platform,
+            node_id=data.node_id,
+            sub_type=data.sub_type,
+        )
 
     @app.get("/api/ops/auth-challenges")
     def list_challenges(actor=Depends(actor_dep)):
