@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
-from .db import User, Record
+from .db import User, Record, live_record
 
 ROLES = ('admin', 'leader', 'member')
 
@@ -40,7 +40,7 @@ def approver(user):
 
 
 def active_ip(row):
-    return row is not None and row.kind == 'ips' and not row.payload.get('archived_at')
+    return live_record(row, 'ips') and not row.payload.get('archived_at')
 
 
 def can_ip(db, user, ip_id):
@@ -59,25 +59,40 @@ def require_ip(db, user, ip_id):
         raise HTTPException(403, '没有此IP的访问权限')
 
 
-def can_record(db, user, row):
-    """Shared knowledge is readable across teams; import previews stay private."""
-    if row.ip_id:
-        return can_ip(db, user, row.ip_id)
-    if row.kind == 'knowledge':
+def sharing_key(leader_id):
+    return 'data-sharing-' + leader_id
+
+
+def can_access_owner(db, user, owner_id, *, write=False):
+    if user.role == 'admin' or owner_id == user.id:
         return True
+    if not owner_id or not user.team_id:
+        return False
+    owner = db.get(User, owner_id)
+    if not owner or owner.team_id != user.team_id:
+        return False
+    if user.role == 'leader':
+        return owner.role == 'member'
+    if write or user.role != 'member' or owner.role != 'leader' or not owner.active:
+        return False
+    grant = db.get(Record, sharing_key(owner_id))
+    return bool(grant and grant.payload.get('team_id') == user.team_id
+                and user.id in grant.payload.get('member_ids', []))
+
+
+def can_record(db, user, row, *, write=False):
+    if row.payload.get('deleted_at'):
+        return False
     if row.kind == 'import_batch':
         return user.role == 'admin' or row.owner_id == user.id
-    if row.kind not in ('materials', 'authors', 'leads', 'collection_runs'):
+    if row.ip_id and not can_ip(db, user, row.ip_id):
         return False
-    if user.role == 'admin' or row.owner_id == user.id:
-        return True
-    owner = db.get(User, row.owner_id) if row.owner_id else None
-    return bool(user.role == 'leader' and user.team_id and owner and owner.team_id == user.team_id)
+    return can_access_owner(db, user, row.owner_id, write=write)
 
 
-def require_record(db, user, row):
-    if not can_record(db, user, row):
-        raise HTTPException(403, '没有此记录的访问权限')
+def require_record(db, user, row, *, write=False):
+    if not can_record(db, user, row, write=write):
+        raise HTTPException(403, '没有此记录的操作权限' if write else '没有此记录的访问权限')
 
 
 class SecretStore:

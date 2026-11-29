@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import {
   LayoutDashboard,
   Lightbulb,
@@ -33,6 +33,7 @@ import ExecutorNodesPanel, {
 } from "./components/ExecutorNodesPanel";
 import AgentDeployModal from "./components/AgentDeployModal";
 import Login from "./pages/Login";
+import { canUseFeature } from "./context";
 import Dashboard from "./pages/Dashboard";
 import Knowledge from "./pages/Knowledge";
 import Writers from "./pages/Writers";
@@ -122,6 +123,9 @@ export default function App() {
     [execInfo, setExecInfo] = useState<Row | null>(null),
     [execOpen, setExecOpen] = useState(false),
     [deployOpen, setDeployOpen] = useState(false);
+  const can = (feature: string) => canUseFeature(me, feature);
+  const canManageAccounts = can("ops-accounts");
+  const sessionId = me?.id;
   const refresh = () => setVersion((v) => v + 1);
   const notify = (s: string) => {
     setToast(s);
@@ -146,13 +150,40 @@ export default function App() {
       .finally(() => setReady(true));
   }, []);
   useEffect(() => {
-    if (me)
-      api("/ips")
-        .then(setIps)
-        .catch((e) => setError(getError(e)));
+    if (!sessionId) return;
+    let active = true;
+    const refreshPermissions = () => {
+      if (document.visibilityState !== "visible") return;
+      api<Row>("/auth/me").then(user => {
+        if (!active) return;
+        setMe(current => current && current.id === user.id &&
+          current.role === user.role && current.data_revision === user.data_revision &&
+          JSON.stringify(current.features) === JSON.stringify(user.features) ? current : user);
+      }).catch(() => {});
+    };
+    refreshPermissions();
+    const timer = window.setInterval(refreshPermissions, 15000);
+    document.addEventListener("visibilitychange", refreshPermissions);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshPermissions);
+    };
+  }, [sessionId, version]);
+  useEffect(() => {
+    if (!me) return;
+    let active = true;
+    api<Row[]>("/ips").then(items => {
+      if (!active) return;
+      setIps(items);
+      setIp(selected => items.some(item => item.id === selected) ? selected : "");
+    }).catch(error => {
+      if (active) setError(getError(error));
+    });
+    return () => { active = false; };
   }, [me, version]);
   useEffect(() => {
-    if (!me) {
+    if (!canManageAccounts) {
       setExecInfo(null);
       setExecOpen(false);
       return;
@@ -167,7 +198,7 @@ export default function App() {
       }
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [me, version]);
+  }, [canManageAccounts, version]);
   useEffect(() => {
     const cb = () => {
       if (location.hash === "#needs") history.replaceState(null, "", "#leads");
@@ -198,14 +229,17 @@ export default function App() {
     return (
       <Login
         onLogin={(u) => {
+          if (!location.hash && !canUseFeature(u, "dashboard")) {
+            const first = ALL.find(([id]) => canUseFeature(u, id as string));
+            if (first) location.hash = first[0] as string;
+          }
           setMe(u);
         }}
       />
     );
-  const title = (ALL.find((r) => r[0] === page)?.[1] as string) || "工作台";
+  const title = page === "users" && me.role === "leader" ? "数据分享" : (ALL.find((r) => r[0] === page)?.[1] as string) || "工作台";
   const group = GROUPS.find((g) => g.items.some((i) => i[0] === page))?.name;
-  const ctx = { me, ips, ip, version, run, go, notify };
-  const noAdmin = ["settings", "users"].includes(page) && me.role !== "admin";
+  const ctx = { me, ips, ip, version, run, go, notify, can };
   return (
     <div className={"shell " + (collapsed ? "collapsed" : "")}>
       <aside>
@@ -219,25 +253,21 @@ export default function App() {
           团队工作空间 <span>LOCAL</span>
         </div>
         <nav>
-          {GROUPS.map((g) => (
+          {GROUPS.filter(g => g.items.some(([id]) => can(id as string))).map((g) => (
             <div className="nav-group" key={g.name}>
               {g.name && <div className="nav-label">{g.name}</div>}
               {g.items
-                .filter(
-                  (i) =>
-                    !["users", "settings"].includes(i[0] as string) ||
-                    me.role === "admin",
-                )
+                .filter(([id]) => can(id as string))
                 .map(([id, label, Icon]) => (
                   <button
                     className={page === id ? "active" : ""}
                     key={id as string}
-                    aria-label={label as string}
-                    title={label as string}
+                    aria-label={id === "users" && me.role === "leader" ? "数据分享" : label as string}
+                    title={id === "users" && me.role === "leader" ? "数据分享" : label as string}
                     onClick={() => go(id as string)}
                   >
                     <Icon size={18} />
-                    <span>{label as string}</span>
+                    <span>{id === "users" && me.role === "leader" ? "数据分享" : label as string}</span>
                     {page === id && <ChevronRight size={14} />}
                   </button>
                 ))}
@@ -264,7 +294,7 @@ export default function App() {
             <strong>{title}</strong>
           </div>
           <div className="header-right">
-            {(() => {
+            {canManageAccounts && (() => {
               const execNodes: Row[] = execInfo?.nodes || [];
               const onlineCount = execNodes.filter((n) => n.status === "online").length;
               const runningCount = execNodes.reduce(
@@ -513,11 +543,12 @@ export default function App() {
               <button onClick={() => setError("")}>关闭</button>
             </div>
           )}
-          {noAdmin ? (
+          <Fragment key={me.id + ":" + (me.data_revision || "")}>
+          {!can(page) ? (
             <Card>
               <Empty
-                title="仅管理员可访问"
-                body="此页面管理系统配置和用户权限。"
+                title={page === "settings" || page === "users" ? "仅管理员可访问" : "当前角色未获授权"}
+                body="请从导航选择已授权的功能。"
               />
             </Card>
           ) : page === "dashboard" ? (
@@ -565,12 +596,13 @@ export default function App() {
           ) : (
             <Dashboard {...ctx} />
           )}
+          </Fragment>
           <footer>
             获客空间 · 让知识持续转化为内容价值 <span>本地工作空间 / v0.1</span>
           </footer>
         </main>
       </div>
-      {deployOpen && (
+      {canManageAccounts && deployOpen && (
         <AgentDeployModal
           ctx={ctx}
           onClose={() => setDeployOpen(false)}

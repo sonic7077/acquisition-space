@@ -54,9 +54,15 @@ def search(request, platform, keyword, opts, page, state):
     if publish_time == 'platform_default':
         publish_time = DEFAULT_PUBLISH_TIMES[platform]
     if platform=='douyin':
+        if page > 1 and not state.get('search_id'):
+            raise IntegrationError('抖音未返回翻页所需的搜索 ID，已保留已采集数据')
         data=request(tikhub.SEARCH,body={'keyword':keyword,'cursor':state.get('cursor',0),'search_id':state.get('search_id',''),'backtrace':state.get('backtrace',''),'sort_type':opts['sort_type'],'publish_time':publish_time,'filter_duration':'0','content_type':'1'})
         items=[x['aweme_info'] for x in listing(data,'data') if isinstance(x.get('aweme_info'),dict) and x['aweme_info'].get('aweme_id')]
-        nxt={'cursor':data.get('cursor'),'search_id':data.get('search_id') or (data.get('log_pb') or {}).get('search_id') or state.get('search_id',''),'backtrace':data.get('backtrace') or state.get('backtrace','')}
+        log = data.get('log_pb')
+        log = log if isinstance(log, dict) else {}
+        search_id = data.get('search_id') or log.get('search_id') or log.get('impr_id') or state.get('search_id', '')
+        nxt = {'cursor': data.get('cursor'), 'search_id': search_id,
+               'backtrace': data.get('backtrace') or state.get('backtrace', '')}
         return items,bool(data.get('has_more')),nxt
     if platform=='xiaohongshu':
         data=request(XHS_SEARCH,keyword=keyword,page=page,sort_type={'0':'general','1':'popularity_descending','2':'time_descending'}[opts['sort_type']],time_filter={'0':'不限','1':'一天内','7':'一周内','180':'半年内'}[publish_time],note_type='不限',**{k:v for k,v in state.items() if k in ('search_id','search_session_id')})

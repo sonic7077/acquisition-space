@@ -1,3 +1,4 @@
+import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useState } from "react";
 import { RefreshCw, QrCode, CheckCircle2, XCircle } from "lucide-react";
 import { api, post, type Row } from "../../api";
@@ -11,6 +12,7 @@ export default function OpsChallenges(c: Ctx) {
 
   const load = () => {
     api<Row[]>("/ops/auth-challenges").then(setChallenges).catch(() => {});
+    if (!c.can("ops-tasks")) { setOfflineTasks([]); return; }
     api<Row[]>("/ops/publish-tasks")
       .then((rows) => setOfflineTasks(rows.filter((r) => r.state === "WAITING_CLIENT_ONLINE")))
       .catch(() => {});
@@ -18,8 +20,10 @@ export default function OpsChallenges(c: Ctx) {
 
   useEffect(() => {
     load();
-  }, [c.version]);
+  }, [c.version, c.can("ops-tasks")]);
 
+  const offlinePage = usePagination(offlineTasks);
+  const challengePage = usePagination(challenges);
   return (
     <>
       <Notice>
@@ -40,7 +44,7 @@ export default function OpsChallenges(c: Ctx) {
                 </tr>
               </thead>
               <tbody>
-                {offlineTasks.map((t) => (
+                {offlinePage.items.map((t) => (
                   <tr key={t.id}>
                     <td>{t.title || t.draft_id}</td>
                     <td>
@@ -68,6 +72,7 @@ export default function OpsChallenges(c: Ctx) {
               </tbody>
             </table>
           </div>
+          <Pagination label="待处理任务" state={offlinePage} />
         </Card>
       )}
 
@@ -93,7 +98,7 @@ export default function OpsChallenges(c: Ctx) {
                 </tr>
               </thead>
               <tbody>
-                {challenges.map((ch) => (
+                {challengePage.items.map((ch) => (
                   <tr key={ch.id}>
                     <td>{ch.challenge_type === "channels_face_verify" ? "视频号云端扫脸" : "Web 内嵌上号"}</td>
                     <td>{ch.platform_name}</td>
@@ -147,6 +152,7 @@ export default function OpsChallenges(c: Ctx) {
         ) : (
           <Empty title="暂无待处理的授权挑战" body="当触发视频号扫脸验证或新增上号时，会在这里展示对应二维码。" />
         )}
+        <Pagination label="授权挑战" state={challengePage} />
       </Card>
 
       {qrItem && (

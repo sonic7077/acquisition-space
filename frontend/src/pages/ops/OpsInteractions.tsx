@@ -1,3 +1,4 @@
+import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useState, type FormEvent } from "react";
 import { RefreshCw, MessageSquare, ThumbsUp, Pin, Sparkles } from "lucide-react";
 import { api, post, type Row } from "../../api";
@@ -66,6 +67,9 @@ export default function OpsInteractions(c: Ctx) {
     }, "私信已发送");
   }
 
+  const commentPage = usePagination(comments, c.ip);
+  const sessionPage = usePagination(sessions, c.ip);
+  const messagePage = usePagination(messages, msgTarget?.sessionId);
   return (
     <>
       <Notice>
@@ -102,7 +106,7 @@ export default function OpsInteractions(c: Ctx) {
                 </tr>
               </thead>
               <tbody>
-                {comments.map((cm, idx) => (
+                {commentPage.items.map((cm, idx) => (
                   <tr key={cm.commentId || idx}>
                     <td>{cm.content || "—"}</td>
                     <td>{cm.nickname || cm.userName || "—"}</td>
@@ -172,6 +176,7 @@ export default function OpsInteractions(c: Ctx) {
         ) : (
           <Empty title="暂无作品评论" body="当前授权账号在最近周期内暂无已同步的评论记录。" />
         )}
+        <Pagination label="运营评论" state={commentPage} />
       </Card>
 
       <Card title={`私信会话 · ${sessions.length}`}>
@@ -188,7 +193,7 @@ export default function OpsInteractions(c: Ctx) {
                 </tr>
               </thead>
               <tbody>
-                {sessions.map((s, idx) => (
+                {sessionPage.items.map((s, idx) => (
                   <tr key={s.sessionId || idx}>
                     <td>{s.peerNickname || s.nickname || "—"}</td>
                     <td>{s.lastMessage || "—"}</td>
@@ -221,6 +226,7 @@ export default function OpsInteractions(c: Ctx) {
         ) : (
           <Empty title="暂无私信会话" body="当前授权账号暂无私信会话记录。" />
         )}
+        <Pagination label="私信会话" state={sessionPage} />
       </Card>
 
       {replyTarget && (
@@ -247,8 +253,8 @@ export default function OpsInteractions(c: Ctx) {
         <Modal title={`私信对话 · ${msgTarget.peerNickname || msgTarget.nickname}`} onClose={() => setMsgTarget(null)}>
           <div className="schema-preview">
             {messages.length ? (
-              messages.map((m, idx) => (
-                <p key={m.id || idx}>
+              messagePage.items.map((m, idx) => (
+                <p key={m.id || messagePage.offset + idx}>
                   <strong>{m.senderName || m.direction || "消息"}：</strong>
                   {m.text || m.content || "—"}
                 </p>
@@ -257,6 +263,7 @@ export default function OpsInteractions(c: Ctx) {
               <p className="muted">暂无消息记录</p>
             )}
           </div>
+          <Pagination label="会话消息" state={messagePage} compact />
           <form onSubmit={submitSessionMessage}>
             <Field label="发送私信回复">
               <textarea

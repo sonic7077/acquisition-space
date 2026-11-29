@@ -1,3 +1,5 @@
+import { Pagination, usePagination, PaginatedList } from "../components/Pagination";
+import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useState, useRef, useEffect } from "react";
 import { Search, Upload, FolderOpen } from "lucide-react";
 import { api, post, patch, type Row } from "../api";
@@ -46,6 +48,7 @@ export default function Knowledge(c: Ctx) {
       (selected === "all" || selected === "unclassified" && !r.category_id || selectedPath && (r.category_path === selectedPath || r.category_path?.startsWith(selectedPath+"/"))) &&
       (r.title + r.path + (r.category_path||"")).includes(q),
   );
+  const knowledgePage = usePagination(shown, JSON.stringify([selected, status, q]));
   return (
     <>
       <div className="mini-stats">
@@ -168,7 +171,7 @@ export default function Knowledge(c: Ctx) {
                 </tr>
               </thead>
               <tbody>
-                {shown.map((r) => (
+                {knowledgePage.items.map((r) => (
                   <tr key={r.id}>
                     <td>
                       <strong className="table-title">{r.title}</strong>
@@ -181,21 +184,25 @@ export default function Knowledge(c: Ctx) {
                     <td>{r.characters}</td>
                     <td>{r.valid_until || "长期（需定期复核）"}</td>
                     <td>
-                      <button
-                        className="text-button"
-                        onClick={() =>
-                          c.run(async () => {
-                            const d = await api("/knowledge/" + r.id);
-                            setDoc({
-                              ...d,
-                              _savedText: d.text,
-                              _savedValid: d.valid_until || null,
-                            });
-                          })
-                        }
-                      >
-                        查看内容
-                      </button>
+                      <div className="button-row">
+                        <button
+                          className="text-button"
+                          onClick={() =>
+                            c.run(async () => {
+                              const d = await api("/knowledge/" + r.id);
+                              setDoc({
+                                ...d,
+                                _savedText: d.text,
+                                _savedValid: d.valid_until || null,
+                              });
+                            })
+                          }
+                        >
+                          查看内容
+                        </button>
+                        {c.me.role !== "member" && <DeleteRecordButton run={c.run} url={`/knowledge/${r.id}`}
+                          label="知识" name={r.title} textButton description="引用此知识的稿件需要重新核验。" />}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -208,6 +215,7 @@ export default function Knowledge(c: Ctx) {
             body="上传你的现有知识库，预览后确认；或切换筛选条件。"
           />
         )}
+        <Pagination label="知识资产" state={knowledgePage} />
       </Card>
       </div></div>
       {batch && (
@@ -223,15 +231,17 @@ export default function Knowledge(c: Ctx) {
               {batch.ignored.map((f: Row) => f.path).join("、")}
             </Notice>
           )}
-          <div className="preview-list">
-            {batch.items.map((r: Row, i: number) => (
-              <div key={i}>
+          <PaginatedList<Row> items={batch.items} label="知识导入预览" compact>
+            {(items, offset) => <div className="preview-list">
+            {items.map((r, i) => (
+              <div key={offset + i}>
                 <strong>{r.path}</strong>
                 <Badge value={r.duplicate ? "已存在，将跳过" : r.status} />
                 <p>{r.preview}</p>
               </div>
             ))}
-          </div>
+            </div>}
+          </PaginatedList>
           <div className="modal-actions">
             <button onClick={() => setBatch(null)}>取消</button>
             <button

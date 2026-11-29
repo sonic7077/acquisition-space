@@ -17,32 +17,33 @@ def env(tmp_path):
     return app, admin, member, ip
 
 
-def verified_draft(admin, ip):
-    return admin.post('/api/drafts', json={'ip_id': ip['id'], 'title': '保险说明', 'body': '这是经过人工核实的服务说明。', 'fact_status': 'verified'}).json()
+def verified_draft(admin, ip, owner=None):
+    draft = (owner or admin).post('/api/drafts', json={'ip_id': ip['id'], 'title': '保险说明', 'body': '这是经过人工核实的服务说明。'}).json()
+    return admin.patch('/api/drafts/'+draft['id'], json={'version': draft['version'], 'fact_status': 'verified'}).json()
 
 
 def test_editing_verified_facts_requires_new_verification(env):
     _, admin, member, ip = env
-    d = verified_draft(admin, ip)
-    result = member.patch('/api/drafts/'+d['id'], json={'version': 1, 'body': '替换了具体服务范围及承诺内容。'})
+    d = verified_draft(admin, ip, member)
+    result = member.patch('/api/drafts/'+d['id'], json={'version': d['version'], 'body': '替换了具体服务范围及承诺内容。'})
     assert result.status_code == 200
     assert result.json()['fact_status'] == 'pending'
-    assert admin.post('/api/drafts/'+d['id']+'/approve', json={'version': 2}).status_code == 409
-    confirmed = admin.patch('/api/drafts/'+d['id'], json={'version': 2, 'body': '重新核实的服务内容。', 'fact_status': 'verified'})
+    assert admin.post('/api/drafts/'+d['id']+'/approve', json={'version': d['version'] + 1}).status_code == 409
+    confirmed = admin.patch('/api/drafts/'+d['id'], json={'version': d['version'] + 1, 'body': '重新核实的服务内容。', 'fact_status': 'verified'})
     assert confirmed.status_code == 200 and confirmed.json()['fact_status'] == 'verified'
 
 
 def test_edit_invalidates_staged_schedule_but_preserves_cancelled(env):
     _, admin, member, ip = env
-    d = verified_draft(admin, ip)
-    assert admin.post('/api/drafts/'+d['id']+'/approve', json={'version': 1}).status_code == 200
+    d = verified_draft(admin, ip, member)
+    assert admin.post('/api/drafts/'+d['id']+'/approve', json={'version': d['version']}).status_code == 200
     assert member.post('/api/assets', data={'draft_id': d['id']}, files={'file': ('audit.mp4', b'\0\0\0\x18ftypmp42'+b'0'*32, 'video/mp4')}).status_code == 200
     rows = []
     for account in ('准备发布', '已取消'):
         s = member.post('/api/schedules', json={'draft_id': d['id'], 'platform': '抖音', 'account': account, 'planned_at': '2026-12-01T10:00:00+08:00'}).json()
         member.patch('/api/schedules/'+s['id'], json={'status': 'staged' if account=='准备发布' else 'cancelled'})
         rows.append(s)
-    member.patch('/api/drafts/'+d['id'], json={'version': 1, 'body': '改过之后需要重新审稿。'})
+    member.patch('/api/drafts/'+d['id'], json={'version': d['version'], 'body': '改过之后需要重新审稿。'})
     got = {r['id']: r for r in member.get('/api/schedules').json()}
     assert got[rows[0]['id']]['status'] == 'needs_review'
     assert got[rows[1]['id']]['status'] == 'cancelled'
@@ -79,7 +80,7 @@ def test_failed_model_raw_output_is_private_to_submitter_and_admin(env):
     assert admin.get('/api/jobs').json()[0]['raw_output']=='提交者私有研究评论原文'
     r=member.get('/api/jobs')
     assert r.status_code==200 and '私有' not in r.text
-    assert r.json()[0]['status']=='failed'
+    assert r.json()==[]
 
 
 def test_knowledge_change_preserves_cancelled_and_unknown_schedule(env):
@@ -104,10 +105,11 @@ def test_repeated_publish_evidence_update_preserves_first_publish_time(env):
     from backend.app.db import Record
     app,admin,member,ip=env
     d=verified_draft(admin,ip)
-    admin.post('/api/drafts/'+d['id']+'/approve',json={'version':1})
+    admin.post('/api/drafts/'+d['id']+'/approve',json={'version':d['version']})
+    owner=member.get('/api/auth/me').json()['id']
     first='2026-11-20T10:00:00+00:00'
     with app.state.Session() as db:
-        db.add(Record(id='published-audit',kind='schedules',ip_id=ip['id'],payload={'draft_id':d['id'],'version':1,'status':'published','published_at':first,'evidence':'https://example.org/first'}));db.commit()
+        db.add(Record(id='published-audit',kind='schedules',ip_id=ip['id'],owner_id=owner,payload={'draft_id':d['id'],'version':d['version'],'status':'published','published_at':first,'evidence':'https://example.org/first'}));db.commit()
     result=member.patch('/api/schedules/published-audit',json={'evidence':'https://example.org/confirmed'})
     assert result.status_code==200
     assert result.json()['published_at']==first
@@ -117,7 +119,7 @@ def test_returning_draft_invalidates_waiting_schedules(env):
     from backend.app.db import Record
     app,admin,_,ip=env
     d=verified_draft(admin,ip)
-    admin.post('/api/drafts/'+d['id']+'/approve',json={'version':1})
+    admin.post('/api/drafts/'+d['id']+'/approve',json={'version':d['version']})
     with app.state.Session() as db:
         db.add(Record(id='return-schedule',kind='schedules',ip_id=ip['id'],payload={'draft_id':d['id'],'status':'staged'}));db.commit()
     assert admin.post('/api/drafts/'+d['id']+'/return',json={'reason':'需要核对条款'}).status_code==200

@@ -112,8 +112,8 @@ export default function Leads(c: Ctx) {
         onTopic={row => { setTarget(row.ip_id || c.ip); setTopicLead(row); }}
       />
     </Card>
-    {editing && <Modal title={editing.id ? "编辑线索" : "新增线索"} onClose={() => setEditing(null)}>
-      <form onSubmit={saveLead}>
+    {editing && <Modal title={editing.read_only ? "查看共享线索" : editing.id ? "编辑线索" : "新增线索"} onClose={() => setEditing(null)}>
+      <form onSubmit={saveLead}><fieldset className="record-fields" disabled={editing.read_only}>
         <Field label="目标IP">
           {editing.id ? <input readOnly value={c.ips.find(ip => ip.id === editing.ip_id)?.name || "未归属IP"} />
             : <IpSelect ips={c.ips} value={target} onChange={setTarget} />}
@@ -146,7 +146,7 @@ export default function Leads(c: Ctx) {
           <Field label="负责人"><input name="owner" defaultValue={editing.owner} /></Field>
           <Field label="下次跟进"><input name="next_followup" type="date" defaultValue={editing.next_followup} /></Field>
         </div>
-        <button className="primary" disabled={saving}>保存线索</button>
+        {!editing.read_only && <button className="primary" disabled={saving}>保存线索</button>}</fieldset>
       </form>
     </Modal>}
     {topicLead && <Modal title="从线索转为选题" onClose={() => setTopicLead(null)}>

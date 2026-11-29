@@ -49,15 +49,6 @@ const CONFIG: Record<
       ["api_key", "API Key", "password"],
     ],
   },
-  wechat: {
-    name: "微信生态",
-    desc: "登记公众号与企微连接；当前采用手工发表凭证。",
-    fields: [
-      ["app_id", "公众号 App ID"],
-      ["app_secret", "App Secret", "password"],
-      ["webhook", "企微 Webhook", "password"],
-    ],
-  },
   executor: {
     name: "发布执行器",
     desc: "保留本地直连作为兜底模式，并统一管理多台远端/本机渠道推广器 Agent 节点。",

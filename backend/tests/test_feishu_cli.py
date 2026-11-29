@@ -37,3 +37,19 @@ def test_template_edit_permission_error_is_distinct_from_api_scope(monkeypatch):
     with pytest.raises(IntegrationError) as e:
         feishu_cli.request('POST','/bitable/v1/apps/token/tables/tbl/fields',{'field_name':'获客空间ID','type':1})
     assert '91403' in str(e.value) and '可编辑' in str(e.value) and 'private-token' not in str(e.value)
+
+
+@pytest.mark.parametrize('payload', [
+    {'ok': False, 'error': {'code': '1254060', 'message': 'private-field-value'}},
+    {'ok': True, 'data': {'code': 1254060, 'msg': 'private-field-value'}},
+])
+def test_cli_retains_business_code_without_upstream_text(monkeypatch, payload):
+    from backend.app.integrations import feishu_cli
+
+    monkeypatch.setattr(feishu_cli, 'executable', lambda: '/trusted/lark-cli')
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: subprocess.CompletedProcess(
+        [], 0 if payload['ok'] else 1, json.dumps(payload), ''
+    ))
+    with pytest.raises(IntegrationError, match='1254060') as failure:
+        feishu_cli.request('PUT', '/bitable/v1/apps/token/tables/tbl/records/rec', {'fields': {}})
+    assert 'private-field-value' not in str(failure.value)

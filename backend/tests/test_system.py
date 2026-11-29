@@ -101,9 +101,9 @@ def test_cross_team_scope_in_all_routes(env):
     doc = admin.post('/api/knowledge/confirm', json={'batch_id': upload(admin, ip2['id']).json()['id']}).json()['items'][0]
     for c in users.values():
         assert ip2['id'] not in [x['id'] for x in c.get('/api/ips').json()]
-        assert c.get(f"/api/knowledge/{doc['id']}").status_code == 200
+        assert c.get(f"/api/knowledge/{doc['id']}").status_code == 403
         assert c.post('/api/writing/context', json={'ip_id': ip2['id'], 'topic': 'secret', 'skill': 'original-video-writer'}).status_code == 403
-        assert c.get('/api/dashboard', params={'ip_id': ip['id']}).json()['knowledge'] == 1
+        assert c.get('/api/dashboard', params={'ip_id': ip['id']}).json()['knowledge'] == 0
         assert c.post('/api/records/materials', json={'ip_id': ip2['id'], 'title': 'bad'}).status_code == 403
 
 
@@ -147,12 +147,11 @@ def test_draft_approval_version_and_schedule_evidence(env):
     assert asset.status_code == 200, asset.text
     sched = c.post('/api/schedules', json={'draft_id': did, 'platform': '抖音', 'account': '自有账号', 'planned_at': '2026-11-20T10:00:00+08:00'}).json()
     assert not sched.get('touchpoints')
-    touchpoint = {'channel': '视频号', 'status': 'producing'}
-    assert c.patch(f"/api/schedules/{sched['id']}/touchpoints", json=touchpoint).status_code == 422
-    channels = c.post('/api/schedules', json={'draft_id': did, 'platform': '视频号', 'account': '自有账号', 'planned_at': '2026-11-20T10:00:00+08:00'}).json()
-    assert len(channels['touchpoints']) == 6
-    updated = c.patch(f"/api/schedules/{channels['id']}/touchpoints", json=touchpoint)
-    assert updated.status_code == 200 and updated.json()['touchpoints']['视频号'] == 'producing'
+    for platform in ('视频号', '公众号'):
+        response = c.post('/api/schedules', json={'draft_id': did, 'platform': platform, 'account': '自有账号', 'planned_at': '2026-11-20T10:00:00+08:00'})
+        assert response.status_code == 200, response.text
+        assert response.json()['platform'] == platform
+        assert 'touchpoints' not in response.json()
     assert c.patch(f"/api/schedules/{sched['id']}", json={'status': 'published'}).status_code == 422
     assert c.patch(f"/api/schedules/{sched['id']}", json={'status': 'published', 'evidence': 'https://example.org/post/1'}).status_code == 200
 
@@ -192,8 +191,8 @@ def test_all_eight_skill_templates_available(env):
 
 def test_rules_need_three_independent_drafts_and_human_adoption(env):
     app, admin, users, ip, team = env
-    drafts = [admin.post('/api/drafts', json={'ip_id': ip['id'], 'title': '独立稿', 'body': '原始内容'}).json() for _ in range(3)]
-    rule = admin.post('/api/records/rules', json={'ip_id': ip['id'], 'title': '用客户原话开头', 'body': '开头使用真实客户问题'}).json()
+    drafts = [users['member'].post('/api/drafts', json={'ip_id': ip['id'], 'title': '独立稿', 'body': '原始内容'}).json() for _ in range(3)]
+    rule = users['member'].post('/api/records/rules', json={'ip_id': ip['id'], 'title': '用客户原话开头', 'body': '开头使用真实客户问题'}).json()
     assert admin.post(f"/api/rules/{rule['id']}/adopt", json={'evidence_ids': [drafts[0]['id']]*3}).status_code == 409
     assert users['member'].post(f"/api/rules/{rule['id']}/adopt", json={'evidence_ids': [d['id'] for d in drafts]}).status_code == 403
     r = users['leader'].post(f"/api/rules/{rule['id']}/adopt", json={'evidence_ids': [d['id'] for d in drafts]})
@@ -262,14 +261,27 @@ def test_knowledge_change_invalidates_unpublished_approval(env):
     assert changed['fact_status'] == 'pending'
 
 
-def test_shared_knowledge_can_be_cited_by_another_team_and_revokes_approval(env):
+def test_draft_rejects_malformed_knowledge_ids_before_lookup(env):
+    _, admin, _, ip, _ = env
+    initial = {'ip_id': ip['id'], 'title': '引用格式', 'body': '稿件正文'}
+    draft = admin.post('/api/drafts', json=initial).json()
+    for malformed in ('knowledge-id', None, [1], ['']):
+        create = admin.post('/api/drafts', json={**initial, 'source_ids': malformed})
+        edit = admin.patch(f"/api/drafts/{draft['id']}", json={'version': 1, 'source_ids': malformed})
+        for response in (create, edit):
+            assert response.status_code == 422
+            assert '引用知识' in response.json()['detail']
+    assert admin.get(f"/api/drafts/{draft['id']}").json()['version'] == 1
+
+
+def test_admin_can_cite_team_knowledge_and_changes_revoke_approval(env):
     app, admin, users, ip, team = env
     second_team = admin.post('/api/teams', json={'name': '保险团队'}).json()
     second_ip = admin.post('/api/ips', json={'name': '保险IP', 'team_id': second_team['id']}).json()
-    batch = admin.post('/api/knowledge/preview', data={'category_id':'needs-faq'},
+    batch = users['leader'].post('/api/knowledge/preview', data={'category_id':'needs-faq'},
                        files=[('files', ('报销说明.md', '医保外用药报销需查病种和条款'.encode()))])
     assert batch.status_code == 200, batch.text
-    doc = admin.post('/api/knowledge/confirm', json={'batch_id':batch.json()['id']}).json()['items'][0]
+    doc = users['leader'].post('/api/knowledge/confirm', json={'batch_id':batch.json()['id']}).json()['items'][0]
     assert users['leader'].patch('/api/knowledge/'+doc['id'], json={'status':'verified'}).status_code == 200
     context = admin.post('/api/writing/context', json={
         'ip_id':second_ip['id'], 'skill':'original-video-writer', 'topic':'医保外用药报销',
@@ -402,7 +414,7 @@ def test_oral_review_rules_preserve_configured_limit_and_flag_phrases():
 
 def test_live_review_preview_uses_saved_rules_and_does_not_modify_draft(env):
     app, admin, users, ip, team = env
-    saved = admin.post('/api/drafts', json={
+    saved = users['member'].post('/api/drafts', json={
         'ip_id': ip['id'], 'title': '逐字稿核对', 'body': '甲乙丙丁，戊己庚辛。',
         'reference': '甲乙丙丁戊己庚辛', 'skill': 'viral-rewrite-writer',
     }).json()
@@ -471,9 +483,10 @@ def test_review_does_not_expose_reference_from_another_members_material(env):
     app, admin, users, ip, team = env
     private_reference = '只有有权访问作者才能看到的逐字稿'
     material = admin.post('/api/records/materials', json={'title': '私有素材'}).json()
+    owner = users['member'].get('/api/auth/me').json()['id']
     with app.state.Session.begin() as db:
-        row = Record(kind='drafts', ip_id=ip['id'], payload={
-            'title': '团队稿', 'body': private_reference, 'material_id': material['id'],
+        row = Record(kind='drafts', ip_id=ip['id'], owner_id=owner, payload={
+            'title': '团队稿', 'body': '团队稿件正文', 'material_id': material['id'],
             'reference': private_reference, 'transcript_confirmed': True,
             'fact_status': 'none', 'skill': 'viral-rewrite-writer', 'version': 1,
         })
@@ -505,7 +518,7 @@ def test_settings_reject_invalid_configuration_types(env):
 def test_worker_wont_send_outdated_knowledge(env):
     from backend.app.worker import run_once
     app, admin, users, ip, team = env
-    doc = admin.post('/api/knowledge/confirm', json={'batch_id': upload(admin, ip['id']).json()['id']}).json()['items'][0]
+    doc = users['member'].post('/api/knowledge/confirm', json={'batch_id': upload(users['member'], ip['id']).json()['id']}).json()['items'][0]
     admin.patch('/api/knowledge/'+doc['id'], json={'status': 'verified'})
     admin.put('/api/settings', json={'model': {'base_url': 'http://127.0.0.1:1/v1', 'model': 'test', 'api_key': 'test-key', 'enabled': True}})
     r = users['member'].post('/api/writing/generate', json={'ip_id': ip['id'], 'topic': 'weekly consulting', 'skill': 'original-video-writer'})
@@ -603,3 +616,150 @@ def test_existing_admin_password_is_not_reset_on_restart(tmp_path):
     assert client.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'}).status_code == 401
     assert client.post('/api/auth/login', json={'username': 'admin', 'password': 'Changed-123456!'}).status_code == 200
     assert len(client.get('/api/users').json()) == 1
+
+
+def test_remove_content_in_dependency_order(env):
+    from backend.app.db import PlatformAccount, PublishAttempt, PublishTarget, Record
+
+    app, admin, users, ip, _ = env
+    draft = admin.post('/api/drafts', json={'ip_id': ip['id'], 'title': '待删除稿件', 'body': '独立口播正文。'}).json()
+    draft_url = f"/api/drafts/{draft['id']}"
+    assert admin.post(draft_url + '/approve', json={'version': 1}).status_code == 200
+    asset = admin.post('/api/assets', data={'draft_id': draft['id']}, files={
+        'file': ('sample.mp4', b'\x00\x00\x00\x18ftypmp42' + b'0' * 32, 'video/mp4'),
+    }).json()
+    asset_url = f"/api/assets/{asset['id']}"
+    schedule = admin.post('/api/schedules', json={
+        'draft_id': draft['id'], 'platform': '抖音', 'account': '测试账号', 'planned_at': '2026-11-30T10:00:00+08:00',
+    }).json()
+    schedule_url = f"/api/schedules/{schedule['id']}"
+    assert users['member'].delete(schedule_url).status_code == 403
+    assert admin.delete(asset_url).status_code == 409
+    assert admin.delete(draft_url).status_code == 409
+    assert admin.delete(f"/api/ips/{ip['id']}").status_code == 409
+    with app.state.Session.begin() as db:
+        db.add(PlatformAccount(id='account', node_id='node', vendor_uid='test-account', platform='Douyin'))
+        db.add(PublishTarget(
+            id='publish-target', schedule_id=schedule['id'], ip_id=ip['id'], draft_id=draft['id'],
+            draft_version=1, account_id='account', platform='Douyin', snapshot_hash='test-hash',
+            planned_at_utc='2026-11-30T02:00:00+00:00',
+        ))
+        db.add(PublishAttempt(
+            id='publish-attempt', target_id='publish-target', idempotency_key='publish-key', state='QUEUED',
+        ))
+    assert admin.delete(schedule_url).status_code == 409
+    with app.state.Session.begin() as db:
+        db.get(PublishAttempt, 'publish-attempt').state = 'UNKNOWN'
+    assert admin.delete(schedule_url).status_code == 409
+    with app.state.Session.begin() as db:
+        db.get(PublishAttempt, 'publish-attempt').state = 'CANCELLED'
+    assert users['leader'].delete(schedule_url).status_code == 403
+    assert admin.delete(schedule_url).status_code == 200
+    assert admin.get('/api/schedules').json() == []
+    assert admin.post(f"/api/ops/schedules/{schedule['id']}/dispatch", json={'account_id': 'account'}).status_code == 404
+    assert admin.post('/api/ops/publish-tasks/publish-attempt/republish', json={}).status_code == 409
+    history = admin.get('/api/ops/publish-tasks').json()
+    assert history[0]['removal_reason'] == '发布排期已删除'
+    with app.state.Session() as db:
+        assert db.get(Record, schedule['id']).payload['deleted_at']
+        assert db.get(PublishAttempt, 'publish-attempt').state == 'CANCELLED'
+    assert admin.delete(asset_url).status_code == 200
+    assert admin.get(asset_url + '/download').status_code == 404
+    assert admin.get('/api/assets').json() == []
+    assert admin.delete(draft_url).status_code == 200
+    assert admin.get(draft_url).status_code == 404
+    assert admin.get('/api/drafts').json() == []
+    assert users['leader'].delete(f"/api/ips/{ip['id']}").status_code == 403
+    assert admin.delete(f"/api/ips/{ip['id']}").status_code == 200
+    assert admin.get('/api/ips').json() == []
+
+
+def test_delete_knowledge_invalidates_approval_and_allows_reimport(env):
+    _, admin, users, ip, _ = env
+    batch = upload(admin, ip['id']).json()
+    doc = admin.post('/api/knowledge/confirm', json={'batch_id': batch['id']}).json()['items'][0]
+    doc_url = f"/api/knowledge/{doc['id']}"
+    assert admin.patch(doc_url, json={'status': 'verified'}).status_code == 200
+    draft = admin.post('/api/drafts', json={
+        'ip_id': ip['id'], 'title': '引用稿件', 'body': '事实已人工确认。', 'fact_status': 'verified', 'source_ids': [doc['id']],
+    }).json()
+    draft_url = f"/api/drafts/{draft['id']}"
+    assert admin.post(draft_url + '/approve', json={'version': 1}).status_code == 200
+    assert users['member'].delete(doc_url).status_code == 403
+    assert admin.delete(doc_url).status_code == 200
+    assert admin.get(doc_url).status_code == 404
+    assert admin.get(draft_url).json()['approved_version'] is None
+    assert admin.get('/api/knowledge').json() == []
+    assert admin.post('/api/knowledge/confirm', json={'batch_id': batch['id']}).json()['items'] == []
+    second = upload(admin, ip['id']).json()
+    assert second['items'][0]['duplicate'] is False
+    imported = admin.post('/api/knowledge/confirm', json={'batch_id': second['id']}).json()['items'][0]
+    assert imported['id'] != doc['id']
+
+
+def test_auxiliary_ip_skill_can_be_generated_and_removed(env, monkeypatch):
+    import httpx
+    from backend.app import worker
+
+    class ModelClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def post(self, url, **kwargs):
+            return httpx.Response(200, json={
+                'choices': [{'message': {'content': '辅助报告：建议进一步核对客户的保障预算。'}}],
+            }, request=httpx.Request('POST', url))
+
+    app, admin, users, ip, _ = env
+    monkeypatch.setattr(worker.httpx, 'Client', ModelClient)
+    assert admin.put('/api/settings', json={
+        'model': {'base_url': 'https://example.org/v1', 'model': 'test', 'api_key': 'test', 'enabled': True},
+    }).status_code == 200
+    work = admin.post('/api/records/materials', json={
+        'ip_id': ip['id'], 'title': '保障预算', 'body': '先比较预算和现有保障。',
+    }).json()
+    write_url = f"/api/materials/{work['id']}/writing"
+    references = admin.get('/api/writers/reference').json()['templates']
+    assert len(references) == 8
+    for template in references:
+        if template['kind'] != 'assistant':
+            continue
+        skill = template['id']
+        example = admin.post('/api/writers/examples', json={'industry': '保险', 'skill': skill})
+        assert example.status_code == 200, example.text
+        result = admin.post('/api/writers/generate', json={
+            'name': template['name'], 'industry': '保险', 'ip_id': ip['id'], 'skill': skill,
+            'answers': example.json()['answers'],
+        })
+        assert result.status_code == 200, result.text
+        writer = result.json()
+        assert writer['kind'] == 'assistant'
+        context = admin.post('/api/writing/context', json={
+            'ip_id': ip['id'], 'skill': skill, 'topic': '测试主题', 'writer_id': writer['id'], 'writer_version': writer['version'],
+        })
+        assert context.status_code == 200, context.text
+        assert not context.json().get('structured_output')
+        params = {'ip_id': ip['id'], 'writer_id': writer['id'], 'writer_version': writer['version']}
+        job = admin.post(write_url, json={**params, 'request_id': skill}).json()
+        assert worker.run_once(app)
+        completed = next(row for row in admin.get('/api/jobs').json() if row['id'] == job['id'])
+        assert completed['status'] == 'completed'
+        assert completed.get('analysis_id') and not completed.get('draft_id')
+        queued = admin.post(write_url, json={**params, 'request_id': skill + '-remove'}).json()
+        path = f"/api/writers/{writer['id']}?version={writer['version']}"
+        assert users['member'].delete(path).status_code == 403
+        assert admin.delete(path).status_code == 200
+        assert worker.run_once(app)
+        failed = next(row for row in admin.get('/api/jobs').json() if row['id'] == queued['id'])
+        assert failed['status'] == 'failed'
+        assert admin.post('/api/writing/context', json={
+            'ip_id': ip['id'], 'skill': skill, 'topic': '测试主题', 'writer_id': writer['id'], 'writer_version': writer['version'],
+        }).status_code == 404
+    assert admin.get('/api/writers').json() == []
+    assert len(admin.get('/api/default-writers').json()) == 8

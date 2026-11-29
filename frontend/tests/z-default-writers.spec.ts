@@ -45,7 +45,9 @@ test('默认8个写手、素材调用和IP规则版本',async({page,request})=>{
 test('默认写手随知识核验更新并执行内容和辅助任务',async({page,request})=>{
   const dataDir=process.env.E2E_DATA_DIR;test.skip(!dataDir,'需要隔离数据库执行器');
   const {createServer}=await import('node:http');
-  const server=createServer((req,res)=>{let input='';req.on('data',b=>input+=b);req.on('end',()=>{const prompt=JSON.parse(input).messages[1].content;const content=prompt.includes('最终返回一个JSON对象')?JSON.stringify({title:'先明确服务范围',body:'先明确咨询需求，再核对服务范围。',publish_copy:'先核对服务范围',fact_check:'具体价格待核实'}):'进化分析报告：知识支持先说明服务范围；真实改稿不足，只提交候选建议。';res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{message:{content}}]}))})});
+  let finishModel = () => {};
+  const modelResponse = new Promise<void>(resolve => { finishModel = resolve; });
+  const server=createServer((req,res)=>{let input='';req.on('data',b=>input+=b);req.on('end',async()=>{await modelResponse;const prompt=JSON.parse(input).messages[1].content;const content=prompt.includes('最终返回一个JSON对象')?JSON.stringify({title:'先明确服务范围',body:'先明确咨询需求，再核对服务范围。',publish_copy:'先核对服务范围',fact_check:'具体价格待核实'}):'进化分析报告：知识支持先说明服务范围；真实改稿不足，只提交候选建议。';res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{message:{content}}]}))})});
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   try{
     await request.post('/api/auth/login',{data:{username:'admin',password:'admin'}});
@@ -73,7 +75,21 @@ test('默认写手随知识核验更新并执行内容和辅助任务',async({pa
     await modal.getByRole('button',{name:'预览上下文',exact:true}).click();
     await expect(modal.getByLabel('素材写手提示包',{exact:true})).toContainText('不承诺收益');
     let submitted=page.waitForResponse(r=>r.url().endsWith(`/materials/${mat.id}/writing`)&&r.request().method()==='POST');
-    await modal.getByRole('button',{name:'提交写手任务',exact:true}).click();const job=await(await submitted).json();expect(job.id).toBeTruthy();await runWorker();
+    await modal.getByRole('button',{name:'提交写手任务',exact:true}).click();const job=await(await submitted).json();expect(job.id).toBeTruthy();
+    const progress = modal.getByRole('progressbar', {name:'写手生成进度'});
+    await expect(progress).toBeVisible();
+    await expect(progress).toHaveAttribute('aria-valuetext', '排队中');
+    expect(await progress.getAttribute('value')).toBeNull();
+    const generation = runWorker();
+    try {
+      await expect(progress).toHaveAttribute('aria-valuetext', '生成中');
+      expect(await progress.getAttribute('value')).toBeNull();
+    } finally {
+      finishModel();
+      await generation;
+    }
+    await expect(progress).toHaveAttribute('value', '100');
+    await expect(progress).toHaveAttribute('aria-valuetext', '已完成');
     await modal.getByRole('button',{name:'查看待审稿',exact:true}).click();
     const drafts=await(await request.get('/api/drafts')).json();const out=drafts.find((d:any)=>d.generation_job===job.id);expect(out.writer_snapshot.is_system).toBeTruthy();expect(out.knowledge_snapshot.count).toBe(originalKnowledgeCount+1);
     expect(out.reference).toBe(transcript);
@@ -89,7 +105,20 @@ test('默认写手随知识核验更新并执行内容和辅助任务',async({pa
     await modal.getByRole('button',{name:'查看辅助分析',exact:true}).click();
     await page.getByText('写作与分析',{exact:true}).click();
     const report=(await(await request.get('/api/writing/analyses')).json()).find((a:any)=>a.material_id===mat.id);expect(report.writer_snapshot.skill).toBe('writer-self-evolve');expect(report.body).toContain('只提交候选建议');
+
+    await page.getByRole('button', {name:'选题库', exact:true}).click();
+    await page.locator('tr').filter({hasText:mat.title}).getByRole('button', {name:'调用写手', exact:true}).click();
+    await modal.getByLabel('选择写手', {exact:true}).selectOption('default:writer-self-evolve');
+    submitted = page.waitForResponse(r=>r.url().endsWith(`/materials/${mat.id}/writing`) && r.request().method()==='POST');
+    await modal.getByRole('button', {name:'提交写手任务', exact:true}).click();
+    expect((await submitted).ok()).toBeTruthy();
+    await expect(progress).toHaveAttribute('aria-valuetext', '排队中');
+    expect((await request.put('/api/settings',{data:{model:{enabled:false}}})).ok()).toBeTruthy();
+    await runWorker();
+    await expect(modal.getByRole('alert')).toHaveText('模型配置不完整或未启用');
+    await expect(progress).toHaveCount(0);
+
     await request.patch('/api/knowledge/'+doc.id,{data:{status:'archived'}});expect((await catalog())[0].knowledge.count).toBe(originalKnowledgeCount);
     expect((await(await request.get('/api/drafts/'+out.id)).json()).knowledge_snapshot.count).toBe(originalKnowledgeCount+1);
-  }finally{await request.put('/api/settings',{data:{model:{enabled:false}}});await new Promise<void>(resolve=>server.close(()=>resolve()))}
+  }finally{finishModel();await request.put('/api/settings',{data:{model:{enabled:false}}});await new Promise<void>(resolve=>server.close(()=>resolve()))}
 });

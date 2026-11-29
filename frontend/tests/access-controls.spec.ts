@@ -1,0 +1,70 @@
+import { expect, test, type Page } from "@playwright/test";
+
+async function login(page: Page, username: string, password: string) {
+  await page.goto("/");
+  await page.getByLabel("用户名").fill(username);
+  await page.getByLabel("密码").fill(password);
+  await page.getByRole("button", { name: "进入工作台" }).click();
+  await expect(page.getByTitle("退出")).toBeVisible();
+}
+
+test("管理员开关角色功能，团队长定向分享，队员只能查看授权范围", async ({ page, browser, request }) => {
+  const password = "Permission-123!";
+  const adminLogin = await request.post("/api/auth/login", { data: { username: "admin", password: "admin" } });
+  expect(adminLogin.ok()).toBeTruthy();
+  const team = await (await request.post("/api/teams", { data: { name: "权限验证组" } })).json();
+  const ip = await (await request.post("/api/ips", { data: { name: "权限验证 IP", team_id: team.id } })).json();
+  for (const role of ["leader", "member"]) {
+    const response = await request.post("/api/users", { data: {
+      username: `access-${role}`, name: `验证-${role}`, password, role, team_id: team.id, ip_ids: [ip.id],
+    } });
+    expect(response.ok()).toBeTruthy();
+  }
+  const leaderContext = await browser.newContext();
+  const memberContext = await browser.newContext();
+  const leader = await leaderContext.newPage();
+  const member = await memberContext.newPage();
+
+  await login(leader, "access-leader", password);
+  const record = await leader.request.post("/api/records/materials", { data: {
+    ip_id: ip.id, title: "团队长的分享素材", platform: "抖音",
+  } });
+  expect(record.ok()).toBeTruthy();
+  await login(member, "access-member", password);
+  await member.getByRole("button", { name: "选题库", exact: true }).click();
+  await expect(member.getByRole("heading", { name: "爆款素材", exact: true })).toBeVisible();
+  await expect(member.locator(".topics-table")).toHaveCount(0);
+
+  await leader.getByRole("button", { name: "数据分享", exact: true }).click();
+  await expect(leader.getByRole("button", { name: "权限控制", exact: true })).toHaveCount(0);
+  const checkbox = leader.getByRole("checkbox", { name: /分享给 验证-member/ });
+  await checkbox.check();
+  await leader.getByRole("button", { name: "保存分享", exact: true }).click();
+  await expect(leader.getByRole("status").filter({ hasText: "数据分享已保存" })).toBeVisible();
+  await member.getByRole("button", { name: "刷新", exact: true }).click();
+  await expect(member.locator(".topics-table")).toContainText("团队长的分享素材");
+  await checkbox.uncheck();
+  await leader.getByRole("button", { name: "保存分享", exact: true }).click();
+  await expect(leader.getByRole("button", { name: "保存分享", exact: true })).toBeDisabled();
+  await member.getByRole("button", { name: "刷新", exact: true }).click();
+  await expect(member.locator(".topics-table")).toHaveCount(0);
+
+  await login(page, "admin", "admin");
+  await page.getByRole("button", { name: "用户管理", exact: true }).click();
+  await page.getByRole("button", { name: "权限控制", exact: true }).click();
+  const feature = page.getByRole("checkbox", { name: "选题库", exact: true });
+  await feature.uncheck();
+  await page.getByRole("button", { name: "保存权限", exact: true }).click();
+  await expect(page.getByRole("status").filter({ hasText: "功能权限已保存" })).toBeVisible();
+  await member.reload();
+  await expect(member.getByRole("heading", { name: "当前角色未获授权", exact: true })).toBeVisible();
+  await expect(member.getByRole("button", { name: "选题库", exact: true })).toHaveCount(0);
+
+  await feature.check();
+  await page.getByRole("button", { name: "保存权限", exact: true }).click();
+  await expect(page.getByRole("button", { name: "保存权限", exact: true })).toBeDisabled();
+  await member.reload();
+  await expect(member.getByRole("button", { name: "选题库", exact: true })).toBeVisible();
+  await leaderContext.close();
+  await memberContext.close();
+});

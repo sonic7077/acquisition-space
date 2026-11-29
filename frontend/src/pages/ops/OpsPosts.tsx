@@ -1,3 +1,4 @@
+import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useState } from "react";
 import { RefreshCw, BarChart2, EyeOff } from "lucide-react";
 import { api, post, type Row } from "../../api";
@@ -28,6 +29,9 @@ export default function OpsPosts(c: Ctx) {
     load();
   }, [c.version, c.ip]);
 
+  const statPage = usePagination(stats, c.ip);
+  const postPage = usePagination(posts, c.ip);
+  const dailyPage = usePagination(dailyRows, dailyPost?.id);
   return (
     <>
       <Notice>
@@ -91,7 +95,7 @@ export default function OpsPosts(c: Ctx) {
                 </tr>
               </thead>
               <tbody>
-                {stats.map((a) => (
+                {statPage.items.map((a) => (
                   <tr key={a.id}>
                     <td>{a.nickname}</td>
                     <td>{a.platform_name}</td>
@@ -106,6 +110,7 @@ export default function OpsPosts(c: Ctx) {
         ) : (
           <Empty title="暂无账号统计" body="请先在「账号与授权」同步账号后刷新指标。" />
         )}
+        <Pagination label="账号运营快照" state={statPage} />
       </Card>
 
       <Card title={`已同步作品 · ${posts.length}`}>
@@ -125,7 +130,7 @@ export default function OpsPosts(c: Ctx) {
                 </tr>
               </thead>
               <tbody>
-                {posts.map((p) => (
+                {postPage.items.map((p) => (
                   <tr key={p.id}>
                     <td>
                       {p.url ? (
@@ -180,6 +185,7 @@ export default function OpsPosts(c: Ctx) {
         ) : (
           <Empty title="暂无已同步作品" body="选择上方账号并点击「同步账号作品」即可拉取平台作品与指标。" />
         )}
+        <Pagination label="平台作品" state={postPage} />
       </Card>
 
       {dailyPost && (
@@ -198,8 +204,8 @@ export default function OpsPosts(c: Ctx) {
                   </tr>
                 </thead>
                 <tbody>
-                  {dailyRows.map((d, i) => (
-                    <tr key={d.date || i}>
+                  {dailyPage.items.map((d, i) => (
+                    <tr key={d.date || dailyPage.offset + i}>
                       <td>{d.date || d.observedDate || "—"}</td>
                       <td>{cell(d.view ?? d.views)}</td>
                       <td>{cell(d.like ?? d.likes)}</td>
@@ -214,6 +220,7 @@ export default function OpsPosts(c: Ctx) {
           ) : (
             <Empty title="暂无分日数据" body="渠道推广器尚未返回该作品的分日增量明细。" />
           )}
+          <Pagination label="作品分日数据" state={dailyPage} compact />
         </Modal>
       )}
 

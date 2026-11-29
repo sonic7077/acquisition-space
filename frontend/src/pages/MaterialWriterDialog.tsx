@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState} from 'react';
 import {api,post,saveText,type Row} from '../api';
 import {type Ctx,useRows} from '../context';
-import {Modal,Field,Notice,Badge} from '../components/ui';
+import {Modal,Field,Notice,Badge,STATE} from '../components/ui';
 import LeadDemandSelect, {effectiveLeadsForIp} from './LeadDemandSelect';
 import WorkCommentPicker from './WorkCommentPicker';
 import './MaterialWriterDialog.css';
@@ -20,6 +20,7 @@ type TranscriptResult = {
 const ORAL_SKILLS = ['viral-rewrite-writer', 'original-video-writer'];
 
 export default function MaterialWriterDialog({c,material,onClose,preferredWriter,sourceKind='materials'}:{c:Ctx;material:Row;onClose:()=>void;preferredWriter?:WriterPreference|null;sourceKind?:'materials'|'drafts'}){
+  const isMaterial = sourceKind === 'materials';
   const initialTarget = material.ip_id || preferredWriter?.ipId || c.ip || (c.ips.length === 1 ? c.ips[0].id : '');
   const [target,setTarget]=useState(initialTarget),[manualWriterId,setManualWriterId]=useState<string|null>(null),[reference,setReference]=useState(''),[confirmed,setConfirmed]=useState(false),[instructions,setInstructions]=useState(''),[commentIds,setCommentIds]=useState<string[]>([]),[needId,setNeedId]=useState(''),[evidenceIds,setEvidenceIds]=useState<string[]>([]),[context,setContext]=useState<Row|null>(null),[busy,setBusy]=useState(false),[job,setJob]=useState<Row|null>(null),[requestId,setRequestId]=useState(()=>crypto.randomUUID()),[pollError,setPollError]=useState('');
   const extract = sourceKind === 'materials' && material.transcript_supported === true;
@@ -32,6 +33,7 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
   const [feishuError, setFeishuError] = useState('');
   const referenceEdited = useRef(false);
   const receivedTranscript = useRef(false);
+  const jobPanel = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!extract) return;
     const controller = new AbortController();
@@ -105,25 +107,54 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
       setFeishuBusy(false);
     }
   }
-  const defaults=useRows('/default-writers'+(target?'?ip_id='+encodeURIComponent(target):''),c.version)
+  const defaults=useRows((c.can('writers') ? '/default-writers' : '/default-writers/options')+(target?'?ip_id='+encodeURIComponent(target):''),c.version)
     .filter(w=>(w.ip_id||'')===target);
-  const personal=useRows('/writers',c.version)
-    .filter(w=>sourceKind==='materials'&&w.ip_id===target&&w.status==='active')
+  const personal=useRows(c.can('writers') ? '/writers' : '/writers/options',c.version)
+    .filter(w=>w.ip_id===target&&w.status==='active'&&(sourceKind==='materials'||w.kind==='assistant'))
     .sort((a,b)=>Number(Boolean(b.is_default))-Number(Boolean(a.is_default))
       || String(b.updated_at||'').localeCompare(String(a.updated_at||'')));
-  const leads=useRows('/records/leads',c.version);
-  const demands=effectiveLeadsForIp(leads,target);
+  const leads=useRows(c.can('leads') ? '/records/leads' : '',c.version);
+  const demands=effectiveLeadsForIp(leads,target)
+    .filter(lead=>!isMaterial||lead.material_id===material.id);
   const selectedNeedId=demands.some(lead=>lead.id===needId)?needId:'';
-  const drafts=useRows('/drafts',c.version).filter(d=>d.ip_id===target&&d.history?.some((h:Row)=>h.body&&h.body!==d.body));
+  const drafts=useRows(c.can('drafts') ? '/drafts' : '',c.version).filter(d=>d.ip_id===target&&d.history?.some((h:Row)=>h.body&&h.body!==d.body));
   const builtins=defaults.filter(w=>sourceKind==='materials'||w.kind==='assistant');
   const options=[...personal,...builtins];
   const fallbackId=sourceKind==='drafts'?'default:writer-self-evolve':extract?'default:viral-rewrite-writer':'default:original-video-writer';
   const preferred=preferredWriter&&preferredWriter.ipId===target
     ?personal.find(w=>w.id===preferredWriter.writerId):undefined;
-  const chosen=options.find(w=>w.id===manualWriterId)||preferred||personal[0]||builtins.find(w=>w.id===fallbackId);
+  const chosen=options.find(w=>w.id===manualWriterId)||preferred||personal.find(w=>w.kind!=='assistant')||builtins.find(w=>w.id===fallbackId);
   const aux=chosen?.kind==='assistant';
   function invalidate(){setContext(null);setRequestId(crypto.randomUUID())}
-  useEffect(()=>{if(!job||['completed','failed'].includes(job.status))return;let active=true;const timer=setInterval(async()=>{try{const jobs=await api<Row[]>('/jobs');const latest=jobs.find(j=>j.id===job.id);if(active&&latest){setJob(latest);setPollError('')}}catch{if(active)setPollError('状态获取失败，请在工作台查看任务，勿重复提交。')}},2000);return()=>{active=false;clearInterval(timer)}},[job?.id,job?.status]);
+  const jobId = job?.id;
+  const generating = job?.status === 'queued' || job?.status === 'running';
+  const completed = job?.status === 'completed';
+  useEffect(() => {
+    if (jobId) jobPanel.current?.scrollIntoView({block: 'nearest'});
+  }, [jobId]);
+  useEffect(() => {
+    if (!jobId || !generating) return;
+    const controller = new AbortController();
+    let timer: number;
+    async function poll() {
+      try {
+        const latest = c.can('dashboard')
+          ? (await api<Row[]>('/jobs', {signal: controller.signal})).find(j => j.id === jobId)
+          : await api<Row>(`/jobs/${jobId}`, {signal: controller.signal});
+        if (controller.signal.aborted) return;
+        if (!latest) throw new Error('任务不可见');
+        setJob(latest);
+        setPollError('');
+        if (latest.status === 'completed' || latest.status === 'failed') return;
+      } catch {
+        if (controller.signal.aborted) return;
+        setPollError('状态获取失败，请在工作台查看任务，勿重复提交。');
+      }
+      timer = window.setTimeout(poll, 2000);
+    }
+    timer = window.setTimeout(poll, 2000);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [jobId, generating]);
   async function submit(generate:boolean){if(!chosen)return;setBusy(true);try{const r=await c.run(()=>post(`/${sourceKind}/${material.id}/${sourceKind==='drafts'?'analysis':'writing'}${generate?'':'/context'}`,{source_version:material.version||null,ip_id:target,writer_id:chosen.id,writer_version:chosen.version,enhancement_version:chosen.is_system?chosen.enhancement_version:null,reference,transcript_confirmed:confirmed,comment_ids:commentIds,evidence_ids:evidenceIds,need_id:selectedNeedId||null,instructions,request_id:requestId}),generate?'写手任务已提交，结果另存':undefined);if(r){if(generate)setJob(r);else setContext(r)}}finally{setBusy(false)}}
   const needsTranscript = chosen && ORAL_SKILLS.includes(chosen.skill)
     && (chosen.skill === 'viral-rewrite-writer' || extract || !!reference.trim());
@@ -178,12 +209,23 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
     <label className="check-row"><input type="checkbox" disabled={!!job||!reference.trim()} checked={confirmed} onChange={e=>{setConfirmed(e.target.checked);invalidate()}}/>我已核对逐字稿{needsTranscript?'（提交口播前必选）':''}</label>
     <Field label="任务要求"><textarea aria-label="任务要求" disabled={!!job} rows={2} maxLength={2000} value={instructions} onChange={e=>{setInstructions(e.target.value);invalidate()}}/></Field>
     <LeadDemandSelect leads={demands} disabled={!!job||!target} value={selectedNeedId} onChange={id=>{setNeedId(id);invalidate()}}/>
-    <WorkCommentPicker materialId={sourceKind==='materials'?material.id:material.material_id} source={sourceKind==='materials'?material:undefined}
+    {!isMaterial&&<WorkCommentPicker materialId={material.material_id}
       sourceRestricted={material.reference_restricted} version={c.version} ipId={target} leads={leads} selected={commentIds}
-      disabled={!!job} onChange={ids=>{setCommentIds(ids);invalidate()}}/>
+      disabled={!!job} onChange={ids=>{setCommentIds(ids);invalidate()}}/>}
     {chosen?.skill==='writer-self-evolve'&&<details open><summary>真实改稿对照（可选）</summary>{drafts.map(d=><label className="check-row" key={d.id}><input type="checkbox" disabled={!!job} checked={evidenceIds.includes(d.id)} onChange={e=>{setEvidenceIds(e.target.checked?[...evidenceIds,d.id]:evidenceIds.filter(id=>id!==d.id));invalidate()}}/>{d.title}</label>)}<p className="muted">少于3篇独立改稿只生成候选建议，不形成长期语感规律。</p></details>}
     {!job&&<div className="button-row"><button disabled={!canPreview||busy} onClick={()=>submit(false)}>预览上下文</button><button className="primary" disabled={!canSubmit||busy} onClick={()=>submit(true)}>提交写手任务</button></div>}
     {context&&<div className="rewrite-preview"><p>{context.writer_snapshot.name} · 基础 v{context.writer_snapshot.version} · IP增强 v{context.writer_snapshot.enhancement_version||'专属版本'} · 引用知识 {context.sources.length} 条</p><textarea className="context-text" aria-label="素材写手提示包" readOnly value={context.prompt}/><button onClick={()=>saveText('素材写手提示包.txt',context.prompt)}>导出提示包</button></div>}
-    {job&&<div className="rewrite-job"><Badge value={job.status}/><p>任务 {job.id.slice(0,8)}，关闭窗口后仍可在工作台查看。</p>{pollError&&<p className="error-text">{pollError}</p>}{job.error&&<p className="error-text">{job.error}</p>}{job.raw_output&&<Field label="模型原始结果"><textarea readOnly className="context-text" value={job.raw_output}/></Field>}{job.status==='completed'&&<button className="primary" onClick={async()=>{await c.run(async()=>true);onClose();c.go(job.analysis_id?'writers':'drafts',job.draft_id)}}>{job.analysis_id?'查看辅助分析':'查看待审稿'}</button>}</div>}
+    {job&&<div className="rewrite-job" ref={jobPanel}>
+      <div role="status"><Badge value={job.status}/></div>
+      {(generating||completed)&&(
+        <progress className="writer-progress" aria-label="写手生成进度" aria-valuetext={STATE[job.status]}
+          max={100} value={completed?100:undefined}/>
+      )}
+      <p>任务 {job.id.slice(0,8)}，关闭窗口后仍可在工作台查看。</p>
+      {pollError&&<p className="error-text" role="status">{pollError}</p>}
+      {job.error&&<p className="error-text" role="alert">{job.error}</p>}
+      {job.raw_output&&<Field label="模型原始结果"><textarea readOnly className="context-text" value={job.raw_output}/></Field>}
+      {completed&&<button className="primary" onClick={async()=>{await c.run(async()=>true);onClose();c.go(job.analysis_id?'writers':'drafts',job.draft_id)}}>{job.analysis_id?'查看辅助分析':'查看待审稿'}</button>}
+    </div>}
   </Modal>;
 }

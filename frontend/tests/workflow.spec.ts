@@ -1,5 +1,14 @@
 import { test, expect } from "@playwright/test";
 
+test("系统设置保留语音转写并移除微信生态入口", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "进入工作台" }).click();
+  await page.getByRole("button", { name: "系统设置", exact: true }).click();
+  await expect(page.getByRole("button", { name: "微信生态", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "语音转写", exact: true }).click();
+  await expect(page.getByLabel("转写模型名称")).toBeVisible();
+});
+
 test("拍摄上传在选择当前批准稿件前说明原因并禁用文件选择", async ({ page, request }) => {
   await request.post("/api/auth/login", { data: { username: "admin", password: "admin" } });
   const team = await (await request.post("/api/teams", { data: { name: "上传验证组" } })).json();
@@ -182,17 +191,31 @@ test("管理员完成知识上传、写手、审稿、排期和模型设置", as
   }
   await expect(page.getByRole("table").getByText("video.mp4", { exact: true })).toBeVisible();
   await expect(page.getByRole("status").filter({ hasText: "已关联" })).toBeVisible();
+  await request.post("/api/auth/login", { data: { username: "admin", password: "admin" } });
+  expect((await request.put("/api/settings", { data: { executor: {
+    mode: "server_direct",
+    base_url: process.env.E2E_MOCK_MCP_URL || "http://127.0.0.1:3199/mcp",
+    token: process.env.E2E_MOCK_MCP_TOKEN || "mock-mcp-token-secret",
+  } } })).ok()).toBeTruthy();
+  expect((await request.post("/api/ops/accounts/sync", { data: {} })).ok()).toBeTruthy();
   await page.getByRole("button", { name: "发布排期", exact: true }).click();
   await page.getByRole("button", { name: "新增排期" }).click();
   await page.getByLabel("当前批准稿件").selectOption({ index: 1 });
-  await page.getByLabel("明确发布账号").fill("顾问视频号");
-  await page.getByLabel("计划时间（北京时间）").fill("2026-11-20T10:00");
-  await page.getByRole("button", { name: "创建计划", exact: true }).click();
+  await page.getByLabel("发布平台").selectOption("视频号");
+  await page.getByLabel("明确发布账号").selectOption({ index: 1 });
+  const planTime = new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 16);
+  await page.getByLabel("计划时间（北京时间）").fill(planTime);
+  await page.getByRole("button", { name: "创建并加入发布任务", exact: true }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
-  await expect(page.getByText("顾问视频号 / 抖音")).toBeVisible();
-  await page.getByRole("button", { name: "详情", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "微信生态 · 一题六触点" })).toHaveCount(0);
-  await page.getByRole("dialog").getByRole("button", { name: "关闭" }).click();
+  const channelSchedule = page.getByRole("row").filter({ hasText: "测试视频号 / 视频号" });
+  await expect(channelSchedule).toBeVisible();
+  await channelSchedule.getByRole("button", { name: "详情", exact: true }).click();
+  const details = page.getByRole("dialog");
+  await expect(details.getByLabel("实际执行状态")).toBeVisible();
+  await expect(details.getByRole("region", { name: "微信生态触点" })).toHaveCount(0);
+  await details.getByRole("button", { name: "关闭" }).click();
+  await channelSchedule.getByRole("button", { name: "查看发布任务", exact: true }).click();
+  await expect(page.getByRole("row").filter({ hasText: "测试视频号" })).toContainText("等待计划时间");
   await page.getByRole("button", { name: "系统设置", exact: true }).click();
   await expect(page.getByRole("button", { name: "视频生成", exact: true })).toHaveCount(0);
   await expect(
@@ -220,7 +243,7 @@ test("团队长和队员无法访问系统设置及用户管理", async ({ page,
   const ips = await (await request.get("/api/ips")).json();
   const workflowIp = ips.find((i: any) => i.name === "顾问IP");
   const workflowTeam = teams.find((t: any) => t.id === workflowIp.team_id);
-  for (const role of ["leader", "member"]) {
+  for (const role of ["member", "leader"]) {
     const username = "browser-" + role;
     const created = await request.post("/api/users", {
       data: {
@@ -252,15 +275,17 @@ test("团队长和队员无法访问系统设置及用户管理", async ({ page,
     ).toBeVisible();
     expect((await page.request.get("/api/settings")).status()).toBe(403);
     expect((await page.request.get("/api/users")).status()).toBe(403);
+    if (role === "member") {
+      const draft = await page.request.post("/api/drafts", {
+        data: { ip_id: workflowIp.id, title: "队员提交的稿件", body: "先核对客户需求。" },
+      });
+      expect(draft.ok()).toBe(true);
+    }
     await page.goto("/#drafts");
-    if (role === "member")
-      await expect(page.getByRole("button", { name: "批准通过" })).toHaveCount(
-        0,
-      );
-    else
-      await expect(
-        page.getByRole("button", { name: "批准通过" }),
-      ).toBeVisible();
+    await expect(page.getByText("队员提交的稿件", { exact: true }).first()).toBeVisible();
+    const approve = page.getByRole("button", { name: "批准通过" });
+    if (role === "member") await expect(approve).toHaveCount(0);
+    else await expect(approve).toBeVisible();
     await page.request.post("/api/auth/logout");
     await page.reload();
   }

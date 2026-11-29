@@ -54,6 +54,16 @@ class Record(Base):
     updated_at: Mapped[str] = mapped_column(String, default=now)
 
 
+def live_record(row, kind):
+    return row is not None and row.kind == kind and not row.payload.get('deleted_at')
+
+
+def mark_deleted(row, actor_id):
+    timestamp = now()
+    row.payload = {**row.payload, 'deleted_at': timestamp, 'deleted_by': actor_id}
+    row.updated_at = timestamp
+
+
 class ExecutorNode(Base):
     __tablename__ = 'executor_nodes'
     id: Mapped[str] = mapped_column(String, primary_key=True, default=uid)
@@ -122,6 +132,7 @@ class PlatformAccount(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True, default=uid)
     node_id: Mapped[str] = mapped_column(String, index=True)
     promoter_account_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    owner_user_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     vendor_uid: Mapped[str] = mapped_column(String, index=True)
     platform: Mapped[str] = mapped_column(String, index=True)
     platform_name: Mapped[str] = mapped_column(String, default='')
@@ -304,6 +315,8 @@ def database(path):
             ('executor_nodes', 'active_promoter_label', 'TEXT'),
             ('executor_nodes', 'detected_promoter_accounts_json', "JSON DEFAULT '[]'"),
             ('platform_accounts', 'removed_at', 'TEXT'),
+            ('platform_accounts', 'owner_user_id', 'TEXT'),
+            ('platform_accounts', 'bound_by', 'TEXT'),
             ('platform_accounts', 'promoter_account_id', 'TEXT'),
             ('platform_accounts', 'source', "TEXT DEFAULT 'promoter_import'"),
             ('platform_accounts', 'group_name', 'TEXT'),
@@ -321,6 +334,16 @@ def database(path):
             cols = {row[1] for row in conn.exec_driver_sql(f'PRAGMA table_info({table})').fetchall()}
             if column not in cols:
                 conn.exec_driver_sql(f'ALTER TABLE {table} ADD COLUMN {column} {col_type}')
+        conn.exec_driver_sql("""
+            UPDATE platform_accounts
+            SET owner_user_id = COALESCE(
+                (SELECT COALESCE(owner_user_id, activated_by) FROM promoter_accounts
+                 WHERE id = platform_accounts.promoter_account_id),
+                (SELECT owner_user_id FROM executor_nodes WHERE id = platform_accounts.node_id),
+                bound_by
+            )
+            WHERE owner_user_id IS NULL
+        """)
     return engine, sessionmaker(engine, expire_on_commit=False)
 
 

@@ -14,20 +14,24 @@ from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import select, func
-from .db import User, LoginSession, Record, database, now, uid, as_record, business_today
-from .security import password_hash, password_ok, public_user, admin_only, approver, active_ip, can_ip, require_ip, SecretStore, ROLES, can_record, require_record
+from .db import (
+    User, LoginSession, Record, PublishTarget, PublishAttempt, PlatformAccount,
+    database, now, uid, as_record, business_today, live_record, mark_deleted,
+)
+from .security import password_hash, password_ok, public_user, admin_only, approver, active_ip, can_ip, require_ip, SecretStore, ROLES, can_access_owner, can_record, require_record, sharing_key
 from .knowledge import expand_uploads, MAX_FILE, shared_documents, template_text, verified_document
-from .writing import SKILLS, build_context, draft_checks, transcript_available
+from .writing import SKILLS, build_context, draft_checks, transcript_available, video_publish_copy
 from .demand_analysis import labels, patch_labels, demand_view, demand_snapshot, attach_demand, public_record
 from .discovery import DEFAULT_RULES, rules_for, validate_rules, author_patch, discovery_records
 from .validation import record_input, text_fields
 from .knowledge_categories import TREE, flatten, leaf, migrate as migrate_knowledge
 
+from .permissions import (
+    FEATURES, ROLE_PERMISSIONS_ID, check_feature_request, has_feature, role_permissions, user_features, writing_feature,
+)
 from .integrations.feishu_target import default_url as default_feishu_url
 
 KINDS = {'materials', 'authors', 'needs', 'leads', 'metrics', 'rules'}
-WECHAT_PLATFORMS = ('视频号', '公众号')
-WECHAT_TOUCHPOINTS = ('视频号', '公众号', '朋友圈', '图文贴', '微信群', '私域资料')
 
 
 class Credentials(BaseModel):
@@ -49,6 +53,14 @@ class UserPatch(BaseModel):
     ip_ids: list[str] | None = None
     active: bool | None = None
     password: str | None = None
+
+
+class RolePermissionsInput(BaseModel):
+    enabled: list[str]
+
+
+class DataSharingInput(BaseModel):
+    member_ids: list[str]
 
 
 class ContextInput(BaseModel):
@@ -129,6 +141,7 @@ def create_app(data_dir=None):
         user = db.get(User, sess.user_id) if sess and sess.expires_at > now() else None
         if not user or not user.active:
             raise HTTPException(401, '请先登录')
+        check_feature_request(db, user, request)
         return user
 
     def current(request: Request, db=Depends(get_db)):
@@ -137,23 +150,32 @@ def create_app(data_dir=None):
     def audit(db, user, action, object_id=None):
         db.add(Record(kind='audit', owner_id=user.id if user else None, payload={'actor': user.name if user else '初始化', 'action': action, 'object_id': object_id}))
 
-    def row_for(db, user, key, kind):
+    def row_for(db, user, key, kind, *, write=False):
         row = db.get(Record, key)
-        if not row or row.kind != kind:
+        if not live_record(row, kind):
             raise HTTPException(404, '记录不存在')
-        require_record(db, user, row)
+        require_record(db, user, row, write=write)
         return row
 
     def visible(db, user, kind):
         return [r for r in db.scalars(select(Record).where(Record.kind == kind).order_by(Record.created_at.desc())) if can_record(db, user, r)]
 
+    def delete_record(db, user, row, label):
+        mark_deleted(row, user.id)
+        audit(db, user, '删除' + label, row.id)
+        return {'ok': True}
+
+    def live_ip_records(db, ip_id, kind):
+        return [row for row in db.scalars(select(Record).where(Record.ip_id == ip_id, Record.kind == kind))
+                if live_record(row, kind)]
+
     def invalidate_schedules(db, draft_ids):
         if not draft_ids:
             return
         for scheduled in db.scalars(select(Record).where(Record.kind == 'schedules')):
-            if scheduled.payload.get('draft_id') in draft_ids and scheduled.payload.get('status') in ('planned', 'staged'):
+            if (live_record(scheduled, 'schedules') and scheduled.payload.get('draft_id') in draft_ids
+                    and scheduled.payload.get('status') in ('planned', 'staged')):
                 scheduled.payload = {**scheduled.payload, 'status': 'needs_review'}
-        from .db import PublishTarget, PublishAttempt
         for target in db.scalars(select(PublishTarget).where(PublishTarget.draft_id.in_(list(draft_ids)))):
             if target.status in ('QUEUED', 'WAITING_CLIENT_ONLINE'):
                 target.status = 'NEEDS_REVIEW'
@@ -174,6 +196,17 @@ def create_app(data_dir=None):
     def health():
         return {'status': 'ok', 'version': '0.1.0'}
 
+    def session_profile(db, user):
+        scope = []
+        if user.role == 'member' and user.team_id:
+            leaders = db.scalars(select(User).where(User.team_id == user.team_id,
+                                                     User.role == 'leader', User.active.is_(True)))
+            scope = sorted(leader.id for leader in leaders if can_access_owner(db, user, leader.id))
+        elif user.role == 'leader' and user.team_id:
+            scope = sorted(db.scalars(select(User.id).where(User.team_id == user.team_id, User.role == 'member')))
+        revision = hashlib.sha256('|'.join(scope).encode()).hexdigest()
+        return {**public_user(user), 'features': user_features(db, user), 'data_revision': revision}
+
     @app.post('/api/auth/login')
     def login(data: Credentials, db=Depends(get_db)):
         user = db.scalar(select(User).where(User.username == data.username))
@@ -192,13 +225,13 @@ def create_app(data_dir=None):
         raw = secrets.token_urlsafe(40)
         db.add(LoginSession(id=hashlib.sha256(raw.encode()).hexdigest(), user_id=user.id, expires_at=(datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()))
         audit(db, user, '登录')
-        response = JSONResponse(public_user(user))
+        response = JSONResponse(session_profile(db, user))
         response.set_cookie('session', raw, httponly=True, samesite='strict', secure=os.environ.get('SECURE_COOKIE') == '1', max_age=43200)
         return response
 
     @app.get('/api/auth/me')
-    def me(user=Depends(current)):
-        return public_user(user)
+    def me(user=Depends(current), db=Depends(get_db)):
+        return JSONResponse(session_profile(db, user), headers={'Cache-Control': 'no-store'})
 
     @app.post('/api/auth/logout')
     def logout(request: Request, user=Depends(current), db=Depends(get_db)):
@@ -208,6 +241,65 @@ def create_app(data_dir=None):
         response = JSONResponse({'ok': True})
         response.delete_cookie('session')
         return response
+
+    @app.get('/api/users/role-permissions')
+    def get_role_permissions(user=Depends(current), db=Depends(get_db)):
+        admin_only(user)
+        return {
+            'roles': role_permissions(db),
+            'features': [{'id': key, 'label': label, 'group': group}
+                         for key, (label, group) in FEATURES.items()],
+        }
+
+    @app.put('/api/users/role-permissions/{role}')
+    def update_role_permissions(role: Literal['leader', 'member'], data: RolePermissionsInput,
+                                user=Depends(current), db=Depends(get_db)):
+        admin_only(user)
+        selected = set(data.enabled)
+        if selected.difference(FEATURES):
+            raise HTTPException(422, '包含未知功能')
+        enabled = [key for key in FEATURES if key in selected]
+        roles = role_permissions(db)
+        if roles[role] != enabled:
+            roles[role] = enabled
+            row = db.get(Record, ROLE_PERMISSIONS_ID)
+            if row is None:
+                row = Record(id=ROLE_PERMISSIONS_ID, kind='role_permissions', owner_id=user.id)
+                db.add(row)
+            row.payload = roles
+            audit(db, user, '修改角色功能权限', role)
+        return {'enabled': enabled}
+
+    def team_members(db, user):
+        if user.role != 'leader' or not user.team_id:
+            raise HTTPException(403, '仅团队长可管理本人数据分享')
+        return list(db.scalars(select(User).where(User.team_id == user.team_id,
+                                                  User.role == 'member', User.active.is_(True))
+                               .order_by(User.name, User.id)))
+
+    @app.get('/api/users/data-sharing')
+    def get_data_sharing(user=Depends(current), db=Depends(get_db)):
+        members = team_members(db, user)
+        grant = db.get(Record, sharing_key(user.id))
+        selected = (grant.payload.get('member_ids', []) if grant and
+                    grant.payload.get('team_id') == user.team_id else [])
+        return {'members': [{'id': member.id, 'name': member.name, 'username': member.username}
+                            for member in members],
+                'member_ids': [member.id for member in members if member.id in selected]}
+
+    @app.put('/api/users/data-sharing')
+    def update_data_sharing(data: DataSharingInput, user=Depends(current), db=Depends(get_db)):
+        members = {member.id for member in team_members(db, user)}
+        if set(data.member_ids).difference(members):
+            raise HTTPException(422, '只能分享给本团队启用中的队员')
+        key = sharing_key(user.id)
+        row = db.get(Record, key)
+        if row is None:
+            row = Record(id=key, kind='data_sharing', owner_id=user.id)
+            db.add(row)
+        row.payload = {'team_id': user.team_id, 'member_ids': list(dict.fromkeys(data.member_ids))}
+        audit(db, user, '更新本人数据分享', user.id)
+        return {'member_ids': row.payload['member_ids']}
 
     @app.get('/api/users')
     def users(user=Depends(current), db=Depends(get_db)):
@@ -254,6 +346,16 @@ def create_app(data_dir=None):
             if db.scalar(select(func.count()).select_from(User).where(User.role == 'admin', User.active.is_(True))) <= 1:
                 raise HTTPException(409, '必须保留至少一名有效管理员')
         validate_assignment(db, patch.get('role', target.role), patch.get('team_id', target.team_id), patch.get('ip_ids', target.ip_ids))
+        if (patch.get('role', target.role) != target.role
+                or patch.get('team_id', target.team_id) != target.team_id
+                or patch.get('active', target.active) != target.active):
+            own_grant = db.get(Record, sharing_key(target.id))
+            if own_grant:
+                db.delete(own_grant)
+            for grant in db.scalars(select(Record).where(Record.kind == 'data_sharing')):
+                recipients = grant.payload.get('member_ids', [])
+                if target.id in recipients:
+                    grant.payload = {**grant.payload, 'member_ids': [key for key in recipients if key != target.id]}
         for k, value in patch.items():
             if k == 'password':
                 target.password_hash = password_hash(value)
@@ -311,6 +413,24 @@ def create_app(data_dir=None):
         row.payload = {**row.payload, **{k: v for k, v in data.items() if k in ('name', 'profile')}}
         audit(db, user, '更新IP档案', key)
         return public_record(db, user, row)
+
+    @app.delete('/api/ips/{key}')
+    def delete_ip(key: str, user=Depends(current), db=Depends(get_db)):
+        admin_only(user)
+        row = db.get(Record, key)
+        if not active_ip(row):
+            raise HTTPException(404, 'IP不存在')
+        if any(s.payload.get('status') not in ('published', 'cancelled', 'needs_review')
+               for s in live_ip_records(db, key, 'schedules')):
+            raise HTTPException(409, '请先处理并删除该IP下未结束的排期')
+        app.state.ops_service.ensure_publish_removable(db, PublishTarget.ip_id == key)
+        bound = select(PlatformAccount.id).where(PlatformAccount.ip_id == key, PlatformAccount.active.is_(True))
+        if db.scalar(bound.limit(1)):
+            raise HTTPException(409, '请先在账号与授权中解除该IP绑定的发布账号')
+        for member in db.scalars(select(User)):
+            if key in member.ip_ids:
+                member.ip_ids = [ip_id for ip_id in member.ip_ids if ip_id != key]
+        return delete_record(db, user, row, 'IP')
 
     @app.get('/api/settings')
     def settings(user=Depends(current), db=Depends(get_db)):
@@ -443,7 +563,7 @@ def create_app(data_dir=None):
             uploads.append((file.filename or 'unknown', raw))
         ignored = []
         items = expand_uploads(uploads, ignored)
-        existing = {knowledge_fingerprint(d.payload) for d in visible(db, user, 'knowledge')}
+        existing = {knowledge_fingerprint(d.payload) for d in shared_documents(db) if d.owner_id == user.id}
         for item in items:
             item.update(destination)
             item['duplicate'] = knowledge_fingerprint(item) in existing
@@ -456,20 +576,21 @@ def create_app(data_dir=None):
     def confirm(data: dict, user=Depends(current), db=Depends(get_db)):
         batch = row_for(db, user, data.get('batch_id'), 'import_batch')
         if batch.payload.get('confirmed_ids') is not None:
-            return {'items': [as_record(db.get(Record, key)) for key in batch.payload['confirmed_ids']]}
+            rows = (db.get(Record, key) for key in batch.payload['confirmed_ids'])
+            return {'items': [as_record(row) for row in rows if live_record(row, 'knowledge') and can_record(db, user, row)]}
         destination = leaf(batch.payload.get('category_id'))
         if any(item.get('category_id') != destination['category_id'] for item in batch.payload['items']):
             raise HTTPException(422, '导入目录信息不完整，请重新选择末级目录并上传')
         existing = {}
-        documents = select(Record).where(Record.kind == 'knowledge', Record.ip_id.is_(None)).order_by(Record.created_at, Record.id)
-        for document in db.scalars(documents):
+        for document in sorted((doc for doc in shared_documents(db) if doc.owner_id == batch.owner_id),
+                               key=lambda row: (row.created_at, row.id)):
             existing.setdefault(knowledge_fingerprint(document.payload), document)
         confirmed = []
         for item in batch.payload['items']:
             fingerprint = knowledge_fingerprint(item)
             row = existing.get(fingerprint)
             if row is None:
-                row = Record(kind='knowledge', owner_id=user.id, payload={k: v for k, v in item.items() if k != 'duplicate'})
+                row = Record(kind='knowledge', owner_id=batch.owner_id, payload={k: v for k, v in item.items() if k != 'duplicate'})
                 db.add(row)
                 existing[fingerprint] = row
             confirmed.append(row)
@@ -480,15 +601,45 @@ def create_app(data_dir=None):
 
     @app.get('/api/knowledge')
     def knowledge(q: str = '', user=Depends(current), db=Depends(get_db)):
-        return [{k: v for k, v in as_record(r).items() if k != 'text'} | {'characters': len(r.payload['text'])} for r in visible(db, user, 'knowledge') if q.lower() in (r.payload['title'] + r.payload['text']).lower()]
+        return [{k: v for k, v in public_record(db, user, r).items() if k != 'text'} | {'characters': len(r.payload['text'])} for r in visible(db, user, 'knowledge') if q.lower() in (r.payload['title'] + r.payload['text']).lower()]
 
     @app.get('/api/knowledge/{key}')
     def document(key: str, user=Depends(current), db=Depends(get_db)):
-        return as_record(row_for(db, user, key, 'knowledge'))
+        return public_record(db, user, row_for(db, user, key, 'knowledge'))
+
+    def invalidate_knowledge_references(db, key, *, remove=False):
+        affected = set()
+        for draft in db.scalars(select(Record).where(Record.kind == 'drafts')):
+            if not live_record(draft, 'drafts'):
+                continue
+            payload = draft.payload
+            manual = payload.get('source_ids', [])
+            generated = payload.get('sources', [])
+            if key not in manual and not any(source['id'] == key for source in generated):
+                continue
+            changes = {'approved_version': None, 'fact_status': 'pending', 'status': 'pending',
+                       'knowledge_change_reason': '引用的知识资料已变更，需复核'}
+            if remove:
+                changes.update(
+                    source_ids=[source_id for source_id in manual if source_id != key],
+                    sources=[source for source in generated if source['id'] != key],
+                    removed_source_ids=list(dict.fromkeys([*payload.get('removed_source_ids', []), key])),
+                    knowledge_change_reason='引用的知识资料已删除，请重新核验稿件事实',
+                )
+            draft.payload = {**payload, **changes}
+            affected.add(draft.id)
+        invalidate_schedules(db, affected)
+
+    @app.delete('/api/knowledge/{key}')
+    def delete_document(key: str, user=Depends(current), db=Depends(get_db)):
+        approver(user)
+        row = row_for(db, user, key, 'knowledge', write=True)
+        invalidate_knowledge_references(db, key, remove=True)
+        return delete_record(db, user, row, '知识资料')
 
     @app.patch('/api/knowledge/{key}')
     def update_document(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
-        row = row_for(db, user, key, 'knowledge')
+        row = row_for(db, user, key, 'knowledge', write=True)
         approver(user)
         patch = {k: v for k, v in data.items() if k in ('text', 'title', 'status', 'valid_until', 'category_id')}
         if 'category_id' in patch:
@@ -510,14 +661,8 @@ def create_app(data_dir=None):
                 raise HTTPException(422, '有效期格式必须为YYYY-MM-DD')
         if 'text' in patch:
             merged['history'] = list(row.payload.get('history', [])) + [{'text': row.payload['text'], 'hash': row.payload['hash'], 'changed_at': now()}]
-        affected = set()
         if 'text' in patch or merged['status'] != 'verified' or (merged.get('valid_until') and merged['valid_until'] < business_today()):
-            for draft in db.scalars(select(Record).where(Record.kind == 'drafts')):
-                source_ids = set(draft.payload.get('source_ids', [])) | {x['id'] for x in draft.payload.get('sources', [])}
-                if key in source_ids:
-                    draft.payload = {**draft.payload, 'approved_version': None, 'fact_status': 'pending', 'status': 'pending', 'knowledge_change_reason': '引用的知识资料已变更，需复核'}
-                    affected.add(draft.id)
-            invalidate_schedules(db, affected)
+            invalidate_knowledge_references(db, key)
         row.payload = merged
         row.updated_at = now()
         audit(db, user, '更新知识资料', key)
@@ -528,9 +673,10 @@ def create_app(data_dir=None):
         if data.skill not in SKILLS:
             raise HTTPException(422, '未知写手能力')
         ip = db.get(Record, data.ip_id)
-        docs = None if data.writer_id else shared_documents(db)
-        rules = [r.payload for r in visible(db, user, 'rules') if r.ip_id == data.ip_id and r.payload.get('status') == 'adopted']
-        ctx = build_context(ip, docs, data.topic, data.skill, rules)
+        docs = None if data.writer_id else shared_documents(db, user)
+        rules = [r for r in visible(db, user, 'rules') if r.ip_id == data.ip_id and r.payload.get('status') == 'adopted']
+        ctx = build_context(ip, docs, data.topic, data.skill, [rule.payload for rule in rules])
+        ctx['rule_ids'] = [rule.id for rule in rules]
         attach_demand(db, user, ctx, data.need_id)
         if data.writer_id:
             from .rewrite import writer_context
@@ -545,7 +691,9 @@ def create_app(data_dir=None):
 
     @app.get('/api/skills')
     def skills(user=Depends(current)):
-        return [{'id': key, 'name': name} for key, (name, _) in SKILLS.items()]
+        from .writer_profiles import CONTENT_SKILLS
+        return [{'id': key, 'name': name, 'kind': 'content' if key in CONTENT_SKILLS else 'assistant'}
+                for key, (name, _) in SKILLS.items()]
 
     @app.post('/api/writing/context')
     def writing_context(data: ContextInput, user=Depends(current), db=Depends(get_db)):
@@ -563,10 +711,24 @@ def create_app(data_dir=None):
         audit(db, user, '提交写作任务', row.id)
         return {'id': row.id, 'status': 'queued'}
 
+    def job_feature(row):
+        return writing_feature(row.payload.get('context', {}))
+
+    def job_view(row, user):
+        hidden = {'context'} if user.role == 'admin' or row.owner_id == user.id else {'context', 'raw_output'}
+        return {key: value for key, value in as_record(row).items() if key not in hidden}
+
     @app.get('/api/jobs')
     def jobs(user=Depends(current), db=Depends(get_db)):
-        return [{k: v for k, v in as_record(r).items() if k != 'context' and
-                 (k != 'raw_output' or user.role == 'admin' or r.owner_id == user.id)} for r in visible(db, user, 'jobs')]
+        permitted = set(user_features(db, user))
+        return [job_view(row, user) for row in visible(db, user, 'jobs') if job_feature(row) in permitted]
+
+    @app.get('/api/jobs/{key}')
+    def job_status(key: str, user=Depends(current), db=Depends(get_db)):
+        row = row_for(db, user, key, 'jobs')
+        if not has_feature(db, user, job_feature(row)):
+            raise HTTPException(403, '当前角色未获授权查看此写作任务')
+        return job_view(row, user)
 
     @app.get('/api/records/{kind}')
     def records(kind: str, user=Depends(current), db=Depends(get_db)):
@@ -574,11 +736,13 @@ def create_app(data_dir=None):
             raise HTTPException(404, '页面不存在')
         if kind in ('materials', 'authors'):
             materials, authors = discovery_records(visible(db, user, 'materials'), visible(db, user, 'authors'), rules_for(setting_data(db)))
+            writable = {r.id for r in visible(db, user, kind) if can_record(db, user, r, write=True)}
             if kind == 'authors':
-                return authors
+                return [{**author, 'read_only': author['id'] not in writable} for author in authors]
             from .integrations.transcript import progress_view, supported_identity, transcript_key, transcript_states
             states = transcript_states(db)
             for material in materials:
+                material['read_only'] = material['id'] not in writable
                 identity = supported_identity(material)
                 material['transcript_supported'] = bool(identity)
                 if identity:
@@ -587,7 +751,7 @@ def create_app(data_dir=None):
                     if 'feishu' in state:
                         material['transcript_feishu_status'] = state['feishu']['status']
             return materials
-        return [demand_view(db, user, r) if kind == 'needs' else ({**as_record(r), **labels(r.payload)} if kind == 'leads' else as_record(r)) for r in visible(db, user, kind)]
+        return [demand_view(db, user, r) if kind == 'needs' else ({**public_record(db, user, r), **labels(r.payload)} if kind == 'leads' else public_record(db, user, r)) for r in visible(db, user, kind)]
 
     @app.post('/api/records/{kind}')
     def create_record(kind: str, data: dict, user=Depends(current), db=Depends(get_db)):
@@ -615,7 +779,7 @@ def create_app(data_dir=None):
     def patch_record(kind: str, key: str, data: dict, user=Depends(current), db=Depends(get_db)):
         if kind not in KINDS - {'metrics', 'rules'}:
             raise HTTPException(422, '此类型不允许直接更新')
-        row = row_for(db, user, key, kind)
+        row = row_for(db, user, key, kind, write=True)
         data = record_input(data)
         patch = {k: v for k, v in data.items() if k in ('title', 'body', 'status', 'intent', 'owner', 'next_followup', 'reply', 'source', 'reason', 'content_type', 'sel_topic', 'doc_name', 'product', 'note')}
         if kind == 'authors':
@@ -629,7 +793,7 @@ def create_app(data_dir=None):
 
     @app.post('/api/materials/{key}/adopt')
     def adopt(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
-        mat = row_for(db, user, key, 'materials')
+        mat = row_for(db, user, key, 'materials', write=True)
         target_ip = mat.ip_id or data.get('ip_id')
         if not target_ip:
             raise HTTPException(422, '未归属素材加入写稿前请选择目标IP')
@@ -653,10 +817,10 @@ def create_app(data_dir=None):
     @app.post('/api/rules/{key}/adopt')
     def adopt_rule(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
         approver(user)
-        row = row_for(db, user, key, 'rules')
+        row = row_for(db, user, key, 'rules', write=True)
         roots = set()
         for draft_id in set(data.get('evidence_ids', [])):
-            draft = row_for(db, user, draft_id, 'drafts')
+            draft = row_for(db, user, draft_id, 'drafts', write=True)
             if draft.ip_id != row.ip_id:
                 raise HTTPException(422, '证据必须属于同一IP')
             roots.add(draft.payload.get('material_id') or draft.id)
@@ -672,7 +836,7 @@ def create_app(data_dir=None):
     @app.post('/api/rules/{key}/archive')
     def archive_rule(key: str, user=Depends(current), db=Depends(get_db)):
         approver(user)
-        row = row_for(db, user, key, 'rules')
+        row = row_for(db, user, key, 'rules', write=True)
         row.payload = {**row.payload, 'status': 'archived'}
         audit(db, user, '归档写手规则', key)
         return public_record(db, user, row)
@@ -724,6 +888,18 @@ def create_app(data_dir=None):
                 edits['transcript_confirmed'] = bool(edits['reference'].strip())
             return {'checks': review_checks(db, {**payload, **edits}, setting_data(db).get('rules', {}), restricted)}
 
+    def validate_draft_sources(db, user, source_ids):
+        if not isinstance(source_ids, list) or any(
+            not isinstance(source_id, str) or not source_id.strip() for source_id in source_ids
+        ):
+            raise HTTPException(422, '引用知识必须为有效的知识条目 ID 列表')
+        unique_ids = list(dict.fromkeys(source_ids))
+        for source_id in unique_ids:
+            source = row_for(db, user, source_id, 'knowledge')
+            if not verified_document(source):
+                raise HTTPException(422, '引用知识须已核验且在有效期内')
+        return unique_ids
+
     @app.post('/api/drafts')
     def create_draft(data: dict, user=Depends(current), db=Depends(get_db)):
         require_ip(db, user, data.get('ip_id'))
@@ -737,56 +913,68 @@ def create_app(data_dir=None):
             raise HTTPException(422, '事实状态无效')
         if data.get('fact_status') == 'verified':
             approver(user)
-        source_ids = list(set(data.get('source_ids', [])))
-        for source_id in source_ids:
-            source = row_for(db, user, source_id, 'knowledge')
-            if not verified_document(source):
-                raise HTTPException(422, '引用知识须已核验且在有效期内')
+        source_ids = validate_draft_sources(db, user, data.get('source_ids', []))
         snapshot = demand_snapshot(db, user, data['need_id'], data['ip_id']) if data.get('need_id') else None
-        row = Record(kind='drafts', ip_id=data['ip_id'], owner_id=user.id, payload={k: data[k] for k in ('title', 'body', 'reference', 'cover') if k in data} | {'skill': skill, 'version': 1, 'approved_version': None, 'status': 'pending', 'fact_status': data.get('fact_status', 'none'), 'history': [], 'source_ids': source_ids})
+        row = Record(kind='drafts', ip_id=data['ip_id'], owner_id=user.id, payload={k: data[k] for k in ('title', 'body', 'publish_copy', 'reference', 'cover') if k in data} | {'skill': skill, 'version': 1, 'approved_version': None, 'status': 'pending', 'fact_status': data.get('fact_status', 'none'), 'history': [], 'source_ids': source_ids})
         db.add(row)
         db.flush()
         if snapshot:
             row.payload = {**row.payload, 'need_id': data['need_id'], 'demand_snapshot': snapshot}
             need = db.get(Record, data['need_id'])
-            if need.kind == 'needs':
+            if need.kind == 'needs' and can_record(db, user, need, write=True):
                 need.payload = {**need.payload, 'status': 'writing'}
         audit(db, user, '创建稿件', row.id)
         return public_record(db, user, row)
+
+    @app.get('/api/drafts/options')
+    def draft_options(user=Depends(current), db=Depends(get_db)):
+        fields = ('title', 'version', 'approved_version', 'status')
+        if has_feature(db, user, 'assets'):
+            fields += ('body', 'publish_copy')
+        return [{'id': row.id, 'ip_id': row.ip_id, 'read_only': not can_record(db, user, row, write=True),
+                 **{field: row.payload.get(field) for field in fields}}
+                for row in visible(db, user, 'drafts') if row.payload.get('approved_version') == row.payload.get('version')]
 
     @app.get('/api/drafts/{key}')
     def draft_detail(key: str, user=Depends(current), db=Depends(get_db)):
         row = row_for(db, user, key, 'drafts')
         return draft_review(db, user, row, setting_data(db).get('rules', {}))
 
+    @app.delete('/api/drafts/{key}')
+    def delete_draft(key: str, user=Depends(current), db=Depends(get_db)):
+        approver(user)
+        row = row_for(db, user, key, 'drafts', write=True)
+        if any(s.payload.get('draft_id') == key for s in live_ip_records(db, row.ip_id, 'schedules')):
+            raise HTTPException(409, '请先删除关联的发布排期')
+        if any(asset.payload.get('draft_id') == key for asset in live_ip_records(db, row.ip_id, 'assets')):
+            raise HTTPException(409, '请先在拍摄上传中删除关联的视频和封面')
+        return delete_record(db, user, row, '稿件')
+
     @app.patch('/api/drafts/{key}')
     def edit_draft(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
-        row = row_for(db, user, key, 'drafts')
+        row = row_for(db, user, key, 'drafts', write=True)
         text_fields(data)
         if data.get('version') != row.payload['version']:
             raise HTTPException(409, '稿件已经变更，请刷新后对比再保存')
         if len(data.get('body', '')) > 20000 or len(data.get('reference', '')) > 20000:
             raise HTTPException(422, '稿件或参考内容超过2万字')
         history = list(row.payload.get('history', []))
-        history.append({k: row.payload.get(k) for k in ('version', 'title', 'body', 'fact_status')})
-        patch = {k: v for k, v in data.items() if k in ('title', 'body', 'reference', 'cover', 'fact_status')}
+        history.append({k: row.payload.get(k) for k in ('version', 'title', 'body', 'publish_copy', 'fact_status')})
+        patch = {k: v for k, v in data.items() if k in ('title', 'body', 'publish_copy', 'reference', 'cover', 'fact_status')}
         if 'reference' in patch:
             if not can_review_transcript(db, user, row.payload):
                 raise HTTPException(403, '没有对标素材的访问权限')
             patch['transcript_confirmed'] = bool(patch['reference'].strip())
         if 'source_ids' in data:
-            source_ids = list(set(data['source_ids']))
-            for source_id in source_ids:
-                source = row_for(db, user, source_id, 'knowledge')
-                if not verified_document(source):
-                    raise HTTPException(422, '引用知识须已核验且在有效期内')
-            patch['source_ids'] = source_ids
+            patch['source_ids'] = validate_draft_sources(db, user, data['source_ids'])
         if patch.get('fact_status', 'none') not in ('none', 'pending', 'verified'):
             raise HTTPException(422, '事实状态无效')
         if patch.get('fact_status') == 'verified':
             approver(user)
+        if patch.get('fact_status') in ('none', 'verified'):
+            patch['knowledge_change_reason'] = None
         if row.payload.get('fact_status') == 'verified' and 'fact_status' not in patch and any(
-            patch.get(k, row.payload.get(k)) != row.payload.get(k) for k in ('title', 'body', 'source_ids')
+            patch.get(k, row.payload.get(k)) != row.payload.get(k) for k in ('title', 'body', 'publish_copy', 'source_ids')
         ):
             patch['fact_status'] = 'pending'
         row.payload = {**row.payload, **patch, 'history': history, 'version': row.payload['version'] + 1, 'approved_version': None, 'status': 'pending'}
@@ -798,7 +986,7 @@ def create_app(data_dir=None):
     @app.post('/api/drafts/{key}/approve')
     def approve(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
         approver(user)
-        row = row_for(db, user, key, 'drafts')
+        row = row_for(db, user, key, 'drafts', write=True)
         if data.get('version') != row.payload['version']:
             raise HTTPException(409, '批准版本已过时')
         for source_id in set(row.payload.get('source_ids', [])) | {x['id'] for x in row.payload.get('sources', [])}:
@@ -815,7 +1003,7 @@ def create_app(data_dir=None):
     @app.post('/api/drafts/{key}/return')
     def return_draft(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
         approver(user)
-        row = row_for(db, user, key, 'drafts')
+        row = row_for(db, user, key, 'drafts', write=True)
         if not data.get('reason'):
             raise HTTPException(422, '请填写退回原因')
         row.payload = {**row.payload, 'status': 'returned', 'approved_version': None, 'return_reason': data['reason']}
@@ -825,11 +1013,11 @@ def create_app(data_dir=None):
 
     @app.get('/api/assets')
     def assets(user=Depends(current), db=Depends(get_db)):
-        return [as_record(r) for r in visible(db, user, 'assets')]
+        return [public_record(db, user, r) for r in visible(db, user, 'assets')]
 
     @app.post('/api/assets')
     def upload_asset(draft_id: str = Form(...), file: UploadFile = File(...), user=Depends(current), db=Depends(get_db)):
-        draft = row_for(db, user, draft_id, 'drafts')
+        draft = row_for(db, user, draft_id, 'drafts', write=True)
         if draft.payload.get('approved_version') != draft.payload['version']:
             raise HTTPException(409, '请先批准当前稿件版本')
         raw = file.file.read(100 * 1024 * 1024 + 1)
@@ -847,6 +1035,20 @@ def create_app(data_dir=None):
         db.flush()
         audit(db, user, '上传并明确关联媒体', key)
         return public_record(db, user, row)
+
+    @app.delete('/api/assets/{key}')
+    def delete_asset(key: str, user=Depends(current), db=Depends(get_db)):
+        approver(user)
+        row = row_for(db, user, key, 'assets', write=True)
+        schedules = live_ip_records(db, row.ip_id, 'schedules')
+        linked = any(key in (s.payload.get('asset_id'), s.payload.get('cover_asset_id')) for s in schedules)
+        if schedules and not linked:
+            targets = select(PublishTarget).where(PublishTarget.schedule_id.in_([s.id for s in schedules]))
+            linked = any(key in ((t.approved_snapshot_json or {}).get('video_asset_id'),
+                                 (t.approved_snapshot_json or {}).get('cover_asset_id')) for t in db.scalars(targets))
+        if linked:
+            raise HTTPException(409, '媒体仍用于发布排期，请先删除关联排期')
+        return delete_record(db, user, row, '媒体资产')
 
     @app.get('/api/assets/{key}/download')
     def download(key: str, user=Depends(current), db=Depends(get_db)):
@@ -866,47 +1068,122 @@ def create_app(data_dir=None):
 
     @app.get('/api/schedules')
     def schedules(user=Depends(current), db=Depends(get_db)):
-        return [as_record(r) for r in visible(db, user, 'schedules')]
+        return [public_record(db, user, r) for r in visible(db, user, 'schedules')]
+
+    @app.get('/api/schedules/options')
+    def schedule_options(user=Depends(current), db=Depends(get_db)):
+        fields = ('title', 'status', 'account', 'account_id', 'platform', 'planned_at', 'publish_task_id')
+        return [{'id': row.id, 'ip_id': row.ip_id, 'read_only': not can_record(db, user, row, write=True),
+                 **{field: row.payload.get(field) for field in fields}}
+                for row in visible(db, user, 'schedules')]
+
+    @app.get('/api/schedules/content-options')
+    def schedule_content_options(draft_id: str, user=Depends(current), db=Depends(get_db)):
+        draft = row_for(db, user, draft_id, 'drafts', write=True)
+        ensure_draft_ready(db, user, draft)
+        assets = app.state.ops_service.schedule_media(db, user, draft)
+        return {
+            'title': draft.payload['title'], 'publish_copy': video_publish_copy(draft.payload),
+            'video': assets['video'].payload['filename'] if 'video' in assets else None,
+            'cover': assets['cover'].payload['filename'] if 'cover' in assets else None,
+        }
 
     @app.post('/api/schedules')
     def create_schedule(data: dict, user=Depends(current), db=Depends(get_db)):
-        draft = row_for(db, user, data.get('draft_id'), 'drafts')
+        draft = row_for(db, user, data.get('draft_id'), 'drafts', write=True)
         p = draft.payload
         ensure_draft_ready(db, user, draft)
-        if not p.get('approved_version') or p['approved_version'] != p['version']:
-            raise HTTPException(409, '当前稿件未批准')
-        media = [a for a in visible(db, user, 'assets') if a.payload.get('draft_id') == draft.id and a.payload['draft_version'] == p['version'] and a.payload['type'] == 'video']
-        if not media:
-            raise HTTPException(409, '当前批准版本尚无视频资产')
-        if not data.get('account') or data.get('platform') not in ('抖音', '视频号', '小红书', '哔哩哔哩', '公众号'):
-            raise HTTPException(422, '请选择平台并填写明确账号')
+        service = app.state.ops_service
+        platform = data.get('platform')
+        if platform not in ('抖音', '视频号', '小红书', '哔哩哔哩', '公众号'):
+            raise HTTPException(422, '请选择发布平台')
+        account_id = data.get('account_id')
+        if 'account_id' in data:
+            if not isinstance(account_id, str) or not account_id.strip():
+                raise HTTPException(422, '请选择小V猫发布账号')
+            account = service.require_schedule_account(db, user, account_id, draft.ip_id, platform).nickname
+        else:
+            account = data.get('account')
+            if not isinstance(account, str) or not account.strip():
+                raise HTTPException(422, '请选择小V猫发布账号')
         try:
             planned = datetime.fromisoformat(data['planned_at'])
             if planned.tzinfo is None:
                 raise ValueError()
-        except (ValueError, KeyError, TypeError):
+            planned_utc = planned.astimezone(timezone.utc)
+        except (ValueError, KeyError, TypeError, OverflowError):
             raise HTTPException(422, '排期时间必须包含时区')
+
+        mode = data.get('mode', 'draft' if platform == '公众号' else 'publish')
+        owner = data.get('schedule_owner', 'server')
+        options = data.get('platform_options', {})
+        if account_id:
+            if not has_feature(db, user, 'ops-tasks'):
+                raise HTTPException(403, '创建并入队需要发布任务权限')
+            if mode not in ('draft', 'publish') or owner not in ('server', 'platform'):
+                raise HTTPException(422, '请选择有效的执行动作和定时调度方式')
+            if (mode == 'draft' and owner != 'server') or (platform == '公众号' and mode != 'draft'):
+                raise HTTPException(422, '推送草稿箱使用服务器调度，公众号仅支持草稿')
+            if not isinstance(options, dict) or len(json.dumps(options, ensure_ascii=False)) > 8000:
+                raise HTTPException(422, '平台扩展参数须为不超过 8000 字的 JSON 对象')
+            if platform == '公众号' and options:
+                raise HTTPException(422, '公众号草稿没有渠道推广器扩展参数')
+
         for existing in visible(db, user, 'schedules'):
+            if existing.owner_id != user.id:
+                continue
             ep = existing.payload
-            if ep['draft_id'] == draft.id and ep['version'] == p['version'] and ep['platform'] == data['platform'] and ep['account'] == data['account'] and ep['status'] not in ('cancelled', 'needs_review'):
-                return as_record(existing)
-        platform = data['platform']
+            same_account = ep.get('account_id') == account_id and (bool(account_id) or ep['account'] == account)
+            if (ep['draft_id'] == draft.id and ep['version'] == p['version'] and ep['platform'] == platform
+                    and same_account and ep['status'] not in ('cancelled', 'needs_review')):
+                if ep.get('publish_task_id') and (
+                    datetime.fromisoformat(ep['planned_at']) != planned_utc or ep.get('execution_mode') != mode
+                    or ep.get('schedule_owner') != owner or ep['snapshot'].get('platform_options', {}) != options
+                ):
+                    raise HTTPException(409, '该稿件已为此账号创建排期，请先处理原发布任务')
+                return public_record(db, user, existing)
+
+        if account_id and mode == 'publish' and planned_utc <= datetime.now(timezone.utc):
+            raise HTTPException(422, '正式发布的计划时间需晚于当前时间')
+        assets = service.schedule_media(db, user, draft)
+        video, cover = assets.get('video'), assets.get('cover')
+        if not video and (not account_id or platform != '公众号'):
+            raise HTTPException(409, '当前批准版本尚无视频资产')
         payload = {
             'draft_id': draft.id, 'title': p['title'], 'version': p['version'], 'platform': platform,
-            'account': data['account'], 'planned_at': planned.isoformat(), 'status': 'planned',
-            'asset_id': media[0].id, 'snapshot': {'body': p['body'], 'asset_hash': media[0].payload['hash']},
+            'account': account, 'planned_at': planned_utc.isoformat(), 'status': 'planned',
+            'asset_id': video.id if video else None,
+            'snapshot': {'publish_copy': video_publish_copy(p), 'asset_hash': video.payload['hash'] if video else None},
         }
-        if platform in WECHAT_PLATFORMS:
-            payload['touchpoints'] = dict.fromkeys(WECHAT_TOUCHPOINTS, 'unprepared')
+        if account_id:
+            payload.update(account_id=account_id, cover_asset_id=cover.id if cover else None,
+                           execution_mode=mode, schedule_owner=owner)
+            payload['snapshot'].update(video_filename=video.payload['filename'] if video else None,
+                                       cover_filename=cover.payload['filename'] if cover else None,
+                                       platform_options=options)
         row = Record(kind='schedules', ip_id=draft.ip_id, owner_id=user.id, payload=payload)
         db.add(row)
         db.flush()
+        if account_id:
+            task, _ = service.queue_schedule(
+                db, user, row, account_id=account_id, mode=mode, schedule_owner=owner, platform_options=options,
+            )
+            row.payload = {**payload, 'publish_task_id': task['id']}
         audit(db, user, '创建发布排期', row.id)
         return public_record(db, user, row)
 
+    @app.delete('/api/schedules/{key}')
+    def delete_schedule(key: str, user=Depends(current), db=Depends(get_db)):
+        approver(user)
+        row = row_for(db, user, key, 'schedules', write=True)
+        if row.payload.get('status') == 'unknown':
+            raise HTTPException(409, '发布结果未知，请先核对并更新排期状态')
+        app.state.ops_service.ensure_publish_removable(db, PublishTarget.schedule_id == key)
+        return delete_record(db, user, row, '发布排期')
+
     @app.patch('/api/schedules/{key}')
     def update_schedule(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
-        row = row_for(db, user, key, 'schedules')
+        row = row_for(db, user, key, 'schedules', write=True)
         status = data.get('status', row.payload['status'])
         if status not in ('planned', 'staged', 'published', 'unknown', 'cancelled'):
             raise HTTPException(422, '发布状态无效')
@@ -922,22 +1199,19 @@ def create_app(data_dir=None):
             raise HTTPException(422, '需要实际发表链接或人工核验凭证')
         if old == 'unknown' and status in ('planned', 'staged'):
             raise HTTPException(409, '结果未知需先核对，不允许直接重试')
+        if row.payload.get('publish_task_id') and status in ('published', 'unknown', 'cancelled'):
+            targets = list(db.scalars(select(PublishTarget).where(PublishTarget.schedule_id == key)))
+            for target in targets:
+                attempts = list(db.scalars(select(PublishAttempt).where(PublishAttempt.target_id == target.id)))
+                if any(a.state in ('SUBMITTING', 'ACCEPTED', 'PUBLISHING', 'REVIEWING', 'UNKNOWN', 'PLATFORM_SCHEDULED') for a in attempts):
+                    raise HTTPException(409, '请先在发布任务中核对或取消平台任务')
+                for attempt in attempts:
+                    if attempt.state in ('QUEUED', 'WAITING_CLIENT_ONLINE'):
+                        attempt.state = 'CANCELLED'
+                        attempt.updated_at = now()
+                        target.status = 'CANCELLED'
         row.payload = {**row.payload, 'status': status, 'evidence': data.get('evidence', row.payload.get('evidence')), 'published_at': (row.payload.get('published_at') or now()) if status == 'published' else None}
         audit(db, user, '记录发布状态与凭证', key)
-        return public_record(db, user, row)
-
-    @app.patch('/api/schedules/{key}/touchpoints')
-    def touchpoints(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
-        row = row_for(db, user, key, 'schedules')
-        if row.payload.get('platform') not in WECHAT_PLATFORMS:
-            raise HTTPException(422, '只有视频号和公众号排期可以管理微信生态触点')
-        channel = data.get('channel')
-        state = data.get('status')
-        if channel not in row.payload['touchpoints'] or state not in ('unprepared', 'producing', 'review', 'dependency', 'manual', 'published', 'skipped'):
-            raise HTTPException(422, '触点或状态无效')
-        if state in ('published', 'skipped') and not data.get('evidence'):
-            raise HTTPException(422, '发表需要凭证，跳过需要原因')
-        row.payload = {**row.payload, 'touchpoints': {**row.payload['touchpoints'], channel: state}, 'touchpoint_evidence': {**row.payload.get('touchpoint_evidence', {}), channel: data.get('evidence', '')}}
         return public_record(db, user, row)
 
     @app.post('/api/metrics/import')
@@ -983,12 +1257,17 @@ def create_app(data_dir=None):
             except (ValueError, TypeError):
                 errors.append({'line': index, 'reason': '需要date日期、work_id作品ID和非负整数指标'})
                 continue
-            key = hashlib.sha256(f'{ip_id}|{platform}|{work}|{date}'.encode()).hexdigest()
+            legacy_key = hashlib.sha256(f'{ip_id}|{platform}|{work}|{date}'.encode()).hexdigest()
+            key = hashlib.sha256(f'{user.id}|{ip_id}|{platform}|{work}|{date}'.encode()).hexdigest()
             payload = {'date': date, 'work_id': work, 'platform': platform, **metrics, 'metric_type': 'cumulative_snapshot'}
             normalized.append(payload)
             if preview:
                 continue
             existing = db.get(Record, key)
+            if existing is None:
+                legacy = db.get(Record, legacy_key)
+                if legacy and legacy.owner_id == user.id:
+                    existing = legacy
             if existing:
                 existing.payload = payload
             else:
@@ -1009,7 +1288,7 @@ def create_app(data_dir=None):
             return [r for r in visible(db, user, kind) if not ip_id or r.ip_id == ip_id]
         latest = {}
         for r in sorted(scoped('metrics'), key=lambda x: x.payload['date']):
-            latest[(r.ip_id, r.payload['platform'], r.payload['work_id'])] = r.payload
+            latest[(r.owner_id, r.ip_id, r.payload['platform'], r.payload['work_id'])] = r.payload
         rows = list(latest.values())
         leads = scoped('leads')
         effective_count = sum(labels(r.payload)['effective_demand'] for r in leads)

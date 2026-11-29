@@ -8,21 +8,31 @@ export type Ctx = {
   run: (fn: () => Promise<any>, success?: string) => Promise<any>;
   go: (p: string, selectedId?: string) => void;
   notify: (s: string) => void;
+  can: (feature: string) => boolean;
 };
+export function canUseFeature(user: Row | null, feature: string) {
+  if (!user) return false;
+  return user.role === "admin" || (feature === "users" && user.role === "leader") ||
+    (Array.isArray(user.features) && user.features.includes(feature));
+}
+
 export function useRows(path: string, version: number) {
-  const [rows, setRows] = useState<Row[]>([]);
+  const [loaded, setLoaded] = useState<{ path: string; rows: Row[] }>();
   useEffect(() => {
+    if (!path) return;
     let active = true;
     api<Row[]>(path)
-      .then((d) => {
-        if (active) setRows(d);
+      .then(rows => {
+        if (active) setLoaded({ path, rows });
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) setLoaded({ path, rows: [] });
+      });
     return () => {
       active = false;
     };
   }, [path, version]);
-  return rows;
+  return loaded?.path === path ? loaded.rows : [];
 }
 export function filterIp(rows: Row[], ip: string) {
   return ip ? rows.filter((r) => r.ip_id === ip) : rows;

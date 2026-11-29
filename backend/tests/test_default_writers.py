@@ -70,13 +70,15 @@ def test_material_call_defaults_transcript_permissions_and_rewrite(env):
 
 def test_shared_knowledge_matches_material_reference_and_draft_body(env):
     app, client, ip, users = env
+    client = users['member']
+    owner_id = client.get('/api/auth/me').json()['id']
     with app.state.Session.begin() as db:
         for doc_id, status, valid_until in (
             ('shared-current', 'verified', None),
             ('shared-expired', 'verified', '2000-01-01'),
             ('shared-pending', 'pending', None),
         ):
-            db.add(Record(id=doc_id, kind='knowledge', payload={
+            db.add(Record(id=doc_id, kind='knowledge', owner_id=owner_id, payload={
                 'title': '甲状腺结节除外承保', 'path': doc_id + '.md',
                 'text': '甲状腺结节除外承保须核对合同。', 'hash': doc_id, 'status': status,
                 'valid_until': valid_until,
@@ -88,7 +90,7 @@ def test_shared_knowledge_matches_material_reference_and_draft_body(env):
     original = client.post('/api/drafts', json={
         'ip_id': ip['id'], 'title': '答疑', 'body': '甲状腺结节除外承保',
     }).json()
-    writer = ready(client, ip['id'])
+    writer = {'id': 'default:viral-rewrite-writer', 'version': 1}
     for url, payload in (
         (f"/api/materials/{work['id']}/writing/context", {
             'ip_id': ip['id'], 'writer_id': 'default:original-video-writer', 'writer_version': 1,
@@ -139,6 +141,8 @@ def test_auxiliary_and_content_jobs_preserve_sources_and_knowledge_invalidation(
 
 def test_ip_enhancement_review_evidence_versions_rollback_and_isolation(env):
     app,c,ip,users=env;key=knowledge(app);w=next(x for x in defaults(c,ip['id']) if x['skill']=='original-video-writer')
+    with app.state.Session.begin() as db:
+        db.get(Record, key).owner_id = users['member'].get('/api/auth/me').json()['id']
     endpoint='/api/default-writers/original-video-writer'
     data={'ip_id':ip['id'],'version':1,'title':'先明确服务范围','before':'泛泛介绍','after':'先说明咨询包含需求梳理，不承诺收益。','source':'business','knowledge_ids':[key]}
     r=users['member'].post(endpoint+'/candidates',json=data);assert r.status_code==200,r.text

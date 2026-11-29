@@ -158,7 +158,7 @@ def match_topic(lead, ip_id, rules):
 
 
 def evidence(db, user, ip_id, topic_id):
-    rules = topics(db, ip_id)
+    rules = [rule for rule in topics(db, ip_id) if can_record(db, user, rule)]
     found, seen = [], set()
     for row in db.scalars(select(Record).where(Record.kind == 'leads').order_by(Record.created_at, Record.id)):
         if not in_scope(row, ip_id) or not can_record(db, user, row) or match_topic(row, ip_id, rules) != topic_id:
@@ -204,22 +204,28 @@ def demand_view(db, user, row):
 
 def public_record(db, user, row):
     """Snapshots do not grant access to their source comments."""
-    out = as_record(row)
+    out = {**as_record(row), 'read_only': not can_record(db, user, row, write=True)}
+    def allowed_source(key, kind):
+        source = db.get(Record, key) if key else None
+        return bool(source and source.kind == kind and can_record(db, user, source))
+
     snapshot = out.get('demand_snapshot')
     if snapshot:
-        allowed = True
+        source_kind = snapshot.get('source_kind', 'needs')
+        allowed = allowed_source(snapshot.get('id'), source_kind)
         for key in snapshot.get('evidence_ids', []):
             source = db.get(Record, key)
             if not source or source.kind != 'leads' or not can_record(db, user, source):
                 allowed = False
                 break
         if not allowed:
-            retained = ('id', 'ip_id', 'source_kind') if snapshot.get('source_kind') == 'leads' else ('id', 'ip_id', 'title')
+            retained = ('id', 'ip_id', 'source_kind') if snapshot.get('source_kind') == 'leads' else ('id', 'ip_id')
             out['demand_snapshot'] = {k: snapshot[k] for k in retained if k in snapshot}
             out['demand_snapshot']['evidence_restricted'] = True
-    def allowed_source(key, kind):
-        source = db.get(Record, key) if key else None
-        return bool(source and source.kind == kind and can_record(db, user, source))
+    if out.get('parent_draft_id') and not allowed_source(out['parent_draft_id'], 'drafts'):
+        out.pop('original_body', None)
+        out.pop('analysis_draft_snapshot', None)
+        out['source_evidence_restricted'] = True
     if out.get('material_id') and (row.kind == 'drafts' or out.get('material_snapshot')) and not allowed_source(out['material_id'], 'materials'):
         out.pop('material_snapshot', None)
         out.pop('reference', None)
@@ -235,6 +241,27 @@ def public_record(db, user, row):
         if len(visible_edits) != len(out['evolution_evidence']):
             out['source_evidence_restricted'] = True
         out['evolution_evidence'] = visible_edits
+    if out.get('sources'):
+        out['sources'] = [source for source in out['sources'] if allowed_source(source.get('id'), 'knowledge')]
+    if out.get('source_ids'):
+        out['source_ids'] = [key for key in out['source_ids'] if allowed_source(key, 'knowledge')]
+    knowledge = out.get('knowledge_snapshot')
+    if knowledge and knowledge.get('documents'):
+        documents = [doc for doc in knowledge['documents'] if allowed_source(doc.get('id'), 'knowledge')]
+        out['knowledge_snapshot'] = {**knowledge, 'documents': documents, 'count': len(documents)}
+    writer = out.get('writer_snapshot')
+    if writer and writer.get('id'):
+        if writer.get('is_system'):
+            from .default_writers import accessible_rule
+            rules = writer.get('rules', [])
+            visible_rules = [rule for rule in rules if accessible_rule(db, user, rule)
+                             and all(allowed_source(source.get('id'), 'knowledge')
+                                     for source in rule.get('sources', []))]
+            if len(visible_rules) != len(rules):
+                out['writer_snapshot'] = {k: v for k, v in writer.items() if k not in ('skill_text', 'rules')}
+                out['writer_snapshot']['rules'] = visible_rules
+        elif not allowed_source(writer['id'], 'writers'):
+            out['writer_snapshot'] = {key: value for key, value in writer.items() if key in ('id', 'version')}
     return out
 
 
@@ -320,7 +347,7 @@ def register(app, get_db, current, audit):
         for key in dict.fromkeys(ids):
             row = db.get(Record, key)
             if not row or row.kind != 'leads': raise HTTPException(422, '评论不存在')
-            require_record(db, user, row)
+            require_record(db, user, row, write=True)
             if row.ip_id and row.ip_id != ip_id: raise HTTPException(422, '不能引用其他IP评论')
             result.append(row)
         return result
@@ -347,7 +374,7 @@ def register(app, get_db, current, audit):
     def update_topic(key:str,data:TopicInput,user=Depends(current),db=Depends(get_db)):
         row=db.get(Record,key)
         if not row or row.kind!='demand_topics':raise HTTPException(404,'主题不存在')
-        require_record(db,user,row)
+        require_record(db,user,row,write=True)
         if row.ip_id!=data.ip_id:raise HTTPException(422,'不能变更主题IP')
         return save_topic(db,user,data,row)
 
@@ -356,14 +383,15 @@ def register(app, get_db, current, audit):
         if data.ip_id: require_ip(db,user,data.ip_id)
         count=0
         for r in db.scalars(select(Record).where(Record.kind=='leads')):
-            if can_record(db,user,r) and (not data.ip_id or r.ip_id==data.ip_id):
+            if can_record(db,user,r,write=True) and (not data.ip_id or r.ip_id==data.ip_id):
                 r.payload={**r.payload,**labels(r.payload)};r.updated_at=now();count+=1
         audit(db,user,'本地评论重分析',str(count))
         return {'analyzed':count}
 
     @app.get('/api/demands/unclassified')
     def unclassified(ip_id:str,user=Depends(current),db=Depends(get_db)):
-        require_ip(db,user,ip_id);rules=topics(db,ip_id)
+        require_ip(db, user, ip_id)
+        rules = [rule for rule in topics(db, ip_id) if can_record(db, user, rule)]
         rows = []
         for r in db.scalars(select(Record).where(Record.kind == 'leads')):
             if not can_record(db, user, r) or (r.ip_id and r.ip_id != ip_id):
@@ -377,7 +405,7 @@ def register(app, get_db, current, audit):
     @app.post('/api/demands/assign')
     def assign(data:AssignInput,user=Depends(current),db=Depends(get_db)):
         require_ip(db,user,data.ip_id)
-        if data.topic_id not in {t.id for t in topics(db,data.ip_id)}:raise HTTPException(422,'请选择当前IP的需求主题')
+        if data.topic_id not in {t.id for t in topics(db,data.ip_id) if can_record(db, user, t)}:raise HTTPException(422,'请选择当前IP的需求主题')
         rows=checked_leads(db,user,data.comment_ids,data.ip_id)
         for r in rows:
             r.payload={**r.payload,'demand_topics':{**r.payload.get('demand_topics',{}),data.ip_id:data.topic_id},
@@ -393,7 +421,9 @@ def register(app, get_db, current, audit):
             r.payload={**r.payload,'demand_ips':list(dict.fromkeys([*r.payload.get('demand_ips',[]),data.ip_id]))}
         created=0
         for t in topics(db,data.ip_id):
-            key='demand-'+hashlib.sha256(f'{data.ip_id}:{t.id}'.encode()).hexdigest()[:32]
+            if not can_record(db, user, t):
+                continue
+            key='demand-'+hashlib.sha256(f'{user.id}:{data.ip_id}:{t.id}'.encode()).hexdigest()[:32]
             row=db.get(Record,key)
             if not row and any(r['effective_demand'] for r in evidence(db,user,data.ip_id,t.id)):
                 row=Record(id=key,kind='needs',ip_id=data.ip_id,owner_id=user.id,payload={'title':t.payload['title'],'topic_id':t.id,'status':'new'})

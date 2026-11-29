@@ -37,14 +37,20 @@ def run_once(app) -> bool:
         due_ids: list[str] = []
         for att in db.scalars(select(PublishAttempt).where(PublishAttempt.state == "QUEUED").order_by(PublishAttempt.created_at)):
             target = db.get(PublishTarget, att.target_id)
-            if not target or target.schedule_owner != "server":
+            if not target:
                 continue
-            if target.planned_at_utc > current_utc:
+            if target.execution_mode == "draft":
+                due_ids.append(att.id)
                 continue
-            if target.planned_at_utc < catchup_cutoff:
+            if target.schedule_owner == "server" and target.planned_at_utc > current_utc:
+                continue
+            if (target.planned_at_utc < catchup_cutoff
+                    or target.schedule_owner == "platform" and target.planned_at_utc <= current_utc):
                 att.state = "MISSED"
                 att.error_class = "CATCHUP_EXPIRED"
-                att.error_message = f"超过 {catchup_minutes} 分钟追发窗口，请重新安排排期"
+                att.error_message = ("平台定时提交已超过计划时间，请重新安排排期"
+                                     if target.schedule_owner == "platform"
+                                     else f"超过 {catchup_minutes} 分钟追发窗口，请重新安排排期")
                 att.updated_at = current_utc
                 target.status = "MISSED"
                 worked = True

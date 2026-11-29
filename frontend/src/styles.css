@@ -1224,29 +1224,6 @@ fieldset.field > legend {
 .calendar-event .badge {
   font-size: 8px;
 }
-.touchpoints {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
-}
-.touchpoints > div {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 10px;
-  font-size: 11px;
-}
-.touchpoints select {
-  padding: 5px;
-  font-size: 10px;
-}
-.subheading {
-  margin: 25px 0 15px;
-  padding-top: 20px;
-  border-top: 1px solid var(--border);
-}
 .report-section {
   padding: 16px 0;
   border-top: 1px solid #eff2f7;
@@ -1681,9 +1658,6 @@ footer {
   .draft-heading .button-row {
     max-width: none;
   }
-  .touchpoints {
-    grid-template-columns: 1fr;
-  }
   .modal-backdrop {
     padding: 10px;
   }
@@ -1980,3 +1954,49 @@ footer {
 .ops-filter-bar select { min-width:170px; }
 .ops-row-dimmed { opacity:0.62; background:#fafbfd; }
 .ops-chip { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:999px; font-size:11px; background:#edf2fa; color:#3d5170; border:1px solid #dbe4f2; }
+
+.list-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 10px 0 2px;
+  font-size: 13px;
+}
+
+.list-pagination label,
+.list-pagination-buttons {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.list-pagination select,
+.list-pagination button {
+  min-height: 32px;
+  padding: 4px 8px;
+}
+
+.list-pagination-buttons span {
+  white-space: nowrap;
+}
+
+.permission-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 12px;
+  padding: 0 20px;
+}
+
+.permission-groups fieldset {
+  border: 1px solid var(--border, #d9e2ed);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+.permission-groups .check-row {
+  margin: 7px 0;
+}
+
+.record-fields { border: 0; padding: 0; margin: 0; min-width: 0; }

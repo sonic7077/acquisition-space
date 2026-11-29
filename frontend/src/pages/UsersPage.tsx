@@ -1,9 +1,24 @@
+import { Pagination, usePagination } from "../components/Pagination";
 import { useState, type FormEvent } from "react";
 import { Plus } from "lucide-react";
 import { post, patch, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, fmt, ROLE } from "../components/ui";
 import { type Ctx, useRows } from "../context";
+import CreateIpDialog from "./CreateIpDialog";
+import { DataSharing, RolePermissions } from "./AccessControls";
 export default function UsersPage(c: Ctx) {
+  const [tab, setTab] = useState<"accounts" | "permissions">("accounts");
+  if (c.me.role === "leader") return <DataSharing {...c} />;
+  return <>
+    <div className="tabs" role="group" aria-label="用户管理子页">
+      <button type="button" className={tab === "accounts" ? "active" : ""} aria-pressed={tab === "accounts"} onClick={() => setTab("accounts")}>账号与团队</button>
+      <button type="button" className={tab === "permissions" ? "active" : ""} aria-pressed={tab === "permissions"} onClick={() => setTab("permissions")}>权限控制</button>
+    </div>
+    {tab === "permissions" ? <RolePermissions {...c} /> : <AccountManagement {...c} />}
+  </>;
+}
+
+function AccountManagement(c: Ctx) {
   const users = useRows("/users", c.version),
     teams = useRows("/teams", c.version),
     audit = useRows("/audit", c.version),
@@ -12,6 +27,9 @@ export default function UsersPage(c: Ctx) {
     [team, setTeam] = useState(""),
     [role, setRole] = useState("member"),
     [selected, setSelected] = useState<string[]>([]);
+  const userPage = usePagination(users);
+  const teamPage = usePagination(teams);
+  const auditPage = usePagination(audit);
   function openUser(u?: Row) {
     setTarget(u || null);
     setTeam(u?.team_id || "");
@@ -24,7 +42,6 @@ export default function UsersPage(c: Ctx) {
     const d = Object.fromEntries(new FormData(e.currentTarget));
     await c.run(async () => {
       if (modal === "team") await post("/teams", d);
-      else if (modal === "ip") await post("/ips", d);
       else {
         const body: Row = {
           ...d,
@@ -48,10 +65,10 @@ export default function UsersPage(c: Ctx) {
           <p>配置模型与API Key，管理用户、团队和IP，执行全局业务操作。</p>
         </Card>
         <Card title="团队长" subtitle="团队业务管理">
-          <p>访问本团队IP，核验知识、批准稿件、采纳写手规则。</p>
+          <p>查看本人及本团队队员数据，管理本人数据分享，并审核团队内容。</p>
         </Card>
         <Card title="队员" subtitle="获授权IP内容制作">
-          <p>上传知识、整理选题、写作、拍摄和记录发表，不能操作系统设置。</p>
+          <p>查看本人和已获分享的数据，在获授权的功能中制作内容。</p>
         </Card>
       </div>
       <Card
@@ -80,7 +97,7 @@ export default function UsersPage(c: Ctx) {
               </tr>
             </thead>
             <tbody>
-              {users.map((u) => (
+              {userPage.items.map((u) => (
                 <tr key={u.id}>
                   <td>
                     <strong>{u.name}</strong>
@@ -145,10 +162,11 @@ export default function UsersPage(c: Ctx) {
             </tbody>
           </table>
         </div>
+        <Pagination label="团队账号" state={userPage} />
       </Card>
       <Card title="团队与IP">
         <div className="team-list">
-          {teams.map((t) => (
+          {teamPage.items.map((t) => (
             <div key={t.id}>
               <strong>{t.name}</strong>
               <p>
@@ -166,6 +184,7 @@ export default function UsersPage(c: Ctx) {
             />
           )}
         </div>
+        <Pagination label="团队与IP" state={teamPage} />
       </Card>
       <Card title="操作日志" subtitle="最近200条；系统设置日志不包含密钥值">
         <table>
@@ -178,7 +197,7 @@ export default function UsersPage(c: Ctx) {
             </tr>
           </thead>
           <tbody>
-            {audit.map((a) => (
+            {auditPage.items.map((a) => (
               <tr key={a.id}>
                 <td>{fmt(a.created_at)}</td>
                 <td>{a.actor}</td>
@@ -188,17 +207,17 @@ export default function UsersPage(c: Ctx) {
             ))}
           </tbody>
         </table>
+        <Pagination label="操作日志" state={auditPage} />
       </Card>
-      {modal && (
+      {modal === "ip" && <CreateIpDialog c={c} onClose={() => setModal("")} />}
+      {(modal === "team" || modal === "user") && (
         <Modal
           title={
             modal === "team"
               ? "创建团队"
-              : modal === "ip"
-                ? "创建IP"
-                : target
-                  ? "编辑用户（保存后撤销其会话）"
-                  : "新增用户"
+              : target
+                ? "编辑用户（保存后撤销其会话）"
+                : "新增用户"
           }
           onClose={() => setModal("")}
         >
@@ -206,27 +225,6 @@ export default function UsersPage(c: Ctx) {
             <Field label={modal === "user" ? "姓名" : "名称"}>
               <input name="name" required defaultValue={target?.name || ""} />
             </Field>
-            {modal === "ip" && (
-              <>
-                <Field label="所属团队">
-                  <select name="team_id" required>
-                    <option value="">请选择团队</option>
-                    {teams.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="身份档案">
-                  <textarea
-                    name="profile"
-                    rows={3}
-                    placeholder="可稍后完善产品、受众和表达习惯"
-                  />
-                </Field>
-              </>
-            )}
             {modal === "user" && (
               <>
                 <Field label="登录名">

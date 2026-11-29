@@ -4,7 +4,8 @@ import httpx
 from sqlalchemy import select
 from ..discovery import snapshot_patch, number
 from ..demand_analysis import labels, analyze_comment
-from ..db import Record, as_record, business_today, now
+from ..db import Record, User, as_record, business_today, live_record, now
+from ..security import can_record
 from .common import config, client, claim, update, finish, queue, authorized, lease, IntegrationError
 from . import tikhub, platforms
 from .transcript import enqueue_transcript
@@ -16,8 +17,13 @@ def stable(kind, ip_id, key, platform='douyin'):
 
 def upsert(db, kind, ip_id, owner, platform_id, payload):
     platform = next((k for k, v in platforms.PLATFORMS.items() if v == payload.get('platform')), 'douyin')
-    key = stable(kind, ip_id or ('owner-' + owner), platform_id, platform)
+    scope = f'{ip_id}:owner-{owner}' if ip_id else 'owner-' + owner
+    key = stable(kind, scope, platform_id, platform)
     row = db.get(Record, key)
+    if row is None and ip_id:
+        legacy = db.get(Record, stable(kind, ip_id, platform_id, platform))
+        if legacy and legacy.owner_id == owner:
+            row = legacy
     if kind == 'materials':
         payload = snapshot_patch(row.payload if row else {}, payload)
     if kind == 'authors' and payload.get('keyword'):
@@ -88,19 +94,31 @@ class Collector:
     def progress(self, **patch):
         update(self.app, self.run['id'], **patch)
 
+    def comment_material(self, db, key):
+        row = db.get(Record, key)
+        actor = db.get(User, self.run['owner_id'])
+        if not actor or not actor.active or not live_record(row, 'materials') or not can_record(db, actor, row, write=True):
+            raise IntegrationError('素材权限已变更，停止补采评论')
+        return row
+
     def comments(self, material, pages):
         state, seen = {}, set()
         platform=next((k for k,v in platforms.PLATFORMS.items() if v==material.get('platform')), 'douyin')
         for page in range(pages):
+            with self.app.state.Session() as db:
+                self.comment_material(db, material['id'])
             entries, more, nxt=platforms.comments(self.request,platform,material,state)
             with self.app.state.Session() as db:
                 db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                row = self.comment_material(db, material['id'])
+                if not row.owner_id:
+                    raise IntegrationError('旧素材没有数据归属，无法补采评论')
                 for c in entries:
                     cid=c['id']
                     if not cid:
                         continue
                     text=c['text']
-                    upsert(db, 'leads', self.run['ip_id'], self.run['owner_id'], cid, {
+                    upsert(db, 'leads', row.ip_id, row.owner_id, cid, {
                         'title': c['name'] or '平台评论用户', 'body': text,
                         'platform': platforms.PLATFORMS[platform], 'platform_comment_id': cid, 'commenter_id': c['user_id'],
                         'material_id': material['id'], 'author_id': material.get('author_id'),
@@ -108,8 +126,7 @@ class Collector:
                         'source_type': 'platform_comment', 'contactable': False, **analyze_comment(text), 'likes': c['likes'],
                         'published_at': c['time'], 'collected_at': now(), 'comment_scope': 'first_level',
                         **{k: c[k] for k in ('parent_comment_id', 'reply_count') if c.get(k) is not None}})
-                count = sum(r.payload.get('material_id') == material['id'] for r in db.scalars(select(Record).where(Record.kind == 'leads', Record.ip_id == self.run['ip_id'])))
-                row = db.get(Record, material['id'])
+                count = sum(r.payload.get('material_id') == material['id'] for r in db.scalars(select(Record).where(Record.kind == 'leads', Record.ip_id == row.ip_id, Record.owner_id == row.owner_id)))
                 row.payload = {**row.payload, 'collected_comments': count, 'comments_fetched_at': now(),
                                'comments_status': 'range_complete' if more and page+1==pages else 'completed',
                                'comments_error': None, 'comments_has_more': more}
@@ -193,7 +210,7 @@ class Collector:
                                     errors.append(f"{platforms.PLATFORMS[platform]}作品评论：{error}")
                             except (IntegrationError,httpx.HTTPError) as exc:
                                 errors.append(platforms.PLATFORMS[platform]+'作品：'+(str(exc) if isinstance(exc,IntegrationError) else '连接失败或超时'))
-                        if not more or attempts>=opts['max_videos'] or word_attempts>=opts.get('per_word_limit', 20):
+                        if not more or page == opts['pages'] or attempts>=opts['max_videos'] or word_attempts>=opts.get('per_word_limit', 20):
                             break
                         token=str(nxt.get('cursor'))
                         if nxt.get('cursor') is None or token in seen or nxt.get('cursor')==state.get('cursor',0):
@@ -206,10 +223,25 @@ class Collector:
         if opts.get('enrich_authors'):
             for a in [a for a in authors.values() if a.get('platform')=='抖音'][:opts['max_videos']]:
                 try:
-                    data=self.request(tikhub.PROFILE,uid=a['platform_id']);raw=data.get('user')
-                    if not isinstance(raw,dict):raise IntegrationError('TikHub作者详情格式无效')
+                    uid = a['platform_id']
+                    data = self.request(tikhub.PROFILE, uid=uid)
+                    raw = data.get('user') or data.get('user_info') or data
+                    if not isinstance(raw, dict) or not any(k in raw for k in ('nickname', 'follower_count')):
+                        raise IntegrationError('TikHub 作者详情缺少昵称和粉丝数，已保留搜索时的作者资料')
+                    if raw.get('uid') and str(raw['uid']) != uid:
+                        raise IntegrationError('TikHub 作者详情与搜索结果的 UID 不一致，已保留搜索时的作者资料')
+                    details = tikhub.author(raw)
+                    fields = {'platform': a['platform'], 'collected_at': now()}
+                    if raw.get('nickname'):
+                        fields['title'] = details['title']
+                    if details['followers'] is not None:
+                        fields['followers'] = details['followers']
+                    for field in ('avatar', 'body', 'source', 'sec_uid'):
+                        if details[field]:
+                            fields[field] = details[field]
                     with self.app.state.Session() as db:
-                        upsert(db,'authors',self.run['ip_id'],self.run['owner_id'],a['platform_id'],{**tikhub.author(raw),'collected_at':now()});db.commit()
+                        upsert(db, 'authors', self.run['ip_id'], self.run['owner_id'], uid, fields)
+                        db.commit()
                 except (IntegrationError,httpx.HTTPError) as exc:
                     errors.append('抖音作者详情：'+(str(exc) if isinstance(exc,IntegrationError) else '连接失败或超时'))
         if errors:
@@ -221,7 +253,7 @@ def refresh_baselines(app, ip_id):
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         mats = list(db.scalars(select(Record).where(Record.kind == 'materials', Record.ip_id == ip_id)))
         for a in db.scalars(select(Record).where(Record.kind == 'authors', Record.ip_id == ip_id)):
-            sample = [m for m in mats if m.payload.get('author_id') == a.id and m.payload.get('platform') == a.payload.get('platform') and (ip_id or m.owner_id == a.owner_id)]
+            sample = [m for m in mats if m.payload.get('author_id') == a.id and m.payload.get('platform') == a.payload.get('platform') and m.owner_id == a.owner_id]
             valid = [m.payload['likes'] for m in sample if number(m.payload.get('likes')) is not None]
             median = statistics.median(valid) if len(valid) >= 3 else None
             a.payload = {**a.payload, 'sample_count': len(valid), 'sample_median_likes': median}
@@ -240,7 +272,7 @@ def run_collection_job(app, key):
         opts = run['options']
         if opts.get('material_id'):
             with app.state.Session() as db:
-                material = as_record(db.get(Record, opts['material_id']))
+                material = as_record(collector.comment_material(db, opts['material_id']))
             collector.comments(material, opts['pages'])
         else:
             collector.search(opts)

@@ -28,6 +28,12 @@ SKILL_KNOWLEDGE_GROUPS = {
     'writer-self-evolve': ('production', 'methods', 'owner'),
 }
 ORAL_SKILLS = {'original-video-writer', 'viral-rewrite-writer'}
+PUBLISH_COPY_LIMIT = 500
+PUBLISH_COPY_INSTRUCTION = (
+    f'\npublish_copy 是简述。用自己的话概括本次生成正文的重点，'
+    f'总长最多 {PUBLISH_COPY_LIMIT} 字，含标点和话题。可在末尾添加相关的 #话题。'
+    '不要把整篇正文复制到简述。口播稿的 body 只放拍摄时可直接朗读的正文，不包含话题标签。'
+)
 DRAFT_LIMITS = {'original-video-writer': 600, 'viral-rewrite-writer': 1000,
                 'gzh-writer': 2500, 'tietu-writer': 500, 'moments-writer': 150}
 TRAFFIC_PHRASES = re.compile(
@@ -40,6 +46,11 @@ RESOURCE_HOOK = re.compile(
     r'(?:(?:《[^《》]{2,40}》)|(?:清单|手册|指南|资料|对照表|自查表|说明书))'
 )
 SENTENCE_BOUNDARY = re.compile(r'(?<=[。！？!?；;])|(?<=\.)[ \t]+|\n+')
+
+
+def video_publish_copy(payload):
+    text = payload.get('publish_copy')
+    return text.strip()[:PUBLISH_COPY_LIMIT].rstrip() if isinstance(text, str) else ''
 
 
 def normalize(text):

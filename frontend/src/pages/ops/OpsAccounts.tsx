@@ -1,3 +1,4 @@
+import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   RefreshCw,
@@ -14,7 +15,7 @@ import {
 import { api, patch, post, type Row } from "../../api";
 import { Badge, Card, Empty, Field, Modal, Notice } from "../../components/ui";
 import ExecutorNodesPanel from "../../components/ExecutorNodesPanel";
-import { type Ctx, filterIp } from "../../context";
+import { type Ctx } from "../../context";
 
 const PLATFORMS = [
   ["抖音", "Douyin"],
@@ -238,6 +239,9 @@ export default function OpsAccounts(c: Ctx) {
 
   const nonRevokedNodes: Row[] = (nodesInfo?.nodes || []).filter((n: Row) => n.status !== "revoked");
 
+  const pendingPage = usePagination(pendingActivations);
+  const promoterPage = usePagination(promoters);
+  const accountPage = usePagination(accounts, JSON.stringify([c.ip, includeRemoved, filterPromoterId, filterAvailability, unboundOnly]));
   return (
     <>
       <Notice>
@@ -252,7 +256,7 @@ export default function OpsAccounts(c: Ctx) {
               检测到 {pendingActivations.length} 个在线节点登录了尚未激活导入的渠道推广器账号
             </strong>
           </div>
-          {pendingActivations.map((item: Row) => (
+          {pendingPage.items.map((item: Row) => (
             <div className="ops-pending-item" key={`${item.node_id}-${item.external_user_id}`}>
               <div>
                 <strong>{item.display_label || `渠道推广器 #${item.external_user_id}`}</strong>
@@ -271,6 +275,7 @@ export default function OpsAccounts(c: Ctx) {
               </button>
             </div>
           ))}
+          <Pagination label="待激活渠道推广器" state={pendingPage} compact />
         </div>
       )}
 
@@ -293,7 +298,7 @@ export default function OpsAccounts(c: Ctx) {
       >
         {promoters.length > 0 ? (
           <div className="ops-promoter-grid">
-            {promoters.map((pa: Row) => {
+            {promoterPage.items.map((pa: Row) => {
               const cardCls =
                 "ops-promoter-card" +
                 (pa.runtime_status === "switched_away"
@@ -317,7 +322,7 @@ export default function OpsAccounts(c: Ctx) {
                   </div>
                   <div className="ops-promoter-meta">
                     <span className="ops-chip">
-                      {pa.owner_scope === "team_shared" ? "团队共享" : "个人账号"}
+                      {pa.owner_scope === "team_shared" ? "团队节点" : "个人节点"}
                     </span>
                     <span className="ops-chip">绑定节点：{pa.node_name || "未绑定"}</span>
                     <span className="ops-chip">平台账号 {pa.account_count ?? 0} 个</span>
@@ -373,6 +378,7 @@ export default function OpsAccounts(c: Ctx) {
             body="启动本机或服务器 Agent 并登录渠道推广器后，页面会自动提示「激活并导入」，也可点击右上角「添加 / 激活渠道推广器」。"
           />
         )}
+        <Pagination label="渠道推广器账号" state={promoterPage} />
       </Card>
 
       <Card
@@ -503,7 +509,7 @@ export default function OpsAccounts(c: Ctx) {
                 </tr>
               </thead>
               <tbody>
-                {filterIp(accounts, "").map((a) => {
+                {accountPage.items.map((a) => {
                   const avail = String(a.availability_status || "ready");
                   const isDimmed = avail === "promoter_switched" || avail === "node_offline";
                   const liveDisabled = !["ready", "platform_expired"].includes(avail);
@@ -624,6 +630,7 @@ export default function OpsAccounts(c: Ctx) {
             body="请先激活渠道推广器、在系统设置配置渠道推广器连接或配对本机代理，然后点击「同步节点账号」或「Web 扫码新增账号」。"
           />
         )}
+        <Pagination label="平台账号与授权" state={accountPage} />
       </Card>
 
       <ExecutorNodesPanel
@@ -738,7 +745,7 @@ export default function OpsAccounts(c: Ctx) {
                     previewData?.node_scope === "client_local" ? "personal" : "team_shared"
                   }
                 >
-                  <option value="team_shared">团队共享（团队长/管理员可认领分配）</option>
+                  <option value="team_shared">团队节点（根据账号权限可见）</option>
                   <option value="personal">个人专属</option>
                 </select>
               </Field>
@@ -789,7 +796,7 @@ export default function OpsAccounts(c: Ctx) {
             {canShareManage && (
               <Field label="归属范围">
                 <select name="owner_scope" defaultValue={editPromoter.owner_scope || "team_shared"}>
-                  <option value="team_shared">团队共享</option>
+                  <option value="team_shared">团队节点</option>
                   <option value="personal">个人专属</option>
                 </select>
               </Field>

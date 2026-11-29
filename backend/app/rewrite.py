@@ -6,11 +6,11 @@ import re
 from fastapi import Depends,HTTPException
 from pydantic import BaseModel,Field
 from sqlalchemy import select
-from .db import Record,as_record
-from .security import require_record
+from .db import Record,as_record,live_record
+from .security import can_record, require_record
 from .knowledge import shared_documents
 from .writer_profiles import CONTENT_SKILLS, FORMAT_REFERENCE_HEADING, get_writer, revision
-from .writing import attach_knowledge, build_context, reference_context
+from .writing import DRAFT_LIMITS, ORAL_SKILLS, PUBLISH_COPY_INSTRUCTION, attach_knowledge, build_context, reference_context, video_publish_copy
 from .demand_analysis import attach_demand, labels
 
 class RewriteInput(BaseModel):
@@ -33,14 +33,16 @@ def writer_context(db,user,ctx,writer_id,writer_version,*,knowledge_query=''):
         knowledge_query = demand_terms[:1500] + '\n' + knowledge_query
     if writer_id.startswith('default:'):
         from .default_writers import apply_context
-        attach_knowledge(ctx, shared_documents(db), knowledge_query=knowledge_query)
+        attach_knowledge(ctx, shared_documents(db, user), knowledge_query=knowledge_query)
         return apply_context(db,user,ctx,writer_id,writer_version)
     row=get_writer(db,user,writer_id);revision(row,writer_version)
     if row.ip_id!=ctx['ip_id']:raise HTTPException(422,'写手必须属于稿件目标IP')
     if row.payload['status']!='active':raise HTTPException(409,'请先生成并启用可用写手')
-    if ctx['skill'] not in CONTENT_SKILLS:raise HTTPException(422,'请选择内容写作文体')
     p=row.payload
-    attach_knowledge(ctx, shared_documents(db), knowledge_query=knowledge_query,
+    content = ctx['skill'] in CONTENT_SKILLS
+    if ctx['skill'] != p['skill'] and (not content or p['skill'] not in CONTENT_SKILLS):
+        raise HTTPException(422, '辅助分析写手须使用对应的基础 Skill')
+    attach_knowledge(ctx, shared_documents(db, user), knowledge_query=knowledge_query,
                      pinned_ids=p.get('knowledge_ids', []),
                      preferred_ids=[source['id'] for source in p.get('knowledge_sources', [])])
     sources = [{k: source[k] for k in ('id', 'title', 'hash', 'category_id', 'category_path')}
@@ -49,14 +51,19 @@ def writer_context(db,user,ctx,writer_id,writer_version,*,knowledge_query=''):
                                  'fingerprint': hashlib.sha256(json.dumps(sources, sort_keys=True, ensure_ascii=False).encode()).hexdigest()}
     snapshot={k:copy.deepcopy(p[k]) for k in ('name','version','answers','skill_text','word_limit','skill')}
     snapshot.update(id=row.id,ip_id=row.ip_id)
-    limit=p['word_limit'] if ctx['skill'] in ('viral-rewrite-writer','original-video-writer') else {'gzh-writer':2500,'tietu-writer':500,'moments-writer':150}[ctx['skill']]
-    ctx.update(writer_snapshot=snapshot,word_limit=limit,structured_output=True)
+    ctx['writer_snapshot'] = snapshot
     # Keep the full export in the snapshot and apply the archived personal rules with the live task template.
     config,_,_=p['skill_text'].rpartition('\n'+FORMAT_REFERENCE_HEADING)
     ctx['prompt']+='\n专属写手配置（应用本号的身份、称呼、禁区及已采纳语感；文体按本次所选模板）：\n'+(config or p['skill_text'])
     ctx['prompt']+='\n知识规则以本次任务为准。上文的历史写手配置若提及“本IP知识”，请使用系统为此次任务提供的共享知识引用，并核对其中的产品、主体和适用条件。'
+    if not content:
+        ctx['prompt'] += '\n按本次辅助 Skill 输出分析报告，列明证据、资料缺口和候选建议。不得声称已采纳建议或已更新规则。'
+        return ctx
+    limit = p['word_limit'] if ctx['skill'] in ORAL_SKILLS else DRAFT_LIMITS[ctx['skill']]
+    ctx.update(word_limit=limit, structured_output=True)
     ctx['prompt']+=f'\n本次正文字数硬上限：{limit}字，含标点。此处覆盖模板默认字数。\n'
     ctx['prompt']+='最终返回一个JSON对象，不加代码围栏。字段：title（标题）、cover（封面文字）、body（纯正文）、publish_copy（发布文案）、tags（字符串数组）、comment_insights（评论洞察）、fact_check（事实核查与待核清单）、extras（其他文体输出）。全部使用字符串，只有tags为数组。统计行和[知识ID]引用编号不放进body，编号放在fact_check。没有联网工具，禁止声称已联网核查；未有证据的硬事实列为待核。此JSON格式覆盖模板及前文的输出格式。'
+    ctx['prompt'] += PUBLISH_COPY_INSTRUCTION
     return ctx
 
 
@@ -71,24 +78,30 @@ def parse_output(raw,skill):
     for name in ('cover','publish_copy','comment_insights','fact_check','extras'):
         if name in out and not isinstance(out[name],str):raise ValueError('模型输出字段格式不正确，原始结果已保留')
     if len(out['body'])>20000 or len(out['title'])>200:raise ValueError('模型标题或正文过长，原始结果已保留')
+    if 'publish_copy' in out:
+        out['publish_copy'] = video_publish_copy(out)
     if 'tags' in out and (not isinstance(out['tags'],list) or len(out['tags'])>30 or any(not isinstance(t,str) or len(t)>100 for t in out['tags'])):raise ValueError('模型标签格式不正确，原始结果已保留')
     return {k:v for k,v in out.items() if k in ('title','body','cover','publish_copy','tags','comment_insights','fact_check','extras')}
 
 
-def rewrite_inputs_current(db,ip_id,ctx):
-    if not ctx.get('writer_snapshot'):return True
-    if not ctx['writer_snapshot'].get('is_system'):
-        w=db.get(Record,ctx['writer_snapshot']['id'])
-        if not w or w.kind!='writers' or w.ip_id!=ip_id or w.payload.get('status')=='archived':return False
-    parent_id=ctx.get('parent_draft_id')
-    parent=db.get(Record,parent_id) if parent_id else None
-    return not parent_id or bool(parent and parent.kind=='drafts' and parent.ip_id==ip_id)
+def rewrite_inputs_current(db, user, ip_id, ctx):
+    snapshot = ctx.get('writer_snapshot')
+    if snapshot and not snapshot.get('is_system'):
+        writer = db.get(Record, snapshot['id'])
+        if (not live_record(writer, 'writers') or writer.ip_id != ip_id
+                or writer.payload.get('status') == 'archived' or not can_record(db, user, writer)):
+            return False
+    parent_id = ctx.get('parent_draft_id')
+    if not parent_id:
+        return True
+    parent = db.get(Record, parent_id)
+    return bool(live_record(parent, 'drafts') and parent.ip_id == ip_id and can_record(db, user, parent))
 
 
 def register(app,get_db,current,audit):
     def parent(db,user,key):
         row=db.get(Record,key)
-        if not row or row.kind!='drafts':raise HTTPException(404,'稿件不存在')
+        if not live_record(row, 'drafts'):raise HTTPException(404,'稿件不存在')
         require_record(db,user,row);return row
 
     def assemble(db,user,row,data):
@@ -103,14 +116,16 @@ def register(app,get_db,current,audit):
             if not row.payload.get('material_id') or lead.payload.get('material_id')!=row.payload['material_id'] or (lead.ip_id and lead.ip_id!=row.ip_id):raise HTTPException(422,'只能选择关联作品且有访问权限的评论')
             comments.append({'id':lead.id,'body':lead.payload.get('body','')[:2000],**labels(lead.payload),'likes':lead.payload.get('likes')})
         ip=db.get(Record,row.ip_id)
-        rules=[r.payload for r in db.scalars(select(Record).where(Record.kind=='rules',Record.ip_id==row.ip_id)) if r.payload.get('status')=='adopted']
+        rules = [r for r in db.scalars(select(Record).where(Record.kind == 'rules', Record.ip_id == row.ip_id))
+                 if r.payload.get('status') == 'adopted' and can_record(db, user, r)]
         topic=row.payload.get('title','改编文案')+' '+data.instructions
         knowledge_query = '\n'.join([
             (row.payload.get('body') or '')[:3000],
             data.reference[:2000],
             *(comment['body'][:500] for comment in comments[:5]),
         ])
-        ctx=build_context(ip,None,topic,data.skill,rules)
+        ctx = build_context(ip, None, topic, data.skill, [rule.payload for rule in rules])
+        ctx['rule_ids'] = [rule.id for rule in rules]
         ctx.update(parent_draft_id=row.id,parent_version=row.payload['version'],root_draft_id=row.payload.get('root_draft_id') or row.id,material_id=row.payload.get('material_id'),reference=data.reference,
                    transcript_confirmed=bool(data.reference.strip() and data.transcript_confirmed),comments=comments,original_body=row.payload.get('body',''))
         ctx['prompt']+='\n原稿（仅作表达参考，不自动视为事实）：\n'+row.payload.get('body','')

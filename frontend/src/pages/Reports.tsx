@@ -1,3 +1,4 @@
+import { Pagination, usePagination, PaginatedList } from "../components/Pagination";
 import { useEffect, useState, useRef } from "react";
 import { ArrowRight, Upload, Download } from "lucide-react";
 import { api, saveText, type Row } from "../api";
@@ -60,6 +61,7 @@ export default function Reports(c: Ctx) {
       });
     }
   }
+  const metricPage = usePagination(metrics, c.ip);
   return (
     <>
       <Card
@@ -132,7 +134,8 @@ export default function Reports(c: Ctx) {
                   .map((r: Row) => `第${r.line}行：${r.reason}`)
                   .join("；")}
               </Notice>
-              <div className="table-scroll">
+              <PaginatedList<Row> items={pending.report.items} label={`${pending.file.name} 指标预览`} compact>
+                {(items, offset) => <div className="table-scroll">
                 <table>
                   <thead>
                     <tr>
@@ -143,10 +146,8 @@ export default function Reports(c: Ctx) {
                     </tr>
                   </thead>
                   <tbody>
-                    {pending.report.items
-                      .slice(0, 20)
-                      .map((r: Row, n: number) => (
-                        <tr key={n}>
+                    {items.map((r: Row, n: number) => (
+                        <tr key={offset + n}>
                           <td>{r.date}</td>
                           <td>{r.work_id}</td>
                           <td>{r.views ?? "缺失"}</td>
@@ -155,7 +156,8 @@ export default function Reports(c: Ctx) {
                       ))}
                   </tbody>
                 </table>
-              </div>
+                </div>}
+              </PaginatedList>
             </div>
           ))}
           <div className="modal-actions">
@@ -226,7 +228,7 @@ export default function Reports(c: Ctx) {
                 </tr>
               </thead>
               <tbody>
-                {metrics.map((r) => (
+                {metricPage.items.map((r) => (
                   <tr key={r.id}>
                     <td>{r.date}</td>
                     <td>
@@ -238,6 +240,7 @@ export default function Reports(c: Ctx) {
                 ))}
               </tbody>
             </table>
+            <Pagination label="指标记录" state={metricPage} />
           </Card>
         </>
       ) : (

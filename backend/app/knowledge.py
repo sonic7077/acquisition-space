@@ -9,7 +9,7 @@ import zipfile
 from pathlib import PurePosixPath
 from fastapi import HTTPException
 from sqlalchemy import select
-from .db import Record, business_today
+from .db import Record, business_today, live_record
 
 MAX_FILE = 20 * 1024 * 1024
 MAX_BATCH = 80 * 1024 * 1024
@@ -116,12 +116,14 @@ def expand_uploads(files, ignored=None):
     return result
 
 
-def shared_documents(db):
-    return list(db.scalars(select(Record).where(Record.kind == 'knowledge', Record.ip_id.is_(None))))
+def shared_documents(db, user=None):
+    from .security import can_record
+    return [row for row in db.scalars(select(Record).where(Record.kind == 'knowledge', Record.ip_id.is_(None)))
+            if live_record(row, 'knowledge') and (user is None or can_record(db, user, row))]
 
 
 def verified_document(row):
-    if not row or row.kind != 'knowledge' or row.payload.get('status') != 'verified':
+    if not live_record(row, 'knowledge') or row.payload.get('status') != 'verified':
         return False
     valid_until = row.payload.get('valid_until')
     return not valid_until or valid_until >= business_today()

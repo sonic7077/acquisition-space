@@ -6,10 +6,10 @@ from uuid import UUID
 
 import httpx
 from sqlalchemy import select
-from ..db import Record, User, as_record, now
+from ..db import Record, User, as_record, live_record, now
 from ..discovery import timestamp
 from ..knowledge import shared_documents
-from ..security import active_ip
+from ..security import can_record, active_ip
 from .feishu_target import resolve
 from .common import config, client, claim, finish, update, authorized, IntegrationError
 
@@ -403,10 +403,12 @@ def sync_work_transcript(app, material, text, *, before=None):
 
 
 def sync_rows(db,kind,run):
+    actor = db.get(User, run.get('owner_id')) if run.get('owner_id') else None
+    all_scopes = run.get('options', {}).get('all_scopes')
     if kind == 'knowledge':
-        return sorted(shared_documents(db), key=lambda row: (row.created_at, row.id))
+        docs = shared_documents(db) if all_scopes else shared_documents(db, actor) if actor else []
+        return sorted(docs, key=lambda row: (row.created_at, row.id))
     query=select(Record).where(Record.kind==kind)
-    all_scopes=run.get('options',{}).get('all_scopes')
     if all_scopes:
         active_ids=[r.id for r in db.scalars(select(Record).where(Record.kind=='ips')) if active_ip(r)]
         query=query.where(Record.ip_id.is_(None) | Record.ip_id.in_(active_ids))
@@ -414,9 +416,14 @@ def sync_rows(db,kind,run):
         if run['ip_id'] and not active_ip(db.get(Record,run['ip_id'])):
             return []
         query=query.where(Record.ip_id==run['ip_id'])
-    rows=list(db.scalars(query.order_by(Record.created_at)))
-    if not all_scopes and not run['ip_id']:
-        rows=[r for r in rows if r.owner_id==run['owner_id']]
+    rows=[row for row in db.scalars(query.order_by(Record.created_at)) if live_record(row, kind)]
+    if not all_scopes:
+        if not actor:
+            return []
+        if run['ip_id']:
+            rows = [row for row in rows if can_record(db, actor, row, write=True)]
+        else:
+            rows = [row for row in rows if row.owner_id == actor.id]
     if kind=='leads':
         rows=[r for r in rows if r.payload.get('source_type')=='platform_comment']
     return rows
@@ -453,7 +460,12 @@ def run_sync_job(app, key):
             for row in rows:
                 if name == 'comments' and row.payload.get('source_type') != 'platform_comment':
                     continue
-                ref = api.upsert(schema['tables'][name], row, refs)
+                try:
+                    ref = api.upsert(schema['tables'][name], row, refs)
+                except SyncConflict:
+                    raise
+                except IntegrationError as exc:
+                    raise IntegrationError(f'{TABLE_NAMES[name]}表，第 {processed + 1} 条同步记录：{exc}') from None
                 refs[row.id] = ref
                 with app.state.Session() as db:
                     db.connection().exec_driver_sql('BEGIN IMMEDIATE')

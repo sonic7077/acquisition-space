@@ -1,3 +1,5 @@
+import { Pagination, usePagination } from "../components/Pagination";
+import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useEffect, useState, useRef } from "react";
 import { Upload } from "lucide-react";
 import { uploadAsset, type Row } from "../api";
@@ -8,7 +10,7 @@ import Teleprompter from "./Teleprompter";
 type UploadItem = { name: string; percent: number; status: string; error?: string };
 
 export default function Assets(c: Ctx & { initialDraftId?: string }) {
-  const allDrafts = filterIp(useRows("/drafts", c.version), c.ip),
+  const allDrafts = filterIp(useRows(c.can("drafts") ? "/drafts" : "/drafts/options", c.version), c.ip),
     drafts = allDrafts.filter((d) => d.approved_version === d.version),
     assets = filterIp(useRows("/assets", c.version), c.ip),
     [target, setTarget] = useState(c.initialDraftId || ""),
@@ -19,7 +21,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
     if (c.initialDraftId) setTarget(c.initialDraftId);
   }, [c.initialDraftId]);
   const input = useRef<HTMLInputElement>(null);
-  const selectedDraft = drafts.find((draft) => draft.id === target);
+  const selectedDraft = drafts.find((draft) => draft.id === target && !draft.read_only);
   const targetedDraft = target ? allDrafts.find((draft) => draft.id === target) : null;
   const unapprovedTarget = targetedDraft && targetedDraft.approved_version !== targetedDraft.version;
   async function upload(files: FileList | null) {
@@ -57,6 +59,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       setUploading(false);
     }
   }
+  const draftPage = usePagination(drafts, c.ip);
+  const assetPage = usePagination(assets, c.ip);
   return (
     <>
       <div className="two-columns">
@@ -65,7 +69,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
           subtitle="提词和资产均使用当前批准版本"
         >
           {drafts.length ? (
-            drafts.map((d) => (
+            draftPage.items.map((d) => (
               <div className="shooting-row" key={d.id}>
                 <div>
                   <strong>{d.title}</strong>
@@ -93,6 +97,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               <button onClick={() => c.go("drafts")}>前往审稿</button>
             </Empty>
           )}
+          <Pagination label="待拍摄稿件" state={draftPage} />
         </Card>
         <Card
           title="视频与封面投递箱"
@@ -114,7 +119,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
           <Field label="明确关联稿件">
             <select value={selectedDraft?.id ?? ""} disabled={!drafts.length || uploading} onChange={(e) => setTarget(e.target.value)}>
               <option value="">{drafts.length ? "请选择已批准稿件" : "暂无可选稿件"}</option>
-              {drafts.map((d) => (
+              {drafts.filter(d => !d.read_only).map((d) => (
                 <option key={d.id} value={d.id}>
                   {c.ips.find((i) => i.id === d.ip_id)?.name} / {d.title} / v
                   {d.version}
@@ -167,7 +172,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               </tr>
             </thead>
             <tbody>
-              {assets.map((a) => (
+              {assetPage.items.map((a) => (
                 <tr key={a.id}>
                   <td>{a.filename}</td>
                   <td>{a.type === "video" ? "视频" : "封面"}{a.source_type === "ai_generated" && <small>AI生成 · 已人工核对</small>}</td>
@@ -176,7 +181,11 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                   </td>
                   <td>{(a.bytes / 1024 / 1024).toFixed(2)}MB</td>
                   <td>
-                    <a href={`/api/assets/${a.id}/download`}>下载核对</a>
+                    <div className="button-row">
+                      <a href={`/api/assets/${a.id}/download`}>下载核对</a>
+                      {c.me.role !== "member" && <DeleteRecordButton run={c.run} url={`/assets/${a.id}`}
+                        label="媒体" name={a.filename} textButton />}
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -185,6 +194,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
         ) : (
           <Empty title="还没有上传资产" body="上传前先确认目标稿件。" />
         )}
+        <Pagination label="媒体资产" state={assetPage} />
       </Card>
       {tele && <Teleprompter draft={tele} onClose={() => setTele(null)} />}
     </>

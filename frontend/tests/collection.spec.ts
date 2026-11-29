@@ -292,3 +292,55 @@ for (const { label, value } of [{ label: '空值', value: '' }, { label: '越界
     expect(submitted).toBe(false);
   });
 }
+
+test('区分 TikHub 每日预算、任务实际调用和飞书调用，刷新失败时保留上次统计', async ({ page }) => {
+  let refreshes = 0;
+  await page.route('**/api/collection/status', route => {
+    refreshes++;
+    if (refreshes === 2) return route.fulfill({ status: 503, json: {} });
+    return route.fulfill({ json: {
+      configured: true, enabled: true, daily_budget: 100, today_calls: refreshes === 1 ? 0 : 4,
+      budget_date: '2026-11-28',
+    } });
+  });
+  await page.route('**/api/collection/runs', route => route.fulfill({ json: [
+    { id: 'a', task: 'collection', status: 'partial', calls: 59, estimated_calls: 76,
+      options: { keywords: '保障范围', platforms: ['douyin'] } },
+    { id: 'b', task: 'feishu_sync', status: 'partial', calls: 470, processed: 232 },
+  ] }));
+
+  await page.goto('/');
+  await page.getByRole('button', { name: '进入工作台' }).click();
+  await page.getByRole('button', { name: '选题库', exact: true }).click();
+  await expect(page.getByText('TikHub 今日已用 0 / 100 次', { exact: true })).toBeVisible();
+  await expect(page.getByText('2026-11-28（北京时间）')).toBeVisible();
+  await expect(page.getByText('TikHub 已调用 59 次', { exact: true })).toBeVisible();
+  await expect(page.getByText('飞书 API 已调用 470 次', { exact: true })).toBeVisible();
+  await expect(page.getByRole('row', { name: /飞书三表同步/ })).not.toContainText('抖音');
+  const refresh = page.getByRole('button', { name: '刷新采集记录' });
+  await refresh.click();
+  await expect(page.getByText('调用统计暂时无法刷新，显示上次结果。')).toBeVisible();
+  await expect(page.getByText('TikHub 今日已用 0 / 100 次', { exact: true })).toBeVisible();
+  await refresh.click();
+  await expect(page.getByText('TikHub 今日已用 4 / 100 次', { exact: true })).toBeVisible();
+});
+
+test('当前任务与 TikHub 调用统计在后台运行时自动刷新', async ({ page }) => {
+  await page.clock.install();
+  let calls = 0;
+  await page.route('**/api/collection/status', route => route.fulfill({
+    json: { configured: true, enabled: true, today_calls: calls, daily_budget: 100 },
+  }));
+  await page.route('**/api/collection/runs', route => route.fulfill({ json: [
+    { id: 'active', task: 'collection', status: calls ? 'completed' : 'running', calls,
+      options: { keywords: '保障范围', platforms: ['douyin'] } },
+  ] }));
+  await page.goto('/');
+  await page.getByRole('button', { name: '进入工作台' }).click();
+  await page.getByRole('button', { name: '选题库', exact: true }).click();
+  await expect(page.getByText('TikHub 已调用 0 次', { exact: true })).toBeVisible();
+  calls = 2;
+  await page.clock.fastForward(3000);
+  await expect(page.getByText('TikHub 已调用 2 次', { exact: true })).toBeVisible();
+  await expect(page.getByText('TikHub 今日已用 2 / 100 次', { exact: true })).toBeVisible();
+});

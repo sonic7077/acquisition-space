@@ -3,7 +3,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from backend.app.main import create_app
-from backend.app.db import Record
+from backend.app.db import Record, business_today
 
 
 @pytest.fixture()
@@ -40,7 +40,7 @@ def test_keyword_collection_routes_and_pagination(setup):
         if 'fetch_video_search_v1' in req.url.path:
             body = json.loads(req.content)
             if body['cursor'] == 0:
-                data = {'data': [{'aweme_info': video()}], 'cursor': 12, 'search_id': 'sid-1', 'backtrace': 'bt-1', 'has_more': 1}
+                data = {'data': [{'aweme_info': video()}], 'cursor': 12, 'log_pb': {'impr_id': 'sid-1'}, 'backtrace': 'bt-1', 'has_more': 1}
             else:
                 assert body['cursor'] == 12 and body['search_id'] == 'sid-1' and body['backtrace'] == 'bt-1'
                 data = {'data': [{'aweme_info': video()}, {'aweme_info': video('v2', 100)}], 'cursor': 24, 'has_more': 0}
@@ -261,7 +261,7 @@ def test_worker_runs_collection_then_automatic_feishu_and_ip_isolation(setup):
     assert len(client.get('/api/records/materials').json())==2
     client.post('/api/users',json={'username':'scoped','password':'Scoped-12345!','name':'队员','role':'member','team_id':team['id'],'ip_ids':[other['id']]})
     member=TestClient(app);member.post('/api/auth/login',json={'username':'scoped','password':'Scoped-12345!'})
-    assert len(member.get('/api/records/materials').json())==1
+    assert member.get('/api/records/materials').json()==[]
     assert member.post('/api/collection/retry/'+job['id'],json={}).status_code==403
 
 
@@ -348,3 +348,67 @@ def test_feishu_remote_edit_conflict_is_not_overwritten(setup):
     assert mock.rows['tbl-works']['rec-1']['标题']=='飞书同事修改的标题'
     current=client.get('/api/collection/runs').json()[0]
     assert current['status']=='partial' and '冲突' in current['error']
+
+
+def test_tikhub_status_reports_budget_date_and_counts_failed_request(setup):
+    from backend.app.integrations.collection import run_collection_job
+
+    app, client, ip, _ = setup
+    app.state.integration_transport = httpx.MockTransport(
+        lambda _: httpx.Response(400, json={'code': 400, 'message': 'private-request-details'})
+    )
+    job = client.post('/api/collection/search', json=options(ip['id'])).json()
+    run_collection_job(app, job['id'])
+    status = client.get('/api/collection/status').json()
+    assert status['budget_date'] == business_today()
+    assert status['today_calls'] == 1
+    run = client.get('/api/collection/runs').json()[0]
+    assert run['calls'] == 1 and run['status'] == 'failed'
+    assert 'HTTP 400' in run['error'] and '请求参数' in run['error']
+    assert 'private-request-details' not in run['error']
+
+
+def test_author_details_accept_flat_profile_and_keep_search_identity(setup):
+    from backend.app.integrations.collection import run_collection_job
+
+    app, client, ip, _ = setup
+
+    def handler(request):
+        if 'fetch_user_profile' in request.url.path:
+            assert request.url.params['uid'] == 'u1'
+            data = {'uid': 'u1', 'follower_count': 9000}
+        elif 'comments' in request.url.path:
+            data = {'comments': [], 'has_more': 0}
+        else:
+            data = {'data': [{'aweme_info': video()}], 'has_more': 0}
+        return httpx.Response(200, json={'code': 200, 'data': data})
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    job = client.post('/api/collection/search', json=options(ip['id'], enrich_authors=True)).json()
+    run_collection_job(app, job['id'])
+    assert client.get('/api/collection/runs').json()[0]['status'] == 'completed'
+    author, = client.get('/api/records/authors').json()
+    assert author['platform_id'] == 'u1' and author['followers'] == 9000
+    assert author['title'] == '真实作者'
+
+
+def test_missing_douyin_search_id_does_not_spend_a_second_search_call(setup):
+    from backend.app.integrations.collection import run_collection_job
+
+    app, client, ip, _ = setup
+    search_calls = []
+
+    def handler(request):
+        if 'fetch_video_search' in request.url.path:
+            search_calls.append(json.loads(request.content))
+            data = {'data': [{'aweme_info': video()}], 'cursor': 10, 'has_more': 1}
+        else:
+            data = {'comments': [], 'has_more': 0}
+        return httpx.Response(200, json={'code': 200, 'data': data})
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    job = client.post('/api/collection/search', json=options(ip['id'])).json()
+    run_collection_job(app, job['id'])
+    run = client.get('/api/collection/runs').json()[0]
+    assert len(search_calls) == 1 and run['calls'] == 2
+    assert run['status'] == 'partial' and '搜索 ID' in run['error']

@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse
 from ..db import Record, User, business_today, now
 from ..discovery import number
 from ..security import can_record, require_record
+from ..permissions import has_feature
 from . import tikhub
 from .common import client, IntegrationError
 from .platforms import WX_DETAIL
@@ -377,11 +378,11 @@ def reserve_budget(db, settings):
         db.add(Record(id=key, kind='integration_budget', payload={'calls': 1}))
 
 
-def require_material(db, user, key):
+def require_material(db, user, key, *, write=False):
     row = db.get(Record, key)
     if not row or row.kind != 'materials':
         raise HTTPException(404, '素材不存在')
-    require_record(db, user, row)
+    require_record(db, user, row, write=write)
     return row
 
 
@@ -438,7 +439,8 @@ def enqueue_transcript(db, material, user_id, *, retry=False):
 
 def authorized_material(db, user_id, material_id, key):
     user, material = db.get(User, user_id), db.get(Record, material_id)
-    if not user or not user.active or not material or material.kind != 'materials' or not can_record(db, user, material):
+    if (not user or not user.active or not has_feature(db, user, 'materials')
+            or not material or material.kind != 'materials' or not can_record(db, user, material, write=True)):
         raise HTTPException(403, '素材权限已变更，转写已停止')
     identity = supported_identity(material.payload)
     if not identity or transcript_key(material.id, identity) != key:
@@ -655,6 +657,7 @@ def register(app, audit, authenticated_user):
                 if background:
                     return JSONResponse(status, status_code=202)
                 raise HTTPException(409, '此视频正在提取逐字稿，请稍后查看')
+            require_record(db, user, material, write=True)
             row = enqueue_transcript(db, material, user.id, retry=True)
             cache_id = row.id
             if background:
@@ -670,7 +673,7 @@ def register(app, audit, authenticated_user):
     def retry_transcript_sync(key: str, request: Request):
         with app.state.Session() as db:
             user = authenticated_user(request, db)
-            material = require_material(db, user, key)
+            material = require_material(db, user, key, write=True)
             identity = supported_identity(material.payload)
             if not identity:
                 raise HTTPException(422, '素材来源不可用')

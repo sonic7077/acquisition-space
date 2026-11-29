@@ -3,6 +3,7 @@ import httpx
 from sqlalchemy import select
 from ..db import Record, User, uid, now, as_record
 from ..security import can_record
+from ..permissions import has_feature
 
 
 class IntegrationError(Exception):
@@ -30,8 +31,8 @@ def queue(db, owner_id, ip_id, task, options):
 
 
 def authorized(db, row):
-    user = db.get(User, row.owner_id)
-    return user and user.active and can_record(db, user, row)
+    user = db.get(User, row.owner_id) if row else None
+    return user and user.active and has_feature(db, user, 'materials') and can_record(db, user, row)
 
 
 def claim(app, key, task):

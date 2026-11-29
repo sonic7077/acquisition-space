@@ -4,7 +4,7 @@ import json
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
-from .db import Record
+from .db import Record, live_record
 from .security import require_ip, require_record, can_record
 from .writing import ORAL_SKILLS, build_context, reference_context, review_word_limit
 from .writer_profiles import get_writer, CONTENT_SKILLS
@@ -42,7 +42,7 @@ def register(app,get_db,current,audit):
     def assemble(db,user,key,data,source_kind='materials'):
         require_ip(db,user,data.ip_id)
         mat=db.get(Record,key)
-        if not mat or mat.kind!=source_kind:raise HTTPException(404,'源记录不存在')
+        if not live_record(mat, source_kind):raise HTTPException(404,'源记录不存在')
         require_record(db,user,mat)
         if mat.ip_id and mat.ip_id!=data.ip_id:raise HTTPException(422,'素材须属于目标IP，未归属素材可显式选IP')
         w=builtin(data.writer_id) if data.writer_id.startswith(PREFIX) else get_writer(db,user,data.writer_id).payload
@@ -59,13 +59,15 @@ def register(app,get_db,current,audit):
             require_record(db,user,r)
             if not material_id or r.payload.get('material_id')!=material_id or (r.ip_id and r.ip_id!=data.ip_id):raise HTTPException(422,'只能选择同作品且有权限的评论')
             comments.append({'id':r.id,'body':r.payload.get('body','')[:2000],**labels(r.payload),'likes':r.payload.get('likes')})
-        rules=[r.payload for r in db.scalars(select(Record).where(Record.kind=='rules',Record.ip_id==data.ip_id)) if r.payload.get('status')=='adopted']
+        rules = [r for r in db.scalars(select(Record).where(Record.kind == 'rules', Record.ip_id == data.ip_id))
+                 if r.payload.get('status') == 'adopted' and can_record(db, user, r)]
         knowledge_query = '\n'.join([
             (mat.payload.get('body') or '')[:3000],
             data.reference[:2000],
             *(comment['body'][:500] for comment in comments[:5]),
         ])
-        ctx=build_context(db.get(Record,data.ip_id),None,(mat.payload.get('title','素材任务')+' '+data.instructions)[:2000],skill,rules)
+        ctx=build_context(db.get(Record,data.ip_id),None,(mat.payload.get('title','素材任务')+' '+data.instructions)[:2000],skill,[rule.payload for rule in rules])
+        ctx['rule_ids'] = [rule.id for rule in rules]
         source={k:mat.payload.get(k) for k in ('title','body','source','author_id','author','platform')}
         ctx.update(material_id=material_id,author_id=mat.payload.get('author_id'),comments=comments,
                    reference=data.reference,transcript_confirmed=bool(data.reference.strip() and data.transcript_confirmed))

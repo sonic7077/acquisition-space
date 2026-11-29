@@ -197,7 +197,10 @@ def test_no_model_and_revoked_permissions(env):
     app,c,ip,users=env;w=ready(c,ip['id']);d=draft(c,ip['id']);p=params(w,d)
     assert c.post(f"/api/drafts/{d['id']}/rewrite",json={**p,'request_id':'empty-model'}).status_code==409
     c.put('/api/settings',json={'model':{'base_url':'http://127.0.0.1:1/v1','model':'controlled','api_key':'local-test','enabled':True}})
-    r=users['member'].post(f"/api/drafts/{d['id']}/rewrite",json={**p,'request_id':'revoked'});assert r.status_code==200,r.text
+    member_client = users['member']
+    d = draft(member_client, ip['id'])
+    p = {**params(w,d), 'writer_id': 'default:viral-rewrite-writer', 'writer_version': 1}
+    r=member_client.post(f"/api/drafts/{d['id']}/rewrite",json={**p,'request_id':'revoked'});assert r.status_code==200,r.text
     member=next(u for u in c.get('/api/users').json() if u['role']=='member')
     c.patch('/api/users/'+member['id'],json={'active':False})
     assert run_once(app)

@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
 import time
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -347,6 +348,69 @@ def test_qr_png_and_metric_cleaner():
     assert clean_metric_number(7.65, as_float=True) == 7.65
 
 
+def test_schedule_account_selection_and_dispatch_use_authorized_account(tmp_path):
+    mcp_srv, mcp_url, mcp_state = start_mock_mcp_server()
+    try:
+        app, admin, member, ip, draft, _, _, legacy = _setup_workspace(tmp_path)
+        assert admin.put(
+            "/api/settings",
+            json={"executor": {"mode": "server_direct", "base_url": mcp_url, "token": "mock-mcp-token-secret"}},
+        ).status_code == 200
+        xhs = mcp_state.accounts[1]
+        mcp_state.accounts.extend([
+            {**xhs, "uid": "xhs_002"},
+            {**xhs, "uid": "xhs_expired", "loginStatus": "登录失效"},
+            {**xhs, "uid": "xhs_other_ip"},
+        ])
+        response = admin.post("/api/ops/accounts/sync", json={})
+        assert response.status_code == 200
+        accounts = {a["vendor_uid"]: a for a in response.json()["accounts"]}
+        first, second = (accounts[uid]["id"] for uid in ("xhs_001", "xhs_002"))
+        other_ip = admin.post("/api/ips", json={"name": "其他IP", "team_id": ip["team_id"]}).json()
+        assert admin.post(f"/api/ops/accounts/{accounts['xhs_other_ip']['id']}/bind", json={"ip_id": other_ip["id"]}).status_code == 200
+        assert admin.post(f"/api/ops/accounts/{first}/bind", json={"ip_id": ip["id"]}).status_code == 200
+
+        member_id = member.get("/api/auth/me").json()["id"]
+        assert member.get("/api/ops/schedule-accounts", params={"ip_id": ip["id"], "platform": "小红书"}).json() == []
+        with app.state.Session.begin() as db:
+            db.get(PlatformAccount, first).owner_user_id = member_id
+            for row in db.query(Record).filter(Record.kind.in_(("drafts", "assets", "knowledge"))):
+                row.owner_id = member_id
+        params = {"ip_id": ip["id"], "platform": "小红书"}
+        picker = admin.get("/api/ops/schedule-accounts", params=params)
+        assert picker.status_code == 200
+        assert {a["id"] for a in picker.json()} == {first, second}
+        assert [a["id"] for a in member.get("/api/ops/schedule-accounts", params=params).json()] == [first]
+        assert member.get("/api/ops/schedule-accounts", params={**params, "ip_id": other_ip["id"]}).status_code == 403
+
+        payload = {"draft_id": draft["id"], "platform": "小红书", "planned_at": legacy["planned_at"], "mode": "draft"}
+        assert member.post("/api/schedules", json={**payload, "account_id": second}).status_code == 403
+        assert admin.post("/api/schedules", json={**payload, "account_id": accounts["dy_001"]["id"]}).status_code == 422
+        assert admin.post("/api/schedules", json={**payload, "account_id": accounts["xhs_expired"]["id"]}).status_code == 409
+        response = member.post("/api/schedules", json={**payload, "account_id": first, "account": "伪造昵称"})
+        assert response.status_code == 200
+        schedule = response.json()
+        assert schedule["account_id"] == first and schedule["account"] == xhs["nickname"]
+        assert member.post("/api/schedules", json={**payload, "account_id": first}).json()["id"] == schedule["id"]
+        assert admin.post("/api/schedules", json={**payload, "account_id": second}).json()["id"] != schedule["id"]
+
+        dispatch = f"/api/ops/schedules/{schedule['id']}/dispatch"
+        assert admin.post(dispatch, json={"account_id": second, "mode": "draft"}).status_code == 409
+        assert member.post(dispatch, json={"account_id": first, "mode": "draft"}).status_code == 409
+        assert not mcp_state.drafts
+        assert run_publish_worker_once(app)
+        own_tasks = member.get("/api/ops/publish-tasks").json()
+        assert [(task["id"], task["state"]) for task in own_tasks] == [(schedule["publish_task_id"], "DRAFT_PUSHED")]
+
+        with app.state.Session() as db:
+            db.get(ExecutorNode, accounts["xhs_001"]["node_id"]).status = "offline"
+            db.commit()
+        assert admin.get("/api/ops/schedule-accounts", params=params).json() == []
+        assert admin.post("/api/schedules", json={**payload, "account_id": first}).status_code == 409
+    finally:
+        mcp_srv.shutdown()
+
+
 def test_server_direct_full_lifecycle_and_sanitization(tmp_path):
     mcp_srv, mcp_url, mcp_state = start_mock_mcp_server()
     try:
@@ -368,39 +432,40 @@ def test_server_direct_full_lifecycle_and_sanitization(tmp_path):
             assert admin.post(f"/api/ops/accounts/{accs[uid_key]['id']}/bind", json={"ip_id": ip["id"]}).status_code == 200
 
         # 2-step login link + redaction in VcatActionLog
-        ch_login = member.post("/api/ops/login-links", json={"platform": "抖音"}).json()
+        assert member.post("/api/ops/login-links", json={"platform": "抖音"}).status_code == 403
+        ch_login = admin.post("/api/ops/login-links", json={"platform": "抖音"}).json()
         assert ch_login["iframe_url"].startswith("https://mp.c1ink.cn/xvcat/eternal-login/")
         assert "mockcode" not in admin.get("/api/ops/auth-challenges").text or ch_login["id"]
 
         # Verify link only works for Channels
-        assert member.post(f"/api/ops/accounts/{accs['dy_001']['id']}/verify-link", json={}).status_code == 422
-        ch_face = member.post(f"/api/ops/accounts/{accs['ch_001']['id']}/verify-link", json={}).json()
-        qr_resp = member.get(ch_face["qr_endpoint"])
+        assert admin.post(f"/api/ops/accounts/{accs['dy_001']['id']}/verify-link", json={}).status_code == 422
+        ch_face = admin.post(f"/api/ops/accounts/{accs['ch_001']['id']}/verify-link", json={}).json()
+        qr_resp = admin.get(ch_face["qr_endpoint"])
         assert qr_resp.status_code == 200 and qr_resp.content.startswith(b"\x89PNG\r\n\x1a\n")
 
         # Channels verify
-        ver = member.post(f"/api/ops/accounts/{accs['ch_001']['id']}/verify", json={}).json()
+        ver = admin.post(f"/api/ops/accounts/{accs['ch_001']['id']}/verify", json={}).json()
         assert ver["is_verified"] is True
 
         # Dispatch draft + publish + immediate verification
-        d_res = member.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={"account_id": accs["dy_001"]["id"], "mode": "draft"}).json()
+        d_res = admin.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={"account_id": accs["dy_001"]["id"], "mode": "draft"}).json()
         assert d_res["state"] == "DRAFT_PUSHED"
         assert d_res["verification_status"] == "confirmed_success"
         assert mcp_state.drafts[0]["args"]["videoPath"].endswith(".mp4")
 
-        p_res = member.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={"account_id": accs["dy_001"]["id"], "mode": "publish"}).json()
+        p_res = admin.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={"account_id": accs["dy_001"]["id"], "mode": "publish"}).json()
         assert p_res["state"] == "PUBLISHED"
         assert p_res["verification_status"] == "confirmed_success"
         assert p_res["platform_post_id"] == "post_local_1"
         # Idempotent re-dispatch with same snapshot returns existing attempt
-        p_dup = member.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={"account_id": accs["dy_001"]["id"], "mode": "publish"}).json()
+        p_dup = admin.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={"account_id": accs["dy_001"]["id"], "mode": "publish"}).json()
         assert p_dup["id"] == p_res["id"]
 
-        rec = member.post(f"/api/ops/publish-tasks/{p_res['id']}/reconcile").json()
+        rec = admin.post(f"/api/ops/publish-tasks/{p_res['id']}/reconcile").json()
         assert rec["state"] == "PUBLISHED" and rec["platform_post_id"] == "post_local_1"
 
         # Posts sync cleans -1 sentinel to None
-        psync = member.post(f"/api/ops/accounts/{accs['xhs_001']['id']}/posts/sync", json={}).json()
+        psync = admin.post(f"/api/ops/accounts/{accs['xhs_001']['id']}/posts/sync", json={}).json()
         assert psync["synced"] == 1
         post_item = psync["posts"][0]
         assert post_item["views"] == 99
@@ -411,6 +476,66 @@ def test_server_direct_full_lifecycle_and_sanitization(tmp_path):
             logs_text = " ".join(json.dumps(l.request_summary_json, ensure_ascii=False) for l in db.query(VcatActionLog).all())
             assert "mock-mcp-token-secret" not in logs_text
             assert "mockcode" not in logs_text
+    finally:
+        mcp_srv.shutdown()
+
+
+def test_video_dispatch_uses_only_approved_summary_including_legacy_queue(tmp_path):
+    mcp_srv, mcp_url, state = start_mock_mcp_server()
+    try:
+        app, admin, _, ip, old_draft, _, _, old_schedule = _setup_workspace(tmp_path)
+        settings = {"executor": {"mode": "server_direct", "base_url": mcp_url, "token": "mock-mcp-token-secret"}}
+        assert admin.put("/api/settings", json=settings).status_code == 200
+        account = next(a for a in admin.post("/api/ops/accounts/sync", json={}).json()["accounts"] if a["platform"] == "Douyin")
+        summary = "先看保障缺口，再核对责任范围。 #家庭保障"
+        body = "这段完整口播只在拍摄提词器播放。"
+        draft = admin.post("/api/drafts", json={
+            "ip_id": ip["id"], "title": "先看保障缺口", "body": body, "publish_copy": summary,
+        }).json()
+        assert draft.get("publish_copy") == summary
+        invalid = admin.patch(f"/api/drafts/{draft['id']}", json={"version": draft["version"], "publish_copy": "字" * 501})
+        assert invalid.status_code == 422
+        assert admin.post(f"/api/drafts/{draft['id']}/approve", json={"version": draft["version"]}).status_code == 200
+        video = admin.post("/api/assets", data={"draft_id": draft["id"]}, files={
+            "file": ("demo.mp4", b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00", "video/mp4")
+        })
+        assert video.status_code == 200
+        schedule = admin.post("/api/schedules", json={
+            "draft_id": draft["id"], "platform": "抖音", "account": account["nickname"],
+            "planned_at": old_schedule["planned_at"],
+        }).json()
+        assert schedule["snapshot"]["publish_copy"] == summary
+        assert "body" not in schedule["snapshot"]
+        dispatch = f"/api/ops/schedules/{schedule['id']}/dispatch"
+        for mode, tool in (("draft", "vcat_create_draft"), ("publish", "vcat_create_publish_task")):
+            result = admin.post(dispatch, json={"account_id": account["id"], "mode": mode})
+            assert result.status_code == 200
+            args = next(args for name, args in reversed(state.calls) if name == tool)
+            assert args["desc"] == summary
+            assert body not in json.dumps(args, ensure_ascii=False)
+
+        with app.state.Session.begin() as db:
+            db.add(PublishTarget(
+                id="legacy-target", schedule_id=old_schedule["id"], ip_id=ip["id"],
+                draft_id=old_draft["id"], draft_version=old_draft["version"], account_id=account["id"],
+                platform="Douyin", approved_snapshot_json={"title": "旧口播", "desc": old_draft["body"]},
+                snapshot_hash="legacy", planned_at_utc=old_schedule["planned_at"], schedule_owner="server",
+                execution_mode="publish", status="QUEUED",
+            ))
+            db.add(PublishAttempt(
+                id="legacy-attempt", target_id="legacy-target", attempt_no=1, idempotency_key="legacy",
+                state="QUEUED", node_id=account["node_id"],
+            ))
+            db.add(PublishAttempt(
+                id="legacy-remote-draft", target_id="legacy-target", attempt_no=2, idempotency_key="legacy-draft",
+                state="DRAFT_PUSHED", node_id=account["node_id"], vendor_draft_id="10001",
+            ))
+        promote = admin.post("/api/ops/publish-tasks/legacy-remote-draft/publish-draft", json={"confirm": True})
+        assert promote.status_code == 409
+        assert not any(name == "vcat_publish_draft" for name, _ in state.calls)
+        assert run_publish_worker_once(app)
+        args = next(args for name, args in reversed(state.calls) if name == "vcat_create_publish_task")
+        assert args["title"] == "旧口播" and args["desc"] == ""
     finally:
         mcp_srv.shutdown()
 
@@ -458,6 +583,14 @@ def test_client_local_agent_relay_sha256_and_isolation(tmp_path):
             assert member.post(f"/api/ops/accounts/{dy_acc['id']}/bind", json={"ip_id": ip["id"]}).status_code == 200
             # Another member cannot use member1's client_local node
             assert member2.post(f"/api/ops/nodes/{node_id}/probe").status_code == 403
+
+            member_id = member.get("/api/auth/me").json()["id"]
+            assert member.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={
+                "account_id": dy_acc["id"], "mode": "draft",
+            }).status_code == 403
+            with app.state.Session.begin() as db:
+                for row in db.query(Record).filter(Record.kind.in_(("drafts", "assets", "schedules", "knowledge"))):
+                    row.owner_id = member_id
 
             # Dispatch draft through client_local agent (asset downloaded & SHA-256 verified)
             d_res = member.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={"account_id": dy_acc["id"], "mode": "draft"}).json()
@@ -508,25 +641,25 @@ def test_daily_limit_unknown_wechat_draft_and_worker(tmp_path):
 
         # WeChat draft-only flow
         options = {"account_id": "wx_acc_1", "mode": "publish"}
-        assert member.post(f"/api/ops/schedules/{sched['id']}/dispatch", json=options).status_code == 422
+        assert admin.post(f"/api/ops/schedules/{sched['id']}/dispatch", json=options).status_code == 422
         wx_schedule = admin.post("/api/schedules", json={
             "draft_id": draft["id"], "platform": "公众号", "account": "企业公众号",
             "planned_at": datetime.now(timezone.utc).isoformat(),
         }).json()
-        wx_res = member.post(f"/api/ops/schedules/{wx_schedule['id']}/dispatch", json=options).json()
+        wx_res = admin.post(f"/api/ops/schedules/{wx_schedule['id']}/dispatch", json=options).json()
         assert wx_res["state"] == "DRAFT_PUSHED"
-        assert member.post(f"/api/ops/publish-tasks/{wx_res['id']}/confirm-published", json={"evidence_url": "bad"}).status_code == 422
-        wx_pub = member.post(f"/api/ops/publish-tasks/{wx_res['id']}/confirm-published", json={"evidence_url": "https://mp.weixin.qq.com/s/demo"}).json()
+        assert admin.post(f"/api/ops/publish-tasks/{wx_res['id']}/confirm-published", json={"evidence_url": "bad"}).status_code == 422
+        wx_pub = admin.post(f"/api/ops/publish-tasks/{wx_res['id']}/confirm-published", json={"evidence_url": "https://mp.weixin.qq.com/s/demo"}).json()
         assert wx_pub["state"] == "PUBLISHED"
 
         # Daily limit of 3 per account
         for idx in range(3):
             s_i = admin.post("/api/schedules", json={"draft_id": draft["id"], "platform": "抖音", "account": f"号{idx}", "planned_at": datetime.now(timezone.utc).isoformat()}).json()
             assert "id" in s_i, s_i
-            r = member.post(f"/api/ops/schedules/{s_i['id']}/dispatch", json={"account_id": dy_id, "mode": "draft"})
+            r = admin.post(f"/api/ops/schedules/{s_i['id']}/dispatch", json={"account_id": dy_id, "mode": "draft"})
             assert r.status_code == 200, f"idx={idx}: {r.text}"
         s_4 = admin.post("/api/schedules", json={"draft_id": draft["id"], "platform": "抖音", "account": "号4", "planned_at": datetime.now(timezone.utc).isoformat()}).json()
-        assert member.post(f"/api/ops/schedules/{s_4['id']}/dispatch", json={"account_id": dy_id, "mode": "draft"}).status_code == 409
+        assert admin.post(f"/api/ops/schedules/{s_4['id']}/dispatch", json={"account_id": dy_id, "mode": "draft"}).status_code == 409
 
         # UNKNOWN attempt cannot be retried
         with app.state.Session() as db:
@@ -540,7 +673,7 @@ def test_daily_limit_unknown_wechat_draft_and_worker(tmp_path):
             db.add_all([t_unk, a_unk, t_exp, a_exp, t_sub, a_sub])
             db.commit()
 
-        assert member.post("/api/ops/publish-tasks/a_unk/retry").status_code == 409
+        assert admin.post("/api/ops/publish-tasks/a_unk/retry").status_code == 409
         assert run_publish_worker_once(app) is True
         with app.state.Session() as db:
             assert db.get(PublishAttempt, "a_exp").state == "MISSED"
@@ -662,57 +795,57 @@ def test_p1_p2_closure_draft_promote_interactions_monitors_and_posts(tmp_path):
         admin.post(f"/api/ops/accounts/{ch_id}/bind", json={"ip_id": ip["id"]})
 
         # T6: Create draft -> promote via publish-draft (with limit & idempotency guard)
-        draft_att = member.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={"account_id": dy_id, "mode": "draft"}).json()
+        draft_att = admin.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={"account_id": dy_id, "mode": "draft"}).json()
         assert draft_att["state"] == "DRAFT_PUSHED"
-        assert member.get("/api/ops/drafts?sync_remote=true").status_code == 200
-        assert member.post(f"/api/ops/publish-tasks/{draft_att['id']}/publish-draft", json={"confirm": False}).status_code == 422
+        assert admin.get("/api/ops/drafts?sync_remote=true").status_code == 200
+        assert admin.post(f"/api/ops/publish-tasks/{draft_att['id']}/publish-draft", json={"confirm": False}).status_code == 422
 
-        promoted = member.post(f"/api/ops/publish-tasks/{draft_att['id']}/publish-draft", json={"confirm": True, "schedule_owner": "server"})
+        promoted = admin.post(f"/api/ops/publish-tasks/{draft_att['id']}/publish-draft", json={"confirm": True, "schedule_owner": "server"})
         assert promoted.status_code == 200, promoted.text
         assert promoted.json()["state"] == "PUBLISHED"
         assert promoted.json()["verification_status"] == "confirmed_success"
         assert any(t == "vcat_publish_draft" for t, _ in mcp_state.calls)
         # Duplicate promote blocked 409
-        assert member.post(f"/api/ops/publish-tasks/{draft_att['id']}/publish-draft", json={"confirm": True}).status_code == 409
+        assert admin.post(f"/api/ops/publish-tasks/{draft_att['id']}/publish-draft", json={"confirm": True}).status_code == 409
 
         # T8: Interactions read-only vs allow_interaction_write
-        cmts = member.get("/api/ops/comments").json()
+        cmts = admin.get("/api/ops/comments").json()
         assert cmts["allow_interaction_write"] is False and len(cmts["list"]) == 1
-        assert member.get("/api/ops/comments/summary").json()["todayNew"] == 2
-        assert member.get(f"/api/ops/messages/sessions/sess_1/messages?account_id={dy_id}&refresh=true").status_code == 200
-        assert member.post("/api/ops/interactions/draft-reply", json={"account_id": dy_id, "comment_id": "cmt_1"}).json()["draft"]
+        assert admin.get("/api/ops/comments/summary").json()["todayNew"] == 2
+        assert admin.get(f"/api/ops/messages/sessions/sess_1/messages?account_id={dy_id}&refresh=true").status_code == 200
+        assert admin.post("/api/ops/interactions/draft-reply", json={"account_id": dy_id, "comment_id": "cmt_1"}).json()["draft"]
 
         # Writes blocked when allow_interaction_write=False
-        assert member.post("/api/ops/comments/cmt_1/reply", json={"account_id": dy_id, "content": "您好"}).status_code == 403
-        assert member.post("/api/ops/comments/cmt_1/like", json={"account_id": dy_id}).status_code == 403
-        assert member.post("/api/ops/comments/cmt_1/top", json={"account_id": dy_id}).status_code == 403
-        assert member.post("/api/ops/messages/sessions/sess_1/send", json={"account_id": dy_id, "text": "您好"}).status_code == 403
+        assert admin.post("/api/ops/comments/cmt_1/reply", json={"account_id": dy_id, "content": "您好"}).status_code == 403
+        assert admin.post("/api/ops/comments/cmt_1/like", json={"account_id": dy_id}).status_code == 403
+        assert admin.post("/api/ops/comments/cmt_1/top", json={"account_id": dy_id}).status_code == 403
+        assert admin.post("/api/ops/messages/sessions/sess_1/send", json={"account_id": dy_id, "text": "您好"}).status_code == 403
 
         # Enable allow_interaction_write -> writes succeed
         assert admin.put("/api/settings", json={"executor": {"allow_interaction_write": True}}).status_code == 200
-        assert member.post("/api/ops/comments/cmt_1/reply", json={"account_id": dy_id, "content": "您好"}).status_code == 200
-        assert member.post("/api/ops/comments/cmt_1/like", json={"account_id": dy_id}).status_code == 200
-        assert member.post("/api/ops/comments/cmt_1/top", json={"account_id": dy_id}).status_code == 200
-        assert member.post("/api/ops/messages/sessions/sess_1/send", json={"account_id": dy_id, "text": "您好"}).status_code == 200
+        assert admin.post("/api/ops/comments/cmt_1/reply", json={"account_id": dy_id, "content": "您好"}).status_code == 200
+        assert admin.post("/api/ops/comments/cmt_1/like", json={"account_id": dy_id}).status_code == 200
+        assert admin.post("/api/ops/comments/cmt_1/top", json={"account_id": dy_id}).status_code == 200
+        assert admin.post("/api/ops/messages/sessions/sess_1/send", json={"account_id": dy_id, "text": "您好"}).status_code == 200
 
         # T9: Monitors run, flow report (-1 cleaned), punish feeds & hide (no delete route)
         assert admin.post("/api/ops/monitors/7/run", json={"confirm": False}).status_code == 422
         assert admin.post("/api/ops/monitors/7/run", json={"confirm": True}).status_code == 200
         flow = admin.get("/api/ops/monitors/flow-report").json()
         assert flow["list"][0]["delta"] is None
-        punish = member.get("/api/ops/punish-feeds").json()
+        punish = admin.get("/api/ops/punish-feeds", params={"account_id": ch_id}).json()
         assert len(punish["list"]) == 1 and punish["list"][0]["exportId"] == "exp_99"
-        assert member.post("/api/ops/punish-feeds/hide", json={"account_id": ch_id, "export_id": "exp_99", "confirm": True}).status_code == 200
+        assert admin.post("/api/ops/punish-feeds/hide", json={"account_id": ch_id, "export_id": "exp_99", "confirm": True}).status_code == 200
 
         # T10: Post trends, post daily, visibility modify, remark, duplicates & dedupe; confirm no delete-post endpoint
-        sync_posts = member.post(f"/api/ops/accounts/{dy_id}/posts/sync").json()
+        sync_posts = admin.post(f"/api/ops/accounts/{dy_id}/posts/sync").json()
         post_id = sync_posts["posts"][0]["id"]
-        trend = member.get(f"/api/ops/posts/trend?account_id={dy_id}").json()
+        trend = admin.get(f"/api/ops/posts/trend?account_id={dy_id}").json()
         assert trend["daily"][0]["like"] is None
-        daily = member.get(f"/api/ops/posts/{post_id}/daily").json()
+        daily = admin.get(f"/api/ops/posts/{post_id}/daily").json()
         assert daily["list"][0]["comment"] is None
-        assert member.post(f"/api/ops/posts/{post_id}/visibility", json={"visible": 1, "confirm": True}).status_code == 200
-        assert member.post(f"/api/ops/accounts/{dy_id}/remark", json={"remark": "测试备注"}).status_code == 200
+        assert admin.post(f"/api/ops/posts/{post_id}/visibility", json={"visible": 1, "confirm": True}).status_code == 200
+        assert admin.post(f"/api/ops/accounts/{dy_id}/remark", json={"remark": "测试备注"}).status_code == 200
         assert admin.get("/api/ops/accounts/duplicates").status_code == 200
         assert admin.post("/api/ops/accounts/dedupe", json={"confirm": True}).status_code == 200
         assert admin.delete(f"/api/ops/posts/{post_id}").status_code in (404, 405)
@@ -1060,7 +1193,7 @@ def test_publish_verification_failure_feedback_and_republish_lifecycle(tmp_path)
 
         # 1. Long-running publish: initial state is publishing -> later rejected by platform
         mcp_state.next_publish_status = "publishing"
-        first = member.post(
+        first = admin.post(
             f"/api/ops/schedules/{sched['id']}/dispatch",
             json={"account_id": dy_id, "mode": "publish"},
         )
@@ -1080,7 +1213,7 @@ def test_publish_verification_failure_feedback_and_republish_lifecycle(tmp_path)
             att.last_verified_at = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
             db.commit()
 
-        rec_act = member.post("/api/ops/publish-tasks/reconcile-active").json()
+        rec_act = admin.post("/api/ops/publish-tasks/reconcile-active").json()
         assert rec_act["reconciled"] == 1
         rejected = next(x for x in rec_act["items"] if x["id"] == f_data["id"])
         assert rejected["state"] == "REJECTED"
@@ -1093,7 +1226,7 @@ def test_publish_verification_failure_feedback_and_republish_lifecycle(tmp_path)
             json={"draft_id": draft["id"], "platform": "小红书", "account": "测试小红书", "planned_at": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()},
         ).json()
         mcp_state.next_publish_status = "publishing"
-        w_att = member.post(f"/api/ops/schedules/{s_worker['id']}/dispatch", json={"account_id": xhs_id, "mode": "publish"}).json()
+        w_att = admin.post(f"/api/ops/schedules/{s_worker['id']}/dispatch", json={"account_id": xhs_id, "mode": "publish"}).json()
         assert w_att["state"] == "PUBLISHING"
         mcp_state.publish_tasks[-1]["status"] = "published"
         mcp_state.publish_tasks[-1]["postId"] = "xhs_worker_ok"
@@ -1115,7 +1248,7 @@ def test_publish_verification_failure_feedback_and_republish_lifecycle(tmp_path)
             data={"draft_id": draft["id"]},
             files={"file": ("fixed.mp4", b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x01", "video/mp4")},
         ).json()
-        repub_1 = member.post(f"/api/ops/publish-tasks/{f_data['id']}/republish")
+        repub_1 = admin.post(f"/api/ops/publish-tasks/{f_data['id']}/republish")
         assert repub_1.status_code == 200, repub_1.text
         r1 = repub_1.json()
         assert r1["state"] == "PUBLISHED"
@@ -1161,13 +1294,13 @@ def test_publish_verification_failure_feedback_and_republish_lifecycle(tmp_path)
             json={"version": draft["version"], "title": "合规新标题v2", "body": "修改后的合规正文内容。", "fact_status": "verified"},
         ).json()
         assert d_v2["version"] == 2 and d_v2["approved_version"] is None
-        assert member.post("/api/ops/publish-tasks/a_txt_fail/republish").status_code == 409
+        assert admin.post("/api/ops/publish-tasks/a_txt_fail/republish").status_code == 409
 
         d_v2_ok = admin.post(f"/api/drafts/{draft['id']}/approve", json={"version": d_v2["version"]}).json()
         assert d_v2_ok["approved_version"] == 2
 
         mcp_state.next_publish_status = "published"
-        repub_2 = member.post("/api/ops/publish-tasks/a_txt_fail/republish")
+        repub_2 = admin.post("/api/ops/publish-tasks/a_txt_fail/republish")
         assert repub_2.status_code == 200, repub_2.text
         r2 = repub_2.json()
         assert r2["state"] == "PUBLISHED"
@@ -1185,13 +1318,13 @@ def test_publish_verification_failure_feedback_and_republish_lifecycle(tmp_path)
             "/api/schedules",
             json={"draft_id": draft["id"], "platform": "小红书", "account": "测试小红书", "planned_at": datetime.now(timezone.utc).isoformat()},
         ).json()
-        draft_att = member.post(f"/api/ops/schedules/{s_draft['id']}/dispatch", json={"account_id": xhs_id, "mode": "draft"}).json()
+        draft_att = admin.post(f"/api/ops/schedules/{s_draft['id']}/dispatch", json={"account_id": xhs_id, "mode": "draft"}).json()
         assert draft_att["state"] == "DRAFT_PUSHED"
         assert draft_att["verification_status"] == "confirmed_success"
 
         mcp_state.next_publish_status = "rejected"
         mcp_state.next_publish_error = "草稿转正式发布被拒绝：视频时长不符"
-        promo_fail = member.post(
+        promo_fail = admin.post(
             f"/api/ops/publish-tasks/{draft_att['id']}/publish-draft",
             json={"confirm": True, "schedule_owner": "server"},
         )
@@ -1202,7 +1335,7 @@ def test_publish_verification_failure_feedback_and_republish_lifecycle(tmp_path)
         assert "视频时长不符" in (pf["error_message"] or "")
 
         mcp_state.next_publish_status = "published"
-        promo_repub = member.post(f"/api/ops/publish-tasks/{pf['id']}/republish")
+        promo_repub = admin.post(f"/api/ops/publish-tasks/{pf['id']}/republish")
         assert promo_repub.status_code == 200
         assert promo_repub.json()["state"] == "PUBLISHED"
 
@@ -1219,7 +1352,7 @@ def test_publish_verification_failure_feedback_and_republish_lifecycle(tmp_path)
             )
             db.add(a_unk)
             db.commit()
-        assert member.post("/api/ops/publish-tasks/a_unk_repub/republish").status_code == 409
+        assert admin.post("/api/ops/publish-tasks/a_unk_repub/republish").status_code == 409
     finally:
         mcp_srv.shutdown()
 
@@ -1641,14 +1774,12 @@ def test_promoter_cross_node_migration_and_leader_shared_visibility(tmp_path):
         xhs_acc = next(a for a in all_accs if a["vendor_uid"] == "xhs_001")
         assert admin.post(f"/api/ops/accounts/{dy_acc['id']}/bind", json={"ip_id": ip["id"]}).status_code == 200
 
-        # Member only sees IP-bound accounts (not unbound xhs_001)
-        member_accs = member.get("/api/ops/accounts").json()
-        assert [a["vendor_uid"] for a in member_accs] == ["dy_001"]
-
-        # Leader sees unbound shared accounts & can claim/bind xhs_001 to team IP
-        leader_unbound = leader.get("/api/ops/accounts?unbound_only=true").json()
-        assert any(a["vendor_uid"] == "xhs_001" for a in leader_unbound)
-        assert leader.post(f"/api/ops/accounts/{xhs_acc['id']}/bind", json={"ip_id": ip["id"]}).status_code == 200
+        # IP assignment alone does not give access to an admin-owned account.
+        assert member.get("/api/ops/accounts").json() == []
+        assert leader.get("/api/ops/accounts?unbound_only=true").json() == []
+        binding = f"/api/ops/accounts/{xhs_acc['id']}/bind"
+        assert leader.post(binding, json={"ip_id": ip["id"]}).status_code == 403
+        assert admin.post(binding, json={"ip_id": ip["id"]}).status_code == 200
 
         # Same promoter 900001 signs in on Node B -> cross-node migration preserves IP bindings & avoids duplicate PromoterAccount
         pair_b = admin.post("/api/ops/nodes/pair-code", json={"node_scope": "server_relay", "label": "节点B"}).json()
@@ -1710,3 +1841,84 @@ def test_ui_and_backend_debranding_zero_legacy_hits():
                 hits.append(str(file_path.relative_to(root)))
     assert hits == []
 
+
+
+def test_schedule_creates_one_publish_task_with_approved_content_and_waits_for_due_time(tmp_path):
+    mcp_srv, mcp_url, state = start_mock_mcp_server()
+    try:
+        app, admin, member, ip, draft, video, cover, _ = _setup_workspace(tmp_path)
+        assert admin.put("/api/settings", json={"executor": {
+            "mode": "server_direct", "base_url": mcp_url, "token": "mock-mcp-token-secret",
+        }}).is_success
+        account = next(a for a in admin.post("/api/ops/accounts/sync", json={}).json()["accounts"]
+                       if a["platform"] == "Douyin")
+        summary = "发布简述 #保障"
+        with app.state.Session.begin() as db:
+            row = db.get(Record, draft["id"])
+            row.payload = {**row.payload, "publish_copy": summary}
+        payload = {
+            "draft_id": draft["id"], "platform": "抖音", "account_id": account["id"],
+            "planned_at": (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+            "mode": "publish", "schedule_owner": "server", "platform_options": {"visibility_type": 1},
+        }
+        response = admin.post("/api/schedules", json=payload)
+        assert response.is_success, response.text
+        schedule = response.json()
+        attempt_id = schedule["publish_task_id"]
+        assert admin.post("/api/schedules", json=payload).json()["publish_task_id"] == attempt_id
+        tasks = admin.get("/api/ops/publish-tasks").json()
+        assert [(t["id"], t["state"], t["account_id"], t["video_asset_id"], t["cover_asset_id"]) for t in tasks] == [
+            (attempt_id, "QUEUED", account["id"], video["id"], cover["id"]),
+        ]
+        assert member.get("/api/ops/publish-tasks").json() == []
+        assert schedule["snapshot"]["publish_copy"] == summary
+        assert schedule["snapshot"]["platform_options"] == {"visibility_type": 1}
+        with app.state.Session() as db:
+            target = db.get(PublishTarget, tasks[0]["target_id"])
+            assert target.approved_snapshot_json["desc"] == summary
+            assert target.approved_snapshot_json["video_hash"] == video["hash"]
+        run_publish_worker_once(app)
+        assert not any(name in ("vcat_create_draft", "vcat_create_publish_task") for name, _ in state.calls)
+        cancel = admin.patch(f"/api/schedules/{schedule['id']}", json={"status": "cancelled"})
+        assert cancel.is_success, cancel.text
+        assert admin.get("/api/ops/publish-tasks").json()[0]["state"] == "CANCELLED"
+    finally:
+        mcp_srv.shutdown()
+
+
+def test_platform_timing_dispatches_in_background_and_rejected_queue_rolls_back(tmp_path):
+    mcp_srv, mcp_url, state = start_mock_mcp_server()
+    try:
+        app, admin, _, _, draft, _, _, _ = _setup_workspace(tmp_path)
+        assert admin.put("/api/settings", json={"executor": {
+            "mode": "server_direct", "base_url": mcp_url, "token": "mock-mcp-token-secret",
+        }}).is_success
+        accounts = admin.post("/api/ops/accounts/sync", json={}).json()["accounts"]
+        account = next(a for a in accounts if a["platform"] == "Douyin")
+        planned = datetime.now(timezone.utc) + timedelta(hours=2)
+        payload = {"draft_id": draft["id"], "platform": "抖音", "account_id": account["id"],
+                   "planned_at": planned.isoformat(), "schedule_owner": "platform"}
+
+        # An already queued task consumes this account's whole test quota.
+        legacy = admin.get("/api/schedules").json()[0]
+        with app.state.Session.begin() as db:
+            schedule = db.get(Record, legacy["id"])
+            schedule.payload = {**schedule.payload, "planned_at": planned.isoformat()}
+        endpoint = f"/api/ops/schedules/{legacy['id']}/dispatch"
+        queued = admin.post(endpoint, json={"account_id": account["id"]}).json()
+        with patch("backend.app.operations.service.DAILY_LIMIT_PER_ACCOUNT", 1):
+            assert admin.post("/api/schedules", json=payload).status_code == 409
+        assert len(admin.get("/api/schedules").json()) == 1  # fixture legacy schedule
+        assert [task["id"] for task in admin.get("/api/ops/publish-tasks").json()] == [queued["id"]]
+        assert admin.post(f"/api/ops/publish-tasks/{queued['id']}/cancel", json={}).is_success
+        response = admin.post("/api/schedules", json=payload)
+        assert response.is_success, response.text
+        attempt_id = response.json()["publish_task_id"]
+        assert not any(name == "vcat_create_publish_task" for name, _ in state.calls)
+        assert run_publish_worker_once(app)
+        args = next(args for name, args in state.calls if name == "vcat_create_publish_task")
+        assert args["scheduleType"] == "timing"
+        assert args["scheduleTime"] == (planned + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
+        assert admin.get("/api/ops/publish-tasks").json()[0]["id"] == attempt_id
+    finally:
+        mcp_srv.shutdown()

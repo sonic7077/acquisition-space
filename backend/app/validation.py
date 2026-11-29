@@ -1,9 +1,10 @@
 """Validate public document inputs before storing JSON used by rules and UI."""
 from fastapi import HTTPException
 from .discovery import number, timestamp
+from .writing import PUBLISH_COPY_LIMIT
 
 
-TEXT_FIELDS = {'title', 'body', 'reference', 'cover', 'source', 'platform', 'platform_id',
+TEXT_FIELDS = {'title', 'body', 'publish_copy', 'reference', 'cover', 'source', 'platform', 'platform_id',
                'author', 'author_id', 'material_id', 'note', 'reason', 'owner', 'reply',
                'status', 'intent', 'content_type', 'fact_status', 'next_followup',
                'sel_topic', 'doc_name', 'product'}
@@ -17,6 +18,8 @@ def text_fields(data):
             raise HTTPException(422, f'{key}必须为文本，不能为null、列表或对象')
     if 'title' in data and not data['title'].strip():
         raise HTTPException(422, '标题不能为空')
+    if len(data.get('publish_copy', '')) > PUBLISH_COPY_LIMIT:
+        raise HTTPException(422, f'简述不能超过{PUBLISH_COPY_LIMIT}字')
     return data
 
 

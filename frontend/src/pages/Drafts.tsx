@@ -1,20 +1,26 @@
+import { Pagination, usePagination, PaginatedList } from "../components/Pagination";
+import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Search, Plus } from "lucide-react";
 import { post, patch, type Row } from "../api";
-import { Badge, Empty, Card, Modal, Field, Notice } from "../components/ui";
+import { Badge, Empty, Card, Modal, Field, Notice, getError } from "../components/ui";
 import { type Ctx, useRows, filterIp, IpSelect, verifiedKnowledge } from "../context";
 import Teleprompter from "./Teleprompter";
 import RewriteDialog from "./RewriteDialog";
 import MaterialWriterDialog from "./MaterialWriterDialog";
 import { LiveReviewChecks, ReviewChecks } from "./ReviewChecks";
 
+const PUBLISH_COPY_LIMIT = 500;
+
 export default function Drafts(c: Ctx & { initialDraftId?: string }) {
   const rows = filterIp(useRows("/drafts", c.version), c.ip),
     skills = useRows("/skills", c.version),
-    knowledge = useRows("/knowledge", c.version),
+    knowledge = useRows(c.can("knowledge") ? "/knowledge" : "", c.version),
     [selected, setSelected] = useState(c.initialDraftId || ""),
     [q, setQ] = useState(""),
     [edit, setEdit] = useState<Row | null>(null),
+    [saving, setSaving] = useState(false),
+    [saveError, setSaveError] = useState(""),
     [focusFacts, setFocusFacts] = useState(false),
     [target, setTarget] = useState(c.ip),
     [tele, setTele] = useState(false),
@@ -23,14 +29,28 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
   useEffect(() => {
     if (c.initialDraftId) setSelected(c.initialDraftId);
   }, [c.initialDraftId]);
+  const filteredDrafts = rows.filter(draft => draft.title?.includes(q));
+  const draftPage = usePagination(filteredDrafts, JSON.stringify([c.ip, q]));
+  const deepLink = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const id = c.initialDraftId;
+    const index = filteredDrafts.findIndex(draft => draft.id === id);
+    if (id && deepLink.current !== id && index >= 0) {
+      deepLink.current = id;
+      draftPage.goTo(Math.floor(index / draftPage.pageSize) + 1);
+    }
+  }, [c.initialDraftId, filteredDrafts, draftPage]);
   const current = rows.find((d) => d.id === selected) || rows[0];
   const demand = current?.demand_snapshot;
   const editBaseline = useRef<Row | null>(null);
   const canVerifyFacts = c.me.role !== "member";
   const availableKnowledge = verifiedKnowledge(knowledge);
+  const publishCopyLength = Array.from(edit?.publish_copy ?? "").length;
+  const publishCopyTooLong = publishCopyLength > PUBLISH_COPY_LIMIT;
 
   function openEditor(draft: Row | null, focusFactStatus = false) {
     editBaseline.current = draft;
+    setSaveError("");
     setTarget(draft?.ip_id || c.ip);
     setFocusFacts(focusFactStatus);
     setEdit(draft || {});
@@ -42,33 +62,44 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
 
   async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (saving || publishCopyTooLong) return;
     const form = new FormData(e.currentTarget);
-    const fields = Object.fromEntries(form);
     const sourceIds = form.getAll("source_ids");
+    form.delete("source_ids");
+    const fields = Object.fromEntries(form);
     const baseline = editBaseline.current;
     const sourcesChanged = !baseline || availableKnowledge.some((k) =>
       Boolean(hasSource(baseline, k.id)) !== sourceIds.includes(k.id),
     );
     if (baseline) {
-      const factsChanged = sourcesChanged || fields.title !== baseline.title || fields.body !== baseline.body;
+      const factsChanged = sourcesChanged || fields.title !== baseline.title || fields.body !== baseline.body
+        || fields.publish_copy !== (baseline.publish_copy ?? "");
       if (!factsChanged && edit?.fact_status === baseline.fact_status) delete fields.fact_status;
       if (fields.reference === (baseline.reference ?? "")) delete fields.reference;
+      if (fields.publish_copy === (baseline.publish_copy ?? "")) delete fields.publish_copy;
     }
     const data = {
       ...fields,
       ...(sourcesChanged ? { source_ids: sourceIds } : {}),
     };
-    await c.run(async () => {
-      let r;
-      if (edit?.id)
-        r = await patch("/drafts/" + edit.id, {
-          ...data,
-          version: edit.version,
-        });
-      else r = await post("/drafts", { ...data, ip_id: target });
-      setSelected(r.id);
-      setEdit(null);
-    }, "稿件已保存，需审核当前版本");
+    setSaving(true);
+    setSaveError("");
+    try {
+      await c.run(async () => {
+        try {
+          const draft = edit?.id
+            ? await patch("/drafts/" + edit.id, { ...data, version: edit.version })
+            : await post("/drafts", { ...data, ip_id: target });
+          setSelected(draft.id);
+          setEdit(null);
+        } catch (error) {
+          setSaveError(getError(error));
+          throw error;
+        }
+      }, "稿件已保存，需审核当前版本");
+    } finally {
+      setSaving(false);
+    }
   }
   return (
     <>
@@ -94,9 +125,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               onChange={(e) => setQ(e.target.value)}
             />
           </div>
-          {rows
-            .filter((d) => d.title?.includes(q))
-            .map((d) => (
+          {draftPage.items.map((d) => (
               <button
                 className={
                   "draft-item " + (current?.id === d.id ? "selected" : "")
@@ -111,6 +140,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 <Badge value={d.status} />
               </button>
             ))}
+          <Pagination label="稿件" state={draftPage} />
           {!rows.length && (
             <Empty title="还没有稿件" body="新建稿件，或从选题库调用写手生成待审稿。" />
           )}
@@ -127,9 +157,9 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                   </p>
                 </div>
                 <div className="button-row">
-                  <button onClick={() => openEditor(current)}>
+                  {current.read_only ? <span className="badge">共享 · 只读</span> : <button onClick={() => openEditor(current)}>
                     编辑稿件
-                  </button>
+                  </button>}
                   <button onClick={() => setRewrite(current)}>用写手改编</button><button onClick={()=>setAnalysis(current)}>用辅助写手分析</button>
                   <button onClick={() => setTele(true)}>提词器</button>
                   {c.me.role !== "member" && (
@@ -163,6 +193,8 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                       >
                         批准通过
                       </button>
+                      <DeleteRecordButton key={current.id} run={c.run} url={`/drafts/${current.id}`} label="稿件" name={current.title}
+                        onDeleted={() => setSelected("")} />
                     </>
                   )}
                 </div>
@@ -191,36 +223,46 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                           {demand.body && <p>{demand.body}</p>}
                         </>
                       )}
-                      {demand.quotes?.slice(0, 20).map((quote: Row) => (
+                      <PaginatedList<Row> items={demand.quotes ?? []} label="需求原话" resetKey={current.id} compact>
+                        {quotes => quotes.map(quote => (
                         <blockquote key={quote.id}>
                           <p>{quote.body}</p>
                           <small>{quote.content_type} · {quote.intent} · {quote.work_title || '来源作品未记录'}</small>
                         </blockquote>
                       ))}
+                      </PaginatedList>
                     </>
                   )}
                 </details>
               )}
               {current.knowledge_snapshot&&<details className="draft-output-details"><summary>本次知识与规则快照 · {current.knowledge_snapshot.count} 条有效知识</summary><p>知识指纹 {current.knowledge_snapshot.fingerprint.slice(0,16)} · 实际引用 {current.sources?.length||0} 条</p>{current.sources?.map((s:Row)=><p key={s.id}>{s.title} · {s.hash.slice(0,8)}</p>)}{current.writer_snapshot?.rules?.map((r:Row)=><p key={r.id}>{r.title}：{r.after}</p>)}</details>}
+              {current.knowledge_change_reason && current.fact_status === "pending" && <Notice>{current.knowledge_change_reason}</Notice>}
               {current.source_evidence_restricted&&<Notice>部分来源素材或评论当前无访问权限，原始证据快照已隐藏。</Notice>}
               <article className="script-body">
                 {current.body || "稿件尚无正文，请编辑或使用IP与写手生成内容。"}
               </article>
-              {current.writer_snapshot&&<details className="draft-output-details"><summary>发布信息、评论洞察与事实核查</summary><p>发布文案：{current.publish_copy||"未提供"}</p><p>标签：{current.tags?.join(" / ")||"未提供"}</p><h4>评论洞察</h4><p>{current.comment_insights||"无"}</p><h4>事实核查（仍需人工核实）</h4><p>{current.fact_check||"未提供，需人工核实"}</p>{current.extras&&<p>{current.extras}</p>}<details><summary>本次写手SKILL快照</summary><pre className="writer-history">{current.writer_snapshot.skill_text}</pre></details></details>}
+              <section className="draft-output-details" aria-labelledby="publish-copy-heading">
+                <h3 id="publish-copy-heading">简述</h3>
+                <p>{current.publish_copy?.trim() || "未填写视频发布说明。"}</p>
+              </section>
+              {current.writer_snapshot&&<details className="draft-output-details"><summary>标签、评论洞察与事实核查</summary><p>标签：{current.tags?.join(" / ")||"未提供"}</p><h4>评论洞察</h4><p>{current.comment_insights||"无"}</p><h4>事实核查（仍需人工核实）</h4><p>{current.fact_check||"未提供，需人工核实"}</p>{current.extras&&<p>{current.extras}</p>}<details><summary>本次写手SKILL快照</summary><pre className="writer-history">{current.writer_snapshot.skill_text || "写手来源未共享"}</pre></details></details>}
               {current.return_reason && (
                 <p className="error-text">退回原因：{current.return_reason}</p>
               )}
               <ReviewChecks checks={current.checks} onReviewFacts={canVerifyFacts ? () => openEditor(current, true) : undefined} />
               <div className="draft-history">
                 <h3>历史版本 · {current.history?.length || 0}</h3>
-                {current.history?.map((h: Row) => (
+                <PaginatedList<Row> items={current.history ?? []} label="稿件历史版本" resetKey={current.id} compact>
+                  {history => history.map(h => (
                   <details key={h.version}>
                     <summary>
                       v{h.version} · {h.title}
                     </summary>
                     <p>{h.body}</p>
+                    {h.publish_copy && <p>简述：{h.publish_copy}</p>}
                   </details>
                 ))}
+                </PaginatedList>
               </div>
             </>
           ) : (
@@ -235,7 +277,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
       {edit && (
         <Modal
           title={edit.id ? "编辑稿件" : "新建稿件"}
-          onClose={() => setEdit(null)}
+          onClose={() => { if (!saving) setEdit(null); }}
         >
           <form onSubmit={save}>
             <div className="form-grid">
@@ -276,6 +318,21 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 onChange={event => setEdit({ ...edit, body: event.target.value, fact_status: "pending" })}
               />
             </Field>
+            <Field label="简述">
+              <textarea
+                name="publish_copy"
+                aria-label="简述"
+                aria-describedby="publish-copy-length"
+                aria-invalid={publishCopyTooLong}
+                rows={3}
+                placeholder="概括稿件重点，可在末尾添加 #话题"
+                value={edit.publish_copy ?? ""}
+                onChange={event => setEdit({ ...edit, publish_copy: event.target.value, fact_status: "pending" })}
+              />
+            </Field>
+            <p id="publish-copy-length" className={publishCopyTooLong ? "error-text" : "muted"}>
+              视频发布说明 · {publishCopyLength}/{PUBLISH_COPY_LIMIT} 字
+            </p>
             {!edit.reference_restricted && <Field label="对标逐字稿（复刻必填）">
               <textarea
                 name="reference"
@@ -335,7 +392,8 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               reference: edit.reference_restricted ? undefined : edit.reference,
               fact_status: edit.fact_status || "pending",
             }} />
-            <button className="primary">保存新版本</button>
+            {saveError && <p className="error-text" role="alert">保存失败：{saveError}</p>}
+            <button className="primary" disabled={saving || publishCopyTooLong}>{saving ? "正在保存…" : "保存新版本"}</button>
           </form>
         </Modal>
       )}

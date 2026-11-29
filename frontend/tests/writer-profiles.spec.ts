@@ -97,7 +97,9 @@ test('一键生成关联知识的 IP Skill，再调用写手改编',async({page,
 test('真实队列的受控改编候选保留原稿，发布信息与正文分离',async({page,request})=>{
   const {createServer}=await import('node:http');
   const dataDir=process.env.E2E_DATA_DIR;test.skip(!dataDir,'此流程需要显式提供隔离数据库目录');
-  const server=createServer((req,res)=>{let input='';req.on('data',chunk=>input+=chunk);req.on('end',()=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({title:'预算怎么安排',cover:'先看缺口',body:'先核对家庭已有保障，再结合预算安排优先顺序。',publish_copy:'先看需求再做选择',tags:['预算','保障'],fact_check:'具体产品责任需核对合同',comment_insights:'没有选中评论'})}}]}))})});
+  let prompt = '';
+  const summary = '先看需求再做选择 #家庭保障';
+  const server=createServer((req,res)=>{let input='';req.on('data',chunk=>input+=chunk);req.on('end',()=>{prompt=JSON.parse(input).messages[1].content;res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({title:'预算怎么安排',cover:'先看缺口',body:'先核对家庭已有保障，再结合预算安排优先顺序。',publish_copy:summary,tags:['预算','保障'],fact_check:'具体产品责任需核对合同',comment_insights:'没有选中评论'})}}]}))})});
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   try{
     const address=server.address() as {port:number};
@@ -117,7 +119,24 @@ test('真实队列的受控改编候选保留原稿，发布信息与正文分�
     await modal.getByRole('button',{name:'查看改编候选稿',exact:true}).click();
     await expect(modal).not.toBeVisible();await expect(page.locator('.script-body')).toHaveText('先核对家庭已有保障，再结合预算安排优先顺序。');
     await expect(page.getByText('写手：候选专属写手',{exact:false})).toBeVisible();
-    await page.getByText('发布信息、评论洞察与事实核查',{exact:true}).click();await expect(page.getByText('发布文案：先看需求再做选择',{exact:true})).toBeVisible();
+    await expect(page.getByRole('heading',{name:'简述',exact:true})).toBeVisible();
+    await expect(page.getByText(summary,{exact:true})).toBeVisible();
+    expect(prompt).toContain('500');
+    expect(prompt).toContain('#话题');
+    await page.getByRole('button',{name:'提词器',exact:true}).click();
+    const teleprompter = page.getByRole('dialog',{name:/提词器/});
+    await expect(teleprompter).toContainText('先核对家庭已有保障，再结合预算安排优先顺序。');
+    await expect(teleprompter).not.toContainText(summary);
+    await teleprompter.getByRole('button',{name:'关闭',exact:true}).click();
+    await page.getByRole('button',{name:'编辑稿件',exact:true}).click();
+    const editor = page.getByRole('dialog');
+    await expect(editor.getByLabel('简述',{exact:true})).toHaveValue(summary);
+    await editor.getByLabel('简述',{exact:true}).fill('字'.repeat(501));
+    await expect(editor.getByRole('button',{name:'保存新版本',exact:true})).toBeDisabled();
+    await editor.getByLabel('简述',{exact:true}).fill('从家庭保障缺口开始规划 #预算');
+    await editor.getByRole('button',{name:'保存新版本',exact:true}).click();
+    await expect(editor).not.toBeVisible();
+    await expect(page.getByText('从家庭保障缺口开始规划 #预算',{exact:true})).toBeVisible();
     const preserved=await(await request.get('/api/drafts/'+original.id)).json();expect(preserved.body).toBe(original.body);expect(preserved.version).toBe(1);
     await page.screenshot({path:'/tmp/acquisition-writer-candidate.png',fullPage:true});
   }finally{await request.put('/api/settings',{data:{model:{enabled:false}}});await new Promise<void>(resolve=>server.close(()=>resolve()))}
@@ -134,8 +153,8 @@ test('队员可创建写手草稿，但不能启用或更改团队生效写手',
   await page.getByLabel('目标IP',{exact:true}).selectOption(ip.id);
   await expect(page.getByRole('button',{name:'新建写手',exact:true})).toBeVisible();
   const form=page.getByRole('form',{name:'IP Skill 配置'});
-  await form.getByLabel('专属写手',{exact:true}).selectOption(shared.id);
-  await expect(form.getByRole('button',{name:'生成 IP Skill',exact:true})).toHaveCount(0);
+  await expect(form.getByLabel('专属写手',{exact:true}).locator(`option[value="${shared.id}"]`)).toHaveCount(0);
+  expect((await page.request.get('/api/writers/'+shared.id)).status()).toBe(403);
   const denied=await page.request.patch(`/api/writers/${shared.id}`,{data:{version:shared.version,name:'非法修改'}});expect(denied.status()).toBe(403);
   const own=await(await page.request.post('/api/writers',{data:{ip_id:ip.id,name:'队员自己的草稿',answers:['顾问','家庭','咨询','待核实','预算','不承诺','无','直说','无','你','1000','视频号']}})).json();
   await page.reload();

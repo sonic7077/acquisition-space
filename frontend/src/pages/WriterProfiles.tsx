@@ -1,3 +1,5 @@
+import { PaginatedList } from "../components/Pagination";
+import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useEffect, useState, type FormEvent } from 'react';
 import { ArrowRight, Copy, Download, Plus, Sparkles } from 'lucide-react';
 import { api, patch, post, saveText, type Row } from '../api';
@@ -76,10 +78,10 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
   const current = saved && saved.id === selectedId && (!loaded || saved.version > loaded.version) ? saved : loaded;
   const choices = saved && !writers.some(writer => writer.id === saved.id) ? [saved, ...writers] : writers;
   const canManage = c.me.role !== 'member';
-  const canEdit = !current || (current.status !== 'archived' && (canManage || current.created_by === c.me.id && !current.approved_by));
-  const readyToRewrite = current?.status === 'active' && !changes;
+  const canEdit = !current || (!current.read_only && current.status !== 'archived' && (canManage || current.created_by === c.me.id && !current.approved_by));
+  const readyToUse = current?.status === 'active' && !changes;
   const data = changes?.fields ?? writerForm(current);
-  const templates = (refs?.templates || []).filter((template: Row) => template.kind === 'content');
+  const templates: Row[] = refs?.templates || [];
   const knowledge = verifiedKnowledge(knowledgeRows || []);
   const staleKnowledge = knowledgeRows && !knowledgeError ? data.knowledge_ids.filter(id => !knowledge.some(doc => doc.id === id)) : [];
   const matchedKnowledge: Row[] = current?.knowledge_sources || [];
@@ -162,7 +164,11 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
   }
 
   return <>
-    <Card title="IP Skill" className="ip-skill-card writer-detail">
+    <Card title="IP Skill" className="ip-skill-card writer-detail" action={canManage && current &&
+      <DeleteRecordButton key={current.id} run={c.run} url={`/writers/${current.id}?version=${current.version}`} label="写手"
+        name={current.name} disabled={busy} onDeleted={() => { setSaved(null); selectWriter(''); }}
+        description="删除后，该专属写手将从新的调用任务中移除。" />
+    }>
       <form aria-label="IP Skill 配置" className="ip-skill-form" onSubmit={submit}>
         <div className="ip-skill-select">
           <Field label="专属写手">
@@ -183,7 +189,11 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
           </Field>
           <Field label="基础 Skill">
             <select aria-label="基础 Skill" disabled={!canEdit || busy || !refs} value={data.skill} onChange={event => { changeFields({ skill: event.target.value }); setSamples(null); }}>
-              {templates.map((template: Row) => <option key={template.id} value={template.id}>{template.name}</option>)}
+              {([['content', '内容写作'], ['assistant', '辅助分析']] as const).map(([kind, label]) =>
+                <optgroup key={kind} label={label}>
+                  {templates.filter(template => template.kind === kind).map(template =>
+                    <option key={template.id} value={template.id}>{template.name}</option>)}
+                </optgroup>) }
             </select>
           </Field>
         </div>
@@ -227,13 +237,15 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
           <p className="muted">写作时自动匹配共享知识。可指定最多 {KNOWLEDGE_LIMIT} 条已核验资料，写作时优先引用。</p>
           {knowledgeError ? <p className="error-text">知识列表加载失败，请刷新重试。</p> : !knowledgeRows ? <p className="muted">正在加载知识。</p> : null}
           <div className="ip-skill-knowledge-list">
-            {knowledge.map(doc => {
+            <PaginatedList items={knowledge} label="可选知识" resetKey={ipId} compact>
+            {items => items.map(doc => {
               const checked = data.knowledge_ids.includes(doc.id);
               return <label className="check-row" key={doc.id}>
                 <input type="checkbox" checked={checked} disabled={!canEdit || busy || knowledgeError || (!checked && data.knowledge_ids.length >= KNOWLEDGE_LIMIT)} onChange={event => changeFields({ knowledge_ids: event.target.checked ? [...data.knowledge_ids, doc.id] : data.knowledge_ids.filter(id => id !== doc.id) })} />
                 <span>{doc.title}{doc.category_path && <small className="muted">{doc.category_path}</small>}</span>
               </label>;
             })}
+            </PaginatedList>
           </div>
           {staleKnowledge.length > 0 && <div className="button-row">
             <p className="muted">{staleKnowledge.length} 条已关联资料失效，写作时会跳过。</p>
@@ -248,14 +260,16 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
 
         <div className="button-row ip-skill-footer">
           {canEdit && <>
-            <button type="submit" className={readyToRewrite ? undefined : 'primary'} value="generate" disabled={busy || !refs || !data.name.trim() || completed !== 12 || !validLimit || (knowledgeChanged && staleKnowledge.length > 0)}><Sparkles size={15} />生成 IP Skill</button>
+            <button type="submit" className={readyToUse ? undefined : 'primary'} value="generate" disabled={busy || !refs || !data.name.trim() || completed !== 12 || !validLimit || (knowledgeChanged && staleKnowledge.length > 0)}><Sparkles size={15} />生成 IP Skill</button>
             {current?.status !== 'active' && <button type="submit" value="draft" disabled={busy || !refs || !data.name.trim() || (knowledgeChanged && staleKnowledge.length > 0)}>保存草稿</button>}
           </>}
           {canManage && current?.status === 'compiled' && !changes && <button type="button" className="primary" disabled={busy} onClick={() => command('activate')}>确认启用写手</button>}
           {current && <span className={'writer-status ' + current.status}>{STATUS[current.status]}</span>}
-          {readyToRewrite && <button type="button" className="primary" onClick={() => onRewrite ? onRewrite(current.id) : c.go('materials')}>去选题库改写 <ArrowRight size={15} /></button>}
+          {readyToUse && <button type="button" className="primary" onClick={() => onRewrite ? onRewrite(current.id) : c.go('materials')}>
+            {current.kind === 'assistant' ? '去选题库分析' : '去选题库改写'} <ArrowRight size={15} />
+          </button>}
         </div>
-        {current?.status === 'compiled' && <p className="muted">等待管理员或团队长启用后，即可用于改写。</p>}
+        {current?.status === 'compiled' && <p className="muted">等待管理员或团队长启用后，即可调用。</p>}
         {current?.status === 'stale' && <p className="muted">配置已变更，重新生成后即可用于新任务。</p>}
       </form>
     </Card>
@@ -310,16 +324,19 @@ function WriterManagement({ c, writer, drafts, busy, command }: ManagementProps)
       {writer.skill_text && <textarea className="context-text" aria-label="生成的SKILL" readOnly value={writer.skill_text} />}
       <details>
         <summary>历史版本 · {history.length}</summary>
-        {[...history].reverse().map(entry => <details key={entry.version}>
+        <PaginatedList items={[...history].reverse()} label="写手历史版本" resetKey={writer.id} compact>
+          {items => items.map(entry => <details key={entry.version}>
           <summary>v{entry.version} · {entry.name} · {STATUS[entry.status]}</summary>
           <pre className="writer-history">{entry.skill_text || '该版本尚无SKILL'}</pre>
         </details>)}
+        </PaginatedList>
       </details>
       <h3>语感规则</h3>
-      {!archived && <button disabled={disabled} onClick={() => setRule({ kind: 'replace', source: 'manual', title: '', before: '', after: '' })}><Plus size={14} />加一条语感</button>}
+      {!archived && !writer.read_only && <button disabled={disabled} onClick={() => setRule({ kind: 'replace', source: 'manual', title: '', before: '', after: '' })}><Plus size={14} />加一条语感</button>}
       <div className="writer-rules">
         {!rules.length && <p className="muted">暂无语感规则。</p>}
-        {rules.map((entry: Row) => <div key={entry.id}>
+        <PaginatedList<Row> items={rules} label="语感规则" resetKey={writer.id} compact>
+          {items => items.map(entry => <div key={entry.id}>
           <div className="writer-rule-title"><strong>{entry.title}</strong><span>{KINDS[entry.kind]} · {entry.source === 'manual' ? '人工偏好' : '改稿学习'} · {entry.status === 'adopted' ? '已采纳' : '候选'}</span></div>
           <p><del>{entry.before || '（无）'}</del> → <ins>{entry.after || '（删除）'}</ins></p>
           {canManage && !archived && <div className="button-row">
@@ -330,6 +347,7 @@ function WriterManagement({ c, writer, drafts, busy, command }: ManagementProps)
             <button disabled={disabled} onClick={() => updateRule(`${rulePath}/${entry.id}/archive`, {}, '语感已归档，请重新生成 Skill')}>归档语感</button>
           </div>}
         </div>)}
+        </PaginatedList>
       </div>
     </details>
     {rule && <Modal title="新增语感规则" onClose={() => setRule(null)}>

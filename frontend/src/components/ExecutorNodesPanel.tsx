@@ -1,3 +1,4 @@
+import { Pagination, usePagination } from "./Pagination";
 import { useEffect, useState } from "react";
 import { RefreshCw, Radio, Check, Pencil, Star, Download } from "lucide-react";
 import { api, post, type Row } from "../api";
@@ -75,6 +76,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, onActiva
   }, [ctx.version]);
 
   const nodes: Row[] = data?.nodes || [];
+  const nodePage = usePagination(nodes);
   const currentMode: string = data?.mode || "manual";
   const isAdmin = ctx.me?.role === "admin";
 
@@ -172,7 +174,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, onActiva
               </tr>
             </thead>
             <tbody>
-              {nodes.map((n: Row) => (
+              {nodePage.items.map((n: Row) => (
                 <tr key={n.id}>
                   <td>
                     {editingId === n.id ? (
@@ -335,6 +337,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, onActiva
       ) : (
         <p className="muted">暂无执行节点记录，请点击「部署 / 启动 Agent」或生成配对命令。</p>
       )}
+      <Pagination label="执行节点" state={nodePage} />
       {deployOpen && (
         <AgentDeployModal ctx={ctx} onClose={() => setDeployOpen(false)} onDone={fetchLatest} />
       )}

@@ -7,10 +7,10 @@ import WorkCommentPicker from './WorkCommentPicker';
 
 const TYPES:Row={'viral-rewrite-writer':'复刻口播','original-video-writer':'原创口播','gzh-writer':'公众号长文','tietu-writer':'图文贴','moments-writer':'朋友圈'};
 export default function RewriteDialog({c,draft,onClose,onCandidate}:{c:Ctx;draft:Row;onClose:()=>void;onCandidate:(id:string)=>void}){
-  const personal=useRows('/writers',c.version).filter(w=>w.ip_id===draft.ip_id&&w.status==='active');
-  const defaults=useRows('/default-writers?ip_id='+encodeURIComponent(draft.ip_id),c.version).filter(w=>w.kind==='content');
+  const personal=useRows(c.can('writers') ? '/writers' : '/writers/options',c.version).filter(w=>w.ip_id===draft.ip_id&&w.status==='active'&&w.kind!=='assistant');
+  const defaults=useRows((c.can('writers') ? '/default-writers' : '/default-writers/options')+'?ip_id='+encodeURIComponent(draft.ip_id),c.version).filter(w=>w.kind==='content');
   const writers=[...personal,...defaults];
-  const leads=useRows('/records/leads',c.version);
+  const leads=useRows(c.can('leads') ? '/records/leads' : '',c.version);
   const demands=effectiveLeadsForIp(leads,draft.ip_id);
   const snapshot=draft.demand_snapshot;
   const previous=draft.need_id ? {
@@ -32,7 +32,7 @@ export default function RewriteDialog({c,draft,onClose,onCandidate}:{c:Ctx;draft
     if (!writerId && fallbackId) setWriterId(fallbackId);
   }, [writerId, fallbackId]);
   function invalidate(){setContext(null);setRequestId(crypto.randomUUID());}
-  useEffect(()=>{if(!job||['completed','failed'].includes(job.status))return;let active=true;const timer=setInterval(async()=>{try{const jobs=await api<Row[]>('/jobs');const latest=jobs.find(j=>j.id===job.id);if(active&&latest){setJob(latest);setPollError('')}}catch{if(active)setPollError('任务状态读取失败，请在工作台核对后刷新，勿重复提交。')}},2000);return()=>{active=false;clearInterval(timer)}},[job?.id,job?.status]);
+  useEffect(()=>{if(!job||['completed','failed'].includes(job.status))return;let active=true;const timer=setInterval(async()=>{try{const latest=c.can('dashboard')?(await api<Row[]>('/jobs')).find(j=>j.id===job.id):await api<Row>('/jobs/'+job.id);if(active&&latest){setJob(latest);setPollError('')}}catch{if(active)setPollError('任务状态读取失败，请在工作台核对后刷新，勿重复提交。')}},2000);return()=>{active=false;clearInterval(timer)}},[job?.id,job?.status]);
   const valid=!!chosen&&(skill!=='viral-rewrite-writer'||!!reference.trim()&&confirmed);
   async function submit(generate:boolean){if(!chosen)return;setBusy(true);const r=await c.run(()=>post(`/drafts/${draft.id}/rewrite${generate?'':'/context'}`,{writer_id:chosen.id,writer_version:chosen.version,version:draft.version,skill,reference,transcript_confirmed:confirmed,comment_ids:commentIds,need_id:selectedNeedId||null,instructions,request_id:requestId}),generate?'改编任务已提交，原稿保留':undefined);if(r){if(generate)setJob(r);else setContext(r)}setBusy(false)}
   return <Modal title="用写手改编" onClose={onClose}><p className="muted">{draft.title} · 原稿 v{draft.version}。使用稿件所属IP的写手，结果另存为待审候选。</p>

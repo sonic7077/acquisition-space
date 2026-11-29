@@ -1,3 +1,4 @@
+import { Pagination, usePagination } from "../components/Pagination";
 import { useEffect, useState } from "react";
 import {
   FileCheck,
@@ -19,6 +20,7 @@ export default function Dashboard(c: Ctx) {
       .catch((e) => c.notify(getError(e)));
   }, [c.version, c.ip]);
   const jobs = filterIp(useRows("/jobs", c.version), c.ip);
+  const jobPage = usePagination(jobs, c.ip);
   return (
     <>
       <div className="hero">
@@ -32,9 +34,9 @@ export default function Dashboard(c: Ctx) {
             持续创造有价值的内容。
           </h2>
           <p>先建立IP与知识库，再让写手理解你的产品、客户和表达。</p>
-          <button className="primary" onClick={() => c.go("knowledge")}>
+          {c.can("knowledge") && <button className="primary" onClick={() => c.go("knowledge")}>
             建立知识资产 <ArrowRight size={16} />
-          </button>
+          </button>}
         </div>
         <div className="hero-graphic">
           <div className="orb orb-a" />
@@ -58,7 +60,7 @@ export default function Dashboard(c: Ctx) {
           ["待拍摄稿件", data.shooting || 0, Clapperboard, "assets"],
           ["知识资产", data.knowledge || 0, BookOpen, "knowledge"],
           ["客户线索", data.leads || 0, MessageSquare, "leads"],
-        ].map(([label, n, Icon, p]: any) => (
+        ].filter(([, , , feature]) => c.can(feature as string)).map(([label, n, Icon, p]: any) => (
           <button key={p} className="stat card" onClick={() => c.go(p)}>
             <div>
               <span>{label}</span>
@@ -89,7 +91,7 @@ export default function Dashboard(c: Ctx) {
               "版本批准，明确资产与发表凭证",
               "drafts",
             ],
-          ].map(([n, t, s, p]) => (
+          ].filter(([, , , feature]) => c.can(feature)).map(([n, t, s, p]) => (
             <button className="path-step" onClick={() => c.go(p)} key={n}>
               <span>{n}</span>
               <div>
@@ -128,7 +130,7 @@ export default function Dashboard(c: Ctx) {
               </tr>
             </thead>
             <tbody>
-              {jobs.map((j) => (
+              {jobPage.items.map((j) => (
                 <tr key={j.id}>
                   <td>{j.id.slice(0, 8)}</td>
                   <td>
@@ -154,6 +156,7 @@ export default function Dashboard(c: Ctx) {
             body="在IP与写手页面提交内容主题，或先导出写作上下文。"
           />
         )}
+        <Pagination label="后台任务" state={jobPage} />
       </Card>
     </>
   );

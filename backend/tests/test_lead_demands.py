@@ -68,6 +68,9 @@ def test_unassigned_lead_demand_preserves_source_access_in_other_ip_drafts(env):
     response = client.post('/api/drafts', json=data)
     assert response.status_code == 200, response.text
     draft_id = response.json()['id']
+    member_id = users['member'].get('/api/auth/me').json()['id']
+    with app.state.Session.begin() as db:
+        db.get(Record, draft_id).owner_id = member_id
 
     visible = users['member'].get(f'/api/drafts/{draft_id}')
 

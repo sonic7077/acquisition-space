@@ -1,3 +1,4 @@
+import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useState } from "react";
 import { RefreshCw, Play, EyeOff } from "lucide-react";
 import { api, post, type Row } from "../../api";
@@ -26,7 +27,7 @@ export default function OpsMonitors(c: Ctx) {
     api<Row>("/ops/punish-feeds")
       .then((d) => setPunishRows(d.list || []))
       .catch(() => {});
-    api<Row[]>("/ops/accounts").then(setAccounts).catch(() => {});
+    api<Row[]>(c.can("ops-accounts") ? "/ops/accounts" : "/ops/account-health").then(setAccounts).catch(() => {});
   };
 
   useEffect(() => {
@@ -37,6 +38,10 @@ export default function OpsMonitors(c: Ctx) {
     (a) => a.login_status !== "登录有效" || (a.verify_summary?.abnormalPostCount || 0) > 0,
   );
 
+  const abnormalPage = usePagination(abnormalAccounts, c.ip);
+  const monitorPage = usePagination(monitors, c.ip);
+  const flowPage = usePagination(flowRows, c.ip);
+  const punishPage = usePagination(punishRows, c.ip);
   return (
     <>
       <Notice>
@@ -66,7 +71,7 @@ export default function OpsMonitors(c: Ctx) {
                 </tr>
               </thead>
               <tbody>
-                {abnormalAccounts.map((a) => (
+                {abnormalPage.items.map((a) => (
                   <tr key={a.id}>
                     <td>{a.nickname}</td>
                     <td>{a.platform_name}</td>
@@ -87,6 +92,7 @@ export default function OpsMonitors(c: Ctx) {
         ) : (
           <Empty title="全部已绑定账号健康" body="未发现登录失效或异常视频号作品告警。" />
         )}
+        <Pagination label="异常账号" state={abnormalPage} />
       </Card>
 
       <Card title={`渠道推广器监控任务 · ${monitors.length}`}>
@@ -103,7 +109,7 @@ export default function OpsMonitors(c: Ctx) {
                 </tr>
               </thead>
               <tbody>
-                {monitors.map((m) => (
+                {monitorPage.items.map((m) => (
                   <tr key={m.id}>
                     <td>{m.name || `任务 #${m.id}`}</td>
                     <td>{m.type || "—"}</td>
@@ -138,6 +144,7 @@ export default function OpsMonitors(c: Ctx) {
         ) : (
           <Empty title="暂无渠道推广器监控任务" body="如需启停监控任务，请先在渠道推广器桌面端建立基础监控配置。" />
         )}
+        <Pagination label="监控任务" state={monitorPage} />
       </Card>
 
       <Card title={`流速监控报告 · ${flowRows.length}`}>
@@ -153,7 +160,7 @@ export default function OpsMonitors(c: Ctx) {
                 </tr>
               </thead>
               <tbody>
-                {flowRows.map((r, i) => (
+                {flowPage.items.map((r, i) => (
                   <tr key={r.postId || i}>
                     <td>{r.title || r.postId || "—"}</td>
                     <td>{r.platform || "—"}</td>
@@ -167,6 +174,7 @@ export default function OpsMonitors(c: Ctx) {
         ) : (
           <Empty title="暂无流速报告数据" body="渠道推广器暂未配置或采集作品流速样本。" />
         )}
+        <Pagination label="流量报告" state={flowPage} />
       </Card>
 
       <Card title={`视频号异常/违规作品 · ${punishRows.length}`}>
@@ -182,7 +190,7 @@ export default function OpsMonitors(c: Ctx) {
                 </tr>
               </thead>
               <tbody>
-                {punishRows.map((p, i) => (
+                {punishPage.items.map((p, i) => (
                   <tr key={p.exportId || i}>
                     <td>{p.title || p.exportId || "—"}</td>
                     <td>{p.nickname || p.uid || "—"}</td>
@@ -214,6 +222,7 @@ export default function OpsMonitors(c: Ctx) {
         ) : (
           <Empty title="暂无异常违规作品" body="视频号账号诊断后若存在违规作品，将在这里列出并支持设为仅自己可见。" />
         )}
+        <Pagination label="处罚记录" state={punishPage} />
       </Card>
 
       {runTarget && (

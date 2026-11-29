@@ -283,6 +283,21 @@ def register_operations(app, authenticated_user):
             unbound_only=unbound_only,
         )
 
+    @app.get("/api/ops/publish-account-options")
+    def publish_account_options(ip_id: str = "", actor=Depends(actor_dep)):
+        fields = ("id", "platform", "platform_name", "nickname", "ip_id")
+        return [{field: account.get(field) for field in fields}
+                for account in service.list_accounts(actor, ip_id=ip_id)]
+
+    @app.get("/api/ops/account-health")
+    def account_health(actor=Depends(actor_dep)):
+        fields = ("id", "platform", "platform_name", "nickname", "login_status", "is_verified", "verify_summary")
+        return [{field: account.get(field) for field in fields} for account in service.list_accounts(actor)]
+
+    @app.get("/api/ops/schedule-accounts")
+    def list_schedule_accounts(ip_id: str, platform: str, actor=Depends(actor_dep)):
+        return service.list_schedule_accounts(actor, ip_id, platform)
+
     @app.post("/api/ops/accounts/sync")
     def sync_accounts(data: dict | None = None, actor=Depends(actor_dep)):
         payload = data or {}

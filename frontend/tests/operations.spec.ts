@@ -37,7 +37,6 @@ test("运营主菜单、双模式设置、账号授权iframe、扫脸QR、草稿
   let draft = await (await request.post("/api/drafts", { data: { ip_id: ip.id, title: "运营联调稿件", body: "基于事实核验的测试内容。", sources: [{ id: doc.id, hash: doc.hash, title: doc.title }] } })).json();
   draft = await (await request.post(`/api/drafts/${draft.id}/approve`, { data: { version: draft.version } })).json();
   await request.post("/api/assets", { multipart: { draft_id: draft.id, file: { name: "demo.mp4", mimeType: "video/mp4", buffer: Buffer.from("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00") } } });
-  await request.post("/api/schedules", { data: { draft_id: draft.id, platform: "抖音", account: "测试抖音号", planned_at: new Date().toISOString() } });
 
   // 1. Settings -> 发布执行器 dual-mode configuration, live node panel, rename & pairing command
   await page.getByRole("button", { name: "系统设置", exact: true }).click();
@@ -85,7 +84,7 @@ test("运营主菜单、双模式设置、账号授权iframe、扫脸QR、草稿
   // 2. 运营 -> 账号与授权: live status card, sync accounts, bind IP, open iframe login modal, trigger Channels verify link
   await page.getByRole("button", { name: "账号与授权", exact: true }).click();
   await expect(page.getByText("实时状态 · 每3秒自动更新")).toBeVisible();
-  await expect(page.getByText("办公室兜底机")).toBeVisible();
+  await expect(page.getByText("办公室兜底机", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "同步节点账号", exact: true }).click();
   await expect(page.getByText("测试抖音号")).toBeVisible();
   await expect(page.getByText("测试视频号")).toBeVisible();
@@ -123,18 +122,40 @@ test("运营主菜单、双模式设置、账号授权iframe、扫脸QR、草稿
   await page.getByRole("dialog").getByRole("button", { name: "关闭" }).click();
   await page.getByRole("button", { name: "取消待办" }).first().click();
 
-  // P1: 发布排期 -> 去运营派发一键直达, dispatch draft, then promote draft -> 正式发布
+  // The schedule queues a draft immediately and the worker pushes it before promotion
   await page.getByRole("button", { name: "发布排期", exact: true }).click();
-  await page.getByRole("button", { name: "去运营派发" }).first().click();
+  await page.getByRole("button", { name: "新增排期" }).click();
+  const create = page.getByRole("dialog", { name: "新增发布排期" });
+  await expect(create.getByLabel("明确发布账号")).toBeDisabled();
+  await create.getByLabel("当前批准稿件").selectOption(draft.id);
+  const picker = create.getByLabel("明确发布账号");
+  await expect(picker.getByRole("option", { name: /测试抖音号/ })).toHaveCount(1);
+  await expect(picker.getByRole("option", { name: /测试视频号/ })).toHaveCount(0);
+  await picker.selectOption({ index: 1 });
+  const douyinId = await picker.inputValue();
+  await create.getByLabel("发布平台").selectOption("小红书");
+  await expect(picker).toBeDisabled();
+  await expect(create.getByText(/没有可用的小红书账号/)).toBeVisible();
+  await create.getByLabel("发布平台").selectOption("抖音");
+  await expect(picker.getByRole("option", { name: /测试抖音号/ })).toHaveCount(1);
+  await expect(picker).toHaveValue("");
+  await picker.selectOption(douyinId);
+  const shanghaiTime = new Date(Date.now() + 8 * 3600_000 - 60_000).toISOString().slice(0, 16);
+  await expect(create.getByLabel("发布标题")).toHaveValue(draft.title);
+  await expect(create.getByText(/视频 demo.mp4/)).toBeVisible();
+  await create.getByLabel("执行动作").selectOption("draft");
+  await create.getByLabel("计划时间（北京时间）").fill(shanghaiTime);
+  await create.getByRole("button", { name: "创建并加入发布任务", exact: true }).click();
+  await expect(create).not.toBeVisible();
+  const schedules = await (await request.get("/api/schedules")).json();
+  expect(schedules.find((s: { draft_id: string }) => s.draft_id === draft.id).account_id).toBe(douyinId);
+  const scheduleRow = page.getByRole("row").filter({ hasText: draft.title });
+  await scheduleRow.getByRole("button", { name: "详情" }).click();
+  await expect(page.getByRole("heading", { name: "微信生态 · 一题六触点" })).toHaveCount(0);
+  await page.getByRole("dialog").getByRole("button", { name: "关闭" }).click();
+  await scheduleRow.getByRole("button", { name: "查看发布任务" }).click();
   await expect(page.getByRole("heading", { name: "发布任务", exact: true })).toBeVisible();
-  const dlg = page.getByRole("dialog");
-  await expect(dlg.getByLabel("选择已有排期")).not.toHaveValue("");
-  const account = dlg.getByLabel("目标平台账号");
-  await expect(account.getByRole("option", { name: /测试抖音号/ })).toHaveCount(1);
-  await expect(account.getByRole("option", { name: /测试视频号/ })).toHaveCount(0);
-  await account.selectOption({ index: 1 });
-  await dlg.getByLabel("执行动作").selectOption("draft");
-  await dlg.getByRole("button", { name: "提交执行" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByText("已推草稿箱")).toBeVisible();
   await page.getByRole("button", { name: "一键转正式发布" }).first().click();
   await page.getByRole("dialog").getByRole("button", { name: "确认转正式发布" }).click();

@@ -1,3 +1,4 @@
+import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Send,
@@ -11,7 +12,7 @@ import {
   Clock,
 } from "lucide-react";
 import { api, post, type Row } from "../../api";
-import { Badge, Card, Empty, Field, Modal, Notice, fmt } from "../../components/ui";
+import { Badge, Card, Empty, Field, Modal, Notice, fmt, getError } from "../../components/ui";
 import { type Ctx, filterIp, useRows } from "../../context";
 
 const PLATFORM_CODES: Record<string, string> = {
@@ -24,7 +25,7 @@ const PLATFORM_CODES: Record<string, string> = {
 };
 
 const FAILED_STATES = ["REJECTED", "RETRYABLE_FAILED", "MISSED"];
-const VERIFYING_STATES = ["SUBMITTING", "QUEUED", "ACCEPTED", "PUBLISHING", "REVIEWING", "UNKNOWN"];
+const VERIFYING_STATES = ["SUBMITTING", "ACCEPTED", "PUBLISHING", "REVIEWING", "UNKNOWN"];
 
 function isVerifying(t: Row) {
   return (
@@ -41,12 +42,13 @@ type FeedbackState = {
 } | null;
 
 export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
-  const schedules = filterIp(useRows("/schedules", c.version), c.ip),
+  const schedules = filterIp(useRows(c.can("schedules") ? "/schedules" : "/schedules/options", c.version), c.ip),
     [tasks, setTasks] = useState<Row[]>([]),
     [accounts, setAccounts] = useState<Row[]>([]),
     [dispatchModal, setDispatchModal] = useState(Boolean(c.initialScheduleId)),
     [selectedScheduleId, setSelectedScheduleId] = useState(c.initialScheduleId || ""),
     [promoteTarget, setPromoteTarget] = useState<Row | null>(null),
+    [promoteError, setPromoteError] = useState(""),
     [wechatModal, setWechatModal] = useState<Row | null>(null),
     [feedback, setFeedback] = useState<FeedbackState>(null),
     [reconciling, setReconciling] = useState(false);
@@ -119,7 +121,7 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
         setTasks(rows);
       })
       .catch(() => {});
-    api<Row[]>(`/ops/accounts${ipQuery}`)
+    api<Row[]>(`/ops/${c.can("ops-accounts") ? "accounts" : "publish-account-options"}${ipQuery}`)
       .then(setAccounts)
       .catch(() => {});
   };
@@ -137,6 +139,7 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
 
   const verifyingTasks = tasks.filter(isVerifying);
   const verifyingCount = verifyingTasks.length;
+  const hasQueuedTasks = tasks.some(t => t.state === "QUEUED");
 
   const reconcileActive = async (manual = false) => {
     if (reconcilingRef.current) return;
@@ -168,14 +171,14 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
   };
 
   useEffect(() => {
-    if (verifyingCount === 0) return;
+    if (verifyingCount === 0 && !hasQueuedTasks) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         reconcileActive(false);
       }
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [verifyingCount, c.ip]);
+  }, [verifyingCount, hasQueuedTasks, c.ip]);
 
   async function dispatch(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -183,7 +186,7 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
     const scheduleId = String(f.get("schedule_id") || "");
     await c.run(async () => {
       const res = await post(`/ops/schedules/${scheduleId}/dispatch`, {
-        account_id: f.get("account_id"),
+        account_id: selectedSchedule?.account_id || f.get("account_id"),
         mode: f.get("mode"),
         schedule_owner: f.get("schedule_owner"),
       });
@@ -198,11 +201,18 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
     e.preventDefault();
     if (!promoteTarget) return;
     const f = new FormData(e.currentTarget);
+    setPromoteError("");
     await c.run(async () => {
-      const res = await post(`/ops/publish-tasks/${promoteTarget.id}/publish-draft`, {
-        confirm: true,
-        schedule_owner: f.get("schedule_owner") || "server",
-      });
+      let res: Row;
+      try {
+        res = await post(`/ops/publish-tasks/${promoteTarget.id}/publish-draft`, {
+          confirm: true,
+          schedule_owner: f.get("schedule_owner") || "server",
+        });
+      } catch (error) {
+        setPromoteError(getError(error));
+        throw error;
+      }
       setPromoteTarget(null);
       reportAttemptResult(res);
       load();
@@ -232,9 +242,11 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
     }, "已核验并登记公众号公开发表链接");
   }
 
-  const readySchedules = schedules.filter((s) => !["cancelled", "needs_review"].includes(s.status));
+  const taskPage = usePagination(tasks, c.ip);
+  const readySchedules = schedules.filter((s) => !s.read_only && !s.publish_task_id &&
+    !["cancelled", "needs_review", "unknown", "published"].includes(s.status));
   const selectedSchedule = readySchedules.find((s) => s.id === selectedScheduleId);
-  const platformAccounts = selectedSchedule ? accounts.filter(
+  const platformAccounts = selectedSchedule && !selectedSchedule.account_id ? accounts.filter(
     (a) => a.platform === PLATFORM_CODES[selectedSchedule.platform] &&
       (!a.ip_id || !selectedSchedule.ip_id || a.ip_id === selectedSchedule.ip_id),
   ) : [];
@@ -306,13 +318,14 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
             </button>
             <button
               className="primary"
+              disabled={!readySchedules.length}
               onClick={() => {
                 setSelectedScheduleId("");
                 setDispatchModal(true);
               }}
             >
               <Send size={15} />
-              派发排期到执行节点
+              派发旧排期
             </button>
           </div>
         }
@@ -346,7 +359,7 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
                 </tr>
               </thead>
               <tbody>
-                {tasks.map((t) => {
+                {taskPage.items.map((t) => {
                   const isFailed = FAILED_STATES.includes(t.state);
                   const verifying = isVerifying(t);
                   return (
@@ -360,12 +373,14 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
                       </td>
                       <td>
                         <div>{t.execution_mode === "draft" ? "推草稿箱" : "正式发布"}</div>
-                        <small>{fmt(t.planned_at_utc)}</small>
+                        <small>{t.execution_mode === "draft" ? "后台推送" : t.schedule_owner === "platform" ? "平台定时" : "服务器定时"} · {fmt(t.planned_at_utc)}</small>
                       </td>
                       <td>
                         <div className="exec-status-cell">
                           <Badge value={t.state} />
-                          {verifying ? (
+                          {t.state === "QUEUED" ? (
+                            <small className="muted">{t.execution_mode === "publish" && t.schedule_owner === "server" ? "等待计划时间" : "等待后台派发"}</small>
+                          ) : verifying ? (
                             <small className="ops-verify-tag verifying">上传/确认中…</small>
                           ) : t.verification_status === "confirmed_success" ? (
                             <small className="ops-verify-tag ok">
@@ -428,9 +443,9 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
                         )}
                       </td>
                       <td>
-                        <div className="button-row">
+                        {t.removal_reason ? <small className="muted">{t.removal_reason}</small> : <div className="button-row">
                           {t.state === "DRAFT_PUSHED" && t.platform !== "GongZhongHao" && t.vendor_draft_id && (
-                            <button className="text-button" onClick={() => setPromoteTarget(t)}>
+                            <button className="text-button" onClick={() => { setPromoteError(""); setPromoteTarget(t); }}>
                               <Rocket size={14} />
                               一键转正式发布
                             </button>
@@ -509,7 +524,7 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
                               取消
                             </button>
                           )}
-                        </div>
+                        </div>}
                       </td>
                     </tr>
                   );
@@ -518,8 +533,9 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
             </table>
           </div>
         ) : (
-          <Empty title="暂无执行中的发布任务" body="可先在「内容生产 → 发布排期」创建排期，再在此页面选择目标平台账号派发到草稿箱或正式队列。" />
+          <Empty title="暂无执行中的发布任务" body="在「内容生产 → 发布排期」创建排期后，任务会自动出现在这里。" />
         )}
+        <Pagination label="发布任务" state={taskPage} />
       </Card>
 
       {dispatchModal && (
@@ -541,17 +557,26 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
               </select>
             </Field>
             <Field label="目标平台账号">
-              <select key={selectedScheduleId} name="account_id" required disabled={!platformAccounts.length}>
-                <option value="">{selectedSchedule && !platformAccounts.length
-                  ? `暂无可用的${selectedSchedule.platform}账号`
-                  : "请选择平台账号"}</option>
-                {platformAccounts.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.platform_name} · {a.nickname} ({a.login_status})
-                  </option>
-                ))}
-              </select>
+              {selectedSchedule?.account_id ? (
+                <input value={selectedSchedule.account} disabled />
+              ) : (
+                <select key={selectedScheduleId} name="account_id" required disabled={!platformAccounts.length}>
+                  <option value="">{selectedSchedule && !platformAccounts.length
+                    ? `暂无可用的${selectedSchedule.platform}账号`
+                    : "请选择平台账号"}</option>
+                  {platformAccounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.platform_name} · {a.nickname} ({a.login_status})
+                    </option>
+                  ))}
+                </select>
+              )}
             </Field>
+            {selectedSchedule?.platform !== "公众号" && typeof selectedSchedule?.snapshot?.publish_copy === "string" && (
+              <Field label="发布简述">
+                <textarea aria-label="发布简述" readOnly rows={3} value={selectedSchedule.snapshot.publish_copy} placeholder="未填写视频发布说明" />
+              </Field>
+            )}
             <Field label="执行动作">
               <select name="mode" defaultValue="draft">
                 <option value="draft">仅推送到草稿箱（安全联调/预审推荐）</option>
@@ -565,7 +590,7 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
               </select>
             </Field>
             <Notice>系统会自动校验稿件批准状态、视频 SHA-256 哈希与每账号每日最多 3 条上限；提交后将自动核对平台结果。</Notice>
-            <button className="primary" disabled={!platformAccounts.length}>提交执行</button>
+            <button className="primary" disabled={!selectedSchedule?.account_id && !platformAccounts.length}>提交执行</button>
           </form>
         </Modal>
       )}
@@ -582,6 +607,7 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
                 <option value="platform">提交为平台原生定时</option>
               </select>
             </Field>
+            {promoteError && <p className="error-text" role="alert">{promoteError}</p>}
             <button className="primary">确认转正式发布</button>
           </form>
         </Modal>

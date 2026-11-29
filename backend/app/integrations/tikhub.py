@@ -9,7 +9,20 @@ PROFILE = '/api/v1/douyin/web/fetch_user_profile_by_uid'
 
 def unwrap(response):
     if response.status_code != 200:
-        raise IntegrationError(f'TikHub 返回 HTTP {response.status_code}；请核对配置或额度，未自动重试')
+        status = response.status_code
+        if status in (400, 422):
+            reason = '上游拒绝请求参数，请核对采集条件或分页参数'
+        elif status in (401, 403):
+            reason = '请核对 API Key 与接口授权'
+        elif status == 402:
+            reason = '请核对 TikHub 账户余额'
+        elif status == 429:
+            reason = '触发 TikHub 限流，请稍后重试'
+        elif status >= 500:
+            reason = 'TikHub 或上游平台暂时不可用'
+        else:
+            reason = '请求未成功'
+        raise IntegrationError(f'TikHub 返回 HTTP {status}，{reason}。未自动重试')
     try:
         if len(response.content) > 12_000_000:
             raise ValueError()

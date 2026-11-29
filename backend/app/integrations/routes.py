@@ -69,7 +69,7 @@ def register(app, get_db, current, audit):
     def enqueue(db, user, ip_id, task, opts):
         if ip_id:
             require_ip(db, user, ip_id)
-        active = [r for r in db.scalars(select(Record).where(Record.kind == 'collection_runs', Record.ip_id == ip_id)) if (ip_id or r.owner_id == user.id) and r.payload.get('status') in ('queued', 'running') and r.payload.get('task') == task]
+        active = [r for r in db.scalars(select(Record).where(Record.kind == 'collection_runs', Record.ip_id == ip_id)) if r.owner_id == user.id and r.payload.get('status') in ('queued', 'running') and r.payload.get('task') == task]
         if len(active) >= 3:
             raise HTTPException(409, '当前范围已有3个等待或运行中的任务，请稍后提交')
         result = queue(db, user.id, ip_id, task, opts)
@@ -80,9 +80,11 @@ def register(app, get_db, current, audit):
     def status(user=Depends(current), db=Depends(get_db)):
         cfg = settings(db, 'collection')
         fs = settings(db, 'feishu')
-        ledger = db.get(Record, 'tikhub-budget-' + business_today())
+        budget_date = business_today()
+        ledger = db.get(Record, 'tikhub-budget-' + budget_date)
         return {'configured': bool(cfg.get('api_key_encrypted')), 'enabled': bool(cfg.get('enabled')),
-                'daily_budget': int(cfg.get('daily_budget') or 100), 'today_calls': ledger.payload['calls'] if ledger else 0,
+                'daily_budget': int(cfg.get('daily_budget') or 100), 'today_calls': ledger.payload.get('calls', 0) if ledger else 0,
+                'budget_date': budget_date,
                 'feishu_enabled': bool(fs.get('enabled')), 'platforms': list(PLATFORMS.values()), 'platform_ids': list(PLATFORMS)}
 
     @app.post('/api/collection/search')
@@ -136,7 +138,7 @@ def register(app, get_db, current, audit):
         row = db.get(Record, key)
         if not row or row.kind != 'collection_runs':
             raise HTTPException(404, '任务不存在')
-        require_record(db, user, row)
+        require_record(db, user, row, write=True)
         if row.payload.get('status') not in ('partial', 'failed'):
             raise HTTPException(409, '只能重试失败或部分完成任务')
         if row.payload['task'] == 'collection':
@@ -148,7 +150,7 @@ def register(app, get_db, current, audit):
         row = db.get(Record, key)
         if not row or row.kind != 'materials':
             raise HTTPException(404, '素材不存在')
-        require_record(db, user, row)
+        require_record(db, user, row, write=True)
         ready(db)
         if row.payload.get('source_type') != 'tikhub' or not row.payload.get('platform_id'):
             raise HTTPException(422, '仅支持TikHub获取的作品')

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, type Row } from '../api';
 import './WorkCommentPicker.css';
+import { Pagination, usePagination } from '../components/Pagination';
 
 type WorkCommentPickerProps = {
   materialId?: string;
@@ -33,6 +34,7 @@ export default function WorkCommentPicker({materialId,source,sourceRestricted,ve
   const resolved = lookup?.id === materialId ? lookup : undefined;
   const work = sourceRestricted ? undefined : source || resolved?.source;
   const comments = work ? leads.filter(lead => lead.material_id === work.id && (!lead.ip_id || lead.ip_id === ipId)) : [];
+  const commentPage = usePagination(comments, JSON.stringify([materialId, ipId]));
   const selectedCount = comments.filter(lead => selected.includes(lead.id)).length;
   const missingSourceMessage = sourceRestricted || resolved && !resolved.failed ? '原作品当前不可访问。'
     : !materialId ? '此稿件尚未关联原作品。'
@@ -48,7 +50,7 @@ export default function WorkCommentPicker({materialId,source,sourceRestricted,ve
           {work.source?.startsWith('https://') && <a href={work.source} target="_blank" rel="noreferrer">查看原作品</a>}
         </p>
         {comments.length ? <div className="rewrite-comments">
-          {comments.map(lead => <label key={lead.id} className="check-row work-comment">
+          {commentPage.items.map(lead => <label key={lead.id} className="check-row work-comment">
             <input type="checkbox" disabled={disabled} checked={selected.includes(lead.id)} onChange={event => {
               onChange(event.target.checked ? [...selected,lead.id] : selected.filter(id => id !== lead.id));
             }}/>
@@ -58,6 +60,7 @@ export default function WorkCommentPicker({materialId,source,sourceRestricted,ve
             </span>
           </label>)}
         </div> : <p className="muted">当前作品暂无已入库评论。</p>}
+        <Pagination label="原作品评论" state={commentPage} compact />
       </> : <p className="muted">{missingSourceMessage}</p>}
     </details>
   </section>;

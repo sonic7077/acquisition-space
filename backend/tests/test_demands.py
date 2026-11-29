@@ -80,7 +80,7 @@ def test_unassigned_evidence_acl_and_explicit_assignment(env):
     member=users['member'];visible=member.get('/api/records/needs').json()
     assert not any(x.get('count') or x.get('quotes') for x in visible)
     assert member.post('/api/demands/rebuild',json={'ip_id':ip['id'],'include_unassigned_ids':[key]}).status_code==403
-    assert member.post('/api/drafts',json={'ip_id':ip['id'],'title':'预算','need_id':n['id']}).status_code==409
+    assert member.post('/api/drafts',json={'ip_id':ip['id'],'title':'预算','need_id':n['id']}).status_code==403
     outside=c.post('/api/ips',json={'name':'另一个IP','team_id':ip['team_id']}).json()
     assert c.post('/api/drafts',json={'ip_id':outside['id'],'title':'预算','need_id':n['id']}).status_code==422
 
@@ -152,6 +152,8 @@ def test_draft_snapshot_does_not_expand_private_evidence_permissions(env):
     rebuild(c,ip['id'],include_unassigned_ids=[key]);need=c.get('/api/records/needs').json()[0]
     d=c.post('/api/drafts',json={'ip_id':ip['id'],'title':'咨询选题','body':'','need_id':need['id']}).json()
     member=users['member']
+    with app.state.Session.begin() as db:
+        db.get(Record, d['id']).owner_id = member.get('/api/auth/me').json()['id']
     view=member.get('/api/drafts/'+d['id']);assert view.status_code==200
     assert '私有原话' not in view.text and view.json()['demand_snapshot']['evidence_restricted']
     assert '私有原话' not in member.get('/api/drafts').text
@@ -191,12 +193,12 @@ def test_nonmeaningful_questions_are_not_demands(text):
 def test_job_rechecks_private_source_owner_permissions(env):
     from backend.app.db import User
     from sqlalchemy import select
-    app,c,ip,users=env;topic(c,ip['id'])
+    app,c,ip,users=env;leader=users['leader'];topic(leader,ip['id'])
     with app.state.Session() as db:
         member=db.scalar(select(User).where(User.username=='member'))
         r=Record(kind='leads',owner_id=member.id,payload={'body':'咨询多少钱？','title':'待核实评论'});db.add(r);db.flush();key=r.id;db.commit()
-    leader=users['leader'];rebuild(leader,ip['id'],include_unassigned_ids=[key]);n=leader.get('/api/records/needs').json()[0]
-    d=leader.post('/api/drafts',json={'ip_id':ip['id'],'title':'需求选题','need_id':n['id']}).json();w=ready(c,ip['id'])
+    rebuild(leader,ip['id'],include_unassigned_ids=[key]);n=leader.get('/api/records/needs').json()[0]
+    d=leader.post('/api/drafts',json={'ip_id':ip['id'],'title':'需求选题','need_id':n['id']}).json();w=ready(leader,ip['id'])
     c.put('/api/settings',json={'model':{'base_url':'http://127.0.0.1:1/v1','model':'controlled','api_key':'key','enabled':True}})
     j=leader.post(f"/api/drafts/{d['id']}/rewrite",json={**params(w,d),'request_id':'source-access-revoked'}).json()
     other=c.post('/api/teams',json={'name':'其他团队'}).json()

@@ -8,17 +8,24 @@ from sqlalchemy import select
 from .db import Record, User, now
 from .knowledge import verified_document
 from .demand_analysis import demand_current
-from .security import can_ip
+from .security import can_ip, can_record
+from .permissions import has_feature, writing_feature
 from .default_writers import inputs_current as default_inputs_current
 from .material_writing import material_inputs_current
 from .rewrite import rewrite_inputs_current, parse_output
 from .writer_profiles import CONTENT_SKILLS
 
 
-def sources_current(db, ctx):
+def sources_current(db, owner, ctx):
     for snapshot in ctx.get('sources', []):
         doc = db.get(Record, snapshot['id'])
-        if not verified_document(doc) or doc.payload.get('hash') != snapshot['hash']:
+        if (not verified_document(doc) or not can_record(db, owner, doc)
+                or doc.payload.get('hash') != snapshot['hash']):
+            return False
+    for key in ctx.get('rule_ids', []):
+        rule = db.get(Record, key)
+        if (not rule or rule.kind != 'rules' or rule.payload.get('status') != 'adopted'
+                or not can_record(db, owner, rule)):
             return False
     return True
 
@@ -51,7 +58,8 @@ def run_primary(app):
         owner = db.get(User, owner_id)
         settings = db.get(Record, 'system-settings')
         config = settings.payload.get('model', {}) if settings else {}
-        if not owner or not owner.active or not can_ip(db, owner, ip_id):
+        if (not owner or not owner.active or not can_ip(db, owner, ip_id)
+                or not has_feature(db, owner, writing_feature(ctx))):
             row.payload = {**row.payload, 'status': 'failed', 'error': '提交者权限已变更，任务已取消'}
             db.commit()
             return True
@@ -63,11 +71,11 @@ def run_primary(app):
             row.payload = {**row.payload, 'status': 'failed', 'error': '写手规则或素材/评论权限已变更，请重新预览'}
             db.commit()
             return True
-        if not rewrite_inputs_current(db, ip_id, ctx):
+        if not owner or not rewrite_inputs_current(db, owner, ip_id, ctx):
             row.payload = {**row.payload, 'status': 'failed', 'error': '写手已归档或原稿不可用，请重新选择'}
             db.commit()
             return True
-        if not sources_current(db, ctx):
+        if not owner or not sources_current(db, owner, ctx):
             row.payload = {**row.payload, 'status': 'failed', 'error': '引用知识已变更或失效，请重新生成写作上下文后提交'}
             db.commit()
             return True
@@ -103,18 +111,25 @@ def run_primary(app):
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         job = db.get(Record, job_id)
         owner = db.get(User, owner_id)
-        if not owner or not owner.active or not can_ip(db, owner, ip_id):
+        retain_raw = True
+        if (not owner or not owner.active or not can_ip(db, owner, ip_id)
+                or not has_feature(db, owner, writing_feature(ctx))):
+            retain_raw = False
             error = '提交者权限已变更，结果未写入稿件'
-        if not rewrite_inputs_current(db, ip_id, ctx):
+        if not owner or not rewrite_inputs_current(db, owner, ip_id, ctx):
+            retain_raw = False
             error = '写手已归档或原稿不可用，结果未写入稿件'
         if not owner or not owner.active or not demand_current(db, owner, ctx):
+            retain_raw = False
             error = '需求证据已失效、变更或权限不足，结果未写入稿件'
         if owner and (not default_inputs_current(db, owner, ctx) or not material_inputs_current(db, owner, ctx)):
+            retain_raw = False
             error = '写手规则或素材/评论权限已变更，结果未写入'
-        if not sources_current(db, ctx):
+        if not owner or not sources_current(db, owner, ctx):
+            retain_raw = False
             error = '生成期间引用知识已变更，结果未写入稿件，请重新生成'
         if error:
-            job.payload = {**job.payload, 'status': 'failed', 'error': error, 'raw_output': body[:20000] if ctx.get('structured_output') and isinstance(body, str) else None}
+            job.payload = {**job.payload, 'status': 'failed', 'error': error, 'raw_output': body[:20000] if retain_raw and ctx.get('structured_output') and isinstance(body, str) else None}
         else:
             result_kind = 'drafts' if ctx['skill'] in CONTENT_SKILLS else 'writer_analysis'
             draft = Record(kind=result_kind, ip_id=ip_id, owner_id=owner_id, payload={'title': ctx['topic'][:16], 'body': body, 'skill': ctx['skill'], 'version': 1, 'approved_version': None, 'status': 'pending', 'fact_status': 'pending', 'history': [], 'sources': ctx['sources'], 'generation_job': job_id})
@@ -127,7 +142,8 @@ def run_primary(app):
             db.flush()
             if result_kind == 'drafts' and ctx.get('material_id'):
                 material = db.get(Record, ctx['material_id'])
-                if material and material.kind == 'materials' and material.payload.get('status') != 'excluded':
+                if (material and material.kind == 'materials' and can_record(db, owner, material, write=True)
+                        and material.payload.get('status') != 'excluded'):
                     material.payload = {**material.payload, 'status': 'adopted'}
                     material.updated_at = now()
             job.payload = {**job.payload, 'status': 'completed', ('draft_id' if result_kind == 'drafts' else 'analysis_id'): draft.id}

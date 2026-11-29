@@ -1,0 +1,112 @@
+"""Feature grants, applied in addition to record and action permissions."""
+from fastapi import HTTPException
+
+from .db import Record
+
+FEATURES = {
+    'dashboard': ('工作台', '总览'),
+    'materials': ('选题库', '内容生产'),
+    'authors': ('对标博主', '内容生产'),
+    'drafts': ('审稿', '内容生产'),
+    'assets': ('拍摄上传', '内容生产'),
+    'schedules': ('发布排期', '内容生产'),
+    'ops-accounts': ('账号与授权', '运营'),
+    'ops-challenges': ('授权中心', '运营'),
+    'ops-tasks': ('发布任务', '运营'),
+    'ops-posts': ('作品与数据', '运营'),
+    'ops-interactions': ('评论与私信', '运营'),
+    'ops-monitors': ('监控与告警', '运营'),
+    'reports': ('数据复盘', '结果'),
+    'leads': ('客户线索', '结果'),
+    'knowledge': ('知识库', '内容基础'),
+    'writers': ('IP与写手', '内容基础'),
+    'help': ('使用说明', '内容基础'),
+}
+ROLE_PERMISSIONS_ID = 'role-permissions'
+BUSINESS_ROLES = ('leader', 'member')
+
+_RECORD_FEATURES = {
+    'authors': 'authors', 'materials': 'materials', 'needs': 'leads',
+    'leads': 'leads', 'rules': 'writers', 'metrics': 'reports',
+}
+_FEATURE_BY_RESOURCE = {
+    'collection': 'materials', 'discovery': 'materials', 'materials': 'materials',
+    'authors': 'authors', 'drafts': 'drafts', 'assets': 'assets', 'schedules': 'schedules',
+    'knowledge': 'knowledge', 'writers': 'writers', 'default-writers': 'writers',
+    'writing': 'writers', 'rules': 'writers', 'demand-topics': 'leads',
+    'demands': 'leads', 'comments': 'leads', 'metrics': 'reports', 'reports': 'reports',
+    'dashboard': 'dashboard', 'jobs': 'dashboard',
+}
+_FEATURE_BY_OPS_RESOURCE = {
+    'nodes': 'ops-accounts', 'agent': 'ops-accounts', 'executor': 'ops-accounts',
+    'promoter-accounts': 'ops-accounts', 'accounts': 'ops-accounts', 'login-links': 'ops-accounts',
+    'auth-challenges': 'ops-challenges', 'schedule-accounts': 'schedules',
+    'publish-options': 'ops-tasks', 'schedules': 'ops-tasks', 'publish-tasks': 'ops-tasks',
+    'drafts': 'ops-tasks', 'posts': 'ops-posts', 'stats': 'ops-posts',
+    'comments': 'ops-interactions', 'interactions': 'ops-interactions', 'messages': 'ops-interactions',
+    'monitors': 'ops-monitors', 'punish-feeds': 'ops-monitors',
+}
+_SHARED_ROUTES = {
+    '/api/jobs/{key}': ('materials', 'drafts', 'writers'),
+    '/api/drafts/options': ('schedules', 'assets'),
+    '/api/writers/options': ('materials', 'drafts'),
+    '/api/default-writers/options': ('materials', 'drafts'),
+    '/api/schedules/options': ('ops-tasks',),
+    '/api/ops/publish-account-options': ('ops-tasks',),
+    '/api/ops/account-health': ('ops-monitors',),
+    '/api/ops/auth-challenges/{challenge_id}/qr': ('ops-accounts', 'ops-challenges'),
+    '/api/ops/auth-challenges/{challenge_id}/complete': ('ops-accounts', 'ops-challenges'),
+    '/api/ops/auth-challenges/{challenge_id}/cancel': ('ops-accounts', 'ops-challenges'),
+    '/api/integrations/feishu/preview': ('materials',),
+    '/api/integrations/feishu/sync': ('materials',),
+}
+
+
+def role_permissions(db):
+    row = db.get(Record, ROLE_PERMISSIONS_ID)
+    saved = row.payload if row else {}
+    return {role: saved.get(role, list(FEATURES)) for role in BUSINESS_ROLES}
+
+
+def user_features(db, user):
+    if user.role == 'admin':
+        return list(FEATURES) + ['users', 'settings']
+    return role_permissions(db).get(user.role, [])
+
+
+def has_feature(db, user, feature):
+    return user.role == 'admin' or feature in user_features(db, user)
+
+
+def writing_feature(context):
+    if context.get('parent_draft_id'):
+        return 'drafts'
+    if context.get('material_id'):
+        return 'materials'
+    return 'writers'
+
+
+def check_feature_request(db, user, request):
+    if user.role == 'admin':
+        return
+    route = request.scope.get('route')
+    path = getattr(route, 'path', '')
+    if not path.startswith('/api/'):
+        return
+    resource, *parts = path.removeprefix('/api/').split('/')
+    if path in _SHARED_ROUTES:
+        required = _SHARED_ROUTES[path]
+    elif resource == 'records':
+        required = (_RECORD_FEATURES.get(request.path_params.get('kind')),)
+    elif resource == 'ops' and parts:
+        feature = _FEATURE_BY_OPS_RESOURCE.get(parts[0])
+        if parts[0] == 'accounts' and parts[-2:] in (['stats', 'refresh'], ['posts', 'sync']):
+            feature = 'ops-posts'
+        required = (feature,)
+    elif path == '/api/ips/{key}' and request.method == 'PATCH':
+        required = ('writers',)
+    else:
+        required = (_FEATURE_BY_RESOURCE.get(resource),)
+    if any(required) and not set(required).intersection(user_features(db, user)):
+        label = FEATURES[required[0]][0] if len(required) == 1 else '此功能'
+        raise HTTPException(403, f'当前角色未获授权：{label}')

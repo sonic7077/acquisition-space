@@ -115,10 +115,10 @@ def generate_input(ip, **extra):
 
 def test_generate_combines_valid_shared_knowledge_and_selected_format(env):
     _, admin, ip, users = env
-    automatic = upload_knowledge(admin, '社保断缴咨询流程', '社保断缴后先核对保障生效时间。')
-    selected = upload_knowledge(admin, '别的文档', '仅用于用户指定资料测试的正文。')
-    upload_knowledge(admin, '社保断缴待核实', '社保断缴情况尚未确认。', verify=False)
-    upload_knowledge(admin, '社保断缴历史说明', '社保断缴的旧说明。', valid_until='2000-01-01')
+    automatic = upload_knowledge(users['leader'], '社保断缴咨询流程', '社保断缴后先核对保障生效时间。')
+    selected = upload_knowledge(users['leader'], '别的文档', '仅用于用户指定资料测试的正文。')
+    upload_knowledge(users['leader'], '社保断缴待核实', '社保断缴情况尚未确认。', verify=False)
+    upload_knowledge(users['leader'], '社保断缴历史说明', '社保断缴的旧说明。', valid_until='2000-01-01')
 
     result = users['leader'].post('/api/writers/generate', json=generate_input(
         ip, knowledge_ids=[selected['id'], selected['id']]))
@@ -168,7 +168,7 @@ def test_generate_enforces_writer_permissions_and_validates_before_saving(env):
     pending = upload_knowledge(admin, '未核实说明', '只供编辑阅读。', verify=False)
     expired = upload_knowledge(admin, '旧说明', '已经过期。', valid_until='2000-01-01')
     for extra in ({'knowledge_ids': [pending['id']]}, {'knowledge_ids': [expired['id']]},
-                  {'knowledge_ids': ['missing']}, {'answers': []}, {'skill': 'writer-self-evolve'}):
+                  {'knowledge_ids': ['missing']}, {'answers': []}, {'skill': 'unknown-skill'}):
         assert admin.post('/api/writers/generate', json=generate_input(ip, **extra)).status_code == 422
     assert admin.get('/api/writers').json() == []
 
@@ -191,7 +191,10 @@ def test_generate_enforces_writer_permissions_and_validates_before_saving(env):
 def test_draft_apis_preserve_explicit_bindings_for_the_legacy_compile_route(env):
     _, admin, ip, users = env
     member = users['member']
-    document = upload_knowledge(admin, '核验资料', '用于编辑草稿时选择。')
+    preview = member.post('/api/knowledge/preview', data={'category_id': 'needs-faq'},
+                          files={'files': ('核验资料.md', '用于编辑草稿时选择。'.encode())}).json()
+    document = member.post('/api/knowledge/confirm', json={'batch_id': preview['id']}).json()['items'][0]
+    assert admin.patch(f"/api/knowledge/{document['id']}", json={'status': 'verified'}).status_code == 200
     created = member.post('/api/writers', json=generate_input(ip, knowledge_ids=[document['id']]))
     assert created.status_code == 200, created.text
     profile = created.json()

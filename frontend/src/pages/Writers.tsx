@@ -1,3 +1,5 @@
+import { PaginatedList } from "../components/Pagination";
+import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useState } from "react";
 import {
   BookOpen,
@@ -12,6 +14,7 @@ import { Badge, Empty, Card, Modal, Field, Notice } from "../components/ui";
 import { type Ctx, useRows, IpSelect } from "../context";
 import DefaultWriters from "./DefaultWriters";
 import WriterProfiles from "./WriterProfiles";
+import CreateIpDialog from "./CreateIpDialog";
 import LeadDemandSelect, { effectiveLeadsForIp } from "./LeadDemandSelect";
 
 export default function Writers({
@@ -19,6 +22,7 @@ export default function Writers({
   ...c
 }: Ctx & { onRewrite: (ipId: string, writerId: string) => void }) {
   const [selection, setSelection] = useState<string | null>(null);
+  const [createIp, setCreateIp] = useState(false);
   const target = selection ?? (c.ip || (c.ips.length === 1 ? c.ips[0].id : ""));
   const ip = c.ips.find((item) => item.id === target);
   return (
@@ -28,27 +32,31 @@ export default function Writers({
           <Field label="目标IP">
             <IpSelect ips={c.ips} value={target} onChange={setSelection} />
           </Field>
-          {!c.ips.length && c.me.role === "admin" && (
-            <button onClick={() => c.go("users")}>
-              <Plus size={16} /> 创建IP
+          {c.me.role === "admin" && <div className="button-row">
+            <button type="button" onClick={() => setCreateIp(true)}>
+              <Plus size={16} /> 新增IP
             </button>
-          )}
+            {ip && <DeleteRecordButton key={ip.id} run={c.run} url={`/ips/${ip.id}`} label="IP" name={ip.name}
+              description="删除后，此 IP 及其业务记录将从工作页面移除。"
+              onDeleted={() => setSelection("")} />}
+          </div>}
         </div>
         {!c.ips.length && (
           <p className="muted">
-            请先在用户管理中创建团队和 IP，并分配给使用者。
+            {c.me.role === "admin" ? "新增 IP 后，可为它配置专属写手。" : "请联系管理员分配目标 IP。"}
           </p>
         )}
       </Card>
       {ip && (
         <WriterProfiles
-          key={ip.id}
+          key={`profile-${ip.id}`}
           c={c}
           ipId={ip.id}
           onRewrite={(writerId) => onRewrite(ip.id, writerId)}
         />
       )}
-      <WriterTools key={target} {...c} ip={ip?.id || ""} />
+      <WriterTools key={`tools-${target}`} {...c} ip={ip?.id || ""} />
+      {createIp && <CreateIpDialog c={c} onClose={() => setCreateIp(false)} onCreated={item => setSelection(item.id)} />}
     </div>
   );
 }
@@ -75,6 +83,13 @@ function WriterTools(c: Ctx) {
     [ruleModal, setRuleModal] = useState<Row | null>(null);
   const demands = effectiveLeadsForIp(leads, target);
   const selectedNeedId = demands.some((lead) => lead.id === needId) ? needId : "";
+  const personalWriter = writers.find((writer) => writer.id === writerId && writer.ip_id === target && writer.status === "active");
+  const availableSkills = personalWriter?.kind === "content"
+    ? skills.filter(item => item.kind === "content")
+    : skills;
+  const effectiveSkill = personalWriter && (personalWriter.kind === "assistant" || !availableSkills.some(item => item.id === skill))
+    ? personalWriter.skill
+    : skill;
   async function action(generate = false) {
     if (!target || !topic.trim()) {
       c.notify("请选择目标IP并填写主题");
@@ -86,17 +101,10 @@ function WriterTools(c: Ctx) {
         post(generate ? "/writing/generate" : "/writing/context", {
           ip_id: target,
           topic,
-          skill,
+          skill: effectiveSkill,
           need_id: selectedNeedId || null,
-          ...(!writerId
-            ? { writer_id: "default:" + skill, writer_version: 1 }
-            : {}),
-          ...(writerId
-            ? {
-                writer_id: writerId,
-                writer_version: writers.find((w) => w.id === writerId)?.version,
-              }
-            : {}),
+          writer_id: personalWriter?.id || "default:" + skill,
+          writer_version: personalWriter?.version ?? 1,
         }),
       generate ? "写作任务已提交，可在工作台查看进度" : undefined,
     );
@@ -127,10 +135,11 @@ function WriterTools(c: Ctx) {
             <div className="form-grid">
               <Field label="写手能力">
                 <select
-                  value={skill}
+                  value={effectiveSkill}
+                  disabled={personalWriter?.kind === "assistant"}
                   onChange={(e) => setSkill(e.target.value)}
                 >
-                  {skills.map((s) => (
+                  {availableSkills.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.name}
                     </option>
@@ -223,7 +232,8 @@ function WriterTools(c: Ctx) {
         )}
         {analyses.length > 0 && (
           <Card title="辅助分析结果" subtitle="需求挖掘、写手初始化与进化结果">
-            {analyses.map((a) => (
+            <PaginatedList items={analyses} label="辅助分析结果" resetKey={target}>
+              {items => items.map(a => (
               <details key={a.id}>
                 <summary>
                   {a.title} · {skills.find((s) => s.id === a.skill)?.name}
@@ -243,6 +253,7 @@ function WriterTools(c: Ctx) {
                 </button>
               </details>
             ))}
+            </PaginatedList>
           </Card>
         )}
         {!target && !analyses.length && (
@@ -269,7 +280,8 @@ function WriterTools(c: Ctx) {
           >
             {rules.length ? (
               <div className="rule-list">
-                {rules.map((r) => (
+                <PaginatedList items={rules} label="写手学习与规则" resetKey={target}>
+                  {items => items.map(r => (
                   <div key={r.id}>
                     <div>
                       <strong>{r.title}</strong>
@@ -303,6 +315,7 @@ function WriterTools(c: Ctx) {
                     )}
                   </div>
                 ))}
+                </PaginatedList>
               </div>
             ) : (
               <Empty

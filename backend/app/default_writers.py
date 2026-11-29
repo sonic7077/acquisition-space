@@ -7,8 +7,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from .db import Record, as_record, now, uid
 from .knowledge import shared_documents, verified_document
-from .security import require_ip, require_record, approver
-from .writing import SKILLS, ROOT
+from .security import can_access_owner, can_record, require_ip, require_record, approver
+from .writing import SKILLS, ROOT, PUBLISH_COPY_INSTRUCTION
 from .writer_profiles import CONTENT_SKILLS
 
 PREFIX = 'default:'
@@ -25,8 +25,8 @@ def builtin(key):
             'word_limit':LIMITS.get(skill),'answers':[],'status':'active'}
 
 
-def knowledge_state(db):
-    docs = sorted((doc for doc in shared_documents(db) if verified_document(doc)), key=lambda doc: doc.id)
+def knowledge_state(db, user):
+    docs = sorted((doc for doc in shared_documents(db, user) if verified_document(doc)), key=lambda doc: doc.id)
     manifest = [{'id':d.id,'title':d.payload['title'],'hash':d.payload['hash'],'category_id':d.payload.get('category_id'),
                  'category_path':d.payload.get('category_path'),'valid_until':d.payload.get('valid_until')} for d in docs]
     return {'fingerprint':hashlib.sha256(json.dumps(manifest,sort_keys=True,ensure_ascii=False).encode()).hexdigest(),
@@ -50,25 +50,47 @@ def valid_sources(db,sources):
     return True
 
 
-def active_rules(db,row):
-    return [r for r in (row.payload['rules'] if row else []) if valid_sources(db,r.get('sources',[]))]
+def accessible_rule(db, user, rule, *, write=False):
+    return can_access_owner(db, user, rule.get('created_by'), write=write)
+
+
+def accessible_evidence(db, user, rule):
+    keys = [source['id'] for source in rule.get('sources', [])]
+    keys.extend(rule.get('evidence_ids', []))
+    if rule.get('analysis_id'):
+        keys.append(rule['analysis_id'])
+    return all((source := db.get(Record, key)) and can_record(db, user, source) for key in keys)
 
 
 def view(db,user,key,ip_id=None):
     data=builtin(key)
     if not ip_id:return {**data,'rules':[],'candidates':[],'history':[],'enhancement_version':1,'knowledge':None}
     require_ip(db,user,ip_id)
-    row=state(db,ip_id,key);rules=active_rules(db,row)
-    history=copy.deepcopy(row.payload['history']) if row else []
-    ks=knowledge_state(db)
+    row = state(db,ip_id,key)
+    stored = row.payload if row else {'rules': [], 'candidates': [], 'history': [], 'version': 1}
+    owned_rules = [rule for rule in stored['rules'] if accessible_rule(db, user, rule)]
+    rules = [rule for rule in owned_rules if valid_sources(db, rule.get('sources', []))
+             and accessible_evidence(db, user, rule)]
+    history = []
+    for entry in stored['history']:
+        if not can_access_owner(db, user, entry.get('changed_by')):
+            continue
+        old_rules = [rule for rule in entry['rules'] if accessible_rule(db, user, rule)
+                     and accessible_evidence(db, user, rule)]
+        old_docs = [doc for doc in entry.get('knowledge', {}).get('documents', [])
+                    if (source := db.get(Record, doc['id'])) and can_access_owner(db, user, source.owner_id)]
+        history.append({**entry, 'rules': old_rules, 'knowledge': {'documents': old_docs}})
+    ks = knowledge_state(db, user)
     previous=history[-1].get('knowledge',{}).get('documents',[]) if history else []
     old={d['id']:d for d in previous};current={d['id']:d for d in ks['documents']}
     ks['changes']={'added':[d for k,d in current.items() if k not in old],
                    'changed':[d for k,d in current.items() if k in old and d!=old[k]],
                    'removed':[d for k,d in old.items() if k not in current]}
-    return {**data,'ip_id':ip_id,'knowledge':ks,'enhancement_version':row.payload['version'] if row else 1,
-            'rules':rules,'inactive_rule_count':len(row.payload['rules'])-len(rules) if row else 0,
-            'candidates':copy.deepcopy(row.payload['candidates']) if row else [],'history':history}
+    return {**data,'ip_id':ip_id,'knowledge':ks,'enhancement_version':stored['version'],
+            'rules':rules,'inactive_rule_count':len(owned_rules)-len(rules),
+            'candidates':[candidate for candidate in stored['candidates'] if accessible_rule(db, user, candidate)
+                          and accessible_evidence(db, user, candidate)],
+            'history':history}
 
 
 def apply_context(db,user,ctx,key,version):
@@ -90,6 +112,7 @@ def apply_context(db,user,ctx,key,version):
     if w['kind']=='content':
         ctx.update(structured_output=True,word_limit=w['word_limit'])
         ctx['prompt']+=f'\n正文硬上限{w["word_limit"]}字，含标点。最终返回一个JSON对象，不加代码围栏；字段title、cover、body、publish_copy、comment_insights、fact_check、extras均为字符串，tags为字符串数组。body只放正文，[知识ID]编号放在fact_check。此格式覆盖模板中的输出格式。'
+        ctx['prompt'] += PUBLISH_COPY_INSTRUCTION
     else:
         ctx['prompt']+='\n本次只返回辅助分析报告，不生成可发表稿件。明确证据、缺失输入和候选建议；不声称已经采纳或自动更新任何规则。'
     return ctx
@@ -158,6 +181,11 @@ def register(app,get_db,current,audit):
     def catalog(ip_id:str|None=None,user=Depends(current),db=Depends(get_db)):
         return [view(db,user,PREFIX+s,ip_id) for s in SKILLS]
 
+    @app.get('/api/default-writers/options')
+    def catalog_options(ip_id: str | None = None, user=Depends(current), db=Depends(get_db)):
+        fields = ('id', 'ip_id', 'name', 'skill', 'kind', 'status', 'version', 'enhancement_version', 'is_system')
+        return [{name: option.get(name) for name in fields} for option in catalog(ip_id, user, db)]
+
     @app.post('/api/default-writers/{skill}/candidates')
     def propose(skill:str,data:Candidate,user=Depends(current),db=Depends(get_db)):
         key=PREFIX+skill;builtin(key);require_ip(db,user,data.ip_id)
@@ -175,12 +203,12 @@ def register(app,get_db,current,audit):
         p=copy.deepcopy(row.payload)
         if data.version!=p['version']:raise HTTPException(409,'增强版本已变更，请刷新')
         candidate=next((r for r in p['candidates'] if r['id']==candidate_id),None)
-        if not candidate:raise HTTPException(404,'候选不存在')
+        if not candidate or not accessible_rule(db, user, candidate, write=True):raise HTTPException(404,'候选不存在')
         if candidate['status']=='adopted':return {'version':p['version']}
         if not valid_sources(db,candidate['sources']):raise HTTPException(409,'知识证据已失效，请重新提议')
         resolve_candidate(db,user,Candidate(ip_id=data.ip_id,version=data.version,**{k:v for k,v in candidate.items() if k in Candidate.model_fields and k not in ('ip_id','version')}))
         if len(p['rules'])>=20:raise HTTPException(409,'增强规则最多20条，请先回退或合并')
-        p['history'].append({'version':p['version'],'rules':copy.deepcopy(p['rules']),'knowledge':knowledge_state(db),'changed_by':user.id,'changed_at':now()})
+        p['history'].append({'version':p['version'],'rules':copy.deepcopy(p['rules']),'knowledge':knowledge_state(db,user),'changed_by':user.id,'changed_at':now()})
         candidate.update(status='adopted',adopted_by=user.id)
         p['rules'].append(copy.deepcopy(candidate));p['version']+=1
         row.payload=p;row.updated_at=now();audit(db,user,'采纳默认写手增强',candidate_id)
@@ -192,8 +220,11 @@ def register(app,get_db,current,audit):
         p=copy.deepcopy(row.payload)
         if data.version!=p['version']:raise HTTPException(409,'增强版本已变更，请刷新')
         old=next((h for h in p['history'] if h['version']==data.target_version),None)
-        if not old:raise HTTPException(422,'历史版本不存在')
-        p['history'].append({'version':p['version'],'rules':copy.deepcopy(p['rules']),'knowledge':knowledge_state(db),'changed_by':user.id,'changed_at':now()})
-        p['rules']=copy.deepcopy(old['rules']);p['version']+=1
+        if not old or not can_access_owner(db, user, old.get('changed_by'), write=True):raise HTTPException(422,'历史版本不存在')
+        p['history'].append({'version':p['version'],'rules':copy.deepcopy(p['rules']),'knowledge':knowledge_state(db,user),'changed_by':user.id,'changed_at':now()})
+        preserved = [rule for rule in p['rules'] if not accessible_rule(db, user, rule, write=True)]
+        restored = [rule for rule in old['rules'] if accessible_rule(db, user, rule, write=True)]
+        p['rules'] = preserved + copy.deepcopy(restored)
+        p['version'] += 1
         row.payload=p;row.updated_at=now();audit(db,user,'回退默认写手增强',str(data.target_version))
         return {'version':p['version']}

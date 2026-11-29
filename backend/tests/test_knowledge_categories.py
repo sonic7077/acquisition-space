@@ -92,7 +92,7 @@ def test_category_move_and_upload_permissions(env):
     assert m.patch('/api/knowledge/'+doc['id'],json={'category_id':'product-savings'}).status_code==403
     assert upload(m,category='product-savings').status_code==200
     assert upload(m,'missing','product-savings').status_code==200
-    assert m.get('/api/knowledge/'+doc['id']).status_code==200
+    assert m.get('/api/knowledge/'+doc['id']).status_code==403
     private_batch=upload(c,category='product-savings').json()
     assert m.post('/api/knowledge/confirm',json={'batch_id':private_batch['id']}).status_code==403
     member_batch=upload(m).json()
@@ -140,7 +140,7 @@ def test_preexisting_confirmed_batch_stays_idempotent_and_templates_stay_inert(e
     assert c.post('/api/knowledge/confirm',json={'batch_id':batch['id']}).json()['items'][0]['id']==doc['id']
 
 
-def test_ambiguous_legacy_paths_stay_unclassified_and_shared_team_leader_may_move(env):
+def test_ambiguous_legacy_paths_stay_unclassified_and_outside_leader_cannot_move(env):
     from backend.app.knowledge_categories import infer
     assert infer('原库/重疾险.md')['category_id'] is None
     assert infer('原库/2-产品库/重疾险/5-方法论库/专业判断/规则.md')['category_id'] is None
@@ -151,7 +151,7 @@ def test_ambiguous_legacy_paths_stay_unclassified_and_shared_team_leader_may_mov
     other=c.post('/api/teams',json={'name':'其他团队'}).json()
     c.post('/api/users',json={'username':'outsider','name':'外团队','password':'Leader-123456!','role':'leader','team_id':other['id'],'ip_ids':[]})
     outsider=TestClient(app);outsider.post('/api/auth/login',json={'username':'outsider','password':'Leader-123456!'})
-    assert outsider.patch('/api/knowledge/'+doc['id'],json={'category_id':'product-savings'}).status_code==200
-    assert [d['id'] for d in outsider.get('/api/knowledge').json()]==[doc['id']]
+    assert outsider.patch('/api/knowledge/'+doc['id'],json={'category_id':'product-savings'}).status_code==403
+    assert outsider.get('/api/knowledge').json()==[]
     pending=upload(c,category='product-savings').json()
     assert outsider.post('/api/knowledge/confirm',json={'batch_id':pending['id']}).status_code==403

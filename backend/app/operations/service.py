@@ -28,12 +28,14 @@ from ..db import (
     User,
     VcatActionLog,
     business_today,
+    live_record,
     now,
     uid,
 )
 from ..knowledge import verified_document
-from ..security import active_ip, approver, can_ip, require_ip
-from ..writing import draft_checks
+from ..permissions import has_feature
+from ..security import active_ip, approver, can_access_owner, can_ip, can_record, require_ip, require_record
+from ..writing import draft_checks, video_publish_copy
 from .agent_installer import (
     DEFAULT_PROTOCOL_SCHEME,
     SUPPORTED_AGENT_OS,
@@ -65,6 +67,8 @@ from .wechat_draft import push_official_account_draft
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 DAILY_LIMIT_PER_ACCOUNT = 3
 ACTIVE_DAILY_ATTEMPT_STATES = {
+    "QUEUED",
+    "WAITING_CLIENT_ONLINE",
     "SUBMITTING",
     "ACCEPTED",
     "PUBLISHING",
@@ -103,6 +107,10 @@ def _shanghai_day_of(utc_iso: str) -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(SHANGHAI_TZ).date().isoformat()
+
+
+def _publish_snapshot_hash(snapshot: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -679,32 +687,29 @@ class VcatOperationsService:
 
     # ---------- Nodes, Promoters & Pairing ----------
 
-    def _can_access_node(self, actor: User, node: ExecutorNode) -> bool:
-        return (
-            actor.role == "admin"
-            or node.node_scope in ("server_relay", "server_direct")
-            or (node.node_scope == "client_local" and node.owner_user_id == actor.id)
-        )
+    def _can_access_node(self, db, actor: User, node: ExecutorNode, *, write=False) -> bool:
+        return can_access_owner(db, actor, node.owner_user_id, write=write)
 
-    def _can_access_promoter(self, actor: User, pa: PromoterAccount, node: ExecutorNode | None) -> bool:
-        if actor.role == "admin":
-            return True
-        if pa.owner_scope == "team_shared":
-            return actor.role == "leader"
-        if pa.owner_user_id == actor.id:
-            return True
-        if node and node.node_scope == "client_local" and node.owner_user_id == actor.id:
-            return True
-        return False
+    def _can_access_promoter(self, db, actor: User, promoter: PromoterAccount, *, write=False) -> bool:
+        return can_access_owner(db, actor, promoter.owner_user_id or promoter.activated_by, write=write)
 
-    def _can_manage_promoter(self, actor: User, pa: PromoterAccount, node: ExecutorNode | None) -> bool:
+    def _can_manage_promoter(self, db, actor: User, promoter: PromoterAccount) -> bool:
+        return self._can_access_promoter(db, actor, promoter, write=True)
+
+    def _owned_operation_node(self, actor: User, node_id: str | None) -> str | None:
+        """Unfiltered upstream reports require an individually owned node."""
         if actor.role == "admin":
-            return True
-        if pa.owner_scope == "personal" and pa.owner_user_id == actor.id:
-            return True
-        if node and node.node_scope == "client_local" and node.owner_user_id == actor.id:
-            return True
-        return False
+            return node_id
+        with self.Session() as db:
+            if node_id:
+                node = db.get(ExecutorNode, node_id)
+                if node and node.node_scope == "client_local" and node.owner_user_id == actor.id and node.status != "revoked":
+                    return node.id
+                raise HTTPException(403, "该操作仅可在本人绑定的渠道推广器节点执行")
+            return db.scalar(select(ExecutorNode.id).where(
+                ExecutorNode.node_scope == "client_local", ExecutorNode.owner_user_id == actor.id,
+                ExecutorNode.status != "revoked",
+            ).order_by(ExecutorNode.last_heartbeat_at.desc()))
 
     def _refresh_direct_node_identity(self, db, node: ExecutorNode | None) -> dict[str, Any] | None:
         if not node or node.transport_mode != "direct_http" or not node.token_encrypted:
@@ -724,6 +729,7 @@ class VcatOperationsService:
 
     def _pending_promoter_activations(
         self,
+        db,
         actor: User,
         nodes: list[ExecutorNode],
         promoter_by_key: dict[tuple[str, str, str], PromoterAccount],
@@ -732,7 +738,7 @@ class VcatOperationsService:
     ) -> list[dict[str, Any]]:
         pending: list[dict[str, Any]] = []
         for n in nodes:
-            if not self._can_access_node(actor, n):
+            if not self._can_access_node(db, actor, n):
                 continue
             if actor.role == "member" and n.node_scope != "client_local":
                 continue
@@ -790,45 +796,47 @@ class VcatOperationsService:
             promoter_by_key = self._promoter_key_map(db)
             db.commit()
 
-        queued_map: dict[str, int] = {}
-        running_map: dict[str, int] = {}
-        for cmd in pending_cmds:
-            if cmd.status == "queued":
-                queued_map[cmd.node_id] = queued_map.get(cmd.node_id, 0) + 1
-            elif cmd.status == "leased":
-                running_map[cmd.node_id] = running_map.get(cmd.node_id, 0) + 1
+            queued_map: dict[str, int] = {}
+            running_map: dict[str, int] = {}
+            for cmd in pending_cmds:
+                if cmd.status == "queued":
+                    queued_map[cmd.node_id] = queued_map.get(cmd.node_id, 0) + 1
+                elif cmd.status == "leased":
+                    running_map[cmd.node_id] = running_map.get(cmd.node_id, 0) + 1
 
-        visible_nodes = []
-        for n in rows:
-            if self._can_access_node(actor, n):
-                active_poll = bool(relay_bus and relay_bus.is_long_polling(n.id))
-                matched_promoter = (
-                    promoter_by_key.get((n.provider or "vcat", n.active_promoter_user_id, n.active_promoter_sub_id or ""))
-                    if n.active_promoter_user_id
-                    else None
-                )
-                visible_nodes.append(
-                    _node_dict(
-                        n,
-                        default_node_id=default_node_id,
-                        active_poll=active_poll,
-                        queued_commands=queued_map.get(n.id, 0),
-                        running_commands=running_map.get(n.id, 0),
-                        matched_promoter=matched_promoter,
+            visible_nodes = []
+            for n in rows:
+                if self._can_access_node(db, actor, n):
+                    active_poll = bool(relay_bus and relay_bus.is_long_polling(n.id))
+                    matched_promoter = (
+                        promoter_by_key.get((n.provider or "vcat", n.active_promoter_user_id, n.active_promoter_sub_id or ""))
+                        if n.active_promoter_user_id
+                        else None
                     )
-                )
-        pending_activations = self._pending_promoter_activations(actor, rows, promoter_by_key, relay_bus=relay_bus)
-        return {
-            "mode": ex.get("mode", "manual"),
-            "default_node_id": default_node_id,
-            "local_fallback_ready": bool(direct_node and direct_node.token_encrypted),
-            "allow_client_local": bool(ex.get("allow_client_local", True)),
-            "allow_interaction_write": bool(ex.get("allow_interaction_write", False)),
-            "catchup_minutes": int(ex.get("catchup_minutes", 30)),
-            "preflight_minutes": int(ex.get("preflight_minutes", 30)),
-            "nodes": visible_nodes,
-            "pending_promoter_activations": pending_activations,
-        }
+                    if matched_promoter and not self._can_access_promoter(db, actor, matched_promoter):
+                        continue
+                    visible_nodes.append(
+                        _node_dict(
+                            n,
+                            default_node_id=default_node_id,
+                            active_poll=active_poll,
+                            queued_commands=queued_map.get(n.id, 0),
+                            running_commands=running_map.get(n.id, 0),
+                            matched_promoter=matched_promoter,
+                        )
+                    )
+            pending_activations = self._pending_promoter_activations(db, actor, rows, promoter_by_key, relay_bus=relay_bus)
+            return {
+                "mode": ex.get("mode", "manual"),
+                "default_node_id": default_node_id,
+                "local_fallback_ready": bool(direct_node and direct_node.token_encrypted),
+                "allow_client_local": bool(ex.get("allow_client_local", True)),
+                "allow_interaction_write": bool(ex.get("allow_interaction_write", False)),
+                "catchup_minutes": int(ex.get("catchup_minutes", 30)),
+                "preflight_minutes": int(ex.get("preflight_minutes", 30)),
+                "nodes": visible_nodes,
+                "pending_promoter_activations": pending_activations,
+            }
 
     def create_pair_code(self, actor: User, node_scope: str, label: str = "") -> dict[str, Any]:
         if node_scope not in ("server_relay", "client_local"):
@@ -1153,29 +1161,38 @@ class VcatOperationsService:
     # ---------- Accounts, Promoters & Binding ----------
 
     def _can_access_account(
-        self,
-        db,
-        actor: User,
-        acc: PlatformAccount,
-        node: ExecutorNode | None,
-        promoter: PromoterAccount | None = None,
+        self, db, actor: User, acc: PlatformAccount, node: ExecutorNode | None,
+        promoter: PromoterAccount | None = None, *, write=False,
     ) -> bool:
         if actor.role == "admin":
             return True
-        if acc.ip_id:
-            return can_ip(db, actor, acc.ip_id)
-        if node and node.node_scope == "client_local" and node.owner_user_id == actor.id:
+        if acc.ip_id and not can_ip(db, actor, acc.ip_id):
+            return False
+        if promoter is None and acc.promoter_account_id:
+            promoter = db.get(PromoterAccount, acc.promoter_account_id)
+        promoter_owner = (promoter.owner_user_id or promoter.activated_by) if promoter else None
+        owner_id = acc.owner_user_id or promoter_owner or (node.owner_user_id if node else None) or acc.bound_by
+        if promoter and not self._can_access_promoter(db, actor, promoter, write=write):
+            return False
+        return can_access_owner(db, actor, owner_id, write=write)
+
+    def _can_access_target(self, db, actor: User, target: PublishTarget | None, *, write=False) -> bool:
+        if not target:
+            return actor.role == "admin"
+        schedule = db.get(Record, target.schedule_id)
+        owner_id = target.created_by or (schedule.owner_id if schedule else None)
+        return (not target.ip_id or can_ip(db, actor, target.ip_id)) and can_access_owner(
+            db, actor, owner_id, write=write,
+        )
+
+    def _can_access_post(self, db, actor: User, post: PublishedPost, account, node, *, write=False) -> bool:
+        if actor.role == "admin":
             return True
-        if promoter and promoter.owner_scope == "personal" and promoter.owner_user_id == actor.id:
-            return True
-        if acc.bound_by == actor.id:
-            return True
-        if actor.role == "leader" and not acc.ip_id:
-            if promoter and promoter.owner_scope == "team_shared":
-                return True
-            if not promoter and node and node.node_scope in ("server_direct", "server_relay"):
-                return True
-        return False
+        if post.ip_id and not can_ip(db, actor, post.ip_id):
+            return False
+        if post.target_id:
+            return self._can_access_target(db, actor, db.get(PublishTarget, post.target_id), write=write)
+        return bool(account and self._can_access_account(db, actor, account, node, write=write))
 
     def _fetch_all_remote_accounts(self, actor: User, node_id: str | None = None) -> tuple[ExecutorNode, list[dict[str, Any]], bool]:
         items: list[dict[str, Any]] = []
@@ -1272,6 +1289,8 @@ class VcatOperationsService:
             remark = str(raw.get("remark") or "").strip()
             fans_total = clean_metric_number(raw.get("fansTotal"))
             if existing:
+                if not self._can_access_account(db, actor, existing, node, promoter, write=True):
+                    continue
                 existing.node_id = node.id
                 if promoter is not None and not existing.promoter_account_id:
                     existing.promoter_account_id = promoter.id
@@ -1300,6 +1319,7 @@ class VcatOperationsService:
                         node_id=node.id,
                         promoter_account_id=promoter.id if promoter is not None else None,
                         vendor_uid=v_uid,
+                        owner_user_id=(promoter.owner_user_id or promoter.activated_by) if promoter else node.owner_user_id or actor.id,
                         platform=plat_code,
                         platform_name=plat_name,
                         nickname=str(raw.get("nickname") or v_uid),
@@ -1326,7 +1346,7 @@ class VcatOperationsService:
                     PlatformAccount.promoter_account_id.is_(None),
                 )
             for stale in db.scalars(stale_stmt):
-                if stale.vendor_uid not in returned_uids:
+                if stale.vendor_uid not in returned_uids and self._can_access_account(db, actor, stale, node, promoter, write=True):
                     stale.active = False
                     stale.removed_at = now()
                     stale.login_status = "已在渠道推广器移除"
@@ -1513,14 +1533,14 @@ class VcatOperationsService:
             promoter_by_key = self._promoter_key_map(db)
             db.commit()
 
-        items = []
-        for pa in promoters:
-            n = nodes_map.get(pa.node_id)
-            if self._can_access_promoter(actor, pa, n):
-                active_poll = bool(relay_bus and n and relay_bus.is_long_polling(n.id))
-                items.append(_promoter_dict(pa, n, account_count=acc_counts.get(pa.id, 0), active_poll=active_poll))
-        pending = self._pending_promoter_activations(actor, nodes, promoter_by_key, relay_bus=relay_bus)
-        return {"items": items, "pending_activations": pending}
+            items = []
+            for pa in promoters:
+                n = nodes_map.get(pa.node_id)
+                if self._can_access_promoter(db, actor, pa):
+                    active_poll = bool(relay_bus and n and relay_bus.is_long_polling(n.id))
+                    items.append(_promoter_dict(pa, n, account_count=acc_counts.get(pa.id, 0), active_poll=active_poll))
+            pending = self._pending_promoter_activations(db, actor, nodes, promoter_by_key, relay_bus=relay_bus)
+            return {"items": items, "pending_activations": pending}
 
     def preview_promoter_import(self, actor: User, node_id: str) -> dict[str, Any]:
         with self.Session() as db:
@@ -1531,6 +1551,8 @@ class VcatOperationsService:
                 raise HTTPException(403, str(exc)) from None
             except ValueError as exc:
                 raise HTTPException(409, str(exc)) from None
+            if not self._can_access_node(db, actor, node, write=True):
+                raise HTTPException(403, "没有此渠道推广器节点的操作权限")
             if node.transport_mode == "direct_http":
                 self._refresh_direct_node_identity(db, node)
             if actor.role == "member" and node.node_scope != "client_local":
@@ -1545,6 +1567,8 @@ class VcatOperationsService:
                 if node.active_promoter_user_id
                 else None
             )
+            if existing and not self._can_manage_promoter(db, actor, existing):
+                raise HTTPException(403, "该渠道推广器身份已归其他账号管理")
             matched_known = next(
                 (
                     item
@@ -1654,6 +1678,8 @@ class VcatOperationsService:
                 raise HTTPException(403, str(exc)) from None
             except ValueError as exc:
                 raise HTTPException(409, str(exc)) from None
+            if not self._can_access_node(db, actor, node, write=True):
+                raise HTTPException(403, "没有此渠道推广器节点的操作权限")
             if node.transport_mode == "direct_http":
                 self._refresh_direct_node_identity(db, node)
             if actor.role == "member" and node.node_scope != "client_local":
@@ -1690,6 +1716,8 @@ class VcatOperationsService:
             if ext_uid:
                 promoter = find_promoter_account(db, provider=provider, external_user_id=ext_uid, external_sub_id=ext_sub)
                 if promoter:
+                    if not self._can_manage_promoter(db, actor, promoter):
+                        raise HTTPException(403, "该渠道推广器身份已归其他账号管理")
                     if promoter.node_id != node.id:
                         promoter.node_id = node.id
                         for existing_acc in db.scalars(select(PlatformAccount).where(PlatformAccount.promoter_account_id == promoter.id)):
@@ -1705,7 +1733,7 @@ class VcatOperationsService:
                     if clean_remark:
                         promoter.remark = clean_remark
                     promoter.owner_scope = resolved_scope
-                    promoter.owner_user_id = actor.id if resolved_scope == "personal" else None
+                    promoter.owner_user_id = promoter.owner_user_id or promoter.activated_by or actor.id
                     promoter.last_seen_at = now()
                     promoter.updated_at = now()
                 else:
@@ -1720,7 +1748,7 @@ class VcatOperationsService:
                         remark=clean_remark,
                         node_id=node.id,
                         owner_scope=resolved_scope,
-                        owner_user_id=actor.id if resolved_scope == "personal" else None,
+                        owner_user_id=actor.id,
                         identity_source="local_probe",
                         status="active",
                         activated_by=actor.id,
@@ -1741,13 +1769,15 @@ class VcatOperationsService:
                     )
                 )
                 if promoter:
+                    if not self._can_manage_promoter(db, actor, promoter):
+                        raise HTTPException(403, "该渠道推广器身份已归其他账号管理")
                     promoter.nickname = fallback_name
                     if clean_remark:
                         promoter.remark = clean_remark
                     if clean_mobile:
                         promoter.masked_mobile = clean_mobile
                     promoter.owner_scope = resolved_scope
-                    promoter.owner_user_id = actor.id if resolved_scope == "personal" else None
+                    promoter.owner_user_id = promoter.owner_user_id or promoter.activated_by or actor.id
                     promoter.last_seen_at = now()
                     promoter.updated_at = now()
                 else:
@@ -1762,7 +1792,7 @@ class VcatOperationsService:
                         remark=clean_remark,
                         node_id=node.id,
                         owner_scope=resolved_scope,
-                        owner_user_id=actor.id if resolved_scope == "personal" else None,
+                        owner_user_id=actor.id,
                         identity_source="manual_fallback",
                         status="active",
                         activated_by=actor.id,
@@ -1969,7 +1999,7 @@ class VcatOperationsService:
             if not pa:
                 raise HTTPException(404, "渠道推广器账号不存在")
             node = db.get(ExecutorNode, pa.node_id)
-            if not self._can_manage_promoter(actor, pa, node):
+            if not self._can_manage_promoter(db, actor, pa):
                 raise HTTPException(403, "仅管理员或账号所有者可修改该渠道推广器账号")
             if "remark" in fields:
                 pa.remark = (remark or "").strip()
@@ -1988,7 +2018,7 @@ class VcatOperationsService:
                 if actor.role != "admin" and owner_scope == "team_shared":
                     raise HTTPException(403, "仅管理员可设为团队共享渠道推广器")
                 pa.owner_scope = owner_scope
-                pa.owner_user_id = actor.id if owner_scope == "personal" else None
+                pa.owner_user_id = pa.owner_user_id or pa.activated_by or actor.id
             if "status" in fields and status is not None:
                 if status not in ("active", "disabled"):
                     raise HTTPException(422, "状态仅支持 active 或 disabled")
@@ -2005,7 +2035,7 @@ class VcatOperationsService:
             if not pa:
                 raise HTTPException(404, "渠道推广器账号不存在")
             node = db.get(ExecutorNode, pa.node_id)
-            if not self._can_access_promoter(actor, pa, node):
+            if not self._can_access_promoter(db, actor, pa, write=True):
                 raise HTTPException(403, "无权同步该渠道推广器账号")
             if node and node.transport_mode == "direct_http":
                 db.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -2075,7 +2105,54 @@ class VcatOperationsService:
                     result.append(item)
             return result
 
+    def _schedule_account_error(self, db, actor, account, node, ip_id, platform_code):
+        if not account or not account.active:
+            return 404, "发布账号已移除或不存在"
+        promoter = db.get(PromoterAccount, account.promoter_account_id) if account.promoter_account_id else None
+        if not self._can_access_account(db, actor, account, node, promoter, write=True) or (account.ip_id and account.ip_id != ip_id):
+            return 403, "该账号不可用于当前稿件所属 IP"
+        if node and node.node_scope == "client_local" and actor.role != "admin" and node.owner_user_id != actor.id:
+            return 403, "只能使用配对到本人的渠道推广器本机节点"
+        if account.platform != platform_code:
+            return 422, "所选账号与发布平台不一致"
+        relay_bus = getattr(self.app.state, "relay_bus", None)
+        active_poll = bool(relay_bus and node and relay_bus.is_long_polling(node.id))
+        availability, reason = _account_availability(account, promoter, node, active_poll=active_poll)
+        if availability != "ready":
+            return 409, reason
+        return None
+
+    def list_schedule_accounts(self, actor: User, ip_id: str, platform: str) -> list[dict[str, Any]]:
+        with self.Session() as db:
+            require_ip(db, actor, ip_id)
+            platform_code = PLATFORM_CODE_MAP.get(platform)
+            if not platform_code:
+                raise HTTPException(422, "不支持的发布平台")
+            accounts = db.execute(
+                select(PlatformAccount, ExecutorNode)
+                .join(ExecutorNode, PlatformAccount.node_id == ExecutorNode.id)
+                .where(PlatformAccount.platform == platform_code, PlatformAccount.active.is_(True))
+                .order_by(PlatformAccount.nickname, PlatformAccount.vendor_uid, PlatformAccount.id)
+            )
+            return [
+                {"id": account.id, "nickname": account.nickname, "vendor_uid": account.vendor_uid, "node_name": node.name}
+                for account, node in accounts
+                if not self._schedule_account_error(db, actor, account, node, ip_id, platform_code)
+            ]
+
+    def require_schedule_account(self, db, actor: User, account_id: str, ip_id: str, platform: str) -> PlatformAccount:
+        account = db.get(PlatformAccount, account_id)
+        node = db.get(ExecutorNode, account.node_id) if account else None
+        error = self._schedule_account_error(db, actor, account, node, ip_id, PLATFORM_CODE_MAP.get(platform))
+        if error:
+            raise HTTPException(*error)
+        return account
+
     def sync_accounts(self, actor: User, node_id: str | None = None, *, default_source: str = "promoter_import") -> dict[str, Any]:
+        if actor.role != "admin":
+            node_id = self._owned_operation_node(actor, node_id)
+            if not node_id:
+                raise HTTPException(403, "请先配对本人渠道推广器节点")
         node, items, is_complete = self._fetch_all_remote_accounts(actor, node_id=node_id)
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -2092,6 +2169,8 @@ class VcatOperationsService:
                 if node_row.active_promoter_user_id
                 else None
             )
+            if promoter and not self._can_manage_promoter(db, actor, promoter):
+                raise HTTPException(403, "无权同步该渠道推广器账号")
             synced, removed_count = self._upsert_platform_accounts(
                 db,
                 node=node_row,
@@ -2117,6 +2196,8 @@ class VcatOperationsService:
             promoter = db.get(PromoterAccount, acc.promoter_account_id) if acc.promoter_account_id else None
             if actor.role not in ("admin", "leader") and not (node and node.node_scope == "client_local" and node.owner_user_id == actor.id):
                 raise HTTPException(403, "仅管理员、团队长或本机节点所有者可绑定账号归属")
+            if not self._can_access_account(db, actor, acc, node, promoter, write=True):
+                raise HTTPException(403, "没有此平台账号的操作权限")
             require_ip(db, actor, ip_id)
             ip = db.get(Record, ip_id)
             if not active_ip(ip):
@@ -2138,6 +2219,8 @@ class VcatOperationsService:
             promoter = db.get(PromoterAccount, acc.promoter_account_id) if acc.promoter_account_id else None
             if actor.role not in ("admin", "leader") and not (node and node.node_scope == "client_local" and node.owner_user_id == actor.id):
                 raise HTTPException(403, "仅管理员、团队长或本机节点所有者可解绑账号归属")
+            if not self._can_access_account(db, actor, acc, node, promoter, write=True):
+                raise HTTPException(403, "没有此平台账号的操作权限")
             acc.ip_id = None
             acc.team_id = None
             acc.updated_at = now()
@@ -2251,7 +2334,11 @@ class VcatOperationsService:
     def create_login_link_challenge(self, actor: User, platform: str, node_id: str | None = None) -> dict[str, Any]:
         plat_code = PLATFORM_CODE_MAP.get(platform, platform)
         if plat_code == "GongZhongHao":
-            raise HTTPException(422, "公众号暂不支持渠道推广器上号链接，请在系统设置→微信生态配置公众号凭证")
+            raise HTTPException(422, "公众号暂不支持渠道推广器上号链接，请使用公众号草稿流程")
+        if actor.role != "admin":
+            node_id = self._owned_operation_node(actor, node_id)
+            if not node_id:
+                raise HTTPException(403, "请先配对本人渠道推广器节点")
         node, create_res = self._execute_mcp(
             actor=actor,
             node_id=node_id,
@@ -2311,7 +2398,7 @@ class VcatOperationsService:
             if not acc:
                 raise HTTPException(404, "平台账号不存在")
             node = db.get(ExecutorNode, acc.node_id)
-            if not self._can_access_account(db, actor, acc, node):
+            if not self._can_access_account(db, actor, acc, node, write=True):
                 raise HTTPException(403, "没有此账号的访问权限")
             if acc.platform != "Channels":
                 raise HTTPException(422, f"{acc.platform_name} 不支持云端扫脸验证链接，当前仅视频号支持")
@@ -2355,20 +2442,14 @@ class VcatOperationsService:
 
     def list_challenges(self, actor: User) -> list[dict[str, Any]]:
         with self.Session() as db:
-            accounts = {a.id: a for a in db.scalars(select(PlatformAccount))}
-            nodes = {n.id: n for n in db.scalars(select(ExecutorNode))}
-            rows = list(db.scalars(select(AuthChallenge).order_by(AuthChallenge.created_at.desc()).limit(50)))
+            rows = db.scalars(select(AuthChallenge).order_by(AuthChallenge.created_at.desc()))
             result = []
-            for c in rows:
-                acc = accounts.get(c.account_id) if c.account_id else None
-                node = nodes.get(c.node_id)
-                allowed = False
-                if actor.role == "admin" or c.created_by == actor.id:
-                    allowed = True
-                elif acc and self._can_access_account(db, actor, acc, node):
-                    allowed = True
-                if allowed:
-                    result.append(self._challenge_dict(c, include_url=(c.challenge_type == "new_account_iframe")))
+            for challenge in rows:
+                if can_access_owner(db, actor, challenge.created_by):
+                    include_url = challenge.challenge_type == "new_account_iframe" and can_access_owner(
+                        db, actor, challenge.created_by, write=True,
+                    )
+                    result.append(self._challenge_dict(challenge, include_url=include_url))
             return result
 
     def challenge_qr_png(self, actor: User, challenge_id: str) -> bytes:
@@ -2376,9 +2457,7 @@ class VcatOperationsService:
             c = db.get(AuthChallenge, challenge_id)
             if not c:
                 raise HTTPException(404, "授权挑战不存在")
-            acc = db.get(PlatformAccount, c.account_id) if c.account_id else None
-            node = db.get(ExecutorNode, c.node_id)
-            allowed = actor.role == "admin" or c.created_by == actor.id or (acc and self._can_access_account(db, actor, acc, node))
+            allowed = can_access_owner(db, actor, c.created_by, write=True)
             if not allowed:
                 raise HTTPException(403, "无权访问此授权二维码")
             if c.expires_at < now() or c.status in ("EXPIRED", "CANCELLED"):
@@ -2412,11 +2491,8 @@ class VcatOperationsService:
             c = db.get(AuthChallenge, challenge_id)
             if not c:
                 raise HTTPException(404, "授权挑战不存在")
-            if actor.role != "admin" and c.created_by != actor.id:
-                acc = db.get(PlatformAccount, c.account_id) if c.account_id else None
-                node = db.get(ExecutorNode, c.node_id)
-                if not (acc and self._can_access_account(db, actor, acc, node)):
-                    raise HTTPException(403, "无权更新此挑战")
+            if not can_access_owner(db, actor, c.created_by, write=True):
+                raise HTTPException(403, "无权更新此挑战")
             c.status = "VERIFIED"
             c.completed_by = actor.id
             c.updated_at = now()
@@ -2431,11 +2507,8 @@ class VcatOperationsService:
             c = db.get(AuthChallenge, challenge_id)
             if not c:
                 raise HTTPException(404, "授权挑战不存在")
-            if actor.role != "admin" and c.created_by != actor.id:
-                acc = db.get(PlatformAccount, c.account_id) if c.account_id else None
-                node = db.get(ExecutorNode, c.node_id)
-                if not (acc and self._can_access_account(db, actor, acc, node)):
-                    raise HTTPException(403, "无权取消此挑战")
+            if not can_access_owner(db, actor, c.created_by, write=True):
+                raise HTTPException(403, "无权取消此挑战")
             if c.status == "VERIFIED":
                 raise HTTPException(409, "已完成验证的待办不可取消")
             c.status = "CANCELLED"
@@ -2454,7 +2527,7 @@ class VcatOperationsService:
             if not acc:
                 raise HTTPException(404, "平台账号不存在")
             node = db.get(ExecutorNode, acc.node_id)
-            if not self._can_access_account(db, actor, acc, node):
+            if not self._can_access_account(db, actor, acc, node, write=True):
                 raise HTTPException(403, "没有此账号的访问权限")
             if acc.platform != "Channels":
                 raise HTTPException(422, f"{acc.platform_name} 暂不支持账号诊断，当前仅视频号支持")
@@ -2514,8 +2587,31 @@ class VcatOperationsService:
             raise HTTPException(502, res.error_message or "查询平台发布参数失败")
         return {"mcp_supported": True, **(res.payload if isinstance(res.payload, dict) else {"raw": res.payload})}
 
+    def ensure_publish_removable(self, db, *criteria):
+        settled = ("PUBLISHED", "CANCELLED", "REJECTED", "MISSED", "RETRYABLE_FAILED", "DRAFT_PUSHED")
+        blocking = (
+            select(PublishAttempt.id)
+            .join(PublishTarget, PublishAttempt.target_id == PublishTarget.id)
+            .where(*criteria, PublishAttempt.state.not_in(settled))
+        )
+        if db.scalar(blocking.limit(1)):
+            raise HTTPException(409, "请先在发布任务中取消未执行的任务，或核对平台发布结果")
+
+    def _publish_removal_reason(self, db, target):
+        schedule = db.get(Record, target.schedule_id)
+        if schedule and not live_record(schedule, "schedules"):
+            return "发布排期已删除"
+        if target.ip_id and not active_ip(db.get(Record, target.ip_id)):
+            return "发布任务所属IP已删除"
+        return None
+
+    def _require_live_publish_schedule(self, db, target):
+        reason = self._publish_removal_reason(db, target)
+        if reason:
+            raise HTTPException(409, reason)
+
     def _validate_draft_ready(self, db, draft: Record, expected_version: int) -> str | None:
-        if not draft or draft.kind != "drafts":
+        if not live_record(draft, "drafts"):
             return "稿件不存在"
         p = draft.payload
         if p.get("approved_version") != expected_version or p.get("version") != expected_version:
@@ -2544,6 +2640,17 @@ class VcatOperationsService:
         if used >= DAILY_LIMIT_PER_ACCOUNT:
             raise HTTPException(409, f"该账号在 {target_day}（北京时间）已达每日 {DAILY_LIMIT_PER_ACCOUNT} 条发布上限")
 
+    def schedule_media(self, db, actor: User, draft: Record) -> dict[str, Record]:
+        assets = {}
+        candidates = db.scalars(select(Record).where(Record.kind == "assets", Record.ip_id == draft.ip_id)
+                                .order_by(Record.created_at.desc(), Record.id.desc()))
+        for row in candidates:
+            p = row.payload
+            if (live_record(row, "assets") and p.get("draft_id") == draft.id
+                    and p.get("draft_version") == draft.payload["version"] and can_record(db, actor, row)):
+                assets.setdefault(p["type"], row)
+        return assets
+
     def dispatch_schedule(
         self,
         actor: User,
@@ -2555,109 +2662,140 @@ class VcatOperationsService:
         schedule_owner: str = "server",
         platform_options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            result, created = self.queue_schedule(
+                db, actor, db.get(Record, schedule_id), account_id=account_id, mode=mode,
+                content_type=content_type, schedule_owner=schedule_owner, platform_options=platform_options,
+            )
+            db.commit()
+        if created and (result["platform"] == "GongZhongHao" or mode == "draft" or schedule_owner == "platform"
+                        or result["planned_at_utc"] <= now()):
+            return self.execute_attempt(result["id"], actor=actor)
+        return result
+
+    def queue_schedule(
+        self,
+        db,
+        actor: User,
+        sched: Record | None,
+        *,
+        account_id: str,
+        mode: str = "publish",
+        content_type: str = "video",
+        schedule_owner: str = "server",
+        platform_options: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        if not has_feature(db, actor, "ops-tasks"):
+            raise HTTPException(403, "当前角色没有发布任务权限")
         if mode not in ("draft", "publish"):
             raise HTTPException(422, "执行模式仅支持 draft 或 publish")
         if schedule_owner not in ("server", "platform"):
             raise HTTPException(422, "定时归属仅支持 server 或 platform")
 
-        with self.Session() as db:
-            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-            sched = db.get(Record, schedule_id)
-            if not sched or sched.kind != "schedules":
-                raise HTTPException(404, "发布排期不存在")
-            require_ip(db, actor, sched.ip_id)
-            sp = sched.payload
-            if sp.get("status") in ("cancelled", "needs_review"):
-                raise HTTPException(409, "当前排期状态不允许派发")
+        if not live_record(sched, "schedules"):
+            raise HTTPException(404, "发布排期不存在")
+        require_record(db, actor, sched, write=True)
+        sp = sched.payload
+        schedule_id = sched.id
+        if sp.get("status") in ("cancelled", "needs_review", "unknown", "published"):
+            raise HTTPException(409, "当前排期状态不允许派发")
+        if sp.get("account_id") and sp["account_id"] != account_id:
+            raise HTTPException(409, "请使用排期指定的发布账号")
+        if sp.get("publish_task_id"):
+            raise HTTPException(409, "此排期已自动入队，请在发布任务中管理")
 
-            acc = db.get(PlatformAccount, account_id)
-            if not acc or not acc.active:
-                raise HTTPException(404, "目标平台账号不存在")
-            node = db.get(ExecutorNode, acc.node_id)
-            if not self._can_access_account(db, actor, acc, node):
-                raise HTTPException(403, "没有此平台账号的操作权限")
-            if acc.ip_id and sched.ip_id and acc.ip_id != sched.ip_id:
-                raise HTTPException(403, "平台账号与排期所属 IP 不一致")
-            if PLATFORM_CODE_MAP.get(sp.get("platform")) != acc.platform:
-                raise HTTPException(422, "平台账号与排期的发布平台不一致")
+        acc = db.get(PlatformAccount, account_id)
+        if not acc or not acc.active:
+            raise HTTPException(404, "目标平台账号不存在")
+        node = db.get(ExecutorNode, acc.node_id)
+        if not self._can_access_account(db, actor, acc, node, write=True):
+            raise HTTPException(403, "没有此平台账号的操作权限")
+        if acc.ip_id and sched.ip_id and acc.ip_id != sched.ip_id:
+            raise HTTPException(403, "平台账号与排期所属 IP 不一致")
+        if PLATFORM_CODE_MAP.get(sp.get("platform")) != acc.platform:
+            raise HTTPException(422, "平台账号与排期的发布平台不一致")
 
-            draft = db.get(Record, sp["draft_id"])
-            err = self._validate_draft_ready(db, draft, int(sp["version"]))
-            if err:
-                raise HTTPException(409, err)
+        draft = db.get(Record, sp["draft_id"])
+        if live_record(draft, "drafts"):
+            require_record(db, actor, draft)
+        err = self._validate_draft_ready(db, draft, int(sp["version"]))
+        if err:
+            raise HTTPException(409, err)
 
-            asset = db.get(Record, sp.get("asset_id") or "")
-            if acc.platform != "GongZhongHao" and (not asset or asset.kind != "assets" or asset.payload.get("draft_version") != draft.payload["version"]):
-                raise HTTPException(409, "排期对应的视频资产缺失或版本不匹配")
+        asset = db.get(Record, sp.get("asset_id") or "")
+        if not live_record(asset, "assets"):
+            asset = None
+        if asset:
+            require_record(db, actor, asset)
+        if acc.platform != "GongZhongHao" and (not asset or asset.payload.get("draft_version") != draft.payload["version"]):
+            raise HTTPException(409, "排期对应的视频资产缺失或版本不匹配")
 
-            cover_asset = next(
-                (
-                    a
-                    for a in db.scalars(select(Record).where(Record.kind == "assets"))
-                    if a.payload.get("draft_id") == draft.id
-                    and a.payload.get("draft_version") == draft.payload["version"]
-                    and a.payload.get("type") == "cover"
-                ),
-                None,
-            )
+        if "cover_asset_id" in sp:
+            cover_asset = db.get(Record, sp["cover_asset_id"]) if sp["cover_asset_id"] else None
+            if cover_asset:
+                require_record(db, actor, cover_asset)
+        else:
+            cover_asset = self.schedule_media(db, actor, draft).get("cover")
 
-            planned_utc = datetime.fromisoformat(sp["planned_at"]).astimezone(timezone.utc).isoformat()
-            self._check_daily_limit(db, acc.id, planned_utc)
+        planned_utc = datetime.fromisoformat(sp["planned_at"]).astimezone(timezone.utc).isoformat()
+        is_wechat = acc.platform == "GongZhongHao"
+        snapshot = {
+            "title": draft.payload.get("title", ""),
+            "desc": draft.payload.get("body", "") if is_wechat else video_publish_copy(draft.payload),
+            "video_asset_id": asset.id if asset else None,
+            "video_hash": asset.payload.get("hash") if asset else None,
+            "video_filename": asset.payload.get("filename") if asset else None,
+            "cover_asset_id": cover_asset.id if cover_asset else None,
+            "cover_hash": cover_asset.payload.get("hash") if cover_asset else None,
+            "cover_filename": cover_asset.payload.get("filename") if cover_asset else None,
+            "platform_options": platform_options or {},
+        }
+        snap_hash = _publish_snapshot_hash(snapshot)
+        idem_key = hashlib.sha256(f"{schedule_id}|{acc.id}|{snap_hash}|{mode}".encode()).hexdigest()
 
-            snapshot = {
-                "title": draft.payload.get("title", ""),
-                "desc": draft.payload.get("body", ""),
-                "video_asset_id": asset.id if asset else None,
-                "video_hash": asset.payload.get("hash") if asset else None,
-                "video_filename": asset.payload.get("filename") if asset else None,
-                "cover_asset_id": cover_asset.id if cover_asset else None,
-                "cover_hash": cover_asset.payload.get("hash") if cover_asset else None,
-                "cover_filename": cover_asset.payload.get("filename") if cover_asset else None,
-                "platform_options": platform_options or {},
-            }
-            snap_hash = hashlib.sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-            idem_key = hashlib.sha256(f"{schedule_id}|{acc.id}|{snap_hash}|{mode}".encode()).hexdigest()
+        idempotency_keys = [idem_key]
+        # Older clients hashed the full script in desc. Honor their original dispatch key.
+        if not is_wechat and snapshot["desc"] != draft.payload.get("body", ""):
+            legacy_hash = _publish_snapshot_hash({**snapshot, "desc": draft.payload.get("body", "")})
+            idempotency_keys.append(hashlib.sha256(f"{schedule_id}|{acc.id}|{legacy_hash}|{mode}".encode()).hexdigest())
+        existing_attempt = db.scalar(select(PublishAttempt).where(PublishAttempt.idempotency_key.in_(idempotency_keys)))
+        if existing_attempt:
+            t = db.get(PublishTarget, existing_attempt.target_id)
+            if not self._can_access_target(db, actor, t, write=True):
+                raise HTTPException(409, "此排期已存在其他账号提交的执行记录")
+            return _attempt_dict(existing_attempt, t, acc), False
 
-            existing_attempt = db.scalar(select(PublishAttempt).where(PublishAttempt.idempotency_key == idem_key))
-            if existing_attempt:
-                t = db.get(PublishTarget, existing_attempt.target_id)
-                db.commit()
-                return _attempt_dict(existing_attempt, t, acc)
-
-            target = PublishTarget(
-                id=uid(),
-                schedule_id=schedule_id,
-                ip_id=sched.ip_id,
-                draft_id=draft.id,
-                draft_version=int(sp["version"]),
-                account_id=acc.id,
-                platform=acc.platform,
-                content_type="wechat_draft" if acc.platform == "GongZhongHao" else content_type,
-                schedule_owner=schedule_owner,
-                approved_snapshot_json=snapshot,
-                snapshot_hash=snap_hash,
-                planned_at_utc=planned_utc,
-                execution_mode="draft" if acc.platform == "GongZhongHao" else mode,
-                status="QUEUED",
-                created_by=actor.id,
-            )
-            attempt = PublishAttempt(
-                id=uid(),
-                target_id=target.id,
-                attempt_no=1,
-                idempotency_key=idem_key,
-                state="QUEUED",
-                node_id=acc.node_id,
-            )
-            db.add(target)
-            db.add(attempt)
-            db.commit()
-            attempt_id = attempt.id
-            is_wechat = acc.platform == "GongZhongHao"
-
-        if is_wechat or mode == "draft" or schedule_owner == "platform" or planned_utc <= now():
-            return self.execute_attempt(attempt_id, actor=actor)
-        return self.get_attempt(actor, attempt_id)
+        self._check_daily_limit(db, acc.id, planned_utc)
+        target = PublishTarget(
+            id=uid(),
+            schedule_id=schedule_id,
+            ip_id=sched.ip_id,
+            draft_id=draft.id,
+            draft_version=int(sp["version"]),
+            account_id=acc.id,
+            platform=acc.platform,
+            content_type="wechat_draft" if acc.platform == "GongZhongHao" else content_type,
+            schedule_owner=schedule_owner,
+            approved_snapshot_json=snapshot,
+            snapshot_hash=snap_hash,
+            planned_at_utc=planned_utc,
+            execution_mode="draft" if acc.platform == "GongZhongHao" else mode,
+            status="QUEUED",
+            created_by=actor.id,
+        )
+        attempt = PublishAttempt(
+            id=uid(),
+            target_id=target.id,
+            attempt_no=1,
+            idempotency_key=idem_key,
+            state="QUEUED",
+            node_id=acc.node_id,
+        )
+        db.add(target)
+        db.add(attempt)
+        db.flush()
+        return _attempt_dict(attempt, target, acc), True
 
     def execute_attempt(self, attempt_id: str, *, actor: User | None = None) -> dict[str, Any]:
         with self.Session() as db:
@@ -2668,12 +2806,37 @@ class VcatOperationsService:
             target = db.get(PublishTarget, att.target_id)
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
-            if att.state in ("SUBMITTING", "UNKNOWN", "PUBLISHED", "ACCEPTED", "PUBLISHING", "REVIEWING", "DRAFT_PUSHED"):
-                db.commit()
+            if actor and not self._can_access_target(db, actor, target, write=True):
+                raise HTTPException(403, "无权执行该发布任务")
+            if att.state != "QUEUED":
                 return _attempt_dict(att, target, acc)
 
+            schedule = db.get(Record, target.schedule_id)
+            owner_id = target.created_by or (schedule.owner_id if schedule else None)
+            owner = db.get(User, owner_id) if owner_id else None
             draft = db.get(Record, target.draft_id)
-            err = self._validate_draft_ready(db, draft, target.draft_version)
+            try:
+                self._require_live_publish_schedule(db, target)
+                if (not owner or not owner.active or not has_feature(db, owner, 'ops-tasks')
+                        or not self._can_access_account(db, owner, acc, node, write=True)):
+                    raise HTTPException(403, "提交者的发布账号权限已变更")
+                if not live_record(schedule, "schedules"):
+                    raise HTTPException(409, "发布排期不存在")
+                require_record(db, owner, schedule, write=True)
+                if schedule.payload.get("status") in ("cancelled", "needs_review", "unknown", "published"):
+                    raise HTTPException(409, "当前排期状态不允许执行")
+                if live_record(draft, "drafts"):
+                    require_record(db, owner, draft)
+                for field in ("video_asset_id", "cover_asset_id"):
+                    key = (target.approved_snapshot_json or {}).get(field)
+                    if key:
+                        asset = db.get(Record, key)
+                        if not live_record(asset, "assets"):
+                            raise HTTPException(409, "发布素材已删除")
+                        require_record(db, owner, asset)
+                err = self._validate_draft_ready(db, draft, target.draft_version)
+            except HTTPException as exc:
+                err = exc.detail
             if err:
                 att.state = "CANCELLED"
                 att.error_class = "DRAFT_INVALID"
@@ -2742,6 +2905,11 @@ class VcatOperationsService:
             att.lease_until = (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()
             att.updated_at = now()
             snap = target.approved_snapshot_json or {}
+            description = video_publish_copy(draft.payload)
+            if snap.get("desc") != description:
+                snap = {**snap, "desc": description}
+                target.approved_snapshot_json = snap
+                target.snapshot_hash = _publish_snapshot_hash(snap)
             media_refs = []
             if snap.get("video_asset_id"):
                 media_refs.append(
@@ -2765,7 +2933,7 @@ class VcatOperationsService:
             args: dict[str, Any] = {
                 "uid": acc.vendor_uid,
                 "title": snap.get("title", ""),
-                "desc": snap.get("desc", ""),
+                "desc": description,
             }
             if snap.get("video_asset_id"):
                 args["videoPath"] = f"$ASSET:{snap['video_asset_id']}"
@@ -2874,8 +3042,9 @@ class VcatOperationsService:
                 acc = accounts.get(t.account_id) if t else None
                 if ip_id and (not t or t.ip_id != ip_id):
                     continue
-                if actor.role == "admin" or (t and t.ip_id and can_ip(db, actor, t.ip_id)) or (acc and self._can_access_account(db, actor, acc, nodes.get(acc.node_id))):
-                    out.append(_attempt_dict(att, t, acc))
+                if self._can_access_target(db, actor, t):
+                    reason = self._publish_removal_reason(db, t) if t else None
+                    out.append({**_attempt_dict(att, t, acc), "removal_reason": reason})
             return out
 
     def get_attempt(self, actor: User, attempt_id: str) -> dict[str, Any]:
@@ -2886,7 +3055,7 @@ class VcatOperationsService:
             t = db.get(PublishTarget, att.target_id)
             acc = db.get(PlatformAccount, t.account_id) if t else None
             node = db.get(ExecutorNode, acc.node_id) if acc else None
-            if actor.role != "admin" and not (t and t.ip_id and can_ip(db, actor, t.ip_id)) and not (acc and self._can_access_account(db, actor, acc, node)):
+            if not self._can_access_target(db, actor, t):
                 raise HTTPException(403, "无权查看该发布任务")
             return _attempt_dict(att, t, acc)
 
@@ -2902,6 +3071,8 @@ class VcatOperationsService:
             if not att:
                 raise HTTPException(404, "草稿任务不存在")
             target = db.get(PublishTarget, att.target_id)
+            if actor is not None and not self._can_access_target(db, actor, target, write=True):
+                raise HTTPException(403, "没有此发布任务的操作权限")
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
             if actor is not None and not self._can_access_account(db, actor, acc, node):
@@ -3017,6 +3188,8 @@ class VcatOperationsService:
             if not att:
                 raise HTTPException(404, "发布任务不存在")
             target = db.get(PublishTarget, att.target_id)
+            if actor is not None and not self._can_access_target(db, actor, target, write=True):
+                raise HTTPException(403, "没有此发布任务的操作权限")
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
             if actor is not None and not self._can_access_account(db, actor, acc, node):
@@ -3118,15 +3291,8 @@ class VcatOperationsService:
                     continue
                 if actor is not None and ip_id and t.ip_id != ip_id:
                     continue
-                acc = accounts.get(t.account_id)
-                if actor is not None:
-                    allowed = (
-                        actor.role == "admin"
-                        or (t.ip_id and can_ip(db, actor, t.ip_id))
-                        or (acc and self._can_access_account(db, actor, acc, nodes.get(acc.node_id)))
-                    )
-                    if not allowed:
-                        continue
+                if actor is not None and not self._can_access_target(db, actor, t, write=True):
+                    continue
                 last_dt = _parse_iso(att.last_verified_at)
                 if last_dt is not None:
                     wait_sec = (
@@ -3171,10 +3337,13 @@ class VcatOperationsService:
             if not src:
                 raise HTTPException(404, "发布任务不存在")
             target = db.get(PublishTarget, src.target_id)
+            if actor is not None and not self._can_access_target(db, actor, target, write=True):
+                raise HTTPException(403, "没有此发布任务的操作权限")
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
             if not self._can_access_account(db, actor, acc, node):
                 raise HTTPException(403, "没有此账号的操作权限")
+            self._require_live_publish_schedule(db, target)
             if not acc.active:
                 raise HTTPException(409, "目标平台账号已从渠道推广器移除")
             if src.state not in ("REJECTED", "RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE", "MISSED", "CANCELLED"):
@@ -3203,7 +3372,7 @@ class VcatOperationsService:
                     (
                         a
                         for a in all_assets
-                        if a.payload.get("draft_id") == draft.id
+                        if live_record(a, "assets") and can_record(db, actor, a) and a.payload.get("draft_id") == draft.id
                         and a.payload.get("draft_version") == cur_ver
                         and a.payload.get("type") == "video"
                     ),
@@ -3212,8 +3381,7 @@ class VcatOperationsService:
                 if not video_asset and old_snap.get("video_asset_id"):
                     cand = db.get(Record, old_snap["video_asset_id"])
                     if (
-                        cand
-                        and cand.kind == "assets"
+                        live_record(cand, "assets")
                         and cand.payload.get("type") == "video"
                         and (self.app.state.data_dir / "assets" / cand.id).is_file()
                     ):
@@ -3225,7 +3393,7 @@ class VcatOperationsService:
                     (
                         a
                         for a in all_assets
-                        if a.payload.get("draft_id") == draft.id
+                        if live_record(a, "assets") and can_record(db, actor, a) and a.payload.get("draft_id") == draft.id
                         and a.payload.get("draft_version") == cur_ver
                         and a.payload.get("type") == "cover"
                     ),
@@ -3234,8 +3402,7 @@ class VcatOperationsService:
                 if not cover_asset and old_snap.get("cover_asset_id"):
                     cand_cov = db.get(Record, old_snap["cover_asset_id"])
                     if (
-                        cand_cov
-                        and cand_cov.kind == "assets"
+                        live_record(cand_cov, "assets")
                         and cand_cov.payload.get("type") == "cover"
                         and (self.app.state.data_dir / "assets" / cand_cov.id).is_file()
                     ):
@@ -3250,7 +3417,7 @@ class VcatOperationsService:
 
             fresh_snapshot = {
                 "title": draft.payload.get("title", ""),
-                "desc": draft.payload.get("body", ""),
+                "desc": draft.payload.get("body", "") if target.platform == "GongZhongHao" else video_publish_copy(draft.payload),
                 "video_asset_id": video_asset.id if video_asset else None,
                 "video_hash": video_asset.payload.get("hash") if video_asset else None,
                 "video_filename": video_asset.payload.get("filename") if video_asset else None,
@@ -3259,9 +3426,7 @@ class VcatOperationsService:
                 "cover_filename": cover_asset.payload.get("filename") if cover_asset else None,
                 "platform_options": old_snap.get("platform_options") or {},
             }
-            fresh_hash = hashlib.sha256(
-                json.dumps(fresh_snapshot, sort_keys=True, ensure_ascii=False).encode()
-            ).hexdigest()
+            fresh_hash = _publish_snapshot_hash(fresh_snapshot)
 
             target.draft_version = cur_ver
             target.approved_snapshot_json = fresh_snapshot
@@ -3318,10 +3483,13 @@ class VcatOperationsService:
             if not att:
                 raise HTTPException(404, "发布任务不存在")
             target = db.get(PublishTarget, att.target_id)
+            if actor is not None and not self._can_access_target(db, actor, target, write=True):
+                raise HTTPException(403, "没有此发布任务的操作权限")
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
             if not self._can_access_account(db, actor, acc, node):
                 raise HTTPException(403, "没有此账号的操作权限")
+            self._require_live_publish_schedule(db, target)
             if att.state in ("QUEUED", "WAITING_CLIENT_ONLINE", "RETRYABLE_FAILED", "MISSED", "DRAFT_PUSHED"):
                 att.state = "CANCELLED"
                 target.status = "CANCELLED"
@@ -3365,10 +3533,13 @@ class VcatOperationsService:
             if not att:
                 raise HTTPException(404, "发布任务不存在")
             target = db.get(PublishTarget, att.target_id)
+            if actor is not None and not self._can_access_target(db, actor, target, write=True):
+                raise HTTPException(403, "没有此发布任务的操作权限")
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
             if not self._can_access_account(db, actor, acc, node):
                 raise HTTPException(403, "没有此账号的操作权限")
+            self._require_live_publish_schedule(db, target)
             if att.state not in ("RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE"):
                 raise HTTPException(409, f"状态 {att.state} 禁止重试（结果未知或已提交任务须先核对）")
             att.attempt_no += 1
@@ -3389,10 +3560,13 @@ class VcatOperationsService:
             if not att:
                 raise HTTPException(404, "发布任务不存在")
             target = db.get(PublishTarget, att.target_id)
+            if actor is not None and not self._can_access_target(db, actor, target, write=True):
+                raise HTTPException(403, "没有此发布任务的操作权限")
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
             if not self._can_access_account(db, actor, acc, node):
                 raise HTTPException(403, "没有此账号的操作权限")
+            self._require_live_publish_schedule(db, target)
             if att.state != "DRAFT_PUSHED":
                 raise HTTPException(409, "仅草稿态记录可确认群发")
             att.state = "PUBLISHED"
@@ -3403,12 +3577,13 @@ class VcatOperationsService:
             return _attempt_dict(att, target, acc)
 
     def list_drafts(self, actor: User, ip_id: str = "", sync_remote: bool = False) -> dict[str, Any]:
-        local = [t for t in self.list_attempts(actor, ip_id=ip_id) if t.get("state") == "DRAFT_PUSHED"]
+        local = [t for t in self.list_attempts(actor, ip_id=ip_id) if t.get("state") == "DRAFT_PUSHED" and not t.get("removal_reason")]
         remote_drafts: list[dict[str, Any]] = []
-        if sync_remote:
+        node_id = self._owned_operation_node(actor, None) if sync_remote else None
+        if sync_remote and (actor.role == "admin" or node_id):
             _, res = self._execute_mcp(
                 actor=actor,
-                node_id=None,
+                node_id=node_id,
                 account_id=None,
                 action_type="list_drafts",
                 tool_name="vcat_list_drafts",
@@ -3441,10 +3616,13 @@ class VcatOperationsService:
             if not src:
                 raise HTTPException(404, "草稿任务不存在")
             target = db.get(PublishTarget, src.target_id)
+            if actor is not None and not self._can_access_target(db, actor, target, write=True):
+                raise HTTPException(403, "没有此发布任务的操作权限")
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
             if not self._can_access_account(db, actor, acc, node):
                 raise HTTPException(403, "没有此账号的操作权限")
+            self._require_live_publish_schedule(db, target)
             if not acc.active:
                 raise HTTPException(409, "目标平台账号已从渠道推广器移除")
             if target.platform == "GongZhongHao":
@@ -3459,6 +3637,8 @@ class VcatOperationsService:
             err = self._validate_draft_ready(db, draft, target.draft_version)
             if err:
                 raise HTTPException(409, err)
+            if (target.approved_snapshot_json or {}).get("desc", "") != video_publish_copy(draft.payload):
+                raise HTTPException(409, "渠道推广器旧草稿的描述与当前简述不一致，请取消旧排期，重新排期并推送草稿")
 
             planned_utc = target.planned_at_utc
             if planned_at:
@@ -3567,7 +3747,7 @@ class VcatOperationsService:
             if not acc:
                 raise HTTPException(404, "账号不存在")
             node = db.get(ExecutorNode, acc.node_id)
-            if not self._can_access_account(db, actor, acc, node):
+            if not self._can_access_account(db, actor, acc, node, write=True):
                 raise HTTPException(403, "无权刷新该账号")
             vendor_uid, node_id, ip_id = acc.vendor_uid, acc.node_id, acc.ip_id
 
@@ -3675,7 +3855,7 @@ class VcatOperationsService:
             if not acc:
                 raise HTTPException(404, "账号不存在")
             node = db.get(ExecutorNode, acc.node_id)
-            if not self._can_access_account(db, actor, acc, node):
+            if not self._can_access_account(db, actor, acc, node, write=True):
                 raise HTTPException(403, "无权同步该账号作品")
             vendor_uid, node_id, ip_id = acc.vendor_uid, acc.node_id, acc.ip_id
 
@@ -3805,7 +3985,7 @@ class VcatOperationsService:
                 if ip_id and p.ip_id != ip_id:
                     continue
                 acc = accounts.get(p.account_id) if p.account_id else None
-                if actor.role == "admin" or (p.ip_id and can_ip(db, actor, p.ip_id)) or (acc and self._can_access_account(db, actor, acc, nodes.get(acc.node_id))):
+                if self._can_access_post(db, actor, p, acc, nodes.get(acc.node_id) if acc else None):
                     s = snaps.get(p.id)
                     out.append(
                         {
@@ -3864,13 +4044,13 @@ class VcatOperationsService:
         if not bool(ex.get("allow_interaction_write", False)):
             raise HTTPException(403, "当前系统未开启互动外发，请在「系统设置 → 发布执行器」启用后再试")
 
-    def _resolve_accessible_account(self, actor: User, account_id: str) -> tuple[PlatformAccount, ExecutorNode | None]:
+    def _resolve_accessible_account(self, actor: User, account_id: str, *, write=False) -> tuple[PlatformAccount, ExecutorNode | None]:
         with self.Session() as db:
             acc = db.get(PlatformAccount, account_id)
             if not acc or not acc.active:
                 raise HTTPException(404, "平台账号不存在")
             node = db.get(ExecutorNode, acc.node_id)
-            if not self._can_access_account(db, actor, acc, node):
+            if not self._can_access_account(db, actor, acc, node, write=write):
                 raise HTTPException(403, "没有此账号的操作权限")
             return acc, node
 
@@ -3901,10 +4081,18 @@ class VcatOperationsService:
                 for raw in res.payload.get("list") or []:
                     if isinstance(raw, dict):
                         v_uid = str(raw.get("uid") or raw.get("accountUid") or "")
-                        items.append({**raw, "account_id": raw.get("account_id") or uid_to_acc.get(v_uid) or (account_id or accs[0]["id"])})
+                        local_id = uid_to_acc.get(v_uid) if v_uid else None
+                        if not v_uid and len(uids) == 1:
+                            local_id = uid_to_acc[uids[0]]
+                        if local_id and (not v_uid or v_uid in uids):
+                            items.append({**raw, "account_id": local_id})
         return {"list": items, "total": len(items), "allow_interaction_write": allow_write}
 
     def get_comment_summary(self, actor: User, node_id: str | None = None) -> dict[str, Any]:
+        if actor.role != "admin":
+            node_id = self._owned_operation_node(actor, node_id)
+            if not node_id:
+                return {"list": [], "total": 0}
         _, res = self._execute_mcp(
             actor=actor,
             node_id=node_id,
@@ -3945,11 +4133,15 @@ class VcatOperationsService:
                 for raw in res.payload.get("list") or []:
                     if isinstance(raw, dict):
                         v_uid = str(raw.get("uid") or raw.get("accountUid") or "")
-                        items.append({**raw, "account_id": raw.get("account_id") or uid_to_acc.get(v_uid) or (account_id or accs[0]["id"])})
+                        local_id = uid_to_acc.get(v_uid) if v_uid else None
+                        if not v_uid and len(uids) == 1:
+                            local_id = uid_to_acc[uids[0]]
+                        if local_id and (not v_uid or v_uid in uids):
+                            items.append({**raw, "account_id": local_id})
         return {"list": items, "total": len(items), "allow_interaction_write": allow_write}
 
     def get_session_messages(self, actor: User, session_id: str, account_id: str, refresh: bool = False) -> dict[str, Any]:
-        acc, _ = self._resolve_accessible_account(actor, account_id)
+        acc, _ = self._resolve_accessible_account(actor, account_id, write=refresh)
         _, res = self._execute_mcp(
             actor=actor,
             node_id=acc.node_id,
@@ -3974,7 +4166,7 @@ class VcatOperationsService:
     ) -> dict[str, Any]:
         if not comment_id and not session_id:
             raise HTTPException(422, "请指定 comment_id 或 session_id")
-        acc, _ = self._resolve_accessible_account(actor, account_id)
+        acc, _ = self._resolve_accessible_account(actor, account_id, write=True)
         args: dict[str, Any] = {"uid": acc.vendor_uid}
         if comment_id:
             args["commentId"] = comment_id
@@ -3998,7 +4190,7 @@ class VcatOperationsService:
     def reply_comment(self, actor: User, comment_id: str, account_id: str, content: str) -> dict[str, Any]:
         with self.Session() as db:
             self._require_interaction_write(db)
-        acc, _ = self._resolve_accessible_account(actor, account_id)
+        acc, _ = self._resolve_accessible_account(actor, account_id, write=True)
         _, res = self._execute_mcp(
             actor=actor,
             node_id=acc.node_id,
@@ -4015,7 +4207,7 @@ class VcatOperationsService:
     def like_comment(self, actor: User, comment_id: str, account_id: str, cancel: bool = False) -> dict[str, Any]:
         with self.Session() as db:
             self._require_interaction_write(db)
-        acc, _ = self._resolve_accessible_account(actor, account_id)
+        acc, _ = self._resolve_accessible_account(actor, account_id, write=True)
         _, res = self._execute_mcp(
             actor=actor,
             node_id=acc.node_id,
@@ -4032,7 +4224,7 @@ class VcatOperationsService:
     def top_comment(self, actor: User, comment_id: str, account_id: str) -> dict[str, Any]:
         with self.Session() as db:
             self._require_interaction_write(db)
-        acc, _ = self._resolve_accessible_account(actor, account_id)
+        acc, _ = self._resolve_accessible_account(actor, account_id, write=True)
         _, res = self._execute_mcp(
             actor=actor,
             node_id=acc.node_id,
@@ -4049,7 +4241,7 @@ class VcatOperationsService:
     def send_session_message(self, actor: User, session_id: str, account_id: str, text: str) -> dict[str, Any]:
         with self.Session() as db:
             self._require_interaction_write(db)
-        acc, _ = self._resolve_accessible_account(actor, account_id)
+        acc, _ = self._resolve_accessible_account(actor, account_id, write=True)
         _, res = self._execute_mcp(
             actor=actor,
             node_id=acc.node_id,
@@ -4064,6 +4256,10 @@ class VcatOperationsService:
         return res.payload if isinstance(res.payload, dict) else {"ok": True}
 
     def list_monitors(self, actor: User, node_id: str | None = None) -> dict[str, Any]:
+        if actor.role != "admin":
+            node_id = self._owned_operation_node(actor, node_id)
+            if not node_id:
+                return {"list": [], "total": 0}
         _, res = self._execute_mcp(
             actor=actor,
             node_id=node_id,
@@ -4126,6 +4322,10 @@ class VcatOperationsService:
             target_node = target_node or acc.node_id
         if platform:
             args["platform"] = platform
+        if actor.role != "admin" and not account_id:
+            target_node = self._owned_operation_node(actor, target_node)
+            if not target_node:
+                return {"list": [], "total": 0}
         _, res = self._execute_mcp(
             actor=actor,
             node_id=target_node,
@@ -4176,14 +4376,16 @@ class VcatOperationsService:
                 for raw in res.payload.get("list") or []:
                     if isinstance(raw, dict):
                         v_uid = str(raw.get("uid") or raw.get("accountUid") or "")
-                        if not v_uid or v_uid in uid_to_acc:
-                            items.append({**raw, "account_id": uid_to_acc.get(v_uid) or (account_id or accs[0]["id"])})
+                        if v_uid in uids:
+                            items.append({**raw, "account_id": uid_to_acc[v_uid]})
+                        elif not v_uid and len(uids) == 1:
+                            items.append({**raw, "account_id": uid_to_acc[uids[0]]})
         return {"list": items, "total": len(items)}
 
     def hide_punish_post(self, actor: User, account_id: str, export_id: str, confirm: bool = False) -> dict[str, Any]:
         if not confirm:
             raise HTTPException(422, "隐藏异常作品必须二次确认 confirm=true")
-        acc, _ = self._resolve_accessible_account(actor, account_id)
+        acc, _ = self._resolve_accessible_account(actor, account_id, write=True)
         _, res = self._execute_mcp(
             actor=actor,
             node_id=acc.node_id,
@@ -4214,6 +4416,8 @@ class VcatOperationsService:
             args["startDate"] = start_date
         if end_date:
             args["endDate"] = end_date
+        if actor.role != "admin" and not account_id:
+            return {"daily": []}
         _, res = self._execute_mcp(
             actor=actor,
             node_id=node_id,
@@ -4249,7 +4453,7 @@ class VcatOperationsService:
                 raise HTTPException(404, "作品不存在")
             acc = db.get(PlatformAccount, p.account_id) if p.account_id else None
             node = db.get(ExecutorNode, acc.node_id) if acc else None
-            if actor.role != "admin" and not (p.ip_id and can_ip(db, actor, p.ip_id)) and not (acc and self._can_access_account(db, actor, acc, node)):
+            if not self._can_access_post(db, actor, p, acc, node):
                 raise HTTPException(403, "无权查看该作品分日数据")
             args: dict[str, Any] = {"postId": p.vendor_post_id, "uid": p.vendor_uid}
             if start_date:
@@ -4296,7 +4500,7 @@ class VcatOperationsService:
                 raise HTTPException(404, "作品不存在")
             acc = db.get(PlatformAccount, p.account_id) if p.account_id else None
             node = db.get(ExecutorNode, acc.node_id) if acc else None
-            if actor.role != "admin" and not (p.ip_id and can_ip(db, actor, p.ip_id)) and not (acc and self._can_access_account(db, actor, acc, node)):
+            if not self._can_access_post(db, actor, p, acc, node, write=True):
                 raise HTTPException(403, "无权修改该作品可见性")
             vendor_post_id = p.vendor_post_id
             vendor_uid = p.vendor_uid
@@ -4323,7 +4527,7 @@ class VcatOperationsService:
         return res.payload if isinstance(res.payload, dict) else {"ok": True, "visibility": visible}
 
     def set_account_remark(self, actor: User, account_id: str, remark: str) -> dict[str, Any]:
-        acc, _ = self._resolve_accessible_account(actor, account_id)
+        acc, _ = self._resolve_accessible_account(actor, account_id, write=True)
         _, res = self._execute_mcp(
             actor=actor,
             node_id=acc.node_id,
@@ -4340,6 +4544,10 @@ class VcatOperationsService:
     def list_duplicate_accounts(self, actor: User, node_id: str | None = None) -> dict[str, Any]:
         if actor.role != "admin":
             raise HTTPException(403, "仅管理员可检查重复账号")
+        if actor.role != "admin":
+            node_id = self._owned_operation_node(actor, node_id)
+            if not node_id:
+                return {"list": [], "total": 0}
         _, res = self._execute_mcp(
             actor=actor,
             node_id=node_id,
