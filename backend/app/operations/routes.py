@@ -151,6 +151,20 @@ class PromoterUpdateInput(BaseModel):
     status: str | None = None
 
 
+class TransferAccountPromoterInput(BaseModel):
+    promoter_account_id: str | None = None
+
+
+class SoftDeleteAccountInput(BaseModel):
+    confirm: bool = False
+    cancel_pending: bool = False
+
+
+class HardDeleteAccountInput(BaseModel):
+    confirm: bool = False
+    confirm_nickname: str = Field(default="", max_length=120)
+
+
 def register_operations(app, authenticated_user):
     if not hasattr(app.state, "relay_bus"):
         app.state.relay_bus = RelayEventBus()
@@ -254,6 +268,24 @@ def register_operations(app, authenticated_user):
             import_stats=data.import_stats,
         )
 
+    @app.post("/api/ops/promoter-accounts/activate-jobs")
+    def start_activate_promoter_job(data: PromoterActivateInput, actor=Depends(actor_dep)):
+        return service.start_activate_promoter_job(
+            actor,
+            node_id=data.node_id,
+            remark=data.remark,
+            masked_mobile=data.masked_mobile,
+            owner_scope=data.owner_scope,
+            manual_name=data.manual_name,
+            import_posts=data.import_posts,
+            import_verify=data.import_verify,
+            import_stats=data.import_stats,
+        )
+
+    @app.get("/api/ops/promoter-accounts/activate-jobs/{job_id}")
+    def get_activate_promoter_job(job_id: str, actor=Depends(actor_dep)):
+        return service.get_activate_promoter_job(actor, job_id)
+
     @app.patch("/api/ops/promoter-accounts/{promoter_account_id}")
     def update_promoter_account(promoter_account_id: str, data: PromoterUpdateInput, actor=Depends(actor_dep)):
         return service.update_promoter_account(
@@ -269,6 +301,14 @@ def register_operations(app, authenticated_user):
     @app.post("/api/ops/promoter-accounts/{promoter_account_id}/sync")
     def sync_promoter_account(promoter_account_id: str, actor=Depends(actor_dep)):
         return service.sync_promoter_account(actor, promoter_account_id)
+
+    @app.post("/api/ops/promoter-accounts/{promoter_account_id}/offline")
+    def offline_promoter_account(promoter_account_id: str, actor=Depends(actor_dep)):
+        return service.offline_promoter_account(actor, promoter_account_id)
+
+    @app.delete("/api/ops/promoter-accounts/{promoter_account_id}")
+    def delete_promoter_account(promoter_account_id: str, confirm: bool = False, actor=Depends(actor_dep)):
+        return service.delete_promoter_account(actor, promoter_account_id, confirm=confirm)
 
     @app.get("/api/ops/accounts")
     def list_accounts(
@@ -335,6 +375,36 @@ def register_operations(app, authenticated_user):
             confirm=data.confirm,
             confirm_nickname=data.confirm_nickname,
             cancel_pending=data.cancel_pending,
+        )
+
+    @app.post("/api/ops/accounts/{account_id}/transfer-promoter")
+    def transfer_account_promoter(account_id: str, data: TransferAccountPromoterInput, actor=Depends(actor_dep)):
+        return service.transfer_account_promoter(actor, account_id, data.promoter_account_id)
+
+    @app.post("/api/ops/accounts/{account_id}/offline")
+    def offline_account(account_id: str, actor=Depends(actor_dep)):
+        return service.set_account_offline(actor, account_id, offline=True)
+
+    @app.post("/api/ops/accounts/{account_id}/online")
+    def online_account(account_id: str, actor=Depends(actor_dep)):
+        return service.set_account_offline(actor, account_id, offline=False)
+
+    @app.post("/api/ops/accounts/{account_id}/soft-delete")
+    def soft_delete_account(account_id: str, data: SoftDeleteAccountInput, actor=Depends(actor_dep)):
+        return service.soft_delete_account(
+            actor,
+            account_id,
+            confirm=data.confirm,
+            cancel_pending=data.cancel_pending,
+        )
+
+    @app.post("/api/ops/accounts/{account_id}/hard-delete")
+    def hard_delete_account(account_id: str, data: HardDeleteAccountInput, actor=Depends(actor_dep)):
+        return service.hard_delete_account(
+            actor,
+            account_id,
+            confirm=data.confirm,
+            confirm_nickname=data.confirm_nickname,
         )
 
     @app.post("/api/ops/accounts/{account_id}/remark")

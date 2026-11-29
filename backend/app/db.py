@@ -118,6 +118,7 @@ class PromoterAccount(Base):
     identity_source: Mapped[str] = mapped_column(String, default='local_probe')  # local_probe | manual_fallback
     capabilities_json: Mapped[dict] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String, default='active')  # active | disabled
+    deactivated_at: Mapped[str | None] = mapped_column(String, nullable=True)
     activated_by: Mapped[str | None] = mapped_column(String, nullable=True)
     activated_at: Mapped[str | None] = mapped_column(String, nullable=True)
     last_seen_at: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -150,6 +151,9 @@ class PlatformAccount(Base):
     last_verified_at: Mapped[str | None] = mapped_column(String, nullable=True)
     verify_summary_json: Mapped[dict] = mapped_column(JSON, default=dict)
     bound_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    account_status: Mapped[str] = mapped_column(String, default='active')  # active | disabled | deleted | removed
+    disabled_at: Mapped[str | None] = mapped_column(String, nullable=True)
+    deleted_at: Mapped[str | None] = mapped_column(String, nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     removed_at: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[str] = mapped_column(String, default=now)
@@ -314,9 +318,13 @@ def database(path):
             ('executor_nodes', 'active_promoter_sub_id', 'TEXT'),
             ('executor_nodes', 'active_promoter_label', 'TEXT'),
             ('executor_nodes', 'detected_promoter_accounts_json', "JSON DEFAULT '[]'"),
+            ('promoter_accounts', 'deactivated_at', 'TEXT'),
             ('platform_accounts', 'removed_at', 'TEXT'),
             ('platform_accounts', 'owner_user_id', 'TEXT'),
             ('platform_accounts', 'bound_by', 'TEXT'),
+            ('platform_accounts', 'account_status', "TEXT DEFAULT 'active'"),
+            ('platform_accounts', 'disabled_at', 'TEXT'),
+            ('platform_accounts', 'deleted_at', 'TEXT'),
             ('platform_accounts', 'promoter_account_id', 'TEXT'),
             ('platform_accounts', 'source', "TEXT DEFAULT 'promoter_import'"),
             ('platform_accounts', 'group_name', 'TEXT'),

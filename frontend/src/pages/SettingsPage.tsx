@@ -134,6 +134,7 @@ export default function SettingsPage(c: Ctx) {
     if (tab === "executor") {
       data.allow_client_local = f.get("allow_client_local") === "on";
       data.allow_interaction_write = f.get("allow_interaction_write") === "on";
+      data.allow_account_hard_delete = f.get("allow_account_hard_delete") === "on";
     }
     const result = await c.run(async () => {
       const s = await api("/settings", {
@@ -220,6 +221,7 @@ export default function SettingsPage(c: Ctx) {
               {tab === 'executor' && <>
                 <label className="check-row"><input name="allow_client_local" type="checkbox" defaultChecked={settings.executor?.allow_client_local ?? true}/>允许操作者在个人电脑运行本机渠道推广器代理 (client_local)</label>
                 <label className="check-row"><input name="allow_interaction_write" type="checkbox" defaultChecked={Boolean(settings.executor?.allow_interaction_write)}/>允许在运营页外发评论回复与私信（默认关闭，仅受控人工确认触发）</label>
+                <label className="check-row"><input name="allow_account_hard_delete" type="checkbox" defaultChecked={Boolean(settings.executor?.allow_account_hard_delete)}/>测试期间允许物理删除业务账号（默认关闭，开启后仅管理员可用，将永久删除账号及关联测试记录）</label>
               </>}
               <div className="button-row">
                 <button className="primary" disabled={busy}>

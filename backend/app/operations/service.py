@@ -1,13 +1,16 @@
 """Unified Xiaovmao operations service across server-connected and client-local modes."""
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 import re
 import secrets
+import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
@@ -174,7 +177,7 @@ def _promoter_runtime_status(
     active_poll: bool = False,
 ) -> tuple[str, str]:
     if pa.status != "active":
-        return "offline", "该渠道推广器账号已在平台停用"
+        return "disabled", "该渠道推广器账号已下线失效，请重新激活或清理"
     if not node or node.status == "revoked":
         return "offline", "关联执行节点不存在或已吊销"
     eff = _effective_node_status(node, active_poll=active_poll)
@@ -197,9 +200,15 @@ def _account_availability(
     active_poll: bool = False,
 ) -> tuple[str, str]:
     if not a.active:
+        if (a.account_status or "") == "deleted" or a.deleted_at:
+            return "deleted", "该业务账号已逻辑删除，保留历史发布与数据记录"
         return "removed", "已在渠道推广器移除，仅保留本地历史与审计"
+    if (a.account_status or "active") == "disabled":
+        return "disabled", "该业务账号已下线禁用，暂不参与发布与实时操作"
     if pa is not None:
         rt, reason = _promoter_runtime_status(pa, node, active_poll=active_poll)
+        if rt == "disabled":
+            return "promoter_disabled", "所属渠道推广器账号已下线失效，请重新激活或转移至其他渠道推广器"
         if rt == "switched_away":
             return "promoter_switched", reason
         if rt in ("offline", "service_error"):
@@ -238,6 +247,7 @@ def _promoter_dict(
         "identity_source": pa.identity_source,
         "capabilities": pa.capabilities_json or {},
         "status": pa.status,
+        "deactivated_at": pa.deactivated_at,
         "runtime_status": rt,
         "runtime_reason": reason,
         "account_count": account_count,
@@ -322,7 +332,7 @@ def _account_dict(
         "node_scope": node.node_scope if node else None,
         "node_name": node.name if node else None,
         "promoter_account_id": a.promoter_account_id,
-        "promoter_account_label": _promoter_display_label(promoter) if promoter else (node.active_promoter_label if node else None),
+        "promoter_account_label": _promoter_display_label(promoter) if promoter else None,
         "promoter_provider": promoter.provider if promoter else (node.provider if node else None),
         "promoter_external_user_id": promoter.external_user_id if promoter else None,
         "promoter_username": promoter.username if promoter else None,
@@ -342,6 +352,9 @@ def _account_dict(
         "login_status": _clean_legacy_login_status(a.login_status),
         "availability_status": avail_status,
         "availability_reason": avail_reason,
+        "account_status": a.account_status or ("removed" if not a.active else "active"),
+        "disabled_at": a.disabled_at,
+        "deleted_at": a.deleted_at,
         "is_verified": a.is_verified,
         "last_verified_at": a.last_verified_at,
         "verify_summary": a.verify_summary_json or {},
@@ -735,10 +748,19 @@ class VcatOperationsService:
         self.app = app
         self.Session = app.state.Session
         self.router = TransportRouter(app)
+        self._activate_jobs_lock = threading.Lock()
+        self._activate_jobs: dict[str, dict[str, Any]] = {}
 
     def _settings(self, db) -> dict[str, Any]:
         row = db.get(Record, "system-settings")
         return row.payload if row else {}
+
+    def _hard_delete_enabled(self, db) -> bool:
+        env_flag = os.environ.get("ACQUISITION_ALLOW_HARD_DELETE", "").strip().lower()
+        if env_flag in ("1", "true", "yes", "on"):
+            return True
+        ex = self._settings(db).get("executor", {})
+        return bool(ex.get("allow_account_hard_delete", False))
 
     def _log_action(
         self,
@@ -794,20 +816,30 @@ class VcatOperationsService:
                 raise HTTPException(409, str(exc)) from None
             if account_id:
                 acc_row = db.get(PlatformAccount, account_id)
-                if acc_row and acc_row.promoter_account_id:
-                    pa_row = db.get(PromoterAccount, acc_row.promoter_account_id)
-                    if pa_row:
-                        active_poll = bool(relay_bus and relay_bus.is_long_polling(node.id))
-                        rt, _ = _promoter_runtime_status(pa_row, node, active_poll=active_poll)
-                        if rt == "switched_away":
-                            cur_label = node.active_promoter_label or (
-                                f"渠道推广器 #{node.active_promoter_user_id}" if node.active_promoter_user_id else "其他账号"
-                            )
-                            target_label = _promoter_display_label(pa_row)
-                            raise HTTPException(
-                                409,
-                                f"当前节点的渠道推广器已切换为另一账号（{cur_label}），请先在客户端切回（{target_label}）后再执行该操作",
-                            )
+                if acc_row:
+                    if not acc_row.active:
+                        raise HTTPException(409, "目标业务账号已删除或已移除，无法执行实时操作")
+                    if (acc_row.account_status or "active") == "disabled":
+                        raise HTTPException(409, "该业务账号已下线禁用，请先上线启用后再执行")
+                    if acc_row.promoter_account_id:
+                        pa_row = db.get(PromoterAccount, acc_row.promoter_account_id)
+                        if pa_row:
+                            active_poll = bool(relay_bus and relay_bus.is_long_polling(node.id))
+                            rt, _ = _promoter_runtime_status(pa_row, node, active_poll=active_poll)
+                            if rt == "disabled":
+                                raise HTTPException(
+                                    409,
+                                    "所属渠道推广器已下线失效，请先重新激活或将业务账号转移至其他渠道推广器",
+                                )
+                            if rt == "switched_away":
+                                cur_label = node.active_promoter_label or (
+                                    f"渠道推广器 #{node.active_promoter_user_id}" if node.active_promoter_user_id else "其他账号"
+                                )
+                                target_label = _promoter_display_label(pa_row)
+                                raise HTTPException(
+                                    409,
+                                    f"当前节点的渠道推广器已切换为另一账号（{cur_label}），请先在客户端切回（{target_label}）后再执行该操作",
+                                )
             transport = self.router.transport_for(db, node, sync_wait_sec=sync_wait_sec)
             resolved_node_id = node.id
             db.commit()
@@ -953,6 +985,7 @@ class VcatOperationsService:
                 db.scalars(select(AgentCommand).where(AgentCommand.status.in_(("queued", "leased"))))
             )
             promoter_by_key = self._promoter_key_map(db)
+            allow_hard_delete = self._hard_delete_enabled(db)
             db.commit()
 
             queued_map: dict[str, int] = {}
@@ -991,6 +1024,7 @@ class VcatOperationsService:
                 "local_fallback_ready": bool(direct_node and direct_node.token_encrypted),
                 "allow_client_local": bool(ex.get("allow_client_local", True)),
                 "allow_interaction_write": bool(ex.get("allow_interaction_write", False)),
+                "allow_account_hard_delete": allow_hard_delete,
                 "catchup_minutes": int(ex.get("catchup_minutes", 30)),
                 "preflight_minutes": int(ex.get("preflight_minutes", 30)),
                 "nodes": visible_nodes,
@@ -1353,7 +1387,13 @@ class VcatOperationsService:
             return self._can_access_target(db, actor, db.get(PublishTarget, post.target_id), write=write)
         return bool(account and self._can_access_account(db, actor, account, node, write=write))
 
-    def _fetch_all_remote_accounts(self, actor: User, node_id: str | None = None) -> tuple[ExecutorNode, list[dict[str, Any]], bool]:
+    def _fetch_all_remote_accounts(
+        self,
+        actor: User,
+        node_id: str | None = None,
+        *,
+        on_page: Callable[[int, int, int | None], None] | None = None,
+    ) -> tuple[ExecutorNode, list[dict[str, Any]], bool]:
         items: list[dict[str, Any]] = []
         seen_uids: set[str] = set()
         resolved_node: ExecutorNode | None = None
@@ -1386,6 +1426,8 @@ class VcatOperationsService:
                 seen_uids.add(v_uid)
                 items.append(raw)
             total_remote = payload.get("total")
+            if on_page is not None:
+                on_page(page, len(items), int(total_remote) if total_remote is not None else None)
             if len(batch) < page_size:
                 is_complete = total_remote is None or len(items) >= int(total_remote)
                 break
@@ -1417,6 +1459,7 @@ class VcatOperationsService:
                 continue
             v_uid = str(raw["uid"])
             returned_uids.add(v_uid)
+            plat_code = str(raw.get("platform") or "")
             existing = None
             if promoter is not None:
                 existing = db.scalar(
@@ -1431,6 +1474,16 @@ class VcatOperationsService:
                             PlatformAccount.node_id == node.id,
                             PlatformAccount.vendor_uid == v_uid,
                             PlatformAccount.promoter_account_id.is_(None),
+                            PlatformAccount.active.is_(True),
+                        )
+                    )
+                if not existing and plat_code:
+                    existing = db.scalar(
+                        select(PlatformAccount).where(
+                            PlatformAccount.platform == plat_code,
+                            PlatformAccount.vendor_uid == v_uid,
+                            PlatformAccount.promoter_account_id.is_(None),
+                            PlatformAccount.active.is_(True),
                         )
                     )
             else:
@@ -1440,7 +1493,18 @@ class VcatOperationsService:
                         PlatformAccount.vendor_uid == v_uid,
                     )
                 )
-            plat_code = str(raw.get("platform") or "")
+            if not existing:
+                soft_deleted_stmt = select(PlatformAccount).where(
+                    PlatformAccount.vendor_uid == v_uid,
+                    PlatformAccount.active.is_(False),
+                    PlatformAccount.account_status == "deleted",
+                )
+                if plat_code:
+                    soft_deleted_stmt = soft_deleted_stmt.where(PlatformAccount.platform == plat_code)
+                if db.scalar(soft_deleted_stmt):
+                    continue
+            if existing and not existing.active and ((existing.account_status or "") == "deleted" or existing.deleted_at):
+                continue
             plat_name = str(raw.get("platformName") or PLATFORM_CN_MAP.get(plat_code, plat_code))
             raw_tags = raw.get("tags") if isinstance(raw.get("tags"), list) else []
             tags_clean = [str(t.get("name") if isinstance(t, dict) else t).strip() for t in raw_tags if str(t.get("name") if isinstance(t, dict) else t).strip()]
@@ -1469,6 +1533,8 @@ class VcatOperationsService:
                     existing.fans_total = fans_total
                 existing.login_status = str(raw.get("loginStatus") or existing.login_status)
                 existing.active = True
+                if (existing.account_status or "active") != "disabled":
+                    existing.account_status = "active"
                 existing.removed_at = None
                 existing.updated_at = now()
             else:
@@ -1489,6 +1555,7 @@ class VcatOperationsService:
                         remark=remark,
                         fans_total=fans_total,
                         login_status=str(raw.get("loginStatus") or "未知"),
+                        account_status="active",
                         bound_by=actor.id if node.node_scope == "client_local" else None,
                     )
                 )
@@ -1507,6 +1574,7 @@ class VcatOperationsService:
             for stale in db.scalars(stale_stmt):
                 if stale.vendor_uid not in returned_uids and self._can_access_account(db, actor, stale, node, promoter, write=True):
                     stale.active = False
+                    stale.account_status = "removed"
                     stale.removed_at = now()
                     stale.login_status = "已在渠道推广器移除"
                     stale.ip_id = None
@@ -1690,6 +1758,7 @@ class VcatOperationsService:
                 if a.promoter_account_id:
                     acc_counts[a.promoter_account_id] = acc_counts.get(a.promoter_account_id, 0) + 1
             promoter_by_key = self._promoter_key_map(db)
+            allow_hard_delete = self._hard_delete_enabled(db)
             db.commit()
 
             items = []
@@ -1699,7 +1768,7 @@ class VcatOperationsService:
                     active_poll = bool(relay_bus and n and relay_bus.is_long_polling(n.id))
                     items.append(_promoter_dict(pa, n, account_count=acc_counts.get(pa.id, 0), active_poll=active_poll))
             pending = self._pending_promoter_activations(db, actor, nodes, promoter_by_key, relay_bus=relay_bus)
-            return {"items": items, "pending_activations": pending}
+            return {"items": items, "pending_activations": pending, "allow_account_hard_delete": allow_hard_delete}
 
     def preview_promoter_import(self, actor: User, node_id: str) -> dict[str, Any]:
         with self.Session() as db:
@@ -1816,6 +1885,88 @@ class VcatOperationsService:
             ],
         }
 
+    @staticmethod
+    def _default_activate_steps(
+        *,
+        import_posts: bool = True,
+        import_verify: bool = True,
+        import_stats: bool = True,
+    ) -> list[dict[str, str]]:
+        return [
+            {
+                "key": "activate_promoter",
+                "label": "校验节点并激活渠道推广器身份",
+                "status": "pending",
+                "detail": "等待执行",
+            },
+            {
+                "key": "import_accounts",
+                "label": "分页拉取并导入业务账号",
+                "status": "pending",
+                "detail": "等待执行",
+            },
+            {
+                "key": "import_posts",
+                "label": "导入历史作品快照",
+                "status": "pending" if import_posts else "skipped",
+                "detail": "等待执行" if import_posts else "未勾选，已跳过",
+            },
+            {
+                "key": "import_verify",
+                "label": "导入视频号诊断摘要",
+                "status": "pending" if import_verify else "skipped",
+                "detail": "等待执行" if import_verify else "未勾选，已跳过",
+            },
+            {
+                "key": "import_stats",
+                "label": "导入账号粉丝与趋势统计",
+                "status": "pending" if import_stats else "skipped",
+                "detail": "等待执行" if import_stats else "未勾选，已跳过",
+            },
+        ]
+
+    def _validate_activate_inputs(
+        self,
+        db,
+        actor: User,
+        *,
+        node_id: str,
+        remark: str = "",
+        masked_mobile: str | None = None,
+        owner_scope: str | None = None,
+        manual_name: str = "",
+    ) -> tuple[ExecutorNode, str, str, str, str | None]:
+        try:
+            node = self.router.resolve_node(db, node_id=node_id, actor=actor)
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        if not self._can_access_node(db, actor, node, write=True):
+            raise HTTPException(403, "没有此渠道推广器节点的操作权限")
+        if node.transport_mode == "direct_http":
+            self._refresh_direct_node_identity(db, node)
+        if actor.role == "member" and node.node_scope != "client_local":
+            raise HTTPException(403, "仅管理员或团队长可激活共享节点渠道推广器")
+
+        default_scope = "personal" if node.node_scope == "client_local" else "team_shared"
+        resolved_scope = owner_scope or default_scope
+        if resolved_scope not in ("team_shared", "personal"):
+            raise HTTPException(422, "归属范围仅支持 team_shared 或 personal")
+        if actor.role == "member":
+            resolved_scope = "personal"
+
+        clean_remark = (remark or "").strip()
+        clean_manual = (manual_name or "").strip()
+        clean_mobile = mask_mobile_text(masked_mobile)
+        if (masked_mobile or "").strip() and not clean_mobile:
+            raise HTTPException(422, "手机号标识格式不正确，请输入11位手机号或脱敏格式（如 138****5678）")
+        if not node.active_promoter_user_id:
+            fallback_name = clean_manual or clean_remark or node.name
+            if not fallback_name:
+                raise HTTPException(422, "未探测到本机渠道推广器标识，请填写识别名称后激活")
+        return node, resolved_scope, clean_remark, clean_manual, clean_mobile
+
     def activate_promoter_account(
         self,
         actor: User,
@@ -1828,34 +1979,54 @@ class VcatOperationsService:
         import_posts: bool = True,
         import_verify: bool = True,
         import_stats: bool = True,
+        progress_cb: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
+        def _emit(
+            *,
+            percent: int,
+            current_step: str,
+            message: str,
+            step_status: str | None = None,
+            step_detail: str | None = None,
+            counts: dict[str, int] | None = None,
+            warnings_snapshot: list[str] | None = None,
+        ) -> None:
+            if progress_cb is None:
+                return
+            payload: dict[str, Any] = {
+                "percent": percent,
+                "current_step": current_step,
+                "message": message,
+            }
+            if step_status is not None:
+                payload["step_status"] = step_status
+            if step_detail is not None:
+                payload["step_detail"] = step_detail
+            if counts is not None:
+                payload["counts"] = counts
+            if warnings_snapshot is not None:
+                payload["warnings"] = list(warnings_snapshot)
+            progress_cb(payload)
+
+        _emit(
+            percent=5,
+            current_step="activate_promoter",
+            step_status="running",
+            step_detail="正在校验执行节点与推广器登录身份...",
+            message="正在校验节点并激活渠道推广器账号...",
+        )
+
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-            try:
-                node = self.router.resolve_node(db, node_id=node_id, actor=actor)
-            except PermissionError as exc:
-                raise HTTPException(403, str(exc)) from None
-            except ValueError as exc:
-                raise HTTPException(409, str(exc)) from None
-            if not self._can_access_node(db, actor, node, write=True):
-                raise HTTPException(403, "没有此渠道推广器节点的操作权限")
-            if node.transport_mode == "direct_http":
-                self._refresh_direct_node_identity(db, node)
-            if actor.role == "member" and node.node_scope != "client_local":
-                raise HTTPException(403, "仅管理员或团队长可激活共享节点渠道推广器")
-
-            default_scope = "personal" if node.node_scope == "client_local" else "team_shared"
-            resolved_scope = owner_scope or default_scope
-            if resolved_scope not in ("team_shared", "personal"):
-                raise HTTPException(422, "归属范围仅支持 team_shared 或 personal")
-            if actor.role == "member":
-                resolved_scope = "personal"
-
-            clean_remark = (remark or "").strip()
-            clean_manual = (manual_name or "").strip()
-            clean_mobile = mask_mobile_text(masked_mobile)
-            if (masked_mobile or "").strip() and not clean_mobile:
-                raise HTTPException(422, "手机号标识格式不正确，请输入11位手机号或脱敏格式（如 138****5678）")
+            node, resolved_scope, clean_remark, clean_manual, clean_mobile = self._validate_activate_inputs(
+                db,
+                actor,
+                node_id=node_id,
+                remark=remark,
+                masked_mobile=masked_mobile,
+                owner_scope=owner_scope,
+                manual_name=manual_name,
+            )
 
             ext_uid = node.active_promoter_user_id
             ext_sub = node.active_promoter_sub_id
@@ -1882,6 +2053,7 @@ class VcatOperationsService:
                         for existing_acc in db.scalars(select(PlatformAccount).where(PlatformAccount.promoter_account_id == promoter.id)):
                             existing_acc.node_id = node.id
                     promoter.status = "active"
+                    promoter.deactivated_at = None
                     promoter.nickname = str(matched_known.get("nickname") or node.active_promoter_label or promoter.nickname or clean_manual)
                     if matched_known.get("username") is not None:
                         promoter.username = matched_known.get("username")
@@ -1918,8 +2090,6 @@ class VcatOperationsService:
                     db.flush()
             else:
                 fallback_name = clean_manual or clean_remark or node.name
-                if not fallback_name:
-                    raise HTTPException(422, "未探测到本机渠道推广器标识，请填写识别名称后激活")
                 promoter = db.scalar(
                     select(PromoterAccount).where(
                         PromoterAccount.node_id == node.id,
@@ -1961,9 +2131,54 @@ class VcatOperationsService:
                     db.add(promoter)
                     db.flush()
             promoter_id = promoter.id
+            promoter_label = _promoter_display_label(promoter)
             db.commit()
 
-        _, items, is_complete = self._fetch_all_remote_accounts(actor, node_id=node_id)
+        _emit(
+            percent=15,
+            current_step="activate_promoter",
+            step_status="completed",
+            step_detail=f"已激活渠道推广器「{promoter_label}」",
+            message=f"已激活「{promoter_label}」，开始分页拉取业务账号...",
+        )
+        _emit(
+            percent=18,
+            current_step="import_accounts",
+            step_status="running",
+            step_detail="正在向执行节点请求账号列表第 1 页...",
+            message="正在从渠道推广器拉取业务账号列表...",
+        )
+
+        def _on_account_page(page: int, fetched_count: int, total_remote: int | None) -> None:
+            if total_remote and total_remote > 0:
+                ratio = min(1.0, fetched_count / total_remote)
+                pct = 18 + int(ratio * 18)
+                detail = f"已拉取第 {page} 页（{fetched_count}/{total_remote} 个账号）"
+            else:
+                pct = min(36, 18 + page * 4)
+                detail = f"已拉取第 {page} 页（累计 {fetched_count} 个账号）"
+            _emit(
+                percent=pct,
+                current_step="import_accounts",
+                step_status="running",
+                step_detail=detail,
+                message=f"正在拉取业务账号：{detail}",
+            )
+
+        _, items, is_complete = self._fetch_all_remote_accounts(
+            actor,
+            node_id=node_id,
+            on_page=_on_account_page,
+        )
+        _emit(
+            percent=38,
+            current_step="import_accounts",
+            step_status="running",
+            step_detail=f"共拉取 {len(items)} 个业务账号，正在写入本地数据库...",
+            message=f"正在导入 {len(items)} 个业务账号...",
+        )
+
+        stats_account_ids: set[str] = set()
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             node = db.get(ExecutorNode, node_id)
@@ -1988,8 +2203,8 @@ class VcatOperationsService:
                 )
             )
             uid_to_acc = {a.vendor_uid: (a.id, a.ip_id, a.platform) for a in imported_accs}
+            uid_to_name = {a.vendor_uid: a.nickname for a in imported_accs}
             today = business_today()
-            stats_imported = 0
             if import_stats:
                 for a in imported_accs:
                     if a.fans_total is not None:
@@ -2000,14 +2215,40 @@ class VcatOperationsService:
                             today=today,
                             total={"fans": a.fans_total},
                         )
-                        stats_imported += 1
+                        stats_account_ids.add(a.id)
             db.commit()
+
+        stats_imported = len(stats_account_ids)
+        acc_detail = f"已导入 {synced_accounts} 个业务账号"
+        if removed_accounts:
+            acc_detail += f"（标记移除 {removed_accounts} 个）"
+        _emit(
+            percent=45,
+            current_step="import_accounts",
+            step_status="completed",
+            step_detail=acc_detail,
+            message=acc_detail,
+            counts={
+                "accounts_imported": synced_accounts,
+                "accounts_removed": removed_accounts,
+                "posts_imported": 0,
+                "verify_imported": 0,
+                "stats_imported": stats_imported,
+            },
+        )
 
         warnings: list[str] = []
         posts_imported = 0
         verify_imported = 0
 
         if import_posts:
+            _emit(
+                percent=48,
+                current_step="import_posts",
+                step_status="running",
+                step_detail="正在读取渠道推广器历史作品缓存...",
+                message="正在导入历史作品快照...",
+            )
             try:
                 all_posts: list[dict[str, Any]] = []
                 p_page = 1
@@ -2030,6 +2271,19 @@ class VcatOperationsService:
                         break
                     all_posts.extend(p_batch)
                     total_posts = p_res.payload.get("total")
+                    if total_posts is not None and int(total_posts) > 0:
+                        post_pct = 48 + int(min(1.0, len(all_posts) / int(total_posts)) * 16)
+                        post_page_detail = f"已读取作品第 {p_page} 页（{len(all_posts)}/{int(total_posts)} 条）"
+                    else:
+                        post_pct = min(64, 48 + p_page * 3)
+                        post_page_detail = f"已读取作品第 {p_page} 页（累计 {len(all_posts)} 条）"
+                    _emit(
+                        percent=post_pct,
+                        current_step="import_posts",
+                        step_status="running",
+                        step_detail=post_page_detail,
+                        message=f"正在导入历史作品快照：{post_page_detail}",
+                    )
                     if len(p_batch) < 100 or (total_posts is not None and len(all_posts) >= int(total_posts)):
                         break
                     p_page += 1
@@ -2056,8 +2310,38 @@ class VcatOperationsService:
                         db.commit()
             except Exception as exc:
                 warnings.append(f"历史作品缓存导入异常：{exc}")
+            _emit(
+                percent=70,
+                current_step="import_posts",
+                step_status="completed",
+                step_detail=f"已导入作品快照 {posts_imported} 条" if not warnings else f"导入作品 {posts_imported} 条（有提示）",
+                message=f"历史作品快照导入完成（{posts_imported} 条）",
+                counts={
+                    "accounts_imported": synced_accounts,
+                    "accounts_removed": removed_accounts,
+                    "posts_imported": posts_imported,
+                    "verify_imported": verify_imported,
+                    "stats_imported": stats_imported,
+                },
+                warnings_snapshot=warnings,
+            )
+        else:
+            _emit(
+                percent=70,
+                current_step="import_posts",
+                step_status="skipped",
+                step_detail="未勾选导入作品快照，已跳过",
+                message="已跳过历史作品快照导入",
+            )
 
         if import_verify:
+            _emit(
+                percent=72,
+                current_step="import_verify",
+                step_status="running",
+                step_detail="正在读取视频号最近诊断结果...",
+                message="正在导入视频号诊断摘要...",
+            )
             try:
                 _, v_res = self._execute_mcp(
                     actor=actor,
@@ -2090,43 +2374,119 @@ class VcatOperationsService:
                     warnings.append(f"视频号诊断结果导入未完成：{v_res.error_message or '读取失败'}")
             except Exception as exc:
                 warnings.append(f"视频号诊断结果导入异常：{exc}")
+            _emit(
+                percent=82,
+                current_step="import_verify",
+                step_status="completed",
+                step_detail=f"已更新视频号诊断摘要 {verify_imported} 条",
+                message=f"视频号诊断摘要处理完成（{verify_imported} 条）",
+                counts={
+                    "accounts_imported": synced_accounts,
+                    "accounts_removed": removed_accounts,
+                    "posts_imported": posts_imported,
+                    "verify_imported": verify_imported,
+                    "stats_imported": stats_imported,
+                },
+                warnings_snapshot=warnings,
+            )
+        else:
+            _emit(
+                percent=82,
+                current_step="import_verify",
+                step_status="skipped",
+                step_detail="未勾选导入视频号诊断，已跳过",
+                message="已跳过视频号诊断摘要导入",
+            )
 
-        if import_stats and 0 < len(imported_accs) <= 20:
-            for acc_row_id, acc_ip_id, _ in imported_accs:
-                v_uid = next((k for k, v in uid_to_acc.items() if v[0] == acc_row_id), None)
-                if not v_uid:
-                    continue
-                try:
-                    _, s_res = self._execute_mcp(
-                        actor=actor,
-                        node_id=node_id,
-                        account_id=None,
-                        action_type="import_account_stats",
-                        tool_name="vcat_get_account_stats",
-                        arguments={"uid": v_uid},
-                        requires_rate_limit=False,
+        if import_stats:
+            total_stat_targets = len(uid_to_acc)
+            if 0 < total_stat_targets <= 20:
+                _emit(
+                    percent=84,
+                    current_step="import_stats",
+                    step_status="running",
+                    step_detail=f"准备逐账号拉取 {total_stat_targets} 个账号的粉丝与趋势统计...",
+                    message=f"正在导入账号统计快照（0/{total_stat_targets}）...",
+                )
+                stat_failures = 0
+                for idx, (v_uid, (acc_row_id, acc_ip_id, _)) in enumerate(uid_to_acc.items(), start=1):
+                    acc_name = uid_to_name.get(v_uid) or v_uid
+                    step_pct = 84 + int((idx / total_stat_targets) * 14)
+                    _emit(
+                        percent=min(98, step_pct),
+                        current_step="import_stats",
+                        step_status="running",
+                        step_detail=f"正在导入账号统计 {idx}/{total_stat_targets}（{acc_name}）",
+                        message=f"正在导入账号统计 {idx}/{total_stat_targets}（{acc_name}）",
                     )
-                    if s_res.ok and isinstance(s_res.payload, dict):
-                        with self.Session() as db:
-                            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-                            self._upsert_account_stats_snapshot(
-                                db,
-                                account_id=acc_row_id,
-                                ip_id=acc_ip_id,
-                                today=business_today(),
-                                total=s_res.payload.get("total") or {},
-                                daily=s_res.payload.get("daily") or [],
-                            )
-                            db.commit()
-                            stats_imported += 1
-                except Exception:
-                    continue
+                    try:
+                        _, s_res = self._execute_mcp(
+                            actor=actor,
+                            node_id=node_id,
+                            account_id=None,
+                            action_type="import_account_stats",
+                            tool_name="vcat_get_account_stats",
+                            arguments={"uid": v_uid},
+                            requires_rate_limit=False,
+                        )
+                        if s_res.ok and isinstance(s_res.payload, dict):
+                            with self.Session() as db:
+                                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                                self._upsert_account_stats_snapshot(
+                                    db,
+                                    account_id=acc_row_id,
+                                    ip_id=acc_ip_id,
+                                    today=business_today(),
+                                    total=s_res.payload.get("total") or {},
+                                    daily=s_res.payload.get("daily") or [],
+                                )
+                                db.commit()
+                                stats_account_ids.add(acc_row_id)
+                        else:
+                            stat_failures += 1
+                    except Exception:
+                        stat_failures += 1
+                        continue
+                stats_imported = len(stats_account_ids)
+                if stat_failures:
+                    warnings.append(f"有 {stat_failures} 个账号的详细统计快照拉取未成功，可稍后在数据页刷新")
+                stats_detail = f"已写入 {stats_imported} 个账号的统计快照"
+            elif total_stat_targets > 20:
+                stats_detail = f"账号数较多（{total_stat_targets} 个），已使用列表粉丝快照（{stats_imported} 个），跳过逐账号趋势查询"
+            else:
+                stats_detail = "暂无可导入统计的业务账号"
 
+            _emit(
+                percent=98,
+                current_step="import_stats",
+                step_status="completed",
+                step_detail=stats_detail,
+                message=stats_detail,
+                counts={
+                    "accounts_imported": synced_accounts,
+                    "accounts_removed": removed_accounts,
+                    "posts_imported": posts_imported,
+                    "verify_imported": verify_imported,
+                    "stats_imported": stats_imported,
+                },
+                warnings_snapshot=warnings,
+            )
+        else:
+            _emit(
+                percent=98,
+                current_step="import_stats",
+                step_status="skipped",
+                step_detail="未勾选导入账号统计，已跳过",
+                message="已跳过账号统计快照导入",
+            )
+
+        relay_bus = getattr(self.app.state, "relay_bus", None)
         with self.Session() as db:
             pa = db.get(PromoterAccount, promoter_id)
             node = db.get(ExecutorNode, pa.node_id) if pa else None
             cnt = db.query(PlatformAccount).filter(PlatformAccount.promoter_account_id == promoter_id, PlatformAccount.active.is_(True)).count()
-            promoter_view = _promoter_dict(pa, node, account_count=cnt)
+            active_poll = bool(relay_bus and node and relay_bus.is_long_polling(node.id))
+            promoter_view = _promoter_dict(pa, node, account_count=cnt, active_poll=active_poll)
 
         return {
             "promoter_account": promoter_view,
@@ -2139,6 +2499,205 @@ class VcatOperationsService:
                 "warnings": warnings,
             },
         }
+
+    def _prune_activate_jobs_locked(self) -> None:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
+        expired_ids: list[str] = []
+        finished_items: list[tuple[str, str]] = []
+        for jid, job in self._activate_jobs.items():
+            if job.get("status") == "running":
+                continue
+            finished_at = job.get("finished_at") or job.get("updated_at")
+            dt = _parse_iso(finished_at)
+            if dt and dt < cutoff:
+                expired_ids.append(jid)
+            else:
+                finished_items.append((jid, str(finished_at or "")))
+        for jid in expired_ids:
+            self._activate_jobs.pop(jid, None)
+        if len(self._activate_jobs) > 100 and finished_items:
+            finished_items.sort(key=lambda pair: pair[1])
+            to_drop = len(self._activate_jobs) - 100
+            for jid, _ in finished_items[:to_drop]:
+                self._activate_jobs.pop(jid, None)
+
+    def start_activate_promoter_job(
+        self,
+        actor: User,
+        *,
+        node_id: str,
+        remark: str = "",
+        masked_mobile: str | None = None,
+        owner_scope: str | None = None,
+        manual_name: str = "",
+        import_posts: bool = True,
+        import_verify: bool = True,
+        import_stats: bool = True,
+    ) -> dict[str, Any]:
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            node, _, _, _, _ = self._validate_activate_inputs(
+                db,
+                actor,
+                node_id=node_id,
+                remark=remark,
+                masked_mobile=masked_mobile,
+                owner_scope=owner_scope,
+                manual_name=manual_name,
+            )
+            node_name = node.name
+            actor_id = actor.id
+            db.commit()
+
+        job_id = uid()
+        created_at = now()
+        job_data: dict[str, Any] = {
+            "job_id": job_id,
+            "actor_id": actor_id,
+            "node_id": node_id,
+            "node_name": node_name,
+            "status": "running",
+            "percent": 5,
+            "current_step": "activate_promoter",
+            "message": "正在启动渠道推广器激活与导入...",
+            "steps": self._default_activate_steps(
+                import_posts=import_posts,
+                import_verify=import_verify,
+                import_stats=import_stats,
+            ),
+            "counts": {
+                "accounts_imported": 0,
+                "accounts_removed": 0,
+                "posts_imported": 0,
+                "verify_imported": 0,
+                "stats_imported": 0,
+            },
+            "warnings": [],
+            "result": None,
+            "error": None,
+            "started_at": created_at,
+            "updated_at": created_at,
+            "finished_at": None,
+        }
+        with self._activate_jobs_lock:
+            self._prune_activate_jobs_locked()
+            self._activate_jobs[job_id] = job_data
+            initial_snapshot = copy.deepcopy(job_data)
+
+        def _on_progress(event: dict[str, Any]) -> None:
+            with self._activate_jobs_lock:
+                job = self._activate_jobs.get(job_id)
+                if not job or job["status"] != "running":
+                    return
+                if "percent" in event:
+                    job["percent"] = max(int(job.get("percent") or 0), int(event["percent"]))
+                step_key = event.get("current_step")
+                if step_key:
+                    job["current_step"] = step_key
+                    for step in job["steps"]:
+                        if step["key"] == step_key:
+                            if event.get("step_status"):
+                                step["status"] = str(event["step_status"])
+                            if event.get("step_detail"):
+                                step["detail"] = str(event["step_detail"])
+                            break
+                if event.get("message"):
+                    job["message"] = str(event["message"])
+                if isinstance(event.get("counts"), dict):
+                    job["counts"].update(event["counts"])
+                if isinstance(event.get("warnings"), list):
+                    job["warnings"] = list(event["warnings"])
+                job["updated_at"] = now()
+
+        def _worker() -> None:
+            try:
+                with self.Session() as db:
+                    thread_actor = db.get(User, actor_id)
+                if thread_actor is None:
+                    raise HTTPException(401, "当前操作用户不存在，请重新登录")
+                res = self.activate_promoter_account(
+                    thread_actor,
+                    node_id=node_id,
+                    remark=remark,
+                    masked_mobile=masked_mobile,
+                    owner_scope=owner_scope,
+                    manual_name=manual_name,
+                    import_posts=import_posts,
+                    import_verify=import_verify,
+                    import_stats=import_stats,
+                    progress_cb=_on_progress,
+                )
+                imp = res.get("import_summary") or {}
+                label = (res.get("promoter_account") or {}).get("display_label") or node_name
+                finished_at = now()
+                with self._activate_jobs_lock:
+                    job = self._activate_jobs.get(job_id)
+                    if job is not None:
+                        job["status"] = "completed"
+                        job["percent"] = 100
+                        job["message"] = (
+                            f"已激活渠道推广器「{label}」，共导入 {imp.get('accounts_imported', 0)} 个业务账号"
+                        )
+                        job["counts"] = {
+                            "accounts_imported": int(imp.get("accounts_imported") or 0),
+                            "accounts_removed": int(imp.get("accounts_removed") or 0),
+                            "posts_imported": int(imp.get("posts_imported") or 0),
+                            "verify_imported": int(imp.get("verify_imported") or 0),
+                            "stats_imported": int(imp.get("stats_imported") or 0),
+                        }
+                        job["warnings"] = list(imp.get("warnings") or [])
+                        job["result"] = res
+                        job["error"] = None
+                        job["updated_at"] = finished_at
+                        job["finished_at"] = finished_at
+            except HTTPException as exc:
+                err_msg = str(exc.detail or "激活与导入失败")
+                finished_at = now()
+                with self._activate_jobs_lock:
+                    job = self._activate_jobs.get(job_id)
+                    if job is not None:
+                        cur_key = job.get("current_step")
+                        for step in job["steps"]:
+                            if step["key"] == cur_key or step["status"] == "running":
+                                step["status"] = "failed"
+                                step["detail"] = err_msg
+                        job["status"] = "failed"
+                        job["error"] = err_msg
+                        job["message"] = f"导入失败：{err_msg}"
+                        job["updated_at"] = finished_at
+                        job["finished_at"] = finished_at
+            except Exception as exc:
+                err_msg = str(exc) or "激活与导入发生未知错误"
+                finished_at = now()
+                with self._activate_jobs_lock:
+                    job = self._activate_jobs.get(job_id)
+                    if job is not None:
+                        cur_key = job.get("current_step")
+                        for step in job["steps"]:
+                            if step["key"] == cur_key or step["status"] == "running":
+                                step["status"] = "failed"
+                                step["detail"] = err_msg
+                        job["status"] = "failed"
+                        job["error"] = err_msg
+                        job["message"] = f"导入失败：{err_msg}"
+                        job["updated_at"] = finished_at
+                        job["finished_at"] = finished_at
+
+        threading.Thread(
+            target=_worker,
+            name=f"activate-promoter-{job_id[:8]}",
+            daemon=True,
+        ).start()
+        return initial_snapshot
+
+    def get_activate_promoter_job(self, actor: User, job_id: str) -> dict[str, Any]:
+        with self._activate_jobs_lock:
+            job = self._activate_jobs.get(job_id)
+            if not job:
+                raise HTTPException(404, "导入进度任务不存在或已过期")
+            if actor.role != "admin" and job.get("actor_id") != actor.id:
+                raise HTTPException(403, "无权查看其他用户的导入进度任务")
+            return copy.deepcopy(job)
 
     def update_promoter_account(
         self,
@@ -2182,10 +2741,170 @@ class VcatOperationsService:
                 if status not in ("active", "disabled"):
                     raise HTTPException(422, "状态仅支持 active 或 disabled")
                 pa.status = status
+                pa.deactivated_at = now() if status == "disabled" else None
             pa.updated_at = now()
             cnt = db.query(PlatformAccount).filter(PlatformAccount.promoter_account_id == pa.id, PlatformAccount.active.is_(True)).count()
             db.commit()
             return _promoter_dict(pa, node, account_count=cnt)
+
+    def offline_promoter_account(self, actor: User, promoter_account_id: str) -> dict[str, Any]:
+        """Reverse operation of promoter activation: mark promoter disabled without deleting business accounts."""
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            pa = db.get(PromoterAccount, promoter_account_id)
+            if not pa:
+                raise HTTPException(404, "渠道推广器账号不存在")
+            node = db.get(ExecutorNode, pa.node_id)
+            if not self._can_manage_promoter(db, actor, pa):
+                raise HTTPException(403, "仅管理员或账号所有者可下线该渠道推广器账号")
+
+            ts = now()
+            pa.status = "disabled"
+            pa.deactivated_at = pa.deactivated_at or ts
+            pa.updated_at = ts
+
+            accs = list(
+                db.scalars(
+                    select(PlatformAccount).where(
+                        PlatformAccount.promoter_account_id == pa.id,
+                        PlatformAccount.active.is_(True),
+                    )
+                )
+            )
+            acc_ids = [a.id for a in accs]
+            paused_attempts = 0
+            expired_challenges = 0
+            if acc_ids:
+                target_ids = [t.id for t in db.scalars(select(PublishTarget).where(PublishTarget.account_id.in_(acc_ids)))]
+                if target_ids:
+                    for att in db.scalars(
+                        select(PublishAttempt).where(
+                            PublishAttempt.target_id.in_(target_ids),
+                            PublishAttempt.state == "QUEUED",
+                        )
+                    ):
+                        att.state = "WAITING_CLIENT_ONLINE"
+                        att.error_class = "PROMOTER_OFFLINE"
+                        att.error_message = "所属渠道推广器已下线失效，请重新激活或转移业务账号"
+                        att.updated_at = ts
+                        t = db.get(PublishTarget, att.target_id)
+                        if t:
+                            t.status = "WAITING_CLIENT_ONLINE"
+                        paused_attempts += 1
+                for ch in db.scalars(
+                    select(AuthChallenge).where(
+                        AuthChallenge.account_id.in_(acc_ids),
+                        AuthChallenge.status.in_(("WAITING_SCAN", "WAITING_AUTH", "WAITING_CLIENT_ONLINE")),
+                    )
+                ):
+                    ch.status = "EXPIRED"
+                    ch.updated_at = ts
+                    expired_challenges += 1
+
+            self._log_action(
+                db,
+                actor_id=actor.id,
+                node_id=pa.node_id,
+                account_id=None,
+                action_type="offline_promoter_account",
+                tool_name="local_promoter_offline",
+                arguments={
+                    "promoter_account_id": pa.id,
+                    "affected_accounts": len(accs),
+                    "paused_attempts": paused_attempts,
+                    "expired_challenges": expired_challenges,
+                },
+                res=VcatActionResult(action_id=uid(), ok=True, status="SUCCEEDED", payload={"status": "disabled"}),
+                duration_ms=0,
+            )
+            db.commit()
+            return {
+                "promoter_account": _promoter_dict(pa, node, account_count=len(accs)),
+                "affected_accounts": len(accs),
+                "paused_attempts": paused_attempts,
+                "expired_challenges": expired_challenges,
+            }
+
+    def delete_promoter_account(self, actor: User, promoter_account_id: str, *, confirm: bool = False) -> dict[str, Any]:
+        """Physically delete a PromoterAccount while preserving, unlinking, and disabling its PlatformAccounts."""
+        if not confirm:
+            raise HTTPException(422, "物理删除渠道推广器账号必须显式确认 confirm=true")
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            pa = db.get(PromoterAccount, promoter_account_id)
+            if not pa:
+                raise HTTPException(404, "渠道推广器账号不存在")
+            node = db.get(ExecutorNode, pa.node_id)
+            if not self._can_manage_promoter(db, actor, pa):
+                raise HTTPException(403, "仅管理员或账号所有者可物理删除该渠道推广器账号")
+
+            ts = now()
+            linked_accs = list(db.scalars(select(PlatformAccount).where(PlatformAccount.promoter_account_id == pa.id)))
+            disabled_acc_ids: list[str] = []
+            for acc in linked_accs:
+                acc.promoter_account_id = None
+                if acc.active:
+                    acc.account_status = "disabled"
+                    acc.disabled_at = acc.disabled_at or ts
+                    disabled_acc_ids.append(acc.id)
+                acc.updated_at = ts
+
+            paused_attempts = 0
+            expired_challenges = 0
+            if disabled_acc_ids:
+                target_ids = [t.id for t in db.scalars(select(PublishTarget).where(PublishTarget.account_id.in_(disabled_acc_ids)))]
+                if target_ids:
+                    for att in db.scalars(
+                        select(PublishAttempt).where(
+                            PublishAttempt.target_id.in_(target_ids),
+                            PublishAttempt.state == "QUEUED",
+                        )
+                    ):
+                        att.state = "WAITING_CLIENT_ONLINE"
+                        att.error_class = "PROMOTER_DELETED"
+                        att.error_message = "原所属渠道推广器已物理删除，业务账号已自动标记为下线禁用"
+                        att.updated_at = ts
+                        t = db.get(PublishTarget, att.target_id)
+                        if t:
+                            t.status = "WAITING_CLIENT_ONLINE"
+                        paused_attempts += 1
+                for ch in db.scalars(
+                    select(AuthChallenge).where(
+                        AuthChallenge.account_id.in_(disabled_acc_ids),
+                        AuthChallenge.status.in_(("WAITING_SCAN", "WAITING_AUTH", "WAITING_CLIENT_ONLINE")),
+                    )
+                ):
+                    ch.status = "EXPIRED"
+                    ch.updated_at = ts
+                    expired_challenges += 1
+
+            label = _promoter_display_label(pa)
+            self._log_action(
+                db,
+                actor_id=actor.id,
+                node_id=pa.node_id,
+                account_id=None,
+                action_type="delete_promoter_account",
+                tool_name="local_promoter_delete",
+                arguments={
+                    "promoter_account_id": pa.id,
+                    "display_label": label,
+                    "unlinked_accounts": len(linked_accs),
+                    "disabled_accounts": len(disabled_acc_ids),
+                    "paused_attempts": paused_attempts,
+                    "expired_challenges": expired_challenges,
+                },
+                res=VcatActionResult(action_id=uid(), ok=True, status="SUCCEEDED", payload={"deleted": True}),
+                duration_ms=0,
+            )
+            db.delete(pa)
+            db.commit()
+            return {
+                "ok": True,
+                "deleted_promoter_id": promoter_account_id,
+                "unlinked_accounts": len(linked_accs),
+                "disabled_accounts": len(disabled_acc_ids),
+            }
 
     def sync_promoter_account(self, actor: User, promoter_account_id: str) -> dict[str, Any]:
         relay_bus = getattr(self.app.state, "relay_bus", None)
@@ -2460,6 +3179,7 @@ class VcatOperationsService:
             node = db.get(ExecutorNode, acc.node_id)
             promoter = db.get(PromoterAccount, acc.promoter_account_id) if acc.promoter_account_id else None
             acc.active = False
+            acc.account_status = "removed"
             acc.removed_at = now()
             acc.login_status = "已从渠道推广器移除"
             acc.ip_id = None
@@ -2467,6 +3187,308 @@ class VcatOperationsService:
             acc.updated_at = now()
             db.commit()
             return _account_dict(acc, node, promoter)
+
+    def _can_manage_account(
+        self,
+        actor: User,
+        acc: PlatformAccount,
+        node: ExecutorNode | None,
+        promoter: PromoterAccount | None,
+    ) -> bool:
+        if actor.role in ("admin", "leader"):
+            return True
+        if node and node.node_scope == "client_local" and node.owner_user_id == actor.id:
+            return True
+        if promoter and promoter.owner_scope == "personal" and promoter.owner_user_id == actor.id:
+            return True
+        if acc.bound_by == actor.id and (node is None or node.node_scope == "client_local"):
+            return True
+        return False
+
+    def transfer_account_promoter(
+        self,
+        actor: User,
+        account_id: str,
+        promoter_account_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Reassign or unlink a business account's PromoterAccount (loose binding)."""
+        relay_bus = getattr(self.app.state, "relay_bus", None)
+        target_pa_id = (promoter_account_id or "").strip() or None
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            acc = db.get(PlatformAccount, account_id)
+            if not acc or not acc.active:
+                raise HTTPException(404, "平台账号不存在")
+            node = db.get(ExecutorNode, acc.node_id)
+            cur_pa = db.get(PromoterAccount, acc.promoter_account_id) if acc.promoter_account_id else None
+            if not self._can_manage_account(actor, acc, node, cur_pa):
+                raise HTTPException(403, "仅管理员、团队长或个人节点所有者可转移业务账号归属")
+
+            new_pa: PromoterAccount | None = None
+            new_node: ExecutorNode | None = node
+            if target_pa_id is not None:
+                new_pa = db.get(PromoterAccount, target_pa_id)
+                if not new_pa:
+                    raise HTTPException(404, "目标渠道推广器账号不存在")
+                if new_pa.status != "active":
+                    raise HTTPException(409, "目标渠道推广器已下线失效，请先激活后再转移")
+                new_node = db.get(ExecutorNode, new_pa.node_id)
+                if not self._can_access_promoter(db, actor, new_pa):
+                    raise HTTPException(403, "无权将业务账号转移至该渠道推广器")
+                conflict = db.scalar(
+                    select(PlatformAccount).where(
+                        PlatformAccount.promoter_account_id == new_pa.id,
+                        PlatformAccount.vendor_uid == acc.vendor_uid,
+                        PlatformAccount.id != acc.id,
+                    )
+                )
+                if conflict:
+                    raise HTTPException(409, "目标渠道推广器下已存在相同 UID 的业务账号，无法重复绑定")
+                acc.promoter_account_id = new_pa.id
+                acc.node_id = new_pa.node_id
+            else:
+                acc.promoter_account_id = None
+
+            acc.updated_at = now()
+            self._log_action(
+                db,
+                actor_id=actor.id,
+                node_id=acc.node_id,
+                account_id=acc.id,
+                action_type="transfer_account_promoter",
+                tool_name="local_account_transfer_promoter",
+                arguments={"account_id": acc.id, "from_promoter_id": cur_pa.id if cur_pa else None, "to_promoter_id": target_pa_id},
+                res=VcatActionResult(action_id=uid(), ok=True, status="SUCCEEDED", payload={"transferred": True}),
+                duration_ms=0,
+            )
+            db.commit()
+            active_poll = bool(relay_bus and new_node and relay_bus.is_long_polling(new_node.id))
+            return _account_dict(acc, new_node, new_pa, active_poll=active_poll)
+
+    def set_account_offline(self, actor: User, account_id: str, *, offline: bool) -> dict[str, Any]:
+        """Disable (offline) or re-enable (online) a business account locally in acquisition-space."""
+        relay_bus = getattr(self.app.state, "relay_bus", None)
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            acc = db.get(PlatformAccount, account_id)
+            if not acc or not acc.active:
+                raise HTTPException(404, "平台账号不存在")
+            node = db.get(ExecutorNode, acc.node_id)
+            promoter = db.get(PromoterAccount, acc.promoter_account_id) if acc.promoter_account_id else None
+            if not self._can_manage_account(actor, acc, node, promoter):
+                raise HTTPException(403, "仅管理员、团队长或个人节点所有者可操作业务账号上下线")
+
+            ts = now()
+            paused_attempts = 0
+            if offline:
+                target_ids = [t.id for t in db.scalars(select(PublishTarget).where(PublishTarget.account_id == acc.id))]
+                if target_ids:
+                    active_attempts = list(db.scalars(select(PublishAttempt).where(PublishAttempt.target_id.in_(target_ids))))
+                    in_flight = [a for a in active_attempts if a.state in ("SUBMITTING", "ACCEPTED", "PUBLISHING", "REVIEWING", "RECONCILING")]
+                    if in_flight:
+                        raise HTTPException(409, f"账号仍有 {len(in_flight)} 条正在执行的发布任务，请先等待完成或取消")
+                    for a in active_attempts:
+                        if a.state == "QUEUED":
+                            a.state = "WAITING_CLIENT_ONLINE"
+                            a.error_class = "ACCOUNT_DISABLED"
+                            a.error_message = "业务账号已下线禁用，请先上线启用或改派账号"
+                            a.updated_at = ts
+                            t = db.get(PublishTarget, a.target_id)
+                            if t:
+                                t.status = "WAITING_CLIENT_ONLINE"
+                            paused_attempts += 1
+                acc.account_status = "disabled"
+                acc.disabled_at = acc.disabled_at or ts
+            else:
+                acc.account_status = "active"
+                acc.disabled_at = None
+            acc.updated_at = ts
+            self._log_action(
+                db,
+                actor_id=actor.id,
+                node_id=acc.node_id,
+                account_id=acc.id,
+                action_type="offline_account" if offline else "online_account",
+                tool_name="local_account_offline" if offline else "local_account_online",
+                arguments={"account_id": acc.id, "paused_attempts": paused_attempts},
+                res=VcatActionResult(action_id=uid(), ok=True, status="SUCCEEDED", payload={"account_status": acc.account_status}),
+                duration_ms=0,
+            )
+            db.commit()
+            active_poll = bool(relay_bus and node and relay_bus.is_long_polling(node.id))
+            return _account_dict(acc, node, promoter, active_poll=active_poll)
+
+    def soft_delete_account(
+        self,
+        actor: User,
+        account_id: str,
+        *,
+        confirm: bool = False,
+        cancel_pending: bool = False,
+    ) -> dict[str, Any]:
+        """Logical delete a business account locally while keeping publish history, posts, metrics & logs."""
+        if not confirm:
+            raise HTTPException(422, "逻辑删除业务账号必须显式确认 confirm=true")
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            acc = db.get(PlatformAccount, account_id)
+            if not acc or not acc.active:
+                raise HTTPException(404, "平台账号不存在或已删除")
+            node = db.get(ExecutorNode, acc.node_id)
+            promoter = db.get(PromoterAccount, acc.promoter_account_id) if acc.promoter_account_id else None
+            if not self._can_manage_account(actor, acc, node, promoter):
+                raise HTTPException(403, "仅管理员、团队长或个人节点所有者可逻辑删除业务账号")
+
+            ts = now()
+            target_ids = [t.id for t in db.scalars(select(PublishTarget).where(PublishTarget.account_id == acc.id))]
+            if target_ids:
+                active_attempts = list(db.scalars(select(PublishAttempt).where(PublishAttempt.target_id.in_(target_ids))))
+                in_flight = [a for a in active_attempts if a.state in ("SUBMITTING", "ACCEPTED", "PUBLISHING", "REVIEWING", "RECONCILING")]
+                if in_flight:
+                    raise HTTPException(409, f"账号仍有 {len(in_flight)} 条正在执行的发布任务，请先等待完成或取消")
+                pending = [a for a in active_attempts if a.state in ("QUEUED", "WAITING_CLIENT_ONLINE")]
+                if pending and not cancel_pending:
+                    raise HTTPException(409, f"账号仍有 {len(pending)} 条待发任务，请先取消或勾选「同时取消待发任务」")
+                for a in pending:
+                    a.state = "CANCELLED"
+                    a.error_class = "ACCOUNT_DELETED"
+                    a.error_message = "业务账号逻辑删除时联动取消待发任务"
+                    a.updated_at = ts
+                    t = db.get(PublishTarget, a.target_id)
+                    if t:
+                        t.status = "CANCELLED"
+
+            for ch in db.scalars(
+                select(AuthChallenge).where(
+                    AuthChallenge.account_id == acc.id,
+                    AuthChallenge.status.in_(("WAITING_SCAN", "WAITING_AUTH", "WAITING_CLIENT_ONLINE")),
+                )
+            ):
+                ch.status = "EXPIRED"
+                ch.updated_at = ts
+
+            acc.active = False
+            acc.account_status = "deleted"
+            acc.deleted_at = ts
+            acc.removed_at = acc.removed_at or ts
+            acc.ip_id = None
+            acc.team_id = None
+            acc.promoter_account_id = None
+            acc.updated_at = ts
+
+            self._log_action(
+                db,
+                actor_id=actor.id,
+                node_id=acc.node_id,
+                account_id=acc.id,
+                action_type="soft_delete_account",
+                tool_name="local_account_soft_delete",
+                arguments={"account_id": acc.id, "nickname": acc.nickname, "vendor_uid": acc.vendor_uid},
+                res=VcatActionResult(action_id=uid(), ok=True, status="SUCCEEDED", payload={"account_status": "deleted"}),
+                duration_ms=0,
+            )
+            db.commit()
+            return _account_dict(acc, node, None)
+
+    def hard_delete_account(
+        self,
+        actor: User,
+        account_id: str,
+        *,
+        confirm: bool = False,
+        confirm_nickname: str = "",
+    ) -> dict[str, Any]:
+        """Physical delete a business account and cascade test records (test-only gate, admin only)."""
+        if actor.role != "admin":
+            raise HTTPException(403, "仅管理员可执行物理删除")
+        if not confirm:
+            raise HTTPException(422, "物理删除业务账号必须显式确认 confirm=true")
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            if not self._hard_delete_enabled(db):
+                raise HTTPException(403, "物理删除仅在测试期间可用，请先由管理员在「系统设置 → 发布执行器」开启测试期物理删除开关")
+            acc = db.get(PlatformAccount, account_id)
+            if not acc:
+                raise HTTPException(404, "平台账号不存在")
+            if (confirm_nickname or "").strip() != acc.nickname.strip():
+                raise HTTPException(422, "确认昵称与账号昵称不一致，已阻止物理删除")
+
+            target_ids = [t.id for t in db.scalars(select(PublishTarget).where(PublishTarget.account_id == acc.id))]
+            attempts_deleted = 0
+            targets_deleted = 0
+            if target_ids:
+                attempts = list(db.scalars(select(PublishAttempt).where(PublishAttempt.target_id.in_(target_ids))))
+                in_flight = [a for a in attempts if a.state in ("SUBMITTING", "ACCEPTED", "PUBLISHING", "REVIEWING", "RECONCILING")]
+                if in_flight:
+                    raise HTTPException(409, f"账号仍有 {len(in_flight)} 条正在执行的发布任务，请先等待完成或取消")
+                for a in attempts:
+                    db.delete(a)
+                    attempts_deleted += 1
+                for t in db.scalars(select(PublishTarget).where(PublishTarget.account_id == acc.id)):
+                    db.delete(t)
+                    targets_deleted += 1
+
+            posts = list(db.scalars(select(PublishedPost).where(PublishedPost.account_id == acc.id)))
+            post_ids = [p.id for p in posts]
+            metrics_deleted = 0
+            for m in db.scalars(
+                select(MetricSnapshot).where(
+                    MetricSnapshot.subject_type == "account",
+                    MetricSnapshot.subject_id == acc.id,
+                )
+            ):
+                db.delete(m)
+                metrics_deleted += 1
+            if post_ids:
+                for m in db.scalars(
+                    select(MetricSnapshot).where(
+                        MetricSnapshot.subject_type == "post",
+                        MetricSnapshot.subject_id.in_(post_ids),
+                    )
+                ):
+                    db.delete(m)
+                    metrics_deleted += 1
+            posts_deleted = 0
+            for p in posts:
+                db.delete(p)
+                posts_deleted += 1
+
+            challenges_deleted = 0
+            for ch in db.scalars(select(AuthChallenge).where(AuthChallenge.account_id == acc.id)):
+                db.delete(ch)
+                challenges_deleted += 1
+
+            for log_row in db.scalars(select(VcatActionLog).where(VcatActionLog.account_id == acc.id)):
+                log_row.account_id = None
+
+            self._log_action(
+                db,
+                actor_id=actor.id,
+                node_id=acc.node_id,
+                account_id=None,
+                action_type="hard_delete_account",
+                tool_name="local_account_hard_delete",
+                arguments={
+                    "deleted_account_id": acc.id,
+                    "nickname": acc.nickname,
+                    "vendor_uid": acc.vendor_uid,
+                },
+                res=VcatActionResult(action_id=uid(), ok=True, status="SUCCEEDED", payload={"hard_deleted": True}),
+                duration_ms=0,
+            )
+            db.delete(acc)
+            db.commit()
+            return {
+                "ok": True,
+                "deleted_account_id": account_id,
+                "cleaned": {
+                    "targets": targets_deleted,
+                    "attempts": attempts_deleted,
+                    "posts": posts_deleted,
+                    "metrics": metrics_deleted,
+                    "challenges": challenges_deleted,
+                },
+            }
 
     # ---------- Auth Challenges & Verification ----------
 
@@ -2881,6 +3903,18 @@ class VcatOperationsService:
                 assets.setdefault(p["type"], row)
         return assets
 
+    def _ensure_account_usable_for_publish(self, db, acc: PlatformAccount) -> None:
+        if not acc.active:
+            if (acc.account_status or "") == "deleted" or acc.deleted_at:
+                raise HTTPException(409, "目标业务账号已逻辑删除，不可执行发布")
+            raise HTTPException(409, "目标平台账号已从渠道推广器移除")
+        if (acc.account_status or "active") == "disabled":
+            raise HTTPException(409, "目标业务账号已下线禁用，请先上线启用或改派账号")
+        if acc.promoter_account_id:
+            pa_row = db.get(PromoterAccount, acc.promoter_account_id)
+            if pa_row and pa_row.status != "active":
+                raise HTTPException(409, "目标业务账号所属渠道推广器已下线失效，请先重新激活或转移归属")
+
     def dispatch_schedule(
         self,
         actor: User,
@@ -2941,6 +3975,7 @@ class VcatOperationsService:
         node = db.get(ExecutorNode, acc.node_id)
         if not self._can_access_account(db, actor, acc, node, write=True):
             raise HTTPException(403, "没有此平台账号的操作权限")
+        self._ensure_account_usable_for_publish(db, acc)
         if acc.ip_id and sched.ip_id and acc.ip_id != sched.ip_id:
             raise HTTPException(403, "平台账号与排期所属 IP 不一致")
         if PLATFORM_CODE_MAP.get(sp.get("platform")) != acc.platform:
@@ -3581,8 +4616,7 @@ class VcatOperationsService:
             if not self._can_access_account(db, actor, acc, node):
                 raise HTTPException(403, "没有此账号的操作权限")
             self._require_live_publish_schedule(db, target)
-            if not acc.active:
-                raise HTTPException(409, "目标平台账号已从渠道推广器移除")
+            self._ensure_account_usable_for_publish(db, acc)
             if src.state not in ("REJECTED", "RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE", "MISSED", "CANCELLED"):
                 raise HTTPException(409, f"当前状态 {src.state} 不允许再次发布（结果未知请先核对状态）")
 
@@ -3860,8 +4894,7 @@ class VcatOperationsService:
             if not self._can_access_account(db, actor, acc, node):
                 raise HTTPException(403, "没有此账号的操作权限")
             self._require_live_publish_schedule(db, target)
-            if not acc.active:
-                raise HTTPException(409, "目标平台账号已从渠道推广器移除")
+            self._ensure_account_usable_for_publish(db, acc)
             if target.platform == "GongZhongHao":
                 raise HTTPException(422, "公众号不支持经渠道推广器转正式群发，请在微信公众平台后台群发后登记公开链接")
             if src.state != "DRAFT_PUSHED" or not src.vendor_draft_id:

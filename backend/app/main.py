@@ -447,7 +447,7 @@ def create_app(data_dir=None):
             'collection': {'base_url', 'api_key', 'daily_budget', 'enabled'},
             'transcription': {'base_url', 'model', 'api_key'},
             'wechat': {'app_id', 'app_secret', 'webhook'},
-            'executor': {'mode', 'base_url', 'token', 'catchup_minutes', 'preflight_minutes', 'allow_client_local', 'allow_interaction_write', 'default_node_id', 'agent_download_urls'},
+            'executor': {'mode', 'base_url', 'token', 'catchup_minutes', 'preflight_minutes', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'default_node_id', 'agent_download_urls'},
             'rules': {'overlap_min', 'overlap_max'},
             'discovery': set(DEFAULT_RULES) - {'version'},
         }
@@ -484,13 +484,13 @@ def create_app(data_dir=None):
                         prev_urls.update(cleaned_urls)
                         merged['agent_download_urls'] = {k: v for k, v in prev_urls.items() if v}
                     continue
-                if key in ('enabled', 'allow_client_local', 'allow_interaction_write') and not isinstance(val, bool):
+                if key in ('enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete') and not isinstance(val, bool):
                     raise HTTPException(422, '启用开关必须是布尔值')
                 if key == 'daily_budget' and (not isinstance(val, (int, float)) or isinstance(val, bool) or not 1 <= val <= 100000):
                     raise HTTPException(422, '每日调用预算须为1至100000')
                 if key in ('catchup_minutes', 'preflight_minutes') and (not isinstance(val, int) or isinstance(val, bool) or not 1 <= val <= 1440):
                     raise HTTPException(422, '时间窗口须为1至1440分钟')
-                if key not in ('enabled', 'allow_client_local', 'allow_interaction_write', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
+                if key not in ('enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
                     raise HTTPException(422, '配置字段必须为文本且不超过10000字符')
                 if key in ('api_key', 'app_secret', 'token', 'webhook'):
                     if val is None:
