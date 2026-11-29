@@ -28,6 +28,9 @@ test('选题库提交有界采集、展示视频作者和研究评论、管理�
   expect(submitted.ip_id).toBe(ip.id); expect(submitted.pages).toBeLessThanOrEqual(5);
   await expect(page.getByText('先问清楚服务范围',{exact:true})).toBeVisible();
   await expect(page.getByText('样例博主',{exact:true})).toBeVisible();
+  const sourceKeyword = page.getByRole('row').filter({hasText:'先问清楚服务范围'}).getByText('咨询服务',{exact:true});
+  await expect(sourceKeyword).toHaveCSS('font-weight','700');
+  await expect(sourceKeyword).toHaveCSS('background-color','rgb(255, 240, 184)');
   await page.screenshot({path:'/tmp/acquisition-topics.png',fullPage:true});
   await page.getByRole('button',{name:'对标博主',exact:true}).click();
   await expect(page.getByText('样例博主',{exact:true})).toBeVisible();
