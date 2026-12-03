@@ -366,6 +366,7 @@ def test_worker_success_against_controlled_model(env):
     ('read_timeout', '等待模型响应超时'),
     ('connect_error', '无法连接模型服务'),
     ('invalid_envelope', '模型响应缺少可用正文'),
+    ('tool_call_only', '模型返回了工具调用'),
 ])
 def test_worker_reports_safe_model_failure(env, monkeypatch, failure, message):
     import httpx
@@ -393,6 +394,14 @@ def test_worker_reports_safe_model_failure(env, monkeypatch, failure, message):
             }
             if failure in errors:
                 raise errors[failure]('upstream-private-detail')
+            if failure == 'tool_call_only':
+                return httpx.Response(200, json={'choices': [{
+                    'finish_reason': 'tool_calls',
+                    'message': {
+                        'content': None, 'reasoning_content': 'upstream-private-detail',
+                        'tool_calls': [{'type': 'function', 'function': {'name': 'write', 'arguments': '{}'}}],
+                    },
+                }]}, request=httpx.Request('POST', url))
             return httpx.Response(200, json={'error': {'message': 'upstream-private-detail'}},
                                   request=httpx.Request('POST', url))
 
@@ -409,6 +418,7 @@ def test_worker_reports_safe_model_failure(env, monkeypatch, failure, message):
     assert result['status'] == 'failed'
     assert message in result['error']
     assert 'upstream-private-detail' not in result['error']
+    assert not result.get('draft_id')
     assert len(calls) == 1
 
 
