@@ -7,7 +7,7 @@ test('一键生成关联知识的 IP Skill，再调用写手改编',async({page,
   const draft=await(await request.post('/api/drafts',{data:{ip_id:ip.id,title:'预算先怎么考虑',body:'先列出家庭预算，再核对保障缺口。',skill:'original-video-writer',fact_status:'none'}})).json();
   const material=await(await request.post('/api/records/materials',{data:{title:'未归属的预算选题',body:'先看家庭预算，再梳理已有保障。'}})).json();
   async function importKnowledge(name:string, body:string) {
-    const preview=await(await request.post('/api/knowledge/preview',{multipart:{category_id:'methods-service',files:{name,mimeType:'text/markdown',buffer:Buffer.from(body)}}})).json();
+    const preview=await(await request.post('/api/knowledge/preview',{multipart:{category_id:'product-medical-standard',files:{name,mimeType:'text/markdown',buffer:Buffer.from(body)}}})).json();
     const {items}=await(await request.post('/api/knowledge/confirm',{data:{batch_id:preview.id}})).json();
     return items[0];
   }

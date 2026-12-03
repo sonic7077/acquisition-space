@@ -45,7 +45,7 @@ export default function Knowledge(c: Ctx) {
   const shown = rows.filter(
     (r) =>
       (status === "all" || r.status === status) &&
-      (selected === "all" || selected === "unclassified" && !r.category_id || selectedPath && (r.category_path === selectedPath || r.category_path?.startsWith(selectedPath+"/"))) &&
+      (selected === "all" || selectedPath && (r.category_path === selectedPath || r.category_path?.startsWith(selectedPath+"/"))) &&
       (r.title + r.path + (r.category_path||"")).includes(q),
   );
   const knowledgePage = usePagination(shown, JSON.stringify([selected, status, q]));
@@ -128,7 +128,7 @@ export default function Knowledge(c: Ctx) {
       </Card>
       <Card
         title="知识资产"
-        subtitle={`${selectedPath|| (selected==='unclassified'?'待归类历史资料':'全部目录')} · 当前筛选 ${shown.length} 条`}
+        subtitle={`${selectedPath || '全部资料'} · 当前筛选 ${shown.length} 条`}
         action={
           <div className="search-box">
             <Search size={16} />

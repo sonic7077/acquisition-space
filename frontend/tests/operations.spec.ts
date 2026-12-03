@@ -27,7 +27,7 @@ test("运营主菜单、双模式设置、账号授权iframe、扫脸QR、草稿
   // Seed team, IP, knowledge, approved draft, video asset & schedule via API
   const team = await (await request.post("/api/teams", { data: { name: "运营E2E团队" } })).json();
   const ip = await (await request.post("/api/ips", { data: { name: "运营E2E-IP", team_id: team.id } })).json();
-  const up = await request.post("/api/knowledge/preview", { multipart: { category_id: "methods-service", files: { name: "facts.md", mimeType: "text/markdown", buffer: Buffer.from("Transparent consulting facts.") } } });
+  const up = await request.post("/api/knowledge/preview", { multipart: { category_id: "product-medical-standard", files: { name: "facts.md", mimeType: "text/markdown", buffer: Buffer.from("Transparent consulting facts.") } } });
   expect(up.ok()).toBeTruthy();
   const batch = await up.json();
   const confirmResp = await request.post("/api/knowledge/confirm", { data: { batch_id: batch.id } });

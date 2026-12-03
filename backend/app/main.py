@@ -607,7 +607,8 @@ def create_app(data_dir=None):
             fingerprint = knowledge_fingerprint(item)
             row = existing.get(fingerprint)
             if row is None:
-                row = Record(kind='knowledge', owner_id=batch.owner_id, payload={k: v for k, v in item.items() if k != 'duplicate'})
+                payload = {k: v for k, v in item.items() if k != 'duplicate'}
+                row = Record(kind='knowledge', owner_id=batch.owner_id, payload={**payload, **destination})
                 db.add(row)
                 existing[fingerprint] = row
             confirmed.append(row)

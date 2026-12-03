@@ -59,7 +59,7 @@ def test_session_revoke_and_origin(env):
 
 
 def upload(client, ip_id, name='产品/服务.md', content=b'Our service includes weekly consulting.'):
-    return client.post('/api/knowledge/preview', data={'ip_id': ip_id, 'category_id': 'methods-service'}, files=[('files', (name, content, 'application/octet-stream'))])
+    return client.post('/api/knowledge/preview', data={'ip_id': ip_id, 'category_id': 'product-medical-standard'}, files=[('files', (name, content, 'application/octet-stream'))])
 
 
 def test_knowledge_preview_confirm_verify_and_context(env):
@@ -278,7 +278,7 @@ def test_admin_can_cite_team_knowledge_and_changes_revoke_approval(env):
     app, admin, users, ip, team = env
     second_team = admin.post('/api/teams', json={'name': '保险团队'}).json()
     second_ip = admin.post('/api/ips', json={'name': '保险IP', 'team_id': second_team['id']}).json()
-    batch = users['leader'].post('/api/knowledge/preview', data={'category_id':'needs-faq'},
+    batch = users['leader'].post('/api/knowledge/preview', data={'category_id':'product-medical-standard'},
                        files=[('files', ('报销说明.md', '医保外用药报销需查病种和条款'.encode()))])
     assert batch.status_code == 200, batch.text
     doc = users['leader'].post('/api/knowledge/confirm', json={'batch_id':batch.json()['id']}).json()['items'][0]
@@ -588,7 +588,7 @@ def test_metric_import_preview_has_no_side_effects(env):
 
 def test_directory_upload_reports_ignored_non_knowledge_files(env):
     app, admin, users, ip, team = env
-    r = admin.post('/api/knowledge/preview', data={'ip_id': ip['id'], 'category_id': 'methods-service'}, files=[
+    r = admin.post('/api/knowledge/preview', data={'ip_id': ip['id'], 'category_id': 'product-medical-standard'}, files=[
         ('files', ('我的知识库/产品/服务.md', '服务说明。'.encode(), 'text/markdown')),
         ('files', ('我的知识库/.DS_Store', b'metadata', 'application/octet-stream')),
         ('files', ('我的知识库/图片/封面.png', b'image', 'image/png')),

@@ -58,7 +58,7 @@ def _seed_approved_draft(client: TestClient, title: str = "直传测试稿件") 
     ip = client.post("/api/ips", json={"name": f"IP-{title}", "team_id": team["id"]}).json()
     prev = client.post(
         "/api/knowledge/preview",
-        data={"category_id": "methods-service"},
+        data={"category_id": "product-medical-standard"},
         files={"files": ("facts.md", b"Verified facts for media agent tests.", "text/markdown")},
     )
     assert prev.status_code == 200, prev.text

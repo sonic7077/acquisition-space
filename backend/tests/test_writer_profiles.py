@@ -191,7 +191,7 @@ def test_generate_enforces_writer_permissions_and_validates_before_saving(env):
 def test_draft_apis_preserve_explicit_bindings_for_the_legacy_compile_route(env):
     _, admin, ip, users = env
     member = users['member']
-    preview = member.post('/api/knowledge/preview', data={'category_id': 'needs-faq'},
+    preview = member.post('/api/knowledge/preview', data={'category_id': 'product-medical-standard'},
                           files={'files': ('核验资料.md', '用于编辑草稿时选择。'.encode())}).json()
     document = member.post('/api/knowledge/confirm', json={'batch_id': preview['id']}).json()['items'][0]
     assert admin.patch(f"/api/knowledge/{document['id']}", json={'status': 'verified'}).status_code == 200

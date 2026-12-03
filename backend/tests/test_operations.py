@@ -331,7 +331,7 @@ def _setup_workspace(tmp_path):
     assert member.post("/api/auth/login", json={"username": "member1", "password": "Member-123456!"}).status_code == 200
 
     # Create verified knowledge -> approved draft -> video & cover assets -> schedule
-    up = admin.post("/api/knowledge/preview", data={"category_id": "methods-service"}, files=[("files", ("doc.md", b"Our service offers transparent delivery.", "text/markdown"))])
+    up = admin.post("/api/knowledge/preview", data={"category_id": "product-medical-standard"}, files=[("files", ("doc.md", b"Our service offers transparent delivery.", "text/markdown"))])
     doc = admin.post("/api/knowledge/confirm", json={"batch_id": up.json()["id"]}).json()["items"][0]
     admin.patch(f"/api/knowledge/{doc['id']}", json={"status": "verified"})
     draft = admin.post(

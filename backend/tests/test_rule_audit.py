@@ -86,7 +86,7 @@ def test_failed_model_raw_output_is_private_to_submitter_and_admin(env):
 def test_knowledge_change_preserves_cancelled_and_unknown_schedule(env):
     from backend.app.db import Record
     app, admin, _, ip=env
-    batch=admin.post('/api/knowledge/preview',data={'ip_id':ip['id'],'category_id':'methods-service'},files={'files':('保险服务.md','保险咨询的范围经过核实。'.encode(),'text/markdown')}).json()
+    batch=admin.post('/api/knowledge/preview',data={'ip_id':ip['id'],'category_id':'product-medical-standard'},files={'files':('保险服务.md','保险咨询的范围经过核实。'.encode(),'text/markdown')}).json()
     doc=admin.post('/api/knowledge/confirm',json={'batch_id':batch['id']}).json()['items'][0]
     admin.patch('/api/knowledge/'+doc['id'],json={'status':'verified'})
     d=admin.post('/api/drafts',json={'ip_id':ip['id'],'title':'来源测试','body':'根据核实资料说明服务范围。','fact_status':'verified','source_ids':[doc['id']]}).json()
