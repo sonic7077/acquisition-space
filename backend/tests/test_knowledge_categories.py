@@ -14,7 +14,7 @@ def env(tmp_path):
     return app,c,ip,team,tmp_path
 
 
-def upload(c,ip=None,category='product-critical-illness',name='条款.md',content='重疾险相关说明，具体保障范围按条款核对。'.encode()):
+def upload(c,ip=None,category='product-critical-long-term',name='条款.md',content='重疾险相关说明，具体保障范围按条款核对。'.encode()):
     data={}
     if ip is not None:data['ip_id']=ip
     if category is not None:data['category_id']=category
@@ -23,17 +23,17 @@ def upload(c,ip=None,category='product-critical-illness',name='条款.md',conten
 
 def test_leaf_required_and_preview_confirm_destination(env):
     app,c,ip,team,path=env
-    for category in [None,'products','unknown']:
+    for category in [None,'products','product-critical-illness','product-medical','unknown']:
         assert upload(c,ip['id'],category).status_code==422
     tree=c.get('/api/knowledge/categories');assert tree.status_code==200
     roots=tree.json()['tree'];assert len(roots)==7
-    assert roots[2]['name']=='2-产品库' and any(x['name']=='重疾险' for x in roots[2]['children'])
+    assert roots[2]['name']=='产品库' and any(x['name']=='重疾险' for x in roots[2]['children'])
     r=upload(c);assert r.status_code==200,r.text
-    batch=r.json();assert batch['category_path']=='2-产品库/重疾险'
+    batch=r.json();assert batch['category_path']=='产品库/重疾险/长期/终身重疾险'
     assert batch.get('ip_id') is None
-    assert batch['items'][0]['category_id']=='product-critical-illness'
+    assert batch['items'][0]['category_id']=='product-critical-long-term'
     doc=c.post('/api/knowledge/confirm',json={'batch_id':batch['id'],'category_id':'products'}).json()['items'][0]
-    assert doc['path']=='条款.md' and doc['category_path']=='2-产品库/重疾险'
+    assert doc['path']=='条款.md' and doc['category_path']=='产品库/重疾险/长期/终身重疾险'
     assert doc['status']=='pending'
     assert doc['ip_id'] is None
     assert c.post('/api/knowledge/confirm',json={'batch_id':batch['id']}).json()['items'][0]['id']==doc['id']
@@ -51,10 +51,10 @@ def test_dedup_scoped_to_directory_and_zip_keeps_paths(env):
     assert again['items'][0]['duplicate'] is True
     reused=c.post('/api/knowledge/confirm',json={'batch_id':again['id']}).json()['items'][0]
     assert reused['id']==c.get('/api/knowledge').json()[0]['id']
-    other=upload(c,ip['id'],'product-savings',name='资料.zip',content=z.getvalue()).json()
+    other=upload(c,ip['id'],'product-life-increasing',name='资料.zip',content=z.getvalue()).json()
     assert not other['items'][0]['duplicate']
     d=c.post('/api/knowledge/confirm',json={'batch_id':other['id']}).json()['items'][0]
-    assert d['path']=='原库/条款.md' and d['category_path']=='2-产品库/储蓄险'
+    assert d['path']=='原库/条款.md' and d['category_path']=='产品库/终身寿险/增额终身寿险'
 
 
 def test_history_migration_and_metadata_move_preserve_verification(env):
@@ -68,7 +68,7 @@ def test_history_migration_and_metadata_move_preserve_verification(env):
         db.commit()
     app=create_app(path);c=TestClient(app);c.post('/api/auth/login',json={'username':'admin','password':'admin'})
     docs=c.get('/api/knowledge').json();a=next(d for d in docs if d['id']=='legacy');b=next(d for d in docs if d['id']=='unmapped')
-    assert a['category_id']=='product-savings' and b['category_id'] is None
+    assert a['category_id'] is None and b['category_id'] is None
     assert a['ip_id'] is None and b['ip_id'] is None
     assert a['hash']=='keep-hash' and a['status']=='verified'
     assert c.post('/api/knowledge/confirm',json={'batch_id':'old-batch'}).status_code==422
@@ -77,10 +77,10 @@ def test_history_migration_and_metadata_move_preserve_verification(env):
         assert db.get(Record,'old-batch').ip_id is None
         assert db.get(Record,'confirmed-batch').ip_id is None
     assert c.patch('/api/knowledge/legacy',json={'category_id':'products'}).status_code==422
-    r=c.patch('/api/knowledge/legacy',json={'category_id':'product-critical-illness'});assert r.status_code==200,r.text
+    r=c.patch('/api/knowledge/legacy',json={'category_id':'product-critical-long-term'});assert r.status_code==200,r.text
     assert r.json()['status']=='verified' and r.json()['hash']=='keep-hash' and len(r.json()['history'])==1
     ctx=c.post('/api/writing/context',json={'ip_id':ip['id'],'topic':'保障条款','skill':'original-video-writer'}).json()
-    assert next(s for s in ctx['sources'] if s['id']=='legacy')['category_path']=='2-产品库/重疾险'
+    assert next(s for s in ctx['sources'] if s['id']=='legacy')['category_path']=='产品库/重疾险/长期/终身重疾险'
 
 
 def test_category_move_and_upload_permissions(env):
@@ -89,11 +89,11 @@ def test_category_move_and_upload_permissions(env):
     c.post('/api/users',json={'username':'member','name':'队员','password':'Member-123456!','role':'member','team_id':team['id'],'ip_ids':[]})
     m=TestClient(app);m.post('/api/auth/login',json={'username':'member','password':'Member-123456!'})
     assert m.get('/api/knowledge/categories').status_code==200
-    assert m.patch('/api/knowledge/'+doc['id'],json={'category_id':'product-savings'}).status_code==403
-    assert upload(m,category='product-savings').status_code==200
-    assert upload(m,'missing','product-savings').status_code==200
+    assert m.patch('/api/knowledge/'+doc['id'],json={'category_id':'product-life-increasing'}).status_code==403
+    assert upload(m,category='product-life-increasing').status_code==200
+    assert upload(m,'missing','product-life-increasing').status_code==200
     assert m.get('/api/knowledge/'+doc['id']).status_code==403
-    private_batch=upload(c,category='product-savings').json()
+    private_batch=upload(c,category='product-life-increasing').json()
     assert m.post('/api/knowledge/confirm',json={'batch_id':private_batch['id']}).status_code==403
     member_batch=upload(m).json()
     assert c.post('/api/knowledge/confirm',json={'batch_id':member_batch['id']}).status_code==200
@@ -104,8 +104,8 @@ def test_legacy_shared_duplicates_keep_referenced_ids_without_creating_another(e
 
     app, admin, ip, team, data_dir = env
     other_ip = admin.post('/api/ips', json={'name': '旧业务IP', 'team_id': team['id']}).json()
-    content = '保留旧稿引用的重疾险资料'.encode()
-    payload = {'title': '重疾险资料', 'path': '条款.md', 'text': content.decode(),
+    content = '保留旧稿引用的长期重疾险资料'.encode()
+    payload = {'title': '长期重疾险资料', 'path': '条款.md', 'text': content.decode(),
                'hash': hashlib.sha256(content).hexdigest(), 'status': 'verified',
                'category_id': 'product-critical-illness', 'category_path': '2-产品库/重疾险'}
     with app.state.Session.begin() as db:
@@ -151,7 +151,36 @@ def test_ambiguous_legacy_paths_stay_unclassified_and_outside_leader_cannot_move
     other=c.post('/api/teams',json={'name':'其他团队'}).json()
     c.post('/api/users',json={'username':'outsider','name':'外团队','password':'Leader-123456!','role':'leader','team_id':other['id'],'ip_ids':[]})
     outsider=TestClient(app);outsider.post('/api/auth/login',json={'username':'outsider','password':'Leader-123456!'})
-    assert outsider.patch('/api/knowledge/'+doc['id'],json={'category_id':'product-savings'}).status_code==403
+    assert outsider.patch('/api/knowledge/'+doc['id'],json={'category_id':'product-life-increasing'}).status_code==403
     assert outsider.get('/api/knowledge').json()==[]
-    pending=upload(c,category='product-savings').json()
+    pending=upload(c,category='product-life-increasing').json()
     assert outsider.post('/api/knowledge/confirm',json={'batch_id':pending['id']}).status_code==403
+
+
+def test_product_catalog_and_migration_preserve_document_and_manual_move(env):
+    from backend.app.knowledge_categories import infer
+    app, client, _, _, data_dir = env
+    catalog = client.get('/api/knowledge/categories').json()
+    products = next(node for node in catalog['tree'] if node['id'] == 'products')
+    assert [node['name'] for node in products['children']] == [
+        '意外险', '医疗险', '重疾险', '定期寿险', '终身寿险', '年金险', '护理险', '财产险',
+    ]
+    assert sum(node['leaf'] for node in catalog['categories'] if node['path'].startswith('产品库/')) == 18
+    assert infer('原库/产品库/医疗险/税优医疗/防癌险/条款.md')['category_id'] == 'product-medical-tax'
+
+    title = '医疗险直付绿通续保常问问题'
+    with app.state.Session.begin() as db:
+        owner = db.scalar(select(User)).id
+        db.add(Record(id='old-faq', kind='knowledge', owner_id=owner, payload={
+            'title': title, 'path': f'{title}.md', 'text': '保留正文', 'hash': 'same', 'status': 'verified',
+            'category_id': 'needs-faq', 'category_path': '3-客户需求库/常问问题',
+        }))
+    restarted = TestClient(create_app(data_dir))
+    restarted.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'})
+    result = restarted.get('/api/knowledge/old-faq').json()
+    assert result['category_path'] == '产品库/医疗险/常规医疗险'
+    assert (result['id'], result['text'], result['hash'], result['status']) == ('old-faq', '保留正文', 'same', 'verified')
+    assert restarted.patch('/api/knowledge/old-faq', json={'category_id': 'needs-faq'}).is_success
+    restarted = TestClient(create_app(data_dir))
+    restarted.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'})
+    assert restarted.get('/api/knowledge/old-faq').json()['category_id'] == 'needs-faq'

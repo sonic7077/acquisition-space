@@ -94,7 +94,7 @@ def test_exported_skill_contains_selected_template_not_empty_placeholders(env):
 
 
 def upload_knowledge(client, title, text, *, verify=True, valid_until=None):
-    preview = client.post('/api/knowledge/preview', data={'category_id': 'product-medical'},
+    preview = client.post('/api/knowledge/preview', data={'category_id': 'product-medical-standard'},
                           files={'files': (title + '.md', text.encode(), 'text/markdown')})
     assert preview.status_code == 200, preview.text
     imported = client.post('/api/knowledge/confirm', json={'batch_id': preview.json()['id']})
