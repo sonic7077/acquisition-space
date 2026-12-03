@@ -61,6 +61,25 @@ const CONFIG: Record<
       ["preflight_minutes", "到期预检提前量（分钟）", "number"],
     ],
   },
+  media_storage: {
+    name: "媒体上传与存储",
+    desc: "可配置默认服务器模式或 Agent 直传模式（局域网优先、多节点热备与发布本地直传，零服务器大视频中转）。",
+    fields: [
+      ["upload_mode", "上传存储模式", "upload_mode"],
+      ["routing_policy", "视频/封面分流策略", "routing_policy"],
+      ["video_storage_mode", "视频目标存储", "storage_target"],
+      ["image_storage_mode", "图片/封面目标存储", "storage_target"],
+      ["agent_size_threshold_mb", "按大小分流阈值（MB，超阈值走 Agent）", "float"],
+      ["hot_standby_replicas", "多节点热备副本数（K，1–10）", "int"],
+      ["replication_mode", "热备同步策略", "replication_mode"],
+      ["min_success_replicas", "最小成功副本数（1–K）", "int"],
+      ["unreachable_upload_policy", "无可达 Agent 时兜底策略", "unreachable_policy"],
+      ["route_cache_ttl_minutes", "路由测速缓存有效期（分钟，5–1440）", "int"],
+      ["agent_max_file_mb", "Agent 单文件大小上限（MB，50–2048）", "int"],
+      ["agent_asset_retention_days", "终态资产本地保留天数（7–365）", "int"],
+      ["lan_min_speed_mbps", "局域网优先最低速度阈值（MB/s）", "float"],
+    ],
+  },
   discovery: {
     name: "作品推荐规则",
     desc: "透明的运营参考阈值；修改不调用外部平台，也不等于爆款或成交认定。",
@@ -128,6 +147,10 @@ export default function SettingsPage(c: Ctx) {
       const v = f.get(key) as string;
       if (type === "password") {
         if (v) data[key] = v;
+      } else if (type === "int") {
+        data[key] = Math.round(Number(v));
+      } else if (type === "float") {
+        data[key] = Number(v);
       } else data[key] = key === "overlap_max" ? Number(v) / 100 : type === "number" ? Number(v) : v;
     });
     if (["model","collection","feishu"].includes(tab)) data.enabled = f.get("enabled") === "on";
@@ -135,6 +158,11 @@ export default function SettingsPage(c: Ctx) {
       data.allow_client_local = f.get("allow_client_local") === "on";
       data.allow_interaction_write = f.get("allow_interaction_write") === "on";
       data.allow_account_hard_delete = f.get("allow_account_hard_delete") === "on";
+    }
+    if (tab === "media_storage") {
+      data.prefer_lan = f.get("prefer_lan") === "on";
+      data.prefer_local_replica_executor = f.get("prefer_local_replica_executor") === "on";
+      data.account_affinity = f.get("account_affinity") === "on";
     }
     const result = await c.run(async () => {
       const s = await api("/settings", {
@@ -185,12 +213,12 @@ export default function SettingsPage(c: Ctx) {
                       : "")
                   }
                 >
-                  {type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "executor_mode" ? <select name={key} defaultValue={settings[tab]?.mode||'manual'}><option value="manual">仅手工登记（不调外部执行器）</option><option value="server_direct">本地直连兜底 · 同机直连渠道推广器 (server_direct)</option><option value="server_relay">服务器联通 · 托管桌面执行机 (server_relay)</option><option value="client_local">Web前端 + 本机渠道推广器模式 (client_local)</option><option value="hybrid">混合模式（按账号绑定节点自动路由）</option></select> : type === "default_node" ? <select name={key} defaultValue={settings[tab]?.default_node_id || ""}><option value="">自动选择（按在线节点与模式路由）</option>{(nodesInfo?.nodes || []).filter((n: Row) => n.status !== "revoked").map((n: Row) => <option key={n.id} value={n.id}>{n.name} ({n.node_scope})</option>)}</select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
+                  {type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "executor_mode" ? <select name={key} defaultValue={settings[tab]?.mode||'manual'}><option value="manual">仅手工登记（不调外部执行器）</option><option value="server_direct">本地直连兜底 · 同机直连渠道推广器 (server_direct)</option><option value="server_relay">服务器联通 · 托管桌面执行机 (server_relay)</option><option value="client_local">Web前端 + 本机渠道推广器模式 (client_local)</option><option value="hybrid">混合模式（按账号绑定节点自动路由）</option></select> : type === "default_node" ? <select name={key} defaultValue={settings[tab]?.default_node_id || ""}><option value="">自动选择（按在线节点与模式路由）</option>{(nodesInfo?.nodes || []).filter((n: Row) => n.status !== "revoked").map((n: Row) => <option key={n.id} value={n.id}>{n.name} ({n.node_scope})</option>)}</select> : type === "upload_mode" ? <select name={key} defaultValue={settings[tab]?.upload_mode || "server"}><option value="server">默认模式 · 上传到服务器 (server)</option><option value="agent">Agent 模式 · 直传最快/局域网 Agent 并多节点热备 (agent)</option></select> : type === "routing_policy" ? <select name={key} defaultValue={settings[tab]?.routing_policy || "by_type"}><option value="by_type">按媒体类型分流（推荐：视频→Agent，封面→服务器）</option><option value="by_size">按文件大小阈值分流（超过阈值走 Agent）</option><option value="type_and_size">按类型且超阈值分流</option></select> : type === "storage_target" ? <select name={key} defaultValue={settings[tab]?.[key] || (key === "video_storage_mode" ? "agent" : "server")}><option value="agent">直传 Agent 节点</option><option value="server">上传到中心服务器</option></select> : type === "replication_mode" ? <select name={key} defaultValue={settings[tab]?.replication_mode || "async_primary_first"}><option value="async_primary_first">主节点直传成功即返回 + 后台 Agent 间热备（推荐）</option><option value="sync_all">同步直传满多个热备节点后再返回</option></select> : type === "unreachable_policy" ? <select name={key} defaultValue={settings[tab]?.unreachable_upload_policy || "fallback_server_mode"}><option value="fallback_server_mode">自动降级为服务器上传模式（≤100MB）</option><option value="reject">拒绝上传并提示检查 Agent 节点</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
                     name={key}
-                    type={type || "text"}
-                    step={tab === "discovery" || key === "overlap_max" ? "any" : undefined}
-                    min={key === "overlap_min" ? 2 : key === "overlap_max" ? 0 : undefined}
-                    max={tab === "rules" ? 100 : undefined}
+                    type={type === "int" || type === "float" ? "number" : (type || "text")}
+                    step={tab === "discovery" || key === "overlap_max" || type === "float" ? "any" : type === "int" ? "1" : undefined}
+                    min={key === "overlap_min" ? 2 : key === "overlap_max" ? 0 : key === "hot_standby_replicas" || key === "min_success_replicas" ? 1 : key === "route_cache_ttl_minutes" ? 5 : key === "agent_max_file_mb" ? 50 : key === "agent_asset_retention_days" ? 7 : type === "float" ? 0 : undefined}
+                    max={tab === "rules" ? 100 : key === "hot_standby_replicas" || key === "min_success_replicas" ? 10 : key === "route_cache_ttl_minutes" ? 1440 : key === "agent_max_file_mb" ? 2048 : key === "agent_asset_retention_days" ? 365 : undefined}
                     required={tab === "rules"}
                     autoComplete={type === "password" ? "new-password" : "off"}
                     defaultValue={
@@ -222,6 +250,11 @@ export default function SettingsPage(c: Ctx) {
                 <label className="check-row"><input name="allow_client_local" type="checkbox" defaultChecked={settings.executor?.allow_client_local ?? true}/>允许操作者在个人电脑运行本机渠道推广器代理 (client_local)</label>
                 <label className="check-row"><input name="allow_interaction_write" type="checkbox" defaultChecked={Boolean(settings.executor?.allow_interaction_write)}/>允许在运营页外发评论回复与私信（默认关闭，仅受控人工确认触发）</label>
                 <label className="check-row"><input name="allow_account_hard_delete" type="checkbox" defaultChecked={Boolean(settings.executor?.allow_account_hard_delete)}/>测试期间允许物理删除业务账号（默认关闭，开启后仅管理员可用，将永久删除账号及关联测试记录）</label>
+              </>}
+              {tab === 'media_storage' && <>
+                <label className="check-row"><input name="prefer_lan" type="checkbox" defaultChecked={settings.media_storage?.prefer_lan ?? true}/>优先同局域网 Agent（同机 127.0.0.1 &gt; 同局域网 &gt; 公网）</label>
+                <label className="check-row"><input name="prefer_local_replica_executor" type="checkbox" defaultChecked={settings.media_storage?.prefer_local_replica_executor ?? true}/>发布与推草稿箱优先调度到已持有本地副本的节点（本地路径直传，免二次下载）</label>
+                <label className="check-row"><input name="account_affinity" type="checkbox" defaultChecked={settings.media_storage?.account_affinity ?? true}/>优先上传到当前 IP 对应发布账号所在 Agent 节点（减少跨机同步）</label>
               </>}
               <div className="button-row">
                 <button className="primary" disabled={busy}>

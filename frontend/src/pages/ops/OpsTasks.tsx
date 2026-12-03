@@ -476,7 +476,7 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
                               </button>
                             </>
                           )}
-                          {t.state === "WAITING_CLIENT_ONLINE" && (
+                          {["WAITING_CLIENT_ONLINE", "WAITING_MEDIA_SOURCE_ONLINE"].includes(t.state) && (
                             <button
                               className="text-button"
                               onClick={() =>

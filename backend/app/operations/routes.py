@@ -198,6 +198,13 @@ def register_operations(app, authenticated_user):
     def create_pair_code(data: PairCodeInput, actor=Depends(actor_dep)):
         return service.create_pair_code(actor, data.node_scope, data.label)
 
+    @app.post("/api/ops/nodes/probe-links")
+    def probe_node_links(actor=Depends(actor_dep)):
+        if actor.role != "admin":
+            raise HTTPException(403, "仅管理员可触发全网执行节点互联探测")
+        dispatched = app.state.media_storage.trigger_peer_link_probes(force=True)
+        return {"ok": True, "dispatched": dispatched}
+
     @app.patch("/api/ops/nodes/{node_id}")
     def rename_node(node_id: str, data: UpdateNodeInput, actor=Depends(actor_dep)):
         return service.rename_node(actor, node_id, data.name)

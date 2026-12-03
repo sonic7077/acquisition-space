@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import time
 
 from sqlalchemy import select
 
@@ -34,7 +35,13 @@ def run_once(app, *, now_dt: datetime | None = None) -> bool:
     current_utc = current_dt.isoformat()
     (app.state.data_dir / "publish-worker-heartbeat").write_text(current_utc)
     service = getattr(app.state, "ops_service", None) or VcatOperationsService(app)
+    media_storage = getattr(app.state, "media_storage", None)
     worked = False
+
+    if media_storage is not None:
+        woken = media_storage.wake_waiting_media_source_attempts()
+        if woken:
+            worked = True
 
     execute_ids: list[str] = []
     prepublish_ids: list[str] = []
@@ -231,5 +238,17 @@ def run_once(app, *, now_dt: datetime | None = None) -> bool:
     rec = service.reconcile_active_attempts(actor=None, min_interval_sec=5.0, limit=5)
     if rec.get("reconciled", 0) > 0:
         worked = True
+
+    if media_storage is not None:
+        if media_storage.dispatch_pending_replications(limit=10) > 0:
+            worked = True
+        if media_storage.auto_heal_under_replicated(limit=5) > 0:
+            worked = True
+        last_gc_ts = getattr(app.state, "_last_media_gc_ts", 0.0)
+        mono_now = time.monotonic()
+        if now_dt is not None or (mono_now - last_gc_ts) >= 300.0:
+            app.state._last_media_gc_ts = mono_now
+            if media_storage.reconcile_expired_asset_gc(now_dt=current_dt) > 0:
+                worked = True
 
     return worked

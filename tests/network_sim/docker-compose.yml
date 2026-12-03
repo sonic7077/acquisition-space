@@ -1,0 +1,232 @@
+name: acq-net-sim
+
+networks:
+  wan_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.200.50.0/24
+  lan_office:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 192.168.150.0/24
+  lan_home:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 192.168.160.0/24
+
+services:
+  nat-office:
+    image: alpine:3.20
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: 1
+    command: >
+      sh -c "apk add --no-cache iptables &&
+             iptables -t nat -A POSTROUTING -s 192.168.150.0/24 -j MASQUERADE &&
+             iptables -A FORWARD -s 192.168.150.0/24 -j ACCEPT &&
+             iptables -A FORWARD -m state --state ESTABLISHED,RELATED -j ACCEPT &&
+             sleep infinity"
+    networks:
+      wan_net:
+        ipv4_address: 10.200.50.20
+      lan_office:
+        ipv4_address: 192.168.150.254
+
+  nat-home:
+    image: alpine:3.20
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: 1
+    command: >
+      sh -c "apk add --no-cache iptables &&
+             iptables -t nat -A POSTROUTING -s 192.168.160.0/24 -j MASQUERADE &&
+             iptables -A FORWARD -s 192.168.160.0/24 -j ACCEPT &&
+             iptables -A FORWARD -m state --state ESTABLISHED,RELATED -j ACCEPT &&
+             sleep infinity"
+    networks:
+      wan_net:
+        ipv4_address: 10.200.50.30
+      lan_home:
+        ipv4_address: 192.168.160.254
+
+  acq-server:
+    build:
+      context: ../..
+      dockerfile: tests/network_sim/Dockerfile.server
+    networks:
+      wan_net:
+        ipv4_address: 10.200.50.10
+
+  caddy-https:
+    image: caddy:2.8-alpine
+    depends_on: [acq-server]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs:/certs:ro
+    networks:
+      wan_net:
+        ipv4_address: 10.200.50.11
+
+  # Office LAN fast Agent (100 Mbps, 1ms)
+  agent-a1:
+    build:
+      context: ../..
+      dockerfile: tests/network_sim/Dockerfile.agent
+    cap_add: [NET_ADMIN]
+    depends_on: [nat-office, caddy-https]
+    volumes:
+      - ./certs:/certs:ro
+    extra_hosts:
+      - "acq.sim.local:10.200.50.11"
+      - "agent-wan.sim.local:10.200.50.50"
+    environment:
+      ROUTER_IP: "192.168.150.254"
+      TC_RATE_MBIT: "100"
+      TC_DELAY_MS: "1"
+      VCAT_SERVER_URL: "https://acq.sim.local"
+      VCAT_UPLOAD_CA_BUNDLE: "/certs/ca.crt"
+      VCAT_NODE_NAME: "office-fast-a1"
+      VCAT_LAN_ZONE: "office"
+      VCAT_UPLOAD_ENABLED: "1"
+      VCAT_UPLOAD_PORT: "18900"
+      VCAT_UPLOAD_ADVERTISE_URLS: "lan|http://192.168.150.11:18900"
+      MOCK_VCAT_USER_ID: "900101"
+      MOCK_VCAT_NICKNAME: "办公室快机A1"
+    networks:
+      lan_office:
+        ipv4_address: 192.168.150.11
+
+  # Office LAN slower Agent (20 Mbps, 15ms)
+  agent-a2:
+    build:
+      context: ../..
+      dockerfile: tests/network_sim/Dockerfile.agent
+    cap_add: [NET_ADMIN]
+    depends_on: [nat-office, caddy-https]
+    volumes:
+      - ./certs:/certs:ro
+    extra_hosts:
+      - "acq.sim.local:10.200.50.11"
+      - "agent-wan.sim.local:10.200.50.50"
+    environment:
+      ROUTER_IP: "192.168.150.254"
+      TC_RATE_MBIT: "20"
+      TC_DELAY_MS: "15"
+      VCAT_SERVER_URL: "https://acq.sim.local"
+      VCAT_UPLOAD_CA_BUNDLE: "/certs/ca.crt"
+      VCAT_NODE_NAME: "office-slow-a2"
+      VCAT_LAN_ZONE: "office"
+      VCAT_UPLOAD_ENABLED: "1"
+      VCAT_UPLOAD_PORT: "18900"
+      VCAT_UPLOAD_ADVERTISE_URLS: "lan|http://192.168.150.12:18900"
+      MOCK_VCAT_USER_ID: "900102"
+      MOCK_VCAT_NICKNAME: "办公室备机A2"
+    networks:
+      lan_office:
+        ipv4_address: 192.168.150.12
+
+  # Home LAN Agent behind isolated NAT (cannot be reached from office or WAN)
+  agent-b1:
+    build:
+      context: ../..
+      dockerfile: tests/network_sim/Dockerfile.agent
+    cap_add: [NET_ADMIN]
+    depends_on: [nat-home, caddy-https]
+    volumes:
+      - ./certs:/certs:ro
+    extra_hosts:
+      - "acq.sim.local:10.200.50.11"
+      - "agent-wan.sim.local:10.200.50.50"
+    environment:
+      ROUTER_IP: "192.168.160.254"
+      TC_RATE_MBIT: "30"
+      TC_DELAY_MS: "10"
+      VCAT_SERVER_URL: "https://acq.sim.local"
+      VCAT_UPLOAD_CA_BUNDLE: "/certs/ca.crt"
+      VCAT_NODE_NAME: "home-nat-b1"
+      VCAT_LAN_ZONE: "home"
+      VCAT_UPLOAD_ENABLED: "1"
+      VCAT_UPLOAD_PORT: "18900"
+      VCAT_UPLOAD_ADVERTISE_URLS: "lan|http://192.168.160.11:18900"
+      MOCK_VCAT_USER_ID: "900201"
+      MOCK_VCAT_NICKNAME: "家里迷你机B1"
+    networks:
+      lan_home:
+        ipv4_address: 192.168.160.11
+
+  # Public WAN TLS-enabled Agent (5 Mbps, 80ms)
+  agent-wan:
+    build:
+      context: ../..
+      dockerfile: tests/network_sim/Dockerfile.agent
+    cap_add: [NET_ADMIN]
+    depends_on: [caddy-https]
+    volumes:
+      - ./certs:/certs:ro
+    extra_hosts:
+      - "acq.sim.local:10.200.50.11"
+    environment:
+      TC_RATE_MBIT: "5"
+      TC_DELAY_MS: "80"
+      VCAT_SERVER_URL: "https://acq.sim.local"
+      VCAT_UPLOAD_CA_BUNDLE: "/certs/ca.crt"
+      VCAT_NODE_NAME: "wan-tls-node"
+      VCAT_UPLOAD_ENABLED: "1"
+      VCAT_UPLOAD_PORT: "18900"
+      VCAT_UPLOAD_TLS_CERT: "/certs/agent-wan.crt"
+      VCAT_UPLOAD_TLS_KEY: "/certs/agent-wan.key"
+      VCAT_UPLOAD_ADVERTISE_URLS: "wan|https://agent-wan.sim.local:18900"
+      MOCK_VCAT_USER_ID: "900301"
+      MOCK_VCAT_NICKNAME: "公网托管机WAN"
+    networks:
+      wan_net:
+        ipv4_address: 10.200.50.50
+
+  # Test runner container inside Office LAN (192.168.150.50)
+  sim-runner-office:
+    build:
+      context: ../..
+      dockerfile: tests/network_sim/Dockerfile.agent
+    cap_add: [NET_ADMIN]
+    depends_on: [agent-a1, agent-a2, agent-b1, agent-wan]
+    entrypoint: ["sleep", "infinity"]
+    volumes:
+      - ./certs:/certs:ro
+      - ./run_sim_tests.py:/app/run_sim_tests.py:ro
+    extra_hosts:
+      - "acq.sim.local:10.200.50.11"
+      - "agent-wan.sim.local:10.200.50.50"
+    environment:
+      ROUTER_IP: "192.168.150.254"
+      SIM_SERVER_URL: "https://acq.sim.local"
+      SIM_CA_BUNDLE: "/certs/ca.crt"
+    networks:
+      lan_office:
+        ipv4_address: 192.168.150.50
+
+  # Test runner container inside Home LAN (192.168.160.50)
+  sim-runner-home:
+    build:
+      context: ../..
+      dockerfile: tests/network_sim/Dockerfile.agent
+    cap_add: [NET_ADMIN]
+    depends_on: [agent-b1, agent-wan]
+    entrypoint: ["sleep", "infinity"]
+    volumes:
+      - ./certs:/certs:ro
+      - ./run_sim_tests.py:/app/run_sim_tests.py:ro
+    extra_hosts:
+      - "acq.sim.local:10.200.50.11"
+      - "agent-wan.sim.local:10.200.50.50"
+    environment:
+      ROUTER_IP: "192.168.160.254"
+      SIM_SERVER_URL: "https://acq.sim.local"
+      SIM_CA_BUNDLE: "/certs/ca.crt"
+    networks:
+      lan_home:
+        ipv4_address: 192.168.160.50

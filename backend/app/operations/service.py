@@ -23,6 +23,7 @@ from ..db import (
     AuthChallenge,
     ExecutorNode,
     MetricSnapshot,
+    NodeLinkMetric,
     PlatformAccount,
     PromoterAccount,
     PublishAttempt,
@@ -74,6 +75,7 @@ DAILY_LIMIT_PER_ACCOUNT = 3
 ACTIVE_DAILY_ATTEMPT_STATES = {
     "QUEUED",
     "WAITING_CLIENT_ONLINE",
+    "WAITING_MEDIA_SOURCE_ONLINE",
     "SUBMITTING",
     "ACCEPTED",
     "PUBLISHING",
@@ -341,6 +343,7 @@ def _node_dict(
     queued_commands: int = 0,
     running_commands: int = 0,
     matched_promoter: PromoterAccount | None = None,
+    peer_links_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     hb_dt = _parse_iso(n.last_heartbeat_at)
     heartbeat_age_sec = max(0, int((datetime.now(timezone.utc) - hb_dt).total_seconds())) if hb_dt else None
@@ -388,6 +391,14 @@ def _node_dict(
         "detected_promoter_accounts": n.detected_promoter_accounts_json or [],
         "promoter_activated": promoter_activated,
         "promoter_account_id": matched_promoter.id if matched_promoter else None,
+        "storage_pool_id": n.storage_pool_id or f"local:{n.id}",
+        "storage_pool_type": n.storage_pool_type or "local",
+        "mount_root": n.mount_root,
+        "mount_healthy": bool(n.mount_healthy) if n.mount_healthy is not None else True,
+        "lan_zone": n.lan_zone,
+        "egress_ip": n.egress_ip,
+        "network_profile": n.network_profile_json or {},
+        "peer_links": peer_links_summary or {"reachable_peers": 0, "total_peers": 0},
         "updated_at": n.updated_at,
     }
 
@@ -1068,6 +1079,7 @@ class VcatOperationsService:
             pending_cmds = list(
                 db.scalars(select(AgentCommand).where(AgentCommand.status.in_(("queued", "leased"))))
             )
+            link_rows = list(db.scalars(select(NodeLinkMetric)))
             promoter_by_key = self._promoter_key_map(db)
             allow_hard_delete = self._hard_delete_enabled(db)
             db.commit()
@@ -1079,6 +1091,15 @@ class VcatOperationsService:
                     queued_map[cmd.node_id] = queued_map.get(cmd.node_id, 0) + 1
                 elif cmd.status == "leased":
                     running_map[cmd.node_id] = running_map.get(cmd.node_id, 0) + 1
+
+            peer_reach_map: dict[str, set[str]] = {}
+            peer_total_map: dict[str, set[str]] = {}
+            for lm in link_rows:
+                peer_total_map.setdefault(lm.src_node_id, set()).add(lm.dst_node_id)
+                peer_total_map.setdefault(lm.dst_node_id, set()).add(lm.src_node_id)
+                if lm.reachable:
+                    peer_reach_map.setdefault(lm.src_node_id, set()).add(lm.dst_node_id)
+                    peer_reach_map.setdefault(lm.dst_node_id, set()).add(lm.src_node_id)
 
             visible_nodes = []
             for n in rows:
@@ -1099,6 +1120,10 @@ class VcatOperationsService:
                             queued_commands=queued_map.get(n.id, 0),
                             running_commands=running_map.get(n.id, 0),
                             matched_promoter=matched_promoter,
+                            peer_links_summary={
+                                "reachable_peers": len(peer_reach_map.get(n.id, set())),
+                                "total_peers": len(peer_total_map.get(n.id, set())),
+                            },
                         )
                     )
             pending_activations = self._pending_promoter_activations(db, actor, rows, promoter_by_key, relay_bus=relay_bus)
@@ -4374,17 +4399,39 @@ class VcatOperationsService:
                 app_id = wechat_cfg.get("app_id", "")
                 app_secret = self.app.state.secrets.decrypt(wechat_cfg.get("app_secret_encrypted", ""))
                 snap = target.approved_snapshot_json or {}
-                cover_path = (self.app.state.data_dir / "assets" / snap["cover_asset_id"]) if snap.get("cover_asset_id") else None
+                cover_path = None
+                temp_cover_path = None
+                if snap.get("cover_asset_id"):
+                    cov_row = db.get(Record, snap["cover_asset_id"])
+                    if cov_row and (cov_row.payload or {}).get("storage_mode") == "agent":
+                        media_svc = getattr(self.app.state, "media_storage", None)
+                        raw_cov = media_svc.fetch_cover_bytes_from_replica(db, cov_row) if media_svc else None
+                        if raw_cov:
+                            ext = os.path.splitext(cov_row.payload.get("filename") or "cover.png")[1] or ".png"
+                            tmp_dir = self.app.state.data_dir / "vcat_staging"
+                            tmp_dir.mkdir(parents=True, exist_ok=True)
+                            temp_cover_path = tmp_dir / f"wechat_{cov_row.id}{ext}"
+                            temp_cover_path.write_bytes(raw_cov)
+                            cover_path = temp_cover_path
+                    else:
+                        cover_path = self.app.state.data_dir / "assets" / snap["cover_asset_id"]
                 att.state = "SUBMITTING"
                 att.submit_started_at = current_utc
                 db.commit()
-                wres = push_official_account_draft(
-                    app_id=app_id,
-                    app_secret=app_secret,
-                    title=snap.get("title", ""),
-                    body=snap.get("desc", ""),
-                    cover_path=cover_path,
-                )
+                try:
+                    wres = push_official_account_draft(
+                        app_id=app_id,
+                        app_secret=app_secret,
+                        title=snap.get("title", ""),
+                        body=snap.get("desc", ""),
+                        cover_path=cover_path,
+                    )
+                finally:
+                    if temp_cover_path and temp_cover_path.is_file():
+                        try:
+                            temp_cover_path.unlink()
+                        except OSError:
+                            pass
                 with self.Session() as db2:
                     db2.connection().exec_driver_sql("BEGIN IMMEDIATE")
                     a2 = db2.get(PublishAttempt, attempt_id)
@@ -4434,10 +4481,27 @@ class VcatOperationsService:
                     db2.commit()
                     return _attempt_dict(a2, t2, db2.get(PlatformAccount, t2.account_id))
 
+            # Data-locality-first execution routing: prefer eligible node in E ∩ R that already holds local asset replica
+            media_svc = getattr(self.app.state, "media_storage", None)
+            snap = target.approved_snapshot_json or {}
+            asset_ids_needed = [snap[k] for k in ("video_asset_id", "cover_asset_id") if snap.get(k)]
+            exec_node = node
+            exec_acc = acc
+            if media_svc and asset_ids_needed:
+                choice = media_svc.resolve_execution_node_for_assets(
+                    db,
+                    primary_account=acc,
+                    asset_ids=asset_ids_needed,
+                    actor=owner,
+                )
+                if choice.node:
+                    exec_node = choice.node
+                    exec_acc = choice.account
+
             # Check node availability before SUBMITTING when client_local
             cutoff = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
             is_draft_call = force_prepublish_draft or target.execution_mode == "draft"
-            if node and node.node_scope == "client_local" and (node.status != "online" or not node.last_heartbeat_at or node.last_heartbeat_at < cutoff):
+            if exec_node and exec_node.node_scope == "client_local" and (exec_node.status != "online" or not exec_node.last_heartbeat_at or exec_node.last_heartbeat_at < cutoff):
                 att.state = "WAITING_CLIENT_ONLINE"
                 att.error_class = "CLIENT_OFFLINE"
                 att.error_message = "操作者本机渠道推广器不在线，已挂起等待上线后一键继续"
@@ -4458,38 +4522,72 @@ class VcatOperationsService:
                 db.commit()
                 return _attempt_dict(att, target, acc)
 
-            att.state = "SUBMITTING"
-            att.submit_started_at = current_utc
-            att.lease_until = (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()
-            att.updated_at = current_utc
-            snap = target.approved_snapshot_json or {}
             description = video_publish_copy(draft.payload)
             if snap.get("desc") != description:
                 snap = {**snap, "desc": description}
                 target.approved_snapshot_json = snap
                 target.snapshot_hash = _publish_snapshot_hash(snap)
-            media_refs = []
-            if snap.get("video_asset_id"):
-                media_refs.append(
-                    MediaRef(
-                        asset_id=snap["video_asset_id"],
-                        sha256=snap["video_hash"],
-                        filename=snap.get("video_filename") or "video.mp4",
-                        local_server_path=str(self.app.state.data_dir / "assets" / snap["video_asset_id"]),
+
+            media_refs: list[MediaRef] = []
+            pre_pushes: list[dict[str, Any]] = []
+            missing_sources: list[str] = []
+            for field, fallback_name in (("video_asset_id", "video.mp4"), ("cover_asset_id", "cover.png")):
+                aid = snap.get(field)
+                if not aid:
+                    continue
+                asset_row = db.get(Record, aid)
+                if media_svc and asset_row and exec_node:
+                    ref, info = media_svc.build_media_ref_for_node(db, asset=asset_row, target_node=exec_node)
+                    if info.get("mode") == "source_offline":
+                        missing_sources.extend(info.get("missing_sources") or [])
+                    elif info.get("mode") == "needs_pre_push":
+                        pre_pushes.append(info["pre_push"])
+                    elif ref is not None:
+                        media_refs.append(ref)
+                else:
+                    hash_field = "video_hash" if field == "video_asset_id" else "cover_hash"
+                    name_field = "video_filename" if field == "video_asset_id" else "cover_filename"
+                    media_refs.append(
+                        MediaRef(
+                            asset_id=aid,
+                            sha256=snap[hash_field],
+                            filename=snap.get(name_field) or fallback_name,
+                            local_server_path=str(self.app.state.data_dir / "assets" / aid),
+                        )
                     )
+
+            if missing_sources:
+                src_names = "、".join(sorted(set(missing_sources))) or "未知副本节点"
+                att.state = "WAITING_MEDIA_SOURCE_ONLINE"
+                att.error_class = "MEDIA_SOURCE_OFFLINE"
+                att.error_message = f"该视频存放于节点 [{src_names}]，当前均离线或跨网不可直连，请任一副本节点上线后点击重试"
+                att.verification_status = "confirmed_failed"
+                att.verification_detail = att.error_message
+                target.status = "WAITING_MEDIA_SOURCE_ONLINE"
+                target.last_error_stage = "draft" if is_draft_call else "publish"
+                _record_publish_event(
+                    db,
+                    target=target,
+                    attempt_id=att.id,
+                    event_type="DRAFT_FAILED" if is_draft_call else "PUBLISH_FAILED",
+                    status_after="failed",
+                    actor=actor_label,
+                    created_at=current_utc,
+                    detail={"error_class": "MEDIA_SOURCE_OFFLINE", "error_message": att.error_message},
                 )
-            if snap.get("cover_asset_id"):
-                media_refs.append(
-                    MediaRef(
-                        asset_id=snap["cover_asset_id"],
-                        sha256=snap["cover_hash"],
-                        filename=snap.get("cover_filename") or "cover.png",
-                        local_server_path=str(self.app.state.data_dir / "assets" / snap["cover_asset_id"]),
-                    )
-                )
+                db.commit()
+                return _attempt_dict(att, target, acc)
+
+            exec_node_id = exec_node.id if exec_node else acc.node_id
+            exec_acc_id = exec_acc.id if exec_acc else acc.id
+            att.node_id = exec_node_id
+            att.state = "SUBMITTING"
+            att.submit_started_at = current_utc
+            att.lease_until = (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()
+            att.updated_at = current_utc
 
             args: dict[str, Any] = {
-                "uid": acc.vendor_uid,
+                "uid": exec_acc.vendor_uid,
                 "title": snap.get("title", ""),
                 "desc": description,
             }
@@ -4516,7 +4614,7 @@ class VcatOperationsService:
                     status_after="pending",
                     actor=actor_label,
                     created_at=current_utc,
-                    detail={"schedule_mode": target.schedule_mode or "auto_publish"},
+                    detail={"schedule_mode": target.schedule_mode or "auto_publish", "node_id": exec_node_id},
                 )
             else:
                 batch_name = f"acq-{att.id[:8]}-{att.attempt_no}"
@@ -4531,15 +4629,61 @@ class VcatOperationsService:
                     status_after="pending",
                     actor=actor_label,
                     created_at=current_utc,
-                    detail={"mode": target.execution_mode},
+                    detail={"mode": target.execution_mode, "node_id": exec_node_id},
                 )
             attempt_no = att.attempt_no
             db.commit()
 
+        # Execute synchronous Agent->Agent Push pre-staging if target node needed push from NAT source
+        if pre_pushes and media_svc:
+            push_err = None
+            for pp in pre_pushes:
+                _, pres = self._execute_mcp(
+                    actor=actor,
+                    node_id=pp["source_node_id"],
+                    account_id=None,
+                    action_type="pre_push_replica",
+                    tool_name="internal_push_replica",
+                    arguments=pp,
+                    media_refs=[],
+                    requires_rate_limit=False,
+                    sync_wait_sec=60.0,
+                    timeout_sec=120,
+                    action_id=f"prepush-{attempt_id}-{attempt_no}-{pp['asset_id'][:8]}",
+                )
+                if not pres.ok:
+                    push_err = pres.error_message or "跨节点直连同步视频失败"
+                    break
+            if push_err:
+                with self.Session() as db:
+                    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                    att = db.get(PublishAttempt, attempt_id)
+                    target = db.get(PublishTarget, att.target_id)
+                    acc = db.get(PlatformAccount, target.account_id)
+                    att.lease_until = None
+                    att.state = "RETRYABLE_FAILED"
+                    att.error_class = "MEDIA_PREPUSH_FAILED"
+                    att.error_message = push_err
+                    att.verification_status = "confirmed_failed"
+                    att.verification_detail = push_err
+                    target.status = "RETRYABLE_FAILED"
+                    att.updated_at = now()
+                    db.commit()
+                    return _attempt_dict(att, target, acc)
+            # Rebuild media_refs now that target node holds local replica!
+            with self.Session() as db:
+                en = db.get(ExecutorNode, exec_node_id)
+                for pp in pre_pushes:
+                    arow = db.get(Record, pp["asset_id"])
+                    if arow and en:
+                        ref, _ = media_svc.build_media_ref_for_node(db, asset=arow, target_node=en)
+                        if ref is not None:
+                            media_refs.append(ref)
+
         _, res = self._execute_mcp(
             actor=actor,
-            node_id=acc.node_id,
-            account_id=acc.id,
+            node_id=exec_node_id,
+            account_id=exec_acc_id,
             action_type="execute_publish",
             tool_name=tool_name,
             arguments=args,
@@ -4696,7 +4840,7 @@ class VcatOperationsService:
             if target.platform == "GongZhongHao":
                 return _attempt_dict(att, target, acc)
             draft_id_str = str(att.vendor_draft_id or "").strip()
-            node_id = acc.node_id
+            node_id = att.node_id or acc.node_id
             account_id = acc.id
 
         args: dict[str, Any] = {"draftId": int(draft_id_str)} if draft_id_str.isdigit() else {"page": 1, "pageSize": 50}
@@ -4885,7 +5029,7 @@ class VcatOperationsService:
             else:
                 is_draft_only = False
             vendor_uid = acc.vendor_uid
-            node_id = acc.node_id
+            node_id = att.node_id or acc.node_id
             account_id = acc.id
 
         if is_draft_only:
@@ -5072,7 +5216,7 @@ class VcatOperationsService:
                 raise HTTPException(403, "没有此账号的操作权限")
             self._require_live_publish_schedule(db, target)
             self._ensure_account_usable_for_publish(db, acc)
-            if src.state not in ("REJECTED", "RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE", "MISSED", "CANCELLED"):
+            if src.state not in ("REJECTED", "RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE", "WAITING_MEDIA_SOURCE_ONLINE", "MISSED", "CANCELLED"):
                 raise HTTPException(409, f"当前状态 {src.state} 不允许再次发布（结果未知请先核对状态）")
 
             draft = db.get(Record, target.draft_id)
@@ -5106,10 +5250,16 @@ class VcatOperationsService:
                 )
                 if not video_asset and old_snap.get("video_asset_id"):
                     cand = db.get(Record, old_snap["video_asset_id"])
+                    media_svc = getattr(self.app.state, "media_storage", None)
+                    has_file = (
+                        media_svc.has_available_asset_file(db, cand)
+                        if media_svc
+                        else (cand is not None and (self.app.state.data_dir / "assets" / cand.id).is_file())
+                    )
                     if (
                         live_record(cand, "assets")
                         and cand.payload.get("type") == "video"
-                        and (self.app.state.data_dir / "assets" / cand.id).is_file()
+                        and has_file
                     ):
                         video_asset = cand
                 if not video_asset:
@@ -5127,10 +5277,16 @@ class VcatOperationsService:
                 )
                 if not cover_asset and old_snap.get("cover_asset_id"):
                     cand_cov = db.get(Record, old_snap["cover_asset_id"])
+                    media_svc = getattr(self.app.state, "media_storage", None)
+                    has_cov_file = (
+                        media_svc.has_available_asset_file(db, cand_cov)
+                        if media_svc
+                        else (cand_cov is not None and (self.app.state.data_dir / "assets" / cand_cov.id).is_file())
+                    )
                     if (
                         live_record(cand_cov, "assets")
                         and cand_cov.payload.get("type") == "cover"
-                        and (self.app.state.data_dir / "assets" / cand_cov.id).is_file()
+                        and has_cov_file
                     ):
                         cover_asset = cand_cov
 
@@ -5216,7 +5372,7 @@ class VcatOperationsService:
             if not self._can_access_account(db, actor, acc, node):
                 raise HTTPException(403, "没有此账号的操作权限")
             self._require_live_publish_schedule(db, target)
-            if att.state in ("QUEUED", "WAITING_CLIENT_ONLINE", "RETRYABLE_FAILED", "MISSED", "DRAFT_PUSHED"):
+            if att.state in ("QUEUED", "WAITING_CLIENT_ONLINE", "WAITING_MEDIA_SOURCE_ONLINE", "RETRYABLE_FAILED", "MISSED", "DRAFT_PUSHED"):
                 att.state = "CANCELLED"
                 target.status = "CANCELLED"
                 att.updated_at = now()
@@ -5227,7 +5383,7 @@ class VcatOperationsService:
             if not att.vendor_local_id:
                 raise HTTPException(409, "未知远端任务ID，请先核对任务状态")
             local_id = att.vendor_local_id
-            node_id = acc.node_id
+            node_id = att.node_id or acc.node_id
             account_id = acc.id
             db.commit()
 
@@ -5266,7 +5422,7 @@ class VcatOperationsService:
             if not self._can_access_account(db, actor, acc, node):
                 raise HTTPException(403, "没有此账号的操作权限")
             self._require_live_publish_schedule(db, target)
-            if att.state not in ("RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE"):
+            if att.state not in ("RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE", "WAITING_MEDIA_SOURCE_ONLINE"):
                 raise HTTPException(409, f"状态 {att.state} 禁止重试（结果未知或已提交任务须先核对）")
             att.attempt_no += 1
             att.state = "QUEUED"
@@ -5396,13 +5552,14 @@ class VcatOperationsService:
             promo_id = uid()
             promo_no = max_no + 1
             batch_name = f"acq-draft-{promo_id[:8]}-{promo_no}"
+            exec_node_id = src.node_id or acc.node_id
             promo = PublishAttempt(
                 id=promo_id,
                 target_id=target.id,
                 attempt_no=promo_no,
                 idempotency_key=promo_key,
                 state="SUBMITTING",
-                node_id=acc.node_id,
+                node_id=exec_node_id,
                 vendor_draft_id=draft_ref,
                 vendor_batch_name=batch_name,
                 verification_status="verifying",
@@ -5435,7 +5592,7 @@ class VcatOperationsService:
             }
             if platform_options:
                 args["platformOptions"] = platform_options
-            node_id = acc.node_id
+            node_id = exec_node_id
             acc_id = acc.id
 
         _, res = self._execute_mcp(

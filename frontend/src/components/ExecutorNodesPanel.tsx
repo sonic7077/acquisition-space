@@ -124,6 +124,21 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, onActiva
             <Download size={14} />
             部署 / 启动 Agent
           </button>
+          {isAdmin && (
+            <button
+              type="button"
+              className="text-button"
+              onClick={() =>
+                ctx.run(async () => {
+                  await post("/ops/nodes/probe-links", {});
+                  fetchLatest();
+                }, "已向在线 Agent 下发互联测速探测")
+              }
+            >
+              <Radio size={14} />
+              探测节点互联
+            </button>
+          )}
           <button type="button" className="text-button" onClick={fetchLatest}>
             <RefreshCw size={14} />
             刷新节点状态
@@ -168,6 +183,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, onActiva
                 <th>类型与归属</th>
                 <th>当前渠道推广器账号</th>
                 <th>实时状态</th>
+                <th>媒体直传与互联</th>
                 <th>通道与队列</th>
                 <th>版本</th>
                 <th>操作</th>
@@ -229,6 +245,31 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, onActiva
                             ? "未配置访问令牌"
                             : formatHeartbeatAge(n.heartbeat_age_sec)}
                       </small>
+                    </div>
+                  </td>
+                  <td>
+                    <div className="exec-status-cell">
+                      {n.network_profile?.upload_enabled ? (
+                        <>
+                          <div style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+                            <span className="badge good">
+                              直传 :{n.network_profile.upload_port || 18900}
+                              {n.network_profile.supports_tls ? " TLS" : ""}
+                            </span>
+                            {n.lan_zone && <span className="badge">{n.lan_zone}</span>}
+                          </div>
+                          <small className="muted">
+                            {n.network_profile.disk_free_bytes != null
+                              ? `可用 ${(Number(n.network_profile.disk_free_bytes) / 1024 / 1024 / 1024).toFixed(1)}GB`
+                              : "磁盘未知"}
+                            {n.peer_links && Number(n.peer_links.total_peers || 0) > 0
+                              ? ` · 可达 ${n.peer_links.reachable_peers ?? 0}/${n.peer_links.total_peers} 节点`
+                              : ""}
+                          </small>
+                        </>
+                      ) : (
+                        <small className="muted">未开启直传</small>
+                      )}
                     </div>
                   </td>
                   <td>

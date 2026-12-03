@@ -30,6 +30,13 @@ from .permissions import (
     FEATURES, ROLE_PERMISSIONS_ID, check_feature_request, has_feature, role_permissions, user_features, writing_feature,
 )
 from .integrations.feishu_target import default_url as default_feishu_url
+from .operations.media_storage import (
+    MEDIA_STORAGE_FIELDS,
+    MediaStorageService,
+    extract_client_ip,
+    normalize_media_storage_config,
+    validate_media_storage_patch,
+)
 
 KINDS = {'materials', 'authors', 'needs', 'leads', 'metrics', 'rules'}
 
@@ -93,6 +100,7 @@ def create_app(data_dir=None):
     engine, Session = database(folder / 'system.db')
     app.state.Session = Session
     app.state.secrets = SecretStore(folder)
+    app.state.media_storage = MediaStorageService(app)
     with Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         if not db.scalar(select(func.count()).select_from(User)):
@@ -147,6 +155,10 @@ def create_app(data_dir=None):
     def current(request: Request, db=Depends(get_db)):
         return authenticated_user(request, db)
 
+    def current_actor(request: Request):
+        with Session() as db:
+            return authenticated_user(request, db)
+
     def audit(db, user, action, object_id=None):
         db.add(Record(kind='audit', owner_id=user.id if user else None, payload={'actor': user.name if user else '初始化', 'action': action, 'object_id': object_id}))
 
@@ -177,17 +189,18 @@ def create_app(data_dir=None):
                     and scheduled.payload.get('status') in ('planned', 'staged')):
                 scheduled.payload = {**scheduled.payload, 'status': 'needs_review'}
         for target in db.scalars(select(PublishTarget).where(PublishTarget.draft_id.in_(list(draft_ids)))):
-            if target.status in ('QUEUED', 'WAITING_CLIENT_ONLINE'):
+            if target.status in ('QUEUED', 'WAITING_CLIENT_ONLINE', 'WAITING_MEDIA_SOURCE_ONLINE'):
                 target.status = 'NEEDS_REVIEW'
                 for att in db.scalars(select(PublishAttempt).where(PublishAttempt.target_id == target.id)):
-                    if att.state in ('QUEUED', 'WAITING_CLIENT_ONLINE'):
+                    if att.state in ('QUEUED', 'WAITING_CLIENT_ONLINE', 'WAITING_MEDIA_SOURCE_ONLINE'):
                         att.state = 'CANCELLED'
                         att.error_class = 'DRAFT_INVALID'
                         att.error_message = '稿件版本或批准已变化，排期已暂停'
 
     def setting_data(db):
         row = db.get(Record, 'system-settings')
-        return row.payload if row else {'model': {}, 'feishu': {'url': default_feishu_url()}, 'collection': {}, 'transcription': {}, 'wechat': {}, 'executor': {}, 'rules': {'overlap_min': 8, 'overlap_max': .08}}
+        base = row.payload if row else {'model': {}, 'feishu': {'url': default_feishu_url()}, 'collection': {}, 'transcription': {}, 'wechat': {}, 'executor': {}, 'rules': {'overlap_min': 8, 'overlap_max': .08}}
+        return {**base, 'media_storage': normalize_media_storage_config(base.get('media_storage'))}
 
     def mask_settings(data):
         return {section: {**{k: v for k, v in fields.items() if not k.endswith('_encrypted')}, **{k.removesuffix('_encrypted') + '_configured': bool(v) for k, v in fields.items() if k.endswith('_encrypted')}} for section, fields in data.items()}
@@ -448,6 +461,7 @@ def create_app(data_dir=None):
             'transcription': {'base_url', 'model', 'api_key'},
             'wechat': {'app_id', 'app_secret', 'webhook'},
             'executor': {'mode', 'base_url', 'token', 'catchup_minutes', 'preflight_minutes', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'default_node_id', 'agent_download_urls'},
+            'media_storage': MEDIA_STORAGE_FIELDS,
             'rules': {'overlap_min', 'overlap_max'},
             'discovery': set(DEFAULT_RULES) - {'version'},
         }
@@ -457,6 +471,9 @@ def create_app(data_dir=None):
                 raise HTTPException(422, '未知设置分组')
             if section == 'discovery':
                 value[section] = validate_rules(patch, value.get(section, {}))
+                continue
+            if section == 'media_storage':
+                value[section] = validate_media_storage_patch(patch, value.get(section, {}))
                 continue
             merged = dict(value.get(section, {}))
             for key, val in patch.items():
@@ -1013,7 +1030,95 @@ def create_app(data_dir=None):
 
     @app.get('/api/assets')
     def assets(user=Depends(current), db=Depends(get_db)):
-        return [public_record(db, user, r) for r in visible(db, user, 'assets')]
+        rows = [public_record(db, user, r) for r in visible(db, user, 'assets')]
+        return app.state.media_storage.enrich_assets_with_replicas(db, rows)
+
+    @app.get('/api/assets/storage-policy')
+    def asset_storage_policy(user=Depends(current), db=Depends(get_db)):
+        return app.state.media_storage.get_config(db)
+
+    @app.post('/api/assets/upload-plan')
+    def create_asset_upload_plan(data: dict, request: Request, user=Depends(current), db=Depends(get_db)):
+        draft_id = str(data.get('draft_id') or '').strip()
+        filename = str(data.get('filename') or '').strip()
+        try:
+            file_bytes = int(data.get('file_bytes') or data.get('bytes') or data.get('size') or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(422, '文件大小必须为整数') from None
+        if not draft_id or not filename:
+            raise HTTPException(422, '缺少稿件标识或文件名')
+        page_scheme = str(data.get('page_scheme') or request.url.scheme or 'http').strip().lower()
+        return app.state.media_storage.create_upload_plan(
+            db,
+            user,
+            draft_id=draft_id,
+            filename=filename,
+            file_bytes=file_bytes,
+            client_ip=extract_client_ip(request),
+            local_agent_node_id=str(data.get('local_agent_node_id') or '').strip(),
+            browser_net_epoch=data.get('browser_net_epoch', 0),
+            page_scheme='https' if page_scheme == 'https' else 'http',
+        )
+
+    @app.post('/api/assets/commit')
+    def commit_agent_asset(data: dict, request: Request, user=Depends(current_actor)):
+        asset_id = str(data.get('asset_id') or '').strip()
+        draft_id = str(data.get('draft_id') or '').strip()
+        receipts = data.get('receipts')
+        if not isinstance(receipts, list) and isinstance(data.get('receipt'), dict):
+            receipts = [data['receipt']]
+        if not asset_id or not draft_id or not isinstance(receipts, list):
+            raise HTTPException(422, '缺少资产标识、稿件标识或节点上传回执')
+        observed_raw = data.get('observed_mbps')
+        observed_mbps = float(observed_raw) if isinstance(observed_raw, (int, float)) and not isinstance(observed_raw, bool) else None
+        with Session() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            row = app.state.media_storage.commit_agent_upload(
+                db,
+                user,
+                asset_id=asset_id,
+                draft_id=draft_id,
+                receipts=receipts,
+                observed_mbps=observed_mbps,
+                endpoint_kind=str(data.get('endpoint_kind') or ''),
+                endpoint_url=str(data.get('endpoint_url') or ''),
+                client_network_key=str(data.get('client_network_key') or ''),
+            )
+            audit(db, user, 'Agent直传并关联媒体', row.id)
+            out = app.state.media_storage.enrich_assets_with_replicas(db, [public_record(db, user, row)])[0]
+            db.commit()
+        app.state.media_storage.dispatch_pending_replications(limit=10)
+        return out
+
+    @app.post('/api/assets/{key}/sync-replicas')
+    def sync_asset_replicas(key: str, user=Depends(current_actor)):
+        with Session() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            row = row_for(db, user, key, 'assets', write=True)
+            res = app.state.media_storage.sync_asset_replicas(db, user, row)
+            db.commit()
+        app.state.media_storage.dispatch_pending_replications(limit=10)
+        return res
+
+    @app.get('/api/assets/{key}/download-ticket')
+    def asset_download_ticket(
+        key: str,
+        request: Request,
+        local_agent_node_id: str = '',
+        page_scheme: str = '',
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        row = row_for(db, user, key, 'assets')
+        scheme = (page_scheme or request.url.scheme or 'http').strip().lower()
+        return app.state.media_storage.create_download_ticket(
+            db,
+            user,
+            row,
+            client_ip=extract_client_ip(request),
+            local_agent_node_id=local_agent_node_id.strip(),
+            page_scheme='https' if scheme == 'https' else 'http',
+        )
 
     @app.post('/api/assets')
     def upload_asset(draft_id: str = Form(...), file: UploadFile = File(...), user=Depends(current), db=Depends(get_db)):
@@ -1030,11 +1135,11 @@ def create_app(data_dir=None):
             raise HTTPException(422, '请上传有效MP4/MOV视频或PNG/JPEG封面')
         key = uid()
         (folder / 'assets' / key).write_bytes(raw)
-        row = Record(id=key, kind='assets', ip_id=draft.ip_id, owner_id=user.id, payload={'draft_id': draft_id, 'draft_version': draft.payload['version'], 'filename': Path(file.filename).name, 'type': 'video' if is_video else 'cover', 'hash': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw)})
+        row = Record(id=key, kind='assets', ip_id=draft.ip_id, owner_id=user.id, payload={'draft_id': draft_id, 'draft_version': draft.payload['version'], 'filename': Path(file.filename).name, 'type': 'video' if is_video else 'cover', 'hash': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw), 'storage_mode': 'server'})
         db.add(row)
         db.flush()
         audit(db, user, '上传并明确关联媒体', key)
-        return public_record(db, user, row)
+        return app.state.media_storage.enrich_assets_with_replicas(db, [public_record(db, user, row)])[0]
 
     @app.delete('/api/assets/{key}')
     def delete_asset(key: str, user=Depends(current), db=Depends(get_db)):
@@ -1048,11 +1153,15 @@ def create_app(data_dir=None):
                                  (t.approved_snapshot_json or {}).get('cover_asset_id')) for t in db.scalars(targets))
         if linked:
             raise HTTPException(409, '媒体仍用于发布排期，请先删除关联排期')
+        if (row.payload or {}).get('storage_mode') == 'agent':
+            app.state.media_storage.mark_asset_replicas_pending_delete(db, key)
         return delete_record(db, user, row, '媒体资产')
 
     @app.get('/api/assets/{key}/download')
     def download(key: str, user=Depends(current), db=Depends(get_db)):
         row = row_for(db, user, key, 'assets')
+        if (row.payload or {}).get('storage_mode') == 'agent':
+            raise HTTPException(409, '该资产采用 Agent 直传模式存储，请通过 /api/assets/{id}/download-ticket 获取直连下载链接')
         return FileResponse(folder / 'assets' / key, filename=row.payload['filename'])
 
     def ensure_draft_ready(db, user, draft):

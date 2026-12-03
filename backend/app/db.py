@@ -84,6 +84,77 @@ class ExecutorNode(Base):
     active_promoter_sub_id: Mapped[str | None] = mapped_column(String, nullable=True)
     active_promoter_label: Mapped[str | None] = mapped_column(String, nullable=True)
     detected_promoter_accounts_json: Mapped[list] = mapped_column(JSON, default=list)
+    upload_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    storage_pool_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    storage_pool_type: Mapped[str] = mapped_column(String, default='local')  # local | shared
+    mount_root: Mapped[str | None] = mapped_column(Text, nullable=True)
+    mount_healthy: Mapped[bool] = mapped_column(Boolean, default=True)
+    network_profile_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    egress_ip: Mapped[str | None] = mapped_column(String, nullable=True)
+    lan_zone: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[str] = mapped_column(String, default=now)
+    updated_at: Mapped[str] = mapped_column(String, default=now, onupdate=now)
+
+
+class NodeLinkMetric(Base):
+    __tablename__ = 'node_link_metrics'
+    __table_args__ = (UniqueConstraint('src_node_id', 'dst_node_id', name='uq_node_link_src_dst'),)
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=uid)
+    src_node_id: Mapped[str] = mapped_column(String, index=True)
+    dst_node_id: Mapped[str] = mapped_column(String, index=True)
+    reachable: Mapped[bool] = mapped_column(Boolean, default=False)
+    link_type: Mapped[str] = mapped_column(String, default='none')  # lan | wan | p2p_ice | none
+    best_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rtt_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    est_mbps: Mapped[float | None] = mapped_column(Float, nullable=True)
+    probed_at: Mapped[str] = mapped_column(String, default=now)
+
+
+class NetworkRouteCache(Base):
+    __tablename__ = 'network_route_cache'
+    __table_args__ = (UniqueConstraint('client_network_key', 'node_id', name='uq_net_route_key_node'),)
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=uid)
+    client_network_key: Mapped[str] = mapped_column(String, index=True)
+    node_id: Mapped[str] = mapped_column(String, index=True)
+    endpoint_kind: Mapped[str] = mapped_column(String, default='lan_http')  # loopback | lan_https | lan_http | wan
+    endpoint_url: Mapped[str] = mapped_column(Text, default='')
+    ema_mbps: Mapped[float] = mapped_column(Float, default=0.0)
+    success_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_success_at: Mapped[str] = mapped_column(String, default=now)
+
+
+class AssetReplica(Base):
+    __tablename__ = 'asset_replicas'
+    __table_args__ = (UniqueConstraint('asset_id', 'storage_pool_id', name='uq_asset_replica_asset_pool'),)
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=uid)
+    asset_id: Mapped[str] = mapped_column(String, index=True)
+    storage_pool_id: Mapped[str] = mapped_column(String, index=True)
+    writer_node_id: Mapped[str] = mapped_column(String, index=True)
+    role: Mapped[str] = mapped_column(String, default='primary')  # primary | standby | on_demand
+    relative_path: Mapped[str] = mapped_column(Text)
+    sha256: Mapped[str] = mapped_column(String)
+    bytes: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String, default='ready', index=True)  # uploading | ready | syncing | missing | pending_delete | deleted | failed
+    verified_at: Mapped[str | None] = mapped_column(String, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[str] = mapped_column(String, default=now)
+    updated_at: Mapped[str] = mapped_column(String, default=now, onupdate=now)
+
+
+class AssetReplicationJob(Base):
+    __tablename__ = 'asset_replication_jobs'
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=uid)
+    asset_id: Mapped[str] = mapped_column(String, index=True)
+    source_pool_id: Mapped[str] = mapped_column(String, index=True)
+    target_pool_id: Mapped[str] = mapped_column(String, index=True)
+    source_node_id: Mapped[str] = mapped_column(String, index=True)
+    target_node_id: Mapped[str] = mapped_column(String, index=True)
+    direction: Mapped[str] = mapped_column(String, default='pull')  # push | pull | p2p
+    link_type: Mapped[str] = mapped_column(String, default='lan')  # lan | wan | p2p_ice
+    status: Mapped[str] = mapped_column(String, default='queued', index=True)  # queued | running | succeeded | failed | unreachable_peer
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_retry_at: Mapped[str | None] = mapped_column(String, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[str] = mapped_column(String, default=now)
     updated_at: Mapped[str] = mapped_column(String, default=now, onupdate=now)
 
@@ -342,6 +413,14 @@ def database(path):
             ('executor_nodes', 'active_promoter_sub_id', 'TEXT'),
             ('executor_nodes', 'active_promoter_label', 'TEXT'),
             ('executor_nodes', 'detected_promoter_accounts_json', "JSON DEFAULT '[]'"),
+            ('executor_nodes', 'upload_key_encrypted', 'TEXT'),
+            ('executor_nodes', 'storage_pool_id', 'TEXT'),
+            ('executor_nodes', 'storage_pool_type', "TEXT DEFAULT 'local'"),
+            ('executor_nodes', 'mount_root', 'TEXT'),
+            ('executor_nodes', 'mount_healthy', 'BOOLEAN DEFAULT 1'),
+            ('executor_nodes', 'network_profile_json', "JSON DEFAULT '{}'"),
+            ('executor_nodes', 'egress_ip', 'TEXT'),
+            ('executor_nodes', 'lan_zone', 'TEXT'),
             ('promoter_accounts', 'deactivated_at', 'TEXT'),
             ('platform_accounts', 'removed_at', 'TEXT'),
             ('platform_accounts', 'owner_user_id', 'TEXT'),
@@ -384,6 +463,11 @@ def database(path):
                 bound_by
             )
             WHERE owner_user_id IS NULL
+        """)
+        conn.exec_driver_sql("""
+            UPDATE executor_nodes
+            SET storage_pool_id = 'local:' || id
+            WHERE storage_pool_id IS NULL OR storage_pool_id = ''
         """)
     return engine, sessionmaker(engine, expire_on_commit=False)
 

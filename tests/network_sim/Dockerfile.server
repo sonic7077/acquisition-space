@@ -1,0 +1,20 @@
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    iproute2 curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY backend/pyproject.toml /app/backend/pyproject.toml
+RUN pip install --no-cache-dir \
+    fastapi uvicorn sqlalchemy pydantic httpx cryptography python-multipart pillow
+
+COPY backend /app/backend
+COPY executor /app/executor
+COPY frontend/dist /app/frontend/dist
+
+ENV ACQUISITION_DATA_DIR=/data/acquisition
+ENV PYTHONUNBUFFERED=1
+EXPOSE 8000
+
+CMD ["python3", "-c", "import threading, time, uvicorn; from backend.app.main import create_app; from backend.app.publish_service.scheduler import run_once; app = create_app(); threading.Thread(target=lambda: [time.sleep(1.0) or run_once(app) for _ in iter(int, 1)], daemon=True).start(); uvicorn.run(app, host='0.0.0.0', port=8000)"]

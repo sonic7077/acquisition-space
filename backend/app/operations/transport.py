@@ -77,9 +77,13 @@ ALLOWED_TOOLS = {
     "vcat_run_monitor_task",
     "vcat_hide_punish_post",
     "vcat_create_update_visible_single_task",
+    # Internal Agent media control tools (handled locally by vcat_agent, never forwarded to MCP)
+    "internal_push_replica",
+    "internal_pull_replica",
+    "internal_probe_peers",
 }
 
-SENSITIVE_KEY_RE = re.compile(r"(token|cookie|secret|password|auth|sharecode|encrypted_url)", re.I)
+SENSITIVE_KEY_RE = re.compile(r"(token|cookie|secret|password|auth|sharecode|encrypted_url|ticket|upload_key)", re.I)
 
 
 def clean_metric_number(value: Any, *, as_float: bool = False) -> int | float | None:
@@ -124,18 +128,51 @@ def sanitize_summary(obj: Any, key_hint: str = "") -> Any:
 
 
 @dataclass(frozen=True)
+class PeerMediaSource:
+    node_id: str
+    direction: Literal["pull", "push"]
+    url: str
+    ticket: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "direction": self.direction,
+            "url": self.url,
+            "ticket": self.ticket,
+        }
+
+
+@dataclass(frozen=True)
 class MediaRef:
     asset_id: str
     sha256: str
     filename: str
     local_server_path: str | None = None
+    storage_mode: Literal["server", "agent"] = "server"
+    resolution_mode: Literal["local_direct", "peer_pull", "server_pull"] = "server_pull"
+    storage_pool_id: str | None = None
+    relative_path: str | None = None
+    local_path: str | None = None
+    peer_sources: list[PeerMediaSource] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "asset_id": self.asset_id,
             "sha256": self.sha256,
             "filename": self.filename,
+            "storage_mode": self.storage_mode,
+            "resolution_mode": self.resolution_mode,
         }
+        if self.storage_pool_id:
+            data["storage_pool_id"] = self.storage_pool_id
+        if self.relative_path:
+            data["relative_path"] = self.relative_path
+        if self.local_path:
+            data["local_path"] = self.local_path
+        if self.peer_sources:
+            data["peer_sources"] = [s.to_dict() for s in self.peer_sources]
+        return data
 
 
 @dataclass(frozen=True)
@@ -304,17 +341,62 @@ class StreamableHttpMcpClient:
         return (not is_err), payload, err_msg
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def materialize_local_media(staging_dir: Path, media_refs: list[MediaRef]) -> dict[str, str]:
     """Verify SHA-256 and expose assets with original extensions for Xiaovmao local path validation."""
     staging_dir.mkdir(parents=True, exist_ok=True)
     mapping: dict[str, str] = {}
     for ref in media_refs:
+        if ref.resolution_mode == "local_direct" and ref.local_path:
+            lp = Path(ref.local_path)
+            if lp.is_file() and _sha256_file(lp) == ref.sha256:
+                mapping[f"$ASSET:{ref.asset_id}"] = str(lp.resolve())
+                continue
+        if ref.storage_mode == "agent" and ref.peer_sources:
+            ext = Path(ref.filename or "").suffix.lower() or ".bin"
+            dst = (staging_dir / f"{ref.asset_id}_{ref.sha256[:12]}{ext}").resolve()
+            if dst.is_file() and _sha256_file(dst) == ref.sha256:
+                mapping[f"$ASSET:{ref.asset_id}"] = str(dst)
+                continue
+            pulled = False
+            for src_ep in ref.peer_sources:
+                if src_ep.direction != "pull":
+                    continue
+                tmp = dst.with_suffix(dst.suffix + ".part")
+                try:
+                    with httpx.Client(timeout=120.0, follow_redirects=False, trust_env=False, verify=False) as client:
+                        with client.stream("GET", src_ep.url, params={"ticket": src_ep.ticket}) as resp:
+                            resp.raise_for_status()
+                            h = hashlib.sha256()
+                            with tmp.open("wb") as out:
+                                for chunk in resp.iter_bytes(1024 * 1024):
+                                    h.update(chunk)
+                                    out.write(chunk)
+                    if h.hexdigest() != ref.sha256:
+                        tmp.unlink(missing_ok=True)
+                        continue
+                    os.replace(tmp, dst)
+                    mapping[f"$ASSET:{ref.asset_id}"] = str(dst)
+                    pulled = True
+                    break
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+            if pulled:
+                continue
+            raise FileNotFoundError(f"无法从在线副本节点拉取媒体资产: {ref.asset_id}")
         if not ref.local_server_path:
             raise FileNotFoundError(f"Missing local asset path for {ref.asset_id}")
         src = Path(ref.local_server_path)
         if not src.is_file():
             raise FileNotFoundError(f"Asset file missing: {ref.asset_id}")
-        digest = hashlib.sha256(src.read_bytes()).hexdigest()
+        digest = _sha256_file(src)
         if digest != ref.sha256:
             raise ValueError(f"SHA-256 mismatch for asset {ref.asset_id}")
         ext = Path(ref.filename or "").suffix.lower() or ".bin"
