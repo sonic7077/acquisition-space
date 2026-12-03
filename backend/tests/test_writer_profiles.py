@@ -297,7 +297,11 @@ def test_standalone_ip_and_material_writer_context(env):
     assert ip['profile'] not in context['prompt'] and ip['writing_skill'] not in context['prompt']
 
 
-def test_generic_material_writer_generates_reviewable_draft(env, monkeypatch):
+@pytest.mark.parametrize(('model_host', 'structured_mode'), [
+    ('https://example.org/v1', None),
+    ('https://api.apikey.fan/v1', {'type': 'json_object'}),
+])
+def test_generic_material_writer_generates_reviewable_draft(env, monkeypatch, model_host, structured_mode):
     import httpx
     from backend.app import worker
 
@@ -323,6 +327,7 @@ def test_generic_material_writer_generates_reviewable_draft(env, monkeypatch):
             pass
 
         def post(self, url, **kwargs):
+            assert kwargs['json'].get('response_format') == structured_mode
             prompt = str(kwargs['json']['messages'])
             assert '请问保障方案要多少钱？' in prompt
             assert '称呼你' in prompt
@@ -333,7 +338,7 @@ def test_generic_material_writer_generates_reviewable_draft(env, monkeypatch):
 
     monkeypatch.setattr(worker.httpx, 'Client', ModelClient)
     response = admin.put('/api/settings', json={
-        'model': {'base_url': 'https://example.org/v1', 'model': 'test', 'api_key': 'test', 'enabled': True},
+        'model': {'base_url': model_host, 'model': 'test', 'api_key': 'test', 'enabled': True},
     })
     assert response.is_success, response.text
     endpoint = f"/api/materials/{work['id']}/writing"
