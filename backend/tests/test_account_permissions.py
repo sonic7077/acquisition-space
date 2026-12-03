@@ -93,7 +93,7 @@ def test_knowledge_matching_and_same_source_storage_stay_with_owner(tmp_path):
     blob = ('报销资料.md', '报销范围需要查看合同条款。'.encode())
     docs = []
     for actor in (leader, member):
-        preview = actor.post('/api/knowledge/preview', files={'files': blob}, data={'category_id': 'needs-faq'}).json()
+        preview = actor.post('/api/knowledge/preview', files={'files': blob}, data={'category_id': 'product-medical-standard'}).json()
         assert not preview['items'][0]['duplicate']
         docs.append(actor.post('/api/knowledge/confirm', json={'batch_id': preview['id']}).json()['items'][0]['id'])
     assert docs[0] != docs[1]

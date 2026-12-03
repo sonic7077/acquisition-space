@@ -52,7 +52,7 @@ test('默认写手随知识核验更新并执行内容和辅助任务',async({pa
   try{
     await request.post('/api/auth/login',{data:{username:'admin',password:'admin'}});
     const team=await(await request.post('/api/teams',{data:{name:'默认知识组'}})).json();const ip=await(await request.post('/api/ips',{data:{name:'默认知识IP',team_id:team.id}})).json();
-    const preview=await(await request.post('/api/knowledge/preview',{multipart:{category_id:'methods-service',files:{name:'咨询范围.md',mimeType:'text/markdown',buffer:Buffer.from('预算咨询服务包含需求梳理、方案解释，不承诺收益。')}}})).json();
+    const preview=await(await request.post('/api/knowledge/preview',{multipart:{category_id:'product-medical-standard',files:{name:'咨询范围.md',mimeType:'text/markdown',buffer:Buffer.from('预算咨询服务包含需求梳理、方案解释，不承诺收益。')}}})).json();
     const imported=await(await request.post('/api/knowledge/confirm',{data:{batch_id:preview.id}})).json();const doc=imported.items[0];
     const catalog=()=>request.get('/api/default-writers?ip_id='+ip.id).then(r=>r.json());
     const originalKnowledgeCount=(await catalog())[0].knowledge.count;

@@ -30,7 +30,7 @@ test("媒体上传双模式配置、图片/视频自动分流与浏览器直传 
   const ip = await (await request.post("/api/ips", { data: { name: "Agent直传测试IP", team_id: team.id } })).json();
   const prev = await request.post("/api/knowledge/preview", {
     multipart: {
-      category_id: "methods-service",
+      category_id: "product-medical-standard",
       files: { name: "facts.md", mimeType: "text/markdown", buffer: Buffer.from("Direct Agent upload verified facts.") },
     },
   });

@@ -7,7 +7,7 @@ test("从审稿规则定位事实状态，人工保存后才能批准", async ({
   const team = await (await request.post("/api/teams", { data: { name: "事实核验验收组" } })).json();
   const ip = await (await request.post("/api/ips", { data: { name: "事实核验IP", team_id: team.id } })).json();
   const batch = await (await request.post("/api/knowledge/preview", { multipart: {
-    category_id: "needs-faq",
+    category_id: "product-medical-standard",
     files: { name: "事实核验资料.md", mimeType: "text/markdown", buffer: Buffer.from("核对条款后确认服务范围。") },
   } })).json();
   const { items: [source] } = await (await request.post("/api/knowledge/confirm", {

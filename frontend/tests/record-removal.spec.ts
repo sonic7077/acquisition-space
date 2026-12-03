@@ -56,7 +56,7 @@ test("管理员能新增 IP、选择八个基础 Skill 并逐项删除业务记�
   } });
   expect(schedule.ok()).toBe(true);
   const batch = await (await request.post("/api/knowledge/preview", { multipart: {
-    category_id: "needs-faq",
+    category_id: "product-medical-standard",
     files: { name: "删除验证知识.md", mimeType: "text/markdown", buffer: Buffer.from("这是一篇可逐条管理的测试资料。") },
   } })).json();
   expect((await request.post("/api/knowledge/confirm", { data: { batch_id: batch.id } })).ok()).toBe(true);
