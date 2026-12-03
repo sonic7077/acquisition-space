@@ -54,3 +54,35 @@
   padding: 2px 4px;
   overflow-wrap: anywhere;
 }
+.review-check-group {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 12px;
+  margin: 10px 0;
+}
+.review-check-group h4 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 4px 0 0;
+  font-size: 13px;
+}
+.review-check-group h4 span { color: #54647b; }
+.review-check-group .check-result { font-size: 12px; }
+.review-check-group .check-result + .check-result { border-top: 1px solid var(--border); }
+.review-format-hits {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  max-height: 12rem;
+  overflow: auto;
+}
+.review-format-hits li { padding: 5px 0; color: #54647b; }
+.review-format-hits code {
+  display: block;
+  margin-top: 3px;
+  color: #a32020;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

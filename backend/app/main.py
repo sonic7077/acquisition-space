@@ -20,7 +20,10 @@ from .db import (
 )
 from .security import password_hash, password_ok, public_user, admin_only, approver, active_ip, can_ip, require_ip, SecretStore, ROLES, can_access_owner, can_record, require_record, sharing_key
 from .knowledge import expand_uploads, MAX_FILE, shared_documents, template_text, verified_document
-from .writing import SKILLS, build_context, draft_checks, transcript_available, video_publish_copy
+from .writing import (
+    DRAFT_LIMITS, DRAFT_TEXT_INSTRUCTION, SKILLS, build_context, clean_format_markers,
+    draft_checks, is_generic_draft, length_instruction, reference_context, relative_length_ranges, transcript_available, video_publish_copy,
+)
 from .demand_analysis import labels, patch_labels, demand_view, demand_snapshot, attach_demand, public_record
 from .discovery import DEFAULT_RULES, rules_for, validate_rules, author_patch, discovery_records
 from .validation import record_input, text_fields
@@ -29,6 +32,8 @@ from .knowledge_categories import TREE, flatten, leaf, migrate as migrate_knowle
 from .permissions import (
     FEATURES, ROLE_PERMISSIONS_ID, check_feature_request, has_feature, role_permissions, user_features, writing_feature,
 )
+from .writer_profiles import CONTENT_SKILLS, detach_writer_templates
+from .integrations import commons_images
 from .integrations.feishu_target import default_url as default_feishu_url
 from .operations.media_storage import (
     MEDIA_STORAGE_FIELDS,
@@ -37,6 +42,8 @@ from .operations.media_storage import (
     normalize_media_storage_config,
     validate_media_storage_patch,
 )
+from .pixel_media import require_manual_upload
+from . import writer_learning
 
 KINDS = {'materials', 'authors', 'needs', 'leads', 'metrics', 'rules'}
 
@@ -77,6 +84,7 @@ class ContextInput(BaseModel):
     writer_id: str | None = None
     writer_version: int | None = None
     need_id: str | None = None
+    reference: str = Field(default='', max_length=20000)
 
 
 class ReviewCheckInput(BaseModel):
@@ -87,7 +95,45 @@ class ReviewCheckInput(BaseModel):
     title: str = Field(default='', max_length=2000)
     body: str = Field(default='', max_length=20000)
     reference: str = Field(default='', max_length=20000)
+    cover: str = Field(default='', max_length=2000)
+    publish_copy: str = Field(default='', max_length=5000)
     fact_status: Literal['none', 'pending', 'verified'] = 'pending'
+
+
+def ip_fields(data):
+    fields = {}
+    for key, limit in (('name', 120), ('profile', 10000), ('writing_skill', 12000)):
+        if key not in data:
+            continue
+        value = data[key]
+        if not isinstance(value, str) or len(value.strip()) > limit or (key == 'name' and not value.strip()):
+            raise HTTPException(422, 'IP名称、身份档案或写作Skill格式不正确')
+        fields[key] = value.strip()
+    if 'writing_skill_id' in data:
+        skill = data['writing_skill_id']
+        if not isinstance(skill, str) or (skill and skill not in CONTENT_SKILLS):
+            raise HTTPException(422, '请选择有效的内容写作 Skill')
+        fields['writing_skill_id'] = skill
+        if skill:
+            fields['writing_skill'] = ''
+    return fields
+
+
+def detach_ip_teams(db):
+    leaders_by_team = {}
+    for leader in db.scalars(select(User).where(User.role == 'leader', User.team_id.is_not(None))):
+        leaders_by_team.setdefault(leader.team_id, []).append(leader)
+    for ip in db.scalars(select(Record).where(Record.kind == 'ips')):
+        if 'team_id' not in ip.payload:
+            continue
+        team_id = ip.payload.get('team_id')
+        if active_ip(ip):
+            for leader in leaders_by_team.get(team_id, []):
+                if ip.id not in (leader.ip_ids or []):
+                    leader.ip_ids = [*(leader.ip_ids or []), ip.id]
+        ip.payload = {key: value for key, value in ip.payload.items() if key != 'team_id'}
+    for account in db.scalars(select(PlatformAccount).where(PlatformAccount.team_id.is_not(None))):
+        account.team_id = None
 
 
 def create_app(data_dir=None):
@@ -116,6 +162,8 @@ def create_app(data_dir=None):
             if job.payload.get('status') in ('queued', 'submitting', 'processing', 'polling', 'poll_paused', 'unknown'):
                 job.payload = {**job.payload, 'status': 'cancelled', 'error': '视频生成功能已撤下，本地任务停止；平台任务需在供应商控制台核对'}
         migrate_knowledge(db, Record)
+        detach_writer_templates(db)
+        detach_ip_teams(db)
         db.commit()
 
     @app.middleware('http')
@@ -331,8 +379,8 @@ def create_app(data_dir=None):
                 raise HTTPException(422, '团队不存在')
         for key in ip_ids:
             ip = db.get(Record, key)
-            if not active_ip(ip) or ip.payload.get('team_id') != team_id:
-                raise HTTPException(422, 'IP不属于所选团队')
+            if not active_ip(ip):
+                raise HTTPException(422, '授权IP不存在或已停用')
 
     @app.post('/api/users')
     def add_user(data: UserCreate, user=Depends(current), db=Depends(get_db)):
@@ -410,10 +458,10 @@ def create_app(data_dir=None):
     @app.post('/api/ips')
     def add_ip(data: dict, user=Depends(current), db=Depends(get_db)):
         admin_only(user)
-        team = db.get(Record, data.get('team_id', ''))
-        if not team or team.kind != 'teams' or not data.get('name'):
-            raise HTTPException(422, '请选择团队并填写IP名称')
-        row = Record(kind='ips', payload={k: data[k] for k in ('name', 'team_id', 'profile') if k in data}, owner_id=user.id)
+        fields = ip_fields(data)
+        if not fields.get('name'):
+            raise HTTPException(422, '请填写IP名称')
+        row = Record(kind='ips', payload=fields, owner_id=user.id)
         db.add(row)
         db.flush()
         return public_record(db, user, row)
@@ -423,7 +471,7 @@ def create_app(data_dir=None):
         approver(user)
         require_ip(db, user, key)
         row = db.get(Record, key)
-        row.payload = {**row.payload, **{k: v for k, v in data.items() if k in ('name', 'profile')}}
+        row.payload = {**row.payload, **ip_fields(data)}
         audit(db, user, '更新IP档案', key)
         return public_record(db, user, row)
 
@@ -459,6 +507,7 @@ def create_app(data_dir=None):
             'feishu': {'url', 'app_id', 'app_secret', 'enabled', 'authors_table_id', 'works_table_id', 'comments_table_id', 'field_mapping', 'auth_mode'},
             'collection': {'base_url', 'api_key', 'daily_budget', 'enabled'},
             'transcription': {'base_url', 'model', 'api_key'},
+            'pixel_media': {'enabled', 'spark_enabled', 'clone_engine'},
             'wechat': {'app_id', 'app_secret', 'webhook'},
             'executor': {'mode', 'base_url', 'token', 'catchup_minutes', 'preflight_minutes', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'default_node_id', 'agent_download_urls'},
             'media_storage': MEDIA_STORAGE_FIELDS,
@@ -479,6 +528,8 @@ def create_app(data_dir=None):
             for key, val in patch.items():
                 if key not in fields[section]:
                     raise HTTPException(422, '未知设置字段')
+                if key == 'clone_engine' and val not in ('off', 'spark', 'qwen'):
+                    raise HTTPException(422, '请选择可用的声音克隆引擎')
                 if section == 'feishu' and key == 'auth_mode' and val not in ('app', 'cli'):
                     raise HTTPException(422, '飞书认证方式为app或cli')
                 if section == 'executor' and key == 'mode' and val not in ('manual', 'server_direct', 'server_relay', 'client_local', 'hybrid'):
@@ -501,13 +552,13 @@ def create_app(data_dir=None):
                         prev_urls.update(cleaned_urls)
                         merged['agent_download_urls'] = {k: v for k, v in prev_urls.items() if v}
                     continue
-                if key in ('enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete') and not isinstance(val, bool):
+                if key in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete') and not isinstance(val, bool):
                     raise HTTPException(422, '启用开关必须是布尔值')
                 if key == 'daily_budget' and (not isinstance(val, (int, float)) or isinstance(val, bool) or not 1 <= val <= 100000):
                     raise HTTPException(422, '每日调用预算须为1至100000')
                 if key in ('catchup_minutes', 'preflight_minutes') and (not isinstance(val, int) or isinstance(val, bool) or not 1 <= val <= 1440):
                     raise HTTPException(422, '时间窗口须为1至1440分钟')
-                if key not in ('enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
+                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
                     raise HTTPException(422, '配置字段必须为文本且不超过10000字符')
                 if key in ('api_key', 'app_secret', 'token', 'webhook'):
                     if val is None:
@@ -693,7 +744,14 @@ def create_app(data_dir=None):
         ip = db.get(Record, data.ip_id)
         docs = None if data.writer_id else shared_documents(db, user)
         rules = [r for r in visible(db, user, 'rules') if r.ip_id == data.ip_id and r.payload.get('status') == 'adopted']
-        ctx = build_context(ip, docs, data.topic, data.skill, [rule.payload for rule in rules])
+        ctx = build_context(ip, docs, data.topic, data.skill, [
+            rule.payload for rule in rules if rule.payload.get('source') != writer_learning.FILE_SOURCE
+        ])
+        if data.skill == 'viral-rewrite-writer':
+            ctx.update(reference=data.reference, transcript_confirmed=bool(data.reference.strip()))
+            ctx['prompt'] += reference_context(data.reference, ctx['transcript_confirmed'])
+        if not data.writer_id:
+            writer_learning.attach_learning(db, user, ctx, data.ip_id)
         ctx['rule_ids'] = [rule.id for rule in rules]
         attach_demand(db, user, ctx, data.need_id)
         if data.writer_id:
@@ -701,6 +759,8 @@ def create_app(data_dir=None):
             if data.writer_version is None:
                 raise HTTPException(422, '缺少写手版本')
             ctx = writer_context(db, user, ctx, data.writer_id, data.writer_version)
+        elif data.skill in DRAFT_LIMITS or data.skill == 'viral-rewrite-writer':
+            ctx['prompt'] += DRAFT_TEXT_INSTRUCTION + length_instruction(ctx)
         return ctx
 
     @app.get('/api/writing/analyses')
@@ -720,6 +780,8 @@ def create_app(data_dir=None):
     @app.post('/api/writing/generate')
     def generate(data: ContextInput, user=Depends(current), db=Depends(get_db)):
         ctx = context(db, user, data)
+        if data.skill == 'viral-rewrite-writer' and not relative_length_ranges(data.reference):
+            raise HTTPException(422, '请提供完整对标逐字稿，才能计算 10%–20% 字数差')
         model = setting_data(db).get('model', {})
         if not model.get('base_url') or not model.get('model') or not model.get('api_key_encrypted') or not model.get('enabled'):
             raise HTTPException(409, '管理员尚未启用模型配置；可先导出写作上下文包')
@@ -782,6 +844,8 @@ def create_app(data_dir=None):
             raise HTTPException(422, '请填写标题')
         payload = {k: v for k, v in data.items() if k not in ('id', 'ip_id', 'status')}
         payload['status'] = 'candidate' if kind == 'rules' else 'new'
+        if kind == 'rules' and payload.get('source') == writer_learning.FILE_SOURCE:
+            raise HTTPException(422, '请从写手学习与规则上传文件')
         if kind == 'authors':
             payload.update(author_patch(data))
         if kind == 'needs':
@@ -832,22 +896,32 @@ def create_app(data_dir=None):
         mat.payload = {**mat.payload, 'status': 'adopted'}
         return draft_review(db, user, row, setting_data(db).get('rules', {}))
 
+    writer_learning.register(app, get_db, current, authenticated_user, audit)
+
     @app.post('/api/rules/{key}/adopt')
     def adopt_rule(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
         approver(user)
         row = row_for(db, user, key, 'rules', write=True)
+        if row.payload['status'] == 'adopted':
+            return public_record(db, user, row)
+        if row.payload['status'] != 'candidate':
+            raise HTTPException(409, '请先生成候选规则')
         roots = set()
-        for draft_id in set(data.get('evidence_ids', [])):
-            draft = row_for(db, user, draft_id, 'drafts', write=True)
-            if draft.ip_id != row.ip_id:
-                raise HTTPException(422, '证据必须属于同一IP')
-            roots.add(draft.payload.get('material_id') or draft.id)
-        if len(roots) < 3:
-            raise HTTPException(409, '至少需要3篇独立根内容，重复稿件或同素材改版不能重复计数')
+        evidence_ids = []
+        if row.payload.get('source') != writer_learning.FILE_SOURCE:
+            evidence_ids = sorted(set(data.get('evidence_ids', [])))
+            for draft_id in evidence_ids:
+                draft = row_for(db, user, draft_id, 'drafts', write=True)
+                if draft.ip_id != row.ip_id:
+                    raise HTTPException(422, '证据必须属于同一IP')
+                roots.add(draft.payload.get('material_id') or draft.payload.get('root_draft_id') or draft.id)
+            if len(roots) < 3:
+                raise HTTPException(409, '至少需要3篇独立根内容，重复稿件或同素材改版不能重复计数')
         current_rules = [r for r in visible(db, user, 'rules') if r.ip_id == row.ip_id and r.payload.get('status') == 'adopted' and r.id != key]
         if len(current_rules) >= 15:
             raise HTTPException(409, '规则已达15条，请先合并或归档')
-        row.payload = {**row.payload, 'status': 'adopted', 'evidence_ids': sorted(set(data['evidence_ids'])), 'root_ids': sorted(roots), 'adopted_by': user.id}
+        row.payload = {**row.payload, 'status': 'adopted', 'evidence_ids': evidence_ids, 'root_ids': sorted(roots), 'adopted_by': user.id}
+        row.updated_at = now()
         audit(db, user, '人工采纳写手规则', key)
         return public_record(db, user, row)
 
@@ -856,6 +930,7 @@ def create_app(data_dir=None):
         approver(user)
         row = row_for(db, user, key, 'rules', write=True)
         row.payload = {**row.payload, 'status': 'archived'}
+        row.updated_at = now()
         audit(db, user, '归档写手规则', key)
         return public_record(db, user, row)
 
@@ -877,12 +952,23 @@ def create_app(data_dir=None):
             result[-1] = {**result[-1], 'state': 'restricted'}
         return result
 
-    def draft_review(db, user, row, config):
+    def draft_review(db, user, row, config, *, include_images=False):
         output = public_record(db, user, row)
+        output.pop('review_image_ids', None)
+        if include_images and row.payload.get('skill') == 'tietu-writer':
+            output['review_images'] = review_image_fields(db, user, row)
+        output['is_generic_draft'] = is_generic_draft(row.payload)
         if not transcript_available(row.payload):
             output.pop('reference', None)
         output['checks'] = review_checks(db, row.payload, config, output.get('reference_restricted'))
         return output
+
+    @app.post('/api/drafts/sensitive-words/refresh')
+    def refresh_draft_words(request: Request, force: bool = False):
+        from .integrations.feishu_sensitive_words import refresh
+        with Session() as db:
+            authenticated_user(request, db)
+        return refresh(app, force=force)
 
     @app.post('/api/drafts/checks')
     def preview_draft_checks(data: ReviewCheckInput, request: Request):
@@ -898,7 +984,7 @@ def create_app(data_dir=None):
                 if data.skill not in SKILLS:
                     raise HTTPException(422, '未知写手能力')
                 payload = {'skill': data.skill, 'fact_status': 'pending'}
-            edits = data.model_dump(exclude_unset=True, include={'title', 'body', 'reference', 'fact_status'})
+            edits = data.model_dump(exclude_unset=True, include={'title', 'body', 'reference', 'cover', 'publish_copy', 'fact_status'})
             restricted = not can_review_transcript(db, user, payload)
             if 'reference' in edits:
                 if restricted:
@@ -946,17 +1032,134 @@ def create_app(data_dir=None):
 
     @app.get('/api/drafts/options')
     def draft_options(user=Depends(current), db=Depends(get_db)):
-        fields = ('title', 'version', 'approved_version', 'status')
+        fields = ('title', 'version', 'approved_version', 'status', 'skill', 'publish_derivative')
         if has_feature(db, user, 'assets'):
             fields += ('body', 'publish_copy')
-        return [{'id': row.id, 'ip_id': row.ip_id, 'read_only': not can_record(db, user, row, write=True),
-                 **{field: row.payload.get(field) for field in fields}}
-                for row in visible(db, user, 'drafts') if row.payload.get('approved_version') == row.payload.get('version')]
+        options = []
+        for row in visible(db, user, 'drafts'):
+            if row.payload.get('approved_version') != row.payload.get('version'):
+                continue
+            snapshot = row.payload.get('writer_snapshot') or {}
+            writer_id = snapshot.get('id')
+            writer = db.get(Record, writer_id) if writer_id and not snapshot.get('is_system') else None
+            writer_name = snapshot.get('name') if (
+                snapshot.get('is_system') or (live_record(writer, 'writers') and can_record(db, user, writer))
+            ) else None
+            options.append({'id': row.id, 'ip_id': row.ip_id,
+                            'read_only': not can_record(db, user, row, write=True),
+                            'writer_name': writer_name,
+                            **{field: row.payload.get(field) for field in fields}})
+        return options
 
     @app.get('/api/drafts/{key}')
     def draft_detail(key: str, user=Depends(current), db=Depends(get_db)):
         row = row_for(db, user, key, 'drafts')
-        return draft_review(db, user, row, setting_data(db).get('rules', {}))
+        return draft_review(db, user, row, setting_data(db).get('rules', {}), include_images=True)
+
+    def review_image_rows(db, draft):
+        for asset_id in draft.payload.get('review_image_ids', []):
+            asset = db.get(Record, asset_id)
+            if live_record(asset, 'assets') and asset.payload.get('draft_id') == draft.id:
+                yield asset
+
+    def review_image_fields(db, user, draft):
+        fields = ('title', 'creator', 'license', 'license_url', 'source_url', 'after_paragraph', 'page_id')
+        return [{'id': asset.id, **{k: asset.payload[k] for k in fields}}
+                for asset in review_image_rows(db, draft) if can_record(db, user, asset)]
+
+    def image_review_draft(db, user, key, version=None):
+        approver(user)
+        row = row_for(db, user, key, 'drafts', write=True)
+        if not row.payload.get('publish_derivative') or row.payload.get('skill') != 'tietu-writer':
+            raise HTTPException(422, '请在图文贴子稿的审核弹窗中选择配图')
+        current_version = row.payload['version']
+        if version is not None and version != current_version:
+            raise HTTPException(409, '稿件已经变更，请刷新后重新选择配图')
+        if row.payload.get('approved_version') == current_version:
+            raise HTTPException(409, '当前稿件已批准，修改配图前请先退回稿件')
+        return row
+
+    def paragraph_count(body):
+        return sum(bool(part.strip()) for part in body.splitlines())
+
+    def update_image_layout(db, user, row, image_ids, action):
+        version = row.payload['version']
+        for asset in live_ip_records(db, row.ip_id, 'assets'):
+            if asset.payload.get('draft_id') == row.id and asset.payload.get('draft_version') == version:
+                asset.payload = {**asset.payload, 'draft_version': version + 1}
+        row.payload = {**row.payload, 'review_image_ids': image_ids, 'version': version + 1}
+        row.updated_at = now()
+        audit(db, user, action, row.id)
+        return draft_review(db, user, row, setting_data(db).get('rules', {}), include_images=True)
+
+    @app.post('/api/drafts/{key}/image-search')
+    def search_review_images(key: str, data: commons_images.ImageSearch, request: Request):
+        with Session() as db:
+            user = authenticated_user(request, db)
+            image_review_draft(db, user, key)
+        query = data.query.strip()
+        if not query:
+            raise HTTPException(422, '请输入搜图关键词')
+        return {'images': commons_images.search(query)}
+
+    @app.post('/api/drafts/{key}/images')
+    def insert_review_image(key: str, data: commons_images.ImagePlacement, request: Request):
+        def check_placement(db):
+            user = authenticated_user(request, db)
+            row = image_review_draft(db, user, key, data.version)
+            images = list(review_image_rows(db, row))
+            if data.after_paragraph > paragraph_count(row.payload['body']):
+                raise HTTPException(422, '插入位置已变化，请重新选择')
+            if len(images) >= 9:
+                raise HTTPException(422, '一篇图文贴最多可插入 9 张图片')
+            if any(asset.payload['page_id'] == data.page_id for asset in images):
+                raise HTTPException(409, '这张图片已插入稿件')
+            return user, row, [asset.id for asset in images]
+
+        with Session() as db:
+            check_placement(db)
+        image, raw, mime = commons_images.download(data.page_id)
+        asset_id = uid()
+        path = folder / 'assets' / asset_id
+        try:
+            with Session.begin() as db:
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                user, row, ids = check_placement(db)
+                path.write_bytes(raw)
+                asset = Record(id=asset_id, kind='assets', ip_id=row.ip_id, owner_id=row.owner_id, payload={
+                    **image, 'draft_id': row.id, 'draft_version': data.version, 'type': 'image',
+                    'after_paragraph': data.after_paragraph, 'mime': mime, 'review_image': True,
+                    'filename': image['title'], 'hash': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw),
+                })
+                db.add(asset)
+                db.flush()
+                return update_image_layout(db, user, row, [*ids, asset_id], '插入图文贴配图')
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+
+    @app.delete('/api/drafts/{key}/images/{asset_id}')
+    def remove_review_image(key: str, asset_id: str, version: int, user=Depends(current), db=Depends(get_db)):
+        row = image_review_draft(db, user, key, version)
+        ids = row.payload.get('review_image_ids', [])
+        if asset_id not in ids:
+            raise HTTPException(404, '稿件中没有此配图')
+        asset = row_for(db, user, asset_id, 'assets', write=True)
+        if asset.payload.get('draft_id') != key:
+            raise HTTPException(404, '稿件中没有此配图')
+        mark_deleted(asset, user.id)
+        return update_image_layout(db, user, row, [item for item in ids if item != asset_id], '移除图文贴配图')
+
+    @app.get('/api/drafts/{key}/images/{asset_id}')
+    def preview_review_image(key: str, asset_id: str, user=Depends(current), db=Depends(get_db)):
+        row = row_for(db, user, key, 'drafts')
+        if asset_id not in row.payload.get('review_image_ids', []):
+            raise HTTPException(404, '稿件中没有此配图')
+        asset = row_for(db, user, asset_id, 'assets')
+        path = folder / 'assets' / asset.id
+        if asset.payload.get('draft_id') != key or not path.is_file():
+            raise HTTPException(404, '稿件中没有此配图')
+        return FileResponse(path, media_type=asset.payload['mime'])
 
     @app.delete('/api/drafts/{key}')
     def delete_draft(key: str, user=Depends(current), db=Depends(get_db)):
@@ -964,8 +1167,11 @@ def create_app(data_dir=None):
         row = row_for(db, user, key, 'drafts', write=True)
         if any(s.payload.get('draft_id') == key for s in live_ip_records(db, row.ip_id, 'schedules')):
             raise HTTPException(409, '请先删除关联的发布排期')
-        if any(asset.payload.get('draft_id') == key for asset in live_ip_records(db, row.ip_id, 'assets')):
-            raise HTTPException(409, '请先在拍摄上传中删除关联的视频和封面')
+        if any(asset.payload.get('draft_id') == key and not asset.payload.get('review_image')
+               for asset in live_ip_records(db, row.ip_id, 'assets')):
+            raise HTTPException(409, '请先在待发布任务中删除关联的媒体')
+        for asset in review_image_rows(db, row):
+            mark_deleted(asset, user.id)
         return delete_record(db, user, row, '稿件')
 
     @app.patch('/api/drafts/{key}')
@@ -976,6 +1182,17 @@ def create_app(data_dir=None):
             raise HTTPException(409, '稿件已经变更，请刷新后对比再保存')
         if len(data.get('body', '')) > 20000 or len(data.get('reference', '')) > 20000:
             raise HTTPException(422, '稿件或参考内容超过2万字')
+        if 'ip_id' in data:
+            ip_id = data['ip_id']
+            if not isinstance(ip_id, str) or not ip_id:
+                raise HTTPException(422, '请选择有效IP')
+            if row.ip_id and row.ip_id != ip_id:
+                raise HTTPException(409, '稿件已归属IP，无法更换')
+            require_ip(db, user, ip_id)
+            owner = db.get(User, row.owner_id)
+            if not owner or not can_ip(db, owner, ip_id):
+                raise HTTPException(403, '稿件所有者没有此IP的访问权限')
+            row.ip_id = ip_id
         history = list(row.payload.get('history', []))
         history.append({k: row.payload.get(k) for k in ('version', 'title', 'body', 'publish_copy', 'fact_status')})
         patch = {k: v for k, v in data.items() if k in ('title', 'body', 'publish_copy', 'reference', 'cover', 'fact_status')}
@@ -995,11 +1212,24 @@ def create_app(data_dir=None):
             patch.get(k, row.payload.get(k)) != row.payload.get(k) for k in ('title', 'body', 'publish_copy', 'source_ids')
         ):
             patch['fact_status'] = 'pending'
+        images = list(review_image_rows(db, row))
+        positions = None
+        if images and 'body' in patch and patch['body'] != row.payload['body']:
+            cleaned, _, positions = clean_format_markers(row.payload['body'])
+            # FormData and textarea submissions may use different newline styles.
+            if patch['body'].splitlines() != cleaned.splitlines():
+                positions = None
         row.payload = {**row.payload, **patch, 'history': history, 'version': row.payload['version'] + 1, 'approved_version': None, 'status': 'pending'}
+        for asset in images:
+            asset.ip_id = row.ip_id
+            old_position = asset.payload['after_paragraph']
+            position = (positions[min(old_position, len(positions) - 1)] if positions is not None
+                        else min(old_position, paragraph_count(row.payload['body'])))
+            asset.payload = {**asset.payload, 'draft_version': row.payload['version'], 'after_paragraph': position}
         row.updated_at = now()
         invalidate_schedules(db, {key})
         audit(db, user, '修改稿件并撤销旧批准', key)
-        return draft_review(db, user, row, setting_data(db).get('rules', {}))
+        return draft_review(db, user, row, setting_data(db).get('rules', {}), include_images=True)
 
     @app.post('/api/drafts/{key}/approve')
     def approve(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
@@ -1013,10 +1243,10 @@ def create_app(data_dir=None):
                 raise HTTPException(409, '引用知识未核验或已过期，请复核')
         results = draft_checks(db, row.payload, setting_data(db).get('rules', {}))
         if any(not c['passed'] and c['blocking'] for c in results):
-            raise HTTPException(409, '稿件存在阻塞检查项，请先修正或核实事实')
+            raise HTTPException(409, '稿件存在阻塞检查项，请查看规则体检并处理')
         row.payload = {**row.payload, 'approved_version': row.payload['version'], 'status': 'approved', 'approved_by': user.id, 'approved_at': now()}
         audit(db, user, '批准稿件', key)
-        return draft_review(db, user, row, setting_data(db).get('rules', {}))
+        return draft_review(db, user, row, setting_data(db).get('rules', {}), include_images=True)
 
     @app.post('/api/drafts/{key}/return')
     def return_draft(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
@@ -1122,10 +1352,21 @@ def create_app(data_dir=None):
         )
 
     @app.post('/api/assets')
-    def upload_asset(draft_id: str = Form(...), file: UploadFile = File(...), user=Depends(current), db=Depends(get_db)):
+    def upload_asset(draft_id: str = Form(...), file: UploadFile = File(...),
+                     draft_version: int | None = Form(None), media_role: Literal['cover', 'image'] | None = Form(None),
+                     user=Depends(current), db=Depends(get_db)):
         draft = row_for(db, user, draft_id, 'drafts', write=True)
-        if draft.payload.get('approved_version') != draft.payload['version']:
+        derivative = draft.payload.get('publish_derivative')
+        if not draft.ip_id and not derivative:
+            raise HTTPException(409, '请先在审稿页适配到目标 IP')
+        version = draft.payload['version']
+        if draft_version is not None and draft_version != version:
+            raise HTTPException(409, '稿件版本已变化，请刷新后重新选择上传')
+        if draft.payload.get('approved_version') != version and not derivative:
             raise HTTPException(409, '请先批准当前稿件版本')
+        if derivative and draft_version is None:
+            raise HTTPException(422, '请选择媒体对应的子稿版本')
+        require_manual_upload(db, draft)
         raw = file.file.read(100 * 1024 * 1024 + 1)
         if len(raw) > 100 * 1024 * 1024:
             raise HTTPException(422, '媒体文件上限100MB')
@@ -1133,10 +1374,25 @@ def create_app(data_dir=None):
         is_video = ext in ('.mp4', '.mov') and b'ftyp' in raw[:32]
         is_image = (ext in ('.jpg', '.jpeg') and raw.startswith(b'\xff\xd8\xff')) or (ext == '.png' and raw.startswith(b'\x89PNG\r\n\x1a\n'))
         if not is_video and not is_image:
-            raise HTTPException(422, '请上传有效MP4/MOV视频或PNG/JPEG封面')
+            raise HTTPException(422, '请上传有效 MP4/MOV 视频或 PNG/JPEG 图片')
+        if is_video and media_role is not None:
+            raise HTTPException(422, '图片位置只接收 PNG 或 JPEG')
+        skill = draft.payload.get('skill')
+        if derivative and is_video and skill in ('gzh-writer', 'tietu-writer'):
+            raise HTTPException(422, '此文体只支持上传图片')
+        if derivative and media_role == 'cover' and skill in ('tietu-writer', 'moments-writer'):
+            raise HTTPException(422, '此文体请上传配图')
+        if derivative and media_role == 'image' and skill == 'original-video-writer':
+            raise HTTPException(422, '短视频图片请作为封面上传')
+        default_image_type = 'image' if derivative and skill != 'original-video-writer' else 'cover'
         key = uid()
         (folder / 'assets' / key).write_bytes(raw)
-        row = Record(id=key, kind='assets', ip_id=draft.ip_id, owner_id=user.id, payload={'draft_id': draft_id, 'draft_version': draft.payload['version'], 'filename': Path(file.filename).name, 'type': 'video' if is_video else 'cover', 'hash': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw), 'storage_mode': 'server'})
+        row = Record(id=key, kind='assets', ip_id=draft.ip_id,
+                     owner_id=draft.owner_id if derivative else user.id, payload={
+            'draft_id': draft_id, 'draft_version': version, 'filename': Path(file.filename).name,
+            'type': 'video' if is_video else (media_role or default_image_type),
+            'hash': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw), 'storage_mode': 'server',
+        })
         db.add(row)
         db.flush()
         audit(db, user, '上传并明确关联媒体', key)
@@ -1146,6 +1402,8 @@ def create_app(data_dir=None):
     def delete_asset(key: str, user=Depends(current), db=Depends(get_db)):
         approver(user)
         row = row_for(db, user, key, 'assets', write=True)
+        if row.payload.get('review_image'):
+            raise HTTPException(409, '请到图文贴审核弹窗移除这张配图')
         schedules = live_ip_records(db, row.ip_id, 'schedules')
         linked = any(key in (s.payload.get('asset_id'), s.payload.get('cover_asset_id')) for s in schedules)
         if schedules and not linked:
@@ -1166,6 +1424,8 @@ def create_app(data_dir=None):
         return FileResponse(folder / 'assets' / key, filename=row.payload['filename'])
 
     def ensure_draft_ready(db, user, draft):
+        if not draft.ip_id:
+            raise HTTPException(409, '请先在审稿页适配到目标 IP')
         p = draft.payload
         if p.get('approved_version') != p['version'] or not p.get('approved_version'):
             raise HTTPException(409, '当前稿件批准已经失效')
@@ -1452,6 +1712,8 @@ def create_app(data_dir=None):
 
     from .writer_profiles import register as register_writers
     register_writers(app, get_db, current, audit)
+    from .writer_style import register as register_writer_style
+    register_writer_style(app, authenticated_user, audit)
     from .demand_analysis import register as register_demands
     register_demands(app, get_db, current, audit)
     from .default_writers import register as register_defaults
@@ -1462,6 +1724,12 @@ def create_app(data_dir=None):
     register_transcript(app, audit, authenticated_user)
     from .rewrite import register as register_rewrite
     register_rewrite(app, get_db, current, audit)
+    from .pending_publication import register as register_pending_publication
+    register_pending_publication(app, get_db, current, audit, review_image_fields)
+    from .pixel_media import register as register_pixel_media
+    register_pixel_media(app, get_db, current, audit)
+    from .pixel_voice import register as register_pixel_voice
+    register_pixel_voice(app, authenticated_user, audit)
     from .operations.routes import register_operations
     register_operations(app, authenticated_user)
     from .operations.agent_routes import register_agent_routes

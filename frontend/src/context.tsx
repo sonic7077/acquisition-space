@@ -45,14 +45,17 @@ export function IpSelect({
   ips,
   value,
   onChange,
+  disabled = false,
 }: {
   ips: Row[];
   value: string;
   onChange: (s: string) => void;
+  disabled?: boolean;
 }) {
   return (
     <select
       aria-label="目标IP"
+      disabled={disabled}
       required
       value={value}
       onChange={(e) => onChange(e.target.value)}

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
+from sqlalchemy import select
 from .db import User, Record, live_record
 
 ROLES = ('admin', 'leader', 'member')
@@ -49,9 +50,12 @@ def can_ip(db, user, ip_id):
         return False
     if user.role == 'admin':
         return True
-    if ip.payload.get('team_id') != user.team_id:
+    if ip.id in (user.ip_ids or []):
+        return True
+    if user.role != 'leader' or not user.team_id:
         return False
-    return user.role == 'leader' or ip.id in user.ip_ids
+    members = db.scalars(select(User).where(User.role == 'member', User.team_id == user.team_id, User.active.is_(True)))
+    return any(ip.id in (member.ip_ids or []) for member in members)
 
 
 def require_ip(db, user, ip_id):

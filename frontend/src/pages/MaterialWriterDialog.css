@@ -25,6 +25,15 @@
 .writer-progress {
   margin-top: 8px;
 }
+.rewrite-job .writer-background-hint {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-inline-start: 3px solid #bd7600;
+  border-radius: 6px;
+  background: #fff7e0;
+  color: #643d08;
+  font-size: 13px;
+}
 .transcript-feishu {
   display: flex;
   align-items: baseline;

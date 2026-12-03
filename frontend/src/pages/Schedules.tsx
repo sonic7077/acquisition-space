@@ -15,15 +15,21 @@ import {
   STATE,
 } from "../components/ui";
 import { type Ctx, useRows, filterIp } from "../context";
+import { publishDraftLabel } from "./publishDraftLabel";
 
-type ScheduleAccount = { id: string; nickname: string; vendor_uid: string; node_name: string };
+type ScheduleAccount = { id: string; nickname: string; node_name: string };
 type ScheduleContent = { title: string; publish_copy: string; video: string | null; cover: string | null };
 
 const executionLabel = (mode: string) => mode === "draft" ? "推送草稿箱" : "正式发布";
 const timingLabel = (owner: string) => owner === "platform" ? "平台原生定时" : "服务器到点执行";
 
-function ScheduleForm({ drafts, run, close }: { drafts: Row[]; run: Ctx["run"]; close: () => void }) {
-  const [draftId, setDraftId] = useState("");
+function ScheduleForm({ drafts, run, close, initialDraftId = "" }: {
+  drafts: Row[];
+  run: Ctx["run"];
+  close: () => void;
+  initialDraftId?: string;
+}) {
+  const [requestedDraftId, setDraftId] = useState(initialDraftId);
   const [platform, setPlatform] = useState("抖音");
   const [accountId, setAccountId] = useState("");
   const [mode, setMode] = useState("publish");
@@ -32,7 +38,9 @@ function ScheduleForm({ drafts, run, close }: { drafts: Row[]; run: Ctx["run"]; 
   const [accountResult, setAccountResult] = useState<{ query: string; accounts: ScheduleAccount[]; error?: string } | null>(null);
   const [saveError, setSaveError] = useState("");
   const [saving, setSaving] = useState(false);
-  const ipId = drafts.find((d) => d.id === draftId)?.ip_id;
+  const selectedDraft = drafts.find((d) => d.id === requestedDraftId);
+  const draftId = selectedDraft?.id || "";
+  const ipId = selectedDraft?.ip_id;
   const query = ipId ? new URLSearchParams({ ip_id: ipId, platform }).toString() : "";
   const result = query && accountResult?.query === query ? accountResult : null;
   const accounts = result?.accounts ?? [];
@@ -122,7 +130,7 @@ function ScheduleForm({ drafts, run, close }: { drafts: Row[]; run: Ctx["run"]; 
         }}>
           <option value="">请选择稿件</option>
           {drafts.map((d) => (
-            <option key={d.id} value={d.id}>{d.title} / v{d.version}</option>
+            <option key={d.id} value={d.id}>{publishDraftLabel(d)}</option>
           ))}
         </select>
       </Field>
@@ -147,7 +155,7 @@ function ScheduleForm({ drafts, run, close }: { drafts: Row[]; run: Ctx["run"]; 
         }}>
           <option value="">{!query ? "请先选择稿件" : !result ? "正在加载渠道推广器账号…" : "请选择渠道推广器账号"}</option>
           {accounts.map((a) => (
-            <option key={a.id} value={a.id}>{a.nickname} · {a.vendor_uid} · {a.node_name}</option>
+            <option key={a.id} value={a.id}>{a.nickname || "未命名账号"}{a.node_name && ` · ${a.node_name}`}</option>
           ))}
         </select>
       </Field>
@@ -199,12 +207,14 @@ function ScheduleForm({ drafts, run, close }: { drafts: Row[]; run: Ctx["run"]; 
   );
 }
 
-export default function Schedules(c: Ctx) {
+export default function Schedules(c: Ctx & { initialDraftId?: string }) {
   const rows = filterIp(useRows("/schedules", c.version), c.ip),
     drafts = filterIp(useRows(c.can("drafts") ? "/drafts" : "/drafts/options", c.version), c.ip).filter(
-      (d) => d.approved_version === d.version && !d.read_only,
+      (d) => d.ip_id && d.approved_version === d.version && !d.read_only,
     ),
-    [modal, setModal] = useState(false),
+    [newSchedule, setNewSchedule] = useState<{ draftId?: string } | null>(
+      () => c.initialDraftId && c.can("ops-tasks") ? { draftId: c.initialDraftId } : null,
+    ),
     [detail, setDetail] = useState<Row | null>(null);
   const schedulePage = usePagination(rows, c.ip);
   const days = Array.from({ length: 7 }, (_, i) => {
@@ -218,7 +228,7 @@ export default function Schedules(c: Ctx) {
         title="接下来7天"
         subtitle="按北京时间查看计划；排期和实际发表分开记录"
         action={
-          <button className="primary" disabled={!c.can("ops-tasks")} title={!c.can("ops-tasks") ? "需要发布任务权限" : undefined} onClick={() => setModal(true)}>
+          <button className="primary" disabled={!c.can("ops-tasks")} title={!c.can("ops-tasks") ? "需要发布任务权限" : undefined} onClick={() => setNewSchedule({})}>
             <Plus size={16} />
             新增排期
           </button>
@@ -291,7 +301,6 @@ export default function Schedules(c: Ctx) {
                   <tr key={r.id}>
                     <td>
                       <strong>{r.title}</strong>
-                      <small>批准版本 v{r.version}</small>
                     </td>
                     <td>
                       {r.account} / {r.platform}
@@ -331,9 +340,9 @@ export default function Schedules(c: Ctx) {
         )}
         <Pagination label="发布记录" state={schedulePage} />
       </Card>
-      {modal && (
-        <Modal title="新增发布排期" onClose={() => setModal(false)}>
-          <ScheduleForm drafts={drafts} run={c.run} close={() => setModal(false)} />
+      {newSchedule && (
+        <Modal title="新增发布排期" onClose={() => setNewSchedule(null)}>
+          <ScheduleForm drafts={drafts} run={c.run} initialDraftId={newSchedule.draftId} close={() => setNewSchedule(null)} />
         </Modal>
       )}
       {detail && (
@@ -342,7 +351,7 @@ export default function Schedules(c: Ctx) {
           onClose={() => setDetail(null)}
         >
           <p>
-            {detail.account} / {detail.platform} · v{detail.version}
+            {detail.account} / {detail.platform}
           </p>
           <Badge value={detail.status} />
           {detail.publish_task_id && (

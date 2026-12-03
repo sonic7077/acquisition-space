@@ -4,17 +4,18 @@ import { useState } from "react";
 import {
   BookOpen,
   Plus,
+  Pencil,
   ArrowRight,
   Download,
   Sparkles,
   FileText,
 } from "lucide-react";
-import { post, patch, saveText, type Row } from "../api";
-import { Badge, Empty, Card, Modal, Field, Notice } from "../components/ui";
+import { api, post, saveText, type Row } from "../api";
+import { Badge, Empty, Card, Modal, Field, Notice, fmt } from "../components/ui";
 import { type Ctx, useRows, IpSelect } from "../context";
 import DefaultWriters from "./DefaultWriters";
 import WriterProfiles from "./WriterProfiles";
-import CreateIpDialog from "./CreateIpDialog";
+import IpDialog from "./IpDialog";
 import LeadDemandSelect, { effectiveLeadsForIp } from "./LeadDemandSelect";
 
 export default function Writers({
@@ -22,7 +23,8 @@ export default function Writers({
   ...c
 }: Ctx & { onRewrite: (ipId: string, writerId: string) => void }) {
   const [selection, setSelection] = useState<string | null>(null);
-  const [createIp, setCreateIp] = useState(false);
+  const [ipDialog, setIpDialog] = useState<"create" | "edit" | null>(null);
+  const contentSkills = useRows("/default-writers/options", c.version).filter(skill => skill.kind === "content");
   const target = selection ?? (c.ip || (c.ips.length === 1 ? c.ips[0].id : ""));
   const ip = c.ips.find((item) => item.id === target);
   return (
@@ -32,11 +34,14 @@ export default function Writers({
           <Field label="目标IP">
             <IpSelect ips={c.ips} value={target} onChange={setSelection} />
           </Field>
-          {c.me.role === "admin" && <div className="button-row">
-            <button type="button" onClick={() => setCreateIp(true)}>
+          {c.me.role !== "member" && <div className="button-row">
+            {c.me.role === "admin" && <button type="button" onClick={() => setIpDialog("create")}>
               <Plus size={16} /> 新增IP
-            </button>
-            {ip && <DeleteRecordButton key={ip.id} run={c.run} url={`/ips/${ip.id}`} label="IP" name={ip.name}
+            </button>}
+            {ip && <button type="button" onClick={() => setIpDialog("edit")}>
+              <Pencil size={16} /> 编辑IP
+            </button>}
+            {ip && c.me.role === "admin" && <DeleteRecordButton key={ip.id} run={c.run} url={`/ips/${ip.id}`} label="IP" name={ip.name}
               description="删除后，此 IP 及其业务记录将从工作页面移除。"
               onDeleted={() => setSelection("")} />}
           </div>}
@@ -55,14 +60,18 @@ export default function Writers({
           onRewrite={(writerId) => onRewrite(ip.id, writerId)}
         />
       )}
-      <WriterTools key={`tools-${target}`} {...c} ip={ip?.id || ""} />
-      {createIp && <CreateIpDialog c={c} onClose={() => setCreateIp(false)} onCreated={item => setSelection(item.id)} />}
+      <WriterTools key={`tools-${target}`} {...c} targetIp={ip}
+        writingSkillName={contentSkills.find(skill => skill.skill === ip?.writing_skill_id)?.name} />
+      {ipDialog && (ipDialog === "create" || ip) && (
+        <IpDialog c={c} ip={ipDialog === "edit" ? ip : undefined} skills={contentSkills}
+          onClose={() => setIpDialog(null)} onSaved={item => setSelection(item.id)} />
+      )}
     </div>
   );
 }
 
-function WriterTools(c: Ctx) {
-  const target = c.ip;
+function WriterTools(c: Ctx & { targetIp?: Row; writingSkillName?: string }) {
+  const target = c.targetIp?.id || "";
   const skills = useRows("/skills", c.version),
     rules = useRows("/records/rules", c.version).filter(
       (rule) => rule.ip_id === target,
@@ -73,13 +82,16 @@ function WriterTools(c: Ctx) {
     analyses = useRows("/writing/analyses", c.version).filter(
       (result) => !target || result.ip_id === target,
     );
-  const [skill, setSkill] = useState("original-video-writer"),
+  const [selectedSkill, setSkill] = useState<string | null>(null),
     [writerId, setWriterId] = useState(""),
     [needId, setNeedId] = useState(""),
     [topic, setTopic] = useState(""),
+    [reference, setReference] = useState(""),
+    [uploadLearning, setUploadLearning] = useState(false),
+    [learningMode, setLearningMode] = useState("style"),
+    [learningBusy, setLearningBusy] = useState(""),
     [context, setContext] = useState<Row | null>(null),
     [busy, setBusy] = useState(false),
-    [profile, setProfile] = useState(false),
     [ruleModal, setRuleModal] = useState<Row | null>(null);
   const demands = effectiveLeadsForIp(leads, target);
   const selectedNeedId = demands.some((lead) => lead.id === needId) ? needId : "";
@@ -87,6 +99,7 @@ function WriterTools(c: Ctx) {
   const availableSkills = personalWriter?.kind === "content"
     ? skills.filter(item => item.kind === "content")
     : skills;
+  const skill = selectedSkill ?? (c.targetIp?.writing_skill_id || "original-video-writer");
   const effectiveSkill = personalWriter && (personalWriter.kind === "assistant" || !availableSkills.some(item => item.id === skill))
     ? personalWriter.skill
     : skill;
@@ -101,6 +114,7 @@ function WriterTools(c: Ctx) {
         post(generate ? "/writing/generate" : "/writing/context", {
           ip_id: target,
           topic,
+          reference: effectiveSkill === "viral-rewrite-writer" ? reference : "",
           skill: effectiveSkill,
           need_id: selectedNeedId || null,
           writer_id: personalWriter?.id || "default:" + skill,
@@ -116,13 +130,9 @@ function WriterTools(c: Ctx) {
       {target && (
         <details>
           <summary>IP 身份档案</summary>
-          <p className="ip-profile-text">
-            {c.ips.find((i) => i.id === target)?.profile ||
-              "尚未填写 IP 身份档案。"}
-          </p>
-          {c.me.role !== "member" && (
-            <button onClick={() => setProfile(true)}>编辑档案</button>
-          )}
+          <p className="ip-profile-text">{c.targetIp?.profile || "尚未填写 IP 身份档案。"}</p>
+          {c.writingSkillName && <p>关联写作 Skill · {c.writingSkillName}</p>}
+          {c.targetIp?.writing_skill && <p className="ip-profile-text">{c.targetIp.writing_skill}</p>}
         </details>
       )}
       <details>
@@ -135,6 +145,7 @@ function WriterTools(c: Ctx) {
             <div className="form-grid">
               <Field label="写手能力">
                 <select
+                  aria-label="写手能力"
                   value={effectiveSkill}
                   disabled={personalWriter?.kind === "assistant"}
                   onChange={(e) => setSkill(e.target.value)}
@@ -157,7 +168,7 @@ function WriterTools(c: Ctx) {
                   .filter((w) => w.ip_id === target && w.status === "active")
                   .map((w) => (
                     <option key={w.id} value={w.id}>
-                      {w.name} · v{w.version}
+                      {w.name}
                     </option>
                   ))}
               </select>
@@ -179,13 +190,20 @@ function WriterTools(c: Ctx) {
                 placeholder="例如：客户常问服务包含什么，希望用真实场景讲清楚选择标准。"
               />
             </Field>
+            {effectiveSkill === "viral-rewrite-writer" && (
+              <Field label="对标逐字稿">
+                <textarea rows={5} maxLength={20000} value={reference}
+                  onChange={event => setReference(event.target.value)}
+                  placeholder="粘贴完整口播正文。新稿比原文缩短或加长 10%–20%。" />
+              </Field>
+            )}
             <div className="button-row">
               <button disabled={busy} onClick={() => action()}>
                 <FileText size={16} />
                 生成上下文预览
               </button>
               <button
-                disabled={busy}
+                disabled={busy || (effectiveSkill === "viral-rewrite-writer" && !reference.trim())}
                 className="primary"
                 onClick={() => action(true)}
               >
@@ -241,11 +259,8 @@ function WriterTools(c: Ctx) {
                 <p className="muted">
                   {a.writer_snapshot?.name || "通用分析"} ·{" "}
                   {a.ip_id ? c.ips.find((i) => i.id === a.ip_id)?.name : ""}
-                  {a.knowledge_snapshot
-                    ? ` · 知识版本 ${a.knowledge_snapshot.fingerprint.slice(0, 8)}`
-                    : ""}{" "}
-                  · 报告 {a.id.slice(0, 8)}
-                  {a.material_id ? ` · 素材 ${a.material_id.slice(0, 8)}` : ""}
+                  {a.knowledge_snapshot && ` · 有效知识 ${a.knowledge_snapshot.count} 条`}
+                  {a.created_at && ` · ${fmt(a.created_at)}`}
                 </p>
                 <pre className="writer-history">{a.body}</pre>
                 <button onClick={() => saveText(a.title + ".md", a.body)}>
@@ -262,20 +277,20 @@ function WriterTools(c: Ctx) {
       </details>
       <details>
         <summary>默认写手与表达规则</summary>
-        <DefaultWriters {...c} />
+        <DefaultWriters {...c} ip={target} />
         {target && (
           <Card
             title="写手学习与规则"
-            subtitle="至少3篇独立根内容支持，再由团队长或管理员采纳"
+            subtitle="学习文件可生成候选规则。手改规律需至少 3 篇独立根内容。采纳后用于本 IP 写作。"
             action={
-              <button
-                onClick={() =>
-                  setRuleModal({ title: "", body: "", evidence_ids: [] })
-                }
-              >
-                <Plus size={16} />
-                新增候选规律
-              </button>
+              <div className="button-row">
+                <button type="button" onClick={() => { setLearningMode("style"); setUploadLearning(true); }}>
+                  <FileText size={16} /> 上传学习文件
+                </button>
+                <button type="button" onClick={() => setRuleModal({ title: "", body: "", evidence_ids: [] })}>
+                  <Plus size={16} /> 新增候选规律
+                </button>
+              </div>
             }
           >
             {rules.length ? (
@@ -285,21 +300,34 @@ function WriterTools(c: Ctx) {
                   <div key={r.id}>
                     <div>
                       <strong>{r.title}</strong>
-                      <p>{r.body}</p>
-                      <Badge value={r.status} />
+                      {r.body && <p className="ip-profile-text">{r.body}</p>}
+                      {r.status === "uploaded" ? <span className="muted">待生成规则</span> : <Badge value={r.status} />}
                     </div>
-                    {c.me.role !== "member" && (
+                    {!r.read_only && (
                       <div className="button-row">
-                        {r.status === "candidate" && (
-                          <button
-                            onClick={() =>
-                              setRuleModal({ ...r, evidence_ids: [] })
+                        {r.status === "uploaded" && (
+                          <button type="button" disabled={!!learningBusy} onClick={async () => {
+                            setLearningBusy(r.id);
+                            try {
+                              await c.run(() => post(`/rules/${r.id}/generate`, {}), "候选规则已生成，写手进化已同步");
+                            } finally {
+                              setLearningBusy("");
                             }
-                          >
-                            选择证据并采纳
+                          }}>
+                            {learningBusy === r.id ? "正在生成规则…" : "生成学习规则"}
                           </button>
                         )}
-                        {r.status === "adopted" && (
+                        {c.me.role !== "member" && r.status === "candidate" && (
+                          <button
+                            onClick={() => r.source === "learning_file"
+                              ? c.run(() => post(`/rules/${r.id}/adopt`, {}), "规则已采纳，写手进化已同步")
+                              : setRuleModal({ ...r, evidence_ids: [] })}
+                          >
+                            {r.source === "learning_file" ? "采纳学习规则" : "选择证据并采纳"}
+                          </button>
+                        )}
+                        {c.me.role !== "member" && (r.status === "adopted" ||
+                          (r.source === "learning_file" && r.status !== "archived")) && (
                           <button
                             onClick={() =>
                               c.run(
@@ -326,27 +354,36 @@ function WriterTools(c: Ctx) {
           </Card>
         )}
       </details>
-      {profile && (
-        <Modal title="编辑IP身份档案" onClose={() => setProfile(false)}>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const d = Object.fromEntries(new FormData(e.currentTarget));
-              c.run(async () => {
-                await patch("/ips/" + target, d);
-                setProfile(false);
-              }, "档案已保存");
-            }}
-          >
-            <Field label="身份、产品、受众与表达要求">
-              <textarea
-                name="profile"
-                rows={9}
-                defaultValue={c.ips.find((i) => i.id === target)?.profile}
-                required
-              />
+      {uploadLearning && (
+        <Modal title="上传学习文件" onClose={() => setUploadLearning(false)}>
+          <form onSubmit={event => {
+            event.preventDefault();
+            const form = new FormData(event.currentTarget);
+            form.set("ip_id", target);
+            setLearningBusy("upload");
+            void c.run(async () => {
+              const result = await api("/rules/files", { method: "POST", body: form });
+              setUploadLearning(false);
+              return result;
+            }, "文件已上传，可生成学习规则").finally(() => setLearningBusy(""));
+          }}>
+            <Field label="学习内容">
+              <select name="mode" value={learningMode} onChange={event => setLearningMode(event.target.value)}>
+                <option value="style">表达口吻</option>
+                <option value="requirements">写作要求</option>
+              </select>
             </Field>
-            <button className="primary">保存档案</button>
+            <Field label="学习文件">
+              <input name="file" type="file" accept=".pdf,.docx,.txt,.md,.csv,.json" required />
+            </Field>
+            {learningMode === "style" && (
+              <Field label="发言人（可选）">
+                <input name="speaker" maxLength={100} placeholder="多人录音请填写发言人，例如说话人 1" />
+              </Field>
+            )}
+            <button className="primary" disabled={!!learningBusy}>
+              {learningBusy === "upload" ? "正在上传…" : "上传文件"}
+            </button>
           </form>
         </Modal>
       )}
@@ -399,7 +436,7 @@ function WriterTools(c: Ctx) {
                           })
                         }
                       />
-                      {d.title} · {d.id.slice(0, 8)}
+                      {d.title} · {fmt(d.updated_at || d.created_at)}
                     </label>
                   ))}
               </>

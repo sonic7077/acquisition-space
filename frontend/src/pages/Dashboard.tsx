@@ -57,7 +57,7 @@ export default function Dashboard(c: Ctx) {
       <div className="stats-grid">
         {[
           ["待审核稿件", data.pending || 0, FileCheck, "drafts"],
-          ["待拍摄稿件", data.shooting || 0, Clapperboard, "assets"],
+          ["待发布内容", data.shooting || 0, Clapperboard, "assets"],
           ["知识资产", data.knowledge || 0, BookOpen, "knowledge"],
           ["客户线索", data.leads || 0, MessageSquare, "leads"],
         ].filter(([, , , feature]) => c.can(feature as string)).map(([label, n, Icon, p]: any) => (
@@ -132,7 +132,10 @@ export default function Dashboard(c: Ctx) {
             <tbody>
               {jobPage.items.map((j) => (
                 <tr key={j.id}>
-                  <td>{j.id.slice(0, 8)}</td>
+                  <td>
+                    <strong>{j.analysis_id ? "辅助分析" : j.draft_id ? "稿件生成" : "写作任务"}</strong>
+                    {j.ip_id && <small>{c.ips.find(ip => ip.id === j.ip_id)?.name}</small>}
+                  </td>
                   <td>
                     <Badge value={j.status} />
                   </td>

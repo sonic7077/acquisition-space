@@ -1,67 +1,172 @@
 import { Pagination, usePagination } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
-import { useEffect, useState, useRef } from "react";
-import { Upload, RefreshCw } from "lucide-react";
+import { Fragment, useEffect, useState, useRef } from "react";
+import { ChevronDown, ChevronRight, RefreshCw, Upload, X } from "lucide-react";
 import {
-  getAssetStoragePolicy,
-  getBrowserNetEpoch,
-  probeLocalAgentHealth,
-  requestAssetDownloadTicket,
-  requestAssetUploadPlan,
-  syncAssetReplicas,
-  uploadAsset,
-  uploadFileToAgentPlan,
-  type Row,
+  api, getAssetStoragePolicy, getBrowserNetEpoch, probeLocalAgentHealth,
+  requestAssetUploadPlan, syncAssetReplicas, uploadAsset, uploadFileToAgentPlan, type Row,
 } from "../api";
-import { Badge, Empty, Card, Field, Notice, getError } from "../components/ui";
+import { Badge, Empty, Card, Notice, getError } from "../components/ui";
 import { type Ctx, useRows, filterIp } from "../context";
 import Teleprompter from "./Teleprompter";
+import PendingContentDialog from "./PendingContentDialog";
+import PixelMediaPanel from "./PixelMediaPanel";
+import { formatName, publishDraftLabel } from "./publishDraftLabel";
+
+const approvalTime = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai", dateStyle: "medium", timeStyle: "short",
+});
+
+function isShortVideo(draft: Row) {
+  return ["original-video-writer", "viral-rewrite-writer"].includes(draft.skill);
+}
+
+function mediaChoices(draft: Row) {
+  const video = { label: "选择视频与封面", hint: "视频 MP4 / MOV · 封面 PNG / JPG / JPEG", accept: ".mp4,.mov,.png,.jpg,.jpeg" };
+  if (!draft.publish_derivative || isShortVideo(draft)) return video;
+  const photos = { label: "选择配图", hint: "图片 PNG / JPG / JPEG，可多选", accept: ".png,.jpg,.jpeg" };
+  if (draft.skill !== "moments-writer") return photos;
+  return { ...video, label: "选择视频或配图", hint: "视频 MP4 / MOV · 图片 PNG / JPG / JPEG，可多选" };
+}
+
+function needsReplicaSync(asset: Row) {
+  return asset.storage_mode === "agent" && (asset.ready_replicas ?? 0) < (asset.desired_replicas ?? 1);
+}
 
 type UploadItem = { name: string; percent: number; status: string; error?: string };
 
+function mediaComplete(draft: Row) {
+  return draft.media_status === "complete" || draft.media_status === "generated";
+}
+
+function generationLocked(draft?: Row) {
+  return draft?.media_status === "generated" || draft?.media_status === "generated_incomplete";
+}
+
 export default function Assets(c: Ctx & { initialDraftId?: string }) {
-  const allDrafts = filterIp(useRows(c.can("drafts") ? "/drafts" : "/drafts/options", c.version), c.ip),
-    drafts = allDrafts.filter((d) => d.approved_version === d.version),
-    assets = filterIp(useRows("/assets", c.version), c.ip),
-    [target, setTarget] = useState(c.initialDraftId || ""),
-    [tele, setTele] = useState<Row | null>(null),
-    [uploading, setUploading] = useState(false),
-    [uploads, setUploads] = useState<UploadItem[]>([]),
-    [storagePolicy, setStoragePolicy] = useState<Row | null>(null);
+  const assets = filterIp(useRows("/assets", c.version), c.ip);
+  const [groups, setGroups] = useState<Row[]>([]);
+  const [loadError, setLoadError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [target, setTarget] = useState(c.initialDraftId || "");
+  const [tele, setTele] = useState<Row | null>(null);
+  const [preview, setPreview] = useState("");
+  const [expanded, setExpanded] = useState<string[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [uploads, setUploads] = useState<UploadItem[]>([]);
+  const [storagePolicy, setStoragePolicy] = useState<Row | null>(null);
+  const [mediaMode, setMediaMode] = useState<"upload" | "generate">("upload");
+  const uploadPanel = useRef<HTMLDialogElement>(null);
+  const previewTrigger = useRef<HTMLButtonElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const coverInput = useRef<HTMLInputElement>(null);
+
   useEffect(() => {
-    if (c.initialDraftId) setTarget(c.initialDraftId);
-  }, [c.initialDraftId]);
+    const controller = new AbortController();
+    let timer: number | undefined;
+    async function load() {
+      let retry = false;
+      try {
+        const rows = await api<Row[]>("/assets/pending-content", { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setGroups(rows);
+        setLoadError("");
+        retry = rows.some(parent => parent.jobs.some((job: Row) => ["queued", "running"].includes(job.status)));
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setLoadError(getError(error));
+        retry = true;
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          if (retry) timer = window.setTimeout(load, 2000);
+        }
+      }
+    }
+    void load();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [c.version]);
+
   useEffect(() => {
     getAssetStoragePolicy().then(setStoragePolicy).catch(() => {});
   }, [c.version]);
-  const input = useRef<HTMLInputElement>(null);
-  const selectedDraft = drafts.find((draft) => draft.id === target && !draft.read_only);
-  const targetedDraft = target ? allDrafts.find((draft) => draft.id === target) : null;
-  const unapprovedTarget = targetedDraft && targetedDraft.approved_version !== targetedDraft.version;
 
-  async function downloadAgentAsset(asset: Row) {
-    await c.run(async () => {
-      const info = await requestAssetDownloadTicket(asset.id);
-      if (info.storage_mode === "server" && info.download_url) {
-        window.open(info.download_url, "_blank", "noopener,noreferrer");
-        return;
-      }
-      const isHttps = window.location.protocol === "https:";
-      const eps: Row[] = info.endpoints || [];
-      const ep =
-        eps.find((e) => e.kind === "loopback") ||
-        (isHttps ? eps.find((e) => e.scheme === "https") : null) ||
-        eps[0];
-      if (!ep?.url || !info.read_ticket) {
-        throw new Error("未找到可用的 Agent 下载地址或读取票据");
-      }
-      const dlUrl = `${String(ep.url).replace(/\/$/, "")}/agent-media/assets/${encodeURIComponent(asset.id)}?ticket=${encodeURIComponent(info.read_ticket)}&download=1&filename=${encodeURIComponent(asset.filename || "asset.mp4")}`;
-      window.open(dlUrl, "_blank", "noopener,noreferrer");
-    });
+  const drafts = filterIp(groups, c.ip);
+  const content = drafts.flatMap(parent => [parent, ...parent.children]);
+  const uploadOptions = content.filter(item => (item.ip_id || item.publish_derivative) && !item.read_only);
+  const selectedDraft = uploadOptions.find(item => item.id === target);
+  const availablePreview = content.find(item => item.id === preview);
+  const canApprove = c.can("drafts") && c.me.role !== "member";
+  const media = selectedDraft && mediaChoices(selectedDraft);
+  const generatedMedia = generationLocked(selectedDraft);
+  const isAgentMode = storagePolicy?.upload_mode === "agent";
+  const maxMbHint = isAgentMode && !selectedDraft?.publish_derivative
+    ? (storagePolicy?.agent_max_file_mb ?? 500) : 100;
+  const activeUploadAgentCount = Number(storagePolicy?.active_upload_agent_count ?? 0);
+  const agentUploadBlocked = isAgentMode &&
+    storagePolicy?.unreachable_upload_policy !== "fallback_server_mode" &&
+    activeUploadAgentCount === 0 &&
+    (storagePolicy?.video_storage_mode !== "server" || storagePolicy?.image_storage_mode === "agent");
+  const allowsGeneration = !!selectedDraft && isShortVideo(selectedDraft);
+  const showGeneration = allowsGeneration && (generatedMedia || mediaMode === "generate");
+  const uploadDraftId = selectedDraft?.id;
+  useEffect(() => {
+    if (uploadDraftId && !uploadPanel.current?.open) uploadPanel.current?.showModal();
+  }, [uploadDraftId]);
+
+  function openPreview(draftId: string, trigger: HTMLButtonElement) {
+    previewTrigger.current = trigger;
+    setPreview(draftId);
   }
 
-  async function upload(files: FileList | null) {
-    if (!selectedDraft || !files?.length || uploading) return;
+  function closePreview() {
+    setPreview("");
+    previewTrigger.current?.focus();
+  }
+
+  function openUpload(draftId: string) {
+    setUploads([]);
+    setMediaMode("upload");
+    setTarget(draftId);
+    setPreview("");
+  }
+
+  function markGenerated(draftId: string, version: number) {
+    function update(draft: Row) {
+      return draft.id === draftId && draft.version === version && draft.media_status !== "generated"
+        ? { ...draft, media_status: "generated" } : draft;
+    }
+    setGroups(previous => previous.map(parent => ({
+      ...update(parent),
+      children: parent.children.map(update),
+    })));
+  }
+
+  function mediaActions(draft: Row) {
+    return <>
+      {mediaComplete(draft) && <Badge value="completed" />}
+      {draft.media_status === "generated_incomplete" && <span className="badge warn">媒体待补齐</span>}
+      {!draft.read_only && <button className="text-button" type="button" aria-haspopup="dialog" disabled={uploading}
+        onClick={event => {
+          previewTrigger.current = event.currentTarget;
+          openUpload(draft.id);
+        }}>{generationLocked(draft) ? "查看媒体" : mediaComplete(draft) ? "管理媒体" : "选择上传"}</button>}
+    </>;
+  }
+
+  function closeUpload() {
+    if (uploading) return;
+    uploadPanel.current?.close();
+    setTarget("");
+    previewTrigger.current?.focus();
+  }
+
+  function toggle(parentId: string) {
+    setExpanded(items => items.includes(parentId) ? items.filter(id => id !== parentId) : [...items, parentId]);
+  }
+
+  async function upload(files: FileList | null, mediaRole?: "cover") {
+    if (!selectedDraft || generatedMedia || !files?.length || uploading) return;
     const batch = Array.from(files);
     const draftId = selectedDraft.id;
     setUploading(true);
@@ -70,7 +175,9 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       setUploads((items) => items.map((item, i) => i === index ? { ...item, ...patch } : item));
     }
     try {
-      const usePlanner = !storagePolicy || storagePolicy.upload_mode === "agent";
+      // Agent plans require approval and only represent videos and covers. Derivative drafts can upload
+      // versioned attachments before approval, including inline images for articles and posts.
+      const usePlanner = !selectedDraft.publish_derivative && (!storagePolicy || isAgentMode);
       const localHealth = usePlanner ? await probeLocalAgentHealth(350) : null;
       const localAgentNodeId = localHealth?.upload_enabled ? String(localHealth.node_id || "") : "";
       const netEpoch = getBrowserNetEpoch();
@@ -80,6 +187,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
         const uploadViaServer = async (fallbackPrefix = "") => {
           const form = new FormData();
           form.append("draft_id", draftId);
+          form.append("draft_version", String(selectedDraft.version));
+          if (mediaRole) form.append("media_role", mediaRole);
           form.append("file", file);
           update(index, { status: fallbackPrefix ? `${fallbackPrefix}，上传到服务器中` : "上传中" });
           const asset = await uploadAsset(
@@ -139,165 +248,193 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       }
     } finally {
       if (input.current) input.current.value = "";
+      if (coverInput.current) coverInput.current.value = "";
       setUploading(false);
     }
   }
   const draftPage = usePagination(drafts, c.ip);
   const assetPage = usePagination(assets, c.ip);
-  const isAgentMode = storagePolicy?.upload_mode === "agent";
-  const maxMbHint = isAgentMode ? (storagePolicy?.agent_max_file_mb ?? 500) : 100;
-  const activeUploadAgentCount = Number(storagePolicy?.active_upload_agent_count ?? 0);
-  const agentUploadBlocked =
-    Boolean(storagePolicy) &&
-    isAgentMode &&
-    storagePolicy?.unreachable_upload_policy !== "fallback_server_mode" &&
-    activeUploadAgentCount === 0 &&
-    (storagePolicy?.video_storage_mode !== "server" || storagePolicy?.image_storage_mode === "agent");
+  const showMediaActions = c.me.role !== "member" || assetPage.items.some(needsReplicaSync);
   return (
     <>
-      <div className="two-columns">
-        <Card
-          title={`待拍摄 / 已批准 · ${drafts.length}`}
-          subtitle="提词和资产均使用当前批准版本"
-        >
-          {drafts.length ? (
-            draftPage.items.map((d) => (
-              <div className="shooting-row" key={d.id}>
-                <div>
-                  <strong>{d.title}</strong>
-                  <small>
-                    {d.id.slice(0, 8)} · v{d.version}
-                  </small>
-                </div>
-                <div className="button-row">
-                  <button onClick={() => setTele(d)}>提词器</button>
-                  <button
-                    className={target === d.id ? "primary" : ""}
-                    disabled={uploading}
-                    onClick={() => setTarget(d.id)}
-                  >
-                    选择上传
-                  </button>
-                </div>
-              </div>
-            ))
-          ) : (
-            <Empty
-              title="暂无已批准稿件"
-              body="当前 IP 范围内的稿件需由团队长或管理员批准后才能上传。"
-            >
-              <button onClick={() => c.go("drafts")}>前往审稿</button>
-            </Empty>
-          )}
-          <Pagination label="待拍摄稿件" state={draftPage} />
-        </Card>
-        <Card
-          title="视频与封面投递箱"
-          subtitle="选择已批准稿件，上传的文件将关联到该 IP 和批准版本"
-        >
-          {unapprovedTarget && (
-            <Notice>
-              稿件「{targetedDraft.title}」当前版本（v{targetedDraft.version}）尚未批准，需批准后才能上传新版本视频。
-              <button
-                type="button"
-                className="text-button"
-                style={{ marginLeft: 8 }}
-                onClick={() => c.go("drafts", target)}
-              >
-                去审稿页批准该稿件
-              </button>
-            </Notice>
-          )}
-          {agentUploadBlocked && (
-            <div role="alert" className="ops-modal-error" style={{ marginBottom: 12, alignItems: "flex-start" }}>
-              <div style={{ display: "grid", gap: 6, width: "100%" }}>
-                <strong>
-                  {storagePolicy?.upload_blocked_reason ||
-                    "当前没有可用的已激活在线 Agent 节点，Agent 直传上传已阻断"}
-                </strong>
-                <div className="button-row">
-                  <button
-                    type="button"
-                    className="text-button"
-                    onClick={() => c.go("ops-accounts")}
-                  >
-                    前往「账号与授权」激活 / 升级 Agent
-                  </button>
-                  {c.me?.role === "admin" && (
-                    <button
-                      type="button"
-                      className="text-button"
-                      onClick={() => c.go("settings", "media_storage")}
-                    >
-                      修改全局上传模式
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
-          <Field label="明确关联稿件">
-            <select value={selectedDraft?.id ?? ""} disabled={!drafts.length || uploading} onChange={(e) => setTarget(e.target.value)}>
-              <option value="">{drafts.length ? "请选择已批准稿件" : "暂无可选稿件"}</option>
-              {drafts.filter(d => !d.read_only).map((d) => (
-                <option key={d.id} value={d.id}>
-                  {c.ips.find((i) => i.id === d.ip_id)?.name} / {d.title} / v
-                  {d.version}
-                </option>
-              ))}
-            </select>
-          </Field>
-          {!selectedDraft && <p className="muted" id="upload-requirement">
-            {drafts.length ? "选择稿件后即可上传视频。" : "稿件批准后，即可在这里选择并上传。"}
-          </p>}
-          <button className="dropzone" disabled={!selectedDraft || uploading} aria-describedby={selectedDraft ? undefined : "upload-requirement"} onClick={() => input.current?.click()}>
-            <Upload size={32} />
-            <strong>选择视频与封面</strong>
-            <span>视频 MP4 / MOV · 封面 PNG / JPG / JPEG · 单文件 ≤ {maxMbHint} MB</span>
-          </button>
-          <input
-            hidden
-            multiple
-            ref={input}
-            disabled={!selectedDraft || uploading}
-            type="file"
-            accept=".mp4,.mov,.png,.jpg,.jpeg"
-            onChange={(e) => upload(e.target.files)}
-          />
-          {storagePolicy && (
-            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
-              <p className="muted" style={{ margin: 0 }}>
-                当前上传策略：<strong>{isAgentMode ? "Agent 直传模式" : "服务器模式（默认）"}</strong>
-                {isAgentMode && (
-                  <> · 视频→{storagePolicy.video_storage_mode === "agent" ? "Agent" : "服务器"} · 封面→{storagePolicy.image_storage_mode === "agent" ? "Agent" : "服务器"} · 热备 {storagePolicy.hot_standby_replicas} 副本 · 可用 Agent {activeUploadAgentCount} 台{storagePolicy.prefer_lan ? " · 局域网优先" : ""}</>
-                )}
-              </p>
-              {c.me?.role === "admin" && (
+      <Card
+        title={`已审批稿件 · ${drafts.length}`}
+      >
+        {agentUploadBlocked && (
+          <div role="alert" className="ops-modal-error" style={{ marginBottom: 12, alignItems: "flex-start" }}>
+            <div style={{ display: "grid", gap: 6, width: "100%" }}>
+              <strong>
+                {storagePolicy?.upload_blocked_reason ||
+                  "当前没有可用的已激活在线 Agent 节点，Agent 直传上传已阻断"}
+              </strong>
+              <div className="button-row">
                 <button
                   type="button"
                   className="text-button"
-                  onClick={() => c.go("settings", "media_storage")}
+                  onClick={() => c.go("ops-accounts")}
                 >
-                  修改上传模式
+                  前往「账号与授权」激活 / 升级 Agent
                 </button>
-              )}
+                {c.me?.role === "admin" && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => c.go("settings", "media_storage")}
+                  >
+                    修改全局上传模式
+                  </button>
+                )}
+              </div>
             </div>
-          )}
-          {uploads.length > 0 && <ul className="asset-uploads" aria-label="本批文件上传进度">
-            {uploads.map((item, index) => (
-              <li key={index}>
-                <div><strong>{item.name}</strong><span>{item.percent}%</span></div>
-                <progress value={item.percent} max={100} aria-label={item.name + " 上传进度"} />
-                <small role="status">{item.status}</small>
-                {item.error && <p className="error-text">{item.error}</p>}
-              </li>
-            ))}
-          </ul>}
-          <Notice>
-            视频可以单独上传，封面可稍后补传。上传后可在「已关联媒体资产」下载核对，再前往发布排期。
-          </Notice>
-        </Card>
-      </div>
+          </div>
+        )}
+        {storagePolicy && (
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
+            <p className="muted" style={{ margin: 0 }}>
+              当前上传策略：<strong>{isAgentMode ? "Agent 直传模式" : "服务器模式（默认）"}</strong>
+              {isAgentMode && (
+                <> · 视频→{storagePolicy.video_storage_mode === "agent" ? "Agent" : "服务器"} · 封面→{storagePolicy.image_storage_mode === "agent" ? "Agent" : "服务器"} · 热备 {storagePolicy.hot_standby_replicas} 副本 · 可用 Agent {activeUploadAgentCount} 台{storagePolicy.prefer_lan ? " · 局域网优先" : ""}</>
+              )}
+            </p>
+            {c.me?.role === "admin" && (
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => c.go("settings", "media_storage")}
+              >
+                修改上传模式
+              </button>
+            )}
+          </div>
+        )}
+        {loadError && <p className="error-text" role="alert">稿件列表读取失败。{loadError}</p>}
+        {drafts.length ? (
+          <div className="pending-table-wrap"><table className="pending-content-table">
+            <thead><tr><th>稿件标题</th><th>审批时间（北京时间） / 状态</th><th>操作</th></tr></thead>
+            <tbody>
+              {draftPage.items.map(parent => {
+                const hasChildren = parent.children.length > 0;
+                const open = hasChildren && expanded.includes(parent.id);
+                return <Fragment key={parent.id}>
+                  <tr>
+                    <td>
+                      <div className="pending-title">
+                        <button className="pending-expand" type="button" disabled={!hasChildren}
+                          aria-label={`${open ? "收起" : "展开"}${parent.title}的子项`} aria-expanded={open} onClick={() => toggle(parent.id)}>
+                          {open ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                        </button>
+                        <button className="text-button" type="button" aria-haspopup="dialog" onClick={event => openPreview(parent.id, event.currentTarget)}>{parent.title}</button>
+                      </div>
+                    </td>
+                    <td>{parent.approved_at ? <time dateTime={parent.approved_at}>{approvalTime.format(new Date(parent.approved_at))}</time> : "未记录"}</td>
+                    <td>{parent.media_status && <div className="pending-row-actions">{mediaActions(parent)}</div>}</td>
+                  </tr>
+                  {(!hasChildren || open) && parent.jobs.map((job: Row) => (
+                    <tr className="pending-child" key={job.id}>
+                      <td>{formatName(job.skill)}{job.error && <p className="error-text">{job.error}</p>}</td>
+                      <td><Badge value={job.status} /></td>
+                      <td>{job.status === "failed" && !parent.read_only && <button className="text-button" type="button" aria-haspopup="dialog"
+                          onClick={event => openPreview(parent.id, event.currentTarget)}>重新选择</button>}
+                      </td>
+                    </tr>
+                  ))}
+                  {open && parent.children.map((child: Row) => (
+                    <tr className="pending-child" key={child.id}>
+                      <td>
+                        <button className="text-button" type="button" aria-haspopup="dialog" onClick={event => openPreview(child.id, event.currentTarget)}>{publishDraftLabel(child)}</button>
+                        {child.parent_version !== parent.version && <small>基于较早的原稿</small>}
+                      </td>
+                      <td><Badge value={child.status} /></td>
+                      <td><div className="pending-row-actions">
+                        {canApprove && !child.read_only && child.approved_version !== child.version &&
+                          <button className="text-button" type="button" aria-haspopup="dialog"
+                            onClick={event => openPreview(child.id, event.currentTarget)}>审核</button>}
+                        {mediaActions(child)}
+                      </div></td>
+                    </tr>
+                  ))}
+                </Fragment>;
+              })}
+            </tbody>
+          </table></div>
+        ) : loading ? <p className="muted">正在读取已审批稿件…</p> : (
+          <Empty title="暂无已审批稿件" body="审批通过的稿件会出现在这里。">
+            {c.can("drafts") && <button onClick={() => c.go("drafts")}>前往审稿</button>}
+          </Empty>
+        )}
+        <Pagination label="已审批稿件" state={draftPage} />
+      </Card>
+      {!loading && target && target === c.initialDraftId && !selectedDraft && c.can("drafts") && (
+        <Notice>当前记录不在可上传列表中。 <button type="button" className="text-button"
+          onClick={() => c.go("drafts", target)}>去审稿查看</button></Notice>
+      )}
+      {selectedDraft && media && (
+        <dialog className="modal media-upload-drawer" ref={uploadPanel} aria-labelledby="media-upload-title"
+          onCancel={event => { event.preventDefault(); closeUpload(); }}>
+          <div className="card-head modal-header">
+            <h2 id="media-upload-title">媒体上传</h2>
+            <button className="icon-button" type="button" aria-label="关闭" disabled={uploading} onClick={closeUpload}>
+              <X size={20} />
+            </button>
+          </div>
+          <div className="modal-body">
+            <div className="media-upload-target">
+              <span>关联稿件</span>
+              <strong>{selectedDraft.title}</strong>
+              {selectedDraft.publish_derivative && <small>{formatName(selectedDraft.skill)}</small>}
+            </div>
+            {allowsGeneration && !generatedMedia && <fieldset className="field media-mode" disabled={uploading}>
+              <legend>视频与封面来源</legend>
+              <div className="media-mode-options">
+                <label><input type="radio" name="media-mode" checked={!showGeneration}
+                  onChange={() => setMediaMode("upload")} />自主上传</label>
+                <label><input type="radio" name="media-mode" checked={showGeneration}
+                  onChange={() => setMediaMode("generate")} />根据文案生成</label>
+              </div>
+            </fieldset>}
+            {showGeneration ? <PixelMediaPanel key={selectedDraft.id + ":" + selectedDraft.version}
+              draftId={selectedDraft.id} version={selectedDraft.version} run={c.run}
+              onAttached={() => markGenerated(selectedDraft.id, selectedDraft.version)} /> : <>
+              <button className="dropzone" disabled={uploading} onClick={() => input.current?.click()}>
+                <Upload size={32} />
+                <strong>{media.label}</strong>
+                <span>{media.hint} · 单文件 ≤ {maxMbHint} MB</span>
+              </button>
+              <input
+                hidden
+                multiple
+                ref={input}
+                disabled={uploading}
+                type="file"
+                accept={media.accept}
+                onChange={(e) => upload(e.target.files)}
+              />
+              {selectedDraft.publish_derivative && selectedDraft.skill === "gzh-writer" && <>
+                <button type="button" disabled={uploading} onClick={() => coverInput.current?.click()}>选择公众号封面</button>
+                <input hidden type="file" ref={coverInput} accept=".png,.jpg,.jpeg" disabled={uploading}
+                  onChange={event => upload(event.target.files, "cover")} />
+              </>}
+              {uploads.length > 0 && <ul className="asset-uploads" aria-label="本批文件上传进度">
+                {uploads.map((item, index) => (
+                  <li key={index}>
+                    <div><strong>{item.name}</strong><span>{item.percent}%</span></div>
+                    <progress value={item.percent} max={100} aria-label={item.name + " 上传进度"} />
+                    <small role="status">{item.status}</small>
+                    {item.error && <p className="error-text">{item.error}</p>}
+                  </li>
+                ))}
+              </ul>}
+            </>}
+            {selectedDraft.publish_derivative && selectedDraft.approved_version !== selectedDraft.version &&
+              <Notice>子稿审核通过后即可安排发布。</Notice>}
+            {mediaComplete(selectedDraft) && selectedDraft.approved_version === selectedDraft.version && !selectedDraft.ip_id &&
+              <Notice>请在审稿中适配目标 IP，再安排发布。</Notice>}
+            {mediaComplete(selectedDraft) && isShortVideo(selectedDraft) && selectedDraft.approved_version === selectedDraft.version &&
+              selectedDraft.ip_id && c.can("schedules") && c.can("ops-tasks") &&
+              <button type="button" className="primary" onClick={() => c.go("schedules", selectedDraft.id)}>去发布排期</button>}
+          </div>
+        </dialog>
+      )}
       <Card title="已关联媒体资产">
         {assets.length ? (
           <table>
@@ -305,69 +442,53 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               <tr>
                 <th>文件</th>
                 <th>类型</th>
-                <th>稿件版本</th>
+                <th>关联稿件</th>
                 <th>存储与热备</th>
                 <th>大小</th>
-                <th>操作</th>
+                {showMediaActions && <th>操作</th>}
               </tr>
             </thead>
             <tbody>
               {assetPage.items.map((a) => (
                 <tr key={a.id}>
                   <td>{a.filename}</td>
-                  <td>{a.type === "video" ? "视频" : "封面"}{a.source_type === "ai_generated" && <small>AI生成 · 已人工核对</small>}</td>
+                  <td>{a.type === "video" ? "视频" : a.type === "image" ? "配图" : "封面"}{a.source_type === "ai_generated" && <small>AI生成 · 已人工核对</small>}</td>
                   <td>
-                    {a.draft_id.slice(0, 8)} · v{a.draft_version}
+                    {content.find(item => item.id === a.draft_id)?.title || "稿件不可查看"}
                   </td>
                   <td>
-                    {a.storage_mode === "agent" ? (
-                      <div className="exec-status-cell">
-                        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                          <Badge value={a.replication_status || "ready"} />
-                          <small className="muted">
-                            Agent 副本 {a.ready_replicas ?? 0}/{a.desired_replicas ?? 1}
-                          </small>
-                        </div>
-                        {Array.isArray(a.replicas) && a.replicas.length > 0 && (
-                          <small className="muted">
-                            {a.replicas
-                              .filter((r: Row) => r.status === "ready")
-                              .map((r: Row) => `${r.node_name || r.writer_node_id}${r.online ? "" : "(离线)"}`)
-                              .join(" / ") || "暂无健康副本"}
-                          </small>
-                        )}
+                  {a.storage_mode === "agent" ? (
+                    <div className="exec-status-cell">
+                      <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                        <Badge value={a.replication_status || "ready"} />
+                        <small className="muted">
+                          Agent 副本 {a.ready_replicas ?? 0}/{a.desired_replicas ?? 1}
+                        </small>
                       </div>
-                    ) : (
-                      <span className="badge">服务器存储</span>
-                    )}
-                  </td>
-                  <td>{(a.bytes / 1024 / 1024).toFixed(2)}MB</td>
-                  <td>
-                    <div className="button-row">
-                      {a.storage_mode === "agent" ? (
-                        <button type="button" className="text-button" onClick={() => downloadAgentAsset(a)}>
-                          下载核对
-                        </button>
-                      ) : (
-                        <a href={`/api/assets/${a.id}/download`}>下载核对</a>
+                      {Array.isArray(a.replicas) && a.replicas.length > 0 && (
+                        <small className="muted">
+                          {a.replicas
+                            .filter((r: Row) => r.status === "ready")
+                            .map((r: Row) => `${r.node_name || r.writer_node_id}${r.online ? "" : "(离线)"}`)
+                            .join(" / ") || "暂无健康副本"}
+                        </small>
                       )}
-                      {a.storage_mode === "agent" && (a.ready_replicas ?? 0) < (a.desired_replicas ?? 1) && (
-                        <button
-                          type="button"
-                          className="text-button"
-                          onClick={() =>
-                            c.run(async () => {
-                              await syncAssetReplicas(a.id);
-                            }, "已触发热备副本补齐任务")
-                          }
-                        >
-                          <RefreshCw size={12} /> 补齐热备
-                        </button>
-                      )}
-                      {c.me.role !== "member" && <DeleteRecordButton run={c.run} url={`/assets/${a.id}`}
-                        label="媒体" name={a.filename} textButton />}
                     </div>
-                  </td>
+                  ) : (
+                    <span className="badge">服务器存储</span>
+                  )}
+                </td>
+                <td>{(a.bytes / 1024 / 1024).toFixed(2)}MB</td>
+                  {showMediaActions && <td>
+                    <div className="button-row">
+                      {needsReplicaSync(a) && <button type="button" className="text-button"
+                        onClick={() => c.run(async () => { await syncAssetReplicas(a.id); }, "已触发热备副本补齐任务")}>
+                        <RefreshCw size={12} /> 补齐热备
+                      </button>}
+                      {c.me.role !== "member" && (a.review_image ? <span className="muted">在稿件内管理</span> :
+                        <DeleteRecordButton run={c.run} url={`/assets/${a.id}`} label="媒体" name={a.filename} textButton />)}
+                    </div>
+                  </td>}
                 </tr>
               ))}
             </tbody>
@@ -377,6 +498,19 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
         )}
         <Pagination label="媒体资产" state={assetPage} />
       </Card>
+      {availablePreview && <PendingContentDialog key={availablePreview.id} item={availablePreview} run={c.run}
+        onClose={closePreview}
+        onUpload={uploadOptions.includes(availablePreview) && !availablePreview.media_status && !uploading
+          ? () => openUpload(availablePreview.id) : undefined}
+        onTeleprompter={!availablePreview.publish_derivative || availablePreview.skill === "original-video-writer" ? () => {
+          setTele(availablePreview);
+          setPreview("");
+        } : undefined}
+        canReview={canApprove && !availablePreview.read_only && availablePreview.publish_derivative}
+        onGenerated={() => {
+          setExpanded(items => items.includes(preview) ? items : [...items, preview]);
+          closePreview();
+        }} />}
       {tele && <Teleprompter draft={tele} onClose={() => setTele(null)} />}
     </>
   );

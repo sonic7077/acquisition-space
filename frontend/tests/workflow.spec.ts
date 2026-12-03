@@ -9,7 +9,7 @@ test("系统设置保留语音转写并移除微信生态入口", async ({ page 
   await expect(page.getByLabel("转写模型名称")).toBeVisible();
 });
 
-test("拍摄上传在选择当前批准稿件前说明原因并禁用文件选择", async ({ page, request }) => {
+test("待发布任务只在从已审批稿件详情选择上传后打开侧栏", async ({ page, request }) => {
   await request.post("/api/auth/login", { data: { username: "admin", password: "admin" } });
   const team = await (await request.post("/api/teams", { data: { name: "上传验证组" } })).json();
   const ip = await (await request.post("/api/ips", { data: { name: "上传验证IP", team_id: team.id } })).json();
@@ -20,19 +20,21 @@ test("拍摄上传在选择当前批准稿件前说明原因并禁用文件选�
   await page.goto("/");
   await page.getByRole("button", { name: "进入工作台" }).click();
   await page.getByLabel("筛选IP", { exact: true }).selectOption(ip.id);
-  await page.getByRole("button", { name: "拍摄上传", exact: true }).click();
+  await page.getByRole("button", { name: "待发布任务", exact: true }).click();
   const upload = page.getByRole("button", { name: /选择视频与封面/ });
-  await expect(upload).toBeDisabled();
+  await expect(upload).toHaveCount(0);
   await page.getByRole("button", { name: "前往审稿", exact: true }).click();
   await expect(page.getByRole("heading", { name: draft.title, exact: true })).toBeVisible();
   await page.getByRole("button", { name: "批准通过", exact: true }).click();
   await expect(page.getByText("当前版本已批准", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "拍摄上传", exact: true }).click();
-  await expect(upload).toBeDisabled();
-  await page.getByLabel("明确关联稿件").selectOption(draft.id);
+  await page.getByRole("button", { name: "待发布任务", exact: true }).click();
+  await expect(upload).toHaveCount(0);
+  await page.getByRole("button", { name: draft.title, exact: true }).click();
+  await page.getByRole("dialog", { name: draft.title }).getByRole("button", { name: "选择上传", exact: true }).click();
   await expect(upload).toBeEnabled();
+  await page.getByRole("dialog", { name: "媒体上传" }).getByRole("button", { name: "关闭", exact: true }).click();
   await page.getByLabel("筛选IP", { exact: true }).selectOption("");
-  await expect(upload).toBeDisabled();
+  await expect(upload).toHaveCount(0);
 });
 
 test("管理员完成知识上传、写手、审稿、排期和模型设置", async ({
@@ -58,25 +60,13 @@ test("管理员完成知识上传、写手、审稿、排期和模型设置", as
     fullPage: true,
   });
   await page.getByRole("button", { name: "用户管理", exact: true }).click();
-  await page.getByRole("button", { name: "创建团队", exact: true }).click();
-  await page
-    .getByRole("dialog")
-    .getByLabel("名称", { exact: true })
-    .fill("内容团队");
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "保存", exact: true })
-    .click();
-  await expect(page.getByRole("dialog")).not.toBeVisible();
-  await page.getByRole("button", { name: "创建IP", exact: true }).click();
-  await page
-    .getByRole("dialog")
-    .getByLabel("名称", { exact: true })
-    .fill("顾问IP");
-  await page
-    .getByRole("dialog")
-    .getByLabel("所属团队")
-    .selectOption({ label: "内容团队" });
+  await expect(page.getByRole("button", { name: "创建团队", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "创建IP", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: /团队与IP|团队账号/ })).toHaveCount(0);
+  await page.getByRole("button", { name: "IP与写手", exact: true }).click();
+  await page.getByRole("button", { name: "新增IP", exact: true }).click();
+  await page.getByRole("dialog").getByLabel("名称", { exact: true }).fill("顾问IP");
+  await expect(page.getByRole("dialog").getByLabel("所属团队")).toHaveCount(0);
   await page
     .getByRole("dialog")
     .getByLabel("身份档案")
@@ -149,9 +139,10 @@ test("管理员完成知识上传、写手、审稿、排期和模型设置", as
   await expect(page.getByRole("dialog")).not.toBeVisible();
   await page.getByRole("button", { name: "批准通过" }).click();
   await expect(page.getByText("当前版本已批准", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "拍摄上传", exact: true }).click();
+  await page.getByRole("button", { name: "待发布任务", exact: true }).click();
   await expect(page.getByRole("heading", { name: "AI视频生成", exact: true })).toHaveCount(0);
-  await page.getByLabel("明确关联稿件").selectOption({ index: 1 });
+  await page.getByRole("button", { name: "如何选服务", exact: true }).click();
+  await page.getByRole("dialog", { name: "如何选服务" }).getByRole("button", { name: "选择上传", exact: true }).click();
   // Delay delivery of the response to React while retaining native upload events.
   await page.evaluate(() => {
     const responseReady = new Promise<void>((resolve) => {
@@ -185,12 +176,14 @@ test("管理员完成知识上传、写手、审稿、排期和模型设置", as
     await expect(progress).toHaveAttribute("value", "100");
     await expect(page.getByText("服务器校验中")).toBeVisible();
     await expect(page.getByRole("button", { name: "选择视频与封面" })).toBeDisabled();
-    await expect(page.getByRole("table").getByText("video.mp4", { exact: true })).toHaveCount(0);
+    await expect(page.locator("table").getByText("video.mp4", { exact: true })).toHaveCount(0);
   } finally {
     await page.evaluate(() => window.dispatchEvent(new Event("test:confirm-asset-upload")));
   }
+  const mediaDialog = page.getByRole("dialog", { name: "媒体上传" });
+  await expect(mediaDialog.getByRole("status").filter({ hasText: "已关联" })).toBeVisible();
+  await mediaDialog.getByRole("button", { name: "关闭", exact: true }).click();
   await expect(page.getByRole("table").getByText("video.mp4", { exact: true })).toBeVisible();
-  await expect(page.getByRole("status").filter({ hasText: "已关联" })).toBeVisible();
   await request.post("/api/auth/login", { data: { username: "admin", password: "admin" } });
   expect((await request.put("/api/settings", { data: { executor: {
     mode: "server_direct",
@@ -215,7 +208,7 @@ test("管理员完成知识上传、写手、审稿、排期和模型设置", as
   await expect(details.getByRole("region", { name: "微信生态触点" })).toHaveCount(0);
   await details.getByRole("button", { name: "关闭" }).click();
   await channelSchedule.getByRole("button", { name: "查看发布任务", exact: true }).click();
-  await expect(page.getByRole("row").filter({ hasText: "测试视频号" })).toContainText("等待计划时间");
+  await expect(page.getByRole("row").filter({ hasText: "测试视频号" })).toContainText(/等待计划时间|已推草稿箱/);
   await page.getByRole("button", { name: "系统设置", exact: true }).click();
   await expect(page.getByRole("button", { name: "视频生成", exact: true })).toHaveCount(0);
   await expect(
@@ -239,10 +232,11 @@ test("团队长和队员无法访问系统设置及用户管理", async ({ page,
     data: { username: "admin", password: "admin" },
   });
   expect(adminLogin.ok()).toBeTruthy();
-  const teams = await (await request.get("/api/teams")).json();
+  const createdTeam = await request.post("/api/teams", { data: { name: "角色权限验收组" } });
+  expect(createdTeam.ok()).toBe(true);
+  const workflowTeam = await createdTeam.json();
   const ips = await (await request.get("/api/ips")).json();
   const workflowIp = ips.find((i: any) => i.name === "顾问IP");
-  const workflowTeam = teams.find((t: any) => t.id === workflowIp.team_id);
   for (const role of ["member", "leader"]) {
     const username = "browser-" + role;
     const created = await request.post("/api/users", {

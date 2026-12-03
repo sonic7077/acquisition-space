@@ -1,9 +1,9 @@
 import { PaginatedList } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useEffect, useState, type FormEvent } from 'react';
-import { ArrowRight, Copy, Download, Plus, Sparkles } from 'lucide-react';
+import { ArrowRight, Copy, Download, Pencil, Plus, Sparkles } from 'lucide-react';
 import { api, patch, post, saveText, type Row } from '../api';
-import { Card, Field, Modal, Notice } from '../components/ui';
+import { Card, Field, Modal, Notice, getError } from '../components/ui';
 import { useRows, verifiedKnowledge, type Ctx } from '../context';
 
 const STATUS: Record<string, string> = {
@@ -12,12 +12,27 @@ const STATUS: Record<string, string> = {
 const KINDS: Record<string, string> = {
   delete: '删掉', add: '加上', replace: '换词', reorder: '挪动',
 };
+const RULE_SOURCES: Record<string, string> = {
+  manual: '人工偏好', learned: '改稿学习', feishu_style: '飞书口吻学习',
+};
 const KNOWLEDGE_LIMIT = 8;
+const SKILL_TEXT_LIMIT = 120000;
+
+function feishuSourceUrl(value: unknown) {
+  if (typeof value !== 'string') return;
+  try {
+    const url = new URL(value);
+    const isFeishuHost = /^(?:[a-z0-9-]+\.)*(?:feishu\.cn|larkoffice\.com)$/.test(url.hostname);
+    if (url.protocol === 'https:' && !url.username && !url.password && !url.port && isFeishuHost &&
+        /^\/(?:docx|wiki)\/[a-zA-Z0-9]+\/*$/.test(url.pathname)) return url.href;
+  } catch {
+    return;
+  }
+}
 
 interface WriterForm {
   name: string;
   industry: string;
-  skill: string;
   answers: string[];
   knowledge_ids: string[];
 }
@@ -26,7 +41,6 @@ function writerForm(writer?: Row): WriterForm {
   return {
     name: writer?.name || '',
     industry: writer?.industry || '',
-    skill: writer?.skill || 'viral-rewrite-writer',
     answers: Array.from({ length: 12 }, (_, index) => writer?.answers?.[index] || ''),
     knowledge_ids: writer?.knowledge_ids || [],
   };
@@ -49,6 +63,8 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
   const [changes, setChanges] = useState<{ fields: WriterForm; version?: number } | null>(null);
   const [samples, setSamples] = useState<Row | null>(null);
   const [busy, setBusy] = useState(false);
+  const [skillEditor, setSkillEditor] = useState<{ id: string; version: number; text: string } | null>(null);
+  const [skillError, setSkillError] = useState('');
 
   useEffect(() => {
     let active = true;
@@ -79,9 +95,9 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
   const choices = saved && !writers.some(writer => writer.id === saved.id) ? [saved, ...writers] : writers;
   const canManage = c.me.role !== 'member';
   const canEdit = !current || (!current.read_only && current.status !== 'archived' && (canManage || current.created_by === c.me.id && !current.approved_by));
+  const canEditSkill = canEdit && current?.skill_text && ['active', 'compiled'].includes(current.status);
   const readyToUse = current?.status === 'active' && !changes;
   const data = changes?.fields ?? writerForm(current);
-  const templates: Row[] = refs?.templates || [];
   const knowledge = verifiedKnowledge(knowledgeRows || []);
   const staleKnowledge = knowledgeRows && !knowledgeError ? data.knowledge_ids.filter(id => !knowledge.some(doc => doc.id === id)) : [];
   const matchedKnowledge: Row[] = current?.knowledge_sources || [];
@@ -107,6 +123,32 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
     selectWriter(writer.id);
   }
 
+  async function saveSkill(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!skillEditor || busy || !skillEditor.text.trim() || skillEditor.text.length > SKILL_TEXT_LIMIT) return;
+    setSkillError('');
+    setBusy(true);
+    try {
+      const writer = await c.run(async () => {
+        try {
+          return await patch(`/writers/${skillEditor.id}/skill`, {
+            version: skillEditor.version,
+            skill_text: skillEditor.text,
+          });
+        } catch (error) {
+          setSkillError(getError(error));
+          throw error;
+        }
+      }, '写手 Skill 已保存');
+      if (writer) {
+        acceptWriter(writer);
+        setSkillEditor(null);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
@@ -118,7 +160,6 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
     const fields = {
       name: data.name,
       industry: data.industry,
-      skill: data.skill,
       answers: data.answers,
       ...(!current || knowledgeChanged ? { knowledge_ids: data.knowledge_ids } : {}),
     };
@@ -133,7 +174,7 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
         });
         if (current) return patch('/writers/' + current.id, { ...fields, version });
         return post('/writers', { ...fields, ip_id: ipId });
-      }, generate ? (canManage ? 'IP Skill 已生成并启用' : 'IP Skill 已生成，等待审核') : '写手草稿已保存');
+      }, generate ? (canManage ? '写手 Skill 已生成并启用' : '写手 Skill 已生成，等待审核') : '写手草稿已保存');
       if (writer) acceptWriter(writer);
     } finally {
       setBusy(false);
@@ -144,7 +185,7 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
     setBusy(true);
     try {
       const result = await c.run(() => post('/writers/examples', {
-        industry: data.industry, ip_id: ipId, skill: data.skill, answers: data.answers,
+        industry: data.industry, ip_id: ipId, answers: data.answers,
       }), '参考样例已生成，请核对后使用');
       if (result) setSamples(result);
     } finally {
@@ -164,12 +205,21 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
   }
 
   return <>
-    <Card title="IP Skill" className="ip-skill-card writer-detail" action={canManage && current &&
-      <DeleteRecordButton key={current.id} run={c.run} url={`/writers/${current.id}?version=${current.version}`} label="写手"
-        name={current.name} disabled={busy} onDeleted={() => { setSaved(null); selectWriter(''); }}
-        description="删除后，该专属写手将从新的调用任务中移除。" />
+    <Card title="写手 Skill" className="ip-skill-card writer-detail" action={
+      <div className="button-row">
+        <button type="button" disabled={busy} onClick={() => selectWriter('')}><Plus size={16} />新建写手</button>
+        {canEditSkill && <button type="button" disabled={busy || !!changes}
+          title={changes ? '请先保存写手配置' : undefined} onClick={() => {
+            setSkillError('');
+            setSkillEditor({ id: current.id, version: current.version, text: current.skill_text });
+          }}><Pencil size={16} />编辑 Skill</button>}
+        {canManage && current && <DeleteRecordButton key={current.id} run={c.run}
+          url={`/writers/${current.id}?version=${current.version}`} label="写手"
+          name={current.name} disabled={busy} onDeleted={() => { setSaved(null); selectWriter(''); }}
+          description="删除后，该专属写手将从新的调用任务中移除。" />}
+      </div>
     }>
-      <form aria-label="IP Skill 配置" className="ip-skill-form" onSubmit={submit}>
+      <form aria-label="写手 Skill 配置" className="ip-skill-form" onSubmit={submit}>
         <div className="ip-skill-select">
           <Field label="专属写手">
             <select aria-label="专属写手" value={selectedId} disabled={busy} onChange={event => selectWriter(event.target.value)}>
@@ -177,7 +227,6 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
               {choices.map(writer => <option key={writer.id} value={writer.id}>{writer.name} · {STATUS[writer.status]}{writer.is_default ? ' · 默认' : ''}</option>)}
             </select>
           </Field>
-          <button type="button" disabled={busy} onClick={() => selectWriter('')}><Plus size={16} />新建写手</button>
         </div>
 
         <div className="ip-skill-essentials">
@@ -187,20 +236,11 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
           <Field label="所属行业">
             <input disabled={!canEdit || busy} maxLength={100} value={data.industry} placeholder="例如：保险咨询" onChange={event => { changeFields({ industry: event.target.value }); setSamples(null); }} />
           </Field>
-          <Field label="基础 Skill">
-            <select aria-label="基础 Skill" disabled={!canEdit || busy || !refs} value={data.skill} onChange={event => { changeFields({ skill: event.target.value }); setSamples(null); }}>
-              {([['content', '内容写作'], ['assistant', '辅助分析']] as const).map(([kind, label]) =>
-                <optgroup key={kind} label={label}>
-                  {templates.filter(template => template.kind === kind).map(template =>
-                    <option key={template.id} value={template.id}>{template.name}</option>)}
-                </optgroup>) }
-            </select>
-          </Field>
         </div>
         {canEdit && <button type="button" disabled={busy || !data.industry.trim()} onClick={examples}><Sparkles size={14} />生成参考样例</button>}
         {samples && <div className="schema-preview">
           <Notice>{samples.notice} 仅填入空白回答，已有内容保留。</Notice>
-          <details open><summary>查看12问参考样例</summary>{samples.answers.map((answer: string, index: number) => <p key={index}><strong>第{index + 1}问：</strong>{answer}</p>)}</details>
+          <details open><summary>查看写手参考样例</summary>{samples.answers.map((answer: string, index: number) => <p key={index}><strong>第{index + 1}问：</strong>{answer}</p>)}</details>
           <button type="button" onClick={() => {
             changeFields({ answers: data.answers.map((answer, index) => answer.trim() ? answer : samples.answers[index]) });
             setSamples(null);
@@ -208,9 +248,9 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
         </div>}
 
         <details className="ip-skill-section" key={current?.id || 'new'}>
-          <summary><span>填写 12 问</span> <small>{completed}/12 已填写</small></summary>
+          <summary>写手内容完善</summary>
           <p className="muted">没有的内容可填“无”，尚未核实的事实填“待核实”。</p>
-          {!refs && <p className="muted">正在读取写手问题和基础模板。</p>}
+          {!refs && <p className="muted">正在读取写手问题。</p>}
           <div className="writer-questionnaire">
             {refs?.questions.map((question: string, index: number) => <Field key={index} label={`${index + 1}. ${question}`}>
               {index === 10
@@ -260,7 +300,7 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
 
         <div className="button-row ip-skill-footer">
           {canEdit && <>
-            <button type="submit" className={readyToUse ? undefined : 'primary'} value="generate" disabled={busy || !refs || !data.name.trim() || completed !== 12 || !validLimit || (knowledgeChanged && staleKnowledge.length > 0)}><Sparkles size={15} />生成 IP Skill</button>
+            <button type="submit" className={readyToUse ? undefined : 'primary'} value="generate" disabled={busy || !refs || !data.name.trim() || completed !== 12 || !validLimit || (knowledgeChanged && staleKnowledge.length > 0)}><Sparkles size={15} />生成写手 Skill</button>
             {current?.status !== 'active' && <button type="submit" value="draft" disabled={busy || !refs || !data.name.trim() || (knowledgeChanged && staleKnowledge.length > 0)}>保存草稿</button>}
           </>}
           {canManage && current?.status === 'compiled' && !changes && <button type="button" className="primary" disabled={busy} onClick={() => command('activate')}>确认启用写手</button>}
@@ -273,7 +313,27 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
         {current?.status === 'stale' && <p className="muted">配置已变更，重新生成后即可用于新任务。</p>}
       </form>
     </Card>
-    {current && <WriterManagement key={current.id} c={c} writer={current} drafts={drafts} busy={busy} command={command} />}
+    {current && <WriterManagement key={current.id} c={c} writer={current} drafts={drafts} busy={busy}
+      hasUnsavedChanges={!!changes} command={command} />}
+    {skillEditor && <Modal title="编辑写手 Skill" onClose={() => { if (!busy) setSkillEditor(null); }}>
+      <form onSubmit={saveSkill}>
+        <p className="muted">保存后用于后续任务。重新生成 Skill 会根据问卷和知识重新生成正文，当前正文可在历史版本查看。</p>
+        <p className="muted">正式 IP 改写使用完整正文。选题库通用改写使用语感规则、结构与节奏等表达规则，也可在「## 通用稿表达规则」下补充通用写法。</p>
+        <Field label="Skill 正文（Markdown）">
+          <textarea aria-label="Skill 正文（Markdown）" rows={18} required maxLength={SKILL_TEXT_LIMIT}
+            autoFocus disabled={busy} value={skillEditor.text}
+            onChange={event => setSkillEditor({ ...skillEditor, text: event.target.value })} />
+        </Field>
+        {skillError && <p role="alert" className="error-text">{skillError}</p>}
+        <div className="button-row">
+          <button type="button" disabled={busy} onClick={() => setSkillEditor(null)}>取消</button>
+          <button className="primary" type="submit"
+            disabled={busy || !skillEditor.text.trim() || skillEditor.text.length > SKILL_TEXT_LIMIT}>
+            {busy ? '正在保存…' : '保存 Skill'}
+          </button>
+        </div>
+      </form>
+    </Modal>}
   </>;
 }
 
@@ -282,16 +342,20 @@ interface ManagementProps {
   writer: Row;
   drafts: Row[];
   busy: boolean;
+  hasUnsavedChanges: boolean;
   command: (action: string) => Promise<void>;
 }
 
-function WriterManagement({ c, writer, drafts, busy, command }: ManagementProps) {
+function WriterManagement({ c, writer, drafts, busy, hasUnsavedChanges, command }: ManagementProps) {
   const [rule, setRule] = useState<Row | null>(null);
   const [evidence, setEvidence] = useState<Row | null>(null);
   const [evidenceIds, setEvidenceIds] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
+  const [learning, setLearning] = useState<{ url: string; speaker: string; version: number } | null>(null);
+  const [learningError, setLearningError] = useState('');
   const canManage = c.me.role !== 'member';
   const archived = writer.status === 'archived';
+  const canLearn = c.me.role === 'admin' && !archived && !writer.read_only;
   const rules = (writer.rules || []).filter((entry: Row) => entry.status !== 'archived');
   const history: Row[] = writer.history || [];
   const disabled = busy || saving;
@@ -306,10 +370,35 @@ function WriterManagement({ c, writer, drafts, busy, command }: ManagementProps)
     }
   }
 
+  async function learnStyle(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!learning || !canLearn || disabled) return;
+    const { url, speaker, version } = learning;
+    if (!url.trim() || !speaker.trim()) return;
+    setLearningError('');
+    setSaving(true);
+    try {
+      const result = await c.run(async () => {
+        try {
+          return await post(`/writers/${writer.id}/style-learning`, { url: url.trim(), speaker: speaker.trim(), version });
+        } catch (error) {
+          setLearningError(getError(error));
+          throw error;
+        }
+      });
+      if (result) {
+        c.notify(result.rules.length ? `已生成 ${result.rules.length} 条候选语感，请核对后采纳。` : '此次分析没有新增候选语感。');
+        setLearning(null);
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return <>
     <details className="ip-skill-management">
       <summary>查看 Skill 与管理</summary>
-      <p className="muted">{writer.name} · v{writer.version}{writer.is_default ? ' · 当前IP默认' : ''}</p>
+      <p className="muted">{writer.name}{writer.is_default ? ' · 当前IP默认' : ''}</p>
       <div className="button-row">
         {writer.skill_text && <>
           <button onClick={async () => {
@@ -326,30 +415,64 @@ function WriterManagement({ c, writer, drafts, busy, command }: ManagementProps)
         <summary>历史版本 · {history.length}</summary>
         <PaginatedList items={[...history].reverse()} label="写手历史版本" resetKey={writer.id} compact>
           {items => items.map(entry => <details key={entry.version}>
-          <summary>v{entry.version} · {entry.name} · {STATUS[entry.status]}</summary>
+          <summary>第 {entry.version} 版 · {entry.name} · {STATUS[entry.status]}</summary>
           <pre className="writer-history">{entry.skill_text || '该版本尚无SKILL'}</pre>
         </details>)}
         </PaginatedList>
       </details>
       <h3>语感规则</h3>
-      {!archived && !writer.read_only && <button disabled={disabled} onClick={() => setRule({ kind: 'replace', source: 'manual', title: '', before: '', after: '' })}><Plus size={14} />加一条语感</button>}
+      {!archived && !writer.read_only && <div className="button-row">
+        <button type="button" disabled={disabled} onClick={() => setRule({ kind: 'replace', source: 'manual', title: '', before: '', after: '' })}><Plus size={14} />加一条语感</button>
+        {canLearn && <button type="button" disabled={disabled || hasUnsavedChanges}
+          title={hasUnsavedChanges ? '请先保存写手配置' : undefined} onClick={() => {
+            setLearningError('');
+            setLearning({ url: '', speaker: '', version: writer.version });
+          }}><Sparkles size={14} />从飞书学习口吻</button>}
+      </div>}
       <div className="writer-rules">
         {!rules.length && <p className="muted">暂无语感规则。</p>}
         <PaginatedList<Row> items={rules} label="语感规则" resetKey={writer.id} compact>
-          {items => items.map(entry => <div key={entry.id}>
-          <div className="writer-rule-title"><strong>{entry.title}</strong><span>{KINDS[entry.kind]} · {entry.source === 'manual' ? '人工偏好' : '改稿学习'} · {entry.status === 'adopted' ? '已采纳' : '候选'}</span></div>
-          <p><del>{entry.before || '（无）'}</del> → <ins>{entry.after || '（删除）'}</ins></p>
-          {canManage && !archived && <div className="button-row">
-            {entry.status === 'candidate' && <button disabled={disabled} onClick={() => {
-              if (entry.source === 'learned') { setEvidence(entry); setEvidenceIds([]); }
-              else void updateRule(`${rulePath}/${entry.id}/adopt`, {}, '语感已采纳，请重新生成 Skill');
-            }}>采纳语感</button>}
-            <button disabled={disabled} onClick={() => updateRule(`${rulePath}/${entry.id}/archive`, {}, '语感已归档，请重新生成 Skill')}>归档语感</button>
-          </div>}
-        </div>)}
+          {items => items.map(entry => {
+            const sourceUrl = c.me.role === 'admin' && entry.source === 'feishu_style' && feishuSourceUrl(entry.source_url);
+            return <div key={entry.id}>
+              <div className="writer-rule-title">
+                <strong>{entry.title}</strong>
+                <span>{KINDS[entry.kind]} · {RULE_SOURCES[entry.source] ?? '改稿学习'} · {entry.status === 'adopted' ? '已采纳' : '候选'}</span>
+                {sourceUrl && <a href={sourceUrl} target="_blank" rel="noopener noreferrer">查看飞书来源</a>}
+              </div>
+              <p><del>{entry.before || '（无）'}</del> → <ins>{entry.after || '（删除）'}</ins></p>
+              {canManage && !archived && <div className="button-row">
+                {entry.status === 'candidate' && <button disabled={disabled} onClick={() => {
+                  if (entry.source === 'learned') { setEvidence(entry); setEvidenceIds([]); }
+                  else void updateRule(`${rulePath}/${entry.id}/adopt`, {}, '语感已采纳，请重新生成 Skill');
+                }}>采纳语感</button>}
+                <button disabled={disabled} onClick={() => updateRule(`${rulePath}/${entry.id}/archive`, {}, '语感已归档，请重新生成 Skill')}>归档语感</button>
+              </div>}
+            </div>;
+          })}
         </PaginatedList>
       </div>
     </details>
+    {learning && canLearn && <Modal title="从飞书学习口吻" onClose={() => { if (!saving) setLearning(null); }}>
+      <form onSubmit={learnStyle}>
+        <p className="muted">使用系统设置中的写作模型分析所选人物的发言。若配置了外部模型，所选人物的发言会发送给该服务商。生成的候选语感由你核对和采纳。</p>
+        <Field label="飞书文档链接">
+          <input type="url" required autoFocus maxLength={2048} value={learning.url} disabled={saving}
+            placeholder="粘贴飞书文档链接" onChange={event => setLearning({ ...learning, url: event.target.value })} />
+        </Field>
+        <Field label="人物名称或称呼">
+          <input required maxLength={100} value={learning.speaker} disabled={saving}
+            placeholder="填写文档中标记的名字或称呼" onChange={event => setLearning({ ...learning, speaker: event.target.value })} />
+        </Field>
+        {learningError && <p className="error-text" role="alert">{learningError}</p>}
+        <div className="button-row">
+          <button type="button" disabled={saving} onClick={() => setLearning(null)}>取消</button>
+          <button className="primary" type="submit" disabled={disabled || !learning.url.trim() || !learning.speaker.trim()}>
+            {saving ? '正在分析口吻…' : '分析口吻'}
+          </button>
+        </div>
+      </form>
+    </Modal>}
     {rule && <Modal title="新增语感规则" onClose={() => setRule(null)}>
       <form onSubmit={async event => {
         event.preventDefault();
@@ -368,7 +491,7 @@ function WriterManagement({ c, writer, drafts, busy, command }: ManagementProps)
     {evidence && <Modal title="选择真实改稿证据" onClose={() => setEvidence(null)}>
       <p>至少3篇独立内容须保留改前和改后正文，同素材多版本只算一篇。</p>
       {drafts.filter(draft => draft.history?.some((entry: Row) => entry.body && entry.body !== draft.body)).map(draft => <label className="check-row" key={draft.id}>
-        <input type="checkbox" checked={evidenceIds.includes(draft.id)} onChange={event => setEvidenceIds(event.target.checked ? [...evidenceIds, draft.id] : evidenceIds.filter(id => id !== draft.id))} />{draft.title} · v{draft.version}
+        <input type="checkbox" checked={evidenceIds.includes(draft.id)} onChange={event => setEvidenceIds(event.target.checked ? [...evidenceIds, draft.id] : evidenceIds.filter(id => id !== draft.id))} />{draft.title}
       </label>)}
       <button className="primary" disabled={disabled || evidenceIds.length < 3} onClick={async () => {
         if (await updateRule(`${rulePath}/${evidence.id}/adopt`, { evidence_ids: evidenceIds }, '学习规律已采纳，请重新生成 Skill')) setEvidence(null);

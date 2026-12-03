@@ -81,7 +81,7 @@ def test_unassigned_evidence_acl_and_explicit_assignment(env):
     assert not any(x.get('count') or x.get('quotes') for x in visible)
     assert member.post('/api/demands/rebuild',json={'ip_id':ip['id'],'include_unassigned_ids':[key]}).status_code==403
     assert member.post('/api/drafts',json={'ip_id':ip['id'],'title':'预算','need_id':n['id']}).status_code==403
-    outside=c.post('/api/ips',json={'name':'另一个IP','team_id':ip['team_id']}).json()
+    outside=c.post('/api/ips',json={'name':'另一个IP'}).json()
     assert c.post('/api/drafts',json={'ip_id':outside['id'],'title':'预算','need_id':n['id']}).status_code==422
 
 
@@ -134,7 +134,7 @@ def test_rules_edit_dedupe_and_cross_ip_assignment(env):
     rebuild(c,ip['id']);n=c.get('/api/records/needs').json()[0];assert n['count']==1
     assert c.patch('/api/demand-topics/'+t['id'],json={'ip_id':ip['id'],'title':'新主题','keywords':['保障']}).status_code==200
     assert c.get('/api/records/needs').json()[0]['count']==0
-    other=c.post('/api/ips',json={'name':'另一IP','team_id':ip['team_id']}).json()
+    other=c.post('/api/ips',json={'name':'另一IP'}).json()
     outside=lead(c,other['id'],'保障多少钱？')
     assert c.post('/api/demands/assign',json={'ip_id':ip['id'],'topic_id':t['id'],'comment_ids':[outside['id']]}).status_code==422
     manual=c.post('/api/records/needs',json={'ip_id':ip['id'],'title':'手工需求','body':'客户明确需要咨询'}).json()

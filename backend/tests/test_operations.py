@@ -378,7 +378,7 @@ def test_schedule_account_selection_and_dispatch_use_authorized_account(tmp_path
         assert response.status_code == 200
         accounts = {a["vendor_uid"]: a for a in response.json()["accounts"]}
         first, second = (accounts[uid]["id"] for uid in ("xhs_001", "xhs_002"))
-        other_ip = admin.post("/api/ips", json={"name": "其他IP", "team_id": ip["team_id"]}).json()
+        other_ip = admin.post("/api/ips", json={"name": "其他IP"}).json()
         assert admin.post(f"/api/ops/accounts/{accounts['xhs_other_ip']['id']}/bind", json={"ip_id": other_ip["id"]}).status_code == 200
         assert admin.post(f"/api/ops/accounts/{first}/bind", json={"ip_id": ip["id"]}).status_code == 200
 
@@ -558,7 +558,7 @@ def test_client_local_agent_relay_sha256_and_isolation(tmp_path):
         app, admin, member, ip, draft, vid, cov, sched = _setup_workspace(tmp_path)
         assert admin.put("/api/settings", json={"executor": {"mode": "client_local", "allow_client_local": True}}).status_code == 200
         # Create second user to verify strict client_local isolation
-        assert admin.post("/api/users", json={"username": "member2", "name": "队员乙", "password": "Member-123456!", "role": "member", "team_id": ip["team_id"], "ip_ids": [ip["id"]]}).status_code == 200
+        assert admin.post("/api/users", json={"username": "member2", "name": "队员乙", "password": "Member-123456!", "role": "member", "team_id": admin.get("/api/teams").json()[0]["id"], "ip_ids": [ip["id"]]}).status_code == 200
         member2 = TestClient(app)
         assert member2.post("/api/auth/login", json={"username": "member2", "password": "Member-123456!"}).status_code == 200
 
@@ -667,7 +667,7 @@ def test_daily_limit_unknown_wechat_draft_and_worker(tmp_path):
         # Add GongZhongHao account manually in DB
         with app.state.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-            wx = PlatformAccount(id="wx_acc_1", node_id="server-direct-default", vendor_uid="gzh_1", platform="GongZhongHao", platform_name="公众号", nickname="企业公众号", ip_id=ip["id"], team_id=ip["team_id"], login_status="登录有效")
+            wx = PlatformAccount(id="wx_acc_1", node_id="server-direct-default", vendor_uid="gzh_1", platform="GongZhongHao", platform_name="公众号", nickname="企业公众号", ip_id=ip["id"], login_status="登录有效")
             db.add(wx)
             db.commit()
 
@@ -1868,7 +1868,7 @@ def test_promoter_cross_node_migration_and_leader_shared_visibility(tmp_path):
     try:
         app, admin, member, ip, _, _, _, _ = _setup_workspace(tmp_path)
         assert admin.put("/api/settings", json={"executor": {"mode": "hybrid"}}).status_code == 200
-        team_id = ip["team_id"]
+        team_id = admin.get("/api/teams").json()[0]["id"]
         assert admin.post(
             "/api/users",
             json={"username": "leader1", "name": "团队长甲", "password": "Leader-123456!", "role": "leader", "team_id": team_id, "ip_ids": [ip["id"]]},
@@ -2426,6 +2426,50 @@ def test_schedule_creates_one_publish_task_with_approved_content_and_waits_for_d
         cancel = admin.patch(f"/api/schedules/{schedule['id']}", json={"status": "cancelled"})
         assert cancel.is_success, cancel.text
         assert admin.get("/api/ops/publish-tasks").json()[0]["state"] == "CANCELLED"
+    finally:
+        mcp_srv.shutdown()
+
+
+def test_generated_video_and_cover_are_published_from_the_same_approved_version(tmp_path, monkeypatch):
+    from backend.app import pixel_media
+
+    mcp_srv, mcp_url, state = start_mock_mcp_server()
+    try:
+        app, admin, _, _, draft, manual_video, manual_cover, _ = _setup_workspace(tmp_path)
+        assert admin.put('/api/settings', json={
+            'pixel_media': {'enabled': True},
+            'executor': {'mode': 'server_direct', 'base_url': mcp_url, 'token': 'mock-mcp-token-secret'},
+        }).is_success
+        monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
+
+        def render(work, payload, stage):
+            for filename, _ in pixel_media.OUTPUTS.values():
+                (work / filename).write_bytes(filename.encode())
+
+        monkeypatch.setattr(pixel_media, 'generate', render)
+        job = admin.post('/api/assets/pixel', data={
+            'draft_id': draft['id'], 'version': draft['version'], 'voice': 'male',
+        })
+        assert job.status_code == 202, job.text
+        assert pixel_media.run_once(app)
+        assert admin.post(f"/api/assets/pixel/{job.json()['id']}/attach", json={'cover': 'portrait'}).is_success
+        account = next(a for a in admin.post('/api/ops/accounts/sync', json={}).json()['accounts']
+                       if a['platform'] == 'Douyin')
+        planned = (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()
+        schedule = admin.post('/api/schedules', json={
+            'draft_id': draft['id'], 'platform': '抖音', 'account_id': account['id'], 'planned_at': planned,
+        })
+        assert schedule.is_success, schedule.text
+        task = next(t for t in admin.get('/api/ops/publish-tasks').json()
+                    if t['id'] == schedule.json()['publish_task_id'])
+        assert task['state'] == 'QUEUED'
+        assert task['video_asset_id'] != manual_video['id'] and task['cover_asset_id'] != manual_cover['id']
+        assets = {row['id']: row for row in admin.get('/api/assets').json()}
+        for key, kind in (('video_asset_id', 'video'), ('cover_asset_id', 'cover')):
+            asset = assets[task[key]]
+            assert (asset['source_type'], asset['type'], asset['draft_version']) == ('ai_generated', kind, draft['version'])
+            assert admin.delete('/api/assets/' + asset['id']).status_code == 409
+        assert not any(name in ('vcat_create_draft', 'vcat_create_publish_task') for name, _ in state.calls)
     finally:
         mcp_srv.shutdown()
 

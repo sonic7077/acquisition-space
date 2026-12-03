@@ -140,7 +140,7 @@ export default function Reports(c: Ctx) {
                   <thead>
                     <tr>
                       <th>日期</th>
-                      <th>作品ID</th>
+                      <th>导入顺序</th>
                       <th>播放</th>
                       <th>线索</th>
                     </tr>
@@ -149,7 +149,7 @@ export default function Reports(c: Ctx) {
                     {items.map((r: Row, n: number) => (
                         <tr key={offset + n}>
                           <td>{r.date}</td>
-                          <td>{r.work_id}</td>
+                          <td>{offset + n + 1}</td>
                           <td>{r.views ?? "缺失"}</td>
                           <td>{r.leads ?? "缺失"}</td>
                         </tr>
@@ -222,7 +222,7 @@ export default function Reports(c: Ctx) {
               <thead>
                 <tr>
                   <th>日期</th>
-                  <th>平台 / 作品</th>
+                  <th>平台</th>
                   <th>累计播放</th>
                   <th>线索数</th>
                 </tr>
@@ -232,7 +232,7 @@ export default function Reports(c: Ctx) {
                   <tr key={r.id}>
                     <td>{r.date}</td>
                     <td>
-                      {r.platform} / {r.work_id}
+                      {r.platform || "平台未记录"}
                     </td>
                     <td>{r.views ?? "缺失"}</td>
                     <td>{r.leads ?? "缺失"}</td>

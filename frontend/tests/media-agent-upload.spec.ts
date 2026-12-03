@@ -14,6 +14,7 @@ test("媒体上传双模式配置、Agent/MCP双状态、路径在线修改、�
   page,
   request,
 }) => {
+  test.skip(!process.env.E2E_DATA_DIR, "需要隔离数据库以修改上传策略和测试节点");
   const pageErrors: string[] = [];
   page.on("pageerror", (err) => pageErrors.push(err.message));
 
@@ -68,6 +69,7 @@ test("媒体上传双模式配置、Agent/MCP双状态、路径在线修改、�
     await expect(page.getByLabel("上传存储模式")).toHaveValue("server");
     await page.getByLabel("上传存储模式").selectOption("agent");
     await page.getByLabel("视频/封面分流策略").selectOption("by_type");
+    await page.getByLabel("无可达 Agent 时兜底策略").selectOption("reject");
     await page.getByLabel("多节点热备副本数（K，1–10）").fill("2");
     await page.getByRole("button", { name: "保存设置", exact: true }).click();
     await expect(page.getByText(/配置已保存/)).toBeVisible();
@@ -76,7 +78,7 @@ test("媒体上传双模式配置、Agent/MCP双状态、路径在线修改、�
     for (const n of liveUploadNodes) {
       await request.post(`/api/ops/nodes/${n.id}/deactivate`, { data: {} });
     }
-    await page.getByRole("button", { name: "拍摄上传", exact: true }).click();
+    await page.getByRole("button", { name: "待发布任务", exact: true }).click();
     await expect(page.getByText(/当前上传策略/)).toBeVisible();
     await expect(page.getByText(/已阻断/)).toBeVisible();
 
@@ -144,7 +146,7 @@ test("媒体上传双模式配置、Agent/MCP双状态、路径在线修改、�
     await page.getByRole("button", { name: "刷新节点状态" }).click();
     const legacyRow = page.locator("tr", { hasText: "E2E旧版节点" });
     await expect(legacyRow).toBeVisible({ timeout: 10000 });
-    await expect(legacyRow.getByText("旧版", { exact: true })).toBeVisible();
+    await expect(legacyRow.getByText("旧版 Agent（未启用直传）", { exact: true })).toBeVisible();
     await legacyRow.getByRole("button", { name: "一键升级" }).click();
     const upgradeDlg = page.getByRole("dialog", { name: /升级 Agent.*E2E旧版节点/ });
     await expect(upgradeDlg).toBeVisible({ timeout: 10000 });
@@ -152,13 +154,22 @@ test("媒体上传双模式配置、Agent/MCP双状态、路径在线修改、�
     await expect(upgradeDlg.getByRole("button", { name: /下载升级脚本/ })).toBeVisible();
     await upgradeDlg.getByRole("button", { name: "关闭" }).click();
 
-    // 5. Navigate to Assets page -> blocking banner is gone, upload PNG (server) + MP4 (direct to Agent!)
-    await page.getByRole("button", { name: "拍摄上传", exact: true }).click();
+    // An isolated run without enrolled nodes covers the configured server fallback.
+    if (!liveUploadNodes.length) {
+      const fallback = await request.put("/api/settings", { data: { media_storage: {
+        upload_mode: "agent", routing_policy: "by_type", unreachable_upload_policy: "fallback_server_mode",
+      } } });
+      expect(fallback.ok()).toBeTruthy();
+    }
+    // 5. Open the approved draft and upload a cover plus a video from the media drawer.
+    await page.getByRole("button", { name: "待发布任务", exact: true }).click();
     await expect(page.getByText(/Agent 直传模式/)).toBeVisible();
     if (liveUploadNodes.length > 0) {
       await expect(page.getByText(/已阻断/)).toHaveCount(0);
     }
-    await page.getByLabel("明确关联稿件").selectOption(draft.id);
+    await page.getByRole("button", { name: draft.title, exact: true }).click();
+    await page.getByRole("dialog", { name: draft.title }).getByRole("button", { name: "选择上传", exact: true }).click();
+    const drawer = page.getByRole("dialog", { name: "媒体上传" });
 
     const directAgentUploads: string[] = [];
     const serverAssetUploads: string[] = [];
@@ -171,11 +182,13 @@ test("媒体上传双模式配置、Agent/MCP双状态、路径在线修改、�
       }
     });
 
-    const fileInput = page.locator('input[type="file"]');
+    const fileInput = drawer.locator('input[type="file"]');
     await fileInput.setInputFiles([
       { name: "split_cover.png", mimeType: "image/png", buffer: VALID_PNG },
       { name: "split_video.mp4", mimeType: "video/mp4", buffer: VALID_MP4 },
     ]);
+    await expect(drawer.getByRole("status").filter({ hasText: /已关联|已直传/ })).toHaveCount(2);
+    await drawer.getByRole("button", { name: "关闭", exact: true }).click();
 
     await expect(page.locator("tr", { hasText: "split_cover.png" })).toBeVisible({ timeout: 15000 });
     await expect(page.locator("tr", { hasText: "split_video.mp4" })).toBeVisible({ timeout: 20000 });
@@ -190,6 +203,10 @@ test("媒体上传双模式配置、Agent/MCP双状态、路径在线修改、�
       const vidRow = assetsList.find((a: any) => a.filename === "split_video.mp4");
       expect(vidRow?.storage_mode).toBe("agent");
       expect(vidRow?.ready_replicas).toBeGreaterThanOrEqual(1);
+    } else {
+      await expect(page.locator("tr", { hasText: "split_video.mp4" })).toContainText("服务器存储");
+      expect(directAgentUploads).toHaveLength(0);
+      expect(serverAssetUploads).toHaveLength(2);
     }
 
     expect(pageErrors).toEqual([]);

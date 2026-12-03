@@ -8,7 +8,7 @@ FEATURES = {
     'materials': ('选题库', '内容生产'),
     'authors': ('对标博主', '内容生产'),
     'drafts': ('审稿', '内容生产'),
-    'assets': ('拍摄上传', '内容生产'),
+    'assets': ('待发布任务', '内容生产'),
     'schedules': ('发布排期', '内容生产'),
     'ops-accounts': ('账号与授权', '运营'),
     'ops-challenges': ('授权中心', '运营'),
@@ -48,10 +48,10 @@ _FEATURE_BY_OPS_RESOURCE = {
     'monitors': 'ops-monitors', 'punish-feeds': 'ops-monitors',
 }
 _SHARED_ROUTES = {
-    '/api/jobs/{key}': ('materials', 'drafts', 'writers'),
+    '/api/jobs/{key}': ('materials', 'drafts', 'writers', 'assets'),
     '/api/drafts/options': ('schedules', 'assets', 'ops-calendar'),
     '/api/writers/options': ('materials', 'drafts'),
-    '/api/default-writers/options': ('materials', 'drafts'),
+    '/api/default-writers/options': ('writers', 'materials', 'drafts'),
     '/api/schedules/options': ('ops-tasks', 'ops-calendar'),
     '/api/schedules/content-options': ('schedules', 'ops-calendar', 'ops-tasks'),
     '/api/ops/schedule-accounts': ('schedules', 'ops-calendar', 'ops-tasks'),
@@ -88,6 +88,8 @@ def has_feature(db, user, feature):
 
 
 def writing_feature(context):
+    if context.get('publish_derivative'):
+        return 'assets'
     if context.get('parent_draft_id'):
         return 'drafts'
     if context.get('material_id'):
@@ -103,7 +105,9 @@ def check_feature_request(db, user, request):
     if not path.startswith('/api/'):
         return
     resource, *parts = path.removeprefix('/api/').split('/')
-    if path in _SHARED_ROUTES:
+    if path == '/api/drafts/{key}/images/{asset_id}' and request.method == 'GET':
+        required = ('drafts', 'assets')
+    elif path in _SHARED_ROUTES:
         required = _SHARED_ROUTES[path]
     elif resource == 'records':
         required = (_RECORD_FEATURES.get(request.path_params.get('kind')),)

@@ -361,6 +361,57 @@ def test_worker_success_against_controlled_model(env):
         server.server_close()
 
 
+@pytest.mark.parametrize(('failure', 'message'), [
+    ('connect_timeout', '连接模型服务超时'),
+    ('read_timeout', '等待模型响应超时'),
+    ('connect_error', '无法连接模型服务'),
+    ('invalid_envelope', '模型响应缺少可用正文'),
+])
+def test_worker_reports_safe_model_failure(env, monkeypatch, failure, message):
+    import httpx
+    import backend.app.worker as worker
+
+    app, admin, users, ip, _ = env
+    calls = []
+
+    class ControlledClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def post(self, url, **kwargs):
+            calls.append(url)
+            errors = {
+                'connect_timeout': httpx.ConnectTimeout,
+                'read_timeout': httpx.ReadTimeout,
+                'connect_error': httpx.ConnectError,
+            }
+            if failure in errors:
+                raise errors[failure]('upstream-private-detail')
+            return httpx.Response(200, json={'error': {'message': 'upstream-private-detail'}},
+                                  request=httpx.Request('POST', url))
+
+    admin.put('/api/settings', json={'model': {
+        'base_url': 'https://example.org/v1', 'model': 'controlled', 'api_key': 'local-test', 'enabled': True,
+    }}).raise_for_status()
+    member = users['member']
+    job = member.post('/api/writing/generate', json={
+        'ip_id': ip['id'], 'topic': '客户咨询', 'skill': 'original-video-writer',
+    }).raise_for_status().json()
+    monkeypatch.setattr(worker.httpx, 'Client', ControlledClient)
+    assert worker.run_once(app)
+    result = member.get('/api/jobs/' + job['id']).raise_for_status().json()
+    assert result['status'] == 'failed'
+    assert message in result['error']
+    assert 'upstream-private-detail' not in result['error']
+    assert len(calls) == 1
+
+
 def test_overlap_counts_every_occurrence_without_double_count():
     from backend.app.writing import checks
     p = {'title': '重复覆盖', 'body': 'abcdefghijk abcdefghijk', 'reference': 'abcdefghijk', 'skill': 'viral-rewrite-writer', 'fact_status': 'none'}
@@ -388,7 +439,7 @@ def test_oral_review_rules_preserve_configured_limit_and_flag_phrases():
     payload = {
         'title': '这是一个刻意写到十六个字以上的口播标题',
         'body': '先看条款——然后到评 论 区打「保障」关键词，私信领取资料。',
-        'skill': 'viral-rewrite-writer',
+        'skill': 'original-video-writer',
         'fact_status': 'none',
         'word_limit': 2000,
     }
@@ -445,7 +496,7 @@ def test_rewrite_rejects_copied_opening_and_title_below_overlap_threshold(env):
     }).json()
     draft = admin.post(f"/api/materials/{material['id']}/adopt", json={'skill': 'viral-rewrite-writer'}).json()
     changes = {'version': 1, 'body': '你好吗？先把家里的旧保单找出来。记录保障期限和保费，再按家庭开支重新做一遍预算。',
-               'reference': '你好吗！今天咱们聊聊另一件事。', 'fact_status': 'none'}
+               'reference': '你好吗！今天咱们聊聊另一件事。年底聚餐时你有没有遇过这种尴尬？家人突然问起，你又答不上来。', 'fact_status': 'none'}
     edited = admin.patch(f"/api/drafts/{draft['id']}", json=changes).json()
     report = {rule['id']: rule for rule in edited['checks']}
     assert report['overlap']['passed']
@@ -697,7 +748,7 @@ def test_delete_knowledge_invalidates_approval_and_allows_reimport(env):
     assert imported['id'] != doc['id']
 
 
-def test_auxiliary_ip_skill_can_be_generated_and_removed(env, monkeypatch):
+def test_builtin_auxiliary_skills_can_analyze_drafts(env, monkeypatch):
     import httpx
     from backend.app import worker
 
@@ -721,45 +772,25 @@ def test_auxiliary_ip_skill_can_be_generated_and_removed(env, monkeypatch):
     assert admin.put('/api/settings', json={
         'model': {'base_url': 'https://example.org/v1', 'model': 'test', 'api_key': 'test', 'enabled': True},
     }).status_code == 200
-    work = admin.post('/api/records/materials', json={
-        'ip_id': ip['id'], 'title': '保障预算', 'body': '先比较预算和现有保障。',
+    draft = admin.post('/api/drafts', json={
+        'ip_id': ip['id'], 'title': '保障预算稿件', 'body': '先比较预算和现有保障。',
     }).json()
-    write_url = f"/api/materials/{work['id']}/writing"
-    references = admin.get('/api/writers/reference').json()['templates']
-    assert len(references) == 8
-    for template in references:
-        if template['kind'] != 'assistant':
-            continue
-        skill = template['id']
-        example = admin.post('/api/writers/examples', json={'industry': '保险', 'skill': skill})
-        assert example.status_code == 200, example.text
-        result = admin.post('/api/writers/generate', json={
-            'name': template['name'], 'industry': '保险', 'ip_id': ip['id'], 'skill': skill,
-            'answers': example.json()['answers'],
-        })
-        assert result.status_code == 200, result.text
-        writer = result.json()
-        assert writer['kind'] == 'assistant'
-        context = admin.post('/api/writing/context', json={
-            'ip_id': ip['id'], 'skill': skill, 'topic': '测试主题', 'writer_id': writer['id'], 'writer_version': writer['version'],
-        })
-        assert context.status_code == 200, context.text
+    path = f"/api/drafts/{draft['id']}/analysis"
+    assistants = [w for w in admin.get('/api/default-writers').json() if w['kind'] == 'assistant']
+    assert len(assistants) == 3
+    for writer in assistants:
+        params = {
+            'ip_id': ip['id'], 'writer_id': writer['id'], 'writer_version': writer['version'],
+            'source_version': draft['version'], 'request_id': writer['id'],
+        }
+        context = admin.post(path + '/context', json=params)
+        assert context.is_success, context.text
         assert not context.json().get('structured_output')
-        params = {'ip_id': ip['id'], 'writer_id': writer['id'], 'writer_version': writer['version']}
-        job = admin.post(write_url, json={**params, 'request_id': skill}).json()
+        response = admin.post(path, json=params)
+        assert response.is_success, response.text
         assert worker.run_once(app)
-        completed = next(row for row in admin.get('/api/jobs').json() if row['id'] == job['id'])
-        assert completed['status'] == 'completed'
+        completed = admin.get(f"/api/jobs/{response.json()['id']}").json()
+        assert completed['status'] == 'completed', completed
         assert completed.get('analysis_id') and not completed.get('draft_id')
-        queued = admin.post(write_url, json={**params, 'request_id': skill + '-remove'}).json()
-        path = f"/api/writers/{writer['id']}?version={writer['version']}"
-        assert users['member'].delete(path).status_code == 403
-        assert admin.delete(path).status_code == 200
-        assert worker.run_once(app)
-        failed = next(row for row in admin.get('/api/jobs').json() if row['id'] == queued['id'])
-        assert failed['status'] == 'failed'
-        assert admin.post('/api/writing/context', json={
-            'ip_id': ip['id'], 'skill': skill, 'topic': '测试主题', 'writer_id': writer['id'], 'writer_version': writer['version'],
-        }).status_code == 404
     assert admin.get('/api/writers').json() == []
     assert len(admin.get('/api/default-writers').json()) == 8

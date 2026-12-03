@@ -44,8 +44,8 @@ test('客户线索是需求的唯一入口，转选题和写手直接引用线�
   expect(draft.demand_snapshot.quotes[0].body).toBe(lead.body);
   expect(await (await request.get('/api/records/needs')).json()).toEqual([]);
 
-  await page.getByRole('button', {name: '用写手改编', exact: true}).click();
-  const rewrite = page.getByRole('dialog', {name: '用写手改编'});
+  await page.getByRole('button', {name: '适配改写', exact: true}).click();
+  const rewrite = page.getByRole('dialog', {name: '适配改写'});
   await rewrite.getByLabel('专属写手', {exact: true}).selectOption(writer.id);
   await expect(rewrite.getByLabel('改编文体', {exact: true})).toHaveValue('original-video-writer');
   await expect(rewrite.getByLabel('关联需求', {exact: true})).toHaveValue(lead.id);

@@ -383,7 +383,6 @@ export default function ExecutorNodesPanel({
                 <th>实时状态（Agent / MCP）</th>
                 <th>文件保存路径与直传</th>
                 <th>通道与队列</th>
-                <th>版本</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -433,9 +432,6 @@ export default function ExecutorNodesPanel({
                       <div className="exec-status-cell">
                         <span>{n.active_promoter_label || "未检测到"}</span>
                         <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                          {n.active_promoter_user_id && (
-                            <small className="muted">#{n.active_promoter_user_id}</small>
-                          )}
                           {n.promoter_activated && (
                             <span className="badge good">已关联推广器</span>
                           )}
@@ -541,21 +537,6 @@ export default function ExecutorNodesPanel({
                         <small className="muted">
                           排队 {n.queued_commands ?? 0} · 执行中 {n.running_commands ?? 0}
                         </small>
-                      </div>
-                    </td>
-                    <td>
-                      <div className="exec-status-cell" style={{ gap: 4 }}>
-                        {isDirect ? (
-                          <span>{n.vcat_version || "—"}</span>
-                        ) : (
-                          <>
-                            <div style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
-                              <span>{n.agent_version ? `Agent v${n.agent_version}` : "Agent 旧版"}</span>
-                              {n.is_outdated && <span className="badge warn">旧版</span>}
-                            </div>
-                            <small className="muted">MCP {n.vcat_version || "—"}</small>
-                          </>
-                        )}
                       </div>
                     </td>
                     <td>

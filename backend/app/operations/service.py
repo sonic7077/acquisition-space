@@ -40,6 +40,7 @@ from ..db import (
 )
 from ..knowledge import verified_document
 from ..permissions import has_feature
+from ..pixel_media import package_assets, package_for
 from ..security import active_ip, approver, can_access_owner, can_ip, can_record, require_ip, require_record
 from ..writing import draft_checks, video_publish_copy
 from .agent_installer import (
@@ -3658,7 +3659,7 @@ class VcatOperationsService:
             if not active_ip(ip):
                 raise HTTPException(404, "IP不存在")
             acc.ip_id = ip_id
-            acc.team_id = ip.payload.get("team_id")
+            acc.team_id = None
             acc.bound_by = actor.id
             acc.updated_at = now()
             db.commit()
@@ -4470,6 +4471,8 @@ class VcatOperationsService:
             raise HTTPException(409, f"该账号在 {target_day}（北京时间）已达每日 {DAILY_LIMIT_PER_ACCOUNT} 条发布上限")
 
     def schedule_media(self, db, actor: User, draft: Record) -> dict[str, Record]:
+        if package := package_for(db, draft):
+            return package_assets(db, self.app, actor, draft, package)
         assets = {}
         candidates = db.scalars(select(Record).where(Record.kind == "assets", Record.ip_id == draft.ip_id)
                                 .order_by(Record.created_at.desc(), Record.id.desc()))
@@ -5719,24 +5722,10 @@ class VcatOperationsService:
             video_asset: Record | None = None
             cover_asset: Record | None = None
             if target.platform != "GongZhongHao":
-                all_assets = list(
-                    db.scalars(
-                        select(Record)
-                        .where(Record.kind == "assets")
-                        .order_by(Record.created_at.desc())
-                    )
-                )
-                video_asset = next(
-                    (
-                        a
-                        for a in all_assets
-                        if live_record(a, "assets") and can_record(db, actor, a) and a.payload.get("draft_id") == draft.id
-                        and a.payload.get("draft_version") == cur_ver
-                        and a.payload.get("type") == "video"
-                    ),
-                    None,
-                )
-                if not video_asset and old_snap.get("video_asset_id"):
+                assets = self.schedule_media(db, actor, draft)
+                packaged = package_for(db, draft) is not None
+                video_asset = assets.get("video")
+                if not video_asset and not packaged and old_snap.get("video_asset_id"):
                     cand = db.get(Record, old_snap["video_asset_id"])
                     media_svc = getattr(self.app.state, "media_storage", None)
                     has_file = (
@@ -5751,19 +5740,10 @@ class VcatOperationsService:
                     ):
                         video_asset = cand
                 if not video_asset:
-                    raise HTTPException(409, "未找到可用视频资产，请先前往「拍摄上传」上传视频")
+                    raise HTTPException(409, "未找到可用视频资产，请先前往「待发布任务」上传视频")
 
-                cover_asset = next(
-                    (
-                        a
-                        for a in all_assets
-                        if live_record(a, "assets") and can_record(db, actor, a) and a.payload.get("draft_id") == draft.id
-                        and a.payload.get("draft_version") == cur_ver
-                        and a.payload.get("type") == "cover"
-                    ),
-                    None,
-                )
-                if not cover_asset and old_snap.get("cover_asset_id"):
+                cover_asset = assets.get("cover")
+                if not cover_asset and not packaged and old_snap.get("cover_asset_id"):
                     cand_cov = db.get(Record, old_snap["cover_asset_id"])
                     media_svc = getattr(self.app.state, "media_storage", None)
                     has_cov_file = (

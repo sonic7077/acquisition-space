@@ -53,7 +53,7 @@ export default function OpsChallenges(c: Ctx) {
               <tbody>
                 {offlinePage.items.map((t) => (
                   <tr key={t.id}>
-                    <td>{t.title || t.draft_id}</td>
+                    <td>{t.title || "未命名稿件"}</td>
                     <td>
                       {t.platform} · {t.account_nickname}
                     </td>

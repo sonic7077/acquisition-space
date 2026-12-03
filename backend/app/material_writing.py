@@ -6,15 +6,16 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from .db import Record, live_record
 from .security import require_ip, require_record, can_record
-from .writing import ORAL_SKILLS, build_context, reference_context, review_word_limit
+from .writing import ORAL_SKILLS, build_context, reference_context, relative_length_ranges, review_word_limit
 from .writer_profiles import get_writer, CONTENT_SKILLS
 from .default_writers import PREFIX,builtin
 from .rewrite import writer_context
 from .demand_analysis import labels,attach_demand
 from .integrations.transcript import video_identity
+from .writer_learning import FILE_SOURCE
 
 class MaterialInput(BaseModel):
-    ip_id:str
+    ip_id:str|None=None
     writer_id:str
     writer_version:int
     enhancement_version:int|None=None
@@ -33,25 +34,33 @@ def material_inputs_current(db,user,ctx):
         if not key:continue
         row=db.get(Record,key)
         if not row or row.kind!=kind or not can_record(db,user,row):return False
-        if row.ip_id and row.ip_id!=ctx['ip_id']:return False
+        if not ctx.get('generic_material') and row.ip_id and row.ip_id!=ctx['ip_id']:return False
         if kind=='leads' and row.payload.get('material_id')!=ctx.get('material_id'):return False
     return True
 
 
 def register(app,get_db,current,audit):
     def assemble(db,user,key,data,source_kind='materials'):
-        require_ip(db,user,data.ip_id)
+        generic = source_kind == 'materials' and data.ip_id is None
+        if not generic:
+            require_ip(db,user,data.ip_id)
         mat=db.get(Record,key)
         if not live_record(mat, source_kind):raise HTTPException(404,'源记录不存在')
         require_record(db,user,mat)
-        if mat.ip_id and mat.ip_id!=data.ip_id:raise HTTPException(422,'素材须属于目标IP，未归属素材可显式选IP')
+        if not generic and mat.ip_id and mat.ip_id!=data.ip_id:raise HTTPException(422,'素材须属于目标IP，未归属素材可显式选IP')
+        if generic and data.writer_id.startswith(PREFIX):
+            raise HTTPException(422, '请选择已启用的自建写手')
         w=builtin(data.writer_id) if data.writer_id.startswith(PREFIX) else get_writer(db,user,data.writer_id).payload
-        skill=w['skill']
+        skill='viral-rewrite-writer' if generic else (w.get('skill') or 'viral-rewrite-writer')
         if source_kind=='drafts':
             if data.source_version!=mat.payload.get('version'):raise HTTPException(409,'稿件已变更，请刷新')
-            if skill in CONTENT_SKILLS:raise HTTPException(422,'此入口只作辅助分析，内容改编请使用用写手改编')
+            if skill in CONTENT_SKILLS:raise HTTPException(422,'此入口只作辅助分析，内容改编请使用适配改写')
         material_id=key if source_kind=='materials' else mat.payload.get('material_id')
-        if skill=='viral-rewrite-writer' and (not data.reference.strip() or not data.transcript_confirmed):raise HTTPException(422,'复刻口播须补充并确认逐字稿，作品描述不能代替全文')
+        if skill=='viral-rewrite-writer' and not generic and (not data.reference.strip() or not data.transcript_confirmed):raise HTTPException(422,'复刻口播须补充并确认逐字稿，作品描述不能代替全文')
+        if skill == 'viral-rewrite-writer' and not relative_length_ranges(data.reference):
+            raise HTTPException(422, '对标逐字稿太短，无法计算 10%–20% 字数差')
+        if generic and (data.comment_ids or data.evidence_ids):
+            raise HTTPException(422, '素材改写仅接受当前作品所选需求')
         comments=[]
         for ident in dict.fromkeys(data.comment_ids):
             r=db.get(Record,ident)
@@ -59,14 +68,22 @@ def register(app,get_db,current,audit):
             require_record(db,user,r)
             if not material_id or r.payload.get('material_id')!=material_id or (r.ip_id and r.ip_id!=data.ip_id):raise HTTPException(422,'只能选择同作品且有权限的评论')
             comments.append({'id':r.id,'body':r.payload.get('body','')[:2000],**labels(r.payload),'likes':r.payload.get('likes')})
-        rules = [r for r in db.scalars(select(Record).where(Record.kind == 'rules', Record.ip_id == data.ip_id))
-                 if r.payload.get('status') == 'adopted' and can_record(db, user, r)]
+        rules = [] if generic else [
+            r for r in db.scalars(select(Record).where(Record.kind == 'rules', Record.ip_id == data.ip_id))
+            if r.payload.get('status') == 'adopted' and can_record(db, user, r)
+        ]
         knowledge_query = '\n'.join([
             (mat.payload.get('body') or '')[:3000],
             data.reference[:2000],
             *(comment['body'][:500] for comment in comments[:5]),
         ])
-        ctx=build_context(db.get(Record,data.ip_id),None,(mat.payload.get('title','素材任务')+' '+data.instructions)[:2000],skill,[rule.payload for rule in rules])
+        topic = mat.payload.get('title', '素材任务')
+        if not generic:
+            topic = (topic + ' ' + data.instructions)[:2000]
+        ip = None if generic else db.get(Record, data.ip_id)
+        ctx = build_context(ip, None, topic, skill, [rule.payload for rule in rules if rule.payload.get('source') != FILE_SOURCE])
+        if generic:
+            ctx['generic_material'] = True
         ctx['rule_ids'] = [rule.id for rule in rules]
         source={k:mat.payload.get(k) for k in ('title','body','source','author_id','author','platform')}
         ctx.update(material_id=material_id,author_id=mat.payload.get('author_id'),comments=comments,
@@ -86,24 +103,29 @@ def register(app,get_db,current,audit):
             evidence.append({'id':d.id,'before':before[:5000],'after':d.payload.get('body','')[:5000],'root_id':d.payload.get('material_id') or d.payload.get('root_draft_id') or d.id})
         ctx['evolution_evidence']=evidence
         ctx['prompt']+='\n素材参考数据（作品描述不是已确认逐字稿；经历不自动当成本IP事实）：\n'+json.dumps(source,ensure_ascii=False)
-        ctx['prompt']+=reference_context(data.reference,data.transcript_confirmed)
+        if generic:
+            ctx['prompt'] += '\n对标逐字稿（用于结构分析及相似度检查，事实另行核验）：\n' + data.reference
+        else:
+            ctx['prompt']+=reference_context(data.reference,data.transcript_confirmed)
         ctx['prompt']+='\n选择的原作品评论：\n'+json.dumps(comments,ensure_ascii=False)+'\n真实改稿对照证据：\n'+json.dumps(evidence,ensure_ascii=False)
         if skill=='writer-self-evolve' and len({d['root_id'] for d in evidence})<3:
             ctx['prompt']+='\n缺少3篇独立真实改稿证据，只能提候选建议，不得声称形成长期语感规律。'
         attach_demand(db,user,ctx,data.need_id)
-        ctx=writer_context(db,user,ctx,data.writer_id,data.writer_version,knowledge_query=knowledge_query)
+        ctx=writer_context(db,user,ctx,data.writer_id,data.writer_version,knowledge_query=knowledge_query,generic=generic)
         if source_kind == 'materials' and skill in ORAL_SKILLS:
             settings = db.get(Record, 'system-settings')
             rules_config = settings.payload.get('rules', {}) if settings else {}
             minimum = int(rules_config.get('overlap_min', 8))
             threshold = float(rules_config.get('overlap_max', .08))
-            ctx['word_limit'] = review_word_limit(skill, ctx.get('word_limit'))
+            ctx['prompt'] += '\n选题口播审稿要求：标题最多16字。'
+            if skill != 'viral-rewrite-writer':
+                ctx['word_limit'] = review_word_limit(skill, ctx.get('word_limit'))
+                ctx['prompt'] += f'正文最多{ctx["word_limit"]}字。'
             ctx['prompt'] += (
-                f'\n选题口播审稿要求：标题最多16字，正文最多{ctx["word_limit"]}字。'
                 '重写论述和表达，避免破折号、“评论区”字样和导流话术（打关键词、私信领、加微信等）。'
                 '只有确有适用资料时，结尾自然说明资料价值，不编造赠品或领取渠道。'
                 f'若提供了对标逐字稿，连续{minimum}字及以上相同的片段占正文比例须不超过{threshold:.2%}，'
-                '用本IP的结构与措辞重写整段，不能仅改标点。'
+                '沿用原段落的功能和信息顺序，用自己的措辞重讲，不能仅改标点。'
             )
         if data.enhancement_version is not None and ctx['writer_snapshot'].get('is_system') and ctx['writer_snapshot']['enhancement_version']!=data.enhancement_version:
             raise HTTPException(409,'IP增强规则已变更，请刷新后重新预览')
@@ -134,7 +156,7 @@ def register(app,get_db,current,audit):
                 require_record(db,user,j)
                 return {'id':j.id,'status':j.payload['status']}
         ctx=assemble(db,user,key,data,source_kind)
-        if source_kind == 'materials' and ctx['skill'] in ORAL_SKILLS and not ctx['transcript_confirmed']:
+        if source_kind == 'materials' and not ctx.get('generic_material') and ctx['skill'] in ORAL_SKILLS and not ctx['transcript_confirmed']:
             material = db.get(Record,key)
             if data.reference.strip() or video_identity(material.payload):
                 raise HTTPException(422, '请先填写并确认对标逐字稿，再提交口播改写')

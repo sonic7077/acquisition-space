@@ -35,6 +35,7 @@ from ..db import (
     now,
     uid,
 )
+from ..pixel_media import require_manual_upload
 from ..security import can_access_owner, can_record, require_record
 from .transport import MediaRef, PeerMediaSource, RelayEventBus
 
@@ -708,6 +709,7 @@ class MediaStorageService:
         require_record(db, actor, draft, write=True)
         if draft.payload.get("approved_version") != draft.payload["version"]:
             raise HTTPException(409, "请先批准当前稿件版本")
+        require_manual_upload(db, draft)
         if file_bytes <= 0:
             raise HTTPException(422, "文件大小必须大于 0")
 
@@ -980,6 +982,7 @@ class MediaStorageService:
         existing_row = db.get(Record, asset_id)
         if existing_row and live_record(existing_row, "assets"):
             return existing_row
+        require_manual_upload(db, draft)
 
         # Record replicas per storage_pool_id
         seen_pools: set[str] = set()

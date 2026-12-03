@@ -13,6 +13,7 @@ export default function LeadDemandSelect({
   label = '关联需求',
   disabled = false,
   previous,
+  showSource = true,
 }: {
   leads: Row[];
   value: string;
@@ -20,6 +21,7 @@ export default function LeadDemandSelect({
   label?: string;
   disabled?: boolean;
   previous?: { id: string; label: string };
+  showSource?: boolean;
 }) {
   return (
     <Field label="关联客户线索中的需求（可选）">
@@ -34,7 +36,7 @@ export default function LeadDemandSelect({
           return (
             <option key={lead.id} value={lead.id}>
               {lead.intent} · {text.length > 70 ? text.slice(0, 70) + '…' : text}
-              {source ? ` · ${source}` : ''}{!lead.ip_id ? ' · 未归属IP' : ''}
+              {showSource && source && ` · ${source}`}{showSource && !lead.ip_id && ' · 未归属IP'}
             </option>
           );
         })}
