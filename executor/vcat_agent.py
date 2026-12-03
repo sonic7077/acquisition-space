@@ -81,14 +81,53 @@ ALLOWED_AGENT_TOOLS = {
     "vcat_create_update_visible_single_task",
 }
 
+AGENT_VERSION = "2.0.0"
+
 INTERNAL_MEDIA_TOOLS = {
     "internal_push_replica",
     "internal_pull_replica",
     "internal_probe_peers",
+    "internal_update_storage_config",
+    "internal_self_upgrade",
 }
 
 _SAFE_RELATIVE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
 _CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming chunk
+_FORBIDDEN_POSIX_DIRS = {"/", "/bin", "/sbin", "/usr", "/etc", "/var", "/dev", "/proc", "/sys", "/boot", "/root", "/System", "/Library", "/Applications"}
+
+
+def _probe_tcp_port(host: str, port: int, timeout: float = 0.6) -> bool:
+    sock = None
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        return True
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def validate_storage_dir_path(raw_path: str) -> Path:
+    text = (raw_path or "").strip()
+    if not text:
+        raise ValueError("保存路径不能为空")
+    if "\x00" in text or "\n" in text or "\r" in text:
+        raise ValueError("保存路径包含非法控制字符")
+    expanded = Path(text).expanduser()
+    if not expanded.is_absolute():
+        raise ValueError("保存路径必须是本机绝对路径（例如 /Users/xxx/videos 或 D:\\videos）")
+    resolved = expanded.resolve()
+    norm_str = str(resolved)
+    if norm_str in _FORBIDDEN_POSIX_DIRS:
+        raise ValueError(f"不允许使用系统根目录作为媒体保存路径: {norm_str}")
+    low = norm_str.lower().rstrip("\\/")
+    if re.fullmatch(r"[a-z]:", low) or low in ("c:\\windows", "c:\\program files", "c:\\program files (x86)"):
+        raise ValueError(f"不允许使用系统根目录作为媒体保存路径: {norm_str}")
+    return resolved
 
 
 def _b64e(data: bytes) -> str:
@@ -606,6 +645,10 @@ class VcatAgentRunner:
         self._server_client = server_http_client
         self._mcp_client = mcp_http_client
         self.last_mcp_ready = False
+        self.last_mcp_port_open: bool | None = None
+        self.last_mcp_error: str | None = None
+        self.last_mcp_tool_count: int = 0
+        self.upgrade_target_path: Path | None = None
         self.last_promoter_identity: dict[str, Any] = {"detected": False, "provider": self.provider, "active_account": None, "known_accounts": []}
         self.promoter_activated: bool = False
         self.promoter_account_id: str | None = None
@@ -962,6 +1005,26 @@ class VcatAgentRunner:
         return _parse_mcp_response(resp.headers.get("Content-Type", ""), resp.text)
 
     def probe_local_mcp(self) -> tuple[bool, dict[str, Any]]:
+        parsed = urlparse(self.mcp_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if self._mcp_client is None:
+            port_open = _probe_tcp_port(host, port, timeout=0.6)
+        else:
+            port_open = True
+        self.last_mcp_port_open = port_open
+        if not port_open:
+            self._mcp_session_id = None
+            self.last_mcp_ready = False
+            self.last_mcp_tool_count = 0
+            self.last_mcp_error = f"本地 {port} 端口未监听，MCP 未启动"
+            return False, {
+                "mcp_port": port,
+                "mcp_port_open": False,
+                "mcp_ready": False,
+                "mcp_error": self.last_mcp_error,
+                "tool_count": 0,
+            }
         try:
             self._mcp_session_id = None
             self._req_id += 1
@@ -973,7 +1036,7 @@ class VcatAgentRunner:
                     "params": {
                         "protocolVersion": "2025-03-26",
                         "capabilities": {},
-                        "clientInfo": {"name": "vcat-agent", "version": "0.1.0"},
+                        "clientInfo": {"name": "vcat-agent", "version": AGENT_VERSION},
                     },
                 }
             )
@@ -982,12 +1045,54 @@ class VcatAgentRunner:
             tl = self._mcp_post({"jsonrpc": "2.0", "id": self._req_id, "method": "tools/list", "params": {}})
             tools = (tl.get("result") or {}).get("tools") or []
             self.last_mcp_ready = True
+            self.last_mcp_error = None
+            self.last_mcp_tool_count = len(tools)
             info = (init.get("result") or {}).get("serverInfo") or {}
-            return True, {"tool_count": len(tools), "server_version": info.get("version", "3.1.0")}
-        except Exception:
+            return True, {
+                "mcp_port": port,
+                "mcp_port_open": True,
+                "mcp_ready": True,
+                "mcp_error": None,
+                "tool_count": len(tools),
+                "server_version": info.get("version", "3.1.0"),
+            }
+        except httpx.HTTPStatusError as exc:
             self._mcp_session_id = None
             self.last_mcp_ready = False
-            return False, {}
+            self.last_mcp_tool_count = 0
+            code = exc.response.status_code if exc.response is not None else 0
+            self.last_mcp_error = f"MCP 令牌校验失败 (HTTP {code})" if code in (401, 403) else f"MCP 服务返回异常 (HTTP {code})"
+            return False, {
+                "mcp_port": port,
+                "mcp_port_open": True,
+                "mcp_ready": False,
+                "mcp_error": self.last_mcp_error,
+                "tool_count": 0,
+            }
+        except httpx.TimeoutException:
+            self._mcp_session_id = None
+            self.last_mcp_ready = False
+            self.last_mcp_tool_count = 0
+            self.last_mcp_error = "MCP 服务响应超时"
+            return False, {
+                "mcp_port": port,
+                "mcp_port_open": True,
+                "mcp_ready": False,
+                "mcp_error": self.last_mcp_error,
+                "tool_count": 0,
+            }
+        except Exception as exc:
+            self._mcp_session_id = None
+            self.last_mcp_ready = False
+            self.last_mcp_tool_count = 0
+            self.last_mcp_error = f"MCP 连接异常: {str(exc)[:100]}"
+            return False, {
+                "mcp_port": port,
+                "mcp_port_open": port_open,
+                "mcp_ready": False,
+                "mcp_error": self.last_mcp_error,
+                "tool_count": 0,
+            }
 
     def heartbeat_once(self) -> dict[str, Any]:
         ready, caps = self.probe_local_mcp()
@@ -996,10 +1101,15 @@ class VcatAgentRunner:
         ack_gc = list(self._pending_gc_deleted)
         caps = {
             **caps,
+            "agent_version": AGENT_VERSION,
+            "supports_self_upgrade": True,
+            "supports_storage_config": True,
             "channel": "long_poll" if self.poll_wait > 0 else "short_poll",
             "os_platform": platform.system().lower(),
             "pid": os.getpid(),
             "agent_home": str(Path(__file__).resolve().parent),
+            "asset_dir": str(self.asset_dir),
+            "cache_dir": str(self.cache_dir),
             "media_upload_enabled": self.upload_enabled,
         }
         payload: dict[str, Any] = {
@@ -1351,6 +1461,176 @@ class VcatAgentRunner:
             pass
         return {"ok": True, "status": "SUCCEEDED", "payload": {"probed": len(results), "results": results}, "error_message": None}
 
+    def _persist_env_updates(self, updates: dict[str, str], *, only_if_missing: bool = False) -> None:
+        custom_env = getattr(self, "env_path", None)
+        env_path = Path(custom_env).expanduser().resolve() if custom_env else (self.state_dir / "vcat_agent.env")
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        existing_lines: list[str] = []
+        seen: set[str] = set()
+        if env_path.is_file():
+            for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+                stripped = raw_line.strip()
+                if stripped and not stripped.startswith("#") and "=" in stripped:
+                    k = stripped.split("=", 1)[0].strip()
+                    if k in updates:
+                        seen.add(k)
+                        if only_if_missing:
+                            existing_lines.append(raw_line)
+                        else:
+                            existing_lines.append(f"{k}={updates[k]}")
+                        continue
+                existing_lines.append(raw_line)
+        for k, v in updates.items():
+            if k not in seen:
+                existing_lines.append(f"{k}={v}")
+        env_path.write_text("\n".join(existing_lines).rstrip() + "\n", encoding="utf-8")
+        try:
+            os.chmod(env_path, 0o600)
+        except OSError:
+            pass
+        for k, v in updates.items():
+            if not only_if_missing or k not in os.environ:
+                os.environ[k] = v
+
+    def _handle_internal_update_storage_config(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_dir = str(args.get("asset_dir") or args.get("mount_root") or "").strip()
+        migrate_existing = bool(args.get("migrate_existing", True))
+        new_dir = validate_storage_dir_path(raw_dir)
+        old_dir = self.asset_dir.resolve()
+
+        # Create directory & verify real write permission before mutating state
+        try:
+            new_dir.mkdir(parents=True, exist_ok=True)
+            new_tmp = new_dir / ".upload_tmp"
+            new_tmp.mkdir(parents=True, exist_ok=True)
+            probe = new_dir / f".write_probe_{os.getpid()}_{secrets.token_hex(4)}"
+            probe.write_bytes(b"ok")
+            probe.unlink(missing_ok=True)
+        except OSError as exc:
+            raise RuntimeError(f"无法创建或写入目标保存目录 {new_dir}: {exc}") from exc
+
+        migrated = 0
+        if migrate_existing and new_dir != old_dir and old_dir.is_dir():
+            for item in list(old_dir.iterdir()):
+                if not item.is_file() or item.name.startswith("."):
+                    continue
+                if not is_safe_relative_path(item.name):
+                    continue
+                dst = (new_dir / item.name).resolve()
+                if not dst.is_relative_to(new_dir):
+                    continue
+                if dst.exists():
+                    continue
+                try:
+                    os.replace(item, dst)
+                    migrated += 1
+                except OSError:
+                    # Cross-filesystem copy with SHA-256 verification
+                    src_sha = _sha256_file_stream(item)
+                    part = new_tmp / f".mig_{item.name}_{secrets.token_hex(4)}.part"
+                    h = hashlib.sha256()
+                    with open(item, "rb") as src_fh, open(part, "wb") as dst_fh:
+                        while True:
+                            buf = src_fh.read(_CHUNK_BYTES)
+                            if not buf:
+                                break
+                            dst_fh.write(buf)
+                            h.update(buf)
+                    if h.hexdigest() != src_sha:
+                        part.unlink(missing_ok=True)
+                        raise RuntimeError(f"跨盘迁移文件校验失败: {item.name}")
+                    os.replace(part, dst)
+                    item.unlink(missing_ok=True)
+                    migrated += 1
+
+        self.asset_dir = new_dir
+        self.upload_tmp_dir = new_dir / ".upload_tmp"
+        self._sha_cache.clear()
+        self._persist_env_updates({"VCAT_ASSET_STORAGE_DIR": str(new_dir)}, only_if_missing=False)
+        return {
+            "ok": True,
+            "status": "SUCCEEDED",
+            "payload": {
+                "mount_root": str(new_dir),
+                "previous_mount_root": str(old_dir),
+                "migrated_files": migrated,
+                "disk_free_bytes": self._disk_free_bytes(),
+                "mount_healthy": True,
+            },
+            "error_message": None,
+        }
+
+    def _handle_internal_self_upgrade(self, args: dict[str, Any]) -> dict[str, Any]:
+        target_version = str(args.get("target_version") or "").strip()
+        package_path = str(args.get("package_path") or "/internal/agents/package").strip()
+        expected_sha = str(args.get("expected_sha256") or "").strip().lower()
+        should_restart = bool(args.get("restart", True))
+        if not package_path.startswith("/internal/agents/"):
+            raise ValueError("拒绝从非官方内部路径下载 Agent 升级包")
+
+        resp = self._get_server(package_path)
+        resp.raise_for_status()
+        new_code = resp.content
+        if len(new_code) < 1024:
+            raise ValueError("升级包内容异常过短，已中止升级")
+        actual_sha = hashlib.sha256(new_code).hexdigest()
+        header_sha = (resp.headers.get("X-Package-Sha256") or "").strip().lower()
+        if expected_sha and actual_sha != expected_sha:
+            raise ValueError("Agent 升级包 SHA-256 与预期不匹配，已中止升级")
+        if header_sha and actual_sha != header_sha:
+            raise ValueError("Agent 升级包 SHA-256 与响应头不匹配，已中止升级")
+
+        # Compile check before overwriting current script
+        compile(new_code.decode("utf-8"), "vcat_agent.py", "exec")
+
+        if self.upgrade_target_path is not None:
+            target_file = Path(self.upgrade_target_path).resolve()
+        else:
+            home_env = (os.environ.get("ACQ_VCAT_AGENT_HOME") or "").strip()
+            app_dir = Path(home_env).expanduser().resolve() if home_env else Path(__file__).resolve().parent
+            target_file = app_dir / "vcat_agent.py"
+
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        if target_file.is_file():
+            backup_file = target_file.with_suffix(".py.bak")
+            shutil.copy2(target_file, backup_file)
+        tmp_file = target_file.parent / f".vcat_agent_upgrade_{secrets.token_hex(4)}.tmp"
+        tmp_file.write_bytes(new_code)
+        try:
+            os.chmod(tmp_file, 0o755)
+        except OSError:
+            pass
+        os.replace(tmp_file, target_file)
+
+        # Ensure new media upload defaults exist without overwriting user-customized values or tokens
+        self._persist_env_updates(
+            {
+                "VCAT_UPLOAD_ENABLED": "1",
+                "VCAT_UPLOAD_PORT": str(self.upload_port or 18900),
+            },
+            only_if_missing=True,
+        )
+
+        if should_restart:
+            def _delayed_restart() -> None:
+                time.sleep(1.2)
+                os._exit(0)
+
+            threading.Thread(target=_delayed_restart, daemon=True, name="agent-self-restart").start()
+
+        return {
+            "ok": True,
+            "status": "SUCCEEDED",
+            "payload": {
+                "previous_version": AGENT_VERSION,
+                "upgraded_to": target_version or "latest",
+                "sha256": actual_sha,
+                "target_path": str(target_file),
+                "restarting": should_restart,
+            },
+            "error_message": None,
+        }
+
     def start_media_server(self) -> list[ThreadingHTTPServer]:
         if not self.upload_enabled:
             return []
@@ -1400,12 +1680,21 @@ class VcatAgentRunner:
                     res = self._handle_internal_push_replica(cargs)
                 elif tool_name == "internal_pull_replica":
                     res = self._handle_internal_pull_replica(cargs)
+                elif tool_name == "internal_update_storage_config":
+                    res = self._handle_internal_update_storage_config(cargs)
+                elif tool_name == "internal_self_upgrade":
+                    res = self._handle_internal_self_upgrade(cargs)
                 else:
                     res = self._handle_internal_probe_peers(cargs)
             except Exception as exc:
                 res = {"ok": False, "status": "FAILED", "payload": None, "error_message": str(exc)}
             self._save_receipt(action_id, res)
             self._post_server(f"/internal/agents/commands/{action_id}/result", res).raise_for_status()
+            if tool_name == "internal_update_storage_config" and res.get("ok"):
+                try:
+                    self.heartbeat_once()
+                except Exception:
+                    pass
             return True
 
         if tool_name not in ALLOWED_AGENT_TOOLS:
@@ -2124,10 +2413,16 @@ def _start_local_health_server(runner: VcatAgentRunner, allowed_origin: str, por
             body = json.dumps(
                 {
                     "agent_online": True,
+                    "agent_version": AGENT_VERSION,
                     "mode": runner.mode,
                     "node_id": runner.node_id,
                     "node_name": runner.node_name,
                     "mcp_ready": runner.last_mcp_ready,
+                    "mcp_online": runner.last_mcp_ready,
+                    "mcp_port_open": runner.last_mcp_port_open,
+                    "mcp_error": runner.last_mcp_error,
+                    "mcp_tool_count": runner.last_mcp_tool_count,
+                    "mount_root": str(runner.asset_dir),
                     "upload_enabled": runner.upload_enabled,
                     "upload_port": runner._actual_upload_port or runner.upload_port,
                     "upload_tls": runner.tls_enabled,

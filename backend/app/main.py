@@ -1036,7 +1036,7 @@ def create_app(data_dir=None):
 
     @app.get('/api/assets/storage-policy')
     def asset_storage_policy(user=Depends(current), db=Depends(get_db)):
-        return app.state.media_storage.get_config(db)
+        return app.state.media_storage.get_storage_policy_with_runtime(db, user)
 
     @app.post('/api/assets/upload-plan')
     def create_asset_upload_plan(data: dict, request: Request, user=Depends(current), db=Depends(get_db)):

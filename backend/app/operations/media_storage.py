@@ -57,7 +57,7 @@ DEFAULT_MEDIA_STORAGE: dict[str, Any] = {
     "min_success_replicas": 1,
     "prefer_local_replica_executor": True,
     "account_affinity": True,
-    "unreachable_upload_policy": "fallback_server_mode",  # fallback_server_mode | reject
+    "unreachable_upload_policy": "reject",  # reject | fallback_server_mode
     "route_cache_ttl_minutes": 60,
     "agent_max_file_mb": 500,
     "agent_asset_retention_days": 30,
@@ -383,22 +383,48 @@ def _effective_pool_id(node: ExecutorNode) -> str:
     return val if val else f"local:{node.id}"
 
 
-def _is_node_upload_online(node: ExecutorNode | None, relay_bus: RelayEventBus | None = None) -> bool:
-    if not node or node.status in ("revoked", "mcp_error"):
+def _is_node_agent_online(node: ExecutorNode | None, relay_bus: RelayEventBus | None = None) -> bool:
+    if not node or node.status == "revoked":
         return False
     if node.transport_mode == "direct_http":
-        return False
+        return bool(node.token_encrypted) and node.status == "online"
     if relay_bus and relay_bus.is_long_polling(node.id):
         return True
-    if node.status != "online" or not node.last_heartbeat_at:
+    if node.status == "offline" or not node.last_heartbeat_at:
         return False
     cutoff = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
     return node.last_heartbeat_at >= cutoff
 
 
+def _is_node_mcp_online(node: ExecutorNode | None, relay_bus: RelayEventBus | None = None) -> bool:
+    if not _is_node_agent_online(node, relay_bus=relay_bus):
+        return False
+    assert node is not None
+    if node.transport_mode == "direct_http":
+        return node.status == "online"
+    if node.status != "online":
+        return False
+    caps = node.capabilities_json if isinstance(node.capabilities_json, dict) else {}
+    if "mcp_ready" in caps:
+        return bool(caps.get("mcp_ready"))
+    return True
+
+
+def _is_node_upload_online(node: ExecutorNode | None, relay_bus: RelayEventBus | None = None) -> bool:
+    if not node or node.transport_mode == "direct_http":
+        return False
+    if not bool(getattr(node, "is_activated", False)):
+        return False
+    return _is_node_agent_online(node, relay_bus=relay_bus)
+
+
 def _node_upload_ready(node: ExecutorNode, *, required_bytes: int = 0, relay_bus: RelayEventBus | None = None) -> tuple[bool, str]:
-    if not _is_node_upload_online(node, relay_bus=relay_bus):
+    if node.status == "revoked" or node.transport_mode == "direct_http":
+        return False, "not_agent"
+    if not _is_node_agent_online(node, relay_bus=relay_bus):
         return False, "node_offline"
+    if not bool(getattr(node, "is_activated", False)):
+        return False, "node_not_activated"
     prof = node.network_profile_json if isinstance(node.network_profile_json, dict) else {}
     if not prof.get("upload_enabled"):
         return False, "upload_disabled"
@@ -413,6 +439,25 @@ def _node_upload_ready(node: ExecutorNode, *, required_bytes: int = 0, relay_bus
         if int(disk_free) < min_free:
             return False, "disk_full"
     return True, "ok"
+
+
+def _format_upload_block_reason(skipped_reasons: list[str]) -> str:
+    not_activated = sum(1 for r in skipped_reasons if r.endswith(":node_not_activated"))
+    upload_disabled = sum(1 for r in skipped_reasons if r.endswith(":upload_disabled") or r.endswith(":no_endpoints"))
+    offline = sum(1 for r in skipped_reasons if r.endswith(":node_offline"))
+    disk_full = sum(1 for r in skipped_reasons if r.endswith(":disk_full"))
+    parts: list[str] = []
+    if not_activated:
+        parts.append(f"{not_activated} 台在线节点尚未激活（请前往「账号与授权」点击「激活」）")
+    if upload_disabled:
+        parts.append(f"{upload_disabled} 台节点未开启媒体直传或为旧版 Agent（请升级 Agent）")
+    if disk_full:
+        parts.append(f"{disk_full} 台节点磁盘剩余空间不足")
+    if offline and not parts:
+        parts.append(f"{offline} 台节点当前离线")
+    if not parts:
+        return "当前没有可用的已激活在线 Agent 节点，已阻断上传；请先部署并激活 Agent"
+    return f"当前没有可用的在线 Agent 节点，已阻断上传：{'；'.join(parts)}"
 
 
 def _select_peer_transfer_endpoint(
@@ -530,6 +575,36 @@ class MediaStorageService:
         row = db.get(Record, "system-settings")
         raw = (row.payload or {}).get("media_storage") if row else None
         return normalize_media_storage_config(raw)
+
+    def summarize_upload_availability(self, db, actor: User | None = None) -> dict[str, Any]:
+        all_nodes = list(db.scalars(select(ExecutorNode).order_by(ExecutorNode.created_at.desc())))
+        ready_count = 0
+        skipped: list[str] = []
+        for n in all_nodes:
+            if n.transport_mode == "direct_http" or n.status == "revoked":
+                continue
+            if actor is not None and not self._can_use_node_for_upload(db, actor, n):
+                continue
+            ok, reason = _node_upload_ready(n, required_bytes=0, relay_bus=self.relay_bus)
+            if ok:
+                ready_count += 1
+            else:
+                skipped.append(f"{n.name}:{reason}")
+        return {
+            "active_upload_agent_count": ready_count,
+            "unactivated_online_count": sum(1 for r in skipped if r.endswith(":node_not_activated")),
+            "upload_disabled_online_count": sum(1 for r in skipped if r.endswith(":upload_disabled") or r.endswith(":no_endpoints")),
+            "offline_agent_count": sum(1 for r in skipped if r.endswith(":node_offline")),
+            "upload_blocked_reason": None if ready_count > 0 else _format_upload_block_reason(skipped),
+        }
+
+    def get_storage_policy_with_runtime(self, db, actor: User | None = None) -> dict[str, Any]:
+        cfg = self.get_config(db)
+        avail = self.summarize_upload_availability(db, actor=actor)
+        return {
+            **cfg,
+            **avail,
+        }
 
     def _can_use_node_for_upload(self, db, actor: User, node: ExecutorNode) -> bool:
         if node.node_scope == "server_relay":
@@ -781,7 +856,7 @@ class MediaStorageService:
                         "route_cache_ttl_minutes": cfg["route_cache_ttl_minutes"],
                     },
                 }
-            raise HTTPException(409, "当前没有可用的在线 Agent 媒体节点（且系统策略禁止降级到服务器存储）")
+            raise HTTPException(409, _format_upload_block_reason(skipped_reasons))
 
         # Sort candidates: prefer LAN tier first (when prefer_lan=True), then effective_score desc, then account_affinity
         def _cand_key(c: dict[str, Any]) -> tuple:
@@ -863,6 +938,8 @@ class MediaStorageService:
             node = db.get(ExecutorNode, node_id) if node_id else None
             if not node or not self._can_use_node_for_upload(db, actor, node):
                 raise HTTPException(403, f"无权使用或未知的执行节点回执: {node_id}")
+            if not bool(getattr(node, "is_activated", False)):
+                raise HTTPException(409, f"执行节点「{node.name}」尚未激活，拒绝提交媒体资产")
             if not node.upload_key_encrypted:
                 raise HTTPException(403, "节点尚未签发上传密钥，无法验签回执")
             upload_key = self.secrets.decrypt(node.upload_key_encrypted)
@@ -1444,6 +1521,8 @@ class MediaStorageService:
             node = db.get(ExecutorNode, acc.node_id)
             if not node or node.status == "revoked":
                 continue
+            if not bool(getattr(node, "is_activated", False)):
+                continue
             if actor is not None and node.node_scope == "client_local" and actor.role != "admin" and node.owner_user_id != actor.id:
                 continue
             if acc.promoter_account_id:
@@ -1456,10 +1535,7 @@ class MediaStorageService:
                         node.active_promoter_sub_id or "",
                     ):
                         continue
-            online = (
-                (node.transport_mode == "direct_http" and bool(node.token_encrypted) and node.status == "online")
-                or _is_node_upload_online(node, relay_bus=self.relay_bus)
-            )
+            online = _is_node_mcp_online(node, relay_bus=self.relay_bus)
             if not online:
                 continue
             pool_id = _effective_pool_id(node)
@@ -1857,7 +1933,7 @@ class MediaStorageService:
                 src_pair = (n, rep)
                 break
         if not src_pair:
-            raise HTTPException(409, "持有副本的源节点均离线，暂无法补齐热备")
+            raise HTTPException(409, "持有副本的源 Agent 节点均离线或未激活，已阻断热备补齐操作")
         src_node, src_rep = src_pair
         # Clear previous unreachable_peer records to allow fresh retry
         for old_job in db.scalars(
@@ -1881,6 +1957,10 @@ class MediaStorageService:
             account_affinity=bool(cfg["account_affinity"]),
         )
         self._refresh_asset_replication_summary(db, asset.id)
+        if created == 0 and len(ready_reps) < desired:
+            if unreach > 0:
+                raise HTTPException(409, "目标热备 Agent 与源节点跨 NAT 互不可直连（已禁止经中心服务器中转视频），无法完成热备补齐")
+            raise HTTPException(409, "当前没有其他已激活且开启媒体直传的在线 Agent 节点，已阻断热备补齐操作；请先激活或上线备用 Agent")
         return {"queued": created, "unreachable": unreach, "desired_replicas": desired, "ready_replicas": len(ready_reps)}
 
     def record_replica_report(

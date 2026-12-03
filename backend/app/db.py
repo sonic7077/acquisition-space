@@ -92,6 +92,7 @@ class ExecutorNode(Base):
     network_profile_json: Mapped[dict] = mapped_column(JSON, default=dict)
     egress_ip: Mapped[str | None] = mapped_column(String, nullable=True)
     lan_zone: Mapped[str | None] = mapped_column(String, nullable=True)
+    is_activated: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[str] = mapped_column(String, default=now)
     updated_at: Mapped[str] = mapped_column(String, default=now, onupdate=now)
 
@@ -406,6 +407,7 @@ def database(path):
         dbapi.execute('PRAGMA busy_timeout=30000')
     Base.metadata.create_all(engine)
     with engine.begin() as conn:
+        added_cols: set[tuple[str, str]] = set()
         for table, column, col_type in (
             ('executor_nodes', 'revoked_at', 'TEXT'),
             ('executor_nodes', 'provider', "TEXT DEFAULT 'vcat'"),
@@ -421,6 +423,7 @@ def database(path):
             ('executor_nodes', 'network_profile_json', "JSON DEFAULT '{}'"),
             ('executor_nodes', 'egress_ip', 'TEXT'),
             ('executor_nodes', 'lan_zone', 'TEXT'),
+            ('executor_nodes', 'is_activated', 'BOOLEAN DEFAULT 0'),
             ('promoter_accounts', 'deactivated_at', 'TEXT'),
             ('platform_accounts', 'removed_at', 'TEXT'),
             ('platform_accounts', 'owner_user_id', 'TEXT'),
@@ -454,6 +457,7 @@ def database(path):
             cols = {row[1] for row in conn.exec_driver_sql(f'PRAGMA table_info({table})').fetchall()}
             if column not in cols:
                 conn.exec_driver_sql(f'ALTER TABLE {table} ADD COLUMN {column} {col_type}')
+                added_cols.add((table, column))
         conn.exec_driver_sql("""
             UPDATE platform_accounts
             SET owner_user_id = COALESCE(
@@ -469,6 +473,13 @@ def database(path):
             SET storage_pool_id = 'local:' || id
             WHERE storage_pool_id IS NULL OR storage_pool_id = ''
         """)
+        if ('executor_nodes', 'is_activated') in added_cols:
+            conn.exec_driver_sql("""
+                UPDATE executor_nodes
+                SET is_activated = 1
+                WHERE id = 'server-direct-default'
+                   OR id IN (SELECT DISTINCT node_id FROM promoter_accounts WHERE status = 'active' AND node_id IS NOT NULL)
+            """)
     return engine, sessionmaker(engine, expire_on_commit=False)
 
 

@@ -110,9 +110,11 @@ const CONFIG: Record<
     ],
   },
 };
-export default function SettingsPage(c: Ctx) {
+export default function SettingsPage(c: Ctx & { initialTab?: string }) {
   const [settings, setSettings] = useState<Row | null>(null),
-    [tab, setTab] = useState("model"),
+    [tab, setTab] = useState(
+      c.initialTab && CONFIG[c.initialTab] ? c.initialTab : "model",
+    ),
     [busy, setBusy] = useState(false),
     [schema,setSchema] = useState<Row|null>(null),
     [syncPreview,setSyncPreview] = useState<Row|null>(null),
@@ -122,6 +124,11 @@ export default function SettingsPage(c: Ctx) {
     [nodeLabel,setNodeLabel] = useState(""),
     [deployConfig,setDeployConfig] = useState<Row|null>(null),
     [customUrls,setCustomUrls] = useState<Record<string,string>>({});
+  useEffect(() => {
+    if (c.initialTab && CONFIG[c.initialTab]) {
+      setTab(c.initialTab);
+    }
+  }, [c.initialTab]);
   const loadNodes = () => api("/ops/nodes").then(setNodesInfo).catch(() => {});
   const loadDeployConfig = () =>
     api<Row>("/ops/agent/deploy-config")

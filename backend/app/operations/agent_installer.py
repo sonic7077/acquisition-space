@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -50,6 +51,124 @@ SUPPORTED_AGENT_OS: dict[str, dict[str, str]] = {
 }
 
 DEFAULT_PROTOCOL_SCHEME = "acq-vcat-agent"
+CURRENT_AGENT_VERSION = "2.0.0"
+
+
+def parse_agent_version(ver: str | None) -> tuple[int, ...]:
+    raw = (ver or "").strip().lstrip("vV")
+    if not raw:
+        return (0, 0, 0)
+    parts: list[int] = []
+    for seg in raw.split(".")[:3]:
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def is_agent_version_outdated(ver: str | None) -> bool:
+    return parse_agent_version(ver) < parse_agent_version(CURRENT_AGENT_VERSION)
+
+
+def read_current_agent_script() -> tuple[bytes, str]:
+    raw = _read_executor_asset("vcat_agent.py")
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def render_upgrade_script(
+    *,
+    os_key: str,
+    download_url: str,
+    server_url: str,
+) -> tuple[str, str, str]:
+    """Generate an in-place upgrade script for legacy Agents (preserves node_credentials.json & VCAT_MCP_TOKEN)."""
+    if os_key not in SUPPORTED_AGENT_OS:
+        raise ValueError(f"不支持的操作系统类型: {os_key}")
+    clean_server = server_url.rstrip("/")
+
+    if os_key == "windows_x64":
+        q_url = download_url.replace("'", "''")
+        script = f"""$ErrorActionPreference = "Stop"
+$BaseDir = if ($env:VCAT_STATE_DIR) {{ $env:VCAT_STATE_DIR }} else {{ Join-Path $env:USERPROFILE ".acquisition-vcat-agent" }}
+$AppDir = if ($env:ACQ_VCAT_AGENT_HOME) {{ $env:ACQ_VCAT_AGENT_HOME }} else {{ Join-Path $BaseDir "app" }}
+$EnvFile = Join-Path $BaseDir "vcat_agent.env"
+$TmpPkg = Join-Path $BaseDir "agent-upgrade.zip"
+
+Write-Host "[1/3] 正在下载新版 Agent ({CURRENT_AGENT_VERSION})..."
+Invoke-WebRequest -Uri '{q_url}' -OutFile $TmpPkg
+if (Test-Path (Join-Path $AppDir "vcat_agent.py")) {{
+  Copy-Item -Force (Join-Path $AppDir "vcat_agent.py") (Join-Path $AppDir "vcat_agent.py.bak")
+}}
+Expand-Archive -Path $TmpPkg -DestinationPath $AppDir -Force
+Remove-Item -Force $TmpPkg -ErrorAction SilentlyContinue
+
+Write-Host "[2/3] 保留既有凭据与令牌，补齐直传配置..."
+if (Test-Path $EnvFile) {{
+  $content = Get-Content $EnvFile -Raw
+  if ($content -notmatch "(?m)^VCAT_UPLOAD_ENABLED=") {{ Add-Content -Path $EnvFile -Value "VCAT_UPLOAD_ENABLED=1" }}
+  if ($content -notmatch "(?m)^VCAT_UPLOAD_PORT=") {{ Add-Content -Path $EnvFile -Value "VCAT_UPLOAD_PORT=18900" }}
+}}
+
+Write-Host "[3/3] 重启 Agent 守护任务..."
+Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%vcat_agent.py%'" | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
+Start-ScheduledTask -TaskName "AcquisitionVcatAgent" -ErrorAction SilentlyContinue
+Write-Host "Agent 已完成原地升级 ({CURRENT_AGENT_VERSION})，保留原配对凭据与令牌。"
+"""
+        one_line = (
+            "powershell -NoProfile -ExecutionPolicy Bypass -Command "
+            "\"$d=Join-Path $env:USERPROFILE '.acquisition-vcat-agent'; $a=Join-Path $d 'app'; "
+            f"Invoke-WebRequest -Uri '{q_url}' -OutFile (Join-Path $d 'upgrade.zip'); "
+            "Expand-Archive -Force (Join-Path $d 'upgrade.zip') $a; Remove-Item -Force (Join-Path $d 'upgrade.zip'); "
+            "$e=Join-Path $d 'vcat_agent.env'; if(Test-Path $e){ $c=Get-Content $e -Raw; if($c -notmatch 'VCAT_UPLOAD_ENABLED='){Add-Content $e 'VCAT_UPLOAD_ENABLED=1'}; if($c -notmatch 'VCAT_UPLOAD_PORT='){Add-Content $e 'VCAT_UPLOAD_PORT=18900'} }; "
+            "Get-CimInstance Win32_Process -Filter \\\"CommandLine LIKE '%vcat_agent.py%'\\\" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; "
+            "Start-ScheduledTask -TaskName 'AcquisitionVcatAgent' -ErrorAction SilentlyContinue\""
+        )
+        return f"upgrade-vcat-agent-{os_key}.ps1", script, one_line
+
+    q_url = shlex.quote(download_url)
+    is_macos = os_key in ("macos_arm64", "macos_x64")
+    restart_cmd = (
+        'launchctl kickstart -k "gui/$(id -u)/com.acquisition.vcat-agent" >/dev/null 2>&1 || pkill -f "vcat_agent.py" || true'
+        if is_macos
+        else 'systemctl --user restart acquisition-vcat-agent.service >/dev/null 2>&1 || pkill -f "vcat_agent.py" || true'
+    )
+    script = f"""#!/usr/bin/env bash
+set -euo pipefail
+BASE_DIR="${{VCAT_STATE_DIR:-$HOME/.acquisition-vcat-agent}}"
+APP_DIR="${{ACQ_VCAT_AGENT_HOME:-$BASE_DIR/app}}"
+ENV_FILE="$BASE_DIR/vcat_agent.env"
+TMP_PKG="$BASE_DIR/agent-upgrade.tar.gz"
+mkdir -p "$BASE_DIR" "$APP_DIR"
+
+echo "[1/3] 正在下载新版 Agent ({CURRENT_AGENT_VERSION})..."
+curl -fsSL {q_url} -o "$TMP_PKG"
+[ -f "$APP_DIR/vcat_agent.py" ] && cp -f "$APP_DIR/vcat_agent.py" "$APP_DIR/vcat_agent.py.bak"
+tar -xzf "$TMP_PKG" -C "$APP_DIR"
+rm -f "$TMP_PKG"
+chmod +x "$APP_DIR/vcat_agent.py"
+
+echo "[2/3] 保留既有凭据与令牌，补齐直传配置..."
+if [ -f "$ENV_FILE" ]; then
+  grep -qE '^VCAT_UPLOAD_ENABLED=' "$ENV_FILE" || echo "VCAT_UPLOAD_ENABLED=1" >> "$ENV_FILE"
+  grep -qE '^VCAT_UPLOAD_PORT=' "$ENV_FILE" || echo "VCAT_UPLOAD_PORT=18900" >> "$ENV_FILE"
+fi
+
+echo "[3/3] 平滑重启 Agent 守护进程..."
+{restart_cmd}
+echo "Agent 已原地升级至 {CURRENT_AGENT_VERSION}（无需重新配对，请约 3-5 秒后查看节点状态）。"
+"""
+    one_line = (
+        f"BASE=\"${{VCAT_STATE_DIR:-$HOME/.acquisition-vcat-agent}}\" && "
+        f"curl -fsSL {q_url} -o \"$BASE/upgrade.tar.gz\" && "
+        f"[ -f \"$BASE/app/vcat_agent.py\" ] && cp -f \"$BASE/app/vcat_agent.py\" \"$BASE/app/vcat_agent.py.bak\" || true; "
+        f"tar -xzf \"$BASE/upgrade.tar.gz\" -C \"$BASE/app\" && rm -f \"$BASE/upgrade.tar.gz\" && "
+        f"chmod +x \"$BASE/app/vcat_agent.py\" && "
+        f"(grep -qE '^VCAT_UPLOAD_ENABLED=' \"$BASE/vcat_agent.env\" || echo 'VCAT_UPLOAD_ENABLED=1' >> \"$BASE/vcat_agent.env\") && "
+        f"(grep -qE '^VCAT_UPLOAD_PORT=' \"$BASE/vcat_agent.env\" || echo 'VCAT_UPLOAD_PORT=18900' >> \"$BASE/vcat_agent.env\") && "
+        f"({restart_cmd})"
+    )
+    return f"upgrade-vcat-agent-{os_key}.sh", script, one_line
 
 
 def default_agent_download_urls(base_url: str) -> dict[str, str]:

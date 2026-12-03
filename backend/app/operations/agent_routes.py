@@ -8,11 +8,12 @@ import time
 from typing import Any
 
 from fastapi import Depends, Header, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from ..db import AgentCommand, AgentPairCode, ExecutorNode, Record, now, uid
+from .agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
 from .media_storage import MediaStorageService, ensure_node_upload_key, extract_client_ip
 from .promoter_probe import apply_promoter_identity_to_node
 from .transport import RelayEventBus, sanitize_summary
@@ -227,10 +228,13 @@ def register_agent_routes(app):
                     row.name = clean_name
             row.vcat_version = data.vcat_version
             row.last_heartbeat_at = now()
+            merged_caps = dict(row.capabilities_json or {})
             if data.capabilities:
-                merged_caps = dict(row.capabilities_json or {})
                 merged_caps.update(data.capabilities)
-                row.capabilities_json = merged_caps
+            merged_caps["mcp_ready"] = bool(data.mcp_ready)
+            if data.mcp_ready:
+                merged_caps["mcp_error"] = None
+            row.capabilities_json = merged_caps
             upload_key = ensure_node_upload_key(app.state.secrets, row)
             should_probe = _apply_media_profile(row, data, egress_ip)
             if data.gc_deleted_replicas:
@@ -270,9 +274,9 @@ def register_agent_routes(app):
                 db.commit()
                 raise HTTPException(401, "执行节点凭据无效或已吊销")
             row.last_heartbeat_at = now()
-            if row.status == "offline":
-                row.status = "online"
             caps = dict(row.capabilities_json or {})
+            if row.status == "offline" and caps.get("mcp_ready", True):
+                row.status = "online"
             caps["channel"] = "long_poll"
             row.capabilities_json = caps
             row.updated_at = now()
@@ -289,6 +293,19 @@ def register_agent_routes(app):
                 if remaining <= 0:
                     return {"command": None}
                 relay_bus.wait_for_command(node.id, ver, min(remaining, 15.0))
+
+    @app.get("/internal/agents/package")
+    def download_agent_upgrade_script(node: ExecutorNode = Depends(agent_auth)):
+        raw, digest = read_current_agent_script()
+        return Response(
+            content=raw,
+            media_type="text/x-python; charset=utf-8",
+            headers={
+                "X-Agent-Version": CURRENT_AGENT_VERSION,
+                "X-Package-Sha256": digest,
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.get("/internal/agents/assets/{asset_id}")
     def download_asset(asset_id: str, action_id: str, node: ExecutorNode = Depends(agent_auth)):

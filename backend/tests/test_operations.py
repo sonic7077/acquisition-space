@@ -68,13 +68,18 @@ def start_mock_mcp_server(token: str = "mock-mcp-token-secret") -> tuple[Threadi
             return
 
         def do_POST(self):
-            if self.headers.get("Authorization") != f"Bearer {token}":
-                self.send_response(401)
-                self.end_headers()
-                self.wfile.write(b'{"error":"unauthorized"}')
-                return
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            if self.headers.get("Authorization") != f"Bearer {token}":
+                err_bytes = b'{"error":"unauthorized"}'
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err_bytes)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(err_bytes)
+                return
+            body = json.loads(raw_body.decode("utf-8"))
             method = body.get("method")
             req_id = body.get("id")
             if method == "notifications/initialized":
@@ -570,6 +575,7 @@ def test_client_local_agent_relay_sha256_and_isolation(tmp_path):
         reg = runner.register(pair["pair_code"], "队员甲Mac")
         node_id = reg["node_id"]
         runner.heartbeat_once()
+        assert member.post(f"/api/ops/nodes/{node_id}/activate", json={}).status_code == 200
 
         stop_evt = threading.Event()
 
@@ -617,15 +623,34 @@ def test_client_local_agent_relay_sha256_and_isolation(tmp_path):
             stop_evt.set()
             t.join(timeout=2)
 
-        # Offline client_local node queues WAITING_CLIENT_ONLINE instead of failing
+        # Offline client_local node: interactive dispatch is BLOCKED with 409, while background execute_attempt falls back to WAITING_CLIENT_ONLINE
         with app.state.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             n = db.get(ExecutorNode, node_id)
             n.status = "offline"
             n.last_heartbeat_at = "2020-01-01T00:00:00+00:00"
             db.commit()
-        off_res = member.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={"account_id": dy_acc["id"], "mode": "publish"}).json()
-        assert off_res["state"] == "WAITING_CLIENT_ONLINE"
+        off_resp = member.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={"account_id": dy_acc["id"], "mode": "publish"})
+        assert off_resp.status_code == 409
+        assert "离线" in off_resp.json()["detail"]
+
+        # Background worker execution (actor=None) still gracefully suspends to WAITING_CLIENT_ONLINE
+        with app.state.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            n = db.get(ExecutorNode, node_id)
+            n.status = "online"
+            n.last_heartbeat_at = "2099-01-01T00:00:00+00:00"
+            db.commit()
+        queued = member.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={"account_id": dy_acc["id"], "mode": "publish", "schedule_owner": "server"})
+        if queued.status_code == 200 and queued.json()["state"] == "QUEUED":
+            with app.state.Session() as db:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                n = db.get(ExecutorNode, node_id)
+                n.status = "offline"
+                n.last_heartbeat_at = "2020-01-01T00:00:00+00:00"
+                db.commit()
+            bg_res = app.state.ops_service.execute_attempt(queued.json()["id"], actor=None)
+            assert bg_res["state"] == "WAITING_CLIENT_ONLINE"
     finally:
         mcp_srv.shutdown()
 

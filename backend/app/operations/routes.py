@@ -27,6 +27,34 @@ class UpdateNodeInput(BaseModel):
     name: str = Field(min_length=1, max_length=80)
 
 
+class ActivateNodeInput(BaseModel):
+    remark: str = Field(default="", max_length=120)
+    masked_mobile: str | None = Field(default=None, max_length=32)
+    owner_scope: str | None = None
+    manual_name: str = Field(default="", max_length=120)
+
+
+class UpdateStorageConfigInput(BaseModel):
+    asset_dir: str = Field(min_length=1, max_length=500)
+    migrate_existing: bool = True
+
+
+class UpgradeNodeInput(BaseModel):
+    server_url: str | None = Field(default=None, max_length=500)
+    os_key: str | None = Field(default=None, max_length=32)
+    restart: bool = True
+
+
+class ImportNodeAccountsInput(BaseModel):
+    remark: str = Field(default="", max_length=120)
+    masked_mobile: str | None = Field(default=None, max_length=32)
+    owner_scope: str | None = None
+    manual_name: str = Field(default="", max_length=120)
+    import_posts: bool = True
+    import_verify: bool = True
+    import_stats: bool = True
+
+
 class SwitchExecutorInput(BaseModel):
     mode: str | None = None
     default_node_id: str | None = None
@@ -212,6 +240,59 @@ def register_operations(app, authenticated_user):
     @app.post("/api/ops/nodes/{node_id}/probe")
     def probe_node(node_id: str, actor=Depends(actor_dep)):
         return service.probe_node(actor, node_id)
+
+    @app.post("/api/ops/nodes/{node_id}/activate")
+    def activate_node(node_id: str, data: ActivateNodeInput | None = None, actor=Depends(actor_dep)):
+        body = data or ActivateNodeInput()
+        return service.activate_node(
+            actor,
+            node_id,
+            remark=body.remark,
+            masked_mobile=body.masked_mobile,
+            owner_scope=body.owner_scope,
+            manual_name=body.manual_name,
+        )
+
+    @app.post("/api/ops/nodes/{node_id}/deactivate")
+    def deactivate_node(node_id: str, actor=Depends(actor_dep)):
+        return service.deactivate_node(actor, node_id)
+
+    @app.post("/api/ops/nodes/{node_id}/storage-config")
+    def update_node_storage_config(node_id: str, data: UpdateStorageConfigInput, actor=Depends(actor_dep)):
+        return service.update_node_storage_config(
+            actor,
+            node_id,
+            asset_dir=data.asset_dir,
+            migrate_existing=data.migrate_existing,
+        )
+
+    @app.post("/api/ops/nodes/{node_id}/upgrade")
+    def upgrade_node_agent(node_id: str, request: Request, data: UpgradeNodeInput | None = None, actor=Depends(actor_dep)):
+        body = data or UpgradeNodeInput()
+        base_url = (body.server_url or str(request.base_url)).rstrip("/")
+        return service.upgrade_node_agent(
+            actor,
+            node_id,
+            server_url=base_url,
+            os_key=body.os_key,
+            restart=body.restart,
+        )
+
+    @app.post("/api/ops/nodes/{node_id}/import-jobs")
+    def start_node_import_job(node_id: str, data: ImportNodeAccountsInput | None = None, actor=Depends(actor_dep)):
+        body = data or ImportNodeAccountsInput()
+        return service.start_activate_promoter_job(
+            actor,
+            node_id=node_id,
+            remark=body.remark,
+            masked_mobile=body.masked_mobile,
+            owner_scope=body.owner_scope,
+            manual_name=body.manual_name,
+            import_posts=body.import_posts,
+            import_verify=body.import_verify,
+            import_stats=body.import_stats,
+            require_activated=True,
+        )
 
     @app.post("/api/ops/nodes/{node_id}/revoke")
     def revoke_node(node_id: str, actor=Depends(actor_dep)):

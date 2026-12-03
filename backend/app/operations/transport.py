@@ -81,6 +81,8 @@ ALLOWED_TOOLS = {
     "internal_push_replica",
     "internal_pull_replica",
     "internal_probe_peers",
+    "internal_update_storage_config",
+    "internal_self_upgrade",
 }
 
 SENSITIVE_KEY_RE = re.compile(r"(token|cookie|secret|password|auth|sharecode|encrypted_url|ticket|upload_key)", re.I)
@@ -570,12 +572,17 @@ class AgentRelayMcpTransport:
         self.wait_timeout_sec = wait_timeout_sec
         self.relay_bus = relay_bus
 
-    def _is_node_online(self, db, node: ExecutorNode | None) -> bool:
-        if not node or node.status == "revoked" or node.status == "mcp_error":
+    def _is_node_online(self, db, node: ExecutorNode | None, *, require_mcp: bool = True) -> bool:
+        if not node or node.status == "revoked":
+            return False
+        if require_mcp and node.status == "mcp_error":
+            return False
+        caps = node.capabilities_json if isinstance(node.capabilities_json, dict) else {}
+        if require_mcp and "mcp_ready" in caps and not bool(caps.get("mcp_ready")):
             return False
         if self.relay_bus and self.relay_bus.is_long_polling(node.id):
             return True
-        if node.status != "online" or not node.last_heartbeat_at:
+        if node.status not in ("online", "mcp_error") or not node.last_heartbeat_at:
             return False
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
         return node.last_heartbeat_at >= cutoff
@@ -584,16 +591,22 @@ class AgentRelayMcpTransport:
         if cmd.tool_name not in ALLOWED_TOOLS:
             return VcatActionResult(cmd.action_id, False, "FAILED", error_message=f"不允许调用未授权工具: {cmd.tool_name}")
 
+        require_mcp = not cmd.tool_name.startswith("internal_")
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             node = db.get(ExecutorNode, self.node_id)
-            if not self._is_node_online(db, node):
+            if not self._is_node_online(db, node, require_mcp=require_mcp):
                 db.commit()
+                err_msg = (
+                    "执行节点不在线或 MCP 服务未开启，请先确认 Agent 与 MCP 均在线"
+                    if require_mcp
+                    else "Agent 节点当前离线，请确认 Agent 进程正在运行"
+                )
                 return VcatActionResult(
                     action_id=cmd.action_id,
                     ok=False,
                     status="NODE_OFFLINE",
-                    error_message="执行节点不在线或渠道推广器未就绪，请先确认节点在线",
+                    error_message=err_msg,
                 )
             existing = db.scalar(select(AgentCommand).where(AgentCommand.action_id == cmd.action_id))
             if not existing:
@@ -661,6 +674,9 @@ class TransportRouter:
             return False
         if node.transport_mode == "direct_http":
             return bool(node.token_encrypted) and node.status == "online"
+        caps = node.capabilities_json if isinstance(node.capabilities_json, dict) else {}
+        if "mcp_ready" in caps and not bool(caps.get("mcp_ready")):
+            return False
         bus: RelayEventBus | None = getattr(self.app.state, "relay_bus", None)
         if bus and bus.is_long_polling(node.id):
             return True
@@ -686,6 +702,7 @@ class TransportRouter:
                 mcp_url=mcp_url,
                 token_encrypted=tok_enc,
                 status="online" if tok_enc else "offline",
+                is_activated=True,
             )
             db.add(node)
             db.flush()

@@ -118,6 +118,7 @@ export default function App() {
     [preferredWriter, setPreferredWriter] = useState<WriterPreference | null>(null),
     [selectedDraftId, setSelectedDraftId] = useState<string>(),
     [selectedScheduleId, setSelectedScheduleId] = useState<string>(),
+    [selectedSettingsTab, setSelectedSettingsTab] = useState<string>(),
     [version, setVersion] = useState(0),
     [error, setError] = useState(""),
     [toast, setToast] = useState(""),
@@ -217,6 +218,7 @@ export default function App() {
   const go = (next: string, selectedId?: string) => {
     setSelectedDraftId(next === "drafts" || next === "assets" ? selectedId : undefined);
     setSelectedScheduleId(next === "ops-tasks" ? selectedId : undefined);
+    setSelectedSettingsTab(next === "settings" ? selectedId : undefined);
     if ((next === "drafts" || next === "assets" || next === "ops-tasks") && selectedId) setIp("");
     location.hash = next;
     setPage(next);
@@ -354,7 +356,7 @@ export default function App() {
                                 go("ops-accounts");
                               }}
                             >
-                              去激活并导入
+                              去节点管理激活
                             </button>
                           </div>
                         </div>
@@ -408,7 +410,12 @@ export default function App() {
                                 </div>
                               </div>
                               <div className="exec-popover-node-actions">
-                                <Badge value={n.status} />
+                                <span className={`badge ${n.agent_online ? "good" : "bad"}`}>
+                                  {n.agent_online ? "Agent在线" : "Agent离线"}
+                                </span>
+                                <span className={`badge ${n.mcp_online ? "good" : n.agent_online ? "warn" : "bad"}`}>
+                                  {n.mcp_online ? "MCP在线" : "MCP离线"}
+                                </span>
                                 {me.role === "admin" && n.status !== "revoked" && !n.is_default && (
                                   <button
                                     type="button"
@@ -460,7 +467,7 @@ export default function App() {
                             className="text-button"
                             onClick={() => {
                               setExecOpen(false);
-                              go("settings");
+                              go("settings", "executor");
                             }}
                           >
                             执行器设置
@@ -573,7 +580,7 @@ export default function App() {
               go("materials");
             }} />
           ) : page === "settings" ? (
-            <SettingsPage {...ctx} />
+            <SettingsPage {...ctx} initialTab={selectedSettingsTab} />
           ) : page === "users" ? (
             <UsersPage {...ctx} />
           ) : page === "drafts" ? (

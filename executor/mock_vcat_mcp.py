@@ -194,10 +194,85 @@ class MockVcatState:
                     data = {"total": 0, "list": []}
                 elif name == "vcat_create_login_link":
                     lid = 50000 + len(self.login_links) + 1
-                    self.login_links.append({"id": lid, "url": f"https://sim.login.local/{lid}", "createTime": now_str})
+                    plat = str(args.get("platform") or "抖音")
+                    code = "Douyin" if plat == "抖音" else ("XiaoHongShu" if plat == "小红书" else "Channels")
+                    entry = {
+                        "id": lid,
+                        "platform": code,
+                        "platformName": plat,
+                        "url": f"https://mp.c1ink.cn/xvcat/eternal-login/mockcode{lid}",
+                        "createTime": now_str,
+                    }
+                    if code == "Channels":
+                        entry["loginType"] = "带货助手" if args.get("subType") == 2 else "视频号助手"
+                    self.login_links.append(entry)
                     data = {"success": True, "id": lid}
                 elif name == "vcat_list_login_links":
                     data = {"total": len(self.login_links), "list": list(self.login_links)}
+                elif name == "vcat_delete_login_link":
+                    lid = args.get("id")
+                    self.login_links = [x for x in self.login_links if x.get("id") != lid]
+                    data = {"success": True}
+                elif name == "vcat_get_verify_links":
+                    uid_val = (args.get("uids") or [""])[0]
+                    data = {
+                        "total": 1,
+                        "list": [{"uid": uid_val, "success": True, "url": f"https://mp.c1ink.cn/xvcat/verify-helper/mockverify-{uid_val}"}],
+                    }
+                elif name == "vcat_verify_account":
+                    data = {"uid": args.get("uid"), "verified": True, "abnormalPostCount": 0, "faceStatus": {"status": "success", "text": "无验证"}}
+                elif name == "vcat_remove_account":
+                    uid_val = str(args.get("uid") or "")
+                    self.accounts = [a for a in self.accounts if str(a.get("uid") or "") != uid_val]
+                    data = {"success": True}
+                elif name == "vcat_get_account_stats":
+                    data = {"total": {"fans": 120, "like": 420}, "daily": [{"date": "2026-12-03", "fansTotal": 120, "view": -1, "like": 4}]}
+                elif name == "vcat_start_post_sync":
+                    data = {"started": True}
+                elif name == "vcat_get_post_sync":
+                    data = {"looping": 0}
+                elif name == "vcat_list_posts":
+                    data = {
+                        "total": 1,
+                        "list": [
+                            {
+                                "postId": "xhs_post_1",
+                                "platform": "XiaoHongShu",
+                                "title": "小红书实测作品",
+                                "url": "https://www.xiaohongshu.com/explore/123",
+                                "view": 99,
+                                "like": 5,
+                                "comment": 1,
+                                "favorite": 2,
+                                "fansAdd": -1,
+                                "viewTime": -1,
+                                "fullView": -1,
+                                "postTime": now_str,
+                            }
+                        ],
+                    }
+                elif name == "vcat_get_post_daily":
+                    data = {"list": [{"date": "2026-11-26", "view": 99, "like": 5, "comment": -1}]}
+                elif name == "vcat_get_post_trend":
+                    data = {"daily": [{"date": "2026-11-26", "view": 99, "like": -1}]}
+                elif name == "vcat_list_comments":
+                    data = {"total": 1, "list": [{"commentId": "cmt_1", "uid": "dy_sim_001", "content": "怎么联系购买", "nickname": "潜在客户", "replied": False, "createTime": "2026-11-26 11:00:00"}]}
+                elif name == "vcat_get_comment_summary":
+                    data = {"todayNew": 2, "unreplied": 1}
+                elif name == "vcat_list_message_sessions":
+                    data = {"total": 1, "list": [{"sessionId": "sess_1", "uid": "dy_sim_001", "peerNickname": "意向客户甲", "lastMessage": "多少钱", "unreadCount": 1, "lastTime": "2026-11-26 11:05:00"}]}
+                elif name == "vcat_get_session_messages":
+                    data = {"list": [{"id": "m_1", "senderName": "意向客户甲", "text": "这个服务怎么收费？"}]}
+                elif name == "vcat_draft_reply":
+                    data = {"draft": "感谢关注，已私信发送方案简介"}
+                elif name == "vcat_list_monitor_tasks":
+                    data = {"total": 1, "list": [{"id": 7, "name": "流量预警", "type": "flow", "enabled": True, "lastRunTime": "2026-11-26 10:00:00"}]}
+                elif name == "vcat_run_monitor_task":
+                    data = {"ok": True, "monitorId": args.get("id")}
+                elif name == "vcat_get_flow_report":
+                    data = {"list": [{"postId": "xhs_post_1", "platform": "XiaoHongShu", "title": "小红书实测作品", "view": 320, "delta": -1}]}
+                elif name == "vcat_list_punish_feeds":
+                    data = {"total": 1, "list": [{"exportId": "exp_99", "uid": "ch_sim_001", "nickname": "测试视频号", "title": "测试异常作品", "reason": "限流提醒"}]}
                 else:
                     data = {"success": True, "tool": name}
                 audit_entry["ok"] = True

@@ -43,14 +43,19 @@ from ..permissions import has_feature
 from ..security import active_ip, approver, can_access_owner, can_ip, can_record, require_ip, require_record
 from ..writing import draft_checks, video_publish_copy
 from .agent_installer import (
+    CURRENT_AGENT_VERSION,
     DEFAULT_PROTOCOL_SCHEME,
     SUPPORTED_AGENT_OS,
     default_agent_download_urls,
+    is_agent_version_outdated,
+    read_current_agent_script,
     render_install_script,
+    render_upgrade_script,
     resolve_agent_download_urls,
     try_start_local_agent,
     validate_download_urls,
 )
+from .media_storage import _is_node_agent_online, _is_node_mcp_online
 from .promoter_probe import (
     apply_promoter_identity_to_node,
     build_promoter_display_label,
@@ -335,6 +340,55 @@ def _promoter_dict(
     }
 
 
+_FORBIDDEN_STORAGE_ROOTS = {
+    "/",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/etc",
+    "/var",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/boot",
+    "/root",
+    "/System",
+    "/Library",
+    "/Applications",
+}
+
+
+def _validate_absolute_storage_path(raw_path: str) -> str:
+    text = (raw_path or "").strip()
+    if not text:
+        raise HTTPException(422, "保存路径不能为空")
+    if len(text) > 500 or "\x00" in text or "\n" in text or "\r" in text:
+        raise HTTPException(422, "保存路径格式非法或超过长度限制")
+    is_posix_abs = text.startswith("/")
+    is_win_abs = bool(re.match(r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)", text))
+    if not is_posix_abs and not is_win_abs:
+        raise HTTPException(422, "保存路径必须是本机绝对路径（例如 /Users/xxx/videos 或 D:\\videos）")
+    if ".." in text.replace("\\", "/").split("/"):
+        raise HTTPException(422, "保存路径不允许包含上级目录跳转 (..)")
+    norm_posix = text.rstrip("/") or "/"
+    if is_posix_abs and norm_posix in _FORBIDDEN_STORAGE_ROOTS:
+        raise HTTPException(422, f"不允许使用系统根目录作为文件保存路径: {norm_posix}")
+    low = text.lower().rstrip("\\/")
+    if is_win_abs and (re.fullmatch(r"[a-z]:", low) or low in ("c:\\windows", "c:\\program files", "c:\\program files (x86)")):
+        raise HTTPException(422, f"不允许使用系统根目录作为文件保存路径: {text}")
+    return text
+
+
+def _infer_os_key_from_node(n: ExecutorNode) -> str:
+    caps = n.capabilities_json if isinstance(n.capabilities_json, dict) else {}
+    os_plat = str(caps.get("os_platform") or "").lower()
+    if os_plat.startswith("win"):
+        return "windows_x64"
+    if os_plat == "linux":
+        return "linux_x64"
+    return "macos_arm64"
+
+
 def _node_dict(
     n: ExecutorNode,
     *,
@@ -349,7 +403,7 @@ def _node_dict(
     heartbeat_age_sec = max(0, int((datetime.now(timezone.utc) - hb_dt).total_seconds())) if hb_dt else None
     effective_status = _effective_node_status(n, active_poll=active_poll)
 
-    caps = n.capabilities_json or {}
+    caps = n.capabilities_json if isinstance(n.capabilities_json, dict) else {}
     if n.transport_mode == "direct_http":
         channel = "direct_http"
     elif active_poll or caps.get("channel") == "long_poll":
@@ -357,6 +411,44 @@ def _node_dict(
     else:
         channel = "short_poll"
 
+    # Separate Agent process online state vs MCP readiness state
+    if n.status == "revoked":
+        agent_online = False
+        mcp_online = False
+    elif n.transport_mode == "direct_http":
+        agent_online = bool(n.token_encrypted) and effective_status == "online"
+        mcp_online = agent_online
+    else:
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
+        hb_fresh = bool(n.last_heartbeat_at and n.last_heartbeat_at >= cutoff)
+        agent_online = bool(active_poll or (n.status != "offline" and hb_fresh))
+        if not agent_online:
+            mcp_online = False
+        elif effective_status == "mcp_error":
+            mcp_online = False
+        elif "mcp_ready" in caps:
+            mcp_online = bool(caps.get("mcp_ready"))
+        else:
+            mcp_online = effective_status == "online"
+
+    mcp_port = caps.get("mcp_port")
+    mcp_port_open = caps.get("mcp_port_open") if "mcp_port_open" in caps else (True if mcp_online else None)
+    mcp_tool_count = caps.get("tool_count") if mcp_online else 0
+    mcp_error = caps.get("mcp_error")
+    if not mcp_online and not mcp_error:
+        if n.transport_mode == "direct_http" and not n.token_encrypted:
+            mcp_error = "未配置 MCP 访问令牌"
+        elif agent_online:
+            mcp_error = "MCP 服务未开启或连接异常"
+        else:
+            mcp_error = "Agent 离线"
+
+    agent_version = str(caps.get("agent_version") or "").strip() or None
+    is_outdated = bool(n.transport_mode == "agent_relay" and is_agent_version_outdated(agent_version))
+    supports_self_upgrade = bool(caps.get("supports_self_upgrade"))
+    supports_storage_config = bool(caps.get("supports_storage_config"))
+
+    is_activated = bool(getattr(n, "is_activated", False))
     promoter_activated = bool(matched_promoter and matched_promoter.status == "active")
     promoter_label = (
         _promoter_display_label(matched_promoter)
@@ -374,7 +466,19 @@ def _node_dict(
         "mcp_url": n.mcp_url,
         "token_configured": bool(n.token_encrypted),
         "status": effective_status,
-        "mcp_ready": effective_status == "online",
+        "agent_online": agent_online,
+        "mcp_online": mcp_online,
+        "mcp_ready": mcp_online,
+        "mcp_port": mcp_port,
+        "mcp_port_open": mcp_port_open,
+        "mcp_tool_count": mcp_tool_count,
+        "mcp_error": mcp_error if not mcp_online else None,
+        "agent_version": agent_version,
+        "latest_agent_version": CURRENT_AGENT_VERSION,
+        "is_outdated": is_outdated,
+        "supports_self_upgrade": supports_self_upgrade,
+        "supports_storage_config": supports_storage_config,
+        "is_activated": is_activated,
         "is_default": bool(default_node_id and default_node_id == n.id),
         "heartbeat_age_sec": heartbeat_age_sec,
         "channel": channel,
@@ -393,7 +497,7 @@ def _node_dict(
         "promoter_account_id": matched_promoter.id if matched_promoter else None,
         "storage_pool_id": n.storage_pool_id or f"local:{n.id}",
         "storage_pool_type": n.storage_pool_type or "local",
-        "mount_root": n.mount_root,
+        "mount_root": n.mount_root or caps.get("asset_dir"),
         "mount_healthy": bool(n.mount_healthy) if n.mount_healthy is not None else True,
         "lan_zone": n.lan_zone,
         "egress_ip": n.egress_ip,
@@ -1127,6 +1231,12 @@ class VcatOperationsService:
                         )
                     )
             pending_activations = self._pending_promoter_activations(db, actor, rows, promoter_by_key, relay_bus=relay_bus)
+            media_svc = getattr(self.app.state, "media_storage", None)
+            media_storage_summary = (
+                media_svc.get_storage_policy_with_runtime(db, actor)
+                if media_svc
+                else {"upload_mode": "server", "active_upload_agent_count": 0}
+            )
             return {
                 "mode": ex.get("mode", "manual"),
                 "default_node_id": default_node_id,
@@ -1136,6 +1246,7 @@ class VcatOperationsService:
                 "allow_account_hard_delete": allow_hard_delete,
                 "catchup_minutes": int(ex.get("catchup_minutes", 30)),
                 "preflight_minutes": int(ex.get("preflight_minutes", 30)),
+                "media_storage_summary": media_storage_summary,
                 "nodes": visible_nodes,
                 "pending_promoter_activations": pending_activations,
             }
@@ -1459,6 +1570,346 @@ class VcatOperationsService:
             db.delete(node)
             db.commit()
             return {"ok": True, "deleted_node_id": node_id}
+
+    def activate_node(
+        self,
+        actor: User,
+        node_id: str,
+        *,
+        remark: str = "",
+        masked_mobile: str | None = None,
+        owner_scope: str | None = None,
+        manual_name: str = "",
+    ) -> dict[str, Any]:
+        """Lightweight node activation: marks Agent usable without importing or mutating promoter accounts."""
+        relay_bus = getattr(self.app.state, "relay_bus", None)
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            if node_id == "server-direct-default":
+                self.router.ensure_direct_node(db)
+            node = db.get(ExecutorNode, node_id)
+            if not node:
+                raise HTTPException(404, "执行节点不存在")
+            if node.status == "revoked":
+                raise HTTPException(409, "已吊销的节点无法激活，请重新配对")
+            if not self._can_manage_node(actor, node):
+                raise HTTPException(403, "无权激活该执行节点")
+            if actor.role == "member" and node.node_scope != "client_local":
+                raise HTTPException(403, "仅管理员或团队长可激活共享 Agent 节点")
+            if node.transport_mode == "direct_http":
+                self._refresh_direct_node_identity(db, node)
+
+            node.is_activated = True
+            node.updated_at = now()
+
+            self._log_action(
+                db,
+                actor_id=actor.id,
+                node_id=node.id,
+                account_id=None,
+                action_type="activate_node",
+                tool_name="local_node_activate",
+                arguments={"node_id": node.id},
+                res=VcatActionResult(action_id=uid(), ok=True, status="SUCCEEDED", payload={"activated": True}),
+                duration_ms=0,
+            )
+            default_node_id = (self._settings(db).get("executor", {}).get("default_node_id") or "").strip()
+            active_poll = bool(relay_bus and relay_bus.is_long_polling(node.id))
+            promoter = (
+                find_promoter_account(
+                    db,
+                    provider=node.provider or "vcat",
+                    external_user_id=node.active_promoter_user_id,
+                    external_sub_id=node.active_promoter_sub_id,
+                )
+                if node.active_promoter_user_id
+                else None
+            )
+            node_out = _node_dict(
+                node,
+                default_node_id=default_node_id,
+                active_poll=active_poll,
+                matched_promoter=promoter,
+            )
+            db.commit()
+            return {"ok": True, "node": node_out}
+
+    def deactivate_node(self, actor: User, node_id: str) -> dict[str, Any]:
+        """Deactivate a node without revoking credentials or deleting account history."""
+        if node_id == "server-direct-default":
+            raise HTTPException(422, "内置直连兜底节点请通过运行模式切换停用")
+        relay_bus = getattr(self.app.state, "relay_bus", None)
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            node = db.get(ExecutorNode, node_id)
+            if not node:
+                raise HTTPException(404, "执行节点不存在")
+            if node.status == "revoked":
+                raise HTTPException(409, "已吊销的节点不可停用")
+            if not self._can_manage_node(actor, node):
+                raise HTTPException(403, "无权停用该执行节点")
+            ts = now()
+            node.is_activated = False
+            node.updated_at = ts
+            self._log_action(
+                db,
+                actor_id=actor.id,
+                node_id=node.id,
+                account_id=None,
+                action_type="deactivate_node",
+                tool_name="local_node_deactivate",
+                arguments={"node_id": node.id},
+                res=VcatActionResult(action_id=uid(), ok=True, status="SUCCEEDED", payload={"activated": False}),
+                duration_ms=0,
+            )
+            default_node_id = (self._settings(db).get("executor", {}).get("default_node_id") or "").strip()
+            active_poll = bool(relay_bus and relay_bus.is_long_polling(node.id))
+            node_out = _node_dict(node, default_node_id=default_node_id, active_poll=active_poll)
+            db.commit()
+            return {"ok": True, "node": node_out}
+
+    def update_node_storage_config(
+        self,
+        actor: User,
+        node_id: str,
+        *,
+        asset_dir: str,
+        migrate_existing: bool = True,
+    ) -> dict[str, Any]:
+        """Update an online Agent's local absolute media storage directory remotely."""
+        clean_dir = _validate_absolute_storage_path(asset_dir)
+        relay_bus = getattr(self.app.state, "relay_bus", None)
+        with self.Session() as db:
+            node = db.get(ExecutorNode, node_id)
+            if not node:
+                raise HTTPException(404, "执行节点不存在")
+            if node.status == "revoked":
+                raise HTTPException(409, "执行节点已吊销")
+            if not self._can_manage_node(actor, node):
+                raise HTTPException(403, "无权修改该执行节点的保存路径")
+            if node.transport_mode == "direct_http":
+                raise HTTPException(422, "内置直连兜底节点不使用 Agent 本机文件保存路径")
+            if not _is_node_agent_online(node, relay_bus=relay_bus):
+                raise HTTPException(409, f"节点「{node.name}」的 Agent 当前离线，请先启动 Agent 后再修改保存路径")
+            caps = node.capabilities_json if isinstance(node.capabilities_json, dict) else {}
+            if not caps.get("supports_storage_config"):
+                raise HTTPException(409, f"节点「{node.name}」为旧版 Agent，不支持在线修改保存路径；请先点击「一键升级」更新 Agent")
+
+        _, res = self._execute_mcp(
+            actor=actor,
+            node_id=node_id,
+            account_id=None,
+            action_type="update_storage_config",
+            tool_name="internal_update_storage_config",
+            arguments={"asset_dir": clean_dir, "migrate_existing": bool(migrate_existing)},
+            requires_rate_limit=False,
+            sync_wait_sec=90.0,
+            timeout_sec=90,
+        )
+        if not res.ok:
+            status_code = 409 if res.status == "NODE_OFFLINE" else 502
+            raise HTTPException(status_code, res.error_message or "修改 Agent 本机保存路径失败")
+
+        payload = res.payload if isinstance(res.payload, dict) else {}
+        new_mount = str(payload.get("mount_root") or clean_dir)
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            node = db.get(ExecutorNode, node_id)
+            if node:
+                node.mount_root = new_mount
+                node.mount_healthy = bool(payload.get("mount_healthy", True))
+                caps = dict(node.capabilities_json or {})
+                caps["asset_dir"] = new_mount
+                node.capabilities_json = caps
+                prof = dict(node.network_profile_json or {})
+                if payload.get("disk_free_bytes") is not None:
+                    prof["disk_free_bytes"] = int(payload["disk_free_bytes"])
+                prof["mount_healthy"] = node.mount_healthy
+                node.network_profile_json = prof
+                node.updated_at = now()
+            default_node_id = (self._settings(db).get("executor", {}).get("default_node_id") or "").strip()
+            active_poll = bool(relay_bus and relay_bus.is_long_polling(node_id))
+            node_out = _node_dict(node, default_node_id=default_node_id, active_poll=active_poll) if node else None
+            db.commit()
+        return {
+            "ok": True,
+            "node": node_out,
+            "mount_root": new_mount,
+            "previous_mount_root": payload.get("previous_mount_root"),
+            "migrated_files": int(payload.get("migrated_files") or 0),
+        }
+
+    def upgrade_node_agent(
+        self,
+        actor: User,
+        node_id: str,
+        *,
+        server_url: str,
+        os_key: str | None = None,
+        restart: bool = True,
+    ) -> dict[str, Any]:
+        """Trigger one-click remote self-upgrade (v2+) or generate in-place upgrade script (legacy)."""
+        clean_server = (server_url or "").strip().rstrip("/")
+        if clean_server:
+            parsed_srv = urlparse(clean_server)
+            if parsed_srv.scheme not in ("http", "https") or not parsed_srv.netloc:
+                raise HTTPException(422, "服务端访问地址须为有效 HTTP/HTTPS URL")
+        relay_bus = getattr(self.app.state, "relay_bus", None)
+        with self.Session() as db:
+            node = db.get(ExecutorNode, node_id)
+            if not node:
+                raise HTTPException(404, "执行节点不存在")
+            if node.status == "revoked":
+                raise HTTPException(409, "已吊销的节点无法升级，请重新部署配对")
+            if not self._can_manage_node(actor, node):
+                raise HTTPException(403, "无权升级该执行节点")
+            if node.transport_mode == "direct_http":
+                raise HTTPException(422, "内置直连兜底节点无需 Agent 升级")
+            caps = node.capabilities_json if isinstance(node.capabilities_json, dict) else {}
+            agent_online = _is_node_agent_online(node, relay_bus=relay_bus)
+            supports_self_upgrade = bool(caps.get("supports_self_upgrade"))
+            current_ver = str(caps.get("agent_version") or "").strip() or None
+            resolved_os = os_key if (os_key in SUPPORTED_AGENT_OS) else _infer_os_key_from_node(node)
+            node_name = node.name
+
+        if agent_online and supports_self_upgrade:
+            _, expected_sha = read_current_agent_script()
+            _, res = self._execute_mcp(
+                actor=actor,
+                node_id=node_id,
+                account_id=None,
+                action_type="self_upgrade_agent",
+                tool_name="internal_self_upgrade",
+                arguments={
+                    "target_version": CURRENT_AGENT_VERSION,
+                    "package_path": "/internal/agents/package",
+                    "expected_sha256": expected_sha,
+                    "restart": bool(restart),
+                },
+                requires_rate_limit=False,
+                sync_wait_sec=45.0,
+                timeout_sec=45,
+            )
+            if not res.ok:
+                raise HTTPException(502, res.error_message or "远程触发 Agent 自动升级失败")
+            payload = res.payload if isinstance(res.payload, dict) else {}
+            return {
+                "ok": True,
+                "mode": "remote_self_upgrade",
+                "node_id": node_id,
+                "node_name": node_name,
+                "previous_version": current_ver,
+                "target_version": CURRENT_AGENT_VERSION,
+                "restarting": bool(payload.get("restarting", restart)),
+                "sha256": payload.get("sha256") or expected_sha,
+                "message": f"节点「{node_name}」已完成远程升级（目标版本 v{CURRENT_AGENT_VERSION}），守护进程将在数秒内自动重启并恢复在线",
+            }
+
+        if not clean_server:
+            raise HTTPException(422, "缺少服务端访问地址，无法生成原地升级脚本")
+        with self.Session() as db:
+            custom_urls = self._settings(db).get("executor", {}).get("agent_download_urls") or {}
+        effective_urls = resolve_agent_download_urls(clean_server, custom_urls)
+        resolved_download_url = effective_urls[resolved_os]
+        script_filename, script_content, one_line = render_upgrade_script(
+            os_key=resolved_os,
+            download_url=resolved_download_url,
+            server_url=clean_server,
+        )
+        reason = (
+            "该节点为历史旧版 Agent，尚未内置远程自升级接口，请在对应电脑执行一次原地升级脚本（无需重新配对，保留原节点与令牌，升级完成后即可支持后续远程一键升级）"
+            if agent_online
+            else "该节点当前离线，请在对应电脑执行一次原地升级脚本以更新并拉起守护进程（无需重新配对，保留原节点与令牌）"
+        )
+        return {
+            "ok": True,
+            "mode": "in_place_script",
+            "node_id": node_id,
+            "node_name": node_name,
+            "previous_version": current_ver,
+            "target_version": CURRENT_AGENT_VERSION,
+            "os_key": resolved_os,
+            "os_label": SUPPORTED_AGENT_OS[resolved_os]["label"],
+            "package_url": f"{clean_server}/api/ops/agent/package?os={resolved_os}",
+            "script_filename": script_filename,
+            "script_content": script_content,
+            "one_line_command": one_line,
+            "message": reason,
+        }
+
+    def _require_publish_node_available(
+        self,
+        db,
+        acc: PlatformAccount,
+        *,
+        actor: User | None = None,
+        target_node_id: str | None = None,
+        asset_ids: list[str] | None = None,
+    ) -> ExecutorNode | None:
+        """Interactive publish/draft/retry guard: block with 409 if no activated online Agent + MCP is ready."""
+        if acc.platform == "GongZhongHao":
+            return db.get(ExecutorNode, acc.node_id)
+        relay_bus = getattr(self.app.state, "relay_bus", None)
+        primary_node = db.get(ExecutorNode, target_node_id or acc.node_id)
+        candidates: list[ExecutorNode] = []
+        if primary_node:
+            candidates.append(primary_node)
+
+        media_svc = getattr(self.app.state, "media_storage", None)
+        if media_svc and asset_ids:
+            choice = media_svc.resolve_execution_node_for_assets(
+                db,
+                primary_account=acc,
+                asset_ids=asset_ids,
+                actor=actor,
+            )
+            if choice.node and all(c.id != choice.node.id for c in candidates):
+                candidates.insert(0, choice.node)
+        elif acc.platform and acc.vendor_uid:
+            mirror_accs = list(
+                db.scalars(
+                    select(PlatformAccount).where(
+                        PlatformAccount.platform == acc.platform,
+                        PlatformAccount.vendor_uid == acc.vendor_uid,
+                        PlatformAccount.active.is_(True),
+                        PlatformAccount.account_status == "active",
+                    )
+                )
+            )
+            for ma in mirror_accs:
+                mn = db.get(ExecutorNode, ma.node_id)
+                if mn and all(c.id != mn.id for c in candidates):
+                    if actor is None or self._can_access_account(db, actor, ma, mn, write=True):
+                        candidates.append(mn)
+
+        for cand in candidates:
+            if cand.status == "revoked":
+                continue
+            if not bool(getattr(cand, "is_activated", False)):
+                continue
+            if _is_node_mcp_online(cand, relay_bus=relay_bus):
+                return cand
+
+        if not primary_node:
+            raise HTTPException(409, "当前没有可用的已激活在线 Agent 节点，已阻断发布操作；请先部署并激活 Agent")
+        if primary_node.status == "revoked":
+            raise HTTPException(409, f"执行节点「{primary_node.name}」已吊销，已阻断发布操作；请重新配对或改派账号")
+        if not bool(getattr(primary_node, "is_activated", False)):
+            raise HTTPException(
+                409,
+                f"执行节点「{primary_node.name}」尚未激活，已阻断发布操作；请前往「账号与授权」点击「激活」后再重试",
+            )
+        if not _is_node_agent_online(primary_node, relay_bus=relay_bus):
+            raise HTTPException(
+                409,
+                f"执行节点「{primary_node.name}」的 Agent 当前离线，已阻断发布操作；请先启动 Agent 后再重试",
+            )
+        caps = primary_node.capabilities_json if isinstance(primary_node.capabilities_json, dict) else {}
+        mcp_err = caps.get("mcp_error") or "MCP 服务未开启或连接异常"
+        raise HTTPException(
+            409,
+            f"执行节点「{primary_node.name}」的 MCP 服务离线（{mcp_err}），已阻断发布操作；请先开启 MCP 服务后再重试",
+        )
 
     # ---------- Accounts, Promoters & Binding ----------
 
@@ -2044,6 +2495,7 @@ class VcatOperationsService:
         masked_mobile: str | None = None,
         owner_scope: str | None = None,
         manual_name: str = "",
+        require_activated: bool = False,
     ) -> tuple[ExecutorNode, str, str, str, str | None]:
         try:
             node = self.router.resolve_node(db, node_id=node_id, actor=actor)
@@ -2057,6 +2509,17 @@ class VcatOperationsService:
             self._refresh_direct_node_identity(db, node)
         if actor.role == "member" and node.node_scope != "client_local":
             raise HTTPException(403, "仅管理员或团队长可激活共享节点渠道推广器")
+
+        if require_activated:
+            relay_bus = getattr(self.app.state, "relay_bus", None)
+            if not bool(getattr(node, "is_activated", False)):
+                raise HTTPException(409, f"节点「{node.name}」尚未激活，请先点击「激活」后再导入账号数据")
+            if not _is_node_agent_online(node, relay_bus=relay_bus):
+                raise HTTPException(409, f"节点「{node.name}」的 Agent 当前离线，请先启动 Agent 后再导入账号数据")
+            if not _is_node_mcp_online(node, relay_bus=relay_bus):
+                caps = node.capabilities_json if isinstance(node.capabilities_json, dict) else {}
+                mcp_err = caps.get("mcp_error") or "MCP 服务未开启或连接异常"
+                raise HTTPException(409, f"节点「{node.name}」的 MCP 服务离线（{mcp_err}），请先开启 MCP 服务后再导入账号数据")
 
         default_scope = "personal" if node.node_scope == "client_local" else "team_shared"
         resolved_scope = owner_scope or default_scope
@@ -2136,6 +2599,9 @@ class VcatOperationsService:
                 owner_scope=owner_scope,
                 manual_name=manual_name,
             )
+            if not node.is_activated:
+                node.is_activated = True
+                node.updated_at = now()
 
             ext_uid = node.active_promoter_user_id
             ext_sub = node.active_promoter_sub_id
@@ -2642,6 +3108,7 @@ class VcatOperationsService:
         import_posts: bool = True,
         import_verify: bool = True,
         import_stats: bool = True,
+        require_activated: bool = False,
     ) -> dict[str, Any]:
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -2653,6 +3120,7 @@ class VcatOperationsService:
                 masked_mobile=masked_mobile,
                 owner_scope=owner_scope,
                 manual_name=manual_name,
+                require_activated=require_activated,
             )
             node_name = node.name
             actor_id = actor.id
@@ -4116,6 +4584,10 @@ class VcatOperationsService:
         else:
             cover_asset = self.schedule_media(db, actor, draft).get("cover")
 
+        if acc.platform != "GongZhongHao":
+            needed_assets = [a.id for a in (asset, cover_asset) if a]
+            self._require_publish_node_available(db, acc, actor=actor, asset_ids=needed_assets)
+
         planned_utc = datetime.fromisoformat(sp["planned_at"]).astimezone(timezone.utc).isoformat()
         is_wechat = acc.platform == "GongZhongHao"
         if is_wechat:
@@ -4498,13 +4970,26 @@ class VcatOperationsService:
                     exec_node = choice.node
                     exec_acc = choice.account
 
-            # Check node availability before SUBMITTING when client_local
-            cutoff = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
+            # Check node availability before SUBMITTING (background worker fallback -> WAITING_CLIENT_ONLINE)
             is_draft_call = force_prepublish_draft or target.execution_mode == "draft"
-            if exec_node and exec_node.node_scope == "client_local" and (exec_node.status != "online" or not exec_node.last_heartbeat_at or exec_node.last_heartbeat_at < cutoff):
+            relay_bus = getattr(self.app.state, "relay_bus", None)
+            node_unusable = bool(
+                exec_node
+                and (
+                    not bool(getattr(exec_node, "is_activated", False))
+                    or not _is_node_mcp_online(exec_node, relay_bus=relay_bus)
+                )
+            )
+            if node_unusable and (actor is None or exec_node.node_scope == "client_local"):
+                if not bool(getattr(exec_node, "is_activated", False)):
+                    wait_msg = f"执行节点「{exec_node.name}」尚未激活，已挂起等待激活后继续"
+                elif not _is_node_agent_online(exec_node, relay_bus=relay_bus):
+                    wait_msg = f"执行节点「{exec_node.name}」的 Agent 当前离线，已挂起等待上线后一键继续"
+                else:
+                    wait_msg = f"执行节点「{exec_node.name}」的 MCP 服务未开启，已挂起等待 MCP 就绪后继续"
                 att.state = "WAITING_CLIENT_ONLINE"
                 att.error_class = "CLIENT_OFFLINE"
-                att.error_message = "操作者本机渠道推广器不在线，已挂起等待上线后一键继续"
+                att.error_message = wait_msg
                 att.verification_status = "confirmed_failed"
                 att.verification_detail = att.error_message
                 target.status = "WAITING_CLIENT_ONLINE"
@@ -5218,6 +5703,9 @@ class VcatOperationsService:
             self._ensure_account_usable_for_publish(db, acc)
             if src.state not in ("REJECTED", "RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE", "WAITING_MEDIA_SOURCE_ONLINE", "MISSED", "CANCELLED"):
                 raise HTTPException(409, f"当前状态 {src.state} 不允许再次发布（结果未知请先核对状态）")
+            old_snap_check = target.approved_snapshot_json or {}
+            needed_check = [old_snap_check[k] for k in ("video_asset_id", "cover_asset_id") if old_snap_check.get(k)]
+            self._require_publish_node_available(db, acc, actor=actor, target_node_id=src.node_id or acc.node_id, asset_ids=needed_check)
 
             draft = db.get(Record, target.draft_id)
             if not draft or draft.kind != "drafts":
@@ -5424,6 +5912,9 @@ class VcatOperationsService:
             self._require_live_publish_schedule(db, target)
             if att.state not in ("RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE", "WAITING_MEDIA_SOURCE_ONLINE"):
                 raise HTTPException(409, f"状态 {att.state} 禁止重试（结果未知或已提交任务须先核对）")
+            snap_retry = target.approved_snapshot_json or {}
+            needed_retry = [snap_retry[k] for k in ("video_asset_id", "cover_asset_id") if snap_retry.get(k)]
+            self._require_publish_node_available(db, acc, actor=actor, target_node_id=att.node_id or acc.node_id, asset_ids=needed_retry)
             att.attempt_no += 1
             att.state = "QUEUED"
             att.error_class = None
@@ -5529,6 +6020,8 @@ class VcatOperationsService:
             self._ensure_account_usable_for_publish(db, acc)
             if target.platform == "GongZhongHao":
                 raise HTTPException(422, "公众号不支持经渠道推广器转正式群发，请在微信公众平台后台群发后登记公开链接")
+            if actor is not None:
+                self._require_publish_node_available(db, acc, actor=actor, target_node_id=src.node_id or acc.node_id)
             draft_ref = str(src.vendor_draft_id or target.vcat_draft_id or "").strip()
             if src.state != "DRAFT_PUSHED" or not draft_ref:
                 raise HTTPException(409, "仅带有远端草稿 ID 的草稿态记录可转正式发布")
@@ -6990,6 +7483,9 @@ class VcatOperationsService:
                 raise HTTPException(409, f"当前状态 {latest.state} 不允许手动重试推草稿")
             if target.vcat_draft_id or latest.vendor_draft_id:
                 raise HTTPException(409, "草稿已推送成功，请勿重复推送草稿")
+            snap_rd = target.approved_snapshot_json or {}
+            needed_rd = [snap_rd[k] for k in ("video_asset_id", "cover_asset_id") if snap_rd.get(k)]
+            self._require_publish_node_available(db, acc, actor=actor, target_node_id=latest.node_id or acc.node_id, asset_ids=needed_rd)
 
             ts = now()
             target.draft_retry_count = 0

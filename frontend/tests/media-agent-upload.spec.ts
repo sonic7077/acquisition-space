@@ -10,7 +10,7 @@ const VALID_PNG = Buffer.concat([
   Buffer.alloc(256, 0x00),
 ]);
 
-test("媒体上传双模式配置、图片/视频自动分流与浏览器直传 Agent 热备闭环", async ({
+test("媒体上传双模式配置、Agent/MCP双状态、路径在线修改、旧版升级与拆分激活直传闭环", async ({
   page,
   request,
 }) => {
@@ -51,6 +51,16 @@ test("媒体上传双模式配置、图片/视频自动分流与浏览器直传 
   ).json();
   draft = await (await request.post(`/api/drafts/${draft.id}/approve`, { data: { version: draft.version } })).json();
 
+  let legacyNodeId: string | null = null;
+  const initialNodesData = await (await request.get("/api/ops/nodes")).json();
+  const liveUploadNodes = (initialNodesData.nodes || []).filter(
+    (n: any) => n.transport_mode === "agent_relay" && n.agent_online && n.network_profile?.upload_enabled,
+  );
+  const originalPaths: Record<string, string> = {};
+  for (const n of liveUploadNodes) {
+    if (n.mount_root) originalPaths[n.id] = String(n.mount_root);
+  }
+
   try {
     // 1. Settings -> 媒体上传与存储: verify default server mode, switch to agent mode (K=2)
     await page.getByRole("button", { name: "系统设置", exact: true }).click();
@@ -62,25 +72,94 @@ test("媒体上传双模式配置、图片/视频自动分流与浏览器直传 
     await page.getByRole("button", { name: "保存设置", exact: true }).click();
     await expect(page.getByText(/配置已保存/)).toBeVisible();
 
-    // 2. Check ExecutorNodesPanel shows media upload badges and peer probe action when agents are registered
-    const nodesResp = await request.get("/api/ops/nodes");
-    const nodesData = await nodesResp.json();
-    const hasUploadAgent = (nodesData.nodes || []).some(
-      (n: any) => n.status === "online" && n.network_profile?.upload_enabled,
-    );
+    // 2. Deactivate live agents -> Assets page MUST show blocking alert banner + jump link
+    for (const n of liveUploadNodes) {
+      await request.post(`/api/ops/nodes/${n.id}/deactivate`, { data: {} });
+    }
+    await page.getByRole("button", { name: "拍摄上传", exact: true }).click();
+    await expect(page.getByText(/当前上传策略/)).toBeVisible();
+    await expect(page.getByText(/已阻断/)).toBeVisible();
 
-    await page.getByRole("button", { name: "发布执行器", exact: true }).click();
+    // 3. Jump to 账号与授权 via blocking banner button
+    await page.getByRole("button", { name: /前往「账号与授权」/ }).click();
+    await expect(page.getByRole("heading", { name: "账号与授权", exact: true })).toBeVisible();
+
+    // Verify global upload mode badge & 「修改」 jump directly to 系统设置 -> 媒体上传与存储
+    await expect(page.getByText(/当前全局上传模式：Agent 直传/)).toBeVisible();
+    await page.getByRole("button", { name: "修改", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "媒体上传与存储", exact: true })).toBeVisible();
+    await expect(page.getByLabel("上传存储模式")).toHaveValue("agent");
+
+    // Return to 账号与授权 for node management tests
+    await page.getByRole("button", { name: "账号与授权", exact: true }).click();
     await expect(page.getByRole("button", { name: "探测节点互联" })).toBeVisible();
-    if (hasUploadAgent) {
-      await expect(page.getByText(/直传 :/).first()).toBeVisible();
+
+    if (liveUploadNodes.length > 0) {
+      const firstNode = liveUploadNodes[0];
+      const firstRow = page.locator("tr", { hasText: firstNode.name });
+      await expect(firstRow).toBeVisible();
+      // Separate Agent online & MCP online status badges
+      await expect(firstRow.getByText("Agent 在线")).toBeVisible();
+      await expect(firstRow.getByText("MCP 在线")).toBeVisible();
+      await expect(firstRow.getByText(/直传就绪 :/)).toBeVisible();
+      await expect(firstRow.getByText("未激活")).toBeVisible();
+
+      // Local absolute path is displayed -> click path button to open storage config modal & update path live
+      const originalDir = String(firstNode.mount_root || "");
+      expect(originalDir.startsWith("/")).toBeTruthy();
+      await expect(firstRow).toContainText(originalDir);
+
+      await firstRow.getByRole("button", { name: "修改路径" }).click();
+      const storageModal = page.getByRole("dialog", { name: new RegExp(`修改本机文件保存路径.*${firstNode.name}`) });
+      await expect(storageModal).toBeVisible();
+      const newDir = `${originalDir}_e2e_moved`;
+      await storageModal.getByLabel("本机保存绝对路径").fill(newDir);
+      await storageModal.getByRole("button", { name: "保存并应用" }).click();
+      await expect(storageModal).toBeHidden({ timeout: 15000 });
+      await expect(firstRow).toContainText(newDir, { timeout: 10000 });
+
+      // Decoupled activation: click 「激活」 -> immediately becomes 已激活 + shows 「导入账号」 & 「停用」 without importing accounts
+      for (const n of liveUploadNodes) {
+        const row = page.locator("tr", { hasText: n.name });
+        await row.getByRole("button", { name: "激活", exact: true }).click();
+        await expect(row.getByText("已激活")).toBeVisible({ timeout: 10000 });
+        await expect(row.getByRole("button", { name: "导入账号", exact: true })).toBeVisible();
+        await expect(row.getByRole("button", { name: "停用", exact: true })).toBeVisible();
+      }
     }
 
-    // 3. Navigate to Assets page -> verify active policy summary
+    // 4. Register a real legacy node (no agent_version) -> verify 「旧版」 badge & 「一键升级」 modal
+    const legacyPair = await (
+      await request.post("/api/ops/nodes/pair-code", {
+        data: { node_scope: "server_relay", label: "E2E旧版节点" },
+      })
+    ).json();
+    const legacyReg = await (
+      await request.post("/internal/agents/register", {
+        data: { pair_code: legacyPair.pair_code, node_name: "E2E旧版节点", vcat_version: "3.1.0" },
+      })
+    ).json();
+    legacyNodeId = legacyReg.node_id;
+
+    await page.getByRole("button", { name: "刷新节点状态" }).click();
+    const legacyRow = page.locator("tr", { hasText: "E2E旧版节点" });
+    await expect(legacyRow).toBeVisible({ timeout: 10000 });
+    await expect(legacyRow.getByText("旧版", { exact: true })).toBeVisible();
+    await legacyRow.getByRole("button", { name: "一键升级" }).click();
+    const upgradeDlg = page.getByRole("dialog", { name: /升级 Agent.*E2E旧版节点/ });
+    await expect(upgradeDlg).toBeVisible({ timeout: 10000 });
+    await expect(upgradeDlg.getByRole("button", { name: /一键复制升级命令/ })).toBeVisible();
+    await expect(upgradeDlg.getByRole("button", { name: /下载升级脚本/ })).toBeVisible();
+    await upgradeDlg.getByRole("button", { name: "关闭" }).click();
+
+    // 5. Navigate to Assets page -> blocking banner is gone, upload PNG (server) + MP4 (direct to Agent!)
     await page.getByRole("button", { name: "拍摄上传", exact: true }).click();
     await expect(page.getByText(/Agent 直传模式/)).toBeVisible();
+    if (liveUploadNodes.length > 0) {
+      await expect(page.getByText(/已阻断/)).toHaveCount(0);
+    }
     await page.getByLabel("明确关联稿件").selectOption(draft.id);
 
-    // Track whether browser directly hit Agent /agent-media/upload (NOT /api/assets for video)
     const directAgentUploads: string[] = [];
     const serverAssetUploads: string[] = [];
     page.on("request", (req) => {
@@ -92,7 +171,6 @@ test("媒体上传双模式配置、图片/视频自动分流与浏览器直传 
       }
     });
 
-    // Upload cover PNG + video MP4 simultaneously (split routing: PNG->server, MP4->Agent!)
     const fileInput = page.locator('input[type="file"]');
     await fileInput.setInputFiles([
       { name: "split_cover.png", mimeType: "image/png", buffer: VALID_PNG },
@@ -102,14 +180,12 @@ test("媒体上传双模式配置、图片/视频自动分流与浏览器直传 
     await expect(page.locator("tr", { hasText: "split_cover.png" })).toBeVisible({ timeout: 15000 });
     await expect(page.locator("tr", { hasText: "split_video.mp4" })).toBeVisible({ timeout: 20000 });
 
-    // Cover MUST use server storage; video MUST use Agent direct upload when upload-enabled Agent is online!
     await expect(page.locator("tr", { hasText: "split_cover.png" })).toContainText("服务器存储");
     expect(serverAssetUploads.length).toBeGreaterThanOrEqual(1);
 
-    if (hasUploadAgent) {
+    if (liveUploadNodes.length > 0) {
       await expect(page.locator("tr", { hasText: "split_video.mp4" })).toContainText(/Agent 副本/);
       expect(directAgentUploads.length).toBeGreaterThanOrEqual(1);
-      // Verify video asset metadata in API confirms storage_mode === "agent"
       const assetsList = await (await request.get("/api/assets")).json();
       const vidRow = assetsList.find((a: any) => a.filename === "split_video.mp4");
       expect(vidRow?.storage_mode).toBe("agent");
@@ -118,7 +194,13 @@ test("媒体上传双模式配置、图片/视频自动分流与浏览器直传 
 
     expect(pageErrors).toEqual([]);
   } finally {
-    // Always restore server mode so subsequent specs see clean default state
+    if (legacyNodeId) {
+      await request.post(`/api/ops/nodes/${legacyNodeId}/revoke`, { data: {} }).catch(() => {});
+      await request.delete(`/api/ops/nodes/${legacyNodeId}`).catch(() => {});
+    }
+    for (const n of liveUploadNodes) {
+      await request.post(`/api/ops/nodes/${n.id}/activate`, { data: {} }).catch(() => {});
+    }
     await request.put("/api/settings", { data: { media_storage: { upload_mode: "server" } } });
   }
 });

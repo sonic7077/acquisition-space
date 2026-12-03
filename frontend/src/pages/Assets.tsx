@@ -146,6 +146,13 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const assetPage = usePagination(assets, c.ip);
   const isAgentMode = storagePolicy?.upload_mode === "agent";
   const maxMbHint = isAgentMode ? (storagePolicy?.agent_max_file_mb ?? 500) : 100;
+  const activeUploadAgentCount = Number(storagePolicy?.active_upload_agent_count ?? 0);
+  const agentUploadBlocked =
+    Boolean(storagePolicy) &&
+    isAgentMode &&
+    storagePolicy?.unreachable_upload_policy !== "fallback_server_mode" &&
+    activeUploadAgentCount === 0 &&
+    (storagePolicy?.video_storage_mode !== "server" || storagePolicy?.image_storage_mode === "agent");
   return (
     <>
       <div className="two-columns">
@@ -201,6 +208,34 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               </button>
             </Notice>
           )}
+          {agentUploadBlocked && (
+            <div role="alert" className="ops-modal-error" style={{ marginBottom: 12, alignItems: "flex-start" }}>
+              <div style={{ display: "grid", gap: 6, width: "100%" }}>
+                <strong>
+                  {storagePolicy?.upload_blocked_reason ||
+                    "当前没有可用的已激活在线 Agent 节点，Agent 直传上传已阻断"}
+                </strong>
+                <div className="button-row">
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => c.go("ops-accounts")}
+                  >
+                    前往「账号与授权」激活 / 升级 Agent
+                  </button>
+                  {c.me?.role === "admin" && (
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => c.go("settings", "media_storage")}
+                    >
+                      修改全局上传模式
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
           <Field label="明确关联稿件">
             <select value={selectedDraft?.id ?? ""} disabled={!drafts.length || uploading} onChange={(e) => setTarget(e.target.value)}>
               <option value="">{drafts.length ? "请选择已批准稿件" : "暂无可选稿件"}</option>
@@ -230,12 +265,23 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
             onChange={(e) => upload(e.target.files)}
           />
           {storagePolicy && (
-            <p className="muted" style={{ marginTop: 8 }}>
-              当前上传策略：<strong>{isAgentMode ? "Agent 直传模式" : "服务器模式（默认）"}</strong>
-              {isAgentMode && (
-                <> · 视频→{storagePolicy.video_storage_mode === "agent" ? "Agent" : "服务器"} · 封面→{storagePolicy.image_storage_mode === "agent" ? "Agent" : "服务器"} · 热备 {storagePolicy.hot_standby_replicas} 副本{storagePolicy.prefer_lan ? " · 局域网优先" : ""}</>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
+              <p className="muted" style={{ margin: 0 }}>
+                当前上传策略：<strong>{isAgentMode ? "Agent 直传模式" : "服务器模式（默认）"}</strong>
+                {isAgentMode && (
+                  <> · 视频→{storagePolicy.video_storage_mode === "agent" ? "Agent" : "服务器"} · 封面→{storagePolicy.image_storage_mode === "agent" ? "Agent" : "服务器"} · 热备 {storagePolicy.hot_standby_replicas} 副本 · 可用 Agent {activeUploadAgentCount} 台{storagePolicy.prefer_lan ? " · 局域网优先" : ""}</>
+                )}
+              </p>
+              {c.me?.role === "admin" && (
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => c.go("settings", "media_storage")}
+                >
+                  修改上传模式
+                </button>
               )}
-            </p>
+            </div>
           )}
           {uploads.length > 0 && <ul className="asset-uploads" aria-label="本批文件上传进度">
             {uploads.map((item, index) => (

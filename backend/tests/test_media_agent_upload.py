@@ -93,6 +93,7 @@ def _register_agent(
     upload_tls_key: str = "",
     upload_advertise_urls: str = "",
     peer_ca_bundle: str = "",
+    activate: bool = True,
 ) -> VcatAgentRunner:
     pair = client.post("/api/ops/nodes/pair-code", json={"node_scope": node_scope, "label": name})
     assert pair.status_code == 200, pair.text
@@ -122,6 +123,9 @@ def _register_agent(
     assert runner.media_server_running and runner._actual_upload_port > 0
     runner.register(pair_code, name)
     runner.heartbeat_once()
+    if activate:
+        act = client.post(f"/api/ops/nodes/{runner.node_id}/activate", json={})
+        assert act.status_code == 200, act.text
     return runner
 
 
@@ -965,6 +969,367 @@ def test_managed_assets_immune_to_7day_cache_cleanup_and_gc_lifecycle(tmp_path: 
                 reps = list(db.scalars(select(AssetReplica).where(AssetReplica.asset_id == asset["id"])))
                 assert reps and all(r.status == "deleted" for r in reps)
     finally:
+        if runner:
+            runner.stop_media_server()
+        mcp_srv.shutdown()
+
+
+def test_agent_mcp_dual_status_and_outdated_detection(tmp_path: Path) -> None:
+    from backend.app.operations.agent_installer import CURRENT_AGENT_VERSION
+
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    app = create_app(data_dir=tmp_path / "data")
+    runner: VcatAgentRunner | None = None
+    try:
+        with TestClient(app) as client:
+            _login_admin(client)
+            runner = _register_agent(client, tmp_path=tmp_path, name="agent-dual", mcp_url=mcp_url)
+
+            # 1. Both Agent and MCP online
+            nodes_resp = client.get("/api/ops/nodes").json()
+            assert "media_storage_summary" in nodes_resp
+            node = next(n for n in nodes_resp["nodes"] if n["id"] == runner.node_id)
+            assert node["agent_online"] is True
+            assert node["mcp_online"] is True
+            assert node["mcp_port_open"] is True
+            assert node["mcp_tool_count"] > 0
+            assert node["agent_version"] == CURRENT_AGENT_VERSION
+            assert node["is_outdated"] is False
+            assert node["supports_self_upgrade"] is True
+            assert node["supports_storage_config"] is True
+            assert node["mount_root"] == str(runner.asset_dir)
+
+            # 2. Wrong MCP token -> Agent stays online, MCP reports offline with 401/403 error
+            runner.mcp_token = "wrong-token"
+            runner._mcp_session_id = None
+            runner.heartbeat_once()
+            runner.poll_once()  # must NOT overwrite MCP-offline back to online
+            node = next(n for n in client.get("/api/ops/nodes").json()["nodes"] if n["id"] == runner.node_id)
+            assert node["agent_online"] is True
+            assert node["mcp_online"] is False
+            assert node["mcp_port_open"] is True
+            assert "401" in (node["mcp_error"] or "") or "403" in (node["mcp_error"] or "")
+
+            # 3. MCP port closed -> Agent stays online, MCP reports port closed
+            mcp_srv.shutdown()
+            mcp_srv.server_close()
+            runner.mcp_token = "mock-mcp-token-secret"
+            runner._mcp_session_id = None
+            runner.heartbeat_once()
+            node = next(n for n in client.get("/api/ops/nodes").json()["nodes"] if n["id"] == runner.node_id)
+            assert node["agent_online"] is True
+            assert node["mcp_online"] is False
+            assert node["mcp_port_open"] is False
+            assert "未开启" in (node["mcp_error"] or "") or "未监听" in (node["mcp_error"] or "")
+
+            # 4. Simulate a legacy node (no agent_version, no upload_enabled, no self-upgrade)
+            with app.state.Session() as db:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                row = db.get(ExecutorNode, runner.node_id)
+                assert row is not None
+                row.capabilities_json = {"channel": "long_poll", "mcp_ready": True}
+                row.network_profile_json = {}
+                row.status = "online"
+                db.commit()
+            legacy_node = next(n for n in client.get("/api/ops/nodes").json()["nodes"] if n["id"] == runner.node_id)
+            assert legacy_node["is_outdated"] is True
+            assert legacy_node["supports_self_upgrade"] is False
+            assert legacy_node["supports_storage_config"] is False
+    finally:
+        if runner:
+            runner.stop_media_server()
+        try:
+            mcp_srv.shutdown()
+        except Exception:
+            pass
+
+
+def test_split_activate_deactivate_import_and_blocking(tmp_path: Path) -> None:
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    app = create_app(data_dir=tmp_path / "data")
+    runner: VcatAgentRunner | None = None
+    stop_ev = threading.Event()
+    bg: threading.Thread | None = None
+    try:
+        with TestClient(app) as client:
+            _login_admin(client)
+            client.put("/api/settings", json={"media_storage": {"upload_mode": "agent", "hot_standby_replicas": 2}})
+            ip_id, draft_id = _seed_approved_draft(client, "拆分激活与阻断校验测试")
+
+            # Register node WITHOUT activating
+            runner = _register_agent(client, tmp_path=tmp_path, name="agent-split", mcp_url=mcp_url, activate=False)
+            node = next(n for n in client.get("/api/ops/nodes").json()["nodes"] if n["id"] == runner.node_id)
+            assert node["is_activated"] is False
+
+            # Runtime storage policy reports 0 available upload agents + clear blocking reason
+            pol = client.get("/api/assets/storage-policy").json()
+            assert pol["active_upload_agent_count"] == 0
+            assert "尚未激活" in (pol["upload_blocked_reason"] or "")
+
+            # Video upload plan is BLOCKED (409) before activation
+            blocked_up = client.post(
+                "/api/assets/upload-plan",
+                json={"draft_id": draft_id, "filename": "clip.mp4", "file_bytes": len(VALID_MP4)},
+            )
+            assert blocked_up.status_code == 409
+            assert "尚未激活" in blocked_up.json()["detail"]
+
+            # Decoupled import-jobs is BLOCKED (409) before activation
+            blocked_imp = client.post(f"/api/ops/nodes/{runner.node_id}/import-jobs", json={})
+            assert blocked_imp.status_code == 409
+            assert "尚未激活" in blocked_imp.json()["detail"]
+
+            # Step A: Lightweight Activate -> activates immediately WITHOUT importing platform accounts!
+            act = client.post(f"/api/ops/nodes/{runner.node_id}/activate", json={})
+            assert act.status_code == 200, act.text
+            assert act.json()["node"]["is_activated"] is True
+            assert client.get("/api/ops/accounts").json() == []
+
+            # Upload policy & upload-plan now succeed
+            pol2 = client.get("/api/assets/storage-policy").json()
+            assert pol2["active_upload_agent_count"] == 1
+            plan = client.post(
+                "/api/assets/upload-plan",
+                json={"draft_id": draft_id, "filename": "clip.mp4", "file_bytes": len(VALID_MP4)},
+            )
+            assert plan.status_code == 200, plan.text
+            plan_data = plan.json()
+            cand = plan_data["candidates"][0]
+            with httpx.Client(trust_env=False) as hc:
+                rec = hc.post(
+                    f"http://127.0.0.1:{runner._actual_upload_port}/agent-media/upload",
+                    headers={"X-Upload-Ticket": cand["upload_ticket"], "X-Filename": "clip.mp4"},
+                    content=VALID_MP4,
+                ).json()
+            asset = client.post(
+                "/api/assets/commit",
+                json={"asset_id": plan_data["asset_id"], "draft_id": draft_id, "receipts": [rec]},
+            ).json()
+
+            # Hot-standby sync-replicas with desired=2 and only 1 activated node -> BLOCKED (409)!
+            sync_block = client.post(f"/api/assets/{asset['id']}/sync-replicas", json={})
+            assert sync_block.status_code == 409
+            assert "阻断" in sync_block.json()["detail"] or "没有可用" in sync_block.json()["detail"]
+
+            # Step B: Decoupled Import Accounts -> now imports platform accounts via MCP
+            bg = _drain_agent_in_background([runner], stop_ev)
+            imp_job = client.post(
+                f"/api/ops/nodes/{runner.node_id}/import-jobs",
+                json={"import_posts": False, "import_verify": False, "import_stats": False},
+            )
+            assert imp_job.status_code == 200, imp_job.text
+            job_id = imp_job.json()["job_id"]
+            deadline = time.time() + 15.0
+            final_job = None
+            while time.time() < deadline:
+                j = client.get(f"/api/ops/promoter-accounts/activate-jobs/{job_id}").json()
+                if j["status"] in ("completed", "failed"):
+                    final_job = j
+                    break
+                time.sleep(0.1)
+            assert final_job and final_job["status"] == "completed", final_job
+            accs = client.get("/api/ops/accounts").json()
+            assert len(accs) >= 1
+            dy_acc = next(a for a in accs if a["platform"] == "Douyin")
+            assert client.post(f"/api/ops/accounts/{dy_acc['id']}/bind", json={"ip_id": ip_id}).status_code == 200
+
+            sched = client.post(
+                "/api/schedules",
+                json={"draft_id": draft_id, "platform": "抖音", "account": dy_acc["nickname"], "planned_at": "2026-12-03T12:00:00+08:00"},
+            ).json()
+
+            # MCP offline while Agent stays online -> upload STILL allowed, interactive publish & import BLOCKED (409)
+            runner.mcp_token = "bad-token"
+            runner._mcp_session_id = None
+            runner.heartbeat_once()
+
+            up_ok_no_mcp = client.post(
+                "/api/assets/upload-plan",
+                json={"draft_id": draft_id, "filename": "clip2.mp4", "file_bytes": len(VALID_MP4)},
+            )
+            assert up_ok_no_mcp.status_code == 200
+            pub_block_mcp = client.post(
+                f"/api/ops/schedules/{sched['id']}/dispatch",
+                json={"account_id": dy_acc["id"], "mode": "draft"},
+            )
+            assert pub_block_mcp.status_code == 409
+            assert "MCP" in pub_block_mcp.json()["detail"]
+            imp_block_mcp = client.post(f"/api/ops/nodes/{runner.node_id}/import-jobs", json={})
+            assert imp_block_mcp.status_code == 409
+            assert "MCP" in imp_block_mcp.json()["detail"]
+
+            # Restore MCP, then Deactivate node -> upload & publish both BLOCKED (409)
+            runner.mcp_token = "mock-mcp-token-secret"
+            runner._mcp_session_id = None
+            runner.heartbeat_once()
+            deact = client.post(f"/api/ops/nodes/{runner.node_id}/deactivate", json={})
+            assert deact.status_code == 200
+            assert deact.json()["node"]["is_activated"] is False
+
+            up_block_deact = client.post(
+                "/api/assets/upload-plan",
+                json={"draft_id": draft_id, "filename": "clip3.mp4", "file_bytes": len(VALID_MP4)},
+            )
+            assert up_block_deact.status_code == 409
+            pub_block_deact = client.post(
+                f"/api/ops/schedules/{sched['id']}/dispatch",
+                json={"account_id": dy_acc["id"], "mode": "draft"},
+            )
+            assert pub_block_deact.status_code == 409
+    finally:
+        stop_ev.set()
+        if bg:
+            bg.join(timeout=2)
+        if runner:
+            runner.stop_media_server()
+        mcp_srv.shutdown()
+
+
+def test_online_storage_path_update_and_file_migration(tmp_path: Path) -> None:
+    mcp_srv, mcp_url, mcp_state = start_mock_mcp_server()
+    app = create_app(data_dir=tmp_path / "data")
+    runner: VcatAgentRunner | None = None
+    stop_ev = threading.Event()
+    bg: threading.Thread | None = None
+    try:
+        with TestClient(app) as client:
+            _login_admin(client)
+            client.put("/api/settings", json={"media_storage": {"upload_mode": "agent", "hot_standby_replicas": 1}})
+            ip_id, draft_id = _seed_approved_draft(client, "在线修改路径与迁移测试")
+            runner = _register_agent(client, tmp_path=tmp_path, name="agent-path", mcp_url=mcp_url)
+            runner.env_path = tmp_path / "agent_path_cfg" / "vcat_agent.env"
+
+            # Reject invalid / relative / system root paths with 422
+            for bad_path in ("relative/videos", "/tmp/../etc", "/", "/etc"):
+                bad_r = client.post(
+                    f"/api/ops/nodes/{runner.node_id}/storage-config",
+                    json={"asset_dir": bad_path, "migrate_existing": True},
+                )
+                assert bad_r.status_code == 422, f"{bad_path}: {bad_r.text}"
+
+            # Upload a managed video to the original storage directory
+            plan = client.post(
+                "/api/assets/upload-plan",
+                json={"draft_id": draft_id, "filename": "migrate_me.mp4", "file_bytes": len(VALID_MP4)},
+            ).json()
+            cand = plan["candidates"][0]
+            with httpx.Client(trust_env=False) as hc:
+                rec = hc.post(
+                    f"http://127.0.0.1:{runner._actual_upload_port}/agent-media/upload",
+                    headers={"X-Upload-Ticket": cand["upload_ticket"], "X-Filename": "migrate_me.mp4"},
+                    content=VALID_MP4,
+                ).json()
+            client.post("/api/assets/commit", json={"asset_id": plan["asset_id"], "draft_id": draft_id, "receipts": [rec]})
+            old_file = runner.asset_dir / rec["relative_path"]
+            assert old_file.is_file()
+
+            # Start background agent polling and update storage path online with migration
+            bg = _drain_agent_in_background([runner], stop_ev)
+            new_dir = (tmp_path / "custom_media_vault").resolve()
+            upd = client.post(
+                f"/api/ops/nodes/{runner.node_id}/storage-config",
+                json={"asset_dir": str(new_dir), "migrate_existing": True},
+            )
+            assert upd.status_code == 200, upd.text
+            body = upd.json()
+            assert body["mount_root"] == str(new_dir)
+            assert body["migrated_files"] >= 1
+            assert not old_file.exists()
+            assert (new_dir / rec["relative_path"]).is_file()
+            assert f"VCAT_ASSET_STORAGE_DIR={new_dir}" in runner.env_path.read_text(encoding="utf-8")
+
+            # Sync account & dispatch draft -> local-direct MUST pass the NEW absolute path!
+            sync = client.post("/api/ops/accounts/sync", json={"node_id": runner.node_id}).json()
+            dy_acc = next(a for a in sync["accounts"] if a["platform"] == "Douyin")
+            client.post(f"/api/ops/accounts/{dy_acc['id']}/bind", json={"ip_id": ip_id})
+            sched = client.post(
+                "/api/schedules",
+                json={"draft_id": draft_id, "platform": "抖音", "account": dy_acc["nickname"], "planned_at": "2026-12-03T12:00:00+08:00"},
+            ).json()
+            disp = client.post(
+                f"/api/ops/schedules/{sched['id']}/dispatch",
+                json={"account_id": dy_acc["id"], "mode": "draft"},
+            )
+            assert disp.status_code == 200, disp.text
+            assert disp.json()["state"] == "DRAFT_PUSHED"
+            assert str(new_dir) in mcp_state.drafts[-1]["args"]["videoPath"]
+    finally:
+        stop_ev.set()
+        if bg:
+            bg.join(timeout=2)
+        if runner:
+            runner.stop_media_server()
+        mcp_srv.shutdown()
+
+
+def test_one_click_agent_upgrade_remote_and_legacy_script(tmp_path: Path) -> None:
+    from backend.app.operations.agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
+
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    app = create_app(data_dir=tmp_path / "data")
+    runner: VcatAgentRunner | None = None
+    stop_ev = threading.Event()
+    bg: threading.Thread | None = None
+    try:
+        with TestClient(app) as client:
+            _login_admin(client)
+            runner = _register_agent(client, tmp_path=tmp_path, name="agent-upg", mcp_url=mcp_url)
+
+            # Prepare simulated target script & env preserving existing MCP token
+            sim_dir = tmp_path / "upgrade_sim"
+            sim_dir.mkdir(parents=True, exist_ok=True)
+            target_py = sim_dir / "vcat_agent.py"
+            target_py.write_text("# old agent script placeholder\n", encoding="utf-8")
+            env_file = sim_dir / "vcat_agent.env"
+            env_file.write_text("VCAT_MCP_TOKEN=keep-my-secret-token\n", encoding="utf-8")
+            runner.upgrade_target_path = target_py
+            runner.env_path = env_file
+
+            # 1. Modern Agent -> remote one-click self-upgrade with SHA-256 verification & .bak backup
+            bg = _drain_agent_in_background([runner], stop_ev)
+            upg = client.post(
+                f"/api/ops/nodes/{runner.node_id}/upgrade",
+                json={"server_url": "http://testserver", "restart": False},
+            )
+            assert upg.status_code == 200, upg.text
+            upg_data = upg.json()
+            assert upg_data["mode"] == "remote_self_upgrade"
+            assert upg_data["target_version"] == CURRENT_AGENT_VERSION
+            expected_raw, expected_sha = read_current_agent_script()
+            assert upg_data["sha256"] == expected_sha
+            assert target_py.read_bytes() == expected_raw
+            assert target_py.with_suffix(".py.bak").read_text(encoding="utf-8") == "# old agent script placeholder\n"
+            env_after = env_file.read_text(encoding="utf-8")
+            assert "VCAT_MCP_TOKEN=keep-my-secret-token" in env_after
+            assert "VCAT_UPLOAD_ENABLED=1" in env_after
+
+            # 2. Legacy old Agent without supports_self_upgrade -> returns in-place upgrade script preserving credentials
+            with app.state.Session() as db:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                row = db.get(ExecutorNode, runner.node_id)
+                assert row is not None
+                row.capabilities_json = {"channel": "long_poll", "mcp_ready": True}
+                db.commit()
+            for os_key, must_contain in (
+                ("macos_arm64", "vcat_agent.py"),
+                ("windows_x64", "vcat_agent.py"),
+            ):
+                leg = client.post(
+                    f"/api/ops/nodes/{runner.node_id}/upgrade",
+                    json={"server_url": "https://demo.example.com", "os_key": os_key},
+                )
+                assert leg.status_code == 200, leg.text
+                ld = leg.json()
+                assert ld["mode"] == "in_place_script"
+                assert ld["os_key"] == os_key
+                assert must_contain in ld["script_content"]
+                assert "--pair-token" not in ld["script_content"]
+                assert "VCAT_UPLOAD_ENABLED" in ld["script_content"]
+                assert ld["one_line_command"]
+    finally:
+        stop_ev.set()
+        if bg:
+            bg.join(timeout=2)
         if runner:
             runner.stop_media_server()
         mcp_srv.shutdown()

@@ -207,8 +207,14 @@ export default function OpsAccounts(c: Ctx) {
   useEffect(() => {
     let pendingNode = "";
     try {
-      pendingNode = sessionStorage.getItem("pending_activate_node") || "";
-      if (pendingNode) sessionStorage.removeItem("pending_activate_node");
+      pendingNode =
+        sessionStorage.getItem("pending_import_node") ||
+        sessionStorage.getItem("pending_activate_node") ||
+        "";
+      if (pendingNode) {
+        sessionStorage.removeItem("pending_import_node");
+        sessionStorage.removeItem("pending_activate_node");
+      }
     } catch {
       // ignore storage errors
     }
@@ -292,10 +298,14 @@ export default function OpsAccounts(c: Ctx) {
     e.preventDefault();
     if (!activateNodeId || activateSubmitting) return;
     const f = new FormData(e.currentTarget);
+    const selectedNode = (nodesInfo?.nodes || []).find((n: Row) => String(n.id) === String(activateNodeId));
     setActivateSubmitting(true);
     setActivateError("");
     try {
-      const job = await post("/ops/promoter-accounts/activate-jobs", {
+      const endpoint = selectedNode?.is_activated
+        ? `/ops/nodes/${activateNodeId}/import-jobs`
+        : "/ops/promoter-accounts/activate-jobs";
+      const job = await post(endpoint, {
         node_id: activateNodeId,
         remark: String(f.get("remark") || "").trim(),
         masked_mobile: String(f.get("masked_mobile") || "").trim() || null,
@@ -423,13 +433,26 @@ export default function OpsAccounts(c: Ctx) {
                   {item.masked_mobile ? ` · ${item.masked_mobile}` : ""}
                 </small>
               </div>
-              <button
-                type="button"
-                className="primary"
-                onClick={() => openActivateModal(String(item.node_id))}
-              >
-                激活并导入
-              </button>
+              <div className="button-row">
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() =>
+                    c.run(async () => {
+                      await post(`/ops/nodes/${item.node_id}/activate`, {});
+                      load();
+                    }, `节点「${item.node_name}」已激活`)
+                  }
+                >
+                  激活节点
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openActivateModal(String(item.node_id))}
+                >
+                  导入账号
+                </button>
+              </div>
             </div>
           ))}
           <Pagination label="待激活渠道推广器" state={pendingPage} compact />
@@ -448,7 +471,7 @@ export default function OpsAccounts(c: Ctx) {
               disabled={nonRevokedNodes.length === 0}
             >
               <Plus size={15} />
-              添加 / 激活渠道推广器
+              从节点导入账号数据
             </button>
           </div>
         }
@@ -561,7 +584,7 @@ export default function OpsAccounts(c: Ctx) {
         ) : (
           <Empty
             title="暂无已激活的渠道推广器账号"
-            body="启动本机或服务器 Agent 并登录渠道推广器后，页面会自动提示「激活并导入」，也可点击右上角「添加 / 激活渠道推广器」。"
+            body="启动本机或服务器 Agent 后，可在下方执行节点列表先点击「激活」启用该节点，开启 MCP 后再点击「导入账号」同步旗下业务账号。"
           />
         )}
         <Pagination label="渠道推广器账号" state={promoterPage} />
@@ -922,11 +945,11 @@ export default function OpsAccounts(c: Ctx) {
         ctx={c}
         nodesInfo={nodesInfo}
         onChanged={setNodesInfo}
-        onActivateNode={(nodeId) => openActivateModal(nodeId)}
+        onImportNode={(nodeId) => openActivateModal(nodeId)}
       />
 
       {activateOpen && (
-        <Modal title="添加 / 激活渠道推广器账号并导入" onClose={closeActivateModal}>
+        <Modal title="导入渠道推广器账号与业务数据" onClose={closeActivateModal}>
           {activateError && (
             <div role="alert" className="ops-modal-error">
               <XCircle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
@@ -1073,7 +1096,7 @@ export default function OpsAccounts(c: Ctx) {
                 className="primary"
                 disabled={activateSubmitting || previewLoading || !activateNodeId}
               >
-                {activateSubmitting ? "正在启动导入..." : "确认激活并导入全部业务账号"}
+                {activateSubmitting ? "正在启动导入..." : "开始导入账号数据"}
               </button>
             </form>
           ) : (
