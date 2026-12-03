@@ -151,7 +151,7 @@ def test_ip_enhancement_review_evidence_versions_rollback_and_isolation(env):
     r=c.post(endpoint+f'/candidates/{ident}/adopt',json=review);assert r.status_code==200,r.text
     v=next(x for x in defaults(c,ip['id']) if x['skill']==w['skill']);assert v['enhancement_version']==2 and v['rules'][0]['after']==data['after']
     assert c.post(endpoint+'/rollback',json={**review,'target_version':1}).status_code==409
-    other=c.post('/api/ips',json={'name':'别的业务IP','team_id':ip['team_id']}).json()
+    other=c.post('/api/ips',json={'name':'别的业务IP'}).json()
     assert next(x for x in defaults(c,other['id']) if x['skill']==w['skill'])['rules']==[]
     assert c.post(endpoint+'/candidates',json={**data,'version':2,'source':'learned','knowledge_ids':[]}).status_code==409
     assert c.post(endpoint+'/candidates',json={**data,'version':2,'knowledge_ids':[]}).status_code==422

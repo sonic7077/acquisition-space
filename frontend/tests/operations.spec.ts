@@ -127,7 +127,10 @@ test("运营主菜单、双模式设置、账号授权iframe、扫脸QR、草稿
   await page.getByRole("button", { name: "新增排期" }).click();
   const create = page.getByRole("dialog", { name: "新增发布排期" });
   await expect(create.getByLabel("明确发布账号")).toBeDisabled();
-  await create.getByLabel("当前批准稿件").selectOption(draft.id);
+  const article = create.getByLabel("当前批准稿件");
+  await expect(article.getByRole("option", { name: `${draft.title}-原创口播视频（短视频）`, exact: true }))
+    .toHaveAttribute("value", draft.id);
+  await article.selectOption(draft.id);
   const picker = create.getByLabel("明确发布账号");
   await expect(picker.getByRole("option", { name: /测试抖音号/ })).toHaveCount(1);
   await expect(picker.getByRole("option", { name: /测试视频号/ })).toHaveCount(0);

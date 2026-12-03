@@ -15,7 +15,7 @@ test('博主管理、关键词发现与可解释推荐', async ({page,request})=
   await page.getByLabel('筛选IP').selectOption(ip.id);
   await page.getByRole('button',{name:'对标博主',exact:true}).click();
   const row=page.getByRole('row').filter({hasText:'规则测试博主'});
-  await expect(row.getByText('平台ID：rule-author')).toBeVisible();
+  await expect(row.getByText('平台ID：rule-author')).toHaveCount(0);
   await row.getByRole('button',{name:'查看 / 编辑'}).click();
   await page.getByLabel('博主分层').selectOption('跨界结构');
   await page.getByLabel('博主备注').fill('人工保存的研究方向');
@@ -74,7 +74,8 @@ test('评论保留树、支持排序和有效需求筛选',async({page,request})
   await expect(page.locator('.lead-entry')).toHaveCount(1);
   await expect(page.locator('.lead-entry')).toContainText('低赞用户');
   await expect(page.locator('.lead-entry')).toContainText('仅一级评论');
-  await expect(page.locator('.lead-entry')).toContainText('reader-低赞用户');
+  await expect(page.locator('.lead-entry')).toContainText('命中报价');
+  await expect(page.locator('.lead-entry')).not.toContainText(/reader-低赞用户|baokuan-comment-rules/);
 });
 
 test('普通成员可看帮助但不能操作设置',async({page,request})=>{

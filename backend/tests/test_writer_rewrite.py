@@ -3,6 +3,7 @@ import threading
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from backend.tests.test_writer_profiles import env,ready,answers
 from backend.app.worker import run_once
+from backend.app.writing import relative_length_ranges
 from backend.app.db import Record,User
 from sqlalchemy import select
 
@@ -91,7 +92,7 @@ def test_context_requires_real_transcript_and_active_same_ip_writer(env):
     assert c.post(url,json={**p,'transcript_confirmed':False}).status_code==422
     r=c.post(url,json=p);assert r.status_code==200,r.text
     ctx=r.json();assert w['name'] in ctx['prompt'] and p['reference'] in ctx['prompt']
-    assert ctx['writer_snapshot']['version']==w['version'] and ctx['word_limit']==1500
+    assert ctx['writer_snapshot']['version']==w['version'] and 'word_limit' not in ctx
     assert ctx['parent_draft_id']==d['id']
     assert c.post(url,json={**p,'skill':'writer-self-evolve'}).status_code==422
     team=c.post('/api/teams',json={'name':'外组'}).json();outside=c.post('/api/ips',json={'name':'外IP','team_id':team['id']}).json();ow=ready(c,outside['id'])
@@ -125,7 +126,7 @@ def test_rewrite_uses_selected_format_and_keeps_personal_configuration(env):
     url=f"/api/drafts/{d['id']}/rewrite/context"
     with app.state.Session.begin() as db:
         profile=db.get(Record,w['id'])
-        text=profile.payload['skill_text'].replace('## 内容文体参考：复刻口播\n', '## 内容文体参考：复刻口播\n历史文体专用指令\n')
+        text=profile.payload['skill_text'] + '\n## 内容文体参考：复刻口播\n历史文体专用指令'
         profile.payload={**profile.payload,'skill_text':text}
     payload={**params(w,d),'skill':'gzh-writer','reference':'未经确认的参考片段','transcript_confirmed':False}
     response=c.post(url,json=payload)
@@ -181,7 +182,7 @@ def test_queue_candidate_preserves_original_and_parses_fields(env):
         candidate=c.get('/api/drafts/'+result['draft_id']).json()
         assert candidate['body']=='先列出你关心的保障，再逐条核对免责。'
         assert candidate['title']=='条款怎么核对' and candidate['cover']=='先看责任'
-        assert candidate['writer_snapshot']['name']==w['name'] and candidate['word_limit']==1500
+        assert candidate['writer_snapshot']['name']==w['name'] and 'word_limit' not in candidate
         assert candidate['sources'][0]['id'] == linked['id']
         assert candidate['knowledge_snapshot']['documents'][0]['hash'] == linked['hash']
         assert candidate['reference']==p['reference'] and candidate['parent_draft_id']==d['id']
@@ -189,7 +190,9 @@ def test_queue_candidate_preserves_original_and_parses_fields(env):
         assert c.get('/api/drafts/'+d['id']).json()['body']==d['body']
         assert p['reference'] in seen[0]['messages'][1]['content']
         assert linked['text'] in seen[0]['messages'][1]['content']
-        assert any(x['name']=='正文不超过1500字' for x in candidate['checks'])
+        length = next(check for check in candidate['checks'] if check['id'] == 'body_length')
+        assert length['allowed_ranges'] == [list(bounds) for bounds in relative_length_ranges(p['reference'])]
+        assert not length['passed'] and length['blocking']
     finally:server.shutdown();server.server_close();thread.join()
 
 
@@ -247,3 +250,20 @@ def test_learned_rules_cannot_count_same_root_candidates_and_auxiliary_approval(
     assert r.status_code==409
     auxiliary=c.post('/api/drafts',json={'ip_id':ip['id'],'skill':'customer-needs-miner','title':'需求分析','body':'客户关心预算。','fact_status':'none'}).json()
     assert c.post(f"/api/drafts/{auxiliary['id']}/approve",json={'version':1}).status_code==409
+
+
+def test_unassigned_generic_draft_adapts_to_target_ip_without_reassigning_parent(env):
+    app, client, ip, _ = env
+    d = draft(client, ip['id'])
+    writer = ready(client, ip['id'])
+    with app.state.Session.begin() as db:
+        row = db.get(Record, d['id'])
+        row.ip_id = None
+        row.payload = {**row.payload, 'generic_material': True}
+    path = f"/api/drafts/{d['id']}/rewrite/context"
+    response = client.post(path, json={**params(writer, d), 'ip_id': ip['id']})
+    assert response.is_success, response.text
+    ctx = response.json()
+    assert ctx['ip_id'] == ip['id'] and ctx['parent_draft_id'] == d['id']
+    assert d['body'] in ctx['prompt']
+    assert client.get(f"/api/drafts/{d['id']}").json()['ip_id'] is None

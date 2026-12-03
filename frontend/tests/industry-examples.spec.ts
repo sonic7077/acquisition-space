@@ -7,13 +7,15 @@ test('行业样例预览只补空白项并随写手保存',async({page,request})
   await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();
   await page.getByRole('button',{name:'IP与写手',exact:true}).click();
   await page.getByLabel('目标IP',{exact:true}).selectOption(ip.id);
-  const modal=page.getByRole('form',{name:'IP Skill 配置'});
+  const modal=page.getByRole('form',{name:'写手 Skill 配置'});
   await modal.getByLabel('写手名称',{exact:true}).fill('装修参考写手');
   await expect(modal.getByRole('button',{name:'生成参考样例',exact:true})).toBeDisabled();
   await modal.getByLabel('所属行业',{exact:true}).fill('家装设计');
-  await modal.getByText('填写 12 问',{exact:true}).click();
+  await modal.getByText('写手内容完善',{exact:true}).click();
+  await expect(modal.getByText(/\/12 已填写/)).toHaveCount(0);
   await modal.getByLabel('第1问',{exact:true}).fill('我已填写的真实身份');
   await modal.getByRole('button',{name:'生成参考样例',exact:true}).click();
+  await expect(modal.getByText('查看写手参考样例',{exact:true})).toBeVisible();
   await expect(modal.getByRole('button',{name:'仅填入空白项',exact:true})).toBeVisible();
   await expect(modal.getByLabel('第2问',{exact:true})).toHaveValue('');
   await modal.getByLabel('第3问',{exact:true}).fill('预览期间补充的真实产品');

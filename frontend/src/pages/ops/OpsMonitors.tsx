@@ -111,7 +111,7 @@ export default function OpsMonitors(c: Ctx) {
               <tbody>
                 {monitorPage.items.map((m) => (
                   <tr key={m.id}>
-                    <td>{m.name || `任务 #${m.id}`}</td>
+                    <td>{m.name || "未命名监控任务"}</td>
                     <td>{m.type || "—"}</td>
                     <td>
                       <Badge value={m.enabled ? "online" : "offline"} />
@@ -192,8 +192,8 @@ export default function OpsMonitors(c: Ctx) {
               <tbody>
                 {punishPage.items.map((p, i) => (
                   <tr key={p.exportId || i}>
-                    <td>{p.title || p.exportId || "—"}</td>
-                    <td>{p.nickname || p.uid || "—"}</td>
+                    <td>{p.title || "未命名作品"}</td>
+                    <td>{p.nickname || "账号未记录"}</td>
                     <td>{p.reason || p.abnormalReason || "—"}</td>
                     <td>
                       <div className="button-row">
@@ -226,7 +226,7 @@ export default function OpsMonitors(c: Ctx) {
       </Card>
 
       {runTarget && (
-        <Modal title={`立即执行监控任务 · ${runTarget.name || `#${runTarget.id}`}`} onClose={() => setRunTarget(null)}>
+        <Modal title={`立即执行监控任务 · ${runTarget.name || "未命名任务"}`} onClose={() => setRunTarget(null)}>
           <Notice>若该任务属于自动评论/自动私信类监控，立即执行将真实触发对应动作，请确认后再运行。</Notice>
           <div className="button-row">
             <button
@@ -247,7 +247,7 @@ export default function OpsMonitors(c: Ctx) {
 
       {hideTarget && (
         <Modal title="隐藏异常作品（设为仅自己可见）" onClose={() => setHideTarget(null)}>
-          <Notice>将把视频号异常作品 {hideTarget.exportId} 设为仅自己可见，不会永久删除作品。</Notice>
+          <Notice>将把视频号异常作品 「{hideTarget.title || "未命名作品"}」设为仅自己可见，不会永久删除作品。</Notice>
           <div className="button-row">
             <button
               className="primary"

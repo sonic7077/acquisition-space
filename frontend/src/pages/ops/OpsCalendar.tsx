@@ -15,11 +15,12 @@ import {
 import { api, patch, post, type Row } from "../../api";
 import { Card, Empty, Field, Modal, Notice, getError } from "../../components/ui";
 import { type Ctx, filterIp, useRows } from "../../context";
+import { publishDraftLabel } from "../publishDraftLabel";
 
 type CalendarView = "month" | "week";
 type StatusKey = "" | "pending" | "draft_ready" | "published" | "failed";
 
-type ScheduleAccount = { id: string; nickname: string; vendor_uid: string; node_name: string };
+type ScheduleAccount = { id: string; nickname: string; node_name: string };
 type ScheduleContent = { title: string; publish_copy: string; video: string | null; cover: string | null };
 
 const STATUS_META: Record<Exclude<StatusKey, "">, { label: string; tone: string }> = {
@@ -144,7 +145,7 @@ function CalendarCreateModal({
   onCreated: () => void;
 }) {
   const drafts = filterIp(useRows(c.can("drafts") ? "/drafts" : "/drafts/options", c.version), c.ip).filter(
-    (d) => d.approved_version === d.version && !d.read_only,
+    (d) => d.ip_id && d.approved_version === d.version && !d.read_only,
   );
   const [draftId, setDraftId] = useState("");
   const [platform, setPlatform] = useState("抖音");
@@ -284,7 +285,7 @@ function CalendarCreateModal({
             <option value="">请选择稿件</option>
             {drafts.map((d) => (
               <option key={d.id} value={d.id}>
-                {d.title} / v{d.version}
+                {publishDraftLabel(d)}
               </option>
             ))}
           </select>
@@ -320,7 +321,7 @@ function CalendarCreateModal({
             </option>
             {accounts.map((a) => (
               <option key={a.id} value={a.id}>
-                {a.nickname} · {a.vendor_uid} · {a.node_name}
+                {a.nickname || "未命名账号"}{a.node_name && ` · ${a.node_name}`}
               </option>
             ))}
           </select>
@@ -807,8 +808,8 @@ export default function OpsCalendar(c: Ctx) {
                 </div>
                 {detailData.item.vcat_draft_id && (
                   <div>
-                    <span className="muted">草稿箱 ID</span>
-                    <p>#{detailData.item.vcat_draft_id}</p>
+                    <span className="muted">草稿箱</span>
+                    <p>已推送</p>
                   </div>
                 )}
               </div>
@@ -939,7 +940,7 @@ export default function OpsCalendar(c: Ctx) {
                   </div>
                   {detailData.item.calendar_status === "draft_ready" && (
                     <small className="muted">
-                      该任务已完成草稿箱推送，修改发布时间将保留已有草稿 #{detailData.item.vcat_draft_id}，无需重新上传视频。
+                      该任务已完成草稿箱推送，修改发布时间将保留已有草稿，无需重新上传视频。
                     </small>
                   )}
                   {rescheduleError && <p className="error-text" role="alert">{rescheduleError}</p>}
@@ -969,7 +970,6 @@ export default function OpsCalendar(c: Ctx) {
                             {ev.from_planned_at_bj && ev.to_planned_at_bj && (
                               <span>时间变更：{ev.from_planned_at_bj} → {ev.to_planned_at_bj}</span>
                             )}
-                            {ev.detail?.vcat_draft_id && <span>草稿 ID：#{ev.detail.vcat_draft_id}</span>}
                             {ev.detail?.error_message && <span className="error-text">原因：{ev.detail.error_message}</span>}
                             {ev.detail?.evidence_url && (
                               <a href={ev.detail.evidence_url} target="_blank" rel="noreferrer">

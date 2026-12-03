@@ -63,7 +63,7 @@ const GROUPS = [
       ["materials", "选题库", Lightbulb],
       ["authors", "对标博主", Users],
       ["drafts", "审稿", FileCheck],
-      ["assets", "拍摄上传", Clapperboard],
+      ["assets", "待发布任务", Clapperboard],
       ["schedules", "发布排期", CalendarDays],
     ],
   },
@@ -216,10 +216,10 @@ export default function App() {
     if (page !== "materials") setPreferredWriter(null);
   }, [page]);
   const go = (next: string, selectedId?: string) => {
-    setSelectedDraftId(next === "drafts" || next === "assets" ? selectedId : undefined);
+    setSelectedDraftId(next === "drafts" || next === "assets" || next === "schedules" ? selectedId : undefined);
     setSelectedScheduleId(next === "ops-tasks" ? selectedId : undefined);
     setSelectedSettingsTab(next === "settings" ? selectedId : undefined);
-    if ((next === "drafts" || next === "assets" || next === "ops-tasks") && selectedId) setIp("");
+    if ((next === "drafts" || next === "assets" || next === "schedules" || next === "ops-tasks") && selectedId) setIp("");
     location.hash = next;
     setPage(next);
     setError("");
@@ -243,6 +243,7 @@ export default function App() {
       />
     );
   const title = page === "users" && me.role === "leader" ? "数据分享" : (ALL.find((r) => r[0] === page)?.[1] as string) || "工作台";
+  const pageHeading = page === "assets" ? "待发布内容" : title;
   const group = GROUPS.find((g) => g.items.some((i) => i[0] === page))?.name;
   const ctx = { me, ips, ip, version, run, go, notify, can };
   return (
@@ -526,7 +527,7 @@ export default function App() {
           <div className="page-title">
             <div>
               {page !== "writers" && <p className="eyebrow">YOUR CONTENT GROWTH WORKSPACE</p>}
-              <h1>{title}</h1>
+              <h1>{pageHeading}</h1>
               <p>
                 {(
                   {
@@ -534,7 +535,7 @@ export default function App() {
                     leads: "按来源查看评论和咨询，从有效需求直接创建选题。",
                     knowledge: "让已有知识成为写手的可靠依据。",
                     settings: "统一管理模型、密钥与外部服务。",
-                    writers: "结合写手资料、基础 Skill 和知识库，生成可用于素材改写的专属 Skill。",
+                    writers: "结合写手资料和知识库，生成可用于素材改写的专属 Skill。",
                   } as Row
                 )[page] || "每一步有记录，让团队协作更清晰。"}
               </p>
@@ -588,7 +589,7 @@ export default function App() {
           ) : page === "assets" ? (
             <Assets key={selectedDraftId || ip || "assets"} {...ctx} initialDraftId={selectedDraftId} />
           ) : page === "schedules" ? (
-            <Schedules {...ctx} />
+            <Schedules key={selectedDraftId || "schedules"} {...ctx} initialDraftId={selectedDraftId} />
           ) : page === "ops-accounts" ? (
             <OpsAccounts {...ctx} />
           ) : page === "ops-challenges" ? (
@@ -610,7 +611,7 @@ export default function App() {
           )}
           </Fragment>
           <footer>
-            获客空间 · 让知识持续转化为内容价值 <span>本地工作空间 / v0.1</span>
+            获客空间 · 让知识持续转化为内容价值 <span>本地工作空间</span>
           </footer>
         </main>
       </div>

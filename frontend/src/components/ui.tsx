@@ -208,13 +208,13 @@ export function Modal({
         className="modal"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="card-head">
+        <div className="card-head modal-header">
           <h2>{title}</h2>
           <button className="icon-button" onClick={onClose} aria-label="关闭">
             <X size={20} />
           </button>
         </div>
-        {children}
+        <div className="modal-body">{children}</div>
       </section>
     </div>
   );

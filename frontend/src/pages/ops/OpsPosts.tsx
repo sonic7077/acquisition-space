@@ -135,14 +135,14 @@ export default function OpsPosts(c: Ctx) {
                     <td>
                       {p.url ? (
                         <a href={p.url} target="_blank" rel="noreferrer">
-                          {p.title || p.vendor_post_id}
+                          {p.title || "未命名作品"}
                         </a>
                       ) : (
-                        p.title || p.vendor_post_id
+                        p.title || "未命名作品"
                       )}
                     </td>
                     <td>
-                      {p.platform_name} · {p.account_nickname}
+                      {p.platform_name} · {p.account_id ? p.account_nickname || "账号未命名" : "账号未记录"}
                     </td>
                     <td>{cell(p.views)}</td>
                     <td>{cell(p.likes)}</td>
@@ -189,7 +189,7 @@ export default function OpsPosts(c: Ctx) {
       </Card>
 
       {dailyPost && (
-        <Modal title={`分日数据 · ${dailyPost.title || dailyPost.vendor_post_id}`} onClose={() => setDailyPost(null)}>
+        <Modal title={`分日数据 · ${dailyPost.title || "未命名作品"}`} onClose={() => setDailyPost(null)}>
           {dailyRows.length ? (
             <div className="table-scroll">
               <table>
@@ -225,7 +225,7 @@ export default function OpsPosts(c: Ctx) {
       )}
 
       {visibleTarget && (
-        <Modal title={`修改作品可见性 · ${visibleTarget.title || visibleTarget.vendor_post_id}`} onClose={() => setVisibleTarget(null)}>
+        <Modal title={`修改作品可见性 · ${visibleTarget.title || "未命名作品"}`} onClose={() => setVisibleTarget(null)}>
           <Notice>将向渠道推广器下发单条可见性调整任务，把该作品设为「仅自己可见」。</Notice>
           <div className="button-row">
             <button

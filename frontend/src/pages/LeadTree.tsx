@@ -45,8 +45,8 @@ export default function LeadTree({c,rows,q,type,intent,contentType="all",onEdit,
             </div>
             <p className="lead-original">{r.body||'未记录原话'}</p>
             <div className="lead-entry-meta"><span>跟进阶段：<Badge value={r.status}/></span><span>负责人：{r.owner||'未分配'}</span><span>下次跟进：{r.next_followup||'未安排'}</span></div>
-            <small>{r.analysis_basis||r.intent_basis||'标签待核实'} · {r.analysis_version||'历史记录'}</small>
-            {r.source_type==='platform_comment'&&<small>评论ID：{r.platform_comment_id||'未记录'} · 用户ID：{r.commenter_id||'未记录'} · 赞 {r.likes??'—'} · {r.comment_scope==='first_level'?'仅一级评论':'采集层级未记录'}{r.reply_count!=null?` · 平台回复数 ${r.reply_count}（未采回复正文）`:''}{r.parent_comment_id?` · 父评论ID ${r.parent_comment_id}`:''}</small>}
+            <small>{r.analysis_basis||r.intent_basis||'标签待核实'}</small>
+            {r.source_type==='platform_comment'&&<small>赞 {r.likes??'—'} · {r.comment_scope==='first_level'?'仅一级评论':'采集层级未记录'}{r.reply_count!=null?` · 平台回复数 ${r.reply_count}（未采回复正文）`:''}{r.parent_comment_id?' · 回复评论':''}</small>}
             {r.published_at&&<small>评论发布：{new Date(Number(r.published_at)*1000).toLocaleString('zh-CN')}</small>}
             {r.reply&&<p className="lead-reply">回复记录：{r.reply}</p>}
             <div className="lead-entry-footer"><small>{r.collected_at?`采集：${fmt(r.collected_at)}`:r.created_at?`登记：${fmt(r.created_at)}`:''}{r.feishu_synced_at?' · 已同步飞书':''}</small>{r.source?.startsWith('https://')?<a href={r.source} target="_blank" rel="noreferrer">原始来源 <ExternalLink size={12}/></a>:r.source&&<small>来源：{r.source}</small>}</div>

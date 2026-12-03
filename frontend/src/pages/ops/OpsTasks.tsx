@@ -64,7 +64,7 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
         title: "发布已确认成功",
         message: res.evidence_url
           ? "已向平台查询确认发布成功，发表链接已回填。"
-          : `已向平台查询确认发布成功（作品ID：${res.platform_post_id || "—"}）。`,
+          : "已向平台查询确认发布成功。",
         task: res,
       });
       c.notify("已查询确认：发布成功");
@@ -83,7 +83,7 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
       setFeedback({
         kind: confirmed ? "success" : "info",
         title: confirmed ? "草稿箱推送已确认成功" : "已推送到草稿箱（待回读确认）",
-        message: res.verification_detail || `草稿ID: ${res.vendor_draft_id || "—"}`,
+        message: res.verification_detail || "草稿已推送，可查看任务状态。",
         task: res,
       });
       if (confirmed) c.notify("已回读确认草稿箱保存成功");
@@ -366,11 +366,11 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
                   return (
                     <tr key={t.id}>
                       <td>
-                        <strong>{t.title || t.draft_id}</strong>
-                        <small>v{t.draft_version} · 尝试 #{t.attempt_no}</small>
+                        <strong>{t.title || "未命名稿件"}</strong>
+                        <small>尝试 #{t.attempt_no}</small>
                       </td>
                       <td>
-                        {t.platform} · {t.account_nickname || t.account_id}
+                        {t.platform} · {t.account_nickname || "账号未记录"}
                       </td>
                       <td>
                         <div>{t.execution_mode === "draft" ? "推草稿箱" : "正式发布"}</div>
@@ -402,9 +402,6 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
                             <div className="ops-task-error">
                               {t.error_message || t.verification_detail || "发布失败"}
                             </div>
-                            {t.vendor_draft_id && (
-                              <small className="muted">草稿ID: {t.vendor_draft_id}</small>
-                            )}
                           </div>
                         ) : t.evidence_url ? (
                           <div>
@@ -420,7 +417,7 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
                         ) : t.state === "PUBLISHED" ? (
                           <div>
                             <small>
-                              {t.platform_post_id ? `作品ID: ${t.platform_post_id}` : "已查询确认发布成功"}
+                              已查询确认发布成功
                             </small>
                             {t.verification_detail && (
                               <small className="muted" style={{ display: "block" }}>
@@ -430,7 +427,7 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
                           </div>
                         ) : t.vendor_draft_id ? (
                           <div>
-                            <small>草稿ID: {t.vendor_draft_id}</small>
+                            <small>已提交到草稿箱</small>
                             {t.verification_detail && (
                               <small className="muted" style={{ display: "block" }}>
                                 {t.verification_detail}
@@ -597,9 +594,9 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
       )}
 
       {promoteTarget && (
-        <Modal title={`草稿转正式发布 · ${promoteTarget.title || promoteTarget.draft_id}`} onClose={() => setPromoteTarget(null)}>
+        <Modal title={`草稿转正式发布 · ${promoteTarget.title || "未命名稿件"}`} onClose={() => setPromoteTarget(null)}>
           <Notice>
-            将调用渠道推广器把草稿 #{promoteTarget.vendor_draft_id} 转为正式发布任务（账号：{promoteTarget.account_nickname}）。提交后会自动查询确认平台结果。
+            将调用渠道推广器把该草稿转为正式发布任务（账号：{promoteTarget.account_nickname}）。提交后会自动查询确认平台结果。
           </Notice>
           <form onSubmit={promoteDraft}>
             <Field label="定时调度归属">

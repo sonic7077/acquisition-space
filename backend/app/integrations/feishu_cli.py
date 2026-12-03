@@ -47,7 +47,11 @@ def response_payload(result):
 
 
 def request(method, path, data=None, params=None):
-    if method not in ('GET','POST','PUT') or not re.fullmatch(r'/(?:bitable/v1/apps/[A-Za-z0-9/]+|wiki/v2/spaces/get_node)',path):
+    document_read = method == 'GET' and data is None and not params and re.fullmatch(
+        r'/docx/v1/documents/[A-Za-z0-9]{1,128}/raw_content', path)
+    existing_api = method in ('GET', 'POST', 'PUT') and re.fullmatch(
+        r'/(?:bitable/v1/apps/[A-Za-z0-9/]+|wiki/v2/spaces/get_node)', path)
+    if not (document_read or existing_api):
         raise IntegrationError('不支持的飞书 CLI 请求路径')
     args=[executable(),'api',method,'/open-apis'+path]
     if params:

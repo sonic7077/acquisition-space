@@ -426,9 +426,9 @@ export default function OpsAccounts(c: Ctx) {
           {pendingPage.items.map((item: Row) => (
             <div className="ops-pending-item" key={`${item.node_id}-${item.external_user_id}`}>
               <div>
-                <strong>{item.display_label || `渠道推广器 #${item.external_user_id}`}</strong>
+                <strong>{item.display_label || "渠道推广器"}</strong>
                 <small className="muted" style={{ marginLeft: 8 }}>
-                  节点：{item.node_name} · 外部账号 #{item.external_user_id}
+                  节点：{item.node_name}
                   {item.username ? ` · ${item.username}` : ""}
                   {item.masked_mobile ? ` · ${item.masked_mobile}` : ""}
                 </small>
@@ -495,7 +495,6 @@ export default function OpsAccounts(c: Ctx) {
                     <div>
                       <strong>{pa.display_label}</strong>
                       <div className="ops-promoter-meta" style={{ marginTop: 3 }}>
-                        {pa.external_user_id && <span>#{pa.external_user_id}</span>}
                         {pa.username && <span>@{pa.username}</span>}
                         {pa.masked_mobile && <span>{pa.masked_mobile}</span>}
                       </div>
@@ -664,7 +663,7 @@ export default function OpsAccounts(c: Ctx) {
             <option value="">全部渠道推广器</option>
             {promoters.map((pa: Row) => (
               <option key={pa.id} value={pa.id}>
-                {pa.display_label} (#{pa.external_user_id})
+                {pa.display_label}{pa.node_name && ` · ${pa.node_name}`}
               </option>
             ))}
           </select>
@@ -742,15 +741,11 @@ export default function OpsAccounts(c: Ctx) {
                     <tr key={a.id} className={isDimmed ? "ops-row-dimmed" : undefined}>
                       <td>
                         <strong>{a.nickname}</strong>
-                        <small style={{ display: "block" }}>{a.vendor_uid}</small>
                         {a.remark && <small className="muted">备注：{a.remark}</small>}
                       </td>
                       <td>{a.platform_name}</td>
                       <td>
                         <div>{a.promoter_account_label || "未关联推广器（可转移归属）"}</div>
-                        {a.promoter_external_user_id && (
-                          <small className="muted">#{a.promoter_external_user_id}</small>
-                        )}
                       </td>
                       <td>
                         <Badge value={a.source || "promoter_import"} />
@@ -1001,11 +996,6 @@ export default function OpsAccounts(c: Ctx) {
                       {previewData.detected ? (
                         <>
                           <span>{previewData.display_label}</span>
-                          {previewData.external_user_id && (
-                            <small className="muted" style={{ marginLeft: 6 }}>
-                              #{previewData.external_user_id}
-                            </small>
-                          )}
                           {previewData.already_activated && (
                             <span className="badge good" style={{ marginLeft: 8 }}>
                               已激活过（再次提交将全量增量同步）
@@ -1111,9 +1101,6 @@ export default function OpsAccounts(c: Ctx) {
                       </strong>
                       <p>
                         节点：{activateJob.node_name || activateJob.result.promoter_account.node_name || "—"}
-                        {activateJob.result.promoter_account.external_user_id
-                          ? ` · 外部账号 #${activateJob.result.promoter_account.external_user_id}`
-                          : ""}
                       </p>
                     </div>
                   </div>
@@ -1574,7 +1561,6 @@ export default function OpsAccounts(c: Ctx) {
                 {activePromoters.map((pa: Row) => (
                   <option key={pa.id} value={pa.id}>
                     {pa.display_label}
-                    {pa.external_user_id ? ` (#${pa.external_user_id})` : ""}
                     {pa.node_name ? ` · ${pa.node_name}` : ""}
                   </option>
                 ))}

@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-test('素材写手按作品和目标 IP 选需求，切换 IP 后清空已选需求', async ({ page, request }) => {
+test('素材写手只按作品选择有权限的有效需求', async ({ page, request }) => {
   await request.post('/api/auth/login', { data: { username: 'admin', password: 'admin' } });
   const team = await (await request.post('/api/teams', { data: { name: '素材线索验收组' } })).json();
   const first = await (await request.post('/api/ips', { data: { team_id: team.id, name: '素材线索甲' } })).json();
@@ -10,7 +10,7 @@ test('素材写手按作品和目标 IP 选需求，切换 IP 后清空已选需
   })).json();
   async function createLead(ipId: string, body: string) {
     const response = await request.post('/api/records/leads', {
-      data: { ip_id: ipId, material_id: material.id, title: '保险咨询', contactable: false, body },
+      data: { ip_id: ipId, material_id: material.id, work_title: material.title, title: '保险咨询', contactable: false, body },
     });
     expect(response.ok()).toBeTruthy();
     return response.json();
@@ -18,26 +18,27 @@ test('素材写手按作品和目标 IP 选需求，切换 IP 后清空已选需
   const lead = await createLead(first.id, '保险一年多少钱？');
   const other = await createLead(second.id, '给父母买保险怎么选？');
 
+  const writer = await (await request.post('/api/writers/generate', { data: {
+    ip_id: first.id, name: '需求改写测试', industry: '保险',
+    answers: ['顾问','家庭','咨询','待核实','预算','不承诺','无','直说','无','你','1000','抖音'],
+  } })).json();
   await page.goto('/#materials');
   await page.getByRole('button', { name: '进入工作台' }).click();
   await page.getByRole('row').filter({ hasText: material.title }).getByRole('button', { name: '调用写手' }).click();
   const modal = page.getByRole('dialog', { name: '素材调用写手' });
-  const target = modal.getByLabel('调用目标IP', { exact: true });
+  await expect(modal.getByLabel('调用目标IP', { exact: true })).toHaveCount(0);
+  await modal.getByLabel('选择写手').selectOption(writer.id);
+  await modal.getByLabel('对标逐字稿').fill('买保险之前，先理清家里现有的保障。');
   const demand = modal.getByLabel('关联需求', { exact: true });
-  await target.selectOption(first.id);
-  await expect(demand.locator(`option[value="${lead.id}"]`)).toContainText('保险一年多少钱？');
-  await expect(demand.locator(`option[value="${other.id}"]`)).toHaveCount(0);
-  await demand.selectOption(lead.id);
-  await modal.getByRole('button', { name: '预览上下文' }).click();
-  await expect(modal.getByLabel('素材写手提示包')).toContainText('保险一年多少钱？');
-
-  await target.selectOption(second.id);
-  await expect(demand).toHaveValue('');
+  await expect(demand.locator(`option[value="${lead.id}"]`)).toHaveText(/^[^·]+ · 保险一年多少钱？$/);
   await expect(demand.locator(`option[value="${other.id}"]`)).toHaveCount(1);
-  await expect(demand.locator(`option[value="${lead.id}"]`)).toHaveCount(0);
-  const context = page.waitForRequest(r => r.url().endsWith(`/materials/${material.id}/writing/context`));
+  await demand.selectOption(lead.id);
+  const requestSent = page.waitForRequest(r => r.url().endsWith(`/materials/${material.id}/writing/context`));
   await modal.getByRole('button', { name: '预览上下文' }).click();
-  expect((await context).postDataJSON()).toMatchObject({ ip_id: second.id, need_id: null });
+  const payload = (await requestSent).postDataJSON();
+  expect(payload).toMatchObject({ need_id: lead.id, writer_id: writer.id });
+  expect(payload).not.toHaveProperty('ip_id');
+  await expect(modal.getByLabel('素材写手提示包')).toContainText('保险一年多少钱？');
 });
 
 test('素材写手只列当前作品的有效需求，审稿改编仍可查看原作品评论', async ({ page, request }) => {
@@ -85,9 +86,9 @@ test('素材写手只列当前作品的有效需求，审稿改编仍可查看�
   await dialog.getByRole('button', { name: '关闭' }).click();
 
   await page.getByRole('button', { name: '审稿', exact: true }).click();
-  await page.locator('.draft-item').filter({ hasText: draft.id.slice(0, 8) }).click();
-  await page.getByRole('button', { name: '用写手改编' }).click();
-  const rewrite = page.getByRole('dialog', { name: '用写手改编' });
+  await page.locator('.draft-item').filter({ hasText: draft.title }).click();
+  await page.getByRole('button', { name: '适配改写' }).click();
+  const rewrite = page.getByRole('dialog', { name: '适配改写' });
   const rewriteComments = rewrite.getByRole('region', { name: '原作品评论' });
   await expect(rewriteComments.getByRole('link', { name: '查看原作品' })).toHaveAttribute('href', first.source);
   await expect(rewriteComments.getByRole('checkbox', { name: /家庭保障先列多少预算/ })).toBeVisible();

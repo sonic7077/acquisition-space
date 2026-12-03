@@ -53,3 +53,24 @@ def test_cli_retains_business_code_without_upstream_text(monkeypatch, payload):
     with pytest.raises(IntegrationError, match='1254060') as failure:
         feishu_cli.request('PUT', '/bitable/v1/apps/token/tables/tbl/records/rec', {'fields': {}})
     assert 'private-field-value' not in str(failure.value)
+
+
+def test_cli_docx_raw_content_only_allows_exact_read_request(monkeypatch):
+    from backend.app.integrations import feishu_cli
+
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, json.dumps({'ok': True, 'data': {'content': '参考文本'}}), '')
+
+    monkeypatch.setattr(feishu_cli, 'executable', lambda: '/trusted/lark-cli')
+    monkeypatch.setattr(subprocess, 'run', run)
+    path = '/docx/v1/documents/StyleSample123/raw_content'
+    assert feishu_cli.request('GET', path) == {'content': '参考文本'}
+    assert calls == [['/trusted/lark-cli', 'api', 'GET', '/open-apis' + path]]
+    for invalid_method, invalid_path in [('POST', path), ('PUT', path), ('GET', path + '/extra'),
+                                         ('GET', path.replace('StyleSample123', '..'))]:
+        with pytest.raises(IntegrationError):
+            feishu_cli.request(invalid_method, invalid_path)
+    assert len(calls) == 1

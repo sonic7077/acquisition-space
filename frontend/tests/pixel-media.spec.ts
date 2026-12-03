@@ -1,0 +1,259 @@
+import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+
+const draft = {
+  id: "short-draft", title: "先查保障", body: "先查已有的保障责任。",
+  skill: "original-video-writer", version: 2, approved_version: 2,
+  publish_derivative: true, parent_version: 1, status: "approved", ip_id: "test-ip",
+};
+const job = { id: "pixel-job", draft_id: draft.id, version: draft.version };
+
+async function openMedia(page: Page, request: APIRequestContext, cloneAvailable: boolean, {
+  mediaStatus = () => null, referenceConfigured = false, cloneUnavailableReason, schemes,
+}: {
+  mediaStatus?: () => "generated" | "generated_incomplete" | "complete" | null;
+  schemes?: Array<{ id: string; name: string; aspect: string; variants: Array<{ id: string; name: string; description: string; available?: boolean }> }>;
+  referenceConfigured?: boolean;
+  cloneUnavailableReason?: "spark_disabled" | "clone_runtime_missing";
+} = {}) {
+  expect((await request.post("/api/auth/login", { data: { username: "admin", password: "admin" } })).ok()).toBe(true);
+  await page.route("**/api/assets/pending-content", route => route.fulfill({
+    json: [{
+      id: "parent-draft", version: 1, approved_version: 1, title: "已审批原稿",
+      status: "approved", children: [{ ...draft, media_status: mediaStatus() }], jobs: [],
+    }],
+  }));
+  await page.route("**/api/assets/pixel/config", route => route.fulfill({
+    json: { enabled: true, clone_available: cloneAvailable, reference_configured: referenceConfigured,
+      clone_unavailable_reason: cloneUnavailableReason, schemes },
+  }));
+  await page.goto("/#assets");
+  await page.getByRole("button", { name: "进入工作台" }).click();
+  await page.getByRole("button", { name: "展开已审批原稿的子项" }).click();
+  const row = page.getByRole("row").filter({ hasText: draft.title });
+  const upload = row.getByRole("button", { name: "选择上传", exact: true });
+  if (!mediaStatus()) await upload.click();
+  return { upload, row, drawer: page.getByRole("dialog", { name: "媒体上传" }) };
+}
+
+test("短视频侧栏可选默认配音，轮询成片并关联横版封面", async ({ page, request }) => {
+  let status: string | undefined;
+  let apiListReads = 0;
+  await page.route("**/api/assets", route => {
+    apiListReads++;
+    return route.fulfill({ json: [] });
+  });
+  await page.route(/\/api\/assets\/pixel(?:\?.*)?$/, async route => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      const body = request.postData()!;
+      expect(body).toMatch(/name="draft_id"\r\n\r\nshort-draft/);
+      expect(body).toMatch(/name="version"\r\n\r\n2/);
+      expect(body).toMatch(/name="voice"\r\n\r\nfemale/);
+      expect(body).not.toContain("reference_audio");
+      status = "queued";
+      return route.fulfill({ json: { ...job, status, progress: 0 } });
+    }
+    const query = new URL(request.url()).searchParams;
+    expect(query.get("draft_id")).toBe(draft.id);
+    expect(query.get("version")).toBe("2");
+    return route.fulfill({ json: { job: status ? { ...job, status, progress: status === "ready" ? 100 : 0 } : null } });
+  });
+  await page.route("**/api/assets/pixel/pixel-job/attach", route => {
+    expect(route.request().postDataJSON()).toEqual({ cover: "landscape" });
+    status = "attached";
+    return route.fulfill({ json: { ...job, status, progress: 100, cover: "landscape" } });
+  });
+  await page.route(/\/api\/assets\/pixel\/pixel-job\/(?:video|portrait|landscape)$/,
+    route => route.fulfill({ status: 404 }));
+  await page.route("**/api/drafts", route => route.fulfill({ json: [draft] }));
+  await page.route("**/api/schedules/content-options?*", route => {
+    expect(new URL(route.request().url()).searchParams.get("draft_id")).toBe(draft.id);
+    return route.fulfill({ json: { title: draft.title, publish_copy: "先核对保障责任。",
+      video: "生成视频.mp4", cover: "生成封面.png" } });
+  });
+
+  const { upload, row, drawer } = await openMedia(page, request, false, {
+    mediaStatus: () => status === "attached" ? "generated" : null,
+  });
+  await expect(drawer.getByRole("radio", { name: "自主上传" })).toBeChecked();
+  await expect(drawer.getByRole("button", { name: /^选择视频与封面/ })).toBeVisible();
+  await drawer.getByRole("radio", { name: "根据文案生成" }).check();
+  const voice = drawer.getByRole("combobox", { name: "配音" });
+  await expect(voice.getByRole("option", { name: "克隆参考音色" })).toBeDisabled();
+  await voice.selectOption("female");
+  await drawer.getByRole("button", { name: "生成视频和封面" }).click();
+  await expect(drawer.getByRole("progressbar")).toBeVisible();
+  await drawer.getByRole("button", { name: "关闭" }).click();
+  await expect(upload).toBeFocused();
+  status = "ready";
+  await upload.click();
+  await drawer.getByRole("radio", { name: "根据文案生成" }).check();
+  await expect(drawer.locator("video")).toHaveAttribute("src", "/api/assets/pixel/pixel-job/video");
+  await expect(drawer.getByRole("img", { name: "3∶4 竖版封面" })).toBeVisible();
+  await expect(drawer.getByRole("img", { name: "4∶3 横版封面" })).toBeVisible();
+  await drawer.getByRole("radio", { name: "4∶3 横版封面" }).check();
+  const callsBeforeAttach = apiListReads;
+  await drawer.getByRole("button", { name: "关联视频和所选封面" }).click();
+  await expect(drawer.getByRole("status")).toContainText("已关联视频和 4∶3 横版封面");
+  await expect(drawer.getByRole("radio", { name: "自主上传" })).toHaveCount(0);
+  await expect.poll(() => apiListReads).toBeGreaterThan(callsBeforeAttach);
+  await drawer.getByRole("button", { name: "关闭" }).click();
+  await expect(row).toContainText("已完成");
+  await expect(upload).toHaveCount(0);
+  const view = row.getByRole("button", { name: "查看媒体", exact: true });
+  await view.click();
+  await expect(drawer.locator("video")).toBeVisible();
+  await expect(drawer.getByRole("radio", { name: "自主上传" })).toHaveCount(0);
+  await drawer.getByRole("button", { name: "去发布排期", exact: true }).click();
+  const schedule = page.getByRole("dialog", { name: "新增发布排期" });
+  await expect(schedule.getByLabel("当前批准稿件")).toHaveValue(draft.id);
+  await expect(schedule).toContainText("视频 生成视频.mp4 · 封面 生成封面.png");
+});
+
+test("参考音色先核验上传和授权，失败后可改用默认男声", async ({ page, request }) => {
+  let attempts = 0;
+  await page.route(/\/api\/assets\/pixel(?:\?.*)?$/, route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: { job: null } });
+    attempts++;
+    const body = request.postData()!;
+    if (attempts === 1) {
+      expect(body).toMatch(/name="voice"\r\n\r\nclone/);
+      expect(body).toContain('name="reference_audio"; filename="voice.wav"');
+      expect(body).toMatch(/name="authorized"\r\n\r\ntrue/);
+      expect(body).toMatch(/name="reference_text"\r\n\r\n保单生效后/);
+      return route.fulfill({ status: 422, json: { detail: "参考音频需要能读出有效音轨" } });
+    }
+    expect(body).toMatch(/name="voice"\r\n\r\nmale/);
+    expect(body).not.toContain("reference_audio");
+    return route.fulfill({ json: { ...job, status: "queued", progress: 0 } });
+  });
+  const { drawer } = await openMedia(page, request, true);
+  await drawer.getByRole("radio", { name: "根据文案生成" }).check();
+  const voice = drawer.getByRole("combobox", { name: "配音" });
+  await voice.selectOption("clone");
+  const start = drawer.getByRole("button", { name: "生成视频和封面" });
+  await expect(start).toBeDisabled();
+  await drawer.getByLabel("参考音频", { exact: true }).setInputFiles({
+    name: "voice.wav", mimeType: "audio/wav", buffer: Buffer.from("RIFFvoice"),
+  });
+  await drawer.getByLabel("参考音频原文（可选）").fill("保单生效后");
+  await expect(start).toBeDisabled();
+  await drawer.getByRole("checkbox", { name: /本人音频或已获得/ }).check();
+  await start.click();
+  await expect(drawer.getByRole("alert")).toContainText("参考音频需要能读出有效音轨");
+  await voice.selectOption("male");
+  await start.click();
+  await expect(drawer.getByRole("progressbar")).toBeVisible();
+  expect(attempts).toBe(2);
+});
+
+test("已配置本人音色用于生成时无需重复上传音频", async ({ page, request }) => {
+  let submitted = false;
+  await page.route(/\/api\/assets\/pixel(?:\?.*)?$/, route => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      return route.fulfill({ json: { job: submitted ? { ...job, status: "narrating", progress: 10 } : null } });
+    }
+    const body = request.postData()!;
+    expect(body).toMatch(/name="voice"\r\n\r\nclone/);
+    expect(body).toMatch(/name="use_saved_reference"\r\n\r\ntrue/);
+    expect(body).not.toContain('name="reference_audio"');
+    submitted = true;
+    return route.fulfill({ json: { ...job, status: "queued", progress: 0 } });
+  });
+  const { drawer } = await openMedia(page, request, true, { referenceConfigured: true });
+  await drawer.getByRole("radio", { name: "根据文案生成" }).check();
+  await drawer.getByRole("combobox", { name: "配音" }).selectOption({ label: "使用已配置的本人音色" });
+  await expect(drawer.getByText("音色克隆引擎：Spark-TTS")).toBeVisible();
+  await expect(drawer.getByLabel("参考音频", { exact: true })).toHaveCount(0);
+  await drawer.getByRole("button", { name: "生成视频和封面" }).click();
+  await expect(drawer.getByRole("progressbar")).toBeVisible();
+  expect(submitted).toBe(true);
+});
+
+test("克隆环境缺失时仍显示已保存的本人音色和原因", async ({ page, request }) => {
+  await page.route(/\/api\/assets\/pixel\?/,
+    route => route.fulfill({ json: { job: null } }));
+  const { drawer } = await openMedia(page, request, false, {
+    referenceConfigured: true, cloneUnavailableReason: "clone_runtime_missing",
+  });
+  await drawer.getByRole("radio", { name: "根据文案生成" }).check();
+  const voice = drawer.getByRole("combobox", { name: "配音" });
+  await expect(voice.getByRole("option", { name: /已配置的本人音色/ })).toBeDisabled();
+  await expect(voice.getByRole("option", { name: "克隆参考音色" })).toBeDisabled();
+  await expect(drawer.getByRole("status")).toContainText("本人录音已保存");
+  await expect(drawer.getByRole("status")).toContainText("运行主机尚未配置 Spark-TTS");
+  await expect(voice).toHaveValue("male");
+  await voice.selectOption("female");
+  await expect(voice).toHaveValue("female");
+});
+
+test("自主上传完成的稿件状态可回读并继续补充媒体", async ({ page, request }) => {
+  const { row, drawer } = await openMedia(page, request, false, { mediaStatus: () => "complete" });
+  await expect(row).toContainText("已完成");
+  await row.getByRole("button", { name: "管理媒体", exact: true }).click();
+  await expect(drawer.getByRole("radio", { name: "自主上传" })).toBeChecked();
+  await expect(drawer.getByRole("button", { name: /^选择视频与封面/ })).toBeVisible();
+});
+
+test("已关联的生成媒体缺件后保持生成入口且暂停排期", async ({ page, request }) => {
+  await page.route(/\/api\/assets\/pixel(?:\?.*)?$/, route => route.fulfill({ json: {
+    job: { ...job, status: "failed", progress: 100, error: "已关联媒体已被删除，可以重新生成" },
+  } }));
+  const { row, drawer } = await openMedia(page, request, false, { mediaStatus: () => "generated_incomplete" });
+  await expect(row).toContainText("媒体待补齐");
+  await expect(row).not.toContainText("已完成");
+  await row.getByRole("button", { name: "查看媒体", exact: true }).click();
+  await expect(drawer.getByRole("radio", { name: "自主上传" })).toHaveCount(0);
+  await expect(drawer.getByRole("button", { name: "去发布排期", exact: true })).toHaveCount(0);
+  await expect(drawer.getByRole("button", { name: "提交重新生成" })).toBeEnabled();
+});
+
+test("已关联视频可以带提示重新生成，并在等待时预览原版", async ({ page, request }) => {
+  const first = { ...job, status: "attached", progress: 100, cover: "portrait", voice: "female" };
+  const next = { ...job, id: "lanshu-job", scheme: "lanshu", variant: "casefile" };
+  let status: "attached" | "queued" | "ready" = "attached";
+  await page.route(/\/api\/assets\/pixel(?:\?.*)?$/, route => {
+    if (route.request().method() === "POST") {
+      const body = route.request().postData()!;
+      expect(body).toMatch(/name="replace_job_id"\r\n\r\npixel-job/);
+      expect(body).toMatch(/name="scheme"\r\n\r\nlanshu/);
+      expect(body).toMatch(/name="variant"\r\n\r\ncasefile/);
+      expect(body).toMatch(/name="voice"\r\n\r\nfemale/);
+      expect(body).toMatch(/name="prompt"\r\n\r\n大字幕/);
+      status = "queued";
+      return route.fulfill({ status: 202, json: { ...next, status, progress: 0 } });
+    }
+    return route.fulfill({ json: status === "attached" ? { job: first } : {
+      job: { ...next, status, progress: status === "ready" ? 100 : 0 }, previous: first,
+    } });
+  });
+  const { row, drawer } = await openMedia(page, request, false, {
+    mediaStatus: () => "generated",
+    schemes: [
+      { id: "pixel", name: "像素风讲解", aspect: "9:16", variants: [
+        { id: "arcade", name: "街机闯关", description: "角色与章节" },
+      ] },
+      { id: "lanshu", name: "蓝书讲解", aspect: "16:9", variants: [
+        { id: "editorial", name: "留白", description: "暖白纸" },
+        { id: "casefile", name: "案卷", description: "证据卡与线索" },
+        { id: "presenter", name: "数字人口播", description: "需要服务", available: false },
+      ] },
+    ],
+  });
+  await row.getByRole("button", { name: "查看媒体" }).click();
+  await drawer.getByRole("button", { name: "重新生成", exact: true }).click();
+  await drawer.getByRole("combobox", { name: "生成方案" }).selectOption("lanshu");
+  const styles = drawer.getByRole("combobox", { name: "生成风格" });
+  await expect(styles.getByRole("option", { name: /数字人口播/ })).toBeDisabled();
+  await styles.selectOption("casefile");
+  await drawer.getByRole("textbox", { name: "调整提示词（可选）" }).fill("大字幕");
+  await drawer.getByRole("button", { name: "提交重新生成" }).click();
+  await expect(drawer.getByRole("progressbar")).toBeVisible();
+  await expect(drawer.getByText("上一版预览")).toBeVisible();
+  await expect(drawer.locator("video")).toHaveAttribute("src", "/api/assets/pixel/pixel-job/video");
+  status = "ready";
+  await expect(drawer.locator("video")).toHaveAttribute("src", "/api/assets/pixel/lanshu-job/video");
+  await expect(drawer.getByRole("button", { name: "关联视频和所选封面" })).toBeVisible();
+});

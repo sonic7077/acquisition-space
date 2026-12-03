@@ -354,6 +354,10 @@ def test_agent_media_server_upload_chunked_dedup_range_and_security(tmp_path: Pa
                 assert asset1["storage_mode"] == "agent"
                 assert asset1["ready_replicas"] == 1
                 assert not (app.state.data_dir / "assets" / asset1["id"]).exists()  # 0 video bytes stored on server!
+                pending = client.get("/api/assets/pending-content")
+                assert pending.is_success, pending.text
+                pending_draft = next(draft for draft in pending.json() if draft["id"] == draft_id)
+                assert pending_draft["media_status"] == "complete"
 
                 # Server /download returns 409 guidance for agent assets; /download-ticket returns valid read ticket
                 assert client.get(f"/api/assets/{asset1['id']}/download").status_code == 409

@@ -2,9 +2,8 @@ import { Pagination, usePagination } from "../components/Pagination";
 import { useState, type FormEvent } from "react";
 import { Plus } from "lucide-react";
 import { post, patch, type Row } from "../api";
-import { Badge, Empty, Card, Modal, Field, fmt, ROLE } from "../components/ui";
+import { Badge, Card, Modal, Field, fmt, ROLE } from "../components/ui";
 import { type Ctx, useRows } from "../context";
-import CreateIpDialog from "./CreateIpDialog";
 import { DataSharing, RolePermissions } from "./AccessControls";
 export default function UsersPage(c: Ctx) {
   const [tab, setTab] = useState<"accounts" | "permissions">("accounts");
@@ -22,40 +21,33 @@ function AccountManagement(c: Ctx) {
   const users = useRows("/users", c.version),
     teams = useRows("/teams", c.version),
     audit = useRows("/audit", c.version),
-    [modal, setModal] = useState(""),
+    [showUser, setShowUser] = useState(false),
     [target, setTarget] = useState<Row | null>(null),
     [team, setTeam] = useState(""),
     [role, setRole] = useState("member"),
     [selected, setSelected] = useState<string[]>([]);
   const userPage = usePagination(users);
-  const teamPage = usePagination(teams);
   const auditPage = usePagination(audit);
   function openUser(u?: Row) {
     setTarget(u || null);
     setTeam(u?.team_id || "");
     setRole(u?.role || "member");
     setSelected(u?.ip_ids || []);
-    setModal("user");
+    setShowUser(true);
   }
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const d = Object.fromEntries(new FormData(e.currentTarget));
     await c.run(async () => {
-      if (modal === "team") await post("/teams", d);
-      else {
-        const body: Row = {
-          ...d,
-          role,
-          team_id: team || null,
-          ip_ids: selected,
-        };
-        if (target) {
-          delete body.username;
-          if (!body.password) delete body.password;
-          await patch("/users/" + target.id, body);
-        } else await post("/users", body);
+      const body: Row = { ...d, role, team_id: team || null, ip_ids: selected };
+      if (target) {
+        delete body.username;
+        if (!body.password) delete body.password;
+        await patch("/users/" + target.id, body);
+      } else {
+        await post("/users", body);
       }
-      setModal("");
+      setShowUser(false);
     }, "保存成功");
   }
   return (
@@ -71,19 +63,13 @@ function AccountManagement(c: Ctx) {
           <p>查看本人和已获分享的数据，在获授权的功能中制作内容。</p>
         </Card>
       </div>
-      <Card
-        title={`团队账号 · ${users.length}`}
-        action={
-          <div className="button-row">
-            <button onClick={() => setModal("team")}>创建团队</button>
-            <button onClick={() => setModal("ip")}>创建IP</button>
-            <button className="primary" onClick={() => openUser()}>
-              <Plus size={16} />
-              新增用户
-            </button>
-          </div>
-        }
-      >
+      <Card>
+        <div className="card-head">
+          <button className="primary" style={{ marginLeft: "auto" }} onClick={() => openUser()}>
+            <Plus size={16} />
+            新增用户
+          </button>
+        </div>
         <div className="table-scroll">
           <table>
             <thead>
@@ -113,9 +99,7 @@ function AccountManagement(c: Ctx) {
                   <td>
                     {u.role === "admin"
                       ? "全部"
-                      : u.role === "leader"
-                        ? "本团队全部IP"
-                        : c.ips
+                      : c.ips
                             .filter((i) => u.ip_ids.includes(i.id))
                             .map((i) => i.name)
                             .join("、") || "未授权"}
@@ -162,29 +146,7 @@ function AccountManagement(c: Ctx) {
             </tbody>
           </table>
         </div>
-        <Pagination label="团队账号" state={userPage} />
-      </Card>
-      <Card title="团队与IP">
-        <div className="team-list">
-          {teamPage.items.map((t) => (
-            <div key={t.id}>
-              <strong>{t.name}</strong>
-              <p>
-                {c.ips
-                  .filter((i) => i.team_id === t.id)
-                  .map((i) => i.name)
-                  .join(" / ") || "尚未创建IP"}
-              </p>
-            </div>
-          ))}
-          {!teams.length && (
-            <Empty
-              title="先建立第一个团队"
-              body="创建团队和IP后，即可上传知识与制作内容。"
-            />
-          )}
-        </div>
-        <Pagination label="团队与IP" state={teamPage} />
+        <Pagination label="用户账号" state={userPage} />
       </Card>
       <Card title="操作日志" subtitle="最近200条；系统设置日志不包含密钥值">
         <table>
@@ -193,7 +155,6 @@ function AccountManagement(c: Ctx) {
               <th>时间</th>
               <th>操作人</th>
               <th>操作</th>
-              <th>对象</th>
             </tr>
           </thead>
           <tbody>
@@ -202,31 +163,20 @@ function AccountManagement(c: Ctx) {
                 <td>{fmt(a.created_at)}</td>
                 <td>{a.actor}</td>
                 <td>{a.action}</td>
-                <td>{a.object_id?.slice(0, 12) || "—"}</td>
               </tr>
             ))}
           </tbody>
         </table>
         <Pagination label="操作日志" state={auditPage} />
       </Card>
-      {modal === "ip" && <CreateIpDialog c={c} onClose={() => setModal("")} />}
-      {(modal === "team" || modal === "user") && (
-        <Modal
-          title={
-            modal === "team"
-              ? "创建团队"
-              : target
-                ? "编辑用户（保存后撤销其会话）"
-                : "新增用户"
-          }
-          onClose={() => setModal("")}
+      {showUser && (
+        <Modal title={target ? "编辑用户（保存后撤销其会话）" : "新增用户"}
+          onClose={() => setShowUser(false)}
         >
           <form onSubmit={submit}>
-            <Field label={modal === "user" ? "姓名" : "名称"}>
+            <Field label="姓名">
               <input name="name" required defaultValue={target?.name || ""} />
             </Field>
-            {modal === "user" && (
-              <>
                 <Field label="登录名">
                   <input
                     name="username"
@@ -264,7 +214,6 @@ function AccountManagement(c: Ctx) {
                     value={team}
                     onChange={(e) => {
                       setTeam(e.target.value);
-                      setSelected([]);
                     }}
                   >
                     <option value="">全局（仅管理员）</option>
@@ -275,11 +224,9 @@ function AccountManagement(c: Ctx) {
                     ))}
                   </select>
                 </Field>
-                {role === "member" && (
+                {role !== "admin" && (
                   <Field label="授权IP">
-                    {c.ips
-                      .filter((i) => i.team_id === team)
-                      .map((i) => (
+                    {c.ips.map((i) => (
                         <label className="check-row" key={i.id}>
                           <input
                             type="checkbox"
@@ -297,8 +244,6 @@ function AccountManagement(c: Ctx) {
                       ))}
                   </Field>
                 )}
-              </>
-            )}
             <button className="primary">保存</button>
           </form>
         </Modal>

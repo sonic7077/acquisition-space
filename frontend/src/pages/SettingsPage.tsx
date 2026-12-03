@@ -4,6 +4,7 @@ import { api, post, type Row } from "../api";
 import { Card, Field, Notice, getError } from "../components/ui";
 import ExecutorNodesPanel from "../components/ExecutorNodesPanel";
 import { type Ctx } from "../context";
+import SparkVoiceSettings from "./SparkVoiceSettings";
 const CONFIG: Record<
   string,
   { name: string; desc: string; fields: [string, string, string?][] }
@@ -48,6 +49,11 @@ const CONFIG: Record<
       ["model", "转写模型名称"],
       ["api_key", "API Key", "password"],
     ],
+  },
+  pixel_media: {
+    name: "像素视频",
+    desc: "生成像素风短视频与双比例封面。音色克隆由运行主机本地推理。",
+    fields: [],
   },
   executor: {
     name: "发布执行器",
@@ -161,6 +167,10 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       } else data[key] = key === "overlap_max" ? Number(v) / 100 : type === "number" ? Number(v) : v;
     });
     if (["model","collection","feishu"].includes(tab)) data.enabled = f.get("enabled") === "on";
+    if (tab === "pixel_media") {
+      data.enabled = f.get("enabled") === "on";
+      data.clone_engine = f.get("clone_engine");
+    }
     if (tab === "executor") {
       data.allow_client_local = f.get("allow_client_local") === "on";
       data.allow_interaction_write = f.get("allow_interaction_write") === "on";
@@ -253,6 +263,19 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                 </label>
               )}
               {['collection','feishu'].includes(tab) && <label className="check-row"><input name="enabled" type="checkbox" defaultChecked={settings[tab]?.enabled}/>{tab==='collection'?'启用TikHub采集':'启用飞书同步（采集完成后自动同步三表）'}</label>}
+              {tab === "pixel_media" && <>
+                <label className="check-row"><input name="enabled" type="checkbox"
+                  defaultChecked={settings.pixel_media?.enabled} />启用视频生成</label>
+                <Field label="音色克隆引擎">
+                  <select name="clone_engine" defaultValue={settings.pixel_media?.clone_engine ??
+                    (settings.pixel_media?.spark_enabled ? "spark" : "off")}>
+                    <option value="off">关闭音色克隆</option>
+                    <option value="qwen">Qwen3-TTS（本地）</option>
+                    <option value="spark">Spark-TTS（本地）</option>
+                  </select>
+                </Field>
+                <p className="muted">新生成的配音默认使用 1.5 倍语速。</p>
+              </>}
               {tab === 'executor' && <>
                 <label className="check-row"><input name="allow_client_local" type="checkbox" defaultChecked={settings.executor?.allow_client_local ?? true}/>允许操作者在个人电脑运行本机渠道推广器代理 (client_local)</label>
                 <label className="check-row"><input name="allow_interaction_write" type="checkbox" defaultChecked={Boolean(settings.executor?.allow_interaction_write)}/>允许在运营页外发评论回复与私信（默认关闭，仅受控人工确认触发）</label>
@@ -301,6 +324,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
           ) : (
             <p>正在加载管理员设置…</p>
           )}
+          {tab === "pixel_media" && settings && <SparkVoiceSettings run={c.run} />}
           {tab === "rules" && <div className="schema-preview">
             <h3>自动阻塞项</h3>
             <ul>
@@ -317,7 +341,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
             </ul>
             <a href="https://vcntpxdvgs9d.feishu.cn/docx/M4hxdZV1yoZ1ztxoQtWcXChHnaf" target="_blank" rel="noreferrer">查看飞书讲师原文 ↗</a>
           </div>}
-          {tab === "discovery" && <p className="muted">当前配置版本 v{settings?.discovery?.version||1}。样本不足或缺失数据时不计算对应指标；本人/停用账号不进入对标推荐。所有成员可在素材和使用说明中查看规则，只有管理员可修改。</p>}
+          {tab === "discovery" && <p className="muted">样本不足或缺失数据时不计算对应指标；本人/停用账号不进入对标推荐。所有成员可在素材和使用说明中查看规则，只有管理员可修改。</p>}
           {tab === 'collection' && <div className="schema-preview"><a href="https://docs.tikhub.io/doc-4579297" target="_blank" rel="noreferrer">查看 TikHub 官方说明 ↗</a><p className="muted">当前接入抖音、小红书与视频号。搜索任务自动读取范围内作品评论；不会因错误自动反复请求。每日调用预算是本系统的请求上限，实际计费以服务商账单为准。</p></div>}
           {tab === 'executor' && <div className="schema-preview">
             <ExecutorNodesPanel
@@ -395,7 +419,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
               </div>
             </div>
           </div>}
-          {tab === 'feishu' && <div className="schema-preview"><p>当前目标：<a href={settings?.feishu?.url} target="_blank" rel="noreferrer">打开飞书模板 ↗</a></p><div className="button-row"><button disabled={busy} onClick={async()=>{setBusy(true);await c.run(async()=>setSyncPreview(await post('/integrations/feishu/preview',{all_scopes:true,include_library:true})));setBusy(false)}}>预览全部现有数据</button><button disabled={busy||!schema?.ready||!syncPreview||!settings?.feishu?.enabled} onClick={async()=>{setBusy(true);await c.run(()=>post('/integrations/feishu/sync',{all_scopes:true}),'已提交全部范围三表同步，请在选题库任务中查看结果');setBusy(false)}}>同步全部博主、作品和评论</button></div>{syncPreview&&<Notice>三表数据：博主 {syncPreview.counts.authors}、作品 {syncPreview.counts.works}、平台评论 {syncPreview.counts.comments} 条。{syncPreview.library_counts&&<>材料：知识 {syncPreview.library_counts.knowledge}、专属写手 {syncPreview.library_counts.writers}、系统写手 {syncPreview.library_counts.builtin_writers}、稿件 {syncPreview.library_counts.drafts}、IP账号 {syncPreview.library_counts.ips} 条。</>}{syncPreview.notice}</Notice>}<div className="button-row"><button disabled={busy} onClick={async()=>{setBusy(true);await c.run(async()=>{setLibrarySchema(await post('/integrations/feishu/library/prepare',{}));setSchema(await api('/integrations/feishu/schema'))},'材料同步表已检查；保留模板字段和公式');setBusy(false)}}>准备材料同步表</button><button disabled={busy||!schema?.ready||!librarySchema?.ready||!syncPreview||!settings?.feishu?.enabled} onClick={async()=>{setBusy(true);await c.run(()=>post('/integrations/feishu/sync',{all_scopes:true,include_library:true}),'已提交全部数据与材料同步，请在选题库任务中查看结果');setBusy(false)}}>同步全部数据与材料</button></div><p className="muted">材料同步将IP账号、稿件对应到原有表，并为知识库和写手SKILL补齐专表。包含8个系统写手，保留末级目录、问答、规则与版本；不设置发布、采集或审核触发开关。</p>{librarySchema?.warnings?.map((w:string)=><p className="error-text" key={w}>{w}</p>)}<div className="button-row"><button disabled={busy} onClick={async()=>{setBusy(true);await c.run(async()=>setSchema(await api('/integrations/feishu/schema')));setBusy(false)}}>读取三表与字段</button><button disabled={busy} onClick={async()=>{setBusy(true);await c.run(async()=>setSchema(await post('/integrations/feishu/prepare',{})),'已检查同步字段');setBusy(false)}}>检查并准备同步字段</button></div><p className="muted">先保存授权方式与目标链接，再读取字段。更换目标链接会清除原表ID和字段映射，请重新读取后配置。本机 CLI 使用现有登录凭证；应用模式使用下方密钥。准备操作会为三表补齐缺失的文本列“获客空间ID”“内容结构”“获客空间·IP”；保留已有字段和公式。请为应用开通多维表格读写权限，并授权访问此Base。</p><p className="muted">映射分组：authors（博主）、works（作品）、comments（评论）。字段键可用 title、body、likes、followers、source、author_id、material_id 等；值填写飞书字段名或字段ID。关系字段仅在类型与目标表匹配时写入。</p>{schema&&<><BadgeSchema ready={schema.ready}/>{schema.warnings?.map((w:string)=><p className="error-text" key={w}>{w}</p>)}{Object.entries(schema.tables||{}).map(([k,t]:[string,any])=><div key={k}><strong>{t.name} · {t.table_id}</strong><p className="muted">{t.fields.length} 个字段 · 已映射 {Object.keys(t.mapping).length} 项</p><pre>{Object.entries(t.mapping).map(([local,field]:[string,any])=>`${local} → ${field.field_name}（类型${field.type}）`).join('\n')}</pre></div>)}</>}</div>}
+          {tab === 'feishu' && <div className="schema-preview"><p>当前目标：<a href={settings?.feishu?.url} target="_blank" rel="noreferrer">打开飞书模板 ↗</a></p><div className="button-row"><button disabled={busy} onClick={async()=>{setBusy(true);await c.run(async()=>setSyncPreview(await post('/integrations/feishu/preview',{all_scopes:true,include_library:true})));setBusy(false)}}>预览全部现有数据</button><button disabled={busy||!schema?.ready||!syncPreview||!settings?.feishu?.enabled} onClick={async()=>{setBusy(true);await c.run(()=>post('/integrations/feishu/sync',{all_scopes:true}),'已提交全部范围三表同步，请在选题库任务中查看结果');setBusy(false)}}>同步全部博主、作品和评论</button></div>{syncPreview&&<Notice>三表数据：博主 {syncPreview.counts.authors}、作品 {syncPreview.counts.works}、平台评论 {syncPreview.counts.comments} 条。{syncPreview.library_counts&&<>材料：知识 {syncPreview.library_counts.knowledge}、专属写手 {syncPreview.library_counts.writers}、系统写手 {syncPreview.library_counts.builtin_writers}、稿件 {syncPreview.library_counts.drafts}、IP账号 {syncPreview.library_counts.ips} 条。</>}{syncPreview.notice}</Notice>}<div className="button-row"><button disabled={busy} onClick={async()=>{setBusy(true);await c.run(async()=>{setLibrarySchema(await post('/integrations/feishu/library/prepare',{}));setSchema(await api('/integrations/feishu/schema'))},'材料同步表已检查；保留模板字段和公式');setBusy(false)}}>准备材料同步表</button><button disabled={busy||!schema?.ready||!librarySchema?.ready||!syncPreview||!settings?.feishu?.enabled} onClick={async()=>{setBusy(true);await c.run(()=>post('/integrations/feishu/sync',{all_scopes:true,include_library:true}),'已提交全部数据与材料同步，请在选题库任务中查看结果');setBusy(false)}}>同步全部数据与材料</button></div><p className="muted">材料同步将IP账号、稿件对应到原有表，并为知识库和写手SKILL补齐专表。包含8个系统写手，保留末级目录、问答、规则与版本；不设置发布、采集或审核触发开关。</p>{librarySchema?.warnings?.map((w:string)=><p className="error-text" key={w}>{w}</p>)}<div className="button-row"><button disabled={busy} onClick={async()=>{setBusy(true);await c.run(async()=>setSchema(await api('/integrations/feishu/schema')));setBusy(false)}}>读取三表与字段</button><button disabled={busy} onClick={async()=>{setBusy(true);await c.run(async()=>setSchema(await post('/integrations/feishu/prepare',{})),'已检查同步字段');setBusy(false)}}>检查并准备同步字段</button></div><p className="muted">先保存授权方式与目标链接，再读取字段。更换目标链接会清除原表ID和字段映射，请重新读取后配置。本机 CLI 使用现有登录凭证；应用模式使用下方密钥。准备操作会为三表补齐缺失的文本列“获客空间ID”“内容结构”“获客空间·IP”；保留已有字段和公式。请为应用开通多维表格读写权限，并授权访问此Base。</p><p className="muted">映射分组：authors（博主）、works（作品）、comments（评论）。字段键可用 title、body、likes、followers、source、author_id、material_id 等；值填写飞书字段名或字段ID。关系字段仅在类型与目标表匹配时写入。</p>{schema&&<><BadgeSchema ready={schema.ready}/>{schema.warnings?.map((w:string)=><p className="error-text" key={w}>{w}</p>)}{Object.entries(schema.tables||{}).map(([k,t]:[string,any])=><div key={k}><strong>{t.name}</strong><p className="muted">{t.fields.length} 个字段 · 已映射 {Object.keys(t.mapping).length} 项</p><pre>{Object.entries(t.mapping).map(([local,field]:[string,any])=>`${local} → ${field.field_name}（类型${field.type}）`).join('\n')}</pre></div>)}</>}</div>}
         </Card>
       </div>
     </>

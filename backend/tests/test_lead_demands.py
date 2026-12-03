@@ -46,7 +46,7 @@ def test_lead_demand_rejects_unrelated_comments_and_other_ips(env):
     assert rejected.status_code == 409, rejected.text
 
     source = lead(client, ip['id'], '请问这个咨询多少钱？', contactable=False)
-    other = client.post('/api/ips', json={'name': '另一目标IP', 'team_id': ip['team_id']}).json()
+    other = client.post('/api/ips', json={'name': '另一目标IP'}).json()
     rejected = client.post('/api/drafts', json={
         'ip_id': other['id'], 'title': '其他IP稿件', 'need_id': source['id'],
     })

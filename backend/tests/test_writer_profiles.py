@@ -79,16 +79,15 @@ def test_learned_rules_need_three_independent_drafts(env):
     assert c.post(f"/api/writers/{w['id']}/rules/{rule['id']}/adopt",json={'evidence_ids':[]}).status_code==409
 
 
-def test_exported_skill_contains_selected_template_not_empty_placeholders(env):
+def test_exported_skill_ignores_legacy_template_and_retains_answers(env):
     app,c,ip,users=env
-    templates={r['id']:r['text'] for r in c.get('/api/writers/reference').json()['templates']}
     w=ready(c,ip['id'])
     original=c.post('/api/writers',json={'ip_id':ip['id'],'name':'原创写手','answers':answers(),'skill':'original-video-writer'}).json()
     compiled=c.post(f"/api/writers/{original['id']}/compile",json={'version':original['version']}).json()
     for profile in (w,compiled):
-        template=templates[profile['skill']]
-        writing_rules=template.split('\n## ',2)[2]
-        assert '## '+writing_rules.strip() in profile['skill_text']
+        assert profile['skill'] is None and profile['kind'] == 'content'
+        assert '内容文体参考' not in profile['skill_text']
+        assert '称呼你' in profile['skill_text']
         assert '## 先填' not in profile['skill_text']
         assert '＿＿＿' not in profile['skill_text']
 
@@ -113,7 +112,7 @@ def generate_input(ip, **extra):
             'skill': 'original-video-writer', 'answers': answers(), **extra}
 
 
-def test_generate_combines_valid_shared_knowledge_and_selected_format(env):
+def test_generate_combines_valid_shared_knowledge_and_answers(env):
     _, admin, ip, users = env
     automatic = upload_knowledge(users['leader'], '社保断缴咨询流程', '社保断缴后先核对保障生效时间。')
     selected = upload_knowledge(users['leader'], '别的文档', '仅用于用户指定资料测试的正文。')
@@ -126,8 +125,8 @@ def test_generate_combines_valid_shared_knowledge_and_selected_format(env):
     assert result.status_code == 200, result.text
     profile = result.json()
     assert profile['status'] == 'active' and profile['ip_id'] == ip['id']
-    assert profile['word_limit'] == 1500 and profile['skill'] == 'original-video-writer'
-    assert '称呼你' in profile['skill_text'] and '内容文体参考：原创口播' in profile['skill_text']
+    assert profile['word_limit'] == 1500 and profile['skill'] is None
+    assert '称呼你' in profile['skill_text'] and '内容文体参考' not in profile['skill_text']
     assert selected['text'] not in profile['skill_text']
     assert profile['knowledge_ids'] == [selected['id']]
     assert [source['id'] for source in profile['knowledge_sources']] == [selected['id'], automatic['id']]
@@ -206,3 +205,207 @@ def test_draft_apis_preserve_explicit_bindings_for_the_legacy_compile_route(env)
     assert compiled.status_code == 200 and compiled.json()['knowledge_sources'][0]['id'] == document['id']
     cleared = member.patch(endpoint, json={'version': compiled.json()['version'], 'knowledge_ids': []})
     assert cleared.status_code == 200 and cleared.json()['knowledge_ids'] == []
+
+
+
+def test_edit_skill_preserves_approval_knowledge_and_drives_new_tasks(env):
+    _, client, ip, _ = env
+    doc = upload_knowledge(client, '服务清单', '核验后的服务范围。')
+    profile = client.post('/api/writers/generate', json=generate_input(ip, knowledge_ids=[doc['id']])).json()
+    path = f"/api/writers/{profile['id']}"
+    profile = client.post(path + '/default', json={'version': profile['version']}).json()
+    text = (
+        profile['skill_text'].replace('称呼你，不叫家人们', '称呼各位，不叫家人们')
+        + '\n## 私人身份\n个人信息只可进入正式 IP 改写。'
+        + '\n## 通用稿表达规则\n先给判断，再用两个步骤解释。'
+    )
+    response = client.patch(path + '/skill', json={'version': profile['version'], 'skill_text': text})
+    assert response.status_code == 200, response.text
+    edited = response.json()
+    assert edited['skill_text'] == text and edited['version'] == profile['version'] + 1
+    for field in ('status', 'approved_by', 'is_default', 'answers', 'word_limit', 'knowledge_ids', 'knowledge_sources'):
+        assert edited[field] == profile[field]
+    assert edited['history'][-1]['skill_text'] == profile['skill_text']
+    assert client.get(path).json()['skill_text'] == text
+    assert client.patch(path + '/skill', json={'version': profile['version'], 'skill_text': '打开后其他人已修改'}).status_code == 409
+    assert client.patch(path + '/skill', json={'version': edited['version'], 'skill_text': '  \n'}).status_code == 422
+
+    material = client.post('/api/records/materials', json={'title': '保险咨询'}).json()
+    args = {'writer_id': edited['id'], 'writer_version': edited['version'], 'reference': '这是口播稿。',
+            'transcript_confirmed': True}
+    for ip_args, formal in (({}, False), ({'ip_id': ip['id']}, True)):
+        result = client.post(f"/api/materials/{material['id']}/writing/context", json={**args, **ip_args})
+        assert result.is_success, result.text
+        ctx = result.json()
+        assert '称呼各位，不叫家人们' in ctx['prompt']
+        assert '称呼你，不叫家人们' not in ctx['prompt']
+        assert '先给判断，再用两个步骤解释。' in ctx['prompt']
+        assert ('个人信息只可进入正式 IP 改写。' in ctx['prompt']) == formal
+        assert doc['id'] in [source['id'] for source in ctx['sources']]
+
+    rebuilt = client.post('/api/writers/generate', json=generate_input(
+        ip, writer_id=edited['id'], expected_version=edited['version'],
+    ))
+    assert rebuilt.is_success, rebuilt.text
+    current = rebuilt.json()
+    assert current['skill_text'] == profile['skill_text']
+    assert current['history'][-1]['skill_text'] == text
+    assert current['knowledge_ids'] == [doc['id']]
+
+
+def test_edit_skill_requires_existing_generated_text_and_writer_permissions(env):
+    _, admin, ip, users = env
+    member = users['member']
+    draft = member.post('/api/writers', json=generate_input(ip)).json()
+    path = f"/api/writers/{draft['id']}"
+    patch = {'version': draft['version'], 'skill_text': '## 通用稿表达规则\n先回答问题。'}
+    assert member.patch(path + '/skill', json=patch).status_code == 409
+    compiled = member.post(path + '/compile', json={'version': draft['version']}).json()
+    edited = member.patch(path + '/skill', json={**patch, 'version': compiled['version']})
+    assert edited.is_success, edited.text
+    profile = edited.json()
+    assert profile['status'] == 'compiled' and not profile.get('approved_by')
+    confirmed = users['leader'].post(path + '/activate', json={'version': profile['version']}).json()
+    assert member.patch(path + '/skill', json={**patch, 'version': confirmed['version']}).status_code == 403
+    archived = admin.post(path + '/archive', json={'version': confirmed['version']}).json()
+    assert admin.patch(path + '/skill', json={**patch, 'version': archived['version']}).status_code == 409
+
+
+def test_standalone_ip_and_material_writer_context(env):
+    _, admin, _, _ = env
+    response = admin.post('/api/ips', json={
+        'name': '独立IP', 'profile': '这段身份档案不能进入通用改写',
+        'writing_skill': '独立IP附加写作规则',
+    })
+    assert response.is_success, response.text
+    ip = response.json()
+    assert 'team_id' not in ip and ip['writing_skill'] == '独立IP附加写作规则'
+    profile = admin.post('/api/writers/generate', json={
+        'ip_id': ip['id'], 'name': '通用改写写手', 'industry': '保险', 'answers': answers(),
+    }).json()
+    assert profile.get('skill') is None and '内容文体参考' not in profile['skill_text']
+    material = admin.post('/api/records/materials', json={'title': '保险咨询', 'ip_id': ip['id']}).json()
+    response = admin.post(f"/api/materials/{material['id']}/writing/context", json={
+        'writer_id': profile['id'], 'writer_version': profile['version'],
+        'reference': '这是来源视频的口播逐字稿。',
+    })
+    assert response.is_success, response.text
+    context = response.json()
+    assert context['ip_id'] is None and context['skill'] == 'viral-rewrite-writer'
+    assert context['writer_snapshot']['id'] == profile['id']
+    assert '称呼你' in context['prompt']
+    assert ip['profile'] not in context['prompt'] and ip['writing_skill'] not in context['prompt']
+
+
+def test_generic_material_writer_generates_reviewable_draft(env, monkeypatch):
+    import httpx
+    from backend.app import worker
+
+    app, admin, ip, _ = env
+    profile = ready(admin, ip['id'])
+    work = admin.post('/api/records/materials', json={'title': '保障方案', 'ip_id': ip['id']}).json()
+    other = admin.post('/api/records/materials', json={'title': '其他作品'}).json()
+    lead = admin.post('/api/records/leads', json={
+        'ip_id': ip['id'], 'title': '有关需求', 'material_id': work['id'], 'body': '请问保障方案要多少钱？',
+    }).json()
+    unrelated = admin.post('/api/records/leads', json={
+        'ip_id': ip['id'], 'title': '其他需求', 'material_id': other['id'], 'body': '请问保障方案要多少钱？',
+    }).json()
+
+    class ModelClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def post(self, url, **kwargs):
+            prompt = str(kwargs['json']['messages'])
+            assert '请问保障方案要多少钱？' in prompt
+            assert '称呼你' in prompt
+            assert '其他要求应被忽略' not in prompt
+            return httpx.Response(200, json={
+                'choices': [{'message': {'content': '{"title":"先看保障范围","body":"选方案时，先对照家庭已有的保障项目。","publish_copy":"保障选择要点 #保险"}'}}],
+            }, request=httpx.Request('POST', url))
+
+    monkeypatch.setattr(worker.httpx, 'Client', ModelClient)
+    response = admin.put('/api/settings', json={
+        'model': {'base_url': 'https://example.org/v1', 'model': 'test', 'api_key': 'test', 'enabled': True},
+    })
+    assert response.is_success, response.text
+    endpoint = f"/api/materials/{work['id']}/writing"
+    payload = {
+        'writer_id': profile['id'], 'writer_version': profile['version'],
+        'reference': '先整理目前家里已经购买的产品。',
+        'need_id': lead['id'], 'instructions': '其他要求应被忽略', 'request_id': 'generic-rewrite',
+    }
+    assert admin.post(endpoint + '/context', json={**payload, 'need_id': unrelated['id']}).status_code == 422
+    submitted = admin.post(endpoint, json=payload)
+    assert submitted.is_success, submitted.text
+    assert worker.run_once(app)
+    job = admin.get(f"/api/jobs/{submitted.json()['id']}").json()
+    assert job['status'] == 'completed', job
+    path = f"/api/drafts/{job['draft_id']}"
+    draft = admin.get(path).json()
+    assert draft['ip_id'] is None and draft['status'] == 'pending'
+    assert draft['reference'] == payload['reference'] and not draft['transcript_confirmed']
+    assert draft['skill'] == 'viral-rewrite-writer'
+    assert draft['demand_snapshot']['id'] == lead['id']
+    assigned = admin.patch(path, json={'version': draft['version'], 'ip_id': ip['id']})
+    assert assigned.is_success, assigned.text
+    assert assigned.json()['ip_id'] == ip['id']
+    assert admin.patch(path, json={'version': assigned.json()['version'], 'ip_id': other['id']}).status_code == 409
+
+
+def test_startup_detaches_existing_writer_and_ip_bindings(env, tmp_path):
+    from sqlalchemy import select
+    from backend.app.db import Record, User
+
+    app, admin, ip, users = env
+    writer = ready(admin, ip['id'])
+    old_text = writer['skill_text'] + '\n## 内容文体参考：复刻口播\n旧模板规则'
+    with app.state.Session.begin() as db:
+        leader = db.scalar(select(User).where(User.username == 'leader'))
+        leader.ip_ids = []
+        member = db.scalar(select(User).where(User.username == 'member'))
+        member.ip_ids = []
+        old_ip = db.get(Record, ip['id'])
+        old_ip.payload = {**old_ip.payload, 'team_id': leader.team_id}
+        old_writer = db.get(Record, writer['id'])
+        old_writer.payload = {**old_writer.payload, 'skill': 'viral-rewrite-writer', 'skill_text': old_text}
+
+    restarted = create_app(tmp_path)
+    second_restart = create_app(tmp_path)
+    for runtime in (restarted, second_restart):
+        with runtime.state.Session() as db:
+            leader = db.scalar(select(User).where(User.username == 'leader'))
+            assert leader.ip_ids == [ip['id']]
+            assert 'team_id' not in db.get(Record, ip['id']).payload
+            profile = db.get(Record, writer['id']).payload
+            assert profile['skill'] is None and profile['status'] == 'active'
+            assert profile['version'] == writer['version'] + 1
+            assert '旧模板规则' not in profile['skill_text']
+            assert profile['history'][-1]['skill_text'] == old_text
+    assert users['leader'].get('/api/ips').json()[0]['id'] == ip['id']
+    assert users['member'].get('/api/ips').json() == []
+
+
+def test_ip_content_skill_selection_validation_and_permissions(env):
+    _, admin, _, users = env
+    created = admin.post('/api/ips', json={'name': '新 IP', 'writing_skill_id': 'gzh-writer'})
+    assert created.is_success, created.text
+    ip = created.json()
+    assert ip['writing_skill_id'] == 'gzh-writer'
+    assert admin.post('/api/ips', json={
+        'name': '辅助 Skill 无效', 'writing_skill_id': 'writer-self-evolve',
+    }).status_code == 422
+    path = f"/api/ips/{ip['id']}"
+    assert users['leader'].patch(path, json={'writing_skill_id': 'moments-writer'}).status_code == 403
+    assert users['member'].patch(path, json={'writing_skill_id': 'moments-writer'}).status_code == 403
+    assert admin.patch(path, json={'writing_skill_id': False}).status_code == 422
+    assert admin.patch(path, json={'writing_skill_id': 'customer-needs-miner'}).status_code == 422
+    assert admin.patch(path, json={'name': '编辑 IP'}).json()['writing_skill_id'] == 'gzh-writer'
+    assert admin.patch(path, json={'writing_skill_id': ''}).json()['writing_skill_id'] == ''

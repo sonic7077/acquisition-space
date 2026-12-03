@@ -34,7 +34,7 @@ test('选题库提交有界采集、展示视频作者和研究评论、管理�
   await page.screenshot({path:'/tmp/acquisition-topics.png',fullPage:true});
   await page.getByRole('button',{name:'对标博主',exact:true}).click();
   await expect(page.getByText('样例博主',{exact:true})).toBeVisible();
-  await expect(page.getByText('平台ID：u1')).toBeVisible();
+  await expect(page.getByText('平台ID：u1')).toHaveCount(0);
   await page.getByRole('button',{name:'客户线索',exact:true}).click();
   await page.getByRole('button',{name:'展开全部',exact:true}).click();
   await expect(page.locator('.lead-entry').getByText('研究评论',{exact:true})).toBeVisible();
@@ -67,7 +67,7 @@ test('飞书三表字段预览与准备入口只展示映射结果',async({page}
   await page.screenshot({path:'/tmp/acquisition-feishu-schema.png',fullPage:true});
 });
 
-test('默认全部和平台过滤，搜索无需IP，未归属素材写稿时选IP',async({page,request})=>{
+test('默认全部和平台过滤，搜索无需IP，未归属素材直接调用写手',async({page,request})=>{
   await request.post('/api/auth/login',{data:{username:'admin',password:'admin'}});
   const ips=await(await request.get('/api/ips')).json();
   let submitted:any,transcriptRequests=0;
@@ -94,9 +94,9 @@ test('默认全部和平台过滤，搜索无需IP，未归属素材写稿时选
   await expect(page.getByRole('button',{name:'加入写稿',exact:true})).toHaveCount(0);
   await page.getByRole('button',{name:'调用写手',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'素材调用写手'});
-  await dialog.getByLabel('调用目标IP',{exact:true}).selectOption(ips[0].id);
+  await expect(dialog.getByLabel('调用目标IP',{exact:true})).toHaveCount(0);
   await expect(dialog.getByLabel('对标逐字稿',{exact:true})).toHaveValue('这段话来自原视频的转写。');
-  await expect(dialog.getByRole('checkbox',{name:/已核对逐字稿/})).not.toBeChecked();
+  await expect(dialog.getByRole('checkbox',{name:/已核对逐字稿/})).toHaveCount(0);
   expect(transcriptRequests).toBe(1);
 });
 

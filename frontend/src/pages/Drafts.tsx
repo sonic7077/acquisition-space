@@ -3,12 +3,11 @@ import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Search, Plus } from "lucide-react";
 import { post, patch, type Row } from "../api";
-import { Badge, Empty, Card, Modal, Field, Notice, getError } from "../components/ui";
+import { Badge, Empty, Card, Modal, Field, Notice, fmt, getError } from "../components/ui";
 import { type Ctx, useRows, filterIp, IpSelect, verifiedKnowledge } from "../context";
 import Teleprompter from "./Teleprompter";
 import RewriteDialog from "./RewriteDialog";
-import MaterialWriterDialog from "./MaterialWriterDialog";
-import { LiveReviewChecks, ReviewChecks } from "./ReviewChecks";
+import { LiveReviewChecks, ReviewChecks, type CleanedFields, type ReviewCheck } from "./ReviewChecks";
 
 const PUBLISH_COPY_LIMIT = 500;
 
@@ -24,8 +23,26 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     [focusFacts, setFocusFacts] = useState(false),
     [target, setTarget] = useState(c.ip),
     [tele, setTele] = useState(false),
-    [rewrite,setRewrite] = useState<Row|null>(null),
-    [analysis,setAnalysis] = useState<Row|null>(null);
+    [rewrite, setRewrite] = useState<Row | null>(null);
+  const [wordSync, setWordSync] = useState("");
+  const [syncingWords, setSyncingWords] = useState(false);
+  const run = useRef(c.run);
+  run.current = c.run;
+
+  async function refreshWords(force = false) {
+    setSyncingWords(true);
+    try {
+      const result = await run.current(() => post("/drafts/sensitive-words/refresh?force=" + force, {}));
+      if (result?.status === "synced") setWordSync(`飞书词表已读取，共 ${result.count} 个词。`);
+      else if (result?.status === "disabled") setWordSync(force ? "请管理员在系统设置中启用飞书。" : "");
+      else if (result?.status === "stale") setWordSync("飞书词表更新失败，正在使用上次成功读取的词表。");
+      else setWordSync("飞书词表暂未读取成功，请核对授权后重试。");
+    } finally {
+      setSyncingWords(false);
+    }
+  }
+
+  useEffect(() => { void refreshWords(); }, []);
   useEffect(() => {
     if (c.initialDraftId) setSelected(c.initialDraftId);
   }, [c.initialDraftId]);
@@ -42,18 +59,26 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
   }, [c.initialDraftId, filteredDrafts, draftPage]);
   const current = rows.find((d) => d.id === selected) || rows[0];
   const demand = current?.demand_snapshot;
+  const blocked = (current?.checks as ReviewCheck[] | undefined)?.some(check => !check.passed && check.blocking);
+  const skillName = skills.find(skill => skill.id === current?.skill)?.name;
   const editBaseline = useRef<Row | null>(null);
   const canVerifyFacts = c.me.role !== "member";
   const availableKnowledge = verifiedKnowledge(knowledge);
   const publishCopyLength = Array.from(edit?.publish_copy ?? "").length;
   const publishCopyTooLong = publishCopyLength > PUBLISH_COPY_LIMIT;
 
-  function openEditor(draft: Row | null, focusFactStatus = false) {
+  function cleanedDraft(draft: Row, fields: CleanedFields) {
+    return { ...draft, ...fields,
+      fact_status: !canVerifyFacts && draft.fact_status === "verified" &&
+        (fields.body != null || fields.title != null || fields.publish_copy != null) ? "pending" : draft.fact_status };
+  }
+
+  function openEditor(draft: Row | null, focusFactStatus = false, clean?: CleanedFields) {
     editBaseline.current = draft;
     setSaveError("");
-    setTarget(draft?.ip_id || c.ip);
+    setTarget(draft ? draft.ip_id ?? "" : c.ip);
     setFocusFacts(focusFactStatus);
-    setEdit(draft || {});
+    setEdit(draft && clean ? cleanedDraft(draft, clean) : draft || {});
   }
 
   function hasSource(draft: Row, id: string) {
@@ -81,6 +106,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     const data = {
       ...fields,
       ...(sourcesChanged ? { source_ids: sourceIds } : {}),
+      ...(baseline && !baseline.ip_id && target ? { ip_id: target } : {}),
     };
     setSaving(true);
     setSaveError("");
@@ -135,7 +161,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               >
                 <strong>{d.title || "未命名稿件"}</strong>
                 <small>
-                  {d.id.slice(0, 8)} · v{d.version}
+                  {fmt(d.updated_at || d.created_at)}
                 </small>
                 <Badge value={d.status} />
               </button>
@@ -152,35 +178,17 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 <div>
                   <h2>{current.title}</h2>
                   <p>
-                    {c.ips.find((i) => i.id === current.ip_id)?.name} · v
-                    {current.version} · 正文{current.body?.length || 0}字
+                    {current.is_generic_draft ? "通用改编稿" : current.ip_id ? c.ips.find((i) => i.id === current.ip_id)?.name || "已归属IP" : "未归属IP"} · 正文{current.body?.length || 0}字
+                    {skillName && <> · <strong className="draft-skill">写手类型：{skillName}</strong></>}
                   </p>
                 </div>
                 <div className="button-row">
-                  {current.read_only ? <span className="badge">共享 · 只读</span> : <button onClick={() => openEditor(current)}>
-                    编辑稿件
-                  </button>}
-                  <button onClick={() => setRewrite(current)}>用写手改编</button><button onClick={()=>setAnalysis(current)}>用辅助写手分析</button>
                   <button onClick={() => setTele(true)}>提词器</button>
-                  {c.me.role !== "member" && (
+                  {!current.read_only && c.me.role !== "member" && (
                     <>
                       <button
-                        onClick={() => {
-                          const reason = window.prompt("请填写退回原因");
-                          if (reason)
-                            c.run(
-                              () =>
-                                post(`/drafts/${current.id}/return`, {
-                                  reason,
-                                }),
-                              "已退回",
-                            );
-                        }}
-                      >
-                        退回
-                      </button>
-                      <button
                         className="primary"
+                        disabled={blocked}
                         onClick={() =>
                           c.run(
                             () =>
@@ -202,16 +210,18 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               <div className="draft-meta">
                 <Badge value={current.status} />
                 <span>封面字：{current.cover || "未设置"}</span>
-                <span>
+                {current.read_only && <span className="badge">共享 · 只读</span>}
+                <button className="text-button" type="button" onClick={() => setRewrite(current)}>适配改写</button>
+                {!current.is_generic_draft && <span>
                   事实：
                   {current.fact_status === "none"
                     ? "无具体事实声明"
                     : current.fact_status === "verified"
                       ? "已核实"
                       : "待核实"}
-                </span>
+                </span>}
               </div>
-              {current.writer_snapshot&&<Notice>写手：{current.writer_snapshot.name} · v{current.writer_snapshot.version}{current.writer_snapshot.is_system?` · IP增强 v${current.writer_snapshot.enhancement_version}`:""} · 正文上限{current.word_limit}字{current.parent_draft_id?` · 来自原稿 v${current.parent_version} 的独立候选`:""}</Notice>}
+              {current.writer_snapshot&&<Notice>写手：{current.writer_snapshot.name}{current.skill === "viral-rewrite-writer" ? " · 正文较原稿增减 10%–20%" : current.word_limit ? ` · 正文上限${current.word_limit}字` : ""}{current.parent_draft_id?" · 由原稿生成":""}</Notice>}
               {demand && (
                 <details className="draft-output-details">
                   <summary>{demand.source_kind === 'leads' ? '来源线索' : `关联需求：${demand.title}`} · 提交时快照</summary>
@@ -235,7 +245,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                   )}
                 </details>
               )}
-              {current.knowledge_snapshot&&<details className="draft-output-details"><summary>本次知识与规则快照 · {current.knowledge_snapshot.count} 条有效知识</summary><p>知识指纹 {current.knowledge_snapshot.fingerprint.slice(0,16)} · 实际引用 {current.sources?.length||0} 条</p>{current.sources?.map((s:Row)=><p key={s.id}>{s.title} · {s.hash.slice(0,8)}</p>)}{current.writer_snapshot?.rules?.map((r:Row)=><p key={r.id}>{r.title}：{r.after}</p>)}</details>}
+              {current.knowledge_snapshot&&<details className="draft-output-details"><summary>本次知识与规则快照 · {current.knowledge_snapshot.count} 条有效知识</summary><p>实际引用 {current.sources?.length||0} 条</p>{current.sources?.map((s:Row)=><p key={s.id}>{s.title}</p>)}{current.writer_snapshot?.rules?.map((r:Row)=><p key={r.id}>{r.title}：{r.after}</p>)}</details>}
               {current.knowledge_change_reason && current.fact_status === "pending" && <Notice>{current.knowledge_change_reason}</Notice>}
               {current.source_evidence_restricted&&<Notice>部分来源素材或评论当前无访问权限，原始证据快照已隐藏。</Notice>}
               <article className="script-body">
@@ -249,14 +259,16 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               {current.return_reason && (
                 <p className="error-text">退回原因：{current.return_reason}</p>
               )}
-              <ReviewChecks checks={current.checks} onReviewFacts={canVerifyFacts ? () => openEditor(current, true) : undefined} />
+              <ReviewChecks checks={current.checks} onReviewFacts={canVerifyFacts && !current.read_only ? () => openEditor(current, true) : undefined}
+                onCleanFormat={!current.read_only ? fields => openEditor(current, false, fields) : undefined}
+                wordSync={wordSync} syncingWords={syncingWords} onRefreshWords={() => void refreshWords(true)} />
               <div className="draft-history">
                 <h3>历史版本 · {current.history?.length || 0}</h3>
                 <PaginatedList<Row> items={current.history ?? []} label="稿件历史版本" resetKey={current.id} compact>
                   {history => history.map(h => (
                   <details key={h.version}>
                     <summary>
-                      v{h.version} · {h.title}
+                      第 {h.version} 版 · {h.title}
                     </summary>
                     <p>{h.body}</p>
                     {h.publish_copy && <p>简述：{h.publish_copy}</p>}
@@ -273,7 +285,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
           )}
         </Card>
       </div>
-      {analysis&&<MaterialWriterDialog c={c} material={analysis} sourceKind="drafts" onClose={()=>setAnalysis(null)}/>}
       {edit && (
         <Modal
           title={edit.id ? "编辑稿件" : "新建稿件"}
@@ -281,9 +292,16 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
         >
           <form onSubmit={save}>
             <div className="form-grid">
-              <Field label="目标IP">
-                <IpSelect ips={c.ips} value={target} onChange={setTarget} />
-              </Field>
+              {edit.id ? (
+                <Field label={edit.ip_id ? "归属IP" : "归属IP（可选）"}>
+                  <select aria-label="归属IP" value={target} onChange={(e) => setTarget(e.target.value)} disabled={!!edit.ip_id}>
+                    <option value="">未归属IP</option>
+                    {c.ips.map(ip => <option key={ip.id} value={ip.id}>{ip.name}</option>)}
+                  </select>
+                </Field>
+              ) : (
+                <Field label="目标IP"><IpSelect ips={c.ips} value={target} onChange={setTarget} /></Field>
+              )}
               <Field label="文体">
                 <select
                   name="skill"
@@ -305,7 +323,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 onChange={event => setEdit({ ...edit, title: event.target.value, fact_status: "pending" })} />
             </Field>
             <Field label="封面字">
-              <input name="cover" defaultValue={edit.cover} />
+              <input name="cover" value={edit.cover ?? ""} onChange={event => setEdit({ ...edit, cover: event.target.value })} />
             </Field>
             <Field label="正文">
               <textarea
@@ -362,7 +380,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 模型稿自动保留来源。人工稿请明确登记引用，便于资料变更时复核。
               </span>
             </fieldset>
-            <Field label="事实核验状态">
+            {!edit.is_generic_draft && <><Field label="事实核验状态">
               <select
                 name="fact_status"
                 autoFocus={focusFacts}
@@ -381,8 +399,8 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               {canVerifyFacts
                 ? "对照有效资料核实稿件中的产品责任、数字和承诺，再选择相应状态。保存新版本后，返回审稿点击「批准通过」。"
                 : "新增或改动具体事实后，请由团队长或管理员核验并批准。"}
-            </p>
-            <LiveReviewChecks data={{
+            </p></>}
+            <LiveReviewChecks onCleanFormat={fields => setEdit(cleanedDraft(edit, fields))} data={{
               draft_id: edit.id,
               version: edit.version,
               ip_id: target || undefined,
@@ -390,6 +408,8 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               title: edit.title ?? "",
               body: edit.body ?? "",
               reference: edit.reference_restricted ? undefined : edit.reference,
+              cover: edit.cover ?? "",
+              publish_copy: edit.publish_copy ?? "",
               fact_status: edit.fact_status || "pending",
             }} />
             {saveError && <p className="error-text" role="alert">保存失败：{saveError}</p>}
@@ -399,7 +419,9 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
       )}
       {rewrite&&<RewriteDialog c={c} draft={rewrite} onClose={()=>setRewrite(null)} onCandidate={id=>{setSelected(id);setRewrite(null)}}/>}
       {tele && current && (
-        <Teleprompter draft={current} onClose={() => setTele(false)} />
+        <Teleprompter key={current.id} draft={current} onClose={() => setTele(false)}
+          run={current.read_only ? undefined : c.run}
+          onOpenSettings={draft => { setTele(false); openEditor(draft); }} />
       )}
     </>
   );
