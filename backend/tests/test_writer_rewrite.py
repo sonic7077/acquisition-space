@@ -18,7 +18,7 @@ def params(w,d):
 
 
 def add_verified_knowledge(c, title, text):
-    preview = c.post('/api/knowledge/preview', data={'category_id': 'product-critical-illness'},
+    preview = c.post('/api/knowledge/preview', data={'category_id': 'product-critical-long-term'},
                      files={'files': (title + '.md', text.encode(), 'text/markdown')})
     assert preview.status_code == 200, preview.text
     confirmed = c.post('/api/knowledge/confirm', json={'batch_id': preview.json()['id']})
