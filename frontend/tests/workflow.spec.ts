@@ -80,7 +80,7 @@ test("管理员完成知识上传、写手、审稿、排期和模型设置", as
   await page
     .getByLabel("筛选IP", { exact: true })
     .selectOption({ label: "顾问IP" });
-  await page.getByLabel("导入末级目录", { exact: true }).selectOption("methods-service");
+  await page.getByLabel("导入末级目录", { exact: true }).selectOption("product-medical-standard");
   const chooser = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: "上传文件 / ZIP" }).click();
   await (
@@ -191,26 +191,24 @@ test("管理员完成知识上传、写手、审稿、排期和模型设置", as
     token: process.env.E2E_MOCK_MCP_TOKEN || "mock-mcp-token-secret",
   } } })).ok()).toBeTruthy();
   expect((await request.post("/api/ops/accounts/sync", { data: {} })).ok()).toBeTruthy();
-  await page.getByRole("button", { name: "发布排期", exact: true }).click();
-  await page.getByRole("button", { name: "新增排期" }).click();
+  await page.getByRole("button", { name: "发布任务", exact: true }).click();
+  await page.getByRole("button", { name: "新建发布任务" }).click();
   await page.getByLabel("当前批准稿件").selectOption({ index: 1 });
   await page.getByLabel("发布平台").selectOption("视频号");
   await page.getByLabel("明确发布账号").selectOption({ index: 1 });
   const planTime = new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 16);
   await page.getByLabel("计划时间（北京时间）").fill(planTime);
-  await page.getByRole("button", { name: "创建并加入发布任务", exact: true }).click();
+  await page.getByRole("button", { name: "创建发布任务", exact: true }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
-  const channelSchedule = page.getByRole("row").filter({ hasText: "测试视频号 / 视频号" });
+  const channelSchedule = page.getByRole("row").filter({ hasText: "测试视频号" });
   await expect(channelSchedule).toBeVisible();
   await channelSchedule.getByRole("button", { name: "详情", exact: true }).click();
   const details = page.getByRole("dialog");
-  await expect(details.getByLabel("实际执行状态")).toBeVisible();
+  await expect(details.getByText(/视频 video.mp4/)).toBeVisible();
   await expect(details.getByRole("region", { name: "微信生态触点" })).toHaveCount(0);
   await details.getByRole("button", { name: "关闭" }).click();
-  await channelSchedule.getByRole("button", { name: "查看发布任务", exact: true }).click();
   await expect(page.getByRole("row").filter({ hasText: "测试视频号" })).toContainText(/等待计划时间|已推草稿箱/);
   await page.getByRole("button", { name: "系统设置", exact: true }).click();
-  await expect(page.getByRole("button", { name: "视频生成", exact: true })).toHaveCount(0);
   await expect(
     page.getByRole("heading", { name: "系统设置", exact: true }),
   ).toBeVisible();

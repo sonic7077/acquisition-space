@@ -8,6 +8,43 @@ async function login(page: Page, username: string, password: string) {
   await expect(page.getByTitle("退出")).toBeVisible();
 }
 
+test("新增和编辑用户时只有队员可以选择团队", async ({ page }) => {
+  await login(page, "admin", "admin");
+  await page.getByRole("button", { name: "用户管理", exact: true }).click();
+  await page.getByRole("button", { name: "新增用户", exact: true }).click();
+  const role = page.getByRole("combobox", { name: "角色", exact: true });
+  const team = page.getByRole("combobox", { name: "所属团队", exact: true });
+  await expect(team).toBeVisible();
+  await expect(team.getByRole("option", { name: /全局/ })).toHaveCount(0);
+  await role.selectOption("admin");
+  await expect(team).toHaveCount(0);
+  await role.selectOption("leader");
+  await expect(team).toHaveCount(0);
+  await page.getByLabel("姓名", { exact: true }).fill("归属验证团队长");
+  await page.getByLabel("登录名", { exact: true }).fill("assignment-leader");
+  await page.getByLabel(/初始密码/).fill("Assignment-123!");
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  const leader = page.getByRole("row").filter({ hasText: "assignment-leader" });
+  await expect(leader).toContainText("归属验证团队长的团队");
+  await leader.getByRole("button", { name: "编辑", exact: true }).click();
+  await expect(team).toHaveCount(0);
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(role).toHaveCount(0);
+
+  await page.getByRole("button", { name: "新增用户", exact: true }).click();
+  await expect(team).toHaveValue("");
+  await page.getByLabel("姓名", { exact: true }).fill("归属验证队员");
+  await page.getByLabel("登录名", { exact: true }).fill("assignment-member");
+  await page.getByLabel(/初始密码/).fill("Assignment-123!");
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  const member = page.getByRole("row").filter({ hasText: "assignment-member" });
+  await expect(member.getByRole("cell", { name: "直属管理员", exact: true })).toBeVisible();
+  await member.getByRole("button", { name: "编辑", exact: true }).click();
+  await team.selectOption({ label: "归属验证团队长的团队" });
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(member).toContainText("归属验证团队长的团队");
+});
+
 test("管理员开关角色功能，团队长定向分享，队员只能查看授权范围", async ({ page, browser, request }) => {
   const password = "Permission-123!";
   const adminLogin = await request.post("/api/auth/login", { data: { username: "admin", password: "admin" } });

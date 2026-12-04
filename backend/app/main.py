@@ -370,13 +370,27 @@ def create_app(data_dir=None):
             result.append({**public_user(u), 'sessions': db.scalar(select(func.count()).select_from(LoginSession).where(LoginSession.user_id == u.id, LoginSession.expires_at > now()))})
         return result
 
-    def validate_assignment(db, role, team_id, ip_ids):
-        if role != 'admin' and not team_id:
-            raise HTTPException(422, '团队长和队员必须归属团队')
+    def resolve_user_team(db, user, name, role, team_id, target=None):
+        if role == 'admin':
+            return None
         if team_id:
             team = db.get(Record, team_id)
-            if not team or team.kind != 'teams':
+            if not live_record(team, 'teams'):
                 raise HTTPException(422, '团队不存在')
+            return team.id
+        if role == 'member':
+            return None
+        if target and target.role == 'leader' and target.team_id:
+            team = db.get(Record, target.team_id)
+            if live_record(team, 'teams'):
+                return team.id
+        team = Record(kind='teams', payload={'name': f'{name}的团队'}, owner_id=user.id)
+        db.add(team)
+        db.flush()
+        audit(db, user, '创建团队', team.id)
+        return team.id
+
+    def validate_user_ips(db, ip_ids):
         for key in ip_ids:
             ip = db.get(Record, key)
             if not active_ip(ip):
@@ -385,10 +399,12 @@ def create_app(data_dir=None):
     @app.post('/api/users')
     def add_user(data: UserCreate, user=Depends(current), db=Depends(get_db)):
         admin_only(user)
-        validate_assignment(db, data.role, data.team_id, data.ip_ids)
+        validate_user_ips(db, data.ip_ids)
         if db.scalar(select(User).where(User.username == data.username)):
             raise HTTPException(409, '登录名已存在')
-        u = User(**data.model_dump(exclude={'password'}), password_hash=password_hash(data.password))
+        team_id = resolve_user_team(db, user, data.name, data.role, data.team_id)
+        u = User(**data.model_dump(exclude={'password', 'team_id'}), team_id=team_id,
+                 password_hash=password_hash(data.password))
         db.add(u)
         db.flush()
         audit(db, user, '新增用户', u.id)
@@ -406,9 +422,12 @@ def create_app(data_dir=None):
         if target.role == 'admin' and target.active and (patch.get('role', 'admin') != 'admin' or patch.get('active') is False):
             if db.scalar(select(func.count()).select_from(User).where(User.role == 'admin', User.active.is_(True))) <= 1:
                 raise HTTPException(409, '必须保留至少一名有效管理员')
-        validate_assignment(db, patch.get('role', target.role), patch.get('team_id', target.team_id), patch.get('ip_ids', target.ip_ids))
-        if (patch.get('role', target.role) != target.role
-                or patch.get('team_id', target.team_id) != target.team_id
+        role = patch.get('role', target.role)
+        team_id = patch.get('team_id', target.team_id if role == target.role == 'member' else None)
+        validate_user_ips(db, patch.get('ip_ids', target.ip_ids))
+        patch['team_id'] = resolve_user_team(db, user, patch.get('name', target.name), role, team_id, target)
+        if (role != target.role
+                or patch['team_id'] != target.team_id
                 or patch.get('active', target.active) != target.active):
             own_grant = db.get(Record, sharing_key(target.id))
             if own_grant:
@@ -438,7 +457,7 @@ def create_app(data_dir=None):
     @app.get('/api/teams')
     def teams(user=Depends(current), db=Depends(get_db)):
         rows = db.scalars(select(Record).where(Record.kind == 'teams'))
-        return [as_record(r) for r in rows if user.role == 'admin' or r.id == user.team_id]
+        return [as_record(r) for r in rows if live_record(r, 'teams') and (user.role == 'admin' or r.id == user.team_id)]
 
     @app.post('/api/teams')
     def add_team(data: dict, user=Depends(current), db=Depends(get_db)):
@@ -1405,7 +1424,8 @@ def create_app(data_dir=None):
         if row.payload.get('review_image'):
             raise HTTPException(409, '请到图文贴审核弹窗移除这张配图')
         schedules = live_ip_records(db, row.ip_id, 'schedules')
-        linked = any(key in (s.payload.get('asset_id'), s.payload.get('cover_asset_id')) for s in schedules)
+        linked = any(key in (s.payload.get('asset_id'), s.payload.get('cover_asset_id'))
+                     or key in (s.payload.get('snapshot', {}).get('image_asset_ids') or []) for s in schedules)
         if schedules and not linked:
             targets = select(PublishTarget).where(PublishTarget.schedule_id.in_([s.id for s in schedules]))
             linked = any(key in ((t.approved_snapshot_json or {}).get('video_asset_id'),
@@ -1424,8 +1444,6 @@ def create_app(data_dir=None):
         return FileResponse(folder / 'assets' / key, filename=row.payload['filename'])
 
     def ensure_draft_ready(db, user, draft):
-        if not draft.ip_id:
-            raise HTTPException(409, '请先在审稿页适配到目标 IP')
         p = draft.payload
         if p.get('approved_version') != p['version'] or not p.get('approved_version'):
             raise HTTPException(409, '当前稿件批准已经失效')
@@ -1436,16 +1454,33 @@ def create_app(data_dir=None):
             if not verified_document(source):
                 raise HTTPException(409, '引用知识已失效或过期，稿件需要重新审核')
 
+    def schedule_images(db, user, draft):
+        rows = db.scalars(select(Record).where(
+            Record.kind == 'assets',
+            Record.payload['type'].as_string() == 'image',
+            Record.payload['draft_id'].as_string() == draft.id,
+            Record.payload['draft_version'].as_integer() == draft.payload['version'],
+        ).order_by(Record.created_at, Record.id))
+        return [row for row in rows if can_record(db, user, row)
+                and app.state.media_storage.has_available_asset_file(db, row)]
+
     @app.get('/api/schedules')
     def schedules(user=Depends(current), db=Depends(get_db)):
         return [public_record(db, user, r) for r in visible(db, user, 'schedules')]
 
     @app.get('/api/schedules/options')
-    def schedule_options(user=Depends(current), db=Depends(get_db)):
+    def schedule_options(unlinked_only: bool = False, user=Depends(current), db=Depends(get_db)):
+        rows = visible(db, user, 'schedules')
         fields = ('title', 'status', 'account', 'account_id', 'platform', 'planned_at', 'publish_task_id')
+        if unlinked_only:
+            if not has_feature(db, user, 'ops-tasks'):
+                raise HTTPException(403, '当前角色没有发布任务权限')
+            linked = set(db.scalars(select(PublishTarget.schedule_id).distinct()))
+            rows = [row for row in rows if row.id not in linked and not row.payload.get('publish_task_id')]
+            fields += ('draft_id', 'snapshot', 'evidence', 'published_at', 'execution_mode')
         return [{'id': row.id, 'ip_id': row.ip_id, 'read_only': not can_record(db, user, row, write=True),
                  **{field: row.payload.get(field) for field in fields}}
-                for row in visible(db, user, 'schedules')]
+                for row in rows]
 
     @app.get('/api/schedules/content-options')
     def schedule_content_options(draft_id: str, user=Depends(current), db=Depends(get_db)):
@@ -1453,9 +1488,11 @@ def create_app(data_dir=None):
         ensure_draft_ready(db, user, draft)
         assets = app.state.ops_service.schedule_media(db, user, draft)
         return {
-            'title': draft.payload['title'], 'publish_copy': video_publish_copy(draft.payload),
+            'title': draft.payload['title'], 'version': draft.payload['version'],
+            'publish_copy': video_publish_copy(draft.payload),
             'video': assets['video'].payload['filename'] if 'video' in assets else None,
             'cover': assets['cover'].payload['filename'] if 'cover' in assets else None,
+            'images': [row.payload['filename'] for row in schedule_images(db, user, draft)],
         }
 
     @app.post('/api/schedules')
@@ -1463,9 +1500,16 @@ def create_app(data_dir=None):
         draft = row_for(db, user, data.get('draft_id'), 'drafts', write=True)
         p = draft.payload
         ensure_draft_ready(db, user, draft)
+        if 'draft_version' in data and data['draft_version'] != p['version']:
+            raise HTTPException(409, '稿件版本已变化，请重新选择并核对内容')
         service = app.state.ops_service
         platform = data.get('platform')
-        if platform not in ('抖音', '视频号', '小红书', '哔哩哔哩', '公众号'):
+        manual = data.get('mode') == 'manual'
+        if manual and (p.get('skill') not in ('tietu-writer', 'moments-writer') or 'account_id' in data):
+            raise HTTPException(422, '人工发布任务适用于图文贴或朋友圈稿件，请填写发布账号')
+        if platform not in ('抖音', '视频号', '小红书', '哔哩哔哩', '公众号') and not (
+            manual and platform == '朋友圈' and p.get('skill') == 'moments-writer'
+        ):
             raise HTTPException(422, '请选择发布平台')
         account_id = data.get('account_id')
         if 'account_id' in data:
@@ -1473,9 +1517,15 @@ def create_app(data_dir=None):
                 raise HTTPException(422, '请选择小V猫发布账号')
             account = service.require_schedule_account(db, user, account_id, draft.ip_id, platform).nickname
         else:
+            if not has_feature(db, user, 'ops-tasks'):
+                raise HTTPException(403, '当前角色没有发布任务权限')
             account = data.get('account')
             if not isinstance(account, str) or not account.strip():
                 raise HTTPException(422, '请选择小V猫发布账号')
+            if manual:
+                account = account.strip()
+                if len(account) > 100:
+                    raise HTTPException(422, '发布账号名称不能超过 100 字')
         try:
             planned = datetime.fromisoformat(data['planned_at'])
             if planned.tzinfo is None:
@@ -1517,32 +1567,42 @@ def create_app(data_dir=None):
             ep = existing.payload
             same_account = ep.get('account_id') == account_id and (bool(account_id) or ep['account'] == account)
             if (ep['draft_id'] == draft.id and ep['version'] == p['version'] and ep['platform'] == platform
+                    and (ep.get('execution_mode') == 'manual') == manual
                     and same_account and ep['status'] not in ('cancelled', 'needs_review')):
                 if ep.get('publish_task_id') and (
-                    datetime.fromisoformat(ep['planned_at']) != planned_utc or ep.get('execution_mode') != mode
+                    (schedule_mode != 'immediate_draft' and datetime.fromisoformat(ep['planned_at']) != planned_utc)
+                    or ep.get('execution_mode') != mode
+                    or (schedule_mode is not None and ep.get('schedule_mode') != schedule_mode)
                     or ep.get('schedule_owner') != owner or ep['snapshot'].get('platform_options', {}) != options
                 ):
                     raise HTTPException(409, '该稿件已为此账号创建排期，请先处理原发布任务')
                 return public_record(db, user, existing)
 
-        if account_id and mode == 'publish' and planned_utc <= datetime.now(timezone.utc):
-            raise HTTPException(422, '正式发布的计划时间需晚于当前时间')
+        if (manual or (account_id and (mode == 'publish' or schedule_mode == 'scheduled_draft'))) and planned_utc <= datetime.now(timezone.utc):
+            raise HTTPException(422, '计划时间需晚于当前时间')
         assets = service.schedule_media(db, user, draft)
         video, cover = assets.get('video'), assets.get('cover')
-        if not video and (not account_id or platform != '公众号'):
+        images = schedule_images(db, user, draft) if manual else []
+        if manual and not (images or video):
+            raise HTTPException(409, '请关联当前批准版本的配图或视频')
+        if not manual and not video and (not account_id or platform != '公众号'):
             raise HTTPException(409, '当前批准版本尚无视频资产')
         payload = {
             'draft_id': draft.id, 'title': p['title'], 'version': p['version'], 'platform': platform,
             'account': account, 'planned_at': planned_utc.isoformat(), 'status': 'planned',
             'asset_id': video.id if video else None,
-            'snapshot': {'publish_copy': video_publish_copy(p), 'asset_hash': video.payload['hash'] if video else None},
+            'snapshot': {'publish_copy': video_publish_copy(p), 'asset_hash': video.payload['hash'] if video else None,
+                         'video_filename': video.payload['filename'] if video else None,
+                         'cover_filename': cover.payload['filename'] if cover else None},
         }
         if account_id:
             payload.update(account_id=account_id, cover_asset_id=cover.id if cover else None,
                            execution_mode=mode, schedule_owner=owner)
-            payload['snapshot'].update(video_filename=video.payload['filename'] if video else None,
-                                       cover_filename=cover.payload['filename'] if cover else None,
-                                       platform_options=options)
+            payload['snapshot']['platform_options'] = options
+        elif manual:
+            payload.update(execution_mode='manual', cover_asset_id=cover.id if cover else None)
+            payload['snapshot'].update(body=p.get('body', ''), images=[image.payload['filename'] for image in images],
+                                       image_asset_ids=[image.id for image in images])
         row = Record(kind='schedules', ip_id=draft.ip_id, owner_id=user.id, payload=payload)
         db.add(row)
         db.flush()

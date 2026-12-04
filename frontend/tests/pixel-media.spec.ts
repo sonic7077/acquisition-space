@@ -8,18 +8,19 @@ const draft = {
 const job = { id: "pixel-job", draft_id: draft.id, version: draft.version };
 
 async function openMedia(page: Page, request: APIRequestContext, cloneAvailable: boolean, {
-  mediaStatus = () => null, referenceConfigured = false, cloneUnavailableReason, schemes,
+  mediaStatus = () => null, referenceConfigured = false, cloneUnavailableReason, schemes, ipId = draft.ip_id,
 }: {
   mediaStatus?: () => "generated" | "generated_incomplete" | "complete" | null;
   schemes?: Array<{ id: string; name: string; aspect: string; variants: Array<{ id: string; name: string; description: string; available?: boolean }> }>;
   referenceConfigured?: boolean;
+  ipId?: string | null;
   cloneUnavailableReason?: "spark_disabled" | "clone_runtime_missing";
 } = {}) {
   expect((await request.post("/api/auth/login", { data: { username: "admin", password: "admin" } })).ok()).toBe(true);
   await page.route("**/api/assets/pending-content", route => route.fulfill({
     json: [{
       id: "parent-draft", version: 1, approved_version: 1, title: "已审批原稿",
-      status: "approved", children: [{ ...draft, media_status: mediaStatus() }], jobs: [],
+      status: "approved", children: [{ ...draft, ip_id: ipId, media_status: mediaStatus() }], jobs: [],
     }],
   }));
   await page.route("**/api/assets/pixel/config", route => route.fulfill({
@@ -65,7 +66,7 @@ test("短视频侧栏可选默认配音，轮询成片并关联横版封面", as
   });
   await page.route(/\/api\/assets\/pixel\/pixel-job\/(?:video|portrait|landscape)$/,
     route => route.fulfill({ status: 404 }));
-  await page.route("**/api/drafts", route => route.fulfill({ json: [draft] }));
+  await page.route("**/api/drafts/options", route => route.fulfill({ json: [draft] }));
   await page.route("**/api/schedules/content-options?*", route => {
     expect(new URL(route.request().url()).searchParams.get("draft_id")).toBe(draft.id);
     return route.fulfill({ json: { title: draft.title, publish_copy: "先核对保障责任。",
@@ -104,8 +105,8 @@ test("短视频侧栏可选默认配音，轮询成片并关联横版封面", as
   await view.click();
   await expect(drawer.locator("video")).toBeVisible();
   await expect(drawer.getByRole("radio", { name: "自主上传" })).toHaveCount(0);
-  await drawer.getByRole("button", { name: "去发布排期", exact: true }).click();
-  const schedule = page.getByRole("dialog", { name: "新增发布排期" });
+  await drawer.getByRole("button", { name: "发送到发布任务", exact: true }).click();
+  const schedule = page.getByRole("dialog", { name: "新建发布任务" });
   await expect(schedule.getByLabel("当前批准稿件")).toHaveValue(draft.id);
   await expect(schedule).toContainText("视频 生成视频.mp4 · 封面 生成封面.png");
 });
@@ -197,6 +198,39 @@ test("自主上传完成的稿件状态可回读并继续补充媒体", async ({
   await expect(drawer.getByRole("button", { name: /^选择视频与封面/ })).toBeVisible();
 });
 
+test("无目标 IP 的已关联视频可直接排期并选择账号", async ({ page, request }) => {
+  await page.route(/\/api\/assets\/pixel(?:\?.*)?$/, route => route.fulfill({ json: {
+    job: { ...job, status: "attached", progress: 100, cover: "portrait" },
+  } }));
+  await page.route("**/api/drafts/options", route => route.fulfill({ json: [{ ...draft, ip_id: null }] }));
+  await page.route("**/api/schedules/content-options?*", route => route.fulfill({
+    json: { title: draft.title, publish_copy: "核对保障责任", video: "视频.mp4", cover: "封面.png" },
+  }));
+  await page.route("**/api/ops/schedule-accounts?*", route => {
+    const query = new URL(route.request().url()).searchParams;
+    expect(query.has("ip_id")).toBe(false);
+    expect(query.get("platform")).toBe("抖音");
+    return route.fulfill({ json: [{ id: "test-account", nickname: "测试抖音号" }] });
+  });
+  const { row, drawer } = await openMedia(page, request, false, { mediaStatus: () => "generated", ipId: null });
+  await row.getByRole("button", { name: "查看媒体" }).click();
+  await expect(drawer.getByText("请在审稿中适配目标 IP，再安排发布。")).toHaveCount(0);
+  await drawer.getByRole("button", { name: "发送到发布任务" }).click();
+  const schedule = page.getByRole("dialog", { name: "新建发布任务" });
+  await expect(schedule.getByLabel("当前批准稿件")).toHaveValue(draft.id);
+  await expect(schedule).toContainText("视频 视频.mp4 · 封面 封面.png");
+  await schedule.getByLabel("明确发布账号").selectOption("test-account");
+  await schedule.getByLabel("执行方式").selectOption("immediate_draft");
+  await expect(schedule.getByRole("button", { name: "创建发布任务" })).toBeEnabled();
+
+  await schedule.getByRole("button", { name: "关闭" }).click();
+  await page.getByRole("button", { name: "发布日历", exact: true }).click();
+  await page.getByRole("button", { name: "新建发布任务", exact: true }).click();
+  const calendar = page.getByRole("dialog", { name: "新建发布任务" });
+  await calendar.getByLabel("当前批准稿件").selectOption(draft.id);
+  await calendar.getByLabel("明确发布账号").selectOption("test-account");
+});
+
 test("已关联的生成媒体缺件后保持生成入口且暂停排期", async ({ page, request }) => {
   await page.route(/\/api\/assets\/pixel(?:\?.*)?$/, route => route.fulfill({ json: {
     job: { ...job, status: "failed", progress: 100, error: "已关联媒体已被删除，可以重新生成" },
@@ -206,7 +240,7 @@ test("已关联的生成媒体缺件后保持生成入口且暂停排期", async
   await expect(row).not.toContainText("已完成");
   await row.getByRole("button", { name: "查看媒体", exact: true }).click();
   await expect(drawer.getByRole("radio", { name: "自主上传" })).toHaveCount(0);
-  await expect(drawer.getByRole("button", { name: "去发布排期", exact: true })).toHaveCount(0);
+  await expect(drawer.getByRole("button", { name: "发送到发布任务", exact: true })).toHaveCount(0);
   await expect(drawer.getByRole("button", { name: "提交重新生成" })).toBeEnabled();
 });
 

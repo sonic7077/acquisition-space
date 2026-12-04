@@ -479,7 +479,7 @@ def register_operations(app, authenticated_user):
         return [{field: account.get(field) for field in fields} for account in service.list_accounts(actor)]
 
     @app.get("/api/ops/schedule-accounts")
-    def list_schedule_accounts(ip_id: str, platform: str, actor=Depends(actor_dep)):
+    def list_schedule_accounts(platform: str, ip_id: str | None = None, actor=Depends(actor_dep)):
         return service.list_schedule_accounts(actor, ip_id, platform)
 
     @app.post("/api/ops/accounts/sync")

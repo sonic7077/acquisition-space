@@ -30,7 +30,7 @@ function AccountManagement(c: Ctx) {
   const auditPage = usePagination(audit);
   function openUser(u?: Row) {
     setTarget(u || null);
-    setTeam(u?.team_id || "");
+    setTeam(u?.role === "member" ? u.team_id || "" : "");
     setRole(u?.role || "member");
     setSelected(u?.ip_ids || []);
     setShowUser(true);
@@ -39,7 +39,8 @@ function AccountManagement(c: Ctx) {
     e.preventDefault();
     const d = Object.fromEntries(new FormData(e.currentTarget));
     await c.run(async () => {
-      const body: Row = { ...d, role, team_id: team || null, ip_ids: selected };
+      const body: Row = { ...d, role, ip_ids: selected };
+      if (role === "member") body.team_id = team || null;
       if (target) {
         delete body.username;
         if (!body.password) delete body.password;
@@ -94,7 +95,7 @@ function AccountManagement(c: Ctx) {
                   </td>
                   <td>{ROLE[u.role]}</td>
                   <td>
-                    {teams.find((t) => t.id === u.team_id)?.name || "全局"}
+                    {u.role === "admin" ? "—" : teams.find((t) => t.id === u.team_id)?.name || "直属管理员"}
                   </td>
                   <td>
                     {u.role === "admin"
@@ -208,22 +209,18 @@ function AccountManagement(c: Ctx) {
                     ))}
                   </select>
                 </Field>
-                <Field label="所属团队">
-                  <select
-                    required={role !== "admin"}
-                    value={team}
-                    onChange={(e) => {
-                      setTeam(e.target.value);
-                    }}
-                  >
-                    <option value="">全局（仅管理员）</option>
-                    {teams.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
+                {role === "member" && (
+                  <Field label="所属团队">
+                    <select value={team} onChange={(e) => setTeam(e.target.value)}>
+                      <option value="">未分配团队</option>
+                      {teams.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                )}
                 {role !== "admin" && (
                   <Field label="授权IP">
                     {c.ips.map((i) => (

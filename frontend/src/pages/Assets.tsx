@@ -151,7 +151,15 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
           previewTrigger.current = event.currentTarget;
           openUpload(draft.id);
         }}>{generationLocked(draft) ? "查看媒体" : mediaComplete(draft) ? "管理媒体" : "选择上传"}</button>}
+      {canSendToPublish(draft) && <button className="text-button" type="button"
+        disabled={uploading} onClick={() => c.go("ops-tasks/new", draft.id)}>发送到发布任务</button>}
     </>;
+  }
+
+  function canSendToPublish(draft: Row) {
+    return c.can("ops-tasks") && !draft.read_only && mediaComplete(draft) &&
+      draft.approved_version === draft.version &&
+      (draft.has_video || isShortVideo(draft) || ["gzh-writer", "tietu-writer", "moments-writer"].includes(draft.skill));
   }
 
   function closeUpload() {
@@ -427,11 +435,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
             </>}
             {selectedDraft.publish_derivative && selectedDraft.approved_version !== selectedDraft.version &&
               <Notice>子稿审核通过后即可安排发布。</Notice>}
-            {mediaComplete(selectedDraft) && selectedDraft.approved_version === selectedDraft.version && !selectedDraft.ip_id &&
-              <Notice>请在审稿中适配目标 IP，再安排发布。</Notice>}
-            {mediaComplete(selectedDraft) && isShortVideo(selectedDraft) && selectedDraft.approved_version === selectedDraft.version &&
-              selectedDraft.ip_id && c.can("schedules") && c.can("ops-tasks") &&
-              <button type="button" className="primary" onClick={() => c.go("schedules", selectedDraft.id)}>去发布排期</button>}
+            {canSendToPublish(selectedDraft) && <button type="button" className="primary"
+              disabled={uploading} onClick={() => c.go("ops-tasks/new", selectedDraft.id)}>发送到发布任务</button>}
           </div>
         </dialog>
       )}

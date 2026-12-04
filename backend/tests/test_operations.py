@@ -423,6 +423,56 @@ def test_schedule_account_selection_and_dispatch_use_authorized_account(tmp_path
         mcp_srv.shutdown()
 
 
+def test_approved_video_without_ip_can_queue_for_an_authorized_account(tmp_path):
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    try:
+        app, admin, member, ip, draft, video, cover, _ = _setup_workspace(tmp_path)
+        assert admin.put("/api/settings", json={
+            "executor": {"mode": "server_direct", "base_url": mcp_url, "token": "mock-mcp-token-secret"},
+        }).is_success
+        synced = admin.post("/api/ops/accounts/sync", json={})
+        assert synced.is_success, synced.text
+        account = next(row for row in synced.json()["accounts"] if row["platform"] == "Douyin")
+        assert admin.post(f"/api/ops/accounts/{account['id']}/bind", json={"ip_id": ip["id"]}).is_success
+        with app.state.Session.begin() as db:
+            for item in (draft, video, cover):
+                db.get(Record, item["id"]).ip_id = None
+
+        params = {"platform": "抖音"}
+        picker = admin.get("/api/ops/schedule-accounts", params=params)
+        assert picker.is_success, picker.text
+        assert [item["id"] for item in picker.json()] == [account["id"]]
+        assert member.get("/api/ops/schedule-accounts", params=params).json() == []
+        preview = admin.get("/api/schedules/content-options", params={"draft_id": draft["id"]})
+        assert preview.is_success, preview.text
+        assert (preview.json()["video"], preview.json()["cover"]) == ("demo.mp4", "cover.png")
+
+        payload = {"draft_id": draft["id"], "account_id": account["id"], "platform": "抖音",
+                   "planned_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+                   "draft_version": draft["version"]}
+        assert member.post("/api/schedules", json=payload).status_code == 403
+        assert admin.post("/api/schedules", json={**payload, "draft_version": 99}).status_code == 409
+        response = admin.post("/api/schedules", json=payload)
+        assert response.is_success, response.text
+        schedule = response.json()
+        assert schedule["ip_id"] is None and schedule["account_id"] == account["id"]
+        with app.state.Session() as db:
+            target = db.get(PublishTarget, schedule["target_id"])
+            assert target.ip_id is None and target.account_id == account["id"]
+            assert target.approved_snapshot_json["video_asset_id"] == video["id"]
+            assert target.approved_snapshot_json["cover_asset_id"] == cover["id"]
+            assert db.get(Record, draft["id"]).ip_id is None
+        assert admin.post("/api/schedules", json=payload).json()["id"] == schedule["id"]
+        assert not any(row["id"] == schedule["id"] for row in admin.get(
+            "/api/schedules/options", params={"unlinked_only": True},
+        ).json())
+        attempt = next(row for row in admin.get("/api/ops/publish-tasks").json()
+                       if row["id"] == schedule["publish_task_id"])
+        assert (attempt["video_filename"], attempt["cover_filename"]) == ("demo.mp4", "cover.png")
+    finally:
+        mcp_srv.shutdown()
+
+
 def test_server_direct_full_lifecycle_and_sanitization(tmp_path):
     mcp_srv, mcp_url, mcp_state = start_mock_mcp_server()
     try:

@@ -90,9 +90,9 @@ test("管理员能独立新增 IP 并逐项删除业务记录", async ({ page, r
   await expect(blocked.getByRole("alert")).toContainText("请先删除关联的发布排期");
   await blocked.getByRole("button", { name: "取消", exact: true }).click();
 
-  await page.getByRole("button", { name: "发布排期", exact: true }).click();
+  await page.getByRole("button", { name: "发布任务", exact: true }).click();
   await page.getByLabel("筛选IP", { exact: true }).selectOption(ipId);
-  await removeRecord(page, "排期");
+  await removeRecord(page, "历史排期");
   await expect(page.getByRole("row").filter({ hasText: draft.title })).toHaveCount(0);
   await page.getByRole("button", { name: "待发布任务", exact: true }).click();
   await removeRecord(page, "媒体");

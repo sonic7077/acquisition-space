@@ -14,14 +14,12 @@ import {
 } from "lucide-react";
 import { api, patch, post, type Row } from "../../api";
 import { Card, Empty, Field, Modal, Notice, getError } from "../../components/ui";
-import { type Ctx, filterIp, useRows } from "../../context";
-import { publishDraftLabel } from "../publishDraftLabel";
+import { type Ctx } from "../../context";
+import PublishTaskForm from "./PublishTaskForm";
 
 type CalendarView = "month" | "week";
 type StatusKey = "" | "pending" | "draft_ready" | "published" | "failed";
 
-type ScheduleAccount = { id: string; nickname: string; node_name: string };
-type ScheduleContent = { title: string; publish_copy: string; video: string | null; cover: string | null };
 
 const STATUS_META: Record<Exclude<StatusKey, "">, { label: string; tone: string }> = {
   pending: { label: "待发布", tone: "pending" },
@@ -129,261 +127,6 @@ function shiftDateTimeInput(inputVal: string, { addHours = 0, addDaysCount = 0 }
   if (Number.isNaN(base.getTime())) return normalized;
   const shifted = new Date(base.getTime() + (addHours * 3600 + addDaysCount * 86400) * 1000);
   return shifted.toLocaleString("sv-SE", { timeZone: "Asia/Shanghai" }).slice(0, 16).replace(" ", "T");
-}
-
-function CalendarCreateModal({
-  c,
-  initialDate,
-  defaultAccountId,
-  onClose,
-  onCreated,
-}: {
-  c: Ctx;
-  initialDate?: string;
-  defaultAccountId?: string;
-  onClose: () => void;
-  onCreated: () => void;
-}) {
-  const drafts = filterIp(useRows(c.can("drafts") ? "/drafts" : "/drafts/options", c.version), c.ip).filter(
-    (d) => d.ip_id && d.approved_version === d.version && !d.read_only,
-  );
-  const [draftId, setDraftId] = useState("");
-  const [platform, setPlatform] = useState("抖音");
-  const [accountId, setAccountId] = useState("");
-  const [plannedInput, setPlannedInput] = useState(() =>
-    defaultPlannedInputForDate(initialDate || todayBjDateStr()),
-  );
-  const [platformOptionsText, setPlatformOptionsText] = useState("");
-  const [contentResult, setContentResult] = useState<{ draftId: string; content?: ScheduleContent; error?: string } | null>(null);
-  const [accountResult, setAccountResult] = useState<{ query: string; accounts: ScheduleAccount[]; error?: string } | null>(null);
-  const [saveError, setSaveError] = useState("");
-  const [saving, setSaving] = useState(false);
-
-  const ipId = drafts.find((d) => d.id === draftId)?.ip_id;
-  const query = ipId ? new URLSearchParams({ ip_id: ipId, platform }).toString() : "";
-  const result = query && accountResult?.query === query ? accountResult : null;
-  const accounts = result?.accounts ?? [];
-  const content = contentResult?.draftId === draftId ? contentResult : null;
-  const wechat = platform === "公众号";
-  const canCreate =
-    !saving &&
-    Boolean(plannedInput) &&
-    accounts.some((a) => a.id === accountId) &&
-    Boolean(content?.content && (wechat || content.content.video));
-
-  useEffect(() => {
-    if (!draftId) return;
-    const controller = new AbortController();
-    api<ScheduleContent>(`/schedules/content-options?draft_id=${encodeURIComponent(draftId)}`, { signal: controller.signal })
-      .then((value) => {
-        if (!controller.signal.aborted) setContentResult({ draftId, content: value });
-      })
-      .catch((error) => {
-        if (!controller.signal.aborted) setContentResult({ draftId, error: getError(error) });
-      });
-    return () => controller.abort();
-  }, [draftId]);
-
-  useEffect(() => {
-    if (!query) return;
-    const controller = new AbortController();
-    api<ScheduleAccount[]>(`/ops/schedule-accounts?${query}`, { signal: controller.signal })
-      .then((available) => {
-        if (!controller.signal.aborted) {
-          setAccountResult({ query, accounts: available });
-          if (defaultAccountId && available.some((a) => a.id === defaultAccountId)) {
-            setAccountId(defaultAccountId);
-          }
-        }
-      })
-      .catch((error) => {
-        if (!controller.signal.aborted) setAccountResult({ query, accounts: [], error: getError(error) });
-      });
-    return () => controller.abort();
-  }, [query, defaultAccountId]);
-
-  const timingHint = useMemo(() => {
-    if (wechat) return "公众号将推送至公众号草稿箱，由运营人工在微信公众平台群发后回填链接。";
-    if (!plannedInput) return "";
-    const targetMs = new Date(`${plannedInput}+08:00`).getTime();
-    if (Number.isNaN(targetMs)) return "";
-    const diffMin = (targetMs - Date.now()) / 60000;
-    if (diffMin <= 0) return "计划时间必须晚于当前时间。";
-    if (diffMin <= 120) {
-      return "距离排期不足 2 小时，提交后将立即推送至草稿箱，到达计划时间后由独立发布服务完成正式发布。";
-    }
-    const prepublishDate = new Date(targetMs - 120 * 60000)
-      .toLocaleString("sv-SE", { timeZone: "Asia/Shanghai" })
-      .slice(0, 16);
-    return `将在计划时间前 2 小时（${prepublishDate} 北京时间）自动推送至草稿箱，到点正式发布。`;
-  }, [plannedInput, wechat]);
-
-  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (!canCreate) return;
-    const plannedAt = `${plannedInput}+08:00`;
-    if (!wechat && new Date(plannedAt).getTime() <= Date.now()) {
-      setSaveError("正式发布的计划时间需晚于当前时间");
-      return;
-    }
-    let options: Record<string, any> = {};
-    const raw = platformOptionsText.trim();
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
-        options = parsed;
-      } catch {
-        setSaveError("平台扩展参数须为 JSON 对象");
-        return;
-      }
-    }
-    setSaving(true);
-    setSaveError("");
-    try {
-      await c.run(async () => {
-        try {
-          const created = await post("/schedules", {
-            draft_id: draftId,
-            platform,
-            account_id: accountId,
-            planned_at: plannedAt,
-            mode: wechat ? "draft" : "publish",
-            schedule_mode: wechat ? "immediate_draft" : "auto_publish",
-            schedule_owner: "server",
-            platform_options: options,
-          });
-          onCreated();
-          onClose();
-          return created;
-        } catch (err) {
-          setSaveError(getError(err));
-          throw err;
-        }
-      }, "已新建发布任务并加入自动发布队列");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <Modal title="新建发布任务" onClose={onClose}>
-      <form onSubmit={handleSubmit}>
-        <Field label="当前批准稿件">
-          <select
-            required
-            value={draftId}
-            disabled={saving}
-            onChange={(e) => {
-              if (drafts.find((d) => d.id === e.target.value)?.ip_id !== ipId) setAccountResult(null);
-              setContentResult(null);
-              setDraftId(e.target.value);
-              setAccountId("");
-              setSaveError("");
-            }}
-          >
-            <option value="">请选择稿件</option>
-            {drafts.map((d) => (
-              <option key={d.id} value={d.id}>
-                {publishDraftLabel(d)}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="发布平台">
-          <select
-            value={platform}
-            disabled={saving}
-            onChange={(e) => {
-              setAccountResult(null);
-              setPlatform(e.target.value);
-              setAccountId("");
-              setSaveError("");
-            }}
-          >
-            {["抖音", "视频号", "小红书", "哔哩哔哩", "公众号"].map((p) => (
-              <option key={p}>{p}</option>
-            ))}
-          </select>
-        </Field>
-        <Field label="明确发布账号">
-          <select
-            required
-            value={accountId}
-            disabled={saving || !accounts.length}
-            onChange={(e) => {
-              setAccountId(e.target.value);
-              setSaveError("");
-            }}
-          >
-            <option value="">
-              {!query ? "请先选择稿件" : !result ? "正在加载渠道推广器账号…" : "请选择渠道推广器账号"}
-            </option>
-            {accounts.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.nickname || "未命名账号"}{a.node_name && ` · ${a.node_name}`}
-              </option>
-            ))}
-          </select>
-        </Field>
-        {result?.error && <p className="error-text" role="alert">{result.error}</p>}
-        {result && !result.error && !accounts.length && (
-          <Notice>没有可用的{platform}账号。请在「运营 → 账号与授权」检查是否已授权并同步账号。</Notice>
-        )}
-        {content?.error && <p className="error-text" role="alert">{content.error}</p>}
-        {content?.content && (
-          <>
-            <Field label="发布标题"><input value={content.content.title} readOnly /></Field>
-            {!wechat && (
-              <>
-                <Field label="发布简述">
-                  <textarea value={content.content.publish_copy} readOnly rows={2} placeholder="未填写发布简述" />
-                </Field>
-                <p className="ops-calendar-media-line">
-                  视频：{content.content.video || "缺少当前批准版本的视频"} · 封面：{content.content.cover || "未上传"}
-                </p>
-              </>
-            )}
-          </>
-        )}
-        <Field label="计划发布时间（北京时间）">
-          <input
-            type="datetime-local"
-            required
-            value={plannedInput}
-            disabled={saving}
-            onChange={(e) => {
-              setPlannedInput(e.target.value);
-              setSaveError("");
-            }}
-          />
-        </Field>
-        {!wechat && (
-          <details>
-            <summary>平台扩展参数（可选）</summary>
-            <Field label="平台扩展参数（JSON）">
-              <textarea
-                rows={3}
-                maxLength={8000}
-                disabled={saving}
-                value={platformOptionsText}
-                onChange={(e) => setPlatformOptionsText(e.target.value)}
-                placeholder="{}"
-              />
-            </Field>
-          </details>
-        )}
-        {timingHint && <Notice>{timingHint}</Notice>}
-        {saveError && <p className="error-text" role="alert">{saveError}</p>}
-        <div className="button-row">
-          <button type="submit" className="primary" disabled={!canCreate}>
-            {saving ? "创建中…" : "确认排期并加入自动发布"}
-          </button>
-          <button type="button" onClick={onClose}>取消</button>
-        </div>
-      </form>
-    </Modal>
-  );
 }
 
 export default function OpsCalendar(c: Ctx) {
@@ -765,11 +508,12 @@ export default function OpsCalendar(c: Ctx) {
       </Card>
 
       {createDate && (
-        <CalendarCreateModal
+        <PublishTaskForm
           c={c}
-          initialDate={createDate}
+          calendar
+          initialTime={defaultPlannedInputForDate(createDate)}
           defaultAccountId={accountFilter}
-          onClose={() => setCreateDate(null)}
+          close={() => setCreateDate(null)}
           onCreated={loadCalendar}
         />
       )}
@@ -861,7 +605,7 @@ export default function OpsCalendar(c: Ctx) {
                       </button>
                     </>
                   )}
-                  {detailData.item.schedule_id && (
+                  {detailData.item.schedule_id && c.can("ops-tasks") && (
                     <button
                       type="button"
                       onClick={() => {

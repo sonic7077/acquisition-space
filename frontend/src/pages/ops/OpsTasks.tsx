@@ -11,9 +11,11 @@ import {
   CheckCircle2,
   Clock,
 } from "lucide-react";
-import { api, post, type Row } from "../../api";
-import { Badge, Card, Empty, Field, Modal, Notice, fmt, getError } from "../../components/ui";
+import { api, patch, post, type Row } from "../../api";
+import DeleteRecordButton from "../../components/DeleteRecordButton";
+import { Badge, Card, Empty, Field, Modal, Notice, STATE, fmt, getError } from "../../components/ui";
 import { type Ctx, filterIp, useRows } from "../../context";
+import PublishTaskForm from "./PublishTaskForm";
 
 const PLATFORM_CODES: Record<string, string> = {
   抖音: "Douyin",
@@ -26,6 +28,23 @@ const PLATFORM_CODES: Record<string, string> = {
 
 const FAILED_STATES = ["REJECTED", "RETRYABLE_FAILED", "MISSED"];
 const VERIFYING_STATES = ["SUBMITTING", "ACCEPTED", "PUBLISHING", "REVIEWING", "UNKNOWN"];
+
+function publishMode(task: Row) {
+  if (task.schedule_mode === "scheduled_draft") return "定时推送草稿箱";
+  if (task.execution_mode === "draft") return "推送草稿箱";
+  return task.schedule_owner === "platform" ? "平台定时发布" : "服务器定时发布";
+}
+
+function PublishMaterials({ row }: { row: Row }) {
+  return <>
+    {(row.video_filename || row.cover_filename) &&
+      <p>视频 {row.video_filename || "无"} · 封面 {row.cover_filename || "未上传"}</p>}
+    {row.images?.length > 0 && <p>配图 {row.images.join("、")}</p>}
+    {typeof (row.body ?? row.publish_copy) === "string" && <Field label={row.body == null ? "发布简述" : "发布正文"}>
+      <textarea value={row.body ?? row.publish_copy} readOnly rows={3} />
+    </Field>}
+  </>;
+}
 
 function isVerifying(t: Row) {
   return (
@@ -41,12 +60,15 @@ type FeedbackState = {
   task?: Row;
 } | null;
 
-export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
-  const schedules = filterIp(useRows(c.can("schedules") ? "/schedules" : "/schedules/options", c.version), c.ip),
+export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialScheduleId?: string }) {
+  const schedules = filterIp(useRows("/schedules/options?unlinked_only=true", c.version), c.ip),
     [tasks, setTasks] = useState<Row[]>([]),
     [accounts, setAccounts] = useState<Row[]>([]),
-    [dispatchModal, setDispatchModal] = useState(Boolean(c.initialScheduleId)),
-    [selectedScheduleId, setSelectedScheduleId] = useState(c.initialScheduleId || ""),
+    [createDraftId, setCreateDraftId] = useState<string | null>(c.initialDraftId || null),
+    [dispatchModal, setDispatchModal] = useState(false),
+    [selectedScheduleId, setSelectedScheduleId] = useState(""),
+    [legacyDetail, setLegacyDetail] = useState<Row | null>(null),
+    [detailKey, setDetailKey] = useState(c.initialScheduleId || ""),
     [promoteTarget, setPromoteTarget] = useState<Row | null>(null),
     [promoteError, setPromoteError] = useState(""),
     [wechatModal, setWechatModal] = useState<Row | null>(null),
@@ -129,13 +151,6 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
   useEffect(() => {
     load();
   }, [c.version, c.ip]);
-
-  useEffect(() => {
-    if (c.initialScheduleId) {
-      setSelectedScheduleId(c.initialScheduleId);
-      setDispatchModal(true);
-    }
-  }, [c.initialScheduleId]);
 
   const verifyingTasks = tasks.filter(isVerifying);
   const verifyingCount = verifyingTasks.length;
@@ -243,7 +258,9 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
   }
 
   const taskPage = usePagination(tasks, c.ip);
-  const readySchedules = schedules.filter((s) => !s.read_only && !s.publish_task_id &&
+  const legacyPage = usePagination(schedules, c.ip);
+  const detail = tasks.find(task => task.id === detailKey || task.schedule_id === detailKey);
+  const readySchedules = schedules.filter((s) => !s.read_only && s.execution_mode !== "manual" &&
     !["cancelled", "needs_review", "unknown", "published"].includes(s.status));
   const selectedSchedule = readySchedules.find((s) => s.id === selectedScheduleId);
   const platformAccounts = selectedSchedule && !selectedSchedule.account_id ? accounts.filter(
@@ -317,16 +334,9 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
               <RefreshCw size={15} />
               刷新
             </button>
-            <button
-              className="primary"
-              disabled={!readySchedules.length}
-              onClick={() => {
-                setSelectedScheduleId("");
-                setDispatchModal(true);
-              }}
-            >
+            <button className="primary" onClick={() => setCreateDraftId("")}>
               <Send size={15} />
-              派发旧排期
+              新建发布任务
             </button>
           </div>
         }
@@ -367,14 +377,14 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
                     <tr key={t.id}>
                       <td>
                         <strong>{t.title || "未命名稿件"}</strong>
-                        <small>尝试 #{t.attempt_no}</small>
+                        <small>第 {t.attempt_no} 次执行</small>
                       </td>
                       <td>
                         {t.platform} · {t.account_nickname || "账号未记录"}
                       </td>
                       <td>
-                        <div>{t.execution_mode === "draft" ? "推草稿箱" : "正式发布"}</div>
-                        <small>{t.execution_mode === "draft" ? "后台推送" : t.schedule_owner === "platform" ? "平台定时" : "服务器定时"} · {fmt(t.planned_at_utc)}</small>
+                        <div>{publishMode(t)}</div>
+                        <small>{fmt(t.planned_at_utc)}</small>
                       </td>
                       <td>
                         <div className="exec-status-cell">
@@ -441,7 +451,10 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
                         )}
                       </td>
                       <td>
-                        {t.removal_reason ? <small className="muted">{t.removal_reason}</small> : <div className="button-row">
+                        {t.removal_reason && <small className="muted">{t.removal_reason}</small>}
+                        <div className="button-row">
+                          <button className="text-button" onClick={() => setDetailKey(t.id)}>详情</button>
+                        {!(t.removal_reason || t.read_only) && <>
                           {t.state === "DRAFT_PUSHED" && t.platform !== "GongZhongHao" && t.vendor_draft_id && (
                             <button className="text-button" onClick={() => { setPromoteError(""); setPromoteTarget(t); }}>
                               <Rocket size={14} />
@@ -522,7 +535,8 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
                               取消
                             </button>
                           )}
-                        </div>}
+                        </>}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -531,10 +545,76 @@ export default function OpsTasks(c: Ctx & { initialScheduleId?: string }) {
             </table>
           </div>
         ) : (
-          <Empty title="暂无执行中的发布任务" body="在「内容生产 → 发布排期」创建排期后，任务会自动出现在这里。" />
+          <Empty title="暂无发布任务" body="新建发布任务，或从「待发布任务」发送已准备好的稿件。" />
         )}
         <Pagination label="发布任务" state={taskPage} />
       </Card>
+
+      {schedules.length > 0 && <Card title={`人工发布与历史排期 · ${schedules.length}`}>
+        <div className="table-scroll"><table>
+          <thead><tr><th>内容</th><th>平台 / 账号</th><th>计划时间</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody>{legacyPage.items.map(row => <tr key={row.id}>
+            <td>{row.title}{row.execution_mode === "manual" && <small>人工发布</small>}</td>
+            <td>{row.platform} · {row.account}</td><td>{fmt(row.planned_at)}</td>
+            <td><Badge value={row.status} /></td>
+            <td><div className="button-row">
+              <button className="text-button" onClick={() => setLegacyDetail(row)}>详情</button>
+              {readySchedules.some(item => item.id === row.id) && <button className="text-button" onClick={() => {
+                setSelectedScheduleId(row.id);
+                setDispatchModal(true);
+              }}>派发</button>}
+              {!row.read_only && c.me.role !== "member" && <DeleteRecordButton run={c.run}
+                url={`/schedules/${row.id}`} label={row.execution_mode === "manual" ? "发布任务" : "历史排期"} name={row.title} textButton />}
+            </div></td>
+          </tr>)}</tbody>
+        </table></div>
+        <Pagination label="人工发布与历史排期" state={legacyPage} />
+      </Card>}
+
+      {createDraftId !== null && <PublishTaskForm c={c} initialDraftId={createDraftId}
+        close={() => setCreateDraftId(null)} onCreated={load} />}
+
+      {detail && <Modal title={`发布任务详情 · ${detail.title || "未命名稿件"}`} onClose={() => setDetailKey("")}>
+        <p>{detail.platform} · {detail.account_nickname} · {publishMode(detail)}</p>
+        <Badge value={detail.state} />
+        <p>计划时间 {fmt(detail.planned_at_utc)}</p>
+        {detail.prepublish_at_utc && <p>计划推送草稿 {fmt(detail.prepublish_at_utc)}</p>}
+        {detail.published_at_utc && <p>实际发布时间 {fmt(detail.published_at_utc)}</p>}
+        <PublishMaterials row={detail} />
+        {detail.evidence_url && <p>{detail.evidence_url}</p>}
+        {detail.error_message && <p className="error-text">{detail.error_message}</p>}
+        <div className="button-row">
+          {c.can("ops-calendar") && <button onClick={() => c.go("ops-calendar")}>查看发布日历</button>}
+          {c.me.role !== "member" && !detail.read_only && !detail.removal_reason && detail.schedule_id &&
+            <DeleteRecordButton run={c.run} url={`/schedules/${detail.schedule_id}`} label="排期"
+              name={detail.title} onDeleted={() => { setDetailKey(""); load(); }} />}
+        </div>
+      </Modal>}
+
+      {legacyDetail && <Modal title={`${legacyDetail.execution_mode === "manual" ? "人工发布" : "历史排期"} · ${legacyDetail.title}`} onClose={() => setLegacyDetail(null)}>
+        <p>{legacyDetail.platform} · {legacyDetail.account} · {fmt(legacyDetail.planned_at)}</p>
+        <Badge value={legacyDetail.status} />
+        <PublishMaterials row={legacyDetail.snapshot || {}} />
+        {legacyDetail.published_at && <p>实际发布时间 {fmt(legacyDetail.published_at)}</p>}
+        {legacyDetail.draft_id && c.can("assets") &&
+          <button type="button" onClick={() => c.go("assets", legacyDetail.draft_id)}>打开关联媒体</button>}
+        <form onSubmit={event => {
+          event.preventDefault();
+          const data = Object.fromEntries(new FormData(event.currentTarget));
+          void c.run(async () => {
+            const updated = await patch(`/schedules/${legacyDetail.id}`, data);
+            setLegacyDetail(updated);
+          }, "发布状态已记录");
+        }}>
+          <Field label="实际执行状态"><select name="status" defaultValue={legacyDetail.status} disabled={legacyDetail.read_only}>
+            {["planned", "staged", "published", "unknown", "cancelled"].map(status =>
+              <option key={status} value={status}>{STATE[status]}</option>)}
+          </select></Field>
+          <Field label="发表链接或人工核验凭证"><input name="evidence"
+            defaultValue={legacyDetail.evidence || ""} readOnly={legacyDetail.read_only} /></Field>
+          {!legacyDetail.read_only && <button className="primary">保存执行结果</button>}
+        </form>
+      </Modal>}
 
       {dispatchModal && (
         <Modal title="派发排期到执行节点" onClose={() => setDispatchModal(false)}>

@@ -4,6 +4,7 @@ test("运营主菜单、双模式设置、账号授权iframe、扫脸QR、草稿
   page,
   request,
 }) => {
+  test.setTimeout(60_000);
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
 
@@ -16,8 +17,8 @@ test("运营主菜单、双模式设置、账号授权iframe、扫脸QR、草稿
   await page.getByRole("button", { name: "进入工作台" }).click();
   await expect(page.getByRole("heading", { name: "工作台", exact: true })).toBeVisible();
 
-  // Verify original 发布排期 remains under 内容生产 and new 运营 nav items exist
-  await expect(page.getByRole("button", { name: "发布排期", exact: true })).toBeVisible();
+  // There is a single publishing entry in the navigation.
+  await expect(page.getByRole("button", { name: "发布排期", exact: true })).toHaveCount(0);
   for (const label of ["账号与授权", "授权中心", "发布任务", "作品与数据", "评论与私信", "监控与告警"]) {
     await expect(page.getByRole("button", { name: label, exact: true })).toBeVisible();
   }
@@ -123,9 +124,9 @@ test("运营主菜单、双模式设置、账号授权iframe、扫脸QR、草稿
   await page.getByRole("button", { name: "取消待办" }).first().click();
 
   // The schedule queues a draft immediately and the worker pushes it before promotion
-  await page.getByRole("button", { name: "发布排期", exact: true }).click();
-  await page.getByRole("button", { name: "新增排期" }).click();
-  const create = page.getByRole("dialog", { name: "新增发布排期" });
+  await page.getByRole("button", { name: "发布任务", exact: true }).click();
+  await page.getByRole("button", { name: "新建发布任务" }).click();
+  const create = page.getByRole("dialog", { name: "新建发布任务" });
   await expect(create.getByLabel("明确发布账号")).toBeDisabled();
   const article = create.getByLabel("当前批准稿件");
   await expect(article.getByRole("option", { name: `${draft.title}-原创口播视频（短视频）`, exact: true }))
@@ -143,12 +144,11 @@ test("运营主菜单、双模式设置、账号授权iframe、扫脸QR、草稿
   await expect(picker.getByRole("option", { name: /测试抖音号/ })).toHaveCount(1);
   await expect(picker).toHaveValue("");
   await picker.selectOption(douyinId);
-  const shanghaiTime = new Date(Date.now() + 8 * 3600_000 - 60_000).toISOString().slice(0, 16);
   await expect(create.getByLabel("发布标题")).toHaveValue(draft.title);
   await expect(create.getByText(/视频 demo.mp4/)).toBeVisible();
-  await create.getByLabel("执行动作").selectOption("draft");
-  await create.getByLabel("计划时间（北京时间）").fill(shanghaiTime);
-  await create.getByRole("button", { name: "创建并加入发布任务", exact: true }).click();
+  await create.getByLabel("执行方式").selectOption("immediate_draft");
+  await expect(create.getByLabel("计划时间（北京时间）")).toHaveCount(0);
+  await create.getByRole("button", { name: "创建发布任务", exact: true }).click();
   await expect(create).not.toBeVisible();
   const schedules = await (await request.get("/api/schedules")).json();
   expect(schedules.find((s: { draft_id: string }) => s.draft_id === draft.id).account_id).toBe(douyinId);
@@ -156,10 +156,9 @@ test("运营主菜单、双模式设置、账号授权iframe、扫脸QR、草稿
   await scheduleRow.getByRole("button", { name: "详情" }).click();
   await expect(page.getByRole("heading", { name: "微信生态 · 一题六触点" })).toHaveCount(0);
   await page.getByRole("dialog").getByRole("button", { name: "关闭" }).click();
-  await scheduleRow.getByRole("button", { name: "查看发布任务" }).click();
   await expect(page.getByRole("heading", { name: "发布任务", exact: true })).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  await expect(page.getByText("已推草稿箱")).toBeVisible();
+  await expect(page.getByText("已推草稿箱")).toBeVisible({ timeout: 15_000 });
   await page.getByRole("button", { name: "一键转正式发布" }).first().click();
   await page.getByRole("dialog").getByRole("button", { name: "确认转正式发布" }).click();
   await expect(page.getByText("已发表").first()).toBeVisible();

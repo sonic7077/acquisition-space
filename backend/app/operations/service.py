@@ -827,6 +827,9 @@ def _attempt_dict(att: PublishAttempt, target: PublishTarget | None = None, acc:
         "title": snap.get("title") if target else None,
         "video_asset_id": snap.get("video_asset_id"),
         "cover_asset_id": snap.get("cover_asset_id"),
+        "video_filename": snap.get("video_filename"),
+        "cover_filename": snap.get("cover_filename"),
+        "publish_copy": snap.get("desc") if target and target.platform != "GongZhongHao" else None,
         "attempt_no": att.attempt_no,
         "idempotency_key": att.idempotency_key,
         "state": att.state,
@@ -4001,7 +4004,9 @@ class VcatOperationsService:
         if not account or not account.active:
             return 404, "发布账号已移除或不存在"
         promoter = db.get(PromoterAccount, account.promoter_account_id) if account.promoter_account_id else None
-        if not self._can_access_account(db, actor, account, node, promoter, write=True) or (account.ip_id and account.ip_id != ip_id):
+        if not self._can_access_account(db, actor, account, node, promoter, write=True):
+            return 403, "没有此平台账号的操作权限"
+        if ip_id and account.ip_id and account.ip_id != ip_id:
             return 403, "该账号不可用于当前稿件所属 IP"
         if node and node.node_scope == "client_local" and actor.role != "admin" and node.owner_user_id != actor.id:
             return 403, "只能使用配对到本人的渠道推广器本机节点"
@@ -4014,9 +4019,10 @@ class VcatOperationsService:
             return 409, reason
         return None
 
-    def list_schedule_accounts(self, actor: User, ip_id: str, platform: str) -> list[dict[str, Any]]:
+    def list_schedule_accounts(self, actor: User, ip_id: str | None, platform: str) -> list[dict[str, Any]]:
         with self.Session() as db:
-            require_ip(db, actor, ip_id)
+            if ip_id:
+                require_ip(db, actor, ip_id)
             platform_code = PLATFORM_CODE_MAP.get(platform)
             if not platform_code:
                 raise HTTPException(422, "不支持的发布平台")
@@ -4032,7 +4038,7 @@ class VcatOperationsService:
                 if not self._schedule_account_error(db, actor, account, node, ip_id, platform_code)
             ]
 
-    def require_schedule_account(self, db, actor: User, account_id: str, ip_id: str, platform: str) -> PlatformAccount:
+    def require_schedule_account(self, db, actor: User, account_id: str, ip_id: str | None, platform: str) -> PlatformAccount:
         account = db.get(PlatformAccount, account_id)
         node = db.get(ExecutorNode, account.node_id) if account else None
         error = self._schedule_account_error(db, actor, account, node, ip_id, PLATFORM_CODE_MAP.get(platform))
@@ -4984,6 +4990,8 @@ class VcatOperationsService:
         schedule_id = sched.id
         if sp.get("status") in ("cancelled", "needs_review", "unknown", "published"):
             raise HTTPException(409, "当前排期状态不允许派发")
+        if sp.get("execution_mode") == "manual":
+            raise HTTPException(409, "人工发布任务请在平台发表后登记凭证")
         if sp.get("account_id") and sp["account_id"] != account_id:
             raise HTTPException(409, "请使用排期指定的发布账号")
         if sp.get("publish_task_id"):
@@ -5727,7 +5735,8 @@ class VcatOperationsService:
                     continue
                 if self._can_access_target(db, actor, t):
                     reason = self._publish_removal_reason(db, t) if t else None
-                    out.append({**_attempt_dict(att, t, acc), "removal_reason": reason})
+                    out.append({**_attempt_dict(att, t, acc), "removal_reason": reason,
+                                "read_only": not self._can_access_target(db, actor, t, write=True)})
             return out
 
     def get_attempt(self, actor: User, attempt_id: str) -> dict[str, Any]:
