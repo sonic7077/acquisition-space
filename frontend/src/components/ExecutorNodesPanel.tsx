@@ -14,8 +14,9 @@ import {
   CheckCircle2,
   UserPlus,
   Power,
+  Globe,
 } from "lucide-react";
-import { api, post, type Row } from "../api";
+import { api, post, updateExecutorNodeNetworkConfig, type NetworkConnectivityCheck, type Row } from "../api";
 import { Card, Field, Modal, Notice } from "./ui";
 import AgentDeployModal from "./AgentDeployModal";
 import { type Ctx } from "../context";
@@ -86,6 +87,20 @@ export default function ExecutorNodesPanel({
   const [draftStoragePath, setDraftStoragePath] = useState("");
   const [migrateFiles, setMigrateFiles] = useState(true);
   const [storageSaving, setStorageSaving] = useState(false);
+
+  // Public network / tunnel address modal state
+  const [networkNode, setNetworkNode] = useState<Row | null>(null);
+  const [draftAdvertiseUrls, setDraftAdvertiseUrls] = useState("");
+  const [draftLanZone, setDraftLanZone] = useState("");
+  const [draftCpolarApiUrl, setDraftCpolarApiUrl] = useState("");
+  const [draftCpolarEnabled, setDraftCpolarEnabled] = useState(false);
+  const [draftCpolarAuthtoken, setDraftCpolarAuthtoken] = useState("");
+  const [draftCpolarSubdomain, setDraftCpolarSubdomain] = useState("");
+  const [draftCpolarRegion, setDraftCpolarRegion] = useState("");
+  const [cpolarInstalling, setCpolarInstalling] = useState(false);
+  const [networkSaving, setNetworkSaving] = useState(false);
+  const [networkChecks, setNetworkChecks] = useState<NetworkConnectivityCheck[] | null>(null);
+  const [networkGuideOpen, setNetworkGuideOpen] = useState(false);
 
   // Upgrade modal state (for legacy in-place upgrade script)
   const [upgradeModal, setUpgradeModal] = useState<Row | null>(null);
@@ -189,6 +204,106 @@ export default function ExecutorNodesPanel({
     setMigrateFiles(true);
   };
 
+  const openNetworkConfig = (n: Row) => {
+    setNetworkNode(n);
+    const curUrls: string[] = Array.isArray(n.advertise_urls)
+      ? n.advertise_urls
+      : Array.isArray(n.network_profile?.advertise_urls)
+        ? n.network_profile.advertise_urls
+        : [];
+    const cp = n.cpolar || n.network_profile?.cpolar || {};
+    setDraftAdvertiseUrls(curUrls.join("\n"));
+    setDraftLanZone(String(n.lan_zone || ""));
+    setDraftCpolarApiUrl(String(n.cpolar_api_url || n.network_profile?.cpolar_api_url || ""));
+    setDraftCpolarEnabled(Boolean(cp?.enabled));
+    setDraftCpolarAuthtoken("");
+    setDraftCpolarSubdomain(String(cp?.subdomain || ""));
+    setDraftCpolarRegion(String(cp?.region || ""));
+    setNetworkChecks(null);
+    setNetworkGuideOpen(curUrls.length === 0 && !cp?.running);
+  };
+
+  const installNodeCpolar = async () => {
+    if (!networkNode) return;
+    setCpolarInstalling(true);
+    try {
+      const res = await ctx.run(
+        async () =>
+          updateExecutorNodeNetworkConfig(String(networkNode.id), {
+            install_cpolar: true,
+            verify_connectivity: false,
+          }),
+        "",
+      );
+      if (res) {
+        if (res.node) setNetworkNode(res.node);
+        ctx.notify(
+          res.cpolar_newly_installed
+            ? "已在节点机器自动安装 cpolar 客户端（免 Homebrew / 免管理员权限）"
+            : "节点机器已安装 cpolar 客户端",
+        );
+        fetchLatest();
+      }
+    } finally {
+      setCpolarInstalling(false);
+    }
+  };
+
+  const submitNetworkConfig = async (verifyConnectivity: boolean) => {
+    if (!networkNode) return;
+    setNetworkSaving(true);
+    setNetworkChecks(null);
+    try {
+      const parsedUrls = draftAdvertiseUrls
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const payload: Parameters<typeof updateExecutorNodeNetworkConfig>[1] = {
+        advertise_urls: parsedUrls,
+        lan_zone: draftLanZone.trim() || null,
+        cpolar_api_url: draftCpolarApiUrl.trim() || null,
+        cpolar_enabled: draftCpolarEnabled,
+        cpolar_subdomain: draftCpolarSubdomain.trim() || null,
+        cpolar_region: draftCpolarRegion.trim() || null,
+        verify_connectivity: verifyConnectivity,
+      };
+      if (draftCpolarAuthtoken.trim()) {
+        payload.cpolar_authtoken = draftCpolarAuthtoken.trim();
+      }
+      const res = await ctx.run(
+        async () => updateExecutorNodeNetworkConfig(String(networkNode.id), payload),
+        "",
+      );
+      if (res) {
+        const checks: NetworkConnectivityCheck[] = Array.isArray(res.connectivity_checks)
+          ? res.connectivity_checks
+          : [];
+        setNetworkChecks(checks);
+        setDraftCpolarAuthtoken("");
+        if (res.node) {
+          setNetworkNode(res.node);
+        }
+        if (checks.length > 0) {
+          const okCount = checks.filter((c) => c.reachable).length;
+          ctx.notify(
+            okCount === checks.length
+              ? `公网直连地址已保存，全部 ${okCount} 个地址 HTTPS 自检通过`
+              : `公网直连地址已保存，但 ${checks.length - okCount}/${checks.length} 个地址公网探测未通过，请查看下方诊断结果`,
+          );
+        } else if (draftCpolarEnabled && res.cpolar?.public_url) {
+          ctx.notify(`内置 cpolar 隧道已启动：${res.cpolar.public_url}`);
+        } else if (parsedUrls.length === 0 && !draftCpolarEnabled) {
+          ctx.notify("已清空公网直连地址，当前节点恢复为仅内网直传模式");
+        } else {
+          ctx.notify("公网直连地址已保存并同步至 Agent");
+        }
+        fetchLatest();
+      }
+    } finally {
+      setNetworkSaving(false);
+    }
+  };
+
   const submitStorageConfig = async () => {
     if (!storageNode) return;
     setStorageSaving(true);
@@ -224,6 +339,7 @@ export default function ExecutorNodesPanel({
           post(`/ops/nodes/${n.id}/upgrade`, {
             server_url: window.location.origin,
             os_key: osKey || undefined,
+            install_cpolar: true,
           }),
         "",
       );
@@ -483,6 +599,33 @@ export default function ExecutorNodesPanel({
                                     直传就绪 :{n.network_profile.upload_port || 18900}
                                     {n.network_profile.supports_tls ? " TLS" : ""}
                                   </span>
+                                  {n.has_public_https || (Array.isArray(n.wan_https_urls) && n.wan_https_urls.length > 0) ? (
+                                    <span
+                                      className="badge good"
+                                      title={
+                                        [
+                                          ...(n.cpolar?.running && n.cpolar?.public_url
+                                            ? [`cpolar 托管运行中: ${n.cpolar.public_url}`]
+                                            : []),
+                                          ...(Array.isArray(n.wan_https_urls) ? n.wan_https_urls : []),
+                                        ].join("\n")
+                                      }
+                                    >
+                                      公网 HTTPS
+                                    </span>
+                                  ) : (
+                                    <span
+                                      className="badge"
+                                      title="当前仅支持本机/同局域网直传，跨公网请点击「公网地址」启用内置 cpolar 或配置穿透地址"
+                                    >
+                                      仅内网
+                                    </span>
+                                  )}
+                                  {n.cpolar?.enabled && !n.cpolar?.running && n.cpolar?.last_error && (
+                                    <span className="badge warn" title={String(n.cpolar.last_error)}>
+                                      cpolar 异常
+                                    </span>
+                                  )}
                                   {n.lan_zone && <span className="badge">{n.lan_zone}</span>}
                                 </>
                               ) : n.is_outdated ? (
@@ -585,6 +728,15 @@ export default function ExecutorNodesPanel({
                             onClick={() => openStorageConfig(n)}
                           >
                             <FolderOpen size={12} /> 修改路径
+                          </button>
+                        )}
+                        {canManage(n) && !isDirect && n.status !== "revoked" && (
+                          <button
+                            type="button"
+                            className="text-button"
+                            onClick={() => openNetworkConfig(n)}
+                          >
+                            <Globe size={12} /> 公网地址
                           </button>
                         )}
                         {canManage(n) && !isDirect && n.status !== "revoked" && activated && (
@@ -756,6 +908,283 @@ export default function ExecutorNodesPanel({
         </Modal>
       )}
 
+      {networkNode && (
+        <Modal
+          title={`配置公网直连地址（内网穿透） · ${networkNode.name}`}
+          onClose={() => setNetworkNode(null)}
+        >
+          <div style={{ display: "grid", gap: 12 }}>
+            <div className="schema-preview">
+              <p style={{ margin: "0 0 6px" }}>
+                <strong>当前已上报端点（媒体端口 :{networkNode.network_profile?.upload_port || 18900}）：</strong>
+              </p>
+              {Array.isArray(networkNode.network_profile?.endpoints) &&
+              networkNode.network_profile.endpoints.length > 0 ? (
+                <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 4 }}>
+                  {networkNode.network_profile.endpoints.map((ep: Row, idx: number) => (
+                    <li key={`${ep.url}-${idx}`} style={{ fontSize: 12 }}>
+                      <span
+                        className={`badge ${
+                          ep.kind === "wan" && String(ep.url || "").startsWith("https://")
+                            ? "good"
+                            : ""
+                        }`}
+                        style={{ marginRight: 6 }}
+                      >
+                        {ep.kind === "loopback"
+                          ? "本机"
+                          : String(ep.kind || "").startsWith("lan")
+                            ? "局域网"
+                            : ep.kind === "wan"
+                              ? "公网穿透"
+                              : ep.kind}
+                      </span>
+                      <code>{ep.url}</code>
+                      {ep.source === "cpolar_managed" && (
+                        <small className="muted" style={{ marginLeft: 6 }}>
+                          (内置 cpolar 托管)
+                        </small>
+                      )}
+                      {ep.source === "cpolar_api" && (
+                        <small className="muted" style={{ marginLeft: 6 }}>
+                          (cpolar 自动发现)
+                        </small>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <small className="muted">暂未上报端点（请确认 Agent 在线且已启用媒体直传）</small>
+              )}
+            </div>
+
+            {!networkNode.supports_network_config ? (
+              <>
+                <Notice>
+                  当前节点运行的是旧版 Agent（{networkNode.agent_version ? `v${networkNode.agent_version}` : "历史版本"}），尚不支持在线下发公网直连地址与内置 cpolar 托管。请先点击下方按钮一键升级至 v{networkNode.latest_agent_version || "2.1.0"}（升级时会自动补装 cpolar 客户端）。
+                </Notice>
+                <div className="button-row">
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => {
+                      const target = networkNode;
+                      setNetworkNode(null);
+                      triggerUpgrade(target);
+                    }}
+                  >
+                    <ArrowUpCircle size={14} /> 立即升级此 Agent
+                  </button>
+                  <button type="button" onClick={() => setNetworkNode(null)}>
+                    关闭
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                {(() => {
+                  const cp = networkNode.cpolar || networkNode.network_profile?.cpolar || {};
+                  return (
+                    <div className="schema-preview" style={{ display: "grid", gap: 10 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <strong>内置 cpolar 内网穿透托管（随 Agent 部署 / 一键升级自动安装）</strong>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <span className={`badge ${cp.installed ? "good" : "warn"}`}>
+                            {cp.installed ? `已安装${cp.version ? ` v${cp.version}` : ""}` : "未安装"}
+                          </span>
+                          <span className={`badge ${cp.running ? "good" : ""}`}>
+                            {cp.running ? "隧道运行中" : "隧道未启动"}
+                          </span>
+                          <span className={`badge ${cp.token_configured ? "good" : ""}`}>
+                            {cp.token_configured ? "Token 已配置" : "未配 Token"}
+                          </span>
+                        </div>
+                      </div>
+                      {cp.public_url && (
+                        <div style={{ fontSize: 12 }}>
+                          当前自动捕获公网地址：<code>{cp.public_url}</code>
+                          <small className="muted" style={{ marginLeft: 6 }}>（重启自动刷新上报，无需手工复制）</small>
+                        </div>
+                      )}
+                      {cp.last_error && <p className="error-text" style={{ margin: 0 }}>{cp.last_error}</p>}
+                      {!cp.installed && (
+                        <div className="button-row">
+                          <button
+                            type="button"
+                            disabled={cpolarInstalling || networkSaving}
+                            onClick={installNodeCpolar}
+                          >
+                            <Download size={13} />
+                            {cpolarInstalling ? "正在节点机器下载安装 cpolar…" : "一键远程安装 cpolar（约 7 MB）"}
+                          </button>
+                        </div>
+                      )}
+                      <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          aria-label="启用内置 cpolar 隧道托管"
+                          checked={draftCpolarEnabled}
+                          onChange={(e) => setDraftCpolarEnabled(e.target.checked)}
+                        />
+                        <span>启用 Agent 内置 cpolar 隧道托管（保存后若未安装会自动补装并拉起公网 HTTPS 隧道）</span>
+                      </label>
+                      <Field label="cpolar Authtoken（写入该机器 0600 私有配置，不落库不回显）">
+                        <input
+                          type="password"
+                          aria-label="节点 cpolar Authtoken"
+                          value={draftCpolarAuthtoken}
+                          onChange={(e) => setDraftCpolarAuthtoken(e.target.value)}
+                          placeholder={
+                            cp.token_configured
+                              ? "已配置（留空保持不变，输入新值可覆盖）"
+                              : "登录 cpolar 后台 → 左侧「验证」复制 Authtoken"
+                          }
+                          maxLength={256}
+                        />
+                      </Field>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                        <Field label="固定子域名（付费版可选）">
+                          <input
+                            aria-label="节点 cpolar 固定子域名"
+                            value={draftCpolarSubdomain}
+                            onChange={(e) => setDraftCpolarSubdomain(e.target.value)}
+                            placeholder="留空则使用随机域名"
+                            maxLength={63}
+                          />
+                        </Field>
+                        <Field label="节点区域（可选）">
+                          <input
+                            aria-label="节点 cpolar 区域"
+                            value={draftCpolarRegion}
+                            onChange={(e) => setDraftCpolarRegion(e.target.value)}
+                            placeholder="留空自动分配（如 cn_top / cn_vip）"
+                            maxLength={32}
+                          />
+                        </Field>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                <Field label="手动公网 HTTPS 穿透地址（可选，一行一个；兼容花生壳 / SakuraFrp / 自建 frpc）">
+                  <textarea
+                    aria-label="公网 HTTPS 穿透地址"
+                    rows={2}
+                    value={draftAdvertiseUrls}
+                    onChange={(e) => setDraftAdvertiseUrls(e.target.value)}
+                    placeholder={"例如：\nhttps://abc123.r9.cpolar.top\nhttps://media.example.com"}
+                  />
+                </Field>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                  <Field label="局域网区域标识（可选，同标识机器优先局域网互联）">
+                    <input
+                      aria-label="局域网区域标识"
+                      value={draftLanZone}
+                      onChange={(e) => setDraftLanZone(e.target.value)}
+                      placeholder="例如：office-bj"
+                      maxLength={64}
+                    />
+                  </Field>
+                  <Field label="cpolar 本机状态接口（可选，免费版自动跟域名）">
+                    <input
+                      aria-label="cpolar 本机状态接口"
+                      value={draftCpolarApiUrl}
+                      onChange={(e) => setDraftCpolarApiUrl(e.target.value)}
+                      placeholder="http://127.0.0.1:4040/api/tunnels"
+                      maxLength={300}
+                    />
+                  </Field>
+                </div>
+
+                <div>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => setNetworkGuideOpen((v) => !v)}
+                  >
+                    {networkGuideOpen ? "收起" : "展开"}国内内网穿透配置指引（cpolar / 花生壳 / SakuraFrp）
+                  </button>
+                  {networkGuideOpen && (
+                    <div className="schema-preview" style={{ marginTop: 6, fontSize: 12, lineHeight: 1.6 }}>
+                      <p style={{ margin: "0 0 6px" }}>
+                        在 Agent 所在电脑上启动任意国内 HTTPS 内网穿透，将公网隧道转发到本机{" "}
+                        <code>http://127.0.0.1:{networkNode.network_profile?.upload_port || 18900}</code>，再把分配的{" "}
+                        <code>https://...</code> 域名粘贴到上方即可：
+                      </p>
+                      <ul style={{ margin: 0, paddingLeft: 18 }}>
+                        <li>
+                          <strong>cpolar（免备案域名，推荐）</strong>：执行 <code>cpolar http {networkNode.network_profile?.upload_port || 18900}</code> 或在 Web 后台建 HTTP 隧道指向 <code>{networkNode.network_profile?.upload_port || 18900}</code>，复制生成的 <code>https://*.cpolar.top</code> 地址。
+                        </li>
+                        <li>
+                          <strong>花生壳（Oray）</strong>：新建 HTTPS 映射指向 <code>127.0.0.1:{networkNode.network_profile?.upload_port || 18900}</code>，填入分配的 <code>https://</code> 域名。
+                        </li>
+                        <li>
+                          <strong>SakuraFrp / 自建 frpc</strong>：创建 HTTPS 隧道指向 <code>127.0.0.1:{networkNode.network_profile?.upload_port || 18900}</code>，填入已配置正式证书的 <code>https://</code> 域名。
+                        </li>
+                      </ul>
+                      <p className="muted" style={{ margin: "6px 0 0" }}>
+                        同局域网仍优先走局域网直传，跨公网自动走上述 HTTPS 隧道；大于 32 MB 的视频前端会自动按 16 MB 分片上传，且视频数据完全不经业务服务器。
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {networkChecks && networkChecks.length > 0 && (
+                  <div className="schema-preview" aria-label="公网连通性自检结果">
+                    <strong style={{ display: "block", marginBottom: 6 }}>服务端公网 HTTPS 连通性自检结果：</strong>
+                    <div style={{ display: "grid", gap: 6 }}>
+                      {networkChecks.map((item) => (
+                        <div
+                          key={item.url}
+                          style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                            <span className={`badge ${item.reachable ? "good" : "bad"}`}>
+                              {item.reachable
+                                ? `连通正常 · ${item.rtt_ms ?? "-"} ms`
+                                : "探测失败"}
+                            </span>
+                            <code>{item.url}</code>
+                            {item.reachable && (
+                              <small className="muted">TLS 证书有效 · 节点签名匹配</small>
+                            )}
+                          </div>
+                          {item.error && <span className="error-text">{item.error}</span>}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <small className="muted">
+                  保存后会立即写入该节点机器的 <code>vcat_agent.env</code> 并即时生效（无需重启 Agent）；只允许填写带有效正式证书的公网 <code>https://</code> 地址。
+                </small>
+                <div className="button-row">
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={networkSaving}
+                    onClick={() => submitNetworkConfig(true)}
+                  >
+                    {networkSaving ? "正在保存并自检…" : "保存并测试连通性"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={networkSaving}
+                    onClick={() => submitNetworkConfig(false)}
+                  >
+                    仅保存
+                  </button>
+                  <button type="button" onClick={() => setNetworkNode(null)}>
+                    关闭
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </Modal>
+      )}
+
       {upgradeModal && (
         <Modal
           title={`升级 Agent · ${upgradeModal.node_name || ""}`}
@@ -803,7 +1232,7 @@ export default function ExecutorNodesPanel({
               </div>
             </div>
             <small className="muted">
-              原地升级不会删除 <code>node_credentials.json</code> 与 <code>VCAT_MCP_TOKEN</code>，无需重新配对；升级并自动重启守护进程后，节点版本将变为 v{upgradeModal.target_version}，后续更新可直接一键远程升级。
+              原地升级不会删除 <code>node_credentials.json</code> 与 <code>VCAT_MCP_TOKEN</code>，无需重新配对；脚本同时会自动检测并补装 cpolar 绿色客户端（至 <code>~/.acquisition-vcat-agent/bin</code>）。升级并自动重启守护进程后，节点版本将变为 v{upgradeModal.target_version}，后续更新可直接一键远程升级。
             </small>
             <div className="button-row">
               <button

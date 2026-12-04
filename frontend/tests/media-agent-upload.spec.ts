@@ -96,6 +96,17 @@ test("媒体上传双模式配置、Agent/MCP双状态、路径在线修改、�
     await page.getByRole("button", { name: "账号与授权", exact: true }).click();
     await expect(page.getByRole("button", { name: "探测节点互联" })).toBeVisible();
 
+    // Verify 「部署 / 启动 Agent」 modal bundles cpolar green-client install option & generates script with cpolar
+    await page.getByRole("button", { name: "部署 / 启动 Agent" }).click();
+    const deployDlg = page.getByRole("dialog", { name: /部署 \/ 启动渠道推广器 Agent 服务/ });
+    await expect(deployDlg).toBeVisible();
+    await expect(deployDlg.getByLabel("同时安装 cpolar 内网穿透客户端")).toBeChecked();
+    await deployDlg.getByLabel("部署 cpolar Authtoken").fill("e2e_cpolar_demo_tok");
+    await deployDlg.getByRole("button", { name: "生成自动部署与启动方案" }).click();
+    await expect(deployDlg).toContainText("cpolar", { timeout: 10000 });
+    await expect(deployDlg.locator("pre")).toContainText("cpolar-stable-");
+    await deployDlg.getByRole("button", { name: "关闭", exact: true }).first().click();
+
     if (liveUploadNodes.length > 0) {
       const firstNode = liveUploadNodes[0];
       const firstRow = page.locator("tr", { hasText: firstNode.name });
@@ -104,6 +115,7 @@ test("媒体上传双模式配置、Agent/MCP双状态、路径在线修改、�
       await expect(firstRow.getByText("Agent 在线")).toBeVisible();
       await expect(firstRow.getByText("MCP 在线")).toBeVisible();
       await expect(firstRow.getByText(/直传就绪 :/)).toBeVisible();
+      await expect(firstRow.getByText("仅内网", { exact: true })).toBeVisible();
       await expect(firstRow.getByText("未激活")).toBeVisible();
 
       // Local absolute path is displayed -> click path button to open storage config modal & update path live
@@ -119,6 +131,31 @@ test("媒体上传双模式配置、Agent/MCP双状态、路径在线修改、�
       await storageModal.getByRole("button", { name: "保存并应用" }).click();
       await expect(storageModal).toBeHidden({ timeout: 15000 });
       await expect(firstRow).toContainText(newDir, { timeout: 10000 });
+
+      // Public tunnel address config modal: embedded cpolar status & guide visible, save HTTPS URL -> badge switches to 「公网 HTTPS」, then clear back to 「仅内网」
+      await firstRow.getByRole("button", { name: "公网地址" }).click();
+      const netModal = page.getByRole("dialog", { name: new RegExp(`配置公网直连地址.*${firstNode.name}`) });
+      await expect(netModal).toBeVisible();
+      await expect(netModal).toContainText("内置 cpolar 内网穿透托管");
+      await expect(netModal.getByLabel("启用内置 cpolar 隧道托管")).toBeVisible();
+      await expect(netModal).toContainText("cpolar");
+      await expect(netModal).toContainText("花生壳");
+      await netModal.getByLabel("公网 HTTPS 穿透地址").fill("https://e2e-demo.r9.cpolar.top");
+      await netModal.getByLabel("局域网区域标识").fill("office-e2e");
+      await netModal.getByRole("button", { name: "仅保存", exact: true }).click();
+      await expect(page.getByText(/公网直连地址已保存/)).toBeVisible({ timeout: 15000 });
+      await netModal.getByRole("button", { name: "关闭", exact: true }).last().click();
+      await expect(firstRow.getByText("公网 HTTPS", { exact: true })).toBeVisible({ timeout: 10000 });
+      await expect(firstRow.getByText("office-e2e", { exact: true })).toBeVisible();
+
+      // Clear public URL back to LAN-only so local E2E upload hits localhost directly
+      await firstRow.getByRole("button", { name: "公网地址" }).click();
+      await expect(netModal).toBeVisible();
+      await netModal.getByLabel("公网 HTTPS 穿透地址").fill("");
+      await netModal.getByRole("button", { name: "仅保存", exact: true }).click();
+      await expect(page.getByText(/已清空公网直连地址/)).toBeVisible({ timeout: 15000 });
+      await netModal.getByRole("button", { name: "关闭", exact: true }).last().click();
+      await expect(firstRow.getByText("仅内网", { exact: true })).toBeVisible({ timeout: 10000 });
 
       // Decoupled activation: click 「激活」 -> immediately becomes 已激活 + shows 「导入账号」 & 「停用」 without importing accounts
       for (const n of liveUploadNodes) {
@@ -154,6 +191,13 @@ test("媒体上传双模式配置、Agent/MCP双状态、路径在线修改、�
     await expect(upgradeDlg.getByRole("button", { name: /下载升级脚本/ })).toBeVisible();
     await upgradeDlg.getByRole("button", { name: "关闭" }).click();
 
+    // Legacy node clicking 「公网地址」 prompts upgrading Agent
+    await legacyRow.getByRole("button", { name: "公网地址" }).click();
+    const legacyNetDlg = page.getByRole("dialog", { name: /配置公网直连地址.*E2E旧版节点/ });
+    await expect(legacyNetDlg).toBeVisible();
+    await expect(legacyNetDlg.getByRole("button", { name: /立即升级此 Agent/ })).toBeVisible();
+    await legacyNetDlg.getByRole("button", { name: "关闭", exact: true }).last().click();
+
     // An isolated run without enrolled nodes covers the configured server fallback.
     if (!liveUploadNodes.length) {
       const fallback = await request.put("/api/settings", { data: { media_storage: {
@@ -171,15 +215,27 @@ test("媒体上传双模式配置、Agent/MCP双状态、路径在线修改、�
     await page.getByRole("dialog", { name: draft.title }).getByRole("button", { name: "选择上传", exact: true }).click();
     const drawer = page.getByRole("dialog", { name: "媒体上传" });
 
-    const directAgentUploads: string[] = [];
+    const directAgentUploads: Array<{ url: string; uploadId: string | null; chunkIndex: string | null; totalChunks: string | null }> = [];
     const serverAssetUploads: string[] = [];
     page.on("request", (req) => {
       if (req.method() === "POST" && req.url().includes("/agent-media/upload")) {
-        directAgentUploads.push(req.url());
+        const hdrs = req.headers();
+        directAgentUploads.push({
+          url: req.url(),
+          uploadId: hdrs["x-upload-id"] || null,
+          chunkIndex: hdrs["x-chunk-index"] || null,
+          totalChunks: hdrs["x-total-chunks"] || null,
+        });
       }
       if (req.method() === "POST" && req.url().endsWith("/api/assets")) {
         serverAssetUploads.push(req.url());
       }
+    });
+
+    // Lower chunk threshold in browser test context to exercise real 3-chunk Agent direct upload (6KB chunks on 16KB MP4)
+    await page.evaluate(() => {
+      (window as unknown as Record<string, number>).__ACQ_AGENT_CHUNK_THRESHOLD_BYTES = 4096;
+      (window as unknown as Record<string, number>).__ACQ_AGENT_CHUNK_SIZE_BYTES = 6144;
     });
 
     const fileInput = drawer.locator('input[type="file"]');
@@ -198,10 +254,14 @@ test("媒体上传双模式配置、Agent/MCP双状态、路径在线修改、�
 
     if (liveUploadNodes.length > 0) {
       await expect(page.locator("tr", { hasText: "split_video.mp4" })).toContainText(/Agent 副本/);
-      expect(directAgentUploads.length).toBeGreaterThanOrEqual(1);
+      expect(directAgentUploads.length).toBe(3);
+      expect(new Set(directAgentUploads.map((u) => u.uploadId)).size).toBe(1);
+      expect(directAgentUploads.every((u) => u.totalChunks === "3")).toBeTruthy();
+      expect(directAgentUploads.map((u) => u.chunkIndex)).toEqual(["0", "1", "2"]);
       const assetsList = await (await request.get("/api/assets")).json();
       const vidRow = assetsList.find((a: any) => a.filename === "split_video.mp4");
       expect(vidRow?.storage_mode).toBe("agent");
+      expect(vidRow?.bytes).toBe(VALID_MP4.length);
       expect(vidRow?.ready_replicas).toBeGreaterThanOrEqual(1);
     } else {
       await expect(page.locator("tr", { hasText: "split_video.mp4" })).toContainText("服务器存储");

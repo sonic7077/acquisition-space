@@ -1293,7 +1293,7 @@ def test_one_click_agent_upgrade_remote_and_legacy_script(tmp_path: Path) -> Non
             bg = _drain_agent_in_background([runner], stop_ev)
             upg = client.post(
                 f"/api/ops/nodes/{runner.node_id}/upgrade",
-                json={"server_url": "http://testserver", "restart": False},
+                json={"server_url": "http://testserver", "restart": False, "install_cpolar": False},
             )
             assert upg.status_code == 200, upg.text
             upg_data = upg.json()
@@ -1336,4 +1336,536 @@ def test_one_click_agent_upgrade_remote_and_legacy_script(tmp_path: Path) -> Non
             bg.join(timeout=2)
         if runner:
             runner.stop_media_server()
+        mcp_srv.shutdown()
+
+
+def test_lan_forward_rejects_proxy_headers_and_invalid_ticket_rate_limit(tmp_path: Path) -> None:
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    app = create_app(data_dir=tmp_path / "data")
+    runner: VcatAgentRunner | None = None
+    try:
+        with TestClient(app) as client:
+            _login_admin(client)
+            client.put("/api/settings", json={"media_storage": {"upload_mode": "agent", "hot_standby_replicas": 1}})
+            _, draft_id = _seed_approved_draft(client, "穿透安全加固测试")
+            runner = _register_agent(client, tmp_path=tmp_path, name="agent-tunnel-sec", mcp_url=mcp_url)
+            runner.invalid_ticket_rate_limit = 4
+            base_url = f"http://127.0.0.1:{runner._actual_upload_port}"
+
+            plan = client.post(
+                "/api/assets/upload-plan",
+                json={"draft_id": draft_id, "filename": "sec_test.mp4", "file_bytes": len(VALID_MP4)},
+            ).json()
+            cand = plan["candidates"][0]
+
+            with httpx.Client(trust_env=False, timeout=10.0) as hc:
+                # 1. Direct loopback lan-forward-ping without proxy headers succeeds
+                ok_fwd = hc.post(
+                    f"{base_url}/agent-media/lan-forward-ping",
+                    headers={
+                        "X-Forward-Ticket": cand["probe_ticket"],
+                        "X-Target-Url": f"{base_url}/agent-media/ping",
+                        "X-Target-Probe-Ticket": cand["probe_ticket"],
+                    },
+                )
+                assert ok_fwd.status_code == 200, ok_fwd.text
+                assert ok_fwd.json()["ok"] is True
+
+                # 2. Any reverse-proxy / tunnel header MUST be rejected with 403 on lan-forward*
+                for hdr_name, hdr_val in (
+                    ("X-Forwarded-For", "203.0.113.10"),
+                    ("X-Real-IP", "203.0.113.11"),
+                    ("Forwarded", "for=203.0.113.12"),
+                    ("CF-Connecting-IP", "203.0.113.13"),
+                    ("True-Client-IP", "203.0.113.14"),
+                    ("Via", "1.1 cpolar"),
+                ):
+                    r_ping = hc.post(
+                        f"{base_url}/agent-media/lan-forward-ping",
+                        headers={
+                            hdr_name: hdr_val,
+                            "X-Forward-Ticket": cand["probe_ticket"],
+                            "X-Target-Url": f"{base_url}/agent-media/ping",
+                            "X-Target-Probe-Ticket": cand["probe_ticket"],
+                        },
+                    )
+                    assert r_ping.status_code == 403, f"{hdr_name} should block lan-forward-ping: {r_ping.text}"
+
+                    r_fwd = hc.post(
+                        f"{base_url}/agent-media/lan-forward",
+                        headers={
+                            hdr_name: hdr_val,
+                            "X-Forward-Ticket": cand["probe_ticket"],
+                            "X-Target-Url": f"{base_url}/agent-media/upload",
+                            "X-Target-Upload-Ticket": cand["upload_ticket"],
+                            "X-Filename": "blocked.mp4",
+                        },
+                        content=VALID_MP4,
+                    )
+                    assert r_fwd.status_code == 403, f"{hdr_name} should block lan-forward: {r_fwd.text}"
+
+                # 3. Sliding-window invalid-ticket rate limit: 4x 403, 5th returns 429 with Retry-After
+                scanner_ip = "198.51.100.77"
+                for attempt in range(4):
+                    bad = hc.get(
+                        f"{base_url}/agent-media/ping",
+                        headers={"X-Forwarded-For": scanner_ip, "X-Probe-Ticket": f"bad.sig{attempt}"},
+                    )
+                    assert bad.status_code == 403, bad.text
+                throttled = hc.get(
+                    f"{base_url}/agent-media/ping",
+                    headers={"X-Forwarded-For": scanner_ip, "X-Probe-Ticket": "bad.sig5"},
+                )
+                assert throttled.status_code == 429, throttled.text
+                assert throttled.headers.get("Retry-After")
+
+                # 4. Valid ticket holders (from another IP OR same NAT IP) are NOT blocked by scanner noise
+                good_other = hc.get(
+                    f"{base_url}/agent-media/ping",
+                    headers={"X-Forwarded-For": "198.51.100.88", "X-Probe-Ticket": cand["probe_ticket"]},
+                )
+                assert good_other.status_code == 200
+                good_same_nat = hc.get(
+                    f"{base_url}/agent-media/ping",
+                    headers={"X-Forwarded-For": scanner_ip, "X-Probe-Ticket": cand["probe_ticket"]},
+                )
+                assert good_same_nat.status_code == 200
+    finally:
+        if runner:
+            runner.stop_media_server()
+        mcp_srv.shutdown()
+
+
+def test_online_network_config_validation_persistence_and_probe(tmp_path: Path) -> None:
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    app = create_app(data_dir=tmp_path / "data")
+    runner: VcatAgentRunner | None = None
+    stop_ev = threading.Event()
+    bg: threading.Thread | None = None
+    try:
+        with TestClient(app) as client:
+            _login_admin(client)
+            client.put("/api/settings", json={"media_storage": {"upload_mode": "agent", "hot_standby_replicas": 1}})
+            _, draft_id = _seed_approved_draft(client, "公网配置验收测试")
+            runner = _register_agent(client, tmp_path=tmp_path, name="agent-netcfg", mcp_url=mcp_url)
+            runner.env_path = tmp_path / "netcfg.env"
+            runner.env_path.write_text("VCAT_MCP_TOKEN=keep-token\n", encoding="utf-8")
+
+            # 1. Invalid advertise URLs & non-loopback cpolar API rejected with 422
+            for bad_url in (
+                "http://demo.r9.cpolar.top",
+                "https://127.0.0.1:18900",
+                "https://192.168.1.25:18900",
+                "https://10.0.0.8:18900",
+                "https://localhost:18900",
+                "https://user:pass@demo.r9.cpolar.top",
+                "https://demo.r9.cpolar.top/extra-path",
+                "https://demo.r9.cpolar.top?foo=bar",
+            ):
+                r_bad = client.post(
+                    f"/api/ops/nodes/{runner.node_id}/network-config",
+                    json={"advertise_urls": [bad_url], "verify_connectivity": False},
+                )
+                assert r_bad.status_code == 422, f"{bad_url}: {r_bad.text}"
+
+            r_ssrf = client.post(
+                f"/api/ops/nodes/{runner.node_id}/network-config",
+                json={"cpolar_api_url": "http://192.168.1.99:4040/api/tunnels", "verify_connectivity": False},
+            )
+            assert r_ssrf.status_code == 422, r_ssrf.text
+
+            # 2. Mock outbound probe client routing public test domains to local Agent media server
+            local_media_base = f"http://127.0.0.1:{runner._actual_upload_port}"
+
+            def _mock_probe_handler(request: httpx.Request) -> httpx.Response:
+                host = request.url.host
+                if host == "demo1.r9.cpolar.top":
+                    with httpx.Client(trust_env=False, timeout=5.0) as real_hc:
+                        rr = real_hc.get(
+                            f"{local_media_base}{request.url.path}",
+                            headers={"X-Probe-Ticket": request.headers.get("X-Probe-Ticket", "")},
+                        )
+                    return httpx.Response(rr.status_code, content=rr.content, headers={"content-type": "application/json"})
+                if host == "wrong-node.r9.cpolar.top":
+                    return httpx.Response(200, json={"ok": True, "node_id": "some-other-node-id"})
+                return httpx.Response(502, json={"detail": "tunnel offline"})
+
+            app.state.network_probe_client = httpx.Client(transport=httpx.MockTransport(_mock_probe_handler))
+            bg = _drain_agent_in_background([runner], stop_ev)
+
+            # 3. Save valid public HTTPS URL + lan_zone and verify live HTTPS probe matches node_id
+            ok_cfg = client.post(
+                f"/api/ops/nodes/{runner.node_id}/network-config",
+                json={
+                    "advertise_urls": ["https://demo1.r9.cpolar.top/"],
+                    "lan_zone": "office-bj",
+                    "verify_connectivity": True,
+                },
+            )
+            assert ok_cfg.status_code == 200, ok_cfg.text
+            body = ok_cfg.json()
+            assert body["all_reachable"] is True
+            assert body["advertise_urls"] == ["https://demo1.r9.cpolar.top"]
+            assert body["lan_zone"] == "office-bj"
+            assert len(body["connectivity_checks"]) == 1
+            chk = body["connectivity_checks"][0]
+            assert chk["reachable"] is True
+            assert chk["matched_node"] is True
+            assert chk["tls_valid"] is True
+            assert chk["rtt_ms"] is not None
+
+            env_text = runner.env_path.read_text(encoding="utf-8")
+            assert "VCAT_UPLOAD_ADVERTISE_URLS=https://demo1.r9.cpolar.top" in env_text
+            assert "VCAT_LAN_ZONE=office-bj" in env_text
+            assert "VCAT_MCP_TOKEN=keep-token" in env_text
+
+            # Verify node list reflects has_public_https & supports_tls=True
+            nodes_resp = client.get("/api/ops/nodes").json()
+            node_row = next(n for n in nodes_resp["nodes"] if n["id"] == runner.node_id)
+            assert node_row["has_public_https"] is True
+            assert "https://demo1.r9.cpolar.top" in node_row["wan_https_urls"]
+            assert node_row["network_profile"]["supports_tls"] is True
+
+            # 4. Mismatched node_id caught cleanly by probe
+            mismatch = client.post(
+                f"/api/ops/nodes/{runner.node_id}/network-config",
+                json={"advertise_urls": ["https://wrong-node.r9.cpolar.top"], "verify_connectivity": True},
+            )
+            assert mismatch.status_code == 200, mismatch.text
+            assert mismatch.json()["all_reachable"] is False
+            assert mismatch.json()["connectivity_checks"][0]["matched_node"] is False
+            assert "其他执行节点" in (mismatch.json()["connectivity_checks"][0]["error"] or "")
+
+            # 5. Clear advertise_urls -> reverts to LAN-only & HTTPS upload-plan surfaces cross_network_hint
+            cleared = client.post(
+                f"/api/ops/nodes/{runner.node_id}/network-config",
+                json={"advertise_urls": [], "verify_connectivity": True},
+            )
+            assert cleared.status_code == 200, cleared.text
+            assert cleared.json()["advertise_urls"] == []
+            assert cleared.json()["node"]["has_public_https"] is False
+            plan_https = client.post(
+                "/api/assets/upload-plan",
+                json={
+                    "draft_id": draft_id,
+                    "filename": "wan_hint.mp4",
+                    "file_bytes": len(VALID_MP4),
+                    "page_scheme": "https",
+                },
+            )
+            assert plan_https.status_code == 200, plan_https.text
+            assert plan_https.json()["has_public_https_candidate"] is False
+            assert plan_https.json()["cross_network_hint"]
+
+            # 6. Deploy plan supports optional advertise_urls & preserves existing env vars
+            for os_key in ("macos_arm64", "windows_x64"):
+                dp = client.post(
+                    "/api/ops/agent/deploy-plan",
+                    json={
+                        "os_key": os_key,
+                        "node_scope": "client_local",
+                        "label": "穿透节点",
+                        "advertise_urls": ["https://fixed.r9.cpolar.top"],
+                    },
+                )
+                assert dp.status_code == 200, dp.text
+                assert "https://fixed.r9.cpolar.top" in dp.json()["script_content"]
+                assert "VCAT_UPLOAD_ADVERTISE_URLS" in dp.json()["script_content"]
+
+            # 7. Legacy node without supports_network_config returns 409 prompting upgrade
+            with app.state.Session() as db:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                n_row = db.get(ExecutorNode, runner.node_id)
+                assert n_row is not None
+                n_row.capabilities_json = {"channel": "long_poll", "mcp_ready": True}
+                db.commit()
+            leg_err = client.post(
+                f"/api/ops/nodes/{runner.node_id}/network-config",
+                json={"advertise_urls": ["https://demo1.r9.cpolar.top"], "verify_connectivity": False},
+            )
+            assert leg_err.status_code == 409, leg_err.text
+            assert "一键升级" in leg_err.json()["detail"]
+    finally:
+        stop_ev.set()
+        if bg:
+            bg.join(timeout=2)
+        if getattr(app.state, "network_probe_client", None):
+            app.state.network_probe_client.close()
+        if runner:
+            runner.stop_media_server()
+        mcp_srv.shutdown()
+
+
+def test_cpolar_local_api_auto_discovery(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import json as _json
+
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    app = create_app(data_dir=tmp_path / "data")
+    runner: VcatAgentRunner | None = None
+    cpolar_srv: HTTPServer | None = None
+    try:
+        with TestClient(app) as client:
+            _login_admin(client)
+            runner = _register_agent(client, tmp_path=tmp_path, name="agent-cpolar", mcp_url=mcp_url)
+            target_port = runner._actual_upload_port
+
+            class _MockCpolarHandler(BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_GET(self):
+                    payload = {
+                        "tunnels": [
+                            {
+                                "name": "http_ignored",
+                                "public_url": "http://plain.r9.cpolar.top",
+                                "config": {"addr": f"http://127.0.0.1:{target_port}"},
+                            },
+                            {
+                                "name": "other_port",
+                                "public_url": "https://other-port.r9.cpolar.top",
+                                "config": {"addr": "http://127.0.0.1:3000"},
+                            },
+                            {
+                                "name": "media_https",
+                                "public_url": "https://auto-match.r9.cpolar.top",
+                                "config": {"addr": f"http://127.0.0.1:{target_port}"},
+                            },
+                        ]
+                    }
+                    raw = _json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            cpolar_srv = HTTPServer(("127.0.0.1", 0), _MockCpolarHandler)
+            cp_port = cpolar_srv.server_address[1]
+            threading.Thread(target=cpolar_srv.serve_forever, daemon=True).start()
+
+            runner.cpolar_api_url = f"http://127.0.0.1:{cp_port}/api/tunnels"
+            prof = runner.collect_network_profile()
+            assert prof["supports_tls"] is True
+            wan_eps = [ep for ep in prof["endpoints"] if ep.get("kind") == "wan"]
+            assert [ep["url"] for ep in wan_eps] == ["https://auto-match.r9.cpolar.top"]
+            assert wan_eps[0].get("source") == "cpolar_api"
+
+            # Heartbeat syncs discovered public endpoint to server node list
+            runner.heartbeat_once()
+            nodes = client.get("/api/ops/nodes").json()["nodes"]
+            n_row = next(n for n in nodes if n["id"] == runner.node_id)
+            assert n_row["has_public_https"] is True
+            assert n_row["wan_https_urls"] == ["https://auto-match.r9.cpolar.top"]
+    finally:
+        if cpolar_srv:
+            cpolar_srv.shutdown()
+            cpolar_srv.server_close()
+        if runner:
+            runner.stop_media_server()
+        mcp_srv.shutdown()
+
+
+def test_cpolar_bundled_deploy_upgrade_and_managed_sidecar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io as _io
+    import sys as _sys
+    import zipfile as _zipfile
+    from backend.app.db import VcatActionLog
+
+    monkeypatch.setenv("VCAT_CPOLAR_ISOLATED_CONFIG", "1")
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    app = create_app(data_dir=tmp_path / "data")
+    runner: VcatAgentRunner | None = None
+    stop_ev = threading.Event()
+    bg: threading.Thread | None = None
+    try:
+        with TestClient(app) as client:
+            _login_admin(client)
+
+            # 1. Deploy plans bundle zero-sudo cpolar install + optional authtoken/subdomain/region
+            for os_key, expected_zip in (
+                ("macos_arm64", "cpolar-stable-darwin-arm64.zip"),
+                ("windows_x64", "cpolar-stable-windows-amd64.zip"),
+            ):
+                dp = client.post(
+                    "/api/ops/agent/deploy-plan",
+                    json={
+                        "os_key": os_key,
+                        "node_scope": "client_local",
+                        "label": "自带穿透节点",
+                        "install_cpolar": True,
+                        "cpolar_authtoken": "cp_tok_deploy_demo_123",
+                        "cpolar_subdomain": "my-media-node",
+                        "cpolar_region": "cn_top",
+                    },
+                )
+                assert dp.status_code == 200, dp.text
+                d = dp.json()
+                assert d["install_cpolar"] is True
+                assert expected_zip in d["script_content"]
+                assert "VCAT_CPOLAR_ENABLED" in d["script_content"]
+                assert "cp_tok_deploy_demo_123" in d["script_content"]
+                assert "my-media-node" in d["script_content"]
+                assert "cn_top" in d["script_content"]
+
+            dp_off = client.post(
+                "/api/ops/agent/deploy-plan",
+                json={"os_key": "macos_arm64", "node_scope": "client_local", "label": "仅内网节点", "install_cpolar": False},
+            )
+            assert dp_off.status_code == 200
+            assert "cpolar-stable-" not in dp_off.json()["script_content"]
+
+            assert client.post(
+                "/api/ops/agent/deploy-plan",
+                json={"os_key": "macos_arm64", "node_scope": "client_local", "cpolar_subdomain": "bad sub!"},
+            ).status_code == 422
+
+            # 2. Build a fake runnable cpolar binary zip (>1KB) so remote upgrade & sidecar run cleanly offline
+            fake_cpolar_src = (
+                f"#!{_sys.executable}\n"
+                "import pathlib, signal, sys, time\n"
+                "if len(sys.argv) >= 2 and sys.argv[1] == 'version':\n"
+                "    print('cpolar version 3.3.12', flush=True)\n"
+                "    raise SystemExit(0)\n"
+                "cfg_path = None\n"
+                "for i, a in enumerate(sys.argv):\n"
+                "    if a == '-config' and i + 1 < len(sys.argv):\n"
+                "        cfg_path = pathlib.Path(sys.argv[i + 1])\n"
+                "if not cfg_path or not cfg_path.is_file() or 'authtoken:' not in cfg_path.read_text(encoding='utf-8'):\n"
+                "    print('ERRO[0000] invalid authtoken', flush=True)\n"
+                "    raise SystemExit(1)\n"
+                "print('INFO[0000] [:tunnel server module] Tunnel established at https://managed-demo.r9.cpolar.top', flush=True)\n"
+                "running = True\n"
+                "def _stop(*_a):\n"
+                "    global running\n"
+                "    running = False\n"
+                "signal.signal(signal.SIGTERM, _stop)\n"
+                "while running:\n"
+                "    time.sleep(0.05)\n"
+                + ("# " + "x" * 120 + "\n") * 12
+            ).encode("utf-8")
+            zip_buf = _io.BytesIO()
+            with _zipfile.ZipFile(zip_buf, "w", compression=_zipfile.ZIP_STORED) as zf:
+                zf.writestr("cpolar", fake_cpolar_src)
+            fake_zip_bytes = zip_buf.getvalue()
+            assert len(fake_zip_bytes) >= 1024
+
+            runner = _register_agent(client, tmp_path=tmp_path, name="agent-cp-sidecar", mcp_url=mcp_url)
+            runner.env_path = tmp_path / "cp_sidecar.env"
+            runner.env_path.write_text("VCAT_MCP_TOKEN=keep-mcp-tok\n", encoding="utf-8")
+            runner.upgrade_target_path = tmp_path / "upgrade_dst" / "vcat_agent.py"
+            runner.upgrade_target_path.parent.mkdir(parents=True, exist_ok=True)
+            runner.upgrade_target_path.write_text("# old\n", encoding="utf-8")
+            runner._cpolar_download_client = httpx.Client(
+                transport=httpx.MockTransport(lambda req: httpx.Response(200, content=fake_zip_bytes))
+            )
+
+            # 3. Remote one-click upgrade automatically installs cpolar into <state_dir>/bin/cpolar
+            bg = _drain_agent_in_background([runner], stop_ev)
+            upg = client.post(
+                f"/api/ops/nodes/{runner.node_id}/upgrade",
+                json={"server_url": "http://testserver", "restart": False, "install_cpolar": True},
+            )
+            assert upg.status_code == 200, upg.text
+            upg_d = upg.json()
+            assert upg_d["mode"] == "remote_self_upgrade"
+            assert upg_d["cpolar_installed"] is True
+            assert upg_d["cpolar_newly_installed"] is True
+            assert (runner.state_dir / "bin" / "cpolar").is_file()
+
+            # 4. Enable managed cpolar via /network-config -> live tunnel captured & HTTPS probe verified!
+            local_media_base = f"http://127.0.0.1:{runner._actual_upload_port}"
+
+            def _probe_handler(request: httpx.Request) -> httpx.Response:
+                if request.url.host == "managed-demo.r9.cpolar.top":
+                    with httpx.Client(trust_env=False, timeout=5.0) as real_hc:
+                        rr = real_hc.get(
+                            f"{local_media_base}{request.url.path}",
+                            headers={"X-Probe-Ticket": request.headers.get("X-Probe-Ticket", "")},
+                        )
+                    return httpx.Response(rr.status_code, content=rr.content, headers={"content-type": "application/json"})
+                return httpx.Response(502)
+
+            app.state.network_probe_client = httpx.Client(transport=httpx.MockTransport(_probe_handler))
+
+            secret_cp_tok = "super_secret_cpolar_tok_998877"
+            enable_r = client.post(
+                f"/api/ops/nodes/{runner.node_id}/network-config",
+                json={
+                    "cpolar_enabled": True,
+                    "cpolar_authtoken": secret_cp_tok,
+                    "cpolar_subdomain": "my-media",
+                    "cpolar_region": "cn_top",
+                    "verify_connectivity": True,
+                },
+            )
+            assert enable_r.status_code == 200, enable_r.text
+            eb = enable_r.json()
+            assert eb["all_reachable"] is True
+            assert eb["cpolar"]["installed"] is True
+            assert eb["cpolar"]["running"] is True
+            assert eb["cpolar"]["token_configured"] is True
+            assert eb["cpolar"]["public_url"] == "https://managed-demo.r9.cpolar.top"
+            assert eb["cpolar"]["version"] == "3.3.12"
+            assert len(eb["connectivity_checks"]) == 1
+            assert eb["connectivity_checks"][0]["url"] == "https://managed-demo.r9.cpolar.top"
+            assert eb["connectivity_checks"][0]["reachable"] is True
+            assert eb["connectivity_checks"][0]["matched_node"] is True
+            # Secret token MUST never be echoed in HTTP responses or audit logs
+            assert secret_cp_tok not in enable_r.text
+            nodes_resp = client.get("/api/ops/nodes")
+            assert secret_cp_tok not in nodes_resp.text
+            with app.state.Session() as db:
+                logs = list(db.scalars(select(VcatActionLog).where(VcatActionLog.node_id == runner.node_id)))
+                for lg in logs:
+                    assert secret_cp_tok not in str(lg.request_summary_json or "")
+                    assert secret_cp_tok not in str(getattr(lg, "result_summary_json", "") or "")
+                    assert secret_cp_tok not in str(lg.error_message or "")
+
+            # Private cpolar.yml & vcat_agent.env persisted cleanly
+            assert f"authtoken: {secret_cp_tok}" in (runner.state_dir / "cpolar.yml").read_text(encoding="utf-8")
+            env_txt = runner.env_path.read_text(encoding="utf-8")
+            assert "VCAT_CPOLAR_ENABLED=1" in env_txt
+            assert f"VCAT_CPOLAR_AUTHTOKEN={secret_cp_tok}" in env_txt
+
+            # 5. Disable cpolar -> managed subprocess stops cleanly & public URL cleared
+            dis_r = client.post(
+                f"/api/ops/nodes/{runner.node_id}/network-config",
+                json={"cpolar_enabled": False, "verify_connectivity": False},
+            )
+            assert dis_r.status_code == 200, dis_r.text
+            assert dis_r.json()["cpolar"]["running"] is False
+            assert dis_r.json()["cpolar"]["public_url"] is None
+            assert dis_r.json()["node"]["has_public_https"] is False
+
+            # 6. Legacy upgrade script also bundles cpolar auto-install
+            with app.state.Session() as db:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                n_row = db.get(ExecutorNode, runner.node_id)
+                assert n_row is not None
+                n_row.capabilities_json = {"channel": "long_poll", "mcp_ready": True}
+                db.commit()
+            for os_key, expected_zip in (
+                ("macos_arm64", "cpolar-stable-darwin-arm64.zip"),
+                ("windows_x64", "cpolar-stable-windows-amd64.zip"),
+            ):
+                leg_upg = client.post(
+                    f"/api/ops/nodes/{runner.node_id}/upgrade",
+                    json={"server_url": "https://demo.example.com", "os_key": os_key, "install_cpolar": True},
+                )
+                assert leg_upg.status_code == 200, leg_upg.text
+                assert expected_zip in leg_upg.json()["script_content"]
+                assert expected_zip in leg_upg.json()["one_line_command"]
+    finally:
+        stop_ev.set()
+        if bg:
+            bg.join(timeout=2)
+        if runner:
+            runner.stop_cpolar_tunnel()
+            if runner._cpolar_download_client:
+                runner._cpolar_download_client.close()
+            runner.stop_media_server()
+        if getattr(app.state, "network_probe_client", None):
+            app.state.network_probe_client.close()
         mcp_srv.shutdown()

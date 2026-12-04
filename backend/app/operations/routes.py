@@ -21,6 +21,11 @@ class AgentDeployPlanInput(BaseModel):
     download_url: str | None = Field(default=None, max_length=1000)
     server_url: str | None = Field(default=None, max_length=500)
     poll_wait: float = Field(default=25.0, ge=0.0, le=30.0)
+    advertise_urls: list[str] | None = None
+    install_cpolar: bool = True
+    cpolar_authtoken: str | None = Field(default=None, max_length=256)
+    cpolar_subdomain: str | None = Field(default=None, max_length=64)
+    cpolar_region: str | None = Field(default=None, max_length=32)
 
 
 class UpdateNodeInput(BaseModel):
@@ -39,10 +44,23 @@ class UpdateStorageConfigInput(BaseModel):
     migrate_existing: bool = True
 
 
+class UpdateNetworkConfigInput(BaseModel):
+    advertise_urls: list[str] | None = None
+    lan_zone: str | None = Field(default=None, max_length=64)
+    cpolar_api_url: str | None = Field(default=None, max_length=300)
+    install_cpolar: bool | None = None
+    cpolar_enabled: bool | None = None
+    cpolar_authtoken: str | None = Field(default=None, max_length=256)
+    cpolar_subdomain: str | None = Field(default=None, max_length=64)
+    cpolar_region: str | None = Field(default=None, max_length=32)
+    verify_connectivity: bool = True
+
+
 class UpgradeNodeInput(BaseModel):
     server_url: str | None = Field(default=None, max_length=500)
     os_key: str | None = Field(default=None, max_length=32)
     restart: bool = True
+    install_cpolar: bool = True
 
 
 class ImportNodeAccountsInput(BaseModel):
@@ -266,6 +284,27 @@ def register_operations(app, authenticated_user):
             migrate_existing=data.migrate_existing,
         )
 
+    @app.post("/api/ops/nodes/{node_id}/network-config")
+    def update_node_network_config(node_id: str, data: UpdateNetworkConfigInput, actor=Depends(actor_dep)):
+        kwargs: dict = {"verify_connectivity": data.verify_connectivity}
+        if "advertise_urls" in data.model_fields_set:
+            kwargs["advertise_urls"] = data.advertise_urls
+        if "lan_zone" in data.model_fields_set:
+            kwargs["lan_zone"] = data.lan_zone
+        if "cpolar_api_url" in data.model_fields_set:
+            kwargs["cpolar_api_url"] = data.cpolar_api_url
+        if "install_cpolar" in data.model_fields_set:
+            kwargs["install_cpolar"] = data.install_cpolar
+        if "cpolar_enabled" in data.model_fields_set:
+            kwargs["cpolar_enabled"] = data.cpolar_enabled
+        if "cpolar_authtoken" in data.model_fields_set:
+            kwargs["cpolar_authtoken"] = data.cpolar_authtoken
+        if "cpolar_subdomain" in data.model_fields_set:
+            kwargs["cpolar_subdomain"] = data.cpolar_subdomain
+        if "cpolar_region" in data.model_fields_set:
+            kwargs["cpolar_region"] = data.cpolar_region
+        return service.update_node_network_config(actor, node_id, **kwargs)
+
     @app.post("/api/ops/nodes/{node_id}/upgrade")
     def upgrade_node_agent(node_id: str, request: Request, data: UpgradeNodeInput | None = None, actor=Depends(actor_dep)):
         body = data or UpgradeNodeInput()
@@ -276,6 +315,7 @@ def register_operations(app, authenticated_user):
             server_url=base_url,
             os_key=body.os_key,
             restart=body.restart,
+            install_cpolar=body.install_cpolar,
         )
 
     @app.post("/api/ops/nodes/{node_id}/import-jobs")
@@ -318,6 +358,11 @@ def register_operations(app, authenticated_user):
             download_url=data.download_url,
             server_url=base_url,
             poll_wait=data.poll_wait,
+            advertise_urls=data.advertise_urls,
+            install_cpolar=data.install_cpolar,
+            cpolar_authtoken=data.cpolar_authtoken,
+            cpolar_subdomain=data.cpolar_subdomain,
+            cpolar_region=data.cpolar_region,
         )
 
     @app.get("/api/ops/agent/package")

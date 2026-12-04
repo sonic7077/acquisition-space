@@ -112,6 +112,8 @@ export type UploadPlanResponse = {
   client_network_key?: string;
   fast_path_node_id?: string | null;
   local_forwarder?: LocalForwarder | null;
+  has_public_https_candidate?: boolean;
+  cross_network_hint?: string | null;
   candidates: UploadCandidate[];
   config_summary: {
     hot_standby_replicas: number;
@@ -230,6 +232,54 @@ export const syncAssetReplicas = (assetId: string) =>
 
 export const probeNodeLinks = () => post("/ops/nodes/probe-links", {});
 
+export type NetworkConnectivityCheck = {
+  url: string;
+  reachable: boolean;
+  rtt_ms: number | null;
+  tls_valid: boolean;
+  matched_node: boolean;
+  status_code?: number | null;
+  error?: string | null;
+};
+
+export const updateExecutorNodeNetworkConfig = (
+  nodeId: string,
+  payload: {
+    advertise_urls?: string[];
+    lan_zone?: string | null;
+    cpolar_api_url?: string | null;
+    install_cpolar?: boolean;
+    cpolar_enabled?: boolean;
+    cpolar_authtoken?: string;
+    cpolar_subdomain?: string | null;
+    cpolar_region?: string | null;
+    verify_connectivity?: boolean;
+  },
+) => post(`/ops/nodes/${nodeId}/network-config`, payload) as Promise<Row>;
+
+export const AGENT_CHUNK_THRESHOLD_BYTES = 32 * 1024 * 1024;
+export const AGENT_CHUNK_SIZE_BYTES = 16 * 1024 * 1024;
+const AGENT_CHUNK_MAX_RETRIES = 2;
+
+function _resolveChunkSettings(): { thresholdBytes: number; chunkSizeBytes: number } {
+  if (typeof window !== "undefined") {
+    const win = window as unknown as {
+      __ACQ_AGENT_CHUNK_THRESHOLD_BYTES?: number;
+      __ACQ_AGENT_CHUNK_SIZE_BYTES?: number;
+    };
+    const customThreshold = Number(win.__ACQ_AGENT_CHUNK_THRESHOLD_BYTES);
+    const customSize = Number(win.__ACQ_AGENT_CHUNK_SIZE_BYTES);
+    return {
+      thresholdBytes: Number.isFinite(customThreshold) && customThreshold > 0 ? customThreshold : AGENT_CHUNK_THRESHOLD_BYTES,
+      chunkSizeBytes: Number.isFinite(customSize) && customSize > 0 ? customSize : AGENT_CHUNK_SIZE_BYTES,
+    };
+  }
+  return {
+    thresholdBytes: AGENT_CHUNK_THRESHOLD_BYTES,
+    chunkSizeBytes: AGENT_CHUNK_SIZE_BYTES,
+  };
+}
+
 type ReachableTarget = {
   candidate: UploadCandidate;
   endpoint: AgentEndpoint;
@@ -330,16 +380,25 @@ async function _probeAgentBandwidthMbps(
   }
 }
 
-function _uploadBinaryToAgent(
-  file: File,
+class AgentUploadHttpError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function _sendAgentUploadXhr(
+  body: Blob,
+  fileName: string,
   target: ReachableTarget,
   localForwarder: LocalForwarder | null | undefined,
-  onProgress: (percent: number) => void,
-): Promise<{ receipt: Row; observedMbps: number }> {
+  extraHeaders: Record<string, string>,
+  onProgress: (loaded: number, total: number) => void,
+): Promise<Row> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     const targetUrl = `${target.endpoint.url.replace(/\/$/, "")}/agent-media/upload`;
-    const t0 = performance.now();
     if (target.viaForwarder && localForwarder) {
       xhr.open("POST", `${localForwarder.url.replace(/\/$/, "")}/agent-media/lan-forward`);
       xhr.setRequestHeader("X-Forward-Ticket", localForwarder.forward_ticket);
@@ -350,27 +409,117 @@ function _uploadBinaryToAgent(
       xhr.setRequestHeader("X-Upload-Ticket", target.candidate.upload_ticket);
     }
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
-    xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name));
+    xhr.setRequestHeader("X-Filename", encodeURIComponent(fileName));
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      xhr.setRequestHeader(k, v);
+    }
     xhr.responseType = "json";
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && ev.total > 0) {
-        onProgress(Math.min(99, Math.floor((ev.loaded * 100) / ev.total)));
+        onProgress(ev.loaded, ev.total);
       }
     };
     xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300 && xhr.response?.sig) {
-        const sec = Math.max(0.01, (performance.now() - t0) / 1000);
-        const mbps = Number(((file.size / (1024 * 1024)) / sec).toFixed(2));
-        resolve({ receipt: xhr.response, observedMbps: mbps });
+      if (xhr.status >= 200 && xhr.status < 300 && xhr.response) {
+        resolve(xhr.response);
       } else {
         const detail = xhr.response?.detail;
-        reject(new Error(typeof detail === "string" ? detail : `Agent 直传失败 (HTTP ${xhr.status})`));
+        reject(
+          new AgentUploadHttpError(
+            typeof detail === "string" ? detail : `Agent 直传失败 (HTTP ${xhr.status})`,
+            xhr.status,
+          ),
+        );
       }
     };
-    xhr.onerror = () => reject(new Error(`直连节点「${target.candidate.node_name}」网络中断`));
-    xhr.onabort = () => reject(new Error("上传已中断"));
-    xhr.send(file);
+    xhr.onerror = () => reject(new AgentUploadHttpError(`直连节点「${target.candidate.node_name}」网络中断`, 0));
+    xhr.onabort = () => reject(new AgentUploadHttpError("上传已中断", 0));
+    xhr.send(body);
   });
+}
+
+async function _uploadBinaryToAgent(
+  file: File,
+  target: ReachableTarget,
+  localForwarder: LocalForwarder | null | undefined,
+  onProgress: (percent: number) => void,
+  onChunkStage?: (chunkNo: number, totalChunks: number) => void,
+): Promise<{ receipt: Row; observedMbps: number }> {
+  const { thresholdBytes, chunkSizeBytes } = _resolveChunkSettings();
+  const t0 = performance.now();
+
+  if (file.size <= thresholdBytes) {
+    const resp = await _sendAgentUploadXhr(file, file.name, target, localForwarder, {}, (loaded, total) => {
+      onProgress(Math.min(99, Math.floor((loaded * 100) / total)));
+    });
+    if (!resp?.sig) {
+      throw new Error("Agent 直传未返回有效签名回执");
+    }
+    const sec = Math.max(0.01, (performance.now() - t0) / 1000);
+    const mbps = Number(((file.size / (1024 * 1024)) / sec).toFixed(2));
+    return { receipt: resp, observedMbps: mbps };
+  }
+
+  // Automatic chunked upload for large files (>32 MB default, 16 MB/chunk) to bypass tunnel body limits
+  const totalChunks = Math.max(1, Math.ceil(file.size / chunkSizeBytes));
+  const uploadId = `u_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  let finalReceipt: Row | null = null;
+  let completedBytes = 0;
+
+  for (let idx = 0; idx < totalChunks; idx += 1) {
+    const start = idx * chunkSizeBytes;
+    const end = Math.min(file.size, start + chunkSizeBytes);
+    const chunkBlob = file.slice(start, end);
+    const chunkLen = end - start;
+    onChunkStage?.(idx + 1, totalChunks);
+
+    let chunkResp: Row | null = null;
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt <= AGENT_CHUNK_MAX_RETRIES; attempt += 1) {
+      try {
+        chunkResp = await _sendAgentUploadXhr(
+          chunkBlob,
+          file.name,
+          target,
+          localForwarder,
+          {
+            "X-Upload-Id": uploadId,
+            "X-Chunk-Index": String(idx),
+            "X-Total-Chunks": String(totalChunks),
+          },
+          (loaded) => {
+            const totalLoaded = completedBytes + Math.min(loaded, chunkLen);
+            onProgress(Math.min(99, Math.floor((totalLoaded * 100) / file.size)));
+          },
+        );
+        break;
+      } catch (err) {
+        lastErr = err;
+        // Fail fast on 4xx client/validation/ticket errors; retry only network (0) or 5xx
+        if (err instanceof AgentUploadHttpError && err.status >= 400 && err.status < 500) {
+          throw err;
+        }
+        if (attempt < AGENT_CHUNK_MAX_RETRIES) {
+          await new Promise((r) => window.setTimeout(r, 400 * (attempt + 1)));
+        }
+      }
+    }
+    if (!chunkResp) {
+      throw lastErr instanceof Error ? lastErr : new Error(`分片 ${idx + 1}/${totalChunks} 上传失败`);
+    }
+    completedBytes += chunkLen;
+    onProgress(Math.min(99, Math.floor((completedBytes * 100) / file.size)));
+    if (idx === totalChunks - 1) {
+      finalReceipt = chunkResp;
+    }
+  }
+
+  if (!finalReceipt?.sig) {
+    throw new Error("分片直传已完成但未收到节点签名回执");
+  }
+  const sec = Math.max(0.01, (performance.now() - t0) / 1000);
+  const mbps = Number(((file.size / (1024 * 1024)) / sec).toFixed(2));
+  return { receipt: finalReceipt, observedMbps: mbps };
 }
 
 export async function uploadFileToAgentPlan(
@@ -448,6 +597,22 @@ export async function uploadFileToAgentPlan(
     });
     const reachable = (await Promise.all(pingJobs)).filter((x): x is ReachableTarget => x !== null);
     if (reachable.length === 0) {
+      if (plan.cross_network_hint) {
+        throw new Error(`当前浏览器无法直连任何在线 Agent 媒体端口：${plan.cross_network_hint}`);
+      }
+      if (isHttpsPage) {
+        const hasPublic =
+          Boolean(plan.has_public_https_candidate) ||
+          plan.candidates.some((c) => c.endpoints.some((e) => e.kind === "wan" && e.url.startsWith("https://")));
+        if (hasPublic) {
+          throw new Error(
+            "当前浏览器无法直连任何在线 Agent 媒体端口（公网穿透 HTTPS 探测失败，请检查穿透服务是否在线或域名是否可用）",
+          );
+        }
+        throw new Error(
+          "当前浏览器无法直连任何在线 Agent 媒体端口：若在 Agent 本机上传请允许浏览器的「本地网络访问」权限；若跨公网异地上传请前往「账号与授权」为节点配置公网 HTTPS 穿透地址",
+        );
+      }
       throw new Error("当前浏览器无法直连任何在线 Agent 媒体端口");
     }
 
@@ -499,9 +664,19 @@ export async function uploadFileToAgentPlan(
     for (const target of poolTargets) {
       callbacks.onStage(`同步直传热备节点 (${done + 1}/${poolTargets.length})「${target.candidate.node_name}」…`);
       try {
-        const res = await _uploadBinaryToAgent(file, target, forwarder, (p) => {
-          callbacks.onProgress(Math.min(99, Math.floor(((done + p / 100) / poolTargets.length) * 100)));
-        });
+        const res = await _uploadBinaryToAgent(
+          file,
+          target,
+          forwarder,
+          (p) => {
+            callbacks.onProgress(Math.min(99, Math.floor(((done + p / 100) / poolTargets.length) * 100)));
+          },
+          (chunkNo, totalChunks) => {
+            callbacks.onStage(
+              `同步直传热备节点 (${done + 1}/${poolTargets.length})「${target.candidate.node_name}」· 分片 ${chunkNo}/${totalChunks}…`,
+            );
+          },
+        );
         receipts.push(res.receipt);
         if (!primaryWinner) primaryWinner = { target, observedMbps: res.observedMbps };
         done += 1;
@@ -521,10 +696,18 @@ export async function uploadFileToAgentPlan(
           ? "本机直传"
           : target.candidate.tier === 1
             ? "局域网直传"
-            : "公网直传";
+            : "公网穿透直传";
       callbacks.onStage(`${viaLabel}至「${target.candidate.node_name}」…`);
       try {
-        const res = await _uploadBinaryToAgent(file, target, forwarder, callbacks.onProgress);
+        const res = await _uploadBinaryToAgent(
+          file,
+          target,
+          forwarder,
+          callbacks.onProgress,
+          (chunkNo, totalChunks) => {
+            callbacks.onStage(`${viaLabel}至「${target.candidate.node_name}」· 分片 ${chunkNo}/${totalChunks}…`);
+          },
+        );
         receipts.push(res.receipt);
         primaryWinner = { target, observedMbps: res.observedMbps };
         break;

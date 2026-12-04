@@ -882,6 +882,19 @@ class MediaStorageService:
                         "forward_ticket": loc_cand["probe_ticket"],
                     }
 
+        has_public_https_candidate = any(
+            any(
+                str(ep.get("kind") or "") == "wan" and str(ep.get("url") or "").startswith("https://")
+                for ep in c["endpoints"]
+            )
+            for c in candidates
+        )
+        cross_network_hint: str | None = None
+        if page_scheme == "https" and not has_public_https_candidate:
+            cross_network_hint = (
+                "当前在线节点均未配置公网 HTTPS 穿透地址；若从异地或公网浏览器上传，请前往「账号与授权」点击对应节点的「公网地址」配置国内内网穿透 HTTPS 地址（如 cpolar / 花生壳 / SakuraFrp）"
+            )
+
         return {
             "upload_mode_config": cfg["upload_mode"],
             "routing_policy": cfg["routing_policy"],
@@ -894,6 +907,8 @@ class MediaStorageService:
             "client_network_key": client_network_key,
             "fast_path_node_id": candidates[0]["node_id"] if candidates[0]["fast_path_eligible"] else None,
             "local_forwarder": local_forwarder,
+            "has_public_https_candidate": has_public_https_candidate,
+            "cross_network_hint": cross_network_hint,
             "candidates": candidates,
             "config_summary": {
                 "hot_standby_replicas": cfg["hot_standby_replicas"],

@@ -30,6 +30,10 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
   const [label, setLabel] = useState<string>("niekun");
   const [downloadUrl, setDownloadUrl] = useState<string>("");
   const [urlDirty, setUrlDirty] = useState<boolean>(false);
+  const [installCpolar, setInstallCpolar] = useState<boolean>(true);
+  const [cpolarAuthtoken, setCpolarAuthtoken] = useState<string>("");
+  const [cpolarSubdomain, setCpolarSubdomain] = useState<string>("");
+  const [cpolarRegion, setCpolarRegion] = useState<string>("");
   const [plan, setPlan] = useState<Row | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
   const [localResult, setLocalResult] = useState<Row | null>(null);
@@ -63,6 +67,10 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
         label: label.trim() || "桌面Agent",
         download_url: downloadUrl.trim() || null,
         server_url: window.location.origin,
+        install_cpolar: installCpolar,
+        cpolar_authtoken: installCpolar ? cpolarAuthtoken.trim() || null : null,
+        cpolar_subdomain: installCpolar ? cpolarSubdomain.trim() || null : null,
+        cpolar_region: installCpolar ? cpolarRegion.trim() || null : null,
       });
       setPlan(next);
       onDone?.();
@@ -203,6 +211,54 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
               </div>
             </Field>
 
+            <div className="schema-preview" style={{ display: "grid", gap: 10 }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontWeight: 600 }}>
+                <input
+                  type="checkbox"
+                  aria-label="同时安装 cpolar 内网穿透客户端"
+                  checked={installCpolar}
+                  onChange={(e) => setInstallCpolar(e.target.checked)}
+                />
+                <span>
+                  同时安装 cpolar 内网穿透绿色客户端（约 7 MB，免 Homebrew / 免管理员权限，支持异地跨公网直传视频）
+                </span>
+              </label>
+              {installCpolar && (
+                <>
+                  <Field label="cpolar Authtoken（可选；填写后启动 Agent 即自动建立公网 HTTPS 隧道，留空则仅预装，后续可在节点面板补填）">
+                    <input
+                      type="password"
+                      aria-label="部署 cpolar Authtoken"
+                      value={cpolarAuthtoken}
+                      onChange={(e) => setCpolarAuthtoken(e.target.value)}
+                      placeholder="登录 cpolar 官网后台 → 左侧「验证」复制 Authtoken（可留空）"
+                      maxLength={256}
+                    />
+                  </Field>
+                  <div className="deploy-grid-2">
+                    <Field label="cpolar 固定子域名（付费版可选）">
+                      <input
+                        aria-label="部署 cpolar 固定子域名"
+                        value={cpolarSubdomain}
+                        onChange={(e) => setCpolarSubdomain(e.target.value)}
+                        placeholder="留空则使用随机域名"
+                        maxLength={63}
+                      />
+                    </Field>
+                    <Field label="cpolar 节点区域（可选）">
+                      <input
+                        aria-label="部署 cpolar 节点区域"
+                        value={cpolarRegion}
+                        onChange={(e) => setCpolarRegion(e.target.value)}
+                        placeholder="留空自动分配国内节点（如 cn_top / cn_vip）"
+                        maxLength={32}
+                      />
+                    </Field>
+                  </div>
+                </>
+              )}
+            </div>
+
             <div className="button-row">
               <button className="primary" disabled={busy}>
                 <Terminal size={14} />
@@ -230,7 +286,11 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
                 </a>
               </div>
               <p className="muted" style={{ marginBottom: 8 }}>
-                脚本执行后将自动完成：下载安装包 → 安装依赖 → 将 <code>ACQ_VCAT_AGENT_HOME</code>、
+                脚本执行后将自动完成：下载安装包 → 安装依赖
+                {plan.install_cpolar
+                  ? ` → 自动安装 cpolar v${plan.cpolar_version || "3.3.12"} 至 ~/.acquisition-vcat-agent/bin`
+                  : ""}
+                {" "}→ 将 <code>ACQ_VCAT_AGENT_HOME</code>、
                 <code>ACQ_VCAT_AGENT_BIN</code> 与 <code>VCAT_SERVER_URL</code> 写入环境变量 → 注册系统常驻守护并自动启动运行。
               </p>
               <pre>{plan.one_line_command}</pre>

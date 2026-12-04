@@ -4,10 +4,12 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import secrets
+import ssl
 import threading
 import time
 from typing import Any, Callable
@@ -15,6 +17,7 @@ from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
+import httpx
 from sqlalchemy import select
 
 from ..db import (
@@ -44,6 +47,8 @@ from ..pixel_media import package_assets, package_for
 from ..security import active_ip, approver, can_access_owner, can_ip, can_record, require_ip, require_record
 from ..writing import draft_checks, video_publish_copy
 from .agent_installer import (
+    CPOLAR_DOWNLOAD_URLS,
+    CPOLAR_VERSION,
     CURRENT_AGENT_VERSION,
     DEFAULT_PROTOCOL_SCHEME,
     SUPPORTED_AGENT_OS,
@@ -390,6 +395,220 @@ def _infer_os_key_from_node(n: ExecutorNode) -> str:
     return "macos_arm64"
 
 
+_PUBLIC_HOST_LABEL_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+
+
+def _validate_public_advertise_urls(raw_urls: list[str] | str) -> list[str]:
+    if isinstance(raw_urls, str):
+        items = [x.strip() for x in re.split(r"[\n,]+", raw_urls) if x.strip()]
+    elif isinstance(raw_urls, list):
+        items = [str(x).strip() for x in raw_urls if str(x).strip()]
+    else:
+        raise HTTPException(422, "advertise_urls 参数格式无效")
+    if len(items) > 5:
+        raise HTTPException(422, "单节点最多配置 5 个公网直连地址")
+    out: list[str] = []
+    for text in items:
+        if len(text) > 300 or any(ch in text for ch in ("\r", "\n", "\x00", " ", "\t")):
+            raise HTTPException(422, f"公网直连地址格式非法: {text[:80]}")
+        parsed = urlparse(text)
+        if parsed.scheme.lower() != "https":
+            raise HTTPException(422, f"公网直连地址必须使用 https:// 协议: {text}")
+        if parsed.username or parsed.password:
+            raise HTTPException(422, "公网直连地址不允许包含用户名或密码")
+        if parsed.query or parsed.fragment:
+            raise HTTPException(422, "公网直连地址不允许包含查询参数或锚点")
+        if parsed.path not in ("", "/"):
+            raise HTTPException(422, "公网直连地址只需填写协议、域名和可选端口，不要包含路径")
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not host:
+            raise HTTPException(422, f"公网直连地址缺少有效域名或主机名: {text}")
+        if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost") or host.endswith(".local"):
+            raise HTTPException(422, f"公网直连地址不允许填写本机回环或局域网域名: {host}")
+        try:
+            port = parsed.port
+        except ValueError:
+            raise HTTPException(422, f"公网直连地址端口无效: {text}") from None
+        if port is not None and not (1 <= port <= 65535):
+            raise HTTPException(422, f"公网直连地址端口超出合法范围: {port}")
+        try:
+            ip_obj = ipaddress.ip_address(host)
+        except ValueError:
+            ip_obj = None
+        if ip_obj is not None:
+            if (
+                ip_obj.is_loopback
+                or ip_obj.is_private
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_unspecified
+                or ip_obj.is_reserved
+            ):
+                raise HTTPException(422, f"公网直连地址不允许使用内网或回环 IP: {host}")
+            host_fmt = f"[{host}]" if ip_obj.version == 6 else host
+        else:
+            if "." not in host or not _PUBLIC_HOST_LABEL_RE.fullmatch(host):
+                raise HTTPException(422, f"公网直连地址域名格式无效: {host}")
+            host_fmt = host
+        port_suffix = f":{port}" if (port is not None and port != 443) else ""
+        norm = f"https://{host_fmt}{port_suffix}"
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
+def _validate_cpolar_api_url(raw_url: str | None) -> str:
+    text = (raw_url or "").strip()
+    if not text:
+        return ""
+    if len(text) > 300 or any(ch in text for ch in ("\r", "\n", "\x00", " ", "\t")):
+        raise HTTPException(422, "cpolar 状态接口地址格式非法")
+    parsed = urlparse(text)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise HTTPException(422, "cpolar 状态接口地址必须以 http:// 或 https:// 开头")
+    host = (parsed.hostname or "").strip().lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise HTTPException(422, "cpolar 状态接口仅允许填写本机回环地址（例如 http://127.0.0.1:4040/api/tunnels）")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise HTTPException(422, "cpolar 状态接口端口无效") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise HTTPException(422, "cpolar 状态接口端口超出合法范围")
+    return text.rstrip("/")
+
+
+_CPOLAR_SUBDOMAIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_CPOLAR_REGION_RE = re.compile(r"^[a-z0-9_]{1,32}$")
+
+
+def _validate_cpolar_authtoken(raw_token: str | None) -> str:
+    text = (raw_token or "").strip()
+    if not text:
+        return ""
+    if len(text) > 256 or any(ch in text for ch in ("\r", "\n", "\x00", " ", "\t")):
+        raise HTTPException(422, "cpolar Authtoken 格式无效，请检查是否误复制了空格或换行")
+    return text
+
+
+def _validate_cpolar_subdomain(raw_sub: str | None) -> str:
+    text = (raw_sub or "").strip()
+    if not text:
+        return ""
+    if not _CPOLAR_SUBDOMAIN_RE.fullmatch(text):
+        raise HTTPException(422, "cpolar 固定子域名仅允许字母、数字与连字符（1-63 位）")
+    return text
+
+
+def _validate_cpolar_region(raw_reg: str | None) -> str:
+    text = (raw_reg or "").strip().lower()
+    if not text:
+        return ""
+    if not _CPOLAR_REGION_RE.fullmatch(text):
+        raise HTTPException(422, "cpolar 区域标识格式无效（例如 cn_top / cn_vip）")
+    return text
+
+
+def _probe_public_advertise_url(
+    url: str,
+    *,
+    probe_ticket: str,
+    expected_node_id: str,
+    timeout_sec: float = 8.0,
+    http_client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    target = f"{url.rstrip('/')}/agent-media/ping"
+    t0 = time.monotonic()
+    try:
+        if http_client is not None:
+            resp = http_client.get(target, headers={"X-Probe-Ticket": probe_ticket}, timeout=timeout_sec)
+        else:
+            with httpx.Client(timeout=timeout_sec, follow_redirects=False, trust_env=False, verify=True) as client:
+                resp = client.get(target, headers={"X-Probe-Ticket": probe_ticket})
+        rtt_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        if resp.status_code != 200:
+            if resp.status_code == 403:
+                err = "已连通但票据或节点身份校验失败（HTTP 403），请确认穿透隧道指向当前节点的 18900 端口"
+            elif resp.status_code == 429:
+                err = "Agent 媒体端口当前触发频控（HTTP 429），请稍后重试"
+            elif resp.status_code in (502, 503, 504):
+                err = f"穿透网关已响应但后端不可达（HTTP {resp.status_code}），请确认本机 Agent 已启动并监听 18900 端口"
+            else:
+                err = f"公网探测返回异常状态码 HTTP {resp.status_code}，请确认穿透指向本地 18900 媒体端口"
+            return {
+                "url": url,
+                "reachable": False,
+                "rtt_ms": rtt_ms,
+                "tls_valid": True,
+                "matched_node": False,
+                "status_code": resp.status_code,
+                "error": err,
+            }
+        try:
+            body = resp.json()
+        except Exception:
+            body = {}
+        ok_flag = isinstance(body, dict) and body.get("ok") is True
+        resp_node_id = str(body.get("node_id") or "").strip() if isinstance(body, dict) else ""
+        matched = bool(ok_flag and resp_node_id == expected_node_id)
+        if not ok_flag:
+            err = "响应内容不是有效的 Agent 媒体端口回执，请确认穿透端口指向 18900（而非 18899 或 3199）"
+        elif not matched:
+            err = f"该公网地址连通到了其他执行节点（{resp_node_id or '未知'}），请核对穿透映射的机器与端口"
+        else:
+            err = None
+        return {
+            "url": url,
+            "reachable": matched,
+            "rtt_ms": rtt_ms,
+            "tls_valid": True,
+            "matched_node": matched,
+            "status_code": 200,
+            "error": err,
+        }
+    except httpx.TimeoutException:
+        return {
+            "url": url,
+            "reachable": False,
+            "rtt_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            "tls_valid": False,
+            "matched_node": False,
+            "status_code": None,
+            "error": f"公网探测超时（{int(timeout_sec)} 秒），请确认穿透客户端在线且域名可从公网访问",
+        }
+    except httpx.ConnectError as exc:
+        raw_msg = str(exc)
+        is_tls_err = isinstance(exc.__cause__, ssl.SSLError) or "CERTIFICATE" in raw_msg.upper() or "SSL" in raw_msg.upper()
+        err = (
+            "HTTPS 证书校验失败，请确认穿透域名具备受信任的正式 HTTPS 证书"
+            if is_tls_err
+            else f"无法连接公网地址，请确认穿透隧道已启动且域名拼写正确 ({raw_msg[:120]})"
+        )
+        return {
+            "url": url,
+            "reachable": False,
+            "rtt_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            "tls_valid": not is_tls_err,
+            "matched_node": False,
+            "status_code": None,
+            "error": err,
+        }
+    except Exception as exc:
+        raw_msg = str(exc)
+        is_tls_err = "CERTIFICATE" in raw_msg.upper() or "SSL" in raw_msg.upper()
+        return {
+            "url": url,
+            "reachable": False,
+            "rtt_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            "tls_valid": not is_tls_err,
+            "matched_node": False,
+            "status_code": None,
+            "error": f"公网连通性探测异常: {raw_msg[:160]}",
+        }
+
+
 def _node_dict(
     n: ExecutorNode,
     *,
@@ -448,6 +667,24 @@ def _node_dict(
     is_outdated = bool(n.transport_mode == "agent_relay" and is_agent_version_outdated(agent_version))
     supports_self_upgrade = bool(caps.get("supports_self_upgrade"))
     supports_storage_config = bool(caps.get("supports_storage_config"))
+    supports_network_config = bool(caps.get("supports_network_config"))
+    supports_cpolar_managed = bool(caps.get("supports_cpolar_managed"))
+    net_prof = n.network_profile_json if isinstance(n.network_profile_json, dict) else {}
+    raw_eps = net_prof.get("endpoints") if isinstance(net_prof.get("endpoints"), list) else []
+    wan_https_urls = [
+        str(ep["url"])
+        for ep in raw_eps
+        if isinstance(ep, dict) and ep.get("kind") == "wan" and str(ep.get("url") or "").startswith("https://")
+    ]
+    advertise_urls = (
+        [str(u) for u in net_prof["advertise_urls"] if u]
+        if isinstance(net_prof.get("advertise_urls"), list)
+        else ([str(u) for u in caps["advertise_urls"] if u] if isinstance(caps.get("advertise_urls"), list) else [])
+    )
+    cpolar_api_url = str(net_prof.get("cpolar_api_url") or caps.get("cpolar_api_url") or "").strip() or None
+    cpolar_info = net_prof.get("cpolar") if isinstance(net_prof.get("cpolar"), dict) else (
+        caps.get("cpolar") if isinstance(caps.get("cpolar"), dict) else None
+    )
 
     is_activated = bool(getattr(n, "is_activated", False))
     promoter_activated = bool(matched_promoter and matched_promoter.status == "active")
@@ -479,6 +716,13 @@ def _node_dict(
         "is_outdated": is_outdated,
         "supports_self_upgrade": supports_self_upgrade,
         "supports_storage_config": supports_storage_config,
+        "supports_network_config": supports_network_config,
+        "supports_cpolar_managed": supports_cpolar_managed,
+        "advertise_urls": advertise_urls,
+        "cpolar_api_url": cpolar_api_url,
+        "cpolar": cpolar_info,
+        "wan_https_urls": wan_https_urls,
+        "has_public_https": bool(wan_https_urls),
         "is_activated": is_activated,
         "is_default": bool(default_node_id and default_node_id == n.id),
         "heartbeat_age_sec": heartbeat_age_sec,
@@ -1362,12 +1606,14 @@ class VcatOperationsService:
             "default_urls": default_agent_download_urls(base_url),
             "custom_urls": custom_urls if actor.role == "admin" else {},
             "effective_urls": resolve_agent_download_urls(base_url, custom_urls),
+            "cpolar_version": CPOLAR_VERSION,
+            "cpolar_download_urls": CPOLAR_DOWNLOAD_URLS,
             "protocol_scheme": DEFAULT_PROTOCOL_SCHEME,
             "protocol_start_url": f"{DEFAULT_PROTOCOL_SCHEME}://start",
             "keepalive_summary": [
                 "第 1 层 · OS 原生守护：macOS LaunchAgent (KeepAlive=true, 5秒自启) / Windows 计划任务+循环守护 / Linux systemd (Restart=always)",
                 "第 2 层 · 进程防假死：单实例文件锁防多开、120秒看门狗阻塞自杀重拉、日志轮转与 7 天媒体缓存自动清理",
-                "第 3 层 · 断网与发版自愈：HTTP 长轮询自动重连、1s→10s 退避重试、receipts.json 幂等回执补报",
+                "第 3 层 · 断网与穿透自愈：HTTP 长轮询自动重连、1s→10s 退避重试、内置 cpolar 隧道断线自动重拉与公网域名自动上报",
                 "第 4 层 · Web 监控兜底：顶部实时胶囊与每 3 秒节点面板标红告警，支持一键切回本地直连兜底",
             ],
         }
@@ -1382,6 +1628,11 @@ class VcatOperationsService:
         download_url: str | None,
         server_url: str,
         poll_wait: float = 25.0,
+        advertise_urls: list[str] | None = None,
+        install_cpolar: bool = True,
+        cpolar_authtoken: str | None = None,
+        cpolar_subdomain: str | None = None,
+        cpolar_region: str | None = None,
     ) -> dict[str, Any]:
         if os_key not in SUPPORTED_AGENT_OS:
             raise HTTPException(422, f"不支持的操作系统类型: {os_key}")
@@ -1391,6 +1642,10 @@ class VcatOperationsService:
         parsed_srv = urlparse(clean_server)
         if parsed_srv.scheme not in ("http", "https") or not parsed_srv.netloc:
             raise HTTPException(422, "服务端访问地址须为有效 HTTP/HTTPS URL")
+        clean_adv_urls = _validate_public_advertise_urls(advertise_urls) if advertise_urls else None
+        clean_cp_tok = _validate_cpolar_authtoken(cpolar_authtoken)
+        clean_cp_sub = _validate_cpolar_subdomain(cpolar_subdomain)
+        clean_cp_reg = _validate_cpolar_region(cpolar_region)
 
         with self.Session() as db:
             custom_urls = self._settings(db).get("executor", {}).get("agent_download_urls") or {}
@@ -1412,6 +1667,11 @@ class VcatOperationsService:
             pair_code=pair["pair_code"],
             node_name=node_name,
             poll_wait=poll_wait,
+            advertise_urls=clean_adv_urls,
+            install_cpolar=bool(install_cpolar),
+            cpolar_authtoken=clean_cp_tok,
+            cpolar_subdomain=clean_cp_sub,
+            cpolar_region=clean_cp_reg,
         )
         return {
             "os_key": os_key,
@@ -1423,6 +1683,9 @@ class VcatOperationsService:
             "expires_at": pair["expires_at"],
             "download_url": resolved_download_url,
             "package_url": f"{clean_server}/api/ops/agent/package?os={os_key}",
+            "install_cpolar": bool(install_cpolar),
+            "cpolar_version": CPOLAR_VERSION,
+            "cpolar_download_url": CPOLAR_DOWNLOAD_URLS.get(os_key),
             "script_filename": script_filename,
             "script_content": script_content,
             "one_line_command": one_line,
@@ -1740,6 +2003,163 @@ class VcatOperationsService:
             "migrated_files": int(payload.get("migrated_files") or 0),
         }
 
+    def update_node_network_config(
+        self,
+        actor: User,
+        node_id: str,
+        *,
+        advertise_urls: list[str] | None = None,
+        lan_zone: str | None = ...,
+        cpolar_api_url: str | None = ...,
+        install_cpolar: bool | None = None,
+        cpolar_enabled: bool | None = None,
+        cpolar_authtoken: str | None = ...,
+        cpolar_subdomain: str | None = ...,
+        cpolar_region: str | None = ...,
+        verify_connectivity: bool = True,
+    ) -> dict[str, Any]:
+        """Update an online Agent's public HTTPS tunnel URLs / LAN zone / managed cpolar config and verify HTTPS reachability."""
+        cmd_args: dict[str, Any] = {}
+        clean_urls: list[str] | None = None
+        if advertise_urls is not None:
+            clean_urls = _validate_public_advertise_urls(advertise_urls)
+            cmd_args["advertise_urls"] = clean_urls
+        if lan_zone is not ...:
+            raw_zone = "" if lan_zone is None else str(lan_zone).strip()
+            if len(raw_zone) > 64 or any(ch in raw_zone for ch in ("\r", "\n", "\x00")):
+                raise HTTPException(422, "局域网区域标识 (lan_zone) 长度不能超过 64 且不能包含非法字符")
+            cmd_args["lan_zone"] = raw_zone or None
+        if cpolar_api_url is not ...:
+            cmd_args["cpolar_api_url"] = _validate_cpolar_api_url(cpolar_api_url)
+        if install_cpolar is not None:
+            cmd_args["install_cpolar"] = bool(install_cpolar)
+        if cpolar_enabled is not None:
+            cmd_args["cpolar_enabled"] = bool(cpolar_enabled)
+        if cpolar_authtoken is not ...:
+            clean_tok = _validate_cpolar_authtoken(cpolar_authtoken)
+            if clean_tok:
+                cmd_args["cpolar_authtoken"] = clean_tok
+        if cpolar_subdomain is not ...:
+            cmd_args["cpolar_subdomain"] = _validate_cpolar_subdomain(cpolar_subdomain)
+        if cpolar_region is not ...:
+            cmd_args["cpolar_region"] = _validate_cpolar_region(cpolar_region)
+
+        relay_bus = getattr(self.app.state, "relay_bus", None)
+        with self.Session() as db:
+            node = db.get(ExecutorNode, node_id)
+            if not node:
+                raise HTTPException(404, "执行节点不存在")
+            if node.status == "revoked":
+                raise HTTPException(409, "执行节点已吊销")
+            if not self._can_manage_node(actor, node):
+                raise HTTPException(403, "无权修改该执行节点的公网直连地址")
+            if node.transport_mode == "direct_http":
+                raise HTTPException(422, "内置直连兜底节点不支持配置 Agent 公网穿透地址")
+            if not _is_node_agent_online(node, relay_bus=relay_bus):
+                raise HTTPException(409, f"节点「{node.name}」的 Agent 当前离线，请先启动 Agent 后再配置公网地址")
+            caps = node.capabilities_json if isinstance(node.capabilities_json, dict) else {}
+            if not caps.get("supports_network_config"):
+                raise HTTPException(
+                    409,
+                    f"节点「{node.name}」当前版本暂不支持在线配置公网地址；请先点击「一键升级」更新 Agent 至 v{CURRENT_AGENT_VERSION}",
+                )
+
+        needs_longer_wait = bool(cmd_args.get("install_cpolar") or cmd_args.get("cpolar_enabled"))
+        _, res = self._execute_mcp(
+            actor=actor,
+            node_id=node_id,
+            account_id=None,
+            action_type="update_network_config",
+            tool_name="internal_update_network_config",
+            arguments=cmd_args,
+            requires_rate_limit=False,
+            sync_wait_sec=60.0 if needs_longer_wait else 30.0,
+            timeout_sec=60 if needs_longer_wait else 30,
+        )
+        if not res.ok:
+            status_code = 409 if res.status == "NODE_OFFLINE" else 502
+            raise HTTPException(status_code, res.error_message or "下发 Agent 公网直连配置失败")
+
+        payload = res.payload if isinstance(res.payload, dict) else {}
+        new_prof = payload.get("network_profile") if isinstance(payload.get("network_profile"), dict) else None
+        probe_ticket = ""
+        probe_urls: list[str] = []
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            node = db.get(ExecutorNode, node_id)
+            if node:
+                if "lan_zone" in cmd_args:
+                    node.lan_zone = cmd_args["lan_zone"]
+                elif payload.get("lan_zone") is not None:
+                    node.lan_zone = str(payload["lan_zone"]).strip() or None
+                if new_prof is not None:
+                    node.network_profile_json = new_prof
+                else:
+                    prof = dict(node.network_profile_json or {})
+                    if clean_urls is not None:
+                        prof["advertise_urls"] = clean_urls
+                    if "cpolar_api_url" in cmd_args:
+                        prof["cpolar_api_url"] = cmd_args["cpolar_api_url"] or None
+                    if isinstance(payload.get("cpolar"), dict):
+                        prof["cpolar"] = payload["cpolar"]
+                    node.network_profile_json = prof
+                caps = dict(node.capabilities_json or {})
+                prof_now = node.network_profile_json if isinstance(node.network_profile_json, dict) else {}
+                caps["advertise_urls"] = prof_now.get("advertise_urls") or []
+                caps["cpolar_api_url"] = prof_now.get("cpolar_api_url")
+                if isinstance(prof_now.get("cpolar"), dict):
+                    caps["cpolar"] = prof_now["cpolar"]
+                node.capabilities_json = caps
+                node.updated_at = now()
+
+                if verify_connectivity:
+                    for u in (clean_urls or []):
+                        if u not in probe_urls:
+                            probe_urls.append(u)
+                    cp_live = (prof_now.get("cpolar") or {}).get("public_url") if isinstance(prof_now.get("cpolar"), dict) else None
+                    if isinstance(cp_live, str) and cp_live.startswith("https://") and cp_live.rstrip("/") not in probe_urls:
+                        probe_urls.append(cp_live.rstrip("/"))
+                    for ep in (prof_now.get("endpoints") or []):
+                        if isinstance(ep, dict) and ep.get("kind") == "wan" and str(ep.get("url") or "").startswith("https://"):
+                            eu = str(ep["url"]).rstrip("/")
+                            if eu not in probe_urls:
+                                probe_urls.append(eu)
+                    if probe_urls:
+                        media_svc = getattr(self.app.state, "media_storage", None)
+                        if media_svc is not None:
+                            probe_ticket = media_svc._issue_probe_ticket(node, ttl_sec=30)
+
+            default_node_id = (self._settings(db).get("executor", {}).get("default_node_id") or "").strip()
+            active_poll = bool(relay_bus and relay_bus.is_long_polling(node_id))
+            node_out = _node_dict(node, default_node_id=default_node_id, active_poll=active_poll) if node else None
+            db.commit()
+
+        checks: list[dict[str, Any]] = []
+        if verify_connectivity and probe_urls and probe_ticket:
+            custom_probe_client = getattr(self.app.state, "network_probe_client", None)
+            for target_url in probe_urls:
+                checks.append(
+                    _probe_public_advertise_url(
+                        target_url,
+                        probe_ticket=probe_ticket,
+                        expected_node_id=node_id,
+                        timeout_sec=8.0,
+                        http_client=custom_probe_client,
+                    )
+                )
+
+        return {
+            "ok": True,
+            "node": node_out,
+            "advertise_urls": (node_out or {}).get("advertise_urls") or [],
+            "lan_zone": (node_out or {}).get("lan_zone"),
+            "cpolar_api_url": (node_out or {}).get("cpolar_api_url"),
+            "cpolar": (node_out or {}).get("cpolar"),
+            "cpolar_newly_installed": bool(payload.get("cpolar_newly_installed", False)),
+            "connectivity_checks": checks,
+            "all_reachable": all(bool(c.get("reachable")) for c in checks) if checks else True,
+        }
+
     def upgrade_node_agent(
         self,
         actor: User,
@@ -1748,8 +2168,9 @@ class VcatOperationsService:
         server_url: str,
         os_key: str | None = None,
         restart: bool = True,
+        install_cpolar: bool = True,
     ) -> dict[str, Any]:
-        """Trigger one-click remote self-upgrade (v2+) or generate in-place upgrade script (legacy)."""
+        """Trigger one-click remote self-upgrade (v2+) or generate in-place upgrade script (legacy), bundling cpolar install."""
         clean_server = (server_url or "").strip().rstrip("/")
         if clean_server:
             parsed_srv = urlparse(clean_server)
@@ -1786,14 +2207,22 @@ class VcatOperationsService:
                     "package_path": "/internal/agents/package",
                     "expected_sha256": expected_sha,
                     "restart": bool(restart),
+                    "install_cpolar": bool(install_cpolar),
                 },
                 requires_rate_limit=False,
-                sync_wait_sec=45.0,
-                timeout_sec=45,
+                sync_wait_sec=90.0 if install_cpolar else 45.0,
+                timeout_sec=90 if install_cpolar else 45,
             )
             if not res.ok:
                 raise HTTPException(502, res.error_message or "远程触发 Agent 自动升级失败")
             payload = res.payload if isinstance(res.payload, dict) else {}
+            cp_suffix = ""
+            if payload.get("cpolar_newly_installed"):
+                cp_suffix = "，并已自动补装 cpolar 内网穿透客户端"
+            elif payload.get("cpolar_installed"):
+                cp_suffix = "（本机 cpolar 客户端已就绪）"
+            elif payload.get("cpolar_install_error"):
+                cp_suffix = f"（cpolar 自动补装未完成：{payload['cpolar_install_error']}，可稍后在「公网地址」重试）"
             return {
                 "ok": True,
                 "mode": "remote_self_upgrade",
@@ -1803,7 +2232,11 @@ class VcatOperationsService:
                 "target_version": CURRENT_AGENT_VERSION,
                 "restarting": bool(payload.get("restarting", restart)),
                 "sha256": payload.get("sha256") or expected_sha,
-                "message": f"节点「{node_name}」已完成远程升级（目标版本 v{CURRENT_AGENT_VERSION}），守护进程将在数秒内自动重启并恢复在线",
+                "cpolar_installed": bool(payload.get("cpolar_installed", False)),
+                "cpolar_newly_installed": bool(payload.get("cpolar_newly_installed", False)),
+                "cpolar_binary_path": payload.get("cpolar_binary_path"),
+                "cpolar_install_error": payload.get("cpolar_install_error"),
+                "message": f"节点「{node_name}」已完成远程升级（目标版本 v{CURRENT_AGENT_VERSION}）{cp_suffix}，守护进程将在数秒内自动重启并恢复在线",
             }
 
         if not clean_server:
@@ -1816,11 +2249,12 @@ class VcatOperationsService:
             os_key=resolved_os,
             download_url=resolved_download_url,
             server_url=clean_server,
+            install_cpolar=bool(install_cpolar),
         )
         reason = (
-            "该节点为历史旧版 Agent，尚未内置远程自升级接口，请在对应电脑执行一次原地升级脚本（无需重新配对，保留原节点与令牌，升级完成后即可支持后续远程一键升级）"
+            "该节点为历史旧版 Agent，尚未内置远程自升级接口，请在对应电脑执行一次原地升级脚本（无需重新配对，保留原节点与令牌，同时自动补装 cpolar 内网穿透绿色客户端，升级完成后即可支持后续远程一键升级）"
             if agent_online
-            else "该节点当前离线，请在对应电脑执行一次原地升级脚本以更新并拉起守护进程（无需重新配对，保留原节点与令牌）"
+            else "该节点当前离线，请在对应电脑执行一次原地升级脚本以更新并拉起守护进程（无需重新配对，保留原节点与令牌，同时自动补装 cpolar 内网穿透客户端）"
         )
         return {
             "ok": True,
@@ -1831,6 +2265,8 @@ class VcatOperationsService:
             "target_version": CURRENT_AGENT_VERSION,
             "os_key": resolved_os,
             "os_label": SUPPORTED_AGENT_OS[resolved_os]["label"],
+            "install_cpolar": bool(install_cpolar),
+            "cpolar_version": CPOLAR_VERSION,
             "package_url": f"{clean_server}/api/ops/agent/package?os={resolved_os}",
             "script_filename": script_filename,
             "script_content": script_content,

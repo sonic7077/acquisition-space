@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import ipaddress
 import json
 import logging
@@ -34,6 +35,7 @@ import threading
 import time
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
+import zipfile
 
 import httpx
 
@@ -81,15 +83,31 @@ ALLOWED_AGENT_TOOLS = {
     "vcat_create_update_visible_single_task",
 }
 
-AGENT_VERSION = "2.0.0"
+AGENT_VERSION = "2.1.0"
 
 INTERNAL_MEDIA_TOOLS = {
     "internal_push_replica",
     "internal_pull_replica",
     "internal_probe_peers",
     "internal_update_storage_config",
+    "internal_update_network_config",
     "internal_self_upgrade",
 }
+
+_PROXY_FORWARD_HEADERS = (
+    "x-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "via",
+)
+_DEFAULT_INVALID_TICKET_RATE_LIMIT = 60
+_INVALID_TICKET_WINDOW_SEC = 60.0
+CPOLAR_VERSION = "3.3.12"
+_CPOLAR_TUNNEL_URL_RE = re.compile(r"Tunnel established at (https://[^\s]+)")
+_CPOLAR_SUBDOMAIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_CPOLAR_REGION_RE = re.compile(r"^[a-z0-9_]{1,32}$")
 
 _SAFE_RELATIVE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
 _CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming chunk
@@ -128,6 +146,168 @@ def validate_storage_dir_path(raw_path: str) -> Path:
     if re.fullmatch(r"[a-z]:", low) or low in ("c:\\windows", "c:\\program files", "c:\\program files (x86)"):
         raise ValueError(f"不允许使用系统根目录作为媒体保存路径: {norm_str}")
     return resolved
+
+
+def validate_public_advertise_url(raw_url: str) -> str:
+    """Validate and normalize a public HTTPS tunnel / advertise origin URL."""
+    text = (raw_url or "").strip()
+    if not text:
+        raise ValueError("公网地址不能为空")
+    if any(ch in text for ch in ("\r", "\n", "\x00", " ", "\t")):
+        raise ValueError(f"公网地址包含非法空白或控制字符: {text[:80]}")
+    parsed = urlparse(text)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"公网直连地址必须使用 https:// 协议: {text}")
+    if parsed.username or parsed.password:
+        raise ValueError("公网直连地址不允许包含用户名或密码")
+    if parsed.query or parsed.fragment:
+        raise ValueError("公网直连地址不允许包含查询参数或锚点")
+    if parsed.path not in ("", "/"):
+        raise ValueError("公网直连地址只需填写协议、域名和可选端口，不要包含路径")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("公网直连地址缺少有效主机名")
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost") or host.endswith(".local"):
+        raise ValueError(f"公网直连地址不允许使用本机回环或局域网域名: {host}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"公网直连地址端口无效: {text}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"公网直连地址端口超出合法范围: {port}")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if (
+            ip_obj.is_loopback
+            or ip_obj.is_private
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+            or ip_obj.is_reserved
+        ):
+            raise ValueError(f"公网直连地址不允许使用内网或回环 IP: {host}")
+        host_fmt = f"[{host}]" if ip_obj.version == 6 else host
+    else:
+        if "." not in host or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+", host):
+            raise ValueError(f"公网直连地址域名格式无效: {host}")
+        host_fmt = host
+    port_suffix = f":{port}" if (port is not None and port != 443) else ""
+    return f"https://{host_fmt}{port_suffix}"
+
+
+def validate_cpolar_api_url(raw_url: str) -> str:
+    """Validate optional local cpolar status API URL (strictly loopback-only to prevent SSRF)."""
+    text = (raw_url or "").strip()
+    if not text:
+        return ""
+    if any(ch in text for ch in ("\r", "\n", "\x00", " ", "\t")):
+        raise ValueError("cpolar 本机接口地址包含非法字符")
+    parsed = urlparse(text)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError("cpolar 本机接口地址必须以 http:// 或 https:// 开头")
+    host = (parsed.hostname or "").strip().lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("cpolar 状态接口仅允许指向本机回环地址 (127.0.0.1 / localhost)")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("cpolar 状态接口端口无效") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("cpolar 状态接口端口超出合法范围")
+    return text.rstrip("/")
+
+
+def default_cpolar_download_url() -> str:
+    override = (os.environ.get("VCAT_CPOLAR_DOWNLOAD_URL") or "").strip()
+    if override:
+        return override
+    sys_name = platform.system().lower()
+    arch = platform.machine().lower()
+    if sys_name == "darwin":
+        target = "darwin-arm64" if arch in ("arm64", "aarch64") else "darwin-amd64"
+    elif sys_name.startswith("win"):
+        target = "windows-amd64"
+    else:
+        target = "linux-arm64" if arch in ("arm64", "aarch64") else "linux-amd64"
+    return f"https://www.cpolar.com/static/downloads/releases/{CPOLAR_VERSION}/cpolar-stable-{target}.zip"
+
+
+def resolve_cpolar_binary(state_dir: Path, custom_bin: str = "") -> Path | None:
+    if custom_bin:
+        p = Path(custom_bin).expanduser()
+        if p.is_file():
+            return p.resolve()
+    exe_name = "cpolar.exe" if platform.system().lower().startswith("win") else "cpolar"
+    local_bin = (Path(state_dir).expanduser() / "bin" / exe_name).resolve()
+    if local_bin.is_file():
+        return local_bin
+    found = shutil.which(exe_name) or shutil.which("cpolar")
+    if found:
+        return Path(found).resolve()
+    return None
+
+
+def detect_cpolar_version(bin_path: Path) -> str | None:
+    try:
+        out = subprocess.run([str(bin_path), "version"], capture_output=True, text=True, timeout=3.0, check=False)
+        txt = ((out.stdout or "") + " " + (out.stderr or "")).strip()
+        m = re.search(r"(\d+\.\d+(?:\.\d+)*)", txt)
+        return m.group(1) if m else (txt[:40] or None)
+    except Exception:
+        return None
+
+
+def ensure_cpolar_binary(
+    state_dir: Path,
+    *,
+    download_url: str = "",
+    custom_bin: str = "",
+    http_client: httpx.Client | None = None,
+) -> tuple[Path, bool]:
+    """Ensure the standalone cpolar binary is installed under <state_dir>/bin (no Homebrew/sudo)."""
+    existing = resolve_cpolar_binary(state_dir, custom_bin=custom_bin)
+    if existing is not None:
+        return existing, False
+
+    url = (download_url or "").strip() or default_cpolar_download_url()
+    bin_dir = (Path(state_dir).expanduser().resolve() / "bin")
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    is_win = platform.system().lower().startswith("win")
+    exe_name = "cpolar.exe" if is_win else "cpolar"
+    target_bin = bin_dir / exe_name
+
+    if http_client is not None:
+        resp = http_client.get(url)
+        resp.raise_for_status()
+        zip_bytes = resp.content
+    else:
+        with httpx.Client(timeout=90.0, follow_redirects=True, trust_env=False) as client:
+            resp = client.get(url)
+            resp.raise_for_status()
+            zip_bytes = resp.content
+
+    if len(zip_bytes) < 1024:
+        raise RuntimeError("下载的 cpolar 安装包内容过短，已中止安装")
+
+    extracted: bytes | None = None
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        for info in zf.infolist():
+            base = Path(info.filename).name.lower()
+            if base in ("cpolar", "cpolar.exe") and not info.is_dir():
+                extracted = zf.read(info)
+                break
+    if not extracted:
+        raise RuntimeError("cpolar 压缩包中未找到可执行文件")
+
+    tmp_path = bin_dir / f".{exe_name}.{secrets.token_hex(4)}.tmp"
+    tmp_path.write_bytes(extracted)
+    if not is_win:
+        os.chmod(tmp_path, 0o755)
+    os.replace(tmp_path, target_bin)
+    return target_bin, True
 
 
 def _b64e(data: bytes) -> str:
@@ -612,9 +792,17 @@ class VcatAgentRunner:
         upload_tls_cert: str | None = None,
         upload_tls_key: str | None = None,
         upload_advertise_urls: str | None = None,
+        cpolar_api_url: str | None = None,
+        cpolar_enabled: bool | None = None,
+        cpolar_authtoken: str | None = None,
+        cpolar_subdomain: str | None = None,
+        cpolar_region: str | None = None,
+        cpolar_bin: str | None = None,
         upload_key: str = "",
         max_concurrent_uploads: int | None = None,
         peer_ca_bundle: str | None = None,
+        invalid_ticket_rate_limit: int | None = None,
+        invalid_ticket_window_sec: float = _INVALID_TICKET_WINDOW_SEC,
     ) -> None:
         self.server_url = server_url.rstrip("/")
         self.mcp_url = mcp_url
@@ -669,6 +857,32 @@ class VcatAgentRunner:
         self.upload_advertise_urls_raw = (
             upload_advertise_urls if upload_advertise_urls is not None else os.environ.get("VCAT_UPLOAD_ADVERTISE_URLS", "")
         ).strip()
+        self.cpolar_api_url = (
+            cpolar_api_url if cpolar_api_url is not None else os.environ.get("VCAT_CPOLAR_API_URL", "")
+        ).strip()
+        raw_cp_enabled = os.environ.get("VCAT_CPOLAR_ENABLED", "0").strip().lower()
+        self.cpolar_enabled = (raw_cp_enabled in ("1", "true", "yes", "on")) if cpolar_enabled is None else bool(cpolar_enabled)
+        self.cpolar_authtoken = (
+            cpolar_authtoken if cpolar_authtoken is not None else os.environ.get("VCAT_CPOLAR_AUTHTOKEN", "")
+        ).strip()
+        self.cpolar_subdomain = (
+            cpolar_subdomain if cpolar_subdomain is not None else os.environ.get("VCAT_CPOLAR_SUBDOMAIN", "")
+        ).strip()
+        self.cpolar_region = (
+            cpolar_region if cpolar_region is not None else os.environ.get("VCAT_CPOLAR_REGION", "")
+        ).strip()
+        self.cpolar_bin = (
+            cpolar_bin if cpolar_bin is not None else os.environ.get("VCAT_CPOLAR_BIN", "")
+        ).strip()
+        self._cpolar_lock = threading.Lock()
+        self._cpolar_stop_ev = threading.Event()
+        self._cpolar_ready_ev = threading.Event()
+        self._cpolar_proc: subprocess.Popen[str] | None = None
+        self._cpolar_thread: threading.Thread | None = None
+        self._cpolar_live_url: str | None = None
+        self._cpolar_last_error: str | None = None
+        self._cpolar_version_cache: tuple[str, str | None] | None = None
+        self._cpolar_download_client: httpx.Client | None = None
         self.storage_pool_id = (storage_pool_id or os.environ.get("VCAT_STORAGE_POOL_ID") or "").strip()
         self.storage_pool_type = "shared" if self.storage_pool_id else "local"
         raw_zone = lan_zone if lan_zone is not None else os.environ.get("VCAT_LAN_ZONE", "")
@@ -680,6 +894,17 @@ class VcatAgentRunner:
         self.peer_ca_bundle = (
             peer_ca_bundle if peer_ca_bundle is not None else (os.environ.get("VCAT_UPLOAD_CA_BUNDLE") or os.environ.get("VCAT_CA_BUNDLE") or "")
         ).strip()
+        self.invalid_ticket_rate_limit = max(
+            1,
+            int(
+                invalid_ticket_rate_limit
+                if invalid_ticket_rate_limit is not None
+                else os.environ.get("VCAT_INVALID_TICKET_RATE_LIMIT", str(_DEFAULT_INVALID_TICKET_RATE_LIMIT))
+            ),
+        )
+        self.invalid_ticket_window_sec = max(1.0, float(invalid_ticket_window_sec))
+        self._invalid_ticket_lock = threading.Lock()
+        self._invalid_ticket_hits: dict[str, list[float]] = {}
 
         self._active_uploads = 0
         self._upload_lock = threading.Lock()
@@ -758,6 +983,300 @@ class VcatAgentRunner:
         except OSError:
             return 0
 
+    def _is_invalid_ticket_rate_limited(self, client_key: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - self.invalid_ticket_window_sec
+        with self._invalid_ticket_lock:
+            hits = self._invalid_ticket_hits.get(client_key)
+            if not hits:
+                return False
+            fresh = [ts for ts in hits if ts >= cutoff]
+            if fresh:
+                self._invalid_ticket_hits[client_key] = fresh
+            else:
+                self._invalid_ticket_hits.pop(client_key, None)
+            return len(fresh) >= self.invalid_ticket_rate_limit
+
+    def _record_invalid_ticket(self, client_key: str) -> bool:
+        """Record a failed ticket attempt and return True when the rate limit is exceeded."""
+        now = time.monotonic()
+        cutoff = now - self.invalid_ticket_window_sec
+        with self._invalid_ticket_lock:
+            # Bound memory footprint against spoofed X-Forwarded-For scanners
+            if len(self._invalid_ticket_hits) > 1024:
+                stale_keys = [
+                    k for k, vals in self._invalid_ticket_hits.items() if not vals or vals[-1] < cutoff
+                ]
+                for k in stale_keys:
+                    self._invalid_ticket_hits.pop(k, None)
+                if len(self._invalid_ticket_hits) > 1024:
+                    oldest_key = min(self._invalid_ticket_hits, key=lambda k: self._invalid_ticket_hits[k][-1])
+                    self._invalid_ticket_hits.pop(oldest_key, None)
+            hits = [ts for ts in self._invalid_ticket_hits.get(client_key, []) if ts >= cutoff]
+            hits.append(now)
+            self._invalid_ticket_hits[client_key] = hits
+            return len(hits) > self.invalid_ticket_rate_limit
+
+    def _discover_cpolar_https_urls(self, target_port: int) -> list[str]:
+        api_url = (self.cpolar_api_url or "").strip()
+        if not api_url:
+            return []
+        try:
+            clean_api = validate_cpolar_api_url(api_url)
+        except ValueError:
+            return []
+        try:
+            with httpx.Client(timeout=0.8, follow_redirects=False, trust_env=False) as client:
+                resp = client.get(clean_api)
+            if resp.status_code != 200:
+                return []
+            payload = resp.json()
+        except Exception:
+            return []
+
+        raw_tunnels: list[Any] = []
+        if isinstance(payload, list):
+            raw_tunnels = payload
+        elif isinstance(payload, dict):
+            for key in ("tunnels", "items"):
+                if isinstance(payload.get(key), list):
+                    raw_tunnels = payload[key]
+                    break
+            if not raw_tunnels and isinstance(payload.get("data"), dict):
+                data_obj = payload["data"]
+                for key in ("tunnels", "items"):
+                    if isinstance(data_obj.get(key), list):
+                        raw_tunnels = data_obj[key]
+                        break
+            elif not raw_tunnels and isinstance(payload.get("data"), list):
+                raw_tunnels = payload["data"]
+
+        discovered: list[str] = []
+        port_token = str(target_port)
+        for item in raw_tunnels:
+            if not isinstance(item, dict):
+                continue
+            pub_raw = str(item.get("public_url") or item.get("publicUrl") or item.get("url") or "").strip()
+            if not pub_raw.lower().startswith("https://"):
+                continue
+            cfg = item.get("config") if isinstance(item.get("config"), dict) else {}
+            local_addr = str(cfg.get("addr") or item.get("addr") or item.get("local_addr") or item.get("localAddr") or "").strip()
+            if local_addr and target_port > 0:
+                # Match "...:18900" or exact "18900"
+                addr_port = local_addr.rsplit(":", 1)[-1].rstrip("/")
+                if addr_port.isdigit() and addr_port != port_token:
+                    continue
+            try:
+                norm_url = validate_public_advertise_url(pub_raw)
+            except ValueError:
+                continue
+            if norm_url not in discovered:
+                discovered.append(norm_url)
+        return discovered
+
+    def _configured_advertise_urls(self) -> list[str]:
+        if not self.upload_advertise_urls_raw:
+            return []
+        out: list[str] = []
+        for raw_item in self.upload_advertise_urls_raw.split(","):
+            item = raw_item.strip()
+            if item and item not in out:
+                out.append(item)
+        return out
+
+    def _resolve_cpolar_bin(self) -> Path | None:
+        return resolve_cpolar_binary(self.state_dir, custom_bin=self.cpolar_bin)
+
+    def _resolve_cpolar_config_path(self) -> Path | None:
+        local_cfg = self.state_dir / "cpolar.yml"
+        if self.cpolar_authtoken:
+            return local_cfg
+        if local_cfg.is_file():
+            return local_cfg
+        if os.environ.get("VCAT_CPOLAR_ISOLATED_CONFIG", "").strip() != "1":
+            home_cfg = Path.home() / ".cpolar" / "cpolar.yml"
+            if home_cfg.is_file():
+                return home_cfg
+        return None
+
+    def _is_cpolar_running(self) -> bool:
+        with self._cpolar_lock:
+            proc = self._cpolar_proc
+            return bool(proc is not None and proc.poll() is None)
+
+    def get_cpolar_status(self) -> dict[str, Any]:
+        bin_path = self._resolve_cpolar_bin()
+        version: str | None = None
+        if bin_path is not None:
+            key = str(bin_path)
+            if self._cpolar_version_cache and self._cpolar_version_cache[0] == key:
+                version = self._cpolar_version_cache[1]
+            else:
+                version = detect_cpolar_version(bin_path)
+                self._cpolar_version_cache = (key, version)
+        return {
+            "installed": bin_path is not None,
+            "binary_path": str(bin_path) if bin_path else None,
+            "version": version,
+            "enabled": bool(self.cpolar_enabled),
+            "running": self._is_cpolar_running(),
+            "token_configured": self._resolve_cpolar_config_path() is not None,
+            "subdomain": self.cpolar_subdomain or None,
+            "region": self.cpolar_region or None,
+            "public_url": self._cpolar_live_url,
+            "last_error": self._cpolar_last_error,
+        }
+
+    def install_cpolar_binary(self, *, download_url: str = "") -> tuple[Path, bool]:
+        bin_path, newly = ensure_cpolar_binary(
+            self.state_dir,
+            download_url=download_url,
+            custom_bin=self.cpolar_bin,
+            http_client=self._cpolar_download_client,
+        )
+        self._cpolar_version_cache = None
+        return bin_path, newly
+
+    def _prepare_cpolar_config_file(self) -> Path:
+        if self.cpolar_authtoken:
+            cfg_path = self.state_dir / "cpolar.yml"
+            cfg_path.write_text(f"authtoken: {self.cpolar_authtoken}\n", encoding="utf-8")
+            try:
+                os.chmod(cfg_path, 0o600)
+            except OSError:
+                pass
+            return cfg_path
+        existing = self._resolve_cpolar_config_path()
+        if existing is not None:
+            return existing
+        raise ValueError("尚未配置 cpolar Authtoken，请先填写 cpolar Authtoken 后再启动隧道")
+
+    def stop_cpolar_tunnel(self) -> None:
+        self._cpolar_stop_ev.set()
+        with self._cpolar_lock:
+            proc = self._cpolar_proc
+            thread = self._cpolar_thread
+            self._cpolar_proc = None
+            self._cpolar_thread = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
+        self._cpolar_live_url = None
+        self._cpolar_ready_ev.clear()
+
+    def start_cpolar_tunnel(self, *, wait_sec: float = 0.0, download_url: str = "") -> dict[str, Any]:
+        self.stop_cpolar_tunnel()
+        bin_path, _ = self.install_cpolar_binary(download_url=download_url)
+        cfg_path = self._prepare_cpolar_config_file()
+        target_port = self._actual_upload_port or self.upload_port or 18900
+
+        cmd = [
+            str(bin_path),
+            "http",
+            "-config",
+            str(cfg_path),
+            "-inspect-addr=false",
+            "-log=stdout",
+            "-log-level=info",
+        ]
+        if self.cpolar_region:
+            cmd.extend(["-region", self.cpolar_region])
+        if self.cpolar_subdomain:
+            cmd.extend(["-subdomain", self.cpolar_subdomain])
+        cmd.append(f"127.0.0.1:{target_port}")
+
+        self._cpolar_stop_ev.clear()
+        self._cpolar_ready_ev.clear()
+        self._cpolar_live_url = None
+        self._cpolar_last_error = None
+
+        def _supervise() -> None:
+            backoff = 2.0
+            while not self._cpolar_stop_ev.is_set():
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                    )
+                except Exception as exc:
+                    self._cpolar_last_error = f"启动 cpolar 失败: {exc}"
+                    self._cpolar_ready_ev.set()
+                    return
+
+                with self._cpolar_lock:
+                    self._cpolar_proc = proc
+
+                if proc.stdout is not None:
+                    for raw_line in proc.stdout:
+                        if self._cpolar_stop_ev.is_set():
+                            break
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        m = _CPOLAR_TUNNEL_URL_RE.search(line)
+                        if m:
+                            cand_url = m.group(1).strip()
+                            try:
+                                clean_url = validate_public_advertise_url(cand_url)
+                            except ValueError:
+                                continue
+                            changed = clean_url != self._cpolar_live_url
+                            self._cpolar_live_url = clean_url
+                            self._cpolar_last_error = None
+                            backoff = 2.0
+                            self._cpolar_ready_ev.set()
+                            if changed and self.node_secret:
+                                def _sync_hb() -> None:
+                                    try:
+                                        self.heartbeat_once()
+                                    except Exception:
+                                        pass
+                                threading.Thread(target=_sync_hb, daemon=True, name="cpolar-hb-sync").start()
+                        elif "invalid authtoken" in line.lower() or "authentication failed" in line.lower():
+                            self._cpolar_last_error = "cpolar Authtoken 认证失败，请核对后台「验证」页面的 Token"
+                            self._cpolar_ready_ev.set()
+                        elif line.startswith("ERRO[") and not self._cpolar_live_url:
+                            safe_msg = line
+                            if self.cpolar_authtoken:
+                                safe_msg = safe_msg.replace(self.cpolar_authtoken, "<REDACTED>")
+                            self._cpolar_last_error = safe_msg[:180]
+
+                rc = proc.wait()
+                with self._cpolar_lock:
+                    if self._cpolar_proc is proc:
+                        self._cpolar_proc = None
+                if self._cpolar_stop_ev.is_set():
+                    break
+                if not self._cpolar_last_error:
+                    self._cpolar_last_error = f"cpolar 隧道进程退出 (code={rc})，正在自动重连"
+                self._cpolar_live_url = None
+                self._cpolar_ready_ev.set()
+                if self._cpolar_stop_ev.wait(backoff):
+                    break
+                backoff = min(15.0, backoff * 2.0)
+
+        t = threading.Thread(target=_supervise, daemon=True, name="agent-cpolar-tunnel")
+        with self._cpolar_lock:
+            self._cpolar_thread = t
+        t.start()
+
+        if wait_sec > 0:
+            self._cpolar_ready_ev.wait(timeout=wait_sec)
+        return self.get_cpolar_status()
+
     def collect_network_profile(self) -> dict[str, Any]:
         endpoints: list[dict[str, Any]] = []
         seen_urls: set[str] = set()
@@ -781,9 +1300,15 @@ class VcatAgentRunner:
             elif port > 0:
                 _add_ep({"url": f"http://127.0.0.1:{port}", "kind": "loopback", "scheme": "http"})
 
+            if self._cpolar_live_url:
+                _add_ep({"url": self._cpolar_live_url, "kind": "wan", "scheme": "https", "source": "cpolar_managed"})
+
             if self.upload_advertise_urls_raw:
                 for raw_item in self.upload_advertise_urls_raw.split(","):
                     _add_ep(_parse_advertise_endpoint(raw_item))
+
+            for cp_url in self._discover_cpolar_https_urls(port):
+                _add_ep({"url": cp_url, "kind": "wan", "scheme": "https", "source": "cpolar_api"})
 
             if self.upload_bind not in ("127.0.0.1", "localhost", "::1") and port > 0:
                 for lan_ip in _detect_lan_ips(self.server_url):
@@ -800,11 +1325,16 @@ class VcatAgentRunner:
                         ep_data["cidr"] = net
                     _add_ep(ep_data)
 
+        has_https_ep = any(ep.get("scheme") == "https" for ep in endpoints)
+        cpolar_status = self.get_cpolar_status()
         return {
             "upload_enabled": self.upload_enabled,
             "upload_port": self._actual_upload_port or self.upload_port,
-            "supports_tls": self.tls_enabled,
+            "supports_tls": bool(self.tls_enabled or has_https_ep),
             "endpoints": endpoints,
+            "advertise_urls": self._configured_advertise_urls(),
+            "cpolar_api_url": self.cpolar_api_url or None,
+            "cpolar": cpolar_status,
             "disk_free_bytes": self._disk_free_bytes(),
             "active_uploads": self._active_uploads,
             "max_concurrent_uploads": self.max_concurrent_uploads,
@@ -1104,6 +1634,11 @@ class VcatAgentRunner:
             "agent_version": AGENT_VERSION,
             "supports_self_upgrade": True,
             "supports_storage_config": True,
+            "supports_network_config": True,
+            "supports_cpolar_managed": True,
+            "advertise_urls": net_profile.get("advertise_urls") or [],
+            "cpolar_api_url": self.cpolar_api_url or None,
+            "cpolar": net_profile.get("cpolar"),
             "channel": "long_poll" if self.poll_wait > 0 else "short_poll",
             "os_platform": platform.system().lower(),
             "pid": os.getpid(),
@@ -1560,6 +2095,110 @@ class VcatAgentRunner:
             "error_message": None,
         }
 
+    def _handle_internal_update_network_config(self, args: dict[str, Any]) -> dict[str, Any]:
+        env_updates: dict[str, str] = {}
+
+        if "advertise_urls" in args and args.get("advertise_urls") is not None:
+            raw_urls = args.get("advertise_urls")
+            if isinstance(raw_urls, str):
+                candidates = [x.strip() for x in re.split(r"[\n,]+", raw_urls) if x.strip()]
+            elif isinstance(raw_urls, list):
+                candidates = [str(x).strip() for x in raw_urls if str(x).strip()]
+            else:
+                raise ValueError("advertise_urls 参数格式无效")
+            normalized: list[str] = []
+            for item in candidates:
+                clean = validate_public_advertise_url(item)
+                if clean not in normalized:
+                    normalized.append(clean)
+            if len(normalized) > 5:
+                raise ValueError("最多允许配置 5 个公网直连地址")
+            self.upload_advertise_urls_raw = ",".join(normalized)
+            env_updates["VCAT_UPLOAD_ADVERTISE_URLS"] = self.upload_advertise_urls_raw
+
+        if "lan_zone" in args:
+            raw_zone = args.get("lan_zone")
+            if raw_zone is None or str(raw_zone).strip() == "":
+                self.lan_zone = None
+                env_updates["VCAT_LAN_ZONE"] = ""
+            else:
+                clean_zone = str(raw_zone).strip()
+                if len(clean_zone) > 64 or any(ch in clean_zone for ch in ("\r", "\n", "\x00")):
+                    raise ValueError("lan_zone 长度不能超过 64 且不能包含控制字符")
+                self.lan_zone = clean_zone
+                env_updates["VCAT_LAN_ZONE"] = clean_zone
+
+        if "cpolar_api_url" in args:
+            raw_cp = args.get("cpolar_api_url")
+            clean_cp = validate_cpolar_api_url("" if raw_cp is None else str(raw_cp))
+            self.cpolar_api_url = clean_cp
+            env_updates["VCAT_CPOLAR_API_URL"] = clean_cp
+
+        cpolar_cfg_changed = False
+        if "cpolar_authtoken" in args and args.get("cpolar_authtoken") is not None:
+            raw_tok = str(args.get("cpolar_authtoken") or "").strip()
+            if raw_tok:
+                if len(raw_tok) > 256 or any(ch in raw_tok for ch in ("\r", "\n", "\x00", " ", "\t")):
+                    raise ValueError("cpolar Authtoken 格式无效")
+                self.cpolar_authtoken = raw_tok
+                env_updates["VCAT_CPOLAR_AUTHTOKEN"] = raw_tok
+                cpolar_cfg_changed = True
+
+        if "cpolar_subdomain" in args:
+            raw_sub = "" if args.get("cpolar_subdomain") is None else str(args.get("cpolar_subdomain")).strip()
+            if raw_sub and not _CPOLAR_SUBDOMAIN_RE.fullmatch(raw_sub):
+                raise ValueError("cpolar 固定子域名仅允许字母、数字与连字符")
+            if raw_sub != self.cpolar_subdomain:
+                self.cpolar_subdomain = raw_sub
+                cpolar_cfg_changed = True
+            env_updates["VCAT_CPOLAR_SUBDOMAIN"] = raw_sub
+
+        if "cpolar_region" in args:
+            raw_reg = "" if args.get("cpolar_region") is None else str(args.get("cpolar_region")).strip().lower()
+            if raw_reg and not _CPOLAR_REGION_RE.fullmatch(raw_reg):
+                raise ValueError("cpolar 区域标识格式无效（例如 cn_top / cn_vip）")
+            if raw_reg != self.cpolar_region:
+                self.cpolar_region = raw_reg
+                cpolar_cfg_changed = True
+            env_updates["VCAT_CPOLAR_REGION"] = raw_reg
+
+        if "cpolar_enabled" in args and args.get("cpolar_enabled") is not None:
+            want_enabled = bool(args.get("cpolar_enabled"))
+            if want_enabled != self.cpolar_enabled:
+                self.cpolar_enabled = want_enabled
+                cpolar_cfg_changed = True
+            env_updates["VCAT_CPOLAR_ENABLED"] = "1" if want_enabled else "0"
+
+        if env_updates:
+            self._persist_env_updates(env_updates, only_if_missing=False)
+
+        cpolar_newly_installed = False
+        cpolar_dl_url = str(args.get("cpolar_download_url") or "").strip()
+        if bool(args.get("install_cpolar", False)) or self.cpolar_enabled:
+            _, cpolar_newly_installed = self.install_cpolar_binary(download_url=cpolar_dl_url)
+
+        if self.cpolar_enabled:
+            if cpolar_cfg_changed or not self._is_cpolar_running():
+                wait_sec = max(0.5, min(20.0, float(args.get("cpolar_wait_sec", 10.0))))
+                self.start_cpolar_tunnel(wait_sec=wait_sec, download_url=cpolar_dl_url)
+        elif "cpolar_enabled" in args and args.get("cpolar_enabled") is False:
+            self.stop_cpolar_tunnel()
+
+        net_profile = self.collect_network_profile()
+        return {
+            "ok": True,
+            "status": "SUCCEEDED",
+            "payload": {
+                "advertise_urls": net_profile.get("advertise_urls") or [],
+                "lan_zone": self.lan_zone,
+                "cpolar_api_url": self.cpolar_api_url or None,
+                "cpolar": net_profile.get("cpolar"),
+                "cpolar_newly_installed": cpolar_newly_installed,
+                "network_profile": net_profile,
+            },
+            "error_message": None,
+        }
+
     def _handle_internal_self_upgrade(self, args: dict[str, Any]) -> dict[str, Any]:
         target_version = str(args.get("target_version") or "").strip()
         package_path = str(args.get("package_path") or "/internal/agents/package").strip()
@@ -1611,9 +2250,26 @@ class VcatAgentRunner:
             only_if_missing=True,
         )
 
+        # Optionally install standalone cpolar binary during Agent upgrade (best-effort, non-fatal if offline)
+        install_cpolar = bool(args.get("install_cpolar", True))
+        cpolar_dl_url = str(args.get("cpolar_download_url") or "").strip()
+        cpolar_newly_installed = False
+        cpolar_bin_path: str | None = None
+        cpolar_install_error: str | None = None
+        if install_cpolar:
+            try:
+                cp_bin, cpolar_newly_installed = self.install_cpolar_binary(download_url=cpolar_dl_url)
+                cpolar_bin_path = str(cp_bin)
+            except Exception as exc:
+                cpolar_install_error = str(exc)[:200]
+        else:
+            existing_cp = self._resolve_cpolar_bin()
+            cpolar_bin_path = str(existing_cp) if existing_cp else None
+
         if should_restart:
             def _delayed_restart() -> None:
                 time.sleep(1.2)
+                self.stop_cpolar_tunnel()
                 os._exit(0)
 
             threading.Thread(target=_delayed_restart, daemon=True, name="agent-self-restart").start()
@@ -1627,6 +2283,10 @@ class VcatAgentRunner:
                 "sha256": actual_sha,
                 "target_path": str(target_file),
                 "restarting": should_restart,
+                "cpolar_installed": bool(cpolar_bin_path),
+                "cpolar_newly_installed": cpolar_newly_installed,
+                "cpolar_binary_path": cpolar_bin_path,
+                "cpolar_install_error": cpolar_install_error,
             },
             "error_message": None,
         }
@@ -1682,6 +2342,8 @@ class VcatAgentRunner:
                     res = self._handle_internal_pull_replica(cargs)
                 elif tool_name == "internal_update_storage_config":
                     res = self._handle_internal_update_storage_config(cargs)
+                elif tool_name == "internal_update_network_config":
+                    res = self._handle_internal_update_network_config(cargs)
                 elif tool_name == "internal_self_upgrade":
                     res = self._handle_internal_self_upgrade(cargs)
                 else:
@@ -1690,7 +2352,7 @@ class VcatAgentRunner:
                 res = {"ok": False, "status": "FAILED", "payload": None, "error_message": str(exc)}
             self._save_receipt(action_id, res)
             self._post_server(f"/internal/agents/commands/{action_id}/result", res).raise_for_status()
-            if tool_name == "internal_update_storage_config" and res.get("ok"):
+            if tool_name in ("internal_update_storage_config", "internal_update_network_config") and res.get("ok"):
                 try:
                     self.heartbeat_once()
                 except Exception:
@@ -1836,17 +2498,71 @@ def _start_agent_media_servers(runner: VcatAgentRunner) -> list[ThreadingHTTPSer
             self.send_header("Access-Control-Allow-Private-Network", "true")
             self.send_header("Cache-Control", "no-store")
 
-        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        def _send_json(self, status: int, payload: dict[str, Any], *, extra_headers: dict[str, str] | None = None) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self._send_cors_headers()
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
             if status >= 400:
                 self.close_connection = True
                 self.send_header("Connection", "close")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _client_rate_key(self) -> str:
+            xff = (self.headers.get("X-Forwarded-For") or "").strip()
+            if xff:
+                first_hop = xff.split(",", 1)[0].strip()
+                if first_hop:
+                    return first_hop
+            for hdr in ("CF-Connecting-IP", "True-Client-IP", "X-Real-IP"):
+                val = (self.headers.get(hdr) or "").strip()
+                if val:
+                    return val
+            return str(self.client_address[0] if self.client_address else "unknown")
+
+        def _has_proxy_headers(self) -> str | None:
+            for hdr in _PROXY_FORWARD_HEADERS:
+                val = (self.headers.get(hdr) or "").strip()
+                if val:
+                    return hdr
+            return None
+
+        def _verify_ticket_or_reject(
+            self,
+            ticket: str,
+            *,
+            expected_purpose: str | tuple[str, ...],
+        ) -> dict[str, Any] | None:
+            rate_key = self._client_rate_key()
+            if not ticket and runner._is_invalid_ticket_rate_limited(rate_key):
+                self._send_json(
+                    429,
+                    {"detail": "无效票据请求过于频繁，请稍后再试"},
+                    extra_headers={"Retry-After": str(int(runner.invalid_ticket_window_sec))},
+                )
+                return None
+            try:
+                return verify_media_ticket(
+                    runner.upload_key,
+                    ticket,
+                    expected_purpose=expected_purpose,
+                    expected_node_id=runner.node_id or None,
+                )
+            except ValueError as exc:
+                if runner._record_invalid_ticket(rate_key):
+                    self._send_json(
+                        429,
+                        {"detail": "无效票据请求过于频繁，请稍后再试"},
+                        extra_headers={"Retry-After": str(int(runner.invalid_ticket_window_sec))},
+                    )
+                else:
+                    self._send_json(403, {"detail": str(exc)})
+                return None
 
         def _check_origin_or_403(self) -> bool:
             origin = (self.headers.get("Origin") or "").strip().rstrip("/")
@@ -1893,15 +2609,7 @@ def _start_agent_media_servers(runner: VcatAgentRunner) -> list[ThreadingHTTPSer
 
             if path == "/agent-media/ping":
                 ticket = (self.headers.get("X-Probe-Ticket") or "").strip() or self._query_param(parsed, "ticket")
-                try:
-                    verify_media_ticket(
-                        runner.upload_key,
-                        ticket,
-                        expected_purpose="probe",
-                        expected_node_id=runner.node_id or None,
-                    )
-                except ValueError as exc:
-                    self._send_json(403, {"detail": str(exc)})
+                if self._verify_ticket_or_reject(ticket, expected_purpose="probe") is None:
                     return
                 self._send_json(
                     200,
@@ -1919,15 +2627,8 @@ def _start_agent_media_servers(runner: VcatAgentRunner) -> list[ThreadingHTTPSer
             if path.startswith("/agent-media/assets/"):
                 asset_id = path[len("/agent-media/assets/") :].strip("/")
                 ticket = (self.headers.get("X-Read-Ticket") or "").strip() or self._query_param(parsed, "ticket")
-                try:
-                    claims = verify_media_ticket(
-                        runner.upload_key,
-                        ticket,
-                        expected_purpose="read",
-                        expected_node_id=runner.node_id or None,
-                    )
-                except ValueError as exc:
-                    self._send_json(403, {"detail": str(exc)})
+                claims = self._verify_ticket_or_reject(ticket, expected_purpose="read")
+                if claims is None:
                     return
                 if str(claims.get("asset_id") or "") != asset_id:
                     self._send_json(403, {"detail": "读取票据与请求的资产不匹配"})
@@ -2008,15 +2709,8 @@ def _start_agent_media_servers(runner: VcatAgentRunner) -> list[ThreadingHTTPSer
         def _handle_upload_or_replicate(self, parsed, *, allow_replicate: bool) -> None:
             ticket = (self.headers.get("X-Upload-Ticket") or "").strip() or self._query_param(parsed, "ticket")
             purposes: tuple[str, ...] = ("replicate", "upload") if allow_replicate else ("upload",)
-            try:
-                claims = verify_media_ticket(
-                    runner.upload_key,
-                    ticket,
-                    expected_purpose=purposes,
-                    expected_node_id=runner.node_id or None,
-                )
-            except ValueError as exc:
-                self._send_json(403, {"detail": str(exc)})
+            claims = self._verify_ticket_or_reject(ticket, expected_purpose=purposes)
+            if claims is None:
                 return
 
             asset_id = str(claims.get("asset_id") or "").strip()
@@ -2187,16 +2881,12 @@ def _start_agent_media_servers(runner: VcatAgentRunner) -> list[ThreadingHTTPSer
             if self.client_address[0] not in ("127.0.0.1", "::1"):
                 self._send_json(403, {"detail": "lan-forward-ping 仅允许本机回环调用"})
                 return
+            proxy_hdr = self._has_proxy_headers()
+            if proxy_hdr:
+                self._send_json(403, {"detail": f"lan-forward-ping 禁止通过代理或内网穿透调用 ({proxy_hdr})"})
+                return
             fwd_ticket = (self.headers.get("X-Forward-Ticket") or "").strip()
-            try:
-                verify_media_ticket(
-                    runner.upload_key,
-                    fwd_ticket,
-                    expected_purpose="probe",
-                    expected_node_id=runner.node_id or None,
-                )
-            except ValueError as exc:
-                self._send_json(403, {"detail": str(exc)})
+            if self._verify_ticket_or_reject(fwd_ticket, expected_purpose="probe") is None:
                 return
             target_url = (self.headers.get("X-Target-Url") or "").strip()
             target_ticket = (self.headers.get("X-Target-Probe-Ticket") or "").strip()
@@ -2222,16 +2912,12 @@ def _start_agent_media_servers(runner: VcatAgentRunner) -> list[ThreadingHTTPSer
             if self.client_address[0] not in ("127.0.0.1", "::1"):
                 self._send_json(403, {"detail": "lan-forward 仅允许本机回环调用"})
                 return
+            proxy_hdr = self._has_proxy_headers()
+            if proxy_hdr:
+                self._send_json(403, {"detail": f"lan-forward 禁止通过代理或内网穿透调用 ({proxy_hdr})"})
+                return
             fwd_ticket = (self.headers.get("X-Forward-Ticket") or "").strip()
-            try:
-                verify_media_ticket(
-                    runner.upload_key,
-                    fwd_ticket,
-                    expected_purpose="probe",
-                    expected_node_id=runner.node_id or None,
-                )
-            except ValueError as exc:
-                self._send_json(403, {"detail": str(exc)})
+            if self._verify_ticket_or_reject(fwd_ticket, expected_purpose="probe") is None:
                 return
             target_url = (self.headers.get("X-Target-Url") or "").strip()
             target_ticket = (self.headers.get("X-Target-Upload-Ticket") or "").strip()
@@ -2288,15 +2974,7 @@ def _start_agent_media_servers(runner: VcatAgentRunner) -> list[ThreadingHTTPSer
 
             if path == "/agent-media/probe":
                 ticket = (self.headers.get("X-Probe-Ticket") or "").strip() or self._query_param(parsed, "ticket")
-                try:
-                    verify_media_ticket(
-                        runner.upload_key,
-                        ticket,
-                        expected_purpose="probe",
-                        expected_node_id=runner.node_id or None,
-                    )
-                except ValueError as exc:
-                    self._send_json(403, {"detail": str(exc)})
+                if self._verify_ticket_or_reject(ticket, expected_purpose="probe") is None:
                     return
                 try:
                     clen = int(self.headers.get("Content-Length") or "0")
@@ -2426,6 +3104,10 @@ def _start_local_health_server(runner: VcatAgentRunner, allowed_origin: str, por
                     "upload_enabled": runner.upload_enabled,
                     "upload_port": runner._actual_upload_port or runner.upload_port,
                     "upload_tls": runner.tls_enabled,
+                    "supports_network_config": True,
+                    "advertise_urls": runner._configured_advertise_urls(),
+                    "cpolar_api_url": runner.cpolar_api_url or None,
+                    "cpolar": runner.get_cpolar_status(),
                     "loopback_media_url": loopback_media_url,
                     "storage_pool_id": runner.effective_storage_pool_id,
                     "lan_zone": runner.lan_zone,
@@ -2671,6 +3353,7 @@ def main() -> int:
     parser.add_argument("--upload-tls-cert", default=os.environ.get("VCAT_UPLOAD_TLS_CERT", ""))
     parser.add_argument("--upload-tls-key", default=os.environ.get("VCAT_UPLOAD_TLS_KEY", ""))
     parser.add_argument("--upload-advertise-urls", default=os.environ.get("VCAT_UPLOAD_ADVERTISE_URLS", ""))
+    parser.add_argument("--cpolar-api-url", default=os.environ.get("VCAT_CPOLAR_API_URL", ""))
     parser.add_argument("--asset-dir", default=os.environ.get("VCAT_ASSET_STORAGE_DIR", ""))
     parser.add_argument("--lan-zone", default=os.environ.get("VCAT_LAN_ZONE", ""))
     parser.add_argument("--storage-pool-id", default=os.environ.get("VCAT_STORAGE_POOL_ID", ""))
@@ -2711,6 +3394,7 @@ def main() -> int:
         upload_tls_cert=args.upload_tls_cert,
         upload_tls_key=args.upload_tls_key,
         upload_advertise_urls=args.upload_advertise_urls,
+        cpolar_api_url=args.cpolar_api_url,
     )
     if args.pair_token:
         runner.register(args.pair_token, (args.node_name or "").strip() or "niekun")
@@ -2733,6 +3417,17 @@ def main() -> int:
     parsed_srv = urlparse(args.server)
     allowed_origin = f"{parsed_srv.scheme}://{parsed_srv.netloc}" if parsed_srv.scheme and parsed_srv.netloc else ""
     media_srvs = runner.start_media_server()
+    if runner.cpolar_enabled:
+        try:
+            cp_st = runner.start_cpolar_tunnel(wait_sec=4.0)
+            logger.info(
+                "内置 cpolar 隧道已启动 | running=%s | public_url=%s | error=%s",
+                cp_st.get("running"),
+                cp_st.get("public_url"),
+                cp_st.get("last_error"),
+            )
+        except Exception as exc:
+            logger.warning("内置 cpolar 隧道启动失败（不影响本机与局域网直传）: %s", exc)
     health_srv = _start_local_health_server(runner, allowed_origin, port=args.health_port)
     logger.info(
         "vcat_agent 已启动 | node_name=%s | node_id=%s | mode=%s | server=%s | media_upload=%s:%s (tls=%s)",
@@ -2777,6 +3472,7 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        runner.stop_cpolar_tunnel()
         runner.stop_media_server()
         if health_srv:
             health_srv.shutdown()

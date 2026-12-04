@@ -82,6 +82,7 @@ ALLOWED_TOOLS = {
     "internal_pull_replica",
     "internal_probe_peers",
     "internal_update_storage_config",
+    "internal_update_network_config",
     "internal_self_upgrade",
 }
 
