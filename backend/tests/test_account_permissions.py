@@ -1,5 +1,6 @@
 from fastapi.testclient import TestClient
 
+from backend.app.db import Record, mark_deleted
 from backend.app.main import create_app
 
 
@@ -8,8 +9,48 @@ def login(client, username, password):
     return client
 
 
+def test_admin_creates_users_without_selecting_team_and_assigns_members_later(tmp_path):
+    app = create_app(tmp_path)
+    admin = login(TestClient(app), 'admin', 'admin')
+    password = 'Local-123456!'
+
+    def add(username, role, **fields):
+        return admin.post('/api/users', json={
+            'username': username, 'name': username, 'password': password, 'role': role, **fields,
+        })
+
+    added = add('team-owner', 'leader')
+    assert added.status_code == 200, added.text
+    leader = added.json()
+    team = next(row for row in admin.get('/api/teams').json() if row['id'] == leader['team_id'])
+    assert team['name'] == 'team-owner的团队'
+    added = add('direct-member', 'member')
+    assert added.status_code == 200, added.text
+    member = added.json()
+    assert member['team_id'] is None
+    other_admin = add('other-admin', 'admin', team_id=team['id'])
+    assert other_admin.status_code == 200, other_admin.text
+    assert other_admin.json()['team_id'] is None
+
+    lead = login(TestClient(app), 'team-owner', password)
+    assert lead.get('/api/users/data-sharing').json()['members'] == []
+    member_url = f"/api/users/{member['id']}"
+    assert admin.patch(member_url, json={'team_id': 'missing'}).status_code == 422
+    assert admin.patch(member_url, json={'team_id': team['id']}).json()['team_id'] == team['id']
+    assert [row['id'] for row in lead.get('/api/users/data-sharing').json()['members']] == [member['id']]
+    assert admin.patch(f"/api/users/{leader['id']}", json={'name': '新显示名', 'team_id': None}).json()['team_id'] == team['id']
+    promoted = admin.patch(member_url, json={'role': 'leader'}).json()
+    assert promoted['team_id'] and promoted['team_id'] != team['id']
+    assert admin.patch(member_url, json={'role': 'member', 'team_id': None}).json()['team_id'] is None
+
+    with app.state.Session.begin() as db:
+        removed_team = db.get(Record, promoted['team_id'])
+        mark_deleted(removed_team, removed_team.owner_id)
+    assert promoted['team_id'] not in {row['id'] for row in admin.get('/api/teams').json()}
+    assert admin.patch(member_url, json={'team_id': promoted['team_id']}).status_code == 422
+
+
 def test_publishing_grant_replaces_removed_schedule_grant(tmp_path):
-    from backend.app.db import Record
     from backend.app.permissions import ROLE_PERMISSIONS_ID
 
     app = create_app(tmp_path)

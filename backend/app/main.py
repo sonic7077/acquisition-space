@@ -370,13 +370,27 @@ def create_app(data_dir=None):
             result.append({**public_user(u), 'sessions': db.scalar(select(func.count()).select_from(LoginSession).where(LoginSession.user_id == u.id, LoginSession.expires_at > now()))})
         return result
 
-    def validate_assignment(db, role, team_id, ip_ids):
-        if role != 'admin' and not team_id:
-            raise HTTPException(422, '团队长和队员必须归属团队')
+    def resolve_user_team(db, user, name, role, team_id, target=None):
+        if role == 'admin':
+            return None
         if team_id:
             team = db.get(Record, team_id)
-            if not team or team.kind != 'teams':
+            if not live_record(team, 'teams'):
                 raise HTTPException(422, '团队不存在')
+            return team.id
+        if role == 'member':
+            return None
+        if target and target.role == 'leader' and target.team_id:
+            team = db.get(Record, target.team_id)
+            if live_record(team, 'teams'):
+                return team.id
+        team = Record(kind='teams', payload={'name': f'{name}的团队'}, owner_id=user.id)
+        db.add(team)
+        db.flush()
+        audit(db, user, '创建团队', team.id)
+        return team.id
+
+    def validate_user_ips(db, ip_ids):
         for key in ip_ids:
             ip = db.get(Record, key)
             if not active_ip(ip):
@@ -385,10 +399,12 @@ def create_app(data_dir=None):
     @app.post('/api/users')
     def add_user(data: UserCreate, user=Depends(current), db=Depends(get_db)):
         admin_only(user)
-        validate_assignment(db, data.role, data.team_id, data.ip_ids)
+        validate_user_ips(db, data.ip_ids)
         if db.scalar(select(User).where(User.username == data.username)):
             raise HTTPException(409, '登录名已存在')
-        u = User(**data.model_dump(exclude={'password'}), password_hash=password_hash(data.password))
+        team_id = resolve_user_team(db, user, data.name, data.role, data.team_id)
+        u = User(**data.model_dump(exclude={'password', 'team_id'}), team_id=team_id,
+                 password_hash=password_hash(data.password))
         db.add(u)
         db.flush()
         audit(db, user, '新增用户', u.id)
@@ -406,9 +422,12 @@ def create_app(data_dir=None):
         if target.role == 'admin' and target.active and (patch.get('role', 'admin') != 'admin' or patch.get('active') is False):
             if db.scalar(select(func.count()).select_from(User).where(User.role == 'admin', User.active.is_(True))) <= 1:
                 raise HTTPException(409, '必须保留至少一名有效管理员')
-        validate_assignment(db, patch.get('role', target.role), patch.get('team_id', target.team_id), patch.get('ip_ids', target.ip_ids))
-        if (patch.get('role', target.role) != target.role
-                or patch.get('team_id', target.team_id) != target.team_id
+        role = patch.get('role', target.role)
+        team_id = patch.get('team_id', target.team_id if role == target.role == 'member' else None)
+        validate_user_ips(db, patch.get('ip_ids', target.ip_ids))
+        patch['team_id'] = resolve_user_team(db, user, patch.get('name', target.name), role, team_id, target)
+        if (role != target.role
+                or patch['team_id'] != target.team_id
                 or patch.get('active', target.active) != target.active):
             own_grant = db.get(Record, sharing_key(target.id))
             if own_grant:
@@ -438,7 +457,7 @@ def create_app(data_dir=None):
     @app.get('/api/teams')
     def teams(user=Depends(current), db=Depends(get_db)):
         rows = db.scalars(select(Record).where(Record.kind == 'teams'))
-        return [as_record(r) for r in rows if user.role == 'admin' or r.id == user.team_id]
+        return [as_record(r) for r in rows if live_record(r, 'teams') and (user.role == 'admin' or r.id == user.team_id)]
 
     @app.post('/api/teams')
     def add_team(data: dict, user=Depends(current), db=Depends(get_db)):
