@@ -8,6 +8,29 @@ def login(client, username, password):
     return client
 
 
+def test_publishing_grant_replaces_removed_schedule_grant(tmp_path):
+    from backend.app.db import Record
+    from backend.app.permissions import ROLE_PERMISSIONS_ID
+
+    app = create_app(tmp_path)
+    admin = login(TestClient(app), 'admin', 'admin')
+    team = admin.post('/api/teams', json={'name': '发布组'}).json()
+    assert admin.post('/api/users', json={
+        'username': 'publisher', 'name': '发布人', 'password': 'Local-123456!',
+        'role': 'member', 'team_id': team['id'], 'ip_ids': [],
+    }).is_success
+    with app.state.Session.begin() as db:
+        db.add(Record(id=ROLE_PERMISSIONS_ID, kind='role_permissions', payload={'member': ['schedules', 'assets']}))
+    member = login(TestClient(app), 'publisher', 'Local-123456!')
+    assert member.get('/api/auth/me').json()['features'] == ['assets']
+    assert member.get('/api/ops/publish-tasks').status_code == 403
+    assert member.post('/api/schedules', json={}).status_code == 403
+    assert admin.put('/api/users/role-permissions/member', json={'enabled': ['ops-tasks']}).is_success
+    assert member.get('/api/ops/publish-tasks').is_success
+    assert member.get('/api/drafts/options').is_success
+    assert member.get('/api/schedules/options', params={'unlinked_only': True}).is_success
+
+
 def test_permissions_and_isolation_within_same_ip(tmp_path):
     app = create_app(tmp_path)
     admin = login(TestClient(app), 'admin', 'admin')

@@ -98,6 +98,21 @@ def test_batch_creates_independent_content_and_uploads_media_by_child_version(en
     assert choice['writer_name'] == writer['name']
     assert 'writer_snapshot' not in choice
 
+    assert upload(photo, 'publish.png', image, 2).is_success
+    preview = client.get('/api/schedules/content-options', params={'draft_id': photo['id']})
+    assert preview.json()['images'] == ['publish.png']
+    task = client.post('/api/schedules', json={
+        'draft_id': photo['id'], 'draft_version': 2, 'platform': '小红书', 'account': '图文账号',
+        'planned_at': '2027-06-01T12:00:00+08:00', 'mode': 'manual',
+    })
+    assert task.is_success, task.text
+    manual = task.json()
+    assert manual['execution_mode'] == 'manual' and not manual.get('publish_task_id')
+    assert manual['snapshot']['body'] == '从手头的条款开始检查。'
+    assert manual['snapshot']['images'] == ['publish.png']
+    assert client.delete('/api/assets/' + manual['snapshot']['image_asset_ids'][0]).status_code == 409
+    assert client.post(f"/api/ops/schedules/{manual['id']}/dispatch", json={'account_id': 'unavailable'}).status_code == 409
+
 
 def test_queued_content_stops_if_approval_is_invalidated(env):
     app, client, ip, _ = env

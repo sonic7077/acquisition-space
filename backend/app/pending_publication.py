@@ -45,7 +45,8 @@ def draft_fields(db, app, user, row, media_types):
             complete = bool(types & {'video', 'image'})
         status = 'complete' if complete else None
     return {**{key: row.payload.get(key) for key in fields}, 'id': row.id, 'ip_id': row.ip_id,
-            'read_only': not can_record(db, user, row, write=True), 'media_status': status}
+            'read_only': not can_record(db, user, row, write=True), 'media_status': status,
+            'has_video': status == 'generated' or 'video' in types}
 
 
 def rendition_writer(db, user, draft):

@@ -9,7 +9,6 @@ FEATURES = {
     'authors': ('对标博主', '内容生产'),
     'drafts': ('审稿', '内容生产'),
     'assets': ('待发布任务', '内容生产'),
-    'schedules': ('发布排期', '内容生产'),
     'ops-accounts': ('账号与授权', '运营'),
     'ops-challenges': ('授权中心', '运营'),
     'ops-calendar': ('发布日历', '运营'),
@@ -32,7 +31,7 @@ _RECORD_FEATURES = {
 }
 _FEATURE_BY_RESOURCE = {
     'collection': 'materials', 'discovery': 'materials', 'materials': 'materials',
-    'authors': 'authors', 'drafts': 'drafts', 'assets': 'assets', 'schedules': 'schedules',
+    'authors': 'authors', 'drafts': 'drafts', 'assets': 'assets', 'schedules': 'ops-tasks',
     'knowledge': 'knowledge', 'writers': 'writers', 'default-writers': 'writers',
     'writing': 'writers', 'rules': 'writers', 'demand-topics': 'leads',
     'demands': 'leads', 'comments': 'leads', 'metrics': 'reports', 'reports': 'reports',
@@ -41,7 +40,7 @@ _FEATURE_BY_RESOURCE = {
 _FEATURE_BY_OPS_RESOURCE = {
     'nodes': 'ops-accounts', 'agent': 'ops-accounts', 'executor': 'ops-accounts',
     'promoter-accounts': 'ops-accounts', 'accounts': 'ops-accounts', 'login-links': 'ops-accounts',
-    'auth-challenges': 'ops-challenges', 'schedule-accounts': 'schedules', 'calendar': 'ops-calendar',
+    'auth-challenges': 'ops-challenges', 'schedule-accounts': 'ops-tasks', 'calendar': 'ops-calendar',
     'publish-options': 'ops-tasks', 'schedules': 'ops-tasks', 'publish-tasks': 'ops-tasks',
     'drafts': 'ops-tasks', 'posts': 'ops-posts', 'stats': 'ops-posts',
     'comments': 'ops-interactions', 'interactions': 'ops-interactions', 'messages': 'ops-interactions',
@@ -49,12 +48,12 @@ _FEATURE_BY_OPS_RESOURCE = {
 }
 _SHARED_ROUTES = {
     '/api/jobs/{key}': ('materials', 'drafts', 'writers', 'assets'),
-    '/api/drafts/options': ('schedules', 'assets', 'ops-calendar'),
+    '/api/drafts/options': ('assets', 'ops-calendar', 'ops-tasks'),
     '/api/writers/options': ('materials', 'drafts'),
     '/api/default-writers/options': ('writers', 'materials', 'drafts'),
     '/api/schedules/options': ('ops-tasks', 'ops-calendar'),
-    '/api/schedules/content-options': ('schedules', 'ops-calendar', 'ops-tasks'),
-    '/api/ops/schedule-accounts': ('schedules', 'ops-calendar', 'ops-tasks'),
+    '/api/schedules/content-options': ('ops-calendar', 'ops-tasks'),
+    '/api/ops/schedule-accounts': ('ops-calendar', 'ops-tasks'),
     '/api/ops/calendar': ('ops-calendar', 'ops-tasks'),
     '/api/ops/calendar/filters': ('ops-calendar', 'ops-tasks'),
     '/api/ops/calendar/targets/{target_id}/reschedule': ('ops-calendar', 'ops-tasks'),
@@ -74,7 +73,8 @@ _SHARED_ROUTES = {
 def role_permissions(db):
     row = db.get(Record, ROLE_PERMISSIONS_ID)
     saved = row.payload if row else {}
-    return {role: saved.get(role, list(FEATURES)) for role in BUSINESS_ROLES}
+    return {role: [feature for feature in saved.get(role, FEATURES) if feature in FEATURES]
+            for role in BUSINESS_ROLES}
 
 
 def user_features(db, user):
@@ -107,6 +107,8 @@ def check_feature_request(db, user, request):
     resource, *parts = path.removeprefix('/api/').split('/')
     if path == '/api/drafts/{key}/images/{asset_id}' and request.method == 'GET':
         required = ('drafts', 'assets')
+    elif path == '/api/schedules' and request.method == 'POST':
+        required = ('ops-tasks', 'ops-calendar')
     elif path in _SHARED_ROUTES:
         required = _SHARED_ROUTES[path]
     elif resource == 'records':

@@ -197,14 +197,34 @@ test("通过已审批稿件生成子项，并分别上传短视频和多张图�
     await expect(videoReview).toBeVisible();
     await expect(page).toHaveURL(/#assets$/);
     await videoReview.getByRole("button", { name: "关闭", exact: true }).click();
-    await page.getByRole("button", { name: "发布日历", exact: true }).click();
-    await page.getByRole("button", { name: "新建发布任务", exact: true }).click();
+    await infographic.getByRole("button", { name: "发送到发布任务", exact: true }).click();
+    await expect(page).toHaveURL(/#ops-tasks$/);
     const publish = page.getByRole("dialog", { name: "新建发布任务" });
     const draftPicker = publish.getByLabel("当前批准稿件");
-    await expect(draftPicker.getByRole("option", { name: "一张图读懂保单-图文贴写手", exact: true })).toBeAttached();
+    await expect(draftPicker).toHaveValue(png[0].draft_id);
     await expect(draftPicker.getByRole("option", { name: /先核对已有保障/ })).toHaveCount(0);
-    await draftPicker.selectOption({ label: "一张图读懂保单-图文贴写手" });
     await expect(publish.getByLabel("发布标题")).toHaveValue("一张图读懂保单");
+    await expect(publish.getByLabel("执行方式")).toHaveValue("manual");
+    await expect(publish).toContainText("图一.png、图二.png");
+    await publish.getByLabel("发布账号名称").fill("图文测试账号");
+    const tomorrowInBeijing = new Date(Date.now() + 32 * 3_600_000).toISOString().slice(0, 16);
+    await publish.getByLabel("计划时间（北京时间）").fill(tomorrowInBeijing);
+    await publish.getByRole("button", { name: "创建发布任务" }).click();
+    await expect(publish).toBeHidden();
+    const manualTask = page.getByRole("row").filter({ hasText: "图文测试账号" });
+    await expect(manualTask).toContainText("人工发布");
+    await manualTask.getByRole("button", { name: "详情" }).click();
+    const detail = page.getByRole("dialog", { name: "人工发布 · 一张图读懂保单" });
+    await expect(detail.getByLabel("发布正文")).toHaveValue(/合同约定需要逐项核对/);
+    await expect(detail).toContainText("图一.png、图二.png");
+    await detail.getByLabel("实际执行状态").selectOption("published");
+    await detail.getByLabel("发表链接或人工核验凭证").fill("https://example.com/published-image-post");
+    await detail.getByRole("button", { name: "保存执行结果" }).click();
+    await expect(manualTask).toContainText("已发表");
+    const records = await (await request.get("/api/schedules/options?unlinked_only=true")).json();
+    expect(records).toEqual(expect.arrayContaining([expect.objectContaining({
+      draft_id: png[0].draft_id, status: "published", evidence: "https://example.com/published-image-post",
+    })]));
   } finally {
     finishGeneration();
     await request.put("/api/settings", { data: { model: { enabled: false, api_key: null, base_url: "", model: "" } } });

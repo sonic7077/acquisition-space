@@ -44,7 +44,6 @@ import Leads from "./pages/Leads";
 import Topics from "./pages/Topics";
 import Drafts from "./pages/Drafts";
 import Assets from "./pages/Assets";
-import Schedules from "./pages/Schedules";
 import Reports from "./pages/Reports";
 import Authors from "./pages/Authors";
 import Help from "./pages/Help";
@@ -64,7 +63,6 @@ const GROUPS = [
       ["authors", "对标博主", Users],
       ["drafts", "审稿", FileCheck],
       ["assets", "待发布任务", Clapperboard],
-      ["schedules", "发布排期", CalendarDays],
     ],
   },
   {
@@ -107,6 +105,7 @@ const getError = (e: unknown) => (e instanceof Error ? e.message : "操作失败
 function currentPage() {
   const hash = location.hash.slice(1);
   if (hash === "needs") return "leads";
+  if (hash === "schedules") return "ops-tasks";
   return ALL.some(([id]) => id === hash) ? hash : "dashboard";
 }
 export default function App() {
@@ -118,6 +117,7 @@ export default function App() {
     [preferredWriter, setPreferredWriter] = useState<WriterPreference | null>(null),
     [selectedDraftId, setSelectedDraftId] = useState<string>(),
     [selectedScheduleId, setSelectedScheduleId] = useState<string>(),
+    [publishDraftId, setPublishDraftId] = useState<string>(),
     [selectedSettingsTab, setSelectedSettingsTab] = useState<string>(),
     [version, setVersion] = useState(0),
     [error, setError] = useState(""),
@@ -205,7 +205,7 @@ export default function App() {
   }, [canManageAccounts, version]);
   useEffect(() => {
     const cb = () => {
-      if (location.hash === "#needs") history.replaceState(null, "", "#leads");
+      if (["#needs", "#schedules"].includes(location.hash)) history.replaceState(null, "", "#" + currentPage());
       setPage(currentPage());
     };
     cb();
@@ -216,12 +216,14 @@ export default function App() {
     if (page !== "materials") setPreferredWriter(null);
   }, [page]);
   const go = (next: string, selectedId?: string) => {
-    setSelectedDraftId(next === "drafts" || next === "assets" || next === "schedules" ? selectedId : undefined);
+    setSelectedDraftId(next === "drafts" || next === "assets" ? selectedId : undefined);
     setSelectedScheduleId(next === "ops-tasks" ? selectedId : undefined);
+    setPublishDraftId(next === "ops-tasks/new" ? selectedId : undefined);
     setSelectedSettingsTab(next === "settings" ? selectedId : undefined);
-    if ((next === "drafts" || next === "assets" || next === "schedules" || next === "ops-tasks") && selectedId) setIp("");
-    location.hash = next;
-    setPage(next);
+    if ((next === "drafts" || next === "assets" || next === "ops-tasks/new" || next === "ops-tasks") && selectedId) setIp("");
+    const destination = next === "ops-tasks/new" ? "ops-tasks" : next;
+    location.hash = destination;
+    setPage(destination);
     setError("");
   };
   if (!ready)
@@ -588,8 +590,6 @@ export default function App() {
             <Drafts key={selectedDraftId || "drafts"} {...ctx} initialDraftId={selectedDraftId} />
           ) : page === "assets" ? (
             <Assets key={selectedDraftId || ip || "assets"} {...ctx} initialDraftId={selectedDraftId} />
-          ) : page === "schedules" ? (
-            <Schedules key={selectedDraftId || "schedules"} {...ctx} initialDraftId={selectedDraftId} />
           ) : page === "ops-accounts" ? (
             <OpsAccounts {...ctx} />
           ) : page === "ops-challenges" ? (
@@ -597,7 +597,8 @@ export default function App() {
           ) : page === "ops-calendar" ? (
             <OpsCalendar {...ctx} />
           ) : page === "ops-tasks" ? (
-            <OpsTasks key={selectedScheduleId || "ops-tasks"} {...ctx} initialScheduleId={selectedScheduleId} />
+            <OpsTasks key={publishDraftId || selectedScheduleId || "ops-tasks"} {...ctx}
+              initialDraftId={publishDraftId} initialScheduleId={selectedScheduleId} />
           ) : page === "ops-posts" ? (
             <OpsPosts {...ctx} />
           ) : page === "ops-interactions" ? (
