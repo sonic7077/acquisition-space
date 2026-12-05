@@ -54,7 +54,7 @@ def test_library_prepare_sync_and_repeat_preserve_template_and_no_triggers(setup
         db.commit()
     p=c.post('/api/integrations/feishu/preview',json={'all_scopes':True,'include_library':True})
     assert p.status_code==200,p.text
-    assert p.json()['library_counts']=={'knowledge':1,'writers':1,'builtin_writers':8,'drafts':1,'ips':1}
+    assert p.json()['library_counts']=={'knowledge':1,'writers':1,'builtin_writers':8,'drafts':1}
     prepared=c.post('/api/integrations/feishu/library/prepare',json={})
     assert prepared.status_code==200,prepared.text
     assert prepared.json()['ready']
@@ -65,7 +65,7 @@ def test_library_prepare_sync_and_repeat_preserve_template_and_no_triggers(setup
         assert c.get('/api/collection/runs').json()[0]['status']=='completed',c.get('/api/collection/runs').json()[0]
     assert len(mock.rows['tbl-extra-1'])==1
     assert len(mock.rows['tbl-extra-2'])==9
-    assert len(mock.rows['tbl-drafts'])==1 and len(mock.rows['tbl-ips'])==1
+    assert len(mock.rows['tbl-drafts'])==1 and not mock.rows['tbl-ips']
     draft=next(iter(mock.rows['tbl-drafts'].values()))
     assert draft['口播正文']=='稿件正文' and draft['作品']==['rec-1']
     assert '让AI改' not in draft and '通过' not in draft
@@ -139,7 +139,7 @@ def test_archived_ip_is_excluded_from_feishu_preview_and_export(setup):
     preview = client.post('/api/integrations/feishu/preview', json=options)
     assert preview.status_code == 200
     assert preview.json()['counts'] == {'authors': 1, 'works': 1, 'comments': 1}
-    assert preview.json()['library_counts'] == {'ips': 1, 'knowledge': 0, 'drafts': 0, 'writers': 0, 'builtin_writers': 8}
+    assert preview.json()['library_counts'] == {'knowledge': 0, 'drafts': 0, 'writers': 0, 'builtin_writers': 8}
     scoped = {'ip_id': archived['id'], 'include_library': True}
     assert client.post('/api/integrations/feishu/preview', json=scoped).status_code == 403
     assert client.post('/api/integrations/feishu/sync', json=scoped).status_code == 403
@@ -150,10 +150,11 @@ def test_archived_ip_is_excluded_from_feishu_preview_and_export(setup):
     run_sync_job(app, job.json()['id'])
     result = client.get('/api/collection/runs').json()[0]
     assert result['status'] == 'completed', result
-    assert result['processed'] == 12
+    assert result['processed'] == 11
     assert archived['id'] not in json.dumps(mock.writes)
     writer = next(fields for _, fields in mock.writes if fields['获客空间ID'] == 'default:original-video-writer')
-    assert [item['ip_id'] for item in json.loads(writer['知识增强'])] == [ip['id']]
+    assert '知识增强' not in writer
+    assert 'ip_id' not in json.loads(writer['内容结构'])
 
 
 def test_actual_template_platform_and_comment_mapping(setup):

@@ -1,6 +1,6 @@
 import { PaginatedList } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState, type ReactNode, type FormEvent } from 'react';
 import { ArrowRight, Copy, Download, Pencil, Plus, Sparkles } from 'lucide-react';
 import { api, patch, post, saveText, type Row } from '../api';
 import { Card, Field, Modal, Notice, getError } from '../components/ui';
@@ -48,17 +48,17 @@ function writerForm(writer?: Row): WriterForm {
 
 interface Props {
   c: Ctx;
-  ipId: string;
+  learning: (writer?: Row) => ReactNode;
   onRewrite?: (writerId: string) => void;
 }
 
-export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
-  const writers = useRows('/writers', c.version).filter(writer => writer.ip_id === ipId);
-  const drafts = useRows('/drafts', c.version).filter(draft => draft.ip_id === ipId);
+export default function WriterProfiles({ c, onRewrite, learning }: Props) {
+  const writers = useRows('/writers', c.version);
+  const drafts = useRows('/drafts', c.version);
   const [refs, setRefs] = useState<Row | null>(null);
   const [knowledgeRows, setKnowledgeRows] = useState<Row[] | null>(null);
   const [knowledgeError, setKnowledgeError] = useState(false);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selectedId, setSelected] = useState('');
   const [saved, setSaved] = useState<Row | null>(null);
   const [changes, setChanges] = useState<{ fields: WriterForm; version?: number } | null>(null);
   const [samples, setSamples] = useState<Row | null>(null);
@@ -89,7 +89,6 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
     return () => { active = false; };
   }, [c.version]);
 
-  const selectedId = selected ?? (writers.find(writer => writer.is_default)?.id || writers.find(writer => writer.status !== 'archived')?.id || writers[0]?.id || '');
   const loaded = writers.find(writer => writer.id === selectedId);
   const current = saved && saved.id === selectedId && (!loaded || saved.version > loaded.version) ? saved : loaded;
   const choices = saved && !writers.some(writer => writer.id === saved.id) ? [saved, ...writers] : writers;
@@ -114,7 +113,6 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
   }
 
   function changeFields(patch: Partial<WriterForm>) {
-    if (selected === null) setSelected(selectedId);
     setChanges(previous => ({ fields: { ...data, ...patch }, version: previous?.version ?? current?.version }));
   }
 
@@ -169,11 +167,10 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
       const writer = await c.run(() => {
         if (generate) return post('/writers/generate', {
           ...fields,
-          ip_id: ipId,
           ...(current ? { writer_id: current.id, expected_version: version } : {}),
         });
         if (current) return patch('/writers/' + current.id, { ...fields, version });
-        return post('/writers', { ...fields, ip_id: ipId });
+        return post('/writers', fields);
       }, generate ? (canManage ? '写手 Skill 已生成并启用' : '写手 Skill 已生成，等待审核') : '写手草稿已保存');
       if (writer) acceptWriter(writer);
     } finally {
@@ -185,7 +182,7 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
     setBusy(true);
     try {
       const result = await c.run(() => post('/writers/examples', {
-        industry: data.industry, ip_id: ipId, answers: data.answers,
+        industry: data.industry, answers: data.answers,
       }), '参考样例已生成，请核对后使用');
       if (result) setSamples(result);
     } finally {
@@ -223,7 +220,7 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
         <div className="ip-skill-select">
           <Field label="专属写手">
             <select aria-label="专属写手" value={selectedId} disabled={busy} onChange={event => selectWriter(event.target.value)}>
-              <option value="" disabled>新写手</option>
+              <option value="">请选择写手，或填写新写手</option>
               {choices.map(writer => <option key={writer.id} value={writer.id}>{writer.name} · {STATUS[writer.status]}{writer.is_default ? ' · 默认' : ''}</option>)}
             </select>
           </Field>
@@ -277,7 +274,7 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
           <p className="muted">写作时自动匹配共享知识。可指定最多 {KNOWLEDGE_LIMIT} 条已核验资料，写作时优先引用。</p>
           {knowledgeError ? <p className="error-text">知识列表加载失败，请刷新重试。</p> : !knowledgeRows ? <p className="muted">正在加载知识。</p> : null}
           <div className="ip-skill-knowledge-list">
-            <PaginatedList items={knowledge} label="可选知识" resetKey={ipId} compact>
+            <PaginatedList items={knowledge} label="可选知识" compact>
             {items => items.map(doc => {
               const checked = data.knowledge_ids.includes(doc.id);
               return <label className="check-row" key={doc.id}>
@@ -313,12 +310,13 @@ export default function WriterProfiles({ c, ipId, onRewrite }: Props) {
         {current?.status === 'stale' && <p className="muted">配置已变更，重新生成后即可用于新任务。</p>}
       </form>
     </Card>
+    {learning(current)}
     {current && <WriterManagement key={current.id} c={c} writer={current} drafts={drafts} busy={busy}
       hasUnsavedChanges={!!changes} command={command} />}
     {skillEditor && <Modal title="编辑写手 Skill" onClose={() => { if (!busy) setSkillEditor(null); }}>
       <form onSubmit={saveSkill}>
         <p className="muted">保存后用于后续任务。重新生成 Skill 会根据问卷和知识重新生成正文，当前正文可在历史版本查看。</p>
-        <p className="muted">正式 IP 改写使用完整正文。选题库通用改写使用语感规则、结构与节奏等表达规则，也可在「## 通用稿表达规则」下补充通用写法。</p>
+        <p className="muted">正式稿件改写使用完整正文。选题库通用改写使用语感规则、结构与节奏等表达规则，也可在「## 通用稿表达规则」下补充通用写法。</p>
         <Field label="Skill 正文（Markdown）">
           <textarea aria-label="Skill 正文（Markdown）" rows={18} required maxLength={SKILL_TEXT_LIMIT}
             autoFocus disabled={busy} value={skillEditor.text}
@@ -398,7 +396,7 @@ function WriterManagement({ c, writer, drafts, busy, hasUnsavedChanges, command 
   return <>
     <details className="ip-skill-management">
       <summary>查看 Skill 与管理</summary>
-      <p className="muted">{writer.name}{writer.is_default ? ' · 当前IP默认' : ''}</p>
+      <p className="muted">{writer.name}{writer.is_default ? ' · 默认写手' : ''}</p>
       <div className="button-row">
         {writer.skill_text && <>
           <button onClick={async () => {
@@ -490,7 +488,7 @@ function WriterManagement({ c, writer, drafts, busy, hasUnsavedChanges, command 
     </Modal>}
     {evidence && <Modal title="选择真实改稿证据" onClose={() => setEvidence(null)}>
       <p>至少3篇独立内容须保留改前和改后正文，同素材多版本只算一篇。</p>
-      {drafts.filter(draft => draft.history?.some((entry: Row) => entry.body && entry.body !== draft.body)).map(draft => <label className="check-row" key={draft.id}>
+      {drafts.filter(draft => draft.writer_snapshot?.id === writer.id && draft.history?.some((entry: Row) => entry.body && entry.body !== draft.body)).map(draft => <label className="check-row" key={draft.id}>
         <input type="checkbox" checked={evidenceIds.includes(draft.id)} onChange={event => setEvidenceIds(event.target.checked ? [...evidenceIds, draft.id] : evidenceIds.filter(id => id !== draft.id))} />{draft.title}
       </label>)}
       <button className="primary" disabled={disabled || evidenceIds.length < 3} onClick={async () => {

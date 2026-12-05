@@ -11,7 +11,7 @@ async function openMedia(page: Page, request: APIRequestContext, cloneAvailable:
   mediaStatus = () => null, referenceConfigured = false, cloneUnavailableReason, schemes, ipId = draft.ip_id,
 }: {
   mediaStatus?: () => "generated" | "generated_incomplete" | "complete" | null;
-  schemes?: Array<{ id: string; name: string; aspect: string; variants: Array<{ id: string; name: string; description: string; available?: boolean }> }>;
+  schemes?: Array<{ id: string; name: string; aspect: string; variants: Array<{ id: string; name: string; description: string; available?: boolean; demo_url?: string }> }>;
   referenceConfigured?: boolean;
   ipId?: string | null;
   cloneUnavailableReason?: "spark_disabled" | "clone_runtime_missing";
@@ -35,6 +35,49 @@ async function openMedia(page: Page, request: APIRequestContext, cloneAvailable:
   if (!mediaStatus()) await upload.click();
   return { upload, row, drawer: page.getByRole("dialog", { name: "媒体上传" }) };
 }
+
+test("风格 Demo 使用当前方案与风格，关闭后保留媒体上传表单", async ({ page, request }) => {
+  const demoPrefix = "/api/assets/pixel/demos";
+  await page.route(/\/api\/assets\/pixel\?/, route => route.fulfill({ json: { job: null } }));
+  await page.route(`**${demoPrefix}/**`, route => route.fulfill({ status: 404 }));
+  const { drawer } = await openMedia(page, request, false, { schemes: [
+    { id: "pixel", name: "像素风讲解", aspect: "9:16", variants: [
+      { id: "arcade", name: "街机闯关", description: "街机", demo_url: `${demoPrefix}/pixel/arcade` },
+    ] },
+    { id: "lanshu", name: "蓝书讲解", aspect: "16:9", variants: [
+      { id: "editorial", name: "留白", description: "留白" },
+      { id: "drafting", name: "图纸与注脚", description: "制图网格", demo_url: `${demoPrefix}/lanshu/drafting` },
+      { id: "presenter", name: "数字人口播", description: "数字人", available: false },
+    ] },
+  ] });
+  await drawer.getByRole("radio", { name: "根据文案生成" }).check();
+  const scheme = drawer.getByRole("combobox", { name: "生成方案" });
+  const style = drawer.getByRole("combobox", { name: "生成风格" });
+  const link = drawer.getByRole("button", { name: "查看 Demo" });
+  await link.click();
+  const arcade = page.getByRole("dialog", { name: "像素风讲解 · 街机闯关 Demo" });
+  await expect(arcade.locator("video")).toHaveAttribute("src", `${demoPrefix}/pixel/arcade`);
+  const player = await arcade.locator("video").elementHandle();
+  await arcade.getByRole("button", { name: "关闭" }).click();
+  await expect(page.locator(".pixel-style-demo video")).toHaveCount(0);
+  expect(await player.getAttribute("src")).toBeNull();
+  await player.dispose();
+  await expect(link).toBeFocused();
+
+  await scheme.selectOption("lanshu");
+  await expect(style).toHaveValue("editorial");
+  await expect(link).toHaveCount(0);
+  await expect(style.getByRole("option", { name: /数字人口播/ })).toBeDisabled();
+  await style.selectOption("drafting");
+  await expect(page.getByRole("dialog", { name: /Demo$/ })).toHaveCount(0);
+  await link.click();
+  const drafting = page.getByRole("dialog", { name: "蓝书讲解 · 图纸与注脚 Demo" });
+  await expect(drafting.locator("video")).toHaveAttribute("src", `${demoPrefix}/lanshu/drafting`);
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".pixel-style-demo video")).toHaveCount(0);
+  await expect(drawer).toBeVisible();
+  await expect(style).toHaveValue("drafting");
+});
 
 test("短视频侧栏可选默认配音，轮询成片并关联横版封面", async ({ page, request }) => {
   let status: string | undefined;

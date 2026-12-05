@@ -20,7 +20,6 @@ test("待发布任务只在从已审批稿件详情选择上传后打开侧栏",
 
   await page.goto("/");
   await page.getByRole("button", { name: "进入工作台" }).click();
-  await page.getByLabel("筛选IP", { exact: true }).selectOption(ip.id);
   await page.getByRole("button", { name: "待发布任务", exact: true }).click();
   const upload = page.getByRole("button", { name: /选择视频与封面/ });
   await expect(upload).toHaveCount(0);
@@ -34,7 +33,6 @@ test("待发布任务只在从已审批稿件详情选择上传后打开侧栏",
   await page.getByRole("dialog", { name: draft.title }).getByRole("button", { name: "选择上传", exact: true }).click();
   await expect(upload).toBeEnabled();
   await page.getByRole("dialog", { name: "媒体上传" }).getByRole("button", { name: "关闭", exact: true }).click();
-  await page.getByLabel("筛选IP", { exact: true }).selectOption("");
   await expect(upload).toHaveCount(0);
 });
 
@@ -66,23 +64,9 @@ test("管理员完成知识上传、写手、审稿、排期和模型设置", as
   await expect(page.getByRole("button", { name: "创建团队", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "创建IP", exact: true })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: /团队与IP|团队账号/ })).toHaveCount(0);
-  await page.getByRole("button", { name: "IP与写手", exact: true }).click();
-  await page.getByRole("button", { name: "新增IP", exact: true }).click();
-  await page.getByRole("dialog").getByLabel("名称", { exact: true }).fill("顾问IP");
-  await expect(page.getByRole("dialog").getByLabel("所属团队")).toHaveCount(0);
-  await page
-    .getByRole("dialog")
-    .getByLabel("身份档案")
-    .fill("为客户讲清服务选择，表达清晰简洁。");
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "保存", exact: true })
-    .click();
-  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await expect(page.getByRole("columnheader", { name: "授权IP" })).toHaveCount(0);
+  await expect(page.getByText("全部授权IP", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "知识库", exact: true }).click();
-  await page
-    .getByLabel("筛选IP", { exact: true })
-    .selectOption({ label: "顾问IP" });
   await page.getByLabel("导入末级目录", { exact: true }).selectOption("product-medical-standard");
   const chooser = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: "上传文件 / ZIP" }).click();
@@ -112,20 +96,13 @@ test("管理员完成知识上传、写手、审稿、排期和模型设置", as
     path: "/tmp/acquisition-knowledge.png",
     fullPage: true,
   });
-  await page.getByRole("button", { name: "IP与写手", exact: true }).click();
-  await page
-    .getByLabel("目标IP", { exact: true })
-    .selectOption({ label: "顾问IP" });
+  await page.getByRole("button", { name: "写手管理", exact: true }).click();
   await page.getByText("写作与分析", { exact: true }).click();
   await page.getByLabel("内容主题与要求").fill("咨询服务包含哪些内容");
   await page.getByRole("button", { name: "生成上下文预览" }).click();
   await expect(page.getByText(/已引用 [1-9]\d* 条已核验知识/)).toBeVisible();
   await page.getByRole("button", { name: "审稿", exact: true }).click();
   await page.getByRole("button", { name: "导入 / 新建稿件" }).click();
-  await page
-    .getByRole("dialog")
-    .getByLabel("目标IP", { exact: true })
-    .selectOption({ label: "顾问IP" });
   await page
     .getByRole("dialog")
     .getByLabel("标题", { exact: true })
@@ -236,8 +213,6 @@ test("团队长和队员无法访问系统设置及用户管理", async ({ page,
   const createdTeam = await request.post("/api/teams", { data: { name: "角色权限验收组" } });
   expect(createdTeam.ok()).toBe(true);
   const workflowTeam = await createdTeam.json();
-  const ips = await (await request.get("/api/ips")).json();
-  const workflowIp = ips.find((i: any) => i.name === "顾问IP");
   for (const role of ["member", "leader"]) {
     const username = "browser-" + role;
     const created = await request.post("/api/users", {
@@ -247,7 +222,6 @@ test("团队长和队员无法访问系统设置及用户管理", async ({ page,
         name: role === "leader" ? "验收团队长" : "验收队员",
         role,
         team_id: workflowTeam.id,
-        ip_ids: [workflowIp.id],
       },
     });
     expect(created.ok()).toBeTruthy();
@@ -272,7 +246,7 @@ test("团队长和队员无法访问系统设置及用户管理", async ({ page,
     expect((await page.request.get("/api/users")).status()).toBe(403);
     if (role === "member") {
       const draft = await page.request.post("/api/drafts", {
-        data: { ip_id: workflowIp.id, title: "队员提交的稿件", body: "先核对客户需求。" },
+        data: { title: "队员提交的稿件", body: "先核对客户需求。" },
       });
       expect(draft.ok()).toBe(true);
     }
@@ -316,9 +290,6 @@ test("指标预览先确认再入库，线索记录可跟进", async ({ page }) 
   await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole("button", { name: "进入工作台" }).click();
   await page.getByRole("button", { name: "数据复盘", exact: true }).click();
-  await page
-    .getByLabel("目标IP", { exact: true })
-    .selectOption({ label: "顾问IP" });
   const chooser = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: "选择报表", exact: true }).click();
   await (
@@ -342,9 +313,6 @@ test("指标预览先确认再入库，线索记录可跟进", async ({ page }) 
   await page.getByRole("button", { name: "客户线索", exact: true }).click();
   await page.getByRole("button", { name: "新增线索", exact: true }).click();
   const modal = page.getByRole("dialog");
-  await modal
-    .getByLabel("目标IP", { exact: true })
-    .selectOption({ label: "顾问IP" });
   await modal.getByLabel("标题", { exact: true }).fill("客户想了解方案");
   await modal.getByLabel("评论或咨询原话").fill("服务有哪些具体内容？");
   await modal.getByLabel("负责人").fill("验收管理员");

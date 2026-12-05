@@ -6,9 +6,8 @@ test('默认8个写手可完善规则，素材只列自建写手',async({page,re
   const ip=await(await request.post('/api/ips',{data:{name:'默认写手IP',team_id:team.id}})).json();
   const mat=await(await request.post('/api/records/materials',{data:{ip_id:ip.id,title:'默认写手素材'+Date.now(),body:'预算咨询的作品描述'}})).json();
   await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();
-  await page.getByRole('button',{name:'IP与写手',exact:true}).click();
+  await page.getByRole('button',{name:'写手管理',exact:true}).click();
   await expect(page.getByRole('heading',{name:'默认8个写手SKILL',exact:true})).toBeHidden();
-  await page.getByLabel('目标IP',{exact:true}).selectOption(ip.id);
   await page.getByText('默认写手与表达规则',{exact:true}).click();
   await expect(page.locator('.default-writer-card')).toHaveCount(8);
   const card=page.locator('.default-writer-card').filter({has:page.getByRole('heading',{name:'原创口播写手',exact:true})});
@@ -113,7 +112,6 @@ test('共享知识用于素材改写，通用稿可以适配为独立候选',asy
     await expect(page.getByRole('region', { name: '规则体检' })).not.toContainText('具体事实已经核实');
     await page.getByRole('button', { name: '适配改写', exact: true }).click();
     const adaptation = page.getByRole('dialog', { name: '适配改写' });
-    await adaptation.getByLabel('目标IP', { exact: true }).selectOption(ip.id);
     await adaptation.getByLabel('专属写手', { exact: true }).selectOption(writer.id);
     await adaptation.getByLabel('改编文体', { exact: true }).selectOption('original-video-writer');
     await adaptation.getByRole('button', { name: '预览改编上下文', exact: true }).click();
@@ -125,7 +123,7 @@ test('共享知识用于素材改写，通用稿可以适配为独立候选',asy
     await adaptation.getByRole('button', { name: '查看改编候选稿', exact: true }).click();
     const after = await (await request.get('/api/drafts')).json();
     const candidate = after.find((d:any) => d.parent_draft_id === out.id);
-    expect(candidate).toMatchObject({ ip_id: ip.id, status: 'pending', is_generic_draft: false });
+    expect(candidate).toMatchObject({ ip_id: null, status: 'pending', is_generic_draft: false });
     expect(after.find((d:any) => d.id === out.id)).toMatchObject({ ip_id: null, version: out.version });
 
     await page.getByRole('button', {name:'选题库', exact:true}).click();

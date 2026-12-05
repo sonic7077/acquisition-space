@@ -9,23 +9,48 @@ test('选题库提交有界采集、展示视频作者和研究评论、管理�
   await page.route('**/api/collection/status',r=>r.fulfill({json:{configured:true,enabled:true,daily_budget:100,today_calls:3,feishu_enabled:false}}));
   await page.route('**/api/collection/runs',r=>r.fulfill({json:[]}));
   await page.route('**/api/collection/search',async r=>{submitted=r.request().postDataJSON();await r.fulfill({json:{id:'preview-run',status:'queued'}})});
-  await page.route('**/api/records/materials',r=>r.fulfill({json:[{id:'test-work',ip_id:ip.id,title:'先问清楚服务范围',body:'原视频描述',platform_id:'v1',author_id:'test-author',author:'样例博主',likes:500,duration:45,comments_count:2,collected_comments:1,source_type:'tikhub',eligible:true,source:'https://www.douyin.com/video/v1',status:'new',keyword:'咨询服务'}]}));
+  await page.route('**/api/records/materials',r=>r.fulfill({json:[
+    {id:'test-work',ip_id:ip.id,title:'先问清楚服务范围',collected_at:'2026-12-04T00:00:00Z',body:'原视频描述',platform_id:'v1',author_id:'test-author',author:'样例博主',likes:500,duration:45,comments_count:2,collected_comments:1,source_type:'tikhub',eligible:true,source:'https://www.douyin.com/video/v1',status:'new',keyword:'咨询服务',transcript_status:'completed',transcript_feishu_status:'synced',feishu_synced_at:'2026-12-05T00:00:00Z'},
+    {id:'unsynced-work',ip_id:ip.id,title:'逐字稿等待回写',collected_at:'2026-12-05T00:00:00Z',transcript_status:'completed',transcript_feishu_status:'pending',feishu_synced_at:'2026-12-05T00:00:00Z'},
+    {id:'image-work',ip_id:ip.id,title:'图文作品已入表',feishu_synced_at:'2026-12-05T00:00:00Z'},
+  ]}));
   await page.route('**/api/records/authors',r=>r.fulfill({json:[{id:'test-author',ip_id:ip.id,title:'样例博主',followers:6000,sample_count:1,platform_id:'u1',source_type:'tikhub'}]}));
   await page.route('**/api/records/leads',r=>r.fulfill({json:[{id:'test-comment',ip_id:ip.id,title:'评论用户',body:'请问多少钱？',work_title:'先问清楚服务范围',source_type:'platform_comment',contactable:false,intent:'问价格',material_id:'test-work'}]}));
   await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();
   await page.getByRole('button',{name:'选题库',exact:true}).click();
   await expect(page.getByRole('heading',{name:'按关键词找对标内容'})).toBeVisible();
-  await expect(page.locator('.card-head h2').first()).toHaveText('爆款素材');
+  const cards = page.locator('.card-head h2');
+  await expect(cards.nth(0)).toHaveText('按关键词找对标内容');
+  await expect(cards.nth(1)).toHaveText('爆款素材');
+  await expect(page.getByRole('button',{name:'关键词搜索',exact:true})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'同步到飞书',exact:true})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'手工新增素材',exact:true})).toBeVisible();
+  await expect(page.getByRole('row',{name:/先问清楚服务范围/}).locator('.topic-actions')).toHaveText('调用写手不要已同步数据复盘');
+  await expect(page.getByRole('row',{name:/逐字稿等待回写/}).getByText('未同步',{exact:true})).toBeVisible();
+  await expect(page.getByRole('row',{name:/图文作品已入表/}).getByText('已同步',{exact:true})).toBeVisible();
+  const workRow = page.getByRole('row', { name: /先问清楚服务范围/ });
+  await expect(page.getByRole('row').nth(1)).toContainText('逐字稿等待回写');
+  await expect(page.getByRole('row', { name: /图文作品已入表/ }).getByRole('button', { name: '数据复盘' })).toHaveCount(0);
+  await page.route('**/api/reports?material_id=test-work', route => route.fulfill({ json: {
+    material: { id: 'test-work', title: '先问清楚服务范围', transcript: '素材复盘逐字稿' }, metrics: [], sections: [],
+  }}));
+  await workRow.getByRole('button', { name: '数据复盘' }).click();
+  await expect(page).toHaveURL(/#reports\?material=test-work/);
+  await expect(page.getByRole('heading', { name: '先问清楚服务范围' })).toBeVisible();
+  await expect(page.getByLabel('目标IP', { exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: '返回选题库' }).click();
   await expect(page.getByRole('button',{name:'采集评论',exact:true})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'全部',exact:true})).toHaveClass(/active/);
   await page.getByLabel('搜索关键词').fill('咨询服务');
+  const searchCard = page.locator('section.card').filter({has:page.getByRole('heading',{name:'按关键词找对标内容',exact:true})});
+  await expect(searchCard).not.toContainText(/TikHub/i);
   await page.getByLabel('视频号',{exact:true}).check();
-  await page.getByLabel('归属IP（可选）',{exact:true}).selectOption(ip.id);
+  await expect(page.getByLabel('归属IP（可选）',{exact:true})).toHaveCount(0);
   await page.getByRole('button',{name:'搜索并自动入库',exact:true}).click();
   await expect.poll(()=>submitted?.keywords).toBe('咨询服务');
   expect(submitted.platforms).toEqual(['douyin','xiaohongshu','wechat_channels']);
   expect(submitted.comment_pages).toBeGreaterThan(0);
-  expect(submitted.ip_id).toBe(ip.id); expect(submitted.pages).toBeLessThanOrEqual(5);
+  expect(submitted.ip_id).toBeUndefined(); expect(submitted.pages).toBeLessThanOrEqual(5);
   await expect(page.getByText('先问清楚服务范围',{exact:true})).toBeVisible();
   await expect(page.getByText('样例博主',{exact:true})).toBeVisible();
   const sourceKeyword = page.getByRole('row').filter({hasText:'先问清楚服务范围'}).getByText('咨询服务',{exact:true});
@@ -69,7 +94,6 @@ test('飞书三表字段预览与准备入口只展示映射结果',async({page}
 
 test('默认全部和平台过滤，搜索无需IP，未归属素材直接调用写手',async({page,request})=>{
   await request.post('/api/auth/login',{data:{username:'admin',password:'admin'}});
-  const ips=await(await request.get('/api/ips')).json();
   let submitted:any,transcriptRequests=0;
   await page.route('**/api/collection/status',r=>r.fulfill({json:{enabled:true,configured:true,today_calls:0,daily_budget:100}}));
   await page.route('**/api/collection/runs',r=>r.fulfill({json:[]}));
@@ -88,9 +112,9 @@ test('默认全部和平台过滤，搜索无需IP，未归属素材直接调用
   await expect(page.getByText('已入库 2',{exact:true})).toBeVisible();
   await page.getByLabel('搜索关键词').fill('职场沟通,咨询服务');
   await page.getByLabel('抖音',{exact:true}).uncheck();
-  await expect(page.getByLabel('归属IP（可选）',{exact:true})).not.toHaveAttribute('required','');
+  await expect(page.getByLabel('归属IP（可选）',{exact:true})).toHaveCount(0);
   await page.getByRole('button',{name:'搜索并自动入库',exact:true}).click();
-  await expect.poll(()=>submitted?.ip_id===null).toBe(true);expect(submitted.platforms).toEqual(['xiaohongshu']);
+  await expect.poll(()=>submitted?.keywords==='职场沟通,咨询服务').toBe(true);expect(submitted.platforms).toEqual(['xiaohongshu']);
   await expect(page.getByRole('button',{name:'加入写稿',exact:true})).toHaveCount(0);
   await page.getByRole('button',{name:'调用写手',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'素材调用写手'});
@@ -202,7 +226,6 @@ test('采集表单使用爆款系统的默认设置', async ({ page }) => {
   const request = page.waitForRequest('**/api/collection/search');
   await page.getByRole('button', { name: '搜索并自动入库' }).click();
   expect((await request).postDataJSON()).toEqual({
-    ip_id: null,
     keywords: '咨询服务',
     platforms: ['douyin', 'xiaohongshu'],
     pages: 1,
@@ -315,7 +338,7 @@ test('区分 TikHub 每日预算、任务实际调用和飞书调用，刷新失
   await page.goto('/');
   await page.getByRole('button', { name: '进入工作台' }).click();
   await page.getByRole('button', { name: '选题库', exact: true }).click();
-  await expect(page.getByText('TikHub 今日已用 0 / 100 次', { exact: true })).toBeVisible();
+  await expect(page.getByText('采集服务今日已用 0 / 100 次', { exact: true })).toBeVisible();
   await expect(page.getByText('2026-11-28（北京时间）')).toBeVisible();
   await expect(page.getByText('TikHub 已调用 59 次', { exact: true })).toBeVisible();
   await expect(page.getByText('飞书 API 已调用 470 次', { exact: true })).toBeVisible();
@@ -323,9 +346,9 @@ test('区分 TikHub 每日预算、任务实际调用和飞书调用，刷新失
   const refresh = page.getByRole('button', { name: '刷新采集记录' });
   await refresh.click();
   await expect(page.getByText('调用统计暂时无法刷新，显示上次结果。')).toBeVisible();
-  await expect(page.getByText('TikHub 今日已用 0 / 100 次', { exact: true })).toBeVisible();
+  await expect(page.getByText('采集服务今日已用 0 / 100 次', { exact: true })).toBeVisible();
   await refresh.click();
-  await expect(page.getByText('TikHub 今日已用 4 / 100 次', { exact: true })).toBeVisible();
+  await expect(page.getByText('采集服务今日已用 4 / 100 次', { exact: true })).toBeVisible();
 });
 
 test('当前任务与 TikHub 调用统计在后台运行时自动刷新', async ({ page }) => {
@@ -345,5 +368,5 @@ test('当前任务与 TikHub 调用统计在后台运行时自动刷新', async 
   calls = 2;
   await page.clock.fastForward(3000);
   await expect(page.getByText('TikHub 已调用 2 次', { exact: true })).toBeVisible();
-  await expect(page.getByText('TikHub 今日已用 2 / 100 次', { exact: true })).toBeVisible();
+  await expect(page.getByText('采集服务今日已用 2 / 100 次', { exact: true })).toBeVisible();
 });

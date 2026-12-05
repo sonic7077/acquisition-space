@@ -1,9 +1,8 @@
 import type { Row } from '../api';
 import { Field } from '../components/ui';
 
-export function effectiveLeadsForIp(leads: Row[], ipId: string) {
-  if (!ipId) return [];
-  return leads.filter(lead => lead.effective_demand === true && (!lead.ip_id || lead.ip_id === ipId));
+export function effectiveLeads(leads: Row[]) {
+  return leads.filter(lead => lead.effective_demand === true);
 }
 
 export default function LeadDemandSelect({
@@ -36,7 +35,7 @@ export default function LeadDemandSelect({
           return (
             <option key={lead.id} value={lead.id}>
               {lead.intent} · {text.length > 70 ? text.slice(0, 70) + '…' : text}
-              {showSource && source && ` · ${source}`}{showSource && !lead.ip_id && ' · 未归属IP'}
+              {showSource && source && ` · ${source}`}
             </option>
           );
         })}

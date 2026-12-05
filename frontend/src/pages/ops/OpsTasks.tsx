@@ -14,7 +14,7 @@ import {
 import { api, patch, post, type Row } from "../../api";
 import DeleteRecordButton from "../../components/DeleteRecordButton";
 import { Badge, Card, Empty, Field, Modal, Notice, STATE, fmt, getError } from "../../components/ui";
-import { type Ctx, filterIp, useRows } from "../../context";
+import { type Ctx, useRows } from "../../context";
 import PublishTaskForm from "./PublishTaskForm";
 
 const PLATFORM_CODES: Record<string, string> = {
@@ -69,7 +69,7 @@ type FeedbackState = {
 } | null;
 
 export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialScheduleId?: string }) {
-  const schedules = filterIp(useRows("/schedules/options?unlinked_only=true", c.version), c.ip),
+  const schedules = useRows("/schedules/options?unlinked_only=true", c.version),
     [tasks, setTasks] = useState<Row[]>([]),
     [accounts, setAccounts] = useState<Row[]>([]),
     [createDraftId, setCreateDraftId] = useState<string | null>(c.initialDraftId || null),
@@ -144,21 +144,21 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
   };
 
   const load = () => {
-    const ipQuery = c.ip ? `?ip_id=${encodeURIComponent(c.ip)}` : "";
-    api<Row[]>(`/ops/publish-tasks${ipQuery}`)
+
+    api<Row[]>(`/ops/publish-tasks`)
       .then((rows) => {
         syncPrevStates(rows);
         setTasks(rows);
       })
       .catch(() => {});
-    api<Row[]>(`/ops/${c.can("ops-accounts") ? "accounts" : "publish-account-options"}${ipQuery}`)
+    api<Row[]>(`/ops/${c.can("ops-accounts") ? "accounts" : "publish-account-options"}`)
       .then(setAccounts)
       .catch(() => {});
   };
 
   useEffect(() => {
     load();
-  }, [c.version, c.ip]);
+  }, [c.version]);
 
   const verifyingTasks = tasks.filter(isVerifying);
   const verifyingCount = verifyingTasks.length;
@@ -169,9 +169,9 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
     reconcilingRef.current = true;
     if (manual) setReconciling(true);
     try {
-      const ipQuery = c.ip ? `?ip_id=${encodeURIComponent(c.ip)}` : "";
+
       const data = (await post(
-        `/ops/publish-tasks/reconcile-active${ipQuery}`,
+        `/ops/publish-tasks/reconcile-active`,
         {},
       )) as { reconciled: number; items: Row[] };
       const items = data.items || [];
@@ -196,8 +196,8 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
   const pollTasksReadOnly = async () => {
     if (reconcilingRef.current) return;
     try {
-      const ipQuery = c.ip ? `?ip_id=${encodeURIComponent(c.ip)}` : "";
-      const items = await api<Row[]>(`/ops/publish-tasks${ipQuery}`);
+
+      const items = await api<Row[]>(`/ops/publish-tasks`);
       for (const item of items) {
         const prev = prevStatesRef.current[item.id];
         if (prev && prev !== item.state) {
@@ -221,7 +221,7 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
       }
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [verifyingCount, hasQueuedTasks, c.ip]);
+  }, [verifyingCount, hasQueuedTasks]);
 
   async function dispatch(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -285,16 +285,15 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
     }, "已核验并登记公众号公开发表链接");
   }
 
-  const taskPage = usePagination(tasks, c.ip);
-  const legacyPage = usePagination(schedules, c.ip);
+  const taskPage = usePagination(tasks);
+  const legacyPage = usePagination(schedules);
   const detail = tasks.find(task => task.id === detailKey || task.schedule_id === detailKey);
   const readySchedules = schedules.filter((s) => !s.read_only && s.execution_mode !== "manual" &&
     !["cancelled", "needs_review", "unknown", "published"].includes(s.status));
   const selectedSchedule = readySchedules.find((s) => s.id === selectedScheduleId);
   const platformAccounts = selectedSchedule && !selectedSchedule.account_id ? accounts.filter(
     (a) => a.platform === PLATFORM_CODES[selectedSchedule.platform] &&
-      !["disabled", "promoter_disabled", "deleted", "removed"].includes(String(a.availability_status || "")) &&
-      (!a.ip_id || !selectedSchedule.ip_id || a.ip_id === selectedSchedule.ip_id),
+      !["disabled", "promoter_disabled", "deleted", "removed"].includes(String(a.availability_status || "")),
   ) : [];
 
   return (

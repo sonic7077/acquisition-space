@@ -12,7 +12,7 @@ import {
   type Row,
 } from "../api";
 import { Badge, Empty, Card, Field, Notice, getError } from "../components/ui";
-import { type Ctx, useRows, filterIp } from "../context";
+import { type Ctx, useRows } from "../context";
 import Teleprompter from "./Teleprompter";
 import PendingContentDialog from "./PendingContentDialog";
 import PixelMediaPanel from "./PixelMediaPanel";
@@ -59,7 +59,7 @@ function generationLocked(draft?: Row) {
 }
 
 export default function Assets(c: Ctx & { initialDraftId?: string }) {
-  const assets = filterIp(useRows("/assets", c.version), c.ip);
+  const assets = useRows("/assets", c.version);
   const [groups, setGroups] = useState<Row[]>([]);
   const [loadError, setLoadError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -113,9 +113,9 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       .catch(() => {});
   }, [c.version]);
 
-  const drafts = filterIp(groups, c.ip);
+  const drafts = groups;
   const content = drafts.flatMap(parent => [parent, ...parent.children]);
-  const uploadOptions = content.filter(item => (item.ip_id || item.publish_derivative) && !item.read_only);
+  const uploadOptions = content.filter(item => !item.read_only);
   const selectedDraft = uploadOptions.find(item => item.id === target);
   const availablePreview = content.find(item => item.id === preview);
   const canApprove = c.can("drafts") && c.me.role !== "member";
@@ -339,8 +339,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
     }, "图文顺序已更新");
   }
 
-  const draftPage = usePagination(drafts, c.ip);
-  const assetPage = usePagination(assets, c.ip);
+  const draftPage = usePagination(drafts);
+  const assetPage = usePagination(assets);
   const showMediaActions = c.me.role !== "member" || assetPage.items.some((a) => a.storage_mode === "local_path");
 
   return (

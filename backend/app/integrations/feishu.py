@@ -4,6 +4,7 @@ import json
 import logging
 from uuid import UUID
 
+from fastapi import HTTPException
 import httpx
 from sqlalchemy import select
 from ..db import Record, User, as_record, live_record, now
@@ -32,9 +33,9 @@ ALIASES = {
     'comment_scope': ['评论范围'], 'parent_comment_id': ['父评论ID'], 'reply_count': ['回复数'],
     'platform': ['平台'], 'platform_label': ['获客空间·来源平台'], 'sec_uid': ['sec_uid'],
     'cover': ['封面'], 'sample_median_likes': ['近30条中位点赞'],
-    'intent': ['意向分类'], 'contactable': ['可跟进'], 'ip_id': ['获客空间·IP'],
+    'intent': ['意向分类'], 'contactable': ['可跟进'],
 }
-MANAGED = {'获客空间ID': 1, '内容结构': 1, '获客空间·IP': 1, '获客空间·来源平台': 1}
+MANAGED = {'获客空间ID': 1, '内容结构': 1, '获客空间·来源平台': 1}
 
 
 class SyncConflict(IntegrationError):
@@ -196,7 +197,7 @@ class Feishu:
     def fields(self, table, row, refs):
         data = as_record(row)
         # Complete normalized structure, including local and remote relation IDs.
-        data = {k: v for k, v in data.items() if not k.startswith('feishu_') and k != 'transcript'}
+        data = {k: v for k, v in data.items() if not k.startswith('feishu_') and k not in {'transcript', 'ip_id'}}
         data['relations'] = {k: refs.get(data.get(k)) for k in ('author_id', 'material_id') if data.get(k)}
         data['platform_label']={'douyin':'抖音','xiaohongshu':'小红书','wechat_channels':'视频号'}.get(data.get('platform'),data.get('platform'))
         data['local_id'] = row.id
@@ -394,6 +395,8 @@ def sync_work_transcript(app, material, text, *, before=None):
         return {'status': 'conflict', 'message': '飞书作品表的获客空间ID有重复或不一致，请核对对应记录'}
     except IntegrationError as exc:
         return {'status': 'failed', 'message': str(exc)}
+    except HTTPException:
+        raise
     except Exception:
         LOGGER.warning('Unexpected Feishu transcript sync error for material %s', material.id)
         return {'status': 'failed', 'message': '飞书逐字稿同步异常，请核对作品表后重试'}

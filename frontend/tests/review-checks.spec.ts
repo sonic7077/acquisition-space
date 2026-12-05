@@ -23,10 +23,8 @@ test("编辑口播时实时检查格式和对标重合度，保存前原稿不�
   await expect(matches.nth(1).locator("mark")).toHaveText("甲乙丙丁戊己庚辛");
   await expect(matches.nth(1)).toContainText("8 字");
   await expect(report).toContainText("命中 18 / 18 字");
-  await page.getByRole("button", { name: "提词器", exact: true }).click();
-  const teleprompter = page.getByRole("dialog", { name: /提词器/ });
-  await teleprompter.getByRole("button", { name: "编辑文案", exact: true }).click();
-  await teleprompter.getByRole("button", { name: "稿件设置", exact: true }).click();
+  await expect(page.getByRole("button", { name: "提词器", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "编辑文案", exact: true }).click();
   const editor = page.getByRole("dialog", { name: "编辑稿件", exact: true });
   await editor.getByLabel("标题", { exact: true }).fill("这是一个已经写到十六个字以上的测试标题");
   await editor.getByLabel("正文", { exact: true }).fill("先核对合同——随后到评 论 区私信领取资料。");
@@ -44,7 +42,7 @@ test("编辑口播时实时检查格式和对标重合度，保存前原稿不�
   expect(detail.body).toBe(reference);
 
   await editor.getByLabel("标题", { exact: true }).fill("如何看合同");
-  await editor.getByLabel("正文", { exact: true }).fill("先核对合同。最后，我把核对步骤整理成了一份《家庭保单检查清单》，里面有三个检查项。");
+  await editor.getByLabel("正文", { exact: true }).fill("先核对合同。步骤已整理成《家庭保单检查清单》一份。");
   await editor.getByRole("combobox", { name: "事实核验状态", exact: true }).selectOption("none");
   await expect(editor.getByRole("region", { name: "规则体检" })).toContainText("全部通过");
   await editor.getByRole("button", { name: "保存新版本", exact: true }).click();
@@ -54,7 +52,7 @@ test("编辑口播时实时检查格式和对标重合度，保存前原稿不�
   await expect(page.getByText("当前版本已批准", { exact: true })).toBeVisible();
 });
 
-test("审稿操作横排，提词器编辑并保存口播正文", async ({ page, request }) => {
+test("审稿操作横排，直接编辑并保存口播正文", async ({ page, request }) => {
   await request.post("/api/auth/login", { data: { username: "admin", password: "admin" } });
   const ip = await (await request.post("/api/ips", { data: { name: "提词器编辑验收" } })).json();
   const saved = await (await request.post("/api/drafts", {
@@ -70,16 +68,15 @@ test("审稿操作横排，提词器编辑并保存口播正文", async ({ page,
   for (const name of ["编辑稿件", "用写手改编", "用辅助写手分析", "退回"]) {
     await expect(actions.getByRole("button", { name, exact: true })).toHaveCount(0);
   }
-  const teleButton = actions.getByRole("button", { name: "提词器", exact: true });
+  await expect(page.getByRole("button", { name: "提词器", exact: true })).toHaveCount(0);
   const tops = await actions.getByRole("button").evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().top));
   expect(new Set(tops).size).toBe(1);
   expect(await actions.evaluate(row => row.scrollWidth <= row.clientWidth)).toBe(true);
-  await teleButton.click();
-  const teleprompter = page.getByRole("dialog", { name: /提词器/ });
-  await teleprompter.getByRole("button", { name: "编辑文案", exact: true }).click();
-  await teleprompter.getByLabel("口播文案", { exact: true }).fill("重新核对合同中的保障责任。");
-  await teleprompter.getByRole("button", { name: "保存文案", exact: true }).click();
-  await expect(teleprompter.locator(".teleprompter")).toHaveText("重新核对合同中的保障责任。");
+  await page.getByRole("button", { name: "编辑文案", exact: true }).click();
+  const editor = page.getByRole("dialog", { name: "编辑稿件" });
+  await editor.getByLabel("正文", { exact: true }).fill("重新核对合同中的保障责任。");
+  await editor.getByRole("button", { name: "保存新版本", exact: true }).click();
+  await expect(page.locator(".script-body")).toHaveText("重新核对合同中的保障责任。");
   const draft = await (await request.get("/api/drafts/" + saved.id)).json();
   expect(draft).toMatchObject({
     version: 2, body: "重新核对合同中的保障责任。", publish_copy: "发布文案保留", approved_version: null,

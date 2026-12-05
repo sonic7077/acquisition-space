@@ -67,8 +67,8 @@ export default function OpsInteractions(c: Ctx) {
     }, "私信已发送");
   }
 
-  const commentPage = usePagination(comments, c.ip);
-  const sessionPage = usePagination(sessions, c.ip);
+  const commentPage = usePagination(comments);
+  const sessionPage = usePagination(sessions);
   const messagePage = usePagination(messages, msgTarget?.sessionId);
   return (
     <>

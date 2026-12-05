@@ -57,7 +57,7 @@ def test_batch_creates_independent_content_and_uploads_media_by_child_version(en
     for _ in skills:
         assert worker.run_once(app)
     assert len(prompts) == 4 and all(parent['body'] in p and '称呼你' in p for p in prompts)
-    assert all(('生成通用内容' in prompt) != with_ip for prompt in prompts)
+    assert all('生成通用内容' in prompt for prompt in prompts)
     assert {name for name in ('原创口播', '公众号', '图文贴', '朋友圈')
             if any('文体：' + name + '\n' in prompt for prompt in prompts)} == {'原创口播', '公众号', '图文贴', '朋友圈'}
     listing = client.get(base).json()

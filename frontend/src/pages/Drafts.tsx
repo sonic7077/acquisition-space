@@ -4,15 +4,14 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Search, Plus } from "lucide-react";
 import { post, patch, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice, fmt, getError } from "../components/ui";
-import { type Ctx, useRows, filterIp, IpSelect, verifiedKnowledge } from "../context";
-import Teleprompter from "./Teleprompter";
+import { type Ctx, useRows, verifiedKnowledge } from "../context";
 import RewriteDialog from "./RewriteDialog";
 import { LiveReviewChecks, ReviewChecks, type CleanedFields, type ReviewCheck } from "./ReviewChecks";
 
 const PUBLISH_COPY_LIMIT = 500;
 
 export default function Drafts(c: Ctx & { initialDraftId?: string }) {
-  const rows = filterIp(useRows("/drafts", c.version), c.ip),
+  const rows = useRows("/drafts", c.version),
     skills = useRows("/skills", c.version),
     knowledge = useRows(c.can("knowledge") ? "/knowledge" : "", c.version),
     [selected, setSelected] = useState(c.initialDraftId || ""),
@@ -21,8 +20,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     [saving, setSaving] = useState(false),
     [saveError, setSaveError] = useState(""),
     [focusFacts, setFocusFacts] = useState(false),
-    [target, setTarget] = useState(c.ip),
-    [tele, setTele] = useState(false),
     [rewrite, setRewrite] = useState<Row | null>(null);
   const [wordSync, setWordSync] = useState("");
   const [syncingWords, setSyncingWords] = useState(false);
@@ -47,7 +44,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     if (c.initialDraftId) setSelected(c.initialDraftId);
   }, [c.initialDraftId]);
   const filteredDrafts = rows.filter(draft => draft.title?.includes(q));
-  const draftPage = usePagination(filteredDrafts, JSON.stringify([c.ip, q]));
+  const draftPage = usePagination(filteredDrafts, q);
   const deepLink = useRef<string | undefined>(undefined);
   useEffect(() => {
     const id = c.initialDraftId;
@@ -76,7 +73,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
   function openEditor(draft: Row | null, focusFactStatus = false, clean?: CleanedFields) {
     editBaseline.current = draft;
     setSaveError("");
-    setTarget(draft ? draft.ip_id ?? "" : c.ip);
     setFocusFacts(focusFactStatus);
     setEdit(draft && clean ? cleanedDraft(draft, clean) : draft || {});
   }
@@ -106,7 +102,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     const data = {
       ...fields,
       ...(sourcesChanged ? { source_ids: sourceIds } : {}),
-      ...(baseline && !baseline.ip_id && target ? { ip_id: target } : {}),
     };
     setSaving(true);
     setSaveError("");
@@ -115,7 +110,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
         try {
           const draft = edit?.id
             ? await patch("/drafts/" + edit.id, { ...data, version: edit.version })
-            : await post("/drafts", { ...data, ip_id: target });
+            : await post("/drafts", data);
           setSelected(draft.id);
           setEdit(null);
         } catch (error) {
@@ -178,12 +173,11 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 <div>
                   <h2>{current.title}</h2>
                   <p>
-                    {current.is_generic_draft ? "通用改编稿" : current.ip_id ? c.ips.find((i) => i.id === current.ip_id)?.name || "已归属IP" : "未归属IP"} · 正文{current.body?.length || 0}字
+                    {current.is_generic_draft && "通用改编稿 · "}正文{current.body?.length || 0}字
                     {skillName && <> · <strong className="draft-skill">写手类型：{skillName}</strong></>}
                   </p>
                 </div>
                 <div className="button-row">
-                  <button onClick={() => setTele(true)}>提词器</button>
                   {!current.read_only && c.me.role !== "member" && (
                     <>
                       <button
@@ -211,6 +205,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 <Badge value={current.status} />
                 <span>封面字：{current.cover || "未设置"}</span>
                 {current.read_only && <span className="badge">共享 · 只读</span>}
+                {!current.read_only && <button className="text-button" type="button" onClick={() => openEditor(current)}>编辑文案</button>}
                 <button className="text-button" type="button" onClick={() => setRewrite(current)}>适配改写</button>
                 {!current.is_generic_draft && <span>
                   事实：
@@ -249,7 +244,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               {current.knowledge_change_reason && current.fact_status === "pending" && <Notice>{current.knowledge_change_reason}</Notice>}
               {current.source_evidence_restricted&&<Notice>部分来源素材或评论当前无访问权限，原始证据快照已隐藏。</Notice>}
               <article className="script-body">
-                {current.body || "稿件尚无正文，请编辑或使用IP与写手生成内容。"}
+                {current.body || "稿件尚无正文，请编辑或在写手管理中生成内容。"}
               </article>
               <section className="draft-output-details" aria-labelledby="publish-copy-heading">
                 <h3 id="publish-copy-heading">简述</h3>
@@ -292,16 +287,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
         >
           <form onSubmit={save}>
             <div className="form-grid">
-              {edit.id ? (
-                <Field label={edit.ip_id ? "归属IP" : "归属IP（可选）"}>
-                  <select aria-label="归属IP" value={target} onChange={(e) => setTarget(e.target.value)} disabled={!!edit.ip_id}>
-                    <option value="">未归属IP</option>
-                    {c.ips.map(ip => <option key={ip.id} value={ip.id}>{ip.name}</option>)}
-                  </select>
-                </Field>
-              ) : (
-                <Field label="目标IP"><IpSelect ips={c.ips} value={target} onChange={setTarget} /></Field>
-              )}
               <Field label="文体">
                 <select
                   name="skill"
@@ -403,7 +388,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
             <LiveReviewChecks onCleanFormat={fields => setEdit(cleanedDraft(edit, fields))} data={{
               draft_id: edit.id,
               version: edit.version,
-              ip_id: target || undefined,
               skill: edit.skill || "original-video-writer",
               title: edit.title ?? "",
               body: edit.body ?? "",
@@ -418,11 +402,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
         </Modal>
       )}
       {rewrite&&<RewriteDialog c={c} draft={rewrite} onClose={()=>setRewrite(null)} onCandidate={id=>{setSelected(id);setRewrite(null)}}/>}
-      {tele && current && (
-        <Teleprompter key={current.id} draft={current} onClose={() => setTele(false)}
-          run={current.read_only ? undefined : c.run}
-          onOpenSettings={draft => { setTele(false); openEditor(draft); }} />
-      )}
     </>
   );
 }

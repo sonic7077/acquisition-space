@@ -1316,7 +1316,7 @@ class VcatOperationsService:
     ) -> bool:
         if actor.role == "admin":
             return True
-        if acc.ip_id and not can_ip(db, actor, acc.ip_id):
+        if acc.ip_id and not active_ip(db.get(Record, acc.ip_id)):
             return False
         owner_id = acc.owner_user_id or (node.owner_user_id if node else None) or acc.bound_by
         return can_access_owner(db, actor, owner_id, write=write)
@@ -1326,14 +1326,14 @@ class VcatOperationsService:
             return actor.role == "admin"
         schedule = db.get(Record, target.schedule_id)
         owner_id = target.created_by or (schedule.owner_id if schedule else None)
-        return (not target.ip_id or can_ip(db, actor, target.ip_id)) and can_access_owner(
+        return (not target.ip_id or active_ip(db.get(Record, target.ip_id))) and can_access_owner(
             db, actor, owner_id, write=write,
         )
 
     def _can_access_post(self, db, actor: User, post: PublishedPost, account, node, *, write=False) -> bool:
         if actor.role == "admin":
             return True
-        if post.ip_id and not can_ip(db, actor, post.ip_id):
+        if post.ip_id and not active_ip(db.get(Record, post.ip_id)):
             return False
         if post.target_id:
             return self._can_access_target(db, actor, db.get(PublishTarget, post.target_id), write=write)
@@ -1700,8 +1700,6 @@ class VcatOperationsService:
             return 404, "发布账号已移除或不存在"
         if not self._can_access_account(db, actor, account, node, write=True):
             return 403, "没有此平台账号的操作权限"
-        if ip_id and account.ip_id and account.ip_id != ip_id:
-            return 403, "该账号不可用于当前稿件所属 IP"
         if node and actor.role != "admin" and node.owner_user_id != actor.id and account.owner_user_id != actor.id:
             return 403, "只能使用本人绑定的本机执行端账号"
         if account.platform != platform_code:
@@ -2891,8 +2889,6 @@ class VcatOperationsService:
         if not self._can_access_account(db, actor, acc, node, write=True):
             raise HTTPException(403, "没有此平台账号的操作权限")
         self._ensure_account_usable_for_publish(db, acc)
-        if acc.ip_id and sched.ip_id and acc.ip_id != sched.ip_id:
-            raise HTTPException(403, "平台账号与排期所属 IP 不一致")
         if PLATFORM_CODE_MAP.get(sp.get("platform")) != acc.platform:
             raise HTTPException(422, "平台账号与排期的发布平台不一致")
 

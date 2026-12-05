@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api, post } from "../../api";
 import { Field, Modal, Notice, getError } from "../../components/ui";
-import { type Ctx, filterIp, useRows } from "../../context";
+import { type Ctx, useRows } from "../../context";
 import { publishDraftLabel } from "../publishDraftLabel";
 import PublishOptionsFields, {
   buildMergedPlatformOptions,
@@ -22,7 +22,7 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
   defaultAccountId?: string;
   calendar?: boolean;
 }) {
-  const drafts = filterIp(useRows("/drafts/options", c.version), c.ip).filter(
+  const drafts = useRows("/drafts/options", c.version).filter(
     draft => draft.approved_version === draft.version && !draft.read_only &&
       (!calendar || !["tietu-writer", "moments-writer"].includes(draft.skill)),
   );
@@ -51,8 +51,7 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
   const content = contentResult?.draftId === draftId ? contentResult : null;
   const manual = skill === "tietu-writer" || (skill === "moments-writer" &&
     (platform === "朋友圈" || (content?.content != null && !content.content.video)));
-  const ipId = selectedDraft?.ip_id || "";
-  const query = draftId && !manual ? new URLSearchParams(ipId ? { ip_id: ipId, platform } : { platform }).toString() : "";
+  const query = draftId && !manual ? new URLSearchParams({ platform }).toString() : "";
   const result = query && accountResult?.query === query ? accountResult : null;
   const accounts = result?.accounts ?? [];
   const wechat = !manual && platform === "公众号";

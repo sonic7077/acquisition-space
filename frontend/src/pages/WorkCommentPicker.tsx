@@ -8,7 +8,6 @@ type WorkCommentPickerProps = {
   source?: Row;
   sourceRestricted?: boolean;
   version: number;
-  ipId: string;
   leads: Row[];
   selected: string[];
   disabled: boolean;
@@ -16,7 +15,7 @@ type WorkCommentPickerProps = {
   onChange: (ids: string[]) => void;
 };
 
-export default function WorkCommentPicker({materialId,source,sourceRestricted,version,ipId,leads,selected,disabled,initiallyOpen,onChange}:WorkCommentPickerProps) {
+export default function WorkCommentPicker({materialId,source,sourceRestricted,version,leads,selected,disabled,initiallyOpen,onChange}:WorkCommentPickerProps) {
   const [lookup,setLookup] = useState<{ id: string; source?: Row; failed?: boolean }>();
   useEffect(() => {
     if (!materialId || source || sourceRestricted) return;
@@ -33,8 +32,8 @@ export default function WorkCommentPicker({materialId,source,sourceRestricted,ve
 
   const resolved = lookup?.id === materialId ? lookup : undefined;
   const work = sourceRestricted ? undefined : source || resolved?.source;
-  const comments = work ? leads.filter(lead => lead.material_id === work.id && (!lead.ip_id || lead.ip_id === ipId)) : [];
-  const commentPage = usePagination(comments, JSON.stringify([materialId, ipId]));
+  const comments = work ? leads.filter(lead => lead.material_id === work.id) : [];
+  const commentPage = usePagination(comments, materialId);
   const selectedCount = comments.filter(lead => selected.includes(lead.id)).length;
   const missingSourceMessage = sourceRestricted || resolved && !resolved.failed ? '原作品当前不可访问。'
     : !materialId ? '此稿件尚未关联原作品。'

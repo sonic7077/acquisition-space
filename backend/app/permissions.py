@@ -19,7 +19,7 @@ FEATURES = {
     'reports': ('数据复盘', '结果'),
     'leads': ('客户线索', '结果'),
     'knowledge': ('知识库', '内容基础'),
-    'writers': ('IP与写手', '内容基础'),
+    'writers': ('写手管理', '内容基础'),
     'help': ('使用说明', '内容基础'),
 }
 ROLE_PERMISSIONS_ID = 'role-permissions'

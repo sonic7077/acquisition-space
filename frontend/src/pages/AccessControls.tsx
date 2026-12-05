@@ -105,7 +105,7 @@ export function DataSharing(c: Ctx) {
   }
 
   return <Card title="数据分享" subtitle="将本人名下的数据分享给本团队的指定队员。">
-    <Notice>共享数据为只读。队员仍须拥有对应功能权限和 IP 访问权限。取消勾选并保存即可撤回。</Notice>
+    <Notice>共享数据为只读。队员仍须拥有对应功能权限。取消勾选并保存即可撤回。</Notice>
     {error ? <><p className="error-text" role="alert">{error}</p><button onClick={retry}>重试</button></>
       : !data ? <p className="muted">正在读取队员…</p>
       : !data.members.length ? <Empty title="本团队暂无启用的队员" body="管理员可在用户管理中添加队员。" />

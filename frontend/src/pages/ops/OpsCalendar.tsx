@@ -154,8 +154,8 @@ export default function OpsCalendar(c: Ctx) {
   const range = useMemo(() => buildRange(anchorDate, view), [anchorDate, view]);
 
   const loadFilters = () => {
-    const q = c.ip ? `?ip_id=${encodeURIComponent(c.ip)}` : "";
-    api<{ accounts: Row[] }>(`/ops/calendar/filters${q}`)
+
+    api<{ accounts: Row[] }>(`/ops/calendar/filters`)
       .then((res) => setFilters({ accounts: res?.accounts || [] }))
       .catch(() => {});
   };
@@ -166,7 +166,6 @@ export default function OpsCalendar(c: Ctx) {
       start_date: range.start,
       end_date: range.end,
     });
-    if (c.ip) params.set("ip_id", c.ip);
     if (accountFilter) params.set("account_id", accountFilter);
     if (statusFilter) params.set("status", statusFilter);
     api<{ summary: Row; items: Row[] }>(`/ops/calendar?${params.toString()}`)
@@ -177,11 +176,11 @@ export default function OpsCalendar(c: Ctx) {
 
   useEffect(() => {
     loadFilters();
-  }, [c.version, c.ip]);
+  }, [c.version]);
 
   useEffect(() => {
     loadCalendar();
-  }, [c.version, c.ip, range.start, range.end, accountFilter, statusFilter]);
+  }, [c.version, range.start, range.end, accountFilter, statusFilter]);
 
   const accountOptions = filters.accounts;
 

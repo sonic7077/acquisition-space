@@ -182,7 +182,6 @@ export function ReviewChecks({ checks, onReviewFacts, onCleanFormat, live, wordS
 interface EditableFields {
   draft_id?: string;
   version?: number;
-  ip_id?: string;
   skill: string;
   title: string;
   body: string;
@@ -198,9 +197,7 @@ export function LiveReviewChecks({ data, onCleanFormat }: {
 }) {
   const body = JSON.stringify(data);
   const [result, setResult] = useState<{ body: string; checks?: ReviewCheck[]; error?: string }>();
-  const available = !!(data.draft_id || data.ip_id);
   useEffect(() => {
-    if (!available) return;
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
@@ -214,9 +211,8 @@ export function LiveReviewChecks({ data, onCleanFormat }: {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [body, available]);
+  }, [body]);
 
-  if (!available) return <p className="muted">选择目标 IP 后开始规则体检。</p>;
   if (result?.body !== body) return <p className="muted">正在检查当前改动…</p>;
   if (result.error) return <p className="error-text">检查暂不可用。{result.error}</p>;
   return <ReviewChecks checks={result.checks} onCleanFormat={onCleanFormat} live />;

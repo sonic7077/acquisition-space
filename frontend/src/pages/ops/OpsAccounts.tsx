@@ -5,7 +5,6 @@ import {
   ShieldCheck,
   QrCode,
   Trash2,
-  Unlink,
   MessageSquarePlus,
   Plus,
   Download,
@@ -31,14 +30,12 @@ export default function OpsAccounts(c: Ctx) {
     [nodesInfo, setNodesInfo] = useState<Row | null>(null),
     [includeRemoved, setIncludeRemoved] = useState(false),
     [filterAvailability, setFilterAvailability] = useState(""),
-    [unboundOnly, setUnboundOnly] = useState(false),
     [deployOpen, setDeployOpen] = useState(false),
     [loginModal, setLoginModal] = useState(false),
     [reloginAccount, setReloginAccount] = useState<Row | null>(null),
     [selectedPlatform, setSelectedPlatform] = useState("抖音"),
     [channelsSubType, setChannelsSubType] = useState("1"),
     [challenge, setChallenge] = useState<Row | null>(null),
-    [bindTarget, setBindTarget] = useState<Row | null>(null),
     [removeTarget, setRemoveTarget] = useState<Row | null>(null),
     [remarkTarget, setRemarkTarget] = useState<Row | null>(null),
     [dupData, setDupData] = useState<Row | null>(null),
@@ -50,13 +47,10 @@ export default function OpsAccounts(c: Ctx) {
   const load = (
     showRemoved = includeRemoved,
     avail = filterAvailability,
-    onlyUnbound = unboundOnly,
   ) => {
     const params = new URLSearchParams();
-    if (c.ip) params.set("ip_id", c.ip);
     if (showRemoved) params.set("include_removed", "true");
     if (avail) params.set("availability_status", avail);
-    if (onlyUnbound) params.set("unbound_only", "true");
     const q = params.toString() ? `?${params.toString()}` : "";
     api<Row[]>(`/ops/accounts${q}`)
       .then(setAccounts)
@@ -65,10 +59,9 @@ export default function OpsAccounts(c: Ctx) {
   };
 
   useEffect(() => {
-    load(includeRemoved, filterAvailability, unboundOnly);
-  }, [c.version, c.ip, includeRemoved, filterAvailability, unboundOnly]);
+    load(includeRemoved, filterAvailability);
+  }, [c.version, includeRemoved, filterAvailability]);
 
-  const ipName = (id: string) => c.ips.find((x) => x.id === id)?.name || "未绑定IP";
   const myNode: Row | null = nodesInfo?.my_node || null;
   const allowHardDelete = Boolean(nodesInfo?.allow_account_hard_delete) && c.me.role === "admin";
 
@@ -104,17 +97,6 @@ export default function OpsAccounts(c: Ctx) {
     setBusy(false);
   }
 
-  async function bindIp(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (!bindTarget) return;
-    const f = new FormData(e.currentTarget);
-    await c.run(async () => {
-      await post(`/ops/accounts/${bindTarget.id}/bind`, { ip_id: f.get("ip_id") });
-      setBindTarget(null);
-      load();
-    }, "平台账号归属已绑定");
-  }
-
   async function submitRemoveAccount(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!removeTarget) return;
@@ -143,12 +125,12 @@ export default function OpsAccounts(c: Ctx) {
     }, "账号备注已更新");
   }
 
-  const accountPage = usePagination(accounts, JSON.stringify([c.ip, includeRemoved, filterAvailability, unboundOnly]));
+  const accountPage = usePagination(accounts, JSON.stringify([includeRemoved, filterAvailability]));
 
   return (
     <>
       <Notice>
-        1:1 本机伴生模式：每位操作者在当前电脑运行本机执行端与桌面发布端，点击「同步业务账号」即可拉取已登录的抖音、小红书、视频号与 B 站业务账号，并绑定归属 IP。
+        1:1 本机伴生模式：每位操作者在当前电脑运行本机执行端与桌面发布端，点击「同步业务账号」即可拉取已登录的抖音、小红书、视频号与 B 站业务账号。
       </Notice>
 
       <Card
@@ -190,7 +172,7 @@ export default function OpsAccounts(c: Ctx) {
 
       <Card
         title={`平台业务账号 · ${accounts.length}`}
-        subtitle="绑定所属 IP 后，即可在「发布排期」与「发布日历」中选择对应账号发布"
+        subtitle="账号就绪后，可在「发布任务」中选择对应账号"
         action={
           <div className="button-row">
             <button
@@ -237,26 +219,18 @@ export default function OpsAccounts(c: Ctx) {
           <label className="check-row">
             <input
               type="checkbox"
-              checked={unboundOnly}
-              onChange={(e) => setUnboundOnly(e.target.checked)}
-            />
-            仅看未绑定IP
-          </label>
-          <label className="check-row">
-            <input
-              type="checkbox"
               checked={includeRemoved}
               onChange={(e) => setIncludeRemoved(e.target.checked)}
             />
             显示已移除/逻辑删除
           </label>
-          {(filterAvailability || unboundOnly || includeRemoved) && (
+          {(filterAvailability || includeRemoved) && (
             <button
               type="button"
               className="text-button"
               onClick={() => {
                 setFilterAvailability("");
-                setUnboundOnly(false);
+
                 setIncludeRemoved(false);
               }}
             >
@@ -273,7 +247,6 @@ export default function OpsAccounts(c: Ctx) {
                   <th>账号昵称 / UID</th>
                   <th>平台</th>
                   <th>所属执行端</th>
-                  <th>绑定IP</th>
                   <th>登录状态</th>
                   <th>综合可用态</th>
                   <th>诊断/验证</th>
@@ -297,7 +270,6 @@ export default function OpsAccounts(c: Ctx) {
                         <div>{a.node_name || "本机执行端"}</div>
                         <small className="muted">{a.node_status === "online" ? "在线" : a.node_status || "离线"}</small>
                       </td>
-                      <td>{ipName(a.ip_id)}</td>
                       <td>
                         <Badge value={a.login_status} />
                       </td>
@@ -319,23 +291,6 @@ export default function OpsAccounts(c: Ctx) {
                       <td>
                         {a.active ? (
                           <div className="button-row">
-                            <button className="text-button" onClick={() => setBindTarget(a)}>
-                              绑定IP
-                            </button>
-                            {a.ip_id && (
-                              <button
-                                className="text-button"
-                                onClick={() =>
-                                  c.run(async () => {
-                                    await post(`/ops/accounts/${a.id}/unbind`, {});
-                                    load();
-                                  }, "已解除账号 IP 绑定")
-                                }
-                              >
-                                <Unlink size={14} />
-                                解绑IP
-                              </button>
-                            )}
                             <button className="text-button" onClick={() => setRemarkTarget(a)}>
                               <MessageSquarePlus size={14} />
                               备注
@@ -573,24 +528,6 @@ export default function OpsAccounts(c: Ctx) {
         </Modal>
       )}
 
-      {bindTarget && (
-        <Modal title={`绑定归属IP · ${bindTarget.nickname}`} onClose={() => setBindTarget(null)}>
-          <form onSubmit={bindIp}>
-            <Field label="目标授权IP">
-              <select name="ip_id" defaultValue={bindTarget.ip_id || ""} required>
-                <option value="">请选择IP</option>
-                {c.ips.map((ip) => (
-                  <option key={ip.id} value={ip.id}>
-                    {ip.name}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <button className="primary">保存绑定</button>
-          </form>
-        </Modal>
-      )}
-
       {removeTarget && (
         <Modal title={`从本机发布端移除账号 · ${removeTarget.nickname}`} onClose={() => setRemoveTarget(null)}>
           <Notice>
@@ -675,7 +612,7 @@ export default function OpsAccounts(c: Ctx) {
           onClose={() => setSoftDeleteTarget(null)}
         >
           <Notice>
-            逻辑删除会停用该业务账号并解除 IP 归属，但完整保留所有历史发布任务、作品快照、指标与审计记录；后续常规同步不会静默恢复该账号。
+            逻辑删除会停用该业务账号，但完整保留所有历史发布任务、作品快照、指标与审计记录；后续常规同步不会静默恢复该账号。
           </Notice>
           <form
             onSubmit={(e) => {

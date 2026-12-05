@@ -64,7 +64,7 @@ def register(app, get_db, current, audit):
     def ready(db):
         cfg = settings(db, 'collection')
         if not cfg.get('enabled') or not cfg.get('api_key_encrypted'):
-            raise HTTPException(409, '请管理员在系统设置中配置并启用 TikHub API Key')
+            raise HTTPException(409, '请管理员在系统设置中配置并启用采集服务')
 
     def enqueue(db, user, ip_id, task, opts):
         if ip_id:

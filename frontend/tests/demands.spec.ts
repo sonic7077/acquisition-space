@@ -23,7 +23,6 @@ test('客户线索是需求的唯一入口，转选题和写手直接引用线�
   await expect(page.getByRole('heading', {name: '客户线索', exact: true})).toBeVisible();
   await expect(page).toHaveURL(/#leads$/);
   await expect(page.getByRole('button', {name: '需求库', exact: true})).toHaveCount(0);
-  await page.getByLabel('筛选IP', {exact: true}).selectOption(ip.id);
   await page.getByText('评论分类与有效需求标准', {exact: true}).click();
   await expect(page.getByText('非反对', {exact: false}).first()).toBeVisible();
   await page.getByLabel('仅看有效需求', {exact: true}).check();
@@ -53,8 +52,7 @@ test('客户线索是需求的唯一入口，转选题和写手直接引用线�
   await expect(rewrite.getByLabel('改编提示包', {exact: true})).toContainText(lead.body);
   await rewrite.getByRole('button', {name: '关闭', exact: true}).click();
 
-  await page.getByRole('button', {name: 'IP与写手', exact: true}).click();
-  await page.getByLabel('目标IP', {exact: true}).selectOption(ip.id);
+  await page.getByRole('button', {name: '写手管理', exact: true}).click();
   await page.getByText('写作与分析', {exact: true}).click();
   const writing = page.locator('.card').filter({has: page.getByRole('heading', {name: '创建内容任务', exact: true})});
   const demand = writing.getByLabel('关联需求（可选）', {exact: true});

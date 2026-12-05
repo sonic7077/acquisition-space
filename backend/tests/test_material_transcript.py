@@ -44,6 +44,40 @@ def wav_body(seconds=0.1):
     return buf.getvalue()
 
 
+def test_material_report_requires_transcript_and_only_includes_related_data(setup):
+    from backend.app.integrations.transcript import supported_identity, transcript_key
+
+    app, client, team, ip = setup
+    work = add_material(client, ip, title='当前作品', ip_id=None, likes=50)
+    other = add_material(client, ip, title='另一个作品', ip_id=None, platform_id='7348888888888888889')
+    url = f"/api/reports?material_id={work['id']}"
+    assert client.get(url).status_code == 409
+    owner = client.get('/api/auth/me').json()['id']
+    with app.state.Session.begin() as db:
+        row = db.get(Record, work['id'])
+        db.add(Record(id=transcript_key(row.id, supported_identity(row.payload)), kind='material_transcript',
+                      owner_id=owner, payload={'text': '已完成的旧转写。'}))
+        db.add(Record(kind='leads', owner_id=owner, payload={'material_id': other['id'], 'contactable': True}))
+
+    file = f"date,work_id,views,leads\n2026-12-05,{work['platform_id']},50,2\n2026-12-05,{other['platform_id']},99,3\n"
+    reply = client.post('/api/metrics/import', data={'material_id': work['id'], 'platform': '抖音'},
+                        files={'file': ('数据.csv', file.encode())})
+    assert reply.is_success and reply.json()['added'] == 1 and len(reply.json()['errors']) == 1
+    assert client.post('/api/metrics/import', data={'platform': '抖音'},
+                       files={'file': ('数据.csv', file.encode())}).is_success
+    report = client.get(url).json()
+    assert report['material']['transcript'] == '已完成的旧转写。'
+    assert report['works'] == 1 and report['views'] == 50
+    assert [entry['material_id'] for entry in report['metrics']] == [work['id']]
+    assert '人工登记或已标记线索 0 条' in report['sections'][3]['body']
+
+    assert client.post('/api/users', json={'username': 'rep-member', 'name': '复盘队员', 'role': 'member',
+                       'team_id': team['id'], 'password': 'Report-123456!'}).is_success
+    member = TestClient(app)
+    assert member.post('/api/auth/login', json={'username': 'rep-member', 'password': 'Report-123456!'}).is_success
+    assert member.get(url).status_code == 403
+
+
 def detail(url='https://v26-web.douyinvod.com/media.wav'):
     return httpx.Response(200, json={'code': 200, 'data': {'aweme_detail': {
         'video': {'play_addr_h264': {'url_list': [url]}},
@@ -421,11 +455,11 @@ def test_search_queues_transcript_and_worker_reports_progress_and_syncs(setup, m
 
 
 def test_feishu_retry_uses_saved_text_and_does_not_repeat_provider_calls(setup, monkeypatch):
-    from backend.app.integrations import feishu
+    from backend.app.integrations import feishu, transcript
     app, client, _, ip = setup
     material = add_material(client, ip)
     url = f'/api/materials/{material["id"]}/transcript'
-    results = iter(('failed', 'synced'))
+    results = iter(('failed', 'failed', 'failed', 'failed', 'synced'))
     submitted = []
 
     def sync(app_, material_, text, *, before=None):
@@ -444,12 +478,81 @@ def test_feishu_retry_uses_saved_text_and_does_not_repeat_provider_calls(setup, 
         return httpx.Response(200, json={'text': '已经保存的原文。'})
 
     app.state.integration_transport = httpx.MockTransport(handler)
-    assert client.post(url, json={}).json()['feishu']['status'] == 'failed'
+    clock = fake_retry_clock(transcript, monkeypatch)
+    assert client.post(url, json={}).json()['feishu']['status'] == 'pending'
+    assert not transcript.run_next_transcript(app)
+    assert client.post(url + '/feishu', json={}).json()['status'] == 'pending'
+    for delay in (5, 7.5, 10):
+        clock[0] += delay - 0.25
+        assert not transcript.run_next_transcript(app)
+        clock[0] += 0.25
+        assert transcript.run_next_transcript(app)
+    assert client.get(url).json()['feishu']['status'] == 'failed'
     assert client.get(url).json()['text'] == '已经保存的原文。'
+    clock[0] += 30
+    assert not transcript.run_next_transcript(app)
     assert client.post(url + '/feishu', json={}).json()['status'] == 'synced'
     assert client.get(url).json()['feishu']['status'] == 'synced'
     assert calls == ['api.tikhub.io', 'v26-web.douyinvod.com', 'asr.example']
-    assert submitted == [(material['id'], '已经保存的原文。')] * 2
+    assert submitted == [(material['id'], '已经保存的原文。')] * 5
+
+
+def fake_retry_clock(transcript, monkeypatch):
+    from types import SimpleNamespace
+
+    clock = [1000.0]
+    delays = iter((5, 7.5, 10))
+
+    def uniform(lower, upper):
+        assert (lower, upper) == (5, 10)
+        return next(delays)
+
+    monkeypatch.setattr(transcript, 'time', SimpleNamespace(time=lambda: clock[0], monotonic=transcript.time.monotonic))
+    monkeypatch.setattr(transcript, 'uniform', uniform, raising=False)
+    return clock
+
+
+@pytest.mark.parametrize('success_on,budget,attempts', [(3, 10, 3), (None, 10, 4), (None, 1, 2)])
+def test_transcript_retries_on_schedule_and_stops_at_success_or_limit(setup, monkeypatch, success_on, budget, attempts):
+    from backend.app.integrations import transcript
+
+    app, client, _, ip = setup
+    assert client.put('/api/settings', json={'collection': {'daily_budget': budget}}).is_success
+    material = add_material(client, ip)
+    url = f'/api/materials/{material["id"]}/transcript'
+    clock = fake_retry_clock(transcript, monkeypatch)
+    calls = []
+
+    def handler(request):
+        if request.url.host == 'api.tikhub.io':
+            calls.append(clock[0])
+            return detail()
+        if request.url.host.endswith('.douyinvod.com'):
+            return httpx.Response(200, headers={'Content-Type': 'audio/wav'}, content=wav_body())
+        if len(calls) == success_on:
+            return httpx.Response(200, json={'text': '重试后识别成功。'})
+        return httpx.Response(503)
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    assert client.post(url + '?background=true', json={}).status_code == 202
+    assert transcript.run_next_transcript(app)
+    assert client.get(url).json()['status'] == 'queued'
+    assert client.post(url + '?background=true', json={}).status_code == 202
+    restarted = create_app(app.state.data_dir)
+    restarted.state.integration_transport = app.state.integration_transport
+    for delay in (5, 7.5, 10)[:attempts - 1]:
+        clock[0] += delay - 0.25
+        assert not transcript.run_next_transcript(restarted)
+        clock[0] += 0.25
+        assert transcript.run_next_transcript(restarted)
+    clock[0] += 30
+    assert not transcript.run_next_transcript(restarted)
+    result = client.get(url).json()
+    assert result['status'] == ('completed' if success_on else 'failed')
+    assert calls == [1000, 1005, 1012.5, 1022.5][:min(budget, attempts)]
+    if budget < attempts:
+        assert '预算已耗尽' in result['error']
+    assert client.get('/api/collection/status').json()['today_calls'] == len(calls)
 
 
 def test_worker_resumes_interrupted_feishu_write_from_saved_transcript(setup, monkeypatch):

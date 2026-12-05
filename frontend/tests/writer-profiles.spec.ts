@@ -34,8 +34,8 @@ test('从飞书学习口吻后在当前写手中展示待采纳语感', async ({
 
   await page.goto('/');
   await page.getByRole('button', {name: '进入工作台'}).click();
-  await page.getByRole('button', {name: 'IP与写手', exact: true}).click();
-  await page.getByLabel('目标IP', {exact: true}).selectOption(ip.id);
+  await page.getByRole('button', {name: '写手管理', exact: true}).click();
+  await page.getByLabel('专属写手', {exact: true}).selectOption(writer.id);
   await page.getByText('查看 Skill 与管理', {exact: true}).click();
   const entry = page.getByRole('button', {name: '从飞书学习口吻', exact: true});
   await expect(entry).toBeVisible();
@@ -82,14 +82,14 @@ test('编辑专属写手 Skill 正文，保存后可重载并查看旧正文',as
 
   await page.goto('/');
   await page.getByRole('button',{name:'进入工作台'}).click();
-  await page.getByRole('button',{name:'IP与写手',exact:true}).click();
-  await page.getByLabel('目标IP',{exact:true}).selectOption(ip.id);
+  await page.getByRole('button',{name:'写手管理',exact:true}).click();
+  await page.getByLabel('专属写手',{exact:true}).selectOption(writer.id);
   const edit=page.getByRole('button',{name:'编辑 Skill',exact:true});
   await expect(edit).toBeVisible();
   await page.getByLabel('写手名称',{exact:true}).fill('未保存的问卷修改');
   await expect(edit).toBeDisabled();
   await page.reload();
-  await page.getByLabel('目标IP',{exact:true}).selectOption(ip.id);
+  await page.getByLabel('专属写手',{exact:true}).selectOption(writer.id);
   await edit.click();
   const editor=page.getByRole('dialog',{name:'编辑写手 Skill'});
   const body=editor.getByRole('textbox',{name:'Skill 正文（Markdown）'});
@@ -112,7 +112,7 @@ test('编辑专属写手 Skill 正文，保存后可重载并查看旧正文',as
   await expect(editor).not.toBeVisible();
 
   await page.reload();
-  await page.getByLabel('目标IP',{exact:true}).selectOption(ip.id);
+  await page.getByLabel('专属写手',{exact:true}).selectOption(writer.id);
   await expect(edit).toBeVisible();
   await page.getByText('查看 Skill 与管理',{exact:true}).click();
   await expect(page.getByLabel('生成的SKILL',{exact:true})).toHaveValue(revised);
@@ -121,7 +121,7 @@ test('编辑专属写手 Skill 正文，保存后可重载并查看旧正文',as
   await expect(page.locator('.writer-history:visible')).toHaveText(writer.skill_text);
 });
 
-test('一键生成关联知识的 IP Skill，再适配改写',async({page,request})=>{
+test('一键生成关联知识的写手 Skill，再适配改写',async({page,request})=>{
   await request.post('/api/auth/login',{data:{username:'admin',password:'admin'}});
   const team=await(await request.post('/api/teams',{data:{name:'写手页面验收'}})).json();
   const ip=await(await request.post('/api/ips',{data:{name:'写手验收IP',team_id:team.id}})).json();
@@ -135,8 +135,7 @@ test('一键生成关联知识的 IP Skill，再适配改写',async({page,reques
   const doc=await importKnowledge('实用业务证据.md','保障项与免责条款均以具体合同记载为准。');
   await importKnowledge('未核验业务材料.md','此文件保留待核验。');
   expect((await request.patch('/api/knowledge/'+doc.id,{data:{status:'verified'}})).ok()).toBe(true);
-  await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'IP与写手',exact:true}).click();
-  await page.getByLabel('目标IP',{exact:true}).selectOption(ip.id);
+  await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'写手管理',exact:true}).click();
   const form=page.getByRole('form',{name:'写手 Skill 配置'});
   await expect(form.getByRole('button',{name:'生成写手 Skill',exact:true})).toBeVisible();
   await page.getByRole('button',{name:'新建写手',exact:true}).click();
@@ -258,12 +257,8 @@ test('真实队列的受控改编候选保留原稿，发布信息与正文分�
     await expect(page.getByText(summary,{exact:true})).toBeVisible();
     expect(prompt).toContain('500');
     expect(prompt).toContain('#话题');
-    await page.getByRole('button',{name:'提词器',exact:true}).click();
-    const teleprompter = page.getByRole('dialog',{name:/提词器/});
-    await expect(teleprompter).toContainText('先核对家庭已有保障，再结合预算安排优先顺序。');
-    await expect(teleprompter).not.toContainText(summary);
-    await teleprompter.getByRole('button',{name:'编辑文案',exact:true}).click();
-    await teleprompter.getByRole('button',{name:'稿件设置',exact:true}).click();
+    await expect(page.getByRole('button',{name:'提词器',exact:true})).toHaveCount(0);
+    await page.getByRole('button',{name:'编辑文案',exact:true}).click();
     const editor = page.getByRole('dialog');
     await expect(editor.getByLabel('简述',{exact:true})).toHaveValue(summary);
     await editor.getByLabel('简述',{exact:true}).fill('字'.repeat(501));
@@ -284,8 +279,7 @@ test('队员可创建写手草稿，但不能启用或更改团队生效写手',
   shared=await(await request.post(`/api/writers/${shared.id}/compile`,{data:{version:shared.version}})).json();shared=await(await request.post(`/api/writers/${shared.id}/activate`,{data:{version:shared.version}})).json();
   const username='writer_member_'+Date.now();
   await request.post('/api/users',{data:{username,name:'写手队员',password:'Writer-123456!',role:'member',team_id:team.id,ip_ids:[ip.id]}});
-  await page.goto('/');await page.getByLabel('用户名').fill(username);await page.getByLabel('密码',{exact:true}).fill('Writer-123456!');await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'IP与写手',exact:true}).click();
-  await page.getByLabel('目标IP',{exact:true}).selectOption(ip.id);
+  await page.goto('/');await page.getByLabel('用户名').fill(username);await page.getByLabel('密码',{exact:true}).fill('Writer-123456!');await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'写手管理',exact:true}).click();
   await expect(page.getByRole('button',{name:'新建写手',exact:true})).toBeVisible();
   const form=page.getByRole('form',{name:'写手 Skill 配置'});
   await expect(form.getByLabel('专属写手',{exact:true}).locator(`option[value="${shared.id}"]`)).toHaveCount(0);
@@ -293,7 +287,6 @@ test('队员可创建写手草稿，但不能启用或更改团队生效写手',
   const denied=await page.request.patch(`/api/writers/${shared.id}`,{data:{version:shared.version,name:'非法修改'}});expect(denied.status()).toBe(403);
   const own=await(await page.request.post('/api/writers',{data:{ip_id:ip.id,name:'队员自己的草稿',answers:['顾问','家庭','咨询','待核实','预算','不承诺','无','直说','无','你','1000','视频号']}})).json();
   await page.reload();
-  await page.getByLabel('目标IP',{exact:true}).selectOption(ip.id);
   await form.getByLabel('专属写手',{exact:true}).selectOption(own.id);
   await form.getByRole('button',{name:'生成写手 Skill',exact:true}).click();
   await expect(form.getByText('待审核',{exact:true})).toBeVisible();
@@ -302,4 +295,37 @@ test('队员可创建写手草稿，但不能启用或更改团队生效写手',
   await page.getByText('查看 Skill 与管理',{exact:true}).click();
   await expect(page.getByRole('button',{name:'从飞书学习口吻',exact:true})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'确认启用写手',exact:true})).toHaveCount(0);await expect(page.getByRole('button',{name:'系统设置',exact:true})).toHaveCount(0);
+});
+
+test('只有选择具体写手后才显示该写手的学习文件', async ({ page, request }) => {
+  await request.post('/api/auth/login', {data: {username: 'admin', password: 'admin'}});
+  const answers = ['顾问', '家庭', '咨询', '待核实', '预算', '不承诺', '无', '直说', '无', '你', '1000', '视频号'];
+  async function createWriter(name: string) {
+    const response = await request.post('/api/writers/generate', {data: {name, answers}});
+    expect(response.ok()).toBe(true);
+    return response.json();
+  }
+  const first = await createWriter('学习文件写手甲');
+  const second = await createWriter('学习文件写手乙');
+  await page.goto('/#writers');
+  await page.getByRole('button', {name: '进入工作台'}).click();
+  const select = page.getByLabel('专属写手', {exact: true});
+  const learning = page.getByRole('heading', {name: '写手学习与规则', exact: true});
+  await expect(select).toHaveValue('');
+  await expect(learning).toHaveCount(0);
+  await select.selectOption(first.id);
+  await expect(learning).toBeVisible();
+  await page.getByRole('button', {name: '上传学习文件', exact: true}).click();
+  const upload = page.getByRole('dialog', {name: '上传学习文件'});
+  await upload.getByLabel('学习文件', {exact: true}).setInputFiles({
+    name: '甲的表达样本.txt', mimeType: 'text/plain', buffer: Buffer.from('先说明判断，再举一个例子。'),
+  });
+  await upload.getByRole('button', {name: '上传文件', exact: true}).click();
+  await expect(page.getByText('甲的表达样本.txt', {exact: true})).toBeVisible();
+  await select.selectOption(second.id);
+  await expect(page.getByText('甲的表达样本.txt', {exact: true})).toHaveCount(0);
+  await select.selectOption(first.id);
+  await expect(page.getByText('甲的表达样本.txt', {exact: true})).toBeVisible();
+  await select.selectOption('');
+  await expect(learning).toHaveCount(0);
 });

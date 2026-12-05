@@ -121,8 +121,6 @@ def job_view(row):
 def media_blocker(draft):
     if draft.payload.get('publish_derivative'):
         return None
-    if not draft.ip_id:
-        return '请先在审稿页适配到目标 IP'
     if draft.payload.get('approved_version') != draft.payload['version']:
         return '请先批准当前稿件版本'
     return None
@@ -208,14 +206,33 @@ def register(app, get_db, current, audit):
         clone_unavailable_reason = None
         if enabled and not clone_available:
             clone_unavailable_reason = 'spark_disabled' if engine == 'off' else 'clone_runtime_missing'
+        schemes = catalog()
+        for scheme in schemes:
+            for variant in scheme['variants']:
+                if style_demo_file(scheme['id'], variant['id']):
+                    variant['demo_url'] = str(app.url_path_for('style_demo', scheme=scheme['id'], variant=variant['id']))
         return {
             'enabled': enabled,
-            'schemes': catalog(),
+            'schemes': schemes,
             'clone_available': clone_available,
             **({'clone_engine': engine} if engine in CLONE_ENGINE_NAMES else {}),
             'clone_unavailable_reason': clone_unavailable_reason,
             'reference_configured': user.role == 'admin' and pixel_voice.has_reference(app, user.id),
         }
+
+    def style_demo_file(scheme, variant):
+        if variant not in STYLES.get(scheme, {}):
+            return None
+        path = app.state.data_dir / 'video-style-demos' / scheme / f'{variant}.mp4'
+        return path if path.is_file() else None
+
+    @app.get('/api/assets/pixel/demos/{scheme}/{variant}')
+    def style_demo(scheme: str, variant: str, user=Depends(current), db=Depends(get_db)):
+        path = style_demo_file(scheme, variant)
+        if path is None:
+            raise HTTPException(404, '当前风格暂无 Demo')
+        db.commit()
+        return FileResponse(path, media_type='video/mp4')
 
     @app.get('/api/assets/pixel')
     def status(draft_id: str, version: int, user=Depends(current), db=Depends(get_db)):

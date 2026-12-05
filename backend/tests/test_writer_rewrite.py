@@ -86,7 +86,7 @@ def test_edited_or_expired_writer_knowledge_is_omitted_until_verified(env):
     assert '核验后的最新正文' in refreshed['prompt']
 
 
-def test_context_requires_real_transcript_and_active_same_ip_writer(env):
+def test_context_requires_real_transcript_and_active_writer(env):
     app,c,ip,users=env;w=ready(c,ip['id']);d=draft(c,ip['id']);p=params(w,d);url=f"/api/drafts/{d['id']}/rewrite/context"
     r=c.post(url,json={**p,'reference':''});assert r.status_code==422
     assert c.post(url,json={**p,'transcript_confirmed':False}).status_code==422
@@ -96,7 +96,7 @@ def test_context_requires_real_transcript_and_active_same_ip_writer(env):
     assert ctx['parent_draft_id']==d['id']
     assert c.post(url,json={**p,'skill':'writer-self-evolve'}).status_code==422
     team=c.post('/api/teams',json={'name':'外组'}).json();outside=c.post('/api/ips',json={'name':'外IP','team_id':team['id']}).json();ow=ready(c,outside['id'])
-    assert c.post(url,json={**p,'writer_id':ow['id'],'writer_version':ow['version']}).status_code==422
+    assert c.post(url,json={**p,'writer_id':ow['id'],'writer_version':ow['version']}).is_success
     assert c.post(url,json={**p,'version':9}).status_code==409
     assert c.post(url,json={**p,'writer_version':1}).status_code==409
     newer=c.patch(f"/api/writers/{w['id']}",json={'version':w['version'],'name':'新写手名字'}).json()
@@ -243,7 +243,7 @@ def test_learned_rules_cannot_count_same_root_candidates_and_auxiliary_approval(
     ids=[]
     with app.state.Session() as db:
         for i in range(3):
-            row=Record(kind='drafts',ip_id=ip['id'],payload={'title':'候选','body':'修改后的正文','history':[{'body':'修改前的正文'}],'root_draft_id':root['id']})
+            row=Record(kind='drafts',ip_id=ip['id'],payload={'title':'候选','body':'修改后的正文','history':[{'body':'修改前的正文'}],'root_draft_id':root['id'],'writer_snapshot':{'id':w['id']}})
             db.add(row);db.flush();ids.append(row.id)
         db.commit()
     r=c.post(f"/api/writers/{w['id']}/rules/{rule['id']}/adopt",json={'evidence_ids':ids})

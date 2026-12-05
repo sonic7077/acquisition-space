@@ -47,12 +47,15 @@ test("运营主菜单、1对1本机执行端、零上传本机路径素材、三
       data: {
         ip_id: ip.id,
         title: "运营联调稿件",
+        fact_status: "none",
         body: "基于事实核验的测试内容。",
         sources: [{ id: doc.id, hash: doc.hash, title: doc.title }],
       },
     })
   ).json();
-  draft = await (await request.post(`/api/drafts/${draft.id}/approve`, { data: { version: draft.version } })).json();
+  const approval = await request.post(`/api/drafts/${draft.id}/approve`, { data: { version: draft.version } });
+  expect(approval.ok(), await approval.text()).toBe(true);
+  draft = await approval.json();
 
   const agent = await startE2ELocalAgent(request, baseURL || "http://127.0.0.1:8001", "运营E2E本机");
   const tmpMediaDir = fs.mkdtempSync(path.join(os.tmpdir(), "acq-e2e-media-"));
@@ -129,14 +132,7 @@ test("运营主菜单、1对1本机执行端、零上传本机路径素材、三
     await expect(page.getByText("测试抖音号")).toBeVisible();
     await expect(page.getByText("测试视频号")).toBeVisible();
 
-    await page.locator("tr", { hasText: "测试抖音号" }).getByRole("button", { name: "绑定IP" }).click();
-    await page.getByRole("dialog").getByLabel("目标授权IP").selectOption(ip.id);
-    await page.getByRole("dialog").getByRole("button", { name: "保存绑定" }).click();
-
-    await page.locator("tr", { hasText: "测试抖音号" }).getByRole("button", { name: "解绑IP" }).click();
-    await page.locator("tr", { hasText: "测试抖音号" }).getByRole("button", { name: "绑定IP" }).click();
-    await page.getByRole("dialog").getByLabel("目标授权IP").selectOption(ip.id);
-    await page.getByRole("dialog").getByRole("button", { name: "保存绑定" }).click();
+    await expect(page.getByRole("button", { name: "绑定IP" })).toHaveCount(0);
 
     await page.getByRole("button", { name: "扫码新增账号", exact: true }).click();
     await page.getByRole("dialog").getByRole("button", { name: "生成登录链接 / 二维码" }).click();

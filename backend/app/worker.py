@@ -9,7 +9,7 @@ from sqlalchemy import select
 from .db import Record, User, now
 from .knowledge import verified_document
 from .demand_analysis import demand_current
-from .security import can_ip, can_record
+from .security import active_ip, can_record
 from .permissions import has_feature, writing_feature
 from .default_writers import inputs_current as default_inputs_current
 from .material_writing import material_inputs_current
@@ -81,7 +81,7 @@ def run_primary(app):
         owner = db.get(User, owner_id)
         settings = db.get(Record, 'system-settings')
         config = settings.payload.get('model', {}) if settings else {}
-        if (not owner or not owner.active or (not ctx.get('generic_material') and not can_ip(db, owner, ip_id))
+        if (not owner or not owner.active or (ip_id and not active_ip(db.get(Record, ip_id)))
                 or not has_feature(db, owner, writing_feature(ctx))):
             row.payload = {**row.payload, 'status': 'failed', 'error': '提交者权限已变更，任务已取消'}
             db.commit()
@@ -153,7 +153,7 @@ def run_primary(app):
         job = db.get(Record, job_id)
         owner = db.get(User, owner_id)
         retain_raw = True
-        if (not owner or not owner.active or (not ctx.get('generic_material') and not can_ip(db, owner, ip_id))
+        if (not owner or not owner.active or (ip_id and not active_ip(db.get(Record, ip_id)))
                 or not has_feature(db, owner, writing_feature(ctx))):
             retain_raw = False
             error = '提交者权限已变更，结果未写入稿件'
@@ -200,17 +200,17 @@ def main():
     from .pixel_media import run_once as run_pixel_media
     app = create_app()
 
-    def consume(action, label):
+    def consume(action, label, idle_seconds):
         while True:
             try:
                 worked = action(app)
             except Exception as exc:
                 logging.getLogger(__name__).warning('%s worker failed (%s); will check the queue again', label, type(exc).__name__)
                 worked = False
-            time.sleep(1 if worked else 5)
+            time.sleep(1 if worked else idle_seconds)
 
-    for action, label in ((run_next_transcript, 'material-transcript'), (run_pixel_media, 'pixel-media')):
-        Thread(target=consume, args=(action, label), name=label, daemon=True).start()
+    Thread(target=consume, args=(run_next_transcript, 'material-transcript', 1), name='material-transcript', daemon=True).start()
+    Thread(target=consume, args=(run_pixel_media, 'pixel-media', 5), name='pixel-media', daemon=True).start()
     while True:
         worked = run_primary(app)
         time.sleep(1 if worked else 5)

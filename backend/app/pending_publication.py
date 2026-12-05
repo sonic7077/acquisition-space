@@ -53,14 +53,14 @@ def rendition_writer(db, user, draft):
     saved = (draft.payload.get('writer_snapshot') or {}).get('id')
     if saved and not saved.startswith('default:'):
         row = db.get(Record, saved)
-        if (not live_record(row, 'writers') or (draft.ip_id and row.ip_id != draft.ip_id)
+        if (not live_record(row, 'writers')
                 or not can_record(db, user, row)):
-            raise HTTPException(409, '当前稿件写手不可用，请核对写手归属和访问权限')
+            raise HTTPException(409, '当前稿件写手不可用，请核对写手状态和访问权限')
         if row.payload.get('status') != 'active':
-            raise HTTPException(409, '请在「IP与写手」更新并启用当前稿件的写手')
+            raise HTTPException(409, '请在「写手管理」更新并启用当前稿件的写手')
         return row
-    if not saved and draft.ip_id:
-        candidates = db.scalars(select(Record).where(Record.kind == 'writers', Record.ip_id == draft.ip_id)
+    if not saved:
+        candidates = db.scalars(select(Record).where(Record.kind == 'writers', Record.owner_id == draft.owner_id)
                                 .order_by(Record.updated_at.desc()))
         return next((row for row in candidates if live_record(row, 'writers')
                      and row.payload.get('is_default') and row.payload.get('status') == 'active'
@@ -140,7 +140,8 @@ def register(app, get_db, current, audit, review_image_fields):
             for skill in requested:
                 if skill not in remaining:
                     continue
-                ctx = build_context(ip, None, source['title'], skill)
+                ctx = build_context(None, None, source['title'], skill)
+                ctx['ip_id'] = draft.ip_id
                 ctx.update(parent_draft_id=key, parent_version=data.version, publish_derivative=True,
                            original_body=source['body'])
                 if ip is None:
