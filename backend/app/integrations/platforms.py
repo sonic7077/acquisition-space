@@ -117,6 +117,9 @@ def comments(request, platform, material, state):
     key=material['platform_id']
     if platform=='douyin':
         data=request(tikhub.COMMENTS,aweme_id=key,cursor=state.get('cursor',0),count=20)
+        # Douyin reports an empty final page as null rather than an empty list.
+        if 'comments' in data and data['comments'] is None and data.get('total') == 0 and data.get('has_more') == 0:
+            return [], False, {'cursor': data.get('cursor')}
         entries=listing(data,'comments'); more=bool(data.get('has_more')); nxt={'cursor':data.get('cursor')}
         mapped=[{'id':str(c.get('cid') or ''),'text':c.get('text') or '','name':(c.get('user') or {}).get('nickname'),'user_id':str((c.get('user') or {}).get('uid') or ''),'likes':tikhub.number(c.get('digg_count')),'time':c.get('create_time')} for c in entries]
     elif platform=='xiaohongshu':

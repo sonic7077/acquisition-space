@@ -134,6 +134,37 @@ def test_comments_can_be_fetched_again_without_duplicates(setup):
     assert len(client.get('/api/records/leads').json())==1
 
 
+@pytest.mark.parametrize(('total', 'has_more', 'expected_status'), [
+    (0, 0, 'completed'),
+    (2, 0, 'partial'),
+    (0, 1, 'partial'),
+])
+def test_douyin_null_comments_require_explicitly_empty_final_page(setup, total, has_more, expected_status):
+    from backend.app.integrations.collection import run_collection_job
+
+    app, client, ip, _ = setup
+
+    def handler(request):
+        if request.method == 'POST':
+            data = {'data': [{'aweme_info': video()}], 'has_more': 0}
+        else:
+            data = {'status_code': 0, 'comments': None, 'total': total, 'has_more': has_more, 'cursor': 20}
+        return httpx.Response(200, json={'code': 200, 'data': data})
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    job = client.post('/api/collection/search', json=options(ip['id'], pages=1)).json()
+    run_collection_job(app, job['id'])
+    result = client.get('/api/collection/runs').json()[0]
+    assert result['status'] == expected_status
+    material = client.get('/api/records/materials').json()[0]
+    if expected_status == 'completed':
+        assert material['comments_status'] == 'completed'
+        assert material['collected_comments'] == 0
+    else:
+        assert material['comments_status'] == 'failed'
+    assert not client.get('/api/records/leads').json()
+
+
 class FeishuMock:
     def __init__(self, lost_create=False):
         self.tables=[{'table_id':'tbl-authors','name':'博主'},{'table_id':'tbl-works','name':'作品'},{'table_id':'tbl-comments','name':'评论'}]
