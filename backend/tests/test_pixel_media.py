@@ -209,6 +209,41 @@ def test_pixel_job_drops_failed_or_outdated_results_and_reference(env, monkeypat
         assert 'reference_text' not in record.payload
 
 
+def test_worker_restart_allows_immediate_manual_video_retry(env, monkeypatch):
+    import pytest
+    from backend.app import pixel_media
+    from backend.app.main import create_app
+
+    app, client, ip, _ = env
+    monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
+    client.put('/api/settings', json={'pixel_media': {'enabled': True}}).raise_for_status()
+    draft = short_draft(client, ip)
+    query = {'draft_id': draft['id'], 'version': draft['version']}
+    form = {**query, 'voice': 'male'}
+    first = client.post('/api/assets/pixel', data=form).json()
+
+    def interrupted(work, payload, stage):
+        assert pixel_media.run_once(app) is False
+        assert client.get('/api/assets/pixel', params=query).json()['job']['status'] == 'narrating'
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(pixel_media, 'generate', interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        pixel_media.run_once(app)
+
+    restarted = create_app(app.state.data_dir)
+    pixel_media.run_once(restarted)
+    failed = client.get('/api/assets/pixel', params=query).json()['job']
+    assert failed['status'] == 'failed'
+    assert not pixel_media.job_root(app, first['id']).exists()
+
+    retry = {**form, 'replace_job_id': first['id']}
+    next_job = client.post('/api/assets/pixel', data=retry)
+    next_job.raise_for_status()
+    assert next_job.json()['id'] != first['id']
+    assert client.post('/api/assets/pixel', data=retry).json()['id'] == next_job.json()['id']
+
+
 def test_saved_voice_presence_is_independent_of_cloning_runtime(env, monkeypatch):
     from backend.app import pixel_media, pixel_voice
 
