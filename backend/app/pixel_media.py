@@ -1,6 +1,7 @@
 """Private, versioned pixel renders for the pending publication media drawer."""
 
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import json
 import logging
@@ -438,18 +439,30 @@ def still_writable(db, row):
 
 def finish(row, status, error=None):
     row.payload = {key: val for key, val in row.payload.items()
-                   if key not in ('reference_file', 'reference_text', 'reference_digest', 'lease_until')}
+                   if key not in ('reference_file', 'reference_text', 'reference_digest',
+                                  'lease_until', 'worker_lock')}
     row.payload = {**row.payload, 'status': status, 'error': error,
                    'progress': 100 if status == 'ready' else row.payload['progress']}
     row.updated_at = now()
 
 
 def run_once(app):
+    # All workers for this data directory share the lock. The OS releases it if a worker exits.
+    with (app.state.data_dir / 'pixel-media.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return run_locked(app)
+
+
+def run_locked(app):
     with app.state.Session.begin() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         active = False
         for running in db.scalars(jobs().where(Record.payload['status'].as_string().in_(RUNNING))):
-            if running.payload.get('lease_until', '') < now():
+            # Jobs from an older deployment still rely on the expiration time.
+            if running.payload.get('worker_lock') or running.payload.get('lease_until', '') < now():
                 finish(running, 'failed', '生成进程已中断，请重新提交')
                 shutil.rmtree(job_root(app, running.id), ignore_errors=True)
             else:
@@ -492,6 +505,7 @@ def run_once(app):
                 transcript = row.payload['reference_text']
             payload.update(runtime, clone_engine=engine, reference_audio=str(path), reference_text=transcript)
         row.payload = {**row.payload, 'status': 'narrating', 'progress': 10,
+                       'worker_lock': True,
                        'lease_until': (datetime.now(timezone.utc) + timedelta(minutes=50)).isoformat()}
         lease = row.payload['lease_until']
         row.updated_at = now()
