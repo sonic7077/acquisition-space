@@ -9,7 +9,7 @@ from .db import Record
 ROOT = Path(__file__).resolve().parents[2]
 SKILLS = {
  'customer-needs-miner': ('客户需求挖掘', 'customer-needs-miner'),
- 'ip-writer-skill-builder': ('IP写手初始化', 'ip-writer-skill-builder'),
+ 'ip-writer-skill-builder': ('写手初始化', 'ip-writer-skill-builder'),
  'viral-rewrite-writer': ('复刻口播', 'viral-rewrite-writer'),
  'original-video-writer': ('原创口播', 'short-video-writer'),
  'gzh-writer': ('公众号', 'gzh-article-writer'),

@@ -5,6 +5,7 @@ import logging
 from math import ceil
 import os
 from pathlib import Path
+from random import uniform
 import re
 import shutil
 import subprocess
@@ -38,6 +39,7 @@ MAX_AUDIO_SECONDS = 20 * 60
 MAX_CLOUD_AUDIO_SECONDS = 10 * 60
 MIN_LOCAL_ASR_TIMEOUT = 160
 TRANSCRIPT_LEASE_SECONDS = 450
+MAX_RETRIES = 3
 SUPPORTED_AUDIO_ERROR = f'视频超过 {MAX_AUDIO_SECONDS // 60} 分钟转写上限，请手工补充逐字稿'
 MAX_TEXT_CHARS = 20_000
 LOCAL_ASR = BoundedSemaphore(1)
@@ -455,14 +457,20 @@ def prepare_transcript(db, row):
     reserve_budget(db, collection)
     token = uuid4().hex
     row.payload = {**row.payload, 'status': 'running', 'stage': '读取视频来源',
-                   'progress': 5, 'token': token, 'lease_until': time.time() + TRANSCRIPT_LEASE_SECONDS}
+                   'progress': 5, 'token': token, 'lease_until': time.time() + TRANSCRIPT_LEASE_SECONDS,
+                   'retry_at': 0, 'error': None}
     row.updated_at = now()
     return collection, settings, whisper, token
 
 
-def record_failure(row, message):
-    row.payload = {**row.payload, 'status': 'failed', 'stage': '提取失败',
-                   'error': message, 'token': None, 'lease_until': 0}
+def record_failure(row, message, *, retryable=False):
+    payload = {**row.payload, 'status': 'failed', 'stage': '提取失败',
+               'error': message, 'token': None, 'lease_until': 0, 'retry_at': 0}
+    retries = payload.get('retries', 0)
+    if retryable and retries < MAX_RETRIES:
+        payload.update(status='queued', stage=f'等待自动重试提取（{retries + 1}/{MAX_RETRIES}）',
+                       progress=0, retries=retries + 1, retry_at=time.time() + uniform(5, 10))
+    row.payload = payload
     row.updated_at = now()
 
 
@@ -474,22 +482,26 @@ def sync_transcript(app, key, user_id, material_id, *, automatic=False):
         if not row or not row.payload.get('text'):
             raise HTTPException(409, '逐字稿尚未提取完成')
         status = row.payload.get('feishu', {})
+        pending = status.get('status') == 'pending'
+        started = time.time()
         try:
             _, material, _ = authorized_material(db, user_id, material_id, key)
         except HTTPException as exc:
             if not automatic:
                 raise
             result = {'status': 'failed', 'message': exc.detail}
-            row.payload = {**row.payload, 'feishu': result, 'sync_token': None, 'sync_until': 0}
+            row.payload = {**row.payload, 'feishu': result, 'sync_token': None, 'sync_until': 0, 'sync_retry_at': 0}
             db.commit()
             return result
-        if status.get('status') == 'synced' or row.payload.get('sync_until', 0) > time.time():
+        if status.get('status') == 'synced' or row.payload.get('sync_until', 0) > started:
             return status
-        if automatic and status.get('status') != 'pending':
+        if row.payload.get('sync_retry_at', 0) > started or (automatic and not pending):
             return status
         token = uuid4().hex
         text = row.payload['text']
-        row.payload = {**row.payload, 'sync_token': token, 'sync_until': time.time() + 180,
+        retries = row.payload.get('sync_retries', 0) if pending else 0
+        row.payload = {**row.payload, 'sync_token': token, 'sync_until': started + 180,
+                       'sync_retries': retries, 'sync_retry_at': 0,
                        'feishu': {'status': 'pending', 'message': '正在同步飞书作品表'}}
         db.commit()
 
@@ -500,17 +512,25 @@ def sync_transcript(app, key, user_id, material_id, *, automatic=False):
             if not current or current.payload.get('sync_token') != token:
                 raise HTTPException(409, '飞书同步任务已变更')
 
+    retryable = True
     try:
         result = sync_work_transcript(app, material, text, before=before)
     except HTTPException as exc:
         result = {'status': 'failed', 'message': exc.detail}
+        retryable = exc.status_code >= 500
     except Exception:
         result = {'status': 'failed', 'message': '逐字稿已保存在本地；飞书同步失败，可重试同步'}
     with app.state.Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         row = db.get(Record, key)
         if row and row.payload.get('sync_token') == token:
-            row.payload = {**row.payload, 'feishu': result, 'sync_token': None, 'sync_until': 0}
+            retry_at = 0
+            if retryable and result['status'] == 'failed' and retries < MAX_RETRIES:
+                retries += 1
+                retry_at = time.time() + uniform(5, 10)
+                result = {'status': 'pending', 'message': f'飞书回写失败，等待自动重试（{retries}/{MAX_RETRIES}）'}
+            row.payload = {**row.payload, 'feishu': result, 'sync_token': None, 'sync_until': 0,
+                           'sync_retry_at': retry_at, 'sync_retries': retries}
             db.commit()
     return result
 
@@ -581,7 +601,7 @@ def execute_transcript(app, key, prepared, audit):
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             row = db.get(Record, key)
             if row and row.payload.get('token') == token:
-                record_failure(row, error.detail)
+                record_failure(row, error.detail, retryable=error.status_code >= 500)
                 db.commit()
         raise error from None
     return text, user_id
@@ -590,9 +610,11 @@ def execute_transcript(app, key, prepared, audit):
 def run_next_transcript(app):
     jobs = select(Record).where(Record.kind == 'material_transcript').order_by(Record.created_at, Record.id)
     with app.state.Session() as db:
+        current = time.time()
         retry = db.scalar(jobs.where(Record.payload['status'].as_string() == 'completed',
                                      Record.payload['feishu']['status'].as_string() == 'pending',
-                                     func.coalesce(Record.payload['sync_until'].as_float(), 0) <= time.time()).limit(1))
+                                     func.coalesce(Record.payload['sync_until'].as_float(), 0) <= current,
+                                     func.coalesce(Record.payload['sync_retry_at'].as_float(), 0) <= current).limit(1))
     if retry:
         sync_transcript(app, retry.id, retry.owner_id, retry.payload['material_id'], automatic=True)
         return True
@@ -605,7 +627,8 @@ def run_next_transcript(app):
         ).limit(1))
         if active_search:
             return False  # Keep the shared TikHub budget available to search and its comment collection.
-        row = db.scalar(jobs.where(Record.payload['status'].as_string() == 'queued').limit(1))
+        row = db.scalar(jobs.where(Record.payload['status'].as_string() == 'queued',
+                                   func.coalesce(Record.payload['retry_at'].as_float(), 0) <= time.time()).limit(1))
         if not row:
             return False
         key, material_id = row.id, row.payload['material_id']

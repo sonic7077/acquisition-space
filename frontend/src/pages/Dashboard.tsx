@@ -11,16 +11,16 @@ import {
 } from "lucide-react";
 import { api, saveText, type Row } from "../api";
 import { Badge, Empty, Card, Notice, fmt, getError } from "../components/ui";
-import { type Ctx, useRows, filterIp } from "../context";
+import { type Ctx, useRows } from "../context";
 export default function Dashboard(c: Ctx) {
   const [data, setData] = useState<Row>({});
   useEffect(() => {
-    api("/dashboard?ip_id=" + encodeURIComponent(c.ip))
+    api("/dashboard")
       .then(setData)
       .catch((e) => c.notify(getError(e)));
-  }, [c.version, c.ip]);
-  const jobs = filterIp(useRows("/jobs", c.version), c.ip);
-  const jobPage = usePagination(jobs, c.ip);
+  }, [c.version]);
+  const jobs = useRows("/jobs", c.version);
+  const jobPage = usePagination(jobs);
   return (
     <>
       <div className="hero">
@@ -33,7 +33,7 @@ export default function Dashboard(c: Ctx) {
             <br />
             持续创造有价值的内容。
           </h2>
-          <p>先建立IP与知识库，再让写手理解你的产品、客户和表达。</p>
+          <p>先建立知识库，再让写手理解你的产品、客户和表达。</p>
           {c.can("knowledge") && <button className="primary" onClick={() => c.go("knowledge")}>
             建立知识资产 <ArrowRight size={16} />
           </button>}
@@ -84,7 +84,7 @@ export default function Dashboard(c: Ctx) {
               "关键词、对标素材与客户原话",
               "materials",
             ],
-            ["02", "用自己的知识写内容", "按IP和文体装配写手上下文", "writers"],
+            ["02", "用自己的知识写内容", "按写手与文体匹配知识", "writers"],
             [
               "03",
               "审核、拍摄与发表",
@@ -134,7 +134,6 @@ export default function Dashboard(c: Ctx) {
                 <tr key={j.id}>
                   <td>
                     <strong>{j.analysis_id ? "辅助分析" : j.draft_id ? "稿件生成" : "写作任务"}</strong>
-                    {j.ip_id && <small>{c.ips.find(ip => ip.id === j.ip_id)?.name}</small>}
                   </td>
                   <td>
                     <Badge value={j.status} />
@@ -143,7 +142,7 @@ export default function Dashboard(c: Ctx) {
                   <td>
                     {j.error ||
                       (j.draft_id && "稿件已进入审稿") ||
-                      (j.analysis_id && "辅助分析已保存到IP与写手") ||
+                      (j.analysis_id && "辅助分析已保存到写手管理") ||
                       "等待执行器处理"}
                     {j.raw_output&&<details><summary>查看模型原始结果</summary><pre className="writer-history">{j.raw_output}</pre><button onClick={()=>saveText("模型原始结果.txt",j.raw_output)}>下载原始结果</button></details>}
                     {j.draft_id&&<button className="text-button" onClick={()=>c.go("drafts")}>去审稿</button>}
@@ -156,7 +155,7 @@ export default function Dashboard(c: Ctx) {
         ) : (
           <Empty
             title="暂时没有写作任务"
-            body="在IP与写手页面提交内容主题，或先导出写作上下文。"
+            body="在写手管理页面提交内容主题，或先导出写作上下文。"
           />
         )}
         <Pagination label="后台任务" state={jobPage} />

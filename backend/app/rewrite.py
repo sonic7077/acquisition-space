@@ -12,7 +12,7 @@ from .knowledge import shared_documents
 from .writer_profiles import CONTENT_SKILLS, FORMAT_REFERENCE_HEADING, get_writer, revision
 from .writing import DRAFT_LIMITS, ORAL_SKILLS, PUBLISH_COPY_INSTRUCTION, attach_knowledge, build_context, is_generic_draft, length_instruction, reference_context, relative_length_ranges, video_publish_copy
 from .demand_analysis import attach_demand, labels
-from .writer_learning import FILE_SOURCE, attach_learning
+from .writer_learning import attach_learning
 
 class RewriteInput(BaseModel):
     version:int
@@ -59,10 +59,8 @@ def writer_context(db,user,ctx,writer_id,writer_version,*,knowledge_query='', ge
     if writer_id.startswith('default:'):
         from .default_writers import apply_context
         attach_knowledge(ctx, shared_documents(db, user), knowledge_query=knowledge_query)
-        attach_learning(db, user, ctx, ctx['ip_id'])
         return apply_context(db,user,ctx,writer_id,writer_version)
     row=get_writer(db,user,writer_id);revision(row,writer_version)
-    if not generic and row.ip_id!=ctx['ip_id']:raise HTTPException(422,'写手必须属于稿件目标IP')
     if row.payload['status']!='active':raise HTTPException(409,'请先生成并启用可用写手')
     p=row.payload
     content = ctx['skill'] in CONTENT_SKILLS
@@ -88,7 +86,7 @@ def writer_context(db,user,ctx,writer_id,writer_version,*,knowledge_query='', ge
             config = config.rpartition('\n' + FORMAT_REFERENCE_HEADING)[0] or config
         ctx['prompt']+='\n专属写手配置（应用本号的身份、称呼、禁区及已采纳语感；文体按本次所选模板）：\n'+config
         ctx['prompt']+='\n知识规则以本次任务为准。请使用系统为此次任务提供的共享知识引用，并核对其中的产品、主体和适用条件。'
-    attach_learning(db, user, ctx, row.ip_id)
+    attach_learning(db, user, ctx, row.id)
     if not content:
         ctx['prompt'] += '\n按本次辅助 Skill 输出分析报告，列明证据、资料缺口和候选建议。不得声称已采纳建议或已更新规则。'
         return ctx
@@ -125,7 +123,7 @@ def rewrite_inputs_current(db, user, ip_id, ctx):
     snapshot = ctx.get('writer_snapshot')
     if snapshot and not snapshot.get('is_system'):
         writer = db.get(Record, snapshot['id'])
-        if (not live_record(writer, 'writers') or (not ctx.get('generic_material') and writer.ip_id != ip_id)
+        if (not live_record(writer, 'writers')
                 or writer.payload.get('status') == 'archived' or not can_record(db, user, writer)
                 or ((ctx.get('generic_material') or ctx.get('publish_derivative')) and writer.payload.get('status') != 'active')
                 or (ctx.get('publish_derivative') and writer.payload.get('version') != snapshot['version'])):
@@ -139,7 +137,7 @@ def rewrite_inputs_current(db, user, ip_id, ctx):
                     and parent.payload.get('version') == ctx['parent_version']
                     and parent.payload.get('approved_version') == ctx['parent_version']
                     and can_record(db, user, parent, write=True))
-    return bool(live_record(parent, 'drafts') and (parent.ip_id == ip_id or is_generic_draft(parent.payload))
+    return bool(live_record(parent, 'drafts')
                 and can_record(db, user, parent))
 
 
@@ -151,12 +149,9 @@ def register(app,get_db,current,audit):
 
     def assemble(db,user,row,data):
         generic = is_generic_draft(row.payload)
-        if data.ip_id and row.ip_id and data.ip_id != row.ip_id and not generic:
-            raise HTTPException(422, '正式稿件须使用所属 IP 适配改写')
-        target = data.ip_id or row.ip_id
-        if not target:
-            raise HTTPException(409, '请选择适配改写的目标 IP')
-        require_ip(db, user, target)
+        target = data.ip_id
+        if target:
+            require_ip(db, user, target)
         if row.payload['version']!=data.version:raise HTTPException(409,'原稿已变更，请刷新后重新选择')
         if data.skill not in CONTENT_SKILLS:raise HTTPException(422,'辅助分析能力不能作为改编文体')
         if data.skill=='viral-rewrite-writer' and (not data.reference.strip() or not data.transcript_confirmed):raise HTTPException(422,'复刻改编请补充并确认对标逐字稿；标题或作品描述不能代替口播正文')
@@ -167,19 +162,17 @@ def register(app,get_db,current,audit):
             lead=db.get(Record,key)
             if not lead or lead.kind!='leads':raise HTTPException(422,'评论不存在')
             require_record(db,user,lead)
-            if not row.payload.get('material_id') or lead.payload.get('material_id')!=row.payload['material_id'] or (lead.ip_id and lead.ip_id!=target):raise HTTPException(422,'只能选择关联作品且有访问权限的评论')
+            if not row.payload.get('material_id') or lead.payload.get('material_id')!=row.payload['material_id']:raise HTTPException(422,'只能选择关联作品且有访问权限的评论')
             comments.append({'id':lead.id,'body':lead.payload.get('body','')[:2000],**labels(lead.payload),'likes':lead.payload.get('likes')})
-        ip=db.get(Record,target)
-        rules = [r for r in db.scalars(select(Record).where(Record.kind == 'rules', Record.ip_id == target))
-                 if r.payload.get('status') == 'adopted' and can_record(db, user, r)]
+        ip = db.get(Record, target) if target else None
         topic=row.payload.get('title','改编文案')+' '+data.instructions
         knowledge_query = '\n'.join([
             (row.payload.get('body') or '')[:3000],
             data.reference[:2000],
             *(comment['body'][:500] for comment in comments[:5]),
         ])
-        ctx = build_context(ip, None, topic, data.skill, [rule.payload for rule in rules if rule.payload.get('source') != FILE_SOURCE])
-        ctx['rule_ids'] = [rule.id for rule in rules]
+        ctx = build_context(ip, None, topic, data.skill)
+        ctx['rule_ids'] = []
         ctx.update(parent_draft_id=row.id,parent_version=row.payload['version'],root_draft_id=row.payload.get('root_draft_id') or row.id,material_id=row.payload.get('material_id'),reference=data.reference,
                    transcript_confirmed=bool(data.reference.strip() and data.transcript_confirmed),comments=comments,original_body=row.payload.get('body',''))
         ctx['prompt']+='\n原稿（仅作表达参考，不自动视为事实）：\n'+row.payload.get('body','')
@@ -199,7 +192,7 @@ def register(app,get_db,current,audit):
         digest = hashlib.sha256(data.model_dump_json(exclude={'ip_id'} if data.ip_id is None else None).encode()).hexdigest()
         for job in db.scalars(select(Record).where(Record.kind=='jobs',Record.owner_id==user.id)):
             if job.payload.get('request_id')==data.request_id:
-                if (job.payload.get('input_hash') != digest or job.ip_id != (data.ip_id or row.ip_id)
+                if (job.payload.get('input_hash') != digest or job.ip_id != data.ip_id
                         or job.payload.get('context', {}).get('parent_draft_id') != key):
                     raise HTTPException(409, '同一提交标识内容已变化，请重新提交')
                 require_record(db, user, job)

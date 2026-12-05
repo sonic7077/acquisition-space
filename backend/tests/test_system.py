@@ -191,14 +191,24 @@ def test_all_eight_skill_templates_available(env):
 
 def test_rules_need_three_independent_drafts_and_human_adoption(env):
     app, admin, users, ip, team = env
-    drafts = [users['member'].post('/api/drafts', json={'ip_id': ip['id'], 'title': '独立稿', 'body': '原始内容'}).json() for _ in range(3)]
-    rule = users['member'].post('/api/records/rules', json={'ip_id': ip['id'], 'title': '用客户原话开头', 'body': '开头使用真实客户问题'}).json()
+    from backend.app.db import Record
+    from backend.tests.test_writer_profiles import answers
+
+    writer = users['member'].post('/api/writers', json={'name': '线索写手', 'answers': answers()}).json()
+    compiled = users['member'].post(f"/api/writers/{writer['id']}/compile", json={'version': writer['version']}).json()
+    writer = users['leader'].post(f"/api/writers/{writer['id']}/activate", json={'version': compiled['version']}).json()
+    drafts = [users['member'].post('/api/drafts', json={'title': '独立稿', 'body': '修改后内容'}).json() for _ in range(3)]
+    with app.state.Session.begin() as db:
+        for draft in drafts:
+            row = db.get(Record, draft['id'])
+            row.payload = {**row.payload, 'history': [{'body': '原始内容'}], 'writer_snapshot': {'id': writer['id']}}
+    rule = users['member'].post('/api/records/rules', json={'writer_id': writer['id'], 'title': '用客户原话开头', 'body': '开头使用真实客户问题'}).json()
     assert admin.post(f"/api/rules/{rule['id']}/adopt", json={'evidence_ids': [drafts[0]['id']]*3}).status_code == 409
     assert users['member'].post(f"/api/rules/{rule['id']}/adopt", json={'evidence_ids': [d['id'] for d in drafts]}).status_code == 403
     r = users['leader'].post(f"/api/rules/{rule['id']}/adopt", json={'evidence_ids': [d['id'] for d in drafts]})
     assert r.status_code == 200, r.text
     assert r.json()['status'] == 'adopted'
-    ctx = admin.post('/api/writing/context', json={'ip_id': ip['id'], 'topic': '服务', 'skill': 'original-video-writer'}).json()
+    ctx = admin.post('/api/writing/context', json={'writer_id': writer['id'], 'writer_version': writer['version'], 'topic': '服务', 'skill': 'original-video-writer'}).json()
     assert '用客户原话开头' in ctx['prompt']
 
 

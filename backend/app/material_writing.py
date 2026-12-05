@@ -12,7 +12,6 @@ from .default_writers import PREFIX,builtin
 from .rewrite import writer_context
 from .demand_analysis import labels,attach_demand
 from .integrations.transcript import video_identity
-from .writer_learning import FILE_SOURCE
 
 class MaterialInput(BaseModel):
     ip_id:str|None=None
@@ -34,7 +33,6 @@ def material_inputs_current(db,user,ctx):
         if not key:continue
         row=db.get(Record,key)
         if not row or row.kind!=kind or not can_record(db,user,row):return False
-        if not ctx.get('generic_material') and row.ip_id and row.ip_id!=ctx['ip_id']:return False
         if kind=='leads' and row.payload.get('material_id')!=ctx.get('material_id'):return False
     return True
 
@@ -42,12 +40,11 @@ def material_inputs_current(db,user,ctx):
 def register(app,get_db,current,audit):
     def assemble(db,user,key,data,source_kind='materials'):
         generic = source_kind == 'materials' and data.ip_id is None
-        if not generic:
+        if data.ip_id:
             require_ip(db,user,data.ip_id)
         mat=db.get(Record,key)
         if not live_record(mat, source_kind):raise HTTPException(404,'源记录不存在')
         require_record(db,user,mat)
-        if not generic and mat.ip_id and mat.ip_id!=data.ip_id:raise HTTPException(422,'素材须属于目标IP，未归属素材可显式选IP')
         if generic and data.writer_id.startswith(PREFIX):
             raise HTTPException(422, '请选择已启用的自建写手')
         w=builtin(data.writer_id) if data.writer_id.startswith(PREFIX) else get_writer(db,user,data.writer_id).payload
@@ -66,12 +63,8 @@ def register(app,get_db,current,audit):
             r=db.get(Record,ident)
             if not r or r.kind!='leads':raise HTTPException(422,'评论不存在')
             require_record(db,user,r)
-            if not material_id or r.payload.get('material_id')!=material_id or (r.ip_id and r.ip_id!=data.ip_id):raise HTTPException(422,'只能选择同作品且有权限的评论')
+            if not material_id or r.payload.get('material_id')!=material_id:raise HTTPException(422,'只能选择同作品且有权限的评论')
             comments.append({'id':r.id,'body':r.payload.get('body','')[:2000],**labels(r.payload),'likes':r.payload.get('likes')})
-        rules = [] if generic else [
-            r for r in db.scalars(select(Record).where(Record.kind == 'rules', Record.ip_id == data.ip_id))
-            if r.payload.get('status') == 'adopted' and can_record(db, user, r)
-        ]
         knowledge_query = '\n'.join([
             (mat.payload.get('body') or '')[:3000],
             data.reference[:2000],
@@ -80,11 +73,11 @@ def register(app,get_db,current,audit):
         topic = mat.payload.get('title', '素材任务')
         if not generic:
             topic = (topic + ' ' + data.instructions)[:2000]
-        ip = None if generic else db.get(Record, data.ip_id)
-        ctx = build_context(ip, None, topic, skill, [rule.payload for rule in rules if rule.payload.get('source') != FILE_SOURCE])
+        ip = db.get(Record, data.ip_id) if data.ip_id else None
+        ctx = build_context(ip, None, topic, skill)
         if generic:
             ctx['generic_material'] = True
-        ctx['rule_ids'] = [rule.id for rule in rules]
+        ctx['rule_ids'] = []
         source={k:mat.payload.get(k) for k in ('title','body','source','author_id','author','platform')}
         ctx.update(material_id=material_id,author_id=mat.payload.get('author_id'),comments=comments,
                    reference=data.reference,transcript_confirmed=bool(data.reference.strip() and data.transcript_confirmed))
@@ -97,12 +90,11 @@ def register(app,get_db,current,audit):
             d=db.get(Record,ident)
             if not d or d.kind!='drafts':raise HTTPException(422,'改稿证据不存在')
             require_record(db,user,d)
-            if d.ip_id!=data.ip_id:raise HTTPException(422,'改稿证据须属于目标IP')
             before=next((h.get('body') for h in reversed(d.payload.get('history',[])) if h.get('body') and h['body']!=d.payload.get('body')),None)
             if not before:raise HTTPException(422,'须有真实改前改后正文')
             evidence.append({'id':d.id,'before':before[:5000],'after':d.payload.get('body','')[:5000],'root_id':d.payload.get('material_id') or d.payload.get('root_draft_id') or d.id})
         ctx['evolution_evidence']=evidence
-        ctx['prompt']+='\n素材参考数据（作品描述不是已确认逐字稿；经历不自动当成本IP事实）：\n'+json.dumps(source,ensure_ascii=False)
+        ctx['prompt']+='\n素材参考数据（作品描述不是已确认逐字稿；经历不自动当作本次写作事实）：\n'+json.dumps(source,ensure_ascii=False)
         if generic:
             ctx['prompt'] += '\n对标逐字稿（用于结构分析及相似度检查，事实另行核验）：\n' + data.reference
         else:
@@ -128,7 +120,7 @@ def register(app,get_db,current,audit):
                 '沿用原段落的功能和信息顺序，用自己的措辞重讲，不能仅改标点。'
             )
         if data.enhancement_version is not None and ctx['writer_snapshot'].get('is_system') and ctx['writer_snapshot']['enhancement_version']!=data.enhancement_version:
-            raise HTTPException(409,'IP增强规则已变更，请刷新后重新预览')
+            raise HTTPException(409,'写手增强规则已变更，请刷新后重新预览')
         return ctx
 
     @app.post('/api/drafts/{key}/analysis/context')

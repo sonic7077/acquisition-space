@@ -3,38 +3,39 @@ import { useEffect, useState, useRef } from "react";
 import { ArrowRight, Upload, Download } from "lucide-react";
 import { api, saveText, type Row } from "../api";
 import { Empty, Card, Modal, Notice, getError } from "../components/ui";
-import { type Ctx, useRows, filterIp, IpSelect } from "../context";
-export default function Reports(c: Ctx) {
+import { type Ctx } from "../context";
+export default function Reports(c: Ctx & { materialId?: string }) {
   const [report, setReport] = useState<Row | null>(null),
-    [target, setTarget] = useState(c.ip),
+    [error, setError] = useState(""),
     [platform, setPlatform] = useState("抖音"),
     [result, setResult] = useState<Row | null>(null),
     [previews, setPreviews] = useState<Row[]>([]);
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => {
-    api("/reports?ip_id=" + encodeURIComponent(c.ip))
-      .then(setReport)
-      .catch((e) => c.notify(getError(e)));
-  }, [c.version, c.ip]);
-  const metrics = filterIp(useRows("/records/metrics", c.version), c.ip);
+    const controller = new AbortController();
+    const query = c.materialId ? "?" + new URLSearchParams({ material_id: c.materialId }) : "";
+    api<Row>("/reports" + query, { signal: controller.signal })
+      .then(result => { setReport(result); setError(""); })
+      .catch(error => { if (!controller.signal.aborted) setError(getError(error)); });
+    return () => controller.abort();
+  }, [c.version, c.materialId]);
+  const material = report?.material;
+  const metrics: Row[] = report?.metrics || [];
+  const dataPlatform = material?.platform || platform;
   async function upload(files: FileList | null) {
-    if (!target) {
-      c.notify("请选择导入所属IP");
-      return;
-    }
     if (!files) return;
     const pending: Row[] = [];
     for (const file of Array.from(files)) {
       const form = new FormData();
-      form.append("ip_id", target);
-      form.append("platform", platform);
+      if (c.materialId) form.append("material_id", c.materialId);
+      form.append("platform", dataPlatform);
       form.append("file", file);
       form.append("preview", "true");
       const r = await c.run(
         () => api("/metrics/import", { method: "POST", body: form }),
         undefined,
       );
-      if (r) pending.push({ file, ip_id: target, platform, report: r });
+      if (r) pending.push({ file, platform: dataPlatform, report: r });
     }
     setPreviews(pending);
     if (ref.current) ref.current.value = "";
@@ -43,7 +44,7 @@ export default function Reports(c: Ctx) {
     const results: Row[] = [];
     for (const pending of previews) {
       const form = new FormData();
-      form.append("ip_id", pending.ip_id);
+      if (c.materialId) form.append("material_id", c.materialId);
       form.append("platform", pending.platform);
       form.append("file", pending.file);
       const result = await c.run(
@@ -61,21 +62,30 @@ export default function Reports(c: Ctx) {
       });
     }
   }
-  const metricPage = usePagination(metrics, c.ip);
+  const metricPage = usePagination(metrics, c.materialId);
+  if (error) return <Card><Empty title="无法读取数据复盘" body={error} />
+    {c.can("materials") && <button onClick={() => c.go("materials")}>返回选题库</button>}
+  </Card>;
+  if (!report) return <p className="muted">正在读取复盘数据…</p>;
   return (
     <>
-      <Card
+      {material && <Card title={material.title} subtitle={material.platform || "素材复盘"}
+        action={c.can("materials") && <button onClick={() => c.go("materials")}>返回选题库</button>}>
+        <p>赞 {material.likes ?? "—"} · 评论 {material.comments_count ?? "—"} · 收藏 {material.collects ?? "—"} · 分享 {material.shares ?? "—"}</p>
+        <details><summary>查看逐字稿</summary><p className="ip-profile-text">{material.transcript}</p></details>
+      </Card>}
+      {!material?.read_only && <Card
         title="上传平台数据"
-        subtitle="按IP和平台导入CSV / Excel，重复快照会更新而不会重复累计"
+        subtitle="按平台导入 CSV / Excel，重复快照会更新"
       >
         <div className="button-row">
-          <IpSelect ips={c.ips} value={target} onChange={setTarget} />
           <select
             aria-label="数据平台"
-            value={platform}
+            value={dataPlatform}
+            disabled={!!material?.platform}
             onChange={(e) => setPlatform(e.target.value)}
           >
-            {["抖音", "视频号", "小红书"].map((p) => (
+            {(material?.platform ? [dataPlatform] : ["抖音", "视频号", "小红书", "哔哩哔哩", "公众号"]).map((p) => (
               <option key={p}>{p}</option>
             ))}
           </select>
@@ -87,7 +97,7 @@ export default function Reports(c: Ctx) {
             onClick={() =>
               saveText(
                 "指标导入模板.csv",
-                "date,work_id,views,leads,likes\n2026-11-16,作品ID,100,2,10\n",
+                "date,work_id,views,leads,likes\n2026-11-16," + (material?.platform_id || material?.id || "作品ID") + ",100,2,10\n",
               )
             }
           >
@@ -114,17 +124,16 @@ export default function Reports(c: Ctx) {
               .join("；")}
           </Notice>
         )}
-      </Card>
+      </Card>}
       {previews.length > 0 && (
         <Modal title="确认指标导入" onClose={() => setPreviews([])}>
           <p className="muted">
-            检查目标IP、平台和列解析，确认后写入数据库；异常行会跳过。
+            检查平台和列解析，确认后写入数据库；异常行会跳过。
           </p>
           {previews.map((pending, i) => (
             <div key={i}>
               <h3>
                 {pending.file.name} /{" "}
-                {c.ips.find((ip) => ip.id === pending.ip_id)?.name} /{" "}
                 {pending.platform}
               </h3>
               <Notice>
@@ -168,7 +177,7 @@ export default function Reports(c: Ctx) {
           </div>
         </Modal>
       )}
-      {metrics.length && report ? (
+      {metrics.length ? (
         <>
           <div className="stats-grid">
             <div className="card stat">
@@ -196,7 +205,7 @@ export default function Reports(c: Ctx) {
               </div>
             </div>
           </div>
-          <Card title="经营复盘" subtitle="摘要和原始快照均遵循顶部IP筛选。">
+          <Card title="经营复盘" subtitle={material ? "仅统计当前素材的关联快照与线索。" : "汇总当前账号有权查看的数据。"}>
             {report.sections.map((s: Row) => (
               <div className="report-section" key={s.title}>
                 <h3>{s.title}</h3>
@@ -247,17 +256,17 @@ export default function Reports(c: Ctx) {
         <Card>
           <Empty
             title="还没有平台数据"
-            body="选择IP、平台，再导入第一份报表；有数据后展示经营复盘。"
+            body="导入平台报表后即可查看经营复盘。"
           />
         </Card>
       )}
       <Card title="写手复盘" subtitle="独立于播放指标，基于稿件版本与人工改动">
         <p className="muted">
-          在IP与写手中登记规律和证据，经人工采纳后进入写作上下文。当前尚未自动生成改稿率与学习周报。
+          在写手管理中登记规律和证据，经人工采纳后进入写作上下文。当前尚未自动生成改稿率与学习周报。
         </p>
-        <button onClick={() => c.go("writers")}>
+        {c.can("writers") && <button onClick={() => c.go("writers")}>
           查看学习规则 <ArrowRight size={15} />
-        </button>
+        </button>}
       </Card>
     </>
   );

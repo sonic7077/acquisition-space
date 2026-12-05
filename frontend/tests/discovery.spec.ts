@@ -12,7 +12,6 @@ test('博主管理、关键词发现与可解释推荐', async ({page,request})=
   const a=await(await request.post('/api/records/authors',{data:{ip_id:ip.id,title:'规则测试博主',platform:'抖音',platform_id:'rule-author',followers:100,source:'https://example.com/author'}})).json();
   for(const [n,likes] of [100,100,3000].entries())await request.post('/api/records/materials',{data:{ip_id:ip.id,title:'规则素材'+n,author_id:a.id,platform:'抖音',likes,comments_count:50,published_at:Math.floor(Date.now()/1000)-3600}});
   await login(page);
-  await page.getByLabel('筛选IP').selectOption(ip.id);
   await page.getByRole('button',{name:'对标博主',exact:true}).click();
   const row=page.getByRole('row').filter({hasText:'规则测试博主'});
   await expect(row.getByText('平台ID：rule-author')).toHaveCount(0);
@@ -64,8 +63,8 @@ test('评论保留树、支持排序和有效需求筛选',async({page,request})
   const work=await(await request.post('/api/records/materials',{data:{ip_id:ip.id,title:'评论来源作品',author_id:author.id,platform:'抖音'}})).json();
   for(const [title,body,likes] of [['低赞用户','请问多少钱',1],['高赞用户','哈哈',90]] as const)await request.post('/api/records/leads',{data:{title,body,likes,ip_id:ip.id,material_id:work.id,author_id:author.id,platform:'抖音',source_type:'platform_comment',contactable:false,comment_scope:'first_level',platform_comment_id:title,commenter_id:'reader-'+title}});
   await login(page);
-  await page.getByLabel('筛选IP').selectOption(ip.id);
   await page.getByRole('button',{name:'客户线索',exact:true}).click();
+  await page.getByLabel('搜索记录').fill('评论来源博主');
   await page.getByRole('button',{name:'展开全部',exact:true}).click();
   await page.getByLabel('评论排序').selectOption('likes');
   await expect(page.locator('.lead-entry').first()).toContainText('高赞用户');

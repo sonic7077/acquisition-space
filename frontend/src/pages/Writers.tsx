@@ -1,10 +1,8 @@
 import { PaginatedList } from "../components/Pagination";
-import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useState } from "react";
 import {
   BookOpen,
   Plus,
-  Pencil,
   ArrowRight,
   Download,
   Sparkles,
@@ -12,112 +10,61 @@ import {
 } from "lucide-react";
 import { api, post, saveText, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice, fmt } from "../components/ui";
-import { type Ctx, useRows, IpSelect } from "../context";
+import { type Ctx, useRows } from "../context";
 import DefaultWriters from "./DefaultWriters";
 import WriterProfiles from "./WriterProfiles";
-import IpDialog from "./IpDialog";
-import LeadDemandSelect, { effectiveLeadsForIp } from "./LeadDemandSelect";
+import LeadDemandSelect, { effectiveLeads } from "./LeadDemandSelect";
 
 export default function Writers({
   onRewrite,
   ...c
-}: Ctx & { onRewrite: (ipId: string, writerId: string) => void }) {
-  const [selection, setSelection] = useState<string | null>(null);
-  const [ipDialog, setIpDialog] = useState<"create" | "edit" | null>(null);
-  const contentSkills = useRows("/default-writers/options", c.version).filter(skill => skill.kind === "content");
-  const target = selection ?? (c.ip || (c.ips.length === 1 ? c.ips[0].id : ""));
-  const ip = c.ips.find((item) => item.id === target);
+}: Ctx & { onRewrite: (writerId: string) => void }) {
   return (
     <div className="ip-writer-page">
-      <Card className="ip-writer-target">
-        <div className="ip-writer-target-row">
-          <Field label="目标IP">
-            <IpSelect ips={c.ips} value={target} onChange={setSelection} />
-          </Field>
-          {c.me.role !== "member" && <div className="button-row">
-            {c.me.role === "admin" && <button type="button" onClick={() => setIpDialog("create")}>
-              <Plus size={16} /> 新增IP
-            </button>}
-            {ip && <button type="button" onClick={() => setIpDialog("edit")}>
-              <Pencil size={16} /> 编辑IP
-            </button>}
-            {ip && c.me.role === "admin" && <DeleteRecordButton key={ip.id} run={c.run} url={`/ips/${ip.id}`} label="IP" name={ip.name}
-              description="删除后，此 IP 及其业务记录将从工作页面移除。"
-              onDeleted={() => setSelection("")} />}
-          </div>}
-        </div>
-        {!c.ips.length && (
-          <p className="muted">
-            {c.me.role === "admin" ? "新增 IP 后，可为它配置专属写手。" : "请联系管理员分配目标 IP。"}
-          </p>
-        )}
-      </Card>
-      {ip && (
-        <WriterProfiles
-          key={`profile-${ip.id}`}
-          c={c}
-          ipId={ip.id}
-          onRewrite={(writerId) => onRewrite(ip.id, writerId)}
-        />
-      )}
-      <WriterTools key={`tools-${target}`} {...c} targetIp={ip}
-        writingSkillName={contentSkills.find(skill => skill.skill === ip?.writing_skill_id)?.name} />
-      {ipDialog && (ipDialog === "create" || ip) && (
-        <IpDialog c={c} ip={ipDialog === "edit" ? ip : undefined} skills={contentSkills}
-          onClose={() => setIpDialog(null)} onSaved={item => setSelection(item.id)} />
-      )}
+      <WriterProfiles c={c} onRewrite={onRewrite}
+        learning={writer => writer && writer.status !== "archived"
+          ? <WriterLearning key={`learning-${writer.id}`} {...c} writer={writer} /> : null} />
+      <WriterTools {...c} />
     </div>
   );
 }
 
-function WriterTools(c: Ctx & { targetIp?: Row; writingSkillName?: string }) {
-  const target = c.targetIp?.id || "";
+function WriterTools(c: Ctx) {
   const skills = useRows("/skills", c.version),
-    rules = useRows("/records/rules", c.version).filter(
-      (rule) => rule.ip_id === target,
-    ),
-    drafts = useRows("/drafts", c.version),
     leads = useRows("/records/leads", c.version),
     writers = useRows("/writers", c.version),
-    analyses = useRows("/writing/analyses", c.version).filter(
-      (result) => !target || result.ip_id === target,
-    );
+    analyses = useRows("/writing/analyses", c.version);
   const [selectedSkill, setSkill] = useState<string | null>(null),
     [writerId, setWriterId] = useState(""),
     [needId, setNeedId] = useState(""),
     [topic, setTopic] = useState(""),
     [reference, setReference] = useState(""),
-    [uploadLearning, setUploadLearning] = useState(false),
-    [learningMode, setLearningMode] = useState("style"),
-    [learningBusy, setLearningBusy] = useState(""),
     [context, setContext] = useState<Row | null>(null),
-    [busy, setBusy] = useState(false),
-    [ruleModal, setRuleModal] = useState<Row | null>(null);
-  const demands = effectiveLeadsForIp(leads, target);
+    [busy, setBusy] = useState(false);
+  const demands = effectiveLeads(leads);
   const selectedNeedId = demands.some((lead) => lead.id === needId) ? needId : "";
-  const personalWriter = writers.find((writer) => writer.id === writerId && writer.ip_id === target && writer.status === "active");
+  const personalWriter = writers.find((writer) => writer.id === writerId && writer.status === "active");
   const availableSkills = personalWriter?.kind === "content"
-    ? skills.filter(item => item.kind === "content")
+    ? skills.filter(item => item.kind === "content" || item.id === "writer-self-evolve")
     : skills;
-  const skill = selectedSkill ?? (c.targetIp?.writing_skill_id || "original-video-writer");
+  const skill = selectedSkill ?? "original-video-writer";
   const effectiveSkill = personalWriter && (personalWriter.kind === "assistant" || !availableSkills.some(item => item.id === skill))
     ? personalWriter.skill
     : skill;
   async function action(generate = false) {
-    if (!target || !topic.trim()) {
-      c.notify("请选择目标IP并填写主题");
+    if (!topic.trim()) {
+      c.notify("请填写主题");
       return;
     }
     setBusy(true);
     const r = await c.run(
       () =>
         post(generate ? "/writing/generate" : "/writing/context", {
-          ip_id: target,
           topic,
           reference: effectiveSkill === "viral-rewrite-writer" ? reference : "",
           skill: effectiveSkill,
           need_id: selectedNeedId || null,
-          writer_id: personalWriter?.id || "default:" + skill,
+          writer_id: personalWriter?.id || "default:" + effectiveSkill,
           writer_version: personalWriter?.version ?? 1,
         }),
       generate ? "写作任务已提交，可在工作台查看进度" : undefined,
@@ -127,20 +74,11 @@ function WriterTools(c: Ctx & { targetIp?: Row; writingSkillName?: string }) {
   }
   return (
     <div className="ip-writer-tools">
-      {target && (
-        <details>
-          <summary>IP 身份档案</summary>
-          <p className="ip-profile-text">{c.targetIp?.profile || "尚未填写 IP 身份档案。"}</p>
-          {c.writingSkillName && <p>关联写作 Skill · {c.writingSkillName}</p>}
-          {c.targetIp?.writing_skill && <p className="ip-profile-text">{c.targetIp.writing_skill}</p>}
-        </details>
-      )}
       <details>
         <summary>写作与分析</summary>
-        {target && (
           <Card
             title="创建内容任务"
-            subtitle="按写手能力和任务检索共享知识，使用目标IP已采纳的规则"
+            subtitle="按写手能力和任务检索共享知识，应用所选写手已采纳的规则"
           >
             <div className="form-grid">
               <Field label="写手能力">
@@ -165,7 +103,7 @@ function WriterTools(c: Ctx & { targetIp?: Row; writingSkillName?: string }) {
               >
                 <option value="">使用所选能力对应的默认写手</option>
                 {writers
-                  .filter((w) => w.ip_id === target && w.status === "active")
+                  .filter((w) => w.status === "active")
                   .map((w) => (
                     <option key={w.id} value={w.id}>
                       {w.name}
@@ -215,7 +153,6 @@ function WriterTools(c: Ctx & { targetIp?: Row; writingSkillName?: string }) {
               模型由管理员在系统设置中统一配置。未配置时可导出提示包，在外部完成写作后手工创建稿件。
             </Notice>
           </Card>
-        )}
         {context && (
           <Card
             title="写作上下文"
@@ -250,7 +187,7 @@ function WriterTools(c: Ctx & { targetIp?: Row; writingSkillName?: string }) {
         )}
         {analyses.length > 0 && (
           <Card title="辅助分析结果" subtitle="需求挖掘、写手初始化与进化结果">
-            <PaginatedList items={analyses} label="辅助分析结果" resetKey={target}>
+            <PaginatedList items={analyses} label="辅助分析结果">
               {items => items.map(a => (
               <details key={a.id}>
                 <summary>
@@ -258,7 +195,6 @@ function WriterTools(c: Ctx & { targetIp?: Row; writingSkillName?: string }) {
                 </summary>
                 <p className="muted">
                   {a.writer_snapshot?.name || "通用分析"} ·{" "}
-                  {a.ip_id ? c.ips.find((i) => i.id === a.ip_id)?.name : ""}
                   {a.knowledge_snapshot && ` · 有效知识 ${a.knowledge_snapshot.count} 条`}
                   {a.created_at && ` · ${fmt(a.created_at)}`}
                 </p>
@@ -271,95 +207,105 @@ function WriterTools(c: Ctx & { targetIp?: Row; writingSkillName?: string }) {
             </PaginatedList>
           </Card>
         )}
-        {!target && !analyses.length && (
-          <p className="muted">选择目标 IP 后可创建内容任务。</p>
-        )}
       </details>
       <details>
         <summary>默认写手与表达规则</summary>
-        <DefaultWriters {...c} ip={target} />
-        {target && (
-          <Card
-            title="写手学习与规则"
-            subtitle="学习文件可生成候选规则。手改规律需至少 3 篇独立根内容。采纳后用于本 IP 写作。"
-            action={
-              <div className="button-row">
-                <button type="button" onClick={() => { setLearningMode("style"); setUploadLearning(true); }}>
-                  <FileText size={16} /> 上传学习文件
-                </button>
-                <button type="button" onClick={() => setRuleModal({ title: "", body: "", evidence_ids: [] })}>
-                  <Plus size={16} /> 新增候选规律
-                </button>
-              </div>
-            }
-          >
-            {rules.length ? (
-              <div className="rule-list">
-                <PaginatedList items={rules} label="写手学习与规则" resetKey={target}>
-                  {items => items.map(r => (
-                  <div key={r.id}>
-                    <div>
-                      <strong>{r.title}</strong>
-                      {r.body && <p className="ip-profile-text">{r.body}</p>}
-                      {r.status === "uploaded" ? <span className="muted">待生成规则</span> : <Badge value={r.status} />}
-                    </div>
-                    {!r.read_only && (
-                      <div className="button-row">
-                        {r.status === "uploaded" && (
-                          <button type="button" disabled={!!learningBusy} onClick={async () => {
-                            setLearningBusy(r.id);
-                            try {
-                              await c.run(() => post(`/rules/${r.id}/generate`, {}), "候选规则已生成，写手进化已同步");
-                            } finally {
-                              setLearningBusy("");
-                            }
-                          }}>
-                            {learningBusy === r.id ? "正在生成规则…" : "生成学习规则"}
-                          </button>
-                        )}
-                        {c.me.role !== "member" && r.status === "candidate" && (
-                          <button
-                            onClick={() => r.source === "learning_file"
-                              ? c.run(() => post(`/rules/${r.id}/adopt`, {}), "规则已采纳，写手进化已同步")
-                              : setRuleModal({ ...r, evidence_ids: [] })}
-                          >
-                            {r.source === "learning_file" ? "采纳学习规则" : "选择证据并采纳"}
-                          </button>
-                        )}
-                        {c.me.role !== "member" && (r.status === "adopted" ||
-                          (r.source === "learning_file" && r.status !== "archived")) && (
-                          <button
-                            onClick={() =>
-                              c.run(
-                                () => post(`/rules/${r.id}/archive`, {}),
-                                "规则已归档",
-                              )
-                            }
-                          >
-                            归档规则
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ))}
-                </PaginatedList>
-              </div>
-            ) : (
-              <Empty
-                title="尚未形成写手规律"
-                body="积累真实改稿证据，保持每条规则可解释、可回溯。"
-              />
-            )}
-          </Card>
-        )}
+        <DefaultWriters {...c} />
       </details>
+    </div>
+  );
+}
+
+function WriterLearning(c: Ctx & { writer: Row }) {
+  const {writer} = c;
+  const rules = useRows("/records/rules", c.version).filter(rule => rule.writer_id === writer.id);
+  const drafts = useRows(c.can("drafts") ? "/drafts" : "", c.version).filter(draft =>
+    draft.writer_snapshot?.id === writer.id && draft.history?.some((entry: Row) => entry.body && entry.body !== draft.body),
+  );
+  const [uploadLearning, setUploadLearning] = useState(false);
+  const [learningMode, setLearningMode] = useState("style");
+  const [learningBusy, setLearningBusy] = useState("");
+  const [ruleModal, setRuleModal] = useState<Row | null>(null);
+  return <>
+    <Card
+      title="写手学习与规则"
+      subtitle={writer.name}
+      action={!writer.read_only && (
+        <div className="button-row">
+          <button type="button" onClick={() => { setLearningMode("style"); setUploadLearning(true); }}>
+            <FileText size={16} /> 上传学习文件
+          </button>
+          <button type="button" onClick={() => setRuleModal({ title: "", body: "", evidence_ids: [] })}>
+            <Plus size={16} /> 新增候选规律
+          </button>
+        </div>
+      )}
+    >
+      {rules.length ? (
+        <div className="rule-list">
+          <PaginatedList items={rules} label="写手学习与规则">
+            {items => items.map(r => (
+            <div key={r.id}>
+              <div>
+                <strong>{r.title}</strong>
+                {r.body && <p className="ip-profile-text">{r.body}</p>}
+                {r.status === "uploaded" ? <span className="muted">待生成规则</span> : <Badge value={r.status} />}
+              </div>
+              {!r.read_only && (
+                <div className="button-row">
+                  {r.status === "uploaded" && (
+                    <button type="button" disabled={!!learningBusy} onClick={async () => {
+                      setLearningBusy(r.id);
+                      try {
+                        await c.run(() => post(`/rules/${r.id}/generate`, {}), "候选规则已生成");
+                      } finally {
+                        setLearningBusy("");
+                      }
+                    }}>
+                      {learningBusy === r.id ? "正在生成规则…" : "生成学习规则"}
+                    </button>
+                  )}
+                  {c.me.role !== "member" && r.status === "candidate" && (
+                    <button
+                      onClick={() => r.source === "learning_file"
+                        ? c.run(() => post(`/rules/${r.id}/adopt`, {}), "当前写手的规则已采纳")
+                        : setRuleModal({ ...r, evidence_ids: [] })}
+                    >
+                      {r.source === "learning_file" ? "采纳学习规则" : "选择证据并采纳"}
+                    </button>
+                  )}
+                  {c.me.role !== "member" && (r.status === "adopted" ||
+                    (r.source === "learning_file" && r.status !== "archived")) && (
+                    <button
+                      onClick={() =>
+                        c.run(
+                          () => post(`/rules/${r.id}/archive`, {}),
+                          "规则已归档",
+                        )
+                      }
+                    >
+                      归档规则
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
+          </PaginatedList>
+        </div>
+      ) : (
+        <Empty
+          title="尚未形成写手规律"
+          body="积累真实改稿证据，保持每条规则可解释、可回溯。"
+        />
+      )}
+    </Card>
       {uploadLearning && (
         <Modal title="上传学习文件" onClose={() => setUploadLearning(false)}>
           <form onSubmit={event => {
             event.preventDefault();
             const form = new FormData(event.currentTarget);
-            form.set("ip_id", target);
+            form.set("writer_id", writer.id);
             setLearningBusy("upload");
             void c.run(async () => {
               const result = await api("/rules/files", { method: "POST", body: form });
@@ -401,7 +347,7 @@ function WriterTools(c: Ctx & { targetIp?: Row; writingSkillName?: string }) {
                   await post(`/rules/${ruleModal.id}/adopt`, {
                     evidence_ids: ruleModal.evidence_ids,
                   });
-                else await post("/records/rules", { ...d, ip_id: target });
+                else await post("/records/rules", { ...d, writer_id: writer.id });
                 setRuleModal(null);
               }, "规则已保存");
             }}
@@ -418,9 +364,7 @@ function WriterTools(c: Ctx & { targetIp?: Row; writingSkillName?: string }) {
             ) : (
               <>
                 <p>选择至少3篇独立根内容，不能用同稿改版凑数。</p>
-                {drafts
-                  .filter((d) => d.ip_id === ruleModal.ip_id)
-                  .map((d) => (
+                {drafts.map((d) => (
                     <label className="check-row" key={d.id}>
                       <input
                         type="checkbox"
@@ -447,6 +391,5 @@ function WriterTools(c: Ctx & { targetIp?: Row; writingSkillName?: string }) {
           </form>
         </Modal>
       )}
-    </div>
-  );
+    </>;
 }

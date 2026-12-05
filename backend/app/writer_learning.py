@@ -1,4 +1,4 @@
-"""File-backed writer rules and their current IP-scoped Skill context."""
+"""File-backed learning rules bound to individual writer profiles."""
 from hashlib import sha256
 from pathlib import PurePosixPath
 import json
@@ -11,7 +11,7 @@ from sqlalchemy import select
 from .db import Record, live_record, now
 from .demand_analysis import public_record
 from .knowledge import EXTENSIONS, MAX_FILE, safe_path, text_from
-from .security import can_record, require_ip, require_record
+from .security import can_record, require_record
 
 FILE_SOURCE = 'learning_file'
 EVOLUTION_SKILL = 'writer-self-evolve'
@@ -24,15 +24,32 @@ def rule_summary(proposals):
     )
 
 
-def learning_file(db, user, ip_id, name, raw, speaker, mode):
-    require_ip(db, user, ip_id)
+def bound_writer(db, user, writer_id, *, write=False):
+    writer = db.get(Record, writer_id) if isinstance(writer_id, str) and writer_id else None
+    if not live_record(writer, 'writers') or writer.payload.get('status') == 'archived':
+        raise HTTPException(422, '请选择有效写手')
+    require_record(db, user, writer, write=write)
+    return writer
+
+
+def visible_rule(db, user, row):
+    writer_id = row.payload.get('writer_id')
+    try:
+        bound_writer(db, user, writer_id)
+        return can_record(db, user, row)
+    except HTTPException:
+        return False
+
+
+def learning_file(db, user, writer_id, name, raw, speaker, mode):
+    writer = bound_writer(db, user, writer_id, write=True)
     name = PurePosixPath(safe_path(name)).name
     if len(name) > 200 or len(name.splitlines()) != 1 or PurePosixPath(name).suffix.lower() not in EXTENSIONS:
         raise HTTPException(422, '请上传 PDF、DOCX、TXT、MD、CSV 或 JSON 文件，文件名最多200字')
     if len(raw) > MAX_FILE:
         raise HTTPException(422, '单个学习文件最多20 MB')
     digest = sha256(raw).hexdigest()
-    records = select(Record).where(Record.kind == 'rules', Record.ip_id == ip_id, Record.owner_id == user.id)
+    records = select(Record).where(Record.kind == 'rules', Record.payload['writer_id'].as_string() == writer.id, Record.owner_id == writer.owner_id)
     for existing in db.scalars(records):
         payload = existing.payload
         if (live_record(existing, 'rules') and payload.get('status') != 'archived'
@@ -43,7 +60,8 @@ def learning_file(db, user, ip_id, name, raw, speaker, mode):
     if name.lower().endswith('.pdf'):
         document = unicodedata.normalize('NFKC', document.replace('\x01', ' ').replace('\u200b', ''))
     document = document.strip()
-    db_row = Record(kind='rules', ip_id=ip_id, owner_id=user.id, payload={
+    db_row = Record(kind='rules', owner_id=writer.owner_id, payload={
+        'writer_id': writer.id,
         'title': name, 'source': FILE_SOURCE, 'source_hash': digest, 'source_text': document,
         'source_speaker': speaker, 'learning_mode': mode, 'status': 'uploaded', 'body': '',
     })
@@ -52,19 +70,19 @@ def learning_file(db, user, ip_id, name, raw, speaker, mode):
     return db_row
 
 
-def rule_context(db, user, ip_id, *, evolving=False):
-    if not ip_id:
+def rule_context(db, user, writer_id, *, evolving=False):
+    try:
+        bound_writer(db, user, writer_id)
+    except HTTPException:
         return []
-    rows = select(Record).where(Record.kind == 'rules', Record.ip_id == ip_id).order_by(Record.updated_at.desc(), Record.id)
+    rows = select(Record).where(Record.kind == 'rules', Record.payload['writer_id'].as_string() == writer_id).order_by(Record.updated_at.desc(), Record.id)
     rules = [
         {'id': row.id, 'title': row.payload['title'], 'body': row.payload['body'],
          'status': row.payload['status']}
         for row in db.scalars(rows)
         if live_record(row, 'rules') and can_record(db, user, row)
-        and row.payload.get('body') and (
-            (evolving and row.payload.get('status') in ('adopted', 'candidate'))
-            or (not evolving and row.payload.get('source') == FILE_SOURCE and row.payload.get('status') == 'adopted')
-        )
+        and row.payload.get('body') and (row.payload.get('status') == 'adopted'
+            or (evolving and row.payload.get('status') == 'candidate'))
     ]
     adopted = [rule for rule in rules if rule['status'] == 'adopted']
     candidates = [rule for rule in rules if rule['status'] == 'candidate'][:15]
@@ -74,7 +92,7 @@ def rule_context(db, user, ip_id, *, evolving=False):
 def render_rules(rules, *, evolving=False):
     if not rules:
         return ''
-    heading = '当前 IP 写手学习与规则' if evolving else '当前 IP 已采纳的文件学习规则'
+    heading = '当前写手学习与规则' if evolving else '当前写手已采纳的学习规则'
     entries = []
     for rule in rules:
         status = '已采纳' if rule['status'] == 'adopted' else '候选'
@@ -84,11 +102,11 @@ def render_rules(rules, *, evolving=False):
     return '\n\n## ' + heading + '\n\n' + instruction + '\n\n' + '\n\n'.join(entries)
 
 
-def attach_learning(db, user, ctx, ip_id):
+def attach_learning(db, user, ctx, writer_id):
     evolving = ctx['skill'] == EVOLUTION_SKILL
-    rules = rule_context(db, user, ip_id, evolving=evolving)
+    rules = rule_context(db, user, writer_id, evolving=evolving)
     ctx['prompt'] += render_rules(rules, evolving=evolving)
-    ctx['learning_scope'] = ip_id
+    ctx['learning_scope'] = writer_id
     ctx['learning_fingerprint'] = fingerprint(rules)
 
 
@@ -105,13 +123,13 @@ def inputs_current(db, user, ctx):
 
 def register(app, get_db, current, authenticate, audit):
     @app.post('/api/rules/files')
-    def upload(ip_id: str = Form(...), file: UploadFile = File(...), speaker: str = Form(''),
+    def upload(writer_id: str = Form(...), file: UploadFile = File(...), speaker: str = Form(''),
                mode: Literal['style', 'requirements'] = Form('style'),
                user=Depends(current), db=Depends(get_db)):
         speaker = speaker.strip()
         if len(speaker) > 100 or len(speaker.splitlines()) > 1:
             raise HTTPException(422, '请填写单个发言人标识，最多100字')
-        row = learning_file(db, user, ip_id, file.filename or '', file.file.read(MAX_FILE + 1), speaker, mode)
+        row = learning_file(db, user, writer_id, file.filename or '', file.file.read(MAX_FILE + 1), speaker, mode)
         audit(db, user, '上传写手学习文件', row.id)
         return public_record(db, user, row)
 
@@ -124,6 +142,7 @@ def register(app, get_db, current, authenticate, audit):
             if not live_record(row, 'rules') or row.payload.get('source') != FILE_SOURCE:
                 raise HTTPException(404, '学习文件不存在')
             require_record(db, user, row, write=True)
+            bound_writer(db, user, row.payload.get('writer_id'), write=True)
             return row
 
         def model_settings(db):

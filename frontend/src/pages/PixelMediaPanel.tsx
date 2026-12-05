@@ -1,4 +1,5 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { X } from "lucide-react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, post } from "../api";
 import { Field, getError } from "../components/ui";
 import type { Ctx } from "../context";
@@ -19,7 +20,7 @@ type PixelJob = {
   voice?: Exclude<Voice, "saved">;
   saved_voice?: boolean;
 };
-type Variant = { id: string; name: string; description: string; available?: boolean };
+type Variant = { id: string; name: string; description: string; available?: boolean; demo_url?: string };
 type Scheme = { id: string; name: string; aspect: string; variants: Variant[] };
 type JobState = { job: PixelJob | null; previous?: PixelJob };
 type PixelConfig = {
@@ -39,6 +40,48 @@ const stage = {
 } as const;
 const coverLabels = { portrait: "3∶4 竖版封面", landscape: "4∶3 横版封面" } as const;
 
+function StyleDemo({ title, src, onClose }: { title: string; src: string; onClose: () => void }) {
+  const titleId = useId();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const video = useRef<HTMLVideoElement>(null);
+  const [unavailable, setUnavailable] = useState(false);
+
+  useEffect(() => {
+    const player = video.current;
+    if (!dialog.current?.open) dialog.current?.showModal();
+    return () => player?.pause();
+  }, []);
+
+  function close() {
+    const player = video.current;
+    if (player) {
+      player.pause();
+      player.removeAttribute("src");
+      player.load();
+    }
+    dialog.current?.close();
+    onClose();
+  }
+
+  return <dialog ref={dialog} className="modal pixel-style-demo" aria-labelledby={titleId}
+    onCancel={event => {
+      event.stopPropagation();
+      event.preventDefault();
+      close();
+    }}>
+    <div className="card-head modal-header">
+      <h2 id={titleId}>{title}</h2>
+      <button className="icon-button" type="button" aria-label="关闭" onClick={close}>
+        <X size={20} />
+      </button>
+    </div>
+    <div className="modal-body">
+      <video ref={video} controls playsInline preload="metadata" src={src} onError={() => setUnavailable(true)} />
+      {unavailable && <p role="alert" className="error-text">Demo 暂时无法播放，请关闭后重试。</p>}
+    </div>
+  </dialog>;
+}
+
 export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
   draftId: string;
   version: number;
@@ -51,6 +94,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
   const [editing, setEditing] = useState(false);
   const [schemeId, setSchemeId] = useState("pixel");
   const [variantId, setVariantId] = useState("arcade");
+  const [demoOpen, setDemoOpen] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [voice, setVoice] = useState<Voice>("male");
   const [audio, setAudio] = useState<File>();
@@ -72,6 +116,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
   const schemes = config?.schemes ?? fallbackSchemes;
   const scheme = schemes.find(item => item.id === schemeId) ?? schemes[0];
   const variant = scheme.variants.find(item => item.id === variantId) ?? scheme.variants[0];
+  const demoUrl = variant.available === false ? undefined : variant.demo_url;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -210,11 +255,16 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
       }}>
         {schemes.map(item => <option value={item.id} key={item.id}>{item.name}（{item.aspect}）</option>)}
       </select></Field>
-      <Field label="生成风格"><select value={variant.id} disabled={busy} onChange={event => setVariantId(event.target.value)}>
-        {scheme.variants.map(item => <option value={item.id} key={item.id} disabled={item.available === false}>
-          {item.name}{item.available === false ? "（需要授权肖像和生成服务）" : ""}
-        </option>)}
-      </select></Field>
+      <div className="pixel-style-options">
+        <Field label="生成风格"><select value={variant.id} disabled={busy} onChange={event => setVariantId(event.target.value)}>
+          {scheme.variants.map(item => <option value={item.id} key={item.id} disabled={item.available === false}>
+            {item.name}{item.available === false ? "（需要授权肖像和生成服务）" : ""}
+          </option>)}
+        </select></Field>
+        {demoUrl && <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
+          查看 Demo
+        </button>}
+      </div>
       <p className="muted">{variant.description}</p>
       <Field label="配音"><select value={voice} onChange={event => setVoice(event.target.value as Voice)} disabled={busy}
         aria-describedby={voiceHint ? "pixel-voice-status" : undefined}>
@@ -256,6 +306,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
         }}>取消</button>}
       </div>
     </form>}
+    {demoOpen && demoUrl && <StyleDemo title={`${scheme.name} · ${variant.name} Demo`} src={demoUrl}
+      onClose={() => setDemoOpen(false)} />}
     {job && progressStage && <div className="pixel-media-progress">
       <p role="status">{progressStage}，可以关闭面板，稍后回来查看。</p>
       <progress max={100} value={job.progress} aria-label="视频生成进度" />

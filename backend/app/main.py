@@ -72,7 +72,7 @@ class DataSharingInput(BaseModel):
 
 
 class ContextInput(BaseModel):
-    ip_id: str
+    ip_id: str | None = None
     topic: str = Field(min_length=1, max_length=2000)
     skill: str = 'original-video-writer'
     writer_id: str | None = None
@@ -416,7 +416,8 @@ def create_app(data_dir=None):
                 raise HTTPException(409, '必须保留至少一名有效管理员')
         role = patch.get('role', target.role)
         team_id = patch.get('team_id', target.team_id if role == target.role == 'member' else None)
-        validate_user_ips(db, patch.get('ip_ids', target.ip_ids))
+        if 'ip_ids' in patch:
+            validate_user_ips(db, patch['ip_ids'])
         patch['team_id'] = resolve_user_team(db, user, patch.get('name', target.name), role, team_id, target)
         if (role != target.role
                 or patch['team_id'] != target.team_id
@@ -747,21 +748,17 @@ def create_app(data_dir=None):
         return public_record(db, user, row)
 
     def context(db, user, data):
-        require_ip(db, user, data.ip_id)
+        if data.ip_id:
+            require_ip(db, user, data.ip_id)
         if data.skill not in SKILLS:
             raise HTTPException(422, '未知写手能力')
-        ip = db.get(Record, data.ip_id)
+        ip = db.get(Record, data.ip_id) if data.ip_id else None
         docs = None if data.writer_id else shared_documents(db, user)
-        rules = [r for r in visible(db, user, 'rules') if r.ip_id == data.ip_id and r.payload.get('status') == 'adopted']
-        ctx = build_context(ip, docs, data.topic, data.skill, [
-            rule.payload for rule in rules if rule.payload.get('source') != writer_learning.FILE_SOURCE
-        ])
+        ctx = build_context(ip, docs, data.topic, data.skill)
         if data.skill == 'viral-rewrite-writer':
             ctx.update(reference=data.reference, transcript_confirmed=bool(data.reference.strip()))
             ctx['prompt'] += reference_context(data.reference, ctx['transcript_confirmed'])
-        if not data.writer_id:
-            writer_learning.attach_learning(db, user, ctx, data.ip_id)
-        ctx['rule_ids'] = [rule.id for rule in rules]
+        ctx['rule_ids'] = []
         attach_demand(db, user, ctx, data.need_id)
         if data.writer_id:
             from .rewrite import writer_context
@@ -823,6 +820,8 @@ def create_app(data_dir=None):
     def records(kind: str, user=Depends(current), db=Depends(get_db)):
         if kind not in KINDS:
             raise HTTPException(404, '页面不存在')
+        if kind == 'rules':
+            return [public_record(db, user, row) for row in visible(db, user, kind) if writer_learning.visible_rule(db, user, row)]
         if kind in ('materials', 'authors'):
             materials, authors = discovery_records(visible(db, user, 'materials'), visible(db, user, 'authors'), rules_for(setting_data(db)))
             writable = {r.id for r in visible(db, user, kind) if can_record(db, user, r, write=True)}
@@ -846,22 +845,26 @@ def create_app(data_dir=None):
     def create_record(kind: str, data: dict, user=Depends(current), db=Depends(get_db)):
         if kind not in KINDS - {'metrics'}:
             raise HTTPException(422, '此类型不能直接创建')
-        if data.get('ip_id') or kind not in ('materials', 'authors'):
+        if data.get('ip_id'):
             require_ip(db, user, data.get('ip_id'))
         data = record_input(data)
         if not data.get('title'):
             raise HTTPException(422, '请填写标题')
         payload = {k: v for k, v in data.items() if k not in ('id', 'ip_id', 'status')}
         payload['status'] = 'candidate' if kind == 'rules' else 'new'
-        if kind == 'rules' and payload.get('source') == writer_learning.FILE_SOURCE:
-            raise HTTPException(422, '请从写手学习与规则上传文件')
+        owner_id = user.id
+        if kind == 'rules':
+            if payload.get('source') == writer_learning.FILE_SOURCE:
+                raise HTTPException(422, '请从写手学习与规则上传文件')
+            writer = writer_learning.bound_writer(db, user, payload.get('writer_id'), write=True)
+            owner_id = writer.owner_id
         if kind == 'authors':
             payload.update(author_patch(data))
         if kind == 'needs':
             payload = {k: v for k, v in payload.items() if k in ('title', 'body', 'source', 'sel_topic', 'doc_name', 'product', 'note', 'status')}
         if kind == 'leads':
             payload = patch_labels({}, payload)
-        row = Record(kind=kind, ip_id=data.get('ip_id') or None, owner_id=user.id, payload=payload)
+        row = Record(kind=kind, ip_id=data.get('ip_id') or None, owner_id=owner_id, payload=payload)
         db.add(row)
         db.flush()
         return public_record(db, user, row)
@@ -886,9 +889,8 @@ def create_app(data_dir=None):
     def adopt(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
         mat = row_for(db, user, key, 'materials', write=True)
         target_ip = mat.ip_id or data.get('ip_id')
-        if not target_ip:
-            raise HTTPException(422, '未归属素材加入写稿前请选择目标IP')
-        require_ip(db, user, target_ip)
+        if target_ip:
+            require_ip(db, user, target_ip)
         skill = data.get('skill', 'original-video-writer')
         if skill not in SKILLS:
             raise HTTPException(422, '未知写手能力')
@@ -911,6 +913,7 @@ def create_app(data_dir=None):
     def adopt_rule(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
         approver(user)
         row = row_for(db, user, key, 'rules', write=True)
+        writer = writer_learning.bound_writer(db, user, row.payload.get('writer_id'), write=True)
         if row.payload['status'] == 'adopted':
             return public_record(db, user, row)
         if row.payload['status'] != 'candidate':
@@ -921,12 +924,14 @@ def create_app(data_dir=None):
             evidence_ids = sorted(set(data.get('evidence_ids', [])))
             for draft_id in evidence_ids:
                 draft = row_for(db, user, draft_id, 'drafts', write=True)
-                if draft.ip_id != row.ip_id:
-                    raise HTTPException(422, '证据必须属于同一IP')
+                if (draft.payload.get('writer_snapshot') or {}).get('id') != writer.id:
+                    raise HTTPException(422, '证据必须关联当前写手')
+                if not any(item.get('body') and item['body'] != draft.payload.get('body') for item in draft.payload.get('history', [])):
+                    raise HTTPException(422, '证据须包含真实改前改后正文')
                 roots.add(draft.payload.get('material_id') or draft.payload.get('root_draft_id') or draft.id)
             if len(roots) < 3:
                 raise HTTPException(409, '至少需要3篇独立根内容，重复稿件或同素材改版不能重复计数')
-        current_rules = [r for r in visible(db, user, 'rules') if r.ip_id == row.ip_id and r.payload.get('status') == 'adopted' and r.id != key]
+        current_rules = [r for r in visible(db, user, 'rules') if r.payload.get('writer_id') == writer.id and r.payload.get('status') == 'adopted' and r.id != key]
         if len(current_rules) >= 15:
             raise HTTPException(409, '规则已达15条，请先合并或归档')
         row.payload = {**row.payload, 'status': 'adopted', 'evidence_ids': evidence_ids, 'root_ids': sorted(roots), 'adopted_by': user.id}
@@ -938,6 +943,7 @@ def create_app(data_dir=None):
     def archive_rule(key: str, user=Depends(current), db=Depends(get_db)):
         approver(user)
         row = row_for(db, user, key, 'rules', write=True)
+        writer_learning.bound_writer(db, user, row.payload.get('writer_id'), write=True)
         row.payload = {**row.payload, 'status': 'archived'}
         row.updated_at = now()
         audit(db, user, '归档写手规则', key)
@@ -989,7 +995,8 @@ def create_app(data_dir=None):
                     raise HTTPException(409, '稿件已经变更，请刷新后对比再保存')
                 payload = row.payload
             else:
-                require_ip(db, user, data.ip_id)
+                if data.ip_id:
+                    require_ip(db, user, data.ip_id)
                 if data.skill not in SKILLS:
                     raise HTTPException(422, '未知写手能力')
                 payload = {'skill': data.skill, 'fact_status': 'pending'}
@@ -1015,7 +1022,8 @@ def create_app(data_dir=None):
 
     @app.post('/api/drafts')
     def create_draft(data: dict, user=Depends(current), db=Depends(get_db)):
-        require_ip(db, user, data.get('ip_id'))
+        if data.get('ip_id'):
+            require_ip(db, user, data['ip_id'])
         text_fields(data)
         skill = data.get('skill', 'original-video-writer')
         if skill not in SKILLS:
@@ -1027,8 +1035,8 @@ def create_app(data_dir=None):
         if data.get('fact_status') == 'verified':
             approver(user)
         source_ids = validate_draft_sources(db, user, data.get('source_ids', []))
-        snapshot = demand_snapshot(db, user, data['need_id'], data['ip_id']) if data.get('need_id') else None
-        row = Record(kind='drafts', ip_id=data['ip_id'], owner_id=user.id, payload={k: data[k] for k in ('title', 'body', 'publish_copy', 'reference', 'cover') if k in data} | {'skill': skill, 'version': 1, 'approved_version': None, 'status': 'pending', 'fact_status': data.get('fact_status', 'none'), 'history': [], 'source_ids': source_ids})
+        snapshot = demand_snapshot(db, user, data['need_id'], data.get('ip_id')) if data.get('need_id') else None
+        row = Record(kind='drafts', ip_id=data.get('ip_id'), owner_id=user.id, payload={k: data[k] for k in ('title', 'body', 'publish_copy', 'reference', 'cover') if k in data} | {'skill': skill, 'version': 1, 'approved_version': None, 'status': 'pending', 'fact_status': data.get('fact_status', 'none'), 'history': [], 'source_ids': source_ids})
         db.add(row)
         db.flush()
         if snapshot:
@@ -1287,8 +1295,6 @@ def create_app(data_dir=None):
                      user=Depends(current), db=Depends(get_db)):
         draft = row_for(db, user, draft_id, 'drafts', write=True)
         derivative = draft.payload.get('publish_derivative')
-        if not draft.ip_id and not derivative:
-            raise HTTPException(409, '请先在审稿页适配到目标 IP')
         version = draft.payload['version']
         if draft_version is not None and draft_version != version:
             raise HTTPException(409, '稿件版本已变化，请刷新后重新选择上传')
@@ -1356,8 +1362,6 @@ def create_app(data_dir=None):
             raise HTTPException(422, '必须先选择一条已批准稿件才能登记本机素材')
         draft = row_for(db, user, draft_id, 'drafts', write=True)
         derivative = draft.payload.get('publish_derivative')
-        if not draft.ip_id and not derivative:
-            raise HTTPException(409, '请先在审稿页适配到目标 IP')
         cur_ver = draft.payload['version']
         if data.get('draft_version') is not None and int(data['draft_version']) != cur_ver:
             raise HTTPException(409, '稿件版本已变化，请刷新后重新选择')
@@ -1831,9 +1835,29 @@ def create_app(data_dir=None):
         audit(db, user, '记录发布状态与凭证', key)
         return public_record(db, user, row)
 
+    def report_material(db, user, material_id, *, write=False):
+        from .integrations.transcript import progress_view, supported_identity, transcript_key
+        material = row_for(db, user, material_id, 'materials', write=write)
+        identity = supported_identity(material.payload)
+        transcript = db.get(Record, transcript_key(material.id, identity)) if identity else None
+        if not live_record(transcript, 'material_transcript') or progress_view(transcript.payload)['status'] != 'completed' or not transcript.payload.get('text'):
+            raise HTTPException(409, '素材逐字稿提取完成后可查看复盘')
+        return material, transcript.payload['text']
+
+    def matches_metrics(row, material):
+        if linked := row.payload.get('material_id'):
+            return linked == material.id
+        return (row.owner_id == material.owner_id and row.payload.get('platform') == material.payload.get('platform')
+                and row.payload.get('work_id') in (material.id, material.payload.get('platform_id')))
+
     @app.post('/api/metrics/import')
-    def import_metrics(ip_id: str = Form(...), platform: str = Form(...), file: UploadFile = File(...), preview: bool = Form(False), user=Depends(current), db=Depends(get_db)):
-        require_ip(db, user, ip_id)
+    def import_metrics(ip_id: str | None = Form(None), platform: str = Form(...), file: UploadFile = File(...), preview: bool = Form(False),
+                       material_id: str | None = Form(None), user=Depends(current), db=Depends(get_db)):
+        material = report_material(db, user, material_id, write=True)[0] if material_id else None
+        if material and platform != material.payload.get('platform'):
+            raise HTTPException(422, '报表平台须与当前作品一致')
+        if ip_id:
+            require_ip(db, user, ip_id)
         raw = file.file.read(MAX_FILE + 1)
         if len(raw) > MAX_FILE:
             raise HTTPException(422, '报表上限20MB')
@@ -1874,9 +1898,16 @@ def create_app(data_dir=None):
             except (ValueError, TypeError):
                 errors.append({'line': index, 'reason': '需要date日期、work_id作品ID和非负整数指标'})
                 continue
+            if material:
+                if work not in (material.id, material.payload.get('platform_id')):
+                    errors.append({'line': index, 'reason': '作品ID与当前素材不一致'})
+                    continue
+                work = str(material.payload.get('platform_id') or material.id)
             legacy_key = hashlib.sha256(f'{ip_id}|{platform}|{work}|{date}'.encode()).hexdigest()
             key = hashlib.sha256(f'{user.id}|{ip_id}|{platform}|{work}|{date}'.encode()).hexdigest()
             payload = {'date': date, 'work_id': work, 'platform': platform, **metrics, 'metric_type': 'cumulative_snapshot'}
+            if material:
+                payload['material_id'] = material.id
             normalized.append(payload)
             if preview:
                 continue
@@ -1886,6 +1917,8 @@ def create_app(data_dir=None):
                 if legacy and legacy.owner_id == user.id:
                     existing = legacy
             if existing:
+                if not material and existing.payload.get('material_id'):
+                    payload['material_id'] = existing.payload['material_id']
                 existing.payload = payload
             else:
                 db.add(Record(id=key, kind='metrics', ip_id=ip_id, owner_id=user.id, payload=payload))
@@ -1898,19 +1931,28 @@ def create_app(data_dir=None):
         return {'id': batch.id, 'added': added, 'errors': errors, 'rows': len(entries)}
 
     @app.get('/api/reports')
-    def reports(ip_id: str = '', user=Depends(current), db=Depends(get_db)):
+    def reports(ip_id: str = '', material_id: str = '', user=Depends(current), db=Depends(get_db)):
         if ip_id:
             require_ip(db, user, ip_id)
         def scoped(kind):
             return [r for r in visible(db, user, kind) if not ip_id or r.ip_id == ip_id]
-        latest = {}
-        for r in sorted(scoped('metrics'), key=lambda x: x.payload['date']):
-            latest[(r.owner_id, r.ip_id, r.payload['platform'], r.payload['work_id'])] = r.payload
-        rows = list(latest.values())
+        metrics = scoped('metrics')
         leads = scoped('leads')
+        work = None
+        if material_id:
+            material, text = report_material(db, user, material_id)
+            data = material.payload
+            work = {key: data.get(key) for key in ('title', 'platform', 'platform_id', 'likes', 'comments_count', 'collects', 'shares')}
+            work.update(id=material.id, transcript=text, read_only=not can_record(db, user, material, write=True))
+            metrics = [row for row in metrics if matches_metrics(row, material)]
+            leads = [row for row in leads if row.payload.get('material_id') == material.id]
+        latest = {}
+        for r in sorted(metrics, key=lambda x: (x.payload['date'], x.updated_at, x.id)):
+            latest[(r.owner_id, r.payload['platform'], r.payload['work_id'])] = r.payload
+        rows = list(latest.values())
         effective_count = sum(labels(r.payload)['effective_demand'] for r in leads)
         contactable_count = sum(r.payload.get('contactable', True) is not False for r in leads)
-        return {'works': len(rows), 'views': sum(r.get('views') or 0 for r in rows), 'leads': sum(r.get('leads') or 0 for r in rows), 'missing_views': sum(r.get('views') is None for r in rows), 'sections': [
+        return {'material': work, 'metrics': [as_record(row) for row in metrics], 'works': len(rows), 'views': sum(r.get('views') or 0 for r in rows), 'leads': sum(r.get('leads') or 0 for r in rows), 'missing_views': sum(r.get('views') is None for r in rows), 'sections': [
             {'title': '本期概况', 'body': f'已导入{len(rows)}条独立平台作品，使用每条作品最后一个累计快照；不能当作本周新增。'},
             {'title': '内容表现', 'body': '按平台分开对比作品；缺失指标不替代为零。'},
             {'title': '客户需求', 'body': f'客户线索中有 {effective_count} 条有效需求，可查看原话和来源。'},

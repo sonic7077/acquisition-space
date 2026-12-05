@@ -5,8 +5,7 @@ test('行业样例预览只补空白项并随写手保存',async({page,request})
   const team=await(await request.post('/api/teams',{data:{name:'行业样例验收'}})).json();
   const ip=await(await request.post('/api/ips',{data:{name:'行业样例IP',team_id:team.id}})).json();
   await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();
-  await page.getByRole('button',{name:'IP与写手',exact:true}).click();
-  await page.getByLabel('目标IP',{exact:true}).selectOption(ip.id);
+  await page.getByRole('button',{name:'写手管理',exact:true}).click();
   const modal=page.getByRole('form',{name:'写手 Skill 配置'});
   await modal.getByLabel('写手名称',{exact:true}).fill('装修参考写手');
   await expect(modal.getByRole('button',{name:'生成参考样例',exact:true})).toBeDisabled();
@@ -27,7 +26,7 @@ test('行业样例预览只补空白项并随写手保存',async({page,request})
   await modal.getByRole('button',{name:'保存草稿',exact:true}).click();
   await expect(page.getByRole('status')).toContainText('草稿');
   const writers=await(await request.get('/api/writers')).json();
-  expect(writers.find((writer:{ip_id:string})=>writer.ip_id===ip.id)?.industry).toBe('家装设计');
+  expect(writers.find((writer:{name:string})=>writer.name==='装修参考写手')).toMatchObject({industry:'家装设计', ip_id:null});
 });
 
 test('管理员选择CLI认证并显示明确的权限不足提示',async({page})=>{

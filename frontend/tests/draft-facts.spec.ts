@@ -1,10 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
 
 async function openDraftSettings(page: Page) {
-  await page.getByRole("button", { name: "提词器", exact: true }).click();
-  const teleprompter = page.getByRole("dialog", { name: /提词器/ });
-  await teleprompter.getByRole("button", { name: "编辑文案", exact: true }).click();
-  await teleprompter.getByRole("button", { name: "稿件设置", exact: true }).click();
+  await page.getByRole("button", { name: "编辑文案", exact: true }).click();
+  return page.getByRole("dialog", { name: "编辑稿件" });
 }
 
 test("从审稿规则定位事实状态，人工保存后才能批准", async ({ page, request }) => {

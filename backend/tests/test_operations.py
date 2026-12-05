@@ -423,7 +423,7 @@ def test_schedule_account_selection_and_dispatch_use_authorized_account(tmp_path
             params = {"ip_id": ip["id"], "platform": "小红书"}
             picker = admin.get("/api/ops/schedule-accounts", params=params)
             assert picker.status_code == 200
-            assert {a["id"] for a in picker.json()} == {first, second}
+            assert {a["id"] for a in picker.json()} == {first, second, accounts["xhs_other_ip"]["id"]}
             assert [a["id"] for a in member.get("/api/ops/schedule-accounts", params=params).json()] == [first]
             assert member.get("/api/ops/schedule-accounts", params={**params, "ip_id": other_ip["id"]}).status_code == 403
 

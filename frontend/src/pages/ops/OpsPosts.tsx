@@ -17,9 +17,9 @@ export default function OpsPosts(c: Ctx) {
     [selectedAcc, setSelectedAcc] = useState("");
 
   const load = () => {
-    const q = c.ip ? `?ip_id=${encodeURIComponent(c.ip)}` : "";
-    api<Row[]>(`/ops/posts${q}`).then(setPosts).catch(() => {});
-    api<Row[]>(`/ops/stats/accounts${q}`).then(setStats).catch(() => {});
+
+    api<Row[]>(`/ops/posts`).then(setPosts).catch(() => {});
+    api<Row[]>(`/ops/stats/accounts`).then(setStats).catch(() => {});
     api<Row>(`/ops/posts/trend${selectedAcc ? `?account_id=${encodeURIComponent(selectedAcc)}` : ""}`)
       .then(setTrend)
       .catch(() => {});
@@ -27,10 +27,10 @@ export default function OpsPosts(c: Ctx) {
 
   useEffect(() => {
     load();
-  }, [c.version, c.ip]);
+  }, [c.version]);
 
-  const statPage = usePagination(stats, c.ip);
-  const postPage = usePagination(posts, c.ip);
+  const statPage = usePagination(stats);
+  const postPage = usePagination(posts);
   const dailyPage = usePagination(dailyRows, dailyPost?.id);
   return (
     <>

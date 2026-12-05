@@ -10,7 +10,6 @@ test('候选池排除已采用内容，按来源博主搜索并保留全部内�
   const used=await(await request.post('/api/records/materials',{data:{...source,title:'已采用保险作品'}})).json();
   await request.patch('/api/records/materials/'+used.id,{data:{status:'adopted'}});
   await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();
-  await page.getByLabel('筛选IP').selectOption(ip.id);
   await page.getByRole('button',{name:'选题库',exact:true}).click();
   await page.getByLabel('搜索素材').fill('保险候选来源博主');
   await expect(page.getByText(pending.title,{exact:true})).toBeVisible();

@@ -38,10 +38,10 @@ export default function OpsMonitors(c: Ctx) {
     (a) => a.login_status !== "登录有效" || (a.verify_summary?.abnormalPostCount || 0) > 0,
   );
 
-  const abnormalPage = usePagination(abnormalAccounts, c.ip);
-  const monitorPage = usePagination(monitors, c.ip);
-  const flowPage = usePagination(flowRows, c.ip);
-  const punishPage = usePagination(punishRows, c.ip);
+  const abnormalPage = usePagination(abnormalAccounts);
+  const monitorPage = usePagination(monitors);
+  const flowPage = usePagination(flowRows);
+  const punishPage = usePagination(punishRows);
   return (
     <>
       <Notice>

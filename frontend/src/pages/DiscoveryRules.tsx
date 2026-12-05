@@ -6,7 +6,7 @@ export default function DiscoveryRules({version=0}:{version?:number}) {
   if(error)return <p className="error-text">{error}</p>;
   if(!r)return <p className="muted">正在读取作品推荐规则…</p>;
   return <div className="discovery-rules"><p><strong>推荐倍数 ≥ {r.min_mult}</strong> · 阈值由管理员在系统设置中维护，修改规则不会重新采集。</p><div className="table-scroll"><table><thead><tr><th>指标</th><th>计算与当前阈值</th></tr></thead><tbody>
-    <tr><td>样本倍数</td><td>点赞 ÷ max(已采作品中位赞, {r.denom_floor})；同博主、平台和归属范围内至少3条有效样本，中位数须大于0。倍数 ≥ {r.min_mult} 且点赞 ≥ {r.min_likes_candidate} 命中。该点赞下限仅用于倍数推荐。</td></tr>
+    <tr><td>样本倍数</td><td>点赞 ÷ max(已采作品中位赞, {r.denom_floor})；同一博主与平台至少需要3条有效采集样本，中位数须大于0。倍数 ≥ {r.min_mult} 且点赞 ≥ {r.min_likes_candidate} 命中。该点赞下限仅用于倍数推荐。</td></tr>
     <tr><td>点赞等级</td><td>高赞 &gt; {r.likes_high}；普通 &gt; {r.likes_mid}；其余低赞。等级本身不会直接触发推荐。</td></tr>
     <tr><td>低粉高赞</td><td>点赞 &gt; {r.low_fan_min_likes} 且点赞/粉丝 &gt; {r.low_fan_ratio}；粉丝缺失或为0时未知。</td></tr>
     <tr><td>评赞比</td><td>评论/点赞；至少 {r.min_comments} 条评论，高 ≥ {(r.traffic_high*100).toFixed(1)}%，中 ≥ {(r.traffic_mid*100).toFixed(1)}%。高评赞比触发参考推荐，不能据此判断引流、成交。</td></tr>

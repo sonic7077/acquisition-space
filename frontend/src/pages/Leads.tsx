@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Search, Plus } from "lucide-react";
 import { patch, post, type Row } from "../api";
 import { Card, Field, Modal, STATE } from "../components/ui";
-import { filterIp, IpSelect, useRows, type Ctx } from "../context";
+import { useRows, type Ctx } from "../context";
 import LeadTree from "./LeadTree";
 
 const TYPES = ["需求", "反对", "追问", "共鸣", "待核实"];
@@ -10,14 +10,13 @@ const INTENTS = ["问价格", "要资料", "问方案", "无关", "待核实", "
 const FOLLOWUP = ["new", "待回复", "已回复", "咨询中", "已成交", "已流失"];
 
 export default function Leads(c: Ctx) {
-  const rows = filterIp(useRows("/records/leads", c.version), c.ip);
+  const rows = useRows("/records/leads", c.version);
   const [query, setQuery] = useState("");
   const [intent, setIntent] = useState("all");
   const [contentType, setContentType] = useState("all");
   const [leadType, setLeadType] = useState("all");
   const [editing, setEditing] = useState<Row | null>(null);
   const [topicLead, setTopicLead] = useState<Row | null>(null);
-  const [target, setTarget] = useState("");
   const [saving, setSaving] = useState(false);
 
   async function saveLead(event: FormEvent<HTMLFormElement>) {
@@ -31,7 +30,7 @@ export default function Leads(c: Ctx) {
     try {
       await c.run(async () => {
         if (editing.id) await patch("/records/leads/" + editing.id, data);
-        else await post("/records/leads", { ...data, ip_id: target });
+        else await post("/records/leads", data);
         setEditing(null);
       }, "线索已保存");
     } finally {
@@ -41,13 +40,12 @@ export default function Leads(c: Ctx) {
 
   async function createTopic(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!topicLead || !target) return;
+    if (!topicLead) return;
     const title = String(new FormData(event.currentTarget).get("title") ?? "").trim();
     if (!title) return;
     setSaving(true);
     try {
       const draft = await c.run(() => post("/drafts", {
-        ip_id: target,
         need_id: topicLead.id,
         title,
         body: "",
@@ -67,7 +65,6 @@ export default function Leads(c: Ctx) {
       title="来源博主与客户线索"
       subtitle={`共 ${rows.length} 条 · 有效需求 ${rows.filter(r => r.effective_demand).length} 条`}
       action={<button className="primary" onClick={() => {
-        setTarget(c.ip);
         setEditing({});
       }}><Plus size={16} />新增线索</button>}
     >
@@ -99,7 +96,7 @@ export default function Leads(c: Ctx) {
           <Search size={16} />
           <input aria-label="搜索记录" placeholder="搜索原话、博主或作品" value={query} onChange={e => setQuery(e.target.value)} />
         </div>
-        <button onClick={() => c.run(() => post("/comments/analyze", { ip_id: c.ip || null }), "已完成本地分析，人工标签保留")}>本地重分析评论</button>
+        <button onClick={() => c.run(() => post("/comments/analyze", {}), "已完成本地分析，人工标签保留")}>本地重分析评论</button>
       </div>
       <LeadTree
         c={c}
@@ -108,16 +105,12 @@ export default function Leads(c: Ctx) {
         type={leadType}
         intent={intent}
         contentType={contentType}
-        onEdit={row => { setTarget(row.ip_id || ""); setEditing(row); }}
-        onTopic={row => { setTarget(row.ip_id || c.ip); setTopicLead(row); }}
+        onEdit={setEditing}
+        onTopic={setTopicLead}
       />
     </Card>
     {editing && <Modal title={editing.read_only ? "查看共享线索" : editing.id ? "编辑线索" : "新增线索"} onClose={() => setEditing(null)}>
       <form onSubmit={saveLead}><fieldset className="record-fields" disabled={editing.read_only}>
-        <Field label="目标IP">
-          {editing.id ? <input readOnly value={c.ips.find(ip => ip.id === editing.ip_id)?.name || "未归属IP"} />
-            : <IpSelect ips={c.ips} value={target} onChange={setTarget} />}
-        </Field>
         <Field label="标题"><input name="title" required defaultValue={editing.title} /></Field>
         <Field label="评论或咨询原话"><textarea name="body" rows={4} defaultValue={editing.body} /></Field>
         <Field label="来源链接或说明"><input name="source" defaultValue={editing.source} /></Field>
@@ -151,13 +144,9 @@ export default function Leads(c: Ctx) {
     </Modal>}
     {topicLead && <Modal title="从线索转为选题" onClose={() => setTopicLead(null)}>
       <form onSubmit={createTopic}>
-        <Field label="目标IP">
-          {topicLead.ip_id ? <input readOnly value={c.ips.find(ip => ip.id === target)?.name || ""} />
-            : <IpSelect ips={c.ips} value={target} onChange={setTarget} />}
-        </Field>
         <Field label="线索原话"><textarea rows={3} readOnly value={topicLead.body || ""} /></Field>
         <Field label="选题标题"><input name="title" required maxLength={200} defaultValue={`客户${topicLead.intent}选题`} /></Field>
-        <button className="primary" disabled={saving || !target}>创建选题稿</button>
+        <button className="primary" disabled={saving}>创建选题稿</button>
       </form>
     </Modal>}
   </>;

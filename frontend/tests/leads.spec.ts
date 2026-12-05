@@ -34,7 +34,7 @@ test('按博主作品分组，搜索保留层级，同名博主隔离，未归�
   await page.getByLabel('线索类型').selectOption('all');
   await page.getByRole('button',{name:'展开全部',exact:true}).click();
   await page.locator('.lead-entry[data-lead-id="lead-1"]').getByRole('button',{name:'查看 / 编辑',exact:true}).click();
-  await expect(page.getByRole('dialog').getByLabel('目标IP',{exact:true})).toHaveValue('未归属IP');
+  await expect(page.getByRole('dialog').getByLabel('目标IP',{exact:true})).toHaveCount(0);
   await page.getByRole('dialog').getByLabel('负责人').fill('跟进人员');
   await page.getByRole('button',{name:'保存线索',exact:true}).click();
   await expect.poll(()=>edit?.owner).toBe('跟进人员');
@@ -48,12 +48,12 @@ test('按博主作品分组，搜索保留层级，同名博主隔离，未归�
   await expect(page.getByText('评论甲',{exact:true})).not.toBeVisible();
 });
 
-test('分组不按昵称合并，跨IP隔离且保留失去关联的作品',async()=>{
+test('按博主标识分组，同名博主分开且保留失去关联的作品',async()=>{
   const {groupLeads}=await import('../src/pages/leadGroups');
   const rows=[{id:'1',author_id:'a',material_id:'w',ip_id:'ip1',title:'一',contactable:false},{id:'2',author_id:'a',material_id:'w2',ip_id:'ip2',title:'二',contactable:false},{id:'3',author_id:'b',material_id:'w3',ip_id:'ip1',title:'三',contactable:false},{id:'4',material_id:'gone1',source_type:'platform_comment',ip_id:null,title:'四'},{id:'5',material_id:'gone2',source_type:'platform_comment',ip_id:null,title:'五'}];
   const authors=[{id:'a',title:'同名'},{id:'b',title:'同名'}];
   const groups=groupLeads(rows,authors,[],'','all','all');
-  expect(groups).toHaveLength(4);expect(groups.filter(g=>g.id==='a')).toHaveLength(2);
+  expect(groups).toHaveLength(3);expect(groups.find(g=>g.id==='a')?.works).toHaveLength(2);
   expect(groups.find(g=>!g.id)?.works).toHaveLength(2);
-  expect(groupLeads(rows,authors,[],'同名','all','all')).toHaveLength(3);
+  expect(groupLeads(rows,authors,[],'同名','all','all')).toHaveLength(2);
 });

@@ -1,19 +1,18 @@
 import {useEffect,useState} from 'react';
 import {api,post,saveText,type Row} from '../api';
 import {Field,Modal,Notice,Badge} from '../components/ui';
-import {IpSelect,type Ctx,useRows} from '../context';
-import LeadDemandSelect, {effectiveLeadsForIp} from './LeadDemandSelect';
+import {type Ctx,useRows} from '../context';
+import LeadDemandSelect, {effectiveLeads} from './LeadDemandSelect';
 import WorkCommentPicker from './WorkCommentPicker';
 
 const TYPES:Row={'viral-rewrite-writer':'复刻口播','original-video-writer':'原创口播','gzh-writer':'公众号长文','tietu-writer':'图文贴','moments-writer':'朋友圈'};
 export default function RewriteDialog({c,draft,onClose,onCandidate}:{c:Ctx;draft:Row;onClose:()=>void;onCandidate:(id:string)=>void}){
-  const generic = draft.is_generic_draft || !draft.ip_id;
-  const [target, setTarget] = useState<string>(draft.ip_id || c.ip || '');
-  const personal=useRows(c.can('writers') ? '/writers' : '/writers/options',c.version).filter(w=>w.ip_id===target&&w.status==='active'&&w.kind!=='assistant');
-  const defaults=useRows(target ? (c.can('writers') ? '/default-writers' : '/default-writers/options')+'?ip_id='+encodeURIComponent(target) : '',c.version).filter(w=>w.kind==='content');
+  const generic = draft.is_generic_draft;
+  const personal=useRows(c.can('writers') ? '/writers' : '/writers/options',c.version).filter(w=>w.status==='active'&&w.kind!=='assistant');
+  const defaults=useRows(c.can('writers') ? '/default-writers' : '/default-writers/options',c.version).filter(w=>w.kind==='content');
   const writers=[...personal,...defaults];
   const leads=useRows(c.can('leads') ? '/records/leads' : '',c.version);
-  const demands=effectiveLeadsForIp(leads,target);
+  const demands=effectiveLeads(leads);
   const snapshot=draft.demand_snapshot;
   const previous=!generic && draft.need_id ? {
     id:draft.need_id,
@@ -35,20 +34,17 @@ export default function RewriteDialog({c,draft,onClose,onCandidate}:{c:Ctx;draft
   }, [writerId, fallbackId]);
   function invalidate(){setContext(null);setRequestId(crypto.randomUUID());}
   useEffect(()=>{if(!job||['completed','failed'].includes(job.status))return;let active=true;const timer=setInterval(async()=>{try{const latest=c.can('dashboard')?(await api<Row[]>('/jobs')).find(j=>j.id===job.id):await api<Row>('/jobs/'+job.id);if(active&&latest){setJob(latest);setPollError('')}}catch{if(active)setPollError('任务状态读取失败，请在工作台核对后刷新，勿重复提交。')}},2000);return()=>{active=false;clearInterval(timer)}},[job?.id,job?.status]);
-  const valid=!!target&&!!chosen&&(skill!=='viral-rewrite-writer'||!!reference.trim()&&confirmed);
-  async function submit(generate:boolean){if(!chosen||!target)return;setBusy(true);const r=await c.run(()=>post(`/drafts/${draft.id}/rewrite${generate?'':'/context'}`,{writer_id:chosen.id,writer_version:chosen.version,version:draft.version,...(generic ? { ip_id: target } : {}),skill,reference,transcript_confirmed:confirmed,comment_ids:commentIds,need_id:selectedNeedId||null,instructions,request_id:requestId}),generate?'改编任务已提交，原稿保留':undefined);if(r){if(generate)setJob(r);else setContext(r)}setBusy(false)}
-  return <Modal title="适配改写" onClose={onClose}><p className="muted">{draft.title}。使用目标 IP 的写手，结果另存为待审候选稿。</p>
-    {generic && <Field label="目标 IP"><IpSelect ips={c.ips} value={target} onChange={ip => {
-      setTarget(ip); setWriterId(''); setNeedId(''); setCommentIds([]); invalidate();
-    }} disabled={busy || !!job} /></Field>}
+  const valid=!!chosen&&(skill!=='viral-rewrite-writer'||!!reference.trim()&&confirmed);
+  async function submit(generate:boolean){if(!chosen)return;setBusy(true);const r=await c.run(()=>post(`/drafts/${draft.id}/rewrite${generate?'':'/context'}`,{writer_id:chosen.id,writer_version:chosen.version,version:draft.version,skill,reference,transcript_confirmed:confirmed,comment_ids:commentIds,need_id:selectedNeedId||null,instructions,request_id:requestId}),generate?'改编任务已提交，原稿保留':undefined);if(r){if(generate)setJob(r);else setContext(r)}setBusy(false)}
+  return <Modal title="适配改写" onClose={onClose}><p className="muted">{draft.title}。使用所选写手，结果另存为待审候选稿。</p>
     <div className="form-grid"><Field label="专属写手"><select aria-label="专属写手" disabled={!!job} value={writerId} onChange={e=>{setWriterId(e.target.value);invalidate()}}><option value="">请选择可用写手</option>{writers.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</select></Field><Field label="改编文体"><select aria-label="改编文体" disabled={!!job||!chosen||chosen.is_system} value={skill} onChange={e=>{setPersonalSkill(e.target.value);invalidate()}}>{Object.entries(TYPES).map(([key,name])=><option key={key} value={key}>{name}</option>)}</select></Field></div>
-    {target&&!writers.length&&<Notice>默认写手正在加载。专属写手可在「IP与写手」完善内容，再审核启用。</Notice>}
+    {!writers.length&&<Notice>默认写手正在加载。专属写手可在「写手管理」完善内容，再审核启用。</Notice>}
     <Field label="对标逐字稿"><textarea aria-label="对标逐字稿" rows={5} maxLength={20000} disabled={!!job} value={reference} onChange={e=>{setReference(e.target.value);setConfirmed(false);invalidate()}} placeholder="粘贴已核对的口播全文；视频标题、描述不能代替逐字稿。"/></Field>
     <label className="check-row"><input aria-label="我确认这是已核对的逐字稿" type="checkbox" disabled={!!job} checked={confirmed} onChange={e=>{setConfirmed(e.target.checked);invalidate()}}/>我确认这是已核对的逐字稿（复刻口播必选）</label>
     <Field label="改编要求"><textarea aria-label="改编要求" rows={2} maxLength={2000} disabled={!!job} value={instructions} onChange={e=>{setInstructions(e.target.value);invalidate()}} placeholder="例如：开头用真实场景，重点回答预算问题。"/></Field>
     <LeadDemandSelect leads={demands} previous={previous} disabled={!!job} value={selectedNeedId} onChange={id=>{setNeedId(id);invalidate()}}/>
     <WorkCommentPicker materialId={draft.material_id} sourceRestricted={draft.reference_restricted} version={c.version}
-      ipId={target} leads={leads} selected={commentIds} disabled={!!job} initiallyOpen
+      leads={leads} selected={commentIds} disabled={!!job} initiallyOpen
       onChange={ids=>{setCommentIds(ids);invalidate()}}/>
     <Notice>改编使用所选写手版本、评论和共享库里相关的已核验资料。审稿时请核查事实并批准候选稿。</Notice>
     {!job&&<div className="button-row"><button disabled={!valid||busy} onClick={()=>submit(false)}>预览改编上下文</button><button className="primary" disabled={!valid||busy} onClick={()=>submit(true)}>提交AI改编</button></div>}

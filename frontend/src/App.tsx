@@ -87,7 +87,7 @@ const GROUPS = [
     name: "内容基础",
     items: [
       ["knowledge", "知识库", BookOpen],
-      ["writers", "IP与写手", BrainCircuit],
+      ["writers", "写手管理", BrainCircuit],
       ["help", "使用说明", BookOpen],
     ],
   },
@@ -102,17 +102,20 @@ const GROUPS = [
 const ALL = GROUPS.flatMap((g) => g.items);
 const getError = (e: unknown) => (e instanceof Error ? e.message : "操作失败");
 function currentPage() {
-  const hash = location.hash.slice(1);
+  const hash = location.hash.slice(1).split("?")[0];
   if (hash === "needs") return "leads";
   if (hash === "schedules") return "ops-tasks";
   return ALL.some(([id]) => id === hash) ? hash : "dashboard";
 }
+function reportSelection() {
+  return currentPage() === "reports" ? new URLSearchParams(location.hash.split("?")[1]).get("material") || undefined : undefined;
+}
+
 export default function App() {
   const [me, setMe] = useState<Row | null>(null),
     [ready, setReady] = useState(false),
     [page, setPage] = useState(currentPage),
-    [ips, setIps] = useState<Row[]>([]),
-    [ip, setIp] = useState(""),
+    [reportMaterialId, setReportMaterialId] = useState(() => reportSelection()),
     [preferredWriter, setPreferredWriter] = useState<WriterPreference | null>(null),
     [selectedDraftId, setSelectedDraftId] = useState<string>(),
     [selectedScheduleId, setSelectedScheduleId] = useState<string>(),
@@ -174,18 +177,6 @@ export default function App() {
     };
   }, [sessionId, version]);
   useEffect(() => {
-    if (!me) return;
-    let active = true;
-    api<Row[]>("/ips").then(items => {
-      if (!active) return;
-      setIps(items);
-      setIp(selected => items.some(item => item.id === selected) ? selected : "");
-    }).catch(error => {
-      if (active) setError(getError(error));
-    });
-    return () => { active = false; };
-  }, [me, version]);
-  useEffect(() => {
     if (!canManageAccounts) {
       setExecInfo(null);
       setExecOpen(false);
@@ -206,6 +197,7 @@ export default function App() {
     const cb = () => {
       if (["#needs", "#schedules"].includes(location.hash)) history.replaceState(null, "", "#" + currentPage());
       setPage(currentPage());
+      setReportMaterialId(reportSelection());
     };
     cb();
     window.addEventListener("hashchange", cb);
@@ -219,9 +211,9 @@ export default function App() {
     setSelectedScheduleId(next === "ops-tasks" ? selectedId : undefined);
     setPublishDraftId(next === "ops-tasks/new" ? selectedId : undefined);
     setSelectedSettingsTab(next === "settings" ? selectedId : undefined);
-    if ((next === "drafts" || next === "assets" || next === "ops-tasks/new" || next === "ops-tasks") && selectedId) setIp("");
+    setReportMaterialId(next === "reports" ? selectedId : undefined);
     const destination = next === "ops-tasks/new" ? "ops-tasks" : next;
-    location.hash = destination;
+    location.hash = next === "reports" && selectedId ? destination + "?material=" + encodeURIComponent(selectedId) : destination;
     setPage(destination);
     setError("");
   };
@@ -246,7 +238,7 @@ export default function App() {
   const title = page === "users" && me.role === "leader" ? "数据分享" : (ALL.find((r) => r[0] === page)?.[1] as string) || "工作台";
   const pageHeading = page === "assets" ? "待发布内容" : title;
   const group = GROUPS.find((g) => g.items.some((i) => i[0] === page))?.name;
-  const ctx = { me, ips, ip, version, run, go, notify, can };
+  const ctx = { me, version, run, go, notify, can };
   return (
     <div className={"shell " + (collapsed ? "collapsed" : "")}>
       <aside>
@@ -419,18 +411,6 @@ export default function App() {
                 </div>
               );
             })()}
-            {page !== "writers" && <select
-              aria-label="筛选IP"
-              value={ip}
-              onChange={(e) => { setIp(e.target.value); setPreferredWriter(null); }}
-            >
-              <option value="">全部授权IP</option>
-              {ips.map((i) => (
-                <option key={i.id} value={i.id}>
-                  {i.name}
-                </option>
-              ))}
-            </select>}
             <button
               className="icon-button"
               onClick={refresh}
@@ -452,8 +432,6 @@ export default function App() {
                 run(async () => {
                   await post("/auth/logout", {});
                   setMe(null);
-                  setIps([]);
-                  setIp("");
                   setPreferredWriter(null);
                 })
               }
@@ -514,9 +492,8 @@ export default function App() {
           ) : page === "knowledge" ? (
             <Knowledge {...ctx} />
           ) : page === "writers" ? (
-            <Writers {...ctx} onRewrite={(ipId, writerId) => {
-              setIp("");
-              setPreferredWriter({ipId, writerId});
+            <Writers {...ctx} onRewrite={(writerId) => {
+              setPreferredWriter({writerId});
               go("materials");
             }} />
           ) : page === "settings" ? (
@@ -526,7 +503,7 @@ export default function App() {
           ) : page === "drafts" ? (
             <Drafts key={selectedDraftId || "drafts"} {...ctx} initialDraftId={selectedDraftId} />
           ) : page === "assets" ? (
-            <Assets key={selectedDraftId || ip || "assets"} {...ctx} initialDraftId={selectedDraftId} />
+            <Assets key={selectedDraftId || "assets"} {...ctx} initialDraftId={selectedDraftId} />
           ) : page === "ops-accounts" ? (
             <OpsAccounts {...ctx} />
           ) : page === "ops-challenges" ? (
@@ -543,7 +520,7 @@ export default function App() {
           ) : page === "ops-monitors" ? (
             <OpsMonitors {...ctx} />
           ) : page === "reports" ? (
-            <Reports {...ctx} />
+            <Reports key={reportMaterialId || "reports"} {...ctx} materialId={reportMaterialId} />
           ) : (
             <Dashboard {...ctx} />
           )}

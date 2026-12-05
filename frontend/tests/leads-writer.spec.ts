@@ -86,7 +86,7 @@ test('素材写手只列当前作品的有效需求，审稿改编仍可查看�
   await dialog.getByRole('button', { name: '关闭' }).click();
 
   await page.getByRole('button', { name: '审稿', exact: true }).click();
-  await page.locator('.draft-item').filter({ hasText: draft.title }).click();
+  await page.locator('.draft-item').filter({ has: page.getByText(draft.title, { exact: true }) }).click();
   await page.getByRole('button', { name: '适配改写' }).click();
   const rewrite = page.getByRole('dialog', { name: '适配改写' });
   const rewriteComments = rewrite.getByRole('region', { name: '原作品评论' });

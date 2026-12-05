@@ -1,5 +1,46 @@
+from fastapi.testclient import TestClient
+
 from backend.app.db import Record
 from backend.tests.test_writer_profiles import env
+
+
+def test_style_demos_are_available_by_scheme_and_support_streaming(env, monkeypatch):
+    from backend.app import pixel_media
+
+    app, client, _, users = env
+
+    class ConcurrentFileResponse(pixel_media.FileResponse):
+        async def __call__(self, scope, receive, send):
+            # A paused video stream must not keep the worker from taking SQLite's write lock.
+            with app.state.Session() as db:
+                db.connection().exec_driver_sql('PRAGMA busy_timeout=0')
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            await super().__call__(scope, receive, send)
+
+    monkeypatch.setattr(pixel_media, 'FileResponse', ConcurrentFileResponse)
+    folder = app.state.data_dir / 'video-style-demos'
+    examples = {('pixel', 'arcade'): b'pixel demo', ('lanshu', 'drafting'): b'drafting demo'}
+    for (scheme, variant), content in examples.items():
+        path = folder / scheme / f'{variant}.mp4'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    (folder / 'lanshu/presenter.mp4').write_bytes(b'unavailable style')
+
+    config = client.get('/api/assets/pixel/config').json()
+    demo_urls = {(scheme['id'], variant['id']): variant['demo_url']
+                 for scheme in config['schemes'] for variant in scheme['variants'] if 'demo_url' in variant}
+    assert demo_urls.keys() == examples.keys()
+    for key, url in demo_urls.items():
+        response = client.get(url, headers={'Range': 'bytes=0-3'})
+        assert response.status_code == 206
+        assert response.headers['content-type'] == 'video/mp4'
+        assert response.content == examples[key][:4]
+        assert TestClient(app).get(url).status_code == 401
+    prefix = '/api/assets/pixel/demos'
+    for route in ('pixel/drafting', 'pixel/console', 'lanshu/presenter'):
+        assert client.get(f'{prefix}/{route}').status_code == 404
+    assert client.put('/api/users/role-permissions/member', json={'enabled': ['ops-tasks']}).is_success
+    assert users['member'].get(demo_urls['pixel', 'arcade']).status_code == 403
 
 
 def test_saved_voice_only_uses_spark_even_when_qwen_is_configured(env, monkeypatch, tmp_path):

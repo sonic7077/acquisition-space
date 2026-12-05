@@ -125,7 +125,7 @@ def test_three_platform_search_without_ip_automatically_imports_comments(env):
     assert 'xiaohongshu' in c.get('/api/collection/status').json()['platform_ids']
 
 
-def test_unassigned_pool_isolated_and_adoption_requires_authorized_ip(env):
+def test_unassigned_pool_isolated_and_adoption_without_ip(env):
     app,c,team,ip=env
     def member(name,teamid,role='member'):
         c.post('/api/users',json={'username':name,'name':name,'password':'Member-123456!','role':role,'team_id':teamid,'ip_ids':[ip['id']] if teamid==team['id'] else []})
@@ -138,7 +138,8 @@ def test_unassigned_pool_isolated_and_adoption_requires_authorized_ip(env):
     assert b.get('/api/records/materials').json()==[] and outsider.get('/api/collection/runs').json()==[]
     assert len(lead.get('/api/records/materials').json())==1
     assert b.patch('/api/records/materials/'+mats[0]['id'],json={'status':'excluded'}).status_code==403
-    assert a.post('/api/materials/'+mats[0]['id']+'/adopt',json={}).status_code==422
+    adopted = a.post('/api/materials/'+mats[0]['id']+'/adopt', json={})
+    assert adopted.is_success and adopted.json()['ip_id'] is None
     assert outsider.post('/api/materials/'+mats[0]['id']+'/adopt',json={'ip_id':ip['id']}).status_code==403
     r=a.post('/api/materials/'+mats[0]['id']+'/adopt',json={'ip_id':ip['id']});assert r.status_code==200,r.text
     assert r.json()['ip_id']==ip['id']

@@ -30,7 +30,7 @@ RULE_KINDS = {'delete':'删掉','add':'加上','replace':'换词','reorder':'挪
 RULE_SOURCES = {'manual': '人工设定偏好', 'learned': '改稿证据规律', 'feishu_style': '飞书文档语感'}
 
 class WriterInput(BaseModel):
-    ip_id: str
+    ip_id: str | None = None
     name: str = Field(min_length=1,max_length=80)
     industry: str = Field(default='',max_length=100)
     skill: str | None = None
@@ -233,7 +233,8 @@ def register(app,get_db,current,audit):
 
     @app.post('/api/writers')
     def create(data:WriterInput,user=Depends(current),db=Depends(get_db)):
-        require_ip(db,user,data.ip_id)
+        if data.ip_id:
+            require_ip(db,user,data.ip_id)
         fields = {**input_fields(data), 'knowledge_ids': selected_knowledge(db, user, data.knowledge_ids)}
         row=Record(kind='writers',ip_id=data.ip_id,owner_id=user.id,payload=new_profile(user, fields))
         db.add(row);db.flush();audit(db,user,'新建写手',row.id)
@@ -241,7 +242,8 @@ def register(app,get_db,current,audit):
 
     @app.post('/api/writers/generate')
     def generate(data:GenerateInput,user=Depends(current),db=Depends(get_db)):
-        require_ip(db,user,data.ip_id)
+        if data.ip_id:
+            require_ip(db,user,data.ip_id)
         if (data.writer_id is None) != (data.expected_version is None):
             raise HTTPException(422,'更新写手时须同时提供写手编号和版本')
         fields = input_fields(data)
@@ -249,8 +251,6 @@ def register(app,get_db,current,audit):
             row = get_writer(db, user, data.writer_id, write=True)
             editable(user, row)
             revision(row, data.expected_version)
-            if row.ip_id != data.ip_id:
-                raise HTTPException(422,'写手所属IP不可变更')
             if row.payload['status'] == 'archived':
                 raise HTTPException(409,'已归档写手不可重新生成')
             fields['knowledge_ids'] = row.payload.get('knowledge_ids', [])
@@ -354,7 +354,7 @@ def register(app,get_db,current,audit):
     def default(key:str,data:Version,user=Depends(current),db=Depends(get_db)):
         approver(user);row=get_writer(db,user,key,write=True);revision(row,data.version)
         if row.payload['status']!='active':raise HTTPException(409,'仅可用写手能设为默认')
-        for other in db.scalars(select(Record).where(Record.kind=='writers',Record.ip_id==row.ip_id, Record.owner_id==row.owner_id)):
+        for other in db.scalars(select(Record).where(Record.kind=='writers', Record.owner_id==row.owner_id)):
             if other.id!=key and live_record(other, 'writers') and other.payload.get('is_default'):change(other,{'is_default':False})
         change(row,{'is_default':True});audit(db,user,'设置默认写手',key);return writer_view(db,user,row)
 
@@ -385,7 +385,8 @@ def register(app,get_db,current,audit):
                 draft=db.get(Record,draft_id)
                 if not draft or draft.kind!='drafts':raise HTTPException(422,'改稿证据不存在')
                 require_record(db,user,draft)
-                if draft.ip_id!=row.ip_id:raise HTTPException(422,'证据必须属于同一IP')
+                if (draft.payload.get('writer_snapshot') or {}).get('id') != row.id:
+                    raise HTTPException(422,'证据须关联当前写手')
                 versions=draft.payload.get('history',[])
                 if not any(v.get('body') and v.get('body')!=draft.payload.get('body') for v in versions):raise HTTPException(422,'证据须包含真实改前改后正文')
                 roots.add(draft.payload.get('material_id') or draft.payload.get('root_draft_id') or draft.id)
