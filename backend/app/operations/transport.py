@@ -18,6 +18,7 @@ from sqlalchemy import select
 from ..db import AgentCommand, ExecutorNode, now, uid
 
 ALLOWED_TOOLS = {
+    "internal_self_upgrade",
     # Read-only tools
     "vcat_list_accounts",
     "vcat_get_overview",

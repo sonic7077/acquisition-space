@@ -42,10 +42,14 @@ from ..pixel_media import package_assets, package_for
 from ..security import active_ip, approver, can_access_owner, can_ip, can_record, require_ip, require_record
 from ..writing import draft_checks, video_publish_copy
 from .agent_installer import (
+    CURRENT_AGENT_VERSION,
     DEFAULT_PROTOCOL_SCHEME,
     SUPPORTED_AGENT_OS,
     default_agent_download_urls,
+    is_agent_version_outdated,
+    read_current_agent_script,
     render_install_script,
+    render_upgrade_script,
     resolve_agent_download_urls,
     validate_download_urls,
 )
@@ -259,6 +263,16 @@ def _account_availability(
     return "platform_expired", f"平台账号状态为「{_clean_legacy_login_status(a.login_status)}」，建议重新扫码登录"
 
 
+def _infer_os_key_from_node(node: ExecutorNode) -> str:
+    caps = node.capabilities_json if isinstance(node.capabilities_json, dict) else {}
+    os_plat = str(caps.get("os_platform") or "").strip().lower()
+    if os_plat.startswith("win"):
+        return "windows_x64"
+    if os_plat == "linux":
+        return "linux_x64"
+    return "macos_arm64"
+
+
 def _node_dict(
     n: ExecutorNode,
     *,
@@ -272,6 +286,9 @@ def _node_dict(
     caps = n.capabilities_json or {}
     channel = "long_poll" if (active_poll or caps.get("channel") == "long_poll") else "short_poll"
     local_port = int(caps.get("local_port") or 18899)
+    agent_version = str(caps.get("agent_version") or "").strip() or None
+    supports_self_upgrade = bool(caps.get("supports_self_upgrade"))
+    upgrade_available = (effective_status != "revoked") and is_agent_version_outdated(agent_version)
     return {
         "id": n.id,
         "name": n.name,
@@ -289,6 +306,10 @@ def _node_dict(
         "local_port": local_port,
         "revoked_at": n.revoked_at,
         "vcat_version": n.vcat_version,
+        "agent_version": agent_version,
+        "latest_agent_version": CURRENT_AGENT_VERSION,
+        "upgrade_available": upgrade_available,
+        "supports_self_upgrade": supports_self_upgrade,
         "last_heartbeat_at": n.last_heartbeat_at,
         "capabilities": caps,
         "updated_at": n.updated_at,
@@ -943,6 +964,7 @@ class VcatOperationsService:
                 my_node = next((nd for nd in visible_nodes if nd["status"] != "revoked"), None)
             return {
                 "my_node": my_node,
+                "latest_agent_version": CURRENT_AGENT_VERSION,
                 "allow_interaction_write": bool(ex.get("allow_interaction_write", False)),
                 "allow_account_hard_delete": allow_hard_delete,
                 "prepublish_lead_minutes": int(ex.get("prepublish_lead_minutes", 120)),
@@ -1029,6 +1051,7 @@ class VcatOperationsService:
             ex = self._settings(db).get("executor", {})
         custom_urls = ex.get("agent_download_urls") or {}
         return {
+            "latest_agent_version": CURRENT_AGENT_VERSION,
             "supported_os": SUPPORTED_AGENT_OS,
             "default_urls": default_agent_download_urls(base_url),
             "custom_urls": custom_urls if actor.role == "admin" else {},
@@ -1110,6 +1133,100 @@ class VcatOperationsService:
         with self.Session() as db:
             n = db.get(ExecutorNode, node_id)
             return {"node": _node_dict(n) if n else None, "ok": res.ok, "error": res.error_message}
+
+    def upgrade_node_agent(
+        self,
+        actor: User,
+        node_id: str,
+        *,
+        server_url: str = "",
+        os_key: str | None = None,
+        restart: bool = True,
+    ) -> dict[str, Any]:
+        """Trigger one-click remote self-upgrade (v3+) or generate clean in-place upgrade script (offline/legacy)."""
+        clean_server = (server_url or "").strip().rstrip("/")
+        relay_bus = getattr(self.app.state, "relay_bus", None)
+        with self.Session() as db:
+            node = db.get(ExecutorNode, node_id)
+            if not node or node.transport_mode != "agent_relay":
+                raise HTTPException(404, "执行节点不存在")
+            if node.status == "revoked":
+                raise HTTPException(409, "已吊销的节点无法升级，请重新部署配对")
+            if not self._can_manage_node(actor, node):
+                raise HTTPException(403, "无权升级该执行节点")
+            caps = node.capabilities_json if isinstance(node.capabilities_json, dict) else {}
+            active_poll = bool(relay_bus and relay_bus.is_long_polling(node.id))
+            eff_status = _effective_node_status(node, active_poll=active_poll)
+            agent_online = eff_status in ("online", "mcp_error")
+            supports_self_upgrade = bool(caps.get("supports_self_upgrade"))
+            current_ver = str(caps.get("agent_version") or "").strip() or None
+            resolved_os = os_key if (os_key in SUPPORTED_AGENT_OS) else _infer_os_key_from_node(node)
+            node_name = node.name
+
+        if agent_online and supports_self_upgrade:
+            _, expected_sha = read_current_agent_script()
+            _, res = self._execute_mcp(
+                actor=actor,
+                node_id=node_id,
+                account_id=None,
+                action_type="self_upgrade_agent",
+                tool_name="internal_self_upgrade",
+                arguments={
+                    "target_version": CURRENT_AGENT_VERSION,
+                    "package_path": "/internal/agents/package",
+                    "expected_sha256": expected_sha,
+                    "restart": bool(restart),
+                },
+                requires_rate_limit=False,
+                sync_wait_sec=45.0,
+                timeout_sec=45,
+            )
+            if not res.ok:
+                raise HTTPException(502, res.error_message or "远程触发 Agent 自动升级失败")
+            payload = res.payload if isinstance(res.payload, dict) else {}
+            return {
+                "ok": True,
+                "mode": "remote_self_upgrade",
+                "node_id": node_id,
+                "node_name": node_name,
+                "previous_version": current_ver,
+                "target_version": CURRENT_AGENT_VERSION,
+                "restarting": bool(payload.get("restarting", restart)),
+                "sha256": payload.get("sha256") or expected_sha,
+                "message": f"节点「{node_name}」已完成远程自升级（目标版本 v{CURRENT_AGENT_VERSION}），守护进程将在数秒内自动重启并恢复在线",
+            }
+
+        if not clean_server:
+            raise HTTPException(422, "缺少服务端访问地址，无法生成原地升级脚本")
+        with self.Session() as db:
+            custom_urls = self._settings(db).get("executor", {}).get("agent_download_urls") or {}
+        effective_urls = resolve_agent_download_urls(clean_server, custom_urls)
+        resolved_download_url = effective_urls[resolved_os]
+        script_filename, script_content, one_line = render_upgrade_script(
+            os_key=resolved_os,
+            download_url=resolved_download_url,
+            server_url=clean_server,
+        )
+        reason = (
+            "该节点为历史旧版 Agent，尚未内置远程自升级接口，请在对应电脑执行一次原地升级命令（无需重新配对，保留原节点凭据与令牌，升级完成后即可支持后续远程一键升级）"
+            if agent_online
+            else "该节点当前离线，请在对应电脑执行一次原地升级命令以更新并拉起守护进程（无需重新配对，保留原节点凭据与令牌）"
+        )
+        return {
+            "ok": True,
+            "mode": "in_place_script",
+            "node_id": node_id,
+            "node_name": node_name,
+            "previous_version": current_ver,
+            "target_version": CURRENT_AGENT_VERSION,
+            "os_key": resolved_os,
+            "os_label": SUPPORTED_AGENT_OS[resolved_os]["label"],
+            "package_url": f"{clean_server}/api/ops/agent/package?os={resolved_os}",
+            "script_filename": script_filename,
+            "script_content": script_content,
+            "one_line_command": one_line,
+            "message": reason,
+        }
 
     def _can_manage_node(self, actor: User, node: ExecutorNode) -> bool:
         return actor.role == "admin" or node.owner_user_id == actor.id

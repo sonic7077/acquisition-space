@@ -2004,3 +2004,106 @@ def test_generated_video_and_cover_are_published_from_the_same_approved_version(
             assert not any(name in ("vcat_create_draft", "vcat_create_publish_task") for name, _ in state.calls)
     finally:
         mcp_srv.shutdown()
+
+
+def test_agent_version_reporting_remote_self_upgrade_and_offline_script(tmp_path):
+    from backend.app.operations.agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
+    from executor.vcat_agent import AGENT_VERSION
+
+    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.0.0"
+    expected_bytes, expected_sha = read_current_agent_script()
+
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    try:
+        app, admin, member, _, _, _, _, _ = _setup_workspace(tmp_path)
+        with start_paired_agent(app, admin, mcp_url, tmp_path / "ag") as (runner, node_id):
+            install_dir = tmp_path / "installed_agent"
+            install_dir.mkdir()
+            target_file = install_dir / "vcat_agent.py"
+            target_file.write_text("# legacy agent placeholder\n", encoding="utf-8")
+            runner.upgrade_target_path = target_file
+            creds_before = runner.creds_path.read_text(encoding="utf-8")
+
+            # 1. Node list reports distinct agent_version, latest_agent_version & vcat_version
+            listing = admin.get("/api/ops/nodes").json()
+            assert listing["latest_agent_version"] == CURRENT_AGENT_VERSION
+            nd = next(n for n in listing["nodes"] if n["id"] == node_id)
+            assert nd["agent_version"] == CURRENT_AGENT_VERSION
+            assert nd["vcat_version"] == "3.1.0"
+            assert nd["supports_self_upgrade"] is True
+            assert nd["upgrade_available"] is False
+
+            # 2. Cross-user permission check (member cannot upgrade admin's node)
+            assert member.post(f"/api/ops/nodes/{node_id}/upgrade", json={"restart": False}).status_code == 403
+
+            # 3. Simulate older agent version -> upgrade_available becomes True, then remote self-upgrade succeeds
+            with app.state.Session() as db:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                row = db.get(ExecutorNode, node_id)
+                row.capabilities_json = {**(row.capabilities_json or {}), "agent_version": "2.1.0"}
+                db.commit()
+            nd_old = next(n for n in admin.get("/api/ops/nodes").json()["nodes"] if n["id"] == node_id)
+            assert nd_old["agent_version"] == "2.1.0"
+            assert nd_old["upgrade_available"] is True
+
+            up_resp = admin.post(f"/api/ops/nodes/{node_id}/upgrade", json={"restart": False})
+            assert up_resp.status_code == 200, up_resp.text
+            up = up_resp.json()
+            assert up["ok"] is True
+            assert up["mode"] == "remote_self_upgrade"
+            assert up["previous_version"] == "2.1.0"
+            assert up["target_version"] == CURRENT_AGENT_VERSION
+            assert up["sha256"] == expected_sha
+            assert target_file.read_bytes() == expected_bytes
+            assert (install_dir / "vcat_agent.py.bak").read_text(encoding="utf-8") == "# legacy agent placeholder\n"
+            assert runner.creds_path.read_text(encoding="utf-8") == creds_before
+
+            # 4. Tampered SHA-256 or untrusted package_path is rejected cleanly without touching file
+            with pytest.raises(ValueError, match="SHA-256"):
+                runner._handle_internal_self_upgrade({
+                    "package_path": "/internal/agents/package",
+                    "expected_sha256": "0" * 64,
+                    "restart": False,
+                })
+            with pytest.raises(ValueError, match="拒绝"):
+                runner._handle_internal_self_upgrade({
+                    "package_path": "https://evil.example/vcat_agent.py",
+                    "restart": False,
+                })
+
+            # 5. Legacy node without supports_self_upgrade falls back to clean in-place script (zero cpolar)
+            with app.state.Session() as db:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                row = db.get(ExecutorNode, node_id)
+                row.capabilities_json = {"os_platform": "windows", "agent_version": "1.0.0", "supports_self_upgrade": False}
+                db.commit()
+            leg_resp = admin.post(f"/api/ops/nodes/{node_id}/upgrade", json={"server_url": "https://ops.example.com"})
+            assert leg_resp.status_code == 200, leg_resp.text
+            leg = leg_resp.json()
+            assert leg["mode"] == "in_place_script"
+            assert leg["os_key"] == "windows_x64"
+            assert leg["script_filename"] == "upgrade-vcat-agent-windows_x64.ps1"
+            assert "cpolar" not in leg["script_content"].lower()
+            assert "VCAT_UPLOAD_ENABLED" not in leg["script_content"]
+            assert "vcat_agent.py.bak" in leg["script_content"]
+
+            # 6. Offline node also returns macOS in-place script cleanly; revoked node returns 409
+            with app.state.Session() as db:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                row = db.get(ExecutorNode, node_id)
+                row.status = "offline"
+                row.last_heartbeat_at = "2020-01-01T00:00:00+00:00"
+                row.capabilities_json = {"os_platform": "darwin", "agent_version": "3.0.0", "supports_self_upgrade": True}
+                db.commit()
+            off_resp = admin.post(f"/api/ops/nodes/{node_id}/upgrade", json={"server_url": "https://ops.example.com"})
+            assert off_resp.status_code == 200
+            off = off_resp.json()
+            assert off["mode"] == "in_place_script"
+            assert off["os_key"] == "macos_arm64"
+            assert "launchctl kickstart" in off["one_line_command"]
+            assert "cpolar" not in off["one_line_command"].lower()
+
+            assert admin.post(f"/api/ops/nodes/{node_id}/revoke").status_code == 200
+            assert admin.post(f"/api/ops/nodes/{node_id}/upgrade", json={}).status_code == 409
+    finally:
+        mcp_srv.shutdown()

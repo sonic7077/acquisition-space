@@ -9,11 +9,12 @@ import time
 from typing import Any
 
 from fastapi import Depends, Header, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from ..db import AgentCommand, AgentPairCode, ExecutorNode, PublishAttempt, Record, now, uid
+from .agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
 from .transport import RelayEventBus, compute_media_lease_seconds, sanitize_summary
 
 
@@ -21,6 +22,8 @@ class AgentRegisterInput(BaseModel):
     pair_code: str = Field(min_length=1, max_length=200)
     node_name: str = Field(default="本机执行端", max_length=80)
     vcat_version: str = Field(default="3.1.0", max_length=40)
+    agent_version: str | None = Field(default=None, max_length=40)
+    supports_self_upgrade: bool | None = Field(default=None)
     local_port: int | None = Field(default=None, ge=1024, le=65535)
 
 
@@ -147,6 +150,10 @@ def register_agent_routes(app):
             caps: dict[str, Any] = {}
             if data.local_port:
                 caps["local_port"] = int(data.local_port)
+            if data.agent_version:
+                caps["agent_version"] = data.agent_version.strip()
+            if data.supports_self_upgrade is not None:
+                caps["supports_self_upgrade"] = bool(data.supports_self_upgrade)
             node = ExecutorNode(
                 id=uid(),
                 name=(data.node_name or pair.label or "本机执行端").strip()[:80],
@@ -283,6 +290,19 @@ def register_agent_routes(app):
                     att.updated_at = ts
             db.commit()
         return {"ok": True, "lease_until": extended_lease}
+
+    @app.get("/internal/agents/package")
+    def download_agent_upgrade_script(node: ExecutorNode = Depends(agent_auth)):
+        raw, digest = read_current_agent_script()
+        return Response(
+            content=raw,
+            media_type="text/x-python; charset=utf-8",
+            headers={
+                "X-Agent-Version": CURRENT_AGENT_VERSION,
+                "X-Package-Sha256": digest,
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.get("/internal/agents/assets/{asset_id}")
     def download_asset(asset_id: str, action_id: str, node: ExecutorNode = Depends(agent_auth)):

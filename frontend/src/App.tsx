@@ -359,8 +359,10 @@ export default function App() {
                                   <div className="exec-node-name">
                                     <strong>{n.name}</strong>
                                     {n.owner_user_id === me.id && <span className="badge good">我的电脑</span>}
+                                    {n.upgrade_available && <span className="badge warn">可升级</span>}
                                   </div>
                                   <small className="muted">
+                                    Agent {n.agent_version ? `v${n.agent_version}` : "旧版"} ·{" "}
                                     {channelLabel(n.channel)} · 127.0.0.1:{n.local_port || 18899} ·{" "}
                                     {n.active_poll
                                       ? "长轮询连线中"

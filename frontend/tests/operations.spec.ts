@@ -73,7 +73,12 @@ test("运营主菜单、1对1本机执行端、零上传本机路径素材、三
     await page.locator("tr", { hasText: "运营E2E本机" }).getByRole("button", { name: "改名" }).click();
     await page.getByLabel("编辑执行端名称").fill("办公室工作电脑");
     await page.getByRole("button", { name: "保存", exact: true }).click();
-    await expect(page.locator("tr", { hasText: "办公室工作电脑" })).toBeVisible();
+    const renamedRow = page.locator("tr", { hasText: "办公室工作电脑" });
+    await expect(renamedRow).toBeVisible();
+    await expect(renamedRow).toContainText("Agent v3.0.0");
+    await expect(renamedRow).toContainText("最新");
+    await expect(renamedRow).toContainText("发布端 MCP 3.1.0");
+    await expect(renamedRow.getByRole("button", { name: "一键升级" })).toBeVisible();
 
     await page.getByLabel("自定义执行端名称").fill("家里迷你主机");
     await page.getByRole("button", { name: "生成本机执行端配对命令", exact: true }).click();
@@ -99,6 +104,7 @@ test("运营主菜单、1对1本机执行端、零上传本机路径素材、三
     await page.getByRole("button", { name: /本机执行端状态/ }).click();
     const execPop = page.getByRole("dialog", { name: "本机执行端状态面板" });
     await expect(execPop).toContainText("办公室工作电脑");
+    await expect(execPop).toContainText("Agent v3.0.0");
     await execPop.getByRole("button", { name: "关闭" }).click();
 
     // 2. 待发布任务: open approved draft -> upload drawer -> zero-upload local path registration via loopback helper

@@ -23,6 +23,8 @@ import os
 from pathlib import Path
 import platform
 import re
+import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -32,7 +34,10 @@ from urllib.parse import urlparse
 
 import httpx
 
+AGENT_VERSION = "3.0.0"
+
 ALLOWED_AGENT_TOOLS = {
+    "internal_self_upgrade",
     "vcat_list_accounts",
     "vcat_get_account_stats",
     "vcat_get_publish_options",
@@ -360,6 +365,7 @@ class VcatAgentRunner:
         self._server_client = server_http_client
         self._mcp_client = mcp_http_client
         self.last_mcp_ready = False
+        self.upgrade_target_path: Path | None = None
 
         saved: dict[str, Any] = {}
         if self.creds_path.is_file():
@@ -401,6 +407,18 @@ class VcatAgentRunner:
 
     def _srv_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.node_secret}"}
+
+    def _get_server(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout: float = 30.0,
+    ) -> httpx.Response:
+        if self._server_client is not None:
+            return self._server_client.get(path, headers=self._srv_headers(), params=params)
+        with httpx.Client(base_url=self.server_url, timeout=timeout, follow_redirects=False, trust_env=False) as c:
+            return c.get(path, headers=self._srv_headers(), params=params)
 
     def _post_server(
         self,
@@ -450,6 +468,8 @@ class VcatAgentRunner:
             "pair_code": pair_code,
             "node_name": node_name,
             "vcat_version": "3.1.0",
+            "agent_version": AGENT_VERSION,
+            "supports_self_upgrade": True,
             "local_port": self.local_port,
         }
         if self._server_client is not None:
@@ -500,7 +520,7 @@ class VcatAgentRunner:
                     "params": {
                         "protocolVersion": "2025-03-26",
                         "capabilities": {},
-                        "clientInfo": {"name": "vcat-agent", "version": "0.2.0"},
+                        "clientInfo": {"name": "vcat-agent", "version": AGENT_VERSION},
                     },
                 }
             )
@@ -520,6 +540,8 @@ class VcatAgentRunner:
         ready, caps = self.probe_local_mcp()
         caps = {
             **caps,
+            "agent_version": AGENT_VERSION,
+            "supports_self_upgrade": True,
             "channel": "long_poll" if self.poll_wait > 0 else "short_poll",
             "os_platform": platform.system().lower(),
             "pid": os.getpid(),
@@ -717,6 +739,64 @@ class VcatAgentRunner:
 
         return _walk(arguments)
 
+    def _handle_internal_self_upgrade(self, args: dict[str, Any]) -> dict[str, Any]:
+        target_version = str(args.get("target_version") or "").strip()
+        package_path = str(args.get("package_path") or "/internal/agents/package").strip()
+        expected_sha = str(args.get("expected_sha256") or "").strip().lower()
+        should_restart = bool(args.get("restart", True))
+        if not package_path.startswith("/internal/agents/"):
+            raise ValueError("拒绝从非官方内部路径下载 Agent 升级包")
+
+        resp = self._get_server(package_path, timeout=45.0)
+        resp.raise_for_status()
+        new_code = resp.content
+        if len(new_code) < 1024:
+            raise ValueError("升级包内容异常过短，已中止升级")
+        actual_sha = hashlib.sha256(new_code).hexdigest()
+        header_sha = (resp.headers.get("X-Package-Sha256") or "").strip().lower()
+        if expected_sha and actual_sha != expected_sha:
+            raise ValueError("Agent 升级包 SHA-256 与预期不匹配，已中止升级")
+        if header_sha and actual_sha != header_sha:
+            raise ValueError("Agent 升级包 SHA-256 与响应头不匹配，已中止升级")
+
+        # Compile check before overwriting current script
+        compile(new_code.decode("utf-8"), "vcat_agent.py", "exec")
+
+        if self.upgrade_target_path is not None:
+            target_file = Path(self.upgrade_target_path).resolve()
+        else:
+            home_env = (os.environ.get("ACQ_VCAT_AGENT_HOME") or "").strip()
+            app_dir = Path(home_env).expanduser().resolve() if home_env else Path(__file__).resolve().parent
+            target_file = app_dir / "vcat_agent.py"
+
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        if target_file.is_file():
+            backup_file = target_file.with_suffix(".py.bak")
+            shutil.copy2(target_file, backup_file)
+        tmp_file = target_file.parent / f".vcat_agent_upgrade_{secrets.token_hex(4)}.tmp"
+        tmp_file.write_bytes(new_code)
+        try:
+            os.chmod(tmp_file, 0o755)
+        except OSError:
+            pass
+        os.replace(tmp_file, target_file)
+
+        if should_restart:
+            def _delayed_restart() -> None:
+                time.sleep(1.2)
+                os._exit(0)
+
+            threading.Thread(target=_delayed_restart, daemon=True, name="agent-self-restart").start()
+
+        return {
+            "upgraded": True,
+            "previous_version": AGENT_VERSION,
+            "target_version": target_version or (resp.headers.get("X-Agent-Version") or AGENT_VERSION),
+            "sha256": actual_sha,
+            "target_file": str(target_file),
+            "restarting": should_restart,
+        }
+
     def poll_once(self) -> bool:
         if self.poll_wait > 0:
             resp = self._post_server(
@@ -741,6 +821,16 @@ class VcatAgentRunner:
         tool_name = str(cmd["tool_name"])
         if tool_name not in ALLOWED_AGENT_TOOLS:
             res = {"ok": False, "status": "FAILED", "payload": None, "error_message": f"拒绝执行未授权工具: {tool_name}"}
+            self._save_receipt(action_id, res)
+            self._post_server(f"/internal/agents/commands/{action_id}/result", res).raise_for_status()
+            return True
+
+        if tool_name == "internal_self_upgrade":
+            try:
+                payload = self._handle_internal_self_upgrade(cmd.get("arguments") or {})
+                res = {"ok": True, "status": "SUCCEEDED", "payload": payload, "error_message": None}
+            except Exception as exc:
+                res = {"ok": False, "status": "FAILED", "payload": None, "error_message": str(exc)}
             self._save_receipt(action_id, res)
             self._post_server(f"/internal/agents/commands/{action_id}/result", res).raise_for_status()
             return True
@@ -840,6 +930,7 @@ small{{color:#64748b}}
 </div>
 <div class="card">
   <p><strong>节点名称：</strong>{html.escape(runner.node_name or '未命名')} <small>({html.escape(runner.node_id or '-')})</small></p>
+  <p><strong>Agent 版本：</strong>v{html.escape(AGENT_VERSION)}</p>
   <p><strong>本机助手端口：</strong>127.0.0.1:{runner.local_port}</p>
   <p><strong>获客空间地址：</strong><a href="{html.escape(runner.server_url)}" target="_blank" rel="noreferrer">{html.escape(runner.server_url)}</a></p>
 </div>
@@ -921,6 +1012,7 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str, port: in
                     200,
                     {
                         "agent_online": True,
+                        "agent_version": AGENT_VERSION,
                         "mode": "client_local",
                         "node_id": runner.node_id,
                         "node_name": runner.node_name,

@@ -25,6 +25,12 @@ class UpdateNodeInput(BaseModel):
     name: str = Field(min_length=1, max_length=80)
 
 
+class UpgradeNodeInput(BaseModel):
+    os_key: str | None = Field(default=None, max_length=32)
+    server_url: str | None = Field(default=None, max_length=500)
+    restart: bool = True
+
+
 class BindAccountInput(BaseModel):
     ip_id: str = Field(min_length=1)
 
@@ -169,6 +175,17 @@ def register_operations(app, authenticated_user):
     @app.post("/api/ops/nodes/{node_id}/probe")
     def probe_node(node_id: str, actor=Depends(actor_dep)):
         return service.probe_node(actor, node_id)
+
+    @app.post("/api/ops/nodes/{node_id}/upgrade")
+    def upgrade_node_agent(node_id: str, request: Request, data: UpgradeNodeInput | None = None, actor=Depends(actor_dep)):
+        base_url = ((data.server_url if data else None) or str(request.base_url)).rstrip("/")
+        return service.upgrade_node_agent(
+            actor,
+            node_id,
+            server_url=base_url,
+            os_key=data.os_key if data else None,
+            restart=data.restart if data else True,
+        )
 
     @app.post("/api/ops/nodes/{node_id}/revoke")
     def revoke_node(node_id: str, actor=Depends(actor_dep)):
