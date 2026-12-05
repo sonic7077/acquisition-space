@@ -1,0 +1,356 @@
+import { useEffect, useState } from "react";
+import { RefreshCw } from "lucide-react";
+import { api, type Row } from "../api";
+import { Field } from "./ui";
+
+const PLATFORM_CODE_MAP: Record<string, string> = {
+  抖音: "Douyin",
+  小红书: "XiaoHongShu",
+  视频号: "Channels",
+  哔哩哔哩: "Bili",
+  B站: "Bili",
+  公众号: "GongZhongHao",
+};
+
+export type MediaOptionMeta = {
+  id: string;
+  filename: string;
+  storage_mode: string;
+  local_path?: string | null;
+  owner_node_id?: string | null;
+  bytes?: number;
+  sort_order?: number;
+};
+
+export type ScheduleContentInfo = {
+  title: string;
+  version?: number;
+  publish_copy: string;
+  video: string | null;
+  cover: string | null;
+  cover2?: string | null;
+  video_meta?: MediaOptionMeta | null;
+  cover_meta?: MediaOptionMeta | null;
+  cover2_meta?: MediaOptionMeta | null;
+  images?: (string | MediaOptionMeta)[];
+  image_metas?: MediaOptionMeta[];
+  default_content_type?: "video" | "pics";
+};
+
+export function parseTagsInput(raw: string): string[] {
+  const parts = raw
+    .split(/[\n,，、\s]+/)
+    .map((s) => s.trim().replace(/^#+/, ""))
+    .filter(Boolean);
+  const dedup: string[] = [];
+  for (const t of parts) {
+    if (!dedup.includes(t)) dedup.push(t);
+    if (dedup.length >= 10) break;
+  }
+  return dedup;
+}
+
+export function buildMergedPlatformOptions(
+  structured: Record<string, any>,
+  extraJsonText: string,
+): { ok: true; value: Record<string, any> } | { ok: false; error: string } {
+  const base: Record<string, any> = {};
+  for (const [k, v] of Object.entries(structured)) {
+    if (v === "" || v === undefined || v === null) continue;
+    base[k] = v;
+  }
+  const raw = extraJsonText.trim();
+  if (!raw) return { ok: true, value: base };
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, error: "高级平台扩展参数须为 JSON 对象（例如 {\"key\": \"value\"}）" };
+    }
+    return { ok: true, value: { ...base, ...parsed } };
+  } catch {
+    return { ok: false, error: "高级平台扩展参数 JSON 格式有误，请检查括号与引号" };
+  }
+}
+
+function formatBytes(b?: number): string {
+  if (!b || b <= 0) return "";
+  if (b >= 1024 * 1024 * 1024) return `${(b / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  return `${(b / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function StorageTag({ meta }: { meta?: MediaOptionMeta | null }) {
+  if (!meta) return null;
+  const isLocal = meta.storage_mode === "local_path";
+  return (
+    <span className={`badge ${isLocal ? "good" : ""}`} style={{ marginLeft: 6 }}>
+      {isLocal ? "本机路径·零上传" : "服务端托管"}
+      {meta.bytes ? ` · ${formatBytes(meta.bytes)}` : ""}
+    </span>
+  );
+}
+
+type Props = {
+  platform: string;
+  content?: ScheduleContentInfo | null;
+  contentType: "video" | "pics" | "wechat_draft";
+  onContentTypeChange: (next: "video" | "pics" | "wechat_draft") => void;
+  tagsText: string;
+  onTagsTextChange: (next: string) => void;
+  commentText: string;
+  onCommentTextChange: (next: string) => void;
+  structuredOptions: Record<string, any>;
+  onStructuredOptionsChange: (next: Record<string, any>) => void;
+  extraJsonText: string;
+  onExtraJsonTextChange: (next: string) => void;
+  disabled?: boolean;
+};
+
+export default function PublishOptionsFields({
+  platform,
+  content,
+  contentType,
+  onContentTypeChange,
+  tagsText,
+  onTagsTextChange,
+  commentText,
+  onCommentTextChange,
+  structuredOptions,
+  onStructuredOptionsChange,
+  extraJsonText,
+  onExtraJsonTextChange,
+  disabled = false,
+}: Props) {
+  const [schema, setSchema] = useState<Row | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const platCode = PLATFORM_CODE_MAP[platform] || platform;
+  const wechat = platCode === "GongZhongHao";
+
+  const fetchSchema = (refresh = false) => {
+    setLoading(true);
+    api<Row>(`/ops/publish-options/${encodeURIComponent(platCode)}${refresh ? "?refresh=1" : ""}`)
+      .then((res) => setSchema(res))
+      .catch(() => setSchema(null))
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    fetchSchema(false);
+  }, [platCode]);
+
+  const supportedTypes: string[] = schema?.contentTypes || (wechat ? ["wechat_draft"] : ["video"]);
+  const highFreqFields: Row[] = schema?.high_freq_fields || [];
+  const parsedTags = parseTagsInput(tagsText);
+
+  const imageMetas: MediaOptionMeta[] = content?.image_metas
+    ? content.image_metas
+    : (content?.images || []).map((item, idx) =>
+        typeof item === "string"
+          ? { id: String(idx), filename: item, storage_mode: "server" }
+          : item,
+      );
+
+  if (wechat) {
+    return (
+      <div style={{ marginBottom: 10 }}>
+        {content && (
+          <p className="muted" style={{ marginBottom: 6 }}>
+            公众号封面：{content.cover || "未上传"}
+            <StorageTag meta={content.cover_meta} />
+            {content.cover_meta?.storage_mode === "local_path" && (
+              <span className="error-text" style={{ display: "block" }}>
+                公众号封面图需上传至服务端托管，不支持本机路径模式。
+              </span>
+            )}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ display: "grid", gap: 10, marginBottom: 12 }}>
+      {/* Layer 1: Common fields */}
+      <Field label="内容形态">
+        <div className="button-row" style={{ alignItems: "center" }}>
+          {supportedTypes.includes("video") && (
+            <button
+              type="button"
+              disabled={disabled}
+              className={contentType === "video" ? "primary" : ""}
+              onClick={() => onContentTypeChange("video")}
+            >
+              视频发布
+            </button>
+          )}
+          {supportedTypes.includes("pics") && (
+            <button
+              type="button"
+              disabled={disabled}
+              className={contentType === "pics" ? "primary" : ""}
+              onClick={() => onContentTypeChange("pics")}
+            >
+              图文 / 长图发布
+            </button>
+          )}
+          <button
+            type="button"
+            className="text-button"
+            disabled={loading || disabled}
+            onClick={() => fetchSchema(true)}
+            title="从本机发布端重新拉取最新平台参数"
+          >
+            <RefreshCw size={13} />
+            {loading ? "刷新参数…" : "刷新平台参数"}
+          </button>
+        </div>
+      </Field>
+
+      {content && (
+        <div className="schema-preview" style={{ padding: "8px 10px", fontSize: 13 }}>
+          {contentType === "pics" ? (
+            <div>
+              <strong>图文素材：</strong>
+              {imageMetas.length > 0 ? (
+                <span>
+                  已关联 {imageMetas.length} 张图片（
+                  {imageMetas.some((x) => x.storage_mode === "local_path") ? "含本机路径零上传" : "服务端托管"}）
+                </span>
+              ) : (
+                <span className="error-text">当前批准版本尚未关联图文图片，请先前往「待发布任务」关联图片</span>
+              )}
+              {content.cover && (
+                <div className="muted" style={{ marginTop: 4 }}>
+                  封面图：{content.cover}
+                  <StorageTag meta={content.cover_meta} />
+                </div>
+              )}
+            </div>
+          ) : (
+            <div>
+              <div>
+                <strong>视频：</strong>
+                {content.video ? (
+                  <>
+                    <span>{content.video}</span>
+                    <StorageTag meta={content.video_meta} />
+                  </>
+                ) : (
+                  <span className="error-text">缺少当前批准版本的视频资产</span>
+                )}
+              </div>
+              <div className="muted" style={{ marginTop: 4 }}>
+                封面：{content.cover || "未设置"}
+                <StorageTag meta={content.cover_meta} />
+                {schema?.supports_cover2 && (
+                  <>
+                    {" "}
+                    · 第二封面：{content.cover2 || "未设置"}
+                    <StorageTag meta={content.cover2_meta} />
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      <Field label={`话题标签（可选，逗号或空格分隔，不含 #，当前 ${parsedTags.length}/10）`}>
+        <input
+          value={tagsText}
+          disabled={disabled}
+          onChange={(e) => onTagsTextChange(e.target.value)}
+          placeholder="例如：保险科普 家庭保障 避坑指南"
+          maxLength={300}
+        />
+      </Field>
+
+      <Field label="发布后自动首评（可选）">
+        <input
+          value={commentText}
+          disabled={disabled}
+          onChange={(e) => onCommentTextChange(e.target.value)}
+          placeholder="留空不发首评，填写将在发布后自动评论"
+          maxLength={500}
+        />
+      </Field>
+
+      {/* Layer 2: Platform high-frequency structured options */}
+      {highFreqFields.length > 0 && (
+        <div
+          style={{
+            display: "grid",
+            gap: 8,
+            padding: "10px 12px",
+            borderRadius: 8,
+            border: "1px solid #e2e8f0",
+            background: "#f8fafc",
+          }}
+        >
+          <strong style={{ fontSize: 13 }}>{platform}常用参数</strong>
+          {highFreqFields.map((field: Row) => {
+            const fname = String(field.name);
+            const val = structuredOptions[fname] ?? "";
+            const setVal = (rawVal: string) => {
+              const next = { ...structuredOptions };
+              if (rawVal === "") {
+                delete next[fname];
+              } else if (field.value_type === "int" || field.type === "number") {
+                const n = Number(rawVal);
+                next[fname] = Number.isNaN(n) ? rawVal : n;
+              } else {
+                next[fname] = rawVal;
+              }
+              onStructuredOptionsChange(next);
+            };
+            return (
+              <Field key={fname} label={field.label || fname}>
+                {field.type === "select" ? (
+                  <select
+                    aria-label={field.label || fname}
+                    value={String(val)}
+                    disabled={disabled}
+                    onChange={(e) => setVal(e.target.value)}
+                  >
+                    <option value="">默认（不传）</option>
+                    {(field.options || []).map((opt: Row) => (
+                      <option key={String(opt.value)} value={String(opt.value)}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    aria-label={field.label || fname}
+                    type={field.type === "number" ? "number" : "text"}
+                    value={String(val)}
+                    disabled={disabled}
+                    maxLength={field.maxLength || undefined}
+                    placeholder={field.placeholder || ""}
+                    onChange={(e) => setVal(e.target.value)}
+                  />
+                )}
+              </Field>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Layer 3: Collapsed advanced platformOptions JSON fallback */}
+      <details>
+        <summary>高级平台扩展参数 JSON（可选，覆盖或补充底层字段）</summary>
+        <Field label="platformOptions（JSON 对象）">
+          <textarea
+            key={platCode}
+            rows={3}
+            maxLength={8000}
+            disabled={disabled}
+            value={extraJsonText}
+            onChange={(e) => onExtraJsonTextChange(e.target.value)}
+            placeholder='{"visibility_type": 1}'
+          />
+        </Field>
+      </details>
+    </div>
+  );
+}

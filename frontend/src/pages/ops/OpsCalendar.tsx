@@ -132,11 +132,9 @@ function shiftDateTimeInput(inputVal: string, { addHours = 0, addDaysCount = 0 }
 export default function OpsCalendar(c: Ctx) {
   const [view, setView] = useState<CalendarView>("month");
   const [anchorDate, setAnchorDate] = useState<string>(todayBjDateStr);
-  const [promoterFilter, setPromoterFilter] = useState("");
   const [accountFilter, setAccountFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusKey>("");
-  const [filters, setFilters] = useState<{ promoter_accounts: Row[]; accounts: Row[] }>({
-    promoter_accounts: [],
+  const [filters, setFilters] = useState<{ accounts: Row[] }>({
     accounts: [],
   });
   const [calendarData, setCalendarData] = useState<{ summary: Row; items: Row[] }>({
@@ -157,8 +155,8 @@ export default function OpsCalendar(c: Ctx) {
 
   const loadFilters = () => {
     const q = c.ip ? `?ip_id=${encodeURIComponent(c.ip)}` : "";
-    api<{ promoter_accounts: Row[]; accounts: Row[] }>(`/ops/calendar/filters${q}`)
-      .then((res) => setFilters(res))
+    api<{ accounts: Row[] }>(`/ops/calendar/filters${q}`)
+      .then((res) => setFilters({ accounts: res?.accounts || [] }))
       .catch(() => {});
   };
 
@@ -169,7 +167,6 @@ export default function OpsCalendar(c: Ctx) {
       end_date: range.end,
     });
     if (c.ip) params.set("ip_id", c.ip);
-    if (promoterFilter) params.set("promoter_account_id", promoterFilter);
     if (accountFilter) params.set("account_id", accountFilter);
     if (statusFilter) params.set("status", statusFilter);
     api<{ summary: Row; items: Row[] }>(`/ops/calendar?${params.toString()}`)
@@ -184,12 +181,9 @@ export default function OpsCalendar(c: Ctx) {
 
   useEffect(() => {
     loadCalendar();
-  }, [c.version, c.ip, range.start, range.end, promoterFilter, accountFilter, statusFilter]);
+  }, [c.version, c.ip, range.start, range.end, accountFilter, statusFilter]);
 
-  const accountOptions = useMemo(() => {
-    if (!promoterFilter) return filters.accounts;
-    return filters.accounts.filter((a) => a.promoter_account_id === promoterFilter);
-  }, [filters.accounts, promoterFilter]);
+  const accountOptions = filters.accounts;
 
   useEffect(() => {
     if (accountFilter && !accountOptions.some((a) => a.id === accountFilter)) {
@@ -291,12 +285,12 @@ export default function OpsCalendar(c: Ctx) {
   return (
     <>
       <Notice>
-        排期任务将在计划发布前 <strong>2 小时</strong> 自动推送至草稿箱完成媒体传输与落盘，到点由独立发布服务完成正式发布；距离不足 2 小时的排期将立即推草稿。直接从渠道推广器同步导入的作品也会同步呈现在对应日期格中。
+        排期任务将在计划发布前 <strong>2 小时</strong> 自动推送至草稿箱，到点由独立发布服务完成正式发布；距离不足 2 小时的排期将立即推草稿。直接从本机发布端同步导入的作品也会呈现在对应日期格中。
       </Notice>
 
       <Card
         title={`发布日历 · ${formatRangeHeading(anchorDate, view, range.start, range.end)}`}
-        subtitle="支持账号组与业务账号过滤、跨天拖拽改期、精确时间调整与全链路时间轴追踪"
+        subtitle="支持按业务账号与状态过滤、跨天拖拽改期、精确时间调整与全链路时间轴追踪"
         action={
           <div className="button-row">
             <button
@@ -346,21 +340,6 @@ export default function OpsCalendar(c: Ctx) {
         }
       >
         <div className="ops-filter-bar ops-calendar-toolbar">
-          <label className="ops-calendar-select-wrap">
-            <span>账号组</span>
-            <select
-              aria-label="按账号组筛选"
-              value={promoterFilter}
-              onChange={(e) => setPromoterFilter(e.target.value)}
-            >
-              <option value="">全部账号组</option>
-              {filters.promoter_accounts.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.label}（{p.account_count || 0}）
-                </option>
-              ))}
-            </select>
-          </label>
           <label className="ops-calendar-select-wrap">
             <span>业务账号</span>
             <select

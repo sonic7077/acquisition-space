@@ -46,6 +46,14 @@ function PublishMaterials({ row }: { row: Row }) {
   </>;
 }
 
+function formatElapsed(sec?: number | null): string {
+  if (sec === null || sec === undefined || sec < 0) return "";
+  if (sec < 60) return `${sec}秒`;
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem ? `${mins}分${rem}秒` : `${mins}分钟`;
+}
+
 function isVerifying(t: Row) {
   return (
     VERIFYING_STATES.includes(t.state) ||
@@ -185,13 +193,33 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
     }
   };
 
+  const pollTasksReadOnly = async () => {
+    if (reconcilingRef.current) return;
+    try {
+      const ipQuery = c.ip ? `?ip_id=${encodeURIComponent(c.ip)}` : "";
+      const items = await api<Row[]>(`/ops/publish-tasks${ipQuery}`);
+      for (const item of items) {
+        const prev = prevStatesRef.current[item.id];
+        if (prev && prev !== item.state) {
+          if (item.state === "PUBLISHED" || FAILED_STATES.includes(item.state)) {
+            reportAttemptResult(item);
+          }
+        }
+      }
+      syncPrevStates(items);
+      setTasks(items);
+    } catch {
+      // Ignore transient poll errors; next tick will refresh
+    }
+  };
+
   useEffect(() => {
     if (verifyingCount === 0 && !hasQueuedTasks) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        reconcileActive(false);
+        void pollTasksReadOnly();
       }
-    }, 3000);
+    }, 5000);
     return () => window.clearInterval(timer);
   }, [verifyingCount, hasQueuedTasks, c.ip]);
 
@@ -344,7 +372,7 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
         {verifyingCount > 0 && (
           <div className="ops-live-verify-bar">
             <span>
-              正在自动查询确认 {verifyingCount} 条任务的平台结果（每 3 秒自动刷新）
+              后台独立发布服务正在持续核对 {verifyingCount} 条任务（页面每 5 秒只读同步状态）
             </span>
             <button
               type="button"
@@ -377,7 +405,11 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                     <tr key={t.id}>
                       <td>
                         <strong>{t.title || "未命名稿件"}</strong>
-                        <small>第 {t.attempt_no} 次执行</small>
+                        <small>
+                          第 {t.attempt_no} 次执行
+                          {t.content_type === "pics" ? ` · 图文(${t.image_count || 0}张)` : t.content_type === "wechat_draft" ? " · 公众号草稿" : " · 视频"}
+                          {t.video_storage_mode === "local_path" ? " · 本机路径" : ""}
+                        </small>
                       </td>
                       <td>
                         {t.platform} · {t.account_nickname || "账号未记录"}
@@ -392,7 +424,10 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                           {t.state === "QUEUED" ? (
                             <small className="muted">{t.execution_mode === "publish" && t.schedule_owner === "server" ? "等待计划时间" : "等待后台派发"}</small>
                           ) : verifying ? (
-                            <small className="ops-verify-tag verifying">上传/确认中…</small>
+                            <small className="ops-verify-tag verifying">
+                              {t.state === "SUBMITTING" ? "准备/提交中" : "上传/确认中"}
+                              {t.elapsed_sec ? ` · 已持续 ${formatElapsed(t.elapsed_sec)}` : "…"}
+                            </small>
                           ) : t.verification_status === "confirmed_success" ? (
                             <small className="ops-verify-tag ok">
                               已查询确认{t.last_verified_at ? ` · ${fmt(t.last_verified_at)}` : ""}
@@ -503,19 +538,36 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                           )}
                           {["ACCEPTED", "PUBLISHING", "REVIEWING", "PLATFORM_SCHEDULED", "UNKNOWN", "DRAFT_PUSHED"].includes(t.state) &&
                             t.platform !== "GongZhongHao" && (
-                              <button
-                                className="text-button"
-                                onClick={() =>
-                                  c.run(async () => {
-                                    const res = await post(`/ops/publish-tasks/${t.id}/reconcile`, {});
-                                    reportAttemptResult(res);
-                                    load();
-                                    return res;
-                                  })
-                                }
-                              >
-                                核对状态
-                              </button>
+                              <>
+                                <button
+                                  className="text-button"
+                                  onClick={() =>
+                                    c.run(async () => {
+                                      const res = await post(`/ops/publish-tasks/${t.id}/reconcile`, {});
+                                      reportAttemptResult(res);
+                                      load();
+                                      return res;
+                                    })
+                                  }
+                                >
+                                  核对状态
+                                </button>
+                                {t.state !== "DRAFT_PUSHED" && (
+                                  <button
+                                    className="text-button"
+                                    onClick={() =>
+                                      c.run(async () => {
+                                        const res = await post(`/ops/publish-tasks/${t.id}/reconcile?deep=true`, {});
+                                        reportAttemptResult(res);
+                                        load();
+                                        return res;
+                                      })
+                                    }
+                                  >
+                                    深度核对
+                                  </button>
+                                )}
+                              </>
                             )}
                           {t.state === "DRAFT_PUSHED" && t.platform === "GongZhongHao" && (
                             <button className="text-button" onClick={() => setWechatModal(t)}>

@@ -133,10 +133,12 @@ def test_pixel_preview_then_attach_is_versioned_and_idempotent(env, monkeypatch)
     pending = client.get('/api/assets/pending-content').json()[0]
     assert pending['media_status'] == 'generated'
     assert client.post('/api/assets', data=data, files={'file': ('replacement.png', image)}).status_code == 409
-    plan = client.post('/api/assets/upload-plan', json={
-        'draft_id': draft['id'], 'filename': 'replacement.png', 'file_bytes': len(image),
+    local_reg = client.post('/api/assets/register-local', json={
+        'draft_id': draft['id'],
+        'asset_type': 'cover',
+        'items': [{'local_path': '/tmp/replacement.png', 'filename': 'replacement.png', 'bytes': len(image)}],
     })
-    assert plan.status_code == 409, plan.text
+    assert local_reg.status_code == 409, local_reg.text
     handoff = client.get('/api/schedules/content-options', params={'draft_id': draft['id']}).json()
     assert handoff['video'] == '像素短视频.mp4' and handoff['cover'] == '像素封面-4x3.png'
     schedule = client.post('/api/schedules', json={

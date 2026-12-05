@@ -296,6 +296,7 @@ class PublishAttempt(Base):
     verification_status: Mapped[str] = mapped_column(String, default='pending')
     verification_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_verified_at: Mapped[str | None] = mapped_column(String, nullable=True)
+    last_progress_at: Mapped[str | None] = mapped_column(String, nullable=True)
     verify_attempts: Mapped[int] = mapped_column(Integer, default=0)
     error_class: Mapped[str | None] = mapped_column(String, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -314,6 +315,7 @@ class AgentCommand(Base):
     media_refs_json: Mapped[list] = mapped_column(JSON, default=list)
     status: Mapped[str] = mapped_column(String, default='queued', index=True)
     lease_until: Mapped[str | None] = mapped_column(String, nullable=True)
+    progress_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     result_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[str] = mapped_column(String, default=now)
     updated_at: Mapped[str] = mapped_column(String, default=now, onupdate=now)
@@ -452,7 +454,9 @@ def database(path):
             ('publish_attempts', 'verification_status', "TEXT DEFAULT 'pending'"),
             ('publish_attempts', 'verification_detail', 'TEXT'),
             ('publish_attempts', 'last_verified_at', 'TEXT'),
+            ('publish_attempts', 'last_progress_at', 'TEXT'),
             ('publish_attempts', 'verify_attempts', 'INTEGER DEFAULT 0'),
+            ('agent_commands', 'progress_json', 'JSON'),
         ):
             cols = {row[1] for row in conn.exec_driver_sql(f'PRAGMA table_info({table})').fetchall()}
             if column not in cols:

@@ -26,8 +26,7 @@ import {
 import { api, post, type Row } from "./api";
 
 import { ROLE, Empty, Card, Badge } from "./components/ui";
-import ExecutorNodesPanel, {
-  EXECUTOR_MODES,
+import {
   channelLabel,
   formatHeartbeatAge,
 } from "./components/ExecutorNodesPanel";
@@ -304,37 +303,38 @@ export default function App() {
           <div className="header-right">
             {canManageAccounts && (() => {
               const execNodes: Row[] = execInfo?.nodes || [];
+              const myNode: Row | null =
+                execInfo?.my_node ||
+                execNodes.find((n) => n.owner_user_id === me.id && n.status !== "revoked") ||
+                null;
               const onlineCount = execNodes.filter((n) => n.status === "online").length;
               const runningCount = execNodes.reduce(
                 (sum, n) => sum + Number(n.queued_commands || 0) + Number(n.running_commands || 0),
                 0,
               );
-              const modeKey = execInfo?.mode || "manual";
-              const dotTone =
-                onlineCount > 0 ? "online" : modeKey === "manual" ? "idle" : "offline";
+              const myOnline = myNode ? myNode.status === "online" : onlineCount > 0;
+              const dotTone = myOnline ? "online" : execNodes.length ? "offline" : "idle";
               return (
                 <div className="exec-status-wrap">
                   <button
                     type="button"
                     className="exec-pill"
-                    aria-label="执行器实时状态"
+                    aria-label="本机执行端状态"
                     aria-expanded={execOpen}
                     onClick={() => setExecOpen((v) => !v)}
                   >
                     <span className={`exec-dot ${dotTone}`} />
-                    <span>{EXECUTOR_MODES[modeKey] || modeKey}</span>
-                    <small>
-                      在线 {onlineCount}/{execNodes.length}
-                    </small>
+                    <span>{myNode ? myNode.name : "本机执行端"}</span>
+                    <small>{myOnline ? "在线" : execNodes.length ? "离线" : "未配对"}</small>
                     {runningCount > 0 && <small className="exec-busy-tag">执行中 {runningCount}</small>}
                   </button>
                   {execOpen && (
-                    <div className="exec-popover" role="dialog" aria-label="执行器实时状态面板">
+                    <div className="exec-popover" role="dialog" aria-label="本机执行端状态面板">
                       <div className="exec-popover-head">
                         <div>
-                          <strong>渠道推广器执行器实时状态</strong>
+                          <strong>本机发布执行端状态</strong>
                           <small className="muted">
-                            当前模式：{EXECUTOR_MODES[modeKey] || modeKey}
+                            1:1 本机伴生 · 在线 {onlineCount}/{execNodes.length}
                           </small>
                         </div>
                         <button
@@ -345,49 +345,6 @@ export default function App() {
                           关闭
                         </button>
                       </div>
-                      {(execInfo?.pending_promoter_activations || []).length > 0 && (
-                        <div className="ops-pending-banner" style={{ marginBottom: 10, padding: "8px 10px" }}>
-                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                            <small>
-                              发现 {(execInfo?.pending_promoter_activations || []).length} 个未激活渠道推广器账号
-                            </small>
-                            <button
-                              type="button"
-                              className="text-button primary-text"
-                              onClick={() => {
-                                setExecOpen(false);
-                                go("ops-accounts");
-                              }}
-                            >
-                              去节点管理激活
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                      {me.role === "admin" && (
-                        <div className="mode-switcher exec-popover-modes">
-                          {["server_direct", "server_relay", "client_local", "hybrid", "manual"].map(
-                            (m) => (
-                              <button
-                                key={m}
-                                type="button"
-                                className={
-                                  "mode-pill" +
-                                  (modeKey === m ? " active" : "") +
-                                  (m === "server_direct" ? " fallback" : "")
-                                }
-                                onClick={() =>
-                                  run(async () => {
-                                    setExecInfo(await post("/ops/executor/switch", { mode: m }));
-                                  }, `执行模式已切换为「${EXECUTOR_MODES[m]}」`)
-                                }
-                              >
-                                {EXECUTOR_MODES[m]}
-                              </button>
-                            ),
-                          )}
-                        </div>
-                      )}
                       <div className="exec-popover-list">
                         {execNodes.length > 0 ? (
                           execNodes.map((n: Row) => (
@@ -401,10 +358,10 @@ export default function App() {
                                 <div>
                                   <div className="exec-node-name">
                                     <strong>{n.name}</strong>
-                                    {n.is_default && <span className="badge good">默认</span>}
+                                    {n.owner_user_id === me.id && <span className="badge good">我的电脑</span>}
                                   </div>
                                   <small className="muted">
-                                    {channelLabel(n.channel)} ·{" "}
+                                    {channelLabel(n.channel)} · 127.0.0.1:{n.local_port || 18899} ·{" "}
                                     {n.active_poll
                                       ? "长轮询连线中"
                                       : formatHeartbeatAge(n.heartbeat_age_sec)}{" "}
@@ -413,34 +370,12 @@ export default function App() {
                                 </div>
                               </div>
                               <div className="exec-popover-node-actions">
-                                <span className={`badge ${n.agent_online ? "good" : "bad"}`}>
-                                  {n.agent_online ? "Agent在线" : "Agent离线"}
-                                </span>
-                                <span className={`badge ${n.mcp_online ? "good" : n.agent_online ? "warn" : "bad"}`}>
-                                  {n.mcp_online ? "MCP在线" : "MCP离线"}
-                                </span>
-                                {me.role === "admin" && n.status !== "revoked" && !n.is_default && (
-                                  <button
-                                    type="button"
-                                    className="text-button"
-                                    onClick={() =>
-                                      run(async () => {
-                                        setExecInfo(
-                                          await post("/ops/executor/switch", {
-                                            default_node_id: n.id,
-                                          }),
-                                        );
-                                      }, `已将「${n.name}」设为默认执行节点`)
-                                    }
-                                  >
-                                    设为默认
-                                  </button>
-                                )}
+                                <Badge value={n.status} />
                               </div>
                             </div>
                           ))
                         ) : (
-                          <p className="muted">暂无执行节点</p>
+                          <p className="muted">尚未配对本机执行端</p>
                         )}
                       </div>
                       <div className="exec-popover-foot">
@@ -452,7 +387,7 @@ export default function App() {
                             setDeployOpen(true);
                           }}
                         >
-                          部署 / 启动 Agent
+                          部署 / 配对执行端
                         </button>
                         <button
                           type="button"
@@ -462,7 +397,7 @@ export default function App() {
                             go("ops-accounts");
                           }}
                         >
-                          账号与节点管理
+                          账号与授权
                         </button>
                         {me.role === "admin" && (
                           <button

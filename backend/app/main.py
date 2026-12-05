@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import secrets
 from urllib.parse import urlparse
 
@@ -15,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import select, func
 from .db import (
-    User, LoginSession, Record, PublishTarget, PublishAttempt, PlatformAccount,
+    User, LoginSession, Record, PublishTarget, PublishAttempt, PlatformAccount, ExecutorNode,
     database, now, uid, as_record, business_today, live_record, mark_deleted,
 )
 from .security import password_hash, password_ok, public_user, admin_only, approver, active_ip, can_ip, require_ip, SecretStore, ROLES, can_access_owner, can_record, require_record, sharing_key
@@ -35,13 +36,6 @@ from .permissions import (
 from .writer_profiles import CONTENT_SKILLS, detach_writer_templates
 from .integrations import commons_images
 from .integrations.feishu_target import default_url as default_feishu_url
-from .operations.media_storage import (
-    MEDIA_STORAGE_FIELDS,
-    MediaStorageService,
-    extract_client_ip,
-    normalize_media_storage_config,
-    validate_media_storage_patch,
-)
 from .pixel_media import require_manual_upload
 from . import writer_learning
 
@@ -146,7 +140,6 @@ def create_app(data_dir=None):
     engine, Session = database(folder / 'system.db')
     app.state.Session = Session
     app.state.secrets = SecretStore(folder)
-    app.state.media_storage = MediaStorageService(app)
     with Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         if not db.scalar(select(func.count()).select_from(User)):
@@ -247,8 +240,7 @@ def create_app(data_dir=None):
 
     def setting_data(db):
         row = db.get(Record, 'system-settings')
-        base = row.payload if row else {'model': {}, 'feishu': {'url': default_feishu_url()}, 'collection': {}, 'transcription': {}, 'wechat': {}, 'executor': {}, 'rules': {'overlap_min': 8, 'overlap_max': .08}}
-        return {**base, 'media_storage': normalize_media_storage_config(base.get('media_storage'))}
+        return row.payload if row else {'model': {}, 'feishu': {'url': default_feishu_url()}, 'collection': {}, 'transcription': {}, 'wechat': {}, 'executor': {}, 'rules': {'overlap_min': 8, 'overlap_max': .08}}
 
     def mask_settings(data):
         return {section: {**{k: v for k, v in fields.items() if not k.endswith('_encrypted')}, **{k.removesuffix('_encrypted') + '_configured': bool(v) for k, v in fields.items() if k.endswith('_encrypted')}} for section, fields in data.items()}
@@ -528,8 +520,12 @@ def create_app(data_dir=None):
             'transcription': {'base_url', 'model', 'api_key'},
             'pixel_media': {'enabled', 'spark_enabled', 'clone_engine'},
             'wechat': {'app_id', 'app_secret', 'webhook'},
-            'executor': {'mode', 'base_url', 'token', 'catchup_minutes', 'preflight_minutes', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'default_node_id', 'agent_download_urls'},
-            'media_storage': MEDIA_STORAGE_FIELDS,
+            'executor': {
+                'prepublish_lead_minutes', 'catchup_minutes', 'preflight_minutes',
+                'draft_retry_max', 'draft_retry_interval_minutes',
+                'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete',
+                'agent_download_urls',
+            },
             'rules': {'overlap_min', 'overlap_max'},
             'discovery': set(DEFAULT_RULES) - {'version'},
         }
@@ -540,9 +536,6 @@ def create_app(data_dir=None):
             if section == 'discovery':
                 value[section] = validate_rules(patch, value.get(section, {}))
                 continue
-            if section == 'media_storage':
-                value[section] = validate_media_storage_patch(patch, value.get(section, {}))
-                continue
             merged = dict(value.get(section, {}))
             for key, val in patch.items():
                 if key not in fields[section]:
@@ -551,13 +544,6 @@ def create_app(data_dir=None):
                     raise HTTPException(422, '请选择可用的声音克隆引擎')
                 if section == 'feishu' and key == 'auth_mode' and val not in ('app', 'cli'):
                     raise HTTPException(422, '飞书认证方式为app或cli')
-                if section == 'executor' and key == 'mode' and val not in ('manual', 'server_direct', 'server_relay', 'client_local', 'hybrid'):
-                    raise HTTPException(422, '执行器模式无效')
-                if section == 'executor' and key == 'default_node_id':
-                    if val is not None and (not isinstance(val, str) or len(val.strip()) > 100):
-                        raise HTTPException(422, '默认执行节点标识无效')
-                    merged['default_node_id'] = val.strip() if isinstance(val, str) else ''
-                    continue
                 if section == 'executor' and key == 'agent_download_urls':
                     from .operations.agent_installer import validate_download_urls
                     try:
@@ -575,9 +561,13 @@ def create_app(data_dir=None):
                     raise HTTPException(422, '启用开关必须是布尔值')
                 if key == 'daily_budget' and (not isinstance(val, (int, float)) or isinstance(val, bool) or not 1 <= val <= 100000):
                     raise HTTPException(422, '每日调用预算须为1至100000')
-                if key in ('catchup_minutes', 'preflight_minutes') and (not isinstance(val, int) or isinstance(val, bool) or not 1 <= val <= 1440):
-                    raise HTTPException(422, '时间窗口须为1至1440分钟')
-                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
+                if key in ('catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes') and (not isinstance(val, int) or isinstance(val, bool) or not 0 <= val <= 1440):
+                    raise HTTPException(422, '时间窗口须为0至1440分钟')
+                if key == 'draft_retry_max' and (not isinstance(val, int) or isinstance(val, bool) or not 0 <= val <= 20):
+                    raise HTTPException(422, '草稿重试次数须为0至20')
+                if key == 'draft_retry_interval_minutes' and (not isinstance(val, int) or isinstance(val, bool) or not 1 <= val <= 120):
+                    raise HTTPException(422, '草稿重试间隔须为1至120分钟')
+                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'draft_retry_max', 'draft_retry_interval_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
                     raise HTTPException(422, '配置字段必须为文本且不超过10000字符')
                 if key in ('api_key', 'app_secret', 'token', 'webhook'):
                     if val is None:
@@ -1280,99 +1270,20 @@ def create_app(data_dir=None):
 
     @app.get('/api/assets')
     def assets(user=Depends(current), db=Depends(get_db)):
-        rows = [public_record(db, user, r) for r in visible(db, user, 'assets')]
-        return app.state.media_storage.enrich_assets_with_replicas(db, rows)
-
-    @app.get('/api/assets/storage-policy')
-    def asset_storage_policy(user=Depends(current), db=Depends(get_db)):
-        return app.state.media_storage.get_storage_policy_with_runtime(db, user)
-
-    @app.post('/api/assets/upload-plan')
-    def create_asset_upload_plan(data: dict, request: Request, user=Depends(current), db=Depends(get_db)):
-        draft_id = str(data.get('draft_id') or '').strip()
-        filename = str(data.get('filename') or '').strip()
-        try:
-            file_bytes = int(data.get('file_bytes') or data.get('bytes') or data.get('size') or 0)
-        except (TypeError, ValueError):
-            raise HTTPException(422, '文件大小必须为整数') from None
-        if not draft_id or not filename:
-            raise HTTPException(422, '缺少稿件标识或文件名')
-        page_scheme = str(data.get('page_scheme') or request.url.scheme or 'http').strip().lower()
-        return app.state.media_storage.create_upload_plan(
-            db,
-            user,
-            draft_id=draft_id,
-            filename=filename,
-            file_bytes=file_bytes,
-            client_ip=extract_client_ip(request),
-            local_agent_node_id=str(data.get('local_agent_node_id') or '').strip(),
-            browser_net_epoch=data.get('browser_net_epoch', 0),
-            page_scheme='https' if page_scheme == 'https' else 'http',
-        )
-
-    @app.post('/api/assets/commit')
-    def commit_agent_asset(data: dict, request: Request, user=Depends(current_actor)):
-        asset_id = str(data.get('asset_id') or '').strip()
-        draft_id = str(data.get('draft_id') or '').strip()
-        receipts = data.get('receipts')
-        if not isinstance(receipts, list) and isinstance(data.get('receipt'), dict):
-            receipts = [data['receipt']]
-        if not asset_id or not draft_id or not isinstance(receipts, list):
-            raise HTTPException(422, '缺少资产标识、稿件标识或节点上传回执')
-        observed_raw = data.get('observed_mbps')
-        observed_mbps = float(observed_raw) if isinstance(observed_raw, (int, float)) and not isinstance(observed_raw, bool) else None
-        with Session() as db:
-            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-            row = app.state.media_storage.commit_agent_upload(
-                db,
-                user,
-                asset_id=asset_id,
-                draft_id=draft_id,
-                receipts=receipts,
-                observed_mbps=observed_mbps,
-                endpoint_kind=str(data.get('endpoint_kind') or ''),
-                endpoint_url=str(data.get('endpoint_url') or ''),
-                client_network_key=str(data.get('client_network_key') or ''),
-            )
-            audit(db, user, 'Agent直传并关联媒体', row.id)
-            out = app.state.media_storage.enrich_assets_with_replicas(db, [public_record(db, user, row)])[0]
-            db.commit()
-        app.state.media_storage.dispatch_pending_replications(limit=10)
+        out = []
+        for r in visible(db, user, 'assets'):
+            item = public_record(db, user, r)
+            item.setdefault('storage_mode', 'local_path' if item.get('local_path') else 'server')
+            item.setdefault('sort_order', 0)
+            out.append(item)
         return out
-
-    @app.post('/api/assets/{key}/sync-replicas')
-    def sync_asset_replicas(key: str, user=Depends(current_actor)):
-        with Session() as db:
-            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-            row = row_for(db, user, key, 'assets', write=True)
-            res = app.state.media_storage.sync_asset_replicas(db, user, row)
-            db.commit()
-        app.state.media_storage.dispatch_pending_replications(limit=10)
-        return res
-
-    @app.get('/api/assets/{key}/download-ticket')
-    def asset_download_ticket(
-        key: str,
-        request: Request,
-        local_agent_node_id: str = '',
-        page_scheme: str = '',
-        user=Depends(current),
-        db=Depends(get_db),
-    ):
-        row = row_for(db, user, key, 'assets')
-        scheme = (page_scheme or request.url.scheme or 'http').strip().lower()
-        return app.state.media_storage.create_download_ticket(
-            db,
-            user,
-            row,
-            client_ip=extract_client_ip(request),
-            local_agent_node_id=local_agent_node_id.strip(),
-            page_scheme='https' if scheme == 'https' else 'http',
-        )
 
     @app.post('/api/assets')
     def upload_asset(draft_id: str = Form(...), file: UploadFile = File(...),
-                     draft_version: int | None = Form(None), media_role: Literal['cover', 'image'] | None = Form(None),
+                     draft_version: int | None = Form(None),
+                     media_role: Literal['cover', 'cover2', 'image'] | None = Form(None),
+                     asset_type: str | None = Form(None),
+                     sort_order: int | None = Form(None),
                      user=Depends(current), db=Depends(get_db)):
         draft = row_for(db, user, draft_id, 'drafts', write=True)
         derivative = draft.payload.get('publish_derivative')
@@ -1391,11 +1302,20 @@ def create_app(data_dir=None):
             raise HTTPException(422, '媒体文件上限100MB')
         ext = Path(file.filename or '').suffix.lower()
         is_video = ext in ('.mp4', '.mov') and b'ftyp' in raw[:32]
-        is_image = (ext in ('.jpg', '.jpeg') and raw.startswith(b'\xff\xd8\xff')) or (ext == '.png' and raw.startswith(b'\x89PNG\r\n\x1a\n'))
+        is_image = (
+            (ext in ('.jpg', '.jpeg') and raw.startswith(b'\xff\xd8\xff'))
+            or (ext == '.png' and raw.startswith(b'\x89PNG\r\n\x1a\n'))
+            or (ext == '.webp' and len(raw) >= 12 and raw[:4] == b'RIFF' and raw[8:12] == b'WEBP')
+        )
         if not is_video and not is_image:
-            raise HTTPException(422, '请上传有效 MP4/MOV 视频或 PNG/JPEG 图片')
-        if is_video and media_role is not None:
-            raise HTTPException(422, '图片位置只接收 PNG 或 JPEG')
+            raise HTTPException(422, '请上传有效 MP4/MOV 视频或 PNG/JPEG/WebP 图片')
+        requested_type = (asset_type or media_role or '').strip().lower()
+        if requested_type and requested_type not in ('video', 'cover', 'cover2', 'image'):
+            raise HTTPException(422, '素材类型仅支持 video / cover / cover2 / image')
+        if is_video and (media_role is not None or requested_type in ('cover', 'cover2', 'image')):
+            raise HTTPException(422, '图片位置只接收 PNG / JPEG / WebP 图片')
+        if is_image and requested_type == 'video':
+            raise HTTPException(422, '视频类型仅支持 MP4 / MOV 视频文件')
         skill = draft.payload.get('skill')
         if derivative and is_video and skill in ('gzh-writer', 'tietu-writer'):
             raise HTTPException(422, '此文体只支持上传图片')
@@ -1404,18 +1324,183 @@ def create_app(data_dir=None):
         if derivative and media_role == 'image' and skill == 'original-video-writer':
             raise HTTPException(422, '短视频图片请作为封面上传')
         default_image_type = 'image' if derivative and skill != 'original-video-writer' else 'cover'
+        final_type = 'video' if is_video else (requested_type or default_image_type)
+        next_sort = 0
+        if final_type == 'image':
+            existing_imgs = [
+                r for r in visible(db, user, 'assets')
+                if r.payload.get('draft_id') == draft_id
+                and r.payload.get('draft_version') == version
+                and r.payload.get('type') == 'image'
+            ]
+            if len(existing_imgs) >= 35:
+                raise HTTPException(422, '单篇稿件最多关联 35 张图文图片')
+            next_sort = int(sort_order) if sort_order is not None else len(existing_imgs)
         key = uid()
         (folder / 'assets' / key).write_bytes(raw)
         row = Record(id=key, kind='assets', ip_id=draft.ip_id,
                      owner_id=draft.owner_id if derivative else user.id, payload={
             'draft_id': draft_id, 'draft_version': version, 'filename': Path(file.filename).name,
-            'type': 'video' if is_video else (media_role or default_image_type),
+            'type': final_type, 'sort_order': next_sort,
             'hash': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw), 'storage_mode': 'server',
         })
         db.add(row)
         db.flush()
         audit(db, user, '上传并明确关联媒体', key)
-        return app.state.media_storage.enrich_assets_with_replicas(db, [public_record(db, user, row)])[0]
+        return public_record(db, user, row)
+
+    @app.post('/api/assets/register-local')
+    def register_local_asset(data: dict, user=Depends(current), db=Depends(get_db)):
+        draft_id = str(data.get('draft_id') or '').strip()
+        if not draft_id:
+            raise HTTPException(422, '必须先选择一条已批准稿件才能登记本机素材')
+        draft = row_for(db, user, draft_id, 'drafts', write=True)
+        derivative = draft.payload.get('publish_derivative')
+        if not draft.ip_id and not derivative:
+            raise HTTPException(409, '请先在审稿页适配到目标 IP')
+        cur_ver = draft.payload['version']
+        if data.get('draft_version') is not None and int(data['draft_version']) != cur_ver:
+            raise HTTPException(409, '稿件版本已变化，请刷新后重新选择')
+        if draft.payload.get('approved_version') != cur_ver and not derivative:
+            raise HTTPException(409, '请先批准当前稿件版本')
+        require_manual_upload(db, draft)
+
+        asset_type = str(data.get('asset_type') or 'video').strip().lower()
+        if asset_type not in ('video', 'cover', 'cover2', 'image'):
+            raise HTTPException(422, '素材类型仅支持 video / cover / cover2 / image')
+        skill = draft.payload.get('skill')
+        if derivative and asset_type == 'video' and skill in ('gzh-writer', 'tietu-writer'):
+            raise HTTPException(422, '此文体只支持关联图片')
+
+        requested_node_id = str(data.get('owner_node_id') or '').strip()
+        node: ExecutorNode | None = None
+        if requested_node_id:
+            cand = db.get(ExecutorNode, requested_node_id)
+            if cand and cand.revoked_at is None and cand.status != 'revoked' and (cand.owner_user_id == user.id or user.role == 'admin'):
+                node = cand
+        if node is None:
+            node = db.scalar(
+                select(ExecutorNode)
+                .where(
+                    ExecutorNode.owner_user_id == user.id,
+                    ExecutorNode.revoked_at.is_(None),
+                    ExecutorNode.status != 'revoked',
+                )
+                .order_by(ExecutorNode.created_at.desc())
+            )
+        if not node:
+            raise HTTPException(409, '尚未配对本机执行端，无法登记本机路径素材，请先配对本机执行端')
+
+        raw_items = data.get('items')
+        if raw_items is None:
+            if not data.get('local_path'):
+                raise HTTPException(422, '请提供至少一个本机文件路径')
+            raw_items = [{
+                'local_path': data.get('local_path'),
+                'filename': data.get('filename'),
+                'bytes': data.get('bytes', 0),
+                'mtime_ns': data.get('mtime_ns'),
+                'hash': data.get('hash', ''),
+                'sort_order': data.get('sort_order'),
+            }]
+        if not isinstance(raw_items, list) or not raw_items:
+            raise HTTPException(422, '本机素材列表不能为空')
+        if asset_type != 'image' and len(raw_items) > 1:
+            raise HTTPException(422, f'素材类型 {asset_type} 每次仅支持登记 1 个文件')
+
+        existing_imgs = [
+            r for r in visible(db, user, 'assets')
+            if r.payload.get('draft_id') == draft_id
+            and r.payload.get('draft_version') == cur_ver
+            and r.payload.get('type') == 'image'
+        ]
+        if asset_type == 'image' and len(existing_imgs) + len(raw_items) > 35:
+            raise HTTPException(422, '单篇稿件最多关联 35 张图文图片')
+
+        video_exts = {'.mp4', '.mov', '.m4v', '.mkv', '.avi', '.flv', '.webm'}
+        image_exts = {'.jpg', '.jpeg', '.png', '.webp'}
+        created = []
+        base_order = len(existing_imgs)
+        for idx, item in enumerate(raw_items):
+            if not isinstance(item, dict):
+                raise HTTPException(422, '本机素材条目格式无效')
+            local_path = str(item.get('local_path') or '').strip()
+            if not local_path or len(local_path) > 4096:
+                raise HTTPException(422, '本机文件绝对路径无效')
+            is_abs = local_path.startswith('/') or bool(re.match(r'^[A-Za-z]:[\\/]', local_path))
+            if not is_abs:
+                raise HTTPException(422, f'本机素材必须使用绝对路径：{local_path}')
+            filename = str(item.get('filename') or Path(local_path.replace('\\', '/')).name).strip()
+            ext = Path(filename).suffix.lower()
+            if asset_type == 'video' and ext not in video_exts:
+                raise HTTPException(422, f'不支持的视频扩展名：{ext or filename}')
+            if asset_type in ('cover', 'cover2', 'image') and ext not in image_exts:
+                raise HTTPException(422, f'不支持的图片扩展名：{ext or filename}')
+            try:
+                file_bytes = int(item.get('bytes') or 0)
+                if file_bytes < 0:
+                    raise ValueError()
+            except (TypeError, ValueError):
+                raise HTTPException(422, '文件大小必须为非负整数') from None
+            mtime_ns = item.get('mtime_ns')
+            if mtime_ns is not None:
+                try:
+                    mtime_ns = int(mtime_ns)
+                except (TypeError, ValueError):
+                    mtime_ns = None
+            raw_hash = str(item.get('hash') or item.get('quick_hash') or '').strip()
+            if not raw_hash:
+                raw_hash = hashlib.sha256(f'local:{local_path}:{file_bytes}:{mtime_ns or 0}'.encode('utf-8')).hexdigest()
+            sort_ord = (
+                int(item['sort_order'])
+                if item.get('sort_order') is not None
+                else (base_order + idx if asset_type == 'image' else 0)
+            )
+            key = uid()
+            row = Record(
+                id=key,
+                kind='assets',
+                ip_id=draft.ip_id,
+                owner_id=draft.owner_id if derivative else user.id,
+                payload={
+                    'draft_id': draft_id,
+                    'draft_version': cur_ver,
+                    'filename': filename,
+                    'type': asset_type,
+                    'storage_mode': 'local_path',
+                    'local_path': local_path,
+                    'owner_node_id': node.id,
+                    'bytes': file_bytes,
+                    'mtime_ns': mtime_ns,
+                    'hash': raw_hash,
+                    'sort_order': sort_ord,
+                },
+            )
+            db.add(row)
+            db.flush()
+            audit(db, user, '零上传登记本机媒体路径', key)
+            created.append(public_record(db, user, row))
+        return created[0] if len(created) == 1 and data.get('items') is None else {'items': created, 'item': created[0]}
+
+    @app.patch('/api/assets/reorder')
+    def reorder_assets(data: dict, user=Depends(current), db=Depends(get_db)):
+        draft_id = str(data.get('draft_id') or '').strip()
+        asset_ids = data.get('asset_ids')
+        if not draft_id or not isinstance(asset_ids, list) or not asset_ids:
+            raise HTTPException(422, '请提供稿件 ID 与非空图片排序列表')
+        if len(asset_ids) > 35:
+            raise HTTPException(422, '单篇稿件最多支持 35 张图文图片')
+        draft = row_for(db, user, draft_id, 'drafts', write=True)
+        cur_ver = draft.payload['version']
+        updated = []
+        for idx, aid in enumerate(asset_ids):
+            row = row_for(db, user, str(aid), 'assets', write=True)
+            if row.payload.get('draft_id') != draft_id or row.payload.get('draft_version') != cur_ver or row.payload.get('type') != 'image':
+                raise HTTPException(422, f'资产 {aid} 不属于当前稿件版本的图文图片')
+            row.payload = {**row.payload, 'sort_order': idx}
+            updated.append(public_record(db, user, row))
+        audit(db, user, '调整图文素材顺序', draft_id)
+        return {'items': updated}
 
     @app.delete('/api/assets/{key}')
     def delete_asset(key: str, user=Depends(current), db=Depends(get_db)):
@@ -1424,23 +1509,29 @@ def create_app(data_dir=None):
         if row.payload.get('review_image'):
             raise HTTPException(409, '请到图文贴审核弹窗移除这张配图')
         schedules = live_ip_records(db, row.ip_id, 'schedules')
-        linked = any(key in (s.payload.get('asset_id'), s.payload.get('cover_asset_id'))
-                     or key in (s.payload.get('snapshot', {}).get('image_asset_ids') or []) for s in schedules)
+        linked = any(
+            key in (s.payload.get('asset_id'), s.payload.get('cover_asset_id'), s.payload.get('cover2_asset_id'))
+            or key in (s.payload.get('image_asset_ids') or [])
+            or key in (s.payload.get('snapshot', {}).get('image_asset_ids') or [])
+            for s in schedules
+        )
         if schedules and not linked:
             targets = select(PublishTarget).where(PublishTarget.schedule_id.in_([s.id for s in schedules]))
-            linked = any(key in ((t.approved_snapshot_json or {}).get('video_asset_id'),
-                                 (t.approved_snapshot_json or {}).get('cover_asset_id')) for t in db.scalars(targets))
+            for t in db.scalars(targets):
+                snap = t.approved_snapshot_json or {}
+                img_ids = [x.get('asset_id') for x in (snap.get('images') or []) if isinstance(x, dict)]
+                if key in (snap.get('video_asset_id'), snap.get('cover_asset_id'), snap.get('cover2_asset_id')) or key in img_ids:
+                    linked = True
+                    break
         if linked:
             raise HTTPException(409, '媒体仍用于发布排期，请先删除关联排期')
-        if (row.payload or {}).get('storage_mode') == 'agent':
-            app.state.media_storage.mark_asset_replicas_pending_delete(db, key)
         return delete_record(db, user, row, '媒体资产')
 
     @app.get('/api/assets/{key}/download')
     def download(key: str, user=Depends(current), db=Depends(get_db)):
         row = row_for(db, user, key, 'assets')
-        if (row.payload or {}).get('storage_mode') == 'agent':
-            raise HTTPException(409, '该资产采用 Agent 直传模式存储，请通过 /api/assets/{id}/download-ticket 获取直连下载链接')
+        if (row.payload or {}).get('storage_mode') == 'local_path':
+            raise HTTPException(409, '本机路径素材保存在操作者电脑本地，未上传至服务端，无法从服务端下载')
         return FileResponse(folder / 'assets' / key, filename=row.payload['filename'])
 
     def ensure_draft_ready(db, user, draft):
@@ -1461,8 +1552,24 @@ def create_app(data_dir=None):
             Record.payload['draft_id'].as_string() == draft.id,
             Record.payload['draft_version'].as_integer() == draft.payload['version'],
         ).order_by(Record.created_at, Record.id))
-        return [row for row in rows if can_record(db, user, row)
-                and app.state.media_storage.has_available_asset_file(db, row)]
+        valid = [row for row in rows if live_record(row, 'assets') and can_record(db, user, row)
+                 and app.state.ops_service._asset_record_available(row)]
+        valid.sort(key=lambda r: (int((r.payload or {}).get('sort_order') or 0), r.created_at or '', r.id))
+        return valid[:35]
+
+    def _asset_option_meta(asset: Record | None) -> dict | None:
+        if not asset:
+            return None
+        ap = asset.payload or {}
+        return {
+            'id': asset.id,
+            'filename': ap.get('filename'),
+            'storage_mode': ap.get('storage_mode') or ('local_path' if ap.get('local_path') else 'server'),
+            'local_path': ap.get('local_path'),
+            'owner_node_id': ap.get('owner_node_id'),
+            'bytes': ap.get('bytes', 0),
+            'sort_order': ap.get('sort_order', 0),
+        }
 
     @app.get('/api/schedules')
     def schedules(user=Depends(current), db=Depends(get_db)):
@@ -1471,7 +1578,7 @@ def create_app(data_dir=None):
     @app.get('/api/schedules/options')
     def schedule_options(unlinked_only: bool = False, user=Depends(current), db=Depends(get_db)):
         rows = visible(db, user, 'schedules')
-        fields = ('title', 'status', 'account', 'account_id', 'platform', 'planned_at', 'publish_task_id')
+        fields = ('title', 'status', 'account', 'account_id', 'platform', 'planned_at', 'publish_task_id', 'content_type')
         if unlinked_only:
             if not has_feature(db, user, 'ops-tasks'):
                 raise HTTPException(403, '当前角色没有发布任务权限')
@@ -1487,12 +1594,23 @@ def create_app(data_dir=None):
         draft = row_for(db, user, draft_id, 'drafts', write=True)
         ensure_draft_ready(db, user, draft)
         assets = app.state.ops_service.schedule_media(db, user, draft)
+        video = assets.get('video')
+        cover = assets.get('cover')
+        cover2 = assets.get('cover2')
+        images = assets.get('images') or schedule_images(db, user, draft)
         return {
-            'title': draft.payload['title'], 'version': draft.payload['version'],
+            'title': draft.payload['title'],
+            'version': draft.payload['version'],
             'publish_copy': video_publish_copy(draft.payload),
-            'video': assets['video'].payload['filename'] if 'video' in assets else None,
-            'cover': assets['cover'].payload['filename'] if 'cover' in assets else None,
-            'images': [row.payload['filename'] for row in schedule_images(db, user, draft)],
+            'video': video.payload['filename'] if video else None,
+            'cover': cover.payload['filename'] if cover else None,
+            'cover2': cover2.payload['filename'] if cover2 else None,
+            'video_meta': _asset_option_meta(video),
+            'cover_meta': _asset_option_meta(cover),
+            'cover2_meta': _asset_option_meta(cover2),
+            'images': [row.payload['filename'] for row in images],
+            'image_metas': [_asset_option_meta(img) for img in images],
+            'default_content_type': 'video' if video else ('pics' if images else 'video'),
         }
 
     @app.post('/api/schedules')
@@ -1514,14 +1632,14 @@ def create_app(data_dir=None):
         account_id = data.get('account_id')
         if 'account_id' in data:
             if not isinstance(account_id, str) or not account_id.strip():
-                raise HTTPException(422, '请选择小V猫发布账号')
+                raise HTTPException(422, '请选择发布账号')
             account = service.require_schedule_account(db, user, account_id, draft.ip_id, platform).nickname
         else:
             if not has_feature(db, user, 'ops-tasks'):
                 raise HTTPException(403, '当前角色没有发布任务权限')
             account = data.get('account')
             if not isinstance(account, str) or not account.strip():
-                raise HTTPException(422, '请选择小V猫发布账号')
+                raise HTTPException(422, '请选择发布账号')
             if manual:
                 account = account.strip()
                 if len(account) > 100:
@@ -1539,6 +1657,9 @@ def create_app(data_dir=None):
         prepublish_lead_minutes = data.get('prepublish_lead_minutes')
         owner = data.get('schedule_owner', 'server')
         options = data.get('platform_options', {})
+        raw_content_type = str(data.get('content_type') or '').strip().lower()
+        tags = data.get('tags')
+        comment = data.get('comment')
         if account_id:
             if not (has_feature(db, user, 'ops-tasks') or has_feature(db, user, 'ops-calendar')):
                 raise HTTPException(403, '创建并入队需要发布任务或发布日历权限')
@@ -1559,7 +1680,20 @@ def create_app(data_dir=None):
             if not isinstance(options, dict) or len(json.dumps(options, ensure_ascii=False)) > 8000:
                 raise HTTPException(422, '平台扩展参数须为不超过 8000 字的 JSON 对象')
             if platform == '公众号' and options:
-                raise HTTPException(422, '公众号草稿没有渠道推广器扩展参数')
+                raise HTTPException(422, '公众号草稿不支持扩展参数')
+            if raw_content_type and raw_content_type not in ('video', 'pics', 'wechat_draft'):
+                raise HTTPException(422, '内容形态仅支持 video / pics / wechat_draft')
+            if raw_content_type == 'pics' and platform not in ('抖音', '小红书'):
+                raise HTTPException(422, f'{platform}暂不支持图文(pics)形态，请选择视频形态')
+
+        assets = service.schedule_media(db, user, draft)
+        video, cover, cover2 = assets.get('video'), assets.get('cover'), assets.get('cover2')
+        images = assets.get('images') or schedule_images(db, user, draft)
+        content_type = (
+            'wechat_draft'
+            if platform == '公众号'
+            else (raw_content_type or ('video' if video else ('pics' if (not manual and images and platform in ('抖音', '小红书')) else 'video')))
+        )
 
         for existing in visible(db, user, 'schedules'):
             if existing.owner_id != user.id:
@@ -1573,44 +1707,69 @@ def create_app(data_dir=None):
                     (schedule_mode != 'immediate_draft' and datetime.fromisoformat(ep['planned_at']) != planned_utc)
                     or ep.get('execution_mode') != mode
                     or (schedule_mode is not None and ep.get('schedule_mode') != schedule_mode)
-                    or ep.get('schedule_owner') != owner or ep['snapshot'].get('platform_options', {}) != options
+                    or ep.get('schedule_owner') != owner
+                    or ep.get('content_type', 'video') != content_type
+                    or ep['snapshot'].get('platform_options', {}) != options
                 ):
                     raise HTTPException(409, '该稿件已为此账号创建排期，请先处理原发布任务')
                 return public_record(db, user, existing)
 
         if (manual or (account_id and (mode == 'publish' or schedule_mode == 'scheduled_draft'))) and planned_utc <= datetime.now(timezone.utc):
             raise HTTPException(422, '计划时间需晚于当前时间')
-        assets = service.schedule_media(db, user, draft)
-        video, cover = assets.get('video'), assets.get('cover')
-        images = schedule_images(db, user, draft) if manual else []
-        if manual and not (images or video):
-            raise HTTPException(409, '请关联当前批准版本的配图或视频')
-        if not manual and not video and (not account_id or platform != '公众号'):
-            raise HTTPException(409, '当前批准版本尚无视频资产')
+        if manual:
+            if not (images or video):
+                raise HTTPException(409, '请关联当前批准版本的配图或视频')
+        elif content_type == 'pics':
+            if not images or len(images) > 35:
+                raise HTTPException(409, '图文发布须关联 1～35 张当前批准版本的图片资产')
+        elif content_type == 'wechat_draft':
+            if cover and (cover.payload or {}).get('storage_mode') == 'local_path':
+                raise HTTPException(422, '公众号封面图必须上传至服务端托管，不支持本机路径模式')
+        else:
+            if not video and (not account_id or platform != '公众号'):
+                raise HTTPException(409, '当前批准版本尚无视频资产')
+
+        primary_asset = video if content_type != 'pics' else (images[0] if images else None)
         payload = {
             'draft_id': draft.id, 'title': p['title'], 'version': p['version'], 'platform': platform,
+            'content_type': content_type,
             'account': account, 'planned_at': planned_utc.isoformat(), 'status': 'planned',
-            'asset_id': video.id if video else None,
-            'snapshot': {'publish_copy': video_publish_copy(p), 'asset_hash': video.payload['hash'] if video else None,
-                         'video_filename': video.payload['filename'] if video else None,
-                         'cover_filename': cover.payload['filename'] if cover else None},
+            'asset_id': primary_asset.id if primary_asset else None,
+            'image_asset_ids': [img.id for img in images] if (content_type == 'pics' or manual) else [],
+            'snapshot': {
+                'publish_copy': video_publish_copy(p),
+                'asset_hash': primary_asset.payload['hash'] if primary_asset else None,
+                'video_filename': video.payload['filename'] if video else None,
+                'cover_filename': cover.payload['filename'] if cover else None,
+                'cover2_filename': cover2.payload['filename'] if cover2 else None,
+                'images': [img.payload['filename'] for img in images] if (content_type == 'pics' or manual) else [],
+                'image_asset_ids': [img.id for img in images] if (content_type == 'pics' or manual) else [],
+            },
         }
         if account_id:
-            payload.update(account_id=account_id, cover_asset_id=cover.id if cover else None,
-                           execution_mode=mode, schedule_owner=owner)
+            payload.update(
+                account_id=account_id,
+                cover_asset_id=cover.id if cover else None,
+                cover2_asset_id=cover2.id if (cover2 and platform in ('抖音', '视频号')) else None,
+                execution_mode=mode,
+                schedule_owner=owner,
+            )
             payload['snapshot']['platform_options'] = options
+            if tags:
+                payload['snapshot']['tags'] = tags
+            if comment:
+                payload['snapshot']['comment'] = comment
         elif manual:
             payload.update(execution_mode='manual', cover_asset_id=cover.id if cover else None)
-            payload['snapshot'].update(body=p.get('body', ''), images=[image.payload['filename'] for image in images],
-                                       image_asset_ids=[image.id for image in images])
+            payload['snapshot'].update(body=p.get('body', ''))
         row = Record(kind='schedules', ip_id=draft.ip_id, owner_id=user.id, payload=payload)
         db.add(row)
         db.flush()
         if account_id:
             task, _ = service.queue_schedule(
-                db, user, row, account_id=account_id, mode=mode, schedule_owner=owner,
-                platform_options=options, schedule_mode=schedule_mode,
-                prepublish_lead_minutes=prepublish_lead_minutes,
+                db, user, row, account_id=account_id, mode=mode, content_type=content_type,
+                schedule_owner=owner, platform_options=options, schedule_mode=schedule_mode,
+                prepublish_lead_minutes=prepublish_lead_minutes, tags=tags, comment=comment,
             )
             row.payload = {
                 **payload,

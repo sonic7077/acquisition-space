@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { startE2ELocalAgent } from "./helpers/localAgent";
 
 test("系统设置保留语音转写并移除微信生态入口", async ({ page }) => {
   await page.goto("/");
@@ -40,7 +41,9 @@ test("待发布任务只在从已审批稿件详情选择上传后打开侧栏",
 test("管理员完成知识上传、写手、审稿、排期和模型设置", async ({
   page,
   request,
+  baseURL,
 }) => {
+  test.setTimeout(90_000);
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto("/");
@@ -185,29 +188,29 @@ test("管理员完成知识上传、写手、审稿、排期和模型设置", as
   await mediaDialog.getByRole("button", { name: "关闭", exact: true }).click();
   await expect(page.getByRole("table").getByText("video.mp4", { exact: true })).toBeVisible();
   await request.post("/api/auth/login", { data: { username: "admin", password: "admin" } });
-  expect((await request.put("/api/settings", { data: { executor: {
-    mode: "server_direct",
-    base_url: process.env.E2E_MOCK_MCP_URL || "http://127.0.0.1:3199/mcp",
-    token: process.env.E2E_MOCK_MCP_TOKEN || "mock-mcp-token-secret",
-  } } })).ok()).toBeTruthy();
-  expect((await request.post("/api/ops/accounts/sync", { data: {} })).ok()).toBeTruthy();
-  await page.getByRole("button", { name: "发布任务", exact: true }).click();
-  await page.getByRole("button", { name: "新建发布任务" }).click();
-  await page.getByLabel("当前批准稿件").selectOption({ index: 1 });
-  await page.getByLabel("发布平台").selectOption("视频号");
-  await page.getByLabel("明确发布账号").selectOption({ index: 1 });
-  const planTime = new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 16);
-  await page.getByLabel("计划时间（北京时间）").fill(planTime);
-  await page.getByRole("button", { name: "创建发布任务", exact: true }).click();
-  await expect(page.getByRole("dialog")).not.toBeVisible();
-  const channelSchedule = page.getByRole("row").filter({ hasText: "测试视频号" });
-  await expect(channelSchedule).toBeVisible();
-  await channelSchedule.getByRole("button", { name: "详情", exact: true }).click();
-  const details = page.getByRole("dialog");
-  await expect(details.getByText(/视频 video.mp4/)).toBeVisible();
-  await expect(details.getByRole("region", { name: "微信生态触点" })).toHaveCount(0);
-  await details.getByRole("button", { name: "关闭" }).click();
-  await expect(page.getByRole("row").filter({ hasText: "测试视频号" })).toContainText(/等待计划时间|已推草稿箱/);
+  const agent = await startE2ELocalAgent(request, baseURL || "http://127.0.0.1:8001", "工作流E2E本机");
+  try {
+    expect((await request.post("/api/ops/accounts/sync", { data: { node_id: agent.nodeId } })).ok()).toBeTruthy();
+    await page.getByRole("button", { name: "发布任务", exact: true }).click();
+    await page.getByRole("button", { name: "新建发布任务" }).click();
+    await page.getByLabel("当前批准稿件").selectOption({ index: 1 });
+    await page.getByLabel("发布平台").selectOption("视频号");
+    await page.getByLabel("明确发布账号").selectOption({ index: 1 });
+    const planTime = new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 16);
+    await page.getByLabel("计划时间（北京时间）").fill(planTime);
+    await page.getByRole("button", { name: "创建发布任务", exact: true }).click();
+    await expect(page.getByRole("dialog")).not.toBeVisible();
+    const channelSchedule = page.getByRole("row").filter({ hasText: "测试视频号" });
+    await expect(channelSchedule).toBeVisible();
+    await channelSchedule.getByRole("button", { name: "详情", exact: true }).click();
+    const details = page.getByRole("dialog");
+    await expect(details.getByText(/视频 video.mp4/)).toBeVisible();
+    await expect(details.getByRole("region", { name: "微信生态触点" })).toHaveCount(0);
+    await details.getByRole("button", { name: "关闭" }).click();
+    await expect(page.getByRole("row").filter({ hasText: "测试视频号" })).toContainText(/等待计划时间|已推草稿箱/);
+  } finally {
+    await agent.stop();
+  }
   await page.getByRole("button", { name: "系统设置", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "系统设置", exact: true }),

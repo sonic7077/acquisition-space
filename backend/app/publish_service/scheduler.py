@@ -1,12 +1,11 @@
-"""Three-stage scheduled publish loop (prepublish draft -> scheduled draft publish -> reconcile)."""
+"""Three-stage scheduled publish loop (async callback catchup -> offline wakeup -> prepublish -> publish -> reconcile)."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-import time
 
 from sqlalchemy import select
 
-from ..db import PublishAttempt, PublishTarget, Record, now
+from ..db import ExecutorNode, PlatformAccount, PublishAttempt, PublishTarget, Record
 from ..operations.service import VcatOperationsService, _record_publish_event
 
 
@@ -35,17 +34,16 @@ def run_once(app, *, now_dt: datetime | None = None) -> bool:
     current_utc = current_dt.isoformat()
     (app.state.data_dir / "publish-worker-heartbeat").write_text(current_utc)
     service = getattr(app.state, "ops_service", None) or VcatOperationsService(app)
-    media_storage = getattr(app.state, "media_storage", None)
     worked = False
 
-    if media_storage is not None:
-        woken = media_storage.wake_waiting_media_source_attempts()
-        if woken:
-            worked = True
+    # 0a. Crash-safe catchup: finalize any SUBMITTING attempts whose AgentCommand already completed
+    if service.reconcile_finished_submitting_commands(now_dt=current_dt) > 0:
+        worked = True
 
     execute_ids: list[str] = []
     prepublish_ids: list[str] = []
     promote_items: list[tuple[str, dict | None]] = []
+    resume_draft_pub_ids: list[str] = []
 
     with Session() as db:
         db.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -54,12 +52,14 @@ def run_once(app, *, now_dt: datetime | None = None) -> bool:
         catchup_minutes = int(ex.get("catchup_minutes", 30))
         catchup_cutoff = (current_dt - timedelta(minutes=catchup_minutes)).isoformat()
 
-        # 0. Recover expired SUBMITTING leases -> UNKNOWN (never auto-retry)
+        # 0b. Recover expired SUBMITTING leases -> UNKNOWN (never auto-retry)
         for att in db.scalars(select(PublishAttempt).where(PublishAttempt.state == "SUBMITTING")):
             if att.lease_until and att.lease_until < current_utc:
                 att.state = "UNKNOWN"
                 att.error_class = "LEASE_TIMEOUT"
                 att.error_message = "发布执行租约超时，结果未知，请先核对任务列表"
+                att.verification_status = "verifying"
+                att.verification_detail = "提交租约超时，系统将自动反查本机发布端任务列表确认结果"
                 att.updated_at = current_utc
                 target = db.get(PublishTarget, att.target_id)
                 if target:
@@ -72,6 +72,8 @@ def run_once(app, *, now_dt: datetime | None = None) -> bool:
             .where(PublishAttempt.state == "RETRYABLE_FAILED")
             .order_by(PublishAttempt.updated_at)
         ):
+            if att.error_class == "LOCAL_FILE_MISSING":
+                continue
             target = db.get(PublishTarget, att.target_id)
             if not target:
                 continue
@@ -111,8 +113,149 @@ def run_once(app, *, now_dt: datetime | None = None) -> bool:
                 prepublish_ids.append(att.id)
                 worked = True
 
+        # 1.5. Auto-wakeup WAITING_CLIENT_ONLINE attempts once the operator's local agent is back online
+        waiting_atts = list(
+            db.scalars(
+                select(PublishAttempt)
+                .where(PublishAttempt.state == "WAITING_CLIENT_ONLINE")
+                .order_by(PublishAttempt.updated_at)
+            )
+        )
+        for att in waiting_atts:
+            if att.error_class in ("ACCOUNT_DISABLED", "LOCAL_FILE_MISSING"):
+                continue
+            target = db.get(PublishTarget, att.target_id)
+            if not target:
+                continue
+            acc = db.get(PlatformAccount, target.account_id)
+            if not acc or not acc.active or (acc.account_status or "active") != "active":
+                continue
+            node = db.get(ExecutorNode, acc.node_id)
+            if not node or not service.router.is_node_ready(node):
+                continue
+
+            mode = target.schedule_mode or ("immediate_draft" if target.execution_mode == "draft" else "auto_publish")
+            is_publish_draft = bool(att.idempotency_key.startswith("publish-draft:") and (att.vendor_draft_id or target.vcat_draft_id))
+            is_draft_stage = (not is_publish_draft) and (
+                target.last_error_stage == "draft"
+                or target.execution_mode == "draft"
+                or (mode == "auto_publish" and not (att.vendor_draft_id or target.vcat_draft_id))
+            )
+
+            if is_draft_stage:
+                if mode == "auto_publish" and target.execution_mode == "publish":
+                    if target.planned_at_utc < catchup_cutoff:
+                        _mark_missed(
+                            db,
+                            att,
+                            target,
+                            message=f"执行端重新上线时已超过 {catchup_minutes} 分钟追发窗口，请重新安排排期",
+                            current_utc=current_utc,
+                            stage="draft",
+                        )
+                        worked = True
+                        continue
+                    att.attempt_no += 1
+                    att.state = "QUEUED"
+                    att.error_class = None
+                    att.error_message = None
+                    att.updated_at = current_utc
+                    target.status = "QUEUED"
+                    target.last_error_stage = None
+                    prepublish_ids.append(att.id)
+                    worked = True
+                else:
+                    if mode == "scheduled_draft" and target.planned_at_utc < catchup_cutoff:
+                        _mark_missed(
+                            db,
+                            att,
+                            target,
+                            message=f"执行端重新上线时已超过 {catchup_minutes} 分钟追发窗口，请重新安排排期",
+                            current_utc=current_utc,
+                            stage="draft",
+                        )
+                        worked = True
+                        continue
+                    att.attempt_no += 1
+                    att.state = "QUEUED"
+                    att.error_class = None
+                    att.error_message = None
+                    att.updated_at = current_utc
+                    target.status = "QUEUED"
+                    target.last_error_stage = None
+                    execute_ids.append(att.id)
+                    worked = True
+            elif is_publish_draft:
+                if target.planned_at_utc < catchup_cutoff:
+                    _mark_missed(
+                        db,
+                        att,
+                        target,
+                        message=f"执行端重新上线时已超过 {catchup_minutes} 分钟追发窗口，请重新安排排期",
+                        current_utc=current_utc,
+                        stage="publish",
+                    )
+                    worked = True
+                    continue
+                if target.planned_at_utc <= current_utc:
+                    att.attempt_no += 1
+                    att.state = "QUEUED"
+                    att.error_class = None
+                    att.error_message = None
+                    att.updated_at = current_utc
+                    target.status = "QUEUED"
+                    target.last_error_stage = None
+                    resume_draft_pub_ids.append(att.id)
+                    worked = True
+            else:
+                if target.schedule_owner == "platform":
+                    if target.planned_at_utc <= current_utc:
+                        _mark_missed(
+                            db,
+                            att,
+                            target,
+                            message="执行端重新上线时平台定时已过期，请重新安排排期",
+                            current_utc=current_utc,
+                            stage="publish",
+                        )
+                        worked = True
+                        continue
+                    att.attempt_no += 1
+                    att.state = "QUEUED"
+                    att.error_class = None
+                    att.error_message = None
+                    att.updated_at = current_utc
+                    target.status = "QUEUED"
+                    target.last_error_stage = None
+                    execute_ids.append(att.id)
+                    worked = True
+                else:
+                    if target.planned_at_utc < catchup_cutoff:
+                        _mark_missed(
+                            db,
+                            att,
+                            target,
+                            message=f"执行端重新上线时已超过 {catchup_minutes} 分钟追发窗口，请重新安排排期",
+                            current_utc=current_utc,
+                            stage="publish",
+                        )
+                        worked = True
+                        continue
+                    if target.planned_at_utc <= current_utc:
+                        att.attempt_no += 1
+                        att.state = "QUEUED"
+                        att.error_class = None
+                        att.error_message = None
+                        att.updated_at = current_utc
+                        target.status = "QUEUED"
+                        target.last_error_stage = None
+                        execute_ids.append(att.id)
+                        worked = True
+
         # 2. Pick QUEUED attempts across modes
         for att in db.scalars(select(PublishAttempt).where(PublishAttempt.state == "QUEUED").order_by(PublishAttempt.created_at)):
+            if att.id in execute_ids or att.id in prepublish_ids or att.id in resume_draft_pub_ids:
+                continue
             target = db.get(PublishTarget, att.target_id)
             if not target:
                 continue
@@ -224,6 +367,10 @@ def run_once(app, *, now_dt: datetime | None = None) -> bool:
         service.execute_prepublish_draft(att_id, actor=None, now_dt=current_dt)
         worked = True
 
+    for att_id in resume_draft_pub_ids:
+        service.execute_publish_draft_attempt(att_id, actor=None, now_dt=current_dt)
+        worked = True
+
     for att_id, opts in promote_items:
         service.publish_draft(
             None,
@@ -235,20 +382,8 @@ def run_once(app, *, now_dt: datetime | None = None) -> bool:
         )
         worked = True
 
-    rec = service.reconcile_active_attempts(actor=None, min_interval_sec=5.0, limit=5)
+    rec = service.reconcile_active_attempts(actor=None, min_interval_sec=5.0, limit=15)
     if rec.get("reconciled", 0) > 0:
         worked = True
-
-    if media_storage is not None:
-        if media_storage.dispatch_pending_replications(limit=10) > 0:
-            worked = True
-        if media_storage.auto_heal_under_replicated(limit=5) > 0:
-            worked = True
-        last_gc_ts = getattr(app.state, "_last_media_gc_ts", 0.0)
-        mono_now = time.monotonic()
-        if now_dt is not None or (mono_now - last_gc_ts) >= 300.0:
-            app.state._last_media_gc_ts = mono_now
-            if media_storage.reconcile_expired_asset_gc(now_dt=current_dt) > 0:
-                worked = True
 
     return worked

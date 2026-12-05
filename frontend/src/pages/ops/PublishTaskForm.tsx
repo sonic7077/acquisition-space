@@ -3,9 +3,13 @@ import { api, post } from "../../api";
 import { Field, Modal, Notice, getError } from "../../components/ui";
 import { type Ctx, filterIp, useRows } from "../../context";
 import { publishDraftLabel } from "../publishDraftLabel";
+import PublishOptionsFields, {
+  buildMergedPlatformOptions,
+  parseTagsInput,
+  type ScheduleContentInfo,
+} from "../../components/PublishOptionsFields";
 
-type ScheduleAccount = { id: string; nickname: string; node_name: string };
-type ScheduleContent = { title: string; version: number; publish_copy: string; video: string | null; cover: string | null; images: string[] };
+type ScheduleAccount = { id: string; nickname: string; vendor_uid?: string; node_name: string };
 
 const platforms = ["抖音", "视频号", "小红书", "哔哩哔哩", "公众号"];
 
@@ -29,10 +33,16 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
   const [action, setAction] = useState("auto_publish");
   const [plannedTime, setPlannedTime] = useState(initialTime);
   const [scheduleOwner, setScheduleOwner] = useState("server");
-  const [contentResult, setContentResult] = useState<{ draftId: string; content?: ScheduleContent; error?: string } | null>(null);
+  const [contentType, setContentType] = useState<"video" | "pics" | "wechat_draft">("video");
+  const [tagsText, setTagsText] = useState("");
+  const [commentText, setCommentText] = useState("");
+  const [structuredOptions, setStructuredOptions] = useState<Record<string, any>>({});
+  const [extraJsonText, setExtraJsonText] = useState("");
+  const [contentResult, setContentResult] = useState<{ draftId: string; content?: ScheduleContentInfo; error?: string } | null>(null);
   const [accountResult, setAccountResult] = useState<{ query: string; accounts: ScheduleAccount[]; error?: string } | null>(null);
   const [saveError, setSaveError] = useState("");
   const [saving, setSaving] = useState(false);
+
   const selectedDraft = drafts.find((d) => d.id === requestedDraftId);
   const draftId = selectedDraft?.id || "";
   const skill = selectedDraft?.skill;
@@ -46,20 +56,39 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
   const result = query && accountResult?.query === query ? accountResult : null;
   const accounts = result?.accounts ?? [];
   const wechat = !manual && platform === "公众号";
+  const effectiveContentType: "video" | "pics" | "wechat_draft" = wechat ? "wechat_draft" : contentType;
   const effectiveAction = manual ? "manual" : wechat ? "immediate_draft" : action;
   const immediate = effectiveAction === "immediate_draft";
   const formal = effectiveAction === "auto_publish";
-  const canCreate = !saving && Boolean((immediate || plannedTime) && content?.content && (
-    manual ? manualAccount.trim() && (content.content.images?.length || content.content.video)
-      : accounts.some((a) => a.id === accountId) && (wechat || content.content.video)
+  const imageCount = (content?.content?.image_metas || content?.content?.images || []).length;
+  const mediaReady = Boolean(
+    content?.content && (
+      manual
+        ? (imageCount > 0 || Boolean(content.content.video))
+        : wechat
+          ? content.content.cover_meta?.storage_mode !== "local_path"
+          : effectiveContentType === "pics"
+            ? imageCount > 0
+            : Boolean(content.content.video)
+    ),
+  );
+  const canCreate = !saving && Boolean((immediate || plannedTime) && mediaReady && (
+    manual ? manualAccount.trim() : accounts.some((a) => a.id === accountId)
   ));
 
   useEffect(() => {
     if (!draftId) return;
     const controller = new AbortController();
-    api<ScheduleContent>(`/schedules/content-options?draft_id=${encodeURIComponent(draftId)}`, { signal: controller.signal })
+    api<ScheduleContentInfo>(`/schedules/content-options?draft_id=${encodeURIComponent(draftId)}`, { signal: controller.signal })
       .then((value) => {
-        if (!controller.signal.aborted) setContentResult({ draftId, content: value });
+        if (!controller.signal.aborted) {
+          setContentResult({ draftId, content: value });
+          if (platform !== "公众号") {
+            const canPics = platform === "抖音" || platform === "小红书";
+            const nextType = value.video ? "video" : (canPics && (value.image_metas?.length || value.images?.length) ? "pics" : "video");
+            setContentType(nextType);
+          }
+        }
       })
       .catch((error) => {
         if (!controller.signal.aborted) setContentResult({ draftId, error: getError(error) });
@@ -85,34 +114,40 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
   async function create(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!canCreate) return;
-    const form = new FormData(e.currentTarget);
     const plannedAt = immediate ? new Date().toISOString() : plannedTime + "+08:00";
     if (!immediate && new Date(plannedAt).getTime() <= Date.now()) {
       setSaveError("计划时间需晚于当前时间");
       return;
     }
-    let options = {};
-    const rawOptions = String(form.get("platform_options") || "").trim();
-    if (rawOptions) {
-      try {
-        const parsed = JSON.parse(rawOptions);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
-        options = parsed;
-      } catch {
-        setSaveError("平台扩展参数须为 JSON 对象");
-        return;
-      }
+    const mergedOpts = (wechat || manual)
+      ? { ok: true as const, value: {} }
+      : buildMergedPlatformOptions(structuredOptions, extraJsonText);
+    if (!mergedOpts.ok) {
+      setSaveError(mergedOpts.error);
+      return;
     }
+    const tags = parseTagsInput(tagsText);
+    const comment = commentText.trim() || null;
+
     setSaving(true);
     setSaveError("");
     try {
       await c.run(async () => {
         try {
           const schedule = await post("/schedules", {
-            draft_id: draftId, draft_version: content?.content?.version, platform, planned_at: plannedAt,
+            draft_id: draftId,
+            draft_version: content?.content?.version,
+            platform,
+            planned_at: plannedAt,
             ...(manual ? { mode: "manual", account: manualAccount.trim() } : {
-              account_id: accountId, mode: formal ? "publish" : "draft", schedule_mode: effectiveAction,
-              schedule_owner: formal ? scheduleOwner : "server", platform_options: options,
+              account_id: accountId,
+              mode: formal ? "publish" : "draft",
+              content_type: effectiveContentType,
+              schedule_mode: effectiveAction,
+              schedule_owner: formal ? scheduleOwner : "server",
+              platform_options: mergedOpts.value,
+              ...(tags.length ? { tags } : {}),
+              ...(comment ? { comment } : {}),
             }),
           });
           onCreated();
@@ -138,6 +173,8 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
             setDraftId(e.target.value);
             setAccountId("");
             setManualAccount("");
+            setStructuredOptions({});
+            setExtraJsonText("");
             setSaveError("");
           }}>
             <option value="">请选择稿件</option>
@@ -148,11 +185,19 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
         </Field>
         <Field label="发布平台">
           <select name="platform" value={platform} disabled={saving} onChange={(e) => {
+            const nextPlat = e.target.value;
             setAccountResult(null);
-            setPlatform(e.target.value);
+            setPlatform(nextPlat);
             setScheduleOwner("server");
             setAccountId("");
             setManualAccount("");
+            setStructuredOptions({});
+            setExtraJsonText("");
+            if (nextPlat === "公众号") {
+              setContentType("wechat_draft");
+            } else if (nextPlat !== "抖音" && nextPlat !== "小红书" && contentType === "pics") {
+              setContentType("video");
+            }
             setSaveError("");
           }}>
             {(skill === "moments-writer" ? [...platforms, "朋友圈"] : platforms).map((p) => (
@@ -168,7 +213,7 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
             setAccountId(e.target.value);
             setSaveError("");
           }}>
-            <option value="">{!query ? "请先选择稿件" : !result ? "正在加载渠道推广器账号…" : "请选择渠道推广器账号"}</option>
+            <option value="">{!query ? "请先选择稿件" : !result ? "正在加载业务账号…" : "请选择业务账号"}</option>
             {accounts.map((a) => (
               <option key={a.id} value={a.id}>{a.nickname || "未命名账号"}{a.node_name && ` · ${a.node_name}`}</option>
             ))}
@@ -186,11 +231,32 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
             <Field label="发布简述">
               <textarea value={content.content.publish_copy} readOnly rows={3} placeholder="未填写发布简述" />
             </Field>
-            <p>视频 {content.content.video || "缺少当前批准版本的视频"} · 封面 {content.content.cover || "未上传"}</p>
+            {effectiveContentType === "video" && (
+              <p>视频 {content.content.video || "缺少当前批准版本的视频"} · 封面 {content.content.cover || "未上传"}</p>
+            )}
           </>}
-          {Boolean(content.content.images?.length) && <p>配图 {content.content.images.join("、")}</p>}
+          {Boolean(content.content.images?.length) && (
+            <p>配图 {(content.content.images || []).map((x) => (typeof x === "string" ? x : x.filename)).join("、")}</p>
+          )}
           {manual && content.content.video && <p>视频 {content.content.video}</p>}
         </>}
+        {!manual && (
+          <PublishOptionsFields
+            platform={platform}
+            content={content?.content}
+            contentType={effectiveContentType}
+            onContentTypeChange={setContentType}
+            tagsText={tagsText}
+            onTagsTextChange={setTagsText}
+            commentText={commentText}
+            onCommentTextChange={setCommentText}
+            structuredOptions={structuredOptions}
+            onStructuredOptionsChange={setStructuredOptions}
+            extraJsonText={extraJsonText}
+            onExtraJsonTextChange={setExtraJsonText}
+            disabled={saving}
+          />
+        )}
         <Field label="执行方式">
           <select value={effectiveAction} disabled={saving || wechat || manual} onChange={(e) => {
             setAction(e.target.value);
@@ -215,14 +281,6 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
           <input type="datetime-local" required value={plannedTime} disabled={saving}
             onChange={e => { setPlannedTime(e.target.value); setSaveError(""); }} />
         </Field>}
-        {!wechat && !manual && (
-          <details>
-            <summary>平台扩展参数（可选）</summary>
-            <Field label="平台扩展参数（JSON）">
-              <textarea key={platform} name="platform_options" rows={3} maxLength={8000} disabled={saving} placeholder="{}" />
-            </Field>
-          </details>
-        )}
         <Notice>{manual ? "创建后可在发布任务查看正文和媒体。请在平台发表后登记凭证。"
           : wechat ? "稿件进入公众号草稿流程，群发后可在发布任务登记公开链接。"
           : immediate ? "创建后，后台会推送草稿箱。"

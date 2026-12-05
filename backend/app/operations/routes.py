@@ -1,4 +1,4 @@
-"""Unified /api/ops/* routes across server-connected and client-local modes."""
+"""Unified /api/ops/* routes for 1:1 local companion agent publishing and operations."""
 from __future__ import annotations
 
 from fastapi import Depends, HTTPException, Request
@@ -10,72 +10,19 @@ from .transport import RelayEventBus
 
 
 class PairCodeInput(BaseModel):
-    node_scope: str = Field(default="client_local")
     label: str = Field(default="", max_length=60)
 
 
 class AgentDeployPlanInput(BaseModel):
     os_key: str = Field(default="macos_arm64", max_length=32)
-    node_scope: str = Field(default="client_local")
     label: str = Field(default="", max_length=60)
     download_url: str | None = Field(default=None, max_length=1000)
     server_url: str | None = Field(default=None, max_length=500)
     poll_wait: float = Field(default=25.0, ge=0.0, le=30.0)
-    advertise_urls: list[str] | None = None
-    install_cpolar: bool = True
-    cpolar_authtoken: str | None = Field(default=None, max_length=256)
-    cpolar_subdomain: str | None = Field(default=None, max_length=64)
-    cpolar_region: str | None = Field(default=None, max_length=32)
 
 
 class UpdateNodeInput(BaseModel):
     name: str = Field(min_length=1, max_length=80)
-
-
-class ActivateNodeInput(BaseModel):
-    remark: str = Field(default="", max_length=120)
-    masked_mobile: str | None = Field(default=None, max_length=32)
-    owner_scope: str | None = None
-    manual_name: str = Field(default="", max_length=120)
-
-
-class UpdateStorageConfigInput(BaseModel):
-    asset_dir: str = Field(min_length=1, max_length=500)
-    migrate_existing: bool = True
-
-
-class UpdateNetworkConfigInput(BaseModel):
-    advertise_urls: list[str] | None = None
-    lan_zone: str | None = Field(default=None, max_length=64)
-    cpolar_api_url: str | None = Field(default=None, max_length=300)
-    install_cpolar: bool | None = None
-    cpolar_enabled: bool | None = None
-    cpolar_authtoken: str | None = Field(default=None, max_length=256)
-    cpolar_subdomain: str | None = Field(default=None, max_length=64)
-    cpolar_region: str | None = Field(default=None, max_length=32)
-    verify_connectivity: bool = True
-
-
-class UpgradeNodeInput(BaseModel):
-    server_url: str | None = Field(default=None, max_length=500)
-    os_key: str | None = Field(default=None, max_length=32)
-    restart: bool = True
-    install_cpolar: bool = True
-
-
-class ImportNodeAccountsInput(BaseModel):
-    remark: str = Field(default="", max_length=120)
-    masked_mobile: str | None = Field(default=None, max_length=32)
-    owner_scope: str | None = None
-    manual_name: str = Field(default="", max_length=120)
-    import_posts: bool = True
-    import_verify: bool = True
-    import_stats: bool = True
-
-
-class SwitchExecutorInput(BaseModel):
-    mode: str | None = None
-    default_node_id: str | None = None
 
 
 class BindAccountInput(BaseModel):
@@ -95,9 +42,11 @@ class AccountLoginLinkInput(BaseModel):
 class DispatchScheduleInput(BaseModel):
     account_id: str = Field(min_length=1)
     mode: str = Field(default="publish")
-    content_type: str = Field(default="video")
+    content_type: str | None = None
     schedule_owner: str = Field(default="server")
     platform_options: dict | None = None
+    tags: list[str] | None = None
+    comment: str | dict | None = None
 
 
 class ConfirmPublishedInput(BaseModel):
@@ -175,32 +124,6 @@ class DedupeAccountsInput(BaseModel):
     node_id: str | None = None
 
 
-class PromoterPreviewInput(BaseModel):
-    node_id: str = Field(min_length=1)
-
-
-class PromoterActivateInput(BaseModel):
-    node_id: str = Field(min_length=1)
-    remark: str = Field(default="", max_length=120)
-    masked_mobile: str | None = Field(default=None, max_length=32)
-    owner_scope: str | None = None
-    manual_name: str = Field(default="", max_length=120)
-    import_posts: bool = True
-    import_verify: bool = True
-    import_stats: bool = True
-
-
-class PromoterUpdateInput(BaseModel):
-    remark: str | None = Field(default=None, max_length=120)
-    masked_mobile: str | None = Field(default=None, max_length=32)
-    owner_scope: str | None = None
-    status: str | None = None
-
-
-class TransferAccountPromoterInput(BaseModel):
-    promoter_account_id: str | None = None
-
-
 class SoftDeleteAccountInput(BaseModel):
     confirm: bool = False
     cancel_pending: bool = False
@@ -231,25 +154,13 @@ def register_operations(app, authenticated_user):
     def list_nodes(actor=Depends(actor_dep)):
         return service.list_nodes(actor)
 
-    @app.post("/api/ops/executor/switch")
-    def switch_executor(data: SwitchExecutorInput, actor=Depends(actor_dep)):
-        kwargs: dict[str, str | None] = {}
-        if "mode" in data.model_fields_set:
-            kwargs["mode"] = data.mode
-        if "default_node_id" in data.model_fields_set:
-            kwargs["default_node_id"] = data.default_node_id
-        return service.switch_executor(actor, **kwargs)
+    @app.post("/api/ops/my-agent/local-ticket")
+    def issue_local_ticket(actor=Depends(actor_dep)):
+        return service.issue_local_ticket(actor)
 
     @app.post("/api/ops/nodes/pair-code")
-    def create_pair_code(data: PairCodeInput, actor=Depends(actor_dep)):
-        return service.create_pair_code(actor, data.node_scope, data.label)
-
-    @app.post("/api/ops/nodes/probe-links")
-    def probe_node_links(actor=Depends(actor_dep)):
-        if actor.role != "admin":
-            raise HTTPException(403, "仅管理员可触发全网执行节点互联探测")
-        dispatched = app.state.media_storage.trigger_peer_link_probes(force=True)
-        return {"ok": True, "dispatched": dispatched}
+    def create_pair_code(data: PairCodeInput | None = None, actor=Depends(actor_dep)):
+        return service.create_pair_code(actor, label=data.label if data else "")
 
     @app.patch("/api/ops/nodes/{node_id}")
     def rename_node(node_id: str, data: UpdateNodeInput, actor=Depends(actor_dep)):
@@ -258,81 +169,6 @@ def register_operations(app, authenticated_user):
     @app.post("/api/ops/nodes/{node_id}/probe")
     def probe_node(node_id: str, actor=Depends(actor_dep)):
         return service.probe_node(actor, node_id)
-
-    @app.post("/api/ops/nodes/{node_id}/activate")
-    def activate_node(node_id: str, data: ActivateNodeInput | None = None, actor=Depends(actor_dep)):
-        body = data or ActivateNodeInput()
-        return service.activate_node(
-            actor,
-            node_id,
-            remark=body.remark,
-            masked_mobile=body.masked_mobile,
-            owner_scope=body.owner_scope,
-            manual_name=body.manual_name,
-        )
-
-    @app.post("/api/ops/nodes/{node_id}/deactivate")
-    def deactivate_node(node_id: str, actor=Depends(actor_dep)):
-        return service.deactivate_node(actor, node_id)
-
-    @app.post("/api/ops/nodes/{node_id}/storage-config")
-    def update_node_storage_config(node_id: str, data: UpdateStorageConfigInput, actor=Depends(actor_dep)):
-        return service.update_node_storage_config(
-            actor,
-            node_id,
-            asset_dir=data.asset_dir,
-            migrate_existing=data.migrate_existing,
-        )
-
-    @app.post("/api/ops/nodes/{node_id}/network-config")
-    def update_node_network_config(node_id: str, data: UpdateNetworkConfigInput, actor=Depends(actor_dep)):
-        kwargs: dict = {"verify_connectivity": data.verify_connectivity}
-        if "advertise_urls" in data.model_fields_set:
-            kwargs["advertise_urls"] = data.advertise_urls
-        if "lan_zone" in data.model_fields_set:
-            kwargs["lan_zone"] = data.lan_zone
-        if "cpolar_api_url" in data.model_fields_set:
-            kwargs["cpolar_api_url"] = data.cpolar_api_url
-        if "install_cpolar" in data.model_fields_set:
-            kwargs["install_cpolar"] = data.install_cpolar
-        if "cpolar_enabled" in data.model_fields_set:
-            kwargs["cpolar_enabled"] = data.cpolar_enabled
-        if "cpolar_authtoken" in data.model_fields_set:
-            kwargs["cpolar_authtoken"] = data.cpolar_authtoken
-        if "cpolar_subdomain" in data.model_fields_set:
-            kwargs["cpolar_subdomain"] = data.cpolar_subdomain
-        if "cpolar_region" in data.model_fields_set:
-            kwargs["cpolar_region"] = data.cpolar_region
-        return service.update_node_network_config(actor, node_id, **kwargs)
-
-    @app.post("/api/ops/nodes/{node_id}/upgrade")
-    def upgrade_node_agent(node_id: str, request: Request, data: UpgradeNodeInput | None = None, actor=Depends(actor_dep)):
-        body = data or UpgradeNodeInput()
-        base_url = (body.server_url or str(request.base_url)).rstrip("/")
-        return service.upgrade_node_agent(
-            actor,
-            node_id,
-            server_url=base_url,
-            os_key=body.os_key,
-            restart=body.restart,
-            install_cpolar=body.install_cpolar,
-        )
-
-    @app.post("/api/ops/nodes/{node_id}/import-jobs")
-    def start_node_import_job(node_id: str, data: ImportNodeAccountsInput | None = None, actor=Depends(actor_dep)):
-        body = data or ImportNodeAccountsInput()
-        return service.start_activate_promoter_job(
-            actor,
-            node_id=node_id,
-            remark=body.remark,
-            masked_mobile=body.masked_mobile,
-            owner_scope=body.owner_scope,
-            manual_name=body.manual_name,
-            import_posts=body.import_posts,
-            import_verify=body.import_verify,
-            import_stats=body.import_stats,
-            require_activated=True,
-        )
 
     @app.post("/api/ops/nodes/{node_id}/revoke")
     def revoke_node(node_id: str, actor=Depends(actor_dep)):
@@ -353,16 +189,10 @@ def register_operations(app, authenticated_user):
         return service.create_agent_deploy_plan(
             actor,
             os_key=data.os_key,
-            node_scope=data.node_scope,
             label=data.label,
             download_url=data.download_url,
             server_url=base_url,
             poll_wait=data.poll_wait,
-            advertise_urls=data.advertise_urls,
-            install_cpolar=data.install_cpolar,
-            cpolar_authtoken=data.cpolar_authtoken,
-            cpolar_subdomain=data.cpolar_subdomain,
-            cpolar_region=data.cpolar_region,
         )
 
     @app.get("/api/ops/agent/package")
@@ -381,79 +211,10 @@ def register_operations(app, authenticated_user):
             },
         )
 
-    @app.post("/api/ops/agent/local-start")
-    def start_local_agent(actor=Depends(actor_dep)):
-        return service.try_local_agent_start(actor)
-
-    @app.get("/api/ops/promoter-accounts")
-    def list_promoter_accounts(actor=Depends(actor_dep)):
-        return service.list_promoter_accounts(actor)
-
-    @app.post("/api/ops/promoter-accounts/preview-import")
-    def preview_promoter_import(data: PromoterPreviewInput, actor=Depends(actor_dep)):
-        return service.preview_promoter_import(actor, data.node_id)
-
-    @app.post("/api/ops/promoter-accounts/activate")
-    def activate_promoter_account(data: PromoterActivateInput, actor=Depends(actor_dep)):
-        return service.activate_promoter_account(
-            actor,
-            node_id=data.node_id,
-            remark=data.remark,
-            masked_mobile=data.masked_mobile,
-            owner_scope=data.owner_scope,
-            manual_name=data.manual_name,
-            import_posts=data.import_posts,
-            import_verify=data.import_verify,
-            import_stats=data.import_stats,
-        )
-
-    @app.post("/api/ops/promoter-accounts/activate-jobs")
-    def start_activate_promoter_job(data: PromoterActivateInput, actor=Depends(actor_dep)):
-        return service.start_activate_promoter_job(
-            actor,
-            node_id=data.node_id,
-            remark=data.remark,
-            masked_mobile=data.masked_mobile,
-            owner_scope=data.owner_scope,
-            manual_name=data.manual_name,
-            import_posts=data.import_posts,
-            import_verify=data.import_verify,
-            import_stats=data.import_stats,
-        )
-
-    @app.get("/api/ops/promoter-accounts/activate-jobs/{job_id}")
-    def get_activate_promoter_job(job_id: str, actor=Depends(actor_dep)):
-        return service.get_activate_promoter_job(actor, job_id)
-
-    @app.patch("/api/ops/promoter-accounts/{promoter_account_id}")
-    def update_promoter_account(promoter_account_id: str, data: PromoterUpdateInput, actor=Depends(actor_dep)):
-        return service.update_promoter_account(
-            actor,
-            promoter_account_id,
-            remark=data.remark,
-            masked_mobile=data.masked_mobile,
-            owner_scope=data.owner_scope,
-            status=data.status,
-            fields_set=data.model_fields_set,
-        )
-
-    @app.post("/api/ops/promoter-accounts/{promoter_account_id}/sync")
-    def sync_promoter_account(promoter_account_id: str, actor=Depends(actor_dep)):
-        return service.sync_promoter_account(actor, promoter_account_id)
-
-    @app.post("/api/ops/promoter-accounts/{promoter_account_id}/offline")
-    def offline_promoter_account(promoter_account_id: str, actor=Depends(actor_dep)):
-        return service.offline_promoter_account(actor, promoter_account_id)
-
-    @app.delete("/api/ops/promoter-accounts/{promoter_account_id}")
-    def delete_promoter_account(promoter_account_id: str, confirm: bool = False, actor=Depends(actor_dep)):
-        return service.delete_promoter_account(actor, promoter_account_id, confirm=confirm)
-
     @app.get("/api/ops/accounts")
     def list_accounts(
         ip_id: str = "",
         include_removed: bool = False,
-        promoter_account_id: str = "",
         availability_status: str = "",
         unbound_only: bool = False,
         actor=Depends(actor_dep),
@@ -462,14 +223,13 @@ def register_operations(app, authenticated_user):
             actor,
             ip_id=ip_id,
             include_removed=include_removed,
-            promoter_account_id=promoter_account_id,
             availability_status=availability_status,
             unbound_only=unbound_only,
         )
 
     @app.get("/api/ops/publish-account-options")
     def publish_account_options(ip_id: str = "", actor=Depends(actor_dep)):
-        fields = ("id", "platform", "platform_name", "nickname", "ip_id")
+        fields = ("id", "platform", "platform_name", "nickname", "ip_id", "node_id")
         return [{field: account.get(field) for field in fields}
                 for account in service.list_accounts(actor, ip_id=ip_id)]
 
@@ -485,9 +245,9 @@ def register_operations(app, authenticated_user):
     @app.post("/api/ops/accounts/sync")
     def sync_accounts(data: dict | None = None, actor=Depends(actor_dep)):
         payload = data or {}
-        source = str(payload.get("source") or "promoter_import").strip() or "promoter_import"
-        if source not in ("promoter_import", "web_iframe"):
-            raise HTTPException(400, "source 仅支持 promoter_import / web_iframe")
+        source = str(payload.get("source") or "local_agent").strip() or "local_agent"
+        if source not in ("local_agent", "promoter_import", "web_iframe"):
+            raise HTTPException(400, "source 仅支持 local_agent / web_iframe")
         return service.sync_accounts(actor, node_id=payload.get("node_id"), default_source=source)
 
     @app.get("/api/ops/accounts/duplicates")
@@ -515,10 +275,6 @@ def register_operations(app, authenticated_user):
             confirm_nickname=data.confirm_nickname,
             cancel_pending=data.cancel_pending,
         )
-
-    @app.post("/api/ops/accounts/{account_id}/transfer-promoter")
-    def transfer_account_promoter(account_id: str, data: TransferAccountPromoterInput, actor=Depends(actor_dep)):
-        return service.transfer_account_promoter(actor, account_id, data.promoter_account_id)
 
     @app.post("/api/ops/accounts/{account_id}/offline")
     def offline_account(account_id: str, actor=Depends(actor_dep)):
@@ -597,8 +353,8 @@ def register_operations(app, authenticated_user):
         return service.cancel_challenge(actor, challenge_id)
 
     @app.get("/api/ops/publish-options/{platform}")
-    def publish_options(platform: str, actor=Depends(actor_dep)):
-        return service.get_publish_options(actor, platform)
+    def publish_options(platform: str, refresh: bool = False, actor=Depends(actor_dep)):
+        return service.get_publish_options(actor, platform, refresh=refresh)
 
     @app.post("/api/ops/schedules/{schedule_id}/dispatch")
     def dispatch_schedule(schedule_id: str, data: DispatchScheduleInput, actor=Depends(actor_dep)):
@@ -610,6 +366,8 @@ def register_operations(app, authenticated_user):
             content_type=data.content_type,
             schedule_owner=data.schedule_owner,
             platform_options=data.platform_options,
+            tags=data.tags,
+            comment=data.comment,
         )
 
     @app.get("/api/ops/publish-tasks")
@@ -621,8 +379,8 @@ def register_operations(app, authenticated_user):
         return service.reconcile_active_attempts(actor, ip_id=ip_id)
 
     @app.post("/api/ops/publish-tasks/{attempt_id}/reconcile")
-    def reconcile_attempt(attempt_id: str, actor=Depends(actor_dep)):
-        return service.reconcile_attempt(actor, attempt_id)
+    def reconcile_attempt(attempt_id: str, deep: bool = False, actor=Depends(actor_dep)):
+        return service.reconcile_attempt(actor, attempt_id, deep=deep)
 
     @app.post("/api/ops/publish-tasks/{attempt_id}/cancel")
     def cancel_attempt(attempt_id: str, actor=Depends(actor_dep)):
@@ -798,7 +556,6 @@ def register_operations(app, authenticated_user):
         start_date: str,
         end_date: str,
         ip_id: str = "",
-        promoter_account_id: str = "",
         account_id: str = "",
         status: str = "",
         actor=Depends(actor_dep),
@@ -808,7 +565,6 @@ def register_operations(app, authenticated_user):
             start_date=start_date,
             end_date=end_date,
             ip_id=ip_id,
-            promoter_account_id=promoter_account_id,
             account_id=account_id,
             status=status,
         )

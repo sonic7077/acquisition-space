@@ -38,8 +38,8 @@ _FEATURE_BY_RESOURCE = {
     'dashboard': 'dashboard', 'jobs': 'dashboard',
 }
 _FEATURE_BY_OPS_RESOURCE = {
-    'nodes': 'ops-accounts', 'agent': 'ops-accounts', 'executor': 'ops-accounts',
-    'promoter-accounts': 'ops-accounts', 'accounts': 'ops-accounts', 'login-links': 'ops-accounts',
+    'nodes': 'ops-accounts', 'agent': 'ops-accounts', 'my-agent': 'assets',
+    'accounts': 'ops-accounts', 'login-links': 'ops-accounts',
     'auth-challenges': 'ops-challenges', 'schedule-accounts': 'ops-tasks', 'calendar': 'ops-calendar',
     'publish-options': 'ops-tasks', 'schedules': 'ops-tasks', 'publish-tasks': 'ops-tasks',
     'drafts': 'ops-tasks', 'posts': 'ops-posts', 'stats': 'ops-posts',
@@ -54,6 +54,8 @@ _SHARED_ROUTES = {
     '/api/schedules/options': ('ops-tasks', 'ops-calendar'),
     '/api/schedules/content-options': ('ops-calendar', 'ops-tasks'),
     '/api/ops/schedule-accounts': ('ops-calendar', 'ops-tasks'),
+    '/api/ops/my-agent/local-ticket': ('assets', 'ops-accounts', 'ops-tasks', 'ops-calendar'),
+    '/api/ops/publish-options/{platform}': ('ops-tasks', 'ops-calendar'),
     '/api/ops/calendar': ('ops-calendar', 'ops-tasks'),
     '/api/ops/calendar/filters': ('ops-calendar', 'ops-tasks'),
     '/api/ops/calendar/targets/{target_id}/reschedule': ('ops-calendar', 'ops-tasks'),

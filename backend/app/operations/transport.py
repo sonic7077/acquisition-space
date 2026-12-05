@@ -1,24 +1,21 @@
-"""Unified MCP command contract and dual-mode transport router."""
+"""Unified MCP command contract and single-mode local companion agent transport router."""
 from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
-import json
-import os
-from pathlib import Path
+import hmac
+import math
 import re
-import shutil
 import threading
 import time
 from typing import Any, Literal, Protocol
 import urllib.parse
 
-import httpx
 from sqlalchemy import select
 
-from ..db import AgentCommand, ExecutorNode, Record, now, uid
+from ..db import AgentCommand, ExecutorNode, now, uid
 
 ALLOWED_TOOLS = {
     # Read-only tools
@@ -26,6 +23,8 @@ ALLOWED_TOOLS = {
     "vcat_get_overview",
     "vcat_get_account_stats",
     "vcat_get_publish_options",
+    "vcat_search_positions",
+    "vcat_search_dramas",
     "vcat_list_publish_tasks",
     "vcat_get_publish_task_stat",
     "vcat_list_drafts",
@@ -77,16 +76,9 @@ ALLOWED_TOOLS = {
     "vcat_run_monitor_task",
     "vcat_hide_punish_post",
     "vcat_create_update_visible_single_task",
-    # Internal Agent media control tools (handled locally by vcat_agent, never forwarded to MCP)
-    "internal_push_replica",
-    "internal_pull_replica",
-    "internal_probe_peers",
-    "internal_update_storage_config",
-    "internal_update_network_config",
-    "internal_self_upgrade",
 }
 
-SENSITIVE_KEY_RE = re.compile(r"(token|cookie|secret|password|auth|sharecode|encrypted_url|ticket|upload_key)", re.I)
+SENSITIVE_KEY_RE = re.compile(r"(token|cookie|secret|password|auth|sharecode|encrypted_url)", re.I)
 
 
 def clean_metric_number(value: Any, *, as_float: bool = False) -> int | float | None:
@@ -130,20 +122,30 @@ def sanitize_summary(obj: Any, key_hint: str = "") -> Any:
     return obj
 
 
-@dataclass(frozen=True)
-class PeerMediaSource:
-    node_id: str
-    direction: Literal["pull", "push"]
-    url: str
-    ticket: str
+def compute_media_lease_seconds(media_refs: list[Any] | None = None, *, extra_bytes: int = 0) -> int:
+    """Compute initial lease duration in seconds: 5 min base, +2 min per 100 MB, capped at 25 min."""
+    total_bytes = max(0, int(extra_bytes or 0))
+    for item in media_refs or []:
+        if isinstance(item, MediaRef):
+            total_bytes += max(0, int(item.bytes or 0))
+        elif isinstance(item, dict):
+            try:
+                total_bytes += max(0, int(item.get("bytes") or 0))
+            except (TypeError, ValueError):
+                pass
+    if total_bytes <= 0:
+        return 300
+    extra_chunks = math.ceil(total_bytes / (100 * 1024 * 1024))
+    return min(1500, 300 + extra_chunks * 120)
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "node_id": self.node_id,
-            "direction": self.direction,
-            "url": self.url,
-            "ticket": self.ticket,
-        }
+
+def sign_local_ticket(secret_hash: str, *, user_id: str, node_id: str, ttl_sec: int = 120) -> tuple[str, str]:
+    """Sign a short-lived HMAC ticket verifiable locally by the paired agent using sha256(node_secret)."""
+    exp_ts = int(time.time()) + max(30, min(int(ttl_sec), 600))
+    payload = f"{user_id}.{node_id}.{exp_ts}"
+    sig = hmac.new(secret_hash.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    expires_at = datetime.fromtimestamp(exp_ts, tz=timezone.utc).isoformat()
+    return f"{user_id}.{node_id}.{exp_ts}.{sig}", expires_at
 
 
 @dataclass(frozen=True)
@@ -151,31 +153,15 @@ class MediaRef:
     asset_id: str
     sha256: str
     filename: str
-    local_server_path: str | None = None
-    storage_mode: Literal["server", "agent"] = "server"
-    resolution_mode: Literal["local_direct", "peer_pull", "server_pull"] = "server_pull"
-    storage_pool_id: str | None = None
-    relative_path: str | None = None
-    local_path: str | None = None
-    peer_sources: list[PeerMediaSource] = field(default_factory=list)
+    bytes: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        data: dict[str, Any] = {
+        return {
             "asset_id": self.asset_id,
             "sha256": self.sha256,
             "filename": self.filename,
-            "storage_mode": self.storage_mode,
-            "resolution_mode": self.resolution_mode,
+            "bytes": int(self.bytes or 0),
         }
-        if self.storage_pool_id:
-            data["storage_pool_id"] = self.storage_pool_id
-        if self.relative_path:
-            data["relative_path"] = self.relative_path
-        if self.local_path:
-            data["local_path"] = self.local_path
-        if self.peer_sources:
-            data["peer_sources"] = [s.to_dict() for s in self.peer_sources]
-        return data
 
 
 @dataclass(frozen=True)
@@ -194,278 +180,15 @@ class VcatActionCommand:
 class VcatActionResult:
     action_id: str
     ok: bool
-    status: Literal["SUCCEEDED", "FAILED", "UNKNOWN", "NODE_OFFLINE", "TIMEOUT", "QUEUED"]
+    status: Literal["SUCCEEDED", "FAILED", "UNKNOWN", "NODE_OFFLINE", "TIMEOUT", "QUEUED", "IN_PROGRESS"]
     payload: Any = None
     error_message: str | None = None
+    error_class: str | None = None
     executed_at: str = field(default_factory=now)
 
 
 class McpExecutionTransport(Protocol):
     def execute(self, cmd: VcatActionCommand) -> VcatActionResult: ...
-
-
-def _parse_sse_or_json(content_type: str, text: str) -> dict[str, Any]:
-    if not text.strip():
-        return {}
-    if "text/event-stream" in (content_type or ""):
-        objs = []
-        for line in text.splitlines():
-            if line.startswith("data:"):
-                raw = line[5:].strip()
-                if raw:
-                    objs.append(json.loads(raw))
-        return objs[-1] if objs else {}
-    return json.loads(text)
-
-
-def extract_tool_payload(result: dict[str, Any]) -> Any:
-    if result.get("structuredContent") is not None:
-        return result["structuredContent"]
-    items = result.get("content") or []
-    parsed: list[Any] = []
-    for item in items:
-        if isinstance(item, dict) and item.get("type") == "text":
-            raw = item.get("text", "")
-            try:
-                parsed.append(json.loads(raw))
-            except Exception:
-                parsed.append(raw)
-        else:
-            parsed.append(item)
-    if len(parsed) == 1:
-        return parsed[0]
-    return parsed
-
-
-class StreamableHttpMcpClient:
-    """Thread-safe Streamable HTTP MCP client supporting SSE + Mcp-Session-Id."""
-
-    _rate_lock = threading.Lock()
-    _last_call_ts = 0.0
-
-    def __init__(self, mcp_url: str, token: str, min_interval_sec: float = 0.0) -> None:
-        self.mcp_url = mcp_url
-        self.token = token
-        self.min_interval_sec = min_interval_sec
-        self.session_id: str | None = None
-        self.req_id = 0
-
-    def _post(self, client: httpx.Client, payload: dict[str, Any], notification: bool = False) -> dict[str, Any]:
-        headers = {
-            "Authorization": f"Bearer {self.token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-        }
-        if self.session_id and payload.get("method") != "initialize":
-            headers["Mcp-Session-Id"] = self.session_id
-        resp = client.post(self.mcp_url, headers=headers, json=payload)
-        sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
-        if sid:
-            self.session_id = sid
-        resp.raise_for_status()
-        if notification:
-            return {}
-        return _parse_sse_or_json(resp.headers.get("Content-Type", ""), resp.text)
-
-    def initialize(self, client: httpx.Client) -> dict[str, Any]:
-        self.session_id = None
-        self.req_id += 1
-        res = self._post(
-            client,
-            {
-                "jsonrpc": "2.0",
-                "id": self.req_id,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": {"name": "acquisition-space", "version": "0.1.0"},
-                },
-            },
-        )
-        self._post(client, {"jsonrpc": "2.0", "method": "notifications/initialized"}, notification=True)
-        return res.get("result") or {}
-
-    def list_tools(self, timeout_sec: int = 15) -> list[dict[str, Any]]:
-        with httpx.Client(timeout=timeout_sec, follow_redirects=False, trust_env=False) as client:
-            self.initialize(client)
-            tools: list[dict[str, Any]] = []
-            cursor: str | None = None
-            while True:
-                self.req_id += 1
-                params = {"cursor": cursor} if cursor else {}
-                res = self._post(
-                    client,
-                    {"jsonrpc": "2.0", "id": self.req_id, "method": "tools/list", "params": params},
-                )
-                result = res.get("result") or {}
-                tools.extend(result.get("tools") or [])
-                cursor = result.get("nextCursor")
-                if not cursor:
-                    break
-            return tools
-
-    def call_tool(
-        self,
-        tool_name: str,
-        arguments: dict[str, Any],
-        timeout_sec: int = 60,
-        respect_rate_limit: bool = True,
-    ) -> tuple[bool, Any, str | None]:
-        if tool_name not in ALLOWED_TOOLS:
-            raise ValueError(f"Tool not in whitelist: {tool_name}")
-        if respect_rate_limit and self.min_interval_sec > 0:
-            with self._rate_lock:
-                elapsed = time.monotonic() - StreamableHttpMcpClient._last_call_ts
-                if StreamableHttpMcpClient._last_call_ts > 0 and elapsed < self.min_interval_sec:
-                    time.sleep(self.min_interval_sec - elapsed)
-                StreamableHttpMcpClient._last_call_ts = time.monotonic()
-
-        with httpx.Client(timeout=timeout_sec, follow_redirects=False, trust_env=False) as client:
-            self.initialize(client)
-            self.req_id += 1
-            res = self._post(
-                client,
-                {
-                    "jsonrpc": "2.0",
-                    "id": self.req_id,
-                    "method": "tools/call",
-                    "params": {"name": tool_name, "arguments": arguments},
-                },
-            )
-        if "error" in res:
-            err = res["error"]
-            msg = err.get("message") if isinstance(err, dict) else str(err)
-            return False, err, str(msg)
-        result = res.get("result") or {}
-        payload = extract_tool_payload(result)
-        is_err = bool(result.get("isError"))
-        err_msg = str(payload) if is_err else None
-        return (not is_err), payload, err_msg
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fp:
-        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def materialize_local_media(staging_dir: Path, media_refs: list[MediaRef]) -> dict[str, str]:
-    """Verify SHA-256 and expose assets with original extensions for Xiaovmao local path validation."""
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    mapping: dict[str, str] = {}
-    for ref in media_refs:
-        if ref.resolution_mode == "local_direct" and ref.local_path:
-            lp = Path(ref.local_path)
-            if lp.is_file() and _sha256_file(lp) == ref.sha256:
-                mapping[f"$ASSET:{ref.asset_id}"] = str(lp.resolve())
-                continue
-        if ref.storage_mode == "agent" and ref.peer_sources:
-            ext = Path(ref.filename or "").suffix.lower() or ".bin"
-            dst = (staging_dir / f"{ref.asset_id}_{ref.sha256[:12]}{ext}").resolve()
-            if dst.is_file() and _sha256_file(dst) == ref.sha256:
-                mapping[f"$ASSET:{ref.asset_id}"] = str(dst)
-                continue
-            pulled = False
-            for src_ep in ref.peer_sources:
-                if src_ep.direction != "pull":
-                    continue
-                tmp = dst.with_suffix(dst.suffix + ".part")
-                try:
-                    with httpx.Client(timeout=120.0, follow_redirects=False, trust_env=False, verify=False) as client:
-                        with client.stream("GET", src_ep.url, params={"ticket": src_ep.ticket}) as resp:
-                            resp.raise_for_status()
-                            h = hashlib.sha256()
-                            with tmp.open("wb") as out:
-                                for chunk in resp.iter_bytes(1024 * 1024):
-                                    h.update(chunk)
-                                    out.write(chunk)
-                    if h.hexdigest() != ref.sha256:
-                        tmp.unlink(missing_ok=True)
-                        continue
-                    os.replace(tmp, dst)
-                    mapping[f"$ASSET:{ref.asset_id}"] = str(dst)
-                    pulled = True
-                    break
-                except Exception:
-                    tmp.unlink(missing_ok=True)
-            if pulled:
-                continue
-            raise FileNotFoundError(f"无法从在线副本节点拉取媒体资产: {ref.asset_id}")
-        if not ref.local_server_path:
-            raise FileNotFoundError(f"Missing local asset path for {ref.asset_id}")
-        src = Path(ref.local_server_path)
-        if not src.is_file():
-            raise FileNotFoundError(f"Asset file missing: {ref.asset_id}")
-        digest = _sha256_file(src)
-        if digest != ref.sha256:
-            raise ValueError(f"SHA-256 mismatch for asset {ref.asset_id}")
-        ext = Path(ref.filename or "").suffix.lower() or ".bin"
-        dst = (staging_dir / f"{ref.asset_id}_{ref.sha256[:12]}{ext}").resolve()
-        if not dst.exists():
-            try:
-                os.link(src, dst)
-            except OSError:
-                shutil.copy2(src, dst)
-        mapping[f"$ASSET:{ref.asset_id}"] = str(dst)
-    return mapping
-
-
-def replace_asset_placeholders(value: Any, path_map: dict[str, str]) -> Any:
-    if isinstance(value, dict):
-        return {k: replace_asset_placeholders(v, path_map) for k, v in value.items()}
-    if isinstance(value, list):
-        return [replace_asset_placeholders(v, path_map) for v in value]
-    if isinstance(value, str) and value in path_map:
-        return path_map[value]
-    return value
-
-
-class DirectHttpMcpTransport:
-    """Mode 1A: Backend and Xiaovmao run on the same host (direct 127.0.0.1 MCP)."""
-
-    def __init__(self, mcp_url: str, token: str, staging_dir: Path, min_interval_sec: float = 0.0) -> None:
-        self.mcp_url = mcp_url
-        self.token = token
-        self.staging_dir = staging_dir
-        self.min_interval_sec = min_interval_sec
-
-    def execute(self, cmd: VcatActionCommand) -> VcatActionResult:
-        if cmd.tool_name not in ALLOWED_TOOLS:
-            return VcatActionResult(cmd.action_id, False, "FAILED", error_message=f"不允许调用未授权工具: {cmd.tool_name}")
-        try:
-            path_map = materialize_local_media(self.staging_dir, cmd.media_refs)
-            args = replace_asset_placeholders(cmd.arguments, path_map)
-        except Exception as exc:
-            return VcatActionResult(cmd.action_id, False, "FAILED", error_message=f"媒体预处理失败: {exc}")
-
-        client = StreamableHttpMcpClient(self.mcp_url, self.token, min_interval_sec=self.min_interval_sec)
-        try:
-            ok, payload, err_msg = client.call_tool(
-                cmd.tool_name,
-                args,
-                timeout_sec=cmd.timeout_sec,
-                respect_rate_limit=cmd.requires_rate_limit,
-            )
-            return VcatActionResult(
-                action_id=cmd.action_id,
-                ok=ok,
-                status="SUCCEEDED" if ok else "FAILED",
-                payload=payload,
-                error_message=err_msg,
-            )
-        except httpx.TimeoutException as exc:
-            return VcatActionResult(cmd.action_id, False, "TIMEOUT", error_message=f"渠道推广器服务调用超时: {exc}")
-        except httpx.ConnectError as exc:
-            return VcatActionResult(cmd.action_id, False, "NODE_OFFLINE", error_message=f"无法连接渠道推广器本地服务: {exc}")
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code in (401, 403):
-                return VcatActionResult(cmd.action_id, False, "NODE_OFFLINE", error_message="渠道推广器服务令牌无效或未开启服务")
-            return VcatActionResult(cmd.action_id, False, "UNKNOWN", error_message=f"渠道推广器服务返回HTTP {exc.response.status_code}")
-        except Exception as exc:
-            return VcatActionResult(cmd.action_id, False, "UNKNOWN", error_message=str(exc))
 
 
 class RelayEventBus:
@@ -559,7 +282,7 @@ class RelayEventBus:
 
 
 class AgentRelayMcpTransport:
-    """Mode 1B (server_relay) & Mode 2 (client_local): Persist command for outbound agent."""
+    """Persist outbound command for the operator's local companion agent."""
 
     def __init__(
         self,
@@ -573,17 +296,12 @@ class AgentRelayMcpTransport:
         self.wait_timeout_sec = wait_timeout_sec
         self.relay_bus = relay_bus
 
-    def _is_node_online(self, db, node: ExecutorNode | None, *, require_mcp: bool = True) -> bool:
-        if not node or node.status == "revoked":
-            return False
-        if require_mcp and node.status == "mcp_error":
-            return False
-        caps = node.capabilities_json if isinstance(node.capabilities_json, dict) else {}
-        if require_mcp and "mcp_ready" in caps and not bool(caps.get("mcp_ready")):
+    def _is_node_online(self, node: ExecutorNode | None) -> bool:
+        if not node or node.status in ("revoked", "mcp_error"):
             return False
         if self.relay_bus and self.relay_bus.is_long_polling(node.id):
             return True
-        if node.status not in ("online", "mcp_error") or not node.last_heartbeat_at:
+        if node.status != "online" or not node.last_heartbeat_at:
             return False
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
         return node.last_heartbeat_at >= cutoff
@@ -592,22 +310,16 @@ class AgentRelayMcpTransport:
         if cmd.tool_name not in ALLOWED_TOOLS:
             return VcatActionResult(cmd.action_id, False, "FAILED", error_message=f"不允许调用未授权工具: {cmd.tool_name}")
 
-        require_mcp = not cmd.tool_name.startswith("internal_")
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             node = db.get(ExecutorNode, self.node_id)
-            if not self._is_node_online(db, node, require_mcp=require_mcp):
+            if not self._is_node_online(node):
                 db.commit()
-                err_msg = (
-                    "执行节点不在线或 MCP 服务未开启，请先确认 Agent 与 MCP 均在线"
-                    if require_mcp
-                    else "Agent 节点当前离线，请确认 Agent 进程正在运行"
-                )
                 return VcatActionResult(
                     action_id=cmd.action_id,
                     ok=False,
                     status="NODE_OFFLINE",
-                    error_message=err_msg,
+                    error_message="本机执行端不在线或发布端未就绪，请先确认本机 Agent 正在运行",
                 )
             existing = db.scalar(select(AgentCommand).where(AgentCommand.action_id == cmd.action_id))
             if not existing:
@@ -643,6 +355,7 @@ class AgentRelayMcpTransport:
                             status=status_map.get(row.status, "UNKNOWN"),
                             payload=res.get("payload"),
                             error_message=res.get("error_message"),
+                            error_class=res.get("error_class"),
                             executed_at=row.finished_at or now(),
                         )
                 remaining = deadline - time.monotonic()
@@ -656,27 +369,48 @@ class AgentRelayMcpTransport:
             if self.relay_bus:
                 self.relay_bus.clear_result_waiter(cmd.action_id)
 
+        # Check whether the agent has actively leased the command with a live lease (e.g. downloading large video)
+        with self.Session() as db:
+            row = db.scalar(select(AgentCommand).where(AgentCommand.action_id == cmd.action_id))
+            if row and row.status in ("succeeded", "failed", "unknown"):
+                res = row.result_json or {}
+                status_map = {"succeeded": "SUCCEEDED", "failed": "FAILED", "unknown": "UNKNOWN"}
+                return VcatActionResult(
+                    action_id=cmd.action_id,
+                    ok=bool(res.get("ok", row.status == "succeeded")),
+                    status=status_map.get(row.status, "UNKNOWN"),
+                    payload=res.get("payload"),
+                    error_message=res.get("error_message"),
+                    error_class=res.get("error_class"),
+                    executed_at=row.finished_at or now(),
+                )
+            if row and row.status == "leased" and row.lease_until and row.lease_until > now():
+                progress = row.progress_json if isinstance(row.progress_json, dict) else {}
+                detail = str(progress.get("detail") or "执行端正在准备媒体并提交至本机发布端，请耐心等待...")
+                return VcatActionResult(
+                    action_id=cmd.action_id,
+                    ok=False,
+                    status="IN_PROGRESS",
+                    payload=progress,
+                    error_message=detail,
+                )
+
         return VcatActionResult(
             action_id=cmd.action_id,
             ok=False,
             status="TIMEOUT",
-            error_message="等待执行代理回执超时，请稍后刷新或核对任务状态",
+            error_message="等待本机执行端回执超时，请稍后刷新或核对任务状态",
         )
 
 
 class TransportRouter:
-    """Resolve node and concrete McpExecutionTransport uniformly across both modes."""
+    """Resolve the operator's 1:1 local companion agent node and relay transport."""
 
     def __init__(self, app) -> None:
         self.app = app
 
-    def _is_node_ready(self, node: ExecutorNode | None) -> bool:
-        if not node or node.status == "revoked" or node.status == "mcp_error":
-            return False
-        if node.transport_mode == "direct_http":
-            return bool(node.token_encrypted) and node.status == "online"
-        caps = node.capabilities_json if isinstance(node.capabilities_json, dict) else {}
-        if "mcp_ready" in caps and not bool(caps.get("mcp_ready")):
+    def is_node_ready(self, node: ExecutorNode | None) -> bool:
+        if not node or node.status in ("revoked", "mcp_error"):
             return False
         bus: RelayEventBus | None = getattr(self.app.state, "relay_bus", None)
         if bus and bus.is_long_polling(node.id):
@@ -686,162 +420,52 @@ class TransportRouter:
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
         return node.last_heartbeat_at >= cutoff
 
-    def ensure_direct_node(self, db) -> ExecutorNode:
-        settings_row = db.get(Record, "system-settings")
-        settings = settings_row.payload if settings_row else {}
-        ex = settings.get("executor", {})
-        mcp_url = (ex.get("base_url") or "http://127.0.0.1:3199/mcp").strip()
-        tok_enc = ex.get("token_encrypted")
-        node = db.get(ExecutorNode, "server-direct-default")
-        if not node:
-            node = ExecutorNode(
-                id="server-direct-default",
-                name="本地直连兜底渠道推广器",
-                node_scope="server_direct",
-                owner_user_id=None,
-                transport_mode="direct_http",
-                mcp_url=mcp_url,
-                token_encrypted=tok_enc,
-                status="online" if tok_enc else "offline",
-                is_activated=True,
-            )
-            db.add(node)
-            db.flush()
-        else:
-            node.mcp_url = mcp_url
-            if tok_enc:
-                node.token_encrypted = tok_enc
-                if node.status == "offline":
-                    node.status = "online"
-            else:
-                node.token_encrypted = None
-                node.status = "offline"
-        return node
+    def _is_node_ready(self, node: ExecutorNode | None) -> bool:
+        return self.is_node_ready(node)
 
     def resolve_node(self, db, *, node_id: str | None = None, actor=None) -> ExecutorNode:
-        settings_row = db.get(Record, "system-settings")
-        settings = settings_row.payload if settings_row else {}
-        ex = settings.get("executor", {})
-        default_mode = ex.get("mode", "manual")
-        default_node_id = (ex.get("default_node_id") or "").strip()
-
         if node_id:
-            if node_id == "server-direct-default":
-                self.ensure_direct_node(db)
             node = db.get(ExecutorNode, node_id)
-            if not node:
-                raise ValueError("执行节点不存在")
+            if not node or node.transport_mode != "agent_relay":
+                raise ValueError("本机执行节点不存在，请先配对本机 Agent")
             if node.status == "revoked":
-                raise ValueError("执行节点已吊销，请重新配对")
-            if node.node_scope == "client_local" and actor is not None:
-                if actor.role != "admin" and node.owner_user_id != actor.id:
-                    raise PermissionError("只能操作绑定到本人账号的本机渠道推广器节点")
+                raise ValueError("执行节点已吊销，请重新配对本机 Agent")
+            if actor is not None and actor.role != "admin" and node.owner_user_id != actor.id:
+                raise PermissionError("只能操作绑定到本人账号的本机执行节点")
             return node
 
-        if default_mode == "server_direct":
-            node = self.ensure_direct_node(db)
-            if not node.token_encrypted:
-                raise ValueError("服务器直连模式未配置渠道推广器访问令牌")
-            return node
-
-        if default_mode == "client_local":
-            if not actor:
-                raise ValueError("前端本机模式需要明确操作者")
-            node = db.scalar(
+        if actor is not None:
+            own = db.scalar(
                 select(ExecutorNode)
                 .where(
-                    ExecutorNode.node_scope == "client_local",
+                    ExecutorNode.transport_mode == "agent_relay",
                     ExecutorNode.owner_user_id == actor.id,
                     ExecutorNode.status != "revoked",
                 )
-                .order_by(ExecutorNode.last_heartbeat_at.desc())
+                .order_by(ExecutorNode.last_heartbeat_at.desc(), ExecutorNode.created_at.desc())
             )
-            if not node:
-                raise ValueError("当前账号尚未配对本机渠道推广器代理")
-            return node
-
-        if default_mode in ("server_relay", "hybrid"):
-            if default_node_id:
-                if default_node_id == "server-direct-default":
-                    self.ensure_direct_node(db)
-                dn = db.get(ExecutorNode, default_node_id)
-                if dn and dn.status != "revoked":
-                    can_use = (
-                        dn.node_scope in ("server_relay", "server_direct")
-                        or (actor and actor.role == "admin")
-                        or (dn.node_scope == "client_local" and actor and dn.owner_user_id == actor.id)
-                    )
-                    usable = dn.transport_mode != "direct_http" or bool(dn.token_encrypted)
-                    if can_use and usable and (default_mode == "server_relay" or self._is_node_ready(dn)):
-                        return dn
-
-            relay_nodes = list(
-                db.scalars(
-                    select(ExecutorNode)
-                    .where(
-                        ExecutorNode.node_scope == "server_relay",
-                        ExecutorNode.status != "revoked",
-                    )
-                    .order_by(ExecutorNode.last_heartbeat_at.desc())
-                )
-            )
-            if default_mode == "server_relay":
-                if relay_nodes:
-                    return relay_nodes[0]
-                direct_node = self.ensure_direct_node(db)
-                if direct_node.token_encrypted:
-                    return direct_node
-            else:
-                for rn in relay_nodes:
-                    if self._is_node_ready(rn):
-                        return rn
-                if actor:
-                    client_nodes = list(
-                        db.scalars(
-                            select(ExecutorNode)
-                            .where(
-                                ExecutorNode.node_scope == "client_local",
-                                ExecutorNode.owner_user_id == actor.id,
-                                ExecutorNode.status != "revoked",
-                            )
-                            .order_by(ExecutorNode.last_heartbeat_at.desc())
-                        )
-                    )
-                    for cn in client_nodes:
-                        if self._is_node_ready(cn):
-                            return cn
-                direct_node = self.ensure_direct_node(db)
-                if self._is_node_ready(direct_node):
-                    return direct_node
-                if relay_nodes:
-                    return relay_nodes[0]
-                if actor:
-                    cn = db.scalar(
+            if own:
+                return own
+            if actor.role == "admin":
+                candidates = list(
+                    db.scalars(
                         select(ExecutorNode)
                         .where(
-                            ExecutorNode.node_scope == "client_local",
-                            ExecutorNode.owner_user_id == actor.id,
+                            ExecutorNode.transport_mode == "agent_relay",
                             ExecutorNode.status != "revoked",
                         )
-                        .order_by(ExecutorNode.last_heartbeat_at.desc())
+                        .order_by(ExecutorNode.last_heartbeat_at.desc(), ExecutorNode.created_at.desc())
                     )
-                    if cn:
-                        return cn
+                )
+                for cand in candidates:
+                    if self.is_node_ready(cand):
+                        return cand
+                if candidates:
+                    return candidates[0]
 
-        raise ValueError("当前未启用可执行的渠道推广器节点，请先在系统设置中配置执行器模式")
+        raise ValueError("尚未配对本机执行端（Agent），请先在「运营 → 账号与授权」安装并配对本机 Agent")
 
     def transport_for(self, db, node: ExecutorNode, *, sync_wait_sec: float = 20.0) -> McpExecutionTransport:
-        if node.transport_mode == "direct_http":
-            token = self.app.state.secrets.decrypt(node.token_encrypted or "")
-            if not token:
-                raise ValueError("执行节点缺少 MCP 访问令牌")
-            interval = float(os.environ.get("VCAT_MCP_MIN_INTERVAL", "0"))
-            return DirectHttpMcpTransport(
-                mcp_url=node.mcp_url or "http://127.0.0.1:3199/mcp",
-                token=token,
-                staging_dir=self.app.state.data_dir / "vcat_staging",
-                min_interval_sec=interval,
-            )
         return AgentRelayMcpTransport(
             self.app.state.Session,
             node.id,
