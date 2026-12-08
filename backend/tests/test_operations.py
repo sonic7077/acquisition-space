@@ -2011,7 +2011,7 @@ def test_agent_version_reporting_remote_self_upgrade_and_offline_script(tmp_path
     from backend.app.operations.agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
     from executor.vcat_agent import AGENT_VERSION
 
-    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.0.0"
+    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.1.0"
     expected_bytes, expected_sha = read_current_agent_script()
 
     mcp_srv, mcp_url, _ = start_mock_mcp_server()
@@ -2225,3 +2225,277 @@ def test_remote_deploy_public_url_and_adaptive_secure_cookie(tmp_path, monkeypat
     assert plan.json()["package_url"] == "https://public.example.com/api/ops/agent/package?os=linux_x64"
     assert "https://public.example.com" in plan.json()["script_content"]
     assert "https://public.example.com" in plan.json()["one_line_command"]
+
+
+def test_probe_honest_failure_dual_status_and_result_heartbeat_refresh(tmp_path):
+    """Verify probe_node never false-positives on offline/mcp_error nodes and reports dual status accurately."""
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    try:
+        app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
+        with start_paired_agent(app, admin, mcp_url, tmp_path / "ag_probe") as (runner, node_id):
+            # 1. Online node probe succeeds and reports both agent_online and mcp_online
+            ok_probe = admin.post(f"/api/ops/nodes/{node_id}/probe").json()
+            assert ok_probe["ok"] is True
+            assert ok_probe["status"] == "SUCCEEDED"
+            assert ok_probe["node"]["agent_online"] is True
+            assert ok_probe["node"]["mcp_online"] is True
+
+            # 2. Agent online but missing MCP token -> mcp_error (agent_online=True, mcp_online=False)
+            runner.mcp_token = ""
+            runner.heartbeat_once()
+            nd_mcp = next(n for n in admin.get("/api/ops/nodes").json()["nodes"] if n["id"] == node_id)
+            assert nd_mcp["status"] == "mcp_error"
+            assert nd_mcp["agent_online"] is True
+            assert nd_mcp["mcp_online"] is False
+            assert "VCAT_MCP_TOKEN" in (nd_mcp["mcp_error"] or "")
+
+            bad_probe = admin.post(f"/api/ops/nodes/{node_id}/probe").json()
+            assert bad_probe["ok"] is False
+            assert bad_probe["status"] == "NODE_OFFLINE"
+            assert "VCAT_MCP_TOKEN" in (bad_probe["error"] or "")
+
+            # 3. Node truly offline -> probe returns ok=False (never false success)
+            with app.state.Session() as db:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                row = db.get(ExecutorNode, node_id)
+                row.status = "offline"
+                row.last_heartbeat_at = "2020-01-01T00:00:00+00:00"
+                db.commit()
+            # Wait a beat so the background poller is not active or mark offline directly on a detached node
+            off_pair = admin.post("/api/ops/nodes/pair-code", json={"label": "离线测试机"}).json()
+            off_reg = TestClient(app).post(
+                "/internal/agents/register",
+                json={"pair_code": off_pair["pair_code"], "node_name": "离线测试机", "agent_version": "3.1.0"},
+            ).json()
+            off_id = off_reg["node_id"]
+            with app.state.Session() as db:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                row = db.get(ExecutorNode, off_id)
+                row.status = "offline"
+                row.last_heartbeat_at = "2020-01-01T00:00:00+00:00"
+                db.commit()
+            off_probe = admin.post(f"/api/ops/nodes/{off_id}/probe").json()
+            assert off_probe["ok"] is False
+            assert off_probe["status"] == "NODE_OFFLINE"
+            assert off_probe["node"]["status"] == "offline"
+            assert off_probe["node"]["agent_online"] is False
+            assert off_probe["node"]["mcp_online"] is False
+    finally:
+        mcp_srv.shutdown()
+
+
+def test_agent_unpaired_web_pair_local_diagnose_and_repair(tmp_path):
+    """Verify fixed GUI agent starts unpaired, accepts browser pairing over 18899, diagnoses, and repairs token."""
+    import socket
+    import httpx
+    from executor.vcat_agent import VcatAgentRunner, start_local_helper_server
+
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    # Pick an ephemeral free loopback port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+
+    try:
+        app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
+        srv_client = TestClient(app)
+        state_dir = tmp_path / "unpaired_agent"
+        runner = VcatAgentRunner(
+            server_url="",
+            mcp_url=mcp_url,
+            mcp_token="",
+            state_dir=state_dir,
+            local_port=free_port,
+            poll_wait=0.0,
+            server_http_client=srv_client,
+        )
+        runner.uninstall_dry_run = True
+        helper = start_local_helper_server(runner, "", port=free_port)
+        assert helper is not None
+        try:
+            base = f"http://127.0.0.1:{free_port}"
+            with httpx.Client(timeout=10.0, trust_env=False) as hc:
+                # 1. Unpaired /health reports agent_online=True, paired=False, mcp_token_configured=False
+                h0 = hc.get(f"{base}/health", headers={"Origin": "https://ops.example.com"})
+                assert h0.status_code == 200
+                assert h0.headers.get("Access-Control-Allow-Origin") == "https://ops.example.com"
+                assert h0.headers.get("Access-Control-Allow-Private-Network") == "true"
+                d0 = h0.json()
+                assert d0["agent_online"] is True
+                assert d0["paired"] is False
+                assert d0["mcp_token_configured"] is False
+
+                # 2. Cross-origin spoofed server_url is rejected (403)
+                pair = admin.post("/api/ops/nodes/pair-code", json={"label": "图形版电脑"}).json()
+                spoof = hc.post(
+                    f"{base}/local/pair",
+                    headers={"Origin": "https://evil.example.com"},
+                    json={"server_url": "https://ops.example.com", "pair_code": pair["pair_code"], "node_name": "恶意"},
+                )
+                assert spoof.status_code == 403
+
+                # 3. Legitimate browser pairing succeeds without manual CLI & sends first heartbeat
+                ok_pair = hc.post(
+                    f"{base}/local/pair",
+                    headers={"Origin": "https://ops.example.com"},
+                    json={"server_url": "https://ops.example.com", "pair_code": pair["pair_code"], "node_name": "图形版电脑"},
+                )
+                assert ok_pair.status_code == 200, ok_pair.text
+                pd = ok_pair.json()
+                assert pd["ok"] is True
+                assert pd["heartbeat_ok"] is True
+                assert runner.is_paired is True
+                assert runner.last_mcp_ready is False
+
+                # 4. Already paired node rejects unauthenticated hijacking from another origin (403/409)
+                hijack = hc.post(
+                    f"{base}/local/pair",
+                    headers={"Origin": "https://attacker.example.com"},
+                    json={"server_url": "https://attacker.example.com", "pair_code": "fake", "node_name": "劫持"},
+                )
+                assert hijack.status_code == 409
+                assert hijack.json()["code"] == "NEED_LOCAL_CONFIRM"
+
+                # 5. Diagnose + one-click repair: hot-write VCAT_MCP_TOKEN without restarting agent
+                ticket = admin.post("/api/ops/my-agent/local-ticket").json()["ticket"]
+                diag = hc.post(
+                    f"{base}/local/diagnose",
+                    headers={"Origin": "https://ops.example.com", "X-Local-Ticket": ticket},
+                    json={},
+                )
+                assert diag.status_code == 200
+                assert any(i["code"] == "mcp_token_missing" for i in diag.json()["issues"])
+
+                rep = hc.post(
+                    f"{base}/local/repair",
+                    headers={"Origin": "https://ops.example.com", "X-Local-Ticket": ticket},
+                    json={"action": "update_mcp_token", "mcp_token": "mock-mcp-token-secret"},
+                )
+                assert rep.status_code == 200, rep.text
+                rd = rep.json()
+                assert rd["ok"] is True
+                assert rd["diagnose"]["mcp_ready"] is True
+                assert "VCAT_MCP_TOKEN=mock-mcp-token-secret" in (state_dir / "vcat_agent.env").read_text(encoding="utf-8")
+
+                # 6. Local uninstall endpoint schedules detached cleanup (dry_run) without touching ~/.vcat
+                un = hc.post(
+                    f"{base}/local/uninstall",
+                    headers={"Origin": "https://ops.example.com", "X-Local-Ticket": ticket},
+                    json={"dry_run": True},
+                )
+                assert un.status_code == 200
+                ud = un.json()
+                assert ud["ok"] is True
+                assert ud["scheduled"] is True
+                assert "/.vcat" not in ud["script_preview"] and "~/.vcat" not in ud["script_preview"]
+        finally:
+            helper.shutdown()
+    finally:
+        mcp_srv.shutdown()
+
+
+def test_one_click_uninstall_remote_and_legacy_cli_scripts(tmp_path):
+    """Verify remote self-uninstall for v3.1+ nodes AND legacy CLI/offline uninstall scripts for all OSes."""
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    try:
+        app, admin, member, _, _, _, _, _ = _setup_workspace(tmp_path)
+        with start_paired_agent(app, admin, mcp_url, tmp_path / "ag_uninst") as (runner, node_id):
+            runner.uninstall_dry_run = True
+
+            # Permission check: member cannot uninstall admin's node
+            assert member.post(f"/api/ops/nodes/{node_id}/uninstall", json={}).status_code == 403
+
+            # 1. Online v3.1+ node executes remote_self_uninstall and revokes server binding
+            res = admin.post(f"/api/ops/nodes/{node_id}/uninstall", json={"remove_record": True})
+            assert res.status_code == 200, res.text
+            body = res.json()
+            assert body["ok"] is True
+            assert body["mode"] == "remote_self_uninstall"
+            assert body["revoked"] is True
+            assert body["deleted"] is True
+            assert all(n["id"] != node_id for n in admin.get("/api/ops/nodes").json()["nodes"])
+
+        # 2. Legacy offline CLI node returns full uninstall script cleaning BOTH GUI & CLI leftovers
+        pair = admin.post("/api/ops/nodes/pair-code", json={"label": "老命令行Mac"}).json()
+        reg = TestClient(app).post(
+            "/internal/agents/register",
+            json={"pair_code": pair["pair_code"], "node_name": "老命令行Mac", "agent_version": "2.1.0"},
+        ).json()
+        leg_id = reg["node_id"]
+        with app.state.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            row = db.get(ExecutorNode, leg_id)
+            row.status = "offline"
+            row.last_heartbeat_at = "2020-01-01T00:00:00+00:00"
+            row.capabilities_json = {"os_platform": "darwin", "agent_version": "2.1.0"}
+            db.commit()
+
+        off_un = admin.post(f"/api/ops/nodes/{leg_id}/uninstall", json={"remove_record": False})
+        assert off_un.status_code == 200, off_un.text
+        ub = off_un.json()
+        assert ub["mode"] == "uninstall_script"
+        assert ub["revoked"] is True
+        assert ub["os_key"] == "macos_arm64"
+        assert "com.acquisition.vcat-agent.plist" in ub["script_content"]
+        assert "获客空间执行端.app" in ub["script_content"]
+        assert "acquisition-vcat-agent env" in ub["script_content"]
+        assert "rm -rf" in ub["script_content"]
+        assert "~/.vcat" not in ub["one_line_command"]
+
+        # 3. Standalone uninstall-plan covers Windows / macOS / Linux cleanly
+        for os_key, must_have in [
+            ("windows_x64", ["AcquisitionVcatAgent", "unins000.exe", "acq-vcat-agent", "ACQ_VCAT_AGENT_HOME"]),
+            ("macos_x64", ["launchctl bootout", "获客空间执行端.app", "launchctl unsetenv", ".zshrc"]),
+            ("linux_x64", ["systemctl --user disable", "acquisition-vcat-agent.service", ".bashrc"]),
+        ]:
+            up = admin.post("/api/ops/agent/uninstall-plan", json={"os_key": os_key})
+            assert up.status_code == 200, up.text
+            data = up.json()
+            for token in must_have:
+                assert token in data["script_content"], f"missing {token} for {os_key}"
+            assert ".vcat/" not in data["script_content"]
+    finally:
+        mcp_srv.shutdown()
+
+
+def test_gui_installer_download_manifest_and_posix_one_line_token(tmp_path, monkeypatch):
+    """Verify fixed GUI installer metadata/download (local & redirect) and fixed POSIX one-line env handling."""
+    app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
+
+    # 1. Initially unavailable locally -> 404 with friendly guidance
+    cfg0 = admin.get("/api/ops/agent/deploy-config").json()
+    assert cfg0["installers"]["macos_arm64"]["supported"] is True
+    assert cfg0["installers"]["macos_arm64"]["available"] is False
+    assert cfg0["installers"]["windows_x64"]["available"] is False
+    assert admin.get("/api/ops/agent/installer?os=macos_arm64").status_code == 404
+
+    # 2. Place a local macOS arm64 pkg under data_dir/agent-installers -> becomes downloadable with sha256
+    inst_dir = app.state.data_dir / "agent-installers"
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    pkg_bytes = b"fake-macos-pkg-binary-content-v3.1.0"
+    (inst_dir / "AcquisitionAgent-macOS-arm64.pkg").write_bytes(pkg_bytes)
+
+    cfg1 = admin.get("/api/ops/agent/deploy-config").json()
+    m_arm = cfg1["installers"]["macos_arm64"]
+    assert m_arm["available"] is True
+    assert m_arm["source"] == "local_file"
+    assert m_arm["size_bytes"] == len(pkg_bytes)
+    assert len(m_arm["sha256"]) == 64
+
+    dl = admin.get("/api/ops/agent/installer?os=macos_arm64")
+    assert dl.status_code == 200
+    assert dl.content == pkg_bytes
+
+    # 3. External URL env var redirects (302) for Windows installer
+    monkeypatch.setenv("ACQ_AGENT_INSTALLER_URL_WINDOWS_X64", "https://cdn.example.com/AcquisitionAgent-Windows-x64-Setup.exe")
+    cfg2 = admin.get("/api/ops/agent/deploy-config").json()
+    assert cfg2["installers"]["windows_x64"]["available"] is True
+    assert cfg2["installers"]["windows_x64"]["source"] == "external_url"
+    dl_win = admin.get("/api/ops/agent/installer?os=windows_x64", follow_redirects=False)
+    assert dl_win.status_code == 302
+    assert dl_win.headers["location"] == "https://cdn.example.com/AcquisitionAgent-Windows-x64-Setup.exe"
+
+    # 4. POSIX one-line script writes vcat_agent.env & supports VCAT_MCP_TOKEN (fixes 5s crash loop)
+    plan = admin.post("/api/ops/agent/deploy-plan", json={"os_key": "macos_arm64", "label": "Mac修复验证"}).json()
+    assert "vcat_agent.env" in plan["one_line_command"]
+    assert "VCAT_MCP_TOKEN" in plan["one_line_command"]

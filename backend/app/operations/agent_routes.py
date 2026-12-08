@@ -28,6 +28,8 @@ class AgentRegisterInput(BaseModel):
     vcat_version: str = Field(default="3.1.0", max_length=40)
     agent_version: str | None = Field(default=None, max_length=40)
     supports_self_upgrade: bool | None = Field(default=None)
+    supports_self_uninstall: bool | None = Field(default=None)
+    install_kind: str | None = Field(default=None, max_length=32)
     local_port: int | None = Field(default=None, ge=1024, le=65535)
 
 
@@ -172,6 +174,10 @@ def register_agent_routes(app):
                 caps["agent_version"] = data.agent_version.strip()
             if data.supports_self_upgrade is not None:
                 caps["supports_self_upgrade"] = bool(data.supports_self_upgrade)
+            if data.supports_self_uninstall is not None:
+                caps["supports_self_uninstall"] = bool(data.supports_self_uninstall)
+            if data.install_kind:
+                caps["install_kind"] = data.install_kind.strip()[:32]
             node = ExecutorNode(
                 id=uid(),
                 name=(data.node_name or pair.label or "本机执行端").strip()[:80],
@@ -217,6 +223,9 @@ def register_agent_routes(app):
             merged_caps = dict(row.capabilities_json or {})
             if data.capabilities:
                 merged_caps.update(data.capabilities)
+            merged_caps["mcp_ready"] = bool(data.mcp_ready)
+            if data.mcp_ready:
+                merged_caps["mcp_error"] = None
             if data.local_port:
                 merged_caps["local_port"] = int(data.local_port)
             row.capabilities_json = merged_caps
@@ -232,9 +241,9 @@ def register_agent_routes(app):
                 db.commit()
                 raise HTTPException(401, "执行节点凭据无效或已吊销")
             row.last_heartbeat_at = now()
-            if row.status == "offline":
-                row.status = "online"
             caps = dict(row.capabilities_json or {})
+            if row.status == "offline":
+                row.status = "online" if caps.get("mcp_ready", True) else "mcp_error"
             caps["channel"] = "long_poll"
             row.capabilities_json = caps
             row.updated_at = now()
@@ -380,8 +389,13 @@ def register_agent_routes(app):
                 "error_class": data.error_class,
                 "error_message": sanitize_summary(data.error_message) if data.error_message else None,
             }
-            row.finished_at = now()
-            row.updated_at = now()
+            ts_done = now()
+            row.finished_at = ts_done
+            row.updated_at = ts_done
+            node_row = db.get(ExecutorNode, node.id)
+            if node_row and node_row.status != "revoked":
+                node_row.last_heartbeat_at = ts_done
+                node_row.updated_at = ts_done
             db.commit()
         relay_bus.notify_result(action_id)
 

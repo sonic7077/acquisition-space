@@ -21,6 +21,7 @@ from ..db import AgentCommand, ExecutorNode, now, uid
 
 ALLOWED_TOOLS = {
     "internal_self_upgrade",
+    "internal_self_uninstall",
     # Read-only tools
     "vcat_list_accounts",
     "vcat_get_overview",
@@ -336,12 +337,15 @@ class AgentRelayMcpTransport:
         self.wait_timeout_sec = wait_timeout_sec
         self.relay_bus = relay_bus
 
-    def _is_node_online(self, node: ExecutorNode | None) -> bool:
-        if not node or node.status in ("revoked", "mcp_error"):
+    def _is_node_online(self, node: ExecutorNode | None, *, require_mcp: bool = True) -> bool:
+        if not node or node.status == "revoked":
+            return False
+        if require_mcp and node.status == "mcp_error":
             return False
         if self.relay_bus and self.relay_bus.is_long_polling(node.id):
             return True
-        if node.status != "online" or not node.last_heartbeat_at:
+        allowed_statuses = ("online",) if require_mcp else ("online", "mcp_error")
+        if node.status not in allowed_statuses or not node.last_heartbeat_at:
             return False
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
         return node.last_heartbeat_at >= cutoff
@@ -350,16 +354,31 @@ class AgentRelayMcpTransport:
         if cmd.tool_name not in ALLOWED_TOOLS:
             return VcatActionResult(cmd.action_id, False, "FAILED", error_message=f"不允许调用未授权工具: {cmd.tool_name}")
 
+        require_mcp = not cmd.tool_name.startswith("internal_")
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             node = db.get(ExecutorNode, self.node_id)
-            if not self._is_node_online(node):
+            if not self._is_node_online(node, require_mcp=require_mcp):
                 db.commit()
+                if require_mcp and node and node.status == "mcp_error":
+                    caps = node.capabilities_json if isinstance(node.capabilities_json, dict) else {}
+                    mcp_err = str(caps.get("mcp_error") or "").strip()
+                    err_msg = (
+                        f"本机执行端在线，但发布端未就绪：{mcp_err}"
+                        if mcp_err
+                        else "本机执行端在线，但发布端服务未开启或令牌异常，请执行本机检查与一键修复"
+                    )
+                else:
+                    err_msg = (
+                        "本机执行端不在线或发布端未就绪，请先确认本机 Agent 正在运行"
+                        if require_mcp
+                        else "本机执行端当前离线，请确认本机 Agent 正在运行"
+                    )
                 return VcatActionResult(
                     action_id=cmd.action_id,
                     ok=False,
                     status="NODE_OFFLINE",
-                    error_message="本机执行端不在线或发布端未就绪，请先确认本机 Agent 正在运行",
+                    error_message=err_msg,
                 )
             existing = db.scalar(select(AgentCommand).where(AgentCommand.action_id == cmd.action_id))
             if not existing:

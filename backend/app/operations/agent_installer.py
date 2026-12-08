@@ -51,7 +51,262 @@ SUPPORTED_AGENT_OS: dict[str, dict[str, str]] = {
 }
 
 DEFAULT_PROTOCOL_SCHEME = "acq-vcat-agent"
-CURRENT_AGENT_VERSION = "3.0.0"
+CURRENT_AGENT_VERSION = "3.1.0"
+
+GUI_INSTALLER_SPECS: dict[str, dict[str, str]] = {
+    "macos_arm64": {
+        "filename": "AcquisitionAgent-macOS-arm64.pkg",
+        "media_type": "application/octet-stream",
+        "env_var": "ACQ_AGENT_INSTALLER_URL_MACOS_ARM64",
+    },
+    "macos_x64": {
+        "filename": "AcquisitionAgent-macOS-x64.pkg",
+        "media_type": "application/octet-stream",
+        "env_var": "ACQ_AGENT_INSTALLER_URL_MACOS_X64",
+    },
+    "windows_x64": {
+        "filename": "AcquisitionAgent-Windows-x64-Setup.exe",
+        "media_type": "application/vnd.microsoft.portable-executable",
+        "env_var": "ACQ_AGENT_INSTALLER_URL_WINDOWS_X64",
+    },
+}
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def find_local_gui_installer(data_dir: Path | None, os_key: str) -> Path | None:
+    spec = GUI_INSTALLER_SPECS.get(os_key)
+    if not spec or not data_dir:
+        return None
+    inst_dir = Path(data_dir) / "agent-installers"
+    candidate = inst_dir / spec["filename"]
+    if candidate.is_file():
+        return candidate
+    return None
+
+
+def resolve_gui_installers(
+    base_url: str,
+    data_dir: Path | None = None,
+    custom_installer_urls: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return metadata for fixed GUI installers per supported OS (external URL or local hosted file)."""
+    clean_base = base_url.rstrip("/")
+    custom = custom_installer_urls if isinstance(custom_installer_urls, dict) else {}
+    manifest_items: dict[str, dict[str, Any]] = {}
+    if data_dir:
+        manifest_path = Path(data_dir) / "agent-installers" / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                import json
+
+                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    items = raw.get("installers") if isinstance(raw.get("installers"), dict) else raw
+                    if isinstance(items, dict):
+                        manifest_items = {str(k): v for k, v in items.items() if isinstance(v, dict)}
+            except Exception:
+                manifest_items = {}
+
+    out: dict[str, dict[str, Any]] = {}
+    for os_key in SUPPORTED_AGENT_OS:
+        spec = GUI_INSTALLER_SPECS.get(os_key)
+        if not spec:
+            out[os_key] = {
+                "supported": False,
+                "available": False,
+                "os_key": os_key,
+                "filename": None,
+                "version": CURRENT_AGENT_VERSION,
+                "size_bytes": None,
+                "sha256": None,
+                "download_url": None,
+                "source": None,
+            }
+            continue
+
+        ext_url = ""
+        raw_custom = custom.get(os_key)
+        if isinstance(raw_custom, str) and raw_custom.strip():
+            ext_url = raw_custom.strip()
+        if not ext_url:
+            ext_url = (os.environ.get(spec["env_var"]) or "").strip()
+
+        local_file = find_local_gui_installer(data_dir, os_key)
+        m_item = manifest_items.get(os_key) or {}
+        if ext_url:
+            out[os_key] = {
+                "supported": True,
+                "available": True,
+                "os_key": os_key,
+                "filename": str(m_item.get("filename") or spec["filename"]),
+                "version": str(m_item.get("version") or CURRENT_AGENT_VERSION),
+                "size_bytes": m_item.get("size_bytes"),
+                "sha256": m_item.get("sha256"),
+                "download_url": f"{clean_base}/api/ops/agent/installer?os={os_key}",
+                "external_url": ext_url,
+                "source": "external_url",
+            }
+        elif local_file is not None:
+            st = local_file.stat()
+            out[os_key] = {
+                "supported": True,
+                "available": True,
+                "os_key": os_key,
+                "filename": spec["filename"],
+                "version": str(m_item.get("version") or CURRENT_AGENT_VERSION),
+                "size_bytes": int(st.st_size),
+                "sha256": str(m_item.get("sha256") or _file_sha256(local_file)),
+                "download_url": f"{clean_base}/api/ops/agent/installer?os={os_key}",
+                "external_url": None,
+                "source": "local_file",
+            }
+        else:
+            out[os_key] = {
+                "supported": True,
+                "available": False,
+                "os_key": os_key,
+                "filename": spec["filename"],
+                "version": CURRENT_AGENT_VERSION,
+                "size_bytes": None,
+                "sha256": None,
+                "download_url": f"{clean_base}/api/ops/agent/installer?os={os_key}",
+                "external_url": None,
+                "source": None,
+            }
+    return out
+
+
+def render_uninstall_script(*, os_key: str) -> tuple[str, str, str]:
+    """Generate a full uninstall script & one-line command covering BOTH GUI installer and legacy CLI installs.
+
+    Never touches user media files or ~/.vcat promoter data.
+    """
+    if os_key not in SUPPORTED_AGENT_OS:
+        raise ValueError(f"不支持的操作系统类型: {os_key}")
+
+    if os_key == "windows_x64":
+        script = """$ErrorActionPreference = "SilentlyContinue"
+$StateDir = if ($env:VCAT_STATE_DIR) { $env:VCAT_STATE_DIR } else { Join-Path $env:USERPROFILE ".acquisition-vcat-agent" }
+$AppDir = Join-Path $env:LOCALAPPDATA "AcquisitionAgent"
+
+Write-Host "[1/4] 停止并移除系统自启与计划任务（兼容老命令行与图形化安装）..."
+Unregister-ScheduledTask -TaskName "AcquisitionVcatAgent" -Confirm:$false -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "AcquisitionAgent" -ErrorAction SilentlyContinue
+Remove-Item -Path "HKCU:\\Software\\Classes\\acq-vcat-agent" -Recurse -Force -ErrorAction SilentlyContinue
+
+Write-Host "[2/4] 停止运行中的本机执行端进程..."
+Get-Process -Name "AcquisitionAgent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%vcat_agent.py%' OR CommandLine LIKE '%start-agent.cmd%'" -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Start-Sleep -Seconds 1
+
+Write-Host "[3/4] 删除图形化程序本体与历史状态目录（不会影响本地视频素材或渠道推广器数据）..."
+$Unins = Join-Path $AppDir "unins000.exe"
+if (Test-Path $Unins) {
+  Start-Process -FilePath $Unins -ArgumentList "/VERYSILENT /NORESTART /SUPPRESSMSGBOXES" -Wait -ErrorAction SilentlyContinue
+}
+if (Test-Path $AppDir) { Remove-Item -Path $AppDir -Recurse -Force -ErrorAction SilentlyContinue }
+if ($StateDir -and ($StateDir -ne $env:USERPROFILE) -and (Test-Path $StateDir)) {
+  Remove-Item -Path $StateDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host "[4/4] 清理用户环境变量..."
+foreach ($k in @("ACQ_VCAT_AGENT_HOME", "ACQ_VCAT_AGENT_BIN", "ACQ_VCAT_AGENT_PYTHON", "VCAT_SERVER_URL")) {
+  [Environment]::SetEnvironmentVariable($k, $null, "User")
+}
+Write-Host "本机执行端（含历史命令行残留）已彻底卸载完成。"
+"""
+        one_line = (
+            "powershell -NoProfile -ExecutionPolicy Bypass -Command "
+            "\"Unregister-ScheduledTask -TaskName 'AcquisitionVcatAgent' -Confirm:$false -ErrorAction SilentlyContinue; "
+            "Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'AcquisitionAgent' -ErrorAction SilentlyContinue; "
+            "Remove-Item -Path 'HKCU:\\Software\\Classes\\acq-vcat-agent' -Recurse -Force -ErrorAction SilentlyContinue; "
+            "Get-Process -Name 'AcquisitionAgent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; "
+            "Get-CimInstance Win32_Process -Filter \\\"CommandLine LIKE '%vcat_agent.py%' OR CommandLine LIKE '%start-agent.cmd%'\\\" -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; "
+            "$a=Join-Path $env:LOCALAPPDATA 'AcquisitionAgent'; if(Test-Path (Join-Path $a 'unins000.exe')){Start-Process (Join-Path $a 'unins000.exe') -ArgumentList '/VERYSILENT /NORESTART' -Wait -ErrorAction SilentlyContinue}; "
+            "Remove-Item -Path $a,(Join-Path $env:USERPROFILE '.acquisition-vcat-agent') -Recurse -Force -ErrorAction SilentlyContinue; "
+            "@('ACQ_VCAT_AGENT_HOME','ACQ_VCAT_AGENT_BIN','ACQ_VCAT_AGENT_PYTHON','VCAT_SERVER_URL') | ForEach-Object { [Environment]::SetEnvironmentVariable($_,$null,'User') }; "
+            "Write-Host '本机执行端已卸载完成'\""
+        )
+        return f"uninstall-vcat-agent-{os_key}.ps1", script, one_line
+
+    is_macos = os_key in ("macos_arm64", "macos_x64")
+    if is_macos:
+        stop_block = """UID_VAL="$(id -u)"
+PLIST_PATH="$HOME/Library/LaunchAgents/com.acquisition.vcat-agent.plist"
+launchctl bootout "gui/$UID_VAL/com.acquisition.vcat-agent" >/dev/null 2>&1 || true
+rm -f "$PLIST_PATH"
+pkill -f "AcquisitionAgent" >/dev/null 2>&1 || true
+pkill -f "vcat_agent.py" >/dev/null 2>&1 || true
+pkill -f "caffeinate.*vcat_agent" >/dev/null 2>&1 || true
+sleep 1
+rm -rf "/Applications/获客空间执行端.app" "$HOME/Applications/获客空间执行端.app" 2>/dev/null || true
+for k in ACQ_VCAT_AGENT_HOME ACQ_VCAT_AGENT_BIN ACQ_VCAT_AGENT_PYTHON VCAT_SERVER_URL; do
+  launchctl unsetenv "$k" >/dev/null 2>&1 || true
+done
+LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+[ -x "$LSREG" ] && "$LSREG" -u "/Applications/获客空间执行端.app" >/dev/null 2>&1 || true"""
+        one_line = (
+            'launchctl bootout "gui/$(id -u)/com.acquisition.vcat-agent" >/dev/null 2>&1 || true; '
+            'rm -f "$HOME/Library/LaunchAgents/com.acquisition.vcat-agent.plist"; '
+            'pkill -f "AcquisitionAgent" >/dev/null 2>&1 || true; pkill -f "vcat_agent.py" >/dev/null 2>&1 || true; '
+            'rm -rf "/Applications/获客空间执行端.app" "$HOME/Applications/获客空间执行端.app" "$HOME/.acquisition-vcat-agent"; '
+            'for k in ACQ_VCAT_AGENT_HOME ACQ_VCAT_AGENT_BIN ACQ_VCAT_AGENT_PYTHON VCAT_SERVER_URL; do launchctl unsetenv "$k" >/dev/null 2>&1 || true; done; '
+            'for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do [ -f "$rc" ] && python3 -c "import pathlib,re,sys; p=pathlib.Path(sys.argv[1]); t=p.read_text(errors=\'replace\'); c=re.sub(r\'\\n?# >>> acquisition-vcat-agent env >>>.*?# <<< acquisition-vcat-agent env <<<\\n?\', \'\\n\', t, flags=re.S); p.write_text(c.strip()+(\'\\n\' if c.strip() else \'\'))" "$rc"; done; '
+            'echo "本机执行端（含历史命令行残留）已卸载完成"'
+        )
+    else:
+        stop_block = """systemctl --user disable --now acquisition-vcat-agent.service >/dev/null 2>&1 || true
+rm -f "$HOME/.config/systemd/user/acquisition-vcat-agent.service"
+systemctl --user daemon-reload >/dev/null 2>&1 || true
+pkill -f "vcat_agent.py" >/dev/null 2>&1 || true
+pkill -f "start-agent.sh" >/dev/null 2>&1 || true
+sleep 1"""
+        one_line = (
+            'systemctl --user disable --now acquisition-vcat-agent.service >/dev/null 2>&1 || true; '
+            'rm -f "$HOME/.config/systemd/user/acquisition-vcat-agent.service"; '
+            'systemctl --user daemon-reload >/dev/null 2>&1 || true; '
+            'pkill -f "vcat_agent.py" >/dev/null 2>&1 || true; '
+            'rm -rf "$HOME/.acquisition-vcat-agent"; '
+            'for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do [ -f "$rc" ] && python3 -c "import pathlib,re,sys; p=pathlib.Path(sys.argv[1]); t=p.read_text(errors=\'replace\'); c=re.sub(r\'\\n?# >>> acquisition-vcat-agent env >>>.*?# <<< acquisition-vcat-agent env <<<\\n?\', \'\\n\', t, flags=re.S); p.write_text(c.strip()+(\'\\n\' if c.strip() else \'\'))" "$rc"; done; '
+            'echo "本机执行端（含历史命令行残留）已卸载完成"'
+        )
+
+    script = f"""#!/usr/bin/env bash
+set +e
+BASE_DIR="${{VCAT_STATE_DIR:-$HOME/.acquisition-vcat-agent}}"
+echo "[1/3] 停止并移除系统守护与进程（兼容新版图形化与历史命令行安装）..."
+{stop_block}
+
+echo "[2/3] 清理执行端状态目录（不会触碰本地素材或 ~/.vcat 渠道推广器数据）..."
+if [ -n "$BASE_DIR" ] && [ "$BASE_DIR" != "/" ] && [ "$BASE_DIR" != "$HOME" ]; then
+  rm -rf "$BASE_DIR"
+fi
+
+echo "[3/3] 清理 Shell 环境变量配置块..."
+for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+  if [ -f "$rc" ]; then
+    python3 - "$rc" <<'PYEOF' >/dev/null 2>&1 || true
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text(encoding="utf-8", errors="replace")
+cleaned = re.sub(r"\\n?# >>> acquisition-vcat-agent env >>>.*?# <<< acquisition-vcat-agent env <<<\\n?", "\\n", text, flags=re.S)
+p.write_text(cleaned.strip() + ("\\n" if cleaned.strip() else ""), encoding="utf-8")
+PYEOF
+  fi
+done
+echo "本机执行端（含历史命令行残留）已彻底卸载完成。"
+"""
+    return f"uninstall-vcat-agent-{os_key}.sh", script, one_line
 
 
 def parse_agent_version(ver: str | None) -> tuple[int, ...]:
@@ -696,9 +951,13 @@ bash "$APP_DIR/install-daemon.sh"
         f"~/.acquisition-vcat-agent/venv/bin/python -m pip install -q -r ~/.acquisition-vcat-agent/app/requirements.txt && "
         f"cp ~/.acquisition-vcat-agent/app/start-agent.sh ~/.acquisition-vcat-agent/start-agent.sh && "
         f"chmod +x ~/.acquisition-vcat-agent/start-agent.sh ~/.acquisition-vcat-agent/app/install-daemon.sh && "
-        f"VCAT_SERVER_URL={q_srv} VCAT_AGENT_MODE={shlex.quote(agent_mode)} VCAT_NODE_NAME={q_name} VCAT_POLL_WAIT={int(poll_wait)} "
+        f"ENVF=~/.acquisition-vcat-agent/vcat_agent.env; "
+        f"TOK=\"${{VCAT_MCP_TOKEN:-}}\"; [ -z \"$TOK\" ] && [ -f \"$ENVF\" ] && TOK=\"$(grep -E '^VCAT_MCP_TOKEN=' \"$ENVF\" | head -n1 | cut -d= -f2- || true)\"; "
+        f"[ -z \"$TOK\" ] && [ -t 0 ] && read -r -p '请输入本机渠道推广器服务令牌 (VCAT_MCP_TOKEN，可直接回车稍后在网页一键补充): ' TOK || true; "
+        f"printf 'VCAT_SERVER_URL=%s\\nVCAT_AGENT_MODE=%s\\nVCAT_MCP_URL=http://127.0.0.1:3199/mcp\\nVCAT_MCP_TOKEN=%s\\nVCAT_LOCAL_PORT=18899\\nVCAT_NODE_NAME=%s\\nVCAT_POLL_WAIT=%s\\n' "
+        f"{q_srv} {shlex.quote(agent_mode)} \"$TOK\" {q_name} {int(poll_wait)} > \"$ENVF\" && chmod 600 \"$ENVF\" && "
         f"~/.acquisition-vcat-agent/venv/bin/python ~/.acquisition-vcat-agent/app/vcat_agent.py "
-        f"--mode {shlex.quote(agent_mode)} --server {q_srv} --pair-token {q_pair} --node-name {q_name} --register-only && "
+        f"--env-file \"$ENVF\" --mode {shlex.quote(agent_mode)} --server {q_srv} --pair-token {q_pair} --node-name {q_name} --register-only && "
         f"bash ~/.acquisition-vcat-agent/app/install-daemon.sh"
     )
     return f"install-vcat-agent-{os_key}.sh", script, one_line

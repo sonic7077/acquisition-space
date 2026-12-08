@@ -1,0 +1,91 @@
+name: Build Local Agent GUI Installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "可选发布标签（留空仅产出 Workflow Artifacts）"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "agent-v*"
+
+jobs:
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14
+            os_key: macos_arm64
+            filename: AcquisitionAgent-macOS-arm64.pkg
+          - runner: macos-15-intel
+            os_key: macos_x64
+            filename: AcquisitionAgent-macOS-x64.pkg
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build macOS graphical installer (.pkg)
+        run: |
+          chmod +x executor/packaging/build_macos.sh
+          OUT_DIR="$PWD/artifacts/${{ matrix.os_key }}" bash executor/packaging/build_macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.os_key }}
+          path: |
+            artifacts/${{ matrix.os_key }}/${{ matrix.filename }}
+            artifacts/${{ matrix.os_key }}/manifest.json
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build Windows graphical installer (.exe)
+        shell: pwsh
+        run: |
+          $env:OUT_DIR = "$PWD\artifacts\windows_x64"
+          .\executor\packaging\build_windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-windows_x64
+          path: |
+            artifacts/windows_x64/AcquisitionAgent-Windows-x64-Setup.exe
+            artifacts/windows_x64/manifest.json
+
+  merge-manifest:
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: downloaded
+      - name: Merge installer manifests
+        run: |
+          mkdir -p bundle
+          python3 - <<'PY'
+          import json, shutil
+          from pathlib import Path
+
+          merged = {"version": "3.1.0", "installers": {}}
+          for m in sorted(Path("downloaded").glob("installer-*/manifest.json")):
+              data = json.loads(m.read_text(encoding="utf-8"))
+              if data.get("version"):
+                  merged["version"] = data["version"]
+              for k, v in (data.get("installers") or {}).items():
+                  merged["installers"][k] = v
+                  pkg = m.parent / v["filename"]
+                  if pkg.is_file():
+                      shutil.copy2(pkg, Path("bundle") / v["filename"])
+          Path("bundle/manifest.json").write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: acquisition-agent-installers-bundle
+          path: bundle/*

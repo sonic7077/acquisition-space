@@ -44,13 +44,17 @@ from ..writing import draft_checks, video_publish_copy
 from .agent_installer import (
     CURRENT_AGENT_VERSION,
     DEFAULT_PROTOCOL_SCHEME,
+    GUI_INSTALLER_SPECS,
     SUPPORTED_AGENT_OS,
     default_agent_download_urls,
+    find_local_gui_installer,
     is_agent_version_outdated,
     read_current_agent_script,
     render_install_script,
+    render_uninstall_script,
     render_upgrade_script,
     resolve_agent_download_urls,
+    resolve_gui_installers,
     validate_download_urls,
 )
 from .qr import render_qr_png
@@ -232,8 +236,8 @@ def _effective_node_status(n: ExecutorNode, *, active_poll: bool = False) -> str
     cutoff = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
     if n.status == "revoked":
         return "revoked"
-    if active_poll and n.status != "mcp_error":
-        return "online"
+    if active_poll:
+        return "mcp_error" if n.status == "mcp_error" else "online"
     if not n.last_heartbeat_at or n.last_heartbeat_at < cutoff:
         return "offline"
     return n.status
@@ -283,12 +287,20 @@ def _node_dict(
     hb_dt = _parse_iso(n.last_heartbeat_at)
     heartbeat_age_sec = max(0, int((datetime.now(timezone.utc) - hb_dt).total_seconds())) if hb_dt else None
     effective_status = _effective_node_status(n, active_poll=active_poll)
-    caps = n.capabilities_json or {}
+    caps = n.capabilities_json if isinstance(n.capabilities_json, dict) else {}
     channel = "long_poll" if (active_poll or caps.get("channel") == "long_poll") else "short_poll"
     local_port = int(caps.get("local_port") or 18899)
     agent_version = str(caps.get("agent_version") or "").strip() or None
     supports_self_upgrade = bool(caps.get("supports_self_upgrade"))
+    supports_self_uninstall = bool(caps.get("supports_self_uninstall"))
     upgrade_available = (effective_status != "revoked") and is_agent_version_outdated(agent_version)
+    agent_online = effective_status in ("online", "mcp_error")
+    mcp_online = effective_status == "online"
+    mcp_error = str(caps.get("mcp_error") or "").strip() or None
+    if not mcp_online and not mcp_error:
+        mcp_error = "本机发布端未开启或服务令牌异常" if agent_online else "本机执行端离线"
+    if mcp_online:
+        mcp_error = None
     return {
         "id": n.id,
         "name": n.name,
@@ -297,7 +309,14 @@ def _node_dict(
         "owner_user_id": n.owner_user_id,
         "transport_mode": "agent_relay",
         "status": effective_status,
-        "mcp_ready": effective_status == "online",
+        "agent_online": agent_online,
+        "mcp_online": mcp_online,
+        "mcp_ready": mcp_online,
+        "mcp_error": mcp_error,
+        "mcp_port_open": caps.get("mcp_port_open"),
+        "mcp_token_configured": caps.get("mcp_token_configured"),
+        "install_kind": str(caps.get("install_kind") or "script"),
+        "daemon_installed": caps.get("daemon_installed"),
         "heartbeat_age_sec": heartbeat_age_sec,
         "channel": channel,
         "active_poll": active_poll,
@@ -310,6 +329,7 @@ def _node_dict(
         "latest_agent_version": CURRENT_AGENT_VERSION,
         "upgrade_available": upgrade_available,
         "supports_self_upgrade": supports_self_upgrade,
+        "supports_self_uninstall": supports_self_uninstall,
         "last_heartbeat_at": n.last_heartbeat_at,
         "capabilities": caps,
         "updated_at": n.updated_at,
@@ -1054,19 +1074,61 @@ class VcatOperationsService:
         with self.Session() as db:
             ex = self._settings(db).get("executor", {})
         custom_urls = ex.get("agent_download_urls") or {}
+        custom_installer_urls = ex.get("agent_installer_urls") or {}
+        data_dir = getattr(self.app.state, "data_dir", None)
+        installers = resolve_gui_installers(base_url, data_dir=data_dir, custom_installer_urls=custom_installer_urls)
         return {
             "latest_agent_version": CURRENT_AGENT_VERSION,
             "supported_os": SUPPORTED_AGENT_OS,
             "default_urls": default_agent_download_urls(base_url),
             "custom_urls": custom_urls if actor.role == "admin" else {},
             "effective_urls": resolve_agent_download_urls(base_url, custom_urls),
+            "installers": installers,
             "protocol_scheme": DEFAULT_PROTOCOL_SCHEME,
             "protocol_start_url": f"{DEFAULT_PROTOCOL_SCHEME}://start",
             "keepalive_summary": [
-                "第 1 层 · OS 原生守护：macOS LaunchAgent / Windows 登录计划任务 / Linux systemd，随电脑启动常驻",
-                "第 2 层 · 极简本机模型：仅 1 条出站长轮询 + 本机回环 127.0.0.1:18899（选文件与查状态）+ 本机发布端 MCP",
-                "第 3 层 · 断网自愈与幂等：自动重连、receipts.json 幂等回执补报、大视频流式下载每 20s 续租",
+                "第 1 层 · OS 原生守护：macOS LaunchAgent / Windows 登录自启与计划任务 / Linux systemd，随电脑启动常驻",
+                "第 2 层 · 独立心跳与极简本机模型：15 秒独立后台心跳线程 + 出站长轮询 + 127.0.0.1:18899（选片、诊断与修复）",
+                "第 3 层 · 断网自愈与一键修复：支持网页本机检查、自动重绑配对、令牌热写入与大视频流式下载每 20s 续租",
             ],
+        }
+
+    def resolve_gui_installer_download(self, os_key: str, base_url: str) -> dict[str, Any]:
+        if os_key not in SUPPORTED_AGENT_OS:
+            raise HTTPException(422, f"不支持的操作系统类型: {os_key}")
+        spec = GUI_INSTALLER_SPECS.get(os_key)
+        if not spec:
+            raise HTTPException(404, f"{SUPPORTED_AGENT_OS[os_key]['label']} 暂不提供图形化安装包，请使用命令行脚本模式")
+        with self.Session() as db:
+            ex = self._settings(db).get("executor", {})
+        custom_installer_urls = ex.get("agent_installer_urls") or {}
+        data_dir = getattr(self.app.state, "data_dir", None)
+        info = resolve_gui_installers(base_url, data_dir=data_dir, custom_installer_urls=custom_installer_urls).get(os_key) or {}
+        if info.get("source") == "external_url" and info.get("external_url"):
+            return {"mode": "redirect", "url": info["external_url"], "filename": info["filename"]}
+        local_file = find_local_gui_installer(data_dir, os_key)
+        if local_file is not None:
+            return {
+                "mode": "file",
+                "path": local_file,
+                "filename": spec["filename"],
+                "media_type": spec["media_type"],
+            }
+        raise HTTPException(404, f"服务端尚未托管 {spec['filename']}，请联系管理员上传图形化安装包或展开下方脚本模式安装")
+
+    def create_agent_uninstall_plan(self, actor: User, *, os_key: str) -> dict[str, Any]:
+        if os_key not in SUPPORTED_AGENT_OS:
+            raise HTTPException(422, f"不支持的操作系统类型: {os_key}")
+        script_filename, script_content, one_line = render_uninstall_script(os_key=os_key)
+        return {
+            "ok": True,
+            "mode": "uninstall_script",
+            "os_key": os_key,
+            "os_label": SUPPORTED_AGENT_OS[os_key]["label"],
+            "script_filename": script_filename,
+            "script_content": script_content,
+            "one_line_command": one_line,
+            "message": "该卸载脚本将同时清理新版图形化安装包与历史命令行安装的进程、自启守护、状态目录及环境变量，绝不触碰本地素材与渠道推广器数据。",
         }
 
     def create_agent_deploy_plan(
@@ -1125,6 +1187,7 @@ class VcatOperationsService:
         }
 
     def probe_node(self, actor: User, node_id: str) -> dict[str, Any]:
+        relay_bus = getattr(self.app.state, "relay_bus", None)
         _, res = self._execute_mcp(
             actor=actor,
             node_id=node_id,
@@ -1135,8 +1198,131 @@ class VcatOperationsService:
             requires_rate_limit=False,
         )
         with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             n = db.get(ExecutorNode, node_id)
-            return {"node": _node_dict(n) if n else None, "ok": res.ok, "error": res.error_message}
+            if n and n.status != "revoked":
+                caps = dict(n.capabilities_json or {})
+                if res.ok:
+                    ts = now()
+                    n.status = "online"
+                    n.last_heartbeat_at = ts
+                    caps["mcp_ready"] = True
+                    caps["mcp_error"] = None
+                    n.capabilities_json = caps
+                    n.updated_at = ts
+                elif res.status not in ("NODE_OFFLINE", "TIMEOUT", "IN_PROGRESS") and res.error_message:
+                    caps["mcp_ready"] = False
+                    caps["mcp_error"] = str(res.error_message)[:240]
+                    n.capabilities_json = caps
+                    n.updated_at = now()
+            db.commit()
+            active_poll = bool(relay_bus and n and relay_bus.is_long_polling(n.id))
+            return {
+                "node": _node_dict(n, active_poll=active_poll) if n else None,
+                "ok": res.ok,
+                "status": res.status,
+                "error": res.error_message,
+            }
+
+    def uninstall_node_agent(
+        self,
+        actor: User,
+        node_id: str,
+        *,
+        os_key: str | None = None,
+        remove_record: bool = False,
+        revoke_server_node: bool = True,
+    ) -> dict[str, Any]:
+        """One-click uninstall supporting BOTH GUI installer and legacy CLI installs."""
+        relay_bus = getattr(self.app.state, "relay_bus", None)
+        with self.Session() as db:
+            node = db.get(ExecutorNode, node_id)
+            if not node or node.transport_mode != "agent_relay":
+                raise HTTPException(404, "执行节点不存在")
+            if not self._can_manage_node(actor, node):
+                raise HTTPException(403, "无权卸载该执行节点")
+            caps = node.capabilities_json if isinstance(node.capabilities_json, dict) else {}
+            active_poll = bool(relay_bus and relay_bus.is_long_polling(node.id))
+            eff_status = _effective_node_status(node, active_poll=active_poll)
+            agent_online = eff_status in ("online", "mcp_error")
+            supports_self_uninstall = bool(caps.get("supports_self_uninstall"))
+            supports_self_upgrade = bool(caps.get("supports_self_upgrade"))
+            resolved_os = os_key if (os_key in SUPPORTED_AGENT_OS) else _infer_os_key_from_node(node)
+            node_name = node.name
+            install_kind = str(caps.get("install_kind") or "script")
+            was_revoked = node.status == "revoked"
+
+        remote_ok = False
+        remote_error: str | None = None
+        if agent_online and supports_self_uninstall and not was_revoked:
+            _, res = self._execute_mcp(
+                actor=actor,
+                node_id=node_id,
+                account_id=None,
+                action_type="self_uninstall_agent",
+                tool_name="internal_self_uninstall",
+                arguments={"delay_sec": 1.5},
+                requires_rate_limit=False,
+                sync_wait_sec=20.0,
+                timeout_sec=20,
+            )
+            remote_ok = bool(res.ok)
+            remote_error = res.error_message
+
+        revoked = was_revoked
+        deleted = False
+        delete_skipped_reason: str | None = None
+        if (remote_ok or revoke_server_node) and not was_revoked:
+            self.revoke_node(actor, node_id)
+            revoked = True
+        if remove_record and revoked:
+            try:
+                self.delete_node(actor, node_id)
+                deleted = True
+            except HTTPException as exc:
+                delete_skipped_reason = str(exc.detail)
+
+        if remote_ok:
+            return {
+                "ok": True,
+                "mode": "remote_self_uninstall",
+                "node_id": node_id,
+                "node_name": node_name,
+                "install_kind": install_kind,
+                "revoked": revoked,
+                "deleted": deleted,
+                "delete_skipped_reason": delete_skipped_reason,
+                "message": f"已向「{node_name}」下发一键卸载指令并解除服务端绑定，本机守护与残留文件将在数秒内自动清理完毕。",
+            }
+
+        script_filename, script_content, one_line = render_uninstall_script(os_key=resolved_os)
+        if agent_online and not supports_self_uninstall:
+            reason = (
+                "该节点为历史旧版命令行执行端（尚未内置远程自卸载接口）。"
+                + ("您可先点击「一键升级」到最新版再远程卸载，或直接在本机运行下方一行卸载命令彻底清理。" if supports_self_upgrade else "请在本机运行下方一行卸载命令彻底清理。")
+            )
+        elif remote_error:
+            reason = f"远程触发自卸载未收到回执（{remote_error}），请在本机运行下方一行卸载命令完成清理。"
+        else:
+            reason = "该节点当前离线，已同步解除服务端绑定；请在本机运行下方一行卸载命令（兼容新版图形化与历史命令行安装）清理残留。"
+
+        return {
+            "ok": True,
+            "mode": "uninstall_script",
+            "node_id": node_id,
+            "node_name": node_name,
+            "install_kind": install_kind,
+            "os_key": resolved_os,
+            "os_label": SUPPORTED_AGENT_OS[resolved_os]["label"],
+            "supports_self_upgrade": supports_self_upgrade,
+            "revoked": revoked,
+            "deleted": deleted,
+            "delete_skipped_reason": delete_skipped_reason,
+            "script_filename": script_filename,
+            "script_content": script_content,
+            "one_line_command": one_line,
+            "message": reason,
+        }
 
     def upgrade_node_agent(
         self,

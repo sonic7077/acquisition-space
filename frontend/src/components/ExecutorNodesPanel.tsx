@@ -1,8 +1,22 @@
 import { Pagination, usePagination } from "./Pagination";
 import { useEffect, useState } from "react";
-import { RefreshCw, Radio, Pencil, Download, ArrowUpCircle, Copy, Check } from "lucide-react";
+import {
+  RefreshCw,
+  Radio,
+  Pencil,
+  Download,
+  ArrowUpCircle,
+  Copy,
+  Check,
+  Wrench,
+  Trash2,
+  AlertTriangle,
+  CheckCircle2,
+  ExternalLink,
+  KeyRound,
+} from "lucide-react";
 import { api, post, type Row } from "../api";
-import { Badge, Card, Field, Modal, Notice } from "./ui";
+import { Card, Field, Modal, Notice } from "./ui";
 import AgentDeployModal from "./AgentDeployModal";
 import { type Ctx } from "../context";
 
@@ -27,6 +41,37 @@ export function formatHeartbeatAge(ageSec?: number | null): string {
   return `${Math.floor(mins / 60)}小时前心跳`;
 }
 
+function formatAbsoluteTime(iso?: string | null): string {
+  if (!iso) return "暂无心跳记录";
+  try {
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return String(iso);
+    return dt.toLocaleString("zh-CN", { hour12: false });
+  } catch {
+    return String(iso);
+  }
+}
+
+function isInsecurePublicHttp(): boolean {
+  if (typeof window === "undefined") return false;
+  const { protocol, hostname } = window.location;
+  if (protocol !== "http:") return false;
+  return hostname !== "127.0.0.1" && hostname !== "localhost" && hostname !== "::1";
+}
+
+type LocalCheckState = {
+  checking: boolean;
+  checkedAt: string | null;
+  pnaRisk: boolean;
+  localReachable: boolean;
+  health: Row | null;
+  diagnose: Row | null;
+  error: string | null;
+  repairing: boolean;
+  repairMessage: string | null;
+  repairOk: boolean | null;
+};
+
 type Props = {
   ctx: Ctx;
   nodesInfo?: Row | null;
@@ -42,6 +87,30 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   const [upgradingId, setUpgradingId] = useState<string | null>(null);
   const [upgradeModal, setUpgradeModal] = useState<{ node: Row; plan: Row } | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+
+  // Local check & one-click repair modal state
+  const [repairNode, setRepairNode] = useState<Row | null>(null);
+  const [repairMcpToken, setRepairMcpToken] = useState("");
+  const [localCheck, setLocalCheck] = useState<LocalCheckState>({
+    checking: false,
+    checkedAt: null,
+    pnaRisk: false,
+    localReachable: false,
+    health: null,
+    diagnose: null,
+    error: null,
+    repairing: false,
+    repairMessage: null,
+    repairOk: null,
+  });
+
+  // One-click uninstall modal state
+  const [uninstallTarget, setUninstallTarget] = useState<Row | null>(null);
+  const [uninstallRemoveRecord, setUninstallRemoveRecord] = useState(false);
+  const [uninstallRevokeServer, setUninstallRevokeServer] = useState(true);
+  const [uninstallingId, setUninstallingId] = useState<string | null>(null);
+  const [uninstallResult, setUninstallResult] = useState<Row | null>(null);
+  const [copiedUninstallCmd, setCopiedUninstallCmd] = useState(false);
 
   useEffect(() => {
     if (nodesInfo) setData(nodesInfo);
@@ -69,7 +138,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   const nodes: Row[] = data?.nodes || [];
   const nodePage = usePagination(nodes);
   const isAdmin = ctx.me?.role === "admin";
-  const latestVersion = data?.latest_agent_version || "3.0.0";
+  const latestVersion = data?.latest_agent_version || "3.1.0";
 
   const canManage = (n: Row) =>
     typeof n.can_manage === "boolean" ? n.can_manage : isAdmin || n.owner_user_id === ctx.me?.id;
@@ -83,6 +152,202 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
       setEditingId(null);
       fetchLatest();
     }, "本机执行端名称已更新");
+
+  const getOptionalLocalTicket = async (): Promise<string> => {
+    try {
+      const res = (await post("/ops/my-agent/local-ticket", {})) as Row;
+      return String(res?.ticket || "");
+    } catch {
+      return "";
+    }
+  };
+
+  const runLocalCheck = async (targetNode: Row) => {
+    const port = Number(targetNode.local_port || 18899);
+    const pnaRisk = isInsecurePublicHttp();
+    setLocalCheck((prev) => ({
+      ...prev,
+      checking: true,
+      pnaRisk,
+      error: null,
+      repairMessage: null,
+      repairOk: null,
+    }));
+
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 2200);
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/health`, { signal: ctrl.signal });
+      const health = (await resp.json()) as Row;
+      let diagnose: Row | null = null;
+      try {
+        const ticket = await getOptionalLocalTicket();
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (ticket) headers["X-Local-Ticket"] = ticket;
+        const diagResp = await fetch(`http://127.0.0.1:${port}/local/diagnose`, {
+          method: "POST",
+          headers,
+          body: "{}",
+        });
+        if (diagResp.ok) {
+          diagnose = (await diagResp.json()) as Row;
+        }
+      } catch {
+        // Fallback to /health data only
+      }
+      setLocalCheck({
+        checking: false,
+        checkedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+        pnaRisk,
+        localReachable: true,
+        health,
+        diagnose,
+        error: null,
+        repairing: false,
+        repairMessage: null,
+        repairOk: null,
+      });
+    } catch {
+      setLocalCheck({
+        checking: false,
+        checkedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+        pnaRisk,
+        localReachable: false,
+        health: null,
+        diagnose: null,
+        error: pnaRisk
+          ? `无法直连本机 127.0.0.1:${port}：本机执行端可能未启动，或当前通过非 HTTPS 公网地址访问被浏览器拦截（可使用下方「协议拉起并修复」绕过）。`
+          : `未检测到运行中的本机执行端（127.0.0.1:${port} 无响应），可能进程已退出、开机未自启或尚未安装。`,
+        repairing: false,
+        repairMessage: null,
+        repairOk: null,
+      });
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
+  const openRepairModal = (n: Row) => {
+    setRepairNode(n);
+    setRepairMcpToken("");
+    void runLocalCheck(n);
+  };
+
+  const probeConnection = (n: Row) =>
+    ctx.run(async () => {
+      const res = (await post(`/ops/nodes/${n.id}/probe`, {})) as Row;
+      fetchLatest();
+      if (res?.ok) {
+        ctx.notify(`本机执行端「${n.name}」与发布端连接正常`);
+      } else {
+        const errMsg = String(res?.error || "本机执行端离线或发布端未就绪");
+        ctx.notify(`探测未连通：${errMsg}`);
+        openRepairModal(res?.node || n);
+      }
+    });
+
+  const executeLocalRepair = async (
+    action: "reconnect_heartbeat" | "rebind_pair" | "update_mcp_token" | "ensure_daemon" | "protocol_repair",
+  ) => {
+    if (!repairNode) return;
+    const port = Number(repairNode.local_port || 18899);
+    setLocalCheck((prev) => ({ ...prev, repairing: true, repairMessage: null, repairOk: null }));
+    try {
+      if (action === "protocol_repair") {
+        const pair = (await post("/ops/nodes/pair-code", { label: repairNode.name || "本机执行端" })) as Row;
+        const url =
+          `acq-vcat-agent://repair?server=${encodeURIComponent(window.location.origin)}` +
+          `&code=${encodeURIComponent(String(pair.pair_code || ""))}` +
+          `&name=${encodeURIComponent(String(repairNode.name || "本机执行端"))}` +
+          `&action=rebind_pair`;
+        window.location.href = url;
+        setLocalCheck((prev) => ({
+          ...prev,
+          repairing: false,
+          repairOk: true,
+          repairMessage: "已尝试通过本机协议拉起并重新配对执行端，请在浏览器弹窗中点击「允许打开」，约 3~5 秒后自动刷新心跳状态。",
+        }));
+        window.setTimeout(() => {
+          fetchLatest();
+          if (repairNode) void runLocalCheck(repairNode);
+        }, 3500);
+        return;
+      }
+
+      if (action === "rebind_pair") {
+        const pair = (await post("/ops/nodes/pair-code", { label: repairNode.name || "本机执行端" })) as Row;
+        const ticket = await getOptionalLocalTicket();
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (ticket) headers["X-Local-Ticket"] = ticket;
+        const resp = await fetch(`http://127.0.0.1:${port}/local/pair`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            server_url: window.location.origin,
+            pair_code: pair.pair_code,
+            node_name: repairNode.name || "本机执行端",
+            mcp_token: repairMcpToken.trim() || undefined,
+            force_rebind: true,
+          }),
+        });
+        const body = (await resp.json().catch(() => ({}))) as Row;
+        if (!resp.ok) {
+          throw new Error(String(body.detail || `重新配对失败 (HTTP ${resp.status})`));
+        }
+        fetchLatest();
+        await runLocalCheck(repairNode);
+        setLocalCheck((prev) => ({
+          ...prev,
+          repairing: false,
+          repairOk: true,
+          repairMessage: body.heartbeat_ok
+            ? "已一键重新配对并成功上报心跳，节点已恢复在线！"
+            : `已完成重新配对，但首次心跳异常：${body.heartbeat_error || "请稍后重试"}`,
+        }));
+        ctx.notify("本机执行端已重新配对并恢复心跳");
+        return;
+      }
+
+      const ticket = await getOptionalLocalTicket();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (ticket) headers["X-Local-Ticket"] = ticket;
+      const resp = await fetch(`http://127.0.0.1:${port}/local/repair`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          action,
+          mcp_token: action === "update_mcp_token" ? repairMcpToken.trim() : "",
+          server_url: window.location.origin,
+        }),
+      });
+      const body = (await resp.json().catch(() => ({}))) as Row;
+      if (!resp.ok) {
+        throw new Error(String(body.detail || `本机修复失败 (HTTP ${resp.status})`));
+      }
+      fetchLatest();
+      await runLocalCheck(repairNode);
+      const summary = Array.isArray(body.actions_done) ? body.actions_done.join("；") : "";
+      setLocalCheck((prev) => ({
+        ...prev,
+        repairing: false,
+        repairOk: Boolean(body.ok),
+        repairMessage: body.ok
+          ? summary || "本机一键修复已完成，请查看最新状态。"
+          : String(body.error || summary || "修复未完全成功，请查看诊断详情"),
+      }));
+      if (body.ok) {
+        setRepairMcpToken("");
+        ctx.notify(summary || "本机一键修复完成");
+      }
+    } catch (err: any) {
+      setLocalCheck((prev) => ({
+        ...prev,
+        repairing: false,
+        repairOk: false,
+        repairMessage: String(err?.message || err || "一键修复执行失败"),
+      }));
+    }
+  };
 
   const triggerUpgrade = (n: Row, osKey?: string) =>
     ctx.run(async () => {
@@ -105,26 +370,63 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
       }
     });
 
-  const copyCommand = async (text: string) => {
+  const openUninstallModal = (n: Row) => {
+    setUninstallTarget(n);
+    setUninstallRemoveRecord(false);
+    setUninstallRevokeServer(true);
+    setUninstallResult(null);
+    setCopiedUninstallCmd(false);
+  };
+
+  const executeUninstall = async (targetNode: Row, osKeyOverride?: string) => {
+    setUninstallingId(targetNode.id);
+    setCopiedUninstallCmd(false);
+    try {
+      const res = (await post(`/ops/nodes/${targetNode.id}/uninstall`, {
+        ...(osKeyOverride ? { os_key: osKeyOverride } : {}),
+        remove_record: uninstallRemoveRecord,
+        revoke_server_node: uninstallRevokeServer,
+      })) as Row;
+      setUninstallResult(res);
+      fetchLatest();
+      if (res.mode === "remote_self_uninstall") {
+        ctx.notify(res.message || `已向「${targetNode.name}」下发一键卸载`);
+      }
+    } catch (err: any) {
+      ctx.notify(String(err?.message || "卸载请求失败"));
+    } finally {
+      setUninstallingId(null);
+    }
+  };
+
+  const copyCommand = async (text: string, isUninstall = false) => {
     try {
       await navigator.clipboard.writeText(text);
-      setCopiedCmd(true);
-      ctx.notify("已复制一行原地升级命令");
-      window.setTimeout(() => setCopiedCmd(false), 2000);
+      if (isUninstall) {
+        setCopiedUninstallCmd(true);
+        ctx.notify("已复制一行全量卸载命令");
+        window.setTimeout(() => setCopiedUninstallCmd(false), 2000);
+      } else {
+        setCopiedCmd(true);
+        ctx.notify("已复制一行原地升级命令");
+        window.setTimeout(() => setCopiedCmd(false), 2000);
+      }
     } catch {
       ctx.notify("复制失败，请手动选中命令复制");
     }
   };
 
-  const downloadUpgradeScript = (plan: Row) => {
+  const downloadTextScript = (plan: Row, fallbackName: string) => {
     const blob = new Blob([String(plan.script_content || "")], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = String(plan.script_filename || "upgrade-vcat-agent.sh");
+    a.download = String(plan.script_filename || fallbackName);
     a.click();
     URL.revokeObjectURL(url);
   };
+
+  const fullyOnlineCount = nodes.filter((n) => n.status === "online").length;
 
   const body = (
     <div className="exec-panel-body">
@@ -152,7 +454,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
               <tr>
                 <th>执行端名称</th>
                 <th>本机端口</th>
-                <th>实时状态</th>
+                <th>实时状态与心跳</th>
                 <th>通道与队列</th>
                 <th>版本</th>
                 <th>操作</th>
@@ -162,6 +464,13 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
               {nodePage.items.map((n: Row) => {
                 const targetVer = n.latest_agent_version || latestVersion;
                 const isUpgrading = upgradingId === n.id;
+                const agentOnline =
+                  typeof n.agent_online === "boolean"
+                    ? n.agent_online
+                    : n.status === "online" || n.status === "mcp_error";
+                const mcpOnline = typeof n.mcp_online === "boolean" ? n.mcp_online : n.status === "online";
+                const isRevoked = n.status === "revoked";
+                const needsRepair = !isRevoked && (!agentOnline || !mcpOnline);
                 return (
                   <tr key={n.id}>
                     <td>
@@ -191,6 +500,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                               {canManage(n) ? "可管理" : "队员本机（只读）"}
                             </span>
                           )}
+                          {n.install_kind === "gui_app" && <span className="badge">图形版</span>}
                         </div>
                       )}
                     </td>
@@ -198,11 +508,31 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                       <code>127.0.0.1:{n.local_port || 18899}</code>
                     </td>
                     <td>
-                      <div className="exec-status-cell">
-                        <Badge value={n.status} />
-                        <small className="muted">
-                          {n.active_poll ? "长轮询连线中" : formatHeartbeatAge(n.heartbeat_age_sec)}
-                        </small>
+                      <div className="exec-status-cell" style={{ gap: 4 }}>
+                        {isRevoked ? (
+                          <span className="badge bad">已吊销</span>
+                        ) : (
+                          <>
+                            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                              <span className={`badge ${agentOnline ? "good" : "bad"}`}>
+                                {agentOnline ? "执行端在线" : "执行端离线"}
+                              </span>
+                              <span className={`badge ${mcpOnline ? "good" : agentOnline ? "warn" : "bad"}`}>
+                                {mcpOnline ? "发布端就绪" : agentOnline ? "发布端异常" : "未连通"}
+                              </span>
+                            </div>
+                            <small className="muted" title={`最近心跳时间：${formatAbsoluteTime(n.last_heartbeat_at)}`}>
+                              {n.active_poll
+                                ? `长轮询连线中 · ${formatHeartbeatAge(n.heartbeat_age_sec)}`
+                                : formatHeartbeatAge(n.heartbeat_age_sec)}
+                            </small>
+                            {!mcpOnline && n.mcp_error && (
+                              <small style={{ color: agentOnline ? "#b45309" : "#b91c1c" }}>
+                                {n.mcp_error}
+                              </small>
+                            )}
+                          </>
+                        )}
                       </div>
                     </td>
                     <td>
@@ -227,11 +557,20 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                       </div>
                     </td>
                     <td>
-                      <div className="button-row">
-                        {canManage(n) && n.status !== "revoked" && (
+                      <div className="button-row" style={{ flexWrap: "wrap" }}>
+                        {canManage(n) && needsRepair && (
                           <button
                             type="button"
-                            className={n.upgrade_available ? "primary" : "text-button"}
+                            className="primary"
+                            onClick={() => openRepairModal(n)}
+                          >
+                            <Wrench size={12} /> 本机检查与修复
+                          </button>
+                        )}
+                        {canManage(n) && !isRevoked && (
+                          <button
+                            type="button"
+                            className={n.upgrade_available && !needsRepair ? "primary" : "text-button"}
                             disabled={isUpgrading}
                             title={`升级本机执行端 Agent 至 v${targetVer}（保留原配对凭据与令牌）`}
                             onClick={() => triggerUpgrade(n)}
@@ -251,21 +590,25 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                             <Pencil size={12} /> 改名
                           </button>
                         )}
-                        {canManage(n) && n.status !== "revoked" && (
+                        {canManage(n) && !isRevoked && (
                           <button
                             type="button"
                             className="text-button"
-                            onClick={() =>
-                              ctx.run(async () => {
-                                await post(`/ops/nodes/${n.id}/probe`, {});
-                                fetchLatest();
-                              }, "本机执行端连接探测成功")
-                            }
+                            onClick={() => probeConnection(n)}
                           >
                             探测连接
                           </button>
                         )}
-                        {canManage(n) && n.status !== "revoked" && (
+                        {canManage(n) && !isRevoked && (
+                          <button
+                            type="button"
+                            className="text-button"
+                            onClick={() => openUninstallModal(n)}
+                          >
+                            <Trash2 size={12} /> 一键卸载
+                          </button>
+                        )}
+                        {canManage(n) && !isRevoked && (
                           <button
                             type="button"
                             className="text-button"
@@ -309,6 +652,312 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
       {deployOpen && (
         <AgentDeployModal ctx={ctx} onClose={() => setDeployOpen(false)} onDone={fetchLatest} />
       )}
+
+      {repairNode && (
+        <Modal
+          title={`本机检查与一键修复 · ${repairNode.name}`}
+          onClose={() => setRepairNode(null)}
+        >
+          <div style={{ display: "grid", gap: 12 }}>
+            <div className="schema-preview" style={{ display: "grid", gap: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <strong>1. 服务端视角状态</strong>
+                <button
+                  type="button"
+                  className="text-button"
+                  disabled={localCheck.checking}
+                  onClick={() => runLocalCheck(repairNode)}
+                >
+                  <RefreshCw size={12} /> {localCheck.checking ? "检查中…" : "重新检查本机"}
+                </button>
+              </div>
+              <p className="muted" style={{ margin: 0 }}>
+                服务端状态：<strong>{repairNode.status}</strong> · 最近心跳：{formatHeartbeatAge(repairNode.heartbeat_age_sec)}（{formatAbsoluteTime(repairNode.last_heartbeat_at)}）
+              </p>
+            </div>
+
+            <div className="schema-preview" style={{ display: "grid", gap: 8 }}>
+              <strong>
+                2. 本机执行端检查（127.0.0.1:{repairNode.local_port || 18899}）
+                {localCheck.checkedAt && <small className="muted"> · 检查于 {localCheck.checkedAt}</small>}
+              </strong>
+
+              {localCheck.checking ? (
+                <p className="muted" style={{ margin: 0 }}>正在探测本机执行端与发布端端口…</p>
+              ) : localCheck.localReachable && localCheck.health ? (
+                <>
+                  <div style={{ display: "grid", gap: 6, fontSize: 13 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <CheckCircle2 size={14} color="#059669" />
+                      <span>
+                        本机执行端进程在线（v{localCheck.health.agent_version || "?"} · {localCheck.health.install_kind === "gui_app" ? "图形版" : "命令行版"}）
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      {localCheck.health.paired && localCheck.health.node_id === repairNode.id && localCheck.health.last_heartbeat_ok !== false ? (
+                        <CheckCircle2 size={14} color="#059669" />
+                      ) : (
+                        <AlertTriangle size={14} color="#d97706" />
+                      )}
+                      <span>
+                        {!localCheck.health.paired
+                          ? `本机未配对或凭据失效：${localCheck.health.last_heartbeat_error || "需要一键重新配对"}`
+                          : localCheck.health.node_id !== repairNode.id
+                            ? `本机当前绑定节点 (${localCheck.health.node_id}) 与当前记录不一致，建议一键重新配对`
+                            : localCheck.health.last_heartbeat_ok === false
+                              ? `心跳上报异常：${localCheck.health.last_heartbeat_error || "网络或服务端异常"}`
+                              : "配对凭据与心跳通道正常"}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      {localCheck.health.mcp_ready ? (
+                        <CheckCircle2 size={14} color="#059669" />
+                      ) : (
+                        <AlertTriangle size={14} color="#d97706" />
+                      )}
+                      <span>
+                        本机发布端 (127.0.0.1:3199)：
+                        {localCheck.health.mcp_ready
+                          ? `就绪（${localCheck.health.mcp_tool_count || 0} 个工具）`
+                          : localCheck.health.mcp_error || "未就绪"}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      {localCheck.health.daemon_installed ? (
+                        <CheckCircle2 size={14} color="#059669" />
+                      ) : (
+                        <AlertTriangle size={14} color="#64748b" />
+                      )}
+                      <span>
+                        开机自启守护：{localCheck.health.daemon_installed ? "已配置" : "未检测到配置（可一键补齐）"}
+                      </span>
+                    </div>
+                  </div>
+
+                  {(!localCheck.health.mcp_token_configured || !localCheck.health.mcp_ready) && (
+                    <Field label="补填/更新本机渠道推广器服务令牌 (VCAT_MCP_TOKEN，热写入立即生效，无需重启)">
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <input
+                          type="password"
+                          aria-label="修复发布端服务令牌"
+                          value={repairMcpToken}
+                          onChange={(e) => setRepairMcpToken(e.target.value)}
+                          placeholder="在渠道推广器客户端开启本地服务后复制令牌粘贴至此"
+                        />
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={localCheck.repairing || !repairMcpToken.trim()}
+                          onClick={() => executeLocalRepair("update_mcp_token")}
+                        >
+                          <KeyRound size={13} /> 写入并生效
+                        </button>
+                      </div>
+                    </Field>
+                  )}
+
+                  <div className="button-row" style={{ flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={localCheck.repairing}
+                      onClick={() =>
+                        executeLocalRepair(
+                          !localCheck.health?.paired ||
+                            localCheck.health?.credentials_invalid ||
+                            localCheck.health?.node_id !== repairNode.id
+                            ? "rebind_pair"
+                            : "reconnect_heartbeat",
+                        )
+                      }
+                    >
+                      <Wrench size={13} />
+                      {localCheck.repairing
+                        ? "修复中…"
+                        : !localCheck.health?.paired ||
+                            localCheck.health?.credentials_invalid ||
+                            localCheck.health?.node_id !== repairNode.id
+                          ? "一键自动重新配对并恢复心跳"
+                          : "一键强制重连并上报心跳"}
+                    </button>
+                    {localCheck.health.paired && localCheck.health.node_id === repairNode.id && (
+                      <button
+                        type="button"
+                        disabled={localCheck.repairing}
+                        onClick={() => executeLocalRepair("rebind_pair")}
+                      >
+                        重新下发配对
+                      </button>
+                    )}
+                    {!localCheck.health.daemon_installed && (
+                      <button
+                        type="button"
+                        disabled={localCheck.repairing}
+                        onClick={() => executeLocalRepair("ensure_daemon")}
+                      >
+                        一键补齐开机自启
+                      </button>
+                    )}
+                  </div>
+
+                  {Array.isArray(localCheck.diagnose?.log_tail) && localCheck.diagnose.log_tail.length > 0 && (
+                    <details>
+                      <summary style={{ cursor: "pointer", fontSize: 12 }}>查看最近本机日志（已脱敏）</summary>
+                      <pre style={{ maxHeight: 160, overflow: "auto", fontSize: 11, marginTop: 6 }}>
+                        {localCheck.diagnose.log_tail.join("\n")}
+                      </pre>
+                    </details>
+                  )}
+                </>
+              ) : (
+                <>
+                  <Notice>{localCheck.error || "未能连接到本机执行端 (127.0.0.1:18899)"}</Notice>
+                  {localCheck.pnaRisk && (
+                    <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+                      提示：当前通过非 HTTPS 公网地址访问页面，新版 Chrome 可能限制网页直连本机 127.0.0.1 端口；可点击下方「协议拉起并修复」或切换 HTTPS 域名访问。
+                    </p>
+                  )}
+                  <div className="button-row" style={{ flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={localCheck.repairing}
+                      onClick={() => executeLocalRepair("protocol_repair")}
+                    >
+                      <ExternalLink size={13} /> 一键协议拉起并修复 (acq-vcat-agent://)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRepairNode(null);
+                        setDeployOpen(true);
+                      }}
+                    >
+                      <Download size={13} /> 下载图形化安装包 / 重新配对
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {localCheck.repairMessage && (
+              <Notice>{localCheck.repairMessage}</Notice>
+            )}
+          </div>
+        </Modal>
+      )}
+
+      {uninstallTarget && (
+        <Modal
+          title={`一键卸载执行端 · ${uninstallTarget.name}`}
+          onClose={() => setUninstallTarget(null)}
+        >
+          <div style={{ display: "grid", gap: 12 }}>
+            {!uninstallResult ? (
+              <>
+                <Notice>
+                  将停止并彻底卸载本机执行端（<strong>同时兼容清理新版图形化安装包与历史命令行脚本安装的守护进程、状态目录与环境变量</strong>）。不会删除您电脑上的本地视频素材或渠道推广器（~/.vcat）账号数据。
+                </Notice>
+                <label style={{ display: "flex", gap: 8, alignItems: "center", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={uninstallRevokeServer}
+                    onChange={(e) => setUninstallRevokeServer(e.target.checked)}
+                  />
+                  <span>同时解除服务端节点绑定（吊销该执行端凭据，推荐保持勾选）</span>
+                </label>
+                <label style={{ display: "flex", gap: 8, alignItems: "center", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={uninstallRemoveRecord}
+                    onChange={(e) => setUninstallRemoveRecord(e.target.checked)}
+                  />
+                  <span>若无活跃绑定业务账号，同步从列表移除该节点记录</span>
+                </label>
+                <div className="button-row">
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={uninstallingId === uninstallTarget.id}
+                    onClick={() => executeUninstall(uninstallTarget)}
+                  >
+                    <Trash2 size={13} />
+                    {uninstallingId === uninstallTarget.id ? "正在执行卸载…" : "确认一键卸载"}
+                  </button>
+                  <button type="button" onClick={() => setUninstallTarget(null)}>
+                    取消
+                  </button>
+                </div>
+              </>
+            ) : uninstallResult.mode === "remote_self_uninstall" ? (
+              <>
+                <Notice>{uninstallResult.message}</Notice>
+                {uninstallResult.delete_skipped_reason && (
+                  <p className="muted" style={{ margin: 0 }}>
+                    节点记录保留说明：{uninstallResult.delete_skipped_reason}
+                  </p>
+                )}
+                <div className="button-row">
+                  <button type="button" className="primary" onClick={() => setUninstallTarget(null)}>
+                    完成
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <Notice>{uninstallResult.message}</Notice>
+                <Field label="选择该电脑的操作系统（生成对应全量卸载脚本，兼容老命令行安装）">
+                  <select
+                    value={uninstallResult.os_key || "macos_arm64"}
+                    disabled={uninstallingId === uninstallTarget.id}
+                    onChange={(e) => executeUninstall(uninstallTarget, e.target.value)}
+                  >
+                    {OS_OPTIONS.map((opt) => (
+                      <option key={opt.key} value={opt.key}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="一行全量卸载命令（同时清理图形化与老命令行残留）">
+                  <pre
+                    style={{
+                      whiteSpace: "pre-wrap",
+                      wordBreak: "break-all",
+                      background: "var(--surface-2, #f1f5f9)",
+                      padding: 10,
+                      borderRadius: 8,
+                      fontSize: 12,
+                      margin: 0,
+                    }}
+                  >
+                    {uninstallResult.one_line_command}
+                  </pre>
+                </Field>
+                <div className="button-row">
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => copyCommand(String(uninstallResult.one_line_command || ""), true)}
+                  >
+                    {copiedUninstallCmd ? <Check size={14} /> : <Copy size={14} />}
+                    {copiedUninstallCmd ? "已复制" : "复制一行卸载命令"}
+                  </button>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => downloadTextScript(uninstallResult, "uninstall-vcat-agent.sh")}
+                  >
+                    <Download size={14} />
+                    下载卸载脚本（{uninstallResult.script_filename}）
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </Modal>
+      )}
+
       {upgradeModal && (
         <Modal
           title={`原地升级执行端 · ${upgradeModal.node.name}`}
@@ -348,7 +997,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
               <button
                 type="button"
                 className="primary"
-                onClick={() => copyCommand(String(upgradeModal.plan.one_line_command || ""))}
+                onClick={() => copyCommand(String(upgradeModal.plan.one_line_command || ""), false)}
               >
                 {copiedCmd ? <Check size={14} /> : <Copy size={14} />}
                 {copiedCmd ? "已复制" : "复制一行命令"}
@@ -356,7 +1005,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
               <button
                 type="button"
                 className="text-button"
-                onClick={() => downloadUpgradeScript(upgradeModal.plan)}
+                onClick={() => downloadTextScript(upgradeModal.plan, "upgrade-vcat-agent.sh")}
               >
                 <Download size={14} />
                 下载脚本（{upgradeModal.plan.script_filename}）
@@ -372,7 +1021,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
 
   return (
     <Card
-      title={`本机执行端状态 · 在线 ${nodes.filter((n) => n.status === "online").length}/${nodes.length}`}
+      title={`本机执行端状态 · 在线 ${fullyOnlineCount}/${nodes.length}`}
       subtitle={`每位操作者 1:1 绑定当前电脑的轻量发布执行端（最新 Agent v${latestVersion}），支持零上传本机选片与自动发布`}
       action={<Radio size={16} className="muted" />}
     >

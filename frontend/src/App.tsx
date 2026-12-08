@@ -305,6 +305,7 @@ export default function App() {
                 0,
               );
               const myOnline = myNode ? myNode.status === "online" : onlineCount > 0;
+              const myMcpError = Boolean(myNode && myNode.status === "mcp_error");
               const dotTone = myOnline ? "online" : execNodes.length ? "offline" : "idle";
               return (
                 <div className="exec-status-wrap">
@@ -317,7 +318,9 @@ export default function App() {
                   >
                     <span className={`exec-dot ${dotTone}`} />
                     <span>{myNode ? myNode.name : "本机执行端"}</span>
-                    <small>{myOnline ? "在线" : execNodes.length ? "离线" : "未配对"}</small>
+                    <small>
+                      {myOnline ? "在线" : myMcpError ? "发布端异常" : execNodes.length ? "离线" : "未配对"}
+                    </small>
                     {runningCount > 0 && <small className="exec-busy-tag">执行中 {runningCount}</small>}
                   </button>
                   {execOpen && (
@@ -357,9 +360,10 @@ export default function App() {
                                     Agent {n.agent_version ? `v${n.agent_version}` : "旧版"} ·{" "}
                                     {channelLabel(n.channel)} · 127.0.0.1:{n.local_port || 18899} ·{" "}
                                     {n.active_poll
-                                      ? "长轮询连线中"
+                                      ? `长轮询连线中 · ${formatHeartbeatAge(n.heartbeat_age_sec)}`
                                       : formatHeartbeatAge(n.heartbeat_age_sec)}{" "}
                                     · 队列 {(n.queued_commands || 0) + (n.running_commands || 0)}
+                                    {n.status === "mcp_error" && n.mcp_error ? ` · ${n.mcp_error}` : ""}
                                   </small>
                                 </div>
                               </div>

@@ -5,7 +5,7 @@ import os
 from urllib.parse import urlparse
 
 from fastapi import Depends, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
 from .service import VcatOperationsService
@@ -51,6 +51,16 @@ class UpgradeNodeInput(BaseModel):
     os_key: str | None = Field(default=None, max_length=32)
     server_url: str | None = Field(default=None, max_length=500)
     restart: bool = True
+
+
+class UninstallNodeInput(BaseModel):
+    os_key: str | None = Field(default=None, max_length=32)
+    remove_record: bool = False
+    revoke_server_node: bool = True
+
+
+class AgentUninstallPlanInput(BaseModel):
+    os_key: str = Field(default="macos_arm64", max_length=32)
 
 
 class BindAccountInput(BaseModel):
@@ -209,6 +219,17 @@ def register_operations(app, authenticated_user):
             restart=data.restart if data else True,
         )
 
+    @app.post("/api/ops/nodes/{node_id}/uninstall")
+    def uninstall_node_agent(node_id: str, data: UninstallNodeInput | None = None, actor=Depends(actor_dep)):
+        body = data or UninstallNodeInput()
+        return service.uninstall_node_agent(
+            actor,
+            node_id,
+            os_key=body.os_key,
+            remove_record=body.remove_record,
+            revoke_server_node=body.revoke_server_node,
+        )
+
     @app.post("/api/ops/nodes/{node_id}/revoke")
     def revoke_node(node_id: str, actor=Depends(actor_dep)):
         return service.revoke_node(actor, node_id)
@@ -232,6 +253,24 @@ def register_operations(app, authenticated_user):
             download_url=data.download_url,
             server_url=base_url,
             poll_wait=data.poll_wait,
+        )
+
+    @app.post("/api/ops/agent/uninstall-plan")
+    def create_agent_uninstall_plan(data: AgentUninstallPlanInput | None = None, actor=Depends(actor_dep)):
+        body = data or AgentUninstallPlanInput()
+        return service.create_agent_uninstall_plan(actor, os_key=body.os_key)
+
+    @app.get("/api/ops/agent/installer")
+    def download_agent_gui_installer(request: Request, os: str = "macos_arm64"):
+        base_url = _resolve_public_base_url(request)
+        info = service.resolve_gui_installer_download(os, base_url)
+        if info["mode"] == "redirect":
+            return RedirectResponse(url=info["url"], status_code=302)
+        return FileResponse(
+            path=info["path"],
+            filename=info["filename"],
+            media_type=info["media_type"],
+            headers={"Cache-Control": "no-store"},
         )
 
     @app.get("/api/ops/agent/package")

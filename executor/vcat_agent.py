@@ -32,14 +32,15 @@ import sys
 import threading
 import time
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.0.0"
+AGENT_VERSION = "3.1.0"
 
 ALLOWED_AGENT_TOOLS = {
     "internal_self_upgrade",
+    "internal_self_uninstall",
     "vcat_list_accounts",
     "vcat_get_account_stats",
     "vcat_get_publish_options",
@@ -99,6 +100,396 @@ MEDIA_ARG_KEYS = {"videoPath", "cover", "cover2", "images"}
 
 class LocalFileMissingError(Exception):
     """Raised when a local_path asset is missing or unreadable on the operator's computer."""
+
+
+def _probe_tcp_port(host: str, port: int, timeout: float = 0.6) -> bool:
+    sock = None
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        return True
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def _parse_mcp_host_port(mcp_url: str) -> tuple[str, int]:
+    parsed = urlparse((mcp_url or "http://127.0.0.1:3199/mcp").strip())
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 3199)
+    return host, int(port)
+
+
+def _is_valid_http_origin(origin: str) -> bool:
+    parsed = urlparse((origin or "").strip())
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc) and parsed.path in ("", "/")
+
+
+def _normalize_server_url(raw_url: str) -> str:
+    text = (raw_url or "").strip().rstrip("/")
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("服务端地址必须为有效的 http:// 或 https:// URL")
+    if parsed.username or parsed.password:
+        raise ValueError("服务端地址不允许包含内嵌凭据")
+    if any(ch in text for ch in ("\r", "\n", "\x00", " ", "\t")):
+        raise ValueError("服务端地址包含非法空白或控制字符")
+    return text
+
+
+def detect_install_kind() -> str:
+    explicit = (os.environ.get("ACQ_VCAT_INSTALL_KIND") or "").strip().lower()
+    if explicit in ("gui_app", "script"):
+        return explicit
+    return "gui_app" if getattr(sys, "frozen", False) else "script"
+
+
+def detect_daemon_installed(state_dir: Path) -> bool:
+    sys_name = platform.system().lower()
+    if sys_name == "darwin":
+        return (Path.home() / "Library" / "LaunchAgents" / "com.acquisition.vcat-agent.plist").is_file()
+    if sys_name.startswith("win"):
+        try:
+            import winreg  # type: ignore
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                0,
+                winreg.KEY_READ,
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "AcquisitionAgent")
+                if val:
+                    return True
+        except Exception:
+            pass
+        try:
+            proc = subprocess.run(
+                ["schtasks", "/Query", "/TN", "AcquisitionVcatAgent"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
+    return (Path.home() / ".config" / "systemd" / "user" / "acquisition-vcat-agent.service").is_file()
+
+
+def persist_mcp_token(state_dir: Path, mcp_token: str) -> Path:
+    """Atomically write/update VCAT_MCP_TOKEN inside state_dir/vcat_agent.env."""
+    state_dir = Path(state_dir).expanduser().resolve()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    clean_tok = (mcp_token or "").strip()
+    env_path = state_dir / "vcat_agent.env"
+    lines: list[str] = []
+    updated = False
+    if env_path.is_file():
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            stripped = raw_line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                k = stripped.split("=", 1)[0].strip()
+                if k == "VCAT_MCP_TOKEN":
+                    lines.append(f"VCAT_MCP_TOKEN={clean_tok}")
+                    updated = True
+                    continue
+            lines.append(raw_line)
+    if not updated:
+        lines.append(f"VCAT_MCP_TOKEN={clean_tok}")
+    tmp = env_path.with_suffix(".env.tmp")
+    tmp.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, env_path)
+    os.environ["VCAT_MCP_TOKEN"] = clean_tok
+    return env_path
+
+
+def ensure_os_daemon(
+    state_dir: Path,
+    server_url: str = "",
+    *,
+    install_kind: str | None = None,
+) -> tuple[bool, str]:
+    """Ensure OS autostart/daemon configuration exists for either gui_app or script install."""
+    state_dir = Path(state_dir).expanduser().resolve()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir = state_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    kind = install_kind or detect_install_kind()
+    sys_name = platform.system().lower()
+    clean_srv = (server_url or os.environ.get("VCAT_SERVER_URL") or "").strip().rstrip("/")
+
+    if sys_name == "darwin":
+        plist_dir = Path.home() / "Library" / "LaunchAgents"
+        plist_dir.mkdir(parents=True, exist_ok=True)
+        plist_path = plist_dir / "com.acquisition.vcat-agent.plist"
+        if kind == "gui_app" and getattr(sys, "frozen", False):
+            prog_args = [os.path.abspath(sys.executable)]
+        else:
+            start_sh = state_dir / "start-agent.sh"
+            if start_sh.is_file():
+                prog_args = ["/bin/bash", str(start_sh)]
+            else:
+                prog_args = [os.path.abspath(sys.executable), str(Path(__file__).resolve()), "--env-file", str(state_dir / "vcat_agent.env")]
+        args_xml = "\n".join(f"    <string>{html.escape(a)}</string>" for a in prog_args)
+        env_xml = "\n".join(
+            f"    <key>{html.escape(k)}</key>\n    <string>{html.escape(v)}</string>"
+            for k, v in (
+                ("VCAT_STATE_DIR", str(state_dir)),
+                ("VCAT_SERVER_URL", clean_srv),
+                ("ACQ_VCAT_INSTALL_KIND", kind),
+            )
+            if v
+        )
+        plist_body = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0">\n<dict>\n'
+            "  <key>Label</key>\n  <string>com.acquisition.vcat-agent</string>\n"
+            f"  <key>ProgramArguments</key>\n  <array>\n{args_xml}\n  </array>\n"
+            f"  <key>EnvironmentVariables</key>\n  <dict>\n{env_xml}\n  </dict>\n"
+            "  <key>RunAtLoad</key>\n  <true/>\n"
+            "  <key>KeepAlive</key>\n  <true/>\n"
+            "  <key>ThrottleInterval</key>\n  <integer>5</integer>\n"
+            f"  <key>StandardOutPath</key>\n  <string>{html.escape(str(logs_dir / 'launchd.stdout.log'))}</string>\n"
+            f"  <key>StandardErrorPath</key>\n  <string>{html.escape(str(logs_dir / 'launchd.stderr.log'))}</string>\n"
+            "</dict>\n</plist>\n"
+        )
+        plist_path.write_text(plist_body, encoding="utf-8")
+        uid_val = str(os.getuid())
+        try:
+            subprocess.run(["launchctl", "bootstrap", f"gui/{uid_val}", str(plist_path)], capture_output=True, timeout=5.0, check=False)
+        except Exception:
+            pass
+        return True, f"已补齐 macOS LaunchAgent 常驻守护配置: {plist_path}"
+
+    if sys_name.startswith("win"):
+        exe_cmd = (
+            f'"{os.path.abspath(sys.executable)}"'
+            if (kind == "gui_app" and getattr(sys, "frozen", False))
+            else f'"{state_dir / "start-agent.cmd"}"'
+        )
+        try:
+            import winreg  # type: ignore
+
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+                winreg.SetValueEx(key, "AcquisitionAgent", 0, winreg.REG_SZ, exe_cmd)
+            proto_key = r"Software\Classes\acq-vcat-agent"
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, proto_key) as key:
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "URL:Acquisition Vcat Agent")
+                winreg.SetValueEx(key, "URL Protocol", 0, winreg.REG_SZ, "")
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, proto_key + r"\shell\open\command") as key:
+                proto_cmd = (
+                    f'"{os.path.abspath(sys.executable)}" --handle-url "%1"'
+                    if (kind == "gui_app" and getattr(sys, "frozen", False))
+                    else f'{exe_cmd} "%1"'
+                )
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, proto_cmd)
+            return True, "已补齐 Windows 开机自启与 acq-vcat-agent:// 协议注册"
+        except Exception as exc:
+            return False, f"写入 Windows 自启配置失败: {exc}"
+
+    unit_dir = Path.home() / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    unit_path = unit_dir / "acquisition-vcat-agent.service"
+    start_sh = state_dir / "start-agent.sh"
+    exec_start = f"/bin/bash {start_sh}" if start_sh.is_file() else f"{os.path.abspath(sys.executable)} {Path(__file__).resolve()} --env-file {state_dir / 'vcat_agent.env'}"
+    unit_path.write_text(
+        "[Unit]\nDescription=Acquisition Space Local Execution Agent\nAfter=network-online.target\n\n"
+        f"[Service]\nType=simple\nEnvironmentFile=-{state_dir / 'vcat_agent.env'}\nExecStart={exec_start}\nRestart=always\nRestartSec=5\n\n"
+        "[Install]\nWantedBy=default.target\n",
+        encoding="utf-8",
+    )
+    try:
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=5.0, check=False)
+        subprocess.run(["systemctl", "--user", "enable", "acquisition-vcat-agent.service"], capture_output=True, timeout=5.0, check=False)
+    except Exception:
+        pass
+    return True, f"已补齐 Linux systemd 用户守护配置: {unit_path}"
+
+
+def _validate_safe_uninstall_state_dir(state_dir: Path) -> Path:
+    resolved = Path(state_dir).expanduser().resolve()
+    home = Path.home().resolve()
+    if resolved == home or resolved == resolved.parent:
+        raise ValueError(f"拒绝清理不安全目录: {resolved}")
+    if ".vcat" in resolved.parts:
+        raise ValueError("安全红线：禁止触碰渠道推广器数据目录 (.vcat)")
+    return resolved
+
+
+def build_detached_uninstall_script(
+    state_dir: Path,
+    *,
+    os_platform: str | None = None,
+    delay_sec: float = 1.5,
+) -> tuple[str, str]:
+    """Build a standalone detached uninstall script that cleans BOTH gui_app and legacy CLI installs.
+
+    Never touches user media files or ~/.vcat promoter data.
+    """
+    safe_state = _validate_safe_uninstall_state_dir(state_dir)
+    plat = (os_platform or platform.system()).strip().lower()
+    delay = max(0.0, min(float(delay_sec), 10.0))
+
+    if plat.startswith("win"):
+        q_state = str(safe_state).replace("'", "''")
+        script = f"""$ErrorActionPreference = "SilentlyContinue"
+Start-Sleep -Seconds {int(round(delay))}
+$StateDir = '{q_state}'
+$AppDir = Join-Path $env:LOCALAPPDATA "AcquisitionAgent"
+
+Unregister-ScheduledTask -TaskName "AcquisitionVcatAgent" -Confirm:$false -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "AcquisitionAgent" -ErrorAction SilentlyContinue
+Remove-Item -Path "HKCU:\\Software\\Classes\\acq-vcat-agent" -Recurse -Force -ErrorAction SilentlyContinue
+
+Get-Process -Name "AcquisitionAgent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%vcat_agent.py%' OR CommandLine LIKE '%start-agent.cmd%'" -ErrorAction SilentlyContinue | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
+Start-Sleep -Seconds 1
+
+$Unins = Join-Path $AppDir "unins000.exe"
+if (Test-Path $Unins) {{
+  Start-Process -FilePath $Unins -ArgumentList "/VERYSILENT /NORESTART /SUPPRESSMSGBOXES" -Wait -ErrorAction SilentlyContinue
+}}
+if (Test-Path $AppDir) {{ Remove-Item -Path $AppDir -Recurse -Force -ErrorAction SilentlyContinue }}
+if ($StateDir -and (Test-Path $StateDir)) {{ Remove-Item -Path $StateDir -Recurse -Force -ErrorAction SilentlyContinue }}
+
+foreach ($k in @("ACQ_VCAT_AGENT_HOME", "ACQ_VCAT_AGENT_BIN", "ACQ_VCAT_AGENT_PYTHON", "VCAT_SERVER_URL")) {{
+  [Environment]::SetEnvironmentVariable($k, $null, "User")
+}}
+Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+"""
+        return ".ps1", script
+
+    import shlex
+
+    q_state = shlex.quote(str(safe_state))
+    is_macos = plat == "darwin"
+    if is_macos:
+        daemon_block = """UID_VAL="$(id -u)"
+PLIST_PATH="$HOME/Library/LaunchAgents/com.acquisition.vcat-agent.plist"
+launchctl bootout "gui/$UID_VAL/com.acquisition.vcat-agent" >/dev/null 2>&1 || true
+rm -f "$PLIST_PATH"
+pkill -f "AcquisitionAgent" >/dev/null 2>&1 || true
+pkill -f "vcat_agent.py" >/dev/null 2>&1 || true
+pkill -f "caffeinate.*vcat_agent" >/dev/null 2>&1 || true
+sleep 1
+rm -rf "/Applications/获客空间执行端.app" "$HOME/Applications/获客空间执行端.app" 2>/dev/null || true
+for k in ACQ_VCAT_AGENT_HOME ACQ_VCAT_AGENT_BIN ACQ_VCAT_AGENT_PYTHON VCAT_SERVER_URL; do
+  launchctl unsetenv "$k" >/dev/null 2>&1 || true
+done
+LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+[ -x "$LSREG" ] && "$LSREG" -u "/Applications/获客空间执行端.app" >/dev/null 2>&1 || true
+"""
+    else:
+        daemon_block = """systemctl --user disable --now acquisition-vcat-agent.service >/dev/null 2>&1 || true
+rm -f "$HOME/.config/systemd/user/acquisition-vcat-agent.service"
+systemctl --user daemon-reload >/dev/null 2>&1 || true
+pkill -f "vcat_agent.py" >/dev/null 2>&1 || true
+pkill -f "start-agent.sh" >/dev/null 2>&1 || true
+sleep 1
+"""
+
+    script = f"""#!/usr/bin/env bash
+set +e
+sleep {delay:.1f}
+STATE_DIR={q_state}
+{daemon_block}
+if [ -n "$STATE_DIR" ] && [ "$STATE_DIR" != "/" ] && [ "$STATE_DIR" != "$HOME" ]; then
+  rm -rf "$STATE_DIR"
+fi
+for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+  if [ -f "$rc" ]; then
+    python3 - "$rc" <<'PYEOF' >/dev/null 2>&1 || true
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text(encoding="utf-8", errors="replace")
+cleaned = re.sub(r"\\n?# >>> acquisition-vcat-agent env >>>.*?# <<< acquisition-vcat-agent env <<<\\n?", "\\n", text, flags=re.S)
+p.write_text(cleaned.strip() + ("\\n" if cleaned.strip() else ""), encoding="utf-8")
+PYEOF
+  fi
+done
+rm -f "$0" >/dev/null 2>&1 || true
+"""
+    return ".sh", script
+
+
+def schedule_detached_uninstall(
+    state_dir: Path,
+    *,
+    delay_sec: float = 1.5,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Write and launch a detached uninstall script so the agent can reply HTTP 200 before exiting."""
+    ext, content = build_detached_uninstall_script(state_dir, delay_sec=delay_sec)
+    if dry_run:
+        return {
+            "scheduled": True,
+            "dry_run": True,
+            "script_ext": ext,
+            "script_preview": content[:500],
+            "state_dir": str(Path(state_dir).expanduser().resolve()),
+        }
+    import tempfile
+
+    tmp_dir = Path(tempfile.gettempdir())
+    script_path = tmp_dir / f"acq_vcat_uninstall_{secrets.token_hex(6)}{ext}"
+    script_path.write_text(content, encoding="utf-8")
+    if ext == ".sh":
+        os.chmod(script_path, 0o700)
+        subprocess.Popen(
+            ["/bin/bash", str(script_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    else:
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(script_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+    return {
+        "scheduled": True,
+        "dry_run": False,
+        "script_path": str(script_path),
+        "state_dir": str(Path(state_dir).expanduser().resolve()),
+    }
+
+
+def parse_protocol_url(raw_url: str) -> dict[str, Any]:
+    """Parse acq-vcat-agent://<action>?... deep link."""
+    parsed = urlparse((raw_url or "").strip())
+    if parsed.scheme.lower() != "acq-vcat-agent":
+        raise ValueError(f"不支持的协议: {parsed.scheme}")
+    action = (parsed.netloc or parsed.path.lstrip("/") or "start").strip().lower()
+    qs = {k: (v[0] if v else "") for k, v in parse_qs(parsed.query, keep_blank_values=True).items()}
+    return {"action": action, "params": qs}
+
+
+def _read_tail_log_lines(state_dir: Path, max_lines: int = 20) -> list[str]:
+    log_file = Path(state_dir) / "logs" / "vcat_agent.log"
+    if not log_file.is_file():
+        return []
+    try:
+        raw_lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
+    except OSError:
+        return []
+    redacted: list[str] = []
+    for ln in raw_lines:
+        ln = re.sub(r"vcat_(?:mcp|node|pair)_[A-Za-z0-9_\-]+", "<REDACTED>", ln)
+        redacted.append(ln[:300])
+    return redacted
 
 
 def _parse_mcp_response(content_type: str, text: str) -> dict[str, Any]:
@@ -345,9 +736,9 @@ class VcatAgentRunner:
         mcp_http_client: httpx.Client | None = None,
         on_tick: Any = None,
     ) -> None:
-        self.server_url = server_url.rstrip("/")
+        self.server_url = (server_url or "").strip().rstrip("/")
         self.mcp_url = mcp_url
-        self.mcp_token = mcp_token
+        self.mcp_token = (mcp_token or "").strip()
         self._on_tick = on_tick
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -366,8 +757,22 @@ class VcatAgentRunner:
         self._req_id = 0
         self._server_client = server_http_client
         self._mcp_client = mcp_http_client
+        self.install_kind = detect_install_kind()
         self.last_mcp_ready = False
+        self.last_mcp_port_open = False
+        self.last_mcp_error: str | None = None
+        self.last_mcp_tool_count = 0
+        self.last_heartbeat_at: str | None = None
+        self.last_heartbeat_ok: bool | None = None
+        self.last_heartbeat_error: str | None = None
+        self.consecutive_heartbeat_failures = 0
+        self.last_poll_ok: bool | None = None
+        self.last_poll_error: str | None = None
+        self.credentials_invalid = False
         self.upgrade_target_path: Path | None = None
+        self.uninstall_dry_run = False
+        self._hb_wake = threading.Event()
+        self._state_lock = threading.RLock()
 
         saved: dict[str, Any] = {}
         if self.creds_path.is_file():
@@ -465,13 +870,24 @@ class VcatAgentRunner:
         except Exception:
             pass
 
+    @property
+    def is_paired(self) -> bool:
+        return bool(self.server_url and self.node_id and self.node_secret and not self.credentials_invalid)
+
+    def wake_heartbeat(self) -> None:
+        self._hb_wake.set()
+
     def register(self, pair_code: str, node_name: str) -> dict[str, Any]:
+        if not self.server_url and self._server_client is None:
+            raise ValueError("缺少获客空间服务地址 (VCAT_SERVER_URL)")
         reg_body = {
             "pair_code": pair_code,
             "node_name": node_name,
             "vcat_version": "3.1.0",
             "agent_version": AGENT_VERSION,
             "supports_self_upgrade": True,
+            "supports_self_uninstall": True,
+            "install_kind": self.install_kind,
             "local_port": self.local_port,
         }
         if self._server_client is not None:
@@ -481,13 +897,60 @@ class VcatAgentRunner:
                 resp = c.post("/internal/agents/register", json=reg_body)
         resp.raise_for_status()
         data = resp.json()
-        self.node_id = data["node_id"]
-        self.node_secret = data["node_secret"]
-        self.node_name = str(data.get("node_name") or node_name).strip()
-        self.configured_node_name = str(node_name or self.node_name).strip()
-        self._pending_name_sync = False
-        self._save_credentials()
+        with self._state_lock:
+            self.node_id = data["node_id"]
+            self.node_secret = data["node_secret"]
+            self.node_name = str(data.get("node_name") or node_name).strip()
+            self.configured_node_name = str(node_name or self.node_name).strip()
+            self._pending_name_sync = False
+            self.credentials_invalid = False
+            self._save_credentials()
         return data
+
+    def pair_from_web(
+        self,
+        *,
+        server_url: str,
+        pair_code: str,
+        node_name: str = "",
+        mcp_token: str = "",
+        sync_user_env: bool = True,
+    ) -> dict[str, Any]:
+        clean_server = _normalize_server_url(server_url)
+        clean_code = (pair_code or "").strip()
+        if not clean_code:
+            raise ValueError("缺少一次性配对码 (pair_code)")
+        resolved_name = (node_name or self.node_name or platform.node() or "本机执行端").strip()[:80]
+        prev_server = self.server_url
+        self.server_url = clean_server
+        try:
+            reg_data = self.register(clean_code, resolved_name)
+        except Exception:
+            self.server_url = prev_server
+            raise
+
+        if (mcp_token or "").strip():
+            self.mcp_token = mcp_token.strip()
+            persist_mcp_token(self.state_dir, self.mcp_token)
+        persist_agent_env(self.state_dir, clean_server, local_port=self.local_port, sync_user_env=sync_user_env)
+
+        hb_ok = False
+        hb_err: str | None = None
+        try:
+            self.heartbeat_once()
+            hb_ok = True
+        except Exception as exc:
+            hb_err = str(exc)
+        self.wake_heartbeat()
+        return {
+            "ok": True,
+            "node_id": reg_data["node_id"],
+            "node_name": reg_data.get("node_name") or resolved_name,
+            "server_url": clean_server,
+            "heartbeat_ok": hb_ok,
+            "heartbeat_error": hb_err,
+            "health": self.health_snapshot(),
+        }
 
     def _mcp_post(self, payload: dict[str, Any], notification: bool = False, timeout: float = 30.0) -> dict[str, Any]:
         headers = {
@@ -511,6 +974,39 @@ class VcatAgentRunner:
         return _parse_mcp_response(resp.headers.get("Content-Type", ""), resp.text)
 
     def probe_local_mcp(self) -> tuple[bool, dict[str, Any]]:
+        host, port = _parse_mcp_host_port(self.mcp_url)
+        token_configured = bool((self.mcp_token or "").strip())
+        port_open = True if self._mcp_client is not None else _probe_tcp_port(host, port, timeout=0.6)
+        self.last_mcp_port_open = port_open
+
+        if not token_configured:
+            self._mcp_session_id = None
+            self.last_mcp_ready = False
+            self.last_mcp_tool_count = 0
+            self.last_mcp_error = "未配置本机发布端服务令牌 (VCAT_MCP_TOKEN)"
+            return False, {
+                "mcp_port": port,
+                "mcp_port_open": port_open,
+                "mcp_token_configured": False,
+                "mcp_ready": False,
+                "mcp_error": self.last_mcp_error,
+                "tool_count": 0,
+            }
+
+        if not port_open:
+            self._mcp_session_id = None
+            self.last_mcp_ready = False
+            self.last_mcp_tool_count = 0
+            self.last_mcp_error = f"本机发布端 ({host}:{port}) 未启动或未开启 MCP 服务"
+            return False, {
+                "mcp_port": port,
+                "mcp_port_open": False,
+                "mcp_token_configured": True,
+                "mcp_ready": False,
+                "mcp_error": self.last_mcp_error,
+                "tool_count": 0,
+            }
+
         try:
             self._mcp_session_id = None
             self._req_id += 1
@@ -524,28 +1020,73 @@ class VcatAgentRunner:
                         "capabilities": {},
                         "clientInfo": {"name": "vcat-agent", "version": AGENT_VERSION},
                     },
-                }
+                },
+                timeout=8.0,
             )
-            self._mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, notification=True)
+            self._mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, notification=True, timeout=8.0)
             self._req_id += 1
-            tl = self._mcp_post({"jsonrpc": "2.0", "id": self._req_id, "method": "tools/list", "params": {}})
+            tl = self._mcp_post({"jsonrpc": "2.0", "id": self._req_id, "method": "tools/list", "params": {}}, timeout=8.0)
             tools = (tl.get("result") or {}).get("tools") or []
             self.last_mcp_ready = True
+            self.last_mcp_port_open = True
+            self.last_mcp_error = None
+            self.last_mcp_tool_count = len(tools)
             info = (init.get("result") or {}).get("serverInfo") or {}
-            return True, {"tool_count": len(tools), "server_version": info.get("version", "3.1.0")}
-        except Exception:
+            return True, {
+                "tool_count": len(tools),
+                "server_version": info.get("version", "3.1.0"),
+                "mcp_port": port,
+                "mcp_port_open": True,
+                "mcp_token_configured": True,
+                "mcp_ready": True,
+                "mcp_error": None,
+            }
+        except httpx.HTTPStatusError as exc:
             self._mcp_session_id = None
             self.last_mcp_ready = False
-            return False, {}
+            self.last_mcp_tool_count = 0
+            code = exc.response.status_code
+            if code in (401, 403):
+                self.last_mcp_error = f"本机发布端服务令牌无效或已过期 (HTTP {code})"
+            else:
+                self.last_mcp_error = f"本机发布端 MCP 返回 HTTP {code}"
+            return False, {
+                "mcp_port": port,
+                "mcp_port_open": port_open,
+                "mcp_token_configured": True,
+                "mcp_ready": False,
+                "mcp_error": self.last_mcp_error,
+                "tool_count": 0,
+            }
+        except Exception as exc:
+            self._mcp_session_id = None
+            self.last_mcp_ready = False
+            self.last_mcp_tool_count = 0
+            self.last_mcp_error = f"连接本机发布端失败: {str(exc)[:120]}"
+            return False, {
+                "mcp_port": port,
+                "mcp_port_open": port_open,
+                "mcp_token_configured": True,
+                "mcp_ready": False,
+                "mcp_error": self.last_mcp_error,
+                "tool_count": 0,
+            }
 
     def heartbeat_once(self) -> dict[str, Any]:
+        if not self.node_secret or (not self.server_url and self._server_client is None):
+            raise RuntimeError("本机执行端尚未完成配对")
         ready, caps = self.probe_local_mcp()
+        daemon_ok = detect_daemon_installed(self.state_dir)
         caps = {
             **caps,
             "agent_version": AGENT_VERSION,
             "supports_self_upgrade": True,
+            "supports_self_uninstall": True,
+            "install_kind": self.install_kind,
+            "daemon_installed": daemon_ok,
             "channel": "long_poll" if self.poll_wait > 0 else "short_poll",
             "os_platform": platform.system().lower(),
+            "arch": platform.machine().lower(),
             "pid": os.getpid(),
             "local_port": self.local_port,
             "agent_home": str(Path(__file__).resolve().parent),
@@ -558,20 +1099,237 @@ class VcatAgentRunner:
         }
         if self._pending_name_sync and self.node_name:
             payload["node_name"] = self.node_name
-        resp = self._post_server("/internal/agents/heartbeat", payload)
-        resp.raise_for_status()
-        data = resp.json()
+        try:
+            resp = self._post_server("/internal/agents/heartbeat", payload)
+            resp.raise_for_status()
+            data = resp.json()
+        except httpx.HTTPStatusError as exc:
+            self.last_heartbeat_ok = False
+            self.consecutive_heartbeat_failures += 1
+            if exc.response.status_code == 401:
+                self.credentials_invalid = True
+                self.last_heartbeat_error = "执行节点凭据已吊销或失效 (HTTP 401)，请一键重新配对"
+            else:
+                self.last_heartbeat_error = f"服务端心跳返回 HTTP {exc.response.status_code}"
+            raise
+        except Exception as exc:
+            self.last_heartbeat_ok = False
+            self.consecutive_heartbeat_failures += 1
+            self.last_heartbeat_error = f"心跳上报失败: {str(exc)[:160]}"
+            raise
+
+        self.last_heartbeat_at = datetime.now(timezone.utc).isoformat()
+        self.last_heartbeat_ok = True
+        self.last_heartbeat_error = None
+        self.consecutive_heartbeat_failures = 0
+        self.credentials_invalid = False
         srv_name = str(data.get("node_name") or "").strip()
         changed = False
-        if self._pending_name_sync:
-            self._pending_name_sync = False
-            changed = True
-        if srv_name and srv_name != self.node_name:
-            self.node_name = srv_name
-            changed = True
-        if changed and self.node_secret:
-            self._save_credentials()
+        with self._state_lock:
+            if self._pending_name_sync:
+                self._pending_name_sync = False
+                changed = True
+            if srv_name and srv_name != self.node_name:
+                self.node_name = srv_name
+                changed = True
+            if changed and self.node_secret:
+                self._save_credentials()
         return data
+
+    def health_snapshot(self) -> dict[str, Any]:
+        return {
+            "agent_online": True,
+            "paired": self.is_paired,
+            "credentials_invalid": self.credentials_invalid,
+            "agent_version": AGENT_VERSION,
+            "mode": "client_local",
+            "install_kind": self.install_kind,
+            "daemon_installed": detect_daemon_installed(self.state_dir),
+            "supports_self_upgrade": True,
+            "supports_self_uninstall": True,
+            "node_id": self.node_id or None,
+            "node_name": self.node_name or None,
+            "server_url": self.server_url or None,
+            "local_port": self.local_port,
+            "mcp_ready": self.last_mcp_ready,
+            "mcp_port_open": self.last_mcp_port_open,
+            "mcp_token_configured": bool((self.mcp_token or "").strip()),
+            "mcp_error": self.last_mcp_error,
+            "mcp_tool_count": self.last_mcp_tool_count,
+            "last_heartbeat_at": self.last_heartbeat_at,
+            "last_heartbeat_ok": self.last_heartbeat_ok,
+            "last_heartbeat_error": self.last_heartbeat_error,
+            "consecutive_heartbeat_failures": self.consecutive_heartbeat_failures,
+            "last_poll_ok": self.last_poll_ok,
+            "last_poll_error": self.last_poll_error,
+            "os_platform": platform.system().lower(),
+            "arch": platform.machine().lower(),
+            "pid": os.getpid(),
+        }
+
+    def diagnose_snapshot(self) -> dict[str, Any]:
+        self.probe_local_mcp()
+        snap = self.health_snapshot()
+        issues: list[dict[str, Any]] = []
+        if not self.is_paired:
+            issues.append(
+                {
+                    "code": "credentials_invalid" if self.credentials_invalid else "not_paired",
+                    "severity": "error",
+                    "message": self.last_heartbeat_error or "本机执行端尚未配对或凭据已吊销",
+                    "suggested_action": "rebind_pair",
+                }
+            )
+        elif self.last_heartbeat_ok is False:
+            issues.append(
+                {
+                    "code": "heartbeat_failed",
+                    "severity": "error",
+                    "message": self.last_heartbeat_error or "心跳上报失败",
+                    "suggested_action": "reconnect_heartbeat",
+                }
+            )
+        if not snap["mcp_token_configured"]:
+            issues.append(
+                {
+                    "code": "mcp_token_missing",
+                    "severity": "warn",
+                    "message": "未配置本机发布端服务令牌 (VCAT_MCP_TOKEN)",
+                    "suggested_action": "update_mcp_token",
+                }
+            )
+        elif not snap["mcp_port_open"]:
+            issues.append(
+                {
+                    "code": "mcp_port_closed",
+                    "severity": "warn",
+                    "message": self.last_mcp_error or "本机发布端 (127.0.0.1:3199) 未启动",
+                    "suggested_action": "open_promoter_client",
+                }
+            )
+        elif not snap["mcp_ready"]:
+            issues.append(
+                {
+                    "code": "mcp_error",
+                    "severity": "warn",
+                    "message": self.last_mcp_error or "本机发布端 MCP 连接异常",
+                    "suggested_action": "update_mcp_token",
+                }
+            )
+        if not snap["daemon_installed"]:
+            issues.append(
+                {
+                    "code": "daemon_missing",
+                    "severity": "info",
+                    "message": "尚未检测到开机自启守护配置",
+                    "suggested_action": "ensure_daemon",
+                }
+            )
+        return {
+            **snap,
+            "issues": issues,
+            "log_tail": _read_tail_log_lines(self.state_dir, max_lines=20),
+        }
+
+    def repair_local(
+        self,
+        action: str = "reconnect_heartbeat",
+        *,
+        mcp_token: str = "",
+        server_url: str = "",
+        pair_code: str = "",
+        node_name: str = "",
+        sync_user_env: bool = True,
+    ) -> dict[str, Any]:
+        act = (action or "reconnect_heartbeat").strip().lower()
+        actions_done: list[str] = []
+
+        if act == "update_mcp_token" or (act == "auto" and (mcp_token or "").strip()):
+            clean_tok = (mcp_token or "").strip()
+            if not clean_tok:
+                raise ValueError("请填写本机渠道推广器服务令牌 (VCAT_MCP_TOKEN)")
+            self.mcp_token = clean_tok
+            persist_mcp_token(self.state_dir, clean_tok)
+            self._mcp_session_id = None
+            self.probe_local_mcp()
+            actions_done.append("已更新本机发布端服务令牌")
+            if self.is_paired:
+                try:
+                    self.heartbeat_once()
+                    actions_done.append("已立即上报心跳至服务端")
+                except Exception as exc:
+                    actions_done.append(f"心跳重试失败: {exc}")
+            self.wake_heartbeat()
+            return {"ok": True, "action": act, "actions_done": actions_done, "diagnose": self.diagnose_snapshot()}
+
+        if act == "rebind_pair" or (act == "auto" and (pair_code or "").strip()):
+            target_srv = (server_url or self.server_url).strip()
+            res = self.pair_from_web(
+                server_url=target_srv,
+                pair_code=pair_code,
+                node_name=node_name,
+                mcp_token=mcp_token,
+                sync_user_env=sync_user_env,
+            )
+            actions_done.append("已完成重新配对并立即上报心跳")
+            return {"ok": True, "action": act, "actions_done": actions_done, "pair": res, "diagnose": self.diagnose_snapshot()}
+
+        if act == "ensure_daemon":
+            ok_d, msg_d = ensure_os_daemon(self.state_dir, self.server_url, install_kind=self.install_kind)
+            actions_done.append(msg_d)
+            if self.is_paired:
+                try:
+                    self.heartbeat_once()
+                except Exception:
+                    pass
+            self.wake_heartbeat()
+            return {"ok": ok_d, "action": act, "actions_done": actions_done, "diagnose": self.diagnose_snapshot()}
+
+        # reconnect_heartbeat / auto fallback
+        if (mcp_token or "").strip():
+            self.mcp_token = mcp_token.strip()
+            persist_mcp_token(self.state_dir, self.mcp_token)
+            actions_done.append("已更新本机发布端服务令牌")
+        self._mcp_session_id = None
+        if self.is_paired:
+            try:
+                self.heartbeat_once()
+                actions_done.append("已强制重连并成功上报心跳")
+                self.wake_heartbeat()
+                return {"ok": True, "action": act, "actions_done": actions_done, "diagnose": self.diagnose_snapshot()}
+            except Exception as exc:
+                self.wake_heartbeat()
+                return {
+                    "ok": False,
+                    "action": act,
+                    "error": str(exc),
+                    "actions_done": actions_done,
+                    "diagnose": self.diagnose_snapshot(),
+                }
+        return {
+            "ok": False,
+            "action": act,
+            "error": "本机执行端尚未配对或凭据已失效，请执行重新配对",
+            "actions_done": actions_done,
+            "diagnose": self.diagnose_snapshot(),
+        }
+
+    def _handle_internal_self_uninstall(self, args: dict[str, Any]) -> dict[str, Any]:
+        delay_sec = float(args.get("delay_sec") or 1.5)
+        dry_run = bool(args.get("dry_run", False)) or self.uninstall_dry_run
+        info = schedule_detached_uninstall(self.state_dir, delay_sec=delay_sec, dry_run=dry_run)
+        if not dry_run:
+            def _delayed_exit() -> None:
+                time.sleep(max(0.4, min(delay_sec * 0.6, 1.0)))
+                os._exit(0)
+
+            threading.Thread(target=_delayed_exit, daemon=True, name="agent-self-uninstall-exit").start()
+        return {
+            "uninstalling": True,
+            "agent_version": AGENT_VERSION,
+            "install_kind": self.install_kind,
+            **info,
+        }
 
     def _load_receipts(self) -> dict[str, Any]:
         if not self.receipts_path.is_file():
@@ -858,16 +1616,35 @@ class VcatAgentRunner:
         }
 
     def poll_once(self) -> bool:
-        if self.poll_wait > 0:
-            resp = self._post_server(
-                "/internal/agents/poll",
-                {},
-                params={"wait": self.poll_wait},
-                timeout=max(30.0, self.poll_wait + 15.0),
-            )
-        else:
-            resp = self._post_server("/internal/agents/poll", {})
-        resp.raise_for_status()
+        if not self.is_paired:
+            return False
+        try:
+            if self.poll_wait > 0:
+                resp = self._post_server(
+                    "/internal/agents/poll",
+                    {},
+                    params={"wait": self.poll_wait},
+                    timeout=max(30.0, self.poll_wait + 15.0),
+                )
+            else:
+                resp = self._post_server("/internal/agents/poll", {})
+            resp.raise_for_status()
+            self.last_poll_ok = True
+            self.last_poll_error = None
+        except httpx.HTTPStatusError as exc:
+            self.last_poll_ok = False
+            if exc.response.status_code == 401:
+                self.credentials_invalid = True
+                self.last_poll_error = "执行节点凭据已吊销或失效 (HTTP 401)"
+                self.last_heartbeat_ok = False
+                self.last_heartbeat_error = self.last_poll_error
+            else:
+                self.last_poll_error = f"长轮询返回 HTTP {exc.response.status_code}"
+            raise
+        except Exception as exc:
+            self.last_poll_ok = False
+            self.last_poll_error = str(exc)[:160]
+            raise
         cmd = resp.json().get("command")
         if not cmd:
             return False
@@ -888,6 +1665,16 @@ class VcatAgentRunner:
         if tool_name == "internal_self_upgrade":
             try:
                 payload = self._handle_internal_self_upgrade(cmd.get("arguments") or {})
+                res = {"ok": True, "status": "SUCCEEDED", "payload": payload, "error_message": None}
+            except Exception as exc:
+                res = {"ok": False, "status": "FAILED", "payload": None, "error_message": str(exc)}
+            self._save_receipt(action_id, res)
+            self._post_server(f"/internal/agents/commands/{action_id}/result", res).raise_for_status()
+            return True
+
+        if tool_name == "internal_self_uninstall":
+            try:
+                payload = self._handle_internal_self_uninstall(cmd.get("arguments") or {})
                 res = {"ok": True, "status": "SUCCEEDED", "payload": payload, "error_message": None}
             except Exception as exc:
                 res = {"ok": False, "status": "FAILED", "payload": None, "error_message": str(exc)}
@@ -974,6 +1761,26 @@ class VcatAgentRunner:
 
 
 def _build_local_status_html(runner: VcatAgentRunner) -> str:
+    snap = runner.health_snapshot()
+    if not snap["paired"]:
+        banner_cls = "warn"
+        banner_txt = "本机执行端已启动，正在等待获客空间网页下发配对（请返回获客空间网页点击「一键自动配对」）。"
+    elif snap["mcp_ready"]:
+        banner_cls = "ok"
+        banner_txt = "本机执行端与发布端服务均已就绪，可正常使用零上传本机选片与自动发布。"
+    else:
+        banner_cls = "warn"
+        banner_txt = f"本机执行端已在线，但发布端服务异常：{html.escape(str(snap['mcp_error'] or '未连接 127.0.0.1:3199'))}"
+    srv_html = (
+        f'<a href="{html.escape(runner.server_url)}" target="_blank" rel="noreferrer">{html.escape(runner.server_url)}</a>'
+        if runner.server_url
+        else "尚未绑定"
+    )
+    hb_suffix = (
+        "（正常）"
+        if snap["last_heartbeat_ok"]
+        else (f"（异常: {html.escape(str(snap['last_heartbeat_error']))}）" if snap["last_heartbeat_error"] else "")
+    )
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>本机发布执行端状态</title>
 <style>
@@ -985,21 +1792,21 @@ body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-wid
 small{{color:#64748b}}
 </style></head><body>
 <h2>本机发布执行端状态</h2>
-<div class="banner {'ok' if runner.last_mcp_ready else 'warn'}">
-  {'本机发布端服务就绪，可正常使用零上传本机选片与自动发布。' if runner.last_mcp_ready else '尚未连接到本机发布端（127.0.0.1:3199），请确认已打开桌面发布端并启用 MCP 服务。'}
-</div>
+<div class="banner {banner_cls}">{banner_txt}</div>
 <div class="card">
+  <p><strong>配对状态：</strong>{'已配对' if snap['paired'] else ('凭据已失效' if snap['credentials_invalid'] else '等待配对')}</p>
   <p><strong>节点名称：</strong>{html.escape(runner.node_name or '未命名')} <small>({html.escape(runner.node_id or '-')})</small></p>
-  <p><strong>Agent 版本：</strong>v{html.escape(AGENT_VERSION)}</p>
+  <p><strong>Agent 版本：</strong>v{html.escape(AGENT_VERSION)} <small>({html.escape(snap['install_kind'])})</small></p>
   <p><strong>本机助手端口：</strong>127.0.0.1:{runner.local_port}</p>
-  <p><strong>获客空间地址：</strong><a href="{html.escape(runner.server_url)}" target="_blank" rel="noreferrer">{html.escape(runner.server_url)}</a></p>
+  <p><strong>最近心跳：</strong>{html.escape(str(snap['last_heartbeat_at'] or '暂无'))} {hb_suffix}</p>
+  <p><strong>获客空间地址：</strong>{srv_html}</p>
 </div>
 </body></html>"""
 
 
 def _allowed_origins_for(server_url: str) -> set[str]:
     origins: set[str] = set()
-    parsed = urlparse(server_url)
+    parsed = urlparse(server_url or "")
     if parsed.scheme and parsed.netloc:
         origins.add(f"{parsed.scheme}://{parsed.netloc}")
         if parsed.hostname in ("127.0.0.1", "localhost"):
@@ -1013,17 +1820,24 @@ def _allowed_origins_for(server_url: str) -> set[str]:
     return origins
 
 
-def start_local_helper_server(runner: VcatAgentRunner, server_url: str, port: int | None = None) -> ThreadingHTTPServer | None:
-    allowed_origins = _allowed_origins_for(server_url)
+def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", port: int | None = None) -> ThreadingHTTPServer | None:
+    initial_origins = _allowed_origins_for(server_url)
     bind_port = int(port if port is not None else runner.local_port)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-        def _matched_origin(self) -> str:
+        def _current_allowed_origins(self) -> set[str]:
+            return initial_origins | _allowed_origins_for(runner.server_url)
+
+        def _matched_origin(self, *, allow_any_valid_http: bool = False) -> str:
             origin = (self.headers.get("Origin") or "").strip()
-            if origin and origin in allowed_origins:
+            if not origin:
+                return ""
+            if origin in self._current_allowed_origins():
+                return origin
+            if allow_any_valid_http and _is_valid_http_origin(origin):
                 return origin
             return ""
 
@@ -1045,8 +1859,21 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str, port: in
             self.end_headers()
             self.wfile.write(body)
 
+        def _can_bootstrap_origin(self, raw_origin: str) -> bool:
+            if not raw_origin:
+                return True
+            if raw_origin in self._current_allowed_origins():
+                return True
+            if (not runner.is_paired or runner.credentials_invalid) and _is_valid_http_origin(raw_origin):
+                return True
+            return False
+
         def do_OPTIONS(self) -> None:
-            origin = self._matched_origin()
+            raw_origin = (self.headers.get("Origin") or "").strip()
+            allow_open = self.path in ("/health", "/local/pair", "/local/diagnose", "/local/repair", "/local/uninstall")
+            origin = self._matched_origin(allow_any_valid_http=(allow_open and (self.path == "/health" or not runner.is_paired or runner.credentials_invalid)))
+            if not origin and raw_origin in self._current_allowed_origins():
+                origin = raw_origin
             if not origin:
                 self.send_response(403)
                 self.end_headers()
@@ -1057,7 +1884,6 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str, port: in
             self.end_headers()
 
         def do_GET(self) -> None:
-            origin = self._matched_origin()
             if self.path == "/":
                 body = _build_local_status_html(runner).encode("utf-8")
                 self.send_response(200)
@@ -1068,36 +1894,14 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str, port: in
                 self.wfile.write(body)
                 return
             if self.path == "/health":
-                self._send_json(
-                    200,
-                    {
-                        "agent_online": True,
-                        "agent_version": AGENT_VERSION,
-                        "mode": "client_local",
-                        "node_id": runner.node_id,
-                        "node_name": runner.node_name,
-                        "local_port": runner.local_port,
-                        "mcp_ready": runner.last_mcp_ready,
-                        "os_platform": platform.system().lower(),
-                    },
-                    origin=origin,
-                )
+                origin = self._matched_origin(allow_any_valid_http=True)
+                self._send_json(200, runner.health_snapshot(), origin=origin)
                 return
+            origin = self._matched_origin()
             self._send_json(404, {"detail": "not found"}, origin=origin)
 
         def do_POST(self) -> None:
             raw_origin = (self.headers.get("Origin") or "").strip()
-            origin = self._matched_origin()
-            if raw_origin and not origin:
-                self._send_json(403, {"detail": "Origin 未被本机执行端信任"})
-                return
-
-            ticket = (self.headers.get("X-Local-Ticket") or "").strip()
-            ok_ticket, err_or_uid = verify_local_ticket(runner.node_secret, runner.node_id, ticket)
-            if not ok_ticket:
-                self._send_json(401, {"detail": err_or_uid}, origin=origin)
-                return
-
             try:
                 length = int(self.headers.get("Content-Length") or "0")
                 raw_body = self.rfile.read(min(length, 256 * 1024)) if length > 0 else b"{}"
@@ -1105,7 +1909,103 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str, port: in
                 if not isinstance(payload, dict):
                     payload = {}
             except Exception:
-                self._send_json(400, {"detail": "请求 JSON 格式无效"}, origin=origin)
+                self._send_json(400, {"detail": "请求 JSON 格式无效"}, origin=self._matched_origin(allow_any_valid_http=True))
+                return
+
+            ticket = (self.headers.get("X-Local-Ticket") or "").strip()
+            ok_ticket, err_or_uid = verify_local_ticket(runner.node_secret, runner.node_id, ticket)
+
+            if self.path == "/local/pair":
+                target_server = str(payload.get("server_url") or raw_origin or runner.server_url or "").strip()
+                try:
+                    norm_srv = _normalize_server_url(target_server)
+                except ValueError as exc:
+                    self._send_json(422, {"detail": str(exc)}, origin=raw_origin if _is_valid_http_origin(raw_origin) else "")
+                    return
+                srv_origins = _allowed_origins_for(norm_srv)
+                cors_origin = raw_origin if (raw_origin and raw_origin in (srv_origins | self._current_allowed_origins())) else ""
+                if raw_origin and raw_origin not in (srv_origins | self._current_allowed_origins()):
+                    self._send_json(403, {"detail": "配对请求的 Origin 与目标服务端地址不一致，已拒绝"})
+                    return
+                if runner.is_paired and not ok_ticket:
+                    same_origin = bool(raw_origin and raw_origin in self._current_allowed_origins())
+                    allow_rebind = bool(payload.get("force_rebind")) and (runner.last_heartbeat_ok is False or same_origin)
+                    if not allow_rebind:
+                        self._send_json(
+                            409,
+                            {
+                                "detail": "本机执行端当前已绑定其他有效节点，请先在托盘解除绑定或携带本机票据后再重新配对",
+                                "code": "NEED_LOCAL_CONFIRM",
+                                "current_node_id": runner.node_id,
+                                "current_node_name": runner.node_name,
+                            },
+                            origin=cors_origin,
+                        )
+                        return
+                try:
+                    res = runner.pair_from_web(
+                        server_url=norm_srv,
+                        pair_code=str(payload.get("pair_code") or ""),
+                        node_name=str(payload.get("node_name") or ""),
+                        mcp_token=str(payload.get("mcp_token") or ""),
+                    )
+                    self._send_json(200, res, origin=cors_origin)
+                except httpx.HTTPStatusError as exc:
+                    detail = f"配对注册失败 (HTTP {exc.response.status_code})"
+                    try:
+                        body = exc.response.json()
+                        if isinstance(body, dict) and body.get("detail"):
+                            detail = str(body["detail"])
+                    except Exception:
+                        pass
+                    self._send_json(exc.response.status_code, {"detail": detail}, origin=cors_origin)
+                except Exception as exc:
+                    self._send_json(422, {"detail": str(exc)}, origin=cors_origin)
+                return
+
+            if self.path in ("/local/diagnose", "/local/repair", "/local/uninstall"):
+                origin = self._matched_origin(allow_any_valid_http=(not runner.is_paired or runner.credentials_invalid))
+                if raw_origin and not self._can_bootstrap_origin(raw_origin):
+                    self._send_json(403, {"detail": "Origin 未被本机执行端信任"})
+                    return
+                allow_unauthed_recovery = (not runner.is_paired) or runner.credentials_invalid or (runner.last_heartbeat_ok is False)
+                if not ok_ticket and not (allow_unauthed_recovery and (not raw_origin or self._can_bootstrap_origin(raw_origin))):
+                    self._send_json(401, {"detail": err_or_uid}, origin=origin)
+                    return
+
+                if self.path == "/local/diagnose":
+                    self._send_json(200, runner.diagnose_snapshot(), origin=origin)
+                    return
+
+                if self.path == "/local/repair":
+                    try:
+                        res = runner.repair_local(
+                            action=str(payload.get("action") or "reconnect_heartbeat"),
+                            mcp_token=str(payload.get("mcp_token") or ""),
+                            server_url=str(payload.get("server_url") or raw_origin or runner.server_url or ""),
+                            pair_code=str(payload.get("pair_code") or ""),
+                            node_name=str(payload.get("node_name") or ""),
+                        )
+                        self._send_json(200, res, origin=origin)
+                    except Exception as exc:
+                        self._send_json(422, {"detail": str(exc)}, origin=origin)
+                    return
+
+                if self.path == "/local/uninstall":
+                    try:
+                        info = runner._handle_internal_self_uninstall(payload)
+                        self._send_json(200, {"ok": True, **info}, origin=origin)
+                    except Exception as exc:
+                        self._send_json(500, {"detail": str(exc)}, origin=origin)
+                    return
+
+            origin = self._matched_origin()
+            if raw_origin and not origin:
+                self._send_json(403, {"detail": "Origin 未被本机执行端信任"})
+                return
+
+            if not ok_ticket:
+                self._send_json(401, {"detail": err_or_uid}, origin=origin)
                 return
 
             if self.path == "/local/pick-file":
@@ -1355,13 +2255,202 @@ def _start_watchdog(last_tick_ref: list[float], timeout_sec: float, logger: logg
     t.start()
 
 
+def handle_protocol_url_on_runner(runner: VcatAgentRunner, raw_url: str) -> dict[str, Any]:
+    parsed = parse_protocol_url(raw_url)
+    action = parsed["action"]
+    params = parsed["params"]
+    if action == "pair":
+        return runner.pair_from_web(
+            server_url=params.get("server") or params.get("server_url") or runner.server_url,
+            pair_code=params.get("code") or params.get("pair_code") or "",
+            node_name=params.get("name") or params.get("node_name") or "",
+            mcp_token=params.get("mcp_token") or "",
+        )
+    if action == "repair":
+        sub = (params.get("action") or ("rebind_pair" if params.get("code") else "reconnect_heartbeat")).strip()
+        return runner.repair_local(
+            action=sub,
+            server_url=params.get("server") or params.get("server_url") or runner.server_url,
+            pair_code=params.get("code") or params.get("pair_code") or "",
+            node_name=params.get("name") or params.get("node_name") or "",
+            mcp_token=params.get("mcp_token") or "",
+        )
+    if action == "uninstall":
+        return runner._handle_internal_self_uninstall({})
+    runner.wake_heartbeat()
+    return {"ok": True, "action": action, "health": runner.health_snapshot()}
+
+
+def forward_protocol_url_to_running_instance(raw_url: str, local_port: int = 18899) -> bool:
+    """When another instance already owns the lock, forward acq-vcat-agent:// action over loopback."""
+    try:
+        parsed = parse_protocol_url(raw_url)
+    except ValueError:
+        return False
+    action = parsed["action"]
+    params = parsed["params"]
+    base = f"http://127.0.0.1:{int(local_port)}"
+    try:
+        with httpx.Client(timeout=8.0, trust_env=False) as c:
+            if action == "pair":
+                r = c.post(
+                    f"{base}/local/pair",
+                    json={
+                        "server_url": params.get("server") or params.get("server_url") or "",
+                        "pair_code": params.get("code") or params.get("pair_code") or "",
+                        "node_name": params.get("name") or params.get("node_name") or "",
+                        "mcp_token": params.get("mcp_token") or "",
+                        "force_rebind": True,
+                    },
+                )
+                return r.status_code < 400
+            if action == "repair":
+                sub = params.get("action") or ("rebind_pair" if params.get("code") else "reconnect_heartbeat")
+                r = c.post(
+                    f"{base}/local/repair",
+                    json={
+                        "action": sub,
+                        "server_url": params.get("server") or params.get("server_url") or "",
+                        "pair_code": params.get("code") or params.get("pair_code") or "",
+                        "node_name": params.get("name") or params.get("node_name") or "",
+                        "mcp_token": params.get("mcp_token") or "",
+                    },
+                )
+                return r.status_code < 400
+            if action == "uninstall":
+                r = c.post(f"{base}/local/uninstall", json={})
+                return r.status_code < 400
+            r = c.get(f"{base}/health")
+            return r.status_code == 200
+    except Exception:
+        return False
+
+
+def start_background_heartbeat_thread(
+    runner: VcatAgentRunner,
+    stop_event: threading.Event,
+    logger: logging.Logger,
+    *,
+    interval_sec: float = 15.0,
+) -> threading.Thread:
+    """Run heartbeats on an independent background thread so long tasks never trigger false offline."""
+
+    def _hb_loop() -> None:
+        while not stop_event.is_set():
+            runner._hb_wake.clear()
+            if runner.is_paired:
+                try:
+                    runner.heartbeat_once()
+                except Exception as exc:
+                    logger.warning("心跳上报异常: %s", exc)
+            else:
+                try:
+                    runner.probe_local_mcp()
+                except Exception:
+                    pass
+            runner._hb_wake.wait(timeout=interval_sec)
+
+    t = threading.Thread(target=_hb_loop, daemon=True, name="agent-heartbeat-loop")
+    t.start()
+    return t
+
+
+def run_agent_forever(
+    runner: VcatAgentRunner,
+    *,
+    state_dir: Path,
+    poll_wait: float = 25.0,
+    stop_event: threading.Event | None = None,
+    handle_url: str = "",
+) -> int:
+    """Shared runtime loop usable from CLI main() and desktop_app.py GUI wrapper."""
+    if handle_url and _probe_tcp_port("127.0.0.1", runner.local_port, timeout=0.35):
+        if forward_protocol_url_to_running_instance(handle_url, local_port=runner.local_port):
+            return 0
+
+    try:
+        lock_fh = acquire_instance_lock(state_dir)
+    except RuntimeError as exc:
+        if handle_url:
+            forward_protocol_url_to_running_instance(handle_url, local_port=runner.local_port)
+            return 0
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    logger = _configure_logger(state_dir)
+    ttl_days = float(os.environ.get("VCAT_MEDIA_CACHE_TTL_DAYS", "7"))
+    cleanup_media_cache(runner.cache_dir, ttl_days=ttl_days)
+
+    helper_srv = start_local_helper_server(runner, runner.server_url, port=runner.local_port)
+    if handle_url:
+        try:
+            handle_protocol_url_on_runner(runner, handle_url)
+        except Exception as exc:
+            logger.warning("处理协议唤起参数异常: %s", exc)
+
+    logger.info(
+        "vcat_agent 已启动 | version=%s | paired=%s | node_name=%s | node_id=%s | local_port=%d | server=%s",
+        AGENT_VERSION,
+        runner.is_paired,
+        runner.node_name or "未命名",
+        runner.node_id or "-",
+        runner.local_port,
+        runner.server_url or "待配对",
+    )
+
+    stop_ev = stop_event or threading.Event()
+    hb_thread = start_background_heartbeat_thread(runner, stop_ev, logger, interval_sec=15.0)
+    last_cache_gc = time.monotonic()
+    last_tick = [time.monotonic()]
+    runner._on_tick = lambda: last_tick.__setitem__(0, time.monotonic())
+    _start_watchdog(last_tick, max(360.0, float(poll_wait) * 3.0), logger)
+    fail_streak = 0
+    try:
+        while not stop_ev.is_set():
+            last_tick[0] = time.monotonic()
+            if time.monotonic() - last_cache_gc >= 21600:
+                cleanup_media_cache(runner.cache_dir, ttl_days=ttl_days)
+                last_cache_gc = time.monotonic()
+            if not runner.is_paired:
+                stop_ev.wait(timeout=1.0)
+                continue
+            try:
+                worked = runner.poll_once()
+                fail_streak = 0
+            except Exception as exc:
+                logger.warning("指令轮询异常: %s", exc)
+                worked = False
+                fail_streak += 1
+            if fail_streak > 0:
+                stop_ev.wait(timeout=min(10.0, float(2 ** min(fail_streak - 1, 3))))
+            elif runner.poll_wait > 0:
+                stop_ev.wait(timeout=0.05)
+            else:
+                stop_ev.wait(timeout=0.5 if worked else 2.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_ev.set()
+        runner.wake_heartbeat()
+        hb_thread.join(timeout=2.0)
+        if helper_srv:
+            helper_srv.shutdown()
+        try:
+            lock_fh.close()
+        except Exception:
+            pass
+    return 0
+
+
 def main() -> int:
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--env-file", default="")
     known, _ = pre.parse_known_args()
+    default_state_dir = Path(os.environ.get("VCAT_STATE_DIR", str(Path.home() / ".acquisition-vcat-agent"))).expanduser()
     if known.env_file:
         _load_env_file(Path(known.env_file).expanduser())
     else:
+        _load_env_file(default_state_dir / "vcat_agent.env")
         _load_env_file(Path(__file__).resolve().parent / "vcat_agent.env")
         _load_env_file(Path(__file__).resolve().parent.parent / ".env")
 
@@ -1372,25 +2461,23 @@ def main() -> int:
     parser.add_argument("--mcp-token", default=os.environ.get("VCAT_MCP_TOKEN", ""))
     parser.add_argument("--pair-token", default="")
     parser.add_argument("--register-only", action="store_true", help="Register credentials, persist env, and exit")
+    parser.add_argument("--handle-url", default="", help="Handle acq-vcat-agent:// protocol URL")
+    parser.add_argument("--allow-unpaired", action="store_true", help="Allow starting in unpaired standby mode waiting for browser pairing")
     parser.add_argument("--node-name", default=os.environ.get("VCAT_NODE_NAME", ""))
     parser.add_argument("--local-port", type=int, default=int(os.environ.get("VCAT_LOCAL_PORT", "18899")))
     parser.add_argument("--poll-wait", type=float, default=float(os.environ.get("VCAT_POLL_WAIT", "25")))
     parser.add_argument("--min-interval", type=float, default=float(os.environ.get("VCAT_MIN_INTERVAL", "3.2")))
     parser.add_argument(
         "--state-dir",
-        default=str(Path(os.environ.get("VCAT_STATE_DIR", str(Path.home() / ".acquisition-vcat-agent"))).expanduser()),
+        default=str(default_state_dir),
     )
     args = parser.parse_args()
 
-    if not args.server:
-        print("请通过 --server 或环境变量 VCAT_SERVER_URL 提供获客空间服务地址", file=sys.stderr)
-        return 2
-
     state_dir = Path(args.state_dir).expanduser()
-    persist_agent_env(state_dir, args.server, local_port=args.local_port, sync_user_env=True)
-
-    if not args.mcp_token and not (args.register_only and args.pair_token):
-        print("请通过 --mcp-token 或环境变量 VCAT_MCP_TOKEN 提供本机发布端服务令牌", file=sys.stderr)
+    if args.server:
+        persist_agent_env(state_dir, args.server, local_port=args.local_port, sync_user_env=True)
+    elif args.register_only:
+        print("请通过 --server 或环境变量 VCAT_SERVER_URL 提供获客空间服务地址", file=sys.stderr)
         return 2
 
     cli_node_name_provided = any(arg == "--node-name" or arg.startswith("--node-name=") for arg in sys.argv[1:])
@@ -1410,69 +2497,13 @@ def main() -> int:
         runner.register(args.pair_token, (args.node_name or "").strip() or platform.node() or "local-agent")
     if args.register_only:
         return 0
-    if not runner.node_secret:
-        print("未检测到节点凭据，请传入 --pair-token 完成首次配对", file=sys.stderr)
-        return 2
 
-    try:
-        lock_fh = acquire_instance_lock(state_dir)
-    except RuntimeError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-
-    logger = _configure_logger(state_dir)
-    ttl_days = float(os.environ.get("VCAT_MEDIA_CACHE_TTL_DAYS", "7"))
-    cleanup_media_cache(runner.cache_dir, ttl_days=ttl_days)
-
-    helper_srv = start_local_helper_server(runner, args.server, port=args.local_port)
-    logger.info(
-        "vcat_agent 已启动 | node_name=%s | node_id=%s | local_port=%d | server=%s",
-        runner.node_name or "未命名",
-        runner.node_id,
-        runner.local_port,
-        runner.server_url,
+    return run_agent_forever(
+        runner,
+        state_dir=state_dir,
+        poll_wait=args.poll_wait,
+        handle_url=args.handle_url,
     )
-    last_hb = 0.0
-    last_cache_gc = time.monotonic()
-    last_tick = [time.monotonic()]
-    runner._on_tick = lambda: last_tick.__setitem__(0, time.monotonic())
-    _start_watchdog(last_tick, max(360.0, float(args.poll_wait) * 3.0), logger)
-    fail_streak = 0
-    try:
-        while True:
-            last_tick[0] = time.monotonic()
-            if time.monotonic() - last_cache_gc >= 21600:
-                cleanup_media_cache(runner.cache_dir, ttl_days=ttl_days)
-                last_cache_gc = time.monotonic()
-            if time.monotonic() - last_hb >= 15:
-                try:
-                    runner.heartbeat_once()
-                    last_hb = time.monotonic()
-                except Exception as exc:
-                    logger.warning("心跳上报异常: %s", exc)
-            try:
-                worked = runner.poll_once()
-                fail_streak = 0
-            except Exception as exc:
-                logger.warning("指令轮询异常: %s", exc)
-                worked = False
-                fail_streak += 1
-            if fail_streak > 0:
-                time.sleep(min(10.0, float(2 ** min(fail_streak - 1, 3))))
-            elif runner.poll_wait > 0:
-                time.sleep(0.05)
-            else:
-                time.sleep(0.5 if worked else 2.0)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        if helper_srv:
-            helper_srv.shutdown()
-        try:
-            lock_fh.close()
-        except Exception:
-            pass
-    return 0
 
 
 if __name__ == "__main__":
