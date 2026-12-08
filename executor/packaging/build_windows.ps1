@@ -42,6 +42,9 @@ if (Test-Path $WorkDir) { Remove-Item -Recurse -Force $WorkDir }
   --workpath $WorkDir `
   --specpath $BuildDir `
   (Join-Path $ExecutorDir "desktop_app.py")
+if ($LASTEXITCODE -ne 0) {
+  throw "PyInstaller 打包失败，退出码: $LASTEXITCODE"
+}
 
 Write-Host "[3/4] 使用 Inno Setup 编译免管理员安装器 (.exe)..."
 $Iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
@@ -58,6 +61,9 @@ if (-not $Iscc) {
 }
 
 & $Iscc "/DAppVersion=$AgentVer" "/O$OutDir" (Join-Path $ScriptDir "installer.iss")
+if ($LASTEXITCODE -ne 0) {
+  throw "Inno Setup (ISCC.exe) 编译失败，退出码: $LASTEXITCODE"
+}
 
 $SetupExe = Join-Path $OutDir "AcquisitionAgent-Windows-x64-Setup.exe"
 if ($env:WIN_SIGN_PFX -and (Test-Path $env:WIN_SIGN_PFX)) {

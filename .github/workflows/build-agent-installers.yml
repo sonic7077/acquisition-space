@@ -28,7 +28,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-15
             os_key: macos_arm64
             filename: AcquisitionAgent-macOS-arm64.pkg
           - runner: macos-15-intel
@@ -79,7 +79,7 @@ jobs:
 
   merge-manifest:
     needs: [build-macos, build-windows]
-    if: always() && (needs.build-macos.result == 'success' || needs.build-windows.result == 'success')
+    if: always() && needs.build-macos.result != 'cancelled' && needs.build-windows.result != 'cancelled'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
