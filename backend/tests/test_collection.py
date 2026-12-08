@@ -443,3 +443,48 @@ def test_missing_douyin_search_id_does_not_spend_a_second_search_call(setup):
     run = client.get('/api/collection/runs').json()[0]
     assert len(search_calls) == 1 and run['calls'] == 2
     assert run['status'] == 'partial' and '搜索 ID' in run['error']
+
+
+def test_collection_budget_is_isolated_per_user(setup):
+    from backend.app.integrations.collection import run_collection_job
+
+    app, admin, ip, team = setup
+    assert admin.put('/api/settings', json={'collection': {'daily_budget': 1}}).is_success
+    for uname, role in (('quota-leader', 'leader'), ('quota-member', 'member')):
+        res = admin.post('/api/users', json={
+            'username': uname, 'password': 'QuotaUser-123!', 'name': uname,
+            'role': role, 'team_id': team['id'], 'ip_ids': [ip['id']],
+        })
+        assert res.is_success, res.text
+    leader = TestClient(app)
+    assert leader.post('/api/auth/login', json={'username': 'quota-leader', 'password': 'QuotaUser-123!'}).is_success
+    member = TestClient(app)
+    assert member.post('/api/auth/login', json={'username': 'quota-member', 'password': 'QuotaUser-123!'}).is_success
+
+    app.state.integration_transport = httpx.MockTransport(
+        lambda r: httpx.Response(200, json={'code': 200, 'data': {'data': [{'aweme_info': video()}], 'has_more': 0}})
+    )
+
+    # Member exhausts their own 1/1 daily quota
+    m_job = member.post('/api/collection/search', json=options(ip['id'], pages=1)).json()
+    run_collection_job(app, m_job['id'])
+    assert member.get('/api/collection/status').json()['today_calls'] == 1
+    assert leader.get('/api/collection/status').json()['today_calls'] == 0
+    assert admin.get('/api/collection/status').json()['today_calls'] == 0
+
+    # Member's second search is blocked by their own exhausted quota
+    m_job2 = member.post('/api/collection/search', json=options(ip['id'], pages=1)).json()
+    run_collection_job(app, m_job2['id'])
+    m_run2 = next(r for r in member.get('/api/collection/runs').json() if r['id'] == m_job2['id'])
+    assert m_run2['status'] == 'failed' and '预算' in m_run2['error']
+
+    # Leader and Admin each still have their independent 1/1 daily quota
+    l_job = leader.post('/api/collection/search', json=options(ip['id'], pages=1)).json()
+    run_collection_job(app, l_job['id'])
+    assert leader.get('/api/collection/status').json()['today_calls'] == 1
+    assert admin.get('/api/collection/status').json()['today_calls'] == 0
+
+    a_job = admin.post('/api/collection/search', json=options(ip['id'], pages=1)).json()
+    run_collection_job(app, a_job['id'])
+    assert admin.get('/api/collection/status').json()['today_calls'] == 1
+    assert member.get('/api/collection/status').json()['today_calls'] == 1

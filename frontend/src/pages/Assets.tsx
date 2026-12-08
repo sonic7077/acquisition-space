@@ -509,11 +509,11 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                 onChange={(e) => upload(e.target.files, "cover2")} />
               <input hidden multiple ref={imageInput} disabled={busy} type="file" accept=".png,.jpg,.jpeg,.webp"
                 onChange={(e) => upload(e.target.files, "image")} />
-              {isWechatDerivative && <>
+              {isWechatDerivative && <div className="button-row">
                 <button type="button" disabled={busy} onClick={() => coverInput.current?.click()}>选择公众号封面</button>
                 <input hidden type="file" ref={coverInput} accept=".png,.jpg,.jpeg,.webp" disabled={busy}
                   onChange={event => upload(event.target.files, "cover")} />
-              </>}
+              </div>}
 
               {selectedDraftImages.length > 0 && (
                 <div className="schema-preview">
@@ -557,9 +557,11 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       <textarea rows={3} disabled={busy} value={pastePaths} onChange={(e) => setPastePaths(e.target.value)}
                         placeholder="/Users/yourname/Videos/demo.mp4" />
                     </Field>
-                    <button type="button" disabled={busy || !pastePaths.trim()} onClick={inspectAndRegisterPasted}>
-                      校验本机路径并零上传登记
-                    </button>
+                    <div className="form-actions">
+                      <button type="button" disabled={busy || !pastePaths.trim()} onClick={inspectAndRegisterPasted}>
+                        校验本机路径并零上传登记
+                      </button>
+                    </div>
                   </div>
                 </details>
               )}
@@ -575,11 +577,15 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                 ))}
               </ul>}
             </div>}
-            {selectedDraft.publish_derivative && selectedDraft.approved_version !== selectedDraft.version &&
-              <Notice>子稿审核通过后即可安排发布。</Notice>}
-            {canSendToPublish(selectedDraft) && <button type="button" className="primary"
-              disabled={busy} onClick={() => c.go("ops-tasks/new", selectedDraft.id)}>发送到发布任务</button>}
           </div>
+          {((selectedDraft.publish_derivative && selectedDraft.approved_version !== selectedDraft.version) || canSendToPublish(selectedDraft)) && (
+            <div className="drawer-footer">
+              {selectedDraft.publish_derivative && selectedDraft.approved_version !== selectedDraft.version &&
+                <Notice>子稿审核通过后即可安排发布。</Notice>}
+              {canSendToPublish(selectedDraft) && <button type="button" className="primary"
+                disabled={busy} onClick={() => c.go("ops-tasks/new", selectedDraft.id)}>发送到发布任务</button>}
+            </div>
+          )}
         </dialog>
       )}
       <Card title="已关联媒体资产">

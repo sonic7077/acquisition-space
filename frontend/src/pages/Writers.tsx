@@ -327,9 +327,11 @@ function WriterLearning(c: Ctx & { writer: Row }) {
                 <input name="speaker" maxLength={100} placeholder="多人录音请填写发言人，例如说话人 1" />
               </Field>
             )}
-            <button className="primary" disabled={!!learningBusy}>
-              {learningBusy === "upload" ? "正在上传…" : "上传文件"}
-            </button>
+            <div className="modal-actions">
+              <button className="primary" disabled={!!learningBusy}>
+                {learningBusy === "upload" ? "正在上传…" : "上传文件"}
+              </button>
+            </div>
           </form>
         </Modal>
       )}
@@ -385,9 +387,11 @@ function WriterLearning(c: Ctx & { writer: Row }) {
                   ))}
               </>
             )}
-            <button className="primary">
-              {ruleModal.id ? "人工采纳规则" : "保存候选"}
-            </button>
+            <div className="modal-actions">
+              <button className="primary">
+                {ruleModal.id ? "人工采纳规则" : "保存候选"}
+              </button>
+            </div>
           </form>
         </Modal>
       )}

@@ -5,6 +5,8 @@ import { Card, Field, Notice, getError } from "../components/ui";
 import ExecutorNodesPanel from "../components/ExecutorNodesPanel";
 import { type Ctx } from "../context";
 import ChanjingPersonSettings from "./ChanjingPersonSettings";
+import ChanjingVoiceSettings from "./ChanjingVoiceSettings";
+import MiniMaxVoiceSettings from "./MiniMaxVoiceSettings";
 import SparkVoiceSettings from "./SparkVoiceSettings";
 
 type RuntimeStatus = "checking" | "ready" | "missing" | "error";
@@ -37,11 +39,11 @@ const CONFIG: Record<
   },
   collection: {
     name: "TikHub采集",
-    desc: "接入 api.tikhub.io 抖音、小红书、视频号关键词搜索与评论；预算按请求次数计，失败请求也计入。",
+    desc: "接入 api.tikhub.io 抖音、小红书、视频号关键词搜索与评论；每日调用预算按每个账号独立计算、互不占用，失败请求也计入本人当日配额。",
     fields: [
       ["base_url", "TikHub服务地址"],
       ["api_key", "API Key", "password"],
-      ["daily_budget", "每日调用预算", "number"],
+      ["daily_budget", "每日调用预算（每账号独立）", "number"],
     ],
   },
   transcription: {
@@ -65,10 +67,22 @@ const CONFIG: Record<
   },
   framevideo: {
     name: "蝉镜数字人",
-    desc: "统一使用一组蝉镜开放平台 App ID 与 Secret Key，同时支持蝉镜直连口播、本人数字人绑定与蝉镜 Agent（官方 MCP）；运行主机用 FrameVideo 渲染视频和封面。",
+    desc: "统一配置蝉镜开放平台 App ID 与 Secret Key，支持蝉镜数字人口播、本人数字人、本人声音绑定与数字人转场；运行主机用 FrameVideo 渲染视频和封面。",
     fields: [
       ["app_id", "App ID"],
       ["secret_key", "Secret Key", "password"],
+    ],
+  },
+  minimax_tts: {
+    name: "MiniMax 声音克隆",
+    desc: "接入 MiniMax Speech 2.8 / 02 声音复刻与语音合成；启用后可在像素讲解、蓝书讲解和蝉镜数字人视频生成中选择 MiniMax 配音。",
+    fields: [
+      ["base_url", "服务地址（国内默认 https://api.minimaxi.com/v1，海外 https://api.minimax.io/v1）"],
+      ["api_key", "API Key", "password"],
+      ["group_id", "Group ID（可选）"],
+      ["model", "语音合成模型", "minimax_model"],
+      ["voice_id", "默认克隆音色 ID（可选，也可下方上传音频克隆）"],
+      ["voice_name", "默认音色名称（可选）"],
     ],
   },
   executor: {
@@ -245,7 +259,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
         data[key] = Number(v);
       } else data[key] = key === "overlap_max" ? Number(v) / 100 : type === "number" ? Number(v) : v;
     });
-    if (isChanjing || ["model","collection","feishu","image_generation"].includes(tab)) data.enabled = f.get("enabled") === "on";
+    if (isChanjing || ["model","collection","feishu","image_generation","minimax_tts"].includes(tab)) data.enabled = f.get("enabled") === "on";
     if (tab === "pixel_media") {
       data.enabled = f.get("enabled") === "on";
       data.clone_engine = f.get("clone_engine");
@@ -258,7 +272,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
     const payload = isChanjing
       ? {
           framevideo: data,
-          chanjing_agent: { enabled: f.get("agent_enabled") === "on" },
+          chanjing_agent: { enabled: Boolean(data.enabled) },
         }
       : { [tab]: data };
     const result = await c.run(async () => {
@@ -316,7 +330,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                       : "")
                   }
                 >
-                  {type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
+                  {type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "minimax_model" ? <select name={key} defaultValue={settings[tab]?.model || "speech-2.8-hd"}><option value="speech-2.8-hd">speech-2.8-hd（推荐 · 高拟真）</option><option value="speech-2.8-turbo">speech-2.8-turbo（极速低延迟）</option><option value="speech-02-hd">speech-02-hd（经典高拟真）</option><option value="speech-02-turbo">speech-02-turbo（经典极速）</option><option value="speech-2.6-hd">speech-2.6-hd</option><option value="speech-2.6-turbo">speech-2.6-turbo</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
                     name={key}
                     type={type === "int" || type === "float" ? "number" : (type || "text")}
                     step={tab === "discovery" || key === "overlap_max" || type === "float" ? "any" : type === "int" ? "1" : undefined}
@@ -327,7 +341,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                     defaultValue={
                       key === "overlap_max" ? Number(((settings.rules?.overlap_max ?? .08) * 100).toPrecision(15))
                       : key === "overlap_min" ? (settings.rules?.overlap_min ?? 8)
-                      : type === "password" ? "" : ((isChanjing && key === "app_id" ? (settings.framevideo?.app_id || settings.chanjing_agent?.app_id || "") : settings[tab]?.[key]) ?? (key === "base_url" && tab === "collection" ? "https://api.tikhub.io" : key === "daily_budget" ? 100 : key === "prepublish_lead_minutes" ? 120 : key === "catchup_minutes" || key === "preflight_minutes" ? 30 : key === "draft_retry_max" ? 3 : key === "draft_retry_interval_minutes" ? 10 : ""))
+                      : type === "password" ? "" : ((isChanjing && key === "app_id" ? (settings.framevideo?.app_id || settings.chanjing_agent?.app_id || "") : settings[tab]?.[key]) ?? (key === "base_url" && tab === "collection" ? "https://api.tikhub.io" : key === "base_url" && tab === "minimax_tts" ? "https://api.minimaxi.com/v1" : key === "daily_budget" ? 100 : key === "prepublish_lead_minutes" ? 120 : key === "catchup_minutes" || key === "preflight_minutes" ? 30 : key === "draft_retry_max" ? 3 : key === "draft_retry_interval_minutes" ? 10 : ""))
                     }
                     readOnly={(tab === "collection" && key === "base_url")}
                     placeholder={
@@ -365,14 +379,15 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
               {tab === "image_generation" && <label className="check-row">
                 <input name="enabled" type="checkbox" defaultChecked={settings.image_generation?.enabled} />启用封面生图
               </label>}
+              {tab === "minimax_tts" && <label className="check-row">
+                <input name="enabled" type="checkbox" defaultChecked={Boolean(settings.minimax_tts?.enabled)} />启用 MiniMax 声音克隆（在视频生成中提供可选项）
+              </label>}
               {isChanjing && <>
                 <label className="check-row"><input name="enabled" type="checkbox"
-                  defaultChecked={Boolean(settings.framevideo?.enabled)} />启用蝉镜数字人（开放平台直连）</label>
-                <label className="check-row"><input name="agent_enabled" type="checkbox"
-                  defaultChecked={Boolean(settings.chanjing_agent?.enabled)} />启用蝉镜 Agent（官方 MCP）</label>
+                  defaultChecked={Boolean(settings.framevideo?.enabled || settings.chanjing_agent?.enabled)} />启用蝉镜数字人</label>
                 <p role="status" className="muted">
                   {videoRuntime === "ready" && agentRuntime === "ready"
-                    ? "运行主机已就绪，启用后可在待发布任务中选择「蝉镜直连口播」或「蝉镜 Agent 口播」。"
+                    ? "运行主机已就绪，启用后可在待发布任务中选择「蝉镜数字人 · FrameVideo」。"
                     : videoRuntime === "missing" || agentRuntime === "missing"
                       ? "运行主机尚未就绪。请检查蝉镜凭据和 FrameVideo 渲染环境。"
                       : videoRuntime === "error" || agentRuntime === "error"
@@ -385,7 +400,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                 <label className="check-row"><input name="allow_interaction_write" type="checkbox" defaultChecked={Boolean(settings.executor?.allow_interaction_write)}/>允许在运营页外发评论回复与私信（默认关闭，仅受控人工确认触发）</label>
                 <label className="check-row"><input name="allow_account_hard_delete" type="checkbox" defaultChecked={Boolean(settings.executor?.allow_account_hard_delete)}/>测试期间允许物理删除业务账号（默认关闭，开启后仅管理员可用，将永久删除账号及关联测试记录）</label>
               </>}
-              <div className="button-row">
+              <div className="form-actions start">
                 <button className="primary" disabled={busy}>
                   保存设置
                 </button>
@@ -401,7 +416,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                 ) && (
                   <button
                     type="button"
-                    className="danger"
+                    className="danger action-push"
                     disabled={busy}
                     onClick={clearCredentials}
                   >
@@ -422,7 +437,17 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
           ) : (
             <p>正在加载管理员设置…</p>
           )}
-          {tab === "framevideo" && settings && <ChanjingPersonSettings revision={c.version} />}
+          {tab === "framevideo" && settings && <>
+            <ChanjingPersonSettings revision={c.version} />
+            <ChanjingVoiceSettings revision={c.version} />
+          </>}
+          {tab === "minimax_tts" && settings && (
+            <MiniMaxVoiceSettings
+              config={settings.minimax_tts}
+              run={c.run}
+              onSettingsUpdated={setSettings}
+            />
+          )}
           {tab === "pixel_media" && settings && <SparkVoiceSettings run={c.run} />}
           {tab === "rules" && <div className="schema-preview">
             <h3>自动阻塞项</h3>
@@ -482,9 +507,10 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                   </Field>
                 ))}
               </div>
-              <div className="button-row">
+              <div className="form-actions start">
                 <button
                   type="button"
+                  className="primary"
                   onClick={() =>
                     c.run(async () => {
                       const next = await api('/settings', {

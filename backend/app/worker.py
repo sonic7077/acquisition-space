@@ -1,5 +1,7 @@
 """Separate durable writer worker; safe failures, bounded requests, permission recheck."""
+import fcntl
 import logging
+import os
 from threading import Thread
 import time
 from datetime import datetime, timedelta, timezone
@@ -58,9 +60,31 @@ def run_once(app):
     return run_primary(app) or run_next_transcript(app)
 
 
+def _write_heartbeat(data_dir):
+    target = data_dir / 'worker-heartbeat'
+    tmp = data_dir / f'.worker-heartbeat.{os.getpid()}.tmp'
+    try:
+        tmp.write_text(now(), encoding='utf-8')
+        tmp.replace(target)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def run_primary(app):
+    with (app.state.data_dir / 'worker-primary.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return _run_primary_locked(app)
+
+
+def _run_primary_locked(app):
     Session = app.state.Session
-    (app.state.data_dir / 'worker-heartbeat').write_text(now())
+    _write_heartbeat(app.state.data_dir)
     from .integrations.common import pending
     from .integrations.collection import run_collection_job
     from .integrations.feishu import run_sync_job
@@ -121,7 +145,8 @@ def run_primary(app):
             row.payload = {**row.payload, 'status': 'failed', 'error': '模型配置不完整或未启用'}
             db.commit()
             return True
-        row.payload = {**row.payload, 'status': 'running', 'attempts': row.payload.get('attempts', 0) + 1, 'lease_until': (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()}
+        lease_until = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+        row.payload = {**row.payload, 'status': 'running', 'attempts': row.payload.get('attempts', 0) + 1, 'lease_until': lease_until}
         row.updated_at = now()
         db.commit()
     body = None
@@ -166,6 +191,9 @@ def run_primary(app):
     with Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         job = db.get(Record, job_id)
+        if not job or job.payload.get('status') != 'running' or job.payload.get('lease_until') != lease_until:
+            db.commit()
+            return True
         owner = db.get(User, owner_id)
         retain_raw = True
         if (not owner or not owner.active or (ip_id and not active_ip(db.get(Record, ip_id)))
@@ -188,7 +216,8 @@ def run_primary(app):
             job.payload = {**job.payload, 'status': 'failed', 'error': error, 'raw_output': body[:20000] if retain_raw and ctx.get('structured_output') and isinstance(body, str) else None}
         else:
             result_kind = 'drafts' if ctx['skill'] in CONTENT_SKILLS else 'writer_analysis'
-            result_owner_id = db.get(Record, ctx['parent_draft_id']).owner_id if ctx.get('publish_derivative') else owner_id
+            parent_draft = db.get(Record, ctx['parent_draft_id']) if ctx.get('publish_derivative') else None
+            result_owner_id = parent_draft.owner_id if parent_draft else owner_id
             draft = Record(kind=result_kind, ip_id=ip_id, owner_id=result_owner_id, payload={'title': ctx['topic'][:16], 'body': body, 'skill': ctx['skill'], 'version': 1, 'approved_version': None, 'status': 'pending', 'fact_status': 'pending', 'history': [], 'sources': ctx['sources'], 'generation_job': job_id})
             if ctx.get('need_id'):
                 draft.payload = {**draft.payload, 'need_id': ctx['need_id'], 'demand_snapshot': ctx['demand_snapshot']}

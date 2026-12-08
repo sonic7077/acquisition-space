@@ -405,6 +405,7 @@ def database(path):
     @event.listens_for(engine, 'connect')
     def configure(dbapi, _):
         dbapi.execute('PRAGMA journal_mode=WAL')
+        dbapi.execute('PRAGMA synchronous=NORMAL')
         dbapi.execute('PRAGMA foreign_keys=ON')
         dbapi.execute('PRAGMA busy_timeout=30000')
     Base.metadata.create_all(engine)

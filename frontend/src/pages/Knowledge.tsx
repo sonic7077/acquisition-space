@@ -269,69 +269,74 @@ export default function Knowledge(c: Ctx) {
             onChange={(e) => setDoc({ ...doc, text: e.target.value })}
           />
           {c.me.role !== "member" && (
-            <>
-              <Field label="资料有效期（可选）">
-                <input
-                  type="date"
-                  value={doc.valid_until || ""}
-                  onChange={(e) =>
-                    setDoc({ ...doc, valid_until: e.target.value })
-                  }
-                />
-              </Field>
-              <button
-                onClick={() =>
-                  c.run(async () => {
-                    const d = await patch("/knowledge/" + doc.id, {
-                      text: doc.text,
-                      valid_until: doc.valid_until || null,
-                    });
-                    setDoc({
-                      ...d,
-                      _savedText: d.text,
-                      _savedValid: d.valid_until || null,
-                    });
-                  }, "修订已保存为待核验；受影响稿件将重新审核")
+            <Field label="资料有效期（可选）">
+              <input
+                type="date"
+                value={doc.valid_until || ""}
+                onChange={(e) =>
+                  setDoc({ ...doc, valid_until: e.target.value })
                 }
-              >
-                保存修订，重新核验
-              </button>
-            </>
+              />
+            </Field>
           )}
-          <div className="button-row">
+          <div className="modal-actions split">
             <Badge value={doc.status} />
-            {c.me.role !== "member" && doc.status !== "template" && (
-              <>
+            {c.me.role !== "member" && (
+              <div className="button-row">
                 <button
-                  className="primary"
-                  disabled={
-                    doc.text !== doc._savedText ||
-                    (doc.valid_until || null) !== doc._savedValid
-                  }
+                  type="button"
                   onClick={() =>
                     c.run(async () => {
-                      await patch("/knowledge/" + doc.id, {
-                        status: "verified",
+                      const d = await patch("/knowledge/" + doc.id, {
+                        text: doc.text,
+                        valid_until: doc.valid_until || null,
                       });
-                      setDoc(null);
-                    }, "资料已核验，可供写手引用")
+                      setDoc({
+                        ...d,
+                        _savedText: d.text,
+                        _savedValid: d.valid_until || null,
+                      });
+                    }, "修订已保存为待核验；受影响稿件将重新审核")
                   }
                 >
-                  核验通过
+                  保存修订，重新核验
                 </button>
-                <button
-                  onClick={() =>
-                    c.run(async () => {
-                      await patch("/knowledge/" + doc.id, {
-                        status: "archived",
-                      });
-                      setDoc(null);
-                    }, "已归档")
-                  }
-                >
-                  归档
-                </button>
-              </>
+                {doc.status !== "template" && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        c.run(async () => {
+                          await patch("/knowledge/" + doc.id, {
+                            status: "archived",
+                          });
+                          setDoc(null);
+                        }, "已归档")
+                      }
+                    >
+                      归档
+                    </button>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={
+                        doc.text !== doc._savedText ||
+                        (doc.valid_until || null) !== doc._savedValid
+                      }
+                      onClick={() =>
+                        c.run(async () => {
+                          await patch("/knowledge/" + doc.id, {
+                            status: "verified",
+                          });
+                          setDoc(null);
+                        }, "资料已核验，可供写手引用")
+                      }
+                    >
+                      核验通过
+                    </button>
+                  </>
+                )}
+              </div>
             )}
           </div>
           <Notice>

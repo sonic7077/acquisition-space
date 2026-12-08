@@ -160,7 +160,7 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
         </div>
         <div className="topic-help" aria-live="polite">
           {service.today_calls != null
-            ? <><strong>采集服务今日已用 {count(service.today_calls)} / {count(service.daily_budget)} 次</strong> {service.budget_date && <span className="muted">{service.budget_date}（北京时间）</span>}</>
+            ? <><strong>采集服务今日已用 {count(service.today_calls)} / {count(service.daily_budget)} 次</strong> {service.budget_date && <span className="muted">{service.budget_date}（北京时间）</span>} <span className="muted">· 当前账号独立配额，各用户互不占用</span></>
             : <span className="muted">{budgetError ? '调用统计暂时无法读取。' : '正在读取采集调用统计…'}</span>}
           {budgetError && service.today_calls != null && <p className="error-text">调用统计暂时无法刷新，显示上次结果。</p>}
         </div>
@@ -222,6 +222,6 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
     </Card>
     <Notice>评论自动按平台ID去重进入客户线索，标为研究评论；意向需人工核实。作品描述不等于语音逐字稿。飞书仅在管理员配置启用后同步。</Notice>
     {writing&&<MaterialWriterDialog c={c} material={writing} preferredWriter={c.preferredWriter} onClose={()=>{setWriting(null);setPulse(value=>value+1)}}/>}
-    {modal&&<Modal title="新增素材" onClose={()=>setModal(false)}><form onSubmit={e=>{e.preventDefault();const data=Object.fromEntries(new FormData(e.currentTarget));c.run(async()=>{await post('/records/materials',data);setModal(false)},'素材已保存')}}><Field label="标题"><input name="title" required/></Field><Field label="正文 / 原话"><textarea name="body" rows={5}/></Field><Field label="作者"><input name="author"/></Field><Field label="来源平台"><select name="platform"><option>抖音</option><option>小红书</option><option>视频号</option><option>其他</option></select></Field><Field label="来源链接"><input name="source"/></Field><button className="primary">保存素材</button></form></Modal>}
+    {modal&&<Modal title="新增素材" onClose={()=>setModal(false)}><form onSubmit={e=>{e.preventDefault();const data=Object.fromEntries(new FormData(e.currentTarget));c.run(async()=>{await post('/records/materials',data);setModal(false)},'素材已保存')}}><Field label="标题"><input name="title" required/></Field><Field label="正文 / 原话"><textarea name="body" rows={5}/></Field><Field label="作者"><input name="author"/></Field><Field label="来源平台"><select name="platform"><option>抖音</option><option>小红书</option><option>视频号</option><option>其他</option></select></Field><Field label="来源链接"><input name="source"/></Field><div className="modal-actions"><button className="primary">保存素材</button></div></form></Modal>}
   </>;
 }

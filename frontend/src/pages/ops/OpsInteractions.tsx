@@ -242,9 +242,11 @@ export default function OpsInteractions(c: Ctx) {
                 placeholder="输入回复正文，或先点击 AI 草稿生成建议"
               />
             </Field>
-            <button className="primary" disabled={!allowWrite}>
-              {allowWrite ? "确认发送到平台" : "只读模式下禁止发送"}
-            </button>
+            <div className="modal-actions">
+              <button className="primary" disabled={!allowWrite}>
+                {allowWrite ? "确认发送到平台" : "只读模式下禁止发送"}
+              </button>
+            </div>
           </form>
         </Modal>
       )}
@@ -274,7 +276,7 @@ export default function OpsInteractions(c: Ctx) {
                 placeholder="输入私信内容"
               />
             </Field>
-            <div className="button-row">
+            <div className="modal-actions">
               <button
                 type="button"
                 onClick={() =>

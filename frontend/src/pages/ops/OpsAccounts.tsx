@@ -10,7 +10,7 @@ import {
   Download,
 } from "lucide-react";
 import { api, post, type Row } from "../../api";
-import { Badge, Card, Empty, Field, Modal, Notice } from "../../components/ui";
+import { Badge, Card, Empty, Field, Modal, Notice, safeHttpUrl } from "../../components/ui";
 import ExecutorNodesPanel from "../../components/ExecutorNodesPanel";
 import AgentDeployModal from "../../components/AgentDeployModal";
 import { type Ctx } from "../../context";
@@ -486,16 +486,18 @@ export default function OpsAccounts(c: Ctx) {
                   </select>
                 </Field>
               )}
-              <button className="primary" disabled={busy}>
-                生成登录链接 / 二维码
-              </button>
+              <div className="modal-actions">
+                <button className="primary" disabled={busy}>
+                  生成登录链接 / 二维码
+                </button>
+              </div>
             </form>
           ) : (
             <div>
               <Notice>请使用对应平台手机 App 扫描二维码或在下方官方登录页中完成登录授权。</Notice>
-              {challenge.iframe_url && (
+              {safeHttpUrl(challenge.iframe_url) && (
                 <div style={{ margin: "12px 0" }}>
-                  <a className="button-link" href={challenge.iframe_url} target="_blank" rel="noreferrer">
+                  <a className="button-link" href={safeHttpUrl(challenge.iframe_url)} target="_blank" rel="noreferrer">
                     在新标签页打开官方登录页 ↗
                   </a>
                 </div>
@@ -507,8 +509,22 @@ export default function OpsAccounts(c: Ctx) {
                   style={{ maxWidth: 220, borderRadius: 8, border: "1px solid #e2e8f0" }}
                 />
               </div>
-              <div className="button-row">
+              <div className="modal-actions">
                 <button
+                  type="button"
+                  onClick={() =>
+                    c.run(async () => {
+                      await post(`/ops/auth-challenges/${challenge.id}/cancel`, {});
+                      setChallenge(null);
+                      setReloginAccount(null);
+                      setLoginModal(false);
+                    }, "已取消待办并回收上号链接")
+                  }
+                >
+                  取消并回收链接
+                </button>
+                <button
+                  type="button"
                   className="primary"
                   onClick={() =>
                     c.run(async () => {
@@ -525,18 +541,6 @@ export default function OpsAccounts(c: Ctx) {
                   }
                 >
                   我已完成扫码 · 同步新账号
-                </button>
-                <button
-                  onClick={() =>
-                    c.run(async () => {
-                      await post(`/ops/auth-challenges/${challenge.id}/cancel`, {});
-                      setChallenge(null);
-                      setReloginAccount(null);
-                      setLoginModal(false);
-                    }, "已取消待办并回收上号链接")
-                  }
-                >
-                  取消并回收链接
                 </button>
               </div>
             </div>
@@ -557,7 +561,9 @@ export default function OpsAccounts(c: Ctx) {
               <input type="checkbox" name="cancel_pending" />
               若存在排队中的待发任务，同时取消后再移除
             </label>
-            <button className="primary">确认移除</button>
+            <div className="modal-actions">
+              <button className="primary">确认移除</button>
+            </div>
           </form>
         </Modal>
       )}
@@ -568,7 +574,9 @@ export default function OpsAccounts(c: Ctx) {
             <Field label="备注内容（留空清除）">
               <input name="remark" maxLength={200} placeholder="例如：核心主号-华东区" />
             </Field>
-            <button className="primary">保存备注</button>
+            <div className="modal-actions">
+              <button className="primary">保存备注</button>
+            </div>
           </form>
         </Modal>
       )}
@@ -576,7 +584,7 @@ export default function OpsAccounts(c: Ctx) {
       {dupData && (
         <Modal title="重复账号检查与去重" onClose={() => setDupData(null)}>
           <pre>{JSON.stringify(dupData, null, 2)}</pre>
-          <div className="button-row">
+          <div className="modal-actions">
             <button
               className="primary"
               onClick={() =>
@@ -601,7 +609,7 @@ export default function OpsAccounts(c: Ctx) {
           <Notice>
             仅在获客空间内下线禁用该业务账号：待执行队列任务将暂停、不可再派发新发布；不会影响本机发布端状态，可随时恢复「上线启用」。
           </Notice>
-          <div className="button-row" style={{ justifyContent: "flex-end" }}>
+          <div className="modal-actions">
             <button type="button" onClick={() => setOfflineAccountTarget(null)}>
               取消
             </button>
@@ -648,7 +656,7 @@ export default function OpsAccounts(c: Ctx) {
               <input type="checkbox" name="cancel_pending" />
               若存在排队中的待发任务，同时取消后再逻辑删除
             </label>
-            <div className="button-row" style={{ justifyContent: "flex-end" }}>
+            <div className="modal-actions">
               <button type="button" onClick={() => setSoftDeleteTarget(null)}>
                 取消
               </button>
@@ -684,7 +692,7 @@ export default function OpsAccounts(c: Ctx) {
             <Field label={`请输入账号昵称「${hardDeleteTarget.nickname}」以确认物理删除`}>
               <input name="confirm_nickname" required placeholder={hardDeleteTarget.nickname} />
             </Field>
-            <div className="button-row" style={{ justifyContent: "flex-end" }}>
+            <div className="modal-actions">
               <button type="button" onClick={() => setHardDeleteTarget(null)}>
                 取消
               </button>

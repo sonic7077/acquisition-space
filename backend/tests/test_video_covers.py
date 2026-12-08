@@ -69,3 +69,60 @@ def test_video_survives_cover_failure_and_retries_without_rerender(env, monkeypa
         with Image.open(BytesIO(admin.get(media + '/' + kind).content)) as cover:
             assert cover.size == dimensions
     assert admin.post(media + '/attach', json={'cover': 'portrait'}).status_code == 200
+
+
+def test_cover_ratios_support_single_multi_and_none(env, monkeypatch):
+    app, admin, ip, _ = env
+    monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
+    config = {'base_url': 'https://images.example/v1', 'model': 'fixture-image', 'api_key': 'cover-secret', 'enabled': True}
+    assert admin.put('/api/settings', json={'pixel_media': {'enabled': True}, 'image_generation': config}).is_success
+
+    requested_sizes = []
+
+    def handle(request):
+        payload = json.loads(request.content)
+        requested_sizes.append(payload['size'])
+        raw = BytesIO()
+        size = tuple(map(int, payload['size'].split('x')))
+        Image.new('RGB', size, '#124768').save(raw, format='PNG')
+        return httpx.Response(200, json={'data': [{'b64_json': base64.b64encode(raw.getvalue()).decode()}]})
+
+    original = video_covers.generate
+    monkeypatch.setattr(video_covers, 'generate',
+                        lambda *args: original(*args, transport=httpx.MockTransport(handle)))
+    monkeypatch.setattr(pixel_media, 'generate', lambda work, payload, stage: (work / 'video.mp4').write_bytes(b'video'))
+
+    route = '/api/assets/pixel'
+
+    # 1. Single ratio (portrait only) -> calls image API only once
+    d1 = short_draft(admin, ip)
+    j1 = admin.post(route, data={'draft_id': d1['id'], 'version': d1['version'], 'voice': 'male', 'cover_ratios': 'portrait'}).json()
+    assert j1['cover_ratios'] == ['portrait']
+    assert pixel_media.run_once(app)
+    assert requested_sizes == ['1024x1536']
+    assert admin.post(f"{route}/{j1['id']}/attach", json={'covers': ['portrait']}).is_success
+
+    # 2. Zero ratio (no cover) -> skips image API completely and attaches video-only
+    d2 = short_draft(admin, ip)
+    j2 = admin.post(route, data={'draft_id': d2['id'], 'version': d2['version'], 'voice': 'male', 'cover_ratios': 'none'}).json()
+    assert j2['cover_ratios'] == []
+    assert pixel_media.run_once(app)
+    assert requested_sizes == ['1024x1536']
+    s2 = admin.get(route, params={'draft_id': d2['id'], 'version': d2['version']}).json()['job']
+    assert s2['status'] == 'ready' and s2['cover_source'] == 'none' and not s2.get('cover_error')
+    assert admin.post(f"{route}/{j2['id']}/attach", json={'covers': ['portrait']}).status_code == 409
+    assert admin.post(f"{route}/{j2['id']}/covers").status_code == 409
+    a2 = admin.post(f"{route}/{j2['id']}/attach", json={'covers': []})
+    assert a2.is_success and a2.json()['covers'] == []
+    opt2 = admin.get('/api/schedules/content-options', params={'draft_id': d2['id']}).json()
+    assert opt2['video'] == '像素短视频.mp4' and opt2['cover'] is None
+
+    # 3. Both ratios -> attaches cover + cover2
+    d3 = short_draft(admin, ip)
+    j3 = admin.post(route, data={'draft_id': d3['id'], 'version': d3['version'], 'voice': 'male', 'cover_ratios': 'portrait,landscape'}).json()
+    assert pixel_media.run_once(app)
+    assert requested_sizes == ['1024x1536', '1024x1536', '1536x1024']
+    a3 = admin.post(f"{route}/{j3['id']}/attach", json={'covers': ['portrait', 'landscape']})
+    assert a3.is_success and a3.json()['covers'] == ['portrait', 'landscape']
+    opt3 = admin.get('/api/schedules/content-options', params={'draft_id': d3['id']}).json()
+    assert (opt3['cover'], opt3['cover2']) == ('像素封面-3x4.png', '像素封面-4x3.png')

@@ -8,6 +8,7 @@ DRAFT_PUSHED until an operator confirms public broadcast with evidence URL.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import html
 from pathlib import Path
 import httpx
 
@@ -76,7 +77,9 @@ def push_official_account_draft(
                         error_message=f"上传公众号封面素材失败: {up_data.get('errmsg', '未知错误')}",
                     )
 
-            html_content = "".join(f"<p>{line}</p>" for line in (body or "").splitlines() if line.strip()) or "<p></p>"
+            html_content = "".join(
+                f"<p>{html.escape(line)}</p>" for line in (body or "").splitlines() if line.strip()
+            ) or "<p></p>"
             draft_payload = {
                 "articles": [
                     {
@@ -103,5 +106,21 @@ def push_official_account_draft(
                     error_message=f"推送公众号草稿箱失败: {draft_data.get('errmsg', '未知错误')}",
                 )
             return WechatDraftResult(ok=True, mode="official_api", media_id=str(media_id))
+    except httpx.HTTPStatusError as exc:
+        return WechatDraftResult(
+            ok=False,
+            mode="official_api",
+            error_message=f"公众号接口返回 HTTP {exc.response.status_code}",
+        )
+    except httpx.HTTPError as exc:
+        return WechatDraftResult(
+            ok=False,
+            mode="official_api",
+            error_message=f"公众号接口网络异常（{type(exc).__name__}）",
+        )
     except Exception as exc:
-        return WechatDraftResult(ok=False, mode="official_api", error_message=f"公众号接口调用异常: {exc}")
+        return WechatDraftResult(
+            ok=False,
+            mode="official_api",
+            error_message=f"公众号接口调用异常（{type(exc).__name__}）",
+        )

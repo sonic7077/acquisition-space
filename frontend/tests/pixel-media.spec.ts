@@ -8,15 +8,20 @@ const draft = {
 const job = { id: "pixel-job", draft_id: draft.id, version: draft.version };
 
 async function openMedia(page: Page, request: APIRequestContext, cloneAvailable: boolean, {
-  mediaStatus = () => null, referenceConfigured = false, cloneUnavailableReason, schemes, ipId = draft.ip_id, transitionAvailable = false, personalAvatar,
+  mediaStatus = () => null, referenceConfigured = false, cloneUnavailableReason, schemes, ipId = draft.ip_id, transitionAvailable = false, personalAvatar, personalVoice, minimaxAvailable = false, minimaxVoiceConfigured = false, minimaxVoiceName = "", imageCoverEnabled = false,
 }: {
   mediaStatus?: () => "generated" | "generated_incomplete" | "complete" | null;
   schemes?: Array<{ id: string; name: string; aspect: string; variants: Array<{ id: string; name: string; description: string; available?: boolean; demo_url?: string; aspect?: string }> }>;
   referenceConfigured?: boolean;
   transitionAvailable?: boolean;
   personalAvatar?: { name: string };
+  personalVoice?: { id: string; name: string };
+  minimaxAvailable?: boolean;
+  minimaxVoiceConfigured?: boolean;
+  minimaxVoiceName?: string;
   ipId?: string | null;
   cloneUnavailableReason?: "spark_disabled" | "clone_runtime_missing";
+  imageCoverEnabled?: boolean;
 } = {}) {
   expect((await request.post("/api/auth/login", { data: { username: "admin", password: "admin" } })).ok()).toBe(true);
   await page.route("**/api/assets/pending-content", route => route.fulfill({
@@ -27,8 +32,10 @@ async function openMedia(page: Page, request: APIRequestContext, cloneAvailable:
   }));
   await page.route("**/api/assets/pixel/config", route => route.fulfill({
     json: { enabled: true, clone_available: cloneAvailable, reference_configured: referenceConfigured,
-      clone_unavailable_reason: cloneUnavailableReason, schemes,
-      transition_available: transitionAvailable, personal_avatar: personalAvatar },
+      clone_unavailable_reason: cloneUnavailableReason, schemes, image_cover_enabled: imageCoverEnabled,
+      transition_available: transitionAvailable, personal_avatar: personalAvatar, personal_voice: personalVoice,
+      minimax_available: minimaxAvailable, minimax_voice_configured: minimaxVoiceConfigured,
+      minimax_voice_name: minimaxVoiceName, minimax_model: minimaxAvailable ? "speech-2.8-hd" : "" },
   }));
   await page.goto("/#assets");
   await page.getByRole("button", { name: "进入工作台" }).click();
@@ -50,7 +57,6 @@ test("风格 Demo 使用当前方案与风格，关闭后保留媒体上传表�
     { id: "lanshu", name: "蓝书讲解", aspect: "16:9", variants: [
       { id: "editorial", name: "留白", description: "留白" },
       { id: "drafting", name: "图纸与注脚", description: "制图网格", demo_url: `${demoPrefix}/lanshu/drafting` },
-      { id: "presenter", name: "数字人口播", description: "数字人", available: false },
     ] },
   ] });
   await drawer.getByRole("radio", { name: "根据文案生成" }).check();
@@ -70,7 +76,7 @@ test("风格 Demo 使用当前方案与风格，关闭后保留媒体上传表�
   await scheme.selectOption("lanshu");
   await expect(style).toHaveValue("editorial");
   await expect(link).toHaveCount(0);
-  await expect(style.getByRole("option", { name: /数字人口播/ })).toBeDisabled();
+  await expect(style.getByRole("option", { name: /数字人口播/ })).toHaveCount(0);
   await style.selectOption("drafting");
   await expect(page.getByRole("dialog", { name: /Demo$/ })).toHaveCount(0);
   await link.click();
@@ -80,55 +86,6 @@ test("风格 Demo 使用当前方案与风格，关闭后保留媒体上传表�
   await expect(page.locator(".pixel-style-demo video")).toHaveCount(0);
   await expect(drawer).toBeVisible();
   await expect(style).toHaveValue("drafting");
-});
-
-test("数字人口播只需上传一张授权照片，沿用默认配音并展示生成进度", async ({ page, request }) => {
-  let requests = 0;
-  await page.route(/\/api\/assets\/pixel(?:\?.*)?$/, route => {
-    if (route.request().method() === "GET")
-      return route.fulfill({ json: { job: requests ? { ...job, status: "presenting", progress: 48 } : null } });
-    requests++;
-    const body = route.request().postData()!;
-    expect(body).toMatch(/name="variant"\r\n\r\npresenter/);
-    expect(body).toMatch(/name="voice"\r\n\r\nmale/);
-    expect(body).toContain('name="presenter_image"; filename="authorized.jpg"');
-    expect(body).toMatch(/name="presenter_authorized"\r\n\r\ntrue/);
-    expect(body).not.toContain('name="reference_audio"');
-    return route.fulfill({ status: 202, json: { ...job, status: "presenting", progress: 48 } });
-  });
-  const { drawer } = await openMedia(page, request, true, { schemes: [
-    { id: "pixel", name: "像素风讲解", aspect: "9:16", variants: [
-      { id: "arcade", name: "街机闯关", description: "街机", available: false },
-    ] },
-    { id: "lanshu", name: "蓝书讲解", aspect: "16:9", variants: [
-      { id: "editorial", name: "留白", description: "留白", available: false },
-      { id: "presenter", name: "数字人口播", description: "本地照片生成", available: true, aspect: "9:16" },
-    ] },
-  ] });
-  await drawer.getByRole("radio", { name: "根据文案生成" }).check();
-  await expect(drawer.getByRole("combobox", { name: "生成方案" })).toHaveValue("lanshu");
-  await expect(drawer.getByRole("combobox", { name: "生成风格" })).toHaveValue("presenter");
-  await expect(drawer.getByText("成片画幅：9:16", { exact: true })).toBeVisible();
-  const upload = drawer.getByLabel("数字人照片", { exact: true });
-  const consent = drawer.getByRole("checkbox", { name: /确认照片中的人物已成年/ });
-  const submit = drawer.getByRole("button", { name: "生成视频和封面" });
-  await expect(drawer.getByLabel("参考音频", { exact: true })).toHaveCount(0);
-  await expect(submit).toBeDisabled();
-  await upload.setInputFiles({ name: "shape.webp", mimeType: "image/webp", buffer: Buffer.from("not accepted") });
-  await expect(drawer.getByRole("alert")).toContainText("仅支持 PNG、JPG");
-  await expect(submit).toBeDisabled();
-  await upload.setInputFiles({ name: "first.jpg", mimeType: "image/jpeg", buffer: Buffer.from("first sample") });
-  await expect(submit).toBeDisabled();
-  await consent.check();
-  await expect(submit).toBeEnabled();
-  await upload.setInputFiles({ name: "authorized.jpg", mimeType: "image/jpeg", buffer: Buffer.from("new sample") });
-  await expect(consent).not.toBeChecked();
-  await consent.check();
-  await submit.click();
-  await expect(drawer.getByText(/正在生成数字人口型/)).toBeVisible();
-  await expect(drawer.getByText("48%", { exact: true })).toBeVisible();
-  await expect(drawer.getByRole("progressbar")).toHaveAttribute("value", "48");
-  expect(requests).toBe(1);
 });
 
 test("切换至蝉镜数字人时只提交公共音色，并保留重新生成和封面预览", async ({ page, request }) => {
@@ -159,13 +116,20 @@ test("切换至蝉镜数字人时只提交公共音色，并保留重新生成�
   await drawer.getByRole("radio", { name: "根据文案生成" }).check();
   const voice = drawer.getByRole("combobox", { name: "配音" });
   await voice.selectOption("clone");
+  await drawer.getByRole("radio", { name: "临时上传参考音频" }).check();
   await drawer.getByLabel("参考音频", { exact: true }).setInputFiles({
     name: "voice.wav", mimeType: "audio/wav", buffer: Buffer.from("RIFF sample"),
   });
   await drawer.getByRole("textbox", { name: "参考音频原文（可选）" }).fill("本机专用语音");
   await drawer.getByRole("checkbox", { name: /已获得声音权利人授权/ }).check();
   await drawer.getByRole("combobox", { name: "生成方案" }).selectOption("framevideo");
-  await expect(voice.getByRole("option")).toHaveText(["蝉镜公共男声", "蝉镜公共女声"]);
+  await expect(drawer.getByRole("combobox", { name: "生成风格" })).toHaveCount(0);
+  await expect(voice.getByRole("option")).toHaveText([
+    "蝉镜公共男声",
+    "蝉镜公共女声",
+    "蝉镜本人声音（请先在系统设置绑定）",
+    "MiniMax 声音克隆（请在系统设置配置并启用）",
+  ]);
   await expect(voice).toHaveValue("male");
   await expect(drawer.getByText(/稿件正文.*蝉镜.*蝉豆/)).toBeVisible();
   await expect(drawer.getByText("配音语速 1.2 倍")).toBeVisible();
@@ -177,8 +141,8 @@ test("切换至蝉镜数字人时只提交公共音色，并保留重新生成�
   await drawer.getByRole("textbox", { name: "调整提示词（可选）" }).fill("大字幕");
   await drawer.getByRole("button", { name: "提交重新生成" }).click();
   await expect(drawer.getByLabel("视频预览")).toHaveAttribute("src", "/api/assets/pixel/framevideo-job/video");
-  await expect(drawer.getByRole("radio", { name: "3∶4 竖版封面" })).toBeVisible();
-  await expect(drawer.getByRole("radio", { name: "4∶3 横版封面" })).toBeVisible();
+  await expect(drawer.getByRole("checkbox", { name: "3∶4 竖版封面" })).toBeVisible();
+  await expect(drawer.getByRole("checkbox", { name: "4∶3 横版封面" })).toBeVisible();
 });
 
 test("系统设置中不再显示数字人口播页签", async ({ page }) => {
@@ -216,9 +180,9 @@ test("短视频侧栏可选默认配音，轮询成片并关联横版封面", as
     return route.fulfill({ json: { job: status ? { ...job, status, progress: status === "ready" ? 100 : 0 } : null } });
   });
   await page.route("**/api/assets/pixel/pixel-job/attach", route => {
-    expect(route.request().postDataJSON()).toEqual({ cover: "landscape" });
+    expect(route.request().postDataJSON()).toEqual({ covers: ["landscape"] });
     status = "attached";
-    return route.fulfill({ json: { ...job, status, progress: 100, cover: "landscape" } });
+    return route.fulfill({ json: { ...job, status, progress: 100, cover: "landscape", covers: ["landscape"] } });
   });
   await page.route(/\/api\/assets\/pixel\/pixel-job\/(?:video|portrait|landscape)$/,
     route => route.fulfill({ status: 404 }));
@@ -236,7 +200,7 @@ test("短视频侧栏可选默认配音，轮询成片并关联横版封面", as
   await expect(drawer.getByRole("button", { name: /^选择视频与封面/ })).toBeVisible();
   await drawer.getByRole("radio", { name: "根据文案生成" }).check();
   const voice = drawer.getByRole("combobox", { name: "配音" });
-  await expect(voice.getByRole("option", { name: "克隆参考音色" })).toBeDisabled();
+  await expect(voice.getByRole("option", { name: /音色克隆/ })).toBeDisabled();
   await voice.selectOption("female");
   await drawer.getByRole("button", { name: "生成视频和封面" }).click();
   await expect(drawer.getByRole("progressbar")).toBeVisible();
@@ -248,7 +212,8 @@ test("短视频侧栏可选默认配音，轮询成片并关联横版封面", as
   await expect(drawer.locator("video")).toHaveAttribute("src", "/api/assets/pixel/pixel-job/video");
   await expect(drawer.getByRole("img", { name: "3∶4 竖版封面" })).toBeVisible();
   await expect(drawer.getByRole("img", { name: "4∶3 横版封面" })).toBeVisible();
-  await drawer.getByRole("radio", { name: "4∶3 横版封面" }).check();
+  await drawer.getByRole("checkbox", { name: "3∶4 竖版封面" }).uncheck();
+  await drawer.getByRole("checkbox", { name: "4∶3 横版封面" }).check();
   const callsBeforeAttach = apiListReads;
   await drawer.getByRole("button", { name: "关联视频和所选封面" }).click();
   await expect(drawer.getByRole("status")).toContainText("已关联视频和 4∶3 横版封面");
@@ -321,7 +286,15 @@ test("已配置本人音色用于生成时无需重复上传音频", async ({ pa
   });
   const { drawer } = await openMedia(page, request, true, { referenceConfigured: true });
   await drawer.getByRole("radio", { name: "根据文案生成" }).check();
-  await drawer.getByRole("combobox", { name: "配音" }).selectOption({ label: "使用本人声音（已保存）" });
+  const voice = drawer.getByRole("combobox", { name: "配音" });
+  await expect(voice.getByRole("option")).toHaveText([
+    "默认男声",
+    "默认女声",
+    "音色克隆（本地 · 已保存本人声音）",
+    "MiniMax 声音克隆（请在系统设置配置并启用）",
+  ]);
+  await voice.selectOption("clone");
+  await expect(drawer.getByRole("radio", { name: "使用已保存的本人声音" })).toBeChecked();
   await expect(drawer.getByText("音色克隆引擎：Spark-TTS")).toBeVisible();
   await expect(drawer.getByLabel("参考音频", { exact: true })).toHaveCount(0);
   await drawer.getByRole("button", { name: "生成视频和封面" }).click();
@@ -337,8 +310,13 @@ test("克隆环境缺失时仍显示已保存的本人音色和原因", async ({
   });
   await drawer.getByRole("radio", { name: "根据文案生成" }).check();
   const voice = drawer.getByRole("combobox", { name: "配音" });
-  await expect(voice.getByRole("option", { name: /已配置的本人音色/ })).toBeDisabled();
-  await expect(voice.getByRole("option", { name: "克隆参考音色" })).toBeDisabled();
+  await expect(voice.getByRole("option")).toHaveText([
+    "默认男声",
+    "默认女声",
+    "音色克隆（本地 · 已保存本人声音，暂不可用）",
+    "MiniMax 声音克隆（请在系统设置配置并启用）",
+  ]);
+  await expect(voice.getByRole("option", { name: /音色克隆（本地 · 已保存本人声音，暂不可用）/ })).toBeDisabled();
   await expect(drawer.getByRole("status")).toContainText("本人录音已保存");
   await expect(drawer.getByRole("status")).toContainText("运行主机尚未配置 Spark-TTS");
   await expect(voice).toHaveValue("male");
@@ -430,7 +408,6 @@ test("已关联视频可以带提示重新生成，并在等待时预览原版",
       { id: "lanshu", name: "蓝书讲解", aspect: "16:9", variants: [
         { id: "editorial", name: "留白", description: "暖白纸" },
         { id: "casefile", name: "案卷", description: "证据卡与线索" },
-        { id: "presenter", name: "数字人口播", description: "需要服务", available: false },
       ] },
     ],
   });
@@ -438,7 +415,7 @@ test("已关联视频可以带提示重新生成，并在等待时预览原版",
   await drawer.getByRole("button", { name: "重新生成", exact: true }).click();
   await drawer.getByRole("combobox", { name: "生成方案" }).selectOption("lanshu");
   const styles = drawer.getByRole("combobox", { name: "生成风格" });
-  await expect(styles.getByRole("option", { name: /数字人口播/ })).toBeDisabled();
+  await expect(styles.getByRole("option", { name: /数字人口播/ })).toHaveCount(0);
   await styles.selectOption("casefile");
   await drawer.getByRole("textbox", { name: "调整提示词（可选）" }).fill("大字幕");
   await drawer.getByRole("button", { name: "提交重新生成" }).click();
@@ -498,8 +475,8 @@ test("蝉镜云端成片已生成时恢复原任务并显示视频和封面", as
   await expect(drawer.getByRole("button", { name: "提交重新生成" })).toHaveCount(0);
   await drawer.getByRole("button", { name: "恢复已生成视频" }).click();
   await expect(drawer.getByLabel("视频预览")).toHaveAttribute("src", `/api/assets/pixel/${job.id}/video`);
-  await expect(drawer.getByRole("radio", { name: "3∶4 竖版封面" })).toBeChecked();
-  await expect(drawer.getByRole("radio", { name: "4∶3 横版封面" })).toBeEnabled();
+  await expect(drawer.getByRole("checkbox", { name: "3∶4 竖版封面" })).toBeChecked();
+  await expect(drawer.getByRole("checkbox", { name: "4∶3 横版封面" })).toBeChecked();
   expect(recoveryRequests).toBe(1);
   expect(newRequests).toBe(0);
 });
@@ -525,7 +502,12 @@ test("蓝书的公共数字人转场使用本地默认配音", async ({ page, re
   await expect(drawer.getByText(/右上角圆框.*直到结尾/)).toBeVisible();
   const voice = drawer.getByRole("combobox", { name: "配音" });
   await expect(drawer.getByText(/仅将生成的音频发送给蝉镜做口型同步/)).toBeVisible();
-  await expect(voice.getByRole("option", { name: /使用本人声音/ })).toBeDisabled();
+  await expect(voice.getByRole("option")).toHaveText([
+    "本地默认男声",
+    "本地默认女声",
+    "音色克隆（本地 · 本人/参考音频）",
+    "MiniMax 声音克隆（请在系统设置配置并启用）",
+  ]);
   const male = drawer.getByLabel("试听默认男声");
   await expect(male).toHaveAttribute("src", /\.mp3$/);
   const maleSrc = await male.getAttribute("src");
@@ -567,13 +549,139 @@ test("公共数字人转场可以搭配已保存的本人声音", async ({ page,
   });
   const { drawer } = await openMedia(page, request, true, { transitionAvailable: true, referenceConfigured: true });
   await drawer.getByRole("radio", { name: "根据文案生成" }).check();
-  await drawer.getByRole("combobox", { name: "配音" }).selectOption("saved");
+  await drawer.getByRole("combobox", { name: "配音" }).selectOption("clone");
   await drawer.getByRole("checkbox", { name: "使用数字人转场" }).check();
-  await expect(drawer.getByRole("combobox", { name: "配音" })).toHaveValue("saved");
+  await expect(drawer.getByRole("combobox", { name: "配音" })).toHaveValue("clone");
+  await expect(drawer.getByRole("radio", { name: "使用已保存的本人声音" })).toBeChecked();
   await expect(drawer.getByRole("radio", { name: "男讲师" })).toBeVisible();
   await drawer.getByRole("combobox", { name: "公共数字人形象性别" }).selectOption("female");
   await expect(drawer.getByRole("radio", { name: "男讲师" })).toHaveCount(0);
   await drawer.getByRole("radio", { name: "女讲师" }).check();
   await drawer.getByRole("button", { name: "生成视频和封面" }).click();
   await expect(drawer.getByRole("progressbar")).toBeVisible();
+});
+
+test("蝉镜数字人选择公共形象时按配音性别展示排重后的人物，且支持不选封面", async ({ page, request }) => {
+  await page.route("**/api/assets/pixel/public-avatars", route => route.fulfill({ json: [
+    { id: "m1", name: "海城-休闲", gender: "male", thumbnail: "https://res.chanjing.cc/m1.png" },
+    { id: "m2", name: "海城", gender: "male", thumbnail: "https://res.chanjing.cc/m2.png" },
+    { id: "m3", name: "文昊", gender: "male", thumbnail: "https://res.chanjing.cc/m3.png" },
+    { id: "f1", name: "晓洁", gender: "female", thumbnail: "https://res.chanjing.cc/f1.png" },
+    { id: "f1", name: "晓洁-气质", gender: "female", thumbnail: "https://res.chanjing.cc/f1.png" },
+    { id: "f2", name: "\u200c晓静-休闲", gender: "female", thumbnail: "https://res.chanjing.cc/f2.png" },
+  ] }));
+  await page.route("https://res.chanjing.cc/*.png", route => route.fulfill({ status: 404 }));
+  let submitted = false;
+  await page.route(/\/api\/assets\/pixel(?:\?.*)?$/, route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: { job: submitted ? { ...job, status: "ready", progress: 100, cover_ratios: [], cover_source: "none" } : null } });
+    const body = route.request().postData()!;
+    expect(body).toMatch(/name="scheme"\r\n\r\nframevideo/);
+    expect(body).toMatch(/name="voice"\r\n\r\nfemale/);
+    expect(body).toMatch(/name="public_avatar_id"\r\n\r\nf2/);
+    expect(body).toMatch(/name="cover_ratios"\r\n\r\nnone/);
+    submitted = true;
+    return route.fulfill({ status: 202, json: { ...job, status: "ready", progress: 100, cover_ratios: [], cover_source: "none" } });
+  });
+  await page.route(`**/api/assets/pixel/${job.id}/attach`, route => {
+    expect(route.request().postDataJSON()).toEqual({ covers: [] });
+    return route.fulfill({ json: { ...job, status: "attached", progress: 100, cover: null, covers: [], cover_ratios: [], cover_source: "none" } });
+  });
+  const { drawer } = await openMedia(page, request, false, {
+    schemes: [
+      { id: "framevideo", name: "蝉镜数字人 · FrameVideo", aspect: "9:16", variants: [
+        { id: "presenter", name: "蝉镜直连口播", description: "公共形象口播", available: true },
+      ] },
+    ],
+  });
+  await drawer.getByRole("radio", { name: "根据文案生成" }).check();
+  await expect(drawer.getByRole("radio", { name: "海城", exact: true })).toBeVisible();
+  await expect(drawer.getByRole("radio", { name: "海城-休闲" })).toHaveCount(0);
+  await expect(drawer.getByRole("radio", { name: "文昊", exact: true })).toBeVisible();
+  await drawer.getByRole("combobox", { name: "配音" }).selectOption("female");
+  await expect(drawer.getByRole("radio", { name: "海城" })).toHaveCount(0);
+  await expect(drawer.getByRole("radio", { name: "晓洁", exact: true })).toBeVisible();
+  await expect(drawer.getByRole("radio", { name: "晓洁-气质" })).toHaveCount(0);
+  await drawer.getByRole("radio", { name: "晓静-休闲", exact: true }).check();
+  await drawer.getByRole("checkbox", { name: "3∶4 竖版封面" }).uncheck();
+  await drawer.getByRole("checkbox", { name: "4∶3 横版封面" }).uncheck();
+  await drawer.getByRole("button", { name: "生成视频", exact: true }).click();
+  await expect(drawer.getByRole("button", { name: "生成高清封面" })).toHaveCount(0);
+  await expect(drawer.getByText("本次未生成封面，可直接关联视频。")).toBeVisible();
+  await drawer.getByRole("button", { name: "仅关联视频", exact: true }).click();
+  await expect(drawer.getByRole("status")).toContainText("已关联视频（未附带封面）。");
+});
+
+test("已有旧版成片在启用高清封面时自动补生成封面且支持多选比例关联", async ({ page, request }) => {
+  let coverRequested = 0;
+  let coverReady = false;
+  await page.route(/\/api\/assets\/pixel(?:\?.*)?$/, route => route.fulfill({ json: {
+    job: {
+      ...job, status: "ready", progress: 100, cover_ratios: ["portrait", "landscape"],
+      cover_source: coverReady ? "image_api" : null,
+    },
+  } }));
+  await page.route(`**/api/assets/pixel/${job.id}/covers`, route => {
+    coverRequested += 1;
+    coverReady = true;
+    return route.fulfill({ status: 202, json: {
+      ...job, status: "ready", progress: 100, cover_ratios: ["portrait", "landscape"], cover_source: "image_api",
+    } });
+  });
+  await page.route(`**/api/assets/pixel/${job.id}/attach`, route => {
+    expect(route.request().postDataJSON()).toEqual({ covers: ["portrait", "landscape"] });
+    return route.fulfill({ json: {
+      ...job, status: "attached", progress: 100, cover: "portrait",
+      covers: ["portrait", "landscape"], cover_ratios: ["portrait", "landscape"], cover_source: "image_api",
+    } });
+  });
+  const { drawer } = await openMedia(page, request, false, { imageCoverEnabled: true });
+  await drawer.getByRole("radio", { name: "根据文案生成" }).check();
+  await expect(drawer.getByRole("button", { name: "生成高清封面" })).toHaveCount(0);
+  await expect(drawer.getByRole("checkbox", { name: "3∶4 竖版封面" })).toBeChecked();
+  await expect(drawer.getByRole("checkbox", { name: "4∶3 横版封面" })).toBeChecked();
+  expect(coverRequested).toBe(1);
+  await drawer.getByRole("button", { name: "关联视频和所选封面", exact: true }).click();
+  await expect(drawer.getByRole("status")).toContainText("已关联视频和 3∶4 竖版封面、4∶3 横版封面。");
+});
+
+test("蝉镜数字人支持选择蝉镜本人声音与 MiniMax 声音克隆", async ({ page, request }) => {
+  const submittedVoices: string[] = [];
+  await page.route(/\/api\/assets\/pixel(?:\?.*)?$/, route => {
+    const req = route.request();
+    if (req.method() === "GET") return route.fulfill({ json: { job: null } });
+    const body = req.postData() || "";
+    const match = body.match(/name="voice"\r\n\r\n([^\r\n]+)/);
+    if (match) submittedVoices.push(match[1]);
+    return route.fulfill({ status: 202, json: { ...job, status: "queued", progress: 0 } });
+  });
+  await page.route("**/api/assets/pixel/public-avatars", route => route.fulfill({ json: [
+    { id: "m-1", name: "文昊", gender: "male", thumbnail: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" },
+    { id: "f-1", name: "林溪", gender: "female", thumbnail: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" },
+  ] }));
+  const { drawer } = await openMedia(page, request, false, {
+    personalVoice: { id: "C-VoiceClone-1", name: "声韵融合" },
+    minimaxAvailable: true,
+    minimaxVoiceConfigured: true,
+    minimaxVoiceName: "张伟MiniMax",
+    schemes: [
+      { id: "framevideo", name: "蝉镜数字人 · FrameVideo", aspect: "9:16", variants: [
+        { id: "presenter", name: "蝉镜数字人口播", description: "统一口播", available: true },
+      ] },
+    ],
+  });
+  await drawer.getByRole("radio", { name: "根据文案生成" }).check();
+  const voice = drawer.getByRole("combobox", { name: "配音" });
+  await expect(voice.getByRole("option")).toHaveText([
+    "蝉镜公共男声",
+    "蝉镜公共女声",
+    "蝉镜本人声音 · 声韵融合",
+    "MiniMax 声音克隆 · 张伟MiniMax",
+  ]);
+  await voice.selectOption("chanjing_self");
+  await expect(drawer.getByRole("combobox", { name: "公共数字人形象性别" })).toBeVisible();
+  await voice.selectOption("minimax");
+  await expect(drawer.getByText(/音色克隆引擎：MiniMax（speech-2\.8-hd）/)).toBeVisible();
+  await expect(drawer.getByRole("radio", { name: /使用默认音色（张伟MiniMax）/ })).toBeChecked();
+  await drawer.getByRole("button", { name: "生成视频和封面" }).click();
+  expect(submittedVoices).toEqual(["minimax"]);
 });

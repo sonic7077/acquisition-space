@@ -106,16 +106,16 @@ export default function Teleprompter({
           </Field>
           <p className="muted">保存为新版本，需重新批准。</p>
           {error && <p role="alert" className="error-text">保存失败：{error}</p>}
-          <div className="button-row">
-            <button type="submit" className="primary" disabled={saving || !edit.body.trim() || edit.body === (current.body ?? "")}>
-              {saving ? "正在保存…" : "保存文案"}
-            </button>
+          <div className="modal-actions">
             <button type="button" disabled={saving} onClick={() => setEdit(null)}>取消编辑</button>
             {onOpenSettings && (
               <button type="button" disabled={saving || edit.body !== (current.body ?? "")} onClick={() => onOpenSettings(current)}>
                 稿件设置
               </button>
             )}
+            <button type="submit" className="primary" disabled={saving || !edit.body.trim() || edit.body === (current.body ?? "")}>
+              {saving ? "正在保存…" : "保存文案"}
+            </button>
           </div>
         </form>
       ) : (

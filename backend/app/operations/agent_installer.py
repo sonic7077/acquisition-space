@@ -418,6 +418,13 @@ def default_agent_download_urls(base_url: str) -> dict[str, str]:
     }
 
 
+def _sanitize_shell_value(raw: str, *, label: str) -> str:
+    val = (raw or "").strip()
+    if any(ch in val for ch in ("\r", "\n", "\x00", "\"", "'", "`", "$", ";", "|", "&")):
+        raise ValueError(f"{label}包含不允许的特殊字符")
+    return val
+
+
 def validate_download_urls(raw: Any) -> dict[str, str]:
     if raw is None:
         return {}
@@ -439,8 +446,10 @@ def validate_download_urls(raw: Any) -> dict[str, str]:
         if len(url) > 1000:
             raise ValueError(f"下载地址长度超过限制: {key}")
         parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError(f"下载地址必须为有效 HTTP/HTTPS URL: {key}")
+        if (parsed.scheme not in ("http", "https") or not parsed.netloc
+                or parsed.username or parsed.password
+                or any(ch in url for ch in ("\r", "\n", "\x00", " ", "\t", "\"", "'", "`", "$", ";", "|", "&"))):
+            raise ValueError(f"下载地址必须为有效且安全的 HTTP/HTTPS URL: {key}")
         cleaned[key] = url
     return cleaned
 
@@ -767,8 +776,9 @@ def render_install_script(
     if os_key not in SUPPORTED_AGENT_OS:
         raise ValueError(f"不支持的操作系统类型: {os_key}")
 
-    safe_name = node_name.strip() or f"{agent_mode}-node"
-    clean_server = server_url.rstrip("/")
+    safe_name = _sanitize_shell_value((node_name or "").replace("\r", " ").replace("\n", " ").strip() or f"{agent_mode}-node", label="执行端名称")
+    clean_server = _sanitize_shell_value(server_url.rstrip("/"), label="服务端地址")
+    download_url = _sanitize_shell_value(download_url, label="下载地址")
 
     if os_key == "windows_x64":
         q_url = download_url.replace("'", "''")
@@ -918,12 +928,12 @@ if [ -z "$MCP_TOK" ]; then
 fi
 
 cat > "$ENV_FILE" <<EOF
-VCAT_SERVER_URL=$SERVER_URL
-VCAT_AGENT_MODE=$AGENT_MODE
-VCAT_MCP_URL=http://127.0.0.1:3199/mcp
+VCAT_SERVER_URL='$clean_server'
+VCAT_AGENT_MODE='$agent_mode'
+VCAT_MCP_URL='http://127.0.0.1:3199/mcp'
 VCAT_MCP_TOKEN=$MCP_TOK
 VCAT_LOCAL_PORT=18899
-VCAT_NODE_NAME=$NODE_NAME
+VCAT_NODE_NAME='$safe_name'
 VCAT_POLL_WAIT=$POLL_WAIT
 VCAT_STATE_DIR=$BASE_DIR
 ACQ_VCAT_AGENT_HOME=$APP_DIR

@@ -6,7 +6,7 @@ from sqlalchemy import select
 from ..db import Record, as_record, business_today
 from ..discovery import rules_for
 from ..security import require_ip, admin_only, can_record, require_record, can_ip
-from .common import queue, IntegrationError
+from .common import queue, IntegrationError, tikhub_budget_calls
 from .feishu import Feishu
 from .platforms import PLATFORMS
 
@@ -81,10 +81,9 @@ def register(app, get_db, current, audit):
         cfg = settings(db, 'collection')
         fs = settings(db, 'feishu')
         budget_date = business_today()
-        ledger = db.get(Record, 'tikhub-budget-' + budget_date)
         return {'configured': bool(cfg.get('api_key_encrypted')), 'enabled': bool(cfg.get('enabled')),
-                'daily_budget': int(cfg.get('daily_budget') or 100), 'today_calls': ledger.payload.get('calls', 0) if ledger else 0,
-                'budget_date': budget_date,
+                'daily_budget': int(cfg.get('daily_budget') or 100), 'today_calls': tikhub_budget_calls(db, user.id, budget_date),
+                'budget_date': budget_date, 'budget_scope': 'user',
                 'feishu_enabled': bool(fs.get('enabled')), 'platforms': list(PLATFORMS.values()), 'platform_ids': list(PLATFORMS)}
 
     @app.post('/api/collection/search')

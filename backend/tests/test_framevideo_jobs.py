@@ -24,7 +24,6 @@ def test_framevideo_runs_through_draft_worker_and_attachment(env, monkeypatch):
     assert config['enabled'] and config['framevideo_runtime_ready']
     assert mode['variants'][0]['available']
     assert client.post(path, data={**form, 'voice': 'clone'}).status_code == 422
-    assert client.post(path, data={**form, 'presenter_authorized': 'true'}).status_code == 422
     assert users['member'].post(path, data=form).status_code == 403
 
     response = client.post(path, data=form)
@@ -162,3 +161,34 @@ def test_completed_cloud_video_can_be_recovered_without_resubmitting(env, monkey
     assert pixel_media.run_once(app)
     assert client.get(f'{path}/{key}/video').content == b'recovered output'
     assert client.post(f'{path}/{key}/attach', json={'cover': 'portrait'}).is_success
+
+
+def test_framevideo_accepts_selected_public_avatar_for_direct_and_agent(env, monkeypatch):
+    app, client, ip, _ = env
+    draft = short_draft(client, ip)
+    monkeypatch.setattr(pixel_media, 'framevideo_runtime_ready', lambda: True)
+    assert client.put('/api/settings', json={
+        'framevideo': {'enabled': False, 'app_id': 'worker-app', 'secret_key': 'worker-key'},
+        'chanjing_agent': {'enabled': True},
+    }).is_success
+    monkeypatch.setattr(chanjing.ChanjingClient, 'transition_people', lambda self: [
+        {'id': 'pub-f1', 'name': '晓洁', 'gender': 'female', 'thumbnail': 'https://res.chanjing.cc/f1.png'},
+    ])
+    avatars = client.get('/api/assets/pixel/public-avatars')
+    assert avatars.status_code == 200 and avatars.json()[0]['id'] == 'pub-f1'
+
+    seen = []
+
+    def render(work, payload, stage, checkpoint, *, credentials):
+        seen.append((payload['variant'], payload['voice'], payload.get('public_avatar_id')))
+        for filename, _ in pixel_media.OUTPUTS.values():
+            (work / filename).write_bytes(b'ok')
+
+    monkeypatch.setattr(pixel_media, 'generate_framevideo', render)
+    res = client.post('/api/assets/pixel', data={
+        'draft_id': draft['id'], 'version': draft['version'], 'scheme': 'framevideo',
+        'variant': 'agent', 'voice': 'female', 'public_avatar_id': 'pub-f1',
+    })
+    assert res.status_code == 202 and res.json()['public_avatar_id'] == 'pub-f1'
+    assert pixel_media.run_once(app)
+    assert seen == [('agent', 'female', 'pub-f1')]

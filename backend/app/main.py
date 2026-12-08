@@ -4,10 +4,13 @@ from typing import Literal
 import csv
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
 import secrets
+from threading import Lock
+import time
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, Request, Depends, HTTPException, UploadFile, File, Form
@@ -20,7 +23,7 @@ from .db import (
     database, now, uid, as_record, business_today, live_record, mark_deleted,
 )
 from .security import password_hash, password_ok, public_user, admin_only, approver, active_ip, can_ip, require_ip, SecretStore, ROLES, can_access_owner, can_record, require_record, sharing_key
-from .knowledge import expand_uploads, MAX_FILE, shared_documents, template_text, verified_document
+from .knowledge import expand_uploads, MAX_BATCH, MAX_FILE, shared_documents, template_text, verified_document
 from .writing import (
     DRAFT_LIMITS, DRAFT_TEXT_INSTRUCTION, SKILLS, build_context, clean_format_markers,
     draft_checks, is_generic_draft, length_instruction, reference_context, relative_length_ranges, transcript_available, video_publish_copy,
@@ -168,16 +171,46 @@ def create_app(data_dir=None):
         detach_ip_teams(db)
         db.commit()
 
+    login_ip_lock = Lock()
+    login_ip_failures: dict[str, list[float]] = {}
+    dummy_password_hash = password_hash('Dummy-Timing-Guard-999!')
+
+    def _is_forbidden_upstream_ip(hostname: str) -> bool:
+        try:
+            ip = ipaddress.ip_address((hostname or '').strip().lower().rstrip('.'))
+        except ValueError:
+            return False
+        return ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved
+
+    def _validate_http_service_url(raw_url: str, label: str):
+        parsed = urlparse(raw_url)
+        if (parsed.scheme not in ('http', 'https') or parsed.username or parsed.password
+                or parsed.query or parsed.fragment or not parsed.hostname
+                or any(ch in raw_url for ch in ('\r', '\n', '\x00', ' ', '\t'))):
+            raise HTTPException(422, f'{label}必须是HTTP(S)，不能内嵌凭证')
+        if _is_forbidden_upstream_ip(parsed.hostname):
+            raise HTTPException(422, f'{label}不允许指向链路本地或保留网段地址')
+
     @app.middleware('http')
     async def protect(request, call_next):
-        origin = request.headers.get('origin')
-        if request.method not in ('GET', 'HEAD', 'OPTIONS') and origin:
-            host = request.headers.get('host', '')
-            if urlparse(origin).netloc != host:
-                return JSONResponse({'detail': '请求来源不允许'}, status_code=403)
+        host = request.headers.get('host', '')
+        if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+            origin = request.headers.get('origin')
+            referer = request.headers.get('referer')
+            if origin:
+                if urlparse(origin).netloc != host:
+                    return JSONResponse({'detail': '请求来源不允许'}, status_code=403)
+            elif referer and host:
+                ref_netloc = urlparse(referer).netloc
+                if ref_netloc and ref_netloc != host:
+                    return JSONResponse({'detail': '请求来源不允许'}, status_code=403)
         response = await call_next(request)
         response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['X-Frame-Options'] = 'DENY'
         response.headers['Referrer-Policy'] = 'same-origin'
+        response.headers['Permissions-Policy'] = 'camera=(), geolocation=()'
+        if _cookie_secure(request):
+            response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
         if request.url.path.startswith('/api'):
             response.headers['Cache-Control'] = 'no-store'
         return response
@@ -291,10 +324,29 @@ def create_app(data_dir=None):
 
     @app.post('/api/auth/login')
     def login(data: Credentials, request: Request, db=Depends(get_db)):
+        client_ip = (request.client.host if request.client else '') or 'unknown'
+        now_mono = time.monotonic()
+        with login_ip_lock:
+            recent = [t for t in login_ip_failures.get(client_ip, []) if now_mono - t < 300]
+            if recent:
+                login_ip_failures[client_ip] = recent
+            else:
+                login_ip_failures.pop(client_ip, None)
+            if len(recent) >= 30:
+                raise HTTPException(429, '该来源登录失败次数过多，请稍后重试')
         user = db.scalar(select(User).where(User.username == data.username))
         if user and user.locked_until and user.locked_until > now():
             raise HTTPException(429, '登录失败过多，请10分钟后重试')
-        if not user or not user.active or not password_ok(data.password, user.password_hash):
+        if not user or not user.active:
+            password_ok(data.password, dummy_password_hash)
+            valid = False
+        else:
+            valid = password_ok(data.password, user.password_hash)
+        if not valid:
+            with login_ip_lock:
+                login_ip_failures.setdefault(client_ip, []).append(now_mono)
+                if len(login_ip_failures) > 2000:
+                    login_ip_failures.clear()
             if user:
                 user.failures += 1
                 if user.failures >= 5:
@@ -302,6 +354,8 @@ def create_app(data_dir=None):
                 audit(db, user, '登录失败')
                 db.commit()
             raise HTTPException(401, '用户名或密码错误')
+        with login_ip_lock:
+            login_ip_failures.pop(client_ip, None)
         user.failures = 0
         user.locked_until = None
         db.execute(delete(LoginSession).where(LoginSession.expires_at <= now()))
@@ -485,9 +539,10 @@ def create_app(data_dir=None):
     @app.post('/api/teams')
     def add_team(data: dict, user=Depends(current), db=Depends(get_db)):
         admin_only(user)
-        if not str(data.get('name', '')).strip():
-            raise HTTPException(422, '请填写团队名称')
-        row = Record(kind='teams', payload={'name': data['name']}, owner_id=user.id)
+        team_name = str(data.get('name', '')).strip()
+        if not team_name or len(team_name) > 100:
+            raise HTTPException(422, '团队名称须为1至100个字符')
+        row = Record(kind='teams', payload={'name': team_name}, owner_id=user.id)
         db.add(row)
         db.flush()
         audit(db, user, '创建团队', row.id)
@@ -512,6 +567,10 @@ def create_app(data_dir=None):
     def patch_ip(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
         approver(user)
         require_ip(db, user, key)
+        if user.role != 'admin':
+            other_team_users = db.scalars(select(User).where(User.active.is_(True), User.role != 'admin'))
+            if any(u.id != user.id and u.team_id != user.team_id and key in (u.ip_ids or []) for u in other_team_users):
+                raise HTTPException(403, '跨团队共享 IP 仅管理员可修改')
         row = db.get(Record, key)
         row.payload = {**row.payload, **ip_fields(data)}
         audit(db, user, '更新IP档案', key)
@@ -550,8 +609,8 @@ def create_app(data_dir=None):
             'collection': {'base_url', 'api_key', 'daily_budget', 'enabled'},
             'transcription': {'base_url', 'model', 'api_key'},
             'image_generation': {'base_url', 'model', 'api_key', 'enabled'},
+            'minimax_tts': {'base_url', 'api_key', 'group_id', 'model', 'voice_id', 'voice_name', 'enabled'},
             'pixel_media': {'enabled', 'spark_enabled', 'clone_engine'},
-            'presenter': {'enabled'},
             'framevideo': {'enabled', 'app_id', 'secret_key'},
             'chanjing_agent': {'enabled', 'app_id', 'secret_key'},
             'wechat': {'app_id', 'app_secret', 'webhook'},
@@ -610,7 +669,7 @@ def create_app(data_dir=None):
                     raise HTTPException(422, '草稿重试间隔须为1至120分钟')
                 if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'draft_retry_max', 'draft_retry_interval_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
                     raise HTTPException(422, '配置字段必须为文本且不超过10000字符')
-                if section in ('framevideo', 'chanjing_agent') and isinstance(val, str):
+                if section in ('framevideo', 'chanjing_agent', 'minimax_tts') and isinstance(val, str):
                     val = val.strip()
                 if section == 'chanjing_agent' and key in ('app_id', 'secret_key'):
                     shared = dict(value.get('framevideo') or {})
@@ -638,12 +697,37 @@ def create_app(data_dir=None):
                 for binding in ('authors_table_id','works_table_id','comments_table_id','field_mapping'):
                     merged.pop(binding,None)
             value[section] = merged
-            if section == 'image_generation' and merged.get('enabled'):
+            if section == 'image_generation' and (merged.get('enabled') or (merged.get('base_url') or '').strip()):
                 from .integrations.video_covers import endpoint
                 try:
                     endpoint(merged.get('base_url'))
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from None
+            if section == 'minimax_tts':
+                from .integrations.minimax_tts import (
+                    DEFAULT_BASE_URL,
+                    DEFAULT_MODEL,
+                    SUPPORTED_MODELS,
+                    validate_base_url,
+                    validate_voice_id,
+                )
+                raw_model = merged.get('model') or DEFAULT_MODEL
+                if raw_model not in SUPPORTED_MODELS:
+                    raise HTTPException(422, '请选择支持的 MiniMax 语音模型')
+                merged['model'] = raw_model
+                if merged.get('base_url') or merged.get('enabled'):
+                    try:
+                        merged['base_url'] = validate_base_url(merged.get('base_url') or DEFAULT_BASE_URL)
+                    except ValueError as exc:
+                        raise HTTPException(422, str(exc)) from None
+                if merged.get('voice_id'):
+                    try:
+                        merged['voice_id'] = validate_voice_id(merged.get('voice_id'), for_clone=False)
+                    except ValueError as exc:
+                        raise HTTPException(422, str(exc)) from None
+                if merged.get('group_id') and len(merged['group_id']) > 64:
+                    raise HTTPException(422, 'MiniMax Group ID 不能超过 64 字符')
+                value[section] = merged
         from .integrations.feishu_target import parse_url
         from .integrations.common import IntegrationError
         feishu_cfg = value.get('feishu', {})
@@ -661,9 +745,12 @@ def create_app(data_dir=None):
                 raise ValueError()
         except (ValueError, TypeError):
             raise HTTPException(422, '重合检查规则范围无效')
-        model_url = value.get('model', {}).get('base_url', '')
-        if model_url and (urlparse(model_url).scheme not in ('http', 'https') or urlparse(model_url).username or urlparse(model_url).query or urlparse(model_url).fragment or not urlparse(model_url).hostname):
-            raise HTTPException(422, '模型服务地址必须是HTTP(S)，不能内嵌凭证')
+        model_url = (value.get('model', {}).get('base_url') or '').strip()
+        if model_url:
+            _validate_http_service_url(model_url, '模型服务地址')
+        transcription_url = (value.get('transcription', {}).get('base_url') or '').strip()
+        if transcription_url:
+            _validate_http_service_url(transcription_url, '语音转写服务地址')
         if value.get('collection', {}).get('base_url') not in (None, '', 'https://api.tikhub.io'):
             raise HTTPException(422, 'TikHub服务地址须为 https://api.tikhub.io')
         try:
@@ -730,8 +817,17 @@ def create_app(data_dir=None):
         if len(files) > 200:
             raise HTTPException(422, '每批最多200个文件')
         uploads = []
+        total_upload_bytes = 0
         for file in files:
-            raw = file.file.read(MAX_FILE + 1)
+            remaining = MAX_BATCH - total_upload_bytes
+            if remaining < 0:
+                raise HTTPException(422, '批次超过80MB或200个文件')
+            raw = file.file.read(min(MAX_FILE, remaining) + 1)
+            if len(raw) > MAX_FILE:
+                raise HTTPException(422, '单文件上限20MB')
+            total_upload_bytes += len(raw)
+            if total_upload_bytes > MAX_BATCH:
+                raise HTTPException(422, '批次超过80MB或200个文件')
             uploads.append((file.filename or 'unknown', raw))
         ignored = []
         items = expand_uploads(uploads, ignored)
@@ -953,7 +1049,10 @@ def create_app(data_dir=None):
         data = record_input(data)
         if not data.get('title'):
             raise HTTPException(422, '请填写标题')
-        payload = {k: v for k, v in data.items() if k not in ('id', 'ip_id', 'status')}
+        reserved_keys = {'id', 'ip_id', 'status', 'deleted_at', 'deleted_by', 'feishu_record_id', 'source_type', 'adopted_by', 'approved_version', 'approved_by'}
+        payload = {k: v for k, v in data.items() if k not in reserved_keys}
+        if len(json.dumps(payload, ensure_ascii=False)) > 200_000:
+            raise HTTPException(422, '记录内容超过允许大小上限')
         payload['status'] = 'candidate' if kind == 'rules' else 'new'
         owner_id = user.id
         if kind == 'rules':
@@ -1085,8 +1184,8 @@ def create_app(data_dir=None):
     def refresh_draft_words(request: Request, force: bool = False):
         from .integrations.feishu_sensitive_words import refresh
         with Session() as db:
-            authenticated_user(request, db)
-        return refresh(app, force=force)
+            user = authenticated_user(request, db)
+        return refresh(app, force=bool(force and user.role == 'admin'))
 
     @app.post('/api/drafts/checks')
     def preview_draft_checks(data: ReviewCheckInput, request: Request):
@@ -1285,10 +1384,11 @@ def create_app(data_dir=None):
     def delete_draft(key: str, user=Depends(current), db=Depends(get_db)):
         approver(user)
         row = row_for(db, user, key, 'drafts', write=True)
-        if any(s.payload.get('draft_id') == key for s in live_ip_records(db, row.ip_id, 'schedules')):
+        if any(live_record(s, 'schedules') and s.payload.get('draft_id') == key
+               for s in db.scalars(select(Record).where(Record.kind == 'schedules'))):
             raise HTTPException(409, '请先删除关联的发布排期')
-        if any(asset.payload.get('draft_id') == key and not asset.payload.get('review_image')
-               for asset in live_ip_records(db, row.ip_id, 'assets')):
+        if any(live_record(asset, 'assets') and asset.payload.get('draft_id') == key and not asset.payload.get('review_image')
+               for asset in db.scalars(select(Record).where(Record.kind == 'assets'))):
             raise HTTPException(409, '请先在待发布任务中删除关联的媒体')
         for asset in review_image_rows(db, row):
             mark_deleted(asset, user.id)
@@ -1340,6 +1440,10 @@ def create_app(data_dir=None):
             if patch['body'].splitlines() != cleaned.splitlines():
                 positions = None
         row.payload = {**row.payload, **patch, 'history': history, 'version': row.payload['version'] + 1, 'approved_version': None, 'status': 'pending'}
+        if row.ip_id:
+            for asset in db.scalars(select(Record).where(Record.kind == 'assets')):
+                if live_record(asset, 'assets') and asset.payload.get('draft_id') == key and asset.ip_id != row.ip_id:
+                    asset.ip_id = row.ip_id
         for asset in images:
             asset.ip_id = row.ip_id
             old_position = asset.payload['after_paragraph']
@@ -1655,7 +1759,7 @@ def create_app(data_dir=None):
         row = row_for(db, user, key, 'assets', write=True)
         if row.payload.get('review_image'):
             raise HTTPException(409, '请到图文贴审核弹窗移除这张配图')
-        schedules = live_ip_records(db, row.ip_id, 'schedules')
+        schedules = [s for s in db.scalars(select(Record).where(Record.kind == 'schedules')) if live_record(s, 'schedules')]
         linked = any(
             key in (s.payload.get('asset_id'), s.payload.get('cover_asset_id'), s.payload.get('cover2_asset_id'))
             or key in (s.payload.get('image_asset_ids') or [])
@@ -1679,7 +1783,10 @@ def create_app(data_dir=None):
         row = row_for(db, user, key, 'assets')
         if (row.payload or {}).get('storage_mode') == 'local_path':
             raise HTTPException(409, '本机路径素材保存在操作者电脑本地，未上传至服务端，无法从服务端下载')
-        return FileResponse(folder / 'assets' / key, filename=row.payload['filename'])
+        asset_path = folder / 'assets' / key
+        if not asset_path.is_file():
+            raise HTTPException(404, '媒体文件不存在或已被清理')
+        return FileResponse(asset_path, filename=row.payload['filename'])
 
     def ensure_draft_ready(db, user, draft):
         p = draft.payload
@@ -1955,11 +2062,16 @@ def create_app(data_dir=None):
         if old == 'published' and status != 'published':
             raise HTTPException(409, '已发布记录不能倒退')
         draft = db.get(Record, row.payload['draft_id'])
-        if status in ('planned', 'staged', 'published') and (draft.payload.get('approved_version') != row.payload['version'] or draft.payload['version'] != row.payload['version']):
-            raise HTTPException(409, '稿件批准版本已变化，请重新审核排期')
         if status in ('planned', 'staged', 'published'):
+            if not live_record(draft, 'drafts'):
+                raise HTTPException(409, '关联稿件不存在或已删除')
+            if draft.payload.get('approved_version') != row.payload['version'] or draft.payload['version'] != row.payload['version']:
+                raise HTTPException(409, '稿件批准版本已变化，请重新审核排期')
             ensure_draft_ready(db, user, draft)
-        if status == 'published' and not str(data.get('evidence', row.payload.get('evidence', ''))).strip():
+        evidence_val = data.get('evidence', row.payload.get('evidence'))
+        if evidence_val is not None and len(str(evidence_val)) > 2000:
+            raise HTTPException(422, '发布凭证不能超过2000字符')
+        if status == 'published' and not str(evidence_val or '').strip():
             raise HTTPException(422, '需要实际发表链接或人工核验凭证')
         if old == 'unknown' and status in ('planned', 'staged'):
             raise HTTPException(409, '结果未知需先核对，不允许直接重试')
@@ -1969,12 +2081,13 @@ def create_app(data_dir=None):
                 attempts = list(db.scalars(select(PublishAttempt).where(PublishAttempt.target_id == target.id)))
                 if any(a.state in ('SUBMITTING', 'ACCEPTED', 'PUBLISHING', 'REVIEWING', 'UNKNOWN', 'PLATFORM_SCHEDULED') for a in attempts):
                     raise HTTPException(409, '请先在发布任务中核对或取消平台任务')
+                cancel_states = ('QUEUED', 'WAITING_CLIENT_ONLINE', 'DRAFT_PUSHED') if status == 'cancelled' else ('QUEUED', 'WAITING_CLIENT_ONLINE')
                 for attempt in attempts:
-                    if attempt.state in ('QUEUED', 'WAITING_CLIENT_ONLINE'):
+                    if attempt.state in cancel_states:
                         attempt.state = 'CANCELLED'
                         attempt.updated_at = now()
                         target.status = 'CANCELLED'
-        row.payload = {**row.payload, 'status': status, 'evidence': data.get('evidence', row.payload.get('evidence')), 'published_at': (row.payload.get('published_at') or now()) if status == 'published' else None}
+        row.payload = {**row.payload, 'status': status, 'evidence': evidence_val, 'published_at': (row.payload.get('published_at') or now()) if status == 'published' else None}
         audit(db, user, '记录发布状态与凭证', key)
         return public_record(db, user, row)
 
@@ -2011,8 +2124,15 @@ def create_app(data_dir=None):
                 import openpyxl
                 import zipfile
                 with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-                    if sum(info.file_size for info in archive.infolist()) > 80 * 1024 * 1024:
-                        raise ValueError('解压大小超过限制')
+                    total_uncompressed = 0
+                    for info in archive.infolist():
+                        if info.is_dir():
+                            continue
+                        with archive.open(info) as stream:
+                            while chunk := stream.read(65536):
+                                total_uncompressed += len(chunk)
+                                if total_uncompressed > 80 * 1024 * 1024:
+                                    raise ValueError('解压大小超过限制')
                 book = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
                 rows = book.active.iter_rows(values_only=True)
                 header = next(rows)
@@ -2134,6 +2254,10 @@ def create_app(data_dir=None):
     register_pixel_media(app, get_db, current, audit)
     from .chanjing_person import register as register_chanjing_person
     register_chanjing_person(app, get_db, current, audit)
+    from .chanjing_voice import register as register_chanjing_voice
+    register_chanjing_voice(app, get_db, current, audit)
+    from .minimax_voice import register as register_minimax_voice
+    register_minimax_voice(app, get_db, current, audit)
     from .pixel_voice import register as register_pixel_voice
     register_pixel_voice(app, authenticated_user, audit)
     from .operations.routes import register_operations

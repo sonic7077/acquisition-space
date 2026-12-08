@@ -89,7 +89,7 @@ def can_record(db, user, row, *, write=False):
         return False
     if row.kind == 'import_batch':
         return user.role == 'admin' or row.owner_id == user.id
-    if row.ip_id and not active_ip(db.get(Record, row.ip_id)):
+    if row.ip_id and not can_ip(db, user, row.ip_id):
         return False
     return can_access_owner(db, user, row.owner_id, write=write)
 

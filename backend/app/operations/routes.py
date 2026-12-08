@@ -13,9 +13,18 @@ from .transport import RelayEventBus
 
 
 def _resolve_public_base_url(request: Request, explicit: str | None = None) -> str:
+    def _checked(raw: str) -> str:
+        val = (raw or "").strip().rstrip("/")
+        parsed = urlparse(val)
+        if (parsed.scheme not in ("http", "https") or not parsed.netloc
+                or parsed.username or parsed.password
+                or any(ch in val for ch in ("\r", "\n", "\x00", " ", "\t", "\"", "'", "`", "$", ";", "|", "&"))):
+            raise HTTPException(422, "服务端访问地址格式无效")
+        return val
+
     candidate = (explicit or "").strip()
     if candidate:
-        return candidate.rstrip("/")
+        return _checked(candidate)
     env_url = os.environ.get("ACQUISITION_PUBLIC_URL", "").strip()
     if env_url:
         parsed = urlparse(env_url)
@@ -23,7 +32,7 @@ def _resolve_public_base_url(request: Request, explicit: str | None = None) -> s
             return env_url.rstrip("/")
     fwd_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
     fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    if fwd_host and not any(ch in fwd_host for ch in ("/", "\\", "@", " ")):
+    if fwd_host and not any(ch in fwd_host for ch in ("/", "\\", "@", " ", "\t", "\r", "\n", "\"", "'", "`", "$", ";", "|", "&")):
         scheme = fwd_proto if fwd_proto in ("http", "https") else (request.url.scheme or "http")
         return f"{scheme}://{fwd_host}".rstrip("/")
     if fwd_proto in ("http", "https") and request.url.netloc:

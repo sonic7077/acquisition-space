@@ -47,6 +47,19 @@ def _sync_release_ownership(release_dir: Path) -> None:
                 os.chown(p, uid, gid)
 
 
+ALLOWED_SOURCE_ROOTS = (
+    Path("/var/lib/jenkins/workspace"),
+    Path("/opt/acquisition-jenkins"),
+)
+
+
+def _validate_source_dir(candidate: Path) -> Path:
+    resolved = candidate.resolve()
+    if not any(resolved == root or root in resolved.parents for root in ALLOWED_SOURCE_ROOTS):
+        raise ValueError(f"Source directory {resolved} is outside allowlisted workspace roots")
+    return resolved
+
+
 def main() -> int:
     if len(sys.argv) < 2 or not re.fullmatch(r"[0-9a-f]{40}", sys.argv[1]):
         print("Usage: request-publish-deploy.py <40-char-commit-sha> [--source-dir <path>]", file=sys.stderr)
@@ -56,6 +69,12 @@ def main() -> int:
     if len(sys.argv) >= 4 and sys.argv[2] == "--source-dir":
         explicit_source = Path(sys.argv[3]).resolve()
     source_dir = explicit_source or ((WORKSPACE / "source") if WORKSPACE else Path.cwd()).resolve()
+    if os.geteuid() == 0:
+        try:
+            source_dir = _validate_source_dir(source_dir)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 4
     if not (source_dir / "backend" / "app" / "publish_service" / "main.py").is_file():
         print(f"Missing publish_service source under {source_dir}", file=sys.stderr)
         return 3
@@ -79,7 +98,7 @@ def main() -> int:
     archive_tar = RELEASES_DIR / f"{commit}.tar"
     run(["git", "-C", str(source_dir), "archive", "--format=tar", "-o", str(archive_tar), commit])
     release_dir.mkdir(parents=True, exist_ok=True)
-    run(["tar", "-xf", str(archive_tar), "-C", str(release_dir)])
+    run(["tar", "--no-same-owner", "--no-same-permissions", "-xf", str(archive_tar), "-C", str(release_dir)])
     archive_tar.unlink(missing_ok=True)
 
     python_bin = (

@@ -323,7 +323,7 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
             onChange={event => setSkillEditor({ ...skillEditor, text: event.target.value })} />
         </Field>
         {skillError && <p role="alert" className="error-text">{skillError}</p>}
-        <div className="button-row">
+        <div className="modal-actions">
           <button type="button" disabled={busy} onClick={() => setSkillEditor(null)}>取消</button>
           <button className="primary" type="submit"
             disabled={busy || !skillEditor.text.trim() || skillEditor.text.length > SKILL_TEXT_LIMIT}>
@@ -463,7 +463,7 @@ function WriterManagement({ c, writer, drafts, busy, hasUnsavedChanges, command 
             placeholder="填写文档中标记的名字或称呼" onChange={event => setLearning({ ...learning, speaker: event.target.value })} />
         </Field>
         {learningError && <p className="error-text" role="alert">{learningError}</p>}
-        <div className="button-row">
+        <div className="modal-actions">
           <button type="button" disabled={saving} onClick={() => setLearning(null)}>取消</button>
           <button className="primary" type="submit" disabled={disabled || !learning.url.trim() || !learning.speaker.trim()}>
             {saving ? '正在分析口吻…' : '分析口吻'}
@@ -483,7 +483,9 @@ function WriterManagement({ c, writer, drafts, busy, hasUnsavedChanges, command 
         {[['规则说明', 'title'], ['改前例句', 'before'], ['改后例句', 'after']].map(([label, key]) => <Field key={key} label={label}>
           <textarea required={key === 'title'} maxLength={key === 'title' ? 200 : 1000} rows={2} value={rule[key]} onChange={event => setRule({ ...rule, [key]: event.target.value })} />
         </Field>)}
-        <button className="primary" disabled={disabled}>保存候选语感</button>
+        <div className="modal-actions">
+          <button className="primary" disabled={disabled}>保存候选语感</button>
+        </div>
       </form>
     </Modal>}
     {evidence && <Modal title="选择真实改稿证据" onClose={() => setEvidence(null)}>
@@ -491,9 +493,11 @@ function WriterManagement({ c, writer, drafts, busy, hasUnsavedChanges, command 
       {drafts.filter(draft => draft.writer_snapshot?.id === writer.id && draft.history?.some((entry: Row) => entry.body && entry.body !== draft.body)).map(draft => <label className="check-row" key={draft.id}>
         <input type="checkbox" checked={evidenceIds.includes(draft.id)} onChange={event => setEvidenceIds(event.target.checked ? [...evidenceIds, draft.id] : evidenceIds.filter(id => id !== draft.id))} />{draft.title}
       </label>)}
-      <button className="primary" disabled={disabled || evidenceIds.length < 3} onClick={async () => {
-        if (await updateRule(`${rulePath}/${evidence.id}/adopt`, { evidence_ids: evidenceIds }, '学习规律已采纳，请重新生成 Skill')) setEvidence(null);
-      }}>确认采纳学习规律</button>
+      <div className="modal-actions">
+        <button className="primary" disabled={disabled || evidenceIds.length < 3} onClick={async () => {
+          if (await updateRule(`${rulePath}/${evidence.id}/adopt`, { evidence_ids: evidenceIds }, '学习规律已采纳，请重新生成 Skill')) setEvidence(null);
+        }}>确认采纳学习规律</button>
+      </div>
     </Modal>}
   </>;
 }

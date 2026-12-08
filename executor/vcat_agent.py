@@ -25,6 +25,7 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -136,8 +137,8 @@ def _normalize_server_url(raw_url: str) -> str:
         raise ValueError("服务端地址必须为有效的 http:// 或 https:// URL")
     if parsed.username or parsed.password:
         raise ValueError("服务端地址不允许包含内嵌凭据")
-    if any(ch in text for ch in ("\r", "\n", "\x00", " ", "\t")):
-        raise ValueError("服务端地址包含非法空白或控制字符")
+    if any(ch in text for ch in ("\r", "\n", "\x00", " ", "\t", "\"", "'", "`", "$", ";", "|", "&", "<", ">", "\\")):
+        raise ValueError("服务端地址包含非法空白或特殊字符")
     return text
 
 
@@ -1466,7 +1467,7 @@ class VcatAgentRunner:
         last_report = time.monotonic()
         try:
             current_url = url
-            with httpx.Client(timeout=httpx.Timeout(30.0, read=120.0), follow_redirects=False) as c:
+            with httpx.Client(timeout=httpx.Timeout(30.0, read=120.0), follow_redirects=False, trust_env=False) as c:
                 for _ in range(6):
                     self._validate_external_url(current_url)
                     with c.stream("GET", current_url) as resp:
@@ -1514,14 +1515,23 @@ class VcatAgentRunner:
                 pass
             raise
 
-    def _resolve_media_value(self, action_id: str, val: str, ref_by_token: dict[str, dict[str, Any]], *, is_media_field: bool) -> str:
+    ALLOWED_LOCAL_MEDIA_EXTS = {
+        ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm",
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp",
+    }
+
+    def _resolve_media_value(self, action_id: str, val: str, ref_by_token: dict[str, dict[str, Any]], *, is_media_field: bool, key_name: str = "") -> str:
         if val in ref_by_token:
             return self._stream_download_asset(action_id, ref_by_token[val])
         if not is_media_field:
             return val
+        if key_name == "img":
+            raise ValueError("追评图片仅允许使用已登记的 $ASSET 素材引用")
         if val.startswith("http://") or val.startswith("https://"):
             return self._stream_download_url(action_id, val)
         p = Path(val).expanduser()
+        if p.suffix.lower() not in self.ALLOWED_LOCAL_MEDIA_EXTS:
+            raise ValueError(f"不支持的本机媒体文件类型: {p.suffix or '(无后缀)'}")
         if not p.is_file() or not os.access(p, os.R_OK):
             raise LocalFileMissingError(f"本机媒体文件不存在或无权读取: {val}（请确认文件未被移动或删除）")
         return str(p.resolve())
@@ -1545,7 +1555,9 @@ class VcatAgentRunner:
                 if obj in staged_cache:
                     return staged_cache[obj]
                 if obj in ref_by_token or is_media:
-                    resolved = self._resolve_media_value(action_id, obj, ref_by_token, is_media_field=is_media)
+                    resolved = self._resolve_media_value(
+                        action_id, obj, ref_by_token, is_media_field=is_media, key_name=key_name
+                    )
                     staged_cache[obj] = resolved
                     return resolved
             return obj
@@ -1915,6 +1927,12 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
             ticket = (self.headers.get("X-Local-Ticket") or "").strip()
             ok_ticket, err_or_uid = verify_local_ticket(runner.node_secret, runner.node_id, ticket)
 
+            if raw_origin:
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    self._send_json(415, {"detail": "跨源本机请求必须使用 application/json"})
+                    return
+
             if self.path == "/local/pair":
                 target_server = str(payload.get("server_url") or raw_origin or runner.server_url or "").strip()
                 try:
@@ -1929,7 +1947,7 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                     return
                 if runner.is_paired and not ok_ticket:
                     same_origin = bool(raw_origin and raw_origin in self._current_allowed_origins())
-                    allow_rebind = bool(payload.get("force_rebind")) and (runner.last_heartbeat_ok is False or same_origin)
+                    allow_rebind = bool(payload.get("force_rebind")) and (same_origin or runner.credentials_invalid)
                     if not allow_rebind:
                         self._send_json(
                             409,
@@ -1968,7 +1986,7 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                 if raw_origin and not self._can_bootstrap_origin(raw_origin):
                     self._send_json(403, {"detail": "Origin 未被本机执行端信任"})
                     return
-                allow_unauthed_recovery = (not runner.is_paired) or runner.credentials_invalid or (runner.last_heartbeat_ok is False)
+                allow_unauthed_recovery = (not runner.is_paired) or runner.credentials_invalid
                 if not ok_ticket and not (allow_unauthed_recovery and (not raw_origin or self._can_bootstrap_origin(raw_origin))):
                     self._send_json(401, {"detail": err_or_uid}, origin=origin)
                     return
@@ -2162,10 +2180,10 @@ def persist_agent_env(state_dir: Path, server_url: str, *, local_port: int = 188
                 block = "\n".join(
                     [
                         "# >>> acquisition-vcat-agent env >>>",
-                        f'export ACQ_VCAT_AGENT_HOME="{agent_home}"',
-                        f'export ACQ_VCAT_AGENT_BIN="{agent_bin}"',
-                        f'export ACQ_VCAT_AGENT_PYTHON="{python_bin}"',
-                        f'export VCAT_SERVER_URL="{updates.get("VCAT_SERVER_URL", "")}"',
+                        f"export ACQ_VCAT_AGENT_HOME={shlex.quote(str(agent_home))}",
+                        f"export ACQ_VCAT_AGENT_BIN={shlex.quote(str(agent_bin))}",
+                        f"export ACQ_VCAT_AGENT_PYTHON={shlex.quote(str(python_bin))}",
+                        f"export VCAT_SERVER_URL={shlex.quote(str(updates.get('VCAT_SERVER_URL', '')))}",
                         "# <<< acquisition-vcat-agent env <<<",
                     ]
                 )

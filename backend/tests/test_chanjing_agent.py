@@ -111,7 +111,7 @@ def test_agent_variant_runs_in_existing_worker_with_agent_credentials(env, monke
     }).is_success
     config = client.get(endpoint + '/config').json()
     variants = next(s for s in config['schemes'] if s['id'] == 'framevideo')['variants']
-    assert next(v for v in variants if v['id'] == 'agent')['available']
+    assert len(variants) == 1 and variants[0]['id'] == 'presenter' and variants[0]['available']
     response = client.post(endpoint, data=form)
     assert response.status_code == 202
 

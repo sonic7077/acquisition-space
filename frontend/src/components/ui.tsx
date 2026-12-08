@@ -2,6 +2,12 @@ import { type ReactNode } from "react";
 import { FolderOpen, X, ShieldCheck } from "lucide-react";
 import { type Row } from "../api";
 export const ROLE: Row = { admin: "管理员", leader: "团队长", member: "队员" };
+
+export function safeHttpUrl(raw?: string | null): string | undefined {
+  const url = String(raw ?? "").trim();
+  if (/^https?:\/\//i.test(url)) return url;
+  return undefined;
+}
 export const STATE: Row = {
   pending: "待审核",
   expired: "证据失效",

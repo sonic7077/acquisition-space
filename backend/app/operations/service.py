@@ -1150,9 +1150,13 @@ class VcatOperationsService:
         if parsed_srv.scheme not in ("http", "https") or not parsed_srv.netloc:
             raise HTTPException(422, "服务端访问地址须为有效 HTTP/HTTPS URL")
 
+        if not self._validate_clean_url(clean_server):
+            raise HTTPException(422, "服务端访问地址包含非法字符或内嵌凭据")
         with self.Session() as db:
             custom_urls = self._settings(db).get("executor", {}).get("agent_download_urls") or {}
         effective_urls = resolve_agent_download_urls(clean_server, custom_urls)
+        if download_url and actor.role != "admin":
+            raise HTTPException(403, "仅管理员可自定义 Agent 安装包下载地址")
         resolved_download_url = (download_url or "").strip() or effective_urls[os_key]
         try:
             validate_download_urls({os_key: resolved_download_url})
@@ -2850,16 +2854,17 @@ class VcatOperationsService:
             )
             if res.ok and isinstance(res.payload, dict):
                 upstream = dict(res.payload)
-                with self.Session() as db:
-                    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-                    row = db.get(Record, cache_key)
-                    val = {"vcat_version": str(node.vcat_version or ""), "cached_at": now(), "data": upstream}
-                    if row:
-                        row.payload = val
-                        row.updated_at = now()
-                    else:
-                        db.add(Record(id=cache_key, kind="publish_options_cache", payload=val))
-                    db.commit()
+                if actor.role == "admin" or (node is not None and node.owner_user_id is None):
+                    with self.Session() as db:
+                        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                        row = db.get(Record, cache_key)
+                        val = {"vcat_version": str(node.vcat_version or ""), "cached_at": now(), "data": upstream}
+                        if row:
+                            row.payload = val
+                            row.updated_at = now()
+                        else:
+                            db.add(Record(id=cache_key, kind="publish_options_cache", payload=val))
+                        db.commit()
                 merged = {**profile, **upstream}
                 merged["contentTypes"] = self._normalize_content_types(merged.get("contentTypes"), profile["contentTypes"])
                 merged["high_freq_fields"] = profile.get("high_freq_fields") or []
@@ -2881,6 +2886,64 @@ class VcatOperationsService:
         )
         if db.scalar(blocking.limit(1)):
             raise HTTPException(409, "请先在发布任务中取消未执行的任务，或核对平台发布结果")
+
+    @staticmethod
+    def _validate_clean_url(url: str) -> bool:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password:
+            return False
+        if any(ch in url for ch in ("\r", "\n", "\x00", " ", "\t", "\"", "'", "`", "$", ";", "|", "&")):
+            return False
+        return True
+
+    @staticmethod
+    def _enforce_local_node_owner(actor: User, acc: PlatformAccount, node: ExecutorNode | None) -> None:
+        if actor.role == "admin":
+            return
+        if (
+            node is not None
+            and node.node_scope == "client_local"
+            and node.owner_user_id
+            and node.owner_user_id != actor.id
+            and acc.owner_user_id != actor.id
+        ):
+            raise HTTPException(403, "1:1 本机执行端仅允许节点或账号所属本人派发发布任务")
+
+    def _assert_publish_schedule_active(
+        self,
+        db,
+        target: PublishTarget,
+        owner: User | None,
+        acc: PlatformAccount | None,
+        node: ExecutorNode | None,
+        *,
+        check_draft: bool = True,
+    ) -> tuple[Record, Record]:
+        self._require_live_publish_schedule(db, target)
+        if (
+            not owner
+            or not owner.active
+            or not (has_feature(db, owner, "ops-tasks") or has_feature(db, owner, "ops-calendar"))
+            or not acc
+            or not self._can_access_account(db, owner, acc, node, write=True)
+        ):
+            raise HTTPException(403, "提交者的发布账号权限已变更")
+        self._enforce_local_node_owner(owner, acc, node)
+        self._ensure_account_usable_for_publish(db, acc)
+        schedule = db.get(Record, target.schedule_id)
+        if not live_record(schedule, "schedules"):
+            raise HTTPException(409, "发布排期不存在")
+        require_record(db, owner, schedule, write=True)
+        if schedule.payload.get("status") in ("cancelled", "needs_review", "unknown", "published"):
+            raise HTTPException(409, "当前排期状态不允许执行")
+        draft = db.get(Record, target.draft_id)
+        if live_record(draft, "drafts"):
+            require_record(db, owner, draft)
+        if check_draft:
+            err = self._validate_draft_ready(db, draft, target.draft_version)
+            if err:
+                raise HTTPException(409, err)
+        return schedule, draft
 
     def _publish_removal_reason(self, db, target):
         schedule = db.get(Record, target.schedule_id)
@@ -3038,7 +3101,10 @@ class VcatOperationsService:
             if comment.get("isTop") is not None:
                 out["isTop"] = bool(comment["isTop"])
             if comment.get("img"):
-                out["img"] = str(comment["img"]).strip()
+                img_val = str(comment["img"]).strip()
+                if not re.fullmatch(r"\$ASSET:[A-Za-z0-9_-]{4,128}", img_val):
+                    raise HTTPException(422, "追评图片仅支持已登记的素材资产引用")
+                out["img"] = img_val
             return out or None
         raise HTTPException(422, "追评参数格式无效")
 
@@ -3107,12 +3173,15 @@ class VcatOperationsService:
         if sp.get("publish_task_id"):
             raise HTTPException(409, "此排期已自动入队，请在发布任务中管理")
 
+        if platform_options is not None and len(json.dumps(platform_options, ensure_ascii=False)) > 8000:
+            raise HTTPException(422, "平台高级发布参数不能超过 8000 字符")
         acc = db.get(PlatformAccount, account_id)
         if not acc or not acc.active:
             raise HTTPException(404, "目标平台账号不存在")
         node = db.get(ExecutorNode, acc.node_id)
         if not self._can_access_account(db, actor, acc, node, write=True):
             raise HTTPException(403, "没有此平台账号的操作权限")
+        self._enforce_local_node_owner(actor, acc, node)
         self._ensure_account_usable_for_publish(db, acc)
         if PLATFORM_CODE_MAP.get(sp.get("platform")) != acc.platform:
             raise HTTPException(422, "平台账号与排期的发布平台不一致")
@@ -3697,6 +3766,8 @@ class VcatOperationsService:
                     or not self._can_access_account(db, owner, acc, node, write=True)
                 ):
                     raise HTTPException(403, "提交者的发布账号权限已变更")
+                self._enforce_local_node_owner(owner, acc, node)
+                self._ensure_account_usable_for_publish(db, acc)
                 if not live_record(schedule, "schedules"):
                     raise HTTPException(409, "发布排期不存在")
                 require_record(db, owner, schedule, write=True)
@@ -4554,8 +4625,9 @@ class VcatOperationsService:
                 raise HTTPException(403, "没有此发布任务的操作权限")
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
-            if not self._can_access_account(db, actor, acc, node):
+            if not self._can_access_account(db, actor, acc, node, write=True):
                 raise HTTPException(403, "没有此账号的操作权限")
+            self._enforce_local_node_owner(actor, acc, node)
             self._require_live_publish_schedule(db, target)
             self._ensure_account_usable_for_publish(db, acc)
             if src.state not in ("REJECTED", "RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE", "MISSED", "CANCELLED"):
@@ -4724,8 +4796,9 @@ class VcatOperationsService:
                 raise HTTPException(403, "没有此发布任务的操作权限")
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
-            if not self._can_access_account(db, actor, acc, node):
+            if not self._can_access_account(db, actor, acc, node, write=True):
                 raise HTTPException(403, "没有此账号的操作权限")
+            self._enforce_local_node_owner(actor, acc, node)
             self._require_live_publish_schedule(db, target)
             if att.state in ("QUEUED", "WAITING_CLIENT_ONLINE", "RETRYABLE_FAILED", "MISSED", "DRAFT_PUSHED"):
                 att.state = "CANCELLED"
@@ -4782,8 +4855,37 @@ class VcatOperationsService:
                 raise HTTPException(404, "草稿转正任务不存在")
             target = db.get(PublishTarget, promo.target_id)
             acc = db.get(PlatformAccount, target.account_id)
-            node = db.get(ExecutorNode, acc.node_id)
+            node = db.get(ExecutorNode, acc.node_id) if acc else None
             if promo.state != "QUEUED":
+                return _attempt_dict(promo, target, acc)
+            schedule = db.get(Record, target.schedule_id)
+            owner = actor
+            if owner is None:
+                owner_id = target.created_by or (schedule.owner_id if schedule else None)
+                owner = db.get(User, owner_id) if owner_id else None
+            precond_err: str | None = None
+            try:
+                self._assert_publish_schedule_active(db, target, owner, acc, node, check_draft=True)
+            except HTTPException as exc:
+                precond_err = str(exc.detail)
+            if precond_err:
+                promo.state = "CANCELLED"
+                promo.error_class = "DRAFT_INVALID"
+                promo.error_message = precond_err
+                promo.updated_at = current_utc
+                target.status = "NEEDS_REVIEW"
+                target.last_error_stage = "publish"
+                _record_publish_event(
+                    db,
+                    target=target,
+                    attempt_id=promo.id,
+                    event_type="PUBLISH_FAILED",
+                    status_after="failed",
+                    actor=actor_label,
+                    created_at=current_utc,
+                    detail={"error_class": "DRAFT_INVALID", "error_message": precond_err},
+                )
+                db.commit()
                 return _attempt_dict(promo, target, acc)
             if not self.router.is_node_ready(node):
                 promo.state = "WAITING_CLIENT_ONLINE"
@@ -4876,9 +4978,7 @@ class VcatOperationsService:
                 raise HTTPException(403, "没有此发布任务的操作权限")
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
-            if not self._can_access_account(db, actor, acc, node):
-                raise HTTPException(403, "没有此账号的操作权限")
-            self._require_live_publish_schedule(db, target)
+            self._assert_publish_schedule_active(db, target, actor, acc, node, check_draft=True)
             if att.state not in ("RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE"):
                 raise HTTPException(409, f"状态 {att.state} 禁止重试（结果未知或已提交任务须先核对）")
             is_publish_draft = bool(att.idempotency_key.startswith("publish-draft:") and (att.vendor_draft_id or target.vcat_draft_id))
@@ -4906,8 +5006,9 @@ class VcatOperationsService:
                 raise HTTPException(403, "没有此发布任务的操作权限")
             acc = db.get(PlatformAccount, target.account_id)
             node = db.get(ExecutorNode, acc.node_id)
-            if not self._can_access_account(db, actor, acc, node):
+            if not self._can_access_account(db, actor, acc, node, write=True):
                 raise HTTPException(403, "没有此账号的操作权限")
+            self._enforce_local_node_owner(actor, acc, node)
             self._require_live_publish_schedule(db, target)
             if att.state != "DRAFT_PUSHED":
                 raise HTTPException(409, "仅草稿态记录可确认群发")
@@ -4981,10 +5082,7 @@ class VcatOperationsService:
             if owner is None:
                 owner_id = target.created_by or (schedule.owner_id if schedule else None)
                 owner = db.get(User, owner_id) if owner_id else None
-            if not owner or not owner.active or not self._can_access_account(db, owner, acc, node, write=actor is None):
-                raise HTTPException(403, "没有此账号的操作权限")
-            self._require_live_publish_schedule(db, target)
-            self._ensure_account_usable_for_publish(db, acc)
+            _, draft = self._assert_publish_schedule_active(db, target, owner, acc, node, check_draft=True)
             if target.platform == "GongZhongHao":
                 raise HTTPException(422, "公众号不支持经本机发布端转正式群发，请在微信公众平台后台群发后登记公开链接")
             draft_ref = str(src.vendor_draft_id or target.vcat_draft_id or "").strip()
@@ -4993,11 +5091,6 @@ class VcatOperationsService:
             existing_promo = db.scalar(select(PublishAttempt).where(PublishAttempt.idempotency_key == promo_key))
             if existing_promo and existing_promo.state not in ("WAITING_CLIENT_ONLINE", "RETRYABLE_FAILED"):
                 raise HTTPException(409, "该草稿已发起过转正式发布，请在任务列表查看或核对结果")
-
-            draft = db.get(Record, target.draft_id)
-            err = self._validate_draft_ready(db, draft, target.draft_version)
-            if err:
-                raise HTTPException(409, err)
             if (target.approved_snapshot_json or {}).get("desc", "") != video_publish_copy(draft.payload):
                 raise HTTPException(409, "本机发布端旧草稿的描述与当前简述不一致，请取消旧排期，重新排期并推送草稿")
 
@@ -6259,6 +6352,10 @@ class VcatOperationsService:
             acc = db.get(PlatformAccount, target.account_id)
             if not acc:
                 raise HTTPException(404, "关联平台账号不存在")
+            node = db.get(ExecutorNode, acc.node_id)
+            if not self._can_access_account(db, actor, acc, node, write=True):
+                raise HTTPException(403, "没有此账号的操作权限")
+            self._enforce_local_node_owner(actor, acc, node)
             self._ensure_account_usable_for_publish(db, acc)
 
             attempts = list(
@@ -6329,6 +6426,10 @@ class VcatOperationsService:
             acc = db.get(PlatformAccount, target.account_id)
             if not acc:
                 raise HTTPException(404, "关联平台账号不存在")
+            node = db.get(ExecutorNode, acc.node_id)
+            if not self._can_access_account(db, actor, acc, node, write=True):
+                raise HTTPException(403, "没有此账号的操作权限")
+            self._enforce_local_node_owner(actor, acc, node)
             self._ensure_account_usable_for_publish(db, acc)
             attempts = list(
                 db.scalars(

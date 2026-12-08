@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { api, patch, post, type Row } from "../../api";
 import DeleteRecordButton from "../../components/DeleteRecordButton";
-import { Badge, Card, Empty, Field, Modal, Notice, STATE, fmt, getError } from "../../components/ui";
+import { Badge, Card, Empty, Field, Modal, Notice, STATE, fmt, getError, safeHttpUrl } from "../../components/ui";
 import { type Ctx, useRows } from "../../context";
 import PublishTaskForm from "./PublishTaskForm";
 
@@ -447,9 +447,9 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                               {t.error_message || t.verification_detail || "发布失败"}
                             </div>
                           </div>
-                        ) : t.evidence_url ? (
+                        ) : safeHttpUrl(t.evidence_url) ? (
                           <div>
-                            <a href={t.evidence_url} target="_blank" rel="noreferrer">
+                            <a href={safeHttpUrl(t.evidence_url)} target="_blank" rel="noreferrer">
                               查看发表链接
                             </a>
                             {t.verification_detail && (
@@ -640,11 +640,11 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
         <PublishMaterials row={detail} />
         {detail.evidence_url && <p>{detail.evidence_url}</p>}
         {detail.error_message && <p className="error-text">{detail.error_message}</p>}
-        <div className="button-row">
-          {c.can("ops-calendar") && <button onClick={() => c.go("ops-calendar")}>查看发布日历</button>}
+        <div className="modal-actions">
           {c.me.role !== "member" && !detail.read_only && !detail.removal_reason && detail.schedule_id &&
             <DeleteRecordButton run={c.run} url={`/schedules/${detail.schedule_id}`} label="排期"
               name={detail.title} onDeleted={() => { setDetailKey(""); load(); }} />}
+          {c.can("ops-calendar") && <button className="primary" onClick={() => c.go("ops-calendar")}>查看发布日历</button>}
         </div>
       </Modal>}
 
@@ -653,8 +653,6 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
         <Badge value={legacyDetail.status} />
         <PublishMaterials row={legacyDetail.snapshot || {}} />
         {legacyDetail.published_at && <p>实际发布时间 {fmt(legacyDetail.published_at)}</p>}
-        {legacyDetail.draft_id && c.can("assets") &&
-          <button type="button" onClick={() => c.go("assets", legacyDetail.draft_id)}>打开关联媒体</button>}
         <form onSubmit={event => {
           event.preventDefault();
           const data = Object.fromEntries(new FormData(event.currentTarget));
@@ -669,7 +667,11 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
           </select></Field>
           <Field label="发表链接或人工核验凭证"><input name="evidence"
             defaultValue={legacyDetail.evidence || ""} readOnly={legacyDetail.read_only} /></Field>
-          {!legacyDetail.read_only && <button className="primary">保存执行结果</button>}
+          {(!legacyDetail.read_only || (legacyDetail.draft_id && c.can("assets"))) && <div className="modal-actions">
+            {legacyDetail.draft_id && c.can("assets") &&
+              <button type="button" onClick={() => c.go("assets", legacyDetail.draft_id)}>打开关联媒体</button>}
+            {!legacyDetail.read_only && <button className="primary">保存执行结果</button>}
+          </div>}
         </form>
       </Modal>}
 
@@ -725,7 +727,9 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
               </select>
             </Field>
             <Notice>系统会自动校验稿件批准状态、视频 SHA-256 哈希与每账号每日最多 3 条上限；提交后将自动核对平台结果。</Notice>
-            <button className="primary" disabled={!selectedSchedule?.account_id && !platformAccounts.length}>提交执行</button>
+            <div className="modal-actions">
+              <button className="primary" disabled={!selectedSchedule?.account_id && !platformAccounts.length}>提交执行</button>
+            </div>
           </form>
         </Modal>
       )}
@@ -743,7 +747,9 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
               </select>
             </Field>
             {promoteError && <p className="error-text" role="alert">{promoteError}</p>}
-            <button className="primary">确认转正式发布</button>
+            <div className="modal-actions">
+              <button className="primary">确认转正式发布</button>
+            </div>
           </form>
         </Modal>
       )}
@@ -754,7 +760,9 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
             <Field label="公众号文章公开 URL">
               <input name="evidence_url" type="url" required placeholder="https://mp.weixin.qq.com/s/..." />
             </Field>
-            <button className="primary">确认已公开发表</button>
+            <div className="modal-actions">
+              <button className="primary">确认已公开发表</button>
+            </div>
           </form>
         </Modal>
       )}

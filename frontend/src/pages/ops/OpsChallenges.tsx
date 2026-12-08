@@ -2,7 +2,7 @@ import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useState } from "react";
 import { RefreshCw, QrCode, CheckCircle2, XCircle } from "lucide-react";
 import { api, post, type Row } from "../../api";
-import { Badge, Card, Empty, Modal, Notice, fmt } from "../../components/ui";
+import { Badge, Card, Empty, Modal, Notice, fmt, safeHttpUrl } from "../../components/ui";
 import { type Ctx } from "../../context";
 
 const challengeTypeLabel = (type?: string) =>
@@ -180,10 +180,12 @@ export default function OpsChallenges(c: Ctx) {
                 ? "请使用微信扫描上方二维码完成视频号发布扫脸核验（仅适用于当前登录仍有效的视频号账号）。"
                 : "请使用微信/对应平台 App 扫描上方登录链接二维码（登录助手）完成注册或过期重登。"}
             </p>
-            {qrItem.iframe_url && (
+          </div>
+          <div className="modal-actions">
+            {safeHttpUrl(qrItem.iframe_url) && (
               <a
                 className="button-link"
-                href={qrItem.iframe_url}
+                href={safeHttpUrl(qrItem.iframe_url)}
                 target="_blank"
                 rel="noreferrer"
               >

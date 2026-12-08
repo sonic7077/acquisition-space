@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import httpx
 from sqlalchemy import select
-from ..db import Record, User, uid, now, as_record
+from ..db import Record, User, uid, now, as_record, business_today
 from ..security import can_record
 from ..permissions import has_feature
 
@@ -70,6 +70,16 @@ def finish(app, key, error=None, uncertain=False):
         partial = uncertain or row.payload.get('processed', 0) > 0
     update(app, key, status=('partial' if partial else 'failed') if error else 'completed',
            error=error, finished_at=now())
+
+
+def tikhub_budget_key(user_id, budget_date=None):
+    day = budget_date or business_today()
+    return f'tikhub-budget-{day}:{user_id}' if user_id else f'tikhub-budget-{day}'
+
+
+def tikhub_budget_calls(db, user_id, budget_date=None):
+    ledger = db.get(Record, tikhub_budget_key(user_id, budget_date))
+    return ledger.payload.get('calls', 0) if ledger else 0
 
 
 def pending(app):

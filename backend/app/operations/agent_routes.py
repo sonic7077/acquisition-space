@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
@@ -11,6 +12,7 @@ import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
+_FINALIZE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agent-finalize")
 
 from fastapi import Depends, Header, HTTPException
 from fastapi.responses import FileResponse, Response
@@ -417,6 +419,6 @@ def register_agent_routes(app):
                     ops_service.handle_async_command_result(action_id)
                 except Exception:
                     logger.exception("Async command result finalization failed for action %s", action_id)
-            threading.Thread(target=_bg_finalize, daemon=True).start()
+            _FINALIZE_EXECUTOR.submit(_bg_finalize)
 
         return {"ok": True, "status": normalized}

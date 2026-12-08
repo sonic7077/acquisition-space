@@ -180,6 +180,8 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 <div className="button-row">
                   {!current.read_only && c.me.role !== "member" && (
                     <>
+                      <DeleteRecordButton key={current.id} run={c.run} url={`/drafts/${current.id}`} label="稿件" name={current.title}
+                        onDeleted={() => setSelected("")} />
                       <button
                         className="primary"
                         disabled={blocked}
@@ -195,8 +197,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                       >
                         批准通过
                       </button>
-                      <DeleteRecordButton key={current.id} run={c.run} url={`/drafts/${current.id}`} label="稿件" name={current.title}
-                        onDeleted={() => setSelected("")} />
                     </>
                   )}
                 </div>
@@ -205,8 +205,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 <Badge value={current.status} />
                 <span>封面字：{current.cover || "未设置"}</span>
                 {current.read_only && <span className="badge">共享 · 只读</span>}
-                {!current.read_only && <button className="text-button" type="button" onClick={() => openEditor(current)}>编辑文案</button>}
-                <button className="text-button" type="button" onClick={() => setRewrite(current)}>适配改写</button>
                 {!current.is_generic_draft && <span>
                   事实：
                   {current.fact_status === "none"
@@ -215,6 +213,10 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                       ? "已核实"
                       : "待核实"}
                 </span>}
+                <div className="draft-meta-actions">
+                  {!current.read_only && <button className="text-button" type="button" onClick={() => openEditor(current)}>编辑文案</button>}
+                  <button className="text-button" type="button" onClick={() => setRewrite(current)}>适配改写</button>
+                </div>
               </div>
               {current.writer_snapshot&&<Notice>写手：{current.writer_snapshot.name}{current.skill === "viral-rewrite-writer" ? " · 正文较原稿增减 10%–20%" : current.word_limit ? ` · 正文上限${current.word_limit}字` : ""}{current.parent_draft_id?" · 由原稿生成":""}</Notice>}
               {demand && (
@@ -397,7 +399,9 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               fact_status: edit.fact_status || "pending",
             }} />
             {saveError && <p className="error-text" role="alert">保存失败：{saveError}</p>}
-            <button className="primary" disabled={saving || publishCopyTooLong}>{saving ? "正在保存…" : "保存新版本"}</button>
+            <div className="modal-actions">
+              <button className="primary" disabled={saving || publishCopyTooLong}>{saving ? "正在保存…" : "保存新版本"}</button>
+            </div>
           </form>
         </Modal>
       )}

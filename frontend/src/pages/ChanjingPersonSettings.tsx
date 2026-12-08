@@ -72,7 +72,7 @@ export default function ChanjingPersonSettings({ revision }: { revision: number 
     <p role="status">{binding ? `已绑定本人形象：${binding.name}` : "尚未绑定本人形象"}</p>
     <div className="button-row">
       <button type="button" disabled={busy} onClick={() => void loadPeople(1)}>查询蝉镜认证状态</button>
-      {binding && <button type="button" disabled={busy} onClick={() => void saveBinding("DELETE")}>解除绑定</button>}
+      {binding && <button type="button" className="danger" disabled={busy} onClick={() => void saveBinding("DELETE")}>解除绑定</button>}
     </div>
     {people && <>
       {people.length ? <Field label="蝉镜主站形象">
@@ -93,7 +93,7 @@ export default function ChanjingPersonSettings({ revision }: { revision: number 
       {selected && <div className="settings-form">
         <label className="check-row"><input type="checkbox" checked={confirmed} disabled={busy}
           onChange={event => setConfirmed(event.target.checked)} />我确认这是本人在蝉镜完成授权的形象</label>
-        <div><button className="primary" type="button" disabled={busy || !confirmed}
+        <div className="form-actions start"><button className="primary" type="button" disabled={busy || !confirmed}
           onClick={() => void saveBinding("PUT")}>绑定本人形象</button></div>
       </div>}
     </>}

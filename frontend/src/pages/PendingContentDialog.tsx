@@ -81,7 +81,7 @@ export default function PendingContentDialog({ item, run, onClose, onGenerated, 
         </div>
       </fieldset>
       {error && <p role="alert" className="error-text">{error}</p>}
-      <div className="pending-generation-actions">
+      <div className="modal-actions">
         <button type="button" className="primary" disabled={busy || !selected.length} onClick={generate}>
           {busy ? "正在提交…" : "继续生成"}
         </button>

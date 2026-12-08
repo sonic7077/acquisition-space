@@ -26,7 +26,7 @@ from ..discovery import number
 from ..security import can_record, require_record
 from ..permissions import has_feature
 from . import tikhub
-from .common import client, IntegrationError
+from .common import client, IntegrationError, tikhub_budget_key
 from .platforms import WX_DETAIL
 from .transcript_network import platform_media_candidates
 
@@ -371,16 +371,17 @@ def checked_settings(db, whisper):
     return collection, remote
 
 
-def reserve_budget(db, settings):
-    key = 'tikhub-budget-' + business_today()
+def reserve_budget(db, settings, user_id=None):
+    key = tikhub_budget_key(user_id)
     ledger = db.get(Record, key)
     used = ledger.payload.get('calls', 0) if ledger else 0
     if used >= int(settings.get('daily_budget') or 100):
-        raise HTTPException(429, 'TikHub 今日调用预算已耗尽，可手工补充对标逐字稿')
+        raise HTTPException(429, '当前账号今日采集调用预算已耗尽，可手工补充对标逐字稿')
     if ledger:
-        ledger.payload = {'calls': used + 1}
+        ledger.payload = {'calls': used + 1, **({'user_id': user_id} if user_id else {})}
     else:
-        db.add(Record(id=key, kind='integration_budget', payload={'calls': 1}))
+        db.add(Record(id=key, kind='integration_budget', owner_id=user_id,
+                      payload={'calls': 1, **({'user_id': user_id} if user_id else {})}))
 
 
 def require_material(db, user, key, *, write=False):
@@ -457,7 +458,7 @@ def prepare_transcript(db, row):
     authorized_material(db, row.owner_id, row.payload['material_id'], row.id)
     whisper = local_whisper()
     collection, settings = checked_settings(db, whisper)
-    reserve_budget(db, collection)
+    reserve_budget(db, collection, row.owner_id)
     token = uuid4().hex
     row.payload = {**row.payload, 'status': 'running', 'stage': '读取视频来源',
                    'progress': 5, 'token': token, 'lease_until': time.time() + TRANSCRIPT_LEASE_SECONDS,
@@ -623,15 +624,15 @@ def run_next_transcript(app):
         return True
     with app.state.Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-        active_search = db.scalar(select(Record.id).where(
+        active_search_owners = set(db.scalars(select(Record.owner_id).where(
             Record.kind == 'collection_runs', Record.payload['task'].as_string() == 'collection',
             Record.payload['status'].as_string().in_(('queued', 'running')),
             Record.payload['options']['keywords_list'].as_string().is_not(None),
-        ).limit(1))
-        if active_search:
-            return False  # Keep the shared TikHub budget available to search and its comment collection.
-        row = db.scalar(jobs.where(Record.payload['status'].as_string() == 'queued',
-                                   func.coalesce(Record.payload['retry_at'].as_float(), 0) <= time.time()).limit(1))
+        )))
+        candidates = db.scalars(jobs.where(Record.payload['status'].as_string() == 'queued',
+                                           func.coalesce(Record.payload['retry_at'].as_float(), 0) <= time.time()))
+        # Only defer transcripts owned by a user with an active search so their own budget serves search first.
+        row = next((item for item in candidates if item.owner_id not in active_search_owners), None)
         if not row:
             return False
         key, material_id = row.id, row.payload['material_id']

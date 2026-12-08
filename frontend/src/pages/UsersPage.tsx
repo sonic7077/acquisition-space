@@ -62,13 +62,16 @@ function AccountManagement(c: Ctx) {
           <p>查看本人和已获分享的数据，在获授权的功能中制作内容。</p>
         </Card>
       </div>
-      <Card>
-        <div className="card-head">
-          <button className="primary" style={{ marginLeft: "auto" }} onClick={() => openUser()}>
+      <Card
+        title={`用户账号 · ${users.length}`}
+        subtitle="管理系统成员、团队归属与登录会话"
+        action={
+          <button className="primary" onClick={() => openUser()}>
             <Plus size={16} />
             新增用户
           </button>
-        </div>
+        }
+      >
         <div className="table-scroll">
           <table>
             <thead>
@@ -210,7 +213,9 @@ function AccountManagement(c: Ctx) {
                     </select>
                   </Field>
                 )}
-            <button className="primary">保存</button>
+            <div className="modal-actions">
+              <button className="primary">保存</button>
+            </div>
           </form>
         </Modal>
       )}

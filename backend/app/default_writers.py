@@ -128,7 +128,7 @@ def inputs_current(db,user,ctx):
     if not snap.get('is_system'):return True
     try:w=view(db,user,snap['id'],ctx['ip_id'])
     except HTTPException:return False
-    if w['base_version']!=snap['base_version'] or w['enhancement_version']!=snap['enhancement_version']:return False
+    if w['base_version']!=snap['base_version']:return False
     if {r['id'] for r in w['rules']}!={r['id'] for r in snap.get('rules',[])}:return False
     return True
 
@@ -199,7 +199,10 @@ def register(app,get_db,current,audit):
         row=state(db,data.ip_id,key,True)
         if data.version!=row.payload['version']:raise HTTPException(409,'增强版本已变更，请刷新')
         sources=resolve_candidate(db,user,data)
-        if len(row.payload['candidates'])>=100:raise HTTPException(409,'候选过多，请先处理已有建议')
+        user_candidates = [c for c in row.payload['candidates'] if c.get('created_by') == user.id and c.get('status') == 'candidate']
+        if len(user_candidates) >= 30:
+            raise HTTPException(409, '当前账号提交的待审候选过多，请先处理已有建议')
+        if len(row.payload['candidates'])>=300:raise HTTPException(409,'候选过多，请先处理已有建议')
         candidate={**data.model_dump(exclude={'ip_id','version'}),'id':uid(),'sources':sources,'status':'candidate','created_by':user.id,'created_at':now()}
         row.payload={**row.payload,'candidates':row.payload['candidates']+[candidate]};audit(db,user,'提交默认写手候选',candidate['id'])
         return candidate
@@ -217,7 +220,8 @@ def register(app,get_db,current,audit):
         if candidate['status']=='adopted':return {'version':p['version']}
         if not valid_sources(db,candidate['sources']):raise HTTPException(409,'知识证据已失效，请重新提议')
         resolve_candidate(db,user,Candidate(ip_id=data.ip_id,version=data.version,**{k:v for k,v in candidate.items() if k in Candidate.model_fields and k not in ('ip_id','version')}))
-        if len(p['rules'])>=20:raise HTTPException(409,'增强规则最多20条，请先回退或合并')
+        visible_rules = [r for r in p['rules'] if accessible_rule(db, user, r)]
+        if len(visible_rules)>=20:raise HTTPException(409,'增强规则最多20条，请先回退或合并')
         p['history'].append({'version':p['version'],'rules':copy.deepcopy(p['rules']),'knowledge':knowledge_state(db,user),'changed_by':user.id,'changed_at':now()})
         candidate.update(status='adopted',adopted_by=user.id)
         p['rules'].append(copy.deepcopy(candidate));p['version']+=1

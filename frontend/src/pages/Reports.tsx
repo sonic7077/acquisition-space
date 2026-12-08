@@ -94,12 +94,14 @@ export default function Reports(c: Ctx & { materialId?: string }) {
             选择报表
           </button>
           <button
-            onClick={() =>
+            onClick={() => {
+              const rawId = String(material?.platform_id || material?.id || "作品ID").replace(/[\r\n,]/g, " ");
+              const safeId = /^[=+\-@\t\r]/.test(rawId) ? `'${rawId}` : rawId;
               saveText(
                 "指标导入模板.csv",
-                "date,work_id,views,leads,likes\n2026-11-16," + (material?.platform_id || material?.id || "作品ID") + ",100,2,10\n",
-              )
-            }
+                `date,work_id,views,leads,likes\n2026-11-16,"${safeId.replace(/"/g, '""')}",100,2,10\n`,
+              );
+            }}
           >
             下载列模板
           </button>
@@ -205,26 +207,31 @@ export default function Reports(c: Ctx & { materialId?: string }) {
               </div>
             </div>
           </div>
-          <Card title="经营复盘" subtitle={material ? "仅统计当前素材的关联快照与线索。" : "汇总当前账号有权查看的数据。"}>
+          <Card
+            title="经营复盘"
+            subtitle={material ? "仅统计当前素材的关联快照与线索。" : "汇总当前账号有权查看的数据。"}
+            action={
+              <button
+                onClick={() =>
+                  saveText(
+                    "经营复盘.md",
+                    report.sections
+                      .map((s: Row) => `## ${s.title}\n\n${s.body}`)
+                      .join("\n\n"),
+                  )
+                }
+              >
+                <Download size={16} />
+                导出复盘
+              </button>
+            }
+          >
             {report.sections.map((s: Row) => (
               <div className="report-section" key={s.title}>
                 <h3>{s.title}</h3>
                 <p>{s.body}</p>
               </div>
             ))}
-            <button
-              onClick={() =>
-                saveText(
-                  "经营复盘.md",
-                  report.sections
-                    .map((s: Row) => `## ${s.title}\n\n${s.body}`)
-                    .join("\n\n"),
-                )
-              }
-            >
-              <Download size={16} />
-              导出复盘
-            </button>
           </Card>
           <Card title="导入快照">
             <table>

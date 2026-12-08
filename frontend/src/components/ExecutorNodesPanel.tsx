@@ -874,18 +874,18 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                   />
                   <span>若无活跃绑定业务账号，同步从列表移除该节点记录</span>
                 </label>
-                <div className="button-row">
+                <div className="modal-actions">
+                  <button type="button" onClick={() => setUninstallTarget(null)}>
+                    取消
+                  </button>
                   <button
                     type="button"
-                    className="primary"
+                    className="danger"
                     disabled={uninstallingId === uninstallTarget.id}
                     onClick={() => executeUninstall(uninstallTarget)}
                   >
                     <Trash2 size={13} />
                     {uninstallingId === uninstallTarget.id ? "正在执行卸载…" : "确认一键卸载"}
-                  </button>
-                  <button type="button" onClick={() => setUninstallTarget(null)}>
-                    取消
                   </button>
                 </div>
               </>
@@ -897,7 +897,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                     节点记录保留说明：{uninstallResult.delete_skipped_reason}
                   </p>
                 )}
-                <div className="button-row">
+                <div className="modal-actions">
                   <button type="button" className="primary" onClick={() => setUninstallTarget(null)}>
                     完成
                   </button>
@@ -934,7 +934,14 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                     {uninstallResult.one_line_command}
                   </pre>
                 </Field>
-                <div className="button-row">
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    onClick={() => downloadTextScript(uninstallResult, "uninstall-vcat-agent.sh")}
+                  >
+                    <Download size={14} />
+                    下载卸载脚本（{uninstallResult.script_filename}）
+                  </button>
                   <button
                     type="button"
                     className="primary"
@@ -942,14 +949,6 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                   >
                     {copiedUninstallCmd ? <Check size={14} /> : <Copy size={14} />}
                     {copiedUninstallCmd ? "已复制" : "复制一行卸载命令"}
-                  </button>
-                  <button
-                    type="button"
-                    className="text-button"
-                    onClick={() => downloadTextScript(uninstallResult, "uninstall-vcat-agent.sh")}
-                  >
-                    <Download size={14} />
-                    下载卸载脚本（{uninstallResult.script_filename}）
                   </button>
                 </div>
               </>
@@ -993,7 +992,14 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                 {upgradeModal.plan.one_line_command}
               </pre>
             </Field>
-            <div className="button-row">
+            <div className="modal-actions">
+              <button
+                type="button"
+                onClick={() => downloadTextScript(upgradeModal.plan, "upgrade-vcat-agent.sh")}
+              >
+                <Download size={14} />
+                下载脚本（{upgradeModal.plan.script_filename}）
+              </button>
               <button
                 type="button"
                 className="primary"
@@ -1001,14 +1007,6 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
               >
                 {copiedCmd ? <Check size={14} /> : <Copy size={14} />}
                 {copiedCmd ? "已复制" : "复制一行命令"}
-              </button>
-              <button
-                type="button"
-                className="text-button"
-                onClick={() => downloadTextScript(upgradeModal.plan, "upgrade-vcat-agent.sh")}
-              >
-                <Download size={14} />
-                下载脚本（{upgradeModal.plan.script_filename}）
               </button>
             </div>
           </div>

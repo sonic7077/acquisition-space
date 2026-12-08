@@ -73,7 +73,7 @@ export function RolePermissions(c: Ctx) {
           </fieldset>
         ))}
       </div>
-      <div className="toolbar">
+      <div className="form-actions">
         <button className="primary" disabled={!dirty || saving} onClick={save}>{saving ? "保存中…" : "保存权限"}</button>
       </div>
     </>}
@@ -121,7 +121,7 @@ export function DataSharing(c: Ctx) {
           </tr>)}</tbody>
         </table></div>
         <Pagination label="团队队员" state={membersPage} />
-        <div className="toolbar">
+        <div className="form-actions split">
           <span className="muted">已选择 {selected.length} 人</span>
           <button className="primary" disabled={!dirty || saving} onClick={save}>{saving ? "保存中…" : "保存分享"}</button>
         </div>

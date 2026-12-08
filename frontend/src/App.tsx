@@ -151,7 +151,19 @@ export default function App() {
   };
   useEffect(() => {
     api("/auth/me")
-      .then(setMe)
+      .then((u: Row) => {
+        if (!location.hash && u?.role !== "admin" && canUseFeature(u, "help")) {
+          history.replaceState(null, "", "#help");
+          setPage("help");
+        } else if (!location.hash && !canUseFeature(u, "dashboard")) {
+          const first = ALL.find(([id]) => canUseFeature(u, id as string));
+          if (first) {
+            history.replaceState(null, "", "#" + first[0]);
+            setPage(first[0] as string);
+          }
+        }
+        setMe(u);
+      })
       .catch(() => {})
       .finally(() => setReady(true));
   }, []);
@@ -227,9 +239,23 @@ export default function App() {
     return (
       <Login
         onLogin={(u) => {
-          if (!location.hash && !canUseFeature(u, "dashboard")) {
+          const rawHash = location.hash.slice(1).split("?")[0];
+          const requested = rawHash ? currentPage() : "";
+          const canKeepRequested = Boolean(requested && canUseFeature(u, requested));
+          if (u.role !== "admin" && (!rawHash || rawHash === "dashboard" || !canKeepRequested)) {
+            const landing = canUseFeature(u, "help")
+              ? "help"
+              : (ALL.find(([id]) => canUseFeature(u, id as string))?.[0] as string | undefined);
+            if (landing) {
+              location.hash = landing;
+              setPage(landing);
+            }
+          } else if (!rawHash && !canUseFeature(u, "dashboard")) {
             const first = ALL.find(([id]) => canUseFeature(u, id as string));
-            if (first) location.hash = first[0] as string;
+            if (first) {
+              location.hash = first[0] as string;
+              setPage(first[0] as string);
+            }
           }
           setMe(u);
         }}
@@ -435,6 +461,8 @@ export default function App() {
               onClick={() =>
                 run(async () => {
                   await post("/auth/logout", {});
+                  history.replaceState(null, "", location.pathname + location.search);
+                  setPage("dashboard");
                   setMe(null);
                   setPreferredWriter(null);
                 })

@@ -15,13 +15,13 @@ import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from .lanshu_presenter import (COVER_SIZES, FFMPEG, LOCAL_MP4, CompositionError,
-                                   build_covers, font, palette, probe, rows, square_scale)
+    from .video_media_utils import (COVER_SIZES, FFMPEG, LOCAL_MP4, CompositionError,
+                                    build_covers, font, palette, probe, rows, square_scale)
     from .pixel_video import display_text, read_caption_rows
     from .video_schemes import render_options
 else:
-    from lanshu_presenter import (COVER_SIZES, FFMPEG, LOCAL_MP4, CompositionError,
-                                  build_covers, font, palette, probe, rows, square_scale)
+    from video_media_utils import (COVER_SIZES, FFMPEG, LOCAL_MP4, CompositionError,
+                                   build_covers, font, palette, probe, rows, square_scale)
     from pixel_video import display_text, read_caption_rows
     from video_schemes import render_options
 

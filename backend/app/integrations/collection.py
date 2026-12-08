@@ -6,7 +6,7 @@ from ..discovery import snapshot_patch, number
 from ..demand_analysis import labels, analyze_comment
 from ..db import Record, User, as_record, business_today, live_record, now
 from ..security import can_record
-from .common import config, client, claim, update, finish, queue, authorized, lease, IntegrationError
+from .common import config, client, claim, update, finish, queue, authorized, lease, IntegrationError, tikhub_budget_key
 from . import tikhub, platforms
 from .transcript import enqueue_transcript
 
@@ -76,15 +76,16 @@ class Collector:
             if not setting.get('enabled') or setting.get('api_key_encrypted') != self.settings.get('api_key_encrypted'):
                 raise IntegrationError('管理员已停用 TikHub 或变更凭证，停止采集')
             budget = int(setting.get('daily_budget') or 100)
-            key = 'tikhub-budget-' + business_today()
+            owner_id = job.owner_id
+            key = tikhub_budget_key(owner_id)
             ledger = db.get(Record, key)
             used = ledger.payload.get('calls', 0) if ledger else 0
             if used >= budget:
-                raise IntegrationError('TikHub 今日调用预算已耗尽；已取得的数据保留')
+                raise IntegrationError('当前账号今日采集调用预算已耗尽；已取得的数据保留')
             if ledger:
-                ledger.payload = {'calls': used + 1}
+                ledger.payload = {'calls': used + 1, 'user_id': owner_id}
             else:
-                db.add(Record(id=key, kind='integration_budget', payload={'calls': 1}))
+                db.add(Record(id=key, kind='integration_budget', owner_id=owner_id, payload={'calls': 1, 'user_id': owner_id}))
             job.payload = {**job.payload, 'calls': job.payload.get('calls', 0) + 1, 'lease_until': lease()}
             db.commit()
         response = self.http.request('POST' if body is not None else 'GET', tikhub.BASE + path,

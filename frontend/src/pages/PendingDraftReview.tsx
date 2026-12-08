@@ -128,7 +128,7 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
         title: edit.title, body: edit.body, cover: edit.cover ?? "",
         publish_copy: edit.publish_copy ?? "", fact_status: edit.fact_status || "pending",
       }} />
-      <div className="button-row">
+      <div className="modal-actions">
         <button type="button" disabled={busy} onClick={() => setEdit(undefined)}>取消编辑</button>
         <button type="submit" className="primary" disabled={busy || copyTooLong}>保存新版本</button>
       </div>
@@ -138,7 +138,7 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
       <ReviewChecks checks={draft.checks} wordSync={wordSync} syncingWords={busy} onRefreshWords={refreshWords}
         onCleanFormat={!draft.read_only && !busy && !loading ? fields => setEdit({ ...draft, ...fields }) : undefined}
         onReviewFacts={!approved && !draft.read_only && !busy && !loading ? () => setEdit(draft) : undefined} />
-      {!approved && !draft.read_only && <div className="button-row">
+      {!approved && !draft.read_only && <div className="modal-actions">
         <button type="button" disabled={busy || loading} onClick={() => setEdit(draft)}>编辑稿件</button>
         <button type="button" className="primary" disabled={busy || loading || blocked}
           onClick={() => reviewAction(() => post(`${path}/approve`, { version: draft.version }), "子稿已批准")}>批准通过</button>

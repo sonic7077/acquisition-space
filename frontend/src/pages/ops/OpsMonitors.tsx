@@ -228,7 +228,7 @@ export default function OpsMonitors(c: Ctx) {
       {runTarget && (
         <Modal title={`立即执行监控任务 · ${runTarget.name || "未命名任务"}`} onClose={() => setRunTarget(null)}>
           <Notice>若该任务属于自动评论/自动私信类监控，立即执行将真实触发对应动作，请确认后再运行。</Notice>
-          <div className="button-row">
+          <div className="modal-actions">
             <button
               className="primary"
               onClick={() =>
@@ -248,7 +248,7 @@ export default function OpsMonitors(c: Ctx) {
       {hideTarget && (
         <Modal title="隐藏异常作品（设为仅自己可见）" onClose={() => setHideTarget(null)}>
           <Notice>将把视频号异常作品 「{hideTarget.title || "未命名作品"}」设为仅自己可见，不会永久删除作品。</Notice>
-          <div className="button-row">
+          <div className="modal-actions">
             <button
               className="primary"
               onClick={() =>

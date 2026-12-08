@@ -393,3 +393,33 @@ def test_large_media_download_allows_over_60s_and_reports_progress(tmp_path):
             service._probe('video', 'https://res.chanjing.cc/timeout.mp4', tmp_path / 'timeout.mp4')
     assert caught.value.details['reason'] == 'DownloadTimeout'
     assert caught.value.details['attempts'] == 4
+
+
+def test_transition_people_deduplicates_personas_per_gender_and_cleans_names():
+    fig = {'type': 'whole_body', 'width': 1080, 'height': 1920, 'cover': 'https://res.chanjing.cc/avatar.png'}
+    raw_list = [
+        {'id': 'm1', 'name': '海城-休闲', 'gender': '男', 'figures': [fig]},
+        {'id': 'm2', 'name': '海城', 'gender': '男', 'figures': [fig]},
+        {'id': 'm3', 'name': '海城-商务', 'gender': '男', 'figures': [fig]},
+        {'id': 'm4', 'name': '文昊', 'gender': '男', 'figures': [fig]},
+        {'id': 'f1', 'name': '晓洁', 'gender': '女', 'figures': [fig]},
+        {'id': 'f1', 'name': '晓洁-气质', 'gender': '女', 'figures': [fig]},
+        {'id': 'f2', 'name': '\u200c晓静-休闲', 'gender': '女', 'figures': [fig]},
+        {'id': 'f3', 'name': '晓静-商务', 'gender': '女', 'figures': [fig]},
+    ]
+
+    def handle(request):
+        if request.url.path.endswith('/access_token'):
+            return httpx.Response(200, json={'code': 0, 'data': {'access_token': 'tok', 'expire_in': 9999999999}})
+        if request.url.path.endswith('/list_common_dp'):
+            return httpx.Response(200, json={'code': 0, 'data': {'list': raw_list}})
+        raise AssertionError(request.url.path)
+
+    with ChanjingClient('test-id', 'test-secret', transport=httpx.MockTransport(handle)) as service:
+        people = service.transition_people()
+    assert [(p['id'], p['name'], p['gender']) for p in people] == [
+        ('m2', '海城', 'male'),
+        ('m4', '文昊', 'male'),
+        ('f1', '晓洁', 'female'),
+        ('f2', '晓静-休闲', 'female'),
+    ]

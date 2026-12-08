@@ -2,7 +2,7 @@ import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useState } from "react";
 import { RefreshCw, BarChart2, EyeOff } from "lucide-react";
 import { api, post, type Row } from "../../api";
-import { Card, Empty, Modal, Notice } from "../../components/ui";
+import { Card, Empty, Modal, Notice, safeHttpUrl } from "../../components/ui";
 import { type Ctx } from "../../context";
 
 const cell = (v: any) => (v === null || v === undefined ? "—" : String(v));
@@ -140,8 +140,8 @@ export default function OpsPosts(c: Ctx) {
                 {postPage.items.map((p) => (
                   <tr key={p.id}>
                     <td>
-                      {p.url ? (
-                        <a href={p.url} target="_blank" rel="noreferrer">
+                      {safeHttpUrl(p.url) ? (
+                        <a href={safeHttpUrl(p.url)} target="_blank" rel="noreferrer">
                           {p.title || "未命名作品"}
                         </a>
                       ) : (
@@ -238,7 +238,7 @@ export default function OpsPosts(c: Ctx) {
       {visibleTarget && (
         <Modal title={`修改作品可见性 · ${visibleTarget.title || "未命名作品"}`} onClose={() => setVisibleTarget(null)}>
           <Notice>将向渠道推广器下发单条可见性调整任务，把该作品设为「仅自己可见」。</Notice>
-          <div className="button-row">
+          <div className="modal-actions">
             <button
               className="primary"
               onClick={() =>

@@ -226,7 +226,7 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
       sourceRestricted={material.reference_restricted} version={c.version} leads={leads} selected={commentIds}
       disabled={!!job} onChange={ids=>{setCommentIds(ids);invalidate()}}/>}
     {chosen?.skill==='writer-self-evolve'&&<details open><summary>真实改稿对照（可选）</summary>{drafts.map(d=><label className="check-row" key={d.id}><input type="checkbox" disabled={!!job} checked={evidenceIds.includes(d.id)} onChange={e=>{setEvidenceIds(e.target.checked?[...evidenceIds,d.id]:evidenceIds.filter(id=>id!==d.id));invalidate()}}/>{d.title}</label>)}<p className="muted">少于3篇独立改稿只生成候选建议，不形成长期语感规律。</p></details>}
-    {!job&&<div className="button-row"><button disabled={!canSubmit||busy} onClick={()=>submit(false)}>预览上下文</button><button className="primary" disabled={!canSubmit||busy} onClick={()=>submit(true)}>提交写手任务</button></div>}
+    {!job&&<div className="modal-actions"><button disabled={!canSubmit||busy} onClick={()=>submit(false)}>预览上下文</button><button className="primary" disabled={!canSubmit||busy} onClick={()=>submit(true)}>提交写手任务</button></div>}
     {context&&<div className="rewrite-preview"><p>{context.writer_snapshot.name} · 引用知识 {context.sources.length} 条</p><textarea className="context-text" aria-label="素材写手提示包" readOnly value={context.prompt}/><button onClick={()=>saveText('素材写手提示包.txt',context.prompt)}>导出提示包</button></div>}
     {job&&<div className="rewrite-job" ref={jobPanel}>
       <div className="transcript-progress-label" role="status">
@@ -245,13 +245,15 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
       {pollError&&<p className="error-text" role="status">{pollError}</p>}
       {job.error&&<p className="error-text" role="alert">{job.error}</p>}
       {job.raw_output&&<Field label="模型原始结果"><textarea readOnly className="context-text" value={job.raw_output}/></Field>}
-      {isMaterial && failed && <button type="button" onClick={() => {
-        if (chosen) setManualWriterId(chosen.id);
-        setJob(null);
-        setPollError('');
-        invalidate();
-      }}>返回修改并重试</button>}
-      {completed&&<button className="primary" onClick={async()=>{await c.run(async()=>true);onClose();c.go(job.analysis_id?'writers':'drafts',job.draft_id)}}>{job.analysis_id?'查看辅助分析':'查看待审稿'}</button>}
+      {((isMaterial && failed) || completed) && <div className="modal-actions">
+        {isMaterial && failed && <button type="button" onClick={() => {
+          if (chosen) setManualWriterId(chosen.id);
+          setJob(null);
+          setPollError('');
+          invalidate();
+        }}>返回修改并重试</button>}
+        {completed&&<button className="primary" onClick={async()=>{await c.run(async()=>true);onClose();c.go(job.analysis_id?'writers':'drafts',job.draft_id)}}>{job.analysis_id?'查看辅助分析':'查看待审稿'}</button>}
+      </div>}
     </div>}
   </Modal>;
 }

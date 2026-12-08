@@ -25,6 +25,27 @@ def safe_path(name):
     return str(path)
 
 
+def _read_zip_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo, max_file: int, max_remaining: int) -> bytes:
+    limit = min(max_file, max_remaining)
+    with archive.open(info) as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('解压大小超过限制')
+    return data
+
+
+def _verify_zip_total_size(archive: zipfile.ZipFile, max_total: int) -> None:
+    seen = 0
+    for info in archive.infolist():
+        if info.is_dir():
+            continue
+        with archive.open(info) as stream:
+            while chunk := stream.read(65536):
+                seen += len(chunk)
+                if seen > max_total:
+                    raise ValueError('文档解压后过大')
+
+
 def text_from(name, content):
     ext = PurePosixPath(name).suffix.lower()
     try:
@@ -37,8 +58,7 @@ def text_from(name, content):
         elif ext == '.docx':
             from docx import Document
             with zipfile.ZipFile(io.BytesIO(content)) as z:
-                if sum(x.file_size for x in z.infolist()) > MAX_BATCH:
-                    raise ValueError('文档解压后过大')
+                _verify_zip_total_size(z, MAX_BATCH)
             d = Document(io.BytesIO(content))
             text = '\n'.join([p.text for p in d.paragraphs] + [' | '.join(c.text for c in row.cells) for t in d.tables for row in t.rows])
         else:
@@ -77,20 +97,25 @@ def expand_uploads(files, ignored=None):
         if path.lower().endswith('.zip'):
             try:
                 with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-                    for info in archive.infolist():
+                    infos = archive.infolist()
+                    if len(infos) > MAX_FILES:
+                        raise HTTPException(422, '每批最多200个文件')
+                    extracted_total = 0
+                    for info in infos:
                         if info.is_dir():
                             continue
                         child = safe_path(info.filename)
                         if stat.S_ISLNK(info.external_attr >> 16):
                             raise HTTPException(422, '不接受压缩包中的符号链接')
-                        if info.file_size > MAX_FILE or sum(x.file_size for x in archive.infolist()) > MAX_BATCH:
-                            raise HTTPException(422, '解压大小超过限制')
-                        if len(archive.infolist()) > MAX_FILES:
-                            raise HTTPException(422, '每批最多200个文件')
                         if PurePosixPath(child).suffix.lower() not in EXTENSIONS or any(part.startswith('.') or part == '__MACOSX' for part in PurePosixPath(child).parts):
                             ignored.append({'path': child, 'reason': '非知识文件或隐藏元数据，未导入'})
                             continue
-                        expanded.append((child, archive.read(info)))
+                        try:
+                            member_bytes = _read_zip_bounded(archive, info, MAX_FILE, MAX_BATCH - extracted_total)
+                        except ValueError:
+                            raise HTTPException(422, '解压大小超过限制') from None
+                        extracted_total += len(member_bytes)
+                        expanded.append((child, member_bytes))
             except zipfile.BadZipFile:
                 raise HTTPException(422, 'ZIP文件无效')
         elif PurePosixPath(path).suffix.lower() in EXTENSIONS:

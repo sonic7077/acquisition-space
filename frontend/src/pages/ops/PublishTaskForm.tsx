@@ -287,7 +287,9 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
           : scheduleOwner === "platform" ? "创建后，后台会提前向平台提交定时发布任务。"
           : "服务器按配置提前推送草稿，到计划时间执行正式发布。"}</Notice>
         {saveError && <p className="error-text" role="alert">{saveError}</p>}
-        <button className="primary" disabled={!canCreate}>{saving ? "创建中…" : "创建发布任务"}</button>
+        <div className="modal-actions">
+          <button className="primary" disabled={!canCreate}>{saving ? "创建中…" : "创建发布任务"}</button>
+        </div>
       </form>
     </Modal>
   );

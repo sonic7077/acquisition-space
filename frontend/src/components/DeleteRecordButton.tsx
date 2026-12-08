@@ -53,7 +53,7 @@ export default function DeleteRecordButton({
       <p>确认删除「{name}」？</p>
       {description && <p className="muted">{description}</p>}
       {error && <p className="error-text" role="alert">{error}</p>}
-      <div className="button-row">
+      <div className="modal-actions">
         <button type="button" autoFocus disabled={busy} onClick={close}>取消</button>
         <button type="button" className="danger" disabled={busy} onClick={confirm}>
           {busy ? "正在删除…" : "确认删除"}

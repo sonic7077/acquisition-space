@@ -4,6 +4,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import ssl
 import stat
 from tempfile import TemporaryDirectory
@@ -83,6 +84,17 @@ def named(items):
 
 
 GENDER_ALIASES = {'male': ('male', '男', '男声', 'man', 'm'), 'female': ('female', '女', '女声', 'woman', 'f')}
+INVISIBLE_CHARS = dict.fromkeys(map(ord, '\u200b\u200c\u200d\ufeff'))
+
+
+def clean_person_name(name):
+    return ' '.join(name.translate(INVISIBLE_CHARS).split())
+
+
+def person_identity_key(name):
+    cleaned = clean_person_name(name)
+    base = re.split(r'[-—–_（(\s]', cleaned, maxsplit=1)[0].strip()
+    return (base or cleaned).casefold()
 
 
 def matches_gender(item, gender):
@@ -454,10 +466,12 @@ class ChanjingClient:
 
     def transition_people(self):
         catalog = []
+        seen_ids = set()
+        by_person = {}
         for item in named(self._resources('/list_common_dp')):
             gender = next((value for value in GENDER_ALIASES if matches_gender(item, value)), None)
             person = choose_person([item], portrait=True, gender=gender)
-            if not gender or not person:
+            if not gender or not person or person['id'] in seen_ids:
                 continue
             figure = next(figure for figure in item['figures'] if isinstance(figure, dict)
                           and all(figure.get(field) == person[key] for key, field in (
@@ -466,8 +480,22 @@ class ChanjingClient:
                 cover = self._verify_url(figure.get('cover'))
             except ChanjingError:
                 continue
-            if cover:
-                catalog.append({'id': person['id'], 'name': person['name'], 'gender': gender, 'thumbnail': cover})
+            if not cover:
+                continue
+            seen_ids.add(person['id'])
+            cleaned = clean_person_name(person['name'])
+            base = person_identity_key(cleaned)
+            entry = {'id': person['id'], 'name': cleaned, 'gender': gender, 'thumbnail': cover}
+            key = (gender, base)
+            if key in by_person:
+                idx = by_person[key]
+                existing = catalog[idx]
+                # Prefer the plain canonical persona entry (without outfit suffix) when duplicates exist.
+                if cleaned.casefold() == base and existing['name'].casefold() != base:
+                    catalog[idx] = entry
+                continue
+            by_person[key] = len(catalog)
+            catalog.append(entry)
         return catalog
 
     def selected_transition_person(self, person_id, gender):
@@ -560,20 +588,36 @@ class ChanjingClient:
         return {**checks, 'task_id': self._safe(task_id), 'status': video.get('queue_status'),
                 'url': url, 'duration': actual, 'poll_seconds': wait}
 
-    def acceptance(self, text=ACCEPTANCE_TEXT, *, gender=None, work=None, personal_avatar=None):
+    def acceptance(self, text=ACCEPTANCE_TEXT, *, gender=None, work=None, personal_avatar=None, public_avatar_id=None,
+                   personal_voice=None):
         if not nonempty_text(text):
             raise ChanjingError('请输入语音合成文案')
         start = self._clock()
-        voice = choose_voice(self._resources('/list_common_audio'), gender)
-        if not voice:
-            raise ChanjingError('请确认当前账号可以访问公共音色', path='/list_common_audio')
-        self._emit({'selection': 'voice', 'id': voice['id'], 'name': voice['name']})
+        if personal_voice:
+            voice = {'id': personal_voice['id'], 'name': personal_voice.get('name') or '蝉镜本人声音'}
+            self._emit({'selection': 'voice', 'id': voice['id'], 'name': voice['name'], 'personal': True})
+        else:
+            voice = choose_voice(self._resources('/list_common_audio'), gender)
+            if not voice:
+                raise ChanjingError('请确认当前账号可以访问公共音色', path='/list_common_audio')
+            self._emit({'selection': 'voice', 'id': voice['id'], 'name': voice['name']})
         person = personal_avatar
-        if person is None and work is not None:
+        if person is None and public_avatar_id:
+            person = self.selected_transition_person(public_avatar_id, gender)
+        elif person is None and work is not None:
             person = self._select_person(portrait=True, gender=gender)
 
-        data, meta = self._call('POST', '/create_audio_task', json={'audio_man': voice['id'], 'speed': NARRATION_SPEED,
-                               'text': {'text': text, 'plain_text': text}})
+        audio_payload = {'audio_man': voice['id'], 'speed': NARRATION_SPEED,
+                         'text': {'text': text, 'plain_text': text}}
+        if personal_voice and personal_voice.get('source') == 1:
+            try:
+                data, meta = self._call('POST', '/create_audio_task', json={**audio_payload, 'source': 1})
+            except ChanjingError as exc:
+                if exc.details.get('code') != 400:
+                    raise
+                data, meta = self._call('POST', '/create_audio_task', json=audio_payload)
+        else:
+            data, meta = self._call('POST', '/create_audio_task', json=audio_payload)
         audio_task_id = object_data(data, '/create_audio_task').get('task_id')
         if not nonempty_text(audio_task_id):
             raise ChanjingError('蝉镜未返回语音任务 ID', **meta)
@@ -602,6 +646,31 @@ class ChanjingClient:
             'video': video,
             'duration_difference': round(abs(video['duration'] - audio_duration), 3), 'elapsed_seconds': round(self._clock() - start, 3),
             'notice': '音频和视频 URL 有有效期，请尽快转存。',
+        }
+
+    def acceptance_with_audio(self, audio_path, seconds, *, gender=None, work=None,
+                              personal_avatar=None, public_avatar_id=None):
+        start = self._clock()
+        person = personal_avatar
+        if person is None and public_avatar_id:
+            person = self.selected_transition_person(public_avatar_id, gender)
+        elif person is None:
+            person = self._select_person(portrait=True, gender=gender)
+        file_id = self.upload_transition_audio(Path(audio_path))
+        video = self.video_for_audio(
+            {'file_id': file_id},
+            person,
+            seconds,
+            work / 'presenter-source.mp4' if work is not None else None,
+            personal=personal_avatar is not None,
+            transition=False,
+        )
+        return {
+            'person': {key: self._safe(person[key]) for key in ('id', 'name', 'figure_type', 'width', 'height') if key in person},
+            'audio': {'file_id': self._safe(file_id), 'duration': seconds},
+            'video': video,
+            'duration_difference': round(abs(video['duration'] - seconds), 3),
+            'elapsed_seconds': round(self._clock() - start, 3),
         }
 
     @staticmethod

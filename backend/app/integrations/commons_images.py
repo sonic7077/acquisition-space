@@ -92,14 +92,14 @@ def pages(client, **params):
 
 
 def search(query):
-    with httpx.Client(timeout=8, headers=IMAGE_HEADERS, follow_redirects=False) as client:
+    with httpx.Client(timeout=8, headers=IMAGE_HEADERS, follow_redirects=False, trust_env=False) as client:
         results = pages(client, generator='search', gsrsearch=query, gsrnamespace=6, gsrlimit=20)
     return [item for page in sorted(results, key=lambda page: page.get('index', 0))
             if (item := candidate(page)) is not None][:8]
 
 
 def download(page_id):
-    with httpx.Client(timeout=8, headers=IMAGE_HEADERS, follow_redirects=False) as client:
+    with httpx.Client(timeout=8, headers=IMAGE_HEADERS, follow_redirects=False, trust_env=False) as client:
         results = pages(client, pageids=page_id)
         item = next((candidate(page) for page in results if page.get('pageid') == page_id), None)
         if not item:

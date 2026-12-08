@@ -208,7 +208,7 @@ export default function SparkVoiceSettings({ run }: { run: Ctx["run"] }) {
       </>}
       {error && <p role="alert" className="error-text">{error}</p>}
     </form>}
-    {(sample || configured) && <div className="button-row">
+    {(sample || configured) && <div className="form-actions start">
       {sample && <button type="submit" form="spark-voice-form" className="primary" disabled={!authorized || busy || !!recordState}>
         {busy ? "正在保存音频…" : "保存本人音频"}
       </button>}

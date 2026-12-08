@@ -1,6 +1,6 @@
 import { Fragment, useState, type FormEvent } from "react";
 import { post, type Row } from "../api";
-import { Field, getError } from "../components/ui";
+import { Field, getError, safeHttpUrl } from "../components/ui";
 
 type CommonsImage = {
   page_id: number;
@@ -20,8 +20,8 @@ function paragraphs(body: string) {
 function ImageCredit({ image }: { image: CommonsImage | PlacedImage }) {
   return <div className="review-image-credit">
     {image.creator && <span>{image.creator}</span>}
-    <a href={image.source_url} target="_blank" rel="noreferrer">图片来源</a>
-    <a href={image.license_url} target="_blank" rel="noreferrer">{image.license}</a>
+    {safeHttpUrl(image.source_url) && <a href={safeHttpUrl(image.source_url)} target="_blank" rel="noreferrer">图片来源</a>}
+    {safeHttpUrl(image.license_url) && <a href={safeHttpUrl(image.license_url)} target="_blank" rel="noreferrer">{image.license}</a>}
   </div>;
 }
 

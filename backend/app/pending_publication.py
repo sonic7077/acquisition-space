@@ -97,6 +97,8 @@ def register(app, get_db, current, audit, review_image_fields):
                 parents.pop(row.id, None)
         queued = {}
         for job in publication_jobs(db):
+            if not can_record(db, user, job):
+                continue
             ctx = job.payload['context']
             parent = parents.get(ctx['parent_draft_id'])
             if parent and ctx['parent_version'] == parent['version']:
@@ -122,6 +124,8 @@ def register(app, get_db, current, audit, review_image_fields):
         requested = dict.fromkeys(data.skills)
         existing = {}
         for job in publication_jobs(db):
+            if not can_record(db, user, job):
+                continue
             ctx = job.payload['context']
             if ctx['parent_draft_id'] != key or ctx['parent_version'] != data.version or ctx['skill'] not in requested:
                 continue

@@ -139,14 +139,14 @@ export default function Leads(c: Ctx) {
           <Field label="负责人"><input name="owner" defaultValue={editing.owner} /></Field>
           <Field label="下次跟进"><input name="next_followup" type="date" defaultValue={editing.next_followup} /></Field>
         </div>
-        {!editing.read_only && <button className="primary" disabled={saving}>保存线索</button>}</fieldset>
+        {!editing.read_only && <div className="modal-actions"><button className="primary" disabled={saving}>保存线索</button></div>}</fieldset>
       </form>
     </Modal>}
     {topicLead && <Modal title="从线索转为选题" onClose={() => setTopicLead(null)}>
       <form onSubmit={createTopic}>
         <Field label="线索原话"><textarea rows={3} readOnly value={topicLead.body || ""} /></Field>
         <Field label="选题标题"><input name="title" required maxLength={200} defaultValue={`客户${topicLead.intent}选题`} /></Field>
-        <button className="primary" disabled={saving}>创建选题稿</button>
+        <div className="modal-actions"><button className="primary" disabled={saving}>创建选题稿</button></div>
       </form>
     </Modal>}
   </>;

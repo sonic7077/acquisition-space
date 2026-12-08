@@ -13,7 +13,7 @@ import {
   Video,
 } from "lucide-react";
 import { api, patch, post, type Row } from "../../api";
-import { Card, Empty, Field, Modal, Notice, getError } from "../../components/ui";
+import { Card, Empty, Field, Modal, Notice, getError, safeHttpUrl } from "../../components/ui";
 import { type Ctx } from "../../context";
 import PublishTaskForm from "./PublishTaskForm";
 
@@ -608,10 +608,10 @@ export default function OpsCalendar(c: Ctx) {
                       前往作品与数据
                     </button>
                   )}
-                  {detailData.item.published_post_url && (
+                  {safeHttpUrl(detailData.item.published_post_url) && (
                     <a
                       className="button-link"
-                      href={detailData.item.published_post_url}
+                      href={safeHttpUrl(detailData.item.published_post_url)}
                       target="_blank"
                       rel="noreferrer"
                     >
@@ -693,8 +693,8 @@ export default function OpsCalendar(c: Ctx) {
                               <span>时间变更：{ev.from_planned_at_bj} → {ev.to_planned_at_bj}</span>
                             )}
                             {ev.detail?.error_message && <span className="error-text">原因：{ev.detail.error_message}</span>}
-                            {ev.detail?.evidence_url && (
-                              <a href={ev.detail.evidence_url} target="_blank" rel="noreferrer">
+                            {safeHttpUrl(ev.detail?.evidence_url) && (
+                              <a href={safeHttpUrl(ev.detail.evidence_url)} target="_blank" rel="noreferrer">
                                 作品链接 <ExternalLink size={11} />
                               </a>
                             )}

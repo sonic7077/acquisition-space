@@ -30,7 +30,7 @@ export default function Authors(c:Ctx) {
       {!modal.id&&<><Field label="来源平台"><select name="platform"><option>抖音</option><option>小红书</option><option>视频号</option><option>其他</option></select></Field><Field label="平台账号ID（可选）"><input name="platform_id"/></Field></>}
       <Field label="简介"><textarea name="body" defaultValue={modal.body} rows={3}/></Field><Field label="来源链接或说明"><input name="source" defaultValue={modal.source}/></Field>
       <Field label="博主分层"><select name="tier" defaultValue={modal.tier||'未分层'}>{tiers.map(t=><option key={t}>{t}</option>)}</select></Field><Field label="博主备注"><textarea name="note" maxLength={2000} defaultValue={modal.note}/></Field>
-      <label className="check-row"><input name="enabled" type="checkbox" defaultChecked={modal.enabled!==false}/>启用对标推荐</label><label className="check-row"><input name="is_own" type="checkbox" defaultChecked={modal.is_own}/>这是我的账号</label>{!modal.read_only && <button className="primary" disabled={busy}>保存博主</button>}</fieldset>
+      <label className="check-row"><input name="enabled" type="checkbox" defaultChecked={modal.enabled!==false}/>启用对标推荐</label><label className="check-row"><input name="is_own" type="checkbox" defaultChecked={modal.is_own}/>这是我的账号</label>{!modal.read_only && <div className="modal-actions"><button className="primary" disabled={busy}>保存博主</button></div>}</fieldset>
     </form></Modal>}
   </>;
 }

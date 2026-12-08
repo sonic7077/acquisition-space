@@ -63,11 +63,21 @@ test("管理员开关角色功能，团队长定向分享，队员只能查看�
   const member = await memberContext.newPage();
 
   await login(leader, "access-leader", password);
+  await expect(leader).toHaveURL(/#help$/);
+  await expect(leader.getByRole("heading", { name: "使用说明", exact: true })).toBeVisible();
   const record = await leader.request.post("/api/records/materials", { data: {
     ip_id: ip.id, title: "团队长的分享素材", platform: "抖音",
   } });
   expect(record.ok()).toBeTruthy();
   await login(member, "access-member", password);
+  await expect(member).toHaveURL(/#help$/);
+  await expect(member.getByRole("heading", { name: "使用说明", exact: true })).toBeVisible();
+  await expect(member.getByRole("img", { name: "获客空间六步光流管道动态流程图" })).toBeVisible();
+  await member.getByRole("button", { name: "暂停演示" }).click();
+  await expect(member.getByRole("button", { name: "自动演示" })).toBeVisible();
+  await member.getByRole("button", { name: /第 4 步 备媒体/ }).click();
+  await expect(member.getByRole("heading", { name: "备媒体 · 衍生子稿 + AI 视频封面" })).toBeVisible();
+  await expect(member.getByRole("button", { name: "前往待发布任务" })).toBeVisible();
   await member.getByRole("button", { name: "选题库", exact: true }).click();
   await expect(member.getByRole("heading", { name: "爆款素材", exact: true })).toBeVisible();
   await expect(member.locator(".topics-table")).toHaveCount(0);

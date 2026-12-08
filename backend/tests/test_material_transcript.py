@@ -208,8 +208,9 @@ def test_uses_platform_media_and_asr_and_caches_without_rebilling(setup):
     assert result['feishu']['status'] == 'skipped'
     assert client.post(url, json={}).json()['cached'] is True
     assert calls == ['api.tikhub.io', 'v26-web.douyinvod.com', 'asr.example']
+    admin_id = client.get('/api/auth/me').json()['id']
     with app.state.Session() as db:
-        assert db.get(Record, 'tikhub-budget-' + business_today()).payload['calls'] == 1
+        assert db.get(Record, f'tikhub-budget-{business_today()}:{admin_id}').payload['calls'] == 1
     distinct = add_material(client, ip, platform_id='7348888888888888889')
     assert client.post(f'/api/materials/{distinct["id"]}/transcript', json={}).status_code == 429
 
@@ -376,8 +377,9 @@ def test_same_video_concurrency_starts_only_one_tikhub_call(setup):
         finally:
             release_provider.set()
         assert first.result(timeout=5).is_success
+    admin_id = client.get('/api/auth/me').json()['id']
     with app.state.Session() as db:
-        assert db.get(Record, 'tikhub-budget-' + business_today()).payload['calls'] == 1
+        assert db.get(Record, f'tikhub-budget-{business_today()}:{admin_id}').payload['calls'] == 1
 
 
 def test_search_queues_transcript_and_worker_reports_progress_and_syncs(setup, monkeypatch):
