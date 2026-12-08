@@ -168,9 +168,56 @@ npx playwright test
 采集与同步任务分别显示调用次数、处理数、进度和错误。日预算跨IP共享并在请求前事务计数，错误请求也计入；实际金额以TikHub账单为准。进程中断不会自动重复付费，部分完成数据保留。手动重试采集会按原范围重新请求，已有数据去重；当前不提供自动断点续采。三表同步失败可单独重试，不重新调用TikHub。
 
 
-视频生成已于2026-11-17撤下：不再提供配置、生成接口与后台调用。原有媒体上传及历史资产保留。
-
 多平台接口依据、范围和权限说明见 [多平台选题库说明](docs/多平台选题库说明-2026-11-17.md)。
+
+## 蓝书图解视频
+
+图解风格使用随项目提供的 12 套蓝书模板，以配音时序编排分镜、字幕、关键词动效和片尾回顾。输出为 1920×1080、30 fps，封面取自成片画面。应用主机需要本地配音、FFmpeg、FFprobe、中文字体和 Node.js 22.12 以上版本。首次安装渲染依赖和浏览器时需要联网。
+
+```sh
+uv run --project backend --frozen python -m scripts.lanshu_runtime install
+```
+
+管理员在系统设置中启用视频生成后，可在「待发布任务 → 选择上传 → 根据文案生成 → 蓝书讲解」选择图解风格。系统在运行环境齐备后开放这些风格，成片通过画面、音轨和封面检查后才能预览和关联。
+
+启用数字人转场后，默认男女声仍由本地配音引擎按 1.2 倍语速生成。蝉镜读取上传的音频为公共形象或已审核的本人形象同步口型。片头出镜、右上角圆框与成片音轨在本地合成。
+
+## 蓝书数字人口播
+
+管理员可在「系统设置 → 数字人口播」启用入口。运行主机需先具备本地配音和 FFmpeg。Apple Silicon macOS 或 x86_64 Linux 可在项目目录运行 `python3 scripts/setup_lanshu_portrait_runtime.py`，安装并试跑本地人物模型。首次安装需要联网下载模型和依赖，生成时无需数字人 API Key。
+
+打开通过审核的短视频稿件，在「待发布任务 → 选择上传 → 根据文案生成 → 蓝书讲解 → 数字人口播」上传一张短边至少 256 像素、大小不超过 8 MB 的 JPG/PNG 照片。请选择清晰、无遮挡的成年人单人正脸，并确认有权使用其肖像。系统复用稿件、默认配音或已启用的本地音色，全程在应用主机处理。单条配音上限为 60 秒。当前实现使用 CPU 单任务推理，建议先用短句试跑，长稿可能超出渲染时间。
+
+生成后预览 9:16 视频，检查口型、字幕和发音，选 3:4 或 4:3 封面后即可关联到待发布任务。原版工作流与输入说明见 [岚叔数字人 README](https://github.com/cclank/lanshu-create-ai-presenter-video#two-routes)。
+
+## 蝉镜数字人 · FrameVideo
+
+官方技能包说明见 [FrameVideo Creator](docs/vendor/framevideo-creator/SKILL.md)。应用使用蝉镜开放平台生成数字人口播素材，再通过 FrameVideo CLI 在运行主机上合成成片和封面。安装需要 Node.js 22+、npm、FFmpeg、FFprobe、Chrome 或 Chromium，以及可显示中文的字体。
+
+```sh
+uv run --project backend --frozen python scripts/framevideo_compositor.py install
+uv run --project backend --frozen python scripts/framevideo_compositor.py status
+```
+
+管理员在「系统设置 → 蝉镜数字人」填写 App ID 和 Secret Key，保存后可点「测试连接」验证鉴权和公共资源权限。测试只查询公共资源。Secret Key 加密保存，编辑时留空会保留旧值。页面保存的凭证优先，未填页面凭证时可沿用服务端环境变量。
+
+启用后，从已审核短视频稿件进入「待发布任务 → 选择上传 → 根据文案生成 → 蝉镜数字人 · FrameVideo」。选择公共男声或女声并提交。蝉镜接收稿件正文以合成口播，返回字幕时间轴时会一同渲染。成片为 9:16，可预览并关联 3:4 或 4:3 封面。遇到蝉镜端任务失败，错误提示显示任务 ID 和 trace ID，供管理员核对平台任务和扣费记录。
+
+### 蝉镜 Agent
+
+管理员在「系统设置 → 蝉镜数字人」下方的「蝉镜 Agent（官方 MCP）」区块单独保存 Agent App ID 和 Agent Secret Key，点「测试 Agent 连接」检查 MCP 工具和公共资源，再启用。待发布任务在「蝉镜数字人 · FrameVideo」下提供「蝉镜 Agent 口播」。获客空间按已审核的正文调用官方 MCP 的公共 TTS、数字人和任务查询工具，沿用原有进度、预览和封面关联。Agent 凭证与开放平台直连配置分别保存，使用官方 Streamable HTTP 鉴权头。测试连接不会创建任务。
+
+官方 [chan-skills](https://github.com/chanjing-ai/chan-skills/tree/cf3714fde137ca5cadd191dd2db1a4a8be601c85) 包含配音、音色克隆、数字人、视频翻译和一键成片等 11 个技能，可在 Codex 中独立使用。应用已接入已审稿件的公共数字人口播链路，其他能力仍由官方技能提供。[蝉镜 MCP 文档](https://doc.chanjing.cc/mcp/mcp-server.html)
+
+### 蝉镜开放平台验收
+
+命令行验收使用服务端环境变量 `CHANJING_APP_ID` 和 `CHANJING_SECRET_KEY`。可通过部署环境注入，也可存入项目根目录中权限为 `0600` 的 `.env.local`。该文件由 Git 忽略。验收命令会提交一次独立 TTS 和一次公共数字人视频任务，可能消耗蝉豆。
+
+```sh
+backend/.venv/bin/python -m backend.app.manage chanjing-verify --apply
+```
+
+在项目根目录执行即可。命令按官方接口轮询并校验媒体可访问性和时长，默认把脱敏调用记录、通过后的媒体链接写入 `.data/chanjing/verify-*.jsonl`。如命令中断，先用报告中的任务 ID 核对已提交的任务。生成链接会过期，请及时转存。接口字段以 [蝉镜 OpenAPI 规范](https://doc.chanjing.cc/openapi/chanjing-openapi.yaml) 为准。
 
 ## 客户线索查看与口径
 

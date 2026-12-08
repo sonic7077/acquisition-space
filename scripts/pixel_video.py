@@ -1,21 +1,29 @@
 """Render a narrated portrait short with the installed pixel-explainer-video skill."""
 
 import argparse
-from bisect import bisect_right
+from difflib import SequenceMatcher
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import wave
 
 from PIL import Image, ImageDraw
 
 if __package__:
     from .video_schemes import render_options
+    from .video_story import prepare_storyboard
+    from .video_validation import verify_render
 else:
     from video_schemes import render_options
+    from video_story import prepare_storyboard
+    from video_validation import verify_render
 
 
 PORTRAIT_COVER = (900, 1200)
@@ -26,16 +34,16 @@ PALETTES = (
     ((35, 15, 27), (73, 45, 57), (46, 30, 47), (255, 163, 93)),
 )
 CONTROL_BREAKS = re.compile(r'[\n\r\t]+')
-PHRASE_END = re.compile(r'[。！？!?；;，、,：:]')
-NUMBER_TERM = re.compile(r'[0-9]+(?:\.[0-9]+)?(?:%|％|万|年|天|步|项)?')
-SCENE_MOTIFS = (
-    (re.compile(r'预算|费用|保费|成本|价格|赔付|支出'), 'coin'),
-    (re.compile(r'合同|保单|手册|文件|规则|法律|条款'), 'scroll'),
-    (re.compile(r'地点|出发|路线|坐标|目的地'), 'pin'),
-    (re.compile(r'资料|学习|读书|出版|书籍'), 'book'),
-    (re.compile(r'核对|验证|检查|测试|确认'), 'check'),
-    (re.compile(r'家庭|住所|居民|社区'), 'house'),
-)
+NUMBER_TERM = re.compile(r'[+＋−-]?[0-9]+(?:[.,][0-9]+)*'
+                         r'(?:\s*(?:至|到|[-–~～])\s*[+＋−-]?[0-9]+(?:[.,][0-9]+)*)?'
+                         r'\s*(?:%|％|万元|万|元|年|天|步|项|件|个)?'
+                         r'|[零〇一二两三四五六七八九十百千万亿点]+(?:天|月|岁|年|人|元|倍|次|件|项|步|个)')
+STEP = re.compile(r'(?:首先|其次|之后|然后|最后|先|再|接着|第[一二三四五六七八九十]+[步项条])'
+                  r'[，：,:]?[^，。！？；、]{0,15}')
+PROP_NAMES = {'home': 'house', 'document': 'scroll', 'money': 'coin', 'health': 'check',
+              'shield': 'shield', 'clock': 'clock', 'people': 'house', 'map': 'pin', 'light': 'star'}
+SCENE_SOUNDS = {'opening': 'chord', 'compare': 'whoosh', 'steps': 'ding',
+                'warning': 'buzz', 'number': 'coin', 'close': 'achieve', 'scene': 'item'}
 COVER_THEMES = (
     ('gear', r'自动化|工作流|自动处理|触发器?|机械|齿轮|批处理'),
     ('scroll', r'合同|保单|条款|免责|责任范围|签字|协议|等待期'),
@@ -53,6 +61,11 @@ COVER_INK = (51, 30, 24)
 COVER_GOLD = (244, 173, 53)
 COVER_LIGHT = (255, 228, 139)
 COVER_SHADE = (163, 81, 34)
+COVER_COLORS = (
+    ((255, 242, 216), (249, 221, 180), (246, 204, 150), (255, 185, 77), (238, 184, 110)),
+    ((216, 238, 221), (196, 221, 203), (170, 204, 191), (97, 180, 144), (148, 191, 162)),
+    ((243, 224, 195), (235, 206, 167), (205, 173, 128), (242, 157, 83), (207, 153, 104)),
+)
 
 
 def load_engine(skill_dir):
@@ -101,13 +114,8 @@ def title_block(px, canvas, text, cx, cy, width, size):
         px.put(canvas, px.txt(line, font_size), cx, cy + (index - (len(rows) - 1) / 2) * step)
 
 
-def highlight(text, title):
-    terms = sorted(PHRASE_END.split(title), key=len, reverse=True)
-    keyword = next((term for term in terms if 2 <= len(term) <= 8 and term in text), '')
-    if not keyword:
-        number = NUMBER_TERM.search(text)
-        keyword = number.group() if number else next((part[-min(4, len(part)):] for part in reversed(PHRASE_END.split(text))
-                                                       if len(part.strip()) >= 2), '')
+def highlight(text, cues):
+    keyword = next((cue for cue in cues if 1 < len(cue) <= 14 and cue in text), '')
     return text.replace(keyword, '{' + keyword + '}', 1) if keyword else text
 
 
@@ -124,39 +132,6 @@ def read_caption_rows(path, duration):
     if not captions:
         raise ValueError('没有可用的配音字幕')
     return sorted(captions)
-
-
-def create_backdrop(px, index, width, height):
-    top, middle, floor, accent = PALETTES[index % len(PALETTES)]
-    result = Image.new('RGBA', (width, height))
-    draw = ImageDraw.Draw(result)
-    ground = int(height * 0.77)
-    px.bands(draw, 0, ground, top, middle, 9, x1=width)
-    rng = random.Random(41 + index)
-    for _ in range(38):
-        xx, yy = rng.randrange(width), rng.randrange(ground)
-        color = px.mix(middle, accent, rng.uniform(.23, .54))
-        draw.rectangle((xx, yy, xx + 1, yy + 1), fill=color)
-    span = max(8, width // 13)
-    for x in range(-span, width, span):
-        rise = rng.randint(max(2, ground // 20), max(3, ground // 6))
-        draw.rectangle((x, ground - rise, x + span - 2, ground), fill=px.mix(middle, floor, .65))
-        for win_y in range(ground - rise + 3, ground - 2, 6):
-            if rng.random() < .72:
-                draw.rectangle((x + 3, win_y, x + 4, win_y + 2), fill=px.mix(middle, accent, .40))
-    draw.rectangle((0, ground, width, height), fill=floor)
-    draw.line((0, ground, width, ground), fill=px.mix(floor, accent, .42), width=2)
-    for x in range(-width // 2, width * 2, span * 2):
-        draw.line((width // 2 + (x - width // 2) // 3, ground, x, height), fill=px.mix(floor, middle, .55))
-    for offset in (5, 10, 16, 24, 35, 48):
-        draw.line((0, ground + offset, width, ground + offset), fill=px.mix(floor, middle, .55))
-    return result
-
-
-def pixel_icon(px, text, default='star'):
-    name = next((name for pattern, name in SCENE_MOTIFS if pattern.search(text)), default)
-    image = px.ICONS[name]
-    return image.resize((72, 72), Image.Resampling.NEAREST)
 
 
 def cover_motifs(body, title):
@@ -244,20 +219,21 @@ def cover_title(px, canvas, title, cx, cy, width, preferred_size):
         px.put(canvas, px.txt(row, size, (255, 246, 220), stroke=9), cx, y)
 
 
-def cover_image(px, path, size, title, sprites, character):
+def cover_image(px, path, size, title, sprites, character, colors):
     width, height = size
     portrait = height > width
-    low = Image.new('RGBA', (width // px.S, height // px.S), (255, 242, 216))
+    base, thin, thick, light, ground = colors
+    low = Image.new('RGBA', (width // px.S, height // px.S), base)
     w, h = low.size
     draw = ImageDraw.Draw(low)
     for x in range(0, w, 7):
-        draw.line((x, 0, x, h), fill=(249, 221, 180) if x % 28 else (246, 204, 150))
+        draw.line((x, 0, x, h), fill=thin if x % 28 else thick)
     for y in range(0, h, 7):
-        draw.line((0, y, w, y), fill=(249, 221, 180) if y % 28 else (246, 204, 150))
+        draw.line((0, y, w, y), fill=thin if y % 28 else thick)
     cx, cy = (w * .54, h * .61) if portrait else (w * .735, h * .50)
     radius = int(min(w, h) * .27)
-    px.glow(low, cx, cy, radius * 1.33, (255, 185, 77), 65, ry=radius * 1.13)
-    draw.ellipse((cx - radius, cy + radius * .88, cx + radius, cy + radius * 1.12), fill=(238, 184, 110))
+    px.glow(low, cx, cy, radius * 1.33, light, 65, ry=radius * 1.13)
+    draw.ellipse((cx - radius, cy + radius * .88, cx + radius, cy + radius * 1.12), fill=ground)
     rng = random.Random(18)
     for _ in range(13):
         angle = rng.uniform(0, math.tau)
@@ -279,51 +255,196 @@ def cover_image(px, path, size, title, sprites, character):
     canvas.convert('RGB').save(path, 'PNG')
 
 
-def render_covers(px, directory, title, body):
+def render_covers(px, directory, title, body, *, palette=0):
     sprites = [cover_sprite(px, motif) for motif in cover_motifs(body, title)]
-    character = px.make_character(hair='bob', glasses='round', mouth='smile', top_color=(179, 93, 53))
-    cover_image(px, directory / 'cover-portrait.png', PORTRAIT_COVER, title, sprites, character)
-    cover_image(px, directory / 'cover-landscape.png', LANDSCAPE_COVER, title, sprites, character)
+    colors = COVER_COLORS[palette]
+    jacket = px.mix(PALETTES[palette][3], (110, 64, 57), .55)
+    character = px.make_character(hair='bob', glasses='round', mouth='smile', top_color=jacket)
+    cover_image(px, directory / 'cover-portrait.png', PORTRAIT_COVER, title, sprites, character, colors)
+    cover_image(px, directory / 'cover-landscape.png', LANDSCAPE_COVER, title, sprites, character, colors)
 
 
-def scene_starts(captions, body):
-    """Begin new scenes at paragraph boundaries or caption-aligned review points."""
-    starts = [0.0]
-    paragraph_openings = [display_text(line)[:12] for line in body.splitlines() if line.strip()][1:]
-    opening_index = 0
-    for start, _, text in captions[1:]:
-        at_paragraph = opening_index < len(paragraph_openings) and text.startswith(paragraph_openings[opening_index][:6])
-        if at_paragraph:
-            opening_index += 1
-        if at_paragraph or start - starts[-1] >= 5:
-            if start > starts[-1]:
-                starts.append(start)
-    return starts
+def offline_timeline(px, skill_dir, voice, body, duration):
+    """Reuse the installed skill's local word aligner when its model is already cached."""
+    transcribe = skill_dir.resolve() / 'scripts' / 'transcribe.py'
+    if not transcribe.is_file() or importlib.util.find_spec('faster_whisper') is None:
+        return None
+    cache = Path(os.environ.get('HF_HOME') or Path.home() / '.cache/huggingface') / 'hub'
+    model = next((path for size in ('small', 'base')
+                  for path in sorted(cache.glob(f'models--Systran--faster-whisper-{size}/snapshots/*'))
+                  if (path / 'model.bin').is_file() and (path / 'config.json').is_file()), None)
+    if model is None:
+        return None
+    try:
+        with TemporaryDirectory(prefix='pixel-word-timing-', dir=voice.parent) as temp:
+            subprocess.run([sys.executable, str(transcribe), str(voice), temp, '--model', str(model)],
+                           env={**os.environ, 'HF_HUB_OFFLINE': '1', 'HF_HUB_DISABLE_TELEMETRY': '1'},
+                           check=True, capture_output=True, timeout=max(120, min(300, duration * 3)))
+            timeline = px.Timeline(Path(temp) / 'words.json')
+        approved = ''.join(char for char in body if char.isalnum())
+        heard = ''.join(char for char in timeline.text if char.isalnum())
+        if not heard or SequenceMatcher(None, approved, heard, autojunk=False).ratio() < .7:
+            return None
+        timeline.align_script(body)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return timeline
 
 
-def chapter_scenes(px, starts, duration, captions, title, character, *, palette=None):
-    starts = [start for start in starts if start < duration]
-    captions_start = [row[0] for row in captions]
-    backgrounds = [create_backdrop(px, index, px.LW, px.LH) for index in range(len(PALETTES))]
-    scenes = []
+def aligned_time(timeline, phrase, start, end, fallback):
+    if timeline:
+        try:
+            position = timeline.cue(phrase, after=start)
+        except ValueError:
+            return fallback
+        if start - .05 <= position < end:
+            return max(start, position)
+    return fallback
+
+
+def cue_time(beat, captions, timeline=None):
+    """Approximate the word position within a measured synthesized caption."""
+    cue = display_text(beat['cue'])
+    for start, end, text in captions:
+        if start >= beat['end'] or end <= beat['start']:
+            continue
+        offset = text.find(cue) if cue else -1
+        if offset >= 0:
+            units = sum(char.isalnum() for char in text)
+            preceding = sum(char.isalnum() for char in text[:offset])
+            estimated = start + (end - start) * preceding / max(1, units)
+            position = aligned_time(timeline, cue, start, end, estimated)
+            return max(beat['start'], position)
+    return beat.get('cue_at', beat['start'])
+
+
+def beat_backgrounds(px, variant, palette):
+    """Fit the installed skill's landscape stage artwork to the portrait canvas."""
+    width, height = px.LW, px.LH
+    px.LW, px.LH = 480, 270
+    try:
+        designs = {
+            'opening': (px.bg_city_night(), 325),
+            'scene': (px.bg_study(), 143),
+            'compare': (px.bg_chasm(), 240),
+            'steps': (px.bg_chalk_room(), 250),
+            'warning': (px.bg_chalk_room(), 320),
+            'number': (px.bg_hall(), 240),
+            'close': (px.bg_stage(), 240),
+        }
+        if variant == 'console':
+            designs.update(scene=(px.bg_live_room(), 310), number=(px.bg_calendar(), 310))
+        elif variant == 'quest':
+            street, _ = px.bg_street(width=480)
+            designs.update(scene=(street, 220), close=(px.bg_city_night(seed=12), 190))
+    finally:
+        px.LW, px.LH = width, height
+    backgrounds = {}
+    for kind, (image, center) in designs.items():
+        crop_width = 250 if kind == 'compare' else round(image.height * width / height)
+        left = center - crop_width // 2
+        cropped = image.crop((left, 0, left + crop_width, image.height))
+        if palette:
+            tint = Image.new('RGBA', cropped.size, PALETTES[palette][0] + (255,))
+            cropped = Image.blend(cropped, tint, .14)
+        backgrounds[kind] = cropped.resize((width, height), Image.Resampling.NEAREST)
+    return backgrounds
+
+
+def stage_action(px, scene, kind, t, elapsed, trigger, prop, host, other, accent, steps):
+    """Draw the moving game metaphor under the high-resolution captions."""
+    local = max(0, t - trigger)
+    travel = px.ease_out(px.clamp(local / .9))
+    floating_y = 146 + 3 * math.sin(elapsed * 3.0)
+    draw = ImageDraw.Draw(scene)
+    if kind == 'compare':
+        deck_y = 177
+        character_x = max(42, 49 + 82 * travel)
+        for step in range(round(10 * travel)):
+            x = 22 + step * 15
+            draw.rectangle((x, deck_y, x + 11, deck_y + 7), fill=(117, 83, 56))
+            draw.rectangle((x, deck_y, x + 11, deck_y + 2), fill=(238, 177, 102))
+        px.draw_char(scene, other, 144, deck_y, elapsed, scale=2, flip=True)
+        px.draw_char(scene, host, character_x, deck_y, elapsed, scale=2, walking=0 < local < .9)
+    elif kind in ('steps', 'warning'):
+        mark = px.ICONS['cross' if kind == 'warning' else 'check']
+        mark = mark.resize((16, 16), Image.Resampling.NEAREST)
+        for index, step_at in enumerate(steps):
+            y = 117 + index * 32
+            draw.rectangle((13, y - 8, 31, y + 9), outline=accent)
+            if t >= step_at:
+                px.put(scene, mark, 22, y, alpha=px.clamp((t - step_at) / .15))
+        px.draw_char(scene, host, 138, 224, elapsed, scale=3)
+    else:
+        cx = 125 if kind == 'scene' else 90
+        if kind != 'scene':
+            draw.ellipse((cx - 30, 181, cx + 30, 190), fill=(35, 24, 25))
+            draw.rectangle((cx - 28, 166, cx + 28, 185), fill=(97, 66, 42))
+            draw.line((cx - 28, 165, cx + 28, 165), fill=accent, width=3)
+        if t >= trigger:
+            px.glow(scene, cx, floating_y, 29, accent, int(55 * travel))
+            px.put(scene, prop, cx, floating_y + (1 - travel) * 16, alpha=travel,
+                   scale=.62 + .38 * travel)
+        host_x = 40 + 19 * travel if kind == 'scene' else 48
+        px.draw_char(scene, host, host_x, 231, elapsed, scale=3, walking=kind == 'scene' and 0 < local < .9)
+    if t >= trigger:
+        px.sparks(scene, t, trigger, 120, 142, n=8, seed=17)
+
+
+def draw_variant(px, canvas, variant, accent, part, parts, t):
+    """Retain a distinct framing device for each arcade, terminal and quest preset."""
+    draw = ImageDraw.Draw(canvas)
+    if variant == 'console':
+        # The scan line moves across a status display while the spoken point remains readable.
+        y = 372 + int(t * 119) % 480
+        for x in (24, px.W - 24):
+            draw.line((x, 355, x, 920), fill=px.mix(accent, (25, 36, 34), .5), width=2)
+            draw.rectangle((x - 6, y - 13, x + 6, y + 13), fill=accent)
+    elif variant == 'quest':
+        draw.line((68, 1097, px.W - 68, 1097), fill=px.mix(accent, (47, 32, 31), .5), width=4)
+        travel = 1.0 if parts == 1 else part / (parts - 1)
+        x = 68 + int((px.W - 136) * travel)
+        pin = px.ICONS['pin']
+        px.put(canvas, pin, x, 1076 + 4 * math.sin(t * 3.7))
+    else:
+        count = 12
+        done = max(1, math.ceil((part + 1) * count / parts))
+        for index in range(count):
+            x = 116 + 42 * index
+            draw.rectangle((x, 1118, x + 29, 1124), fill=accent if index < done else (42, 39, 62))
+
+
+def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis, timeline):
+    backgrounds = beat_backgrounds(px, variant, palette)
+    accent = PALETTES[palette][3]
+    host = px.make_character(hair='bob', glasses='round', mouth='smile', top_color=px.mix(accent, (58, 33, 97), .5))
+    other = px.make_character(hair='spiky', top='tee', top_color=(96, 158, 107))
     progress = 20
 
-    def scene(index, start, end):
-        palette_index = index % len(PALETTES) if palette is None else palette
-        accent = PALETTES[palette_index][-1]
-        background = backgrounds[palette_index]
-        event_at = start + min(.15, (end - start) / 5)
-        active_text = captions[min(bisect_right(captions_start, start + .15), len(captions)) - 1][2]
-        if start == 0:
-            active_text = captions[0][2]
-        topic = title if index == 0 else next((part.strip() for part in PHRASE_END.split(active_text)
-                                               if part.strip()), active_text)
-        caption_panel = px.panel(px.W - 128, 200, accent).copy()
-        px.put(caption_panel, pixel_icon(px, topic), 62, caption_panel.height // 2)
-        title_block(px, caption_panel, topic, (caption_panel.width + 112) // 2,
-                    caption_panel.height // 2, caption_panel.width - 168, 46)
-        progress_bars = min(len(starts), 7)
-        marker = min(progress_bars - 1, index * progress_bars // len(starts))
+    def scene(index, beat):
+        start, end = beat['start'], min(beat['end'], duration)
+        kind = beat['kind']
+        background = backgrounds[kind]
+        focus = display_text(beat['label'])
+        spoken_text = display_text(beat['text'])
+        term = emphasis if emphasis and emphasis in spoken_text else beat['cue']
+        spoken_at = cue_time({**beat, 'cue': term}, captions, timeline)
+        trigger = min(end - min(.08, (end - start) / 3), spoken_at)
+        sound = SCENE_SOUNDS[kind]
+        motif = PROP_NAMES[beat['motif']]
+        sprite = cover_sprite(px, motif)
+        prop = sprite.resize((37, 37), Image.Resampling.NEAREST)
+        icon = sprite.resize((68, 68), Image.Resampling.NEAREST)
+        panel = px.panel(px.W - 120, 158, accent).copy()
+        px.put(panel, icon, 57, panel.height // 2)
+        title_block(px, panel, focus, (panel.width + 100) // 2, panel.height // 2, panel.width - 146, 40)
+        step_texts = ([match.group() for match in STEP.finditer(spoken_text)][:3]
+                      if kind == 'steps' else [])
+        step_cues = [(cue_time({**beat, 'cue': step}, captions, timeline), step) for step in step_texts]
+        if kind in ('steps', 'warning') and not step_cues:
+            step_cues = [(trigger, focus)]
+        checks = [at for at, _ in step_cues]
+        recap = [display_text(item['cue'])[:12] for item in beats[max(0, index - 3):index]]
 
         def low(t):
             nonlocal progress
@@ -332,46 +453,79 @@ def chapter_scenes(px, starts, duration, captions, title, character, *, palette=
                 progress = next_progress
                 print(f'PROGRESS {progress}', flush=True)
             image = background.copy()
-            local = t - start
-            character_x = 90 + 10 * math.sin(local * 1.3 + index)
-            px.draw_char(image, character, character_x, int(px.LH * .78) + 4, local, scale=3,
-                         walking=.18 < local < .75 and index > 0)
-            px.sparks(image, t, event_at, int(character_x + 35), int(px.LH * .61), n=10, seed=index + 5)
+            stage_action(px, image, kind, t, t - start, trigger, prop, host, other, accent, checks)
             return image
 
-        def high(image, t):
-            cx = px.W // 2
-            px.put(image, px.panel(px.W - 100, 62, accent), cx, 126)
-            px.put(image, px.txt('像素知识解说', 27, px.GOLD), cx, 126)
-            x0, gap = 50, 6
-            width = (px.W - 2 * x0 - gap * (progress_bars - 1)) // progress_bars
-            draw = ImageDraw.Draw(image)
-            for j in range(progress_bars):
-                left = x0 + j * (width + gap)
-                draw.rectangle((left, 177, left + width - 1, 183),
-                               fill=accent if j <= marker else (76, 70, 106))
-            if t >= event_at:
-                px.sfx_at(event_at, 'chord' if index == 0 else 'item')
-                alpha, scale = px.pop_k(t, event_at)
-                px.put(image, caption_panel, cx, 365, alpha, scale)
+        def high(canvas, t):
+            center = px.W // 2
+            if index == 0:
+                title_block(px, canvas, title, center, 192, px.W - 150, 50)
+            px.ring(canvas, t, trigger, center if kind != 'scene' else 500, 571, 83, color=accent, width=3)
+            if t >= trigger:
+                px.sfx_at(trigger, sound)
+                alpha, scale = px.pop_k(t, trigger)
+                px.put(canvas, panel, center, 348 if index == 0 else 242, alpha, scale)
+            if kind == 'number' and (number := NUMBER_TERM.search(spoken_text)):
+                px.label(canvas, t, trigger, center, 389, number.group().strip(), 74, px.GOLD, stroke=6)
+            for step, (at, phrase) in enumerate(step_cues):
+                px.label(canvas, t, at, 158, (117 + step * 32) * px.S,
+                         phrase[:12], 26, px.CHALK, stroke=3, sfx='ding' if step else None, anchor='l')
+            if kind == 'close':
+                for item, phrase in enumerate(dict.fromkeys(recap)):
+                    px.label(canvas, t, trigger + item * .21, center, 810 + item * 59,
+                             phrase, 34, px.CHALK, stroke=4)
+            draw_variant(px, canvas, variant, accent, index, len(beats), t)
 
         return start, end, low, high
 
-    for index, (start, end) in enumerate(zip(starts, [*starts[1:], duration])):
-        scenes.append(scene(index, start, end))
-    return scenes
+    return [scene(index, beat) for index, beat in enumerate(beats)]
 
 
-def subtitle_track(px, captions, title, *, size=50):
+def pixel_chapters(beats):
+    # The original pixkit chapter navigator needs room for each short label on portrait.
+    count = min(5, len(beats))
+    return [(beats[index]['start'], display_text(beats[index]['label'])[:5])
+            for index in (round(position * (len(beats) - 1) / max(1, count - 1)) for position in range(count))]
+
+
+def subtitle_rows(text, font, width):
+    rows = []
+    current = ''
+    for clause in re.split(r'(?<=[，。！？、；：,!?;:])', text):
+        if not clause:
+            continue
+        if font.getlength(current + clause) <= width:
+            current += clause
+            continue
+        if current:
+            rows.append(current)
+        pieces = list(wrap((clause,), font, width))
+        rows.extend(pieces[:-1])
+        current = pieces[-1]
+    if current:
+        rows.append(current)
+    if len(rows) > 1 and len(rows[-1]) <= 3 and len(rows[-2]) > 6:
+        trailing = rows[-2] + rows[-1]
+        pivot = len(trailing) // 2
+        if max(font.getlength(trailing[:pivot]), font.getlength(trailing[pivot:])) <= width:
+            rows[-2:] = [trailing[:pivot], trailing[pivot:]]
+    return rows
+
+
+def subtitle_track(px, captions, cues, *, size=50, timeline=None):
     tracks = []
     for start, end, text in captions:
-        rows = list(wrap((text,), px.font(size), px.W - 110))
+        rows = subtitle_rows(text, px.font(size), px.W - 110)
         seconds_per_char = (end - start) / sum(map(len, rows))
-        position = start
-        for row in rows:
-            next_position = position + seconds_per_char * len(row)
-            tracks.append((position, next_position, highlight(row, title)))
-            position = next_position
+        positions = [start]
+        estimated = start
+        for previous, row in zip(rows, rows[1:]):
+            estimated += len(previous) * seconds_per_char
+            position = aligned_time(timeline, row, positions[-1], end, estimated)
+            margin = min(.05, (end - positions[-1]) / 3)
+            positions.append(max(positions[-1] + margin, min(end - margin, position)))
+        tracks.extend((at, stop, highlight(row, cues))
+                      for at, stop, row in zip(positions, [*positions[1:], end], rows))
     return tracks
 
 
@@ -382,21 +536,26 @@ def render(manifest, skill_dir):
     body = spec['body']
     options = render_options(spec.get('prompt', ''))
     cover = display_text(options.get('cover') or spec.get('cover') or title) or title
-    palette = {'console': 1, 'quest': 2}.get(spec.get('variant'))
+    variant = spec.get('variant', 'arcade')
+    palette = {'console': 1, 'quest': 2}.get(variant, 0)
     palette = {'warm': 2, 'cool': 1}.get(options.get('tone'), palette)
     voice = directory / 'narration.wav'
     with wave.open(str(voice), 'rb') as wav:
         duration = wav.getnframes() / wav.getframerate()
-    if not 0.25 <= duration <= 600:
-        raise ValueError('配音时长必须在 0.25 秒至 10 分钟之间')
     captions = read_caption_rows(directory / 'captions.json', duration)
+    story = prepare_storyboard(directory, spec)
     px = load_engine(skill_dir)
-    render_duration = math.ceil(duration * px.FPS) / px.FPS
-    character = px.make_character(hair='bob', glasses='round', mouth='smile', top_color=(133, 102, 186))
+    timeline = offline_timeline(px, skill_dir, voice, body, duration)
+    timing = 'offline_word_alignment' if timeline else 'measured_narration_segments'
+    frames = math.ceil(duration * px.FPS)
+    render_duration = frames / px.FPS
+    beats = [*story['beats'][:-1], {**story['beats'][-1], 'end': render_duration}]
     print('PROGRESS 20', flush=True)
-    render_covers(px, directory, cover, body)
-    starts = scene_starts(captions, body)
-    scenes = chapter_scenes(px, starts, render_duration, captions, title, character, palette=palette)
+    external_covers = spec.get('external_covers', False)
+    if not external_covers:
+        render_covers(px, directory, cover, body, palette=palette)
+    emphasis = display_text(options.get('emphasis', ''))
+    scenes = game_scenes(px, beats, captions, render_duration, title, variant, palette, emphasis, timeline)
     if options.get('large_captions'):
         draw_caption = px.draw_caption
 
@@ -404,13 +563,17 @@ def render(manifest, skill_dir):
             draw_caption(frame, time, captions, size=58)
 
         px.draw_caption = draw_large_caption
-    subtitles = subtitle_track(px, captions, options.get('emphasis') or title,
-                               size=58 if options.get('large_captions') else 50)
+    cues = [emphasis, *(display_text(beat['cue']) for beat in beats)]
+    subtitles = subtitle_track(px, captions, cues, size=58 if options.get('large_captions') else 50,
+                               timeline=timeline)
+    cuts = [beat['start'] for previous, beat in zip(beats, beats[1:]) if previous['kind'] != beat['kind']]
     video = px.Video(
         scenes, render_duration, subtitles, str(voice), str(directory / 'video.mp4'),
-        chapters=(), bgm=options.get('music', True), bgm_vol=.42,
+        chapters=pixel_chapters(beats), cuts=cuts, bgm=options.get('music', True), bgm_vol=.42,
     )
     video.render(log_every=120)
+    verify_render(directory, 'pixel', render_duration, covers=not external_covers)
+    (directory / 'pixel-render.json').write_text(json.dumps({'timing': timing}), encoding='utf-8')
     print('PROGRESS 100', flush=True)
 
 

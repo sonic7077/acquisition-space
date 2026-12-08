@@ -5,10 +5,16 @@ import os
 from pathlib import Path
 
 
-def load_env_file(path: Path) -> None:
+def load_env_file(path: Path, *, only: tuple[str, ...] | None = None) -> None:
     """Populate os.environ from a dotenv-style file without overriding shell vars."""
+    for key, value in read_env_file(path, only=only).items():
+        os.environ.setdefault(key, value)
+
+
+def read_env_file(path: Path, *, only: tuple[str, ...] | None = None) -> dict[str, str]:
+    values = {}
     if not path.is_file():
-        return
+        return values
     for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -20,8 +26,9 @@ def load_env_file(path: Path) -> None:
         key, val = line.split("=", 1)
         key = key.strip()
         val = val.strip()
-        if not key:
+        if not key or (only is not None and key not in only):
             continue
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
             val = val[1:-1]
-        os.environ.setdefault(key, val)
+        values.setdefault(key, val)
+    return values

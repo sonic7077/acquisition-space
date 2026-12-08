@@ -48,14 +48,20 @@ def backup(app, destination):
 
 
 def main():
-    from .main import create_app
     parser = argparse.ArgumentParser(description='获客空间本机管理工具')
-    parser.add_argument('action', choices=['reset-password', 'backup', 'import-legacy'])
+    parser.add_argument('action', choices=['reset-password', 'backup', 'import-legacy', 'chanjing-verify'])
     parser.add_argument('--username')
     parser.add_argument('--destination')
     parser.add_argument('--source')
     parser.add_argument('--apply', action='store_true', help='实际写入；不传时仅预览')
     args = parser.parse_args()
+    if args.action == 'chanjing-verify':
+        if not args.apply:
+            parser.error('蝉镜验收会提交实际生成任务，请传 --apply')
+        from .integrations.chanjing_verify import verify
+        raise SystemExit(verify(args.destination))
+
+    from .main import create_app
     app = create_app()
     if args.action == 'reset-password':
         if not args.username:

@@ -38,7 +38,7 @@ from ..db import (
 )
 from ..knowledge import verified_document
 from ..permissions import has_feature
-from ..pixel_media import package_assets, package_for
+from ..pixel_media import manual_media, package_assets, package_for
 from ..security import active_ip, approver, can_access_owner, can_ip, can_record, require_ip, require_record
 from ..writing import draft_checks, video_publish_copy
 from .agent_installer import (
@@ -2755,6 +2755,7 @@ class VcatOperationsService:
             p = row.payload or {}
             if (
                 live_record(row, "assets")
+                and p.get("source_type") != "ai_generated"
                 and p.get("draft_id") == draft.id
                 and p.get("draft_version") == draft.payload["version"]
                 and can_record(db, actor, row)
@@ -4375,7 +4376,9 @@ class VcatOperationsService:
                 if not asset_id or packaged:
                     return None
                 cand = db.get(Record, asset_id)
-                if live_record(cand, "assets") and cand.payload.get("type") == expected_type and self._asset_record_available(cand):
+                if (live_record(cand, "assets") and cand.payload.get("type") == expected_type
+                        and not (manual_media(draft) and cand.payload.get("source_type") == "ai_generated")
+                        and self._asset_record_available(cand)):
                     return cand
                 return None
 

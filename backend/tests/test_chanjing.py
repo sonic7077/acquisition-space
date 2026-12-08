@@ -1,0 +1,395 @@
+import json
+
+import httpx
+import pytest
+
+from backend.app.integrations.chanjing import ChanjingClient, ChanjingError, error_message
+
+
+class Clock:
+    value = 1_800_000_000
+
+    def sleep(self, seconds):
+        self.value += seconds
+
+    def now(self):
+        return self.value
+
+
+def run_service(overrides=None, *, late_path=None, media_type=None, disconnect_once=()):
+    events, requests = [], []
+    clock = Clock()
+    fixtures = {
+        '/access_token': {'access_token': 'test-token', 'expire_in': clock.now() + 3600},
+        '/list_common_audio': {'list': [
+            {'id': 'other-voice', 'name': 'English', 'lang': 'en'},
+            {'id': 'chinese-voice', 'name': '普通话新闻播报', 'lang': 'zh-CN'},
+        ]},
+        '/create_audio_task': {'task_id': 'tts-job'},
+        '/audio_task_state': [
+            {'id': 'tts-job', 'status': -1, 'errMsg': '', 'errReason': ''},
+            {'id': 'tts-job', 'status': 9, 'full': {'url': 'https://res.chanjing.cc/test.wav', 'duration': 3.2}},
+        ],
+        '/list_common_dp': {'list': [{'id': 'person', 'name': '公共讲师',
+                                     'figures': [{'type': 'whole_body', 'width': 1080, 'height': 1920}]}]},
+        '/create_video': 'video-job',
+        '/video': [
+            {'queue_status': 'queued', 'queue_desc': '排队', 'msg': '', 'status': 10},
+            {'queue_status': 'processing', 'queue_desc': '生成', 'msg': '', 'status': 10},
+            {'queue_status': 'completed', 'status': 30, 'duration': 3, 'video_url': 'https://res.chanjing.cc/test.mp4'},
+        ],
+    }
+    fixtures.update(overrides or {})
+
+    def handle(request):
+        path = request.url.path.removeprefix('/open/v1')
+        requests.append((path, clock.now()))
+        if path in disconnect_once and sum(name == path for name, _ in requests) == 1:
+            raise httpx.RemoteProtocolError('peer disconnected', request=request)
+        if request.url.host == 'res.chanjing.cc':
+            assert 'access_token' not in request.headers and 'cookie' not in request.headers
+            payload = b'RIFF\x10\x00\x00\x00WAVE' if path.endswith('.wav') else b'\x00\x00\x00\x14ftypmp42'
+            return httpx.Response(200, stream=httpx.ByteStream(payload),
+                                  headers={'Content-Length': str(len(payload)),
+                                           'Content-Type': media_type or 'application/octet-stream'})
+        assert request.url.host == 'open-api.chanjing.cc'
+        if path == '/access_token':
+            assert not request.headers.get('access_token')
+        else:
+            assert request.headers['access_token'] == 'test-token'
+        if path == '/create_audio_task':
+            assert json.loads(request.content) == {'audio_man': 'chinese-voice', 'speed': 1.2,
+                'text': {'text': '验收', 'plain_text': '验收'}}
+        if path == '/create_video':
+            assert json.loads(request.content) == {
+                'person': {'id': 'person', 'figure_type': 'whole_body', 'width': 1080, 'height': 1920},
+                'audio': {'type': 'audio', 'wav_url': 'https://res.chanjing.cc/test.wav', 'volume': 100},
+                'screen_width': 1080, 'screen_height': 1920,
+            }
+        value = fixtures[path]
+        if isinstance(value, list):
+            value = value.pop(0) if len(value) > 1 else value[0]
+        if path == late_path:
+            clock.sleep(310)
+        body = {'code': 0, 'trace_id': 'trace:' + path, 'msg': 'success', 'data': value}
+        if isinstance(value, dict) and 'failure' in value:
+            body.update(code=1001, msg=value['failure'])
+        return httpx.Response(200, json=body, headers={'Set-Cookie': 'test-private-cookie=value'})
+
+    service = ChanjingClient('test-id', 'test-secret', report=events.append,
+                            clock=clock.now, wall_clock=clock.now, sleep=clock.sleep,
+                            transport=httpx.MockTransport(handle))
+    return service, events, requests
+
+
+def test_independent_audio_drives_video_with_exact_contract():
+    service, events, requests = run_service()
+    with service:
+        result = service.acceptance('验收')
+    paths = [path for path, _ in requests]
+    assert paths == ['/access_token', '/list_common_audio', '/create_audio_task', '/audio_task_state',
+                     '/audio_task_state', '/list_common_dp', '/create_video', '/video', '/video', '/video',
+                     '/test.wav', '/test.mp4']
+    assert [time - requests[2][1] for _, time in requests[3:5]] == [3, 9]
+    assert [time - requests[6][1] for _, time in requests[7:10]] == [5, 15, 30]
+    assert result['audio']['duration'] == 3.2 and result['video']['duration'] == 3
+    assert result['duration_difference'] == pytest.approx(0.2)
+    assert result['video']['bytes'] == 12 and result['video']['http_status'] == 200
+    assert 'test-token' not in json.dumps(events) and 'test-secret' not in json.dumps(events)
+
+
+@pytest.mark.parametrize(('put_results', 'expected_uploads', 'failure'), [
+    (['timeout', 200], 2, None),
+    (['disconnect', 200], 2, None),
+    ([503, 200], 2, None),
+    (['timeout'] * 4, 4, 'ReadTimeout'),
+    (['disconnect'] * 4, 4, 'RemoteProtocolError'),
+    (['expired', 200], 2, None),
+    (['expired', 'expired'], 2, 'http_status=403'),
+    (['tls'], 1, 'ConnectError'),
+    ([403], 1, 'http_status=403'),
+])
+def test_transition_upload_retries_disconnects_and_refreshes_expired_signatures(
+        tmp_path, put_results, expected_uploads, failure):
+    audio = tmp_path / 'presenter.wav'
+    audio.write_bytes(b'local default narration')
+    signed_url = 'https://chanjing-prod.oss-cn-shanghai.aliyuncs.com/object?signature=signed-private'
+    calls = []
+    put_times = []
+    expected_links = 2 if put_results[0] == 'expired' else 1
+
+    def handle(request):
+        path = request.url.path.removeprefix('/open/v1')
+        calls.append(path)
+        if request.method == 'PUT':
+            put_times.append(clock.now())
+            assert str(request.url) == signed_url + str(calls.count('/common/create_upload_url'))
+            assert 'access_token' not in request.headers
+            assert request.content == b'local default narration'
+            assert request.extensions['timeout']['write'] == 120
+            result = put_results.pop(0)
+            if result == 'timeout':
+                raise httpx.ReadTimeout(signed_url)
+            if result == 'disconnect':
+                raise httpx.RemoteProtocolError(signed_url)
+            if result == 'tls':
+                import ssl
+                raise httpx.ConnectError(signed_url) from ssl.SSLCertVerificationError('invalid certificate')
+            if result == 'expired':
+                return httpx.Response(403, content=b'<Error><Code>AccessDenied</Code><Message>Request has expired.</Message></Error>')
+            return httpx.Response(result)
+        data = {
+            '/access_token': {'access_token': 'test-token', 'expire_in': 1_800_000_060},
+            '/common/create_upload_url': {'file_id': f'fixture-{calls.count(path)}',
+                                          'sign_url': signed_url + str(calls.count(path)), 'mime_type': 'audio/x-wav'},
+            '/common/file_detail': {'status': 1},
+        }[path]
+        if path == '/common/file_detail':
+            assert request.url.params['id'] == f'fixture-{expected_links}'
+        return httpx.Response(200, json={'data': data, 'code': 0, 'trace_id': 'fixture-trace'})
+
+    clock = Clock()
+    with ChanjingClient('test-id', 'test-secret', transport=httpx.MockTransport(handle),
+                        clock=clock.now, wall_clock=clock.now, sleep=clock.sleep) as service:
+        if failure is None:
+            assert service.upload_transition_audio(audio) == f'fixture-{expected_links}'
+            assert calls[-1] == '/common/file_detail'
+        else:
+            with pytest.raises(ChanjingError) as caught:
+                service.upload_transition_audio(audio)
+            message = error_message(caught.value)
+            assert failure in message
+            assert 'method=PUT' in message and 'trace_id=fixture-trace' in message
+            assert 'signed-private' not in message
+            assert calls[-1] == '/object'
+    assert calls.count('/common/create_upload_url') == expected_links
+    assert calls.count('/object') == expected_uploads
+    assert [later - earlier for earlier, later in zip(put_times, put_times[1:])] == [3, 6, 10][:expected_uploads - 1]
+
+
+def test_read_requests_retry_without_submitting_another_task(tmp_path):
+    reads = ('/access_token', '/list_common_audio', '/audio_task_state', '/video', '/test.wav', '/test.mp4')
+    service, events, requests = run_service(disconnect_once=reads)
+    with service:
+        result = service.acceptance('验收', work=tmp_path)
+    paths = [path for path, _ in requests]
+    assert paths.count('/create_audio_task') == paths.count('/create_video') == 1
+    assert all(paths.count(path) >= 2 for path in reads)
+    assert (tmp_path / 'presenter-source.mp4').stat().st_size == result['video']['bytes']
+    assert result['video']['task_id'] == 'video-job'
+    assert sum('retry' in event for event in events) == len(reads)
+
+
+def test_media_download_disconnect_discards_partial_file_before_retry(tmp_path):
+    body = b'\x00\x00\x00\x14ftypmp42' + b'0' * (128 * 1024)
+    destination = tmp_path / 'video.mp4'
+    destination.write_bytes(b'previous video')
+    attempts = 0
+
+    class InterruptedStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield body[:64 * 1024]
+            raise httpx.RemoteProtocolError('peer disconnected')
+
+    def handle(request):
+        nonlocal attempts
+        attempts += 1
+        assert destination.read_bytes() == b'previous video'
+        assert not list(tmp_path.glob('.media-*'))
+        return httpx.Response(200, stream=InterruptedStream() if attempts == 1 else httpx.ByteStream(body),
+                              headers={'Content-Length': str(len(body)), 'Content-Type': 'video/mp4'})
+
+    with ChanjingClient('test-id', 'test-secret', transport=httpx.MockTransport(handle), sleep=lambda _: None) as service:
+        assert service._probe('video', 'https://res.chanjing.cc/test.mp4', destination)['bytes'] == len(body)
+    assert attempts == 2
+    assert destination.read_bytes() == body
+
+
+@pytest.mark.parametrize('path', ['/create_audio_task', '/create_video'])
+def test_disconnect_while_submitting_is_not_retried(path):
+    service, _, requests = run_service(disconnect_once=(path,))
+    with service, pytest.raises(ChanjingError):
+        service.acceptance('验收')
+    assert [name for name, _ in requests].count(path) == 1
+    assert requests[-1][0] == path
+
+
+def test_http_200_nonzero_stops_without_creating_and_redacts_credentials():
+    service, events, requests = run_service({'/list_common_audio': {'failure': '无权限 test-secret test-token'}})
+    with service, pytest.raises(ChanjingError) as caught:
+        service.acceptance('验收')
+    assert [path for path, _ in requests] == ['/access_token', '/list_common_audio']
+    assert caught.value.details['code'] == 1001
+    assert caught.value.details['trace_id'] == 'trace:/list_common_audio'
+    assert caught.value.details['msg'] == '无权限 [已脱敏] [已脱敏]'
+    assert 'test-token' not in json.dumps(events) and 'test-secret' not in json.dumps(events)
+
+
+@pytest.mark.parametrize('status', ['failed', 'other'])
+def test_terminal_video_status_does_not_poll_or_probe_again(status):
+    service, _, requests = run_service({'/video': {'queue_status': status, 'queue_desc': '队列说明', 'msg': '错误信息'}})
+    with service, pytest.raises(ChanjingError) as caught:
+        service.acceptance('验收')
+    assert caught.value.details['queue_status'] == status
+    assert caught.value.details['msg'] == '错误信息'
+    assert caught.value.details['queue_desc'] == '队列说明'
+    assert [path for path, _ in requests].count('/video') == 1
+    assert requests[-1][0] == '/video'
+
+
+def test_audio_timeout_keeps_last_vendor_status_and_never_resubmits():
+    service, _, requests = run_service({'/audio_task_state': {'status': -1, 'errMsg': '', 'errReason': ''}})
+    with service, pytest.raises(ChanjingError) as caught:
+        service.acceptance('验收')
+    assert caught.value.details['status'] == -1
+    assert caught.value.details['errMsg'] == ''
+    assert caught.value.details['errReason'] == ''
+    assert caught.value.details['trace_id'] == 'trace:/audio_task_state'
+    assert requests[-1][1] - requests[2][1] <= 300
+    assert [path for path, _ in requests].count('/create_audio_task') == 1
+    assert '/create_video' not in {path for path, _ in requests}
+
+
+def test_insecure_asset_url_stops_before_video_submission():
+    service, _, requests = run_service({'/audio_task_state': {'status': 9,
+                                        'full': {'url': 'http://res.chanjing.cc/test.wav', 'duration': 3}}})
+    with service, pytest.raises(ChanjingError):
+        service.acceptance('验收')
+    assert requests[-1][0] == '/audio_task_state'
+
+
+def test_completed_audio_response_after_deadline_does_not_start_video():
+    service, _, requests = run_service({
+        '/audio_task_state': {'status': 9, 'full': {'url': 'https://res.chanjing.cc/test.wav', 'duration': 3}},
+    }, late_path='/audio_task_state')
+    with service, pytest.raises(ChanjingError, match='轮询超时') as caught:
+        service.acceptance('验收')
+    assert caught.value.details['status'] == 9
+    assert requests[-1][0] == '/audio_task_state'
+
+
+def test_encoded_access_token_in_asset_url_is_rejected():
+    service, events, requests = run_service({
+        '/audio_task_state': {'status': 9, 'full': {
+            'url': 'https://res.chanjing.cc/test.wav?unexpected=%74est-token', 'duration': 3}},
+    })
+    with service, pytest.raises(ChanjingError, match='凭证校验'):
+        service.acceptance('验收')
+    assert requests[-1][0] == '/audio_task_state'
+    assert '%74est-token' not in json.dumps(events)
+
+
+def test_html_with_a_positive_content_length_is_not_verified_as_media():
+    service, _, _ = run_service(media_type='text/html')
+    with service, pytest.raises(ChanjingError, match='媒体格式'):
+        service.acceptance('验收')
+
+
+def test_framevideo_keeps_only_valid_timed_subtitles(tmp_path):
+    service, _, _ = run_service({
+        '/audio_task_state': {'status': 9, 'full': {'url': 'https://res.chanjing.cc/test.wav', 'duration': 3.2},
+                              'subtitles': [
+                                  {'start_time': 0, 'end_time': 1.2, 'subtitle': '第一句', 'subtitle_tag': '<tag>'},
+                                  {'start_time': 1.2, 'end_time': 3.3, 'subtitle': '第二句'},
+                                  {'start_time': '1', 'end_time': 2, 'subtitle': '时间格式无效'},
+                                  {'start_time': 2, 'end_time': 1, 'subtitle': '区间无效'},
+                              ]},
+    })
+    with service:
+        service.acceptance('验收', work=tmp_path)
+    assert json.loads((tmp_path / 'captions.json').read_text()) == [[0, 1.2, '第一句'], [1.2, 3.2, '第二句']]
+
+
+def test_framevideo_checks_for_compatible_figures_before_paid_audio(tmp_path):
+    service, _, requests = run_service({
+        '/list_common_dp': {'list': [{'id': 'person', 'name': '公共讲师',
+                                     'figures': [{'type': 'landscape', 'width': 1920, 'height': 1080}]}]},
+    })
+    with service, pytest.raises(ChanjingError, match='公共数字人'):
+        service.acceptance('验收', work=tmp_path)
+    assert [path for path, _ in requests] == ['/access_token', '/list_common_audio', '/list_common_dp']
+
+
+def test_framevideo_checks_audio_access_before_submitting_video(tmp_path):
+    service, _, requests = run_service(media_type='text/html')
+    with service, pytest.raises(ChanjingError, match='媒体格式'):
+        service.acceptance('验收', work=tmp_path)
+    assert requests[-1][0] == '/test.wav'
+    assert not any(path == '/create_video' for path, _ in requests)
+
+
+def test_terminal_video_failure_includes_existing_task_reference():
+    service, _, requests = run_service({'/video': {
+        'status': 40, 'progress': 75, 'queue_status': 'failed', 'msg': '任务失败，请重试',
+    }})
+    with service, pytest.raises(ChanjingError, match='蝉镜已接收任务，但视频合成失败') as caught:
+        service.acceptance('验收')
+    assert caught.value.details['task_id'] == 'video-job'
+    assert caught.value.details['progress'] == 75
+    assert [path for path, _ in requests].count('/create_video') == 1
+
+
+def test_recover_queries_original_tasks_and_downloads_without_submitting(tmp_path):
+    service, _, requests = run_service()
+    with service:
+        service.recover_media('tts-job', 'video-job', tmp_path)
+    assert [path for path, _ in requests] == ['/access_token', '/audio_task_state', '/audio_task_state',
+        '/video', '/video', '/video', '/test.wav', '/test.mp4']
+    assert (tmp_path / 'narration.wav').read_bytes().startswith(b'RIFF')
+    assert (tmp_path / 'presenter-source.mp4').read_bytes()[4:8] == b'ftyp'
+
+
+def test_public_person_gender_uses_platform_metadata():
+    from backend.app.integrations.chanjing import choose_person
+
+    figure = {'type': 'half_body', 'width': 720, 'height': 1280}
+    people = [{'id': 'a', 'name': '讲师A', 'gender': '女', 'figures': [figure]},
+              {'id': 'b', 'name': '讲师B', 'gender': 'male', 'figures': [figure]}]
+    assert choose_person(people, portrait=True, gender='male')['id'] == 'b'
+    assert choose_person(people, portrait=True, gender='female')['id'] == 'a'
+    assert choose_person(people[1:], gender='female') is None
+
+
+def test_large_media_download_allows_over_60s_and_reports_progress(tmp_path):
+    from backend.app.integrations.chanjing import MEDIA_DOWNLOAD_TIMEOUT
+
+    clock = Clock()
+    part1 = b'\x00\x00\x00\x14ftypmp42' + b'a' * (64 * 1024)
+    part2 = b'b' * (64 * 1024)
+    part3 = b'c' * (64 * 1024)
+    total = len(part1) + len(part2) + len(part3)
+    progress = []
+
+    class SlowStream(httpx.SyncByteStream):
+        def __init__(self, step_seconds):
+            self._step = step_seconds
+
+        def __iter__(self):
+            yield part1
+            clock.sleep(self._step)
+            yield part2
+            clock.sleep(self._step)
+            yield part3
+
+    def handle_ok(_request):
+        return httpx.Response(200, stream=SlowStream(45),
+                              headers={'Content-Length': str(total), 'Content-Type': 'video/mp4'})
+
+    destination = tmp_path / 'slow.mp4'
+    with ChanjingClient('test-id', 'test-secret', clock=clock.now, wall_clock=clock.now,
+                        sleep=clock.sleep, transport=httpx.MockTransport(handle_ok)) as service:
+        meta = service._probe('video', 'https://res.chanjing.cc/slow.mp4', destination, on_progress=progress.append)
+    assert meta['bytes'] == total
+    assert destination.read_bytes() == part1 + part2 + part3
+    assert progress[0] > 0 and progress[-1] == 100 and progress == sorted(progress)
+
+    def handle_timeout(_request):
+        return httpx.Response(200, stream=SlowStream(MEDIA_DOWNLOAD_TIMEOUT + 10),
+                              headers={'Content-Length': str(total), 'Content-Type': 'video/mp4'})
+
+    with ChanjingClient('test-id', 'test-secret', clock=clock.now, wall_clock=clock.now,
+                        sleep=clock.sleep, transport=httpx.MockTransport(handle_timeout)) as service:
+        with pytest.raises(ChanjingError, match='下载超时') as caught:
+            service._probe('video', 'https://res.chanjing.cc/timeout.mp4', tmp_path / 'timeout.mp4')
+    assert caught.value.details['reason'] == 'DownloadTimeout'
+    assert caught.value.details['attempts'] == 4

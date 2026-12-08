@@ -1,0 +1,632 @@
+"""Server-side client for the 蝉镜 OpenAPI and its independent TTS/video flow."""
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import ssl
+import stat
+from tempfile import TemporaryDirectory
+import time
+from urllib.parse import parse_qsl, unquote, urlsplit
+from xml.etree import ElementTree
+
+from cryptography.fernet import InvalidToken
+import httpx
+
+from .common import IntegrationError
+from ..env import read_env_file
+from scripts.video_schemes import NARRATION_SPEED
+
+
+BASE_URL = 'https://open-api.chanjing.cc/open/v1'
+ENV_KEYS = ('CHANJING_APP_ID', 'CHANJING_SECRET_KEY')
+ACCEPTANCE_TEXT = '这是一条蝉镜开放平台接入验收语音。'
+ROOT = Path(__file__).resolve().parents[3]
+MEDIA_LIMIT = 250 * 1024 * 1024
+MEDIA_DOWNLOAD_TIMEOUT = 600
+RETRY_DELAYS = (3, 6, 10)
+RETRYABLE_MEDIA_STATUS = {408, 429, 500, 502, 503, 504}
+
+
+class ChanjingError(IntegrationError):
+    def __init__(self, message, *, retryable=False, **details):
+        super().__init__(message)
+        self.details = details
+        self.retryable = retryable
+
+
+class PollDeadline(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Poll:
+    method: str
+    path: str
+    first_delay: int
+    max_delay: int
+    timeout: int
+
+
+AUDIO_POLL = Poll('POST', '/audio_task_state', 3, 10, 300)
+VIDEO_POLL = Poll('GET', '/video', 5, 15, 1200)
+FILE_POLL = Poll('GET', '/common/file_detail', 3, 10, 90)
+
+
+def transient_transport(error):
+    cause = error.__cause__
+    while cause is not None:
+        if isinstance(cause, ssl.SSLError):
+            return False
+        cause = cause.__cause__
+    return isinstance(error, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
+
+
+def expired_upload_signature(response):
+    if response.status_code != 403 or len(response.content) > 4096:
+        return False
+    try:
+        error = ElementTree.fromstring(response.content)
+    except ElementTree.ParseError:
+        return False
+    code = error.findtext('Code')
+    return error.tag == 'Error' and (code == 'RequestExpired' or (
+        code == 'AccessDenied' and error.findtext('Message', '').strip().lower() == 'request has expired.'
+    ))
+
+
+def named(items):
+    for item in items:
+        if isinstance(item, dict) and all(isinstance(item.get(k), str) and item[k].strip() for k in ('id', 'name')):
+            yield item
+
+
+GENDER_ALIASES = {'male': ('male', '男', '男声', 'man', 'm'), 'female': ('female', '女', '女声', 'woman', 'f')}
+
+
+def matches_gender(item, gender):
+    return not gender or str(item.get('gender', '')).strip().lower() in GENDER_ALIASES[gender]
+
+
+def choose_voice(items, gender=None):
+    candidates = list(named(items))
+    if gender:
+        candidates = [item for item in candidates if matches_gender(item, gender)]
+
+    def rank(item):
+        lang = item.get('lang')
+        name = item['name']
+        chinese = isinstance(lang, str) and (lang.lower().startswith(('zh', 'cn', 'cmn')) or '中文' in lang)
+        return (chinese, any(word in name for word in ('普通话', '播报', '讲解', '知性', '温柔')), name, item['id'])
+
+    return max(candidates, key=rank, default=None)
+
+
+def choose_person(items, *, portrait=False, gender=None, person_id=None):
+    for person in sorted(named(items), key=lambda item: (item['name'], item['id'])):
+        if (person_id and person['id'] != person_id) or not matches_gender(person, gender):
+            continue
+        # Keep a full portrait for the opening. The compositor handles the circle.
+        figures = [figure for figure in person.get('figures') or [] if isinstance(figure, dict)]
+        for figure in sorted(figures, key=lambda figure: figure.get('type') == 'circle_view'):
+            if (isinstance(figure, dict) and isinstance(figure.get('type'), str) and figure['type'].strip()
+                    and all(type(figure.get(key)) is int and figure[key] > 0 for key in ('width', 'height'))):
+                if portrait and figure['height'] <= figure['width']:
+                    continue
+                return {'id': person['id'], 'name': person['name'], 'figure_type': figure['type'],
+                        'width': figure['width'], 'height': figure['height']}
+    return None
+
+
+def object_data(value, path):
+    if not isinstance(value, dict):
+        raise ChanjingError('蝉镜 data 结构与规范不符', path=path)
+    return value
+
+
+def duration(value, path):
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ChanjingError('蝉镜未返回有效的秒级时长', path=path)
+    return value
+
+
+def nonempty_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def caption_rows(subtitles, seconds):
+    rows = []
+    if not isinstance(subtitles, list):
+        return rows
+    for item in subtitles:
+        if not isinstance(item, dict):
+            continue
+        start, end, text = (item.get(key) for key in ('start_time', 'end_time', 'subtitle'))
+        if not nonempty_text(text) or not all(type(value) in (int, float) and math.isfinite(value) for value in (start, end)):
+            continue
+        start, end = max(0, start), min(seconds, end)
+        if start < end:
+            rows.append((start, end, text.strip()))
+    return sorted(rows)
+
+
+def local_values():
+    values = tuple(os.environ.get(key) for key in ENV_KEYS)
+    if all(nonempty_text(value) for value in values):
+        return values
+    path = ROOT / '.env.local'
+    if not os.path.lexists(path):
+        return values
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
+        raise ChanjingError('请将项目 .env.local 设置为当前用户拥有的常规文件，权限为 0600')
+    local = read_env_file(path, only=ENV_KEYS)
+    return tuple(value if value is not None else local.get(key) for value, key in zip(values, ENV_KEYS))
+
+
+def configured_credentials(config, secrets, *, fallback=True):
+    app_id = config.get('app_id')
+    encrypted = config.get('secret_key_encrypted')
+    if fallback and not app_id and not encrypted:
+        return local_values()
+    try:
+        return app_id, secrets.decrypt(encrypted)
+    except (InvalidToken, TypeError, ValueError) as exc:
+        raise ChanjingError('蝉镜密钥无法解密，请在系统设置重新填写并保存') from exc
+
+
+def error_message(error):
+    diagnostic = '，'.join(f'{key}={error.details[key]}' for key in (
+        'path', 'method', 'host', 'reason', 'tool', 'http_status', 'code', 'trace_id', 'task_id', 'status', 'attempts',
+        'progress', 'errMsg', 'errReason',
+        'queue_status', 'msg', 'queue_desc', 'audio_duration',
+    ) if error.details.get(key) not in (None, ''))
+    return str(error) + (f'（{diagnostic}）' if diagnostic else '')
+
+
+class ChanjingClient:
+    def __init__(self, app_id, secret_key, *, report=None, transport=None,
+                 clock=time.monotonic, wall_clock=time.time, sleep=time.sleep, before_submit=None):
+        missing = [key for key, value in zip(ENV_KEYS, (app_id, secret_key)) if not nonempty_text(value)]
+        if missing:
+            raise ChanjingError('请配置缺少的服务端环境变量', missing=missing)
+        self._app_id = app_id
+        self._secret = secret_key
+        self._token = ''
+        self._refresh_at = 0
+        self._report = report or (lambda event: None)
+        self._before_submit = before_submit
+        self._clock, self._wall_clock, self._sleep = clock, wall_clock, sleep
+        self._transport = transport
+        self._http = httpx.Client(transport=transport, timeout=30, follow_redirects=False, trust_env=False)
+
+    @classmethod
+    def from_environ(cls, **options):
+        return cls(*local_values(), **options)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self._http.close()
+
+    def check_connection(self):
+        if not choose_voice(self._resources('/list_common_audio')):
+            raise ChanjingError('蝉镜账号未返回可用的公共音色', path='/list_common_audio')
+        self._select_person(portrait=True)
+
+    def _safe(self, value):
+        if not isinstance(value, str):
+            return value if value is None or type(value) in (bool, int, float) else None
+        for secret in (self._secret, self._token):
+            if secret:
+                if secret in value:
+                    value = value.replace(secret, '[已脱敏]')
+                elif secret in unquote(value):
+                    value = unquote(value).replace(secret, '[已脱敏]')
+        return value
+
+    def _emit(self, event):
+        self._report({key: self._safe(value) for key, value in event.items()})
+
+    def _retry(self, operation, *, deadline=None):
+        for attempt, delay in enumerate((*RETRY_DELAYS, None), start=1):
+            try:
+                return operation()
+            except ChanjingError as exc:
+                if not exc.retryable or delay is None:
+                    if attempt > 1:
+                        exc.details['attempts'] = attempt
+                    raise
+                if deadline is not None and self._clock() + delay >= deadline:
+                    raise PollDeadline from None
+                self._emit({**exc.details, 'retry': attempt, 'retry_delay': delay})
+                self._sleep(delay)
+
+    def _token_value(self, deadline):
+        if self._token and self._wall_clock() < self._refresh_at:
+            return self._token
+        path = '/access_token'
+        result, meta = self._call('POST', path, deadline=deadline,
+                                  json={'app_id': self._app_id, 'secret_key': self._secret})
+        data = object_data(result, path)
+        token, expires = data.get('access_token'), data.get('expire_in')
+        now = self._wall_clock()
+        if not nonempty_text(token) or type(expires) is not int or expires <= now:
+            raise ChanjingError('蝉镜未返回可用的令牌和秒级过期时间', **meta)
+        self._token = token
+        self._refresh_at = expires - min(60, (expires - now) * 0.1)
+        return self._token
+
+    def _call(self, method, path, *, deadline=None, **options):
+        headers = {'access_token': self._token_value(deadline)} if path != '/access_token' else {}
+        start = self._clock()
+        base = {'method': method, 'path': path}
+        submitting = path in ('/create_audio_task', '/create_video')
+
+        def send():
+            timeout = 30 if deadline is None else min(30, deadline - self._clock())
+            if timeout <= 0:
+                raise PollDeadline
+            if submitting and self._before_submit:
+                self._before_submit(path)
+            try:
+                return self._http.request(method, BASE_URL + path, timeout=timeout, headers=headers, **options)
+            except httpx.HTTPError as exc:
+                raise ChanjingError('蝉镜 HTTPS 请求失败', **base, reason=type(exc).__name__,
+                                    retryable=transient_transport(exc)) from None
+
+        # Signed URLs can allocate a file ID. Retry the actual object PUT only.
+        retry_safe = (method == 'GET' and path != '/common/create_upload_url') or path in ('/access_token', AUDIO_POLL.path)
+        response = self._retry(send, deadline=deadline) if retry_safe else send()
+        base.update(http_status=response.status_code, elapsed_seconds=round(self._clock() - start, 3))
+        try:
+            envelope = object_data(response.json(), path)
+        except (ValueError, ChanjingError):
+            raise ChanjingError('蝉镜未返回有效的 JSON 响应', **base) from None
+
+        data = envelope.get('data')
+        # Register an issued token before sanitizing even if another field echoes it.
+        if path == '/access_token' and isinstance(data, dict) and nonempty_text(data.get('access_token')):
+            self._token = data['access_token']
+        code = envelope.get('code')
+        meta = {**base, 'code': code if type(code) is int else None,
+                'trace_id': self._safe(envelope.get('trace_id')), 'msg': self._safe(envelope.get('msg'))}
+        details = self._task_details(path, data) if type(code) is int and code == 0 else {}
+        self._emit({**meta, **details})
+        if type(code) is not int or code != 0:
+            raise ChanjingError('蝉镜业务请求失败，已停止', **meta)
+        if not response.is_success:
+            raise ChanjingError('蝉镜 HTTP 请求失败，已停止', **meta)
+        return data, meta
+
+    def _task_details(self, path, data):
+        if path == '/create_video' and isinstance(data, str):
+            return {'task_id': self._safe(data)}
+        if not isinstance(data, dict):
+            return {}
+        if path == '/create_audio_task':
+            return {'task_id': self._safe(data.get('task_id'))}
+        if path == AUDIO_POLL.path:
+            full = data.get('full')
+            return {**{key: self._safe(data.get(key)) for key in ('id', 'status', 'errMsg', 'errReason')},
+                    'media_ready': isinstance(full, dict) and nonempty_text(full.get('url'))}
+        if path == VIDEO_POLL.path:
+            return {**{key: self._safe(data.get(key)) for key in ('id', 'status', 'queue_status', 'queue_desc', 'progress')},
+                    'media_ready': nonempty_text(data.get('video_url'))}
+        return {}
+
+    def _resources(self, path):
+        data, meta = self._call('GET', path, params={'page': 1, 'size': 20})
+        items = object_data(data, path).get('list')
+        if not isinstance(items, list):
+            raise ChanjingError('蝉镜未返回可用的公共资源列表', **meta)
+        return items
+
+    def _poll(self, rule, task_id, evaluate, **options):
+        start = self._clock()
+        deadline = start + rule.timeout
+        delay = rule.first_delay
+        last = {'path': rule.path, 'task_id': self._safe(task_id)}
+        while deadline - self._clock() > delay:
+            self._sleep(delay)
+            if self._clock() >= deadline:
+                break
+            try:
+                result, meta = self._call(rule.method, rule.path, deadline=deadline, **options)
+            except PollDeadline:
+                break
+            except ChanjingError as exc:
+                if self._clock() >= deadline and exc.retryable:
+                    break
+                exc.details.setdefault('task_id', self._safe(task_id))
+                raise
+            data = object_data(result, rule.path)
+            last = {**last, **meta, **self._task_details(rule.path, data)}
+            if rule == VIDEO_POLL:
+                last['msg'] = self._safe(data.get('msg'))
+            ready = evaluate(data, last)
+            if self._clock() >= deadline:
+                break
+            if ready:
+                return data, round(self._clock() - start, 3)
+            delay = min(delay * 2, rule.max_delay)
+        raise ChanjingError('蝉镜任务轮询超时，已停止', **last)
+
+    @staticmethod
+    def _audio_ready(data, last):
+        if data.get('errMsg') or data.get('errReason'):
+            raise ChanjingError('蝉镜语音生成失败，已停止', **last)
+        full = data.get('full')
+        return type(data.get('status')) is int and data['status'] == 9 and isinstance(full, dict) and nonempty_text(full.get('url'))
+
+    @staticmethod
+    def _video_ready(data, last):
+        state = data.get('queue_status')
+        if state == 'failed':
+            raise ChanjingError('蝉镜已接收任务，但视频合成失败。请用任务编号在蝉镜核对', **last)
+        if state not in ('queued', 'processing', 'completed'):
+            raise ChanjingError('蝉镜视频任务返回不可继续的状态，已停止', **last)
+        return state == 'completed' and nonempty_text(data.get('video_url'))
+
+    def _verify_url(self, value):
+        if not nonempty_text(value):
+            raise ChanjingError('蝉镜未返回有效的 HTTPS 媒体 URL')
+        try:
+            link = urlsplit(value)
+            host = link.hostname or ''
+            if (link.scheme == 'https' and host.endswith('.chanjing.cc') and host != 'open-api.chanjing.cc'
+                    and link.port in (None, 443) and link.username is None and link.password is None
+                    and all(secret not in unquote(value) for secret in (self._secret, self._token) if secret)
+                    and not any(k.lower() in ('access_token', 'secret_key') for k, _ in parse_qsl(link.query))):
+                return value
+        except ValueError:
+            pass
+        raise ChanjingError('蝉镜返回的媒体 URL 未通过 HTTPS 媒体域名或凭证校验')
+
+    def _probe(self, kind, url, destination=None, *, on_progress=None):
+        checked_url = self._verify_url(url)
+        return self._retry(lambda: self._probe_once(kind, checked_url, destination, on_progress=on_progress))
+
+    def _probe_once(self, kind, url, destination, *, on_progress=None):
+        start = self._clock()
+        status, length = None, None
+        # Separate cookie jar. No API headers, redirects, or media URLs in trace output.
+        try:
+            with httpx.Client(transport=self._transport, timeout=30, follow_redirects=False, trust_env=False) as media:
+                with media.stream('GET', url, headers={'Accept-Encoding': 'identity'}) as response:
+                    status = response.status_code
+                    if status in RETRYABLE_MEDIA_STATUS:
+                        raise ChanjingError('蝉镜媒体服务暂时不可用', media=kind, http_status=status, retryable=True)
+                    length = int(response.headers.get('content-length', 0))
+                    content_type = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+                    if status != 200 or not 0 < length <= MEDIA_LIMIT:
+                        raise ChanjingError('蝉镜媒体未返回 HTTP 200 或文件大小不符合要求',
+                                            media=kind, http_status=status, bytes=length)
+                    chunks = response.iter_raw(chunk_size=64 * 1024)
+                    first_bytes = next(chunks, b'')
+                    signature = (first_bytes[:4] in (b'RIFF', b'RF64') and first_bytes[8:12] == b'WAVE'
+                                 if kind == 'audio' else first_bytes[4:8] == b'ftyp')
+                    if not signature or not (content_type.startswith(kind + '/') or content_type == 'application/octet-stream'):
+                        raise ChanjingError('蝉镜响应未返回预期的媒体格式', media=kind, http_status=status)
+                    if destination is not None:
+                        with TemporaryDirectory(prefix='.media-', dir=destination.parent) as scratch:
+                            pending = Path(scratch) / destination.name
+                            with pending.open('xb') as output:
+                                received = output.write(first_bytes)
+                                last_percent = -1
+                                if on_progress:
+                                    last_percent = min(100, received * 100 // length)
+                                    on_progress(last_percent)
+                                for chunk in chunks:
+                                    if self._clock() - start > MEDIA_DOWNLOAD_TIMEOUT:
+                                        raise ChanjingError('蝉镜媒体下载超时', media=kind, reason='DownloadTimeout',
+                                                            bytes=received, retryable=True)
+                                    if received + len(chunk) > length:
+                                        raise ChanjingError('蝉镜媒体下载超过声明大小', media=kind)
+                                    received += output.write(chunk)
+                                    if on_progress:
+                                        percent = min(100, received * 100 // length)
+                                        if percent > last_percent:
+                                            last_percent = percent
+                                            on_progress(percent)
+                                if received != length:
+                                    raise ChanjingError('蝉镜媒体下载不完整', media=kind, bytes=received, retryable=True)
+                            pending.replace(destination)
+        except (httpx.HTTPError, ValueError, OSError) as exc:
+            raise ChanjingError('蝉镜媒体未能通过 HTTPS 访问检查', media=kind,
+                                http_status=status, reason=type(exc).__name__, retryable=transient_transport(exc)) from None
+        meta = {'media': kind, 'http_status': status, 'bytes': length, 'elapsed_seconds': round(self._clock() - start, 3)}
+        self._emit(meta)
+        return meta
+
+    def _select_person(self, *, portrait=False, gender=None):
+        person = choose_person(self._resources('/list_common_dp'), portrait=portrait, gender=gender)
+        if not person:
+            if gender:
+                label = '男' if gender == 'male' else '女'
+                raise ChanjingError(f'当前蝉镜应用未返回可用的公共{label}数字人，请切换配音或核对平台资源',
+                                    path='/list_common_dp')
+            raise ChanjingError('请确认当前账号可以访问含有效形态的公共数字人', path='/list_common_dp')
+        self._emit({'selection': 'person', **person})
+        return person
+
+    def transition_people(self):
+        catalog = []
+        for item in named(self._resources('/list_common_dp')):
+            gender = next((value for value in GENDER_ALIASES if matches_gender(item, value)), None)
+            person = choose_person([item], portrait=True, gender=gender)
+            if not gender or not person:
+                continue
+            figure = next(figure for figure in item['figures'] if isinstance(figure, dict)
+                          and all(figure.get(field) == person[key] for key, field in (
+                              ('figure_type', 'type'), ('width', 'width'), ('height', 'height'))))
+            try:
+                cover = self._verify_url(figure.get('cover'))
+            except ChanjingError:
+                continue
+            if cover:
+                catalog.append({'id': person['id'], 'name': person['name'], 'gender': gender, 'thumbnail': cover})
+        return catalog
+
+    def selected_transition_person(self, person_id, gender):
+        person = choose_person(self._resources('/list_common_dp'), portrait=True, gender=gender, person_id=person_id)
+        if person is None:
+            raise ChanjingError('所选公共数字人已不可用，请刷新形象列表后重新选择', path='/list_common_dp')
+        return person
+
+    def _transition_upload_target(self, name):
+        endpoint = '/common/create_upload_url'
+        data, meta = self._call('GET', endpoint, params={'service': 'make_video_audio', 'name': name})
+        info = object_data(data, endpoint)
+        url, file_id = info.get('sign_url'), info.get('file_id')
+        if not nonempty_text(url) or not nonempty_text(file_id):
+            raise ChanjingError('蝉镜未返回上传地址或文件 ID', **meta)
+        storage_host = 'chanjing-prod.oss-cn-shanghai.aliyuncs.com'
+        try:
+            link = urlsplit(url)
+            allowed = (link.scheme == 'https' and link.hostname == storage_host
+                       and link.port in (None, 443) and link.username is None and link.password is None
+                       and not any(secret in unquote(url) for secret in (self._secret, self._token) if secret))
+        except ValueError:
+            allowed = False
+        if not allowed:
+            raise ChanjingError('蝉镜签名上传域未通过验证', **meta)
+
+        diagnostic = {'method': 'PUT', 'host': storage_host, 'trace_id': meta['trace_id']}
+        headers = {'Content-Type': info.get('mime_type') or 'audio/x-wav'}
+        return url, file_id, headers, diagnostic
+
+    def upload_transition_audio(self, path):
+        content = path.read_bytes()
+        target = self._transition_upload_target(path.name)
+        refreshed = False
+
+        def upload():
+            nonlocal target, refreshed
+            if target is None:
+                target = self._transition_upload_target(path.name)
+            url, file_id, headers, diagnostic = target
+            try:
+                uploaded = self._http.put(url, content=content, headers=headers, timeout=120)
+            except httpx.HTTPError as exc:
+                raise ChanjingError('蝉镜口型同步音频上传连接失败', **diagnostic, reason=type(exc).__name__,
+                                    retryable=transient_transport(exc)) from None
+            if uploaded.status_code in (200, 204):
+                return file_id
+            if not refreshed and expired_upload_signature(uploaded):
+                refreshed = True
+                target = None
+                raise ChanjingError('蝉镜音频上传签名已过期', **diagnostic, http_status=403, retryable=True)
+            raise ChanjingError('蝉镜口型同步音频上传被拒绝', **diagnostic, http_status=uploaded.status_code,
+                                retryable=uploaded.status_code in RETRYABLE_MEDIA_STATUS)
+
+        file_id = self._retry(upload)
+        self._poll(FILE_POLL, file_id, self._file_ready, params={'id': file_id})
+        return file_id
+
+    def _file_ready(self, data, last):
+        if data.get('status') in (98, 99, 100):
+            raise ChanjingError('蝉镜配音不可用', **{**last, 'status': data['status'], 'msg': self._safe(data.get('msg'))})
+        return data.get('status') == 1
+
+    def video_for_audio(self, audio, person, seconds, output=None, *, personal=False, transition=False,
+                        before_download=None):
+        request = {'person': {key: person[key] for key in ('id', 'figure_type', 'width', 'height') if key in person},
+                   'audio': {'type': 'audio', **audio, 'volume': 100},
+                   'screen_width': person['width'], 'screen_height': person['height']}
+        if personal:
+            request['source'] = 1
+        if transition:
+            request.update(hide_subtitle=True, add_compliance_watermark=True)
+        task_id, meta = self._call('POST', '/create_video', json=request)
+        if not nonempty_text(task_id):
+            raise ChanjingError('蝉镜未返回视频任务 ID 字符串', **meta)
+        try:
+            video, wait = self._poll(VIDEO_POLL, task_id, self._video_ready, params={'id': task_id})
+        except ChanjingError as exc:
+            exc.details['audio_duration'] = seconds
+            raise
+        url = self._verify_url(video['video_url'])
+        actual = duration(video.get('duration'), VIDEO_POLL.path)
+        difference = abs(actual - seconds)
+        if difference > 2:
+            raise ChanjingError('蝉镜成片和 TTS 的时长差超过 2 秒', audio_duration=seconds,
+                                video_duration=actual, duration_difference=round(difference, 3))
+        if before_download:
+            before_download()
+        checks = self._probe('video', url, output)
+        return {**checks, 'task_id': self._safe(task_id), 'status': video.get('queue_status'),
+                'url': url, 'duration': actual, 'poll_seconds': wait}
+
+    def acceptance(self, text=ACCEPTANCE_TEXT, *, gender=None, work=None, personal_avatar=None):
+        if not nonempty_text(text):
+            raise ChanjingError('请输入语音合成文案')
+        start = self._clock()
+        voice = choose_voice(self._resources('/list_common_audio'), gender)
+        if not voice:
+            raise ChanjingError('请确认当前账号可以访问公共音色', path='/list_common_audio')
+        self._emit({'selection': 'voice', 'id': voice['id'], 'name': voice['name']})
+        person = personal_avatar
+        if person is None and work is not None:
+            person = self._select_person(portrait=True, gender=gender)
+
+        data, meta = self._call('POST', '/create_audio_task', json={'audio_man': voice['id'], 'speed': NARRATION_SPEED,
+                               'text': {'text': text, 'plain_text': text}})
+        audio_task_id = object_data(data, '/create_audio_task').get('task_id')
+        if not nonempty_text(audio_task_id):
+            raise ChanjingError('蝉镜未返回语音任务 ID', **meta)
+        audio, audio_wait = self._poll(AUDIO_POLL, audio_task_id, self._audio_ready, json={'task_id': audio_task_id})
+        audio_url = self._verify_url(audio['full']['url'])
+        audio_duration = duration(audio['full'].get('duration'), AUDIO_POLL.path)
+        audio_check = self._probe('audio', audio_url, work / 'narration.wav') if work is not None else None
+        if work is not None:
+            self._save_captions(work, audio, audio_duration)
+
+        if person is None:
+            person = self._select_person(gender=gender)
+        def check_audio():
+            nonlocal audio_check
+            if audio_check is None:
+                audio_check = self._probe('audio', audio_url)
+
+        video = self.video_for_audio({'wav_url': audio_url}, person, audio_duration,
+                                     work / 'presenter-source.mp4' if work is not None else None,
+                                     personal=personal_avatar is not None, before_download=check_audio)
+        return {
+            'voice': {'id': self._safe(voice['id']), 'name': self._safe(voice['name'])},
+            'person': {key: self._safe(person[key]) for key in ('id', 'name', 'figure_type', 'width', 'height') if key in person},
+            'audio': {**audio_check, 'task_id': self._safe(audio_task_id), 'status': audio.get('status'),
+                      'url': audio_url, 'duration': audio_duration, 'poll_seconds': audio_wait},
+            'video': video,
+            'duration_difference': round(abs(video['duration'] - audio_duration), 3), 'elapsed_seconds': round(self._clock() - start, 3),
+            'notice': '音频和视频 URL 有有效期，请尽快转存。',
+        }
+
+    @staticmethod
+    def _save_captions(work, audio, seconds):
+        if captions := caption_rows(audio.get('subtitles'), seconds):
+            with TemporaryDirectory(prefix='.captions-', dir=work) as scratch:
+                pending = Path(scratch) / 'captions.json'
+                pending.write_text(json.dumps(captions, ensure_ascii=False), encoding='utf-8')
+                pending.replace(work / pending.name)
+
+    def recover_media(self, audio_task_id, video_task_id, work, *, on_progress=None):
+        audio, _ = self._poll(AUDIO_POLL, audio_task_id, self._audio_ready, json={'task_id': audio_task_id})
+        video, _ = self._poll(VIDEO_POLL, video_task_id, self._video_ready, params={'id': video_task_id})
+        seconds = duration(audio['full'].get('duration'), AUDIO_POLL.path)
+        video_seconds = duration(video.get('duration'), VIDEO_POLL.path)
+        if abs(seconds - video_seconds) > 2:
+            raise ChanjingError('原蝉镜视频和配音的时长差超过 2 秒', audio_duration=seconds,
+                                video_duration=video_seconds, task_id=self._safe(video_task_id))
+        narration, picture = work / 'narration.wav', work / 'presenter-source.mp4'
+        self._save_captions(work, audio, seconds)
+        if not narration.is_file() or not narration.stat().st_size:
+            self._probe('audio', audio['full']['url'], narration)
+        if not picture.is_file() or not picture.stat().st_size:
+            self._probe('video', video['video_url'], picture, on_progress=on_progress)
+
+    def recover_video(self, video_task_id, picture, *, on_progress=None):
+        video, _ = self._poll(VIDEO_POLL, video_task_id, self._video_ready, params={'id': video_task_id})
+        self._probe('video', video['video_url'], picture, on_progress=on_progress)

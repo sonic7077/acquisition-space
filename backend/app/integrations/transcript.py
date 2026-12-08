@@ -268,7 +268,7 @@ def local_asr_timeout(audio):
     return max(MIN_LOCAL_ASR_TIMEOUT, ceil(seconds / 3))
 
 
-def transcribe_locally(spec, audio, folder, progress):
+def transcribe_locally(spec, audio, folder, progress, *, language=None):
     if not LOCAL_ASR.acquire(blocking=False):
         raise HTTPException(409, '本机正在转写另一条视频，请稍后重试')
     binary, model = spec
@@ -277,8 +277,11 @@ def transcribe_locally(spec, audio, folder, progress):
         command = [str(binary), str(audio), '--model', str(model), '--device', 'cpu',
                    '--output_dir', str(folder), '--output_format', 'txt', '--task', 'transcribe',
                    '--fp16', 'False', '--verbose', 'False', '--threads', '4',
-                   '--initial_prompt', '如果是中文口播，请按原话使用简体中文逐字记录。',
                    '--temperature', '0', '--temperature_increment_on_fallback', 'None']
+        if language:
+            command.extend(['--language', language, '--condition_on_previous_text', 'False'])
+        else:
+            command.extend(['--initial_prompt', '如果是中文口播，请按原话使用简体中文逐字记录。'])
         stderr_path = folder / 'whisper-progress.log'
         with stderr_path.open('wb') as writer, stderr_path.open('rb') as reader:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=writer)

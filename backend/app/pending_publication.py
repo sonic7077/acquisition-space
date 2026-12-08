@@ -82,7 +82,7 @@ def register(app, get_db, current, audit, review_image_fields):
         for asset in db.scalars(select(Record).where(Record.kind == 'assets')):
             if live_record(asset, 'assets') and can_record(db, user, asset):
                 p = asset.payload
-                if app.state.ops_service._asset_record_available(asset):
+                if p.get('source_type') != 'ai_generated' and app.state.ops_service._asset_record_available(asset):
                     media_types.setdefault((p.get('draft_id'), p.get('draft_version')), set()).add(p['type'])
         parents = {row.id: draft_fields(db, app, user, row, media_types) for row in drafts if approved(row)}
         for row in drafts:

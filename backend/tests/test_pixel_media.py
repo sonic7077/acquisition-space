@@ -1,7 +1,72 @@
+import json
+import sys
+import wave
+
 from fastapi.testclient import TestClient
+import pytest
 
 from backend.app.db import Record
 from backend.tests.test_writer_profiles import env
+
+
+@pytest.mark.parametrize('supplied_text', ['', '手工参考转写。'])
+def test_qwen_transcribes_the_prepared_reference_only_when_needed(tmp_path, monkeypatch, supplied_text):
+    from backend.app import pixel_media
+    from backend.app.integrations import transcript
+
+    reference = tmp_path / 'reference.wav'
+    with wave.open(str(reference), 'wb') as audio:
+        audio.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+        audio.writeframes(b'\x00\x10' * 32000)
+    transcribed = []
+
+    def local_asr(spec, path, folder, progress, *, language):
+        assert language == 'zh'
+        transcribed.append(path.read_bytes())
+        assert folder.parent == tmp_path
+        return '本地参考转写。'
+
+    monkeypatch.setattr(transcript, 'local_whisper', lambda: ('whisper', 'base.pt'))
+    monkeypatch.setattr(transcript, 'transcribe_locally', local_asr)
+
+    def run(_command, work, *_, **_kwargs):
+        job = json.loads((work / 'job.json').read_text())
+        with wave.open(job['reference_audio'], 'rb') as prepared:
+            assert prepared.getframerate() == 24000
+        assert job['reference_text'] == (supplied_text or '本地参考转写。')
+        expected = [] if supplied_text else [(work / 'voice-reference.wav').read_bytes()]
+        assert transcribed == expected
+
+    monkeypatch.setattr(pixel_media, 'run_command', run)
+    pixel_media.generate_narration(tmp_path, {
+        'voice': 'clone', 'clone_engine': 'qwen', 'reference_audio': str(reference),
+        'reference_text': supplied_text,
+    })
+
+
+def test_qwen_reports_missing_local_asr_before_synthesis(tmp_path, monkeypatch):
+    from backend.app import pixel_media
+    from backend.app.integrations import transcript
+
+    monkeypatch.setattr(transcript, 'local_whisper', lambda: None)
+    with pytest.raises(pixel_media.RenderError, match='本机 Whisper'):
+        pixel_media.generate_narration(tmp_path, {'voice': 'clone', 'clone_engine': 'qwen'})
+    assert not (tmp_path / 'job.json').exists()
+
+
+def test_narration_timeout_shows_ffmpeg_error(tmp_path, monkeypatch):
+    from backend.app import pixel_media
+    from scripts.pixel_narration import TEMPO_TIMEOUT_EXIT
+
+    run_command = pixel_media.run_command
+
+    def timed_out(_command, work, timeout, error, **kwargs):
+        run_command([sys.executable, '-c', f'raise SystemExit({TEMPO_TIMEOUT_EXIT})'],
+                    work, timeout, error, **kwargs)
+
+    monkeypatch.setattr(pixel_media, 'run_command', timed_out)
+    with pytest.raises(pixel_media.RenderError, match='FFmpeg 调整语速超时'):
+        pixel_media.generate_narration(tmp_path, {'voice': 'male'})
 
 
 def test_style_demos_are_available_by_scheme_and_support_streaming(env, monkeypatch):
@@ -131,7 +196,8 @@ def test_pixel_preview_then_attach_is_versioned_and_idempotent(env, monkeypatch)
     assert response.is_success, response.text
     from backend.app import pixel_media
     monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
-    assert {k: v for k, v in client.get('/api/assets/pixel/config').json().items() if k != 'schemes'} == {
+    config = client.get('/api/assets/pixel/config').json()
+    assert {k: config[k] for k in ('enabled', 'clone_available', 'reference_configured', 'clone_unavailable_reason')} == {
         'enabled': True, 'clone_available': False, 'reference_configured': False,
         'clone_unavailable_reason': 'spark_disabled',
     }
@@ -173,7 +239,7 @@ def test_pixel_preview_then_attach_is_versioned_and_idempotent(env, monkeypatch)
     assert next(asset for asset in generated if asset['type'] == 'cover')['filename'].endswith('-4x3.png')
     pending = client.get('/api/assets/pending-content').json()[0]
     assert pending['media_status'] == 'generated'
-    assert client.post('/api/assets', data=data, files={'file': ('replacement.png', image)}).status_code == 409
+    assert client.post('/api/assets', data=data, files={'file': ('replacement.png', image)}).is_success
     local_reg = client.post('/api/assets/register-local', json={
         'draft_id': draft['id'],
         'asset_type': 'cover',
@@ -210,15 +276,19 @@ def test_deleted_generated_media_can_be_regenerated(env, monkeypatch):
     video = next(asset for asset in client.get('/api/assets').json() if asset['type'] == 'video')
     assert client.delete('/api/assets/' + video['id']).is_success
     assert client.get('/api/assets/pending-content').json()[0]['media_status'] == 'generated_incomplete'
-    assert client.post('/api/assets', data=data, files={
-        'file': ('replacement.mp4', b'\x00\x00\x00\x18ftypmp42'),
-    }).status_code == 409
     options = client.get('/api/schedules/content-options', params={'draft_id': draft['id']}).json()
     assert options['video'] is None and options['cover'] is None
     assert client.get('/api/assets/pixel', params=data).json()['job']['status'] == 'failed'
     replacement = client.post('/api/assets/pixel', data={**data, 'voice': 'female'}).json()
     assert replacement['status'] == 'queued' and replacement['id'] != job['id']
     assert client.get('/api/assets/pending-content').json()[0]['media_status'] == 'generated_incomplete'
+    upload = client.post('/api/assets', data=data, files={
+        'file': ('replacement.mp4', b'\x00\x00\x00\x18ftypmp42'),
+    })
+    assert upload.is_success, upload.text
+    assert client.get('/api/assets/pending-content').json()[0]['media_status'] == 'complete'
+    options = client.get('/api/schedules/content-options', params={'draft_id': draft['id']}).json()
+    assert options['video'] == 'replacement.mp4' and options['cover'] is None
 
 
 def test_pixel_job_drops_failed_or_outdated_results_and_reference(env, monkeypatch):
@@ -298,7 +368,9 @@ def test_saved_voice_presence_is_independent_of_cloning_runtime(env, monkeypatch
 
     config_path = '/api/assets/pixel/config'
     assert client.put('/api/settings', json={'pixel_media': {'enabled': True, 'spark_enabled': True}}).is_success
-    assert {k: v for k, v in client.get(config_path).json().items() if k != 'schemes'} == {
+    config = client.get(config_path).json()
+    clone_fields = ('enabled', 'clone_available', 'reference_configured', 'clone_unavailable_reason', 'clone_engine')
+    assert {k: config[k] for k in clone_fields} == {
         'enabled': True, 'clone_available': False, 'reference_configured': True,
         'clone_unavailable_reason': 'clone_runtime_missing', 'clone_engine': 'spark',
     }
@@ -396,16 +468,15 @@ def test_regeneration_keeps_previous_render_and_validates_plan(env, monkeypatch)
 
     app, client, ip, _ = env
     monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'lanshu_runtime_ready', lambda: True)
     assert client.put('/api/settings', json={'pixel_media': {'enabled': True}}).is_success
     draft = short_draft(client, ip)
     endpoint = '/api/assets/pixel'
     data = {'draft_id': draft['id'], 'version': draft['version'], 'voice': 'male'}
     assert client.post(endpoint, data={**data, 'scheme': 'lanshu', 'variant': 'unknown'}).status_code == 422
-    assert client.post(endpoint, data={**data, 'scheme': 'lanshu', 'variant': 'presenter'}).status_code == 422
     catalog = client.get(endpoint + '/config').json()['schemes']
     lanshu = next(item for item in catalog if item['id'] == 'lanshu')
-    assert all(variant['id'] != 'presenter' for variant in lanshu['variants'])
-    assert len(lanshu['variants']) == 12
+    assert sum(variant.get('available', True) for variant in lanshu['variants']) == 12
 
     payloads = []
 
@@ -419,6 +490,15 @@ def test_regeneration_keeps_previous_render_and_validates_plan(env, monkeypatch)
     assert pixel_media.run_once(app)
     attached = client.post(f"{endpoint}/{first['id']}/attach", json={'cover': 'portrait'})
     assert attached.is_success, attached.text
+    assert client.put('/api/settings', json={'image_generation': {
+        'enabled': True, 'base_url': 'https://images.example/v1', 'model': 'fixture', 'api_key': 'fixture',
+    }}).is_success
+
+    def create_covers(work, *_):
+        for kind in ('portrait', 'landscape'):
+            (work / pixel_media.OUTPUTS[kind][0]).write_bytes(b'api cover')
+
+    monkeypatch.setattr(pixel_media.video_covers, 'generate', create_covers)
     request = {**data, 'scheme': 'lanshu', 'variant': 'casefile', 'prompt': '关闭配乐',
                'replace_job_id': first['id']}
     second = client.post(endpoint, data=request)
@@ -429,6 +509,7 @@ def test_regeneration_keeps_previous_render_and_validates_plan(env, monkeypatch)
     state = client.get(endpoint, params={k: data[k] for k in ('draft_id', 'version')}).json()
     assert state['previous']['id'] == first['id']
     assert payloads[1]['scheme'] == 'lanshu' and payloads[1]['variant'] == 'casefile'
+    assert payloads[1]['external_covers'] is True
     assert payloads[1]['prompt'] == '关闭配乐'
     assert payloads[1]['body'] == payloads[0]['body']
     options = '/api/schedules/content-options'

@@ -9,7 +9,9 @@ import sys
 import time
 
 
-def test_detached_start_is_idempotent_and_survives_launcher(tmp_path):
+def test_detached_start_is_idempotent_and_survives_launcher(tmp_path, monkeypatch):
+    monkeypatch.setenv('http_proxy', 'http://127.0.0.1:1')
+    monkeypatch.setenv('no_proxy', '')
     script=Path(__file__).resolve().parents[2]/'scripts/service.py'
     (tmp_path/'scripts').mkdir()
     (tmp_path/'scripts/run.py').write_text('''import http.server, os

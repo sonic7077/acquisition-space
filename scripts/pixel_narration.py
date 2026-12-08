@@ -2,13 +2,20 @@
 
 import argparse
 import json
+import math
 import os
 import importlib.util
 from pathlib import Path
 import re
 import subprocess
+import struct
 import sys
 import wave
+
+if __package__:
+    from .video_schemes import NARRATION_SPEED
+else:
+    from video_schemes import NARRATION_SPEED
 
 KOKORO_REPO = "hexgrad/Kokoro-82M-v1.1-zh"
 DEFAULT_KOKORO_PYTHON = Path.home() / ".local/share/acquisition-space/pixel-tts/bin/python"
@@ -24,9 +31,14 @@ MAX_JOB_BYTES = 64 * 1024
 MAX_SCRIPT_CHARS = 2500
 MAX_AUDIO_SECONDS = 300
 MAX_REFERENCE_BYTES = 10 * 1024 * 1024
+QWEN_SAMPLE_RATE = 24000
 SUBTITLE_LENGTH = 48
-DEFAULT_NARRATION_SPEED = 1.5
 REFERENCE_FORMATS = {".wav": "wav", ".mp3": "mp3", ".m4a": "mov", ".flac": "flac"}
+TEMPO_TIMEOUT_EXIT = 4
+
+
+class TempoTimeout(Exception):
+    pass
 
 
 def split_narration(body):
@@ -73,15 +85,45 @@ def load_job(manifest):
 
 
 def change_tempo(pcm, sample_rate, speed):
-    return subprocess.run(
-        ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-         "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
-         "-af", f"atempo={speed:g}", "-f", "s16le", "pipe:1"],
-        input=pcm, capture_output=True, check=True, timeout=15,
-    ).stdout
+    command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+               "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
+               "-af", f"atempo={speed:g}", "-f", "s16le", "pipe:1"]
+    try:
+        return subprocess.run(command, input=pcm, capture_output=True, check=True, timeout=30).stdout
+    except subprocess.TimeoutExpired:
+        # Reuse the synthesized PCM if FFmpeg is slow to start.
+        print("FFmpeg 语速处理超时，正在重试", file=sys.stderr)
+    try:
+        return subprocess.run(command, input=pcm, capture_output=True, check=True, timeout=60).stdout
+    except subprocess.TimeoutExpired:
+        raise TempoTimeout from None
 
 
-def write_narration(output, sentences, sample_rate, synthesize, *, speed=DEFAULT_NARRATION_SPEED):
+def clean_clone_pauses(pcm, sample_rate):
+    if not pcm or len(pcm) % 2:
+        return b''
+    frame = max(1, sample_rate // 50) * 2
+    voiced = []
+    for start in range(0, len(pcm), frame):
+        samples = list(struct.iter_unpack('<h', pcm[start:start + frame]))
+        rms = math.sqrt(sum(value * value for (value,) in samples) / len(samples))
+        if rms >= 260:
+            voiced.append(start)
+    if len(voiced) < 3:
+        return b''
+    padding = 4 * frame
+    kept = []
+    start = max(0, voiced[0] - padding)
+    for first, second in zip(voiced, voiced[1:]):
+        if second - first > 35 * frame:
+            kept.append(pcm[start:first + frame + padding])
+            kept.append(bytes(12 * frame))
+            start = second - padding
+    kept.append(pcm[start:voiced[-1] + frame + padding])
+    return b''.join(kept)
+
+
+def write_narration(output, sentences, sample_rate, synthesize, *, speed=NARRATION_SPEED, cloning=False):
     if not sentences:
         raise ValueError("稿件没有可朗读的内容")
     cursor = 0
@@ -91,6 +133,12 @@ def write_narration(output, sentences, sample_rate, synthesize, *, speed=DEFAULT
         audio.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
         for index, sentence in enumerate(sentences):
             pcm = synthesize(sentence)
+            if cloning:
+                pcm = clean_clone_pauses(pcm, sample_rate)
+                if not pcm:
+                    pcm = clean_clone_pauses(synthesize(sentence), sample_rate)
+                if not pcm:
+                    raise ValueError(f'本人配音第 {index + 1} 段没有检测到人声，请检查参考录音后重试')
             if pcm and len(pcm) % 2 == 0 and speed != 1:
                 pcm = change_tempo(pcm, sample_rate, speed)
             if not pcm or len(pcm) % 2:
@@ -188,7 +236,7 @@ def spark_synthesizer(job, directory):
     return int(model.sample_rate), synthesize
 
 
-def qwen_synthesizer(job, directory):
+def qwen_synthesizer(job):
     import mlx.core as mx
     import numpy as np
     from mlx_audio.tts.utils import load_model
@@ -198,10 +246,14 @@ def qwen_synthesizer(job, directory):
         raise ValueError("Qwen3-TTS 本地模型目录不可用")
     model = load_model(str(model_dir))
     sample_rate = int(model.sample_rate)
-    with wave.open(str(prepare_reference(job, directory, sample_rate)), "rb") as audio:
+    reference_text = job["reference_text"]
+    if not reference_text:
+        raise ValueError("Qwen3-TTS 克隆需要与参考录音匹配的逐字稿")
+    with wave.open(job["reference_audio"], "rb") as audio:
+        if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (1, 2, sample_rate):
+            raise ValueError("Qwen3-TTS 参考录音格式不匹配")
         samples = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2")
     reference = mx.array(samples.astype(np.float32) / 32768)
-    reference_text = job["reference_text"] or None
 
     def synthesize(text):
         # Qwen emits acoustic tokens at 12 Hz. Bound decoding on each short segment
@@ -243,12 +295,15 @@ def main():
         else:
             directory = manifest.parent
             if engine == "qwen":
-                sample_rate, synthesize = qwen_synthesizer(job, directory)
+                sample_rate, synthesize = qwen_synthesizer(job)
             elif cloning:
                 sample_rate, synthesize = spark_synthesizer(job, directory)
             else:
                 sample_rate, synthesize = kokoro_synthesizer(job["voice"])
-            write_narration(directory, split_narration(job["body"]), sample_rate, synthesize)
+            write_narration(directory, split_narration(job["body"]), sample_rate, synthesize, cloning=cloning)
+    except TempoTimeout:
+        print("FFmpeg 语速处理重试后仍超时", file=sys.stderr)
+        return TEMPO_TIMEOUT_EXIT
     except (ValueError, OSError, RuntimeError, ImportError, subprocess.SubprocessError) as error:
         if isinstance(error, ValueError):
             print(str(error), file=sys.stderr)

@@ -36,7 +36,7 @@ from .permissions import (
 from .writer_profiles import CONTENT_SKILLS, detach_writer_templates
 from .integrations import commons_images
 from .integrations.feishu_target import default_url as default_feishu_url
-from .pixel_media import require_manual_upload
+from .pixel_media import SHORT_SKILLS, framevideo_settings, unified_chanjing_config
 from . import writer_learning
 
 KINDS = {'materials', 'authors', 'needs', 'leads', 'metrics', 'rules'}
@@ -150,6 +150,15 @@ def create_app(data_dir=None):
         settings = db.get(Record, 'system-settings')
         if settings and 'video' in settings.payload:
             settings.payload = {k: v for k, v in settings.payload.items() if k != 'video'}
+        if settings and ('chanjing_agent' in settings.payload or 'framevideo' in settings.payload):
+            payload = dict(settings.payload)
+            legacy_agent = dict(payload.get('chanjing_agent') or {})
+            if 'app_id' in legacy_agent or 'secret_key_encrypted' in legacy_agent:
+                unified_frame = unified_chanjing_config(payload, agent=False)
+                unified_agent = {'enabled': bool(legacy_agent.get('enabled'))}
+                payload['framevideo'] = unified_frame
+                payload['chanjing_agent'] = unified_agent
+                settings.payload = payload
         # Retain historical records and assets, but retire all unfinished generation tasks.
         for job in db.scalars(select(Record).where(Record.kind == 'video_jobs')):
             if job.payload.get('status') in ('queued', 'submitting', 'processing', 'polling', 'poll_paused', 'unknown'):
@@ -246,7 +255,15 @@ def create_app(data_dir=None):
         return row.payload if row else {'model': {}, 'feishu': {'url': default_feishu_url()}, 'collection': {}, 'transcription': {}, 'wechat': {}, 'executor': {}, 'rules': {'overlap_min': 8, 'overlap_max': .08}}
 
     def mask_settings(data):
-        return {section: {**{k: v for k, v in fields.items() if not k.endswith('_encrypted')}, **{k.removesuffix('_encrypted') + '_configured': bool(v) for k, v in fields.items() if k.endswith('_encrypted')}} for section, fields in data.items()}
+        normalized = dict(data)
+        if 'framevideo' in normalized or 'chanjing_agent' in normalized:
+            frame_view = unified_chanjing_config(normalized, agent=False)
+            agent_view = unified_chanjing_config(normalized, agent=True)
+            if 'framevideo' in normalized or frame_view.get('app_id') or frame_view.get('secret_key_encrypted'):
+                normalized['framevideo'] = frame_view
+            if 'chanjing_agent' in normalized:
+                normalized['chanjing_agent'] = agent_view
+        return {section: {**{k: v for k, v in fields.items() if not k.endswith('_encrypted')}, **{k.removesuffix('_encrypted') + '_configured': bool(v) for k, v in fields.items() if k.endswith('_encrypted')}} for section, fields in normalized.items()}
 
     @app.get('/api/health')
     def health():
@@ -532,7 +549,11 @@ def create_app(data_dir=None):
             'feishu': {'url', 'app_id', 'app_secret', 'enabled', 'authors_table_id', 'works_table_id', 'comments_table_id', 'field_mapping', 'auth_mode'},
             'collection': {'base_url', 'api_key', 'daily_budget', 'enabled'},
             'transcription': {'base_url', 'model', 'api_key'},
+            'image_generation': {'base_url', 'model', 'api_key', 'enabled'},
             'pixel_media': {'enabled', 'spark_enabled', 'clone_engine'},
+            'presenter': {'enabled'},
+            'framevideo': {'enabled', 'app_id', 'secret_key'},
+            'chanjing_agent': {'enabled', 'app_id', 'secret_key'},
             'wechat': {'app_id', 'app_secret', 'webhook'},
             'executor': {
                 'prepublish_lead_minutes', 'catchup_minutes', 'preflight_minutes',
@@ -544,6 +565,12 @@ def create_app(data_dir=None):
             'discovery': set(DEFAULT_RULES) - {'version'},
         }
         value = setting_data(db)
+        if 'framevideo' in data or 'chanjing_agent' in data:
+            existing_frame = unified_chanjing_config(value, agent=False)
+            if existing_frame.get('app_id') or existing_frame.get('secret_key_encrypted') or 'framevideo' in value:
+                value['framevideo'] = existing_frame
+            if 'chanjing_agent' in value:
+                value['chanjing_agent'] = {'enabled': bool((value.get('chanjing_agent') or {}).get('enabled'))}
         for section, patch in data.items():
             if section not in fields or not isinstance(patch, dict):
                 raise HTTPException(422, '未知设置分组')
@@ -583,18 +610,40 @@ def create_app(data_dir=None):
                     raise HTTPException(422, '草稿重试间隔须为1至120分钟')
                 if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'draft_retry_max', 'draft_retry_interval_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
                     raise HTTPException(422, '配置字段必须为文本且不超过10000字符')
-                if key in ('api_key', 'app_secret', 'token', 'webhook'):
+                if section in ('framevideo', 'chanjing_agent') and isinstance(val, str):
+                    val = val.strip()
+                if section == 'chanjing_agent' and key in ('app_id', 'secret_key'):
+                    shared = dict(value.get('framevideo') or {})
+                    if key == 'secret_key':
+                        if val is None:
+                            shared.pop('secret_key_encrypted', None)
+                        elif isinstance(val, str) and val:
+                            shared['secret_key_encrypted'] = app.state.secrets.encrypt(val)
+                    else:
+                        shared['app_id'] = val
+                    value['framevideo'] = shared
+                    continue
+                if key in ('api_key', 'app_secret', 'token', 'webhook', 'secret_key'):
                     if val is None:
                         merged.pop(key + '_encrypted', None)
                     elif isinstance(val, str) and val:
                         merged[key + '_encrypted'] = app.state.secrets.encrypt(val)
                 else:
                     merged[key] = val
+            if section == 'chanjing_agent':
+                merged.pop('app_id', None)
+                merged.pop('secret_key_encrypted', None)
             if section == 'feishu' and 'url' in patch and patch['url'] != value.get(section, {}).get('url'):
                 # Table and field IDs belong to one destination. Re-detect before writing.
                 for binding in ('authors_table_id','works_table_id','comments_table_id','field_mapping'):
                     merged.pop(binding,None)
             value[section] = merged
+            if section == 'image_generation' and merged.get('enabled'):
+                from .integrations.video_covers import endpoint
+                try:
+                    endpoint(merged.get('base_url'))
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from None
         from .integrations.feishu_target import parse_url
         from .integrations.common import IntegrationError
         feishu_cfg = value.get('feishu', {})
@@ -630,6 +679,36 @@ def create_app(data_dir=None):
             db.add(Record(id='system-settings', kind='settings', payload=value))
         audit(db, user, '更新系统设置（不记录配置值）')
         return mask_settings(value)
+
+    def check_chanjing_connection(db, section, client, *, fallback=True):
+        from .integrations.chanjing import ChanjingError, configured_credentials, error_message
+
+        config = framevideo_settings(db, agent=section == 'chanjing_agent')
+        db.commit()
+        try:
+            credentials = configured_credentials(config, app.state.secrets, fallback=fallback)
+            if not all(credentials):
+                raise ChanjingError('请先保存蝉镜 App ID 和 Secret Key')
+        except ChanjingError as exc:
+            raise HTTPException(409, error_message(exc)) from exc
+        try:
+            with client(*credentials) as service:
+                service.check_connection()
+        except ChanjingError as exc:
+            raise HTTPException(502, error_message(exc)) from exc
+        return {'ok': True}
+
+    @app.post('/api/settings/framevideo/check')
+    def check_framevideo_connection(user=Depends(current), db=Depends(get_db)):
+        from .integrations.chanjing import ChanjingClient
+        admin_only(user)
+        return check_chanjing_connection(db, 'framevideo', ChanjingClient, fallback=True)
+
+    @app.post('/api/settings/chanjing-agent/check')
+    def check_chanjing_agent(user=Depends(current), db=Depends(get_db)):
+        from .integrations.chanjing_agent import ChanjingAgentClient
+        admin_only(user)
+        return check_chanjing_connection(db, 'chanjing_agent', ChanjingAgentClient, fallback=True)
 
     @app.get('/api/audit')
     def audits(user=Depends(current), db=Depends(get_db)):
@@ -1327,7 +1406,6 @@ def create_app(data_dir=None):
                 raise HTTPException(409, '请先批准当前稿件版本')
             if derivative and draft_version is None:
                 raise HTTPException(422, '请选择媒体对应的子稿版本')
-            require_manual_upload(db, draft)
             return user, draft, derivative, version
 
         with Session() as db:
@@ -1386,6 +1464,7 @@ def create_app(data_dir=None):
                 db.connection().exec_driver_sql('BEGIN IMMEDIATE')
                 try:
                     user, draft, derivative, version = _validate_draft(db)
+                    skill = draft.payload.get('skill')
                     next_sort = 0
                     if final_type == 'image':
                         existing_imgs = [
@@ -1398,13 +1477,15 @@ def create_app(data_dir=None):
                             raise HTTPException(422, '单篇稿件最多关联 35 张图文图片')
                         next_sort = int(sort_order) if sort_order is not None else len(existing_imgs)
                     row = Record(id=key, kind='assets', ip_id=draft.ip_id,
-                                 owner_id=draft.owner_id if derivative else user.id, payload={
+                                 owner_id=draft.owner_id if derivative or skill in SHORT_SKILLS else user.id, payload={
                         'draft_id': draft_id, 'draft_version': version, 'filename': filename,
                         'type': final_type, 'sort_order': next_sort,
                         'hash': digest, 'bytes': total_bytes, 'storage_mode': 'server',
                     })
                     db.add(row)
                     db.flush()
+                    if final_type == 'video' and skill in SHORT_SKILLS:
+                        draft.payload = {**draft.payload, 'manual_media_version': version}
                     audit(db, user, '上传并明确关联媒体', key)
                     result = public_record(db, user, row)
                     db.commit()
@@ -1428,7 +1509,6 @@ def create_app(data_dir=None):
             raise HTTPException(409, '稿件版本已变化，请刷新后重新选择')
         if draft.payload.get('approved_version') != cur_ver and not derivative:
             raise HTTPException(409, '请先批准当前稿件版本')
-        require_manual_upload(db, draft)
 
         asset_type = str(data.get('asset_type') or 'video').strip().lower()
         if asset_type not in ('video', 'cover', 'cover2', 'image'):
@@ -1526,7 +1606,7 @@ def create_app(data_dir=None):
                 id=key,
                 kind='assets',
                 ip_id=draft.ip_id,
-                owner_id=draft.owner_id if derivative else user.id,
+                owner_id=draft.owner_id if derivative or skill in SHORT_SKILLS else user.id,
                 payload={
                     'draft_id': draft_id,
                     'draft_version': cur_ver,
@@ -1543,6 +1623,8 @@ def create_app(data_dir=None):
             )
             db.add(row)
             db.flush()
+            if asset_type == 'video' and skill in SHORT_SKILLS:
+                draft.payload = {**draft.payload, 'manual_media_version': cur_ver}
             audit(db, user, '零上传登记本机媒体路径', key)
             created.append(public_record(db, user, row))
         return created[0] if len(created) == 1 and data.get('items') is None else {'items': created, 'item': created[0]}
@@ -2050,6 +2132,8 @@ def create_app(data_dir=None):
     register_pending_publication(app, get_db, current, audit, review_image_fields)
     from .pixel_media import register as register_pixel_media
     register_pixel_media(app, get_db, current, audit)
+    from .chanjing_person import register as register_chanjing_person
+    register_chanjing_person(app, get_db, current, audit)
     from .pixel_voice import register as register_pixel_voice
     register_pixel_voice(app, authenticated_user, audit)
     from .operations.routes import register_operations
