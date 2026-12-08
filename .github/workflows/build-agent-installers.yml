@@ -1,15 +1,26 @@
 name: Build Local Agent GUI Installers
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - "executor/vcat_agent.py"
+      - "executor/desktop_app.py"
+      - "executor/packaging/**"
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "可选发布标签（留空仅产出 Workflow Artifacts）"
+        description: "发布 Release 标签（默认 agent-installers-latest 滚动更新）"
         required: false
-        default: ""
-  push:
-    tags:
-      - "agent-v*"
+        default: "agent-installers-latest"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: agent-installers-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-macos:
@@ -47,6 +58,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $found = (Get-Command iscc -ErrorAction SilentlyContinue) -or (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -or (Test-Path "$env:ProgramFiles\Inno Setup 6\ISCC.exe")
+          if (-not $found) {
+            choco install innosetup -y --no-progress
+          }
       - name: Build Windows graphical installer (.exe)
         shell: pwsh
         run: |
@@ -61,31 +79,94 @@ jobs:
 
   merge-manifest:
     needs: [build-macos, build-windows]
+    if: always() && (needs.build-macos.result == 'success' || needs.build-windows.result == 'success')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: downloaded
-      - name: Merge installer manifests
+      - name: Merge installer manifests with deterministic source_hash
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
         run: |
           mkdir -p bundle
           python3 - <<'PY'
-          import json, shutil
+          from datetime import datetime, timezone
+          import hashlib
+          import json
+          import os
+          import shutil
+          import subprocess
           from pathlib import Path
 
-          merged = {"version": "3.1.0", "installers": {}}
+          tracked_paths = [
+              "executor/vcat_agent.py",
+              "executor/desktop_app.py",
+              "executor/packaging",
+          ]
+          raw_tree = subprocess.check_output(
+              ["git", "ls-tree", "-r", "HEAD", "--", *tracked_paths],
+              text=True,
+          )
+          entries = []
+          for line in raw_tree.splitlines():
+              if not line.strip():
+                  continue
+              meta, rel_path = line.split("\t", 1)
+              parts = meta.split()
+              if len(parts) >= 3 and parts[1] == "blob":
+                  entries.append((rel_path, parts[2]))
+          entries.sort(key=lambda item: item[0])
+          source_hash = hashlib.sha256(
+              "\n".join(f"{path}:{blob}" for path, blob in entries).encode("utf-8")
+          ).hexdigest()[:16]
+
+          merged = {
+              "version": "3.1.0",
+              "source_hash": source_hash,
+              "source_commit": os.environ.get("SOURCE_COMMIT", ""),
+              "built_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+              "installers": {},
+          }
           for m in sorted(Path("downloaded").glob("installer-*/manifest.json")):
               data = json.loads(m.read_text(encoding="utf-8"))
               if data.get("version"):
                   merged["version"] = data["version"]
               for k, v in (data.get("installers") or {}).items():
-                  merged["installers"][k] = v
                   pkg = m.parent / v["filename"]
                   if pkg.is_file():
+                      merged["installers"][k] = v
                       shutil.copy2(pkg, Path("bundle") / v["filename"])
-          Path("bundle/manifest.json").write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+          if not merged["installers"]:
+              raise SystemExit("No installer artifacts were built")
+
+          Path("bundle/manifest.json").write_text(
+              json.dumps(merged, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          print(json.dumps(merged, ensure_ascii=False, indent=2))
           PY
       - uses: actions/upload-artifact@v4
         with:
           name: acquisition-agent-installers-bundle
+          retention-days: 90
           path: bundle/*
+      - name: Publish installers to rolling GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'agent-installers-latest' }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          TAG="${RELEASE_TAG:-agent-installers-latest}"
+          NOTES="Automated GUI agent installers for commit ${SOURCE_COMMIT}."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" bundle/* --clobber
+            gh release edit "$TAG" --target "${SOURCE_COMMIT}" --notes "$NOTES"
+          else
+            gh release create "$TAG" bundle/* \
+              --target "${SOURCE_COMMIT}" \
+              --title "Local Agent GUI Installers (Latest)" \
+              --notes "$NOTES"
+          fi

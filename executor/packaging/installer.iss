@@ -1,4 +1,4 @@
-; Inno Setup script for Acquisition Space 1:1 Local Companion Agent (Windows x64)
+﻿; Inno Setup script for Acquisition Space 1:1 Local Companion Agent (Windows x64)
 ; User-level installation (no UAC admin prompt required) with legacy CLI migration and full cleanup on uninstall.
 
 #ifndef AppVersion
