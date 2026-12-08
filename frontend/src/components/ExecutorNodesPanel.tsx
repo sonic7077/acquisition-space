@@ -15,9 +15,10 @@ import {
   ExternalLink,
   KeyRound,
 } from "lucide-react";
-import { api, post, type Row } from "../api";
+import { api, post, probeLocalAgentHealth, type Row } from "../api";
 import { Card, Field, Modal, Notice } from "./ui";
 import AgentDeployModal from "./AgentDeployModal";
+import { useLocalNodeStatus } from "./LocalNodeDeployBanner";
 import { type Ctx } from "../context";
 
 const OS_OPTIONS = [
@@ -137,6 +138,8 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
 
   const nodes: Row[] = data?.nodes || [];
   const nodePage = usePagination(nodes);
+  const localNodeState = useLocalNodeStatus(data, ctx.me?.id);
+  const localProbeId = localNodeState.localProbe?.node_id || null;
   const isAdmin = ctx.me?.role === "admin";
   const latestVersion = data?.latest_agent_version || "3.1.0";
 
@@ -153,9 +156,12 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
       fetchLatest();
     }, "本机执行端名称已更新");
 
-  const getOptionalLocalTicket = async (): Promise<string> => {
+  const getOptionalLocalTicket = async (nodeId?: string): Promise<string> => {
     try {
-      const res = (await post("/ops/my-agent/local-ticket", {})) as Row;
+      const res = (await post(
+        "/ops/my-agent/local-ticket",
+        nodeId ? { node_id: nodeId } : {},
+      )) as Row;
       return String(res?.ticket || "");
     } catch {
       return "";
@@ -433,12 +439,12 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
       <div className="exec-live-bar">
         <div className="exec-live-left">
           <span className="exec-live-dot" />
-          <span>1:1 本机伴生模式 · 服务端最新 Agent v{latestVersion} · 每 4 秒自动刷新状态</span>
+          <span>用户多节点 · 实时操作走当前本机 · 服务端最新 Agent v{latestVersion} · 每 4 秒自动刷新状态</span>
         </div>
         <div className="button-row">
           <button type="button" className="primary" onClick={() => setDeployOpen(true)}>
             <Download size={14} />
-            部署 / 配对本机执行端
+            部署 / 新增本机节点
           </button>
           <button type="button" className="text-button" onClick={fetchLatest}>
             <RefreshCw size={14} />
@@ -492,8 +498,12 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                       ) : (
                         <div className="exec-node-name">
                           <strong>{n.name}</strong>
+                          {localProbeId && n.id === localProbeId && (
+                            <span className="badge good">当前本机</span>
+                          )}
+                          {n.is_default && <span className="badge">默认定时</span>}
                           {n.owner_user_id === ctx.me?.id ? (
-                            <span className="badge good">我的电脑</span>
+                            (!localProbeId || n.id !== localProbeId) && <span className="badge">我的设备</span>
                           ) : (
                             <span className="badge">
                               {n.owner_name ? `${n.owner_name} · ` : ""}
@@ -590,6 +600,21 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                             <Pencil size={12} /> 改名
                           </button>
                         )}
+                        {canManage(n) && !isRevoked && !n.is_default && (
+                          <button
+                            type="button"
+                            className="text-button"
+                            title="设为后台定时发布与草稿推送的默认优先节点"
+                            onClick={() =>
+                              ctx.run(async () => {
+                                await post(`/ops/nodes/${n.id}/set-default`, {});
+                                fetchLatest();
+                              }, `已将「${n.name}」设为默认定时执行节点`)
+                            }
+                          >
+                            设为默认
+                          </button>
+                        )}
                         {canManage(n) && !isRevoked && (
                           <button
                             type="button"
@@ -615,8 +640,9 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                             onClick={() =>
                               ctx.run(async () => {
                                 await post(`/ops/nodes/${n.id}/revoke`, {});
+                                void probeLocalAgentHealth(true);
                                 fetchLatest();
-                              }, "本机执行端已吊销下线")
+                              }, "本机执行端已吊销下线（原有业务账号与历史数据不受影响）")
                             }
                           >
                             吊销下线
@@ -628,9 +654,11 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                             className="text-button"
                             onClick={() =>
                               ctx.run(async () => {
-                                await api(`/ops/nodes/${n.id}`, { method: "DELETE" });
+                                const res = (await api(`/ops/nodes/${n.id}`, { method: "DELETE" })) as Row;
+                                void probeLocalAgentHealth(true);
                                 fetchLatest();
-                              }, "离线执行端已移除")
+                                if (res?.message) ctx.notify(String(res.message));
+                              })
                             }
                           >
                             移除
@@ -646,11 +674,20 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
           </table>
         </div>
       ) : (
-        <p className="muted">尚未配对本机执行端。每位操作者只需在本机安装并配对 1 个轻量执行端。</p>
+        <p className="muted">
+          当前账号尚未配对任何本机执行端。您可以在常用电脑上部署多个执行端；实时操作（自有视频上传、发布、定时发布、草稿箱等）将走当前电脑的本机节点。
+        </p>
       )}
       <Pagination label="本机执行端" state={nodePage} />
       {deployOpen && (
-        <AgentDeployModal ctx={ctx} onClose={() => setDeployOpen(false)} onDone={fetchLatest} />
+        <AgentDeployModal
+          ctx={ctx}
+          onClose={() => setDeployOpen(false)}
+          onDone={() => {
+            void probeLocalAgentHealth(true);
+            fetchLatest();
+          }}
+        />
       )}
 
       {repairNode && (
@@ -856,7 +893,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
             {!uninstallResult ? (
               <>
                 <Notice>
-                  将停止并彻底卸载本机执行端（<strong>同时兼容清理新版图形化安装包与历史命令行脚本安装的守护进程、状态目录与环境变量</strong>）。不会删除您电脑上的本地视频素材或渠道推广器（~/.vcat）账号数据。
+                  将停止并彻底卸载本机执行端（<strong>同时兼容清理新版图形化安装包与历史命令行脚本安装的守护进程、状态目录与环境变量</strong>）。不会删除您的任何业务账号、发布历史、本地视频素材或渠道推广器（~/.vcat）数据。
                 </Notice>
                 <label style={{ display: "flex", gap: 8, alignItems: "center", cursor: "pointer" }}>
                   <input
@@ -872,7 +909,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                     checked={uninstallRemoveRecord}
                     onChange={(e) => setUninstallRemoveRecord(e.target.checked)}
                   />
-                  <span>若无活跃绑定业务账号，同步从列表移除该节点记录</span>
+                  <span>同步从列表移除该节点记录（所有业务账号及历史数据均完整保留）</span>
                 </label>
                 <div className="button-row">
                   <button

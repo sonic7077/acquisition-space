@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { api, patch, post, type Row } from "../../api";
 import DeleteRecordButton from "../../components/DeleteRecordButton";
+import LocalNodeDeployBanner from "../../components/LocalNodeDeployBanner";
 import { Badge, Card, Empty, Field, Modal, Notice, STATE, fmt, getError } from "../../components/ui";
 import { type Ctx, useRows } from "../../context";
 import PublishTaskForm from "./PublishTaskForm";
@@ -298,6 +299,7 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
 
   return (
     <>
+      <LocalNodeDeployBanner ctx={c} scene="立即发布、定时发布与草稿箱推送" />
       <Notice>
         统一发布任务中心：抖音/小红书/视频号/B站走渠道推广器 MCP。提交发布或推草稿箱后，系统会自动向平台查询确认真实结果并反馈失败原因；发布失败可直接修改文字/视频并再次发布。结果未知（UNKNOWN）禁止直接重试，须先核对状态。
       </Notice>

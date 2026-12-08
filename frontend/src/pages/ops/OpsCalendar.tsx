@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { api, patch, post, type Row } from "../../api";
 import { Card, Empty, Field, Modal, Notice, getError } from "../../components/ui";
+import LocalNodeDeployBanner from "../../components/LocalNodeDeployBanner";
 import { type Ctx } from "../../context";
 import PublishTaskForm from "./PublishTaskForm";
 
@@ -283,6 +284,7 @@ export default function OpsCalendar(c: Ctx) {
 
   return (
     <>
+      <LocalNodeDeployBanner ctx={c} scene="定时发布与推送草稿箱" />
       <Notice>
         排期任务将在计划发布前 <strong>2 小时</strong> 自动推送至草稿箱，到点由独立发布服务完成正式发布；距离不足 2 小时的排期将立即推草稿。直接从本机发布端同步导入的作品也会呈现在对应日期格中。
       </Notice>

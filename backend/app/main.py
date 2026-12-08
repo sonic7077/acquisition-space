@@ -1517,7 +1517,9 @@ def create_app(data_dir=None):
         if derivative and asset_type == 'video' and skill in ('gzh-writer', 'tietu-writer'):
             raise HTTPException(422, '此文体只支持关联图片')
 
-        requested_node_id = str(data.get('owner_node_id') or '').strip()
+        from .operations.transport import get_current_local_node_id
+
+        requested_node_id = str(data.get('owner_node_id') or '').strip() or (get_current_local_node_id() or '')
         node: ExecutorNode | None = None
         if requested_node_id:
             cand = db.get(ExecutorNode, requested_node_id)
@@ -1531,7 +1533,7 @@ def create_app(data_dir=None):
                     ExecutorNode.revoked_at.is_(None),
                     ExecutorNode.status != 'revoked',
                 )
-                .order_by(ExecutorNode.created_at.desc())
+                .order_by(ExecutorNode.is_default.desc(), ExecutorNode.last_heartbeat_at.desc(), ExecutorNode.created_at.desc())
             )
         if not node:
             raise HTTPException(409, '尚未配对本机执行端，无法登记本机路径素材，请先配对本机执行端')

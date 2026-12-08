@@ -1029,7 +1029,7 @@ def test_one_to_one_agent_auto_revoke_and_deleted_routes(tmp_path):
         renamed = admin.patch(f"/api/ops/nodes/{nid_a}", json={"name": "旧电脑-改名"})
         assert renamed.status_code == 200 and renamed.json()["name"] == "旧电脑-改名"
 
-        # Registering a new agent for the SAME user auto-revokes old node A (strict 1:1 rule)
+        # User ↔ ExecutorNode is 1:N: registering a second node for the SAME user keeps node A active without auto-revoking
         pair_b = admin.post("/api/ops/nodes/pair-code", json={"label": "新工作电脑"}).json()
         runner_b = VcatAgentRunner(
             server_url="http://testserver",
@@ -1042,19 +1042,30 @@ def test_one_to_one_agent_auto_revoke_and_deleted_routes(tmp_path):
         )
         reg_b = runner_b.register(pair_b["pair_code"], "新工作电脑")
         nid_b = reg_b["node_id"]
-        assert reg_b["revoked_old_nodes"] == 1
+        assert reg_b["revoked_old_nodes"] == 0
         assert runner_b.heartbeat_once()["ok"] is True
+        # Node A stays online and can continue heartbeating (multi-node coexistence)
+        assert runner_a.heartbeat_once()["ok"] is True
 
-        # Old node A is revoked -> heartbeat rejected 401
+        nodes_data = admin.get("/api/ops/nodes").json()
+        node_map = {n["id"]: n for n in nodes_data["nodes"]}
+        assert node_map[nid_a]["status"] == "online"
+        assert node_map[nid_b]["status"] == "online"
+        assert node_map[nid_a]["is_default"] is True
+        assert node_map[nid_b]["is_default"] is False
+
+        # Switching default node updates is_default cleanly
+        set_def = admin.post(f"/api/ops/nodes/{nid_b}/set-default")
+        assert set_def.status_code == 200 and set_def.json()["is_default"] is True
+        node_map2 = {n["id"]: n for n in admin.get("/api/ops/nodes").json()["nodes"]}
+        assert node_map2[nid_a]["is_default"] is False
+        assert node_map2[nid_b]["is_default"] is True
+
+        # Explicit revoke still breaks node A with 401
+        assert admin.post(f"/api/ops/nodes/{nid_a}/revoke").status_code == 200
         with pytest.raises(httpx.HTTPStatusError) as exc_a:
             runner_a.heartbeat_once()
         assert exc_a.value.response.status_code == 401
-
-        nodes_data = admin.get("/api/ops/nodes").json()
-        assert nodes_data["my_node"]["id"] == nid_b
-        node_map = {n["id"]: n for n in nodes_data["nodes"]}
-        assert node_map[nid_a]["status"] == "revoked"
-        assert node_map[nid_b]["status"] == "online"
     finally:
         mcp_srv.shutdown()
 
@@ -2553,3 +2564,177 @@ def test_legacy_agent_stale_self_upgrade_flag_and_graceful_fallback(tmp_path):
             assert nd_fixed["supports_self_upgrade"] is False
     finally:
         mcp_srv.shutdown()
+
+
+def test_delete_node_preserves_accounts_and_history_zero_node_readonly(tmp_path):
+    """Deleting a node with 9 active accounts succeeds (200), detaches node_id=None, and keeps all accounts & history visible."""
+    mcp_srv, mcp_url, mcp_state = start_mock_mcp_server()
+    try:
+        app, admin, _, ip, draft, _, _, sched = _setup_workspace(tmp_path)
+        base_acc = dict(mcp_state.accounts[0])
+        # Build 9 active accounts on mock MCP
+        mcp_state.accounts = [
+            {**base_acc, "uid": f"dy_bulk_{i}", "nickname": f"测试抖音号{i}"}
+            for i in range(1, 10)
+        ]
+        with start_paired_agent(app, admin, mcp_url, tmp_path / "ag_del_9") as (_, node_a):
+            sync = admin.post("/api/ops/accounts/sync", json={"node_id": node_a})
+            assert sync.status_code == 200
+            accs = sync.json()["accounts"]
+            assert len(accs) == 9
+            first_acc = accs[0]
+            assert admin.post(f"/api/ops/accounts/{first_acc['id']}/bind", json={"ip_id": ip["id"]}).status_code == 200
+            # Create publish history & synced post before removing the node
+            disp = admin.post(
+                f"/api/ops/schedules/{sched['id']}/dispatch",
+                json={"account_id": first_acc["id"], "mode": "draft"},
+            )
+            assert disp.status_code == 200 and disp.json()["state"] == "DRAFT_PUSHED"
+            assert admin.post(f"/api/ops/accounts/{first_acc['id']}/posts/sync").status_code == 200
+
+            # Revoke & delete node A -> MUST succeed (no 409 active-account block)
+            assert admin.post(f"/api/ops/nodes/{node_a}/revoke").status_code == 200
+            deleted = admin.delete(f"/api/ops/nodes/{node_a}")
+            assert deleted.status_code == 200, deleted.text
+            dbody = deleted.json()
+            assert dbody["ok"] is True
+            assert dbody["detached_accounts"] == 9
+            assert "保留 9 个业务账号" in dbody["message"]
+
+        # With 0 nodes, all 9 accounts, IP bindings, publish tasks & posts remain visible
+        accs_after = admin.get("/api/ops/accounts").json()
+        assert len(accs_after) == 9
+        reloaded_first = next(a for a in accs_after if a["id"] == first_acc["id"])
+        assert reloaded_first["node_id"] is None
+        assert reloaded_first["ip_id"] == ip["id"]
+        assert reloaded_first["availability_status"] == "node_offline"
+        assert len(admin.get("/api/ops/publish-tasks").json()) >= 1
+        assert len(admin.get("/api/ops/posts").json()) >= 1
+
+        # Local account management (unbind/rebind IP) still works with 0 nodes
+        assert admin.post(f"/api/ops/accounts/{first_acc['id']}/unbind").status_code == 200
+        assert admin.post(f"/api/ops/accounts/{first_acc['id']}/bind", json={"ip_id": ip["id"]}).status_code == 200
+
+        # Agent-dependent interactive operations fail clearly when 0 nodes exist
+        no_node_ticket = admin.post("/api/ops/my-agent/local-ticket", json={})
+        assert no_node_ticket.status_code == 409
+    finally:
+        mcp_srv.shutdown()
+
+
+def test_multi_node_coexistence_cross_node_merge_and_strict_local_routing(tmp_path):
+    """Same user pairs Node A & Node B (1:N); deleting A promotes B; syncing on B merges without duplicates; X-Local-Node-Id strictly enforced."""
+    mcp_srv, mcp_url, mcp_state = start_mock_mcp_server()
+    try:
+        app, admin, member, ip, draft, _, _, sched = _setup_workspace(tmp_path)
+        with start_paired_agent(app, admin, mcp_url, tmp_path / "ag_multi_a") as (_, node_a), \
+             start_paired_agent(app, admin, mcp_url, tmp_path / "ag_multi_b") as (_, node_b):
+            nodes_resp = admin.get("/api/ops/nodes").json()
+            node_map = {n["id"]: n for n in nodes_resp["nodes"]}
+            assert node_map[node_a]["status"] == "online"
+            assert node_map[node_b]["status"] == "online"
+            assert node_map[node_a]["is_default"] is True
+            assert node_map[node_b]["is_default"] is False
+
+            # Explicit local-ticket for node_b signs for node_b (not node_a)
+            tk_b = admin.post("/api/ops/my-agent/local-ticket", json={"node_id": node_b})
+            assert tk_b.status_code == 200 and tk_b.json()["node_id"] == node_b
+
+            # Sync on node_a and bind IP
+            sync_a = admin.post("/api/ops/accounts/sync", json={"node_id": node_a})
+            assert sync_a.status_code == 200
+            accs_a = {a["vendor_uid"]: a for a in sync_a.json()["accounts"]}
+            dy_id = accs_a["dy_001"]["id"]
+            assert admin.post(f"/api/ops/accounts/{dy_id}/bind", json={"ip_id": ip["id"]}).status_code == 200
+
+            # Revoke & delete node_a -> node_b is automatically promoted to is_default=True
+            assert admin.post(f"/api/ops/nodes/{node_a}/revoke").status_code == 200
+            assert admin.delete(f"/api/ops/nodes/{node_a}").status_code == 200
+            nodes_after = {n["id"]: n for n in admin.get("/api/ops/nodes").json()["nodes"]}
+            assert node_a not in nodes_after
+            assert nodes_after[node_b]["is_default"] is True
+
+            # Detached account is immediately ready via node_b and listed in /ops/schedule-accounts
+            sched_accs = admin.get("/api/ops/schedule-accounts", params={"platform": "抖音"})
+            assert sched_accs.status_code == 200
+            assert any(a["id"] == dy_id and a["node_id"] == node_b for a in sched_accs.json())
+
+            # Syncing on node_b merges into existing PlatformAccount rows (no duplicates, preserves id & ip_id)
+            sync_b = admin.post("/api/ops/accounts/sync", json={"node_id": node_b})
+            assert sync_b.status_code == 200
+            accs_b = {a["vendor_uid"]: a for a in sync_b.json()["accounts"]}
+            assert len(accs_b) == len(accs_a)
+            assert accs_b["dy_001"]["id"] == dy_id
+            assert accs_b["dy_001"]["ip_id"] == ip["id"]
+            assert accs_b["dy_001"]["node_id"] == node_b
+
+            # Strict local routing: sending X-Local-Node-Id of deleted/revoked node_a is rejected (never silently jumps)
+            bad_local = admin.post(
+                "/api/ops/my-agent/local-ticket",
+                json={},
+                headers={"X-Local-Node-Id": node_a},
+            )
+            assert bad_local.status_code == 409
+
+            # Member sending admin's node_b in X-Local-Node-Id is rejected 403
+            foreign_local = member.post(
+                "/api/ops/my-agent/local-ticket",
+                json={},
+                headers={"X-Local-Node-Id": node_b},
+            )
+            assert foreign_local.status_code == 403
+
+            # Dispatch draft on dy_id with X-Local-Node-Id=node_b succeeds cleanly via node_b
+            disp = admin.post(
+                f"/api/ops/schedules/{sched['id']}/dispatch",
+                json={"account_id": dy_id, "mode": "draft"},
+                headers={"X-Local-Node-Id": node_b},
+            )
+            assert disp.status_code == 200, disp.text
+            assert disp.json()["state"] == "DRAFT_PUSHED"
+            assert disp.json()["node_id"] == node_b
+    finally:
+        mcp_srv.shutdown()
+
+
+def test_legacy_sqlite_platform_accounts_notnull_node_id_migration(tmp_path):
+    """Legacy SQLite DB with platform_accounts.node_id NOT NULL migrates cleanly to nullable node_id without data loss."""
+    from sqlalchemy import create_engine
+    from backend.app.db import database
+
+    legacy_db = tmp_path / "legacy_notnull.db"
+    eng_raw = create_engine(f"sqlite:///{legacy_db}")
+    with eng_raw.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE executor_nodes (id TEXT PRIMARY KEY, name TEXT, node_scope TEXT, owner_user_id TEXT, transport_mode TEXT, status TEXT)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE platform_accounts (id TEXT PRIMARY KEY, node_id TEXT NOT NULL, vendor_uid TEXT NOT NULL, platform TEXT NOT NULL, nickname TEXT DEFAULT '', active BOOLEAN DEFAULT 1)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX ix_platform_accounts_node_id ON platform_accounts (node_id)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO executor_nodes (id, name, node_scope, owner_user_id, transport_mode, status) VALUES ('n1', '旧节点', 'client_local', 'u1', 'agent_relay', 'online')"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO platform_accounts (id, node_id, vendor_uid, platform, nickname, active) VALUES ('acc1', 'n1', 'v_uid_1', 'Douyin', '老账号', 1)"
+        )
+    eng_raw.dispose()
+
+    eng2, _ = database(legacy_db)
+    try:
+        with eng2.begin() as conn:
+            info = conn.exec_driver_sql("PRAGMA table_info(platform_accounts)").fetchall()
+            node_col = next(r for r in info if r[1] == "node_id")
+            assert int(node_col[3]) == 0  # nullable!
+            row = conn.exec_driver_sql(
+                "SELECT id, node_id, owner_user_id, nickname FROM platform_accounts WHERE id = 'acc1'"
+            ).fetchone()
+            assert row == ("acc1", "n1", "u1", "老账号")
+            # Setting node_id = NULL must succeed without IntegrityError
+            conn.exec_driver_sql("UPDATE platform_accounts SET node_id = NULL WHERE id = 'acc1'")
+            row2 = conn.exec_driver_sql("SELECT node_id FROM platform_accounts WHERE id = 'acc1'").fetchone()
+            assert row2 == (None,)
+    finally:
+        eng2.dispose()

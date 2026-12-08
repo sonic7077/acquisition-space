@@ -31,6 +31,8 @@ import {
   formatHeartbeatAge,
 } from "./components/ExecutorNodesPanel";
 import AgentDeployModal from "./components/AgentDeployModal";
+import { useLocalNodeStatus } from "./components/LocalNodeDeployBanner";
+import { probeLocalAgentHealth } from "./api";
 import Login from "./pages/Login";
 import { canUseFeature } from "./context";
 import Dashboard from "./pages/Dashboard";
@@ -193,6 +195,7 @@ export default function App() {
     }, 4000);
     return () => window.clearInterval(timer);
   }, [canManageAccounts, version]);
+  const localNodeState = useLocalNodeStatus(execInfo, me?.id, canManageAccounts ? 6000 : 0);
   useEffect(() => {
     const cb = () => {
       if (["#needs", "#schedules"].includes(location.hash)) history.replaceState(null, "", "#" + currentPage());
@@ -295,18 +298,36 @@ export default function App() {
           <div className="header-right">
             {canManageAccounts && (() => {
               const execNodes: Row[] = execInfo?.nodes || [];
-              const myNode: Row | null =
-                execInfo?.my_node ||
-                execNodes.find((n) => n.owner_user_id === me.id && n.status !== "revoked") ||
-                null;
+              const localMatched = localNodeState.localNode;
+              const localProbeId = localNodeState.localProbe?.node_id || null;
               const onlineCount = execNodes.filter((n) => n.status === "online").length;
               const runningCount = execNodes.reduce(
                 (sum, n) => sum + Number(n.queued_commands || 0) + Number(n.running_commands || 0),
                 0,
               );
-              const myOnline = myNode ? myNode.status === "online" : onlineCount > 0;
-              const myMcpError = Boolean(myNode && myNode.status === "mcp_error");
-              const dotTone = myOnline ? "online" : execNodes.length ? "offline" : "idle";
+              const isLocalReady = localNodeState.status === "local_ready";
+              const isLocalMcpErr = localNodeState.status === "local_mcp_error";
+              const isLocalUnpaired = localNodeState.status === "local_unpaired";
+              const isNoLocal = localNodeState.status === "no_local_node";
+              const pillName = localMatched
+                ? localMatched.name
+                : isNoLocal
+                  ? "本机未部署节点"
+                  : isLocalUnpaired
+                    ? "本机待配对"
+                    : "本机执行端";
+              const pillSub = isLocalReady
+                ? "本机在线"
+                : isLocalMcpErr
+                  ? "发布端异常"
+                  : isLocalUnpaired
+                    ? "点击配对"
+                    : isNoLocal
+                      ? localNodeState.otherOnlineNodesCount > 0
+                        ? `其他电脑 ${localNodeState.otherOnlineNodesCount} 台在线`
+                        : "立即部署"
+                      : "检测中";
+              const dotTone = isLocalReady ? "online" : isLocalMcpErr || isLocalUnpaired ? "offline" : "idle";
               return (
                 <div className="exec-status-wrap">
                   <button
@@ -317,10 +338,8 @@ export default function App() {
                     onClick={() => setExecOpen((v) => !v)}
                   >
                     <span className={`exec-dot ${dotTone}`} />
-                    <span>{myNode ? myNode.name : "本机执行端"}</span>
-                    <small>
-                      {myOnline ? "在线" : myMcpError ? "发布端异常" : execNodes.length ? "离线" : "未配对"}
-                    </small>
+                    <span>{pillName}</span>
+                    <small>{pillSub}</small>
                     {runningCount > 0 && <small className="exec-busy-tag">执行中 {runningCount}</small>}
                   </button>
                   {execOpen && (
@@ -329,7 +348,7 @@ export default function App() {
                         <div>
                           <strong>本机发布执行端状态</strong>
                           <small className="muted">
-                            1:1 本机伴生 · 在线 {onlineCount}/{execNodes.length}
+                            用户多节点 · {isLocalReady ? "当前本机已就绪" : isNoLocal ? "当前电脑未部署" : isLocalUnpaired ? "当前电脑待配对" : "本机发布端异常"} · 在线 {onlineCount}/{execNodes.length}
                           </small>
                         </div>
                         <button
@@ -340,6 +359,26 @@ export default function App() {
                           关闭
                         </button>
                       </div>
+                      {!isLocalReady && (
+                        <div
+                          style={{
+                            margin: "8px 12px 0",
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            border: "1px solid #f59e0b",
+                            background: "#fffbeb",
+                            color: "#92400e",
+                            fontSize: 12,
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          {isNoLocal
+                            ? "当前电脑未检测到本机执行端。自有视频上传、发布、定时发布与草稿箱需通过本机执行端完成，原有账号与历史数据可正常查看。"
+                            : isLocalUnpaired
+                              ? "当前电脑已启动执行端但尚未配对到您的账号，点击下方按钮即可一键配对。"
+                              : "当前本机执行端在线，但发布端服务异常，请前往「账号与授权」检查并修复。"}
+                        </div>
+                      )}
                       <div className="exec-popover-list">
                         {execNodes.length > 0 ? (
                           execNodes.map((n: Row) => (
@@ -353,7 +392,13 @@ export default function App() {
                                 <div>
                                   <div className="exec-node-name">
                                     <strong>{n.name}</strong>
-                                    {n.owner_user_id === me.id && <span className="badge good">我的电脑</span>}
+                                    {localProbeId && n.id === localProbeId && (
+                                      <span className="badge good">当前本机</span>
+                                    )}
+                                    {n.is_default && <span className="badge">默认定时</span>}
+                                    {n.owner_user_id === me.id && (!localProbeId || n.id !== localProbeId) && (
+                                      <span className="badge">我的设备</span>
+                                    )}
                                     {n.upgrade_available && <span className="badge warn">可升级</span>}
                                   </div>
                                   <small className="muted">
@@ -373,19 +418,19 @@ export default function App() {
                             </div>
                           ))
                         ) : (
-                          <p className="muted">尚未配对本机执行端</p>
+                          <p className="muted">尚未在任何电脑部署本机执行端</p>
                         )}
                       </div>
                       <div className="exec-popover-foot">
                         <button
                           type="button"
-                          className="text-button"
+                          className={!isLocalReady ? "primary" : "text-button"}
                           onClick={() => {
                             setExecOpen(false);
                             setDeployOpen(true);
                           }}
                         >
-                          部署 / 配对执行端
+                          {isNoLocal ? "立即部署本机执行端" : isLocalUnpaired ? "立即配对本机" : "部署 / 新增本机节点"}
                         </button>
                         <button
                           type="button"
@@ -539,6 +584,7 @@ export default function App() {
           ctx={ctx}
           onClose={() => setDeployOpen(false)}
           onDone={() => {
+            void probeLocalAgentHealth(true);
             api<Row>("/ops/nodes").then(setExecInfo).catch(() => {});
             refresh();
           }}

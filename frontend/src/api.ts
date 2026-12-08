@@ -1,4 +1,113 @@
 export type Row = Record<string, any>;
+
+export type LocalAgentHealthProbe = {
+  reachable: boolean;
+  paired: boolean;
+  node_id: string | null;
+  node_name: string | null;
+  mcp_ready: boolean;
+  mcp_error: string | null;
+  agent_version: string | null;
+  local_port: number;
+  probed_at: number;
+};
+
+let cachedLocalProbe: LocalAgentHealthProbe | null = null;
+let inflightLocalProbe: Promise<LocalAgentHealthProbe> | null = null;
+const localProbeListeners = new Set<(probe: LocalAgentHealthProbe) => void>();
+
+export function getCachedLocalAgentProbe(): LocalAgentHealthProbe | null {
+  return cachedLocalProbe;
+}
+
+export function getCachedLocalNodeId(): string | null {
+  if (cachedLocalProbe?.reachable && cachedLocalProbe.paired && cachedLocalProbe.node_id) {
+    return cachedLocalProbe.node_id;
+  }
+  return null;
+}
+
+export function subscribeLocalAgentProbe(
+  listener: (probe: LocalAgentHealthProbe) => void,
+): () => void {
+  localProbeListeners.add(listener);
+  return () => {
+    localProbeListeners.delete(listener);
+  };
+}
+
+function notifyLocalProbe(probe: LocalAgentHealthProbe) {
+  cachedLocalProbe = probe;
+  localProbeListeners.forEach((fn) => {
+    try {
+      fn(probe);
+    } catch {
+      // ignore subscriber errors
+    }
+  });
+}
+
+export async function probeLocalAgentHealth(
+  force = false,
+  port = 18899,
+): Promise<LocalAgentHealthProbe> {
+  const nowMs = Date.now();
+  if (!force && cachedLocalProbe && nowMs - cachedLocalProbe.probed_at < 5000) {
+    return cachedLocalProbe;
+  }
+  if (!force && inflightLocalProbe) {
+    return inflightLocalProbe;
+  }
+  const runProbe = (async (): Promise<LocalAgentHealthProbe> => {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 1300);
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/health`, {
+        signal: ctrl.signal,
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = (await resp.json().catch(() => ({}))) as Row;
+      const nodeId = typeof data.node_id === "string" && data.node_id.trim() ? data.node_id.trim() : null;
+      const paired = Boolean(data.paired ?? Boolean(nodeId));
+      const probe: LocalAgentHealthProbe = {
+        reachable: true,
+        paired,
+        node_id: paired ? nodeId : null,
+        node_name: typeof data.node_name === "string" && data.node_name.trim() ? data.node_name.trim() : null,
+        mcp_ready: Boolean(data.mcp_ready ?? data.mcp_online ?? true),
+        mcp_error: typeof data.mcp_error === "string" && data.mcp_error.trim() ? data.mcp_error.trim() : null,
+        agent_version:
+          typeof data.agent_version === "string" && data.agent_version.trim()
+            ? data.agent_version.trim()
+            : null,
+        local_port: Number(data.local_port || port),
+        probed_at: Date.now(),
+      };
+      notifyLocalProbe(probe);
+      return probe;
+    } catch {
+      const probe: LocalAgentHealthProbe = {
+        reachable: false,
+        paired: false,
+        node_id: null,
+        node_name: null,
+        mcp_ready: false,
+        mcp_error: null,
+        agent_version: null,
+        local_port: port,
+        probed_at: Date.now(),
+      };
+      notifyLocalProbe(probe);
+      return probe;
+    } finally {
+      window.clearTimeout(timer);
+      inflightLocalProbe = null;
+    }
+  })();
+  inflightLocalProbe = runProbe;
+  return runProbe;
+}
+
 export async function api<T = any>(
   path: string,
   options: RequestInit = {},
@@ -7,6 +116,10 @@ export async function api<T = any>(
     options.body instanceof FormData
       ? {}
       : { "Content-Type": "application/json" };
+  const localNodeId = getCachedLocalNodeId();
+  if (localNodeId) {
+    headers["X-Local-Node-Id"] = localNodeId;
+  }
   const response = await fetch("/api" + path, {
     ...options,
     headers: { ...headers, ...options.headers },
@@ -37,6 +150,10 @@ export function uploadAsset(
     const request = new XMLHttpRequest();
     request.open("POST", "/api/assets");
     request.responseType = "json";
+    const localNodeId = getCachedLocalNodeId();
+    if (localNodeId) {
+      request.setRequestHeader("X-Local-Node-Id", localNodeId);
+    }
     request.upload.onprogress = (event) => {
       if (event.lengthComputable && event.total > 0) {
         onProgress(Math.min(99, Math.floor((event.loaded * 100) / event.total)));
@@ -76,8 +193,14 @@ export type LocalAgentTicket = {
   expires_at: string;
 };
 
-export async function issueLocalAgentTicket(): Promise<LocalAgentTicket> {
-  return await post("/ops/my-agent/local-ticket", {});
+export async function issueLocalAgentTicket(
+  nodeId?: string | null,
+): Promise<LocalAgentTicket> {
+  const targetNodeId = nodeId ?? getCachedLocalNodeId();
+  return await post(
+    "/ops/my-agent/local-ticket",
+    targetNodeId ? { node_id: targetNodeId } : {},
+  );
 }
 
 export async function callLocalAgent<T = Row>(
@@ -85,7 +208,14 @@ export async function callLocalAgent<T = Row>(
   body: Record<string, any>,
   existingTicket?: LocalAgentTicket,
 ): Promise<T> {
-  const tk = existingTicket || (await issueLocalAgentTicket());
+  let targetNodeId = existingTicket?.node_id || getCachedLocalNodeId();
+  if (!existingTicket && !targetNodeId) {
+    const probed = await probeLocalAgentHealth(true);
+    if (probed.reachable && probed.paired && probed.node_id) {
+      targetNodeId = probed.node_id;
+    }
+  }
+  const tk = existingTicket || (await issueLocalAgentTicket(targetNodeId));
   const port = Number(tk.local_port || 18899);
   const url = `http://127.0.0.1:${port}${path}`;
   let resp: Response;
@@ -100,7 +230,7 @@ export async function callLocalAgent<T = Row>(
     });
   } catch {
     throw new Error(
-      `无法连接本机执行端（127.0.0.1:${port}）。请确认当前电脑已启动本机执行端；若浏览器拦截了本地请求，请允许访问本地网络或使用下方「粘贴本机绝对路径」方式。`,
+      `无法连接本机执行端（127.0.0.1:${port}）。请确认当前电脑已部署并启动本机执行端；若浏览器拦截了本地请求，请允许访问本地网络或使用下方「粘贴本机绝对路径」方式。`,
     );
   }
   const data = await resp.json().catch(() => ({}));

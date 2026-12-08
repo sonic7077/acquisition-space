@@ -1,4 +1,4 @@
-"""Unified /api/ops/* routes for 1:1 local companion agent publishing and operations."""
+"""Unified /api/ops/* routes for user multi-node local companion agent publishing and operations."""
 from __future__ import annotations
 
 import os
@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
 from .service import VcatOperationsService
-from .transport import RelayEventBus
+from .transport import CURRENT_LOCAL_NODE_ID, RelayEventBus
 
 
 def _resolve_public_base_url(request: Request, explicit: str | None = None) -> str:
@@ -33,6 +33,10 @@ def _resolve_public_base_url(request: Request, explicit: str | None = None) -> s
 
 class PairCodeInput(BaseModel):
     label: str = Field(default="", max_length=60)
+
+
+class LocalTicketInput(BaseModel):
+    node_id: str | None = Field(default=None, max_length=120)
 
 
 class AgentDeployPlanInput(BaseModel):
@@ -184,6 +188,15 @@ def register_operations(app, authenticated_user):
     service = VcatOperationsService(app)
     app.state.ops_service = service
 
+    @app.middleware("http")
+    async def bind_local_node_header(request: Request, call_next):
+        local_nid = (request.headers.get("x-local-node-id") or "").strip() or None
+        token = CURRENT_LOCAL_NODE_ID.set(local_nid)
+        try:
+            return await call_next(request)
+        finally:
+            CURRENT_LOCAL_NODE_ID.reset(token)
+
     def actor_dep(request: Request):
         with app.state.Session() as db:
             return authenticated_user(request, db)
@@ -193,8 +206,8 @@ def register_operations(app, authenticated_user):
         return service.list_nodes(actor)
 
     @app.post("/api/ops/my-agent/local-ticket")
-    def issue_local_ticket(actor=Depends(actor_dep)):
-        return service.issue_local_ticket(actor)
+    def issue_local_ticket(data: LocalTicketInput | None = None, actor=Depends(actor_dep)):
+        return service.issue_local_ticket(actor, node_id=data.node_id if data else None)
 
     @app.post("/api/ops/nodes/pair-code")
     def create_pair_code(data: PairCodeInput | None = None, actor=Depends(actor_dep)):
@@ -229,6 +242,10 @@ def register_operations(app, authenticated_user):
             remove_record=body.remove_record,
             revoke_server_node=body.revoke_server_node,
         )
+
+    @app.post("/api/ops/nodes/{node_id}/set-default")
+    def set_default_node(node_id: str, actor=Depends(actor_dep)):
+        return service.set_default_node(actor, node_id)
 
     @app.post("/api/ops/nodes/{node_id}/revoke")
     def revoke_node(node_id: str, actor=Depends(actor_dep)):
