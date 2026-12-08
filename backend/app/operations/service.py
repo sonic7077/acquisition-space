@@ -1353,6 +1353,7 @@ class VcatOperationsService:
             resolved_os = os_key if (os_key in SUPPORTED_AGENT_OS) else _infer_os_key_from_node(node)
             node_name = node.name
 
+        remote_upgrade_fallback_reason: str | None = None
         if agent_online and supports_self_upgrade:
             _, expected_sha = read_current_agent_script()
             _, res = self._execute_mcp(
@@ -1371,20 +1372,40 @@ class VcatOperationsService:
                 sync_wait_sec=45.0,
                 timeout_sec=45,
             )
-            if not res.ok:
-                raise HTTPException(502, res.error_message or "远程触发 Agent 自动升级失败")
-            payload = res.payload if isinstance(res.payload, dict) else {}
-            return {
-                "ok": True,
-                "mode": "remote_self_upgrade",
-                "node_id": node_id,
-                "node_name": node_name,
-                "previous_version": current_ver,
-                "target_version": CURRENT_AGENT_VERSION,
-                "restarting": bool(payload.get("restarting", restart)),
-                "sha256": payload.get("sha256") or expected_sha,
-                "message": f"节点「{node_name}」已完成远程自升级（目标版本 v{CURRENT_AGENT_VERSION}），守护进程将在数秒内自动重启并恢复在线",
-            }
+            if res.ok:
+                payload = res.payload if isinstance(res.payload, dict) else {}
+                return {
+                    "ok": True,
+                    "mode": "remote_self_upgrade",
+                    "node_id": node_id,
+                    "node_name": node_name,
+                    "previous_version": current_ver,
+                    "target_version": CURRENT_AGENT_VERSION,
+                    "restarting": bool(payload.get("restarting", restart)),
+                    "sha256": payload.get("sha256") or expected_sha,
+                    "message": f"节点「{node_name}」已完成远程自升级（目标版本 v{CURRENT_AGENT_VERSION}），守护进程将在数秒内自动重启并恢复在线",
+                }
+            err_text = str(res.error_message or "")
+            is_unsupported = any(
+                kw in err_text
+                for kw in ("拒绝执行未授权工具", "未授权工具", "internal_self_upgrade", "unknown tool", "not allowed")
+            )
+            if is_unsupported:
+                with self.Session() as db:
+                    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                    n_row = db.get(ExecutorNode, node_id)
+                    if n_row and n_row.status != "revoked":
+                        c = dict(n_row.capabilities_json or {})
+                        c["supports_self_upgrade"] = False
+                        n_row.capabilities_json = c
+                        n_row.updated_at = now()
+                    db.commit()
+                remote_upgrade_fallback_reason = (
+                    "检测到该电脑当前运行的本机执行端为历史旧版（不支持远程自升级指令），已自动切换为原地升级命令；"
+                    "请在本机终端执行一次下方命令完成升级（保留原配对凭据与令牌），升级完成后即可支持后续远程一键静默升级。"
+                )
+            else:
+                raise HTTPException(502, err_text or "远程触发 Agent 自动升级失败")
 
         if not clean_server:
             raise HTTPException(422, "缺少服务端访问地址，无法生成原地升级脚本")
@@ -1397,7 +1418,7 @@ class VcatOperationsService:
             download_url=resolved_download_url,
             server_url=clean_server,
         )
-        reason = (
+        reason = remote_upgrade_fallback_reason or (
             "该节点为历史旧版 Agent，尚未内置远程自升级接口，请在对应电脑执行一次原地升级命令（无需重新配对，保留原节点凭据与令牌，升级完成后即可支持后续远程一键升级）"
             if agent_online
             else "该节点当前离线，请在对应电脑执行一次原地升级命令以更新并拉起守护进程（无需重新配对，保留原节点凭据与令牌）"

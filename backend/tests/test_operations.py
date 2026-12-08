@@ -2499,3 +2499,57 @@ def test_gui_installer_download_manifest_and_posix_one_line_token(tmp_path, monk
     plan = admin.post("/api/ops/agent/deploy-plan", json={"os_key": "macos_arm64", "label": "Mac修复验证"}).json()
     assert "vcat_agent.env" in plan["one_line_command"]
     assert "VCAT_MCP_TOKEN" in plan["one_line_command"]
+
+
+def test_legacy_agent_stale_self_upgrade_flag_and_graceful_fallback(tmp_path):
+    """Verify legacy heartbeat clears stale supports_self_upgrade AND unauthorized tool error falls back to in_place_script."""
+    from executor import vcat_agent as agent_mod
+
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    try:
+        app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
+        with start_paired_agent(app, admin, mcp_url, tmp_path / "ag_legacy_fb") as (runner, node_id):
+            # 1. Simulate legacy heartbeat omitting supports_self_upgrade / agent_version -> stale True is cleared
+            hb_resp = TestClient(app).post(
+                "/internal/agents/heartbeat",
+                headers={"Authorization": f"Bearer {runner.node_secret}"},
+                json={"mcp_ready": True, "capabilities": {"channel": "long_poll", "os_platform": "darwin"}},
+            )
+            assert hb_resp.status_code == 200
+            nd_after = next(n for n in admin.get("/api/ops/nodes").json()["nodes"] if n["id"] == node_id)
+            assert nd_after["supports_self_upgrade"] is False
+            assert nd_after["supports_self_uninstall"] is False
+            assert nd_after["agent_version"] is None
+
+            # 2. Even if stale supports_self_upgrade=True remained in DB and agent rejects internal_self_upgrade,
+            #    upgrade endpoint degrades cleanly to mode="in_place_script" (HTTP 200) instead of throwing 502.
+            with app.state.Session() as db:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                row = db.get(ExecutorNode, node_id)
+                row.capabilities_json = {**(row.capabilities_json or {}), "supports_self_upgrade": True, "os_platform": "darwin"}
+                db.commit()
+
+            orig_tools = set(agent_mod.ALLOWED_AGENT_TOOLS)
+            agent_mod.ALLOWED_AGENT_TOOLS.discard("internal_self_upgrade")
+            try:
+                resp = admin.post(
+                    f"/api/ops/nodes/{node_id}/upgrade",
+                    json={"server_url": "https://ops.example.com", "restart": False},
+                )
+            finally:
+                agent_mod.ALLOWED_AGENT_TOOLS.clear()
+                agent_mod.ALLOWED_AGENT_TOOLS.update(orig_tools)
+
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert body["ok"] is True
+            assert body["mode"] == "in_place_script"
+            assert body["os_key"] == "macos_arm64"
+            assert "拒绝执行未授权工具" not in body["message"]
+            assert "launchctl kickstart" in body["one_line_command"]
+
+            # DB capability was automatically corrected to False
+            nd_fixed = next(n for n in admin.get("/api/ops/nodes").json()["nodes"] if n["id"] == node_id)
+            assert nd_fixed["supports_self_upgrade"] is False
+    finally:
+        mcp_srv.shutdown()

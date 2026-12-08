@@ -220,9 +220,16 @@ def register_agent_routes(app):
                     row.name = clean_name
             row.vcat_version = data.vcat_version
             row.last_heartbeat_at = now()
+            incoming_caps = data.capabilities if isinstance(data.capabilities, dict) else {}
             merged_caps = dict(row.capabilities_json or {})
-            if data.capabilities:
-                merged_caps.update(data.capabilities)
+            if incoming_caps:
+                merged_caps.update(incoming_caps)
+                # Keep remote self-management capability flags authoritative per heartbeat
+                # so legacy agents without these fields never inherit stale True flags.
+                merged_caps["supports_self_upgrade"] = bool(incoming_caps.get("supports_self_upgrade", False))
+                merged_caps["supports_self_uninstall"] = bool(incoming_caps.get("supports_self_uninstall", False))
+                if "agent_version" not in incoming_caps:
+                    merged_caps.pop("agent_version", None)
             merged_caps["mcp_ready"] = bool(data.mcp_ready)
             if data.mcp_ready:
                 merged_caps["mcp_error"] = None
