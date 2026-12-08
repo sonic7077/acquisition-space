@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -25,12 +26,13 @@ import platform
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -659,38 +661,91 @@ class VcatAgentRunner:
                 pass
             raise
 
+    @staticmethod
+    def _validate_external_url(url: str) -> None:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("外链素材地址仅支持标准 http/https 协议")
+        if parsed.username or parsed.password:
+            raise ValueError("外链素材地址不允许包含内嵌凭据")
+        host = parsed.hostname.strip().lower()
+        if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+            raise ValueError(f"拒绝下载本机或局域网外链素材: {host}")
+        try:
+            addr_infos = socket.getaddrinfo(
+                host,
+                parsed.port or (443 if parsed.scheme == "https" else 80),
+                type=socket.SOCK_STREAM,
+            )
+        except socket.gaierror as exc:
+            raise ValueError(f"无法解析外链素材域名: {host}") from exc
+        if not addr_infos:
+            raise ValueError(f"无法解析外链素材地址: {host}")
+        for info in addr_infos:
+            ip_obj = ipaddress.ip_address(info[4][0])
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or ip_obj.is_unspecified
+            ):
+                raise ValueError(f"拒绝访问非公网地址的外链素材: {host}")
+
     def _stream_download_url(self, action_id: str, url: str) -> str:
+        self._validate_external_url(url)
         parsed = urlparse(url)
         ext = Path(parsed.path).suffix.lower() or ".bin"
         key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
         target = (self.cache_dir / f"url_{key}{ext}").resolve()
         if target.is_file() and target.stat().st_size > 0:
             return str(target)
+        max_mb = max(10, int(os.environ.get("VCAT_MAX_EXTERNAL_MEDIA_MB", "512")))
+        max_bytes = max_mb * 1024 * 1024
         part_path = target.with_suffix(target.suffix + f".{os.getpid()}.part")
         downloaded = 0
         last_report = time.monotonic()
         try:
-            with httpx.Client(timeout=httpx.Timeout(30.0, read=120.0), follow_redirects=True) as c:
-                with c.stream("GET", url) as resp:
-                    resp.raise_for_status()
-                    cl = resp.headers.get("content-length")
-                    total = int(cl) if (cl and cl.isdigit()) else 0
-                    with open(part_path, "wb") as fh:
-                        for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
-                            if not chunk:
-                                continue
-                            fh.write(chunk)
-                            downloaded += len(chunk)
-                            if time.monotonic() - last_report >= 20.0:
-                                self._report_progress(
-                                    action_id,
-                                    "downloading",
-                                    message=f"正在下载外链素材（{downloaded / (1024 * 1024):.1f} MB）",
-                                    downloaded_bytes=downloaded,
-                                    total_bytes=total,
-                                    extend_lease_sec=300,
-                                )
-                                last_report = time.monotonic()
+            current_url = url
+            with httpx.Client(timeout=httpx.Timeout(30.0, read=120.0), follow_redirects=False) as c:
+                for _ in range(6):
+                    self._validate_external_url(current_url)
+                    with c.stream("GET", current_url) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                            current_url = urljoin(current_url, resp.headers["location"])
+                            continue
+                        resp.raise_for_status()
+                        cl = resp.headers.get("content-length")
+                        total = int(cl) if (cl and cl.isdigit()) else 0
+                        if total > max_bytes:
+                            raise ValueError(f"外链素材体积超过上限（{max_mb} MB），已中止下载")
+                        with open(part_path, "wb") as fh:
+                            for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                                if not chunk:
+                                    continue
+                                downloaded += len(chunk)
+                                if downloaded > max_bytes:
+                                    raise ValueError(f"外链素材体积超过上限（{max_mb} MB），已中止下载")
+                                fh.write(chunk)
+                                if callable(self._on_tick):
+                                    try:
+                                        self._on_tick()
+                                    except Exception:
+                                        pass
+                                if time.monotonic() - last_report >= 20.0:
+                                    self._report_progress(
+                                        action_id,
+                                        "downloading",
+                                        message=f"正在下载外链素材（{downloaded / (1024 * 1024):.1f} MB）",
+                                        downloaded_bytes=downloaded,
+                                        total_bytes=total,
+                                        extend_lease_sec=300,
+                                    )
+                                    last_report = time.monotonic()
+                        break
+                else:
+                    raise ValueError("外链素材重定向次数过多，已中止下载")
             part_path.replace(target)
             return str(target)
         except Exception:
@@ -784,6 +839,11 @@ class VcatAgentRunner:
         if should_restart:
             def _delayed_restart() -> None:
                 time.sleep(1.2)
+                if os.name != "nt":
+                    try:
+                        os.execv(sys.executable, [sys.executable, str(target_file), *sys.argv[1:]])
+                    except OSError:
+                        pass
                 os._exit(0)
 
             threading.Thread(target=_delayed_restart, daemon=True, name="agent-self-restart").start()

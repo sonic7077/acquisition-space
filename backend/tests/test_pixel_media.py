@@ -401,9 +401,11 @@ def test_regeneration_keeps_previous_render_and_validates_plan(env, monkeypatch)
     endpoint = '/api/assets/pixel'
     data = {'draft_id': draft['id'], 'version': draft['version'], 'voice': 'male'}
     assert client.post(endpoint, data={**data, 'scheme': 'lanshu', 'variant': 'unknown'}).status_code == 422
+    assert client.post(endpoint, data={**data, 'scheme': 'lanshu', 'variant': 'presenter'}).status_code == 422
     catalog = client.get(endpoint + '/config').json()['schemes']
     lanshu = next(item for item in catalog if item['id'] == 'lanshu')
-    assert sum(variant.get('available', True) for variant in lanshu['variants']) == 12
+    assert all(variant['id'] != 'presenter' for variant in lanshu['variants'])
+    assert len(lanshu['variants']) == 12
 
     payloads = []
 

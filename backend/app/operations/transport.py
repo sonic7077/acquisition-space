@@ -1,6 +1,8 @@
 """Unified MCP command contract and single-mode local companion agent transport router."""
 from __future__ import annotations
 
+import asyncio
+import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -195,13 +197,24 @@ class McpExecutionTransport(Protocol):
 class RelayEventBus:
     """In-memory per-node and per-command wakeup bus for HTTP long-polling."""
 
+    _RESULT_TTL_SEC = 120.0
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cmd_conds: dict[str, threading.Condition] = {}
         self._cmd_versions: dict[str, int] = {}
+        self._async_cmd_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
         self._active_pollers: dict[str, int] = {}
         self._res_conds: dict[str, threading.Condition] = {}
-        self._ready_results: set[str] = set()
+        self._ready_results: dict[str, float] = {}
+
+    def _prune_ready_results_locked(self, now_mono: float) -> None:
+        if not self._ready_results:
+            return
+        expired = [aid for aid, exp in self._ready_results.items() if exp <= now_mono]
+        for aid in expired:
+            self._ready_results.pop(aid, None)
+            self._res_conds.pop(aid, None)
 
     def _cmd_cond(self, node_id: str) -> threading.Condition:
         with self._lock:
@@ -221,6 +234,24 @@ class RelayEventBus:
             cond = self._cmd_conds.get(node_id)
             if cond is not None:
                 cond.notify_all()
+            waiters = list(self._async_cmd_waiters.get(node_id) or ())
+        for loop, event in waiters:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
+
+    def subscribe_command(self, node_id: str, loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> None:
+        with self._lock:
+            self._async_cmd_waiters.setdefault(node_id, set()).add((loop, event))
+
+    def unsubscribe_command(self, node_id: str, loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> None:
+        with self._lock:
+            waiters = self._async_cmd_waiters.get(node_id)
+            if waiters is not None:
+                waiters.discard((loop, event))
+                if not waiters:
+                    self._async_cmd_waiters.pop(node_id, None)
 
     def wait_for_command(self, node_id: str, since_version: int, timeout_sec: float) -> bool:
         if timeout_sec <= 0:
@@ -243,6 +274,9 @@ class RelayEventBus:
                 cur = self._active_pollers.get(node_id, 0) - 1
                 if cur <= 0:
                     self._active_pollers.pop(node_id, None)
+                    if not self._async_cmd_waiters.get(node_id):
+                        self._cmd_conds.pop(node_id, None)
+                        self._cmd_versions.pop(node_id, None)
                 else:
                     self._active_pollers[node_id] = cur
 
@@ -251,16 +285,20 @@ class RelayEventBus:
             return self._active_pollers.get(node_id, 0) > 0
 
     def notify_result(self, action_id: str) -> None:
+        now_mono = time.monotonic()
         with self._lock:
-            self._ready_results.add(action_id)
+            self._prune_ready_results_locked(now_mono)
+            self._ready_results[action_id] = now_mono + self._RESULT_TTL_SEC
             cond = self._res_conds.get(action_id)
             if cond is not None:
                 cond.notify_all()
 
     def wait_for_result(self, action_id: str, timeout_sec: float) -> bool:
+        now_mono = time.monotonic()
         with self._lock:
+            self._prune_ready_results_locked(now_mono)
             if action_id in self._ready_results:
-                self._ready_results.discard(action_id)
+                self._ready_results.pop(action_id, None)
                 self._res_conds.pop(action_id, None)
                 return True
             if timeout_sec <= 0:
@@ -270,15 +308,16 @@ class RelayEventBus:
                 cond = threading.Condition(self._lock)
                 self._res_conds[action_id] = cond
             cond.wait(timeout=timeout_sec)
+            self._prune_ready_results_locked(time.monotonic())
             ready = action_id in self._ready_results
             if ready:
-                self._ready_results.discard(action_id)
+                self._ready_results.pop(action_id, None)
                 self._res_conds.pop(action_id, None)
             return ready
 
     def clear_result_waiter(self, action_id: str) -> None:
         with self._lock:
-            self._ready_results.discard(action_id)
+            self._ready_results.pop(action_id, None)
             self._res_conds.pop(action_id, None)
 
 

@@ -32,6 +32,10 @@ export default function OpsPosts(c: Ctx) {
   const statPage = usePagination(stats);
   const postPage = usePagination(posts);
   const dailyPage = usePagination(dailyRows, dailyPost?.id);
+  const selectedAccount = stats.find((a) => a.id === selectedAcc);
+  const canSyncSelected = Boolean(selectedAccount && selectedAccount.can_operate_node !== false);
+  const syncBlockedTitle =
+    selectedAccount && !canSyncSelected ? "仅账号所属本机执行端可触发实时同步" : undefined;
   return (
     <>
       <Notice>
@@ -52,11 +56,13 @@ export default function OpsPosts(c: Ctx) {
               {stats.map((a) => (
                 <option key={a.id} value={a.id}>
                   {a.platform_name} · {a.nickname}
+                  {a.can_operate_node === false ? "（只读）" : ""}
                 </option>
               ))}
             </select>
             <button
-              disabled={!selectedAcc}
+              disabled={!canSyncSelected}
+              title={syncBlockedTitle}
               onClick={() =>
                 c.run(async () => {
                   await post(`/ops/accounts/${selectedAcc}/stats/refresh`, {});
@@ -69,7 +75,8 @@ export default function OpsPosts(c: Ctx) {
             </button>
             <button
               className="primary"
-              disabled={!selectedAcc}
+              disabled={!canSyncSelected}
+              title={syncBlockedTitle}
               onClick={() =>
                 c.run(async () => {
                   await post(`/ops/accounts/${selectedAcc}/posts/sync`, {});
@@ -164,10 +171,14 @@ export default function OpsPosts(c: Ctx) {
                           <BarChart2 size={14} />
                           分日明细
                         </button>
-                        <button className="text-button" onClick={() => setVisibleTarget(p)}>
-                          <EyeOff size={14} />
-                          改仅自己可见
-                        </button>
+                        {p.can_operate_node !== false ? (
+                          <button className="text-button" onClick={() => setVisibleTarget(p)}>
+                            <EyeOff size={14} />
+                            改仅自己可见
+                          </button>
+                        ) : (
+                          <small className="muted" style={{ marginLeft: 8 }}>只读</small>
+                        )}
                         <button
                           className="text-button"
                           disabled

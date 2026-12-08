@@ -71,7 +71,8 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   const isAdmin = ctx.me?.role === "admin";
   const latestVersion = data?.latest_agent_version || "3.0.0";
 
-  const canManage = (n: Row) => isAdmin || n.owner_user_id === ctx.me?.id;
+  const canManage = (n: Row) =>
+    typeof n.can_manage === "boolean" ? n.can_manage : isAdmin || n.owner_user_id === ctx.me?.id;
 
   const submitRename = (nodeId: string) =>
     ctx.run(async () => {
@@ -182,7 +183,14 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                       ) : (
                         <div className="exec-node-name">
                           <strong>{n.name}</strong>
-                          {n.owner_user_id === ctx.me?.id && <span className="badge good">我的电脑</span>}
+                          {n.owner_user_id === ctx.me?.id ? (
+                            <span className="badge good">我的电脑</span>
+                          ) : (
+                            <span className="badge">
+                              {n.owner_name ? `${n.owner_name} · ` : ""}
+                              {canManage(n) ? "可管理" : "队员本机（只读）"}
+                            </span>
+                          )}
                         </div>
                       )}
                     </td>
@@ -285,6 +293,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                             移除
                           </button>
                         )}
+                        {!canManage(n) && <small className="muted">只读</small>}
                       </div>
                     </td>
                   </tr>

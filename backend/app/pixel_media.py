@@ -49,7 +49,13 @@ class RenderError(Exception):
 
 
 def skill_dir():
-    return Path(os.environ.get('ACQUISITION_PIXEL_SKILL') or Path.home() / '.codex/skills/pixel-explainer-video')
+    configured = os.environ.get('ACQUISITION_PIXEL_SKILL', '').strip()
+    return Path(configured).expanduser() if configured else Path.home() / '.codex/skills/pixel-explainer-video'
+
+
+def voice_dir():
+    configured = os.environ.get('ACQUISITION_PIXEL_TTS_DIR', '').strip()
+    return Path(configured).expanduser().resolve() if configured else VOICE_DIR
 
 
 def render_python():
@@ -57,11 +63,12 @@ def render_python():
 
 
 def render_ready():
+    tts_dir = voice_dir()
     return all((
         (skill_dir() / 'scripts/pixkit.py').is_file(),
         Path(render_python()).is_file(),
-        (VOICE_DIR / 'bin/python').is_file(),
-        (VOICE_DIR / '.ready').is_file(),
+        (tts_dir / 'bin/python').is_file(),
+        (tts_dir / '.ready').is_file(),
         shutil.which('ffmpeg'),
         shutil.which('ffprobe'),
     ))
@@ -266,8 +273,6 @@ def register(app, get_db, current, audit):
         if not body or len(body) > 1500:
             raise HTTPException(422, '请输入 1 至 1500 字的短视频正文')
         variant = variant or next(iter(STYLES[scheme]))
-        if scheme == 'lanshu' and variant == 'presenter':
-            raise HTTPException(409, '数字人口播需要已配置的生成服务和有授权的肖像')
         if variant not in STYLES[scheme]:
             raise HTTPException(422, '请选择当前方案支持的风格')
         prompt = prompt.strip()
@@ -394,9 +399,11 @@ def register(app, get_db, current, audit):
 
 def run_command(command, work, timeout, error, progress=None):
     # Kill the process group, including FFmpeg children of the renderer.
-    env = {key: os.environ[key] for key in ('PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CACHE_HOME',
-                                           'HF_HOME', 'HF_HUB_OFFLINE', 'PIXKIT_FONT', 'PIXKIT_FFMPEG')
-           if key in os.environ}
+    env = {key: os.environ[key] for key in (
+        'PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME',
+        'HF_HOME', 'HF_HUB_OFFLINE', 'PIXKIT_FONT', 'PIXKIT_FFMPEG',
+        'ACQUISITION_LANSHU_RUNTIME', 'ACQUISITION_PIXEL_TTS_DIR', 'ACQUISITION_PIXEL_SKILL',
+    ) if key in os.environ}
     log_path = work / 'output.log'
     deadline = monotonic() + timeout
     with log_path.open('ab') as log, log_path.open('rb') as reader:

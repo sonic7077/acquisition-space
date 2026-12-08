@@ -16,8 +16,12 @@ PUBLISH_BASE = Path(os.environ.get("PUBLISH_BASE_DIR", "/opt/acquisition-space-p
 RELEASES_DIR = PUBLISH_BASE / "releases"
 CURRENT_LINK = PUBLISH_BASE / "current"
 SERVICE_NAME = os.environ.get("PUBLISH_SYSTEMD_SERVICE", "acquisition-space-publish.service")
-HEALTH_URL = os.environ.get("PUBLISH_HEALTH_URL", "http://127.0.0.1:8011/healthz")
-WORKSPACE = Path(os.environ.get("WORKSPACE", ""))
+PUBLISH_HOST = os.environ.get("PUBLISH_SERVICE_HOST", "127.0.0.1").strip() or "127.0.0.1"
+PUBLISH_PORT = os.environ.get("PUBLISH_SERVICE_PORT", "8011").strip() or "8011"
+_PROBE_HOST = "127.0.0.1" if PUBLISH_HOST in ("0.0.0.0", "::") else PUBLISH_HOST
+HEALTH_URL = os.environ.get("PUBLISH_HEALTH_URL", f"http://{_PROBE_HOST}:{PUBLISH_PORT}/healthz")
+WORKSPACE = Path(os.environ.get("WORKSPACE", "")) if os.environ.get("WORKSPACE") else None
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def run(cmd: list[str], *, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
@@ -25,25 +29,46 @@ def run(cmd: list[str], *, cwd: Path | None = None, check: bool = True) -> subpr
     return subprocess.run(cmd, cwd=str(cwd) if cwd else None, check=check)
 
 
+def _sync_release_ownership(release_dir: Path) -> None:
+    try:
+        base_stat = PUBLISH_BASE.stat()
+    except OSError:
+        return
+    uid, gid = base_stat.st_uid, base_stat.st_gid
+    if uid == 0 and gid == 0:
+        return
+    for root, dirs, files in os.walk(release_dir):
+        os.chown(root, uid, gid)
+        for name in dirs:
+            os.chown(os.path.join(root, name), uid, gid)
+        for name in files:
+            p = os.path.join(root, name)
+            if not os.path.islink(p):
+                os.chown(p, uid, gid)
+
+
 def main() -> int:
     if len(sys.argv) < 2 or not re.fullmatch(r"[0-9a-f]{40}", sys.argv[1]):
-        print("Usage: request-publish-deploy.py <40-char-commit-sha>", file=sys.stderr)
+        print("Usage: request-publish-deploy.py <40-char-commit-sha> [--source-dir <path>]", file=sys.stderr)
         return 2
     commit = sys.argv[1]
-    source_dir = (WORKSPACE / "source") if WORKSPACE else Path.cwd()
+    explicit_source: Path | None = None
+    if len(sys.argv) >= 4 and sys.argv[2] == "--source-dir":
+        explicit_source = Path(sys.argv[3]).resolve()
+    source_dir = explicit_source or ((WORKSPACE / "source") if WORKSPACE else Path.cwd()).resolve()
     if not (source_dir / "backend" / "app" / "publish_service" / "main.py").is_file():
         print(f"Missing publish_service source under {source_dir}", file=sys.stderr)
         return 3
 
     # If invoked as unprivileged Jenkins user, escalate cleanly via configured sudo rule.
-    if os.geteuid() != 0 and os.environ.get("PUBLISH_DEPLOY_AS_ROOT") != "1":
-        env_cmd = [
+    if os.geteuid() != 0:
+        system_python = os.environ.get("SYSTEM_PYTHON_BIN", "/usr/bin/python3").strip() or "/usr/bin/python3"
+        sudo_cmd = [
             "sudo", "-n",
-            f"WORKSPACE={source_dir.parent}",
-            "PUBLISH_DEPLOY_AS_ROOT=1",
-            sys.executable, str(Path(__file__).resolve()), commit,
+            system_python, str(Path(__file__).resolve()), commit,
+            "--source-dir", str(source_dir),
         ]
-        res = subprocess.run(env_cmd)
+        res = subprocess.run(sudo_cmd)
         return res.returncode
 
     RELEASES_DIR.mkdir(parents=True, exist_ok=True)
@@ -57,12 +82,15 @@ def main() -> int:
     run(["tar", "-xf", str(archive_tar), "-C", str(release_dir)])
     archive_tar.unlink(missing_ok=True)
 
-    python_bin = os.environ.get(
-        "ACQUISITION_PYTHON_BIN",
-        "/opt/acquisition-space/tools/cpython-3.12.13-linux-x86_64-gnu/bin/python3.12",
+    python_bin = (
+        os.environ.get("ACQUISITION_PYTHON_BIN", "").strip()
+        or shutil.which("python3.12")
+        or shutil.which("python3")
+        or sys.executable
     )
-    uv_bin = shutil.which("uv") or "/usr/local/bin/uv"
+    uv_bin = os.environ.get("ACQUISITION_UV_BIN", "").strip() or shutil.which("uv") or "/usr/local/bin/uv"
     run([uv_bin, "sync", "--project", "backend", "--python", python_bin, "--locked"], cwd=release_dir)
+    _sync_release_ownership(release_dir)
 
     # Atomic symlink switch without touching main Web service directory
     tmp_link = PUBLISH_BASE / ".current.next"
@@ -81,7 +109,7 @@ def main() -> int:
 
     for _ in range(30):
         try:
-            with urllib.request.urlopen(HEALTH_URL, timeout=2) as resp:
+            with _NO_PROXY_OPENER.open(HEALTH_URL, timeout=2) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if resp.status == 200 and data.get("status") == "ok":
                     print(f"PUBLISH_SERVICE_DEPLOY_OK {commit} health={data}", flush=True)
@@ -96,3 +124,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

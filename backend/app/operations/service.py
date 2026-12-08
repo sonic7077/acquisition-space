@@ -946,17 +946,21 @@ class VcatOperationsService:
                 elif cmd.status == "leased":
                     running_map[cmd.node_id] = running_map.get(cmd.node_id, 0) + 1
 
+            users = {u.id: u for u in db.scalars(select(User))}
             visible_nodes = []
             my_node = None
             for n in rows:
                 if self._can_access_node(db, actor, n):
                     active_poll = bool(relay_bus and relay_bus.is_long_polling(n.id))
+                    owner = users.get(n.owner_user_id) if n.owner_user_id else None
                     nd = _node_dict(
                         n,
                         active_poll=active_poll,
                         queued_commands=queued_map.get(n.id, 0),
                         running_commands=running_map.get(n.id, 0),
                     )
+                    nd["owner_name"] = (owner.name or owner.username) if owner else None
+                    nd["can_manage"] = self._can_manage_node(actor, n)
                     visible_nodes.append(nd)
                     if my_node is None and n.owner_user_id == actor.id and n.status != "revoked":
                         my_node = nd
@@ -1676,6 +1680,7 @@ class VcatOperationsService:
             if ip_id:
                 require_ip(db, actor, ip_id)
             nodes = {n.id: n for n in db.scalars(select(ExecutorNode))}
+            users = {u.id: u for u in db.scalars(select(User))}
             stmt = select(PlatformAccount)
             if not include_removed:
                 stmt = stmt.where(PlatformAccount.active.is_(True))
@@ -1690,6 +1695,15 @@ class VcatOperationsService:
                 if self._can_access_account(db, actor, a, node):
                     active_poll = bool(relay_bus and node and relay_bus.is_long_polling(node.id))
                     item = _account_dict(a, node, active_poll=active_poll)
+                    owner_id = a.owner_user_id or (node.owner_user_id if node else None)
+                    owner = users.get(owner_id) if owner_id else None
+                    can_operate_node = bool(actor.role == "admin" or (node and node.owner_user_id == actor.id))
+                    item["owner_user_id"] = owner_id
+                    item["node_owner_user_id"] = node.owner_user_id if node else None
+                    item["owner_name"] = (owner.name or owner.username) if owner else None
+                    item["can_manage"] = self._can_manage_account(db, actor, a, node)
+                    item["can_operate_node"] = can_operate_node
+                    item["can_remove"] = can_operate_node
                     if availability_status and item["availability_status"] != availability_status:
                         continue
                     result.append(item)
@@ -1880,10 +1894,13 @@ class VcatOperationsService:
 
     def _can_manage_account(
         self,
+        db,
         actor: User,
         acc: PlatformAccount,
         node: ExecutorNode | None,
     ) -> bool:
+        if not self._can_access_account(db, actor, acc, node, write=True):
+            return False
         if actor.role in ("admin", "leader"):
             return True
         if node and node.owner_user_id == actor.id:
@@ -1901,7 +1918,7 @@ class VcatOperationsService:
             if not acc or not acc.active:
                 raise HTTPException(404, "平台账号不存在")
             node = db.get(ExecutorNode, acc.node_id)
-            if not self._can_manage_account(actor, acc, node):
+            if not self._can_manage_account(db, actor, acc, node):
                 raise HTTPException(403, "仅管理员、团队长或本机执行端所有者可操作业务账号上下线")
 
             ts = now()
@@ -1961,7 +1978,7 @@ class VcatOperationsService:
             if not acc or not acc.active:
                 raise HTTPException(404, "平台账号不存在或已删除")
             node = db.get(ExecutorNode, acc.node_id)
-            if not self._can_manage_account(actor, acc, node):
+            if not self._can_manage_account(db, actor, acc, node):
                 raise HTTPException(403, "仅管理员、团队长或本机执行端所有者可逻辑删除业务账号")
 
             ts = now()
@@ -3760,6 +3777,7 @@ class VcatOperationsService:
             for att in attempts:
                 t = targets.get(att.target_id)
                 acc = accounts.get(t.account_id) if t else None
+                node = nodes.get(acc.node_id) if acc else None
                 if ip_id and (not t or t.ip_id != ip_id):
                     continue
                 if self._can_access_target(db, actor, t):
@@ -3768,6 +3786,7 @@ class VcatOperationsService:
                         **_attempt_dict(att, t, acc),
                         "removal_reason": reason,
                         "read_only": not self._can_access_target(db, actor, t, write=True),
+                        "can_operate_node": bool(actor.role == "admin" or (node and node.owner_user_id == actor.id)),
                     })
             return out
 
@@ -5062,7 +5081,8 @@ class VcatOperationsService:
                 if ip_id and p.ip_id != ip_id:
                     continue
                 acc = accounts.get(p.account_id) if p.account_id else None
-                if self._can_access_post(db, actor, p, acc, nodes.get(acc.node_id) if acc else None):
+                node = nodes.get(acc.node_id) if acc else None
+                if self._can_access_post(db, actor, p, acc, node):
                     s = snaps.get(p.id)
                     out.append(
                         {
@@ -5085,6 +5105,7 @@ class VcatOperationsService:
                             "fans_add": s.fans_add if s else None,
                             "full_view_rate": s.full_view_rate if s else None,
                             "avg_view_sec": s.avg_view_sec if s else None,
+                            "can_operate_node": bool(actor.role == "admin" or (node and node.owner_user_id == actor.id)),
                         }
                     )
             return out
@@ -5134,7 +5155,7 @@ class VcatOperationsService:
     def list_comments(self, actor: User, account_id: str | None = None) -> dict[str, Any]:
         with self.Session() as db:
             allow_write = bool(self._settings(db).get("executor", {}).get("allow_interaction_write", False))
-        accs = self.list_accounts(actor)
+        accs = [a for a in self.list_accounts(actor) if a.get("can_operate_node")]
         if account_id:
             accs = [a for a in accs if a["id"] == account_id]
         if not accs:
@@ -5186,7 +5207,7 @@ class VcatOperationsService:
     def list_message_sessions(self, actor: User, account_id: str | None = None) -> dict[str, Any]:
         with self.Session() as db:
             allow_write = bool(self._settings(db).get("executor", {}).get("allow_interaction_write", False))
-        accs = self.list_accounts(actor)
+        accs = [a for a in self.list_accounts(actor) if a.get("can_operate_node")]
         if account_id:
             accs = [a for a in accs if a["id"] == account_id]
         if not accs:
@@ -5353,6 +5374,10 @@ class VcatOperationsService:
     def toggle_monitor(self, actor: User, monitor_id: int, enabled: bool, node_id: str | None = None) -> dict[str, Any]:
         if actor.role not in ("admin", "leader"):
             raise HTTPException(403, "仅管理员或团队长可启停监控任务")
+        if actor.role != "admin":
+            node_id = self._owned_operation_node(actor, node_id)
+            if not node_id:
+                raise HTTPException(409, "请先配对并启动本机执行端（Agent）")
         _, res = self._execute_mcp(
             actor=actor,
             node_id=node_id,
@@ -5371,6 +5396,10 @@ class VcatOperationsService:
             raise HTTPException(403, "仅管理员或团队长可手动执行监控任务")
         if not confirm:
             raise HTTPException(422, "手动执行监控任务必须二次确认 confirm=true")
+        if actor.role != "admin":
+            node_id = self._owned_operation_node(actor, node_id)
+            if not node_id:
+                raise HTTPException(409, "请先配对并启动本机执行端（Agent）")
         _, res = self._execute_mcp(
             actor=actor,
             node_id=node_id,
@@ -5426,7 +5455,7 @@ class VcatOperationsService:
         return {**payload, "list": cleaned}
 
     def list_punish_feeds(self, actor: User, account_id: str | None = None) -> dict[str, Any]:
-        accs = self.list_accounts(actor)
+        accs = [a for a in self.list_accounts(actor) if a.get("can_operate_node")]
         if account_id:
             accs = [a for a in accs if a["id"] == account_id]
         if not accs:

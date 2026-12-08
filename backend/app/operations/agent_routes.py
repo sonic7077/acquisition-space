@@ -1,12 +1,16 @@
 """Internal agent relay endpoints for the 1:1 local companion agent."""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
+import logging
 import secrets
 import threading
 import time
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from fastapi import Depends, Header, HTTPException
 from fastapi.responses import FileResponse, Response
@@ -82,6 +86,18 @@ def register_agent_routes(app):
 
     def _try_lease_command(node_id: str) -> dict[str, Any] | None:
         with app.state.Session() as db:
+            current_node = db.get(ExecutorNode, node_id)
+            if not current_node or current_node.status == "revoked" or not current_node.secret_hash:
+                raise HTTPException(401, "执行节点凭据无效或已吊销")
+            has_queued = db.scalar(
+                select(AgentCommand.id)
+                .where(AgentCommand.node_id == node_id, AgentCommand.status == "queued")
+                .limit(1)
+            )
+            if not has_queued:
+                return None
+
+        with app.state.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             current_node = db.get(ExecutorNode, node_id)
             if not current_node or current_node.status == "revoked" or not current_node.secret_hash:
@@ -119,12 +135,14 @@ def register_agent_routes(app):
                 raise HTTPException(401, "配对码无效、已使用或已过期")
 
             owner_id = pair.owner_user_id or pair.created_by
-            # 1 operator = at most 1 active local companion agent node; revoke previous active nodes
-            if owner_id:
+            node_scope = (getattr(pair, "node_scope", None) or "client_local").strip() or "client_local"
+            # 1 operator = at most 1 active local companion agent node; revoke previous active client_local nodes
+            if owner_id and node_scope == "client_local":
                 old_nodes = list(
                     db.scalars(
                         select(ExecutorNode).where(
                             ExecutorNode.owner_user_id == owner_id,
+                            ExecutorNode.node_scope == "client_local",
                             ExecutorNode.status != "revoked",
                         )
                     )
@@ -157,7 +175,7 @@ def register_agent_routes(app):
             node = ExecutorNode(
                 id=uid(),
                 name=(data.node_name or pair.label or "本机执行端").strip()[:80],
-                node_scope="client_local",
+                node_scope=node_scope,
                 owner_user_id=owner_id,
                 transport_mode="agent_relay",
                 secret_hash=hashlib.sha256(raw_secret.encode()).hexdigest(),
@@ -172,7 +190,7 @@ def register_agent_routes(app):
             result = {
                 "node_id": node.id,
                 "node_name": node.name,
-                "node_scope": "client_local",
+                "node_scope": node.node_scope,
                 "owner_user_id": node.owner_user_id,
                 "node_secret": raw_secret,
                 "revoked_old_nodes": len(revoked_ids),
@@ -206,16 +224,10 @@ def register_agent_routes(app):
             db.commit()
             return {"ok": True, "node_id": row.id, "node_name": row.name, "status": row.status}
 
-    @app.post("/internal/agents/poll")
-    def poll_command(wait: float = 0.0, node: ExecutorNode = Depends(agent_auth)):
-        wait_sec = max(0.0, min(float(wait), 30.0))
-        cmd_payload = _try_lease_command(node.id)
-        if cmd_payload is not None or wait_sec <= 0.0:
-            return {"command": cmd_payload}
-
+    def _mark_long_poll(node_id: str) -> None:
         with app.state.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-            row = db.get(ExecutorNode, node.id)
+            row = db.get(ExecutorNode, node_id)
             if not row or row.status == "revoked" or not row.secret_hash:
                 db.commit()
                 raise HTTPException(401, "执行节点凭据无效或已吊销")
@@ -228,17 +240,35 @@ def register_agent_routes(app):
             row.updated_at = now()
             db.commit()
 
+    @app.post("/internal/agents/poll")
+    async def poll_command(wait: float = 0.0, node: ExecutorNode = Depends(agent_auth)):
+        wait_sec = max(0.0, min(float(wait), 30.0))
+        cmd_payload = await asyncio.to_thread(_try_lease_command, node.id)
+        if cmd_payload is not None or wait_sec <= 0.0:
+            return {"command": cmd_payload}
+
+        await asyncio.to_thread(_mark_long_poll, node.id)
+
         deadline = time.monotonic() + wait_sec
+        loop = asyncio.get_running_loop()
+        wake_event = asyncio.Event()
         with relay_bus.track_poller(node.id):
-            while True:
-                ver = relay_bus.current_command_version(node.id)
-                cmd_payload = _try_lease_command(node.id)
-                if cmd_payload is not None:
-                    return {"command": cmd_payload}
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return {"command": None}
-                relay_bus.wait_for_command(node.id, ver, min(remaining, 15.0))
+            relay_bus.subscribe_command(node.id, loop, wake_event)
+            try:
+                while True:
+                    wake_event.clear()
+                    cmd_payload = await asyncio.to_thread(_try_lease_command, node.id)
+                    if cmd_payload is not None:
+                        return {"command": cmd_payload}
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return {"command": None}
+                    try:
+                        await asyncio.wait_for(wake_event.wait(), timeout=min(remaining, 1.0))
+                    except asyncio.TimeoutError:
+                        pass
+            finally:
+                relay_bus.unsubscribe_command(node.id, loop, wake_event)
 
     @app.post("/internal/agents/commands/{action_id}/progress")
     def report_progress(action_id: str, data: AgentProgressInput, node: ExecutorNode = Depends(agent_auth)):
@@ -365,7 +395,7 @@ def register_agent_routes(app):
                     time.sleep(0.25)
                     ops_service.handle_async_command_result(action_id)
                 except Exception:
-                    pass
+                    logger.exception("Async command result finalization failed for action %s", action_id)
             threading.Thread(target=_bg_finalize, daemon=True).start()
 
         return {"ok": True, "status": normalized}

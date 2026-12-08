@@ -20,7 +20,7 @@ type PixelJob = {
   voice?: Exclude<Voice, "saved">;
   saved_voice?: boolean;
 };
-type Variant = { id: string; name: string; description: string; available?: boolean; demo_url?: string };
+type Variant = { id: string; name: string; description: string; demo_url?: string };
 type Scheme = { id: string; name: string; aspect: string; variants: Variant[] };
 type JobState = { job: PixelJob | null; previous?: PixelJob };
 type PixelConfig = {
@@ -116,7 +116,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
   const schemes = config?.schemes ?? fallbackSchemes;
   const scheme = schemes.find(item => item.id === schemeId) ?? schemes[0];
   const variant = scheme.variants.find(item => item.id === variantId) ?? scheme.variants[0];
-  const demoUrl = variant.available === false ? undefined : variant.demo_url;
+  const demoUrl = variant.demo_url;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -169,7 +169,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
 
   async function generate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || !config?.enabled || active || !canGenerateWithVoice || variant.available === false) return;
+    if (busy || !config?.enabled || active || !canGenerateWithVoice) return;
     setError("");
     setBusy(true);
     const payload = new FormData();
@@ -257,8 +257,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
       </select></Field>
       <div className="pixel-style-options">
         <Field label="生成风格"><select value={variant.id} disabled={busy} onChange={event => setVariantId(event.target.value)}>
-          {scheme.variants.map(item => <option value={item.id} key={item.id} disabled={item.available === false}>
-            {item.name}{item.available === false ? "（需要授权肖像和生成服务）" : ""}
+          {scheme.variants.map(item => <option value={item.id} key={item.id}>
+            {item.name}
           </option>)}
         </select></Field>
         {demoUrl && <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
@@ -297,7 +297,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
         <p id="pixel-regeneration-hint" className="muted">支持暖色、冷色、大字幕、关闭配乐、封面文案：先查保障、重点：保障责任。</p>
       </>}
       <div className="pixel-media-actions">
-        <button className="primary" type="submit" disabled={busy || !canGenerateWithVoice || variant.available === false}>
+        <button className="primary" type="submit" disabled={busy || !canGenerateWithVoice}>
           {busy ? "正在提交…" : job ? "提交重新生成" : "生成视频和封面"}
         </button>
         {editing && <button type="button" disabled={busy} onClick={() => {
@@ -308,10 +308,16 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
     </form>}
     {demoOpen && demoUrl && <StyleDemo title={`${scheme.name} · ${variant.name} Demo`} src={demoUrl}
       onClose={() => setDemoOpen(false)} />}
-    {job && progressStage && <div className="pixel-media-progress">
-      <p role="status">{progressStage}，可以关闭面板，稍后回来查看。</p>
-      <progress max={100} value={job.progress} aria-label="视频生成进度" />
-    </div>}
+    {job && progressStage && (() => {
+      const percent = Math.max(0, Math.min(100, Math.round(job.progress ?? 0)));
+      return <div className="pixel-media-progress">
+        <div className="pixel-media-progress-head">
+          <p role="status">{progressStage}，可以关闭面板，稍后回来查看。</p>
+          <strong>{percent}%</strong>
+        </div>
+        <progress max={100} value={percent} aria-label="视频生成进度" aria-valuetext={`${progressStage} ${percent}%`} />
+      </div>;
+    })()}
     {preview && <div className="pixel-media-result">
       {!previewReady && <p className="muted">上一版预览</p>}
       <video key={preview.id} controls playsInline preload="metadata" aria-label="视频预览" src={`/api/assets/pixel/${preview.id}/video`} />

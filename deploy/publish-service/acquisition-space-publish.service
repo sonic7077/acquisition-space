@@ -9,11 +9,11 @@ User=__SERVICE_USER__
 Group=__SERVICE_GROUP__
 WorkingDirectory=__PUBLISH_CURRENT_DIR__
 Environment=PYTHONUNBUFFERED=1
-Environment=PUBLISH_SERVICE_HOST=127.0.0.1
-Environment=PUBLISH_SERVICE_PORT=8011
+Environment=PUBLISH_SERVICE_HOST=__PUBLISH_HOST__
+Environment=PUBLISH_SERVICE_PORT=__PUBLISH_PORT__
 Environment=ACQUISITION_DATA_DIR=__DATA_DIR__
 __ENV_FILE_LINE__
-ExecStart=__PUBLISH_CURRENT_DIR__/backend/.venv/bin/python -m backend.app.publish_service.main
+ExecStart=__PYTHON_BIN__ -m backend.app.publish_service.main
 Restart=always
 RestartSec=3
 TimeoutStopSec=20

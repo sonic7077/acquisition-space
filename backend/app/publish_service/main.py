@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import os
 import signal
 import threading
@@ -12,6 +13,8 @@ from typing import Any
 
 from ..db import now
 from .scheduler import run_once
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -80,9 +83,13 @@ def main() -> None:
     health_state = PublishHealthState()
     health_server: ThreadingHTTPServer | None = None
     if port > 0:
-        health_server = create_health_server(health_state, host=host, port=port)
-        thread = threading.Thread(target=health_server.serve_forever, daemon=True)
-        thread.start()
+        try:
+            health_server = create_health_server(health_state, host=host, port=port)
+            thread = threading.Thread(target=health_server.serve_forever, daemon=True)
+            thread.start()
+        except OSError as exc:
+            logger.warning("Publish health server failed to bind %s:%s (%s); scheduler will continue without health probe", host, port, exc)
+            health_server = None
 
     stop_event = threading.Event()
 
@@ -99,7 +106,8 @@ def main() -> None:
                 worked = run_once(app)
                 health_state.record_tick(worked=worked, error=None)
             except Exception as exc:
-                health_state.record_tick(worked=False, error=str(exc))
+                logger.exception("Publish scheduler tick failed")
+                health_state.record_tick(worked=False, error=f"scheduler_error:{type(exc).__name__}")
             stop_event.wait(2 if worked else 5)
     finally:
         if health_server is not None:

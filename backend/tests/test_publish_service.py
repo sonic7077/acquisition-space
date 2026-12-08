@@ -443,7 +443,8 @@ def test_calendar_filters_imported_posts_dedup_and_healthz(tmp_path):
             th = threading.Thread(target=srv.serve_forever, daemon=True)
             th.start()
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/healthz", timeout=3) as resp:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(f"http://127.0.0.1:{srv.server_port}/healthz", timeout=3) as resp:
                     hdata = json.loads(resp.read().decode("utf-8"))
                 assert resp.status == 200
                 assert hdata["status"] == "ok"

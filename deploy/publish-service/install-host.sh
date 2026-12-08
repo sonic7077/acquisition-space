@@ -8,8 +8,14 @@ fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 MAIN_SERVICE="${MAIN_SERVICE:-acquisition-space.service}"
-PUBLISH_SERVICE="acquisition-space-publish.service"
-PUBLISH_BASE="/opt/acquisition-space-publish"
+PUBLISH_SERVICE="${PUBLISH_SYSTEMD_SERVICE:-acquisition-space-publish.service}"
+PUBLISH_BASE="${PUBLISH_BASE_DIR:-/opt/acquisition-space-publish}"
+JENKINS_SCRIPT_DIR="${ACQUISITION_JENKINS_DIR:-/opt/acquisition-jenkins}"
+JENKINS_HOME_DIR="${ACQUISITION_JENKINS_HOME:-/var/lib/acquisition-jenkins}"
+PUBLISH_HOST="${PUBLISH_SERVICE_HOST:-127.0.0.1}"
+PUBLISH_PORT="${PUBLISH_SERVICE_PORT:-8011}"
+PYTHON_BIN="${ACQUISITION_PYTHON_BIN:-$PUBLISH_BASE/current/backend/.venv/bin/python}"
+SYSTEM_PYTHON="${SYSTEM_PYTHON_BIN:-/usr/bin/python3}"
 
 if ! systemctl list-unit-files "$MAIN_SERVICE" --no-legend | grep -q "$MAIN_SERVICE"; then
   echo "未检测到主服务 $MAIN_SERVICE，请先确认宿主机环境。" >&2
@@ -32,7 +38,7 @@ fi
 
 echo "==> 主服务配置: user=$SERVICE_USER group=$SERVICE_GROUP data_dir=$DATA_DIR env=$ENV_FILE"
 
-mkdir -p "$PUBLISH_BASE/releases" /opt/acquisition-jenkins
+mkdir -p "$PUBLISH_BASE/releases" "$JENKINS_SCRIPT_DIR"
 chown -R "$SERVICE_USER:$SERVICE_GROUP" "$PUBLISH_BASE"
 
 # 如尚未存在 current，则暂时指向主服务工作目录保证首次可启动
@@ -43,11 +49,14 @@ fi
 sed -e "s|__SERVICE_USER__|$SERVICE_USER|g" \
     -e "s|__SERVICE_GROUP__|$SERVICE_GROUP|g" \
     -e "s|__PUBLISH_CURRENT_DIR__|$PUBLISH_BASE/current|g" \
+    -e "s|__PUBLISH_HOST__|$PUBLISH_HOST|g" \
+    -e "s|__PUBLISH_PORT__|$PUBLISH_PORT|g" \
+    -e "s|__PYTHON_BIN__|$PYTHON_BIN|g" \
     -e "s|__DATA_DIR__|$DATA_DIR|g" \
     -e "s|__ENV_FILE_LINE__|$ENV_FILE_LINE|g" \
     "$SCRIPT_DIR/acquisition-space-publish.service" > "/etc/systemd/system/$PUBLISH_SERVICE"
 
-install -m 0755 "$SCRIPT_DIR/request-publish-deploy.py" /opt/acquisition-jenkins/request-publish-deploy.py
+install -m 0755 "$SCRIPT_DIR/request-publish-deploy.py" "$JENKINS_SCRIPT_DIR/request-publish-deploy.py"
 
 # 为主服务注入开关，关闭进程内自带的发布调度防止与独立发布服务双写抢跑
 mkdir -p "/etc/systemd/system/$MAIN_SERVICE.d"
@@ -57,11 +66,11 @@ Environment=ENABLE_IN_PROCESS_PUBLISH_WORKER=false
 EOF
 
 # 为 Jenkins 运行用户配置免密重启独立发布服务的 sudoers 规则
-JENKINS_USER="$(stat -c '%U' /var/lib/acquisition-jenkins 2>/dev/null || echo 'jenkins')"
+JENKINS_USER="${ACQUISITION_JENKINS_USER:-$(stat -c '%U' "$JENKINS_HOME_DIR" 2>/dev/null || echo 'jenkins')}"
 if id "$JENKINS_USER" >/dev/null 2>&1; then
   cat > /etc/sudoers.d/acquisition-publish-jenkins <<EOF
 Defaults:$JENKINS_USER !requiretty
-$JENKINS_USER ALL=(root) NOPASSWD: /usr/bin/python3 /opt/acquisition-jenkins/request-publish-deploy.py *
+$JENKINS_USER ALL=(root) NOPASSWD: $SYSTEM_PYTHON $JENKINS_SCRIPT_DIR/request-publish-deploy.py *
 $JENKINS_USER ALL=(root) NOPASSWD: /bin/systemctl restart $PUBLISH_SERVICE
 EOF
   chmod 0440 /etc/sudoers.d/acquisition-publish-jenkins

@@ -489,7 +489,7 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                         <div className="button-row">
                           <button className="text-button" onClick={() => setDetailKey(t.id)}>详情</button>
                         {!(t.removal_reason || t.read_only) && <>
-                          {t.state === "DRAFT_PUSHED" && t.platform !== "GongZhongHao" && t.vendor_draft_id && (
+                          {t.can_operate_node !== false && t.state === "DRAFT_PUSHED" && t.platform !== "GongZhongHao" && t.vendor_draft_id && (
                             <button className="text-button" onClick={() => { setPromoteError(""); setPromoteTarget(t); }}>
                               <Rocket size={14} />
                               一键转正式发布
@@ -511,16 +511,18 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                                 <Video size={14} />
                                 修改视频
                               </button>
-                              <button
-                                className="text-button primary-text"
-                                onClick={() => republish(t)}
-                              >
-                                <RotateCw size={14} />
-                                再次发布
-                              </button>
+                              {t.can_operate_node !== false && (
+                                <button
+                                  className="text-button primary-text"
+                                  onClick={() => republish(t)}
+                                >
+                                  <RotateCw size={14} />
+                                  再次发布
+                                </button>
+                              )}
                             </>
                           )}
-                          {["WAITING_CLIENT_ONLINE", "WAITING_MEDIA_SOURCE_ONLINE"].includes(t.state) && (
+                          {t.can_operate_node !== false && ["WAITING_CLIENT_ONLINE", "WAITING_MEDIA_SOURCE_ONLINE"].includes(t.state) && (
                             <button
                               className="text-button"
                               onClick={() =>
@@ -535,7 +537,8 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                               安全重试
                             </button>
                           )}
-                          {["ACCEPTED", "PUBLISHING", "REVIEWING", "PLATFORM_SCHEDULED", "UNKNOWN", "DRAFT_PUSHED"].includes(t.state) &&
+                          {t.can_operate_node !== false &&
+                            ["ACCEPTED", "PUBLISHING", "REVIEWING", "PLATFORM_SCHEDULED", "UNKNOWN", "DRAFT_PUSHED"].includes(t.state) &&
                             t.platform !== "GongZhongHao" && (
                               <>
                                 <button
@@ -573,7 +576,9 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                               确认群发链接
                             </button>
                           )}
-                          {!["PUBLISHED", "CANCELLED", "REJECTED"].includes(t.state) && (
+                          {!["PUBLISHED", "CANCELLED", "REJECTED"].includes(t.state) &&
+                            (t.can_operate_node !== false ||
+                              ["QUEUED", "WAITING_CLIENT_ONLINE", "RETRYABLE_FAILED", "MISSED", "DRAFT_PUSHED"].includes(t.state)) && (
                             <button
                               className="text-button"
                               onClick={() =>
@@ -586,6 +591,7 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                               取消
                             </button>
                           )}
+                          {t.can_operate_node === false && <small className="muted">队员本机执行</small>}
                         </>}
                         </div>
                       </td>

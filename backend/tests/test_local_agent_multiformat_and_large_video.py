@@ -35,8 +35,9 @@ def _http_json(url: str, *, method: str = "POST", headers: dict[str, str] | None
     req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
     if data is not None and "Content-Type" not in (headers or {}):
         req.add_header("Content-Type", "application/json")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with opener.open(req, timeout=5) as resp:
             raw = resp.read().decode("utf-8")
             return resp.status, dict(resp.headers), json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:

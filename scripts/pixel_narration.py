@@ -13,6 +13,13 @@ import wave
 KOKORO_REPO = "hexgrad/Kokoro-82M-v1.1-zh"
 DEFAULT_KOKORO_PYTHON = Path.home() / ".local/share/acquisition-space/pixel-tts/bin/python"
 VOICE_PACKS = {"male": "zm_010", "female": "zf_001"}
+
+
+def default_kokoro_python():
+    configured = os.environ.get("ACQUISITION_PIXEL_TTS_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve() / "bin/python"
+    return DEFAULT_KOKORO_PYTHON
 MAX_JOB_BYTES = 64 * 1024
 MAX_SCRIPT_CHARS = 2500
 MAX_AUDIO_SECONDS = 300
@@ -224,7 +231,7 @@ def main():
             name = "Qwen3-TTS" if engine == "qwen" else "Spark-TTS"
             raise ValueError(f"请管理员配置 {name} 环境和本地模型")
         if not args.run_engine:
-            executable = job[f"{engine}_python"] if cloning else (job.get("kokoro_python") or DEFAULT_KOKORO_PYTHON)
+            executable = job[f"{engine}_python"] if cloning else (job.get("kokoro_python") or default_kokoro_python())
             python = Path(executable).expanduser().absolute()
             if not python.is_file() or not os.access(python, os.X_OK):
                 raise ValueError("本机配音运行环境未安装，请联系管理员")

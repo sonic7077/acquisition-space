@@ -47,7 +47,6 @@ test("风格 Demo 使用当前方案与风格，关闭后保留媒体上传表�
     { id: "lanshu", name: "蓝书讲解", aspect: "16:9", variants: [
       { id: "editorial", name: "留白", description: "留白" },
       { id: "drafting", name: "图纸与注脚", description: "制图网格", demo_url: `${demoPrefix}/lanshu/drafting` },
-      { id: "presenter", name: "数字人口播", description: "数字人", available: false },
     ] },
   ] });
   await drawer.getByRole("radio", { name: "根据文案生成" }).check();
@@ -67,7 +66,6 @@ test("风格 Demo 使用当前方案与风格，关闭后保留媒体上传表�
   await scheme.selectOption("lanshu");
   await expect(style).toHaveValue("editorial");
   await expect(link).toHaveCount(0);
-  await expect(style.getByRole("option", { name: /数字人口播/ })).toBeDisabled();
   await style.selectOption("drafting");
   await expect(page.getByRole("dialog", { name: /Demo$/ })).toHaveCount(0);
   await link.click();
@@ -315,7 +313,6 @@ test("已关联视频可以带提示重新生成，并在等待时预览原版",
       { id: "lanshu", name: "蓝书讲解", aspect: "16:9", variants: [
         { id: "editorial", name: "留白", description: "暖白纸" },
         { id: "casefile", name: "案卷", description: "证据卡与线索" },
-        { id: "presenter", name: "数字人口播", description: "需要服务", available: false },
       ] },
     ],
   });
@@ -323,7 +320,6 @@ test("已关联视频可以带提示重新生成，并在等待时预览原版",
   await drawer.getByRole("button", { name: "重新生成", exact: true }).click();
   await drawer.getByRole("combobox", { name: "生成方案" }).selectOption("lanshu");
   const styles = drawer.getByRole("combobox", { name: "生成风格" });
-  await expect(styles.getByRole("option", { name: /数字人口播/ })).toBeDisabled();
   await styles.selectOption("casefile");
   await drawer.getByRole("textbox", { name: "调整提示词（可选）" }).fill("大字幕");
   await drawer.getByRole("button", { name: "提交重新生成" }).click();

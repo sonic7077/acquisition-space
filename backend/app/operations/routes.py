@@ -1,12 +1,34 @@
 """Unified /api/ops/* routes for 1:1 local companion agent publishing and operations."""
 from __future__ import annotations
 
+import os
+from urllib.parse import urlparse
+
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from .service import VcatOperationsService
 from .transport import RelayEventBus
+
+
+def _resolve_public_base_url(request: Request, explicit: str | None = None) -> str:
+    candidate = (explicit or "").strip()
+    if candidate:
+        return candidate.rstrip("/")
+    env_url = os.environ.get("ACQUISITION_PUBLIC_URL", "").strip()
+    if env_url:
+        parsed = urlparse(env_url)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return env_url.rstrip("/")
+    fwd_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if fwd_host and not any(ch in fwd_host for ch in ("/", "\\", "@", " ")):
+        scheme = fwd_proto if fwd_proto in ("http", "https") else (request.url.scheme or "http")
+        return f"{scheme}://{fwd_host}".rstrip("/")
+    if fwd_proto in ("http", "https") and request.url.netloc:
+        return f"{fwd_proto}://{request.url.netloc}".rstrip("/")
+    return str(request.base_url).rstrip("/")
 
 
 class PairCodeInput(BaseModel):
@@ -178,7 +200,7 @@ def register_operations(app, authenticated_user):
 
     @app.post("/api/ops/nodes/{node_id}/upgrade")
     def upgrade_node_agent(node_id: str, request: Request, data: UpgradeNodeInput | None = None, actor=Depends(actor_dep)):
-        base_url = ((data.server_url if data else None) or str(request.base_url)).rstrip("/")
+        base_url = _resolve_public_base_url(request, data.server_url if data else None)
         return service.upgrade_node_agent(
             actor,
             node_id,
@@ -197,12 +219,12 @@ def register_operations(app, authenticated_user):
 
     @app.get("/api/ops/agent/deploy-config")
     def get_agent_deploy_config(request: Request, actor=Depends(actor_dep)):
-        base_url = str(request.base_url).rstrip("/")
+        base_url = _resolve_public_base_url(request)
         return service.get_agent_deploy_config(actor, base_url)
 
     @app.post("/api/ops/agent/deploy-plan")
     def create_agent_deploy_plan(data: AgentDeployPlanInput, request: Request, actor=Depends(actor_dep)):
-        base_url = (data.server_url or str(request.base_url)).rstrip("/")
+        base_url = _resolve_public_base_url(request, data.server_url)
         return service.create_agent_deploy_plan(
             actor,
             os_key=data.os_key,

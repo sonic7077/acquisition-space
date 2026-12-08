@@ -33,8 +33,7 @@ def catalog():
         {'id': 'lanshu', 'name': '蓝书讲解', 'aspect': '16:9', 'variants': [
             {'id': key, 'name': name, 'description': description}
             for key, (name, description) in LANSHU_STYLES.items()
-        ] + [{'id': 'presenter', 'name': '数字人口播', 'description': '需要授权肖像及数字人生成服务',
-              'available': False}]},
+        ]},
     ]
 
 

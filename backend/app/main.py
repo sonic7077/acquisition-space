@@ -14,7 +14,7 @@ from fastapi import FastAPI, Request, Depends, HTTPException, UploadFile, File, 
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import select, func
+from sqlalchemy import delete, select, func
 from .db import (
     User, LoginSession, Record, PublishTarget, PublishAttempt, PlatformAccount, ExecutorNode,
     database, now, uid, as_record, business_today, live_record, mark_deleted,
@@ -173,13 +173,16 @@ def create_app(data_dir=None):
             response.headers['Cache-Control'] = 'no-store'
         return response
 
-    def get_db():
+    def get_db(request: Request):
+        is_write = request.method not in ('GET', 'HEAD', 'OPTIONS')
         with Session() as db:
-            # BEGIN IMMEDIATE serializes read/check/write invariants across processes.
-            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            if is_write:
+                # BEGIN IMMEDIATE serializes read/check/write invariants across processes.
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             try:
                 yield db
-                db.commit()
+                if is_write:
+                    db.commit()
             except Exception:
                 db.rollback()
                 raise
@@ -260,8 +263,17 @@ def create_app(data_dir=None):
         revision = hashlib.sha256('|'.join(scope).encode()).hexdigest()
         return {**public_user(user), 'features': user_features(db, user), 'data_revision': revision}
 
+    def _cookie_secure(request: Request) -> bool:
+        raw = os.environ.get('SECURE_COOKIE', 'auto').strip().lower()
+        if raw in ('1', 'true', 'yes'):
+            return True
+        if raw in ('0', 'false', 'no'):
+            return False
+        fwd_proto = (request.headers.get('x-forwarded-proto') or '').split(',')[0].strip().lower()
+        return fwd_proto == 'https' or request.url.scheme == 'https'
+
     @app.post('/api/auth/login')
-    def login(data: Credentials, db=Depends(get_db)):
+    def login(data: Credentials, request: Request, db=Depends(get_db)):
         user = db.scalar(select(User).where(User.username == data.username))
         if user and user.locked_until and user.locked_until > now():
             raise HTTPException(429, '登录失败过多，请10分钟后重试')
@@ -275,11 +287,12 @@ def create_app(data_dir=None):
             raise HTTPException(401, '用户名或密码错误')
         user.failures = 0
         user.locked_until = None
+        db.execute(delete(LoginSession).where(LoginSession.expires_at <= now()))
         raw = secrets.token_urlsafe(40)
         db.add(LoginSession(id=hashlib.sha256(raw.encode()).hexdigest(), user_id=user.id, expires_at=(datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()))
         audit(db, user, '登录')
         response = JSONResponse(session_profile(db, user))
-        response.set_cookie('session', raw, httponly=True, samesite='strict', secure=os.environ.get('SECURE_COOKIE') == '1', max_age=43200)
+        response.set_cookie('session', raw, httponly=True, samesite='strict', secure=_cookie_secure(request), max_age=43200)
         return response
 
     @app.get('/api/auth/me')
@@ -292,7 +305,7 @@ def create_app(data_dir=None):
         if sess:
             db.delete(sess)
         response = JSONResponse({'ok': True})
-        response.delete_cookie('session')
+        response.delete_cookie('session', httponly=True, samesite='strict', secure=_cookie_secure(request))
         return response
 
     @app.get('/api/users/role-permissions')
@@ -631,7 +644,9 @@ def create_app(data_dir=None):
         return payload.get('category_id'), payload.get('path'), payload.get('hash')
 
     @app.post('/api/knowledge/preview')
-    def preview(category_id: str = Form(...), files: list[UploadFile] = File(...), user=Depends(current), db=Depends(get_db)):
+    def preview(request: Request, category_id: str = Form(...), files: list[UploadFile] = File(...)):
+        with Session() as db:
+            authenticated_user(request, db)
         destination = leaf(category_id)
         if len(files) > 200:
             raise HTTPException(422, '每批最多200个文件')
@@ -641,14 +656,23 @@ def create_app(data_dir=None):
             uploads.append((file.filename or 'unknown', raw))
         ignored = []
         items = expand_uploads(uploads, ignored)
-        existing = {knowledge_fingerprint(d.payload) for d in shared_documents(db) if d.owner_id == user.id}
-        for item in items:
-            item.update(destination)
-            item['duplicate'] = knowledge_fingerprint(item) in existing
-        row = Record(kind='import_batch', owner_id=user.id, payload={'items': items, 'confirmed_ids': None, 'ignored': ignored, **destination})
-        db.add(row)
-        db.flush()
-        return {'id': row.id, 'ip_id': row.ip_id, **destination, 'ignored': ignored, 'items': [{k: v for k, v in d.items() if k != 'text'} | {'preview': d['text'][:500]} for d in items]}
+        with Session() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            try:
+                user = authenticated_user(request, db)
+                existing = {knowledge_fingerprint(d.payload) for d in shared_documents(db) if d.owner_id == user.id}
+                for item in items:
+                    item.update(destination)
+                    item['duplicate'] = knowledge_fingerprint(item) in existing
+                row = Record(kind='import_batch', owner_id=user.id, payload={'items': items, 'confirmed_ids': None, 'ignored': ignored, **destination})
+                db.add(row)
+                db.flush()
+                row_id, row_ip_id = row.id, row.ip_id
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+        return {'id': row_id, 'ip_id': row_ip_id, **destination, 'ignored': ignored, 'items': [{k: v for k, v in d.items() if k != 'text'} | {'preview': d['text'][:500]} for d in items]}
 
     @app.post('/api/knowledge/confirm')
     def confirm(data: dict, user=Depends(current), db=Depends(get_db)):
@@ -1287,73 +1311,110 @@ def create_app(data_dir=None):
         return out
 
     @app.post('/api/assets')
-    def upload_asset(draft_id: str = Form(...), file: UploadFile = File(...),
+    def upload_asset(request: Request, draft_id: str = Form(...), file: UploadFile = File(...),
                      draft_version: int | None = Form(None),
                      media_role: Literal['cover', 'cover2', 'image'] | None = Form(None),
                      asset_type: str | None = Form(None),
-                     sort_order: int | None = Form(None),
-                     user=Depends(current), db=Depends(get_db)):
-        draft = row_for(db, user, draft_id, 'drafts', write=True)
-        derivative = draft.payload.get('publish_derivative')
-        version = draft.payload['version']
-        if draft_version is not None and draft_version != version:
-            raise HTTPException(409, '稿件版本已变化，请刷新后重新选择上传')
-        if draft.payload.get('approved_version') != version and not derivative:
-            raise HTTPException(409, '请先批准当前稿件版本')
-        if derivative and draft_version is None:
-            raise HTTPException(422, '请选择媒体对应的子稿版本')
-        require_manual_upload(db, draft)
-        raw = file.file.read(100 * 1024 * 1024 + 1)
-        if len(raw) > 100 * 1024 * 1024:
-            raise HTTPException(422, '媒体文件上限100MB')
-        ext = Path(file.filename or '').suffix.lower()
-        is_video = ext in ('.mp4', '.mov') and b'ftyp' in raw[:32]
-        is_image = (
-            (ext in ('.jpg', '.jpeg') and raw.startswith(b'\xff\xd8\xff'))
-            or (ext == '.png' and raw.startswith(b'\x89PNG\r\n\x1a\n'))
-            or (ext == '.webp' and len(raw) >= 12 and raw[:4] == b'RIFF' and raw[8:12] == b'WEBP')
-        )
-        if not is_video and not is_image:
-            raise HTTPException(422, '请上传有效 MP4/MOV 视频或 PNG/JPEG/WebP 图片')
-        requested_type = (asset_type or media_role or '').strip().lower()
-        if requested_type and requested_type not in ('video', 'cover', 'cover2', 'image'):
-            raise HTTPException(422, '素材类型仅支持 video / cover / cover2 / image')
-        if is_video and (media_role is not None or requested_type in ('cover', 'cover2', 'image')):
-            raise HTTPException(422, '图片位置只接收 PNG / JPEG / WebP 图片')
-        if is_image and requested_type == 'video':
-            raise HTTPException(422, '视频类型仅支持 MP4 / MOV 视频文件')
-        skill = draft.payload.get('skill')
-        if derivative and is_video and skill in ('gzh-writer', 'tietu-writer'):
-            raise HTTPException(422, '此文体只支持上传图片')
-        if derivative and media_role == 'cover' and skill in ('tietu-writer', 'moments-writer'):
-            raise HTTPException(422, '此文体请上传配图')
-        if derivative and media_role == 'image' and skill == 'original-video-writer':
-            raise HTTPException(422, '短视频图片请作为封面上传')
-        default_image_type = 'image' if derivative and skill != 'original-video-writer' else 'cover'
-        final_type = 'video' if is_video else (requested_type or default_image_type)
-        next_sort = 0
-        if final_type == 'image':
-            existing_imgs = [
-                r for r in visible(db, user, 'assets')
-                if r.payload.get('draft_id') == draft_id
-                and r.payload.get('draft_version') == version
-                and r.payload.get('type') == 'image'
-            ]
-            if len(existing_imgs) >= 35:
-                raise HTTPException(422, '单篇稿件最多关联 35 张图文图片')
-            next_sort = int(sort_order) if sort_order is not None else len(existing_imgs)
+                     sort_order: int | None = Form(None)):
+        def _validate_draft(db):
+            user = authenticated_user(request, db)
+            draft = row_for(db, user, draft_id, 'drafts', write=True)
+            derivative = draft.payload.get('publish_derivative')
+            version = draft.payload['version']
+            if draft_version is not None and draft_version != version:
+                raise HTTPException(409, '稿件版本已变化，请刷新后重新选择上传')
+            if draft.payload.get('approved_version') != version and not derivative:
+                raise HTTPException(409, '请先批准当前稿件版本')
+            if derivative and draft_version is None:
+                raise HTTPException(422, '请选择媒体对应的子稿版本')
+            require_manual_upload(db, draft)
+            return user, draft, derivative, version
+
+        with Session() as db:
+            _, draft, derivative, version = _validate_draft(db)
+            skill = draft.payload.get('skill')
+
+        max_bytes = 100 * 1024 * 1024
         key = uid()
-        (folder / 'assets' / key).write_bytes(raw)
-        row = Record(id=key, kind='assets', ip_id=draft.ip_id,
-                     owner_id=draft.owner_id if derivative else user.id, payload={
-            'draft_id': draft_id, 'draft_version': version, 'filename': Path(file.filename).name,
-            'type': final_type, 'sort_order': next_sort,
-            'hash': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw), 'storage_mode': 'server',
-        })
-        db.add(row)
-        db.flush()
-        audit(db, user, '上传并明确关联媒体', key)
-        return public_record(db, user, row)
+        asset_path = folder / 'assets' / key
+        hasher = hashlib.sha256()
+        total_bytes = 0
+        header = bytearray()
+        try:
+            with asset_path.open('wb') as out:
+                while True:
+                    chunk = file.file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        raise HTTPException(422, '媒体文件上限100MB')
+                    if len(header) < 32:
+                        header.extend(chunk[:32 - len(header)])
+                    hasher.update(chunk)
+                    out.write(chunk)
+
+            head = bytes(header)
+            ext = Path(file.filename or '').suffix.lower()
+            is_video = ext in ('.mp4', '.mov') and b'ftyp' in head[:32]
+            is_image = (
+                (ext in ('.jpg', '.jpeg') and head.startswith(b'\xff\xd8\xff'))
+                or (ext == '.png' and head.startswith(b'\x89PNG\r\n\x1a\n'))
+                or (ext == '.webp' and len(head) >= 12 and head[:4] == b'RIFF' and head[8:12] == b'WEBP')
+            )
+            if not is_video and not is_image:
+                raise HTTPException(422, '请上传有效 MP4/MOV 视频或 PNG/JPEG/WebP 图片')
+            requested_type = (asset_type or media_role or '').strip().lower()
+            if requested_type and requested_type not in ('video', 'cover', 'cover2', 'image'):
+                raise HTTPException(422, '素材类型仅支持 video / cover / cover2 / image')
+            if is_video and (media_role is not None or requested_type in ('cover', 'cover2', 'image')):
+                raise HTTPException(422, '图片位置只接收 PNG / JPEG / WebP 图片')
+            if is_image and requested_type == 'video':
+                raise HTTPException(422, '视频类型仅支持 MP4 / MOV 视频文件')
+            if derivative and is_video and skill in ('gzh-writer', 'tietu-writer'):
+                raise HTTPException(422, '此文体只支持上传图片')
+            if derivative and media_role == 'cover' and skill in ('tietu-writer', 'moments-writer'):
+                raise HTTPException(422, '此文体请上传配图')
+            if derivative and media_role == 'image' and skill == 'original-video-writer':
+                raise HTTPException(422, '短视频图片请作为封面上传')
+            default_image_type = 'image' if derivative and skill != 'original-video-writer' else 'cover'
+            final_type = 'video' if is_video else (requested_type or default_image_type)
+            filename = Path(file.filename or f'{key}{ext}').name
+            digest = hasher.hexdigest()
+
+            with Session() as db:
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                try:
+                    user, draft, derivative, version = _validate_draft(db)
+                    next_sort = 0
+                    if final_type == 'image':
+                        existing_imgs = [
+                            r for r in visible(db, user, 'assets')
+                            if r.payload.get('draft_id') == draft_id
+                            and r.payload.get('draft_version') == version
+                            and r.payload.get('type') == 'image'
+                        ]
+                        if len(existing_imgs) >= 35:
+                            raise HTTPException(422, '单篇稿件最多关联 35 张图文图片')
+                        next_sort = int(sort_order) if sort_order is not None else len(existing_imgs)
+                    row = Record(id=key, kind='assets', ip_id=draft.ip_id,
+                                 owner_id=draft.owner_id if derivative else user.id, payload={
+                        'draft_id': draft_id, 'draft_version': version, 'filename': filename,
+                        'type': final_type, 'sort_order': next_sort,
+                        'hash': digest, 'bytes': total_bytes, 'storage_mode': 'server',
+                    })
+                    db.add(row)
+                    db.flush()
+                    audit(db, user, '上传并明确关联媒体', key)
+                    result = public_record(db, user, row)
+                    db.commit()
+                    return result
+                except Exception:
+                    db.rollback()
+                    raise
+        except Exception:
+            asset_path.unlink(missing_ok=True)
+            raise
 
     @app.post('/api/assets/register-local')
     def register_local_asset(data: dict, user=Depends(current), db=Depends(get_db)):

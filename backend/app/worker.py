@@ -5,7 +5,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from .db import Record, User, now
 from .knowledge import verified_document
 from .demand_analysis import demand_current
@@ -70,10 +70,25 @@ def run_primary(app):
         return True
     with Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-        for stale in db.scalars(select(Record).where(Record.kind == 'jobs')):
-            if stale.payload.get('status') == 'running' and stale.payload.get('lease_until', '') < now():
+        current_ts = now()
+        for stale in db.scalars(
+            select(Record).where(
+                Record.kind == 'jobs',
+                func.json_extract(Record.payload, '$.status') == 'running',
+            )
+        ):
+            if stale.payload.get('lease_until', '') < current_ts:
                 stale.payload = {**stale.payload, 'status': 'failed', 'error': '执行器中断；请核对后手动重新生成，避免重复计费'}
-        row = next((r for r in db.scalars(select(Record).where(Record.kind == 'jobs').order_by(Record.created_at)) if r.payload.get('status') == 'queued'), None)
+                stale.updated_at = current_ts
+        row = db.scalar(
+            select(Record)
+            .where(
+                Record.kind == 'jobs',
+                func.json_extract(Record.payload, '$.status') == 'queued',
+            )
+            .order_by(Record.created_at)
+            .limit(1)
+        )
         if not row:
             db.commit()
             return False
@@ -204,15 +219,19 @@ def main():
         while True:
             try:
                 worked = action(app)
-            except Exception as exc:
-                logging.getLogger(__name__).warning('%s worker failed (%s); will check the queue again', label, type(exc).__name__)
+            except Exception:
+                logging.getLogger(__name__).exception('%s worker failed; will check the queue again', label)
                 worked = False
             time.sleep(1 if worked else idle_seconds)
 
     Thread(target=consume, args=(run_next_transcript, 'material-transcript', 1), name='material-transcript', daemon=True).start()
     Thread(target=consume, args=(run_pixel_media, 'pixel-media', 5), name='pixel-media', daemon=True).start()
     while True:
-        worked = run_primary(app)
+        try:
+            worked = run_primary(app)
+        except Exception:
+            logging.getLogger(__name__).exception('primary worker failed; will check the queue again')
+            worked = False
         time.sleep(1 if worked else 5)
 
 

@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import logging
 
 from sqlalchemy import select
+
+logger = logging.getLogger(__name__)
 
 from ..db import ExecutorNode, PlatformAccount, PublishAttempt, PublishTarget, Record
 from ..operations.service import VcatOperationsService, _record_publish_event
@@ -360,30 +363,45 @@ def run_once(app, *, now_dt: datetime | None = None) -> bool:
         db.commit()
 
     for att_id in execute_ids:
-        service.execute_attempt(att_id, actor=None)
-        worked = True
+        try:
+            service.execute_attempt(att_id, actor=None)
+            worked = True
+        except Exception:
+            logger.exception("Scheduled execute_attempt failed for attempt %s", att_id)
 
     for att_id in prepublish_ids:
-        service.execute_prepublish_draft(att_id, actor=None, now_dt=current_dt)
-        worked = True
+        try:
+            service.execute_prepublish_draft(att_id, actor=None, now_dt=current_dt)
+            worked = True
+        except Exception:
+            logger.exception("Scheduled execute_prepublish_draft failed for attempt %s", att_id)
 
     for att_id in resume_draft_pub_ids:
-        service.execute_publish_draft_attempt(att_id, actor=None, now_dt=current_dt)
-        worked = True
+        try:
+            service.execute_publish_draft_attempt(att_id, actor=None, now_dt=current_dt)
+            worked = True
+        except Exception:
+            logger.exception("Scheduled execute_publish_draft_attempt failed for attempt %s", att_id)
 
     for att_id, opts in promote_items:
-        service.publish_draft(
-            None,
-            att_id,
-            confirm=True,
-            schedule_owner="server",
-            platform_options=opts,
-            now_dt=current_dt,
-        )
-        worked = True
+        try:
+            service.publish_draft(
+                None,
+                att_id,
+                confirm=True,
+                schedule_owner="server",
+                platform_options=opts,
+                now_dt=current_dt,
+            )
+            worked = True
+        except Exception:
+            logger.exception("Scheduled publish_draft promotion failed for attempt %s", att_id)
 
-    rec = service.reconcile_active_attempts(actor=None, min_interval_sec=5.0, limit=15)
-    if rec.get("reconciled", 0) > 0:
-        worked = True
+    try:
+        rec = service.reconcile_active_attempts(actor=None, min_interval_sec=5.0, limit=15)
+        if rec.get("reconciled", 0) > 0:
+            worked = True
+    except Exception:
+        logger.exception("Scheduled reconcile_active_attempts failed")
 
     return worked

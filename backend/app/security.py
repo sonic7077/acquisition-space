@@ -103,11 +103,27 @@ class SecretStore:
     def __init__(self, directory: Path):
         path = directory / 'master.key'
         if not path.exists():
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            with os.fdopen(fd, 'wb') as stream:
-                stream.write(Fernet.generate_key())
-        os.chmod(path, 0o600)
-        self.cipher = Fernet(path.read_bytes())
+            tmp_path = directory / f'.master.key.{os.getpid()}.{os.urandom(6).hex()}.tmp'
+            try:
+                fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write(Fernet.generate_key())
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                try:
+                    os.link(tmp_path, path)
+                except FileExistsError:
+                    pass
+            finally:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        self.cipher = Fernet(path.read_bytes().strip())
 
     def encrypt(self, value):
         return self.cipher.encrypt(value.encode()).decode()

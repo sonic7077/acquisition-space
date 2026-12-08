@@ -258,6 +258,9 @@ export default function OpsAccounts(c: Ctx) {
                   const avail = String(a.availability_status || "ready");
                   const isDimmed = avail === "node_offline" || avail === "disabled";
                   const liveDisabled = !["ready", "platform_expired"].includes(avail);
+                  const canManage = a.can_manage !== false;
+                  const canOperateNode = a.can_operate_node !== false;
+                  const canRemove = a.can_remove !== false;
                   return (
                     <tr key={a.id} className={isDimmed ? "ops-row-dimmed" : undefined}>
                       <td>
@@ -268,7 +271,10 @@ export default function OpsAccounts(c: Ctx) {
                       <td>{a.platform_name}</td>
                       <td>
                         <div>{a.node_name || "本机执行端"}</div>
-                        <small className="muted">{a.node_status === "online" ? "在线" : a.node_status || "离线"}</small>
+                        <small className="muted">
+                          {a.node_status === "online" ? "在线" : a.node_status || "离线"}
+                          {a.owner_name && ` · 归属：${a.owner_name}`}
+                        </small>
                       </td>
                       <td>
                         <Badge value={a.login_status} />
@@ -291,11 +297,13 @@ export default function OpsAccounts(c: Ctx) {
                       <td>
                         {a.active ? (
                           <div className="button-row">
-                            <button className="text-button" onClick={() => setRemarkTarget(a)}>
-                              <MessageSquarePlus size={14} />
-                              备注
-                            </button>
-                            {a.platform !== "GongZhongHao" && (
+                            {canManage && (
+                              <button className="text-button" onClick={() => setRemarkTarget(a)}>
+                                <MessageSquarePlus size={14} />
+                                备注
+                              </button>
+                            )}
+                            {canOperateNode && a.platform !== "GongZhongHao" && (
                               <button
                                 className="text-button"
                                 disabled={busy || liveDisabled}
@@ -321,27 +329,28 @@ export default function OpsAccounts(c: Ctx) {
                                 {avail === "platform_expired" || isLoginExpired(a.login_status) ? "扫码重登" : "获取登录链接"}
                               </button>
                             )}
-                            {a.account_status === "disabled" ? (
-                              <button
-                                className="text-button primary-text"
-                                onClick={() =>
-                                  c.run(async () => {
-                                    await post(`/ops/accounts/${a.id}/online`, {});
-                                    load();
-                                  }, `已恢复上线「${a.nickname}」`)
-                                }
-                              >
-                                上线启用
-                              </button>
-                            ) : (
-                              <button
-                                className="text-button"
-                                onClick={() => setOfflineAccountTarget(a)}
-                              >
-                                下线禁用
-                              </button>
-                            )}
-                            {a.platform === "Channels" && (
+                            {canManage &&
+                              (a.account_status === "disabled" ? (
+                                <button
+                                  className="text-button primary-text"
+                                  onClick={() =>
+                                    c.run(async () => {
+                                      await post(`/ops/accounts/${a.id}/online`, {});
+                                      load();
+                                    }, `已恢复上线「${a.nickname}」`)
+                                  }
+                                >
+                                  上线启用
+                                </button>
+                              ) : (
+                                <button
+                                  className="text-button"
+                                  onClick={() => setOfflineAccountTarget(a)}
+                                >
+                                  下线禁用
+                                </button>
+                              ))}
+                            {canOperateNode && a.platform === "Channels" && (
                               <>
                                 <button
                                   className="text-button"
@@ -370,20 +379,24 @@ export default function OpsAccounts(c: Ctx) {
                                 </button>
                               </>
                             )}
-                            <button
-                              className="text-button"
-                              disabled={liveDisabled}
-                              onClick={() => setRemoveTarget(a)}
-                            >
-                              <Trash2 size={14} />
-                              移除账号
-                            </button>
-                            <button
-                              className="text-button danger-text"
-                              onClick={() => setSoftDeleteTarget(a)}
-                            >
-                              逻辑删除
-                            </button>
+                            {canRemove && (
+                              <button
+                                className="text-button"
+                                disabled={liveDisabled}
+                                onClick={() => setRemoveTarget(a)}
+                              >
+                                <Trash2 size={14} />
+                                移除账号
+                              </button>
+                            )}
+                            {canManage && (
+                              <button
+                                className="text-button danger-text"
+                                onClick={() => setSoftDeleteTarget(a)}
+                              >
+                                逻辑删除
+                              </button>
+                            )}
                             {allowHardDelete && (
                               <button
                                 className="text-button danger-text"
@@ -391,6 +404,9 @@ export default function OpsAccounts(c: Ctx) {
                               >
                                 物理删除(测试)
                               </button>
+                            )}
+                            {!canManage && !canOperateNode && !canRemove && !allowHardDelete && (
+                              <small className="muted">只读</small>
                             )}
                           </div>
                         ) : (

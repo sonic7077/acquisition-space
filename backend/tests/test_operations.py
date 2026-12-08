@@ -1489,7 +1489,8 @@ def test_vcat_agent_node_name_bidirectional_sync_and_health(tmp_path):
         health_srv = start_local_helper_server(runner, "http://127.0.0.1:18787", port=0)
         assert health_srv is not None
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{health_srv.server_port}/health", timeout=3) as resp:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{health_srv.server_port}/health", timeout=3) as resp:
                 health_payload = json.loads(resp.read().decode("utf-8"))
             assert health_payload["node_id"] == node_id
             assert health_payload["node_name"] == "niekun"
@@ -2107,3 +2108,120 @@ def test_agent_version_reporting_remote_self_upgrade_and_offline_script(tmp_path
             assert admin.post(f"/api/ops/nodes/{node_id}/upgrade", json={}).status_code == 409
     finally:
         mcp_srv.shutdown()
+
+
+def test_leader_node_permissions_and_filtered_interaction_lists(tmp_path):
+    mcp_srv, mcp_url, _ = start_mock_mcp_server()
+    try:
+        app, admin, member, ip, _, _, _, _ = _setup_workspace(tmp_path)
+        team_id = admin.get("/api/teams").json()[0]["id"]
+        other_team = admin.post("/api/teams", json={"name": "运营二组"}).json()
+        other_ip = admin.post("/api/ips", json={"name": "二组IP", "team_id": other_team["id"]}).json()
+        assert admin.post(
+            "/api/users",
+            json={
+                "username": "leader1",
+                "name": "组长甲",
+                "password": "Leader-123456!",
+                "role": "leader",
+                "team_id": team_id,
+                "ip_ids": [ip["id"]],
+            },
+        ).status_code == 200
+        leader = TestClient(app)
+        assert leader.post("/api/auth/login", json={"username": "leader1", "password": "Leader-123456!"}).status_code == 200
+
+        with (
+            start_paired_agent(app, admin, mcp_url, tmp_path / "ag_admin", "管理员本机") as (_, admin_node_id),
+            start_paired_agent(app, member, mcp_url, tmp_path / "ag_member", "队员甲本机") as (_, member_node_id),
+            start_paired_agent(app, leader, mcp_url, tmp_path / "ag_leader", "组长甲本机") as (_, leader_node_id),
+        ):
+            admin_sync = admin.post("/api/ops/accounts/sync", json={"node_id": admin_node_id})
+            assert admin_sync.status_code == 200
+            admin_acc_id = admin_sync.json()["accounts"][0]["id"]
+            assert admin.post(f"/api/ops/accounts/{admin_acc_id}/bind", json={"ip_id": other_ip["id"]}).status_code == 200
+
+            member_sync = member.post("/api/ops/accounts/sync", json={"node_id": member_node_id})
+            assert member_sync.status_code == 200
+            member_acc_id = member_sync.json()["accounts"][0]["id"]
+
+            leader_sync = leader.post("/api/ops/accounts/sync", json={"node_id": leader_node_id})
+            assert leader_sync.status_code == 200
+            leader_acc_id = leader_sync.json()["accounts"][0]["id"]
+
+            # 1. Leader sees own node as manageable and teammate's node as read-only with owner_name
+            nodes = {n["id"]: n for n in leader.get("/api/ops/nodes").json()["nodes"]}
+            assert nodes[leader_node_id]["can_manage"] is True
+            assert nodes[member_node_id]["can_manage"] is False
+            assert nodes[member_node_id]["owner_name"] == "队员甲"
+
+            # 2. Leader sees teammate's account with can_operate_node=False and own account with can_operate_node=True
+            accounts = {a["id"]: a for a in leader.get("/api/ops/accounts").json()}
+            assert accounts[leader_acc_id]["can_operate_node"] is True
+            assert accounts[member_acc_id]["can_operate_node"] is False
+            assert accounts[member_acc_id]["owner_name"] == "队员甲"
+
+            # 3. Comments / messages / punish feeds do not fail with 403 due to teammate's local node
+            assert leader.get("/api/ops/comments").status_code == 200
+            assert leader.get("/api/ops/messages/sessions").status_code == 200
+            assert leader.get("/api/ops/punish-feeds").status_code == 200
+
+            # 4. Leader cannot toggle/run monitor on teammate's node
+            assert leader.post("/api/ops/monitors/7/toggle", json={"enabled": False, "node_id": member_node_id}).status_code == 403
+            assert leader.post("/api/ops/monitors/7/run", json={"confirm": True, "node_id": member_node_id}).status_code == 403
+
+            # 5. Leader cannot offline or soft-delete cross-team / admin accounts
+            assert leader.post(f"/api/ops/accounts/{admin_acc_id}/offline", json={"reason": "越权测试"}).status_code == 403
+            assert leader.post(f"/api/ops/accounts/{admin_acc_id}/soft-delete", json={"confirm": True}).status_code == 403
+    finally:
+        mcp_srv.shutdown()
+
+
+def test_remote_deploy_public_url_and_adaptive_secure_cookie(tmp_path, monkeypatch):
+    app = create_app(tmp_path)
+    reset_password(app, "admin", "Admin-123456!")
+
+    # 1. Cookie Secure flag adapts to X-Forwarded-Proto=https and explicit SECURE_COOKIE overrides
+    monkeypatch.delenv("SECURE_COOKIE", raising=False)
+    c_http = TestClient(app)
+    r_http = c_http.post("/api/auth/login", json={"username": "admin", "password": "Admin-123456!"})
+    assert r_http.status_code == 200
+    assert "secure" not in r_http.headers.get("set-cookie", "").lower()
+
+    c_https = TestClient(app)
+    r_https = c_https.post(
+        "/api/auth/login",
+        json={"username": "admin", "password": "Admin-123456!"},
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert r_https.status_code == 200
+    assert "secure" in r_https.headers.get("set-cookie", "").lower()
+
+    monkeypatch.setenv("SECURE_COOKIE", "0")
+    r_forced_off = TestClient(app).post(
+        "/api/auth/login",
+        json={"username": "admin", "password": "Admin-123456!"},
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert r_forced_off.status_code == 200
+    assert "secure" not in r_forced_off.headers.get("set-cookie", "").lower()
+
+    # 2. Deploy config & deploy plan honor X-Forwarded-* and ACQUISITION_PUBLIC_URL
+    monkeypatch.delenv("ACQUISITION_PUBLIC_URL", raising=False)
+    cfg_fwd = c_http.get(
+        "/api/ops/agent/deploy-config",
+        headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "ops.remote.example"},
+    )
+    assert cfg_fwd.status_code == 200
+    assert cfg_fwd.json()["default_urls"]["macos_arm64"].startswith("https://ops.remote.example/")
+
+    monkeypatch.setenv("ACQUISITION_PUBLIC_URL", "https://public.example.com/")
+    cfg_env = c_http.get("/api/ops/agent/deploy-config")
+    assert cfg_env.status_code == 200
+    assert cfg_env.json()["default_urls"]["linux_x64"] == "https://public.example.com/api/ops/agent/package?os=linux_x64"
+
+    plan = c_http.post("/api/ops/agent/deploy-plan", json={"os_key": "linux_x64", "label": "远程节点"})
+    assert plan.status_code == 200
+    assert plan.json()["package_url"] == "https://public.example.com/api/ops/agent/package?os=linux_x64"
+    assert "https://public.example.com" in plan.json()["script_content"]
+    assert "https://public.example.com" in plan.json()["one_line_command"]
