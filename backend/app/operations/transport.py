@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-import asyncio
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -18,6 +18,16 @@ import urllib.parse
 from sqlalchemy import select
 
 from ..db import AgentCommand, ExecutorNode, now, uid
+
+CURRENT_LOCAL_NODE_ID: ContextVar[str | None] = ContextVar("current_local_node_id", default=None)
+
+
+def get_current_local_node_id() -> str | None:
+    val = CURRENT_LOCAL_NODE_ID.get()
+    if not val:
+        return None
+    cleaned = str(val).strip()
+    return cleaned or None
 
 ALLOWED_TOOLS = {
     "internal_self_upgrade",
@@ -463,7 +473,7 @@ class AgentRelayMcpTransport:
 
 
 class TransportRouter:
-    """Resolve the operator's 1:1 local companion agent node and relay transport."""
+    """Resolve user-owned local companion agent nodes (1:N) with strict local-machine routing."""
 
     def __init__(self, app) -> None:
         self.app = app
@@ -482,7 +492,65 @@ class TransportRouter:
     def _is_node_ready(self, node: ExecutorNode | None) -> bool:
         return self.is_node_ready(node)
 
-    def resolve_node(self, db, *, node_id: str | None = None, actor=None) -> ExecutorNode:
+    def pick_best_owner_node(
+        self,
+        db,
+        owner_user_id: str | None,
+        *,
+        preferred_node_id: str | None = None,
+        require_ready: bool = False,
+    ) -> ExecutorNode | None:
+        if not owner_user_id:
+            return None
+        candidates = list(
+            db.scalars(
+                select(ExecutorNode)
+                .where(
+                    ExecutorNode.transport_mode == "agent_relay",
+                    ExecutorNode.owner_user_id == owner_user_id,
+                    ExecutorNode.status != "revoked",
+                )
+                .order_by(
+                    ExecutorNode.is_default.desc(),
+                    ExecutorNode.last_heartbeat_at.desc(),
+                    ExecutorNode.created_at.desc(),
+                )
+            )
+        )
+        if not candidates:
+            return None
+        by_id = {n.id: n for n in candidates}
+        # 1. Preferred ready node (e.g. local_path owner_node_id or last synced node)
+        if preferred_node_id and preferred_node_id in by_id and self.is_node_ready(by_id[preferred_node_id]):
+            return by_id[preferred_node_id]
+        # 2. Default ready node
+        for n in candidates:
+            if getattr(n, "is_default", False) and self.is_node_ready(n):
+                return n
+        # 3. Most recently active ready node
+        for n in candidates:
+            if self.is_node_ready(n):
+                return n
+        if require_ready:
+            return None
+        # 4. Fallback to offline preferred / default / most recent node
+        if preferred_node_id and preferred_node_id in by_id:
+            return by_id[preferred_node_id]
+        for n in candidates:
+            if getattr(n, "is_default", False):
+                return n
+        return candidates[0]
+
+    def resolve_node(
+        self,
+        db,
+        *,
+        node_id: str | None = None,
+        actor=None,
+        owner_user_id: str | None = None,
+        preferred_node_id: str | None = None,
+    ) -> ExecutorNode:
+        # 1. Explicit node_id requested (node management, explicit sync/local-ticket, or local_path constraint)
         if node_id:
             node = db.get(ExecutorNode, node_id)
             if not node or node.transport_mode != "agent_relay":
@@ -493,19 +561,26 @@ class TransportRouter:
                 raise PermissionError("只能操作绑定到本人账号的本机执行节点")
             return node
 
+        # 2. Interactive request carrying X-Local-Node-Id: strictly enforce current computer's node
+        local_nid = get_current_local_node_id()
+        if local_nid and actor is not None:
+            local_node = db.get(ExecutorNode, local_nid)
+            if not local_node or local_node.transport_mode != "agent_relay" or local_node.status == "revoked":
+                raise ValueError("当前电脑的本机执行端已解绑或未配对，请在本机重新配对后再执行操作")
+            if actor.role != "admin" and local_node.owner_user_id != actor.id:
+                raise PermissionError("当前电脑运行的是其他账号配对的执行端，请解绑后用本人账号重新配对")
+            return local_node
+
+        # 3. Interactive request without X-Local-Node-Id (e.g. non-loopback / API / test): use actor's best node
         if actor is not None:
-            own = db.scalar(
-                select(ExecutorNode)
-                .where(
-                    ExecutorNode.transport_mode == "agent_relay",
-                    ExecutorNode.owner_user_id == actor.id,
-                    ExecutorNode.status != "revoked",
-                )
-                .order_by(ExecutorNode.last_heartbeat_at.desc(), ExecutorNode.created_at.desc())
-            )
+            own = self.pick_best_owner_node(db, actor.id, preferred_node_id=preferred_node_id)
             if own:
                 return own
             if actor.role == "admin":
+                if owner_user_id and owner_user_id != actor.id:
+                    owner_node = self.pick_best_owner_node(db, owner_user_id, preferred_node_id=preferred_node_id)
+                    if owner_node:
+                        return owner_node
                 candidates = list(
                     db.scalars(
                         select(ExecutorNode)
@@ -513,16 +588,34 @@ class TransportRouter:
                             ExecutorNode.transport_mode == "agent_relay",
                             ExecutorNode.status != "revoked",
                         )
-                        .order_by(ExecutorNode.last_heartbeat_at.desc(), ExecutorNode.created_at.desc())
+                        .order_by(
+                            ExecutorNode.is_default.desc(),
+                            ExecutorNode.last_heartbeat_at.desc(),
+                            ExecutorNode.created_at.desc(),
+                        )
                     )
                 )
+                if preferred_node_id:
+                    for cand in candidates:
+                        if cand.id == preferred_node_id and self.is_node_ready(cand):
+                            return cand
                 for cand in candidates:
                     if self.is_node_ready(cand):
                         return cand
                 if candidates:
                     return candidates[0]
+        elif owner_user_id:
+            # 4. Background / scheduler execution (actor=None): resolve target owner's best node,
+            # falling back to the account's last synced active node if reassigned without own node.
+            owner_node = self.pick_best_owner_node(db, owner_user_id, preferred_node_id=preferred_node_id)
+            if owner_node:
+                return owner_node
+            if preferred_node_id:
+                ref = db.get(ExecutorNode, preferred_node_id)
+                if ref and ref.transport_mode == "agent_relay" and ref.status != "revoked":
+                    return ref
 
-        raise ValueError("尚未配对本机执行端（Agent），请先在「运营 → 账号与授权」安装并配对本机 Agent")
+        raise ValueError("当前账号暂无可用本机执行端，请先在本机部署并配对执行端后再执行操作")
 
     def transport_for(self, db, node: ExecutorNode, *, sync_wait_sec: float = 20.0) -> McpExecutionTransport:
         return AgentRelayMcpTransport(

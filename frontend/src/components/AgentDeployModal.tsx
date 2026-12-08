@@ -12,7 +12,7 @@ import {
   KeyRound,
   Sparkles,
 } from "lucide-react";
-import { api, post, type Row } from "../api";
+import { api, post, probeLocalAgentHealth, type Row } from "../api";
 import { Field, Modal, Notice } from "./ui";
 import { type Ctx } from "../context";
 
@@ -153,7 +153,10 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
       })) as Row;
       let ticket = "";
       try {
-        const tRes = (await post("/ops/my-agent/local-ticket", {})) as Row;
+        const tRes = (await post(
+          "/ops/my-agent/local-ticket",
+          localHealth?.node_id ? { node_id: localHealth.node_id } : {},
+        )) as Row;
         ticket = String(tRes?.ticket || "");
       } catch {
         // Optional when unpaired
@@ -177,6 +180,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
       }
       setPairSucceeded(true);
       setLocalHealth(body.health || null);
+      void probeLocalAgentHealth(true);
       setPairMessage(
         body.health?.mcp_ready
           ? `配对成功！执行端「${body.node_name || label}」已在线且发布端就绪。`
@@ -232,7 +236,10 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
     try {
       let ticket = "";
       try {
-        const tRes = (await post("/ops/my-agent/local-ticket", {})) as Row;
+        const tRes = (await post(
+          "/ops/my-agent/local-ticket",
+          localHealth?.node_id ? { node_id: localHealth.node_id } : {},
+        )) as Row;
         ticket = String(tRes?.ticket || "");
       } catch {
         // ignore
@@ -254,6 +261,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
       }
       setMcpTokenInput("");
       await probeLocalSilent();
+      void probeLocalAgentHealth(true);
       onDone?.();
       setPairMessage(
         body.diagnose?.mcp_ready

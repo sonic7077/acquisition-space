@@ -93,6 +93,7 @@ class ExecutorNode(Base):
     egress_ip: Mapped[str | None] = mapped_column(String, nullable=True)
     lan_zone: Mapped[str | None] = mapped_column(String, nullable=True)
     is_activated: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[str] = mapped_column(String, default=now)
     updated_at: Mapped[str] = mapped_column(String, default=now, onupdate=now)
 
@@ -203,7 +204,7 @@ class PlatformAccount(Base):
     __tablename__ = 'platform_accounts'
     __table_args__ = (UniqueConstraint('promoter_account_id', 'vendor_uid', name='uq_platform_account_promoter_vendor'),)
     id: Mapped[str] = mapped_column(String, primary_key=True, default=uid)
-    node_id: Mapped[str] = mapped_column(String, index=True)
+    node_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     promoter_account_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     owner_user_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     vendor_uid: Mapped[str] = mapped_column(String, index=True)
@@ -285,6 +286,7 @@ class PublishAttempt(Base):
     idempotency_key: Mapped[str] = mapped_column(String, unique=True, index=True)
     state: Mapped[str] = mapped_column(String, default='QUEUED', index=True)
     node_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    node_name_snapshot: Mapped[str | None] = mapped_column(String, nullable=True)
     lease_until: Mapped[str | None] = mapped_column(String, nullable=True)
     submit_started_at: Mapped[str | None] = mapped_column(String, nullable=True)
     vendor_local_id: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -412,6 +414,10 @@ def database(path):
     with engine.begin() as conn:
         added_cols: set[tuple[str, str]] = set()
         for table, column, col_type in (
+            ('executor_nodes', 'owner_user_id', 'TEXT'),
+            ('executor_nodes', 'last_heartbeat_at', 'TEXT'),
+            ('executor_nodes', 'created_at', 'TEXT'),
+            ('executor_nodes', 'updated_at', 'TEXT'),
             ('executor_nodes', 'revoked_at', 'TEXT'),
             ('executor_nodes', 'provider', "TEXT DEFAULT 'vcat'"),
             ('executor_nodes', 'active_promoter_user_id', 'TEXT'),
@@ -427,6 +433,7 @@ def database(path):
             ('executor_nodes', 'egress_ip', 'TEXT'),
             ('executor_nodes', 'lan_zone', 'TEXT'),
             ('executor_nodes', 'is_activated', 'BOOLEAN DEFAULT 0'),
+            ('executor_nodes', 'is_default', 'BOOLEAN DEFAULT 0'),
             ('promoter_accounts', 'deactivated_at', 'TEXT'),
             ('platform_accounts', 'removed_at', 'TEXT'),
             ('platform_accounts', 'owner_user_id', 'TEXT'),
@@ -457,12 +464,59 @@ def database(path):
             ('publish_attempts', 'last_verified_at', 'TEXT'),
             ('publish_attempts', 'last_progress_at', 'TEXT'),
             ('publish_attempts', 'verify_attempts', 'INTEGER DEFAULT 0'),
+            ('publish_attempts', 'node_name_snapshot', 'TEXT'),
             ('agent_commands', 'progress_json', 'JSON'),
         ):
             cols = {row[1] for row in conn.exec_driver_sql(f'PRAGMA table_info({table})').fetchall()}
             if column not in cols:
                 conn.exec_driver_sql(f'ALTER TABLE {table} ADD COLUMN {column} {col_type}')
                 added_cols.add((table, column))
+        # Migrate legacy platform_accounts where node_id had NOT NULL constraint
+        pa_info = conn.exec_driver_sql('PRAGMA table_info(platform_accounts)').fetchall()
+        node_id_col = next((row for row in pa_info if row[1] == 'node_id'), None)
+        if node_id_col is not None and int(node_id_col[3] or 0) == 1:
+            old_cols_set = {row[1] for row in pa_info}
+            conn.exec_driver_sql('DROP TABLE IF EXISTS platform_accounts__old_mig')
+            conn.exec_driver_sql('ALTER TABLE platform_accounts RENAME TO platform_accounts__old_mig')
+            for (idx_name,) in conn.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='platform_accounts__old_mig' AND sql IS NOT NULL"
+            ).fetchall():
+                conn.exec_driver_sql(f'DROP INDEX IF EXISTS "{idx_name}"')
+            PlatformAccount.__table__.create(conn)
+            new_info = conn.exec_driver_sql('PRAGMA table_info(platform_accounts)').fetchall()
+            ts_mig = now()
+            notnull_defaults = {
+                'platform_name': "''",
+                'nickname': "''",
+                'source': "'promoter_import'",
+                'tags_json': "'[]'",
+                'remark': "''",
+                'login_status': "'未知'",
+                'is_verified': '0',
+                'verify_summary_json': "'{}'",
+                'account_status': "'active'",
+                'active': '1',
+                'created_at': f"'{ts_mig}'",
+                'updated_at': f"'{ts_mig}'",
+            }
+            target_cols: list[str] = []
+            select_exprs: list[str] = []
+            for row in new_info:
+                col_name = row[1]
+                if col_name in old_cols_set:
+                    target_cols.append(f'"{col_name}"')
+                    if col_name in notnull_defaults:
+                        select_exprs.append(f'COALESCE("{col_name}", {notnull_defaults[col_name]})')
+                    else:
+                        select_exprs.append(f'"{col_name}"')
+                elif col_name in notnull_defaults:
+                    target_cols.append(f'"{col_name}"')
+                    select_exprs.append(notnull_defaults[col_name])
+            conn.exec_driver_sql(
+                f'INSERT INTO platform_accounts ({", ".join(target_cols)}) '
+                f'SELECT {", ".join(select_exprs)} FROM platform_accounts__old_mig'
+            )
+            conn.exec_driver_sql('DROP TABLE platform_accounts__old_mig')
         conn.exec_driver_sql("""
             UPDATE platform_accounts
             SET owner_user_id = COALESCE(
@@ -485,6 +539,39 @@ def database(path):
                 WHERE id = 'server-direct-default'
                    OR id IN (SELECT DISTINCT node_id FROM promoter_accounts WHERE status = 'active' AND node_id IS NOT NULL)
             """)
+        # Ensure every user with active client_local nodes has a default node
+        owners_without_default = [
+            row[0]
+            for row in conn.exec_driver_sql("""
+                SELECT DISTINCT owner_user_id
+                FROM executor_nodes
+                WHERE node_scope = 'client_local'
+                  AND status != 'revoked'
+                  AND owner_user_id IS NOT NULL
+                  AND owner_user_id NOT IN (
+                      SELECT DISTINCT owner_user_id
+                      FROM executor_nodes
+                      WHERE node_scope = 'client_local'
+                        AND status != 'revoked'
+                        AND is_default = 1
+                        AND owner_user_id IS NOT NULL
+                  )
+            """).fetchall()
+        ]
+        for owner_uid in owners_without_default:
+            pick = conn.exec_driver_sql(
+                """
+                SELECT id FROM executor_nodes
+                WHERE owner_user_id = ?
+                  AND node_scope = 'client_local'
+                  AND status != 'revoked'
+                ORDER BY COALESCE(last_heartbeat_at, updated_at, created_at) DESC
+                LIMIT 1
+                """,
+                (owner_uid,),
+            ).fetchone()
+            if pick:
+                conn.exec_driver_sql('UPDATE executor_nodes SET is_default = 1 WHERE id = ?', (pick[0],))
     return engine, sessionmaker(engine, expire_on_commit=False)
 
 

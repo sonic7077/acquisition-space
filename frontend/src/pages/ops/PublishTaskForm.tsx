@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api, post } from "../../api";
 import { Field, Modal, Notice, getError } from "../../components/ui";
+import LocalNodeDeployBanner from "../../components/LocalNodeDeployBanner";
 import { type Ctx, useRows } from "../../context";
 import { publishDraftLabel } from "../publishDraftLabel";
 import PublishOptionsFields, {
@@ -165,6 +166,9 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
   return (
     <Modal title="新建发布任务" onClose={() => { if (!saving) close(); }}>
       <form onSubmit={create} aria-busy={saving}>
+        {!manual && !wechat && (
+          <LocalNodeDeployBanner ctx={c} scene="自动发布、定时发布与推送草稿箱" compact />
+        )}
         <Field label="当前批准稿件">
           <select name="draft_id" required value={draftId} disabled={saving} onChange={(e) => {
             setPlatform("");

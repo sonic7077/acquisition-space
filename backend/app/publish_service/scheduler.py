@@ -133,9 +133,11 @@ def run_once(app, *, now_dt: datetime | None = None) -> bool:
             acc = db.get(PlatformAccount, target.account_id)
             if not acc or not acc.active or (acc.account_status or "active") != "active":
                 continue
-            node = db.get(ExecutorNode, acc.node_id)
+            node = service.resolve_background_node_for_target(db, acc, target)
             if not node or not service.router.is_node_ready(node):
                 continue
+            att.node_id = node.id
+            att.node_name_snapshot = node.name
 
             mode = target.schedule_mode or ("immediate_draft" if target.execution_mode == "draft" else "auto_publish")
             is_publish_draft = bool(att.idempotency_key.startswith("publish-draft:") and (att.vendor_draft_id or target.vcat_draft_id))

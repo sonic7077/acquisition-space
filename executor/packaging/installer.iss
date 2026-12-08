@@ -1,4 +1,4 @@
-; Inno Setup script for Acquisition Space 1:1 Local Companion Agent (Windows x64)
+﻿; Inno Setup script for Acquisition Space 1:1 Local Companion Agent (Windows x64)
 ; User-level installation (no UAC admin prompt required) with legacy CLI migration and full cleanup on uninstall.
 
 #ifndef AppVersion
@@ -27,6 +27,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 Source: ".build-windows\dist\AcquisitionAgent\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "cleanup_legacy.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "uninstall_cleanup.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Registry]
 ; Auto-start at user logon (no console window)
@@ -38,10 +40,10 @@ Root: HKCU; Subkey: "Software\Classes\acq-vcat-agent\shell\open\command"; ValueT
 
 [Run]
 ; Take over legacy CLI scheduled task/processes cleanly before starting GUI tray app (preserves credentials & MCP token)
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command ""Unregister-ScheduledTask -TaskName 'AcquisitionVcatAgent' -Confirm:$false -ErrorAction SilentlyContinue; Get-CimInstance Win32_Process -Filter \""CommandLine LIKE '%vcat_agent.py%' OR CommandLine LIKE '%start-agent.cmd%'\"\" -ErrorAction SilentlyContinue | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"""; Flags: runhidden waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\cleanup_legacy.ps1"""; Flags: runhidden waituntilterminated
 ; Launch immediately in tray mode (enters unpaired standby or resumes existing credentials)
 Filename: "{app}\AcquisitionAgent.exe"; Description: "启动获客空间本机执行端（后台托盘运行）"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 ; Full cleanup of BOTH GUI app and any legacy CLI scheduled task, state dir, and user env vars (never touches ~/.vcat)
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command ""Unregister-ScheduledTask -TaskName 'AcquisitionVcatAgent' -Confirm:$false -ErrorAction SilentlyContinue; Get-Process -Name 'AcquisitionAgent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Get-CimInstance Win32_Process -Filter \""CommandLine LIKE '%vcat_agent.py%' OR CommandLine LIKE '%start-agent.cmd%'\"\" -ErrorAction SilentlyContinue | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}; $sd=Join-Path $env:USERPROFILE '.acquisition-vcat-agent'; if(Test-Path $sd){{ Remove-Item -Path $sd -Recurse -Force -ErrorAction SilentlyContinue }}; @('ACQ_VCAT_AGENT_HOME','ACQ_VCAT_AGENT_BIN','ACQ_VCAT_AGENT_PYTHON','VCAT_SERVER_URL') | ForEach-Object {{ [Environment]::SetEnvironmentVariable($_,$null,'User') }}"""; Flags: runhidden waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\uninstall_cleanup.ps1"""; Flags: runhidden waituntilterminated

@@ -12,6 +12,7 @@ import {
   type Row,
 } from "../api";
 import { Badge, Empty, Card, Field, Notice, getError } from "../components/ui";
+import LocalNodeDeployBanner from "../components/LocalNodeDeployBanner";
 import { type Ctx, useRows } from "../context";
 import Teleprompter from "./Teleprompter";
 import PendingContentDialog from "./PendingContentDialog";
@@ -349,6 +350,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
 
   return (
     <>
+      <LocalNodeDeployBanner ctx={c} scene="本机自有视频零上传、发布与推送草稿箱" />
       <Card
         title={`已审批稿件 · ${drafts.length}`}
         subtitle={
@@ -448,6 +450,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               {generationLocked(selectedDraft) && <p className="muted">上传视频后，发布任务将选用自主上传的媒体。</p>}
               {!isWechatDerivative && (
                 <div style={{ padding: "12px", borderRadius: 10, border: "1px solid #cbd5e1", background: "#f8fafc" }}>
+                  <LocalNodeDeployBanner ctx={c} scene="本机自有视频零上传" compact />
                   <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
                     <HardDrive size={15} />
                     <strong>自主上传（本机路径 · 零上传）</strong>

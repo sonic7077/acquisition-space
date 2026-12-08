@@ -1,4 +1,4 @@
-"""Internal agent relay endpoints for the 1:1 local companion agent."""
+"""Internal agent relay endpoints for user-owned local companion agents (1:N multi-node)."""
 from __future__ import annotations
 
 import asyncio
@@ -140,33 +140,19 @@ def register_agent_routes(app):
 
             owner_id = pair.owner_user_id or pair.created_by
             node_scope = (getattr(pair, "node_scope", None) or "client_local").strip() or "client_local"
-            # 1 operator = at most 1 active local companion agent node; revoke previous active client_local nodes
+            # User ↔ ExecutorNode is 1:N: allow multiple local nodes across devices without revoking existing ones.
+            # If the user has no default active client_local node yet, mark this newly registered node as default.
+            has_default = False
             if owner_id and node_scope == "client_local":
-                old_nodes = list(
-                    db.scalars(
-                        select(ExecutorNode).where(
-                            ExecutorNode.owner_user_id == owner_id,
-                            ExecutorNode.node_scope == "client_local",
-                            ExecutorNode.status != "revoked",
-                        )
-                    )
+                existing_default = db.scalar(
+                    select(ExecutorNode.id).where(
+                        ExecutorNode.owner_user_id == owner_id,
+                        ExecutorNode.node_scope == "client_local",
+                        ExecutorNode.status != "revoked",
+                        ExecutorNode.is_default.is_(True),
+                    ).limit(1)
                 )
-                ts = now()
-                for old in old_nodes:
-                    old.status = "revoked"
-                    old.secret_hash = None
-                    old.revoked_at = ts
-                    old.updated_at = ts
-                    revoked_ids.append(old.id)
-                    for cmd in db.scalars(
-                        select(AgentCommand).where(
-                            AgentCommand.node_id == old.id,
-                            AgentCommand.status.in_(("queued", "leased")),
-                        )
-                    ):
-                        cmd.status = "expired"
-                        cmd.finished_at = ts
-                        cmd.updated_at = ts
+                has_default = existing_default is not None
 
             raw_secret = "vcat_node_" + secrets.token_urlsafe(32)
             caps: dict[str, Any] = {}
@@ -190,6 +176,7 @@ def register_agent_routes(app):
                 status="online",
                 vcat_version=data.vcat_version,
                 capabilities_json=caps,
+                is_default=(bool(owner_id) and node_scope == "client_local" and not has_default),
                 last_heartbeat_at=now(),
             )
             pair.used_at = now()
@@ -201,6 +188,7 @@ def register_agent_routes(app):
                 "node_scope": node.node_scope,
                 "owner_user_id": node.owner_user_id,
                 "node_secret": raw_secret,
+                "is_default": bool(node.is_default),
                 "revoked_old_nodes": len(revoked_ids),
             }
         for rid in revoked_ids:

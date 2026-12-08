@@ -13,6 +13,7 @@ import { api, post, type Row } from "../../api";
 import { Badge, Card, Empty, Field, Modal, Notice, safeHttpUrl } from "../../components/ui";
 import ExecutorNodesPanel from "../../components/ExecutorNodesPanel";
 import AgentDeployModal from "../../components/AgentDeployModal";
+import LocalNodeDeployBanner, { useLocalNodeStatus } from "../../components/LocalNodeDeployBanner";
 import { type Ctx } from "../../context";
 
 const PLATFORMS = [
@@ -62,14 +63,16 @@ export default function OpsAccounts(c: Ctx) {
     load(includeRemoved, filterAvailability);
   }, [c.version, includeRemoved, filterAvailability]);
 
-  const myNode: Row | null = nodesInfo?.my_node || null;
+  const localState = useLocalNodeStatus(nodesInfo, c.me?.id);
+  const myNode: Row | null = localState.localNode || nodesInfo?.my_node || null;
   const allowHardDelete = Boolean(nodesInfo?.allow_account_hard_delete) && c.me.role === "admin";
+  const localReady = localState.status === "local_ready" || Boolean(myNode && myNode.status === "online");
 
   async function syncMyAccounts() {
     setBusy(true);
     await c.run(async () => {
       const res = await post("/ops/accounts/sync", {
-        ...(myNode?.id ? { node_id: myNode.id } : {}),
+        ...(localState.localNode?.id ? { node_id: localState.localNode.id } : {}),
       });
       setAccounts(res.accounts || []);
       load();
@@ -89,7 +92,7 @@ export default function OpsAccounts(c: Ctx) {
         ? await post(`/ops/accounts/${reloginAccount.id}/login-link`, isChannels ? { sub_type: subTypeVal } : {})
         : await post("/ops/login-links", {
             platform: plat,
-            ...(myNode?.id ? { node_id: myNode.id } : {}),
+            ...(localState.localNode?.id ? { node_id: localState.localNode.id } : {}),
             ...(isChannels ? { sub_type: subTypeVal } : {}),
           });
       setChallenge(ch);
@@ -129,27 +132,35 @@ export default function OpsAccounts(c: Ctx) {
 
   return (
     <>
+      <LocalNodeDeployBanner
+        ctx={c}
+        scene="同步业务账号、扫码新增账号与账号诊断"
+        nodesInfo={nodesInfo}
+        onDeployed={() => load()}
+      />
       <Notice>
-        1:1 本机伴生模式：每位操作者在当前电脑运行本机执行端与桌面发布端，点击「同步业务账号」即可拉取已登录的抖音、小红书、视频号与 B 站业务账号。
+        业务账号归属于当前登录用户而非单个执行节点：移除或卸载节点不会删除任何业务账号与发布历史；您可在多台电脑部署本机执行端，实时操作将自动通过当前电脑的本机节点完成。
       </Notice>
 
       <Card
         title="我的本机执行端"
         subtitle={
-          myNode
-            ? `${myNode.name} · 127.0.0.1:${myNode.local_port || 18899} · 状态：${myNode.status === "online" ? "在线就绪" : "当前离线"}`
-            : "尚未配对本机执行端，请先安装并配对以启用同步账号、零上传选片与自动发布"
+          localState.localNode
+            ? `当前本机：${localState.localNode.name} · 127.0.0.1:${localState.localNode.local_port || 18899} · 状态：${localState.localNode.status === "online" ? "在线就绪" : "当前异常/离线"}`
+            : myNode
+              ? `当前电脑未部署本机节点（其他设备节点：${myNode.name}）`
+              : "尚未部署本机执行端，请先安装并配对以启用同步账号、零上传选片与自动发布"
         }
         action={
           <div className="button-row">
             <button type="button" onClick={() => setDeployOpen(true)}>
               <Download size={15} />
-              {myNode ? "重新配对 / 查看安装" : "配对本机执行端"}
+              {localState.localNode ? "管理 / 重新配对本机" : "立即部署本机执行端"}
             </button>
             <button
               type="button"
               className="primary"
-              disabled={busy || !myNode || myNode.status !== "online"}
+              disabled={busy || !localReady}
               onClick={syncMyAccounts}
             >
               <RefreshCw size={15} />
@@ -246,7 +257,7 @@ export default function OpsAccounts(c: Ctx) {
                 <tr>
                   <th>账号昵称 / UID</th>
                   <th>平台</th>
-                  <th>所属执行端</th>
+                  <th>当前执行端</th>
                   <th>登录状态</th>
                   <th>综合可用态</th>
                   <th>诊断/验证</th>
