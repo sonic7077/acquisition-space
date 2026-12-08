@@ -10,9 +10,12 @@ import time
 import urllib.request
 
 
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def healthy(port):
     try:
-        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health',timeout=1) as response:
+        with LOCAL_HTTP.open(f'http://127.0.0.1:{port}/api/health',timeout=1) as response:
             data=json.load(response)
             return data.get('status')=='ok' and data.get('version')=='0.1.0'
     except (OSError,ValueError):

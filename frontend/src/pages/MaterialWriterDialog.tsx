@@ -229,7 +229,12 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
     {!job&&<div className="button-row"><button disabled={!canSubmit||busy} onClick={()=>submit(false)}>预览上下文</button><button className="primary" disabled={!canSubmit||busy} onClick={()=>submit(true)}>提交写手任务</button></div>}
     {context&&<div className="rewrite-preview"><p>{context.writer_snapshot.name} · 引用知识 {context.sources.length} 条</p><textarea className="context-text" aria-label="素材写手提示包" readOnly value={context.prompt}/><button onClick={()=>saveText('素材写手提示包.txt',context.prompt)}>导出提示包</button></div>}
     {job&&<div className="rewrite-job" ref={jobPanel}>
-      <div role="status"><Badge value={job.status}/></div>
+      <div className="transcript-progress-label" role="status">
+        <Badge value={job.status}/>
+        {(generating||completed)&&(
+          <strong>{completed ? 100 : typeof job.progress === 'number' ? Math.max(0, Math.min(100, Math.round(job.progress))) : job.status === 'running' ? 50 : 0}%</strong>
+        )}
+      </div>
       {(generating||completed)&&(
         <progress className="writer-progress" aria-label="写手生成进度" aria-valuetext={STATE[job.status]}
           max={100} value={completed?100:undefined}/>

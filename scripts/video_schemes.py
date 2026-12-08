@@ -1,6 +1,8 @@
 """Video options shared by the API and the local renderers."""
 import re
 
+NARRATION_SPEED = 1.2
+
 # Local adaptations of the two upstream skills. Stable variant names are API identifiers.
 PIXEL_STYLES = {
     'arcade': ('街机闯关', '角色、章节进度与道具卡'),
@@ -21,10 +23,16 @@ LANSHU_STYLES = {
     'casefile': ('案卷', '用证据卡与线索串起叙述'),
     'sitcom': ('小剧场', '场景台与对话气泡'),
 }
-STYLES = {'pixel': PIXEL_STYLES, 'lanshu': LANSHU_STYLES}
+FRAMEVIDEO_STYLES = {
+    'presenter': ('蝉镜直连口播', '用蝉镜形象和公共音色生成 9:16 口播'),
+    'agent': ('蝉镜 Agent 口播', '经蝉镜 Agent 调用公共音色和数字人，再由 FrameVideo 合成'),
+}
+STYLES = {'pixel': PIXEL_STYLES, 'lanshu': LANSHU_STYLES, 'framevideo': FRAMEVIDEO_STYLES}
 
 
-def catalog():
+def catalog(*, presenter_available=False, presenter_description='需启用蓝书数字人并安装本机生成环境',
+            framevideo_available=False, framevideo_description='需管理员启用蝉镜并配置运行环境',
+            agent_available=False, agent_description='需管理员启用蝉镜 Agent 并配置凭证'):
     return [
         {'id': 'pixel', 'name': '像素风讲解', 'aspect': '9:16', 'variants': [
             {'id': key, 'name': name, 'description': description}
@@ -33,8 +41,14 @@ def catalog():
         {'id': 'lanshu', 'name': '蓝书讲解', 'aspect': '16:9', 'variants': [
             {'id': key, 'name': name, 'description': description}
             for key, (name, description) in LANSHU_STYLES.items()
-        ] + [{'id': 'presenter', 'name': '数字人口播', 'description': '需要授权肖像及数字人生成服务',
-              'available': False}]},
+        ] + [{'id': 'presenter', 'name': '数字人口播', 'description': presenter_description,
+              'aspect': '9:16', 'available': presenter_available}]},
+        {'id': 'framevideo', 'name': '蝉镜数字人 · FrameVideo', 'aspect': '9:16', 'variants': [
+            {'id': 'presenter', 'name': FRAMEVIDEO_STYLES['presenter'][0],
+             'description': framevideo_description, 'available': framevideo_available},
+            {'id': 'agent', 'name': FRAMEVIDEO_STYLES['agent'][0],
+             'description': agent_description, 'available': agent_available},
+        ]},
     ]
 
 

@@ -4,7 +4,10 @@ import { api, post, type Row } from "../api";
 import { Card, Field, Notice, getError } from "../components/ui";
 import ExecutorNodesPanel from "../components/ExecutorNodesPanel";
 import { type Ctx } from "../context";
+import ChanjingPersonSettings from "./ChanjingPersonSettings";
 import SparkVoiceSettings from "./SparkVoiceSettings";
+
+type RuntimeStatus = "checking" | "ready" | "missing" | "error";
 const CONFIG: Record<
   string,
   { name: string; desc: string; fields: [string, string, string?][] }
@@ -55,6 +58,19 @@ const CONFIG: Record<
     desc: "生成像素风短视频与双比例封面。音色克隆由运行主机本地推理。",
     fields: [],
   },
+  image_generation: {
+    name: "封面生图",
+    desc: "根据已审稿件生成高清竖版和横版宣传封面。兼容 /images/generations，密钥仅由服务端使用。",
+    fields: [["base_url", "服务地址（包含 /v1）"], ["model", "生图模型"], ["api_key", "API Key", "password"]],
+  },
+  framevideo: {
+    name: "蝉镜数字人",
+    desc: "统一使用一组蝉镜开放平台 App ID 与 Secret Key，同时支持蝉镜直连口播、本人数字人绑定与蝉镜 Agent（官方 MCP）；运行主机用 FrameVideo 渲染视频和封面。",
+    fields: [
+      ["app_id", "App ID"],
+      ["secret_key", "Secret Key", "password"],
+    ],
+  },
   executor: {
     name: "发布执行器",
     desc: "1:1 本机伴生模式：每位操作者在个人电脑运行本机执行端，此处仅配置定时调度窗口、安全开关与安装包地址。",
@@ -96,11 +112,14 @@ const CONFIG: Record<
     ],
   },
 };
+function resolveSettingsTab(initialTab?: string) {
+  if (initialTab === "chanjing_agent") return "framevideo";
+  return initialTab && CONFIG[initialTab] ? initialTab : "model";
+}
+
 export default function SettingsPage(c: Ctx & { initialTab?: string }) {
   const [settings, setSettings] = useState<Row | null>(null),
-    [tab, setTab] = useState(
-      c.initialTab && CONFIG[c.initialTab] ? c.initialTab : "model",
-    ),
+    [tab, setTab] = useState(() => resolveSettingsTab(c.initialTab)),
     [busy, setBusy] = useState(false),
     [schema,setSchema] = useState<Row|null>(null),
     [syncPreview,setSyncPreview] = useState<Row|null>(null),
@@ -109,10 +128,14 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
     [pairCmd,setPairCmd] = useState<Row|null>(null),
     [nodeLabel,setNodeLabel] = useState(""),
     [deployConfig,setDeployConfig] = useState<Row|null>(null),
-    [customUrls,setCustomUrls] = useState<Record<string,string>>({});
+    [customUrls,setCustomUrls] = useState<Record<string,string>>({}),
+    [videoRuntime, setVideoRuntime] = useState<RuntimeStatus>("checking"),
+    [agentRuntime, setAgentRuntime] = useState<RuntimeStatus>("checking"),
+    [connectionCheck, setConnectionCheck] = useState<Record<string, { message: string; error?: boolean } | null>>({});
+  const isChanjing = tab === "framevideo";
   useEffect(() => {
-    if (c.initialTab && CONFIG[c.initialTab]) {
-      setTab(c.initialTab);
+    if (c.initialTab === "chanjing_agent" || (c.initialTab && CONFIG[c.initialTab])) {
+      setTab(resolveSettingsTab(c.initialTab));
     }
   }, [c.initialTab]);
   const loadNodes = () => api("/ops/nodes").then(setNodesInfo).catch(() => {});
@@ -130,6 +153,82 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
     loadNodes();
     loadDeployConfig();
   }, [c.version]);
+  useEffect(() => {
+    if (!isChanjing) return;
+    const controller = new AbortController();
+    setVideoRuntime("checking");
+    setAgentRuntime("checking");
+    api<Record<string, boolean | undefined>>(
+      "/assets/pixel/config", { signal: controller.signal },
+    )
+      .then(config => {
+        if (controller.signal.aborted) return;
+        setVideoRuntime(config.framevideo_runtime_ready ? "ready" : "missing");
+        setAgentRuntime(config.chanjing_agent_runtime_ready ? "ready" : "missing");
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setVideoRuntime("error");
+        setAgentRuntime("error");
+      });
+    return () => controller.abort();
+  }, [tab, isChanjing, c.version]);
+  async function checkFramevideoConnection() {
+    setBusy(true);
+    setConnectionCheck(previous => ({
+      ...previous,
+      [tab]: { message: "正在验证已保存的蝉镜统一凭据（开放平台直连 + Agent MCP）…" },
+    }));
+    try {
+      const [directRes, agentRes] = await Promise.allSettled([
+        post("/settings/framevideo/check", {}),
+        post("/settings/chanjing-agent/check", {}),
+      ]);
+      const directOk = directRes.status === "fulfilled" && directRes.value?.ok === true;
+      const agentOk = agentRes.status === "fulfilled" && agentRes.value?.ok === true;
+      const directErr = directRes.status === "rejected"
+        ? getError(directRes.reason)
+        : directOk ? "" : "未能验证蝉镜开放平台直连，请重试。";
+      const agentErr = agentRes.status === "rejected"
+        ? getError(agentRes.reason)
+        : agentOk ? "" : "未能验证蝉镜 Agent（官方 MCP）连接，请重试。";
+      if (directOk && agentOk) {
+        setConnectionCheck(previous => ({
+          ...previous,
+          [tab]: { message: "蝉镜连接测试通过（开放平台直连正常 · 蝉镜 Agent MCP 正常）" },
+        }));
+      } else {
+        const parts = [
+          directOk ? "开放平台直连正常" : `开放平台直连失败：${directErr}`,
+          agentOk ? "蝉镜 Agent MCP 正常" : `蝉镜 Agent MCP 失败：${agentErr}`,
+        ];
+        setConnectionCheck(previous => ({
+          ...previous,
+          [tab]: { message: parts.join("；"), error: true },
+        }));
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function clearCredentials() {
+    setBusy(true);
+    try {
+      await c.run(async () => {
+        const clear: Row = {};
+        for (const [key, , type] of CONFIG[tab].fields) {
+          if (type === "password") clear[key] = null;
+        }
+        setSettings(await api("/settings", {
+          method: "PUT",
+          body: JSON.stringify({ [tab]: clear }),
+        }));
+        if (isChanjing) setConnectionCheck(previous => ({ ...previous, [tab]: null }));
+      }, "该分组凭证已清除");
+    } finally {
+      setBusy(false);
+    }
+  }
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setBusy(true);
@@ -146,7 +245,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
         data[key] = Number(v);
       } else data[key] = key === "overlap_max" ? Number(v) / 100 : type === "number" ? Number(v) : v;
     });
-    if (["model","collection","feishu"].includes(tab)) data.enabled = f.get("enabled") === "on";
+    if (isChanjing || ["model","collection","feishu","image_generation"].includes(tab)) data.enabled = f.get("enabled") === "on";
     if (tab === "pixel_media") {
       data.enabled = f.get("enabled") === "on";
       data.clone_engine = f.get("clone_engine");
@@ -156,15 +255,27 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       data.allow_interaction_write = f.get("allow_interaction_write") === "on";
       data.allow_account_hard_delete = f.get("allow_account_hard_delete") === "on";
     }
+    const payload = isChanjing
+      ? {
+          framevideo: data,
+          chanjing_agent: { enabled: f.get("agent_enabled") === "on" },
+        }
+      : { [tab]: data };
     const result = await c.run(async () => {
       const s = await api("/settings", {
         method: "PUT",
-        body: JSON.stringify({ [tab]: data }),
+        body: JSON.stringify(payload),
       });
       setSettings(s);
       return s;
-    }, "配置已保存；保存不代表外部连接验证成功");
-    if (result) {form.reset();setSchema(null);setSyncPreview(null);setLibrarySchema(null);}
+    }, isChanjing ? `${CONFIG[tab].name}设置已保存` : "配置已保存；保存不代表外部连接验证成功");
+    if (result) {
+      form.reset();
+      setSchema(null);
+      setSyncPreview(null);
+      setLibrarySchema(null);
+      if (isChanjing) setConnectionCheck(previous => ({ ...previous, [tab]: null }));
+    }
     setBusy(false);
   }
   return (
@@ -189,7 +300,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
         <Card title={CONFIG[tab].name} subtitle={CONFIG[tab].desc}>
           {settings ? (
             <form
-              key={tab + JSON.stringify(settings[tab])}
+              key={tab + JSON.stringify(isChanjing ? [settings.framevideo, settings.chanjing_agent] : settings[tab])}
               onSubmit={submit}
               className="settings-form"
             >
@@ -199,7 +310,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                   label={
                     label +
                     (type === "password"
-                      ? settings[tab]?.[key + "_configured"]
+                      ? (settings[tab]?.[key + "_configured"] || (isChanjing && settings.chanjing_agent?.[key + "_configured"]))
                         ? " · 已配置"
                         : " · 未配置"
                       : "")
@@ -216,7 +327,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                     defaultValue={
                       key === "overlap_max" ? Number(((settings.rules?.overlap_max ?? .08) * 100).toPrecision(15))
                       : key === "overlap_min" ? (settings.rules?.overlap_min ?? 8)
-                      : type === "password" ? "" : (settings[tab]?.[key] ?? (key === "base_url" && tab === "collection" ? "https://api.tikhub.io" : key === "daily_budget" ? 100 : key === "prepublish_lead_minutes" ? 120 : key === "catchup_minutes" || key === "preflight_minutes" ? 30 : key === "draft_retry_max" ? 3 : key === "draft_retry_interval_minutes" ? 10 : ""))
+                      : type === "password" ? "" : ((isChanjing && key === "app_id" ? (settings.framevideo?.app_id || settings.chanjing_agent?.app_id || "") : settings[tab]?.[key]) ?? (key === "base_url" && tab === "collection" ? "https://api.tikhub.io" : key === "daily_budget" ? 100 : key === "prepublish_lead_minutes" ? 120 : key === "catchup_minutes" || key === "preflight_minutes" ? 30 : key === "draft_retry_max" ? 3 : key === "draft_retry_interval_minutes" ? 10 : ""))
                     }
                     readOnly={(tab === "collection" && key === "base_url")}
                     placeholder={
@@ -249,7 +360,25 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                     <option value="spark">Spark-TTS（本地）</option>
                   </select>
                 </Field>
-                <p className="muted">新生成的配音默认使用 1.5 倍语速。</p>
+                <p className="muted">新生成的配音默认使用 1.2 倍语速。</p>
+              </>}
+              {tab === "image_generation" && <label className="check-row">
+                <input name="enabled" type="checkbox" defaultChecked={settings.image_generation?.enabled} />启用封面生图
+              </label>}
+              {isChanjing && <>
+                <label className="check-row"><input name="enabled" type="checkbox"
+                  defaultChecked={Boolean(settings.framevideo?.enabled)} />启用蝉镜数字人（开放平台直连）</label>
+                <label className="check-row"><input name="agent_enabled" type="checkbox"
+                  defaultChecked={Boolean(settings.chanjing_agent?.enabled)} />启用蝉镜 Agent（官方 MCP）</label>
+                <p role="status" className="muted">
+                  {videoRuntime === "ready" && agentRuntime === "ready"
+                    ? "运行主机已就绪，启用后可在待发布任务中选择「蝉镜直连口播」或「蝉镜 Agent 口播」。"
+                    : videoRuntime === "missing" || agentRuntime === "missing"
+                      ? "运行主机尚未就绪。请检查蝉镜凭据和 FrameVideo 渲染环境。"
+                      : videoRuntime === "error" || agentRuntime === "error"
+                        ? "暂时无法读取运行环境状态，请刷新后重试。"
+                        : "正在检查运行主机…"}
+                </p>
               </>}
               {tab === 'executor' && <>
                 <label className="check-row"><input name="allow_client_local" type="checkbox" defaultChecked={settings.executor?.allow_client_local ?? true}/>允许操作者在个人电脑运行 1:1 本机执行端</label>
@@ -260,33 +389,32 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                 <button className="primary" disabled={busy}>
                   保存设置
                 </button>
+                {isChanjing && (
+                  <button type="button" disabled={busy} onClick={checkFramevideoConnection}>
+                    测试连接
+                  </button>
+                )}
                 {CONFIG[tab].fields.some(
                   (f) =>
                     f[2] === "password" &&
-                    settings[tab]?.[f[0] + "_configured"],
+                    (settings[tab]?.[f[0] + "_configured"] || (isChanjing && settings.chanjing_agent?.[f[0] + "_configured"])),
                 ) && (
                   <button
                     type="button"
                     className="danger"
-                    onClick={() =>
-                      c.run(async () => {
-                        const clear: Row = {};
-                        CONFIG[tab].fields
-                          .filter((f) => f[2] === "password")
-                          .forEach((f) => (clear[f[0]] = null));
-                        setSettings(
-                          await api("/settings", {
-                            method: "PUT",
-                            body: JSON.stringify({ [tab]: clear }),
-                          }),
-                        );
-                      }, "该分组凭证已清除")
-                    }
+                    disabled={busy}
+                    onClick={clearCredentials}
                   >
                     清除该组凭证
                   </button>
                 )}
               </div>
+              {isChanjing && (
+                <p role={connectionCheck[tab]?.error ? "alert" : "status"}
+                  className={connectionCheck[tab]?.error ? "error-text" : "muted"}>
+                  {connectionCheck[tab]?.message ?? "测试连接使用已保存的统一凭据，同时验证蝉镜开放平台直连与蝉镜 Agent（官方 MCP）。"}
+                </p>
+              )}
               {CONFIG[tab].fields.some(([, , type]) => type === "password") && <p className="muted">
                 密钥不会回传到浏览器或记录在审计日志中。备份时请保留本机主密钥文件。
               </p>}
@@ -294,6 +422,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
           ) : (
             <p>正在加载管理员设置…</p>
           )}
+          {tab === "framevideo" && settings && <ChanjingPersonSettings revision={c.version} />}
           {tab === "pixel_media" && settings && <SparkVoiceSettings run={c.run} />}
           {tab === "rules" && <div className="schema-preview">
             <h3>自动阻塞项</h3>

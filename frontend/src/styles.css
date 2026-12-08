@@ -2219,6 +2219,11 @@ footer {
 .media-upload-drawer:not([open]) { display: none; }
 .media-upload-drawer[open] { animation: media-upload-slide-in 240ms ease-out both; }
 .media-upload-drawer::backdrop { background: #0b193650; }
+.media-upload-drawer > .media-source-picker {
+  flex: none;
+  margin: 0 var(--modal-padding) 12px;
+  min-inline-size: 0;
+}
 .media-upload-target {
   display: grid;
   gap: 4px;
@@ -2306,6 +2311,13 @@ footer {
 }
 .media-mode-options input, .pixel-cover-options input { width: auto; margin: 0; }
 .pixel-media p { margin: 8px 0; }
+.pixel-voice-sample { display: grid; gap: 6px; margin-bottom: 14px; }
+.pixel-voice-sample audio { width: 100%; max-width: 340px; height: 40px; }
+.pixel-avatar-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.pixel-avatar-options label { display: grid; gap: 6px; padding: 6px; border: 1px solid var(--line, #dbe2ed); border-radius: 8px; cursor: pointer; }
+.pixel-avatar-options label:has(input:checked) { border-color: var(--primary); }
+.pixel-avatar-options img { width: 100%; aspect-ratio: 1; object-fit: cover; object-position: center 25%; border-radius: 5px; background: #edf1f6; }
+.pixel-avatar-options span { overflow-wrap: anywhere; }
 .pixel-style-options { display: flex; align-items: end; gap: 12px; margin-bottom: 17px; }
 .pixel-style-options .field { flex: 1; min-width: 0; margin-bottom: 0; }
 .pixel-style-options button { flex: none; min-height: 40px; padding-inline: 8px; white-space: nowrap; }
@@ -2314,6 +2326,9 @@ footer {
 .pixel-style-demo::backdrop { background: #0b193677; }
 .pixel-style-demo video { display: block; margin: auto; max-width: 100%; max-height: 68dvh; border-radius: 8px; }
 .pixel-media-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.pixel-media-progress-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.pixel-media-progress-head p { margin: 8px 0 6px; }
+.pixel-media-progress-head strong { flex: none; font-variant-numeric: tabular-nums; font-size: 13px; color: var(--primary); }
 .pixel-media-progress progress { width: 100%; margin-bottom: 10px; accent-color: var(--primary); }
 .pixel-media-result video {
   display: block;

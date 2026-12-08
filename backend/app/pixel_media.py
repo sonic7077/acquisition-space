@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
+from io import BytesIO
 import json
 import logging
 import os
@@ -11,32 +12,45 @@ import shutil
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Literal
+import wave
 
 from fastapi import Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from PIL import Image, ImageOps
 from pydantic import BaseModel
 from sqlalchemy import select
 
+from .chanjing_person import official_person, person_binding
 from .db import Record, User, live_record, now, uid
 from .permissions import has_feature
 from . import pixel_voice
+from .integrations import video_covers
+from .integrations.common import IntegrationError
 from .security import can_record, require_record
-from scripts.video_schemes import STYLES, catalog, render_options
+from scripts.video_schemes import NARRATION_SPEED, STYLES, catalog, render_options
 
 ROOT = Path(__file__).resolve().parents[2]
 KIND = 'pixel_media_jobs'
 SHORT_SKILLS = {'original-video-writer', 'viral-rewrite-writer'}
-RUNNING = {'narrating', 'rendering'}
+RUNNING = {'narrating', 'presenting', 'rendering', 'covering'}
 VOICE_DIR = Path.home() / '.local/share/acquisition-space/pixel-tts'
 REFERENCE_LIMIT = 10 * 1024 * 1024
+PORTRAIT_LIMIT = 8 * 1024 * 1024
+PORTRAIT_FILE = 'presenter-image.jpg'
 MEDIA_LIMIT = 100 * 1024 * 1024
 OUTPUTS = {
     'video': ('video.mp4', 'video/mp4'),
     'portrait': ('cover-portrait.png', 'image/png'),
     'landscape': ('cover-landscape.png', 'image/png'),
 }
+FRAMEVIDEO_SOURCES = ('narration.wav', 'presenter-source.mp4')
+TRANSITION_SOURCES = ('explainer-source.mp4', 'narration.wav', 'captions.json')
+FRAMEVIDEO_RENDER_TIMEOUT = 4650
+LANSHU_RENDER_TIMEOUT = 2400
+LANSHU_UNAVAILABLE = '请管理员启用视频生成，并检查蓝书 HyperFrames 运行环境和中文字体'
 LOG = logging.getLogger(__name__)
 
 
@@ -56,15 +70,100 @@ def render_python():
     return os.environ.get('ACQUISITION_PIXEL_PYTHON') or shutil.which('python3.11') or sys.executable
 
 
-def render_ready():
+def audio_ready():
     return all((
-        (skill_dir() / 'scripts/pixkit.py').is_file(),
-        Path(render_python()).is_file(),
         (VOICE_DIR / 'bin/python').is_file(),
         (VOICE_DIR / '.ready').is_file(),
         shutil.which('ffmpeg'),
         shutil.which('ffprobe'),
     ))
+
+
+def render_ready():
+    return audio_ready() and (skill_dir() / 'scripts/pixkit.py').is_file() and Path(render_python()).is_file()
+
+
+def lanshu_runtime_ready():
+    from scripts.lanshu_runtime import runtime_ready
+    from scripts.lanshu_video import cover_font
+
+    return bool(audio_ready() and runtime_ready() and cover_font())
+
+
+def presenter_runtime_ready():
+    from scripts.lanshu_portrait_runtime import ready
+    from scripts.lanshu_presenter import font, CompositionError
+    if not audio_ready() or not ready():
+        return False
+    try:
+        font(32)
+    except (CompositionError, OSError):
+        return False
+    return True
+
+
+def presenter_enabled(db):
+    row = db.get(Record, 'system-settings')
+    return bool(row and row.payload.get('presenter', {}).get('enabled'))
+
+
+def uses_presenter(scheme, variant):
+    return scheme == 'lanshu' and variant == 'presenter'
+
+
+def framevideo_runtime_ready():
+    try:
+        from scripts.framevideo_compositor import status
+        return bool(status().get('ready'))
+    except (ImportError, OSError):
+        return False
+
+
+def unified_chanjing_config(payload, *, agent=False):
+    frame = dict(payload.get('framevideo') or {})
+    agent_cfg = dict(payload.get('chanjing_agent') or {})
+    has_frame_creds = bool(frame.get('app_id') or frame.get('secret_key_encrypted'))
+    source = frame if has_frame_creds else agent_cfg
+    result = {'enabled': bool(agent_cfg.get('enabled') if agent else frame.get('enabled'))}
+    if 'app_id' in source:
+        result['app_id'] = source['app_id']
+    if source.get('secret_key_encrypted'):
+        result['secret_key_encrypted'] = source['secret_key_encrypted']
+    return result
+
+
+def framevideo_settings(db, *, agent=False):
+    row = db.get(Record, 'system-settings')
+    return unified_chanjing_config(row.payload if row else {}, agent=agent)
+
+
+def framevideo_credentials(app, config, *, agent=False):
+    from .integrations.chanjing import ChanjingError, configured_credentials
+    try:
+        values = configured_credentials(config, app.state.secrets, fallback=True)
+    except (ChanjingError, OSError):
+        return ()
+    return values if all(values) else ()
+
+
+def normalize_portrait(upload):
+    raw = upload.file.read(PORTRAIT_LIMIT + 1)
+    if not 0 < len(raw) <= PORTRAIT_LIMIT:
+        raise HTTPException(422, '数字人照片不得超过 8 MB')
+    try:
+        with Image.open(BytesIO(raw), formats=('JPEG', 'PNG')) as image:
+            width, height = image.size
+            if min(width, height) < 256 or width * height > 16_000_000 or getattr(image, 'n_frames', 1) != 1:
+                raise ValueError('portrait size or frame count')
+            photo = ImageOps.exif_transpose(image).convert('RGBA')
+            photo.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+            clean = Image.new('RGB', photo.size, '#f5f2ef')
+            clean.paste(photo, mask=photo.getchannel('A'))
+            output = BytesIO()
+            clean.save(output, format='JPEG', quality=93, optimize=True)
+            return output.getvalue()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise HTTPException(422, '请上传有效的 JPG 或 PNG 单张照片（短边至少 256 像素）') from exc
 
 
 def spark_runtime():
@@ -109,13 +208,36 @@ def settings(db):
     return row.payload.get('pixel_media', {}) if row else {}
 
 
+def cover_settings(db):
+    row = db.get(Record, 'system-settings')
+    return row.payload.get('image_generation', {}) if row else {}
+
+
 def job_root(app, job_id):
     return app.state.data_dir / 'pixel-media' / job_id
 
 
+def completed_cloud_video(payload):
+    if payload.get('cloud_pending') or not payload.get('video_task_id'):
+        return False
+    if payload.get('transition_person'):
+        return payload.get('cloud_video_state') == 'completed'
+    if payload.get('scheme') != 'framevideo' or not payload.get('audio_task_id'):
+        return False
+    if payload.get('cloud_video_state'):
+        return payload['cloud_video_state'] == 'completed'
+    # Older workers only reached local rendering after both media downloads.
+    return payload.get('progress', 0) >= 75
+
+
 def job_view(row):
-    fields = ('draft_id', 'version', 'status', 'progress', 'error', 'cover', 'scheme', 'variant', 'voice', 'replace_job_id')
-    return {'id': row.id, 'saved_voice': bool(row.payload.get('saved_voice')), **{field: row.payload[field] for field in fields if field in row.payload}}
+    fields = ('draft_id', 'version', 'status', 'progress', 'error', 'cover', 'scheme', 'variant', 'voice', 'replace_job_id',
+              'transition_person', 'transition_gender', 'public_avatar_id', 'framevideo_self', 'cover_source', 'cover_error')
+    payload = row.payload
+    view = {'id': row.id, 'saved_voice': bool(payload.get('saved_voice')), **{field: payload[field] for field in fields if field in payload}}
+    if payload['status'] == 'failed' and completed_cloud_video(payload):
+        view.update(recoverable=True, video_task_id=payload['video_task_id'])
+    return view
 
 
 def media_blocker(draft):
@@ -152,19 +274,18 @@ def current_job(db, draft_id, version):
     ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1))
 
 
+def manual_media(draft):
+    return draft.payload.get('manual_media_version') == draft.payload['version']
+
+
 def package_for(db, draft):
-    if draft.payload.get('skill') not in SHORT_SKILLS:
+    if draft.payload.get('skill') not in SHORT_SKILLS or manual_media(draft):
         return None
     return db.scalar(jobs().where(
         Record.payload['draft_id'].as_string() == draft.id,
         Record.payload['version'].as_integer() == draft.payload['version'],
         Record.payload['asset_ids'][0].as_string().is_not(None),
     ).order_by(Record.updated_at.desc(), Record.id.desc()).limit(1))
-
-
-def require_manual_upload(db, draft):
-    if package_for(db, draft):
-        raise HTTPException(409, '当前版本已使用生成媒体，请在待发布任务中管理')
 
 
 def package_assets(db, app, user, draft, package):
@@ -200,25 +321,77 @@ def register(app, get_db, current, audit):
     @app.get('/api/assets/pixel/config')
     def config(user=Depends(current), db=Depends(get_db)):
         saved = settings(db)
-        enabled = bool(saved.get('enabled') and render_ready())
+        pixel = bool(saved.get('enabled') and render_ready())
+        lanshu = bool(saved.get('enabled') and lanshu_runtime_ready())
+        local = pixel or lanshu
+        present_on = presenter_enabled(db)
+        present_ready = presenter_runtime_ready()
+        frame_config = framevideo_settings(db)
+        frame_on = bool(frame_config.get('enabled'))
+        agent_config = framevideo_settings(db, agent=True)
+        agent_on = bool(agent_config.get('enabled'))
+        runtime_ready = framevideo_runtime_ready()
+        frame_credentials = framevideo_credentials(app, frame_config)
+        frame_ready = bool(runtime_ready and frame_credentials)
+        agent_ready = bool(runtime_ready and framevideo_credentials(app, agent_config, agent=True))
+        enabled = local or (present_on and present_ready) or (frame_on and frame_ready) or (agent_on and agent_ready)
         engine = clone_engine(saved)
-        clone_available = bool(enabled and clone_runtime(engine))
+        clone_available = bool((local or (present_on and present_ready)) and clone_runtime(engine))
         clone_unavailable_reason = None
         if enabled and not clone_available:
             clone_unavailable_reason = 'spark_disabled' if engine == 'off' else 'clone_runtime_missing'
-        schemes = catalog()
+        reason = ('用已审稿件配音驱动一张授权照片，仅在本机处理'
+                  if present_on and present_ready else
+                  '本机数字人运行环境未就绪' if present_on else '管理员尚未启用蓝书数字人')
+        frame_reason = (STYLES['framevideo']['presenter'][1] if frame_on and frame_ready else
+                        '缺少蝉镜服务端凭证或 FrameVideo 运行环境' if frame_on else '管理员尚未启用蝉镜数字人')
+        agent_reason = (STYLES['framevideo']['agent'][1] if agent_on and agent_ready else
+                        '缺少蝉镜 Agent 凭证或 FrameVideo 运行环境' if agent_on else '管理员尚未启用蝉镜 Agent')
+        schemes = catalog(presenter_available=present_on and present_ready, presenter_description=reason,
+                          framevideo_available=frame_on and frame_ready, framevideo_description=frame_reason,
+                          agent_available=agent_on and agent_ready, agent_description=agent_reason)
         for scheme in schemes:
             for variant in scheme['variants']:
+                if scheme['id'] == 'pixel':
+                    variant['available'] = pixel
+                elif scheme['id'] == 'lanshu' and not uses_presenter('lanshu', variant['id']):
+                    variant['available'] = lanshu
+                    if not lanshu:
+                        variant['description'] = LANSHU_UNAVAILABLE
                 if style_demo_file(scheme['id'], variant['id']):
                     variant['demo_url'] = str(app.url_path_for('style_demo', scheme=scheme['id'], variant=variant['id']))
         return {
             'enabled': enabled,
             'schemes': schemes,
+            'presenter_runtime_ready': present_ready,
+            'framevideo_runtime_ready': frame_ready,
+            'chanjing_agent_runtime_ready': agent_ready,
+            'transition_available': bool(local and frame_on and frame_credentials and transition_runtime_ready()),
+            'image_cover_enabled': bool(cover_settings(db).get('enabled')),
+            'narration_speed': NARRATION_SPEED,
+            'personal_avatar': person_binding(db, user, frame_credentials) if frame_on else None,
             'clone_available': clone_available,
             **({'clone_engine': engine} if engine in CLONE_ENGINE_NAMES else {}),
             'clone_unavailable_reason': clone_unavailable_reason,
             'reference_configured': user.role == 'admin' and pixel_voice.has_reference(app, user.id),
         }
+
+    @app.get('/api/assets/pixel/public-avatars')
+    def public_avatars(user=Depends(current), db=Depends(get_db)):
+        from .integrations.chanjing import ChanjingClient, ChanjingError
+
+        if not has_feature(db, user, 'assets'):
+            raise HTTPException(403, '无权访问待发布任务')
+        config = framevideo_settings(db)
+        credentials = framevideo_credentials(app, config)
+        if not config.get('enabled') or not credentials:
+            raise HTTPException(409, '请管理员先启用蝉镜数字人')
+        db.commit()
+        try:
+            with ChanjingClient(*credentials) as client:
+                return client.transition_people()
+        except ChanjingError:
+            raise HTTPException(502, '暂时无法读取蝉镜公共形象，请稍后重试') from None
 
     def style_demo_file(scheme, variant):
         if variant not in STYLES.get(scheme, {}):
@@ -255,25 +428,88 @@ def register(app, get_db, current, audit):
                 voice: Literal['male', 'female', 'clone'] = Form(...),
                 reference_audio: UploadFile | None = File(None), reference_text: str = Form(''),
                 authorized: bool = Form(False), use_saved_reference: bool = Form(False),
-                scheme: Literal['pixel', 'lanshu'] = Form('pixel'), variant: str = Form('', max_length=50),
+                scheme: Literal['pixel', 'lanshu', 'framevideo'] = Form('pixel'), variant: str = Form('', max_length=50),
                 prompt: str = Form('', max_length=600), replace_job_id: str = Form('', max_length=100),
+                presenter_image: UploadFile | None = File(None), presenter_authorized: bool = Form(False),
+                transition_person: Literal['none', 'public', 'self'] = Form('none'),
+                transition_gender: Literal['male', 'female'] | None = Form(None),
+                public_avatar_id: str = Form('', max_length=128), framevideo_self: bool = Form(False),
                 user=Depends(current), db=Depends(get_db)):
         draft = draft_for(db, user, draft_id, version, write=True)
+        existing = current_job(db, draft_id, version)
+        if existing and (existing.payload.get('recovering')
+                         or (existing.payload['status'] == 'failed' and completed_cloud_video(existing.payload))):
+            if existing.payload['status'] in RUNNING | {'queued'}:
+                return job_view(existing)
+            if existing.payload['status'] == 'failed':
+                raise HTTPException(409, '蝉镜已生成视频，请先恢复现有任务')
         saved = settings(db)
-        if not saved.get('enabled') or not render_ready():
+        variant = variant or next(iter(STYLES[scheme]))
+        presenter = uses_presenter(scheme, variant)
+        framevideo = scheme == 'framevideo'
+        if not presenter and variant not in STYLES[scheme]:
+            raise HTTPException(422, '请选择当前方案支持的风格')
+        if framevideo:
+            agent = variant == 'agent'
+            frame_config = framevideo_settings(db, agent=agent)
+            if not frame_config.get('enabled') or not framevideo_credentials(app, frame_config, agent=agent) or not framevideo_runtime_ready():
+                label = '蝉镜 Agent' if agent else '蝉镜数字人'
+                raise HTTPException(409, f'请管理员启用{label}并检查凭证和 FrameVideo 运行环境')
+        transition = transition_person != 'none'
+        if transition and (presenter or framevideo):
+            raise HTTPException(422, '数字人转场适用于像素风或蓝书图解，当前口播方案已使用数字人')
+        if transition and not transition_runtime_ready():
+            raise HTTPException(409, '请管理员检查 FFmpeg 和 FFprobe 后再使用数字人转场')
+        if framevideo_self and (not framevideo or variant != 'presenter'):
+            raise HTTPException(422, '本人形象请使用蝉镜数字人直连方案')
+        person_id = None
+        if transition or framevideo_self:
+            direct = framevideo_settings(db)
+            credentials = framevideo_credentials(app, direct)
+            if not direct.get('enabled') or not credentials:
+                raise HTTPException(409, '请管理员启用蝉镜数字人直连并保存凭证')
+            if transition_person == 'self' or framevideo_self:
+                binding = person_binding(db, user, credentials)
+                if not binding:
+                    raise HTTPException(409, '请在系统设置中绑定本人审核通过的蝉镜数字人')
+                person_id = binding['id']
+        if framevideo and (voice == 'clone' or reference_audio or reference_text or authorized or use_saved_reference):
+            raise HTTPException(422, '蝉镜数字人使用平台公共音色，请选择公共男声或女声')
+        if transition_gender and (transition_person != 'public' or voice != 'clone'):
+            raise HTTPException(422, '公共数字人形象性别仅用于搭配克隆配音')
+        if public_avatar_id and transition_person != 'public':
+            raise HTTPException(422, '所选形象仅适用于公共数字人转场')
+        if presenter and (not presenter_enabled(db) or not presenter_runtime_ready()):
+            raise HTTPException(409, '请管理员启用蓝书数字人并完成本机生成环境配置')
+        if scheme == 'lanshu' and not presenter and (not saved.get('enabled') or not lanshu_runtime_ready()):
+            raise HTTPException(409, LANSHU_UNAVAILABLE)
+        if scheme == 'pixel' and (not saved.get('enabled') or not render_ready()):
             raise HTTPException(409, '请管理员启用视频生成并检查运行环境')
         body = (draft.payload.get('body') or '').strip()
         if not body or len(body) > 1500:
             raise HTTPException(422, '请输入 1 至 1500 字的短视频正文')
-        variant = variant or next(iter(STYLES[scheme]))
-        if scheme == 'lanshu' and variant == 'presenter':
-            raise HTTPException(409, '数字人口播需要已配置的生成服务和有授权的肖像')
-        if variant not in STYLES[scheme]:
-            raise HTTPException(422, '请选择当前方案支持的风格')
+        if presenter and (not presenter_image or not presenter_authorized):
+            raise HTTPException(422, '请上传数字人照片，并确认是有权使用的成年人照片')
+        if not presenter and (presenter_image or presenter_authorized):
+            raise HTTPException(422, '数字人照片仅可用于数字人口播')
         prompt = prompt.strip()
-        if prompt and not render_options(prompt):
+        options = render_options(prompt)
+        if framevideo:
+            if prompt and (not options or options.keys() - {'tone', 'cover', 'large_captions'}):
+                raise HTTPException(422, '蝉镜数字人支持暖色、冷色、大字幕和自定义封面文案')
+        elif prompt and not options:
             raise HTTPException(422, '请输入可应用的改动，例如关闭配乐、暖色、大字幕、封面文案：正文标题、重点：保障责任')
-        existing = current_job(db, draft_id, version)
+        if framevideo or transition:
+            blocked = db.scalar(jobs().where(
+                Record.payload['draft_id'].as_string() == draft_id,
+                Record.payload['version'].as_integer() == version,
+                Record.payload['status'].as_string() == 'failed',
+                Record.payload['cloud_pending'].as_string().is_not(None),
+            ).limit(1))
+            if blocked:
+                remote_id = blocked.payload.get('cloud_task_id')
+                suffix = f'（任务 {remote_id}）' if remote_id else ''
+                raise HTTPException(409, f'上一笔蝉镜任务状态待核对{suffix}，请管理员先在蝉镜核对，避免重复扣费')
         if replace_job_id:
             if existing and existing.payload.get('replace_job_id') == replace_job_id and existing.payload['status'] != 'failed':
                 return job_view(existing)
@@ -287,11 +523,22 @@ def register(app, get_db, current, audit):
             finish(existing, 'failed', '已关联媒体已被删除')
         if db.scalar(jobs().where(Record.payload['status'].as_string() == 'queued').limit(20).offset(19)):
             raise HTTPException(409, '视频生成任务较多，请稍后再试')
+        portrait = normalize_portrait(presenter_image) if presenter else None
         key = uid()
         work = job_root(app, key)
         payload = {'draft_id': draft_id, 'version': version, 'voice': voice, 'requested_by': user.id,
                    'status': 'queued', 'progress': 0, 'scheme': scheme, 'variant': variant,
                    'prompt': prompt, 'saved_voice': use_saved_reference}
+        if transition:
+            payload['transition_person'] = transition_person
+            if public_avatar_id:
+                payload['public_avatar_id'] = public_avatar_id
+            if transition_person == 'public' and voice == 'clone':
+                payload['transition_gender'] = transition_gender or 'male'
+        if framevideo_self:
+            payload['framevideo_self'] = True
+        if person_id:
+            payload['personal_avatar_id'] = person_id
         if replace_job_id:
             payload['replace_job_id'] = replace_job_id
         if use_saved_reference and (voice != 'clone' or reference_audio or reference_text):
@@ -320,9 +567,18 @@ def register(app, get_db, current, audit):
             if len(reference_text) > 500:
                 raise HTTPException(422, '参考音频文字不能超过 500 字')
             filename = 'reference' + extension
-            work.mkdir(parents=True, mode=0o700)
-            (work / filename).write_bytes(clip)
             payload.update(reference_file=filename, reference_text=reference_text.strip())
+        if portrait is not None or 'reference_file' in payload:
+            work.mkdir(parents=True, mode=0o700)
+            try:
+                if 'reference_file' in payload:
+                    (work / payload['reference_file']).write_bytes(clip)
+                if portrait is not None:
+                    (work / PORTRAIT_FILE).write_bytes(portrait)
+                    payload['presenter_authorized'] = True
+            except OSError:
+                shutil.rmtree(work, ignore_errors=True)
+                raise
         row = Record(id=key, kind=KIND, owner_id=draft.owner_id, ip_id=draft.ip_id, payload=payload)
         db.add(row)
         audit(db, user, '重新生成视频' if replace_job_id else '提交视频生成', draft_id)
@@ -335,10 +591,61 @@ def register(app, get_db, current, audit):
         draft = draft_for(db, user, row.payload['draft_id'], row.payload['version'], write=write)
         return row, draft
 
+    @app.post('/api/assets/pixel/{key}/covers', status_code=202)
+    def request_covers(key: str, user=Depends(current), db=Depends(get_db)):
+        row, draft = require_job(key, db, user, write=True)
+        head = current_job(db, draft.id, row.payload['version'])
+        if (not head or head.id != key or row.payload['status'] != 'ready'
+                or not files_ready(job_root(app, key), ('video.mp4',))):
+            raise HTTPException(409, '请先完成视频生成，再单独生成发布封面')
+        if not cover_settings(db).get('enabled'):
+            raise HTTPException(409, '请管理员先启用封面生图')
+        row.payload = {**row.payload, 'cover_only': True, 'cover_error': None, 'status': 'queued', 'progress': 0}
+        row.updated_at = now()
+        audit(db, user, '提交高清封面生成', draft.id)
+        db.commit()
+        return job_view(row)
+
+    @app.post('/api/assets/pixel/{key}/recover', status_code=202)
+    def recover(key: str, user=Depends(current), db=Depends(get_db)):
+        row, draft = require_job(key, db, user, write=True)
+        payload = row.payload
+        if current_job(db, draft.id, payload['version']).id != row.id:
+            raise HTTPException(409, '已有更新的生成任务，请刷新后查看')
+        if payload['status'] in RUNNING | {'queued', 'ready', 'attached'} and payload.get('recovering'):
+            return job_view(row)
+        if payload['status'] != 'failed' or not completed_cloud_video(payload):
+            raise HTTPException(409, '这条任务没有可恢复的蝉镜成片')
+        if not still_writable(db, row):
+            raise HTTPException(409, '原任务已失去当前稿件的写入权限')
+        work = job_root(app, key)
+        transition = bool(payload.get('transition_person'))
+        if transition:
+            if not files_ready(work, TRANSITION_SOURCES):
+                raise HTTPException(409, '本地讲解原片或配音已缺失，请联系管理员核对原任务')
+            if not transition_runtime_ready():
+                raise HTTPException(409, '请管理员检查 FFmpeg 和 FFprobe 后再恢复')
+        elif not framevideo_runtime_ready():
+            raise HTTPException(409, '请管理员检查 FrameVideo 运行环境后再恢复')
+        if not cloud_sources_ready(work, transition):
+            agent = payload.get('variant') == 'agent'
+            frame_config = framevideo_settings(db, agent=agent)
+            credentials = framevideo_credentials(app, frame_config, agent=agent)
+            if not frame_config.get('enabled') or not credentials or payload.get('cloud_app_id', credentials[0]) != credentials[0]:
+                raise HTTPException(409, '请管理员恢复原任务的蝉镜应用配置')
+        row.payload = {**payload, 'cloud_video_state': 'completed', 'recovering': True,
+                       'status': 'queued', 'progress': 0, 'error': None}
+        row.updated_at = now()
+        db.commit()
+        return job_view(row)
+
     @app.post('/api/assets/pixel/{key}/attach')
     def attach(key: str, data: AttachInput, user=Depends(current), db=Depends(get_db)):
         row, draft = require_job(key, db, user, write=True)
         p = row.payload
+        if p['status'] != 'attached' and (p.get('cover_error') or (
+                cover_settings(db).get('enabled') and p.get('cover_source') != 'image_api')):
+            raise HTTPException(409, '请先生成高清封面，再关联发布媒体')
         if p['status'] == 'attached':
             if p['cover'] != data.cover:
                 raise HTTPException(409, '此任务已关联另一张封面')
@@ -350,8 +657,10 @@ def register(app, get_db, current, audit):
         if current_job(db, draft.id, p['version']).id != row.id:
             raise HTTPException(409, '已有更新的生成任务，请刷新后选择最新预览')
         source_dir = job_root(app, row.id)
-        label = '蓝书' if p.get('scheme') == 'lanshu' else '像素'
-        media = [('video', 'video', f'{label}短视频.mp4'),
+        is_presenter = uses_presenter(p.get('scheme'), p.get('variant'))
+        label = {'framevideo': '蝉镜数字人', 'lanshu': '蓝书数字人' if is_presenter else '蓝书'}.get(p.get('scheme'), '像素')
+        video_name = f'{label}口播.mp4' if is_presenter or p.get('scheme') == 'framevideo' else f'{label}短视频.mp4'
+        media = [('video', 'video', video_name),
                  (data.cover, 'cover', f'{label}封面-' + ('3x4' if data.cover == 'portrait' else '4x3') + '.png')]
         written = []
         try:
@@ -370,6 +679,8 @@ def register(app, get_db, current, audit):
                 }))
             row.payload = {**p, 'status': 'attached', 'cover': data.cover, 'asset_ids': [path.name for path in written]}
             row.updated_at = now()
+            if manual_media(draft):
+                draft.payload = {key: value for key, value in draft.payload.items() if key != 'manual_media_version'}
             audit(db, user, '预览并关联视频与封面', draft.id)
             db.commit()
         except Exception:
@@ -382,7 +693,8 @@ def register(app, get_db, current, audit):
     def preview(key: str, output: Literal['video', 'portrait', 'landscape'],
                 user=Depends(current), db=Depends(get_db)):
         row, _ = require_job(key, db, user)
-        if row.payload['status'] not in ('ready', 'attached'):
+        video_ready = output == 'video' and (row.payload.get('cover_only') or row.payload['status'] == 'covering')
+        if row.payload['status'] not in ('ready', 'attached') and not video_ready:
             raise HTTPException(404, '预览文件尚未生成')
         filename, mime = OUTPUTS[output]
         path = job_root(app, row.id) / filename
@@ -392,10 +704,13 @@ def register(app, get_db, current, audit):
         return FileResponse(path, media_type=mime)
 
 
-def run_command(command, work, timeout, error, progress=None):
+def run_command(command, work, timeout, error, progress=None, *, exit_errors=None):
     # Kill the process group, including FFmpeg children of the renderer.
     env = {key: os.environ[key] for key in ('PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CACHE_HOME',
-                                           'HF_HOME', 'HF_HUB_OFFLINE', 'PIXKIT_FONT', 'PIXKIT_FFMPEG')
+                                           'HF_HOME', 'HF_HUB_OFFLINE', 'PIXKIT_FONT', 'PIXKIT_FFMPEG',
+                                           'ACQUISITION_PRESENTER_FONT', 'ACQUISITION_LANSHU_RUNTIME',
+                                           'ACQUISITION_LANSHU_FONT', 'FRAMEVIDEO_RUNTIME_DIR',
+                                           'FRAMEVIDEO_BROWSER_PATH')
            if key in os.environ}
     log_path = work / 'output.log'
     deadline = monotonic() + timeout
@@ -412,7 +727,7 @@ def run_command(command, work, timeout, error, progress=None):
                     if code:
                         LOG.warning('Pixel media job %s: %s exited with status %s',
                                     work.name, Path(command[1]).name, code)
-                        raise RenderError(error)
+                        raise RenderError((exit_errors or {}).get(code, error))
                     return
                 except subprocess.TimeoutExpired:
                     if progress:
@@ -429,19 +744,226 @@ def run_command(command, work, timeout, error, progress=None):
                 proc.wait()
 
 
-def generate(work, payload, stage):
+def generate_narration(work, payload):
+    from scripts.pixel_narration import QWEN_SAMPLE_RATE, TEMPO_TIMEOUT_EXIT, prepare_reference
+
+    if payload.get('clone_engine') == 'qwen':
+        from .integrations import transcript
+
+        reference_text = (payload.get('reference_text') or '').strip()
+        whisper = transcript.local_whisper() if not reference_text else None
+        if not reference_text and not whisper:
+            raise RenderError('请填写参考录音逐字稿，或请管理员配置本机 Whisper 后重试')
+        try:
+            prepared = prepare_reference(payload, work, QWEN_SAMPLE_RATE)
+        except (ValueError, OSError, subprocess.SubprocessError, wave.Error, EOFError):
+            raise RenderError('无法读取参考录音，请重新上传至少 2 秒的清晰人声') from None
+        if not reference_text:
+            try:
+                with TemporaryDirectory(prefix='reference-asr-', dir=work) as folder:
+                    reference_text = transcript.transcribe_locally(
+                        whisper, prepared, Path(folder), lambda _: None, language='zh',
+                    )
+            except (IntegrationError, HTTPException):
+                raise RenderError('本机 Whisper 未能转写参考录音，请填写参考录音逐字稿后重试') from None
+            if len(reference_text) > 500:
+                raise RenderError('参考录音转写超过 500 字，请缩短录音后重试')
+        payload = {**payload, 'reference_audio': str(prepared), 'reference_text': reference_text}
     manifest = work / 'job.json'
     manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
     run_command([sys.executable, str(ROOT / 'scripts/pixel_narration.py'), '--manifest', str(manifest)],
-                work, 900, '配音生成失败，请检查音频或联系管理员核对语音环境')
-    stage('rendering', 45)
-    script = 'lanshu_video.py' if payload.get('scheme') == 'lanshu' else 'pixel_video.py'
-    run_command([render_python(), str(ROOT / 'scripts' / script), '--manifest', str(manifest),
-                 '--skill-dir', str(skill_dir())], work, 1800, '视频渲染失败，请联系管理员',
-                progress=lambda percent: stage('rendering', percent))
-    if any(not (work / filename).is_file() or not 0 < (work / filename).stat().st_size <= MEDIA_LIMIT
-           for filename, _ in OUTPUTS.values()):
-        raise RenderError('生成文件缺失或超过 100 MB')
+                work, 900, '配音生成失败，请检查音频或联系管理员核对语音环境',
+                exit_errors={TEMPO_TIMEOUT_EXIT: '配音已合成，但本机 FFmpeg 调整语速超时，请稍后重试'})
+
+
+def chanjing_session(client, credentials, stage, checkpoint):
+    create_types = {'/create_audio_task': 'audio', '/create_video': 'video'}
+
+    def report(event):
+        path, code = event.get('path'), event.get('code')
+        if 'retry' in event:
+            LOG.warning('Chanjing %s %s interrupted (%s); retry %s in %ss, trace_id=%s',
+                        event.get('method', 'GET'), path or event.get('host') or event.get('media'),
+                        event.get('reason') or event.get('http_status'), event['retry'], event['retry_delay'],
+                        event.get('trace_id') or '-')
+            return
+        if path in create_types:
+            phase = create_types[path]
+            if type(code) is int and code != 0:
+                checkpoint(phase, 'rejected', None)
+            elif code == 0 and event.get('task_id'):
+                checkpoint(phase, 'submitted', event['task_id'])
+            if phase == 'video' and code == 0:
+                stage('presenting', 40)
+        elif path == '/audio_task_state' and code == 0:
+            if event.get('errMsg') or event.get('errReason'):
+                checkpoint('audio', 'failed', None)
+            elif event.get('status') == 9 and event.get('media_ready'):
+                checkpoint('audio', 'completed', None)
+        elif path == '/video' and code == 0:
+            state = event.get('queue_status')
+            if state == 'failed' or (state == 'completed' and event.get('media_ready')):
+                checkpoint('video', state, None)
+            percent = event.get('progress')
+            if type(percent) is int:
+                stage('presenting', 40 + max(0, min(100, percent)) * 30 // 100)
+
+    return client(*credentials, report=report,
+                  before_submit=lambda path: checkpoint(create_types[path], 'submitting', None))
+
+
+def framevideo_client(payload):
+    from .integrations.chanjing import ChanjingClient
+    from .integrations.chanjing_agent import ChanjingAgentClient
+
+    return ChanjingAgentClient if payload.get('variant') == 'agent' else ChanjingClient
+
+
+def generate_framevideo(work, payload, stage, checkpoint, *, credentials):
+    from .integrations.chanjing import ChanjingError, error_message
+
+    try:
+        with chanjing_session(framevideo_client(payload), credentials, stage, checkpoint) as service:
+            options = {}
+            if person_id := payload.get('personal_avatar_id'):
+                options['personal_avatar'] = official_person(service, person_id)
+            service.acceptance(payload['body'], gender=payload['voice'], work=work, **options)
+    except ChanjingError as exc:
+        raise RenderError(error_message(exc)) from exc
+
+    compose_framevideo(work, payload, stage)
+
+
+def files_ready(work, names):
+    return all((work / name).is_file() and (work / name).stat().st_size > 0 for name in names)
+
+
+def cloud_sources_ready(work, transition):
+    return files_ready(work, ('presenter-source.mp4',) if transition else FRAMEVIDEO_SOURCES)
+
+
+def transition_runtime_ready():
+    return all(shutil.which(tool) for tool in ('ffmpeg', 'ffprobe'))
+
+
+def recover_framevideo(work, payload, stage, *, credentials):
+    from .integrations.chanjing import ChanjingError, error_message
+
+    if not cloud_sources_ready(work, False):
+        stage('presenting', 40)
+        try:
+            with framevideo_client(payload)(*credentials) as service:
+                service.recover_media(
+                    payload['audio_task_id'], payload['video_task_id'], work,
+                    on_progress=lambda p: stage('presenting', 40 + p * 34 // 100),
+                )
+        except ChanjingError as exc:
+            raise RenderError(error_message(exc)) from exc
+    compose_framevideo(work, payload, stage)
+
+
+def compose_framevideo(work, payload, stage):
+    stage('rendering', 75)
+    manifest = {key: payload[key] for key in ('title', 'cover', 'body', 'prompt', 'external_covers')}
+    (work / 'job.json').write_text(json.dumps({**manifest, 'aspect_ratio': '9:16'}, ensure_ascii=False), encoding='utf-8')
+    run_command([sys.executable, str(ROOT / 'scripts/framevideo_compositor.py'), 'render', '--job-dir', str(work)],
+                work, FRAMEVIDEO_RENDER_TIMEOUT, 'FrameVideo 本地渲染失败，请联系管理员检查运行环境',
+                progress=lambda percent: stage('rendering', 75 + (percent - 45) * 23 // 53))
+
+
+def generate_transition(work, payload, stage, checkpoint, credentials):
+    from .integrations.chanjing import ChanjingClient, ChanjingError, error_message
+
+    with wave.open(str(work / 'narration.wav'), 'rb') as audio:
+        length = audio.getnframes() / audio.getframerate()
+    if length < 0.5:
+        raise RenderError('配音太短，无法插入数字人转场')
+    (work / 'video.mp4').replace(work / 'explainer-source.mp4')
+    narration = work / 'presenter.wav'
+    run_command(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(work / 'narration.wav'),
+                 '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(narration)],
+                work, 30, '无法准备数字人的全段配音')
+    stage('presenting', 70)
+    try:
+        with chanjing_session(ChanjingClient, credentials,
+                              lambda status, percent: stage(status, 70 + (percent - 40) * 19 // 30),
+                              checkpoint) as service:
+            person_id = payload.get('personal_avatar_id')
+            gender = payload.get('transition_gender', 'male') if payload['voice'] == 'clone' else payload['voice']
+            if person_id:
+                person = official_person(service, person_id)
+            elif public_id := payload.get('public_avatar_id'):
+                person = service.selected_transition_person(public_id, gender)
+            else:
+                person = service._select_person(portrait=True, gender=gender)
+            file_id = service.upload_transition_audio(narration)
+            service.video_for_audio({'file_id': file_id}, person, length, work / 'presenter-source.mp4',
+                                    personal=bool(person_id), transition=True)
+    except ChanjingError as exc:
+        raise RenderError(error_message(exc)) from exc
+    compose_transition(work, payload, stage)
+
+
+def recover_transition(work, payload, stage, credentials):
+    from .integrations.chanjing import ChanjingClient, ChanjingError, error_message
+
+    if not cloud_sources_ready(work, True):
+        stage('presenting', 70)
+        try:
+            with ChanjingClient(*credentials) as service:
+                service.recover_video(
+                    payload['video_task_id'], work / 'presenter-source.mp4',
+                    on_progress=lambda p: stage('presenting', 70 + p * 19 // 100),
+                )
+        except ChanjingError as exc:
+            raise RenderError(error_message(exc)) from exc
+    compose_transition(work, payload, stage)
+
+
+def compose_transition(work, payload, stage):
+    captions = json.loads((work / 'captions.json').read_text(encoding='utf-8'))
+    hook_end = max(0.8, min(5, captions[0][1]))
+    stage('rendering', 90)
+    background = '#151e2a'
+    if payload.get('scheme') == 'lanshu':
+        from scripts.lanshu_runtime import style_background
+        background = style_background(payload['variant'])
+    run_command([sys.executable, str(ROOT / 'scripts/chanjing_transition.py'), str(work), str(hook_end), background],
+                work, 900, '数字人转场合成失败，请检查视频环境')
+
+
+def generate(work, payload, stage):
+    generate_narration(work, payload)
+    manifest = work / 'job.json'
+    if uses_presenter(payload.get('scheme'), payload.get('variant')):
+        from scripts.lanshu_portrait_runtime import MAX_NARRATION_SECONDS
+        try:
+            with wave.open(str(work / 'narration.wav'), 'rb') as audio:
+                seconds = audio.getnframes() / audio.getframerate()
+        except (OSError, EOFError, wave.Error) as exc:
+            raise RenderError('生成的配音不可读取，请重新生成') from exc
+        if not 0.25 <= seconds <= MAX_NARRATION_SECONDS:
+            raise RenderError(f'蓝书数字人口播配音须在 0.25–{MAX_NARRATION_SECONDS} 秒内，请缩短正文后重试')
+        stage('presenting', 45)
+        run_command([sys.executable, str(ROOT / 'scripts/lanshu_portrait_runtime.py'),
+                     '--portrait', str(work / PORTRAIT_FILE), '--audio', str(work / 'narration.wav'),
+                     '--output', str(work / 'presenter-source.mp4')],
+                    work, 1800, '数字人生成失败：请检查照片是否为清晰单人正脸，或联系管理员检查本机模型')
+        (work / PORTRAIT_FILE).unlink(missing_ok=True)
+        stage('rendering', 68)
+        run_command([sys.executable, str(ROOT / 'scripts/lanshu_presenter.py'), '--manifest', str(manifest)],
+                    work, 600, '数字人口播成片合成失败，请核对本机字体与视频环境',
+                    progress=lambda percent: stage('rendering', 68 + max(0, percent - 45) * 30 // 53))
+    elif payload.get('scheme') == 'lanshu':
+        stage('rendering', 45)
+        run_command([sys.executable, str(ROOT / 'scripts/lanshu_video.py'), '--manifest', str(manifest)],
+                    work, LANSHU_RENDER_TIMEOUT, '蓝书完整渲染失败，请联系管理员检查 HyperFrames 运行环境',
+                    progress=lambda percent: stage('rendering', percent))
+    else:
+        stage('rendering', 45)
+        run_command([render_python(), str(ROOT / 'scripts/pixel_video.py'), '--manifest', str(manifest),
+                     '--skill-dir', str(skill_dir())], work, 1800, '视频渲染失败，请联系管理员',
+                    progress=lambda percent: stage('rendering', percent))
 
 
 def still_writable(db, row):
@@ -463,6 +985,35 @@ def finish(row, status, error=None):
     row.updated_at = now()
 
 
+def clean_job_files(work, keep=()):
+    if not work.is_dir():
+        return
+    if not keep:
+        shutil.rmtree(work, ignore_errors=True)
+        return
+    for path in work.iterdir():
+        if path.name not in keep:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+
+
+def fail_job(row, work, error):
+    if (row.payload.get('cover_only') or row.payload['status'] == 'covering') and files_ready(work, ('video.mp4',)):
+        row.payload = {**row.payload, 'cover_only': False, 'cover_error': error}
+        clean_job_files(work, {filename for filename, _ in OUTPUTS.values()})
+        finish(row, 'ready')
+        return
+    if completed_cloud_video(row.payload):
+        keep = ((*TRANSITION_SOURCES, 'presenter-source.mp4', 'cover-portrait.png', 'cover-landscape.png')
+                if row.payload.get('transition_person') else (*FRAMEVIDEO_SOURCES, 'captions.json'))
+        clean_job_files(work, keep)
+    else:
+        clean_job_files(work)
+    finish(row, 'failed', error)
+
+
 def run_once(app):
     # All workers for this data directory share the lock. The OS releases it if a worker exits.
     with (app.state.data_dir / 'pixel-media.lock').open('a') as lock:
@@ -480,8 +1031,7 @@ def run_locked(app):
         for running in db.scalars(jobs().where(Record.payload['status'].as_string().in_(RUNNING))):
             # Jobs from an older deployment still rely on the expiration time.
             if running.payload.get('worker_lock') or running.payload.get('lease_until', '') < now():
-                finish(running, 'failed', '生成进程已中断，请重新提交')
-                shutil.rmtree(job_root(app, running.id), ignore_errors=True)
+                fail_job(running, job_root(app, running.id), '生成进程已中断')
             else:
                 active = True
         if active:
@@ -495,17 +1045,59 @@ def run_locked(app):
         work = job_root(app, key)
         draft = still_writable(db, row)
         saved = settings(db)
-        cloning = row.payload['voice'] == 'clone'
+        image_settings = cover_settings(db)
+        cover_only = row.payload.get('cover_only', False)
+        api_covers = bool(image_settings.get('enabled'))
+        scheme = row.payload.get('scheme', 'pixel')
+        presenter = uses_presenter(scheme, row.payload.get('variant'))
+        framevideo = scheme == 'framevideo'
+        transition = bool(row.payload.get('transition_person'))
+        recovering = row.payload.get('recovering') and completed_cloud_video(row.payload)
+        local_recovery = recovering and cloud_sources_ready(work, transition)
+        personal_id = row.payload.get('personal_avatar_id')
+        agent = framevideo and row.payload.get('variant') == 'agent'
+        if presenter:
+            ready = (presenter_enabled(db) and presenter_runtime_ready() and row.payload.get('presenter_authorized')
+                     and (work / PORTRAIT_FILE).is_file())
+        else:
+            ready = saved.get('enabled') and not recovering and not framevideo and (
+                lanshu_runtime_ready() if scheme == 'lanshu' else render_ready())
+        if (framevideo or transition) and not cover_only:
+            frame_config = framevideo_settings(db, agent=agent)
+            credentials = framevideo_credentials(app, frame_config, agent=agent)
+            ready = frame_config.get('enabled') and credentials and (
+                framevideo_runtime_ready() if framevideo else ready and transition_runtime_ready())
+            if personal_id and not recovering:
+                user = db.get(User, row.payload['requested_by'])
+                binding = person_binding(db, user, credentials) if user else None
+                ready = ready and binding and binding['id'] == personal_id
+        if recovering and not cover_only:
+            ready = (framevideo_runtime_ready() if framevideo else
+                     transition_runtime_ready() and files_ready(work, TRANSITION_SOURCES)) and (
+                local_recovery or (frame_config.get('enabled') and credentials
+                                   and row.payload.get('cloud_app_id', credentials[0]) == credentials[0]))
+        if cover_only:
+            ready = api_covers and files_ready(work, ('video.mp4',))
+        cloning = not (recovering or cover_only) and row.payload['voice'] == 'clone'
         engine = row.payload.get('clone_engine', 'spark')
         runtime = clone_runtime(engine) if cloning and engine == clone_engine(saved) else {}
-        if not draft or not saved.get('enabled') or (cloning and not runtime):
-            finish(row, 'failed', '稿件版本、权限或生成配置已变更，请重新提交')
-            shutil.rmtree(work, ignore_errors=True)
+        if not draft or not ready or (cloning and not runtime):
+            reason = '稿件版本、权限或生成配置已变更，请核对后重试'
+            if draft and not ready and scheme == 'lanshu' and not (presenter or transition or recovering):
+                reason = LANSHU_UNAVAILABLE
+            fail_job(row, work, reason)
             return True
         payload = {'title': draft.payload['title'], 'body': draft.payload['body'],
                    'cover': draft.payload.get('cover') or '', 'voice': row.payload['voice'],
                    'scheme': row.payload.get('scheme', 'pixel'), 'variant': row.payload.get('variant', 'arcade'),
-                   'prompt': row.payload.get('prompt', '')}
+                   'prompt': row.payload.get('prompt', ''), 'external_covers': api_covers or (scheme == 'lanshu' and not presenter)}
+        for field in ('transition_gender', 'public_avatar_id'):
+            if field in row.payload:
+                payload[field] = row.payload[field]
+        if personal_id:
+            payload['personal_avatar_id'] = personal_id
+        if recovering:
+            payload.update(video_task_id=row.payload['video_task_id'], audio_task_id=row.payload.get('audio_task_id'))
         work.mkdir(parents=True, exist_ok=True, mode=0o700)
         if cloning:
             if row.payload.get('reference_digest'):
@@ -521,9 +1113,10 @@ def run_locked(app):
                 path = work / row.payload['reference_file']
                 transcript = row.payload['reference_text']
             payload.update(runtime, clone_engine=engine, reference_audio=str(path), reference_text=transcript)
-        row.payload = {**row.payload, 'status': 'narrating', 'progress': 10,
+        row.payload = {**row.payload, 'status': 'covering' if cover_only else 'narrating', 'progress': 10,
                        'worker_lock': True,
-                       'lease_until': (datetime.now(timezone.utc) + timedelta(minutes=50)).isoformat()}
+                       'lease_until': (datetime.now(timezone.utc) + timedelta(minutes=105 if framevideo or transition
+                                                                            else 65 if scheme == 'lanshu' else 50)).isoformat()}
         lease = row.payload['lease_until']
         row.updated_at = now()
 
@@ -535,9 +1128,66 @@ def run_locked(app):
                 row.payload = {**row.payload, 'status': status, 'progress': progress}
                 row.updated_at = now()
 
+    def checkpoint(phase, state, task_id):
+        with app.state.Session.begin() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            row = db.get(Record, key)
+            if row.payload.get('lease_until') != lease:
+                raise RenderError('生成任务已被更新，请核对蝉镜任务状态')
+            if state == 'submitting':
+                if not still_writable(db, row) or framevideo_settings(db, agent=agent) != frame_config:
+                    raise RenderError('稿件版本、权限或配置已变更，蝉镜未接收新的任务')
+                if personal_id:
+                    user = db.get(User, row.payload['requested_by'])
+                    binding = person_binding(db, user, credentials) if user else None
+                    if not binding or binding['id'] != personal_id:
+                        raise RenderError('本人数字人绑定已变更，蝉镜未接收新的任务')
+            values = dict(row.payload)
+            if state in ('submitting', 'submitted'):
+                values['cloud_pending'] = phase
+                values['cloud_task_id'] = task_id
+            else:
+                values.pop('cloud_pending', None)
+                values.pop('cloud_task_id', None)
+            if task_id:
+                values[phase + '_task_id'] = task_id
+            if (framevideo or transition) and state in ('submitting', 'submitted'):
+                values['cloud_app_id'] = credentials[0]
+            if (framevideo or transition) and phase == 'video' and state in ('completed', 'failed'):
+                values['cloud_video_state'] = state
+            row.payload = values
+            row.updated_at = now()
+
     error = None
+    cover_error = None
     try:
-        generate(work, payload, stage)
+        if not cover_only:
+            if recovering:
+                if transition:
+                    recover_transition(work, payload, stage, credentials)
+                else:
+                    recover_framevideo(work, payload, stage, credentials=credentials)
+            elif framevideo:
+                generate_framevideo(work, payload, stage, checkpoint, credentials=credentials)
+            else:
+                generate(work, payload, (lambda status, percent: stage(status, percent * 2 // 3)) if transition else stage)
+                if transition:
+                    generate_transition(work, payload, stage, checkpoint, credentials)
+        video = work / 'video.mp4'
+        if not video.is_file() or not 0 < video.stat().st_size <= MEDIA_LIMIT:
+            raise RenderError('生成文件缺失或超过 100 MB')
+        if api_covers:
+            stage('covering', 99)
+            title = render_options(payload['prompt']).get('cover') or payload['cover'] or payload['title']
+            try:
+                video_covers.generate(work, image_settings, app.state.secrets, title, payload['body'])
+            except IntegrationError as exc:
+                cover_error = str(exc)
+        elif payload['external_covers']:
+            cover_error = '视频已生成，请管理员启用封面生图后补生成高清封面'
+        if not cover_error and any(not (work / filename).is_file() or not 0 < (work / filename).stat().st_size <= MEDIA_LIMIT
+                                   for filename, _ in OUTPUTS.values()):
+            raise RenderError('生成文件缺失或超过 100 MB')
     except RenderError as exc:
         error = str(exc)
     except Exception as exc:
@@ -549,21 +1199,20 @@ def run_locked(app):
         row = db.get(Record, key)
         if row.payload.get('lease_until') != lease:
             return True
-        if (not still_writable(db, row) or not settings(db).get('enabled')
+        generation_enabled = (framevideo_settings(db, agent=agent).get('enabled') if framevideo
+                              else presenter_enabled(db) if presenter else settings(db).get('enabled'))
+        if (not still_writable(db, row) or (not cover_only and not local_recovery and not generation_enabled)
+                or ((framevideo or transition) and not (cover_only or local_recovery) and framevideo_settings(db, agent=agent) != frame_config)
                 or (cloning and clone_engine(settings(db)) != engine)):
             error = '生成期间稿件版本、权限或配置已变化，请重新提交'
         elif row.payload.get('reference_digest') and not matching_reference(app, db, row):
             error = '个人参考音频已删除或更换，请重新提交'
         if error:
-            shutil.rmtree(work, ignore_errors=True)
+            fail_job(row, work, error)
         else:
-            keep = {filename for filename, _ in OUTPUTS.values()}
-            for path in work.iterdir():
-                if path.name in keep:
-                    continue
-                if path.is_dir() and not path.is_symlink():
-                    shutil.rmtree(path)
-                else:
-                    path.unlink()
-        finish(row, 'failed' if error else 'ready', error)
+            clean_job_files(work, {filename for filename, _ in OUTPUTS.values()})
+            if payload['external_covers']:
+                row.payload = {**row.payload, 'cover_only': False, 'cover_error': cover_error,
+                               'cover_source': None if cover_error else 'image_api'}
+            finish(row, 'ready')
     return True

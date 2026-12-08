@@ -75,6 +75,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [pasteType, setPasteType] = useState<"video" | "cover" | "cover2" | "image">("video");
   const [pastePaths, setPastePaths] = useState("");
   const uploadPanel = useRef<HTMLDialogElement>(null);
+  const uploadBody = useRef<HTMLDivElement>(null);
   const previewTrigger = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const coverInput = useRef<HTMLInputElement>(null);
@@ -120,9 +121,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const availablePreview = content.find(item => item.id === preview);
   const canApprove = c.can("drafts") && c.me.role !== "member";
   const media = selectedDraft && mediaChoices(selectedDraft);
-  const generatedMedia = generationLocked(selectedDraft);
   const allowsGeneration = !!selectedDraft && isShortVideo(selectedDraft);
-  const showGeneration = allowsGeneration && (generatedMedia || mediaMode === "generate");
+  const showGeneration = allowsGeneration && mediaMode === "generate";
   const isWechatDerivative = Boolean(selectedDraft?.publish_derivative && selectedDraft?.skill === "gzh-writer");
   const isImageOnlyDerivative = Boolean(selectedDraft?.publish_derivative && selectedDraft?.skill === "tietu-writer");
   const busy = uploading || localBusy;
@@ -144,6 +144,10 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
     if (uploadDraftId && !uploadPanel.current?.open) uploadPanel.current?.showModal();
   }, [uploadDraftId]);
 
+  useEffect(() => {
+    if (uploadBody.current) uploadBody.current.scrollTop = 0;
+  }, [mediaMode, uploadDraftId]);
+
   function openPreview(draftId: string, trigger: HTMLButtonElement) {
     previewTrigger.current = trigger;
     setPreview(draftId);
@@ -156,9 +160,9 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
 
   function openUpload(draftId: string) {
     setUploads([]);
-    setMediaMode("upload");
     setPastePaths("");
     const d = uploadOptions.find(item => item.id === draftId);
+    setMediaMode(generationLocked(d) ? "generate" : "upload");
     setPasteType(d?.publish_derivative && d?.skill === "tietu-writer" ? "image" : "video");
     setTarget(draftId);
     setPreview("");
@@ -207,7 +211,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   }
 
   async function upload(files: FileList | null, forcedRole?: "cover" | "cover2" | "image") {
-    if (!selectedDraft || generatedMedia || !files?.length || busy) return;
+    if (!selectedDraft || !files?.length || busy) return;
     const batch = Array.from(files);
     const draftId = selectedDraft.id;
     setUploading(true);
@@ -248,7 +252,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   }
 
   async function pickLocalFiles(kind: "video" | "cover" | "cover2" | "image", multiple = false) {
-    if (!selectedDraft || generatedMedia || busy) return;
+    if (!selectedDraft || busy) return;
     setLocalBusy(true);
     await c.run(async () => {
       const ticket = await issueLocalAgentTicket();
@@ -283,7 +287,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   }
 
   async function inspectAndRegisterPasted() {
-    if (!selectedDraft || generatedMedia || busy) return;
+    if (!selectedDraft || busy) return;
     const paths = pastePaths
       .split(/\r?\n/)
       .map((s) => s.trim())
@@ -423,24 +427,25 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               <X size={20} />
             </button>
           </div>
-          <div className="modal-body">
+          {allowsGeneration && <fieldset className="field media-mode media-source-picker" disabled={busy}>
+            <legend>视频与封面来源</legend>
+            <div className="media-mode-options">
+              <label><input type="radio" name="media-mode" checked={!showGeneration}
+                onChange={() => setMediaMode("upload")} />自主上传</label>
+              <label><input type="radio" name="media-mode" checked={showGeneration}
+                onChange={() => setMediaMode("generate")} />根据文案生成</label>
+            </div>
+          </fieldset>}
+          <div className="modal-body" ref={uploadBody}>
             <div className="media-upload-target">
               <span>关联稿件</span>
               <strong>{selectedDraft.title}</strong>
               {selectedDraft.publish_derivative && <small>{formatName(selectedDraft.skill)}</small>}
             </div>
-            {allowsGeneration && !generatedMedia && <fieldset className="field media-mode" disabled={busy}>
-              <legend>视频与封面来源</legend>
-              <div className="media-mode-options">
-                <label><input type="radio" name="media-mode" checked={!showGeneration}
-                  onChange={() => setMediaMode("upload")} />自主上传</label>
-                <label><input type="radio" name="media-mode" checked={showGeneration}
-                  onChange={() => setMediaMode("generate")} />根据文案生成</label>
-              </div>
-            </fieldset>}
             {showGeneration ? <PixelMediaPanel key={selectedDraft.id + ":" + selectedDraft.version}
               draftId={selectedDraft.id} version={selectedDraft.version} run={c.run}
               onAttached={() => markGenerated(selectedDraft.id, selectedDraft.version)} /> : <div style={{ display: "grid", gap: 10 }}>
+              {generationLocked(selectedDraft) && <p className="muted">上传视频后，发布任务将选用自主上传的媒体。</p>}
               {!isWechatDerivative && (
                 <div style={{ padding: "12px", borderRadius: 10, border: "1px solid #cbd5e1", background: "#f8fafc" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>

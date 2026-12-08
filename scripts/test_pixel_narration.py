@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -8,10 +9,43 @@ import unittest
 from unittest.mock import patch
 import wave
 
-from scripts.pixel_narration import load_job, main, split_narration, write_narration
+
+def test_clone_pause_cleanup_keeps_speech_and_caps_long_internal_gaps():
+    import struct
+    from scripts.pixel_narration import clean_clone_pauses
+
+    rate = 1000
+    speech = [4000, -4000] * 150
+    samples = [0] * 2000 + speech + [0] * 3000 + speech + [0] * 1000
+    pcm = struct.pack(f'<{len(samples)}h', *samples)
+    cleaned = clean_clone_pauses(pcm, rate)
+    assert 600 <= len(cleaned) // 2 < 1600
+    assert sum(abs(s) == 4000 for (s,) in struct.iter_unpack('<h', cleaned)) == 600
+    assert not clean_clone_pauses(bytes(4000), rate)
+
+from scripts.pixel_narration import NARRATION_SPEED, TempoTimeout, change_tempo, load_job, main, split_narration, write_narration
 
 
 class NarrationTest(unittest.TestCase):
+    def test_tempo_retries_the_same_audio_after_ffmpeg_times_out(self):
+        pcm = b'\x00\x10' * 24000
+        timeout = subprocess.TimeoutExpired('ffmpeg', 15)
+        success = subprocess.CompletedProcess([], 0, stdout=b'\x00\x10' * 20000)
+        with patch('scripts.pixel_narration.subprocess.run', side_effect=[timeout, success]) as run:
+            self.assertEqual(change_tempo(pcm, 24000, 1.2), success.stdout)
+        first, second = run.call_args_list
+        self.assertEqual(first.args, second.args)
+        self.assertEqual(first.kwargs['input'], pcm)
+        self.assertEqual(second.kwargs['input'], pcm)
+        self.assertGreater(first.kwargs['timeout'], 15)
+        self.assertGreater(second.kwargs['timeout'], first.kwargs['timeout'])
+
+    def test_tempo_reports_a_specific_failure_after_two_timeouts(self):
+        with patch('scripts.pixel_narration.subprocess.run', side_effect=subprocess.TimeoutExpired('ffmpeg', 15)) as run:
+            with self.assertRaises(TempoTimeout):
+                change_tempo(b'\x00\x10' * 24000, 24000, 1.2)
+        self.assertEqual(run.call_count, 2)
+
     def test_splits_spoken_sentences_without_dropping_words(self):
         text = '先核对保单。再查免赔额！\n' + '确认住院后的费用项目' * 10
         sentences = split_narration(text)
@@ -32,7 +66,7 @@ class NarrationTest(unittest.TestCase):
             self.assertEqual(captions, [[0, 1, '先读保单。'], [1.2, 1.7, '再核对条款。']])
 
     @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg is required')
-    def test_default_speed_is_one_and_a_half_and_captions_match(self):
+    def test_default_speed_matches_video_configuration_and_captions(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
             write_narration(output, ['第一句。', '第二句！'], 16000,
@@ -40,7 +74,7 @@ class NarrationTest(unittest.TestCase):
             with wave.open(str(output / 'narration.wav'), 'rb') as audio:
                 duration = audio.getnframes() / audio.getframerate()
             captions = json.loads((output / 'captions.json').read_text())
-            self.assertAlmostEqual(duration, (2 + .2 + 2) / 1.5, delta=.15)
+            self.assertAlmostEqual(duration, (2 + .2 + 2) / NARRATION_SPEED, delta=.15)
             self.assertAlmostEqual(captions[-1][1], duration, places=4)
 
     def test_clone_reference_must_belong_to_job_directory(self):
