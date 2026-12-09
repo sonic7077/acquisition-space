@@ -26,7 +26,7 @@ test('选题库提交有界采集、展示视频作者和研究评论、管理�
   await expect(page.getByRole('button',{name:'同步到飞书',exact:true})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'手工新增素材',exact:true})).toBeVisible();
   await expect(page.getByRole('row',{name:/先问清楚服务范围/}).locator('.topic-actions')).toHaveText('调用写手不要已同步数据复盘');
-  await expect(page.getByRole('row',{name:/逐字稿等待回写/}).getByText('飞书同步中',{exact:true})).toBeVisible();
+  await expect(page.getByRole('row',{name:/逐字稿等待回写/}).getByText('同步中',{exact:true})).toBeVisible();
   await expect(page.getByRole('row',{name:/图文作品已入表/}).getByText('已同步',{exact:true})).toBeVisible();
   const workRow = page.getByRole('row', { name: /先问清楚服务范围/ });
   await expect(page.getByRole('row').nth(1)).toContainText('逐字稿等待回写');
@@ -195,11 +195,11 @@ test('逐字稿展示真实进度，飞书回写失败后可单独重试', async
   progress = 100;
   stage = '逐字稿已保存';
   await expect(bar).toHaveAttribute('value', '100');
-  await expect(dialog).toContainText('正在同步飞书');
+  await expect(dialog).toContainText('正在同步');
   syncReady = true;
   await expect(dialog).toContainText('飞书暂时无法写入');
   await expect(reference).toHaveValue('等待转写时输入的手工原话。');
-  await dialog.getByRole('button', { name: '重试同步飞书' }).click();
+  await dialog.getByRole('button', { name: '重新同步' }).click();
   await expect(dialog).toContainText('已同步到飞书作品表');
   await dialog.getByRole('button', { name: '填入自动转写结果' }).click();
   await expect(reference).toHaveValue('后台转写的逐字稿。');
@@ -418,10 +418,11 @@ test('非管理员可见并点击同步飞书按钮，支持按是否同步逐�
   await page.getByRole('button', { name: '进入工作台' }).click();
   await page.getByRole('button', { name: '选题库', exact: true }).click();
 
-  // Non-admin sees and can click 同步飞书
-  const syncBtn = page.getByRole('button', { name: '同步飞书', exact: true });
+  // Non-admin sees and can click 同步数据 (no 飞书 wording)
+  const syncBtn = page.getByRole('button', { name: '同步数据', exact: true });
   await expect(syncBtn).toBeVisible();
   await expect(syncBtn).toBeEnabled();
+  await expect(page.getByRole('button', { name: /同步飞书/ })).toHaveCount(0);
   await syncBtn.click();
   await expect.poll(() => syncPayload).toEqual({ writable_scopes: true });
 
@@ -436,4 +437,81 @@ test('非管理员可见并点击同步飞书按钮，支持按是否同步逐�
   await expect(titles.nth(0)).toHaveText('已同步最新逐字稿');
   await expect(titles.nth(1)).toHaveText('已同步较早逐字稿');
   await expect(titles.nth(2)).toHaveText('未同步最新素材');
+});
+
+test('逐字稿提取失败不与已同步同时出现，消息铃铛与待发布任务红点角标实时联动', async ({ page }) => {
+  let pendingCount = 3;
+  let unread = 2;
+  let readAllCalled = false;
+  await page.route(/\/api\/notifications(?:\/read)?(?:\?|$)/, async route => {
+    if (route.request().method() === 'POST') {
+      readAllCalled = true;
+      unread = 0;
+      return route.fulfill({ json: { ok: true } });
+    }
+    return route.fulfill({ json: {
+      unread_count: unread,
+      pending_publish: { count: pendingCount, need_media: pendingCount > 0 ? 1 : 0, need_publish: Math.max(0, pendingCount - 1) },
+      items: [
+        {
+          id: 'n1', category: 'transcript', level: 'error', read: unread === 0,
+          title: '逐字稿提取失败：示例视频', message: '多次重试后仍提取失败',
+          created_at: '2026-12-09T15:00:00Z', page: 'materials', target_id: null,
+        },
+        {
+          id: 'n2', category: 'review', level: 'info', read: unread === 0,
+          title: '待审核稿件：保险获客脚本', message: '等待审阅批准',
+          created_at: '2026-12-09T14:50:00Z', page: 'drafts', target_id: null,
+        },
+      ],
+    } });
+  });
+  await page.route('**/api/collection/status', route => route.fulfill({
+    json: { configured: true, enabled: true, daily_budget: 100, today_calls: 1, feishu_enabled: true, feishu_ready: true },
+  }));
+  await page.route('**/api/collection/runs', route => route.fulfill({ json: [] }));
+  await page.route('**/api/records/materials', route => route.fulfill({ json: [
+    {
+      id: 'failed-but-synced', title: '作品已入表但逐字稿失败',
+      collected_at: '2026-12-09T14:00:00Z',
+      transcript_status: 'failed', transcript_error: '音频下载超时',
+      feishu_synced_at: '2026-12-09T14:05:00Z',
+    },
+  ] }));
+
+  await page.goto('/');
+  await page.getByLabel('用户名').fill('admin');
+  await page.getByLabel('密码', { exact: true }).fill('admin');
+  await page.getByRole('button', { name: '进入工作台' }).click();
+
+  // Red warning numeric badge on 待发布任务
+  const badge = page.getByTestId('pending-publish-badge');
+  await expect(badge).toBeVisible();
+  await expect(badge).toHaveText('3');
+
+  // Top-right Notification Bell opens, filters, and marks all read
+  const bell = page.getByRole('button', { name: '消息通知' });
+  await expect(bell).toBeVisible();
+  await expect(bell.locator('.notif-badge')).toHaveText('2');
+  await bell.click();
+  const popover = page.getByRole('dialog', { name: '系统消息通知中心' });
+  await expect(popover).toContainText('逐字稿提取失败：示例视频');
+  await popover.getByRole('button', { name: '告警' }).click();
+  await expect(popover).toContainText('逐字稿提取失败：示例视频');
+  await expect(popover).not.toContainText('待审核稿件：保险获客脚本');
+  await popover.getByRole('button', { name: '全部已读' }).click();
+  await expect.poll(() => readAllCalled).toBe(true);
+  await expect(bell.locator('.notif-badge')).toHaveCount(0);
+
+  // Topics row shows 作品信息已同步（缺逐字稿） rather than contradictory 已同步
+  await page.getByRole('button', { name: '选题库', exact: true }).click();
+  const row = page.getByRole('row', { name: /作品已入表但逐字稿失败/ });
+  await expect(row).toContainText('逐字稿提取失败');
+  await expect(row).toContainText('作品信息已同步（缺逐字稿）');
+  await expect(row.getByText('已同步', { exact: true })).toHaveCount(0);
+
+  // When pending publish tasks all finish, red badge disappears
+  pendingCount = 0;
+  await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await expect(badge).toHaveCount(0);
 });

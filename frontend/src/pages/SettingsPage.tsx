@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { ChevronRight } from "lucide-react";
 import { api, post, type Row } from "../api";
 import { Card, Field, Notice, getError } from "../components/ui";
+import CartoonLoading from "../components/CartoonLoading";
 import ExecutorNodesPanel from "../components/ExecutorNodesPanel";
 import { type Ctx } from "../context";
 import ChanjingPersonSettings from "./ChanjingPersonSettings";
@@ -435,7 +436,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
               </p>}
             </form>
           ) : (
-            <p>正在加载管理员设置…</p>
+            <CartoonLoading text="正在加载管理员设置，请稍等…" />
           )}
           {tab === "framevideo" && settings && <>
             <ChanjingPersonSettings revision={c.version} />

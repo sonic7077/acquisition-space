@@ -2266,6 +2266,8 @@ def create_app(data_dir=None):
     register_rewrite(app, get_db, current, audit)
     from .pending_publication import register as register_pending_publication
     register_pending_publication(app, get_db, current, audit, review_image_fields)
+    from .notifications import register as register_notifications
+    register_notifications(app, get_db, current)
     from .pixel_media import register as register_pixel_media
     register_pixel_media(app, get_db, current, audit)
     from .chanjing_person import register as register_chanjing_person

@@ -2,7 +2,8 @@ import { useState, type FormEvent } from "react";
 import { Search, Plus } from "lucide-react";
 import { patch, post, type Row } from "../api";
 import { Card, Field, Modal, STATE } from "../components/ui";
-import { useRows, type Ctx } from "../context";
+import CartoonLoading from "../components/CartoonLoading";
+import { useRowsState, type Ctx } from "../context";
 import LeadTree from "./LeadTree";
 
 const TYPES = ["需求", "反对", "追问", "共鸣", "待核实"];
@@ -10,7 +11,7 @@ const INTENTS = ["问价格", "要资料", "问方案", "无关", "待核实", "
 const FOLLOWUP = ["new", "待回复", "已回复", "咨询中", "已成交", "已流失"];
 
 export default function Leads(c: Ctx) {
-  const rows = useRows("/records/leads", c.version);
+  const { rows, loading, error, reload } = useRowsState("/records/leads", c.version);
   const [query, setQuery] = useState("");
   const [intent, setIntent] = useState("all");
   const [contentType, setContentType] = useState("all");
@@ -63,7 +64,7 @@ export default function Leads(c: Ctx) {
   return <>
     <Card
       title="来源博主与客户线索"
-      subtitle={`共 ${rows.length} 条 · 有效需求 ${rows.filter(r => r.effective_demand).length} 条`}
+      subtitle={loading && !rows.length ? "正在读取客户线索…" : `共 ${rows.length} 条 · 有效需求 ${rows.filter(r => r.effective_demand).length} 条`}
       action={<button className="primary" onClick={() => {
         setEditing({});
       }}><Plus size={16} />新增线索</button>}
@@ -98,16 +99,26 @@ export default function Leads(c: Ctx) {
         </div>
         <button onClick={() => c.run(() => post("/comments/analyze", {}), "已完成本地分析，人工标签保留")}>本地重分析评论</button>
       </div>
-      <LeadTree
-        c={c}
-        rows={rows}
-        q={query}
-        type={leadType}
-        intent={intent}
-        contentType={contentType}
-        onEdit={setEditing}
-        onTopic={setTopicLead}
-      />
+      {error && !rows.length && (
+        <div className="button-row" style={{ marginBottom: 12 }}>
+          <p className="error-text" role="alert">客户线索加载失败：{error}</p>
+          <button type="button" onClick={reload}>重新加载</button>
+        </div>
+      )}
+      {loading && !rows.length ? (
+        <CartoonLoading text="正在加载客户线索，请稍等…" />
+      ) : (
+        <LeadTree
+          c={c}
+          rows={rows}
+          q={query}
+          type={leadType}
+          intent={intent}
+          contentType={contentType}
+          onEdit={setEditing}
+          onTopic={setTopicLead}
+        />
+      )}
     </Card>
     {editing && <Modal title={editing.read_only ? "查看共享线索" : editing.id ? "编辑线索" : "新增线索"} onClose={() => setEditing(null)}>
       <form onSubmit={saveLead}><fieldset className="record-fields" disabled={editing.read_only}>

@@ -247,9 +247,26 @@ def audio_file(source, target):
 
 def local_whisper():
     user_dir = Path.home()
-    binary = shutil.which('whisper') or user_dir / '.local' / 'bin' / 'whisper'
-    model = Path(os.environ.get('XDG_CACHE_HOME') or user_dir / '.cache') / 'whisper' / 'base.pt'
-    if Path(binary).is_file() and os.access(binary, os.X_OK) and model.is_file():
+    env_bin = os.environ.get('WHISPER_BIN', '').strip()
+    binary_candidates = [
+        Path(env_bin) if env_bin else None,
+        Path(found) if (found := shutil.which('whisper')) else None,
+        user_dir / '.local' / 'bin' / 'whisper',
+        Path('/opt/acquisition-space/tools/whisper/bin/whisper'),
+        Path('/usr/local/bin/whisper'),
+    ]
+    binary = next((p for p in binary_candidates if p and p.is_file() and os.access(p, os.X_OK)), None)
+    if not binary:
+        return None
+    env_model = os.environ.get('WHISPER_MODEL_PATH', '').strip()
+    model_candidates = [
+        Path(env_model) if env_model else None,
+        Path(os.environ.get('XDG_CACHE_HOME') or user_dir / '.cache') / 'whisper' / 'base.pt',
+        Path('/var/lib/acquisition-space/whisper/base.pt'),
+        Path('/opt/acquisition-space/tools/whisper/base.pt'),
+    ]
+    model = next((p for p in model_candidates if p and p.is_file()), None)
+    if model:
         return binary, model
     return None
 

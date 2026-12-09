@@ -4,14 +4,15 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Search, Plus } from "lucide-react";
 import { post, patch, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice, fmt, getError } from "../components/ui";
-import { type Ctx, useRows, verifiedKnowledge } from "../context";
+import CartoonLoading from "../components/CartoonLoading";
+import { type Ctx, useRows, useRowsState, verifiedKnowledge } from "../context";
 import RewriteDialog from "./RewriteDialog";
 import { LiveReviewChecks, ReviewChecks, type CleanedFields, type ReviewCheck } from "./ReviewChecks";
 
 const PUBLISH_COPY_LIMIT = 500;
 
 export default function Drafts(c: Ctx & { initialDraftId?: string }) {
-  const rows = useRows("/drafts", c.version),
+  const { rows, loading: draftsLoading } = useRowsState("/drafts", c.version),
     skills = useRows("/skills", c.version),
     knowledge = useRows(c.can("knowledge") ? "/knowledge" : "", c.version),
     [selected, setSelected] = useState(c.initialDraftId || ""),
@@ -162,9 +163,11 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               </button>
             ))}
           <Pagination label="稿件" state={draftPage} />
-          {!rows.length && (
+          {draftsLoading && !rows.length ? (
+            <CartoonLoading compact text="正在加载稿件列表，请稍等…" />
+          ) : !rows.length ? (
             <Empty title="还没有稿件" body="新建稿件，或从选题库调用写手生成待审稿。" />
-          )}
+          ) : null}
         </Card>
         <Card>
           {current ? (

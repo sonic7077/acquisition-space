@@ -12,6 +12,7 @@ import {
   type Row,
 } from "../api";
 import { Badge, Empty, Card, Field, Notice, getError } from "../components/ui";
+import CartoonLoading from "../components/CartoonLoading";
 import LocalNodeDeployBanner from "../components/LocalNodeDeployBanner";
 import { type Ctx, useRows } from "../context";
 import Teleprompter from "./Teleprompter";
@@ -409,7 +410,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               })}
             </tbody>
           </table></div>
-        ) : loading ? <p className="muted">正在读取已审批稿件…</p> : (
+        ) : loading ? <CartoonLoading text="正在读取已审批稿件，请稍等…" /> : (
           <Empty title="暂无已审批稿件" body="审批通过的稿件会出现在这里。">
             {c.can("drafts") && <button onClick={() => c.go("drafts")}>前往审稿</button>}
           </Empty>

@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode, type FormEvent } from 'react';
 import { ArrowRight, Copy, Download, Pencil, Plus, Sparkles } from 'lucide-react';
 import { api, patch, post, saveText, type Row } from '../api';
 import { Card, Field, Modal, Notice, getError } from '../components/ui';
+import CartoonLoading from '../components/CartoonLoading';
 import { useRows, verifiedKnowledge, type Ctx } from '../context';
 
 const STATUS: Record<string, string> = {
@@ -247,7 +248,7 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
         <details className="ip-skill-section" key={current?.id || 'new'}>
           <summary>写手内容完善</summary>
           <p className="muted">没有的内容可填“无”，尚未核实的事实填“待核实”。</p>
-          {!refs && <p className="muted">正在读取写手问题。</p>}
+          {!refs && <CartoonLoading compact text="正在读取写手问题，请稍等…" />}
           <div className="writer-questionnaire">
             {refs?.questions.map((question: string, index: number) => <Field key={index} label={`${index + 1}. ${question}`}>
               {index === 10
@@ -272,7 +273,7 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
             </ul>
           </>}
           <p className="muted">写作时自动匹配共享知识。可指定最多 {KNOWLEDGE_LIMIT} 条已核验资料，写作时优先引用。</p>
-          {knowledgeError ? <p className="error-text">知识列表加载失败，请刷新重试。</p> : !knowledgeRows ? <p className="muted">正在加载知识。</p> : null}
+          {knowledgeError ? <p className="error-text">知识列表加载失败，请刷新重试。</p> : !knowledgeRows ? <CartoonLoading compact text="正在加载知识列表，请稍等…" /> : null}
           <div className="ip-skill-knowledge-list">
             <PaginatedList items={knowledge} label="可选知识" compact>
             {items => items.map(doc => {

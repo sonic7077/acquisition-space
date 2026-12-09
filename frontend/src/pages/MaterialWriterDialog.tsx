@@ -1,7 +1,8 @@
 import {useEffect,useRef,useState} from 'react';
 import {api,post,saveText,type Row} from '../api';
-import {type Ctx,useRows} from '../context';
+import {type Ctx,useRows,useRowsState} from '../context';
 import {Modal,Field,Notice,Badge,STATE} from '../components/ui';
+import CartoonLoading from '../components/CartoonLoading';
 import LeadDemandSelect, {effectiveLeads} from './LeadDemandSelect';
 import WorkCommentPicker from './WorkCommentPicker';
 import './MaterialWriterDialog.css';
@@ -66,7 +67,7 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
         else {
           setTranscriptPending(false);
           if (receivedTranscript.current) {
-            setTranscript(current => ({...current, feishu: {status: 'failed', message: '读取飞书同步状态失败。'}}));
+            setTranscript(current => ({...current, feishu: {status: 'failed', message: '读取同步状态失败。'}}));
           } else setTranscriptError('读取转写进度失败，请重试或手工补录。');
         }
       }
@@ -100,13 +101,17 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
       setTranscript(current => ({...current, feishu}));
       if (feishu.status === 'pending') setAttempt(value => value + 1);
     } catch (error) {
-      setFeishuError(error instanceof Error ? error.message : '飞书同步失败，请重试。');
+      setFeishuError(error instanceof Error ? error.message : '同步失败，请重试。');
     } finally {
       setFeishuBusy(false);
     }
   }
   const defaults=useRows(isMaterial ? '' : (c.can('writers') ? '/default-writers' : '/default-writers/options'),c.version);
-  const personal=useRows(c.can('writers') ? '/writers' : '/writers/options',c.version)
+  const { rows: rawPersonal, loading: writersLoading, error: writersError, reload: reloadWriters } = useRowsState(
+    c.can('writers') ? '/writers' : '/writers/options',
+    c.version,
+  );
+  const personal=rawPersonal
     .filter(w=>w.status==='active'&&(isMaterial ? w.kind==='content' && !w.is_system : w.kind==='assistant'))
     .sort((a,b)=>Number(Boolean(b.is_default))-Number(Boolean(a.is_default))
       || String(b.updated_at||'').localeCompare(String(a.updated_at||'')));
@@ -178,13 +183,15 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
       <> · <a href={material.source} target="_blank" rel="noreferrer">查看原作品</a></>
     )}</p>
     <Field label="选择写手">
-      <select aria-label="选择写手" disabled={!!job} value={chosen?.id||''} onChange={e=>{setManualWriterId(e.target.value);invalidate()}}>
-        {!chosen&&<option value="" disabled>{isMaterial ? "暂无可用写手" : "正在读取写手…"}</option>}
+      <select aria-label="选择写手" disabled={!!job || (writersLoading && !chosen)} value={chosen?.id||''} onChange={e=>{setManualWriterId(e.target.value);invalidate()}}>
+        {!chosen&&<option value="" disabled>{writersLoading ? "正在读取写手…" : isMaterial ? "暂无可用写手" : "正在读取写手…"}</option>}
         {!!personal.length&&<optgroup label={isMaterial ? "已启用的自建写手" : "自建辅助写手"}>{personal.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</optgroup>}
         {!!builtins.length && <optgroup label="辅助分析写手">{builtins.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</optgroup>}
       </select>
     </Field>
-    {isMaterial && !chosen && <Notice>先在「写手管理」生成并启用一个自建写手。</Notice>}
+    {writersLoading && !chosen && <CartoonLoading compact text="正在加载可用写手，请稍等…" />}
+    {writersError && !chosen && <div className="button-row"><p className="error-text" role="alert">写手列表读取失败：{writersError}</p><button type="button" onClick={reloadWriters}>重新加载写手</button></div>}
+    {isMaterial && !writersLoading && !writersError && !chosen && <Notice>先在「写手管理」生成并启用一个自建写手。</Notice>}
     <Notice>{isMaterial ? '生成可供审稿的通用口播稿。写手提供表达风格，所选需求提供改写方向。' : aux?'此能力输出辅助分析报告，不生成可发表稿件；建议须单独审核后才能成为规则。':'此能力生成独立待审稿，并匹配共享库里与文体和任务相关的已核验资料。'}{chosen?.knowledge?` 当前有效知识 ${chosen.knowledge.count} 条。`:''}</Notice>
     {extract && <div className="transcript-status">
       {(transcriptPending || transcript.text) && <>
@@ -194,6 +201,7 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
         </div>
         <progress aria-label="逐字稿提取进度" max={100} value={transcript.text ? 100 : transcript.progress ?? 0}/>
       </>}
+      {transcriptPending && !transcript.text && <CartoonLoading compact text={transcript.stage || '正在后台提取逐字稿，请稍等…'} />}
       {transcript.text && <p>视频语音已转写{transcript.cached ? ' · 已复用转写结果' : ''}。可对照原视频修改。</p>}
       {transcriptError && <>
         <p className="error-text" role="alert">{transcriptError}</p>
@@ -206,16 +214,18 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
       </>}
       {transcript.feishu && <div className="transcript-feishu">
         <p className={['failed', 'conflict'].includes(transcript.feishu.status) ? 'error-text' : 'muted'} role="status">
-          {feishuBusy ? '正在同步飞书' : transcript.feishu.message ||
-            (transcript.feishu.status === 'pending' ? '正在同步飞书' :
-              transcript.feishu.status === 'synced' ? '已同步到飞书作品表' : '飞书逐字稿尚未同步')}
+          {feishuBusy ? '正在同步' : transcript.feishu.message ||
+            (transcript.feishu.status === 'pending' ? '正在同步' :
+              transcript.feishu.status === 'synced' ? '已同步到作品表' : '逐字稿尚未同步')}
         </p>
         {!['pending', 'synced'].includes(transcript.feishu.status) &&
-          <button type="button" disabled={feishuBusy} onClick={retryFeishu}>重试同步飞书</button>}
+          <button type="button" disabled={feishuBusy} onClick={retryFeishu}>重新同步</button>}
         {feishuError && <p className="error-text" role="alert">{feishuError}</p>}
       </div>}
     </div>}
+    {isMaterial && !extract && <Notice>此素材不支持语音自动转写（如图文笔记或超长视频）；列表“已同步”仅代表作品基础信息已同步，可手工粘贴或一键填入原作品文案。</Notice>}
     <Field label="对标逐字稿"><textarea aria-label="对标逐字稿" disabled={!!job} rows={4} maxLength={20000} value={reference} onChange={e=>{referenceEdited.current=true;setReference(e.target.value);setConfirmed(false);invalidate()}} placeholder={transcriptPending?'等待自动提取，也可手工粘贴原视频的口播全文。':'可手工粘贴原视频的口播全文。'}/></Field>
+    {isMaterial && !extract && !reference.trim() && material.body && !job && <button type="button" disabled={busy} onClick={()=>{referenceEdited.current=true;setReference(String(material.body));setConfirmed(false);invalidate()}}>填入原作品文案</button>}
     {transcript.text && referenceEdited.current && !job && reference!==transcript.text && <button type="button" disabled={busy} onClick={()=>{referenceEdited.current=false;setReference(transcript.text || '');setConfirmed(false);invalidate()}}>填入自动转写结果</button>}
     {!isMaterial && <>
       <label className="check-row"><input type="checkbox" disabled={!!job||!reference.trim()} checked={confirmed} onChange={e=>{setConfirmed(e.target.checked);invalidate()}}/>我已核对逐字稿</label>

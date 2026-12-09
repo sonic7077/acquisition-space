@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { api, patch, post, type Row } from "../../api";
 import { Card, Empty, Field, Modal, Notice, getError, safeHttpUrl } from "../../components/ui";
+import CartoonLoading from "../../components/CartoonLoading";
 import LocalNodeDeployBanner from "../../components/LocalNodeDeployBanner";
 import { type Ctx } from "../../context";
 import PublishTaskForm from "./PublishTaskForm";
@@ -384,6 +385,7 @@ export default function OpsCalendar(c: Ctx) {
           ))}
         </div>
 
+        {loading && <CartoonLoading compact text="正在加载发布日历，请稍等…" />}
         <div className={`ops-calendar-grid ${view === "week" ? "is-week" : ""}`}>
           {range.days.map((dayStr) => {
             const list = itemsByDay[dayStr] || [];
@@ -507,7 +509,7 @@ export default function OpsCalendar(c: Ctx) {
           }}
         >
           {detailLoading && !detailData ? (
-            <p className="muted">正在加载内容与发布时间流程…</p>
+            <CartoonLoading compact text="正在加载内容与发布时间流程，请稍等…" />
           ) : detailData?.item && (
             <div className="ops-calendar-detail">
               <div className="ops-calendar-detail-meta">

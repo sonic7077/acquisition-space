@@ -4,10 +4,11 @@ import { useState, useRef, useEffect } from "react";
 import { Search, Upload, FolderOpen } from "lucide-react";
 import { api, post, patch, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice } from "../components/ui";
-import { type Ctx, useRows, verifiedKnowledge } from "../context";
+import CartoonLoading from "../components/CartoonLoading";
+import { type Ctx, useRowsState, verifiedKnowledge } from "../context";
 import KnowledgeDirectories, { CategoryOptions, type KnowledgeCategory, type CategoryInfo } from "./KnowledgeDirectories";
 export default function Knowledge(c: Ctx) {
-  const rows = useRows("/knowledge", c.version),
+  const { rows, loading: knowledgeLoading } = useRowsState("/knowledge", c.version),
     [tree,setTree] = useState<KnowledgeCategory[]>([]),
     [categories,setCategories] = useState<CategoryInfo[]>([]),
     [selected,setSelected] = useState("all"),
@@ -121,7 +122,7 @@ export default function Knowledge(c: Ctx) {
           {...({ webkitdirectory: "", directory: "" } as any)}
           onChange={(e) => preview(e.target.files)}
         />
-        {busy && <p className="loading-line">正在提取文件并生成导入预览…</p>}
+        {busy && <CartoonLoading compact text="正在提取文件并生成导入预览，请稍等…" />}
         <Notice>
           每批文件归入同一个末级目录。写手根据文体和任务从共享库检索相关的已核验、未过期资料。
         </Notice>
@@ -158,7 +159,9 @@ export default function Knowledge(c: Ctx) {
             </button>
           ))}
         </div>
-        {shown.length ? (
+        {knowledgeLoading && !rows.length ? (
+          <CartoonLoading text="正在加载知识资产，请稍等…" />
+        ) : shown.length ? (
           <div className="table-scroll">
             <table>
               <thead>

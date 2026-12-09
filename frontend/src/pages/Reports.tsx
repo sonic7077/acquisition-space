@@ -3,22 +3,41 @@ import { useEffect, useState, useRef } from "react";
 import { ArrowRight, Upload, Download } from "lucide-react";
 import { api, saveText, type Row } from "../api";
 import { Empty, Card, Modal, Notice, getError } from "../components/ui";
+import CartoonLoading from "../components/CartoonLoading";
 import { type Ctx } from "../context";
 export default function Reports(c: Ctx & { materialId?: string }) {
   const [report, setReport] = useState<Row | null>(null),
     [error, setError] = useState(""),
+    [retryNonce, setRetryNonce] = useState(0),
     [platform, setPlatform] = useState("抖音"),
     [result, setResult] = useState<Row | null>(null),
     [previews, setPreviews] = useState<Row[]>([]);
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const controller = new AbortController();
+    let timer: number | undefined;
     const query = c.materialId ? "?" + new URLSearchParams({ material_id: c.materialId }) : "";
-    api<Row>("/reports" + query, { signal: controller.signal })
-      .then(result => { setReport(result); setError(""); })
-      .catch(error => { if (!controller.signal.aborted) setError(getError(error)); });
-    return () => controller.abort();
-  }, [c.version, c.materialId]);
+    const fetchReport = async (attempt: number) => {
+      try {
+        const res = await api<Row>("/reports" + query, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setReport(res);
+        setError("");
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        if (attempt < 2) {
+          timer = window.setTimeout(() => void fetchReport(attempt + 1), attempt === 0 ? 600 : 1400);
+          return;
+        }
+        setError(getError(err));
+      }
+    };
+    void fetchReport(0);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [c.version, c.materialId, retryNonce]);
   const material = report?.material;
   const metrics: Row[] = report?.metrics || [];
   const dataPlatform = material?.platform || platform;
@@ -64,9 +83,12 @@ export default function Reports(c: Ctx & { materialId?: string }) {
   }
   const metricPage = usePagination(metrics, c.materialId);
   if (error) return <Card><Empty title="无法读取数据复盘" body={error} />
-    {c.can("materials") && <button onClick={() => c.go("materials")}>返回选题库</button>}
+    <div className="button-row">
+      <button type="button" className="primary" onClick={() => { setError(""); setRetryNonce(n => n + 1); }}>重新加载</button>
+      {c.can("materials") && <button onClick={() => c.go("materials")}>返回选题库</button>}
+    </div>
   </Card>;
-  if (!report) return <p className="muted">正在读取复盘数据…</p>;
+  if (!report) return <Card><CartoonLoading text="正在读取复盘数据，请稍等…" /></Card>;
   return (
     <>
       {material && <Card title={material.title} subtitle={material.platform || "素材复盘"}

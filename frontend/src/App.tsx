@@ -26,6 +26,8 @@ import {
 import { api, post, type Row } from "./api";
 
 import { ROLE, Empty, Card, Badge } from "./components/ui";
+import CartoonLoading from "./components/CartoonLoading";
+import NotificationBell from "./components/NotificationBell";
 import {
   channelLabel,
   formatHeartbeatAge,
@@ -34,7 +36,7 @@ import AgentDeployModal from "./components/AgentDeployModal";
 import { useLocalNodeStatus } from "./components/LocalNodeDeployBanner";
 import { probeLocalAgentHealth } from "./api";
 import Login from "./pages/Login";
-import { canUseFeature } from "./context";
+import { canUseFeature, clearRowsCache } from "./context";
 import Dashboard from "./pages/Dashboard";
 import Knowledge from "./pages/Knowledge";
 import Writers from "./pages/Writers";
@@ -129,7 +131,11 @@ export default function App() {
     [collapsed, setCollapsed] = useState(false),
     [execInfo, setExecInfo] = useState<Row | null>(null),
     [execOpen, setExecOpen] = useState(false),
-    [deployOpen, setDeployOpen] = useState(false);
+    [deployOpen, setDeployOpen] = useState(false),
+    [notifItems, setNotifItems] = useState<Row[]>([]),
+    [notifUnread, setNotifUnread] = useState(0),
+    [pendingPublishCount, setPendingPublishCount] = useState(0),
+    [notifPulse, setNotifPulse] = useState(0);
   const can = (feature: string) =>
     canUseFeature(me, feature) || (feature === "ops-calendar" && canUseFeature(me, "ops-tasks"));
   const canManageAccounts = can("ops-accounts");
@@ -191,6 +197,35 @@ export default function App() {
     };
   }, [sessionId, version]);
   useEffect(() => {
+    clearRowsCache();
+    if (!sessionId) {
+      setNotifItems([]);
+      setNotifUnread(0);
+      setPendingPublishCount(0);
+      return;
+    }
+    let active = true;
+    const fetchNotifications = () => {
+      if (document.visibilityState === "hidden") return;
+      api<Row>("/notifications?limit=40")
+        .then((res) => {
+          if (!active || !res) return;
+          setNotifItems(Array.isArray(res.items) ? res.items : []);
+          setNotifUnread(Number(res.unread_count || 0));
+          setPendingPublishCount(Number(res.pending_publish?.count || 0));
+        })
+        .catch(() => {});
+    };
+    fetchNotifications();
+    const timer = window.setInterval(fetchNotifications, 15000);
+    document.addEventListener("visibilitychange", fetchNotifications);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", fetchNotifications);
+    };
+  }, [sessionId, version, notifPulse]);
+  useEffect(() => {
     if (!canManageAccounts) {
       setExecInfo(null);
       setExecOpen(false);
@@ -235,7 +270,7 @@ export default function App() {
   if (!ready)
     return (
       <div className="login-wrap">
-        <p>正在连接本地工作台…</p>
+        <CartoonLoading text="正在连接工作台，请稍等…" />
       </div>
     );
   if (!me)
@@ -291,11 +326,26 @@ export default function App() {
                     className={page === id ? "active" : ""}
                     key={id as string}
                     aria-label={id === "users" && me.role === "leader" ? "数据分享" : label as string}
-                    title={id === "users" && me.role === "leader" ? "数据分享" : label as string}
+                    title={
+                      id === "assets" && pendingPublishCount > 0
+                        ? `待发布任务（${pendingPublishCount} 条已审核稿件待生成视频或待发布）`
+                        : id === "users" && me.role === "leader"
+                          ? "数据分享"
+                          : label as string
+                    }
                     onClick={() => go(id as string)}
                   >
                     <Icon size={18} />
                     <span>{id === "users" && me.role === "leader" ? "数据分享" : label as string}</span>
+                    {id === "assets" && pendingPublishCount > 0 && (
+                      <span
+                        className="nav-alert-badge"
+                        data-testid="pending-publish-badge"
+                        aria-hidden="true"
+                      >
+                        {pendingPublishCount > 99 ? "99+" : pendingPublishCount}
+                      </span>
+                    )}
                     {page === id && <ChevronRight size={14} />}
                   </button>
                 ))}
@@ -486,6 +536,12 @@ export default function App() {
                 </div>
               );
             })()}
+            <NotificationBell
+              items={notifItems}
+              unreadCount={notifUnread}
+              onNavigate={go}
+              onRefresh={() => setNotifPulse((n) => n + 1)}
+            />
             <button
               className="icon-button"
               onClick={refresh}
@@ -506,6 +562,7 @@ export default function App() {
               onClick={() =>
                 run(async () => {
                   await post("/auth/logout", {});
+                  clearRowsCache();
                   history.replaceState(null, "", location.pathname + location.search);
                   setPage("dashboard");
                   setMe(null);

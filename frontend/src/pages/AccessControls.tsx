@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type Row } from "../api";
 import { Card, Empty, Notice, ROLE, getError } from "../components/ui";
+import CartoonLoading from "../components/CartoonLoading";
 import { Pagination, usePagination } from "../components/Pagination";
 import type { Ctx } from "../context";
 
@@ -50,7 +51,7 @@ export function RolePermissions(c: Ctx) {
 
   return <Card title="权限控制" subtitle="选择角色，设置整个角色可以使用的功能。">
     <Notice>管理员拥有全部功能。用户管理、系统设置及操作日志仅供管理员使用。团队长可在数据分享页设置本人数据的共享对象。</Notice>
-    {error ? <><p className="error-text" role="alert">{error}</p><button onClick={retry}>重试</button></> : !data ? <p className="muted">正在读取权限…</p> : <>
+    {error ? <><p className="error-text" role="alert">{error}</p><button onClick={retry}>重试</button></> : !data ? <CartoonLoading compact text="正在读取权限配置，请稍等…" /> : <>
       <div className="toolbar">
         <label>角色 <select aria-label="配置角色" value={role} disabled={saving} onChange={event => setRole(event.target.value as BusinessRole)}>
           <option value="member">{ROLE.member}</option><option value="leader">{ROLE.leader}</option>
@@ -107,7 +108,7 @@ export function DataSharing(c: Ctx) {
   return <Card title="数据分享" subtitle="将本人名下的数据分享给本团队的指定队员。">
     <Notice>共享数据为只读。队员仍须拥有对应功能权限。取消勾选并保存即可撤回。</Notice>
     {error ? <><p className="error-text" role="alert">{error}</p><button onClick={retry}>重试</button></>
-      : !data ? <p className="muted">正在读取队员…</p>
+      : !data ? <CartoonLoading compact text="正在读取队员列表，请稍等…" />
       : !data.members.length ? <Empty title="本团队暂无启用的队员" body="管理员可在用户管理中添加队员。" />
       : <>
         <div className="table-scroll"><table>

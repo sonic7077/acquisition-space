@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api, type Row } from "./api";
 export type Ctx = {
   me: Row;
@@ -14,23 +14,86 @@ export function canUseFeature(user: Row | null, feature: string) {
     (Array.isArray(user.features) && user.features.includes(feature));
 }
 
-export function useRows(path: string, version: number) {
-  const [loaded, setLoaded] = useState<{ path: string; rows: Row[] }>();
+const rowsCache = new Map<string, Row[]>();
+
+export function clearRowsCache() {
+  rowsCache.clear();
+}
+
+export function useRowsState(path: string, version: number) {
+  const [nonce, setNonce] = useState(0);
+  const [state, setState] = useState<{
+    path: string;
+    rows: Row[];
+    loading: boolean;
+    error: string;
+  }>(() => ({
+    path,
+    rows: path && rowsCache.has(path) ? rowsCache.get(path)! : [],
+    loading: Boolean(path) && !rowsCache.has(path),
+    error: "",
+  }));
+
+  const reload = useCallback(() => setNonce((n) => n + 1), []);
+
   useEffect(() => {
-    if (!path) return;
+    if (!path) {
+      setState({ path: "", rows: [], loading: false, error: "" });
+      return;
+    }
     let active = true;
-    api<Row[]>(path)
-      .then(rows => {
-        if (active) setLoaded({ path, rows });
-      })
-      .catch(() => {
-        if (active) setLoaded({ path, rows: [] });
-      });
+    const cached = rowsCache.get(path);
+    setState((prev) => ({
+      path,
+      rows: cached ?? (prev.path === path ? prev.rows : []),
+      loading: true,
+      error: "",
+    }));
+
+    let timer: number | undefined;
+    const fetchWithRetry = async (attempt: number) => {
+      try {
+        const rows = await api<Row[]>(path);
+        if (!active) return;
+        const list = Array.isArray(rows) ? rows : [];
+        rowsCache.set(path, list);
+        setState({ path, rows: list, loading: false, error: "" });
+      } catch (err) {
+        if (!active) return;
+        if (attempt < 2) {
+          timer = window.setTimeout(() => void fetchWithRetry(attempt + 1), attempt === 0 ? 500 : 1200);
+          return;
+        }
+        const message = err instanceof Error ? err.message : "数据加载失败，请重试";
+        setState((prev) => ({
+          path,
+          rows: cached ?? (prev.path === path ? prev.rows : []),
+          loading: false,
+          error: message,
+        }));
+      }
+    };
+    void fetchWithRetry(0);
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
-  }, [path, version]);
-  return loaded?.path === path ? loaded.rows : [];
+  }, [path, version, nonce]);
+
+  if (!path) {
+    return { rows: [] as Row[], loading: false, error: "", reload };
+  }
+  const matched = state.path === path;
+  return {
+    rows: matched ? state.rows : (rowsCache.get(path) ?? []),
+    loading: matched ? state.loading : !rowsCache.has(path),
+    error: matched ? state.error : "",
+    reload,
+  };
+}
+
+export function useRows(path: string, version: number) {
+  return useRowsState(path, version).rows;
 }
 export function verifiedKnowledge(rows: Row[]) {
   const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Shanghai" });

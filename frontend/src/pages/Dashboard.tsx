@@ -11,16 +11,21 @@ import {
 } from "lucide-react";
 import { api, saveText, type Row } from "../api";
 import { Badge, Empty, Card, Notice, fmt, getError } from "../components/ui";
+import CartoonLoading from "../components/CartoonLoading";
 import { type Ctx, useRows } from "../context";
 export default function Dashboard(c: Ctx) {
-  const [data, setData] = useState<Row>({});
+  const [data, setData] = useState<Row | null>(null);
   useEffect(() => {
     api("/dashboard")
       .then(setData)
-      .catch((e) => c.notify(getError(e)));
+      .catch((e) => {
+        setData((cur) => cur ?? {});
+        c.notify(getError(e));
+      });
   }, [c.version]);
   const jobs = useRows("/jobs", c.version);
   const jobPage = usePagination(jobs);
+  const stats = data || {};
   return (
     <>
       <div className="hero">
@@ -54,12 +59,13 @@ export default function Dashboard(c: Ctx) {
           <div className="graphic-line" />
         </div>
       </div>
+      {!data && <CartoonLoading compact text="正在同步工作台数据，请稍等…" />}
       <div className="stats-grid">
         {[
-          ["待审核稿件", data.pending || 0, FileCheck, "drafts"],
-          ["待发布内容", data.shooting || 0, Clapperboard, "assets"],
-          ["知识资产", data.knowledge || 0, BookOpen, "knowledge"],
-          ["客户线索", data.leads || 0, MessageSquare, "leads"],
+          ["待审核稿件", stats.pending || 0, FileCheck, "drafts"],
+          ["待发布内容", stats.shooting || 0, Clapperboard, "assets"],
+          ["知识资产", stats.knowledge || 0, BookOpen, "knowledge"],
+          ["客户线索", stats.leads || 0, MessageSquare, "leads"],
         ].filter(([, , , feature]) => c.can(feature as string)).map(([label, n, Icon, p]: any) => (
           <button key={p} className="stat card" onClick={() => c.go(p)}>
             <div>
@@ -109,7 +115,7 @@ export default function Dashboard(c: Ctx) {
           </div>
           <div className="status-row">
             <span>写作执行器最近心跳</span>
-            <small>{fmt(data.worker)}</small>
+            <small>{fmt(stats.worker)}</small>
           </div>
           <div className="status-row">
             <span>外部集成</span>

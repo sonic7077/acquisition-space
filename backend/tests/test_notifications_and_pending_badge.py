@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from backend.app.db import AuthChallenge, ExecutorNode, PublishTarget, PublishedPost, Record, now
+from backend.app.integrations import transcript
+from backend.app.main import create_app
+
+
+def _login(client: TestClient, username: str, password: str):
+    res = client.post('/api/auth/login', json={'username': username, 'password': password})
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def test_pending_publish_badge_counts_and_decrements_after_publish(tmp_path):
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        admin = _login(client, 'admin', 'admin')
+        assert client.get('/api/assets/pending-count').json() == {
+            'count': 0, 'need_media': 0, 'need_publish': 0,
+        }
+
+        # Create two drafts: approve both; leave a third unapproved
+        d1 = client.post('/api/drafts', json={'title': '已审稿件一', 'body': '这是一篇用于口播发布的真实业务内容稿件。', 'fact_status': 'none'}).json()
+        d2 = client.post('/api/drafts', json={'title': '已审稿件二', 'body': '这是第二篇用于口播发布的真实业务内容稿件。', 'fact_status': 'none'}).json()
+        d3 = client.post('/api/drafts', json={'title': '未审稿件三', 'body': '尚未审批通过的草稿。', 'fact_status': 'none'}).json()
+        assert client.post(f'/api/drafts/{d1["id"]}/approve', json={'version': d1['version']}).status_code == 200
+        assert client.post(f'/api/drafts/{d2["id"]}/approve', json={'version': d2['version']}).status_code == 200
+        assert d3['id']
+
+        summary = client.get('/api/assets/pending-count').json()
+        assert summary['count'] == 2
+        assert summary['need_media'] == 2
+        assert summary['need_publish'] == 0
+
+        # A PublishTarget in QUEUED/DRAFT_READY does NOT decrement count yet
+        with app.state.Session() as db:
+            target1 = PublishTarget(
+                id='pt-1',
+                schedule_id='sched-1',
+                draft_id=d1['id'],
+                draft_version=d1['version'],
+                account_id='acc-1',
+                platform='douyin',
+                approved_snapshot_json={},
+                snapshot_hash='h1',
+                planned_at_utc=now(),
+                status='QUEUED',
+                created_by=admin['id'],
+            )
+            db.add(target1)
+            db.commit()
+        assert client.get('/api/assets/pending-count').json()['count'] == 2
+
+        # Once target1 becomes PUBLISHED, count decrements from 2 -> 1
+        with app.state.Session() as db:
+            t = db.get(PublishTarget, 'pt-1')
+            t.status = 'PUBLISHED'
+            t.published_at_utc = now()
+            db.commit()
+        assert client.get('/api/assets/pending-count').json()['count'] == 1
+
+        # Once d2 has a PublishedPost record, count decrements from 1 -> 0
+        with app.state.Session() as db:
+            db.add(PublishedPost(
+                id='pp-2',
+                platform='douyin',
+                vendor_uid='u1',
+                vendor_post_id='vp-2',
+                draft_id=d2['id'],
+            ))
+            db.commit()
+        assert client.get('/api/assets/pending-count').json() == {
+            'count': 0, 'need_media': 0, 'need_publish': 0,
+        }
+
+
+def test_notifications_feed_read_state_and_user_isolation(tmp_path):
+    app = create_app(tmp_path)
+    with TestClient(app) as admin_client, TestClient(app) as leader_client:
+        admin = _login(admin_client, 'admin', 'admin')
+        team = admin_client.post('/api/teams', json={'name': '通知测试组'}).json()
+        leader_res = admin_client.post('/api/users', json={
+            'username': 'notif-leader',
+            'name': '通知团队长',
+            'password': 'Leader-123456!',
+            'role': 'leader',
+            'team_id': team['id'],
+        })
+        assert leader_res.status_code == 200, leader_res.text
+        leader = _login(leader_client, 'notif-leader', 'Leader-123456!')
+
+        # Seed notifications owned by admin vs leader
+        with app.state.Session() as db:
+            db.add(Record(
+                id='run-leader-1',
+                kind='collection_runs',
+                owner_id=leader['id'],
+                payload={
+                    'task': 'collection',
+                    'status': 'completed',
+                    'materials': 6,
+                    'comments': 14,
+                    'options': {'keywords': '保险获客'},
+                    'finished_at': now(),
+                },
+            ))
+            db.add(Record(
+                id='run-admin-secret',
+                kind='collection_runs',
+                owner_id=admin['id'],
+                payload={
+                    'task': 'collection',
+                    'status': 'failed',
+                    'error': '仅管理员可见失败',
+                    'options': {'keywords': '管理员私有词'},
+                    'finished_at': now(),
+                },
+            ))
+            db.add(Record(
+                id='mat-leader-1',
+                kind='materials',
+                owner_id=leader['id'],
+                payload={'title': '团队长失败视频'},
+            ))
+            db.add(Record(
+                id='tr-leader-1',
+                kind='material_transcript',
+                owner_id=leader['id'],
+                payload={
+                    'material_id': 'mat-leader-1',
+                    'status': 'failed',
+                    'error': '转写失败测试',
+                },
+            ))
+            db.add(AuthChallenge(
+                id='ch-leader-1',
+                node_id='node-1',
+                platform='douyin',
+                challenge_type='new_account_iframe',
+                status='WAITING_SCAN',
+                expires_at=now(),
+                created_by=leader['id'],
+            ))
+            db.add(ExecutorNode(
+                id='node-leader-1',
+                name='张伟Mac',
+                node_scope='client_local',
+                transport_mode='agent_relay',
+                owner_user_id=leader['id'],
+                status='offline',
+                secret_hash='x',
+            ))
+            db.commit()
+
+        # Leader sees only their own notifications, NEVER admin's private run
+        feed = leader_client.get('/api/notifications').json()
+        titles = [item['title'] for item in feed['items']]
+        assert any('保险获客已完成' in t for t in titles)
+        assert any('逐字稿提取失败：团队长失败视频' in t for t in titles)
+        assert any('账号待扫码授权：douyin' in t for t in titles)
+        assert any('本机执行端异常：张伟Mac' in t for t in titles)
+        assert not any('管理员私有词' in t for t in titles)
+        assert feed['unread_count'] == len(feed['items'])
+        assert feed['unread_count'] >= 4
+
+        # Mark single item read
+        first_id = feed['items'][0]['id']
+        assert leader_client.post('/api/notifications/read', json={'ids': [first_id]}).status_code == 200
+        feed2 = leader_client.get('/api/notifications').json()
+        assert feed2['unread_count'] == feed['unread_count'] - 1
+        assert next(i for i in feed2['items'] if i['id'] == first_id)['read'] is True
+
+        # Mark all read
+        assert leader_client.post('/api/notifications/read', json={'all': True}).status_code == 200
+        feed3 = leader_client.get('/api/notifications').json()
+        assert feed3['unread_count'] == 0
+        assert all(i['read'] for i in feed3['items'])
+
+
+def test_local_whisper_honors_env_paths(tmp_path, monkeypatch):
+    fake_bin = tmp_path / 'whisper'
+    fake_bin.write_text('#!/bin/sh\n', encoding='utf-8')
+    fake_bin.chmod(0o755)
+    fake_model = tmp_path / 'base.pt'
+    fake_model.write_bytes(b'model')
+    monkeypatch.setenv('WHISPER_BIN', str(fake_bin))
+    monkeypatch.setenv('WHISPER_MODEL_PATH', str(fake_model))
+
+    found = transcript.local_whisper()
+    assert found == (fake_bin, fake_model)
