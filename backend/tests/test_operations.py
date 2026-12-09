@@ -2022,7 +2022,7 @@ def test_agent_version_reporting_remote_self_upgrade_and_offline_script(tmp_path
     from backend.app.operations.agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
     from executor.vcat_agent import AGENT_VERSION
 
-    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.1.0"
+    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.2.2"
     expected_bytes, expected_sha = read_current_agent_script()
 
     mcp_srv, mcp_url, _ = start_mock_mcp_server()
@@ -2738,3 +2738,323 @@ def test_legacy_sqlite_platform_accounts_notnull_node_id_migration(tmp_path):
             assert row2 == (None,)
     finally:
         eng2.dispose()
+
+
+def test_vcat_local_status_state_machine_and_non_secret_config(tmp_path, monkeypatch):
+    """Verify read_vcat_mcp_setting never leaks secrets and inspect_local_vcat covers all 5 states."""
+    from executor import vcat_agent as agent_mod
+
+    fake_vcat_home = tmp_path / ".vcat"
+    fake_vcat_home.mkdir(parents=True)
+    (fake_vcat_home / "local.config").write_text(
+        json.dumps(
+            {
+                "mcp-setting": {
+                    "enabled": True,
+                    "port": 3199,
+                    "writeModules": {"publish": True, "manage": False, "post": True, "stats": False},
+                    "userId": "secret-uid-999",
+                    "tokenEnc": "SUPER_SECRET_ENC_BLOB",
+                    "tokenTail": "9999",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = agent_mod.read_vcat_mcp_setting(vcat_home=fake_vcat_home)
+    assert cfg["config_found"] is True
+    assert cfg["mcp_enabled"] is True
+    assert cfg["mcp_port"] == 3199
+    assert cfg["missing_write_modules"] == ["manage", "stats"]
+    assert cfg["missing_write_module_labels"] == ["账号管理", "数据统计"]
+    # Secrets MUST NEVER be present in output
+    dumped = json.dumps(cfg, ensure_ascii=False)
+    assert "SUPER_SECRET_ENC_BLOB" not in dumped
+    assert "secret-uid-999" not in dumped
+    assert "tokenEnc" not in dumped
+    assert "tokenTail" not in dumped
+
+    # 1. not_installed
+    monkeypatch.setattr(agent_mod, "detect_vcat_installation", lambda system=None: (False, None))
+    monkeypatch.setattr(agent_mod, "detect_vcat_running", lambda system=None: False)
+    s1 = agent_mod.inspect_local_vcat(
+        "http://127.0.0.1:3199/mcp",
+        mcp_ready=False,
+        mcp_port_open=False,
+        mcp_token_configured=False,
+        vcat_home=tmp_path / "missing_vcat",
+    )
+    assert s1["status"] == "not_installed"
+    assert s1["installed"] is False
+    assert s1["running"] is False
+
+    # 2. installed_not_running
+    monkeypatch.setattr(agent_mod, "detect_vcat_installation", lambda system=None: (True, "/Applications/小V猫.app"))
+    monkeypatch.setattr(agent_mod, "detect_vcat_running", lambda system=None: False)
+    s2 = agent_mod.inspect_local_vcat(
+        "http://127.0.0.1:3199/mcp",
+        mcp_ready=False,
+        mcp_port_open=False,
+        mcp_token_configured=False,
+        vcat_home=fake_vcat_home,
+    )
+    assert s2["status"] == "installed_not_running"
+    assert s2["can_launch"] is True
+    assert s2["install_path"] == "/Applications/小V猫.app"
+
+    # 3. running_mcp_disabled
+    monkeypatch.setattr(agent_mod, "detect_vcat_running", lambda system=None: True)
+    s3 = agent_mod.inspect_local_vcat(
+        "http://127.0.0.1:3199/mcp",
+        mcp_ready=False,
+        mcp_port_open=False,
+        mcp_token_configured=False,
+        vcat_home=fake_vcat_home,
+    )
+    assert s3["status"] == "running_mcp_disabled"
+    assert s3["running"] is True
+
+    # 4. need_token
+    s4 = agent_mod.inspect_local_vcat(
+        "http://127.0.0.1:3199/mcp",
+        mcp_ready=False,
+        mcp_port_open=True,
+        mcp_token_configured=False,
+        vcat_home=fake_vcat_home,
+    )
+    assert s4["status"] == "need_token"
+    assert s4["missing_write_modules"] == ["manage", "stats"]
+
+    # 5. ready
+    s5 = agent_mod.inspect_local_vcat(
+        "http://127.0.0.1:3199/mcp",
+        mcp_ready=True,
+        mcp_port_open=True,
+        mcp_token_configured=True,
+        vcat_home=fake_vcat_home,
+    )
+    assert s5["status"] == "ready"
+
+
+def test_vcat_launch_repair_action_and_deploy_config_download_url(tmp_path, monkeypatch):
+    """Verify deploy-config returns default Xiaovmao URL and agent repair_local(launch_vcat) invokes launcher cleanly."""
+    from executor.vcat_agent import VcatAgentRunner
+
+    app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
+    cfg = admin.get("/api/ops/agent/deploy-config").json()
+    assert cfg["vcat_download_url"] == "https://baoteyun.com/vcat"
+    assert cfg["latest_agent_version"] == "3.2.2"
+
+    monkeypatch.setenv("VCAT_DOWNLOAD_URL", "https://custom.example.com/vcat-download")
+    cfg_custom = admin.get("/api/ops/agent/deploy-config").json()
+    assert cfg_custom["vcat_download_url"] == "https://custom.example.com/vcat-download"
+
+    launched: list[str] = []
+    state = {"running": False}
+
+    def fake_inspector(mcp_url, *, mcp_ready, mcp_port_open, mcp_token_configured, mcp_error=None):
+        return {
+            "status": "running_mcp_disabled" if state["running"] else "installed_not_running",
+            "status_message": "running" if state["running"] else "not running",
+            "installed": True,
+            "install_path": "/Applications/小V猫.app",
+            "running": state["running"],
+            "can_launch": not state["running"],
+            "config_found": True,
+            "mcp_enabled": False,
+            "mcp_port": 3199,
+            "agent_mcp_port": 3199,
+            "port_mismatch": False,
+            "mcp_port_open": False,
+            "missing_write_modules": [],
+            "missing_write_module_labels": [],
+        }
+
+    def fake_launcher():
+        launched.append("go")
+        state["running"] = True
+        return True, "已启动本机小V猫客户端，正在等待启动完成…"
+
+    runner = VcatAgentRunner(
+        server_url="http://127.0.0.1:8787",
+        mcp_url="http://127.0.0.1:3199/mcp",
+        mcp_token="",
+        state_dir=tmp_path / "agent_launch_state",
+        mcp_http_client=httpx.Client(),
+        vcat_inspector=fake_inspector,
+        vcat_launcher=fake_launcher,
+    )
+    snap0 = runner.health_snapshot()
+    assert snap0["vcat"]["status"] == "installed_not_running"
+
+    res = runner.repair_local(action="launch_vcat")
+    assert res["ok"] is True
+    assert len(launched) == 1
+    assert res["diagnose"]["vcat"]["status"] == "running_mcp_disabled"
+
+    # Calling again when already running is a clean no-op
+    res2 = runner.repair_local(action="launch_vcat")
+    assert res2["ok"] is True
+    assert len(launched) == 1
+    assert any("已在运行中" in m for m in res2["actions_done"])
+
+
+def test_gui_app_upgrade_routes_to_installer_or_user_runtime_overlay(tmp_path, monkeypatch):
+    """Verify legacy gui_app nodes return gui_installer (no Permission denied 502) and v3.2.1+ writes to user-writable runtime/vcat_agent.py."""
+    import hashlib
+    import sys
+    from backend.app.db import now as db_now
+    from executor import desktop_app as desktop_mod
+    from executor.vcat_agent import VcatAgentRunner
+
+    app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
+
+    # Seed a local macOS arm64 pkg so installer metadata is available
+    inst_dir = app.state.data_dir / "agent-installers"
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    (inst_dir / "AcquisitionAgent-macOS-arm64.pkg").write_bytes(b"fake-gui-pkg-v3.2.1")
+
+    # 1. Legacy v3.1.0 gui_app node (without supports_gui_hot_upgrade) -> returns gui_installer directly
+    pair = admin.post("/api/ops/nodes/pair-code", json={"label": "老图形版Mac"}).json()
+    reg = TestClient(app).post(
+        "/internal/agents/register",
+        json={"pair_code": pair["pair_code"], "node_name": "老图形版Mac", "agent_version": "3.1.0"},
+    ).json()
+    node_id = reg["node_id"]
+    with app.state.Session() as db:
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        row = db.get(ExecutorNode, node_id)
+        row.status = "online"
+        row.last_heartbeat_at = db_now()
+        row.capabilities_json = {
+            "agent_version": "3.1.0",
+            "install_kind": "gui_app",
+            "supports_self_upgrade": True,
+            "os_platform": "darwin",
+            "arch": "arm64",
+        }
+        db.commit()
+
+    up_resp = admin.post(
+        f"/api/ops/nodes/{node_id}/upgrade",
+        json={"server_url": "https://ops.example.com", "restart": False},
+    )
+    assert up_resp.status_code == 200, up_resp.text
+    up_body = up_resp.json()
+    assert up_body["ok"] is True
+    assert up_body["mode"] == "gui_installer"
+    assert up_body["installer"]["available"] is True
+    assert up_body["installer"]["filename"] == "AcquisitionAgent-macOS-arm64.pkg"
+
+    # 2. Modern gui_app self-upgrade writes to user-writable state_dir/runtime/vcat_agent.py (not /Applications)
+    state_dir = tmp_path / "gui_state"
+    fake_code = ('AGENT_VERSION = "9.9.9"\n' + "# pad\n" * 300).encode("utf-8")
+    fake_sha = hashlib.sha256(fake_code).hexdigest()
+
+    def _mock_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/internal/agents/package":
+            return httpx.Response(
+                200,
+                content=fake_code,
+                headers={"X-Package-Sha256": fake_sha, "X-Agent-Version": "9.9.9"},
+            )
+        return httpx.Response(404)
+
+    monkeypatch.setenv("ACQ_VCAT_INSTALL_KIND", "gui_app")
+    monkeypatch.setenv("ACQ_VCAT_HOT_UPGRADE_ENABLED", "1")
+    runner = VcatAgentRunner(
+        server_url="http://127.0.0.1:8787",
+        mcp_url="http://127.0.0.1:3199/mcp",
+        mcp_token="",
+        state_dir=state_dir,
+        server_http_client=httpx.Client(base_url="http://127.0.0.1:8787", transport=httpx.MockTransport(_mock_transport)),
+        mcp_http_client=httpx.Client(),
+    )
+    assert runner.install_kind == "gui_app"
+    assert runner.health_snapshot()["supports_gui_hot_upgrade"] is True
+
+    upg = runner._handle_internal_self_upgrade(
+        {"target_version": "9.9.9", "package_path": "/internal/agents/package", "expected_sha256": fake_sha, "restart": False}
+    )
+    expected_overlay = (state_dir / "runtime" / "vcat_agent.py").resolve()
+    assert upg["upgraded"] is True
+    assert upg["gui_hot_upgrade"] is True
+    assert Path(upg["target_file"]) == expected_overlay
+    assert expected_overlay.is_file()
+
+    # 3. desktop_app._load_vcat_agent_module prefers newer overlay version over bundled version
+    orig_mod = sys.modules.get("vcat_agent")
+    try:
+        loaded = desktop_mod._load_vcat_agent_module(state_dir=state_dir)
+        assert loaded.AGENT_VERSION == "9.9.9"
+    finally:
+        if orig_mod is not None:
+            sys.modules["vcat_agent"] = orig_mod
+
+
+def test_persist_agent_env_skips_host_pollution_and_env_file_overrides_stale_vars(tmp_path, monkeypatch):
+    """Verify pytest runs never touch host launchctl/zshrc and vcat_agent.env overrides stale session env vars."""
+    import os
+    from executor import vcat_agent as agent_mod
+
+    subproc_calls: list[list[str]] = []
+    monkeypatch.setattr(agent_mod.subprocess, "run", lambda cmd, **kw: subproc_calls.append(list(cmd)))
+
+    state_dir = tmp_path / "env_guard_state"
+    # Even with sync_user_env=True, PYTEST_CURRENT_TEST prevents host launchctl/zshrc/setx writes
+    agent_mod.persist_agent_env(state_dir, "https://real.example.com:18444", local_port=18899, sync_user_env=True)
+    assert subproc_calls == []
+    assert (state_dir / "vcat_agent.env").is_file()
+
+    # Simulate stale launchd session var overriding server_url while state_dir stays pinned by plist
+    monkeypatch.setenv("VCAT_SERVER_URL", "https://stale-polluted.example.com")
+    monkeypatch.setenv("VCAT_STATE_DIR", str(tmp_path / "pinned_plist_state"))
+    agent_mod._load_env_file(
+        state_dir / "vcat_agent.env",
+        override_keys={"VCAT_SERVER_URL", "VCAT_MCP_URL", "VCAT_MCP_TOKEN", "VCAT_LOCAL_PORT", "VCAT_NODE_NAME"},
+    )
+    assert os.environ["VCAT_SERVER_URL"] == "https://real.example.com:18444"
+    assert os.environ["VCAT_STATE_DIR"] == str(tmp_path / "pinned_plist_state")
+
+
+def test_agent_reports_hostname_and_nodes_api_exposes_device_metadata(tmp_path):
+    """Verify agent reports clean device hostname and /api/ops/nodes exposes hostname, os_platform, arch."""
+    from executor import vcat_agent as agent_mod
+
+    app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
+    dev_name = agent_mod.detect_device_name()
+    assert isinstance(dev_name, str) and len(dev_name) > 0
+    assert not dev_name.lower().endswith(".local")
+
+    pair = admin.post("/api/ops/nodes/pair-code", json={"label": dev_name}).json()
+    reg = TestClient(app).post(
+        "/internal/agents/register",
+        json={"pair_code": pair["pair_code"], "node_name": dev_name, "agent_version": "3.2.2"},
+    ).json()
+    node_id = reg["node_id"]
+    hb = TestClient(app).post(
+        "/internal/agents/heartbeat",
+        headers={"Authorization": f"Bearer {reg['node_secret']}"},
+        json={
+            "mcp_ready": True,
+            "vcat_version": "3.1.0",
+            "local_port": 18899,
+            "capabilities": {
+                "agent_version": "3.2.2",
+                "install_kind": "gui_app",
+                "supports_self_upgrade": True,
+                "supports_gui_hot_upgrade": True,
+                "hostname": "聂锟的 MacBook Pro",
+                "os_platform": "darwin",
+                "arch": "arm64",
+            },
+        },
+    )
+    assert hb.status_code == 200
+    nodes = admin.get("/api/ops/nodes").json()["nodes"]
+    nd = next(n for n in nodes if n["id"] == node_id)
+    assert nd["hostname"] == "聂锟的 MacBook Pro"
+    assert nd["os_platform"] == "darwin"
+    assert nd["arch"] == "arm64"
+    assert nd["supports_gui_hot_upgrade"] is True

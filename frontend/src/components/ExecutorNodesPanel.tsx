@@ -1,5 +1,5 @@
 import { Pagination, usePagination } from "./Pagination";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   RefreshCw,
   Radio,
@@ -13,11 +13,11 @@ import {
   AlertTriangle,
   CheckCircle2,
   ExternalLink,
-  KeyRound,
 } from "lucide-react";
 import { api, post, probeLocalAgentHealth, type Row } from "../api";
 import { Card, Field, Modal, Notice } from "./ui";
 import AgentDeployModal from "./AgentDeployModal";
+import VcatOnboardingCard from "./VcatOnboardingCard";
 import { useLocalNodeStatus } from "./LocalNodeDeployBanner";
 import { type Ctx } from "../context";
 
@@ -25,8 +25,26 @@ const OS_OPTIONS = [
   { key: "macos_arm64", label: "macOS (Apple Silicon / M系列)" },
   { key: "macos_x64", label: "macOS (Intel x64)" },
   { key: "windows_x64", label: "Windows 10/11 (x64)" },
-  { key: "linux_x64", label: "Linux (x64)" },
 ];
+
+function formatInstallerBytes(size?: number | null): string {
+  if (!size || size <= 0) return "";
+  const mb = size / (1024 * 1024);
+  return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
+}
+
+function formatDeviceOs(osPlatform?: string | null, arch?: string | null): string {
+  const plat = String(osPlatform || "").toLowerCase();
+  const cpu = String(arch || "").toLowerCase();
+  if (plat === "darwin" || plat.includes("mac")) {
+    if (cpu.includes("arm") || cpu.includes("aarch")) return "macOS (Apple Silicon)";
+    if (cpu.includes("x86") || cpu.includes("amd64") || cpu.includes("x64")) return "macOS (Intel)";
+    return "macOS";
+  }
+  if (plat.startsWith("win")) return "Windows";
+  if (plat.includes("linux")) return "Linux";
+  return "桌面端";
+}
 
 export function channelLabel(channel?: string): string {
   if (channel === "long_poll") return "长轮询 (即时)";
@@ -87,7 +105,8 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   const [deployOpen, setDeployOpen] = useState(false);
   const [upgradingId, setUpgradingId] = useState<string | null>(null);
   const [upgradeModal, setUpgradeModal] = useState<{ node: Row; plan: Row } | null>(null);
-  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [viewScope, setViewScope] = useState<"mine" | "all">("mine");
+  const [refreshing, setRefreshing] = useState(false);
 
   // Local check & one-click repair modal state
   const [repairNode, setRepairNode] = useState<Row | null>(null);
@@ -118,7 +137,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   }, [nodesInfo]);
 
   const fetchLatest = () => {
-    api<Row>("/ops/nodes")
+    return api<Row>("/ops/nodes")
       .then((res) => {
         setData(res);
         onChanged?.(res);
@@ -126,22 +145,62 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
       .catch(() => {});
   };
 
+  const handleManualRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await Promise.all([probeLocalAgentHealth(true), fetchLatest()]);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   useEffect(() => {
-    fetchLatest();
+    void fetchLatest();
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        fetchLatest();
+        void fetchLatest();
       }
-    }, 4000);
+    }, 60000);
     return () => window.clearInterval(timer);
   }, [ctx.version]);
 
   const nodes: Row[] = data?.nodes || [];
-  const nodePage = usePagination(nodes);
   const localNodeState = useLocalNodeStatus(data, ctx.me?.id);
   const localProbeId = localNodeState.localProbe?.node_id || null;
   const isAdmin = ctx.me?.role === "admin";
-  const latestVersion = data?.latest_agent_version || "3.1.0";
+  const latestVersion = data?.latest_agent_version || "3.2.2";
+
+  const myNodesCount = useMemo(
+    () => nodes.filter((n) => n.owner_user_id === ctx.me?.id || (localProbeId && n.id === localProbeId)).length,
+    [nodes, ctx.me?.id, localProbeId],
+  );
+  const hasOtherUsersNodes = isAdmin && nodes.length > myNodesCount;
+
+  const sortedVisibleNodes = useMemo(() => {
+    const filtered =
+      hasOtherUsersNodes && viewScope === "mine"
+        ? nodes.filter((n) => n.owner_user_id === ctx.me?.id || (localProbeId && n.id === localProbeId))
+        : nodes;
+    return [...filtered].sort((a, b) => {
+      const aLocal = localProbeId && a.id === localProbeId ? 0 : 1;
+      const bLocal = localProbeId && b.id === localProbeId ? 0 : 1;
+      if (aLocal !== bLocal) return aLocal - bLocal;
+      const aMine = a.owner_user_id === ctx.me?.id ? 0 : 1;
+      const bMine = b.owner_user_id === ctx.me?.id ? 0 : 1;
+      if (aMine !== bMine) return aMine - bMine;
+      const aRev = a.status === "revoked" ? 1 : 0;
+      const bRev = b.status === "revoked" ? 1 : 0;
+      if (aRev !== bRev) return aRev - bRev;
+      const aOn = a.status === "online" || a.status === "mcp_error" ? 0 : 1;
+      const bOn = b.status === "online" || b.status === "mcp_error" ? 0 : 1;
+      if (aOn !== bOn) return aOn - bOn;
+      const aDef = a.is_default ? 0 : 1;
+      const bDef = b.is_default ? 0 : 1;
+      return aDef - bDef;
+    });
+  }, [nodes, hasOtherUsersNodes, viewScope, ctx.me?.id, localProbeId]);
+
+  const nodePage = usePagination(sortedVisibleNodes);
 
   const canManage = (n: Row) =>
     typeof n.can_manage === "boolean" ? n.can_manage : isAdmin || n.owner_user_id === ctx.me?.id;
@@ -253,7 +312,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
     });
 
   const executeLocalRepair = async (
-    action: "reconnect_heartbeat" | "rebind_pair" | "update_mcp_token" | "ensure_daemon" | "protocol_repair",
+    action: "reconnect_heartbeat" | "rebind_pair" | "update_mcp_token" | "ensure_daemon" | "launch_vcat" | "protocol_repair",
   ) => {
     if (!repairNode) return;
     const port = Number(repairNode.local_port || 18899);
@@ -358,18 +417,21 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   const triggerUpgrade = (n: Row, osKey?: string) =>
     ctx.run(async () => {
       setUpgradingId(n.id);
-      setCopiedCmd(false);
       try {
         const res = (await post(`/ops/nodes/${n.id}/upgrade`, {
           ...(osKey ? { os_key: osKey } : {}),
           server_url: window.location.origin,
         })) as Row;
-        if (res.mode === "in_place_script") {
+        if (res.mode === "gui_installer" || res.mode === "in_place_script") {
           setUpgradeModal({ node: n, plan: res });
         } else {
           setUpgradeModal(null);
           ctx.notify(res.message || `本机执行端「${n.name}」已完成远程自升级`);
-          fetchLatest();
+          void fetchLatest();
+          window.setTimeout(() => {
+            void probeLocalAgentHealth(true);
+            void fetchLatest();
+          }, 4500);
         }
       } finally {
         setUpgradingId(null);
@@ -405,18 +467,12 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
     }
   };
 
-  const copyCommand = async (text: string, isUninstall = false) => {
+  const copyCommand = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      if (isUninstall) {
-        setCopiedUninstallCmd(true);
-        ctx.notify("已复制一行全量卸载命令");
-        window.setTimeout(() => setCopiedUninstallCmd(false), 2000);
-      } else {
-        setCopiedCmd(true);
-        ctx.notify("已复制一行原地升级命令");
-        window.setTimeout(() => setCopiedCmd(false), 2000);
-      }
+      setCopiedUninstallCmd(true);
+      ctx.notify("已复制一行全量卸载命令");
+      window.setTimeout(() => setCopiedUninstallCmd(false), 2000);
     } catch {
       ctx.notify("复制失败，请手动选中命令复制");
     }
@@ -439,27 +495,45 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
       <div className="exec-live-bar">
         <div className="exec-live-left">
           <span className="exec-live-dot" />
-          <span>用户多节点 · 实时操作走当前本机 · 服务端最新 Agent v{latestVersion} · 每 4 秒自动刷新状态</span>
+          <span>用户多节点 · 实时操作走当前本机 · 服务端最新 Agent v{latestVersion} · 每 1 分钟自动刷新</span>
         </div>
-        <div className="button-row">
+        <div className="button-row" style={{ flexWrap: "wrap" }}>
+          {hasOtherUsersNodes && (
+            <div className="mode-switcher" role="group" aria-label="设备筛选">
+              <button
+                type="button"
+                className={"mode-pill" + (viewScope === "mine" ? " active" : "")}
+                onClick={() => setViewScope("mine")}
+              >
+                我的设备 ({myNodesCount})
+              </button>
+              <button
+                type="button"
+                className={"mode-pill" + (viewScope === "all" ? " active" : "")}
+                onClick={() => setViewScope("all")}
+              >
+                全部团队 ({nodes.length})
+              </button>
+            </div>
+          )}
           <button type="button" className="primary" onClick={() => setDeployOpen(true)}>
             <Download size={14} />
             部署 / 新增本机节点
           </button>
-          <button type="button" className="text-button" onClick={fetchLatest}>
+          <button type="button" disabled={refreshing} onClick={() => void handleManualRefresh()}>
             <RefreshCw size={14} />
-            刷新状态
+            {refreshing ? "刷新中…" : "刷新状态"}
           </button>
         </div>
       </div>
 
-      {nodes.length > 0 ? (
+      {sortedVisibleNodes.length > 0 ? (
         <div className="table-scroll">
           <table>
             <thead>
               <tr>
                 <th>执行端名称</th>
-                <th>本机端口</th>
+                <th>设备与系统</th>
                 <th>实时状态与心跳</th>
                 <th>通道与队列</th>
                 <th>版本</th>
@@ -470,6 +544,8 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
               {nodePage.items.map((n: Row) => {
                 const targetVer = n.latest_agent_version || latestVersion;
                 const isUpgrading = upgradingId === n.id;
+                const isCurrentLocal = Boolean(localProbeId && n.id === localProbeId);
+                const isConfirmedOtherMachine = Boolean(localProbeId && n.id !== localProbeId);
                 const agentOnline =
                   typeof n.agent_online === "boolean"
                     ? n.agent_online
@@ -477,8 +553,20 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                 const mcpOnline = typeof n.mcp_online === "boolean" ? n.mcp_online : n.status === "online";
                 const isRevoked = n.status === "revoked";
                 const needsRepair = !isRevoked && (!agentOnline || !mcpOnline);
+                const deviceHost =
+                  n.hostname ||
+                  n.capabilities?.hostname ||
+                  (isCurrentLocal ? localNodeState.localProbe?.hostname : null) ||
+                  "";
+                const deviceOs = formatDeviceOs(
+                  n.os_platform || n.capabilities?.os_platform,
+                  n.arch || n.capabilities?.arch,
+                );
                 return (
-                  <tr key={n.id}>
+                  <tr
+                    key={n.id}
+                    style={isCurrentLocal ? { background: "#f0fdf4" } : undefined}
+                  >
                     <td>
                       {editingId === n.id ? (
                         <div className="inline-rename">
@@ -498,24 +586,32 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                       ) : (
                         <div className="exec-node-name">
                           <strong>{n.name}</strong>
-                          {localProbeId && n.id === localProbeId && (
+                          {isCurrentLocal && (
                             <span className="badge good">当前本机</span>
                           )}
                           {n.is_default && <span className="badge">默认定时</span>}
                           {n.owner_user_id === ctx.me?.id ? (
-                            (!localProbeId || n.id !== localProbeId) && <span className="badge">我的设备</span>
+                            !isCurrentLocal && (
+                              <span className="badge">
+                                {isConfirmedOtherMachine ? "其他电脑" : "我的设备"}
+                              </span>
+                            )
                           ) : (
                             <span className="badge">
                               {n.owner_name ? `${n.owner_name} · ` : ""}
                               {canManage(n) ? "可管理" : "队员本机（只读）"}
                             </span>
                           )}
-                          {n.install_kind === "gui_app" && <span className="badge">图形版</span>}
                         </div>
                       )}
                     </td>
                     <td>
-                      <code>127.0.0.1:{n.local_port || 18899}</code>
+                      <div className="exec-status-cell" style={{ gap: 2 }}>
+                        <span>{deviceHost || "未上报设备名"}</span>
+                        <small className="muted">
+                          {deviceOs} · 端口 {n.local_port || 18899}
+                        </small>
+                      </div>
                     </td>
                     <td>
                       <div className="exec-status-cell" style={{ gap: 4 }}>
@@ -568,7 +664,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                     </td>
                     <td>
                       <div className="button-row" style={{ flexWrap: "wrap" }}>
-                        {canManage(n) && needsRepair && (
+                        {canManage(n) && needsRepair && !isConfirmedOtherMachine && (
                           <button
                             type="button"
                             className="primary"
@@ -772,25 +868,17 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                   </div>
 
                   {(!localCheck.health.mcp_token_configured || !localCheck.health.mcp_ready) && (
-                    <Field label="补填/更新本机渠道推广器服务令牌 (VCAT_MCP_TOKEN，热写入立即生效，无需重启)">
-                      <div style={{ display: "flex", gap: 8 }}>
-                        <input
-                          type="password"
-                          aria-label="修复发布端服务令牌"
-                          value={repairMcpToken}
-                          onChange={(e) => setRepairMcpToken(e.target.value)}
-                          placeholder="在渠道推广器客户端开启本地服务后复制令牌粘贴至此"
-                        />
-                        <button
-                          type="button"
-                          className="primary"
-                          disabled={localCheck.repairing || !repairMcpToken.trim()}
-                          onClick={() => executeLocalRepair("update_mcp_token")}
-                        >
-                          <KeyRound size={13} /> 写入并生效
-                        </button>
-                      </div>
-                    </Field>
+                    <VcatOnboardingCard
+                      localHealth={localCheck.health}
+                      stepTitle="本机渠道推广器连接与令牌引导"
+                      launching={localCheck.repairing}
+                      onLaunchVcat={() => executeLocalRepair("launch_vcat")}
+                      tokenInput={repairMcpToken}
+                      onTokenInputChange={setRepairMcpToken}
+                      tokenSaving={localCheck.repairing}
+                      onSaveToken={() => executeLocalRepair("update_mcp_token")}
+                      disabled={localCheck.repairing}
+                    />
                   )}
 
                   <div className="button-row" style={{ flexWrap: "wrap" }}>
@@ -982,7 +1070,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                   <button
                     type="button"
                     className="primary"
-                    onClick={() => copyCommand(String(uninstallResult.one_line_command || ""), true)}
+                    onClick={() => copyCommand(String(uninstallResult.one_line_command || ""))}
                   >
                     {copiedUninstallCmd ? <Check size={14} /> : <Copy size={14} />}
                     {copiedUninstallCmd ? "已复制" : "复制一行卸载命令"}
@@ -994,61 +1082,68 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
         </Modal>
       )}
 
-      {upgradeModal && (
-        <Modal
-          title={`原地升级执行端 · ${upgradeModal.node.name}`}
-          onClose={() => setUpgradeModal(null)}
-        >
-          <div style={{ display: "grid", gap: 12 }}>
-            <Notice>{upgradeModal.plan.message}</Notice>
-            <Field label="目标操作系统">
-              <select
-                value={upgradeModal.plan.os_key || "macos_arm64"}
-                disabled={upgradingId === upgradeModal.node.id}
-                onChange={(e) => triggerUpgrade(upgradeModal.node, e.target.value)}
-              >
-                {OS_OPTIONS.map((opt) => (
-                  <option key={opt.key} value={opt.key}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field label={`一行原地升级命令（目标版本 v${upgradeModal.plan.target_version || latestVersion}）`}>
-              <pre
-                style={{
-                  whiteSpace: "pre-wrap",
-                  wordBreak: "break-all",
-                  background: "var(--surface-2, #f1f5f9)",
-                  padding: 10,
-                  borderRadius: 8,
-                  fontSize: 12,
-                  margin: 0,
-                }}
-              >
-                {upgradeModal.plan.one_line_command}
-              </pre>
-            </Field>
-            <div className="modal-actions">
-              <button
-                type="button"
-                onClick={() => downloadTextScript(upgradeModal.plan, "upgrade-vcat-agent.sh")}
-              >
-                <Download size={14} />
-                下载脚本（{upgradeModal.plan.script_filename}）
-              </button>
-              <button
-                type="button"
-                className="primary"
-                onClick={() => copyCommand(String(upgradeModal.plan.one_line_command || ""), false)}
-              >
-                {copiedCmd ? <Check size={14} /> : <Copy size={14} />}
-                {copiedCmd ? "已复制" : "复制一行命令"}
-              </button>
+      {upgradeModal && (() => {
+        const currentOs =
+          OS_OPTIONS.some((o) => o.key === upgradeModal.plan.os_key)
+            ? String(upgradeModal.plan.os_key)
+            : "macos_arm64";
+        const installerMeta: Row | null =
+          upgradeModal.plan.installer ||
+          upgradeModal.plan.installers?.[currentOs] ||
+          null;
+        return (
+          <Modal
+            title={`升级本机执行端 · ${upgradeModal.node.name}`}
+            onClose={() => setUpgradeModal(null)}
+          >
+            <div style={{ display: "grid", gap: 12 }}>
+              <Notice>{upgradeModal.plan.message}</Notice>
+              <Field label="目标操作系统">
+                <select
+                  value={currentOs}
+                  disabled={upgradingId === upgradeModal.node.id}
+                  onChange={(e) => triggerUpgrade(upgradeModal.node, e.target.value)}
+                >
+                  {OS_OPTIONS.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <div style={{ display: "grid", gap: 8 }}>
+                {installerMeta?.available ? (
+                  <>
+                    <div className="button-row" style={{ flexWrap: "wrap" }}>
+                      <a
+                        className="button-link primary"
+                        href={installerMeta.download_url}
+                        download={installerMeta.filename || undefined}
+                      >
+                        <Download size={14} />
+                        下载最新版安装包（{installerMeta.filename}
+                        {installerMeta.size_bytes ? ` · ${formatInstallerBytes(installerMeta.size_bytes)}` : ""}）
+                      </a>
+                    </div>
+                    <small className="muted">
+                      目标版本 v{installerMeta.version || upgradeModal.plan.target_version || latestVersion} · 双击覆盖安装即可，自动保留原配对凭据与访问令牌，无需重新配对。
+                    </small>
+                  </>
+                ) : (
+                  <span className="badge warn">
+                    当前服务端尚未同步 {installerMeta?.filename || "该系统新版图形安装包"}，请联系管理员完成部署同步后再下载安装
+                  </span>
+                )}
+              </div>
+              <div className="modal-actions">
+                <button type="button" onClick={() => setUpgradeModal(null)}>
+                  关闭
+                </button>
+              </div>
             </div>
-          </div>
-        </Modal>
-      )}
+          </Modal>
+        );
+      })()}
     </div>
   );
 

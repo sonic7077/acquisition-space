@@ -51,7 +51,8 @@ SUPPORTED_AGENT_OS: dict[str, dict[str, str]] = {
 }
 
 DEFAULT_PROTOCOL_SCHEME = "acq-vcat-agent"
-CURRENT_AGENT_VERSION = "3.1.0"
+DEFAULT_VCAT_DOWNLOAD_URL = "https://baoteyun.com/vcat"
+CURRENT_AGENT_VERSION = "3.2.2"
 
 GUI_INSTALLER_SPECS: dict[str, dict[str, str]] = {
     "macos_arm64": {

@@ -124,6 +124,9 @@ PLIST_PATH="$PLIST_DIR/com.acquisition.vcat-agent.plist"
 
 # 1. Stop legacy CLI daemon & processes cleanly (preserves node_credentials.json & VCAT_MCP_TOKEN)
 launchctl bootout "gui/$USER_UID/com.acquisition.vcat-agent" >/dev/null 2>&1 || true
+for k in VCAT_SERVER_URL ACQ_VCAT_AGENT_HOME ACQ_VCAT_AGENT_BIN ACQ_VCAT_AGENT_PYTHON; do
+  launchctl asuser "$USER_UID" launchctl unsetenv "$k" >/dev/null 2>&1 || true
+done
 pkill -f "vcat_agent.py" >/dev/null 2>&1 || true
 pkill -f "caffeinate.*vcat_agent" >/dev/null 2>&1 || true
 pkill -f "获客空间执行端" >/dev/null 2>&1 || true

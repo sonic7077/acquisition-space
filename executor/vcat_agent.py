@@ -37,7 +37,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.1.0"
+AGENT_VERSION = "3.2.2"
 
 ALLOWED_AGENT_TOOLS = {
     "internal_self_upgrade",
@@ -142,6 +142,38 @@ def _normalize_server_url(raw_url: str) -> str:
     return text
 
 
+_CACHED_DEVICE_NAME: str | None = None
+
+
+def detect_device_name() -> str:
+    """Return a clean human-friendly computer name (macOS ComputerName / hostname without .local)."""
+    global _CACHED_DEVICE_NAME
+    if _CACHED_DEVICE_NAME:
+        return _CACHED_DEVICE_NAME
+    sys_name = platform.system().lower()
+    name = ""
+    if sys_name == "darwin":
+        try:
+            proc = subprocess.run(
+                ["scutil", "--get", "ComputerName"],
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                name = proc.stdout.strip()
+        except Exception:
+            pass
+    if not name:
+        raw_host = (os.environ.get("COMPUTERNAME") or platform.node() or "").strip()
+        if raw_host.lower().endswith(".local"):
+            raw_host = raw_host[:-6]
+        name = raw_host
+    _CACHED_DEVICE_NAME = (name or "本机执行端")[:60]
+    return _CACHED_DEVICE_NAME
+
+
 def detect_install_kind() -> str:
     explicit = (os.environ.get("ACQ_VCAT_INSTALL_KIND") or "").strip().lower()
     if explicit in ("gui_app", "script"):
@@ -182,11 +214,11 @@ def detect_daemon_installed(state_dir: Path) -> bool:
     return (Path.home() / ".config" / "systemd" / "user" / "acquisition-vcat-agent.service").is_file()
 
 
-def persist_mcp_token(state_dir: Path, mcp_token: str) -> Path:
-    """Atomically write/update VCAT_MCP_TOKEN inside state_dir/vcat_agent.env."""
+def _persist_env_var(state_dir: Path, key: str, value: str) -> Path:
+    """Atomically write/update a single key=value inside state_dir/vcat_agent.env."""
     state_dir = Path(state_dir).expanduser().resolve()
     state_dir.mkdir(parents=True, exist_ok=True)
-    clean_tok = (mcp_token or "").strip()
+    clean_val = (value or "").strip()
     env_path = state_dir / "vcat_agent.env"
     lines: list[str] = []
     updated = False
@@ -195,13 +227,13 @@ def persist_mcp_token(state_dir: Path, mcp_token: str) -> Path:
             stripped = raw_line.strip()
             if stripped and not stripped.startswith("#") and "=" in stripped:
                 k = stripped.split("=", 1)[0].strip()
-                if k == "VCAT_MCP_TOKEN":
-                    lines.append(f"VCAT_MCP_TOKEN={clean_tok}")
+                if k == key:
+                    lines.append(f"{key}={clean_val}")
                     updated = True
                     continue
             lines.append(raw_line)
     if not updated:
-        lines.append(f"VCAT_MCP_TOKEN={clean_tok}")
+        lines.append(f"{key}={clean_val}")
     tmp = env_path.with_suffix(".env.tmp")
     tmp.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
     try:
@@ -209,8 +241,323 @@ def persist_mcp_token(state_dir: Path, mcp_token: str) -> Path:
     except OSError:
         pass
     os.replace(tmp, env_path)
-    os.environ["VCAT_MCP_TOKEN"] = clean_tok
+    os.environ[key] = clean_val
     return env_path
+
+
+def persist_mcp_token(state_dir: Path, mcp_token: str) -> Path:
+    """Atomically write/update VCAT_MCP_TOKEN inside state_dir/vcat_agent.env."""
+    return _persist_env_var(state_dir, "VCAT_MCP_TOKEN", mcp_token)
+
+
+def persist_mcp_url(state_dir: Path, mcp_url: str) -> Path:
+    """Atomically write/update VCAT_MCP_URL inside state_dir/vcat_agent.env."""
+    return _persist_env_var(state_dir, "VCAT_MCP_URL", mcp_url)
+
+
+VCAT_REQUIRED_WRITE_MODULES: tuple[str, ...] = ("publish", "manage", "post", "stats")
+VCAT_WRITE_MODULE_LABELS: dict[str, str] = {
+    "publish": "发布",
+    "manage": "账号管理",
+    "post": "作品同步",
+    "stats": "数据统计",
+    "verify": "账号诊断",
+    "comment": "评论互动",
+    "message": "私信互动",
+    "monitor": "数据监控",
+    "shop": "店铺订单",
+}
+
+
+def read_vcat_mcp_setting(vcat_home: Path | None = None) -> dict[str, Any]:
+    """Read ONLY non-secret MCP metadata from ~/.vcat/local.config (never reads tokenEnc/tokenTail/userId)."""
+    root = Path(vcat_home).expanduser() if vcat_home is not None else (Path.home() / ".vcat")
+    cfg_path = root / "local.config"
+    base: dict[str, Any] = {
+        "config_found": False,
+        "mcp_enabled": None,
+        "mcp_port": None,
+        "write_modules": {},
+        "missing_write_modules": [],
+        "missing_write_module_labels": [],
+    }
+    if not cfg_path.is_file():
+        return base
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return base
+    if not isinstance(raw, dict):
+        return base
+    base["config_found"] = True
+    setting = raw.get("mcp-setting")
+    if not isinstance(setting, dict):
+        return base
+    if isinstance(setting.get("enabled"), bool):
+        base["mcp_enabled"] = setting["enabled"]
+    raw_port = setting.get("port")
+    if isinstance(raw_port, int) and 1 <= raw_port <= 65535:
+        base["mcp_port"] = raw_port
+    elif isinstance(raw_port, str) and raw_port.isdigit():
+        p_int = int(raw_port)
+        if 1 <= p_int <= 65535:
+            base["mcp_port"] = p_int
+    wm = setting.get("writeModules")
+    if isinstance(wm, dict):
+        clean_wm = {str(k): bool(v) for k, v in wm.items() if isinstance(k, str)}
+        base["write_modules"] = clean_wm
+        missing = [m for m in VCAT_REQUIRED_WRITE_MODULES if clean_wm.get(m) is False]
+        base["missing_write_modules"] = missing
+        base["missing_write_module_labels"] = [VCAT_WRITE_MODULE_LABELS.get(m, m) for m in missing]
+    return base
+
+
+_PROMOTER_APP_LABEL = "\u5c0fV\u732b"
+
+
+def detect_vcat_installation(system: str | None = None) -> tuple[bool, str | None]:
+    """Detect whether the local promoter desktop client is installed and return its app/exe path."""
+    sys_name = (system or platform.system()).lower()
+    app_label = _PROMOTER_APP_LABEL
+    if sys_name == "darwin":
+        candidates = [
+            Path(f"/Applications/{app_label}.app"),
+            Path.home() / "Applications" / f"{app_label}.app",
+            Path("/Applications/vcat.app"),
+            Path.home() / "Applications" / "vcat.app",
+        ]
+        for p in candidates:
+            if p.exists():
+                return True, str(p)
+        return False, None
+
+    if sys_name.startswith("win"):
+        roots: list[Path] = []
+        for env_k in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+            val = (os.environ.get(env_k) or "").strip()
+            if val:
+                roots.append(Path(val))
+        rel_candidates = (
+            Path("Programs") / app_label / f"{app_label}.exe",
+            Path("Programs") / app_label / "vcat.exe",
+            Path("Programs") / "vcat" / "vcat.exe",
+            Path("Programs") / "xiaovmao" / f"{app_label}.exe",
+            Path(app_label) / f"{app_label}.exe",
+            Path(app_label) / "vcat.exe",
+            Path("vcat") / "vcat.exe",
+        )
+        for root in roots:
+            for rel in rel_candidates:
+                cand = root / rel
+                if cand.is_file():
+                    return True, str(cand)
+        try:
+            import winreg  # type: ignore
+
+            reg_locations = [
+                (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (winreg.HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            ]
+            app_low = app_label.lower()
+            for hive, sub in reg_locations:
+                try:
+                    with winreg.OpenKey(hive, sub) as key:
+                        idx = 0
+                        while True:
+                            try:
+                                sub_name = winreg.EnumKey(key, idx)
+                                idx += 1
+                            except OSError:
+                                break
+                            try:
+                                with winreg.OpenKey(key, sub_name) as sk:
+                                    disp = ""
+                                    try:
+                                        disp = str(winreg.QueryValueEx(sk, "DisplayName")[0] or "")
+                                    except OSError:
+                                        pass
+                                    low = disp.lower()
+                                    if app_low not in low and "xiaovmao" not in low and low != "vcat":
+                                        continue
+                                    for val_name in ("DisplayIcon", "InstallLocation"):
+                                        try:
+                                            raw_p = str(winreg.QueryValueEx(sk, val_name)[0] or "").strip()
+                                        except OSError:
+                                            continue
+                                        if not raw_p:
+                                            continue
+                                        cleaned = raw_p.split(",", 1)[0].strip().strip('"')
+                                        cp = Path(cleaned)
+                                        if cp.is_file() and cp.suffix.lower() == ".exe":
+                                            return True, str(cp)
+                                        if cp.is_dir():
+                                            for exe_name in (f"{app_label}.exe", "vcat.exe"):
+                                                ep = cp / exe_name
+                                                if ep.is_file():
+                                                    return True, str(ep)
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+        except Exception:
+            pass
+        return False, None
+
+    return False, None
+
+
+def detect_vcat_running(system: str | None = None) -> bool:
+    """Detect whether the local promoter desktop client process is currently running."""
+    sys_name = (system or platform.system()).lower()
+    app_label = _PROMOTER_APP_LABEL
+    try:
+        if sys_name == "darwin":
+            proc = subprocess.run(
+                ["pgrep", "-f", rf"{re.escape(app_label)}\.app/Contents/MacOS/|/Contents/MacOS/vcat"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            return proc.returncode == 0
+        if sys_name.startswith("win"):
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                ["tasklist", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+                creationflags=creationflags,
+            )
+            if proc.returncode != 0:
+                return False
+            win_targets = ("vcat.exe", f"{app_label.lower()}.exe", "xiaovmao.exe")
+            for line in proc.stdout.splitlines():
+                head = line.split(",", 1)[0].strip().strip('"').lower()
+                if head in win_targets:
+                    return True
+            return False
+        proc = subprocess.run(
+            ["pgrep", "-f", r"/vcat($| )"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def inspect_local_vcat(
+    mcp_url: str,
+    *,
+    mcp_ready: bool,
+    mcp_port_open: bool,
+    mcp_token_configured: bool,
+    mcp_error: str | None = None,
+    vcat_home: Path | None = None,
+    system: str | None = None,
+) -> dict[str, Any]:
+    """Build a unified, non-secret status state machine for the local Xiaovmao desktop client."""
+    host, agent_port = _parse_mcp_host_port(mcp_url)
+    cfg = read_vcat_mcp_setting(vcat_home=vcat_home)
+    configured_port = cfg.get("mcp_port")
+    mcp_enabled = cfg.get("mcp_enabled")
+
+    installed, install_path = detect_vcat_installation(system=system)
+    running = detect_vcat_running(system=system)
+
+    actual_port = configured_port if isinstance(configured_port, int) else agent_port
+    actual_port_open = bool(mcp_port_open)
+    if not actual_port_open and isinstance(configured_port, int) and configured_port != agent_port:
+        actual_port_open = _probe_tcp_port(host, configured_port, timeout=0.4)
+
+    # If the MCP port is listening (e.g., custom install location or mock MCP), client is running & installed.
+    if mcp_port_open or actual_port_open:
+        running = True
+        installed = True
+    elif running:
+        installed = True
+
+    port_mismatch = bool(isinstance(configured_port, int) and configured_port != agent_port)
+    can_launch = bool(installed and not running and install_path)
+
+    if mcp_ready:
+        status = "ready"
+        status_message = "本机渠道推广器已运行且 MCP 服务已联通就绪"
+    elif not installed and not running:
+        status = "not_installed"
+        status_message = "尚未在本机检测到渠道推广器客户端，请先下载并安装"
+    elif not running:
+        status = "installed_not_running"
+        status_message = "已检测到本机已安装渠道推广器，但当前尚未启动"
+    elif not mcp_port_open and not actual_port_open:
+        status = "running_mcp_disabled"
+        if mcp_enabled is False:
+            status_message = "本机渠道推广器已启动，但尚未开启「MCP 接入」开关"
+        else:
+            status_message = f"本机渠道推广器已启动，但本地 MCP 端口 ({actual_port}) 未开启，请先登录会员账号并开启「MCP 接入」"
+    else:
+        status = "need_token"
+        if not mcp_token_configured:
+            status_message = "本机渠道推广器 MCP 服务已运行，请复制访问令牌并粘贴到下方完成最后一步"
+        else:
+            status_message = mcp_error or "本机渠道推广器访问令牌验证未通过，请重新复制最新令牌写入"
+
+    return {
+        "status": status,
+        "status_message": status_message,
+        "installed": installed,
+        "install_path": install_path,
+        "running": running,
+        "can_launch": can_launch,
+        "config_found": bool(cfg.get("config_found")),
+        "mcp_enabled": mcp_enabled,
+        "mcp_port": actual_port,
+        "agent_mcp_port": agent_port,
+        "port_mismatch": port_mismatch,
+        "mcp_port_open": bool(mcp_port_open or actual_port_open),
+        "missing_write_modules": list(cfg.get("missing_write_modules") or []),
+        "missing_write_module_labels": list(cfg.get("missing_write_module_labels") or []),
+    }
+
+
+def launch_local_vcat(install_path: str | None = None, system: str | None = None) -> tuple[bool, str]:
+    """Launch the local promoter desktop client if installed."""
+    sys_name = (system or platform.system()).lower()
+    target = (install_path or "").strip()
+    if not target:
+        ok, detected = detect_vcat_installation(system=sys_name)
+        if not ok or not detected:
+            return False, "未在本机检测到已安装的渠道推广器客户端，请先前往官网下载并安装"
+        target = detected
+    try:
+        if sys_name == "darwin":
+            subprocess.Popen(
+                ["open", "-a", target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True, "已启动本机渠道推广器客户端，正在等待启动完成…"
+        if sys_name.startswith("win"):
+            if hasattr(os, "startfile"):
+                os.startfile(target)  # type: ignore[attr-defined]
+            else:
+                flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                subprocess.Popen(
+                    [target],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags,
+                )
+            return True, "已启动本机渠道推广器客户端，正在等待启动完成…"
+        return False, "当前操作系统暂不支持自动拉起客户端，请手动打开本机渠道推广器"
+    except Exception as exc:
+        return False, f"启动本机渠道推广器失败: {str(exc)[:120]}"
 
 
 def ensure_os_daemon(
@@ -736,6 +1083,9 @@ class VcatAgentRunner:
         server_http_client: httpx.Client | None = None,
         mcp_http_client: httpx.Client | None = None,
         on_tick: Any = None,
+        vcat_home: Path | None = None,
+        vcat_inspector: Any = None,
+        vcat_launcher: Any = None,
     ) -> None:
         self.server_url = (server_url or "").strip().rstrip("/")
         self.mcp_url = mcp_url
@@ -758,6 +1108,11 @@ class VcatAgentRunner:
         self._req_id = 0
         self._server_client = server_http_client
         self._mcp_client = mcp_http_client
+        self._vcat_home = vcat_home
+        self._vcat_inspector = vcat_inspector
+        self._vcat_launcher = vcat_launcher
+        self._vcat_cache: dict[str, Any] | None = None
+        self._vcat_cache_ts = 0.0
         self.install_kind = detect_install_kind()
         self.last_mcp_ready = False
         self.last_mcp_port_open = False
@@ -921,7 +1276,7 @@ class VcatAgentRunner:
         clean_code = (pair_code or "").strip()
         if not clean_code:
             raise ValueError("缺少一次性配对码 (pair_code)")
-        resolved_name = (node_name or self.node_name or platform.node() or "本机执行端").strip()[:80]
+        resolved_name = (node_name or self.node_name or detect_device_name()).strip()[:80]
         prev_server = self.server_url
         self.server_url = clean_server
         try:
@@ -933,7 +1288,12 @@ class VcatAgentRunner:
         if (mcp_token or "").strip():
             self.mcp_token = mcp_token.strip()
             persist_mcp_token(self.state_dir, self.mcp_token)
-        persist_agent_env(self.state_dir, clean_server, local_port=self.local_port, sync_user_env=sync_user_env)
+        persist_agent_env(
+            self.state_dir,
+            clean_server,
+            local_port=self.local_port,
+            sync_user_env=(sync_user_env and self._server_client is None),
+        )
 
         hb_ok = False
         hb_err: str | None = None
@@ -1078,16 +1438,22 @@ class VcatAgentRunner:
             raise RuntimeError("本机执行端尚未完成配对")
         ready, caps = self.probe_local_mcp()
         daemon_ok = detect_daemon_installed(self.state_dir)
+        gui_hot_upgrade = (
+            self.install_kind != "gui_app"
+            or os.environ.get("ACQ_VCAT_HOT_UPGRADE_ENABLED") == "1"
+        )
         caps = {
             **caps,
             "agent_version": AGENT_VERSION,
             "supports_self_upgrade": True,
+            "supports_gui_hot_upgrade": gui_hot_upgrade,
             "supports_self_uninstall": True,
             "install_kind": self.install_kind,
             "daemon_installed": daemon_ok,
             "channel": "long_poll" if self.poll_wait > 0 else "short_poll",
             "os_platform": platform.system().lower(),
             "arch": platform.machine().lower(),
+            "hostname": detect_device_name(),
             "pid": os.getpid(),
             "local_port": self.local_port,
             "agent_home": str(Path(__file__).resolve().parent),
@@ -1137,7 +1503,71 @@ class VcatAgentRunner:
                 self._save_credentials()
         return data
 
+    def _maybe_sync_mcp_port(self) -> None:
+        """If default MCP port is closed while ~/.vcat/local.config reports an active shifted port, adapt automatically."""
+        if self._mcp_client is not None:
+            return
+        host, agent_port = _parse_mcp_host_port(self.mcp_url)
+        if _probe_tcp_port(host, agent_port, timeout=0.35):
+            return
+        cfg = read_vcat_mcp_setting(vcat_home=self._vcat_home)
+        cfg_port = cfg.get("mcp_port")
+        if isinstance(cfg_port, int) and cfg_port != agent_port and _probe_tcp_port(host, cfg_port, timeout=0.35):
+            new_url = f"http://{host}:{cfg_port}/mcp"
+            self.mcp_url = new_url
+            self._mcp_session_id = None
+            try:
+                persist_mcp_url(self.state_dir, new_url)
+            except Exception:
+                pass
+
+    def get_vcat_status(self, *, refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if not refresh and self._vcat_cache is not None and (now - self._vcat_cache_ts) < 1.5:
+            return dict(self._vcat_cache)
+        token_configured = bool((self.mcp_token or "").strip())
+        if self._mcp_client is None:
+            self._maybe_sync_mcp_port()
+            host, port = _parse_mcp_host_port(self.mcp_url)
+            port_open = _probe_tcp_port(host, port, timeout=0.4)
+            self.last_mcp_port_open = port_open
+            if port_open and token_configured and not self.last_mcp_ready:
+                try:
+                    self.probe_local_mcp()
+                except Exception:
+                    pass
+            elif not port_open and self.last_mcp_ready:
+                self.last_mcp_ready = False
+                self._mcp_session_id = None
+                self.last_mcp_error = f"本机发布端 ({host}:{port}) 未启动或未开启 MCP 服务"
+        else:
+            port_open = self.last_mcp_port_open
+
+        if callable(self._vcat_inspector):
+            info = dict(
+                self._vcat_inspector(
+                    self.mcp_url,
+                    mcp_ready=self.last_mcp_ready,
+                    mcp_port_open=port_open,
+                    mcp_token_configured=token_configured,
+                    mcp_error=self.last_mcp_error,
+                )
+            )
+        else:
+            info = inspect_local_vcat(
+                self.mcp_url,
+                mcp_ready=self.last_mcp_ready,
+                mcp_port_open=port_open,
+                mcp_token_configured=token_configured,
+                mcp_error=self.last_mcp_error,
+                vcat_home=self._vcat_home,
+            )
+        self._vcat_cache = dict(info)
+        self._vcat_cache_ts = now
+        return info
+
     def health_snapshot(self) -> dict[str, Any]:
+        vcat_info = self.get_vcat_status(refresh=False)
         return {
             "agent_online": True,
             "paired": self.is_paired,
@@ -1147,6 +1577,10 @@ class VcatAgentRunner:
             "install_kind": self.install_kind,
             "daemon_installed": detect_daemon_installed(self.state_dir),
             "supports_self_upgrade": True,
+            "supports_gui_hot_upgrade": (
+                self.install_kind != "gui_app"
+                or os.environ.get("ACQ_VCAT_HOT_UPGRADE_ENABLED") == "1"
+            ),
             "supports_self_uninstall": True,
             "node_id": self.node_id or None,
             "node_name": self.node_name or None,
@@ -1157,6 +1591,7 @@ class VcatAgentRunner:
             "mcp_token_configured": bool((self.mcp_token or "").strip()),
             "mcp_error": self.last_mcp_error,
             "mcp_tool_count": self.last_mcp_tool_count,
+            "vcat": vcat_info,
             "last_heartbeat_at": self.last_heartbeat_at,
             "last_heartbeat_ok": self.last_heartbeat_ok,
             "last_heartbeat_error": self.last_heartbeat_error,
@@ -1165,12 +1600,16 @@ class VcatAgentRunner:
             "last_poll_error": self.last_poll_error,
             "os_platform": platform.system().lower(),
             "arch": platform.machine().lower(),
+            "hostname": detect_device_name(),
             "pid": os.getpid(),
         }
 
     def diagnose_snapshot(self) -> dict[str, Any]:
+        self._maybe_sync_mcp_port()
         self.probe_local_mcp()
+        vcat_info = self.get_vcat_status(refresh=True)
         snap = self.health_snapshot()
+        snap["vcat"] = vcat_info
         issues: list[dict[str, Any]] = []
         if not self.is_paired:
             issues.append(
@@ -1190,22 +1629,41 @@ class VcatAgentRunner:
                     "suggested_action": "reconnect_heartbeat",
                 }
             )
-        if not snap["mcp_token_configured"]:
+        vcat_status = str(vcat_info.get("status") or "")
+        if vcat_status == "not_installed":
+            issues.append(
+                {
+                    "code": "vcat_not_installed",
+                    "severity": "warn",
+                    "message": str(vcat_info.get("status_message") or "未检测到本机渠道推广器客户端，请先下载安装"),
+                    "suggested_action": "download_vcat",
+                }
+            )
+        elif vcat_status == "installed_not_running":
+            issues.append(
+                {
+                    "code": "vcat_not_running",
+                    "severity": "warn",
+                    "message": str(vcat_info.get("status_message") or "本机渠道推广器尚未启动"),
+                    "suggested_action": "launch_vcat",
+                }
+            )
+        elif vcat_status == "running_mcp_disabled":
+            issues.append(
+                {
+                    "code": "mcp_port_closed",
+                    "severity": "warn",
+                    "message": str(vcat_info.get("status_message") or "本机渠道推广器已启动但未开启 MCP 服务"),
+                    "suggested_action": "enable_vcat_mcp",
+                }
+            )
+        elif not snap["mcp_token_configured"]:
             issues.append(
                 {
                     "code": "mcp_token_missing",
                     "severity": "warn",
                     "message": "未配置本机发布端服务令牌 (VCAT_MCP_TOKEN)",
                     "suggested_action": "update_mcp_token",
-                }
-            )
-        elif not snap["mcp_port_open"]:
-            issues.append(
-                {
-                    "code": "mcp_port_closed",
-                    "severity": "warn",
-                    "message": self.last_mcp_error or "本机发布端 (127.0.0.1:3199) 未启动",
-                    "suggested_action": "open_promoter_client",
                 }
             )
         elif not snap["mcp_ready"]:
@@ -1245,6 +1703,39 @@ class VcatAgentRunner:
         act = (action or "reconnect_heartbeat").strip().lower()
         actions_done: list[str] = []
 
+        if act == "launch_vcat":
+            vcat_info = self.get_vcat_status(refresh=True)
+            if vcat_info.get("running"):
+                return {
+                    "ok": True,
+                    "action": act,
+                    "actions_done": ["本机渠道推广器已在运行中"],
+                    "diagnose": self.diagnose_snapshot(),
+                }
+            if callable(self._vcat_launcher):
+                ok_l, msg_l = self._vcat_launcher()
+            else:
+                ok_l, msg_l = launch_local_vcat(install_path=vcat_info.get("install_path"))
+            actions_done.append(msg_l)
+            if ok_l and self._vcat_launcher is None:
+                time.sleep(0.8)
+            self._vcat_cache = None
+            diag = self.diagnose_snapshot()
+            if ok_l and self.is_paired and diag.get("mcp_ready"):
+                try:
+                    self.heartbeat_once()
+                    actions_done.append("已立即上报就绪状态至服务端")
+                except Exception:
+                    pass
+                self.wake_heartbeat()
+            return {
+                "ok": ok_l,
+                "action": act,
+                "error": None if ok_l else msg_l,
+                "actions_done": actions_done,
+                "diagnose": diag,
+            }
+
         if act == "update_mcp_token" or (act == "auto" and (mcp_token or "").strip()):
             clean_tok = (mcp_token or "").strip()
             if not clean_tok:
@@ -1252,6 +1743,8 @@ class VcatAgentRunner:
             self.mcp_token = clean_tok
             persist_mcp_token(self.state_dir, clean_tok)
             self._mcp_session_id = None
+            self._vcat_cache = None
+            self._maybe_sync_mcp_port()
             self.probe_local_mcp()
             actions_done.append("已更新本机发布端服务令牌")
             if self.is_paired:
@@ -1587,8 +2080,14 @@ class VcatAgentRunner:
         # Compile check before overwriting current script
         compile(new_code.decode("utf-8"), "vcat_agent.py", "exec")
 
+        is_gui_overlay = False
         if self.upgrade_target_path is not None:
             target_file = Path(self.upgrade_target_path).resolve()
+        elif self.install_kind == "gui_app" or getattr(sys, "frozen", False):
+            # GUI installers live under read-only /Applications or Program Files;
+            # always write hot-upgraded runtime into user-writable state_dir/runtime/vcat_agent.py.
+            target_file = (self.state_dir / "runtime" / "vcat_agent.py").resolve()
+            is_gui_overlay = True
         else:
             home_env = (os.environ.get("ACQ_VCAT_AGENT_HOME") or "").strip()
             app_dir = Path(home_env).expanduser().resolve() if home_env else Path(__file__).resolve().parent
@@ -1609,6 +2108,25 @@ class VcatAgentRunner:
         if should_restart:
             def _delayed_restart() -> None:
                 time.sleep(1.2)
+                if is_gui_overlay or getattr(sys, "frozen", False):
+                    if os.name == "nt":
+                        try:
+                            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                            subprocess.Popen(
+                                [sys.executable, *sys.argv[1:]],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                creationflags=flags,
+                            )
+                        except OSError:
+                            pass
+                        os._exit(0)
+                    else:
+                        try:
+                            os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+                        except OSError:
+                            pass
+                        os._exit(0)
                 if os.name != "nt":
                     try:
                         os.execv(sys.executable, [sys.executable, str(target_file), *sys.argv[1:]])
@@ -1624,6 +2142,7 @@ class VcatAgentRunner:
             "target_version": target_version or (resp.headers.get("X-Agent-Version") or AGENT_VERSION),
             "sha256": actual_sha,
             "target_file": str(target_file),
+            "gui_hot_upgrade": is_gui_overlay,
             "restarting": should_restart,
         }
 
@@ -2099,7 +2618,7 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
         return None
 
 
-def _load_env_file(path: Path) -> None:
+def _load_env_file(path: Path, *, override: bool = False, override_keys: set[str] | None = None) -> None:
     if not path.is_file():
         return
     for raw_line in path.read_text(encoding="utf-8").splitlines():
@@ -2115,7 +2634,10 @@ def _load_env_file(path: Path) -> None:
         if key:
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
                 val = val[1:-1]
-            os.environ.setdefault(key, val)
+            if override or (override_keys is not None and key in override_keys):
+                os.environ[key] = val
+            else:
+                os.environ.setdefault(key, val)
 
 
 def persist_agent_env(state_dir: Path, server_url: str, *, local_port: int = 18899, sync_user_env: bool = True) -> dict[str, str]:
@@ -2164,7 +2686,11 @@ def persist_agent_env(state_dir: Path, server_url: str, *, local_port: int = 188
     for k, v in updates.items():
         os.environ[k] = v
 
-    if sync_user_env and os.environ.get("ACQ_SKIP_USER_ENV") != "1":
+    if (
+        sync_user_env
+        and os.environ.get("ACQ_SKIP_USER_ENV") != "1"
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
         if is_win:
             for k in ("ACQ_VCAT_AGENT_HOME", "ACQ_VCAT_AGENT_BIN", "ACQ_VCAT_AGENT_PYTHON", "VCAT_SERVER_URL"):
                 if k in updates:

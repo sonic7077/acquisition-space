@@ -3,13 +3,16 @@ import { AlertTriangle, Download, RefreshCw, Wrench } from "lucide-react";
 import {
   api,
   getCachedLocalAgentProbe,
+  post,
   probeLocalAgentHealth,
   subscribeLocalAgentProbe,
   type LocalAgentHealthProbe,
   type Row,
 } from "../api";
 import { type Ctx } from "../context";
+import { Modal } from "./ui";
 import AgentDeployModal from "./AgentDeployModal";
+import VcatOnboardingCard from "./VcatOnboardingCard";
 
 export type LocalNodeAvailability =
   | "checking"
@@ -53,7 +56,8 @@ export function useLocalNodeStatus(
       setLocalProbe(p);
       setChecking(false);
     });
-    if (!getCachedLocalAgentProbe()) {
+    const cached = getCachedLocalAgentProbe();
+    if (!cached || cached.probed_at === 0) {
       void probeLocalAgentHealth(false).finally(() => setChecking(false));
     }
     let timer: number | undefined;
@@ -130,6 +134,13 @@ export default function LocalNodeDeployBanner({
 }: BannerProps) {
   const [selfNodesInfo, setSelfNodesInfo] = useState<Row | null>(null);
   const [deployOpen, setDeployOpen] = useState(false);
+  const [repairOpen, setRepairOpen] = useState(false);
+  const [liveHealth, setLiveHealth] = useState<Row | null>(null);
+  const [vcatDownloadUrl, setVcatDownloadUrl] = useState<string>("https://baoteyun.com/vcat");
+  const [tokenInput, setTokenInput] = useState<string>("");
+  const [tokenSaving, setTokenSaving] = useState<boolean>(false);
+  const [vcatLaunching, setVcatLaunching] = useState<boolean>(false);
+  const [repairFeedback, setRepairFeedback] = useState<string>("");
 
   const effectiveNodesInfo = nodesInfo !== undefined ? nodesInfo : selfNodesInfo;
 
@@ -154,12 +165,141 @@ export default function LocalNodeDeployBanner({
   const {
     status,
     localProbe,
+    localNode,
     otherOnlineNodesCount,
     checking,
     recheck,
   } = useLocalNodeStatus(effectiveNodesInfo, ctx.me?.id);
 
-  if (status === "checking" || status === "local_ready") {
+  const localPort = Number(localProbe?.local_port || localNode?.local_port || 18899);
+
+  const pollLocalHealthForRepair = useCallback(async () => {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 1400);
+    try {
+      const resp = await fetch(`http://127.0.0.1:${localPort}/health`, { signal: ctrl.signal });
+      if (!resp.ok) return null;
+      const data = (await resp.json()) as Row;
+      setLiveHealth(data);
+      if (data.mcp_ready) {
+        void probeLocalAgentHealth(true);
+        refreshNodes();
+      }
+      return data;
+    } catch {
+      return null;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }, [localPort, refreshNodes]);
+
+  useEffect(() => {
+    if (!repairOpen) return;
+    setRepairFeedback("");
+    void pollLocalHealthForRepair();
+    api<Row>("/ops/agent/deploy-config")
+      .then((res) => {
+        if (res?.vcat_download_url) {
+          setVcatDownloadUrl(String(res.vcat_download_url));
+        }
+      })
+      .catch(() => {});
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void pollLocalHealthForRepair();
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [repairOpen, pollLocalHealthForRepair]);
+
+  const fetchOptionalLocalTicket = async (): Promise<string> => {
+    try {
+      const targetNodeId = liveHealth?.node_id || localProbe?.node_id || localNode?.id;
+      const tRes = (await post(
+        "/ops/my-agent/local-ticket",
+        targetNodeId ? { node_id: targetNodeId } : {},
+      )) as Row;
+      return String(tRes?.ticket || "");
+    } catch {
+      return "";
+    }
+  };
+
+  const handleLaunchVcat = async () => {
+    setVcatLaunching(true);
+    setRepairFeedback("");
+    try {
+      const ticket = await fetchOptionalLocalTicket();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (ticket) headers["X-Local-Ticket"] = ticket;
+      const resp = await fetch(`http://127.0.0.1:${localPort}/local/repair`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          action: "launch_vcat",
+          server_url: window.location.origin,
+        }),
+      });
+      const body = (await resp.json().catch(() => ({}))) as Row;
+      if (!resp.ok) {
+        throw new Error(String(body.detail || `启动渠道推广器失败 (HTTP ${resp.status})`));
+      }
+      if (body.diagnose) setLiveHealth(body.diagnose);
+      setRepairFeedback(
+        body.ok
+          ? (Array.isArray(body.actions_done) ? body.actions_done.join("；") : "已启动本机渠道推广器，正在等待就绪…")
+          : String(body.error || "启动未成功，请手动打开本机渠道推广器"),
+      );
+      window.setTimeout(() => {
+        void pollLocalHealthForRepair();
+      }, 2000);
+    } catch (err: any) {
+      setRepairFeedback(`启动渠道推广器失败：${String(err?.message || err)}`);
+    } finally {
+      setVcatLaunching(false);
+    }
+  };
+
+  const handleSaveMcpToken = async () => {
+    if (!tokenInput.trim()) return;
+    setTokenSaving(true);
+    setRepairFeedback("");
+    try {
+      const ticket = await fetchOptionalLocalTicket();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (ticket) headers["X-Local-Ticket"] = ticket;
+      const resp = await fetch(`http://127.0.0.1:${localPort}/local/repair`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          action: "update_mcp_token",
+          mcp_token: tokenInput.trim(),
+          server_url: window.location.origin,
+        }),
+      });
+      const body = (await resp.json().catch(() => ({}))) as Row;
+      if (!resp.ok) {
+        throw new Error(String(body.detail || `令牌写入失败 (HTTP ${resp.status})`));
+      }
+      setTokenInput("");
+      if (body.diagnose) setLiveHealth(body.diagnose);
+      await recheck();
+      refreshNodes();
+      onDeployed?.();
+      setRepairFeedback(
+        body.diagnose?.mcp_ready
+          ? "访问令牌已写入并验证通过，本机执行端与渠道推广器已全部就绪！"
+          : `令牌已写入，但检测提示：${body.diagnose?.mcp_error || "请确认本机渠道推广器已登录会员账号并开启「MCP 接入」"}`,
+      );
+      ctx.notify("渠道推广器访问令牌已写入并立即生效");
+    } catch (err: any) {
+      setRepairFeedback(`写入令牌失败：${String(err?.message || err)}`);
+    } finally {
+      setTokenSaving(false);
+    }
+  };
+
+  if ((status === "checking" || status === "local_ready") && !repairOpen && !deployOpen) {
     return null;
   }
 
@@ -180,57 +320,116 @@ export default function LocalNodeDeployBanner({
     title = "本机执行端已在线，但发布端服务暂未就绪";
     description = `${localProbe?.mcp_error || "请确认本机发布端已打开且会员登录有效"}；修复前暂不可执行${scene}，原有数据可正常查看。`;
     primaryLabel = "去检查与修复";
-    primaryAction = () => ctx.go("ops-accounts");
+    primaryAction = () => setRepairOpen(true);
   }
+
+  const effectiveRepairHealth: Row | null =
+    liveHealth ||
+    (localProbe
+      ? {
+          mcp_ready: localProbe.mcp_ready,
+          mcp_error: localProbe.mcp_error,
+          mcp_token_configured: Boolean(localProbe.mcp_ready),
+          node_id: localProbe.node_id,
+          node_name: localProbe.node_name,
+        }
+      : null);
 
   return (
     <>
-      <div
-        role="status"
-        style={{
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 10,
-          padding: compact ? "10px 12px" : "12px 16px",
-          marginBottom: compact ? 8 : 14,
-          borderRadius: 10,
-          border: "1px solid #f59e0b",
-          background: "#fffbeb",
-          color: "#92400e",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "flex-start", gap: 10, flex: "1 1 320px" }}>
-          <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2, color: "#d97706" }} />
-          <div style={{ display: "grid", gap: 2 }}>
-            <strong style={{ fontSize: compact ? 13 : 14, color: "#78350f" }}>{title}</strong>
-            <span style={{ fontSize: compact ? 12 : 13, lineHeight: 1.45 }}>{description}</span>
+      {status !== "checking" && status !== "local_ready" && (
+        <div
+          role="status"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            padding: compact ? "10px 12px" : "12px 16px",
+            marginBottom: compact ? 8 : 14,
+            borderRadius: 10,
+            border: "1px solid #f59e0b",
+            background: "#fffbeb",
+            color: "#92400e",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 10, flex: "1 1 320px" }}>
+            <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2, color: "#d97706" }} />
+            <div style={{ display: "grid", gap: 2 }}>
+              <strong style={{ fontSize: compact ? 13 : 14, color: "#78350f" }}>{title}</strong>
+              <span style={{ fontSize: compact ? 12 : 13, lineHeight: 1.45 }}>{description}</span>
+            </div>
+          </div>
+          <div className="button-row" style={{ flexWrap: "wrap", flexShrink: 0 }}>
+            <button
+              type="button"
+              className="primary"
+              onClick={primaryAction}
+            >
+              {status === "local_mcp_error" ? <Wrench size={14} /> : <Download size={14} />}
+              {primaryLabel}
+            </button>
+            <button
+              type="button"
+              className="text-button"
+              disabled={checking}
+              onClick={async () => {
+                await recheck();
+                refreshNodes();
+              }}
+            >
+              <RefreshCw size={13} />
+              {checking ? "检测中…" : "重新检测本机"}
+            </button>
           </div>
         </div>
-        <div className="button-row" style={{ flexWrap: "wrap", flexShrink: 0 }}>
-          <button
-            type="button"
-            className="primary"
-            onClick={primaryAction}
-          >
-            {status === "local_mcp_error" ? <Wrench size={14} /> : <Download size={14} />}
-            {primaryLabel}
-          </button>
-          <button
-            type="button"
-            className="text-button"
-            disabled={checking}
-            onClick={async () => {
-              await recheck();
-              refreshNodes();
-            }}
-          >
-            <RefreshCw size={13} />
-            {checking ? "检测中…" : "重新检测本机"}
-          </button>
-        </div>
-      </div>
+      )}
+
+      {repairOpen && (
+        <Modal title="连接与修复本机渠道推广器" onClose={() => setRepairOpen(false)}>
+          <div style={{ display: "grid", gap: 12 }}>
+            <VcatOnboardingCard
+              localHealth={effectiveRepairHealth}
+              vcatDownloadUrl={vcatDownloadUrl}
+              stepTitle="检查本机渠道推广器并配置访问令牌"
+              launching={vcatLaunching}
+              onLaunchVcat={handleLaunchVcat}
+              tokenInput={tokenInput}
+              onTokenInputChange={setTokenInput}
+              tokenSaving={tokenSaving}
+              onSaveToken={handleSaveMcpToken}
+              feedback={repairFeedback}
+            />
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 8,
+                paddingTop: 6,
+                borderTop: "1px solid #f1f5f9",
+                fontSize: 12,
+              }}
+            >
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => {
+                  setRepairOpen(false);
+                  setDeployOpen(true);
+                }}
+              >
+                需要重新安装或重新配对本机执行端？
+              </button>
+              <button type="button" onClick={() => setRepairOpen(false)}>
+                关闭
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
 
       {deployOpen && (
         <AgentDeployModal
