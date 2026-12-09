@@ -44,6 +44,7 @@ from ..writing import draft_checks, video_publish_copy
 from .agent_installer import (
     CURRENT_AGENT_VERSION,
     DEFAULT_PROTOCOL_SCHEME,
+    DEFAULT_VCAT_DOWNLOAD_URL,
     GUI_INSTALLER_SPECS,
     SUPPORTED_AGENT_OS,
     default_agent_download_urls,
@@ -1217,6 +1218,11 @@ class VcatOperationsService:
             ex = self._settings(db).get("executor", {})
         custom_urls = ex.get("agent_download_urls") or {}
         custom_installer_urls = ex.get("agent_installer_urls") or {}
+        vcat_download_url = (
+            str(ex.get("vcat_download_url") or "").strip()
+            or (os.environ.get("VCAT_DOWNLOAD_URL") or "").strip()
+            or DEFAULT_VCAT_DOWNLOAD_URL
+        )
         data_dir = getattr(self.app.state, "data_dir", None)
         installers = resolve_gui_installers(base_url, data_dir=data_dir, custom_installer_urls=custom_installer_urls)
         return {
@@ -1226,6 +1232,7 @@ class VcatOperationsService:
             "custom_urls": custom_urls if actor.role == "admin" else {},
             "effective_urls": resolve_agent_download_urls(base_url, custom_urls),
             "installers": installers,
+            "vcat_download_url": vcat_download_url,
             "protocol_scheme": DEFAULT_PROTOCOL_SCHEME,
             "protocol_start_url": f"{DEFAULT_PROTOCOL_SCHEME}://start",
             "keepalive_summary": [

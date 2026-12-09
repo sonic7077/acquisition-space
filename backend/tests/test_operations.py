@@ -2022,7 +2022,7 @@ def test_agent_version_reporting_remote_self_upgrade_and_offline_script(tmp_path
     from backend.app.operations.agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
     from executor.vcat_agent import AGENT_VERSION
 
-    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.1.0"
+    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.2.0"
     expected_bytes, expected_sha = read_current_agent_script()
 
     mcp_srv, mcp_url, _ = start_mock_mcp_server()
@@ -2738,3 +2738,163 @@ def test_legacy_sqlite_platform_accounts_notnull_node_id_migration(tmp_path):
             assert row2 == (None,)
     finally:
         eng2.dispose()
+
+
+def test_vcat_local_status_state_machine_and_non_secret_config(tmp_path, monkeypatch):
+    """Verify read_vcat_mcp_setting never leaks secrets and inspect_local_vcat covers all 5 states."""
+    from executor import vcat_agent as agent_mod
+
+    fake_vcat_home = tmp_path / ".vcat"
+    fake_vcat_home.mkdir(parents=True)
+    (fake_vcat_home / "local.config").write_text(
+        json.dumps(
+            {
+                "mcp-setting": {
+                    "enabled": True,
+                    "port": 3199,
+                    "writeModules": {"publish": True, "manage": False, "post": True, "stats": False},
+                    "userId": "secret-uid-999",
+                    "tokenEnc": "SUPER_SECRET_ENC_BLOB",
+                    "tokenTail": "9999",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = agent_mod.read_vcat_mcp_setting(vcat_home=fake_vcat_home)
+    assert cfg["config_found"] is True
+    assert cfg["mcp_enabled"] is True
+    assert cfg["mcp_port"] == 3199
+    assert cfg["missing_write_modules"] == ["manage", "stats"]
+    assert cfg["missing_write_module_labels"] == ["账号管理", "数据统计"]
+    # Secrets MUST NEVER be present in output
+    dumped = json.dumps(cfg, ensure_ascii=False)
+    assert "SUPER_SECRET_ENC_BLOB" not in dumped
+    assert "secret-uid-999" not in dumped
+    assert "tokenEnc" not in dumped
+    assert "tokenTail" not in dumped
+
+    # 1. not_installed
+    monkeypatch.setattr(agent_mod, "detect_vcat_installation", lambda system=None: (False, None))
+    monkeypatch.setattr(agent_mod, "detect_vcat_running", lambda system=None: False)
+    s1 = agent_mod.inspect_local_vcat(
+        "http://127.0.0.1:3199/mcp",
+        mcp_ready=False,
+        mcp_port_open=False,
+        mcp_token_configured=False,
+        vcat_home=tmp_path / "missing_vcat",
+    )
+    assert s1["status"] == "not_installed"
+    assert s1["installed"] is False
+    assert s1["running"] is False
+
+    # 2. installed_not_running
+    monkeypatch.setattr(agent_mod, "detect_vcat_installation", lambda system=None: (True, "/Applications/小V猫.app"))
+    monkeypatch.setattr(agent_mod, "detect_vcat_running", lambda system=None: False)
+    s2 = agent_mod.inspect_local_vcat(
+        "http://127.0.0.1:3199/mcp",
+        mcp_ready=False,
+        mcp_port_open=False,
+        mcp_token_configured=False,
+        vcat_home=fake_vcat_home,
+    )
+    assert s2["status"] == "installed_not_running"
+    assert s2["can_launch"] is True
+    assert s2["install_path"] == "/Applications/小V猫.app"
+
+    # 3. running_mcp_disabled
+    monkeypatch.setattr(agent_mod, "detect_vcat_running", lambda system=None: True)
+    s3 = agent_mod.inspect_local_vcat(
+        "http://127.0.0.1:3199/mcp",
+        mcp_ready=False,
+        mcp_port_open=False,
+        mcp_token_configured=False,
+        vcat_home=fake_vcat_home,
+    )
+    assert s3["status"] == "running_mcp_disabled"
+    assert s3["running"] is True
+
+    # 4. need_token
+    s4 = agent_mod.inspect_local_vcat(
+        "http://127.0.0.1:3199/mcp",
+        mcp_ready=False,
+        mcp_port_open=True,
+        mcp_token_configured=False,
+        vcat_home=fake_vcat_home,
+    )
+    assert s4["status"] == "need_token"
+    assert s4["missing_write_modules"] == ["manage", "stats"]
+
+    # 5. ready
+    s5 = agent_mod.inspect_local_vcat(
+        "http://127.0.0.1:3199/mcp",
+        mcp_ready=True,
+        mcp_port_open=True,
+        mcp_token_configured=True,
+        vcat_home=fake_vcat_home,
+    )
+    assert s5["status"] == "ready"
+
+
+def test_vcat_launch_repair_action_and_deploy_config_download_url(tmp_path, monkeypatch):
+    """Verify deploy-config returns default Xiaovmao URL and agent repair_local(launch_vcat) invokes launcher cleanly."""
+    from executor.vcat_agent import VcatAgentRunner
+
+    app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
+    cfg = admin.get("/api/ops/agent/deploy-config").json()
+    assert cfg["vcat_download_url"] == "https://baoteyun.com/vcat"
+    assert cfg["latest_agent_version"] == "3.2.0"
+
+    monkeypatch.setenv("VCAT_DOWNLOAD_URL", "https://custom.example.com/vcat-download")
+    cfg_custom = admin.get("/api/ops/agent/deploy-config").json()
+    assert cfg_custom["vcat_download_url"] == "https://custom.example.com/vcat-download"
+
+    launched: list[str] = []
+    state = {"running": False}
+
+    def fake_inspector(mcp_url, *, mcp_ready, mcp_port_open, mcp_token_configured, mcp_error=None):
+        return {
+            "status": "running_mcp_disabled" if state["running"] else "installed_not_running",
+            "status_message": "running" if state["running"] else "not running",
+            "installed": True,
+            "install_path": "/Applications/小V猫.app",
+            "running": state["running"],
+            "can_launch": not state["running"],
+            "config_found": True,
+            "mcp_enabled": False,
+            "mcp_port": 3199,
+            "agent_mcp_port": 3199,
+            "port_mismatch": False,
+            "mcp_port_open": False,
+            "missing_write_modules": [],
+            "missing_write_module_labels": [],
+        }
+
+    def fake_launcher():
+        launched.append("go")
+        state["running"] = True
+        return True, "已启动本机小V猫客户端，正在等待启动完成…"
+
+    runner = VcatAgentRunner(
+        server_url="http://127.0.0.1:8787",
+        mcp_url="http://127.0.0.1:3199/mcp",
+        mcp_token="",
+        state_dir=tmp_path / "agent_launch_state",
+        mcp_http_client=httpx.Client(),
+        vcat_inspector=fake_inspector,
+        vcat_launcher=fake_launcher,
+    )
+    snap0 = runner.health_snapshot()
+    assert snap0["vcat"]["status"] == "installed_not_running"
+
+    res = runner.repair_local(action="launch_vcat")
+    assert res["ok"] is True
+    assert len(launched) == 1
+    assert res["diagnose"]["vcat"]["status"] == "running_mcp_disabled"
+
+    # Calling again when already running is a clean no-op
+    res2 = runner.repair_local(action="launch_vcat")
+    assert res2["ok"] is True
+    assert len(launched) == 1
+    assert any("已在运行中" in m for m in res2["actions_done"])

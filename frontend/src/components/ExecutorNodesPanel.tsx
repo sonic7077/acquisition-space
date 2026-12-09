@@ -13,11 +13,11 @@ import {
   AlertTriangle,
   CheckCircle2,
   ExternalLink,
-  KeyRound,
 } from "lucide-react";
 import { api, post, probeLocalAgentHealth, type Row } from "../api";
 import { Card, Field, Modal, Notice } from "./ui";
 import AgentDeployModal from "./AgentDeployModal";
+import VcatOnboardingCard from "./VcatOnboardingCard";
 import { useLocalNodeStatus } from "./LocalNodeDeployBanner";
 import { type Ctx } from "../context";
 
@@ -253,7 +253,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
     });
 
   const executeLocalRepair = async (
-    action: "reconnect_heartbeat" | "rebind_pair" | "update_mcp_token" | "ensure_daemon" | "protocol_repair",
+    action: "reconnect_heartbeat" | "rebind_pair" | "update_mcp_token" | "ensure_daemon" | "launch_vcat" | "protocol_repair",
   ) => {
     if (!repairNode) return;
     const port = Number(repairNode.local_port || 18899);
@@ -772,25 +772,17 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                   </div>
 
                   {(!localCheck.health.mcp_token_configured || !localCheck.health.mcp_ready) && (
-                    <Field label="补填/更新本机渠道推广器服务令牌 (VCAT_MCP_TOKEN，热写入立即生效，无需重启)">
-                      <div style={{ display: "flex", gap: 8 }}>
-                        <input
-                          type="password"
-                          aria-label="修复发布端服务令牌"
-                          value={repairMcpToken}
-                          onChange={(e) => setRepairMcpToken(e.target.value)}
-                          placeholder="在渠道推广器客户端开启本地服务后复制令牌粘贴至此"
-                        />
-                        <button
-                          type="button"
-                          className="primary"
-                          disabled={localCheck.repairing || !repairMcpToken.trim()}
-                          onClick={() => executeLocalRepair("update_mcp_token")}
-                        >
-                          <KeyRound size={13} /> 写入并生效
-                        </button>
-                      </div>
-                    </Field>
+                    <VcatOnboardingCard
+                      localHealth={localCheck.health}
+                      stepTitle="本机渠道推广器连接与令牌引导"
+                      launching={localCheck.repairing}
+                      onLaunchVcat={() => executeLocalRepair("launch_vcat")}
+                      tokenInput={repairMcpToken}
+                      onTokenInputChange={setRepairMcpToken}
+                      tokenSaving={localCheck.repairing}
+                      onSaveToken={() => executeLocalRepair("update_mcp_token")}
+                      disabled={localCheck.repairing}
+                    />
                   )}
 
                   <div className="button-row" style={{ flexWrap: "wrap" }}>
