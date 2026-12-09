@@ -8,7 +8,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { api, post, probeLocalAgentHealth, type Row } from "../api";
-import { Field, Modal, Notice } from "./ui";
+import { Modal, Notice } from "./ui";
 import VcatOnboardingCard from "./VcatOnboardingCard";
 import { type Ctx } from "../context";
 
@@ -51,8 +51,6 @@ type Props = {
 export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
   const [config, setConfig] = useState<Row | null>(null);
   const [osKey, setOsKey] = useState<string>(() => detectBrowserOsSync());
-  const [label, setLabel] = useState<string>(() => `${ctx.me?.name || ctx.me?.username || "我的"}本机执行端`);
-  const labelDirtyRef = useRef<boolean>(false);
 
   // Live local detection & one-click web pairing state
   const [localHealth, setLocalHealth] = useState<Row | null>(null);
@@ -101,10 +99,6 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
       const data = (await resp.json()) as Row;
       setLocalHealth(data);
       setLocalOnline(true);
-      const detectedHost = typeof data.hostname === "string" ? data.hostname.trim() : "";
-      if (detectedHost && !labelDirtyRef.current) {
-        setLabel(detectedHost);
-      }
       return data;
     } catch {
       setLocalOnline(false);
@@ -129,17 +123,15 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
     setOsKey(nextOs);
   };
 
-  const resolveDeployLabel = (): string => {
-    if (labelDirtyRef.current && label.trim()) return label.trim();
+  const resolveDeviceLabel = (): string => {
     const detectedHost = typeof localHealth?.hostname === "string" ? localHealth.hostname.trim() : "";
-    if (detectedHost) return detectedHost;
-    return label.trim() || "本机执行端";
+    return detectedHost;
   };
 
   const triggerWebDirectPair = async () => {
     setPairingBusy(true);
     setPairMessage("");
-    const effectiveLabel = resolveDeployLabel();
+    const effectiveLabel = resolveDeviceLabel();
     try {
       const pair = (await post("/ops/nodes/pair-code", {
         label: effectiveLabel,
@@ -174,10 +166,11 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
       setPairSucceeded(true);
       setLocalHealth(body.health || null);
       void probeLocalAgentHealth(true);
+      const displayName = body.node_name || effectiveLabel || "当前电脑";
       setPairMessage(
         body.health?.mcp_ready
-          ? `配对成功！执行端「${body.node_name || label}」与渠道推广器已全部就绪。`
-          : `配对成功！执行端「${body.node_name || label}」已在线，请按下方第 4 步完成渠道推广器连接。`,
+          ? `配对成功！执行端「${displayName}」与渠道推广器已全部就绪。`
+          : `配对成功！执行端「${displayName}」已在线，请按下方第 4 步完成渠道推广器连接。`,
       );
       ctx.notify("本机执行端自动配对成功");
       onDone?.();
@@ -198,15 +191,16 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
   const triggerProtocolPair = async () => {
     setPairingBusy(true);
     setPairMessage("");
+    const effectiveLabel = resolveDeviceLabel();
     try {
       const pair = (await post("/ops/nodes/pair-code", {
-        label: label.trim() || "本机执行端",
+        label: effectiveLabel,
       })) as Row;
       const scheme = String(config?.protocol_scheme || "acq-vcat-agent");
       const deepLink =
         `${scheme}://pair?server=${encodeURIComponent(window.location.origin)}` +
         `&code=${encodeURIComponent(String(pair.pair_code || ""))}` +
-        `&name=${encodeURIComponent(label.trim() || "本机执行端")}` +
+        (effectiveLabel ? `&name=${encodeURIComponent(effectiveLabel)}` : "") +
         (mcpTokenInput.trim() ? `&mcp_token=${encodeURIComponent(mcpTokenInput.trim())}` : "");
       window.location.href = deepLink;
       setPairMessage(
@@ -355,20 +349,6 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
             </small>
           )}
         </div>
-
-        <Field label="本机执行端名称（默认自动取电脑名，可自定义）">
-          <input
-            aria-label="部署节点名称"
-            value={label}
-            onChange={(e) => {
-              labelDirtyRef.current = true;
-              setLabel(e.target.value);
-            }}
-            placeholder="例如：公司 MacBook、家里台式机"
-            maxLength={60}
-            required
-          />
-        </Field>
 
         {/* 图形化安装包 + 跳过拦截操作细节 + 网页自动下发配对 + 客户端连接 */}
         <div className="schema-preview" style={{ display: "grid", gap: 12 }}>

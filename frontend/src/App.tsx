@@ -204,10 +204,10 @@ export default function App() {
       if (document.visibilityState === "visible") {
         fetchExec();
       }
-    }, 4000);
+    }, 60000);
     return () => window.clearInterval(timer);
   }, [canManageAccounts, version]);
-  const localNodeState = useLocalNodeStatus(execInfo, me?.id, canManageAccounts ? 6000 : 0);
+  const localNodeState = useLocalNodeStatus(execInfo, me?.id, canManageAccounts ? 30000 : 0);
   useEffect(() => {
     const cb = () => {
       if (["#needs", "#schedules"].includes(location.hash)) history.replaceState(null, "", "#" + currentPage());

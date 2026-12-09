@@ -13,7 +13,38 @@ export type LocalAgentHealthProbe = {
   probed_at: number;
 };
 
-let cachedLocalProbe: LocalAgentHealthProbe | null = null;
+const LOCAL_PROBE_STORAGE_KEY = "acq_last_local_probe_v1";
+
+function loadPersistedLocalProbe(): LocalAgentHealthProbe | null {
+  try {
+    if (typeof sessionStorage === "undefined") return null;
+    const raw = sessionStorage.getItem(LOCAL_PROBE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as LocalAgentHealthProbe;
+    if (parsed && parsed.reachable && parsed.paired && parsed.node_id) {
+      return { ...parsed, probed_at: 0 };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function savePersistedLocalProbe(probe: LocalAgentHealthProbe): void {
+  try {
+    if (typeof sessionStorage === "undefined") return;
+    if (probe.reachable && probe.paired && probe.node_id) {
+      sessionStorage.setItem(LOCAL_PROBE_STORAGE_KEY, JSON.stringify(probe));
+    } else {
+      sessionStorage.removeItem(LOCAL_PROBE_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+let cachedLocalProbe: LocalAgentHealthProbe | null = loadPersistedLocalProbe();
+let consecutiveProbeFailures = 0;
 let inflightLocalProbe: Promise<LocalAgentHealthProbe> | null = null;
 const localProbeListeners = new Set<(probe: LocalAgentHealthProbe) => void>();
 
@@ -39,6 +70,7 @@ export function subscribeLocalAgentProbe(
 
 function notifyLocalProbe(probe: LocalAgentHealthProbe) {
   cachedLocalProbe = probe;
+  savePersistedLocalProbe(probe);
   localProbeListeners.forEach((fn) => {
     try {
       fn(probe);
@@ -53,7 +85,7 @@ export async function probeLocalAgentHealth(
   port = 18899,
 ): Promise<LocalAgentHealthProbe> {
   const nowMs = Date.now();
-  if (!force && cachedLocalProbe && nowMs - cachedLocalProbe.probed_at < 5000) {
+  if (!force && cachedLocalProbe && cachedLocalProbe.probed_at > 0 && nowMs - cachedLocalProbe.probed_at < 5000) {
     return cachedLocalProbe;
   }
   if (!force && inflightLocalProbe) {
@@ -61,7 +93,7 @@ export async function probeLocalAgentHealth(
   }
   const runProbe = (async (): Promise<LocalAgentHealthProbe> => {
     const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 1300);
+    const timer = window.setTimeout(() => ctrl.abort(), 3000);
     try {
       const resp = await fetch(`http://127.0.0.1:${port}/health`, {
         signal: ctrl.signal,
@@ -70,6 +102,7 @@ export async function probeLocalAgentHealth(
       const data = (await resp.json().catch(() => ({}))) as Row;
       const nodeId = typeof data.node_id === "string" && data.node_id.trim() ? data.node_id.trim() : null;
       const paired = Boolean(data.paired ?? Boolean(nodeId));
+      consecutiveProbeFailures = 0;
       const probe: LocalAgentHealthProbe = {
         reachable: true,
         paired,
@@ -88,6 +121,11 @@ export async function probeLocalAgentHealth(
       notifyLocalProbe(probe);
       return probe;
     } catch {
+      consecutiveProbeFailures += 1;
+      // Debounce single transient timeout/jitter when we already have a confirmed reachable local agent
+      if (cachedLocalProbe?.reachable && consecutiveProbeFailures < 2) {
+        return cachedLocalProbe;
+      }
       const probe: LocalAgentHealthProbe = {
         reachable: false,
         paired: false,

@@ -56,7 +56,8 @@ export function useLocalNodeStatus(
       setLocalProbe(p);
       setChecking(false);
     });
-    if (!getCachedLocalAgentProbe()) {
+    const cached = getCachedLocalAgentProbe();
+    if (!cached || cached.probed_at === 0) {
       void probeLocalAgentHealth(false).finally(() => setChecking(false));
     }
     let timer: number | undefined;

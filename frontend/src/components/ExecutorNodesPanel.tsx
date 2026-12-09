@@ -106,6 +106,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   const [upgradingId, setUpgradingId] = useState<string | null>(null);
   const [upgradeModal, setUpgradeModal] = useState<{ node: Row; plan: Row } | null>(null);
   const [viewScope, setViewScope] = useState<"mine" | "all">("mine");
+  const [refreshing, setRefreshing] = useState(false);
 
   // Local check & one-click repair modal state
   const [repairNode, setRepairNode] = useState<Row | null>(null);
@@ -136,7 +137,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   }, [nodesInfo]);
 
   const fetchLatest = () => {
-    api<Row>("/ops/nodes")
+    return api<Row>("/ops/nodes")
       .then((res) => {
         setData(res);
         onChanged?.(res);
@@ -144,13 +145,22 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
       .catch(() => {});
   };
 
+  const handleManualRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await Promise.all([probeLocalAgentHealth(true), fetchLatest()]);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   useEffect(() => {
-    fetchLatest();
+    void fetchLatest();
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        fetchLatest();
+        void fetchLatest();
       }
-    }, 4000);
+    }, 60000);
     return () => window.clearInterval(timer);
   }, [ctx.version]);
 
@@ -417,7 +427,11 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
         } else {
           setUpgradeModal(null);
           ctx.notify(res.message || `本机执行端「${n.name}」已完成远程自升级`);
-          fetchLatest();
+          void fetchLatest();
+          window.setTimeout(() => {
+            void probeLocalAgentHealth(true);
+            void fetchLatest();
+          }, 4500);
         }
       } finally {
         setUpgradingId(null);
@@ -481,7 +495,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
       <div className="exec-live-bar">
         <div className="exec-live-left">
           <span className="exec-live-dot" />
-          <span>用户多节点 · 实时操作走当前本机 · 服务端最新 Agent v{latestVersion} · 每 4 秒自动刷新状态</span>
+          <span>用户多节点 · 实时操作走当前本机 · 服务端最新 Agent v{latestVersion} · 每 1 分钟自动刷新</span>
         </div>
         <div className="button-row" style={{ flexWrap: "wrap" }}>
           {hasOtherUsersNodes && (
@@ -506,9 +520,9 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
             <Download size={14} />
             部署 / 新增本机节点
           </button>
-          <button type="button" className="text-button" onClick={fetchLatest}>
+          <button type="button" disabled={refreshing} onClick={() => void handleManualRefresh()}>
             <RefreshCw size={14} />
-            刷新状态
+            {refreshing ? "刷新中…" : "刷新状态"}
           </button>
         </div>
       </div>
@@ -577,14 +591,17 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                           )}
                           {n.is_default && <span className="badge">默认定时</span>}
                           {n.owner_user_id === ctx.me?.id ? (
-                            !isCurrentLocal && <span className="badge">其他电脑</span>
+                            !isCurrentLocal && (
+                              <span className="badge">
+                                {isConfirmedOtherMachine ? "其他电脑" : "我的设备"}
+                              </span>
+                            )
                           ) : (
                             <span className="badge">
                               {n.owner_name ? `${n.owner_name} · ` : ""}
                               {canManage(n) ? "可管理" : "队员本机（只读）"}
                             </span>
                           )}
-                          {n.install_kind === "gui_app" && <span className="badge">图形版</span>}
                         </div>
                       )}
                     </td>
