@@ -1355,7 +1355,10 @@ def run_locked(app):
         if error:
             fail_job(row, work, error)
         else:
-            clean_job_files(work, {filename for filename, _ in OUTPUTS.values()})
+            keep = {filename for filename, _ in OUTPUTS.values()}
+            if cover_error:
+                keep.add(video_covers.CACHE_DIR)
+            clean_job_files(work, keep)
             if not requested_covers:
                 row.payload = {**row.payload, 'cover_only': False, 'cover_error': None, 'cover_source': 'none'}
             elif payload['external_covers']:

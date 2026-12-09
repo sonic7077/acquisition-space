@@ -194,6 +194,9 @@ class MiniMaxTTSClient:
         return headers
 
     def _params(self) -> dict[str, str]:
+        # New MiniMax sk-api-* keys encode group identity internally; passing a mismatched GroupId fails with 1004.
+        if self._api_key.startswith('sk-api-'):
+            return {}
         return {'GroupId': self.group_id} if self.group_id else {}
 
     def _request_json(self, method: str, path: str, *, json_body=None, data=None, files=None, retryable: bool = False) -> dict:
@@ -236,6 +239,8 @@ class MiniMaxTTSClient:
                 continue
             if code not in (None, 0):
                 if code in (1004, 2049):
+                    if 'group' in msg.lower():
+                        raise IntegrationError('MiniMax Group ID 与当前 API Key 不匹配，新版 sk-api 密钥请将 Group ID 留空')
                     raise IntegrationError('MiniMax API Key 无效或已过期，请核对配置')
                 if code == 1008:
                     raise IntegrationError('MiniMax 账户余额不足，请充值后重试')

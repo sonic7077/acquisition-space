@@ -126,3 +126,90 @@ def test_cover_ratios_support_single_multi_and_none(env, monkeypatch):
     assert a3.is_success and a3.json()['covers'] == ['portrait', 'landscape']
     opt3 = admin.get('/api/schedules/content-options', params={'draft_id': d3['id']}).json()
     assert (opt3['cover'], opt3['cover2']) == ('像素封面-3x4.png', '像素封面-4x3.png')
+
+
+def test_public_host_allows_tun_fake_ip_for_public_domain_while_blocking_ssrf(monkeypatch):
+    import pytest
+    import socket
+
+    # Literal private/fake/loopback IPs and local hostnames rejected by endpoint()
+    for bad in (
+        'https://127.0.0.1/v1',
+        'https://169.254.169.254/v1',
+        'https://198.18.0.42/v1',
+        'https://localhost/v1',
+        'https://printer.local/v1',
+        'https://intranet/v1',
+    ):
+        with pytest.raises(ValueError):
+            video_covers.endpoint(bad)
+
+    # Public FQDN resolving to Clash/Surge TUN Fake-IP (198.18.0.0/15) is allowed
+    monkeypatch.setattr(
+        socket, 'getaddrinfo',
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('198.18.0.42', 443))],
+    )
+    video_covers._ensure_public_host('https://api.apikey.fan/v1/images/generations')
+
+    # Local hostname still blocked even if Fake-IP resolver responds
+    with pytest.raises(ValueError):
+        video_covers._ensure_public_host('https://api.local/v1/images/generations')
+
+    # Public FQDN rebinding to RFC1918 / loopback / metadata is still blocked
+    for evil_ip in ('127.0.0.1', '10.0.0.5', '172.16.0.9', '192.168.1.2', '169.254.169.254', '::1'):
+        monkeypatch.setattr(
+            socket, 'getaddrinfo',
+            lambda host, port, type=0, ip=evil_ip: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', (ip, 443))],
+        )
+        with pytest.raises(ValueError):
+            video_covers._ensure_public_host('https://rebind.example/v1/images/generations')
+
+
+def test_partial_cover_cache_reuses_succeeded_ratio_after_timeout_and_retries_429(env, monkeypatch):
+    app, admin, ip, _ = env
+    monkeypatch.setattr(pixel_media, 'lanshu_runtime_ready', lambda: True)
+    config = {'base_url': 'https://images.example/v1', 'model': 'fixture-image', 'api_key': 'cover-secret', 'enabled': True}
+    assert admin.put('/api/settings', json={'pixel_media': {'enabled': True}, 'image_generation': config}).is_success
+    draft = short_draft(admin, ip)
+
+    calls = []
+
+    def handle(request):
+        payload = json.loads(request.content)
+        calls.append(payload['size'])
+        if len(calls) == 2:
+            raise httpx.ReadTimeout('simulated upstream timeout')
+        if len(calls) == 3:
+            return httpx.Response(429, json={'error': {'code': 'gateway_concurrency_limit'}})
+        raw = BytesIO()
+        size = tuple(map(int, payload['size'].split('x')))
+        Image.new('RGB', size, '#235789').save(raw, format='PNG')
+        return httpx.Response(200, json={'data': [{'b64_json': base64.b64encode(raw.getvalue()).decode()}]})
+
+    original = video_covers.generate
+    monkeypatch.setattr(video_covers, 'generate',
+                        lambda *args: original(*args, transport=httpx.MockTransport(handle)))
+    monkeypatch.setattr(pixel_media, 'generate', lambda work, payload, stage: (work / 'video.mp4').write_bytes(b'video'))
+
+    route = '/api/assets/pixel'
+    query = {'draft_id': draft['id'], 'version': draft['version']}
+    job = admin.post(route, data={**query, 'voice': 'male', 'scheme': 'lanshu', 'variant': 'notebook'}).json()
+    assert pixel_media.run_once(app)
+
+    # First run: portrait succeeded and cached, landscape timed out
+    status = admin.get(route, params=query).json()['job']
+    assert status['status'] == 'ready'
+    assert 'ReadTimeout' in status['cover_error'] and '重试生成高清封面' in status['cover_error']
+    assert calls == ['1024x1536', '1536x1024']
+
+    # Retry covers: skips portrait (reuses cache!), retries landscape through one 429 and succeeds
+    assert admin.post(f"{route}/{job['id']}/covers").status_code == 202
+    assert pixel_media.run_once(app)
+    status2 = admin.get(route, params=query).json()['job']
+    assert status2['status'] == 'ready' and status2['cover_source'] == 'image_api' and not status2['cover_error']
+    assert calls == ['1024x1536', '1536x1024', '1536x1024', '1536x1024']
+
+    # Cache directory is cleaned up after full completion
+    work_dir = app.state.data_dir / 'pixel-media' / job['id']
+    assert not (work_dir / video_covers.CACHE_DIR).exists()
+    assert (work_dir / 'cover-portrait.png').is_file() and (work_dir / 'cover-landscape.png').is_file()

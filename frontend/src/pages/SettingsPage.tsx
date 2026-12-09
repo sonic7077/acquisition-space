@@ -79,7 +79,7 @@ const CONFIG: Record<
     fields: [
       ["base_url", "服务地址（国内默认 https://api.minimaxi.com/v1，海外 https://api.minimax.io/v1）"],
       ["api_key", "API Key", "password"],
-      ["group_id", "Group ID（可选）"],
+      ["group_id", "Group ID（可选，新版 sk-api 密钥请留空）"],
       ["model", "语音合成模型", "minimax_model"],
       ["voice_id", "默认克隆音色 ID（可选，也可下方上传音频克隆）"],
       ["voice_name", "默认音色名称（可选）"],

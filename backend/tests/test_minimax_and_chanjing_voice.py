@@ -142,10 +142,12 @@ def test_minimax_synthesize_narration_writes_wav_and_captions(tmp_path):
         })
 
     with minimax_tts.MiniMaxTTSClient(
-        'sk-test-key',
+        'sk-api-test-key',
         'https://api.minimaxi.com/v1',
+        group_id='999999',
         transport=httpx.MockTransport(handler),
     ) as client:
+        assert client._params() == {}
         seconds = client.synthesize_narration(
             tmp_path,
             '第一句讲保障责任。第二句讲免责条款。',
