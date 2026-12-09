@@ -25,8 +25,13 @@ const OS_OPTIONS = [
   { key: "macos_arm64", label: "macOS (Apple Silicon / M系列)" },
   { key: "macos_x64", label: "macOS (Intel x64)" },
   { key: "windows_x64", label: "Windows 10/11 (x64)" },
-  { key: "linux_x64", label: "Linux (x64)" },
 ];
+
+function formatInstallerBytes(size?: number | null): string {
+  if (!size || size <= 0) return "";
+  const mb = size / (1024 * 1024);
+  return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
+}
 
 export function channelLabel(channel?: string): string {
   if (channel === "long_poll") return "长轮询 (即时)";
@@ -87,7 +92,6 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   const [deployOpen, setDeployOpen] = useState(false);
   const [upgradingId, setUpgradingId] = useState<string | null>(null);
   const [upgradeModal, setUpgradeModal] = useState<{ node: Row; plan: Row } | null>(null);
-  const [copiedCmd, setCopiedCmd] = useState(false);
 
   // Local check & one-click repair modal state
   const [repairNode, setRepairNode] = useState<Row | null>(null);
@@ -358,13 +362,12 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   const triggerUpgrade = (n: Row, osKey?: string) =>
     ctx.run(async () => {
       setUpgradingId(n.id);
-      setCopiedCmd(false);
       try {
         const res = (await post(`/ops/nodes/${n.id}/upgrade`, {
           ...(osKey ? { os_key: osKey } : {}),
           server_url: window.location.origin,
         })) as Row;
-        if (res.mode === "in_place_script") {
+        if (res.mode === "gui_installer" || res.mode === "in_place_script") {
           setUpgradeModal({ node: n, plan: res });
         } else {
           setUpgradeModal(null);
@@ -405,18 +408,12 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
     }
   };
 
-  const copyCommand = async (text: string, isUninstall = false) => {
+  const copyCommand = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      if (isUninstall) {
-        setCopiedUninstallCmd(true);
-        ctx.notify("已复制一行全量卸载命令");
-        window.setTimeout(() => setCopiedUninstallCmd(false), 2000);
-      } else {
-        setCopiedCmd(true);
-        ctx.notify("已复制一行原地升级命令");
-        window.setTimeout(() => setCopiedCmd(false), 2000);
-      }
+      setCopiedUninstallCmd(true);
+      ctx.notify("已复制一行全量卸载命令");
+      window.setTimeout(() => setCopiedUninstallCmd(false), 2000);
     } catch {
       ctx.notify("复制失败，请手动选中命令复制");
     }
@@ -974,7 +971,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                   <button
                     type="button"
                     className="primary"
-                    onClick={() => copyCommand(String(uninstallResult.one_line_command || ""), true)}
+                    onClick={() => copyCommand(String(uninstallResult.one_line_command || ""))}
                   >
                     {copiedUninstallCmd ? <Check size={14} /> : <Copy size={14} />}
                     {copiedUninstallCmd ? "已复制" : "复制一行卸载命令"}
@@ -986,61 +983,68 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
         </Modal>
       )}
 
-      {upgradeModal && (
-        <Modal
-          title={`原地升级执行端 · ${upgradeModal.node.name}`}
-          onClose={() => setUpgradeModal(null)}
-        >
-          <div style={{ display: "grid", gap: 12 }}>
-            <Notice>{upgradeModal.plan.message}</Notice>
-            <Field label="目标操作系统">
-              <select
-                value={upgradeModal.plan.os_key || "macos_arm64"}
-                disabled={upgradingId === upgradeModal.node.id}
-                onChange={(e) => triggerUpgrade(upgradeModal.node, e.target.value)}
-              >
-                {OS_OPTIONS.map((opt) => (
-                  <option key={opt.key} value={opt.key}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field label={`一行原地升级命令（目标版本 v${upgradeModal.plan.target_version || latestVersion}）`}>
-              <pre
-                style={{
-                  whiteSpace: "pre-wrap",
-                  wordBreak: "break-all",
-                  background: "var(--surface-2, #f1f5f9)",
-                  padding: 10,
-                  borderRadius: 8,
-                  fontSize: 12,
-                  margin: 0,
-                }}
-              >
-                {upgradeModal.plan.one_line_command}
-              </pre>
-            </Field>
-            <div className="modal-actions">
-              <button
-                type="button"
-                onClick={() => downloadTextScript(upgradeModal.plan, "upgrade-vcat-agent.sh")}
-              >
-                <Download size={14} />
-                下载脚本（{upgradeModal.plan.script_filename}）
-              </button>
-              <button
-                type="button"
-                className="primary"
-                onClick={() => copyCommand(String(upgradeModal.plan.one_line_command || ""), false)}
-              >
-                {copiedCmd ? <Check size={14} /> : <Copy size={14} />}
-                {copiedCmd ? "已复制" : "复制一行命令"}
-              </button>
+      {upgradeModal && (() => {
+        const currentOs =
+          OS_OPTIONS.some((o) => o.key === upgradeModal.plan.os_key)
+            ? String(upgradeModal.plan.os_key)
+            : "macos_arm64";
+        const installerMeta: Row | null =
+          upgradeModal.plan.installer ||
+          upgradeModal.plan.installers?.[currentOs] ||
+          null;
+        return (
+          <Modal
+            title={`升级本机执行端 · ${upgradeModal.node.name}`}
+            onClose={() => setUpgradeModal(null)}
+          >
+            <div style={{ display: "grid", gap: 12 }}>
+              <Notice>{upgradeModal.plan.message}</Notice>
+              <Field label="目标操作系统">
+                <select
+                  value={currentOs}
+                  disabled={upgradingId === upgradeModal.node.id}
+                  onChange={(e) => triggerUpgrade(upgradeModal.node, e.target.value)}
+                >
+                  {OS_OPTIONS.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <div style={{ display: "grid", gap: 8 }}>
+                {installerMeta?.available ? (
+                  <>
+                    <div className="button-row" style={{ flexWrap: "wrap" }}>
+                      <a
+                        className="button-link primary"
+                        href={installerMeta.download_url}
+                        download={installerMeta.filename || undefined}
+                      >
+                        <Download size={14} />
+                        下载最新版安装包（{installerMeta.filename}
+                        {installerMeta.size_bytes ? ` · ${formatInstallerBytes(installerMeta.size_bytes)}` : ""}）
+                      </a>
+                    </div>
+                    <small className="muted">
+                      目标版本 v{installerMeta.version || upgradeModal.plan.target_version || latestVersion} · 双击覆盖安装即可，自动保留原配对凭据与访问令牌，无需重新配对。
+                    </small>
+                  </>
+                ) : (
+                  <span className="badge warn">
+                    当前服务端尚未同步 {installerMeta?.filename || "该系统新版图形安装包"}，请联系管理员完成部署同步后再下载安装
+                  </span>
+                )}
+              </div>
+              <div className="modal-actions">
+                <button type="button" onClick={() => setUpgradeModal(null)}>
+                  关闭
+                </button>
+              </div>
             </div>
-          </div>
-        </Modal>
-      )}
+          </Modal>
+        );
+      })()}
     </div>
   );
 

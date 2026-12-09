@@ -12,9 +12,11 @@ Features:
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 from pathlib import Path
 import platform
+import re
 import struct
 import subprocess
 import sys
@@ -28,8 +30,50 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 os.environ.setdefault("ACQ_VCAT_INSTALL_KIND", "gui_app")
+os.environ["ACQ_VCAT_HOT_UPGRADE_ENABLED"] = "1"
 
-import vcat_agent  # noqa: E402
+
+def _parse_semver_tuple(raw: str) -> tuple[int, ...]:
+    nums = [int(p) for p in re.findall(r"\d+", str(raw or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def _extract_agent_version_from_source(source: str) -> str:
+    m = re.search(r'^AGENT_VERSION\s*=\s*["\']([^"\']+)["\']', source, re.M)
+    return m.group(1).strip() if m else ""
+
+
+def _load_vcat_agent_module(state_dir: Path | None = None):
+    """Load bundled vcat_agent, or a newer verified hot-upgrade overlay from user-writable state_dir/runtime/."""
+    import vcat_agent as bundled_mod  # noqa: E402
+
+    base_state = (
+        Path(state_dir).expanduser()
+        if state_dir is not None
+        else Path(os.environ.get("VCAT_STATE_DIR") or (Path.home() / ".acquisition-vcat-agent")).expanduser()
+    )
+    overlay_path = base_state / "runtime" / "vcat_agent.py"
+    if not overlay_path.is_file():
+        return bundled_mod
+    try:
+        src = overlay_path.read_text(encoding="utf-8")
+        overlay_ver = _extract_agent_version_from_source(src)
+        bundled_ver = str(getattr(bundled_mod, "AGENT_VERSION", "0.0.0"))
+        if not overlay_ver or _parse_semver_tuple(overlay_ver) <= _parse_semver_tuple(bundled_ver):
+            return bundled_mod
+        spec = importlib.util.spec_from_file_location("vcat_agent", str(overlay_path))
+        if spec is None or spec.loader is None:
+            return bundled_mod
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["vcat_agent"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        sys.modules["vcat_agent"] = bundled_mod
+        return bundled_mod
+
+
+vcat_agent = _load_vcat_agent_module()
 
 
 def _extract_protocol_arg(argv: list[str]) -> str:

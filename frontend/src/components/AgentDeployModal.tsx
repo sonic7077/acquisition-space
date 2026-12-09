@@ -1,14 +1,10 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Download,
-  Copy,
-  Terminal,
   ShieldCheck,
-  Activity,
   ExternalLink,
   CheckCircle2,
   ShieldAlert,
-  Trash2,
   Sparkles,
 } from "lucide-react";
 import { api, post, probeLocalAgentHealth, type Row } from "../api";
@@ -20,7 +16,6 @@ function detectBrowserOsSync(): string {
   if (typeof navigator === "undefined") return "macos_arm64";
   const ua = `${navigator.userAgent} ${(navigator as any).platform || ""}`.toLowerCase();
   if (ua.includes("win")) return "windows_x64";
-  if (ua.includes("linux")) return "linux_x64";
   if (ua.includes("mac")) {
     // Safari & Chrome freeze UA to "Intel Mac OS X" on Apple Silicon.
     // Use WebGL renderer hint synchronously when available, defaulting to Apple Silicon on modern Macs.
@@ -57,11 +52,6 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
   const [config, setConfig] = useState<Row | null>(null);
   const [osKey, setOsKey] = useState<string>(() => detectBrowserOsSync());
   const [label, setLabel] = useState<string>(() => `${ctx.me?.name || ctx.me?.username || "我的"}本机执行端`);
-  const [downloadUrl, setDownloadUrl] = useState<string>("");
-  const [urlDirty, setUrlDirty] = useState<boolean>(false);
-  const [plan, setPlan] = useState<Row | null>(null);
-  const [busy, setBusy] = useState<boolean>(false);
-  const [healthResult, setHealthResult] = useState<string>("");
 
   // Live local detection & one-click web pairing state
   const [localHealth, setLocalHealth] = useState<Row | null>(null);
@@ -74,10 +64,6 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
   const [vcatLaunching, setVcatLaunching] = useState<boolean>(false);
   const [vcatFeedback, setVcatFeedback] = useState<string>("");
   const autoPairedRef = useRef<boolean>(false);
-
-  // Legacy / standalone uninstall plan state
-  const [uninstallPlan, setUninstallPlan] = useState<Row | null>(null);
-  const [uninstallLoading, setUninstallLoading] = useState<boolean>(false);
 
   useEffect(() => {
     // Refine macOS CPU architecture asynchronously via User-Agent Client Hints when supported (Chromium)
@@ -101,8 +87,6 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
     api<Row>("/ops/agent/deploy-config")
       .then((res) => {
         setConfig(res);
-        const eff = res.effective_urls?.[osKey] || "";
-        if (!urlDirty) setDownloadUrl(eff);
       })
       .catch(() => {});
   }, []);
@@ -138,11 +122,6 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
 
   const handleOsChange = (nextOs: string) => {
     setOsKey(nextOs);
-    setPlan(null);
-    setUninstallPlan(null);
-    if (!urlDirty && config?.effective_urls?.[nextOs]) {
-      setDownloadUrl(config.effective_urls[nextOs]);
-    }
   };
 
   const triggerWebDirectPair = async () => {
@@ -327,80 +306,14 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
     }
   };
 
-  async function generatePlan(e: FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    await ctx.run(async () => {
-      const next = await post("/ops/agent/deploy-plan", {
-        os_key: osKey,
-        label: label.trim() || "本机执行端",
-        download_url: downloadUrl.trim() || null,
-        server_url: window.location.origin,
-      });
-      setPlan(next);
-      onDone?.();
-    }, "已生成本机执行端一键安装与配对方案");
-    setBusy(false);
-  }
-
-  const loadUninstallPlan = async () => {
-    setUninstallLoading(true);
-    try {
-      const res = (await post("/ops/agent/uninstall-plan", { os_key: osKey })) as Row;
-      setUninstallPlan(res);
-    } catch (err: any) {
-      ctx.notify(String(err?.message || "生成卸载脚本失败"));
-    } finally {
-      setUninstallLoading(false);
-    }
-  };
-
-  const copyText = async (text: string, msg: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      ctx.notify(msg);
-    } catch {
-      ctx.notify("请手动选中下方命令复制");
-    }
-  };
-
-  const downloadScriptFile = (targetPlan: Row | null, fallbackName: string) => {
-    if (!targetPlan?.script_content) return;
-    const blob = new Blob([targetPlan.script_content], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = targetPlan.script_filename || fallbackName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  };
-
-  const probeLocalHealth = async () => {
-    setHealthResult("正在探测本机 http://127.0.0.1:18899/health ...");
-    const data = await probeLocalSilent();
-    if (data) {
-      setHealthResult(
-        `本机执行端在线（v${data.agent_version || "?"}）· ${data.paired ? `已配对(${data.node_name || "未命名"})` : "等待网页配对"} · 端口=${data.local_port || 18899} · 本机发布端=${data.mcp_ready ? "就绪" : data.mcp_error || "未连接"}`,
-      );
-    } else {
-      setHealthResult("未检测到运行中的本机执行端（127.0.0.1:18899 无响应），请先安装并启动执行端，或尝试使用本机协议一键配对。");
-    }
-  };
-
-  const osEntries: [string, Row][] = Object.entries(
-    config?.supported_os || {
-      macos_arm64: { label: "macOS (Apple Silicon / M系列)" },
-      macos_x64: { label: "macOS (Intel x64)" },
-      windows_x64: { label: "Windows 10/11 (x64)" },
-      linux_x64: { label: "Linux (x64)" },
-    },
-  );
+  const osEntries: [string, Row][] = [
+    ["macos_arm64", config?.supported_os?.macos_arm64 || { label: "macOS (Apple Silicon / M系列)" }],
+    ["macos_x64", config?.supported_os?.macos_x64 || { label: "macOS (Intel x64)" }],
+    ["windows_x64", config?.supported_os?.windows_x64 || { label: "Windows 10/11 (x64)" }],
+  ];
 
   const installerMeta: Row | null = config?.installers?.[osKey] || null;
   const isMac = osKey === "macos_arm64" || osKey === "macos_x64";
-  const isWin = osKey === "windows_x64";
 
   return (
     <Modal title="部署 / 配对我的本机执行端" onClose={onClose}>
@@ -440,19 +353,18 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
           />
         </Field>
 
-        {/* 方式一：推荐图形化安装包 + 跳过拦截操作细节 + 网页自动下发配对 */}
-        {(isMac || isWin) && (
-          <div className="schema-preview" style={{ display: "grid", gap: 12 }}>
+        {/* 图形化安装包 + 跳过拦截操作细节 + 网页自动下发配对 + 客户端连接 */}
+        <div className="schema-preview" style={{ display: "grid", gap: 12 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
               <strong>
-                <Sparkles size={14} /> 推荐方式：固定图形化安装包 + 网页自动下发配对（免命令行）
+                <Sparkles size={14} /> 图形化安装包 + 网页自动配对（免命令行）
               </strong>
               <span className="badge good">零 Python 依赖 · 无黑框托盘常驻</span>
             </div>
 
             {/* Step 1: Download */}
             <div style={{ display: "grid", gap: 6 }}>
-              <strong>第 1 步：下载固定图形化安装包</strong>
+              <strong>第 1 步：下载图形化安装包</strong>
               <div className="button-row" style={{ flexWrap: "wrap" }}>
                 {installerMeta?.available ? (
                   <a
@@ -466,13 +378,13 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
                   </a>
                 ) : (
                   <span className="badge warn">
-                    当前服务端尚未上传 {installerMeta?.filename || "该系统图形安装包"}（可先用下方脚本模式，或联系管理员上传构建包）
+                    当前服务端尚未同步 {installerMeta?.filename || "该系统图形安装包"}，请联系管理员完成部署同步后再下载
                   </span>
                 )}
               </div>
               {installerMeta?.sha256 && (
                 <small className="muted">
-                  版本 v{installerMeta.version || config?.latest_agent_version || "3.1.0"} · SHA-256: <code>{String(installerMeta.sha256).slice(0, 16)}…</code>
+                  版本 v{installerMeta.version || config?.latest_agent_version || "3.2.1"} · SHA-256: <code>{String(installerMeta.sha256).slice(0, 16)}…</code>
                 </small>
               )}
             </div>
@@ -635,108 +547,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
                 />
               )}
             </div>
-          </div>
-        )}
-
-        {/* 方式二：高级 / 命令行脚本兜底（兼容 Linux 及自定义镜像地址） */}
-        <form onSubmit={generatePlan} className="settings-form schema-preview">
-          <strong>命令行脚本安装（Linux / 排障兜底 / 自定义镜像）</strong>
-          <Field label="安装包下载地址（默认从当前服务自动打包，一般无需修改）">
-            <div className="deploy-url-row">
-              <input
-                aria-label="Agent下载URL"
-                value={downloadUrl}
-                onChange={(e) => {
-                  setDownloadUrl(e.target.value);
-                  setUrlDirty(true);
-                }}
-                placeholder={config?.default_urls?.[osKey] || ""}
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  setUrlDirty(false);
-                  setDownloadUrl(config?.effective_urls?.[osKey] || config?.default_urls?.[osKey] || "");
-                }}
-              >
-                恢复默认
-              </button>
-            </div>
-          </Field>
-
-          <div className="button-row" style={{ flexWrap: "wrap" }}>
-            <button className="primary" disabled={busy}>
-              <Terminal size={14} />
-              生成一键安装与配对命令
-            </button>
-            <button type="button" onClick={probeLocalHealth}>
-              <Activity size={14} />
-              检测本机执行端 (18899)
-            </button>
-            <button type="button" disabled={uninstallLoading} onClick={loadUninstallPlan}>
-              <Trash2 size={14} />
-              {uninstallLoading ? "生成中…" : "清理本机旧版 / 获取卸载命令"}
-            </button>
-          </div>
-        </form>
-
-        {healthResult && (
-          <p className="muted" style={{ margin: 0 }}>
-            {healthResult}
-          </p>
-        )}
-
-        {plan && (
-          <div className="schema-preview deploy-plan-box">
-            <div className="button-row" style={{ marginBottom: 10, flexWrap: "wrap" }}>
-              <button type="button" className="primary" onClick={() => downloadScriptFile(plan, "install-vcat-agent.sh")}>
-                <Download size={14} />
-                下载安装脚本 ({plan.script_filename})
-              </button>
-              <button
-                type="button"
-                onClick={() => copyText(plan.one_line_command, "已复制终端一键安装配对命令")}
-              >
-                <Copy size={14} />
-                复制终端单行命令
-              </button>
-              <a className="button-link" href={plan.package_url}>
-                下载压缩包
-              </a>
-            </div>
-            <p className="muted" style={{ marginBottom: 8 }}>
-              一次性配对码 30 分钟内有效，运行后将自动完成安装、注册配对与开机常驻守护。
-            </p>
-            <pre>{plan.one_line_command}</pre>
-          </div>
-        )}
-
-        {uninstallPlan && (
-          <div className="schema-preview deploy-plan-box">
-            <strong>本机全量一键卸载（兼容新版图形化与历史命令行安装）</strong>
-            <p className="muted" style={{ margin: "6px 0 8px" }}>
-              {uninstallPlan.message}
-            </p>
-            <div className="button-row" style={{ marginBottom: 8, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className="primary"
-                onClick={() => copyText(uninstallPlan.one_line_command, "已复制一行全量卸载命令")}
-              >
-                <Copy size={14} />
-                复制一行卸载命令
-              </button>
-              <button
-                type="button"
-                onClick={() => downloadScriptFile(uninstallPlan, "uninstall-vcat-agent.sh")}
-              >
-                <Download size={14} />
-                下载卸载脚本 ({uninstallPlan.script_filename})
-              </button>
-            </div>
-            <pre>{uninstallPlan.one_line_command}</pre>
-          </div>
-        )}
+        </div>
 
         <div className="deploy-keepalive-card">
           <strong>

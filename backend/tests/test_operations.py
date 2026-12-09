@@ -2022,7 +2022,7 @@ def test_agent_version_reporting_remote_self_upgrade_and_offline_script(tmp_path
     from backend.app.operations.agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
     from executor.vcat_agent import AGENT_VERSION
 
-    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.2.0"
+    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.2.1"
     expected_bytes, expected_sha = read_current_agent_script()
 
     mcp_srv, mcp_url, _ = start_mock_mcp_server()
@@ -2844,7 +2844,7 @@ def test_vcat_launch_repair_action_and_deploy_config_download_url(tmp_path, monk
     app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
     cfg = admin.get("/api/ops/agent/deploy-config").json()
     assert cfg["vcat_download_url"] == "https://baoteyun.com/vcat"
-    assert cfg["latest_agent_version"] == "3.2.0"
+    assert cfg["latest_agent_version"] == "3.2.1"
 
     monkeypatch.setenv("VCAT_DOWNLOAD_URL", "https://custom.example.com/vcat-download")
     cfg_custom = admin.get("/api/ops/agent/deploy-config").json()
@@ -2898,3 +2898,96 @@ def test_vcat_launch_repair_action_and_deploy_config_download_url(tmp_path, monk
     assert res2["ok"] is True
     assert len(launched) == 1
     assert any("已在运行中" in m for m in res2["actions_done"])
+
+
+def test_gui_app_upgrade_routes_to_installer_or_user_runtime_overlay(tmp_path, monkeypatch):
+    """Verify legacy gui_app nodes return gui_installer (no Permission denied 502) and v3.2.1+ writes to user-writable runtime/vcat_agent.py."""
+    import hashlib
+    import sys
+    from backend.app.db import now as db_now
+    from executor import desktop_app as desktop_mod
+    from executor.vcat_agent import VcatAgentRunner
+
+    app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
+
+    # Seed a local macOS arm64 pkg so installer metadata is available
+    inst_dir = app.state.data_dir / "agent-installers"
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    (inst_dir / "AcquisitionAgent-macOS-arm64.pkg").write_bytes(b"fake-gui-pkg-v3.2.1")
+
+    # 1. Legacy v3.1.0 gui_app node (without supports_gui_hot_upgrade) -> returns gui_installer directly
+    pair = admin.post("/api/ops/nodes/pair-code", json={"label": "老图形版Mac"}).json()
+    reg = TestClient(app).post(
+        "/internal/agents/register",
+        json={"pair_code": pair["pair_code"], "node_name": "老图形版Mac", "agent_version": "3.1.0"},
+    ).json()
+    node_id = reg["node_id"]
+    with app.state.Session() as db:
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        row = db.get(ExecutorNode, node_id)
+        row.status = "online"
+        row.last_heartbeat_at = db_now()
+        row.capabilities_json = {
+            "agent_version": "3.1.0",
+            "install_kind": "gui_app",
+            "supports_self_upgrade": True,
+            "os_platform": "darwin",
+            "arch": "arm64",
+        }
+        db.commit()
+
+    up_resp = admin.post(
+        f"/api/ops/nodes/{node_id}/upgrade",
+        json={"server_url": "https://ops.example.com", "restart": False},
+    )
+    assert up_resp.status_code == 200, up_resp.text
+    up_body = up_resp.json()
+    assert up_body["ok"] is True
+    assert up_body["mode"] == "gui_installer"
+    assert up_body["installer"]["available"] is True
+    assert up_body["installer"]["filename"] == "AcquisitionAgent-macOS-arm64.pkg"
+
+    # 2. Modern gui_app self-upgrade writes to user-writable state_dir/runtime/vcat_agent.py (not /Applications)
+    state_dir = tmp_path / "gui_state"
+    fake_code = ('AGENT_VERSION = "9.9.9"\n' + "# pad\n" * 300).encode("utf-8")
+    fake_sha = hashlib.sha256(fake_code).hexdigest()
+
+    def _mock_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/internal/agents/package":
+            return httpx.Response(
+                200,
+                content=fake_code,
+                headers={"X-Package-Sha256": fake_sha, "X-Agent-Version": "9.9.9"},
+            )
+        return httpx.Response(404)
+
+    monkeypatch.setenv("ACQ_VCAT_INSTALL_KIND", "gui_app")
+    monkeypatch.setenv("ACQ_VCAT_HOT_UPGRADE_ENABLED", "1")
+    runner = VcatAgentRunner(
+        server_url="http://127.0.0.1:8787",
+        mcp_url="http://127.0.0.1:3199/mcp",
+        mcp_token="",
+        state_dir=state_dir,
+        server_http_client=httpx.Client(base_url="http://127.0.0.1:8787", transport=httpx.MockTransport(_mock_transport)),
+        mcp_http_client=httpx.Client(),
+    )
+    assert runner.install_kind == "gui_app"
+    assert runner.health_snapshot()["supports_gui_hot_upgrade"] is True
+
+    upg = runner._handle_internal_self_upgrade(
+        {"target_version": "9.9.9", "package_path": "/internal/agents/package", "expected_sha256": fake_sha, "restart": False}
+    )
+    expected_overlay = (state_dir / "runtime" / "vcat_agent.py").resolve()
+    assert upg["upgraded"] is True
+    assert upg["gui_hot_upgrade"] is True
+    assert Path(upg["target_file"]) == expected_overlay
+    assert expected_overlay.is_file()
+
+    # 3. desktop_app._load_vcat_agent_module prefers newer overlay version over bundled version
+    orig_mod = sys.modules.get("vcat_agent")
+    try:
+        loaded = desktop_mod._load_vcat_agent_module(state_dir=state_dir)
+        assert loaded.AGENT_VERSION == "9.9.9"
+    finally:
+        if orig_mod is not None:
+            sys.modules["vcat_agent"] = orig_mod

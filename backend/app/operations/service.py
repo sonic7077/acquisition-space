@@ -1502,12 +1502,20 @@ class VcatOperationsService:
             eff_status = _effective_node_status(node, active_poll=active_poll)
             agent_online = eff_status in ("online", "mcp_error")
             supports_self_upgrade = bool(caps.get("supports_self_upgrade"))
+            install_kind = str(caps.get("install_kind") or "").strip().lower()
+            supports_gui_hot_upgrade = bool(caps.get("supports_gui_hot_upgrade"))
             current_ver = str(caps.get("agent_version") or "").strip() or None
             resolved_os = os_key if (os_key in SUPPORTED_AGENT_OS) else _infer_os_key_from_node(node)
             node_name = node.name
 
         remote_upgrade_fallback_reason: str | None = None
-        if agent_online and supports_self_upgrade:
+        gui_permission_fallback = False
+        can_try_remote_upgrade = (
+            agent_online
+            and supports_self_upgrade
+            and (install_kind != "gui_app" or supports_gui_hot_upgrade)
+        )
+        if can_try_remote_upgrade:
             _, expected_sha = read_current_agent_script()
             _, res = self._execute_mcp(
                 actor=actor,
@@ -1543,7 +1551,18 @@ class VcatOperationsService:
                 kw in err_text
                 for kw in ("拒绝执行未授权工具", "未授权工具", "internal_self_upgrade", "unknown tool", "not allowed")
             )
-            if is_unsupported:
+            is_perm_denied = any(
+                kw in err_text.lower()
+                for kw in ("permission denied", "errno 13", "read-only file system", "operation not permitted")
+            )
+            if is_perm_denied:
+                gui_permission_fallback = True
+                remote_upgrade_fallback_reason = (
+                    f"检测到该电脑运行的是旧版图形安装包（v{current_ver or '历史版本'}），无法直接写入系统应用目录。"
+                    f"请下载下方最新版图形安装包（v{CURRENT_AGENT_VERSION}）覆盖安装一次（自动保留原有配对凭据与访问令牌，无需重新配对）；"
+                    "装完本次后，后续版本即可直接支持一键静默热升级。"
+                )
+            elif is_unsupported:
                 with self.Session() as db:
                     db.connection().exec_driver_sql("BEGIN IMMEDIATE")
                     n_row = db.get(ExecutorNode, node_id)
@@ -1554,16 +1573,57 @@ class VcatOperationsService:
                         n_row.updated_at = now()
                     db.commit()
                 remote_upgrade_fallback_reason = (
-                    "检测到该电脑当前运行的本机执行端为历史旧版（不支持远程自升级指令），已自动切换为原地升级命令；"
-                    "请在本机终端执行一次下方命令完成升级（保留原配对凭据与令牌），升级完成后即可支持后续远程一键静默升级。"
+                    "检测到该电脑当前运行的本机执行端为历史旧版（不支持远程自升级指令），请升级至最新版执行端（保留原配对凭据与令牌）。"
                 )
             else:
                 raise HTTPException(502, err_text or "远程触发 Agent 自动升级失败")
 
         if not clean_server:
-            raise HTTPException(422, "缺少服务端访问地址，无法生成原地升级脚本")
+            raise HTTPException(422, "缺少服务端访问地址，无法生成升级指引")
         with self.Session() as db:
-            custom_urls = self._settings(db).get("executor", {}).get("agent_download_urls") or {}
+            ex = self._settings(db).get("executor", {})
+            custom_urls = ex.get("agent_download_urls") or {}
+            custom_installer_urls = ex.get("agent_installer_urls") or {}
+        data_dir = getattr(self.app.state, "data_dir", None)
+        installers = resolve_gui_installers(
+            clean_server,
+            data_dir=data_dir,
+            custom_installer_urls=custom_installer_urls,
+        )
+        gui_meta = installers.get(resolved_os) if resolved_os in GUI_INSTALLER_SPECS else None
+        prefer_gui_installer = (
+            install_kind == "gui_app"
+            or gui_permission_fallback
+            or bool(gui_meta and gui_meta.get("available"))
+        )
+        if prefer_gui_installer and resolved_os in GUI_INSTALLER_SPECS:
+            if remote_upgrade_fallback_reason:
+                gui_reason = remote_upgrade_fallback_reason
+            elif install_kind == "gui_app" and agent_online:
+                gui_reason = (
+                    f"当前电脑运行的是旧版图形安装包（v{current_ver or '历史版本'}），尚未内置用户态热更新能力。"
+                    f"请下载下方最新版安装包（v{CURRENT_AGENT_VERSION}）直接覆盖安装一次（保留原有配对凭据与令牌，无需重新配对）；"
+                    "装完本次后，以后升级即可一键静默热更新。"
+                )
+            else:
+                gui_reason = (
+                    f"请下载最新版图形安装包（v{CURRENT_AGENT_VERSION}）在对应电脑覆盖安装以完成升级并拉起服务"
+                    "（自动保留原有配对凭据与访问令牌，无需重新配对）。"
+                )
+            return {
+                "ok": True,
+                "mode": "gui_installer",
+                "node_id": node_id,
+                "node_name": node_name,
+                "previous_version": current_ver,
+                "target_version": CURRENT_AGENT_VERSION,
+                "os_key": resolved_os,
+                "os_label": SUPPORTED_AGENT_OS[resolved_os]["label"],
+                "installer": gui_meta,
+                "installers": installers,
+                "message": gui_reason,
+            }
+
         effective_urls = resolve_agent_download_urls(clean_server, custom_urls)
         resolved_download_url = effective_urls[resolved_os]
         script_filename, script_content, one_line = render_upgrade_script(

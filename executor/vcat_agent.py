@@ -37,7 +37,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.2.0"
+AGENT_VERSION = "3.2.1"
 
 ALLOWED_AGENT_TOOLS = {
     "internal_self_upgrade",
@@ -1401,10 +1401,15 @@ class VcatAgentRunner:
             raise RuntimeError("本机执行端尚未完成配对")
         ready, caps = self.probe_local_mcp()
         daemon_ok = detect_daemon_installed(self.state_dir)
+        gui_hot_upgrade = (
+            self.install_kind != "gui_app"
+            or os.environ.get("ACQ_VCAT_HOT_UPGRADE_ENABLED") == "1"
+        )
         caps = {
             **caps,
             "agent_version": AGENT_VERSION,
             "supports_self_upgrade": True,
+            "supports_gui_hot_upgrade": gui_hot_upgrade,
             "supports_self_uninstall": True,
             "install_kind": self.install_kind,
             "daemon_installed": daemon_ok,
@@ -1534,6 +1539,10 @@ class VcatAgentRunner:
             "install_kind": self.install_kind,
             "daemon_installed": detect_daemon_installed(self.state_dir),
             "supports_self_upgrade": True,
+            "supports_gui_hot_upgrade": (
+                self.install_kind != "gui_app"
+                or os.environ.get("ACQ_VCAT_HOT_UPGRADE_ENABLED") == "1"
+            ),
             "supports_self_uninstall": True,
             "node_id": self.node_id or None,
             "node_name": self.node_name or None,
@@ -2032,8 +2041,14 @@ class VcatAgentRunner:
         # Compile check before overwriting current script
         compile(new_code.decode("utf-8"), "vcat_agent.py", "exec")
 
+        is_gui_overlay = False
         if self.upgrade_target_path is not None:
             target_file = Path(self.upgrade_target_path).resolve()
+        elif self.install_kind == "gui_app" or getattr(sys, "frozen", False):
+            # GUI installers live under read-only /Applications or Program Files;
+            # always write hot-upgraded runtime into user-writable state_dir/runtime/vcat_agent.py.
+            target_file = (self.state_dir / "runtime" / "vcat_agent.py").resolve()
+            is_gui_overlay = True
         else:
             home_env = (os.environ.get("ACQ_VCAT_AGENT_HOME") or "").strip()
             app_dir = Path(home_env).expanduser().resolve() if home_env else Path(__file__).resolve().parent
@@ -2054,6 +2069,25 @@ class VcatAgentRunner:
         if should_restart:
             def _delayed_restart() -> None:
                 time.sleep(1.2)
+                if is_gui_overlay or getattr(sys, "frozen", False):
+                    if os.name == "nt":
+                        try:
+                            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                            subprocess.Popen(
+                                [sys.executable, *sys.argv[1:]],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                creationflags=flags,
+                            )
+                        except OSError:
+                            pass
+                        os._exit(0)
+                    else:
+                        try:
+                            os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+                        except OSError:
+                            pass
+                        os._exit(0)
                 if os.name != "nt":
                     try:
                         os.execv(sys.executable, [sys.executable, str(target_file), *sys.argv[1:]])
@@ -2069,6 +2103,7 @@ class VcatAgentRunner:
             "target_version": target_version or (resp.headers.get("X-Agent-Version") or AGENT_VERSION),
             "sha256": actual_sha,
             "target_file": str(target_file),
+            "gui_hot_upgrade": is_gui_overlay,
             "restarting": should_restart,
         }
 
