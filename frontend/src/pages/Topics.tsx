@@ -35,12 +35,22 @@ function sourcePlatform(r:Row) {
 const commentLabel=(r:Row)=>r.comments_status==='legacy_partial'?'历史存档评论，非全量':r.comments_status==='failed'?'评论入库失败':r.comments_status==='pending'?'评论自动入库中':r.comments_has_more?'已采本次页数，仍有更多评论':r.comments_fetched_at?'本次评论已入库':'尚未采集';
 function transcriptLabel(row: Row) {
   switch (row.transcript_status) {
-    case 'queued': return '逐字稿已排队';
+    case 'queued':
+      if (row.transcript_retries && row.transcript_retries > 0) {
+        return row.transcript_stage || `等待自动重试提取（${row.transcript_retries}/${row.transcript_max_retries ?? 3}）`;
+      }
+      return row.transcript_stage && row.transcript_stage !== '已排队' ? row.transcript_stage : '逐字稿已排队';
     case 'running': return `逐字稿提取中 ${row.transcript_progress ?? 0}%`;
     case 'completed': return '';
     case 'failed': return '逐字稿提取失败';
     default: return row.transcript_supported ? '逐字稿待提取' : '';
   }
+}
+function transcriptSynced(row: Row) {
+  return row.transcript_status === 'completed' && row.transcript_feishu_status === 'synced';
+}
+function transcriptSyncTime(row: Row) {
+  return Date.parse(row.transcript_synced_at || row.transcript_updated_at || row.feishu_synced_at || '') || collectedTime(row);
 }
 export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | null}) {
   const [pulse,setPulse]=useState(0),[service,setService]=useState<Row>({}),
@@ -52,6 +62,8 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
     [modal,setModal]=useState(false),[writing,setWriting]=useState<Row|null>(null);
   const [budgetPulse, setBudgetPulse] = useState(0);
   const [budgetError, setBudgetError] = useState(false);
+  const [syncingFeishu, setSyncingFeishu] = useState(false);
+  const feishuReady = service.feishu_ready ?? Boolean(service.feishu_enabled);
   const version = c.version + pulse;
   const materials = useRows('/records/materials', version);
   const allRuns = useRows('/collection/runs', version);
@@ -84,7 +96,7 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
     return () => window.clearInterval(timer);
   }, [backgroundActive]);
   const shown=rows.filter(r=>(tab==='all'||tab==='recommended'&&r.discovery?.recommended||tab==='candidate'&&r.discovery?.candidate||tab==='rising'&&r.discovery?.rising||tab==='low_fan'&&r.discovery?.low_fan_hit||tab==='unknown_time'&&['unknown','future'].includes(r.discovery?.freshness)||tab==='excluded'&&r.status==='excluded'||tab==='adopted'&&r.status==='adopted'||tab==='available'&&r.discovery?.available)&&(source==='all'||sourcePlatform(r)===source)&&`${r.title} ${r.body||''} ${authors.find(a=>a.id===r.author_id)?.title||r.author||''} ${(r.keywords||[r.keyword]).join(' ')}`.toLowerCase().includes(q.toLowerCase()))
-    .sort((a,b)=>sort==='multiplier'?(b.discovery?.multiplier??-1)-(a.discovery?.multiplier??-1):sort==='reference'?(b.discovery?.reference_score??-1)-(a.discovery?.reference_score??-1):sort==='date'?(b.published_at||0)-(a.published_at||0):sort==='comments'?(b.comments_count||0)-(a.comments_count||0):sort==='collected'?collectedTime(b)-collectedTime(a):(b.likes||0)-(a.likes||0));
+    .sort((a,b)=>sort==='transcript_sync'?((Number(transcriptSynced(b))-Number(transcriptSynced(a)))||(transcriptSyncTime(b)-transcriptSyncTime(a))||(collectedTime(b)-collectedTime(a))):sort==='multiplier'?(b.discovery?.multiplier??-1)-(a.discovery?.multiplier??-1):sort==='reference'?(b.discovery?.reference_score??-1)-(a.discovery?.reference_score??-1):sort==='date'?(b.published_at||0)-(a.published_at||0):sort==='comments'?(b.comments_count||0)-(a.comments_count||0):sort==='collected'?collectedTime(b)-collectedTime(a):(b.likes||0)-(a.likes||0));
   const materialPage = usePagination(shown, JSON.stringify([q, tab, source, sort]));
   const runPage = usePagination(runs);
   const searchTerms = [...new Set(keywords.split(/[,，、\n]/).map(s => s.trim()).filter(Boolean))];
@@ -176,8 +188,8 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
         {(!service.configured||!service.enabled)&&<p className="muted">请管理员在系统设置中配置并启用采集服务。{c.me.role==='admin'&&<button type="button" className="text-button" onClick={()=>c.go('settings')}>打开系统设置 <ArrowUpRight size={13}/></button>}</p>}
       </form>
     </Card>
-    <Card title="爆款素材" subtitle={`当前范围 ${rows.length} 条内容 · 默认全部展示 · 筛选后 ${shown.length} 条`} action={<button onClick={()=>setModal(true)}><Plus size={15}/>手工新增素材</button>}>
-      <div className="toolbar topic-toolbar"><div className="tabs">{[['all','全部'],['recommended','推荐'],['candidate','候选池'],['rising','起量'],['low_fan','低粉高赞'],['unknown_time','时间待核实'],['available','可用素材'],['adopted','已写稿'],['excluded','已排除']].map(([k,t])=><button key={k} className={tab===k?'active':''} onClick={()=>setTab(k)}>{t}</button>)}</div><div className="button-row"><select aria-label="素材来源" value={source} onChange={e=>setSource(e.target.value)}><option value="all">全部平台来源</option>{['抖音','小红书','视频号',...Array.from(new Set(rows.map(sourcePlatform))).filter(p=>!['抖音','小红书','视频号'].includes(p))].map(p=><option key={p} value={p}>{p}</option>)}</select><select aria-label="列表排序" value={sort} onChange={e=>setSort(e.target.value)}><option value="collected">按采集时间倒序</option><option value="likes">按点赞排序</option><option value="multiplier">按样本倍数</option><option value="reference">按综合参考分</option><option value="date">按发布时间</option><option value="comments">按评论排序</option></select><div className="search-box"><Search size={15}/><input aria-label="搜索素材" placeholder="搜标题、文案或博主" value={q} onChange={e=>setQ(e.target.value)}/></div></div></div>
+    <Card title="爆款素材" subtitle={`当前范围 ${rows.length} 条内容 · 默认全部展示 · 筛选后 ${shown.length} 条`} action={<div className="button-row"><button type="button" disabled={syncingFeishu||!feishuReady} title={feishuReady?'将当前权限范围内的博主、作品、评论及已提取逐字稿同步到飞书':'请管理员先在系统设置配置并启用飞书同步'} onClick={async()=>{setSyncingFeishu(true);try{const payload=c.me.role==='admin'?{all_scopes:true}:{writable_scopes:true};await c.run(()=>post('/integrations/feishu/sync',payload),'已提交飞书同步任务，可在下方采集与同步记录查看进度');setPulse(value=>value+1);}finally{setSyncingFeishu(false);}}}><RefreshCw size={15}/>{syncingFeishu?'正在提交…':'同步飞书'}</button><button onClick={()=>setModal(true)}><Plus size={15}/>手工新增素材</button></div>}>
+      <div className="toolbar topic-toolbar"><div className="tabs">{[['all','全部'],['recommended','推荐'],['candidate','候选池'],['rising','起量'],['low_fan','低粉高赞'],['unknown_time','时间待核实'],['available','可用素材'],['adopted','已写稿'],['excluded','已排除']].map(([k,t])=><button key={k} className={tab===k?'active':''} onClick={()=>setTab(k)}>{t}</button>)}</div><div className="button-row"><select aria-label="素材来源" value={source} onChange={e=>setSource(e.target.value)}><option value="all">全部平台来源</option>{['抖音','小红书','视频号',...Array.from(new Set(rows.map(sourcePlatform))).filter(p=>!['抖音','小红书','视频号'].includes(p))].map(p=><option key={p} value={p}>{p}</option>)}</select><select aria-label="列表排序" value={sort} onChange={e=>setSort(e.target.value)}><option value="collected">按采集时间倒序</option><option value="transcript_sync">是否同步逐字稿按时间倒序</option><option value="likes">按点赞排序</option><option value="multiplier">按样本倍数</option><option value="reference">按综合参考分</option><option value="date">按发布时间</option><option value="comments">按评论排序</option></select><div className="search-box"><Search size={15}/><input aria-label="搜索素材" placeholder="搜标题、文案或博主" value={q} onChange={e=>setQ(e.target.value)}/></div></div></div>
       {active&&<p className="muted topic-help">搜索任务正在执行，内容列表与评论入库数量会自动更新。</p>}
       {processingTranscripts&&<p className="muted topic-help">逐字稿正在后台处理，点击「调用写手」查看提取与同步进度。</p>}
       {shown.length?<div className="table-scroll"><table className="topics-table"><thead><tr><th>素材 / 来源博主</th><th>发布时间</th><th>互动数据</th><th>评论自动入库</th><th>爆款参考</th><th>操作</th></tr></thead><tbody>{materialPage.items.map(r=>{
@@ -185,6 +197,18 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
         const sourceKeyword = r.keywords?.join('、') || r.keyword;
         const transcript = transcriptLabel(r);
         const synced = r.transcript_feishu_status ? r.transcript_feishu_status === 'synced' : !!r.feishu_synced_at;
+        const syncStateLabel = synced
+          ? '已同步'
+          : r.transcript_feishu_status === 'pending'
+            ? '飞书同步中'
+            : r.transcript_feishu_status === 'failed'
+              ? '同步失败'
+              : r.transcript_feishu_status === 'conflict'
+                ? '同步冲突'
+                : '未同步';
+        const syncStateError = r.transcript_feishu_status === 'failed' || r.transcript_feishu_status === 'conflict';
+        const canRetryTranscriptFeishu = !r.read_only && feishuReady && r.transcript_status === 'completed'
+          && r.transcript_feishu_status && !['synced', 'pending'].includes(r.transcript_feishu_status);
         return <tr key={r.id}>
         <td><div className="topic-material"><div className="topic-cover">{r.cover?<img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={e=>{e.currentTarget.style.display='none'}}/>:<span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{sourcePlatform(r)}</span> <button className="text-button" onClick={()=>c.go('authors')}>{a?.title||r.author||'未记录作者'}</button> · 粉丝 {count(a?.followers)} · {r.duration!=null?`${r.duration}秒`:'时长未知'}</small><small>
           来源词：{sourceKeyword ? <mark className="topic-source-keyword">{sourceKeyword}</mark> : (r.legacy_source ? '保险行业历史存档' : '手工录入')}
@@ -193,7 +217,7 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
         <td><strong>赞 {count(r.likes)}</strong><small>藏 {count(r.collects)} · 转 {count(r.shares)}</small><small>播放 {count(r.plays)}</small></td>
         <td><strong>平台 {count(r.comments_count)}</strong><small>已入库 {r.collected_comments||0}</small><small className={r.comments_status==='failed'?'error-text':'muted'} title={r.comments_error||''}>{commentLabel(r)}</small><button className="text-button" onClick={()=>c.go('leads')}>查看客户线索</button></td>
         <td><strong>{d.multiplier!=null?`样本倍数 ${d.multiplier.toFixed(1)} 倍`:r.author_sample_median_likes===0?'基线为0，倍数未知':'倍数未知 / 样本不足'}</strong><small>已采 {r.author_sample_count||0} 条有效样本 · 中位赞 {count(r.author_sample_median_likes)} · 分母 {count(d.denominator)}</small><small>{d.like_level||'点赞等级未知'} · 评赞比 {d.comment_ratio!=null?`${(d.comment_ratio*100).toFixed(1)}%（${d.comment_ratio_level}）`:'未知'}</small>{d.low_fan_hit&&<span className="badge">低粉高赞</span>}{d.rising&&<span className="badge">起量</span>}<small>{d.likes_delta!=null?`本轮涨赞 ${d.likes_delta} · 间隔 ${Math.round(d.observation_seconds/60)} 分钟`:'无两轮有效快照，涨赞未知'}</small>{d.reasons?.map((reason:string)=><small key={reason}>{reason}</small>)}{d.excluded_reason&&<small className="muted">{d.excluded_reason}</small>}<small>综合参考分 {d.reference_score??'未知'}</small><span className={'badge '+(d.recommended?'good':'')}>{d.recommended?'推荐参考':'仅供研究'}</span></td>
-        <td><div className="topic-actions"><button className="text-button" onClick={()=>setWriting(r)}>调用写手</button>{r.read_only?<small>共享 · 只读</small>:<button className="text-button" onClick={()=>c.run(()=>patch(`/records/materials/${r.id}`,{status:r.status==='excluded'?'new':'excluded'}),'素材状态已更新')}>{r.status==='excluded'?'恢复':'不要'}</button>}{transcript&&<small className={r.transcript_status==='failed'?'error-text':'muted'}>{transcript}</small>}<small>{synced?'已同步':'未同步'}</small>{r.transcript_status==='completed'&&c.can('reports')&&<button className="text-button" onClick={()=>c.go('reports',r.id)}>数据复盘</button>}</div></td>
+        <td><div className="topic-actions"><button className="text-button" onClick={()=>setWriting(r)}>调用写手</button>{r.read_only?<small>共享 · 只读</small>:<button className="text-button" onClick={()=>c.run(()=>patch(`/records/materials/${r.id}`,{status:r.status==='excluded'?'new':'excluded'}),'素材状态已更新')}>{r.status==='excluded'?'恢复':'不要'}</button>}{transcript&&<small className={r.transcript_status==='failed'?'error-text':'muted'} title={r.transcript_status==='failed'?(r.transcript_error||'逐字稿提取失败'):(r.transcript_stage||'')}>{transcript}</small>}{r.transcript_status==='failed'&&!r.read_only&&<button type="button" className="text-button" onClick={async()=>{await c.run(()=>post(`/materials/${r.id}/transcript?background=true`,{}),'已重新加入逐字稿提取队列');setPulse(v=>v+1)}}>重试提取</button>}<small className={syncStateError?'error-text':undefined} title={r.transcript_feishu_message||''}>{syncStateLabel}</small>{canRetryTranscriptFeishu&&<button type="button" className="text-button" onClick={async()=>{await c.run(()=>post(`/materials/${r.id}/transcript/feishu`,{}),'已提交飞书逐字稿同步');setPulse(v=>v+1)}}>补同步飞书</button>}{r.transcript_status==='completed'&&c.can('reports')&&<button className="text-button" onClick={()=>c.go('reports',r.id)}>数据复盘</button>}</div></td>
       </tr>})}</tbody></table></div>:<Empty title="暂无符合条件的素材" body="在上方选择平台并搜索关键词，内容和评论会自动入库。"/>}
       <Pagination label="爆款素材" state={materialPage} />
       <details className="topic-criteria"><summary>爆款参考怎么算？</summary><DiscoveryRules version={c.version}/></details>

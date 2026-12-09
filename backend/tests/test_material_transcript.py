@@ -580,3 +580,85 @@ def test_worker_resumes_interrupted_feishu_write_from_saved_transcript(setup, mo
     assert run_once(app)
     assert client.get(f'/api/materials/{material["id"]}/transcript').json()['feishu']['status'] == 'synced'
     assert not run_once(app)
+
+
+def test_stale_running_transcript_waits_and_retries_instead_of_immediate_failure(setup, monkeypatch):
+    from backend.app.integrations import transcript
+
+    app, client, _, ip = setup
+    assert client.put('/api/settings', json={'collection': {'daily_budget': 10}}).is_success
+    material = add_material(client, ip)
+    clock = fake_retry_clock(transcript, monkeypatch)
+    with app.state.Session() as db:
+        row = db.get(Record, material['id'])
+        job = transcript.enqueue_transcript(db, row, row.owner_id)
+        job.payload = {
+            **job.payload,
+            'status': 'running',
+            'progress': 35,
+            'stage': '下载视频',
+            'token': 'interrupted-token',
+            'lease_until': clock[0] - 1,
+            'retries': 0,
+        }
+        db.commit()
+
+    # Before retry exhaustion, UI and status API must show queued waiting (not failed).
+    listed = next(m for m in client.get('/api/records/materials').json() if m['id'] == material['id'])
+    assert listed['transcript_status'] == 'queued'
+    assert '等待自动重试' in listed['transcript_stage']
+    assert 'transcript_error' not in listed
+
+    def handler(request):
+        if request.url.host == 'api.tikhub.io':
+            return detail()
+        if request.url.host.endswith('.douyinvod.com'):
+            return httpx.Response(200, headers={'Content-Type': 'audio/wav'}, content=wav_body())
+        return httpx.Response(200, json={'text': '中断恢复后转写成功。'})
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    # First tick detects stale running job and re-queues it with retry_at delay (5s).
+    assert not transcript.run_next_transcript(app)
+    clock[0] += 5
+    assert transcript.run_next_transcript(app)
+    result = client.get(f'/api/materials/{material["id"]}/transcript').json()
+    assert result['status'] == 'completed'
+    assert result['text'] == '中断恢复后转写成功。'
+
+
+def test_local_asr_busy_lock_retries_automatically_without_immediate_failure(setup, monkeypatch):
+    from backend.app.integrations import transcript
+
+    app, client, _, ip = setup
+    assert client.put('/api/settings', json={'collection': {'daily_budget': 10}}).is_success
+    material = add_material(client, ip)
+    clock = fake_retry_clock(transcript, monkeypatch)
+    monkeypatch.setattr(transcript, 'local_whisper', lambda: ('whisper', 'base.pt'))
+    calls = 0
+
+    def fake_local(spec, audio, folder, progress):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise transcript.RetryableTranscriptError('本机正在转写另一条视频，等待自动重试')
+        return '等待后本机转写成功。'
+
+    monkeypatch.setattr(transcript, 'transcribe_locally', fake_local)
+
+    def handler(request):
+        if request.url.host == 'api.tikhub.io':
+            return detail()
+        if request.url.host.endswith('.douyinvod.com'):
+            return httpx.Response(200, headers={'Content-Type': 'audio/wav'}, content=wav_body())
+        pytest.fail('忙锁重试不应直接回退云端')
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    url = f'/api/materials/{material["id"]}/transcript'
+    assert client.post(url + '?background=true', json={}).status_code == 202
+    assert transcript.run_next_transcript(app)
+    status = client.get(url).json()
+    assert status['status'] == 'queued' and status['retries'] == 1 and 'error' not in status
+    clock[0] += 5
+    assert transcript.run_next_transcript(app)
+    done = client.get(url).json()
+    assert done['status'] == 'completed' and done['text'] == '等待后本机转写成功。'

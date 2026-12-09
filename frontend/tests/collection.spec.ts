@@ -26,7 +26,7 @@ test('选题库提交有界采集、展示视频作者和研究评论、管理�
   await expect(page.getByRole('button',{name:'同步到飞书',exact:true})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'手工新增素材',exact:true})).toBeVisible();
   await expect(page.getByRole('row',{name:/先问清楚服务范围/}).locator('.topic-actions')).toHaveText('调用写手不要已同步数据复盘');
-  await expect(page.getByRole('row',{name:/逐字稿等待回写/}).getByText('未同步',{exact:true})).toBeVisible();
+  await expect(page.getByRole('row',{name:/逐字稿等待回写/}).getByText('飞书同步中',{exact:true})).toBeVisible();
   await expect(page.getByRole('row',{name:/图文作品已入表/}).getByText('已同步',{exact:true})).toBeVisible();
   const workRow = page.getByRole('row', { name: /先问清楚服务范围/ });
   await expect(page.getByRole('row').nth(1)).toContainText('逐字稿等待回写');
@@ -375,4 +375,65 @@ test('当前任务与 TikHub 调用统计在后台运行时自动刷新', async 
   await page.clock.fastForward(3000);
   await expect(page.getByText('TikHub 已调用 2 次', { exact: true })).toBeVisible();
   await expect(page.getByText('采集服务今日已用 2 / 100 次', { exact: true })).toBeVisible();
+});
+
+test('非管理员可见并点击同步飞书按钮，支持按是否同步逐字稿时间倒序排序与展示重试状态', async ({ page, request }) => {
+  await request.post('/api/auth/login', { data: { username: 'admin', password: 'admin' } });
+  const team = await (await request.post('/api/teams', { data: { name: '选题飞书组' } })).json();
+  const created = await request.post('/api/users', { data: {
+    username: 'topics-leader', name: '选题团队长', password: 'Leader-123456!', role: 'leader', team_id: team.id,
+  } });
+  expect(created.ok()).toBeTruthy();
+
+  let syncPayload: any = null;
+  await page.route('**/api/collection/status', route => route.fulfill({
+    json: { configured: true, enabled: true, daily_budget: 100, today_calls: 2, feishu_enabled: true, feishu_ready: true },
+  }));
+  await page.route('**/api/collection/runs', route => route.fulfill({ json: [] }));
+  await page.route('**/api/integrations/feishu/sync', async route => {
+    syncPayload = route.request().postDataJSON();
+    await route.fulfill({ json: { id: 'leader-sync-run', status: 'queued' } });
+  });
+  await page.route('**/api/records/materials', route => route.fulfill({ json: [
+    {
+      id: 'unsynced-latest', title: '未同步最新素材', collected_at: '2026-12-09T14:20:00Z',
+      transcript_status: 'queued', transcript_retries: 1, transcript_max_retries: 3,
+      transcript_stage: '等待自动重试提取（1/3）',
+    },
+    {
+      id: 'synced-older', title: '已同步较早逐字稿', collected_at: '2026-12-09T10:00:00Z',
+      transcript_status: 'completed', transcript_feishu_status: 'synced',
+      transcript_synced_at: '2026-12-09T11:00:00Z', feishu_synced_at: '2026-12-09T11:00:00Z',
+    },
+    {
+      id: 'synced-newer', title: '已同步最新逐字稿', collected_at: '2026-12-09T11:00:00Z',
+      transcript_status: 'completed', transcript_feishu_status: 'synced',
+      transcript_synced_at: '2026-12-09T13:00:00Z', feishu_synced_at: '2026-12-09T13:00:00Z',
+    },
+  ] }));
+
+  await page.goto('/');
+  await page.getByLabel('用户名').fill('topics-leader');
+  await page.getByLabel('密码', { exact: true }).fill('Leader-123456!');
+  await page.getByRole('button', { name: '进入工作台' }).click();
+  await page.getByRole('button', { name: '选题库', exact: true }).click();
+
+  // Non-admin sees and can click 同步飞书
+  const syncBtn = page.getByRole('button', { name: '同步飞书', exact: true });
+  await expect(syncBtn).toBeVisible();
+  await expect(syncBtn).toBeEnabled();
+  await syncBtn.click();
+  await expect.poll(() => syncPayload).toEqual({ writable_scopes: true });
+
+  // Retrying transcript shows waiting status, not failure
+  const retryRow = page.getByRole('row', { name: /未同步最新素材/ });
+  await expect(retryRow).toContainText('等待自动重试提取（1/3）');
+  await expect(retryRow).not.toContainText('逐字稿提取失败');
+
+  // Switch sort to 是否同步逐字稿按时间倒序
+  await page.getByLabel('列表排序').selectOption('transcript_sync');
+  const titles = page.locator('.topics-table tbody tr .table-title');
+  await expect(titles.nth(0)).toHaveText('已同步最新逐字稿');
+  await expect(titles.nth(1)).toHaveText('已同步较早逐字稿');
+  await expect(titles.nth(2)).toHaveText('未同步最新素材');
 });

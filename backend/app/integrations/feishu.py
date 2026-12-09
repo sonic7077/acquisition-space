@@ -2,6 +2,7 @@
 from hashlib import sha256
 import json
 import logging
+import time
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -94,27 +95,41 @@ class Feishu:
             raise
 
     def request(self, method, path, data=None, auth=True, **params):
-        if self.before:
-            self.before()
         if self.cli_mode:
+            if self.before:
+                self.before()
             from .feishu_cli import request
             return request(method, path, data, params)
-        try:
-            r = self.http.request(method, ROOT + path, json=data, params=params or None,
-                                  headers={'Authorization': 'Bearer ' + self.token} if auth else {})
-            if r.status_code != 200:
-                raise IntegrationError(f'飞书返回 HTTP {r.status_code}；请核对应用权限')
-            if len(r.content) > 12_000_000:
-                raise IntegrationError('飞书返回过大，已停止')
-            result = r.json()
-            if result.get('code') != 0:
-                raise IntegrationError(f'飞书业务错误（代码 {int(result.get("code", -1))}）；请核对Base授权、字段和应用权限')
-            return result.get('data', {}) if auth else result
-        except IntegrationError:
-            raise
-        except (httpx.HTTPError, ValueError, TypeError):
-            # Never expose upstream bodies/headers, which may echo credentials.
-            raise IntegrationError('飞书请求结果不确定，请核对远端记录后手动重试；重试将先按获客空间ID核对') from None
+        mocked = getattr(self.app.state, 'integration_transport', None) is not None
+        for attempt in range(4):
+            if self.before:
+                self.before()
+            try:
+                r = self.http.request(method, ROOT + path, json=data, params=params or None,
+                                      headers={'Authorization': 'Bearer ' + self.token} if auth else {})
+                if r.status_code in (429, 502, 503, 504) and attempt < 3:
+                    if not mocked:
+                        time.sleep(1.5 * (attempt + 1))
+                    continue
+                if r.status_code != 200:
+                    raise IntegrationError(f'飞书返回 HTTP {r.status_code}；请核对应用权限')
+                if len(r.content) > 12_000_000:
+                    raise IntegrationError('飞书返回过大，已停止')
+                result = r.json()
+                code = result.get('code')
+                if code in (99991400, 99991429) and attempt < 3:
+                    if not mocked:
+                        time.sleep(1.5 * (attempt + 1))
+                    continue
+                if code != 0:
+                    raise IntegrationError(f'飞书业务错误（代码 {int(code if code is not None else -1)}）；请核对Base授权、字段和应用权限')
+                return result.get('data', {}) if auth else result
+            except IntegrationError:
+                raise
+            except (httpx.HTTPError, ValueError, TypeError):
+                # Never expose upstream bodies/headers, which may echo credentials.
+                raise IntegrationError('飞书请求结果不确定，请核对远端记录后手动重试；重试将先按获客空间ID核对') from None
+        raise IntegrationError('飞书接口持续限流或繁忙，已自动重试 3 次，请稍后手动重试')
 
     def target(self):
         if not hasattr(self, '_target'):
@@ -408,11 +423,12 @@ def sync_work_transcript(app, material, text, *, before=None):
 def sync_rows(db,kind,run):
     actor = db.get(User, run.get('owner_id')) if run.get('owner_id') else None
     all_scopes = run.get('options', {}).get('all_scopes')
+    writable_scopes = run.get('options', {}).get('writable_scopes')
     if kind == 'knowledge':
         docs = shared_documents(db) if all_scopes else shared_documents(db, actor) if actor else []
         return sorted(docs, key=lambda row: (row.created_at, row.id))
     query=select(Record).where(Record.kind==kind)
-    if all_scopes:
+    if all_scopes or writable_scopes:
         active_ids=[r.id for r in db.scalars(select(Record).where(Record.kind=='ips')) if active_ip(r)]
         query=query.where(Record.ip_id.is_(None) | Record.ip_id.in_(active_ids))
     else:
@@ -423,7 +439,7 @@ def sync_rows(db,kind,run):
     if not all_scopes:
         if not actor:
             return []
-        if run['ip_id']:
+        if writable_scopes or run['ip_id']:
             rows = [row for row in rows if can_record(db, actor, row, write=True)]
         else:
             rows = [row for row in rows if row.owner_id == actor.id]
@@ -457,6 +473,7 @@ def run_sync_job(app, key):
         if not schema['ready']:
             raise IntegrationError('；'.join(schema['warnings']))
         refs, processed = {}, 0
+        synced_material_ids = []
         for name, kind in KINDS.items():
             with app.state.Session() as db:
                 rows = sync_rows(db,kind,run)
@@ -470,6 +487,8 @@ def run_sync_job(app, key):
                 except IntegrationError as exc:
                     raise IntegrationError(f'{TABLE_NAMES[name]}表，第 {processed + 1} 条同步记录：{exc}') from None
                 refs[row.id] = ref
+                if name == 'works':
+                    synced_material_ids.append(row.id)
                 with app.state.Session() as db:
                     db.connection().exec_driver_sql('BEGIN IMMEDIATE')
                     local = db.get(Record, row.id)
@@ -477,6 +496,14 @@ def run_sync_job(app, key):
                     db.commit()
                 processed += 1
                 update(app, key, processed=processed, progress=f'{TABLE_NAMES[name]}：已同步 {processed} 条')
+        if synced_material_ids:
+            from .transcript import requeue_unsynced_transcripts
+            with app.state.Session() as db:
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                if requeue_unsynced_transcripts(db, synced_material_ids):
+                    db.commit()
+                else:
+                    db.rollback()
         if run.get('options',{}).get('include_library'):
             from .feishu_library import sync
             processed=sync(api,app,key,run,refs,processed)

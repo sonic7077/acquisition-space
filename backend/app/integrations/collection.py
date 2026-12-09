@@ -1,5 +1,6 @@
 import hashlib
 import statistics
+import time
 import httpx
 from sqlalchemy import select
 from ..discovery import snapshot_patch, number
@@ -88,9 +89,24 @@ class Collector:
                 db.add(Record(id=key, kind='integration_budget', owner_id=owner_id, payload={'calls': 1, 'user_id': owner_id}))
             job.payload = {**job.payload, 'calls': job.payload.get('calls', 0) + 1, 'lease_until': lease()}
             db.commit()
-        response = self.http.request('POST' if body is not None else 'GET', tikhub.BASE + path,
-                                     headers={'Authorization': 'Bearer ' + self.key}, json=body, params=params or None)
-        return tikhub.unwrap(response)
+        mocked = getattr(self.app.state, 'integration_transport', None) is not None
+        response = None
+        for attempt in range(4):
+            response = self.http.request('POST' if body is not None else 'GET', tikhub.BASE + path,
+                                         headers={'Authorization': 'Bearer ' + self.key}, json=body, params=params or None)
+            if not tikhub.is_retryable_upstream_400(response):
+                return tikhub.unwrap(response)
+            if attempt < 3:
+                if not mocked:
+                    time.sleep(1.5 * (attempt + 1))
+        # TikHub explicitly confirmed this upstream 400 is not charged; refund the reserved local call.
+        with self.app.state.Session() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            ledger = db.get(Record, key)
+            if ledger and ledger.payload.get('calls', 0) > 0:
+                ledger.payload = {**ledger.payload, 'calls': ledger.payload['calls'] - 1}
+            db.commit()
+        raise IntegrationError('TikHub 返回 HTTP 400（上游平台接口临时异常，本次未扣费，已自动重试 3 次仍失败，请稍后手动重试或反馈 TikHub 支持）')
 
     def progress(self, **patch):
         update(self.app, self.run['id'], **patch)
@@ -226,10 +242,15 @@ class Collector:
                 try:
                     uid = a['platform_id']
                     data = self.request(tikhub.PROFILE, uid=uid)
-                    raw = data.get('user') or data.get('user_info') or data
-                    if not isinstance(raw, dict) or not any(k in raw for k in ('nickname', 'follower_count')):
+                    raw = data.get('user') or data.get('user_info') or (data.get('data') if isinstance(data.get('data'), dict) else None) or data
+                    follow_info = raw.get('follow_info') if isinstance(raw, dict) and isinstance(raw.get('follow_info'), dict) else {}
+                    has_profile = isinstance(raw, dict) and (
+                        'nickname' in raw or 'follower_count' in raw or 'follower_count' in follow_info
+                    )
+                    if not has_profile:
                         raise IntegrationError('TikHub 作者详情缺少昵称和粉丝数，已保留搜索时的作者资料')
-                    if raw.get('uid') and str(raw['uid']) != uid:
+                    returned_uid = raw.get('uid') or raw.get('id_str') or raw.get('id')
+                    if returned_uid and str(returned_uid) != uid:
                         raise IntegrationError('TikHub 作者详情与搜索结果的 UID 不一致，已保留搜索时的作者资料')
                     details = tikhub.author(raw)
                     fields = {'platform': a['platform'], 'collected_at': now()}

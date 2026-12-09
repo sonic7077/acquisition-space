@@ -65,7 +65,7 @@ def search(request, platform, keyword, opts, page, state):
                'backtrace': data.get('backtrace') or state.get('backtrace', '')}
         return items,bool(data.get('has_more')),nxt
     if platform=='xiaohongshu':
-        data=request(XHS_SEARCH,keyword=keyword,page=page,sort_type={'0':'general','1':'popularity_descending','2':'time_descending'}[opts['sort_type']],time_filter={'0':'不限','1':'一天内','7':'一周内','180':'半年内'}[publish_time],note_type='不限',**{k:v for k,v in state.items() if k in ('search_id','search_session_id')})
+        data=request(XHS_SEARCH,keyword=keyword,page=page,sort_type={'0':'general','1':'popularity_descending','2':'time_descending'}[opts['sort_type']],time_filter={'0':'不限','1':'一天内','7':'一周内','180':'半年内'}[publish_time],note_type='不限',**{k:v for k,v in state.items() if k in ('search_id','search_session_id') and v})
         data=envelope(data,('items','notes'))
         items=listing(data,'items' if 'items' in data else 'notes')
         return items,bool(data.get('has_more',data.get('hasMore',False))),{'search_id':data.get('search_id',state.get('search_id','')),'search_session_id':data.get('search_session_id',state.get('search_session_id','')),'cursor':page+1}

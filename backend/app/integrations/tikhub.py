@@ -7,8 +7,27 @@ COMMENTS = '/api/v1/douyin/web/fetch_video_comments'
 PROFILE = '/api/v1/douyin/web/fetch_user_profile_by_uid'
 
 
+def is_retryable_upstream_400(response):
+    if response.status_code != 400 or len(response.content) > 65_536:
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    detail = body.get('detail') if isinstance(body, dict) else None
+    if not isinstance(detail, dict):
+        detail = body if isinstance(body, dict) else {}
+    msg = f"{detail.get('message') or ''} {detail.get('message_zh') or ''}"
+    lower = msg.lower()
+    retry_hint = ('please retry' in lower) or ('请重试' in msg)
+    no_charge = ("won't be charged" in lower) or ('not be charged' in lower) or ('不会被扣费' in msg)
+    return retry_hint and no_charge
+
+
 def unwrap(response):
     if response.status_code != 200:
+        if is_retryable_upstream_400(response):
+            raise IntegrationError('TikHub 返回 HTTP 400（上游平台接口临时异常，本次未扣费）；请稍后重试')
         status = response.status_code
         if status in (400, 422):
             reason = '上游拒绝请求参数，请核对采集条件或分页参数'
@@ -52,10 +71,15 @@ def number(value):
 
 
 def author(data):
-    key = str(data.get('uid') or data.get('sec_uid') or '')
+    uid_val = data.get('uid') or data.get('id_str') or data.get('id')
+    key = str(uid_val or data.get('sec_uid') or '')
+    follow_info = data.get('follow_info') if isinstance(data.get('follow_info'), dict) else {}
+    followers = data.get('follower_count')
+    if followers is None:
+        followers = follow_info.get('follower_count')
     return {'platform': '抖音', 'platform_id': key, 'sec_uid': data.get('sec_uid', ''),
             'title': data.get('nickname') or '未命名博主', 'body': data.get('signature', ''),
-            'followers': data.get('follower_count'), 'avatar': url(data.get('avatar_thumb')),
+            'followers': followers, 'avatar': url(data.get('avatar_thumb')),
             'source': 'https://www.douyin.com/user/' + str(data.get('sec_uid')) if data.get('sec_uid') else '',
             'source_type': 'tikhub', 'collected_at': None}
 

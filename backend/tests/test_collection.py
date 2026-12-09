@@ -488,3 +488,127 @@ def test_collection_budget_is_isolated_per_user(setup):
     run_collection_job(app, a_job['id'])
     assert admin.get('/api/collection/status').json()['today_calls'] == 1
     assert member.get('/api/collection/status').json()['today_calls'] == 1
+
+
+def test_douyin_profile_enrichment_parses_nested_data_and_follow_info(setup):
+    from backend.app.integrations.collection import run_collection_job
+
+    app, client, ip, _ = setup
+
+    def handler(request):
+        if 'fetch_user_profile' in request.url.path:
+            assert request.url.params['uid'] == 'u1'
+            return httpx.Response(200, json={'code': 200, 'data': {
+                'data': {
+                    'id': 'u1',
+                    'id_str': 'u1',
+                    'sec_uid': 'sec-u1-real',
+                    'nickname': '实测抖音博主',
+                    'signature': '专业简介',
+                    'follow_info': {'follower_count': 782206, 'following_count': 13},
+                    'avatar_thumb': {'url_list': ['https://p11.douyinpic.com/avatar.jpg']},
+                },
+                'extra': {'now': 1796826585000},
+                'status_code': 0,
+            }})
+        if 'comments' in request.url.path:
+            data = {'comments': [], 'has_more': 0}
+        else:
+            data = {'data': [{'aweme_info': video()}], 'has_more': 0}
+        return httpx.Response(200, json={'code': 200, 'data': data})
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    job = client.post('/api/collection/search', json=options(ip['id'], pages=1, enrich_authors=True)).json()
+    run_collection_job(app, job['id'])
+    run = client.get('/api/collection/runs').json()[0]
+    assert run['status'] == 'completed', run
+    author, = client.get('/api/records/authors').json()
+    assert author['title'] == '实测抖音博主'
+    assert author['followers'] == 782206
+    assert author['sec_uid'] == 'sec-u1-real'
+
+
+def test_tikhub_retryable_upstream_400_retries_3_times_and_refunds_budget_when_uncharged(setup):
+    from backend.app.integrations.collection import run_collection_job
+
+    app, client, ip, _ = setup
+    xhs_attempts = 0
+
+    def handler(request):
+        nonlocal xhs_attempts
+        if request.url.path.endswith('search_notes'):
+            xhs_attempts += 1
+            return httpx.Response(400, json={'detail': {
+                'code': 400,
+                'message': "Request failed. Please retry. You won't be charged for this request.",
+                'message_zh': '请求失败，请重试。本次请求不会被扣费。',
+            }})
+        raise AssertionError(str(request.url))
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    job = client.post('/api/collection/search', json={
+        'ip_id': ip['id'], 'platforms': ['xiaohongshu'], 'keywords': '商业保险获客', 'pages': 1, 'max_videos': 5,
+    }).json()
+    run_collection_job(app, job['id'])
+    run = client.get('/api/collection/runs').json()[0]
+    assert xhs_attempts == 4
+    assert run['status'] == 'failed'
+    assert '未扣费' in run['error'] and '重试 3 次' in run['error']
+    assert client.get('/api/collection/status').json()['today_calls'] == 0
+
+
+def test_non_admin_writable_scopes_feishu_sync_respects_isolation_and_requeues_transcripts(setup):
+    from backend.app.integrations.feishu import run_sync_job
+    from backend.app.integrations.transcript import supported_identity, transcript_key
+
+    app, admin, ip, team = setup
+    admin.put('/api/settings', json={'feishu': {'app_id': 'fake-app', 'app_secret': 'fake-secret', 'enabled': True}})
+    other_team = admin.post('/api/teams', json={'name': '外部团队'}).json()
+    assert admin.post('/api/users', json={
+        'username': 'sync-leader', 'name': '同步团队长', 'password': 'Leader-123456!',
+        'role': 'leader', 'team_id': team['id'], 'ip_ids': [ip['id']],
+    }).is_success
+    assert admin.post('/api/users', json={
+        'username': 'sync-outsider', 'name': '外部成员', 'password': 'Outsider-123456!',
+        'role': 'member', 'team_id': other_team['id'], 'ip_ids': [],
+    }).is_success
+    leader = TestClient(app)
+    assert leader.post('/api/auth/login', json={'username': 'sync-leader', 'password': 'Leader-123456!'}).is_success
+    outsider = TestClient(app)
+    assert outsider.post('/api/auth/login', json={'username': 'sync-outsider', 'password': 'Outsider-123456!'}).is_success
+
+    own_mat = leader.post('/api/records/materials', json={
+        'title': '团队长自己的素材', 'platform': '抖音',
+        'platform_id': '7348888888888888881', 'source': 'https://www.douyin.com/video/7348888888888888881',
+    }).json()
+    outsider.post('/api/records/materials', json={'title': '外部团队素材'})
+
+    with app.state.Session() as db:
+        row = db.get(Record, own_mat['id'])
+        tkey = transcript_key(row.id, supported_identity(row.payload))
+        db.add(Record(id=tkey, kind='material_transcript', owner_id=row.owner_id, payload={
+            'material_id': row.id, 'status': 'completed', 'progress': 100, 'stage': '逐字稿已保存',
+            'text': '已完成待补同步的逐字稿。',
+            'feishu': {'status': 'failed', 'message': '上次同步失败'},
+        }))
+        db.commit()
+
+    # Non-admin can sync writable_scopes, still cannot use all_scopes
+    assert leader.post('/api/integrations/feishu/sync', json={'all_scopes': True}).status_code == 403
+    mock = FeishuMock()
+    rate_limited = [True]
+
+    def rate_limit_once(req):
+        if req.url.path.endswith('/records') and req.method == 'POST' and rate_limited[0]:
+            rate_limited[0] = False
+            return httpx.Response(429, json={'code': 99991429, 'msg': 'rate limit'})
+        return mock(req)
+
+    app.state.integration_transport = httpx.MockTransport(rate_limit_once)
+    res = leader.post('/api/integrations/feishu/sync', json={'writable_scopes': True})
+    assert res.status_code == 200, res.text
+    run_sync_job(app, res.json()['id'])
+    assert len(mock.rows['tbl-works']) == 1
+    assert list(mock.rows['tbl-works'].values())[0]['标题'] == '团队长自己的素材'
+    # Failed transcript writeback should be automatically re-queued to pending.
+    assert leader.get(f'/api/materials/{own_mat["id"]}/transcript').json()['feishu']['status'] == 'pending'

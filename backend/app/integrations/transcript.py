@@ -65,6 +65,10 @@ class MediaTooLarge(HTTPException):
         super().__init__(422, '视频超过转写大小上限，请手工补充逐字稿')
 
 
+class RetryableTranscriptError(IntegrationError):
+    """Transient transcription/download/lock failure that should be retried automatically."""
+
+
 def host_is(host, domains):
     return bool(host and any(host == domain or host.endswith('.' + domain) for domain in domains))
 
@@ -172,7 +176,7 @@ def download_media(http, url, path, started, progress):
                 if total > MAX_MEDIA_BYTES:
                     raise MediaTooLarge()
                 if time.monotonic() - started > MEDIA_TRANSFER_SECONDS:
-                    raise HTTPException(422, '视频下载超过时间上限，请手工补充逐字稿')
+                    raise RetryableTranscriptError('视频下载超时，将自动重试提取')
                 stream.write(chunk)
                 if expected:
                     percent = 15 + min(23, total * 23 // expected)
@@ -229,7 +233,7 @@ def audio_file(source, target):
              '-threads', '1', '-i', str(source), '-map', '0:a:0', '-ac', '1', '-ar', '16000',
              '-c:a', 'pcm_s16le', '-t', str(MAX_AUDIO_SECONDS + 1), str(target)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=35, check=True,
+            timeout=90, check=True,
         )
         with wave.open(str(target), 'rb') as wav:
             if wav.getnframes() > 16_000 * MAX_AUDIO_SECONDS:
@@ -269,8 +273,8 @@ def local_asr_timeout(audio):
 
 
 def transcribe_locally(spec, audio, folder, progress, *, language=None):
-    if not LOCAL_ASR.acquire(blocking=False):
-        raise HTTPException(409, '本机正在转写另一条视频，请稍后重试')
+    if not LOCAL_ASR.acquire(timeout=3):
+        raise RetryableTranscriptError('本机正在转写另一条视频，等待自动重试')
     binary, model = spec
     try:
         timeout = local_asr_timeout(audio)
@@ -346,6 +350,8 @@ def request_cloud_asr(http, url, key, model, audio):
                              data={'model': model, 'response_format': 'json'},
                              timeout=115)
     if response.status_code != 200:
+        if response.status_code == 404:
+            raise IntegrationError('语音转写服务返回 HTTP 404；当前接口不支持 /audio/transcriptions，请管理员核对语音转写地址与模型或安装本机 Whisper')
         raise IntegrationError(f'语音转写服务返回 HTTP {response.status_code}；请检查模型是否支持音频转写')
     try:
         text = response.json().get('text')
@@ -404,18 +410,40 @@ def supported_identity(payload):
 
 
 def transcript_states(db):
-    return {row.id: row.payload for row in db.scalars(select(Record).where(Record.kind == 'material_transcript'))}
+    return {
+        row.id: {**row.payload, '_updated_at': row.updated_at}
+        for row in db.scalars(select(Record).where(Record.kind == 'material_transcript'))
+    }
 
 
 def progress_view(payload, *, include_text=False):
     status = payload.get('status', 'completed' if payload.get('text') else 'idle')
+    retries = int(payload.get('retries') or 0)
     if status == 'running' and payload.get('lease_until', 0) <= time.time():
-        status = 'failed'
-        payload = {**payload, 'stage': '转写已中断', 'error': '转写任务已中断，可重试提取'}
-    result = {'status': status, 'progress': payload.get('progress', 100 if status == 'completed' else 0),
-              'stage': payload.get('stage', '逐字稿已保存' if status == 'completed' else '等待提取')}
-    if payload.get('error'):
+        if retries < MAX_RETRIES:
+            status = 'queued'
+            payload = {
+                **payload,
+                'progress': 0,
+                'stage': f'转写中断，等待自动重试（{retries + 1}/{MAX_RETRIES}）',
+                'error': None,
+            }
+        else:
+            status = 'failed'
+            payload = {**payload, 'stage': f'转写已中断（已重试 {retries} 次）', 'error': '转写任务已中断，请重试提取'}
+    result = {
+        'status': status,
+        'progress': payload.get('progress', 100 if status == 'completed' else 0),
+        'stage': payload.get('stage', '逐字稿已保存' if status == 'completed' else '等待提取'),
+        'retries': retries,
+        'max_retries': MAX_RETRIES,
+    }
+    if status == 'failed' and payload.get('error'):
         result['error'] = payload['error']
+    if payload.get('sync_completed_at'):
+        result['sync_completed_at'] = payload['sync_completed_at']
+    if payload.get('_updated_at'):
+        result['updated_at'] = payload['_updated_at']
     if status == 'completed':
         feishu = payload.get('feishu', {'status': 'skipped', 'message': '本地逐字稿已保存，可同步至飞书'})
         if feishu['status'] == 'pending' and payload.get('sync_token') and payload.get('sync_until', 0) <= time.time():
@@ -468,14 +496,41 @@ def prepare_transcript(db, row):
 
 
 def record_failure(row, message, *, retryable=False):
-    payload = {**row.payload, 'status': 'failed', 'stage': '提取失败',
+    retries = int(row.payload.get('retries') or 0)
+    payload = {**row.payload, 'status': 'failed',
+               'stage': f'提取失败（已重试 {retries} 次）' if retries else '提取失败',
                'error': message, 'token': None, 'lease_until': 0, 'retry_at': 0}
-    retries = payload.get('retries', 0)
     if retryable and retries < MAX_RETRIES:
         payload.update(status='queued', stage=f'等待自动重试提取（{retries + 1}/{MAX_RETRIES}）',
-                       progress=0, retries=retries + 1, retry_at=time.time() + uniform(5, 10))
+                       progress=0, retries=retries + 1, retry_at=time.time() + uniform(5, 10),
+                       error=None, last_error=message)
     row.payload = payload
     row.updated_at = now()
+
+
+def requeue_unsynced_transcripts(db, material_ids):
+    if not material_ids:
+        return 0
+    wanted = set(material_ids)
+    updated = 0
+    current_ts = now()
+    for row in db.scalars(select(Record).where(Record.kind == 'material_transcript')):
+        payload = row.payload or {}
+        if payload.get('material_id') not in wanted or payload.get('status') != 'completed' or not payload.get('text'):
+            continue
+        feishu_state = payload.get('feishu') or {}
+        if feishu_state.get('status') in ('failed', 'skipped', None, ''):
+            row.payload = {
+                **payload,
+                'feishu': {'status': 'pending', 'message': '等待写入飞书作品表'},
+                'sync_token': None,
+                'sync_until': 0,
+                'sync_retry_at': 0,
+                'sync_retries': 0,
+            }
+            row.updated_at = current_ts
+            updated += 1
+    return updated
 
 
 def sync_transcript(app, key, user_id, material_id, *, automatic=False):
@@ -533,8 +588,12 @@ def sync_transcript(app, key, user_id, material_id, *, automatic=False):
                 retries += 1
                 retry_at = time.time() + uniform(5, 10)
                 result = {'status': 'pending', 'message': f'飞书回写失败，等待自动重试（{retries}/{MAX_RETRIES}）'}
-            row.payload = {**row.payload, 'feishu': result, 'sync_token': None, 'sync_until': 0,
-                           'sync_retry_at': retry_at, 'sync_retries': retries}
+            patch = {**row.payload, 'feishu': result, 'sync_token': None, 'sync_until': 0,
+                     'sync_retry_at': retry_at, 'sync_retries': retries}
+            if result.get('status') == 'synced':
+                patch['sync_completed_at'] = now()
+            row.payload = patch
+            row.updated_at = now()
             db.commit()
     return result
 
@@ -570,6 +629,8 @@ def execute_transcript(app, key, prepared, audit):
                     text = transcribe_locally(
                         whisper, audio, folder, lambda percent: progress(60 + percent * 35 // 100, '识别语音'),
                     )
+                except RetryableTranscriptError:
+                    raise
                 except IntegrationError:
                     if not settings:
                         raise
@@ -624,16 +685,27 @@ def run_next_transcript(app):
         return True
     with app.state.Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        current_ts = time.time()
+        stale_running = list(db.scalars(jobs.where(
+            Record.payload['status'].as_string() == 'running',
+            func.coalesce(Record.payload['lease_until'].as_float(), 0) <= current_ts,
+        )))
+        for stale in stale_running:
+            record_failure(stale, '转写任务已中断，请重试提取', retryable=True)
+        if stale_running:
+            db.flush()
         active_search_owners = set(db.scalars(select(Record.owner_id).where(
             Record.kind == 'collection_runs', Record.payload['task'].as_string() == 'collection',
             Record.payload['status'].as_string().in_(('queued', 'running')),
             Record.payload['options']['keywords_list'].as_string().is_not(None),
         )))
         candidates = db.scalars(jobs.where(Record.payload['status'].as_string() == 'queued',
-                                           func.coalesce(Record.payload['retry_at'].as_float(), 0) <= time.time()))
+                                           func.coalesce(Record.payload['retry_at'].as_float(), 0) <= current_ts))
         # Only defer transcripts owned by a user with an active search so their own budget serves search first.
         row = next((item for item in candidates if item.owner_id not in active_search_owners), None)
         if not row:
+            if stale_running:
+                db.commit()
             return False
         key, material_id = row.id, row.payload['material_id']
         try:

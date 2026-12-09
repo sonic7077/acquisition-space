@@ -1034,9 +1034,23 @@ def create_app(data_dir=None):
                 material['transcript_supported'] = bool(identity)
                 if identity:
                     state = progress_view(states.get(transcript_key(material['id'], identity), {}))
-                    material.update(transcript_status=state['status'], transcript_progress=state['progress'])
+                    material.update(
+                        transcript_status=state['status'],
+                        transcript_progress=state['progress'],
+                        transcript_stage=state['stage'],
+                        transcript_retries=state.get('retries', 0),
+                        transcript_max_retries=state.get('max_retries', 3),
+                    )
+                    if state.get('error'):
+                        material['transcript_error'] = state['error']
+                    if state.get('sync_completed_at'):
+                        material['transcript_synced_at'] = state['sync_completed_at']
+                    if state.get('updated_at'):
+                        material['transcript_updated_at'] = state['updated_at']
                     if 'feishu' in state:
                         material['transcript_feishu_status'] = state['feishu']['status']
+                        if state['feishu'].get('message'):
+                            material['transcript_feishu_message'] = state['feishu']['message']
             return materials
         return [demand_view(db, user, r) if kind == 'needs' else ({**public_record(db, user, r), **labels(r.payload)} if kind == 'leads' else public_record(db, user, r)) for r in visible(db, user, kind)]
 

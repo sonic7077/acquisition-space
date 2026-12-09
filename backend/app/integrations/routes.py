@@ -53,6 +53,7 @@ class CommentInput(BaseModel):
 class SyncInput(BaseModel):
     ip_id: str | None = None
     all_scopes: bool = False
+    writable_scopes: bool = False
     include_library: bool = False
 
 
@@ -81,10 +82,15 @@ def register(app, get_db, current, audit):
         cfg = settings(db, 'collection')
         fs = settings(db, 'feishu')
         budget_date = business_today()
+        feishu_ready = bool(
+            fs.get('enabled')
+            and (fs.get('auth_mode') == 'cli' or (fs.get('app_id') and fs.get('app_secret_encrypted')))
+        )
         return {'configured': bool(cfg.get('api_key_encrypted')), 'enabled': bool(cfg.get('enabled')),
                 'daily_budget': int(cfg.get('daily_budget') or 100), 'today_calls': tikhub_budget_calls(db, user.id, budget_date),
                 'budget_date': budget_date, 'budget_scope': 'user',
-                'feishu_enabled': bool(fs.get('enabled')), 'platforms': list(PLATFORMS.values()), 'platform_ids': list(PLATFORMS)}
+                'feishu_enabled': bool(fs.get('enabled')), 'feishu_ready': feishu_ready,
+                'platforms': list(PLATFORMS.values()), 'platform_ids': list(PLATFORMS)}
 
     @app.post('/api/collection/search')
     def search(data: SearchInput, user=Depends(current), db=Depends(get_db)):
@@ -206,7 +212,7 @@ def register(app, get_db, current, audit):
             admin_only(user)
         if data.ip_id:
             require_ip(db, user, data.ip_id)
-        run={'ip_id':data.ip_id,'owner_id':user.id,'options':{'all_scopes':data.all_scopes}}
+        run={'ip_id':data.ip_id,'owner_id':user.id,'options':{'all_scopes':data.all_scopes,'writable_scopes':data.writable_scopes}}
         counts={name:len(sync_rows(db,kind,run)) for name,kind in KINDS.items()}
         unmapped={kind:len(sync_rows(db,kind,run)) for kind in ('knowledge','writers','drafts')}
         from .feishu_library import counts as library_counts
@@ -223,4 +229,4 @@ def register(app, get_db, current, audit):
         cfg = settings(db, 'feishu')
         if not cfg.get('enabled') or (cfg.get('auth_mode') != 'cli' and (not cfg.get('app_id') or not cfg.get('app_secret_encrypted'))):
             raise HTTPException(409, '请管理员配置并启用飞书同步')
-        return enqueue(db, user, data.ip_id, 'feishu_sync', {'all_scopes':data.all_scopes,'include_library':data.include_library})
+        return enqueue(db, user, data.ip_id, 'feishu_sync', {'all_scopes':data.all_scopes,'writable_scopes':data.writable_scopes,'include_library':data.include_library})
