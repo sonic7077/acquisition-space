@@ -17,8 +17,8 @@ export default function Login({onLogin}: {onLogin: (u: Row) => void}) {
       <div className="login-brand"><span className="brand-icon">获</span><h1>获客空间</h1></div>
       <h2>管理员登录</h2>
       <form onSubmit={submit}>
-        <Field label="用户名"><input name="username" autoComplete="username" required defaultValue="admin"/></Field>
-        <Field label="密码"><input name="password" type="password" autoComplete="current-password" required defaultValue="admin"/></Field>
+        <Field label="用户名"><input name="username" autoComplete="username" placeholder="请输入用户名" required/></Field>
+        <Field label="密码"><input name="password" type="password" autoComplete="current-password" placeholder="请输入密码" required/></Field>
         {error&&<p className="error-text" role="alert">{error}</p>}
         <button className="primary full" disabled={busy}>{busy?"正在登录…":"进入工作台"}<ArrowRight size={17}/></button>
       </form>

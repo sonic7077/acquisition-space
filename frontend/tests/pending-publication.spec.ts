@@ -39,6 +39,8 @@ test("通过已审批稿件生成子项，并分别上传短视频和多张图�
       base_url: `http://127.0.0.1:${port}/v1`, model: "browser-test", api_key: "test", enabled: true,
     } } })).ok()).toBe(true);
     await page.goto("/#assets");
+    await page.getByLabel("用户名").fill("admin");
+    await page.getByLabel("密码", { exact: true }).fill("admin");
     await page.getByRole("button", { name: "进入工作台" }).click();
     await expect(page.getByRole("heading", { name: "待发布内容", exact: true })).toBeVisible();
     const group = page.getByRole("row").filter({ has: page.getByRole("button", { name: parent.title, exact: true }) });

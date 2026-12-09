@@ -12,7 +12,7 @@ test('按博主作品分组，搜索保留层级，同名博主隔离，未归�
   await page.route('**/api/records/leads',r=>r.fulfill({json:leads}));
   let edit:any;
   await page.route('**/api/records/leads/lead-1',async r=>{edit=r.request().postDataJSON();await r.fulfill({json:{...leads[0],...edit}})});
-  await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'客户线索',exact:true}).click();
+  await page.goto('/');await page.getByLabel("用户名").fill("admin");await page.getByLabel("密码",{exact:true}).fill("admin");await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'客户线索',exact:true}).click();
   await expect(page.getByRole('heading',{name:'来源博主与客户线索',exact:true})).toBeVisible();
   await expect(page.locator('.lead-author')).toHaveCount(4);
   const dy=page.locator('.lead-author[data-author-id="author-dy"]');

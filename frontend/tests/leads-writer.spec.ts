@@ -23,6 +23,8 @@ test('素材写手只按作品选择有权限的有效需求', async ({ page, re
     answers: ['顾问','家庭','咨询','待核实','预算','不承诺','无','直说','无','你','1000','抖音'],
   } })).json();
   await page.goto('/#materials');
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole('button', { name: '进入工作台' }).click();
   await page.getByRole('row').filter({ hasText: material.title }).getByRole('button', { name: '调用写手' }).click();
   const modal = page.getByRole('dialog', { name: '素材调用写手' });
@@ -66,6 +68,8 @@ test('素材写手只列当前作品的有效需求，审稿改编仍可查看�
   const draft = await create(`/materials/${first.id}/adopt`, {});
 
   await page.goto('/');
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole('button', { name: '进入工作台' }).click();
   await page.getByRole('button', { name: '选题库', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: '素材调用写手' });

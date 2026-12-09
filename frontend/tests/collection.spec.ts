@@ -16,7 +16,7 @@ test('选题库提交有界采集、展示视频作者和研究评论、管理�
   ]}));
   await page.route('**/api/records/authors',r=>r.fulfill({json:[{id:'test-author',ip_id:ip.id,title:'样例博主',followers:6000,sample_count:1,platform_id:'u1',source_type:'tikhub'}]}));
   await page.route('**/api/records/leads',r=>r.fulfill({json:[{id:'test-comment',ip_id:ip.id,title:'评论用户',body:'请问多少钱？',work_title:'先问清楚服务范围',source_type:'platform_comment',contactable:false,intent:'问价格',material_id:'test-work'}]}));
-  await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();
+  await page.goto('/');await page.getByLabel("用户名").fill("admin");await page.getByLabel("密码",{exact:true}).fill("admin");await page.getByRole('button',{name:'进入工作台'}).click();
   await page.getByRole('button',{name:'选题库',exact:true}).click();
   await expect(page.getByRole('heading',{name:'按关键词找对标内容'})).toBeVisible();
   const cards = page.locator('.card-head h2');
@@ -80,7 +80,7 @@ test('选题库提交有界采集、展示视频作者和研究评论、管理�
 test('飞书三表字段预览与准备入口只展示映射结果',async({page})=>{
   await page.route('**/api/integrations/feishu/schema',r=>r.fulfill({json:{ready:false,tables:{authors:{name:'博主',table_id:'tbl-a',fields:[{field_name:'标题'}],mapping:{title:{field_name:'标题',type:1}}}},warnings:['作品缺少文本字段：获客空间ID、内容结构；请检查并准备同步字段']}}));
   await page.route('**/api/integrations/feishu/prepare',r=>r.fulfill({json:{ready:true,tables:Object.fromEntries([['authors','博主'],['works','作品'],['comments','评论']].map(([k,name])=>[k,{name,table_id:'tbl-'+k,fields:[{field_name:'获客空间ID'},{field_name:'内容结构'}],mapping:{local_id:{field_name:'获客空间ID',type:1},structure:{field_name:'内容结构',type:1}}}])),warnings:[]}}));
-  await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();
+  await page.goto('/');await page.getByLabel("用户名").fill("admin");await page.getByLabel("密码",{exact:true}).fill("admin");await page.getByRole('button',{name:'进入工作台'}).click();
   await page.getByRole('button',{name:'系统设置',exact:true}).click();
   await page.getByRole('button',{name:'飞书',exact:true}).click();
   await expect(page.getByLabel('多维表格 / 知识空间链接')).toHaveValue('');
@@ -104,7 +104,7 @@ test('默认全部和平台过滤，搜索无需IP，未归属素材直接调用
     transcriptRequests++;
     return r.fulfill({json:{text:'这段话来自原视频的转写。',source:'speech_recognition',cached:false}});
   });
-  await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'选题库',exact:true}).click();
+  await page.goto('/');await page.getByLabel("用户名").fill("admin");await page.getByLabel("密码",{exact:true}).fill("admin");await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'选题库',exact:true}).click();
   await expect(page.getByText('低赞笔记也展示',{exact:true})).toBeVisible();
   await expect(page.getByText('视频号内容',{exact:true})).toBeVisible();
   await page.getByLabel('素材来源').selectOption('小红书');
@@ -212,6 +212,8 @@ async function openTopicCollection(page: Page) {
     json: { enabled: true, configured: true, today_calls: 0, daily_budget: 100 },
   }));
   await page.goto('/');
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole('button', { name: '进入工作台' }).click();
   await page.getByRole('button', { name: '选题库', exact: true }).click();
 }
@@ -336,6 +338,8 @@ test('区分 TikHub 每日预算、任务实际调用和飞书调用，刷新失
   ] }));
 
   await page.goto('/');
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole('button', { name: '进入工作台' }).click();
   await page.getByRole('button', { name: '选题库', exact: true }).click();
   await expect(page.getByText('采集服务今日已用 0 / 100 次', { exact: true })).toBeVisible();
@@ -362,6 +366,8 @@ test('当前任务与 TikHub 调用统计在后台运行时自动刷新', async 
       options: { keywords: '保障范围', platforms: ['douyin'] } },
   ] }));
   await page.goto('/');
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole('button', { name: '进入工作台' }).click();
   await page.getByRole('button', { name: '选题库', exact: true }).click();
   await expect(page.getByText('TikHub 已调用 0 次', { exact: true })).toBeVisible();

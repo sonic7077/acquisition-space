@@ -3,7 +3,7 @@ import {test,expect} from '@playwright/test';
 test('知识目录树、强制末级导入、预览目的地、目录移动与检索',async({page,request})=>{
   await request.post('/api/auth/login',{data:{username:'admin',password:'admin'}});
   await page.route('**/api/ips', route => route.fulfill({json:[]}));
-  await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'知识库',exact:true}).click();
+  await page.goto('/');await page.getByLabel("用户名").fill("admin");await page.getByLabel("密码",{exact:true}).fill("admin");await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'知识库',exact:true}).click();
   await expect(page.getByLabel('目标IP',{exact:true})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'上传文件 / ZIP',exact:true})).toBeDisabled();
   const tree=page.getByRole('navigation',{name:'知识库目录'});

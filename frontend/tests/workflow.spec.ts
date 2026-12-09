@@ -3,6 +3,8 @@ import { startE2ELocalAgent } from "./helpers/localAgent";
 
 test("系统设置保留语音转写并移除微信生态入口", async ({ page }) => {
   await page.goto("/");
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole("button", { name: "进入工作台" }).click();
   await page.getByRole("button", { name: "系统设置", exact: true }).click();
   await expect(page.getByRole("button", { name: "微信生态", exact: true })).toHaveCount(0);
@@ -19,6 +21,8 @@ test("待发布任务只在从已审批稿件详情选择上传后打开侧栏",
   } })).json();
 
   await page.goto("/");
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole("button", { name: "进入工作台" }).click();
   await page.getByRole("button", { name: "待发布任务", exact: true }).click();
   const upload = page.getByRole("button", { name: /选择视频与封面/ });
@@ -47,8 +51,8 @@ test("管理员完成知识上传、写手、审稿、排期和模型设置", as
   await page.goto("/");
   await expect(page).toHaveTitle("获客空间");
   await expect(page.locator("form input")).toHaveCount(2);
-  await expect(page.getByLabel("用户名")).toHaveValue("admin");
-  await expect(page.getByLabel("密码",{exact:true})).toHaveValue("admin");
+  await expect(page.getByLabel("用户名")).toHaveValue("");
+  await expect(page.getByLabel("密码",{exact:true})).toHaveValue("");
   await expect(page.getByText("初始化令牌",{exact:true})).toHaveCount(0);
   await page.getByLabel("用户名").fill("admin");
   await page.getByLabel("密码", { exact: true }).fill("admin");
@@ -230,7 +234,7 @@ test("团队长和队员无法访问系统设置及用户管理", async ({ page,
     await page.getByLabel("密码", { exact: true }).fill("Role-123456!");
     await page.getByRole("button", { name: "进入工作台" }).click();
     await expect(
-      page.getByRole("heading", { name: "工作台", exact: true }),
+      page.getByRole("heading", { name: "使用说明", exact: true }),
     ).toBeVisible();
     await expect(
       page.getByRole("button", { name: "系统设置", exact: true }),

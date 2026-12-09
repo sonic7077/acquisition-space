@@ -4,7 +4,7 @@ test('行业样例预览只补空白项并随写手保存',async({page,request})
   await request.post('/api/auth/login',{data:{username:'admin',password:'admin'}});
   const team=await(await request.post('/api/teams',{data:{name:'行业样例验收'}})).json();
   const ip=await(await request.post('/api/ips',{data:{name:'行业样例IP',team_id:team.id}})).json();
-  await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();
+  await page.goto('/');await page.getByLabel("用户名").fill("admin");await page.getByLabel("密码",{exact:true}).fill("admin");await page.getByRole('button',{name:'进入工作台'}).click();
   await page.getByRole('button',{name:'写手管理',exact:true}).click();
   const modal=page.getByRole('form',{name:'写手 Skill 配置'});
   await modal.getByLabel('写手名称',{exact:true}).fill('装修参考写手');
@@ -30,7 +30,7 @@ test('行业样例预览只补空白项并随写手保存',async({page,request})
 });
 
 test('管理员选择CLI认证并显示明确的权限不足提示',async({page})=>{
-  await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();
+  await page.goto('/');await page.getByLabel("用户名").fill("admin");await page.getByLabel("密码",{exact:true}).fill("admin");await page.getByRole('button',{name:'进入工作台'}).click();
   await page.getByRole('button',{name:'系统设置',exact:true}).click();
   await page.locator('.settings-nav').getByRole('button',{name:'飞书',exact:true}).click();
   await page.locator('select[name="auth_mode"]').selectOption('cli');
@@ -44,7 +44,7 @@ test('管理员选择CLI认证并显示明确的权限不足提示',async({page}
 });
 
 test('全量材料同步必须完成结构准备与预览并携带管理员导出选项',async({page})=>{
-  await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();
+  await page.goto('/');await page.getByLabel("用户名").fill("admin");await page.getByLabel("密码",{exact:true}).fill("admin");await page.getByRole('button',{name:'进入工作台'}).click();
   await page.getByRole('button',{name:'系统设置',exact:true}).click();
   await page.locator('.settings-nav').getByRole('button',{name:'飞书',exact:true}).click();
   await page.locator('input[name="enabled"]').check();

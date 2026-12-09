@@ -19,6 +19,8 @@ test('客户线索是需求的唯一入口，转选题和写手直接引用线�
   await request.post(`/api/writers/${writer.id}/activate`, {data: {version: writer.version}});
 
   await page.goto('/#needs');
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole('button', {name: '进入工作台'}).click();
   await expect(page.getByRole('heading', {name: '客户线索', exact: true})).toBeVisible();
   await expect(page).toHaveURL(/#leads$/);

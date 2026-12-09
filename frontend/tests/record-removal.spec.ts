@@ -11,6 +11,8 @@ async function removeRecord(page: Page, label: string) {
 test("管理员能独立新增写手并逐项删除业务记录", async ({ page, request }) => {
   expect((await request.post("/api/auth/login", { data: { username: "admin", password: "admin" } })).ok()).toBe(true);
   await page.goto("/");
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole("button", { name: "进入工作台" }).click();
   await page.getByRole("button", { name: "写手管理", exact: true }).click();
   await expect(page.getByRole("button", { name: "新增IP", exact: true })).toHaveCount(0);

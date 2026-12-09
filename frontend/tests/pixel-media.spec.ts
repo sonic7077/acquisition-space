@@ -38,6 +38,8 @@ async function openMedia(page: Page, request: APIRequestContext, cloneAvailable:
       minimax_voice_name: minimaxVoiceName, minimax_model: minimaxAvailable ? "speech-2.8-hd" : "" },
   }));
   await page.goto("/#assets");
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole("button", { name: "进入工作台" }).click();
   await page.getByRole("button", { name: "展开已审批原稿的子项" }).click();
   const row = page.getByRole("row").filter({ hasText: draft.title });
@@ -150,6 +152,8 @@ test("系统设置中不再显示数字人口播页签", async ({ page }) => {
     json: { framevideo: { enabled: false, app_id: "", secret_key_configured: false } },
   }));
   await page.goto("/");
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole("button", { name: "进入工作台" }).click();
   await page.getByRole("button", { name: "系统设置", exact: true }).click();
   await expect(page.getByRole("button", { name: "蝉镜数字人", exact: true })).toBeVisible();

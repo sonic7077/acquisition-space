@@ -5,7 +5,7 @@ test('默认8个写手可完善规则，素材只列自建写手',async({page,re
   const team=await(await request.post('/api/teams',{data:{name:'默认写手验收组'}})).json();
   const ip=await(await request.post('/api/ips',{data:{name:'默认写手IP',team_id:team.id}})).json();
   const mat=await(await request.post('/api/records/materials',{data:{ip_id:ip.id,title:'默认写手素材'+Date.now(),body:'预算咨询的作品描述'}})).json();
-  await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();
+  await page.goto('/');await page.getByLabel("用户名").fill("admin");await page.getByLabel("密码",{exact:true}).fill("admin");await page.getByRole('button',{name:'进入工作台'}).click();
   await page.getByRole('button',{name:'写手管理',exact:true}).click();
   await expect(page.getByRole('heading',{name:'默认8个写手SKILL',exact:true})).toBeHidden();
   await page.getByText('默认写手与表达规则',{exact:true}).click();
@@ -62,7 +62,7 @@ test('共享知识用于素材改写，通用稿可以适配为独立候选',asy
     await request.put('/api/settings',{data:{model:{base_url:`http://127.0.0.1:${port}/v1`,model:'browser-controlled',api_key:'local-test',enabled:true}}});
     const {spawn}=await import('node:child_process');
     async function runWorker(){await new Promise<void>((resolve,reject)=>{const p=spawn('uv',['run','--project','backend','--python','3.12','python','-c','from backend.app.main import create_app; from backend.app.worker import run_once; run_once(create_app())'],{cwd:process.cwd()+'/..',env:{...process.env,ACQUISITION_DATA_DIR:dataDir},stdio:'pipe'});let err='';p.stderr.on('data',b=>err+=b);p.on('error',reject);p.on('close',code=>code===0?resolve():reject(new Error(err)))})}
-    await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'选题库',exact:true}).click();
+    await page.goto('/');await page.getByLabel("用户名").fill("admin");await page.getByLabel("密码",{exact:true}).fill("admin");await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'选题库',exact:true}).click();
     await page.locator('tr').filter({hasText:mat.title}).getByRole('button',{name:'调用写手',exact:true}).click();
     const modal=page.getByRole('dialog',{name:'素材调用写手'});
     await modal.getByLabel('选择写手',{exact:true}).selectOption(writer.id);

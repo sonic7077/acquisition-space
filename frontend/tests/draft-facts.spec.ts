@@ -24,6 +24,8 @@ test("从审稿规则定位事实状态，人工保存后才能批准", async ({
   })).json();
 
   await page.goto("/#drafts");
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole("button", { name: "进入工作台" }).click();
   await page.locator(".draft-item").filter({ hasText: draft.title }).click();
   await expect(page.locator(".draft-heading")).toContainText("写手类型：公众号");

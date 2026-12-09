@@ -2,6 +2,8 @@ import { expect, test, type Page } from "@playwright/test";
 
 async function openPage(page: Page, name: string) {
   await page.goto("/");
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole("button", { name: "进入工作台" }).click();
   await page.getByRole("button", { name, exact: true }).click();
 }

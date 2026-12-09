@@ -33,6 +33,8 @@ test('从飞书学习口吻后在当前写手中展示待采纳语感', async ({
   await page.route(learningPath, route => route.fulfill({status: 502, json: {detail: '无法读取飞书文档，请检查应用权限'}}), {times: 1});
 
   await page.goto('/');
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole('button', {name: '进入工作台'}).click();
   await page.getByRole('button', {name: '写手管理', exact: true}).click();
   await page.getByLabel('专属写手', {exact: true}).selectOption(writer.id);
@@ -81,6 +83,8 @@ test('编辑专属写手 Skill 正文，保存后可重载并查看旧正文',as
   const revised=writer.skill_text+'\n\n## 通用稿表达规则\n先列出读者可以当场完成的一步。';
 
   await page.goto('/');
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole('button',{name:'进入工作台'}).click();
   await page.getByRole('button',{name:'写手管理',exact:true}).click();
   await page.getByLabel('专属写手',{exact:true}).selectOption(writer.id);
@@ -135,7 +139,7 @@ test('一键生成关联知识的写手 Skill，再适配改写',async({page,req
   const doc=await importKnowledge('实用业务证据.md','保障项与免责条款均以具体合同记载为准。');
   await importKnowledge('未核验业务材料.md','此文件保留待核验。');
   expect((await request.patch('/api/knowledge/'+doc.id,{data:{status:'verified'}})).ok()).toBe(true);
-  await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'写手管理',exact:true}).click();
+  await page.goto('/');await page.getByLabel("用户名").fill("admin");await page.getByLabel("密码",{exact:true}).fill("admin");await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'写手管理',exact:true}).click();
   const form=page.getByRole('form',{name:'写手 Skill 配置'});
   await expect(form.getByRole('button',{name:'生成写手 Skill',exact:true})).toBeVisible();
   await page.getByRole('button',{name:'新建写手',exact:true}).click();
@@ -244,7 +248,7 @@ test('真实队列的受控改编候选保留原稿，发布信息与正文分�
     w=await(await request.post(`/api/writers/${w.id}/compile`,{data:{version:w.version}})).json();w=await(await request.post(`/api/writers/${w.id}/activate`,{data:{version:w.version}})).json();
     const original=await(await request.post('/api/drafts',{data:{ip_id:ip.id,title:'家庭保障先后',body:'先保障，再考虑其他规划。',skill:'original-video-writer',fact_status:'none'}})).json();
     await request.put('/api/settings',{data:{model:{base_url:`http://127.0.0.1:${address.port}/v1`,model:'controlled-browser-model',api_key:'controlled-local-key',enabled:true}}});
-    await page.goto('/');await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'审稿',exact:true}).click();await page.locator('.draft-item').filter({hasText:original.title}).click();
+    await page.goto('/');await page.getByLabel("用户名").fill("admin");await page.getByLabel("密码",{exact:true}).fill("admin");await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'审稿',exact:true}).click();await page.locator('.draft-item').filter({hasText:original.title}).click();
     await page.getByRole('button',{name:'适配改写',exact:true}).click();const modal=page.getByRole('dialog',{name:'适配改写'});
     await modal.getByLabel('专属写手',{exact:true}).selectOption(w.id);await modal.getByLabel('对标逐字稿',{exact:true}).fill('保障到底先买什么？先把家庭预算算清楚，然后看看已有保障，找出最担心的风险，最后再做决定。');await modal.getByLabel('我确认这是已核对的逐字稿',{exact:true}).check();
     const submitted=page.waitForResponse(r=>r.url().endsWith(`/drafts/${original.id}/rewrite`)&&r.request().method()==='POST');await modal.getByRole('button',{name:'提交AI改编',exact:true}).click();const job=await(await submitted).json();expect(job.id).toBeTruthy();
@@ -308,6 +312,8 @@ test('只有选择具体写手后才显示该写手的学习文件', async ({ pa
   const first = await createWriter('学习文件写手甲');
   const second = await createWriter('学习文件写手乙');
   await page.goto('/#writers');
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole('button', {name: '进入工作台'}).click();
   const select = page.getByLabel('专属写手', {exact: true});
   const learning = page.getByRole('heading', {name: '写手学习与规则', exact: true});

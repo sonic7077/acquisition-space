@@ -12,6 +12,8 @@ test("编辑口播时实时检查格式和对标重合度，保存前原稿不�
   })).json();
 
   await page.goto("/#drafts");
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole("button", { name: "进入工作台" }).click();
   await page.locator(".draft-item").filter({ hasText: saved.title }).click();
   const report = page.getByRole("region", { name: "和对标逐字稿的重合度" });
@@ -61,6 +63,8 @@ test("审稿操作横排，直接编辑并保存口播正文", async ({ page, re
   const approval = await request.post(`/api/drafts/${saved.id}/approve`, { data: { version: 1 } });
   expect(approval.ok()).toBe(true);
   await page.goto("/#drafts");
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole("button", { name: "进入工作台" }).click();
   await page.locator(".draft-item").filter({ hasText: saved.title }).click();
   await page.setViewportSize({ width: 390, height: 800 });
@@ -96,6 +100,8 @@ test("稿件体检定位排版标记，预填清理结果并由审核人保存",
   const path = "/api/drafts/" + saved.id;
 
   await page.goto("/#drafts");
+  await page.getByLabel("用户名").fill("admin");
+  await page.getByLabel("密码", { exact: true }).fill("admin");
   await page.getByRole("button", { name: "进入工作台" }).click();
   await page.locator(".draft-item").filter({ hasText: saved.title }).click();
   const report = page.getByRole("region", { name: "规则体检" });
