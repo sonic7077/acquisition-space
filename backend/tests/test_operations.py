@@ -2022,7 +2022,7 @@ def test_agent_version_reporting_remote_self_upgrade_and_offline_script(tmp_path
     from backend.app.operations.agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
     from executor.vcat_agent import AGENT_VERSION
 
-    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.2.1"
+    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.2.2"
     expected_bytes, expected_sha = read_current_agent_script()
 
     mcp_srv, mcp_url, _ = start_mock_mcp_server()
@@ -2844,7 +2844,7 @@ def test_vcat_launch_repair_action_and_deploy_config_download_url(tmp_path, monk
     app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
     cfg = admin.get("/api/ops/agent/deploy-config").json()
     assert cfg["vcat_download_url"] == "https://baoteyun.com/vcat"
-    assert cfg["latest_agent_version"] == "3.2.1"
+    assert cfg["latest_agent_version"] == "3.2.2"
 
     monkeypatch.setenv("VCAT_DOWNLOAD_URL", "https://custom.example.com/vcat-download")
     cfg_custom = admin.get("/api/ops/agent/deploy-config").json()
@@ -2991,3 +2991,70 @@ def test_gui_app_upgrade_routes_to_installer_or_user_runtime_overlay(tmp_path, m
     finally:
         if orig_mod is not None:
             sys.modules["vcat_agent"] = orig_mod
+
+
+def test_persist_agent_env_skips_host_pollution_and_env_file_overrides_stale_vars(tmp_path, monkeypatch):
+    """Verify pytest runs never touch host launchctl/zshrc and vcat_agent.env overrides stale session env vars."""
+    import os
+    from executor import vcat_agent as agent_mod
+
+    subproc_calls: list[list[str]] = []
+    monkeypatch.setattr(agent_mod.subprocess, "run", lambda cmd, **kw: subproc_calls.append(list(cmd)))
+
+    state_dir = tmp_path / "env_guard_state"
+    # Even with sync_user_env=True, PYTEST_CURRENT_TEST prevents host launchctl/zshrc/setx writes
+    agent_mod.persist_agent_env(state_dir, "https://real.example.com:18444", local_port=18899, sync_user_env=True)
+    assert subproc_calls == []
+    assert (state_dir / "vcat_agent.env").is_file()
+
+    # Simulate stale launchd session var overriding server_url while state_dir stays pinned by plist
+    monkeypatch.setenv("VCAT_SERVER_URL", "https://stale-polluted.example.com")
+    monkeypatch.setenv("VCAT_STATE_DIR", str(tmp_path / "pinned_plist_state"))
+    agent_mod._load_env_file(
+        state_dir / "vcat_agent.env",
+        override_keys={"VCAT_SERVER_URL", "VCAT_MCP_URL", "VCAT_MCP_TOKEN", "VCAT_LOCAL_PORT", "VCAT_NODE_NAME"},
+    )
+    assert os.environ["VCAT_SERVER_URL"] == "https://real.example.com:18444"
+    assert os.environ["VCAT_STATE_DIR"] == str(tmp_path / "pinned_plist_state")
+
+
+def test_agent_reports_hostname_and_nodes_api_exposes_device_metadata(tmp_path):
+    """Verify agent reports clean device hostname and /api/ops/nodes exposes hostname, os_platform, arch."""
+    from executor import vcat_agent as agent_mod
+
+    app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
+    dev_name = agent_mod.detect_device_name()
+    assert isinstance(dev_name, str) and len(dev_name) > 0
+    assert not dev_name.lower().endswith(".local")
+
+    pair = admin.post("/api/ops/nodes/pair-code", json={"label": dev_name}).json()
+    reg = TestClient(app).post(
+        "/internal/agents/register",
+        json={"pair_code": pair["pair_code"], "node_name": dev_name, "agent_version": "3.2.2"},
+    ).json()
+    node_id = reg["node_id"]
+    hb = TestClient(app).post(
+        "/internal/agents/heartbeat",
+        headers={"Authorization": f"Bearer {reg['node_secret']}"},
+        json={
+            "mcp_ready": True,
+            "vcat_version": "3.1.0",
+            "local_port": 18899,
+            "capabilities": {
+                "agent_version": "3.2.2",
+                "install_kind": "gui_app",
+                "supports_self_upgrade": True,
+                "supports_gui_hot_upgrade": True,
+                "hostname": "聂锟的 MacBook Pro",
+                "os_platform": "darwin",
+                "arch": "arm64",
+            },
+        },
+    )
+    assert hb.status_code == 200
+    nodes = admin.get("/api/ops/nodes").json()["nodes"]
+    nd = next(n for n in nodes if n["id"] == node_id)
+    assert nd["hostname"] == "聂锟的 MacBook Pro"
+    assert nd["os_platform"] == "darwin"
+    assert nd["arch"] == "arm64"
+    assert nd["supports_gui_hot_upgrade"] is True

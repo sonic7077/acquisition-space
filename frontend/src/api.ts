@@ -5,6 +5,7 @@ export type LocalAgentHealthProbe = {
   paired: boolean;
   node_id: string | null;
   node_name: string | null;
+  hostname?: string | null;
   mcp_ready: boolean;
   mcp_error: string | null;
   agent_version: string | null;
@@ -74,6 +75,7 @@ export async function probeLocalAgentHealth(
         paired,
         node_id: paired ? nodeId : null,
         node_name: typeof data.node_name === "string" && data.node_name.trim() ? data.node_name.trim() : null,
+        hostname: typeof data.hostname === "string" && data.hostname.trim() ? data.hostname.trim() : null,
         mcp_ready: Boolean(data.mcp_ready ?? data.mcp_online ?? true),
         mcp_error: typeof data.mcp_error === "string" && data.mcp_error.trim() ? data.mcp_error.trim() : null,
         agent_version:
@@ -91,6 +93,7 @@ export async function probeLocalAgentHealth(
         paired: false,
         node_id: null,
         node_name: null,
+        hostname: null,
         mcp_ready: false,
         mcp_error: null,
         agent_version: null,

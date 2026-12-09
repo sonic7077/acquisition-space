@@ -37,7 +37,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.2.1"
+AGENT_VERSION = "3.2.2"
 
 ALLOWED_AGENT_TOOLS = {
     "internal_self_upgrade",
@@ -140,6 +140,38 @@ def _normalize_server_url(raw_url: str) -> str:
     if any(ch in text for ch in ("\r", "\n", "\x00", " ", "\t", "\"", "'", "`", "$", ";", "|", "&", "<", ">", "\\")):
         raise ValueError("服务端地址包含非法空白或特殊字符")
     return text
+
+
+_CACHED_DEVICE_NAME: str | None = None
+
+
+def detect_device_name() -> str:
+    """Return a clean human-friendly computer name (macOS ComputerName / hostname without .local)."""
+    global _CACHED_DEVICE_NAME
+    if _CACHED_DEVICE_NAME:
+        return _CACHED_DEVICE_NAME
+    sys_name = platform.system().lower()
+    name = ""
+    if sys_name == "darwin":
+        try:
+            proc = subprocess.run(
+                ["scutil", "--get", "ComputerName"],
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                name = proc.stdout.strip()
+        except Exception:
+            pass
+    if not name:
+        raw_host = (os.environ.get("COMPUTERNAME") or platform.node() or "").strip()
+        if raw_host.lower().endswith(".local"):
+            raw_host = raw_host[:-6]
+        name = raw_host
+    _CACHED_DEVICE_NAME = (name or "本机执行端")[:60]
+    return _CACHED_DEVICE_NAME
 
 
 def detect_install_kind() -> str:
@@ -1244,7 +1276,7 @@ class VcatAgentRunner:
         clean_code = (pair_code or "").strip()
         if not clean_code:
             raise ValueError("缺少一次性配对码 (pair_code)")
-        resolved_name = (node_name or self.node_name or platform.node() or "本机执行端").strip()[:80]
+        resolved_name = (node_name or self.node_name or detect_device_name()).strip()[:80]
         prev_server = self.server_url
         self.server_url = clean_server
         try:
@@ -1256,7 +1288,12 @@ class VcatAgentRunner:
         if (mcp_token or "").strip():
             self.mcp_token = mcp_token.strip()
             persist_mcp_token(self.state_dir, self.mcp_token)
-        persist_agent_env(self.state_dir, clean_server, local_port=self.local_port, sync_user_env=sync_user_env)
+        persist_agent_env(
+            self.state_dir,
+            clean_server,
+            local_port=self.local_port,
+            sync_user_env=(sync_user_env and self._server_client is None),
+        )
 
         hb_ok = False
         hb_err: str | None = None
@@ -1416,6 +1453,7 @@ class VcatAgentRunner:
             "channel": "long_poll" if self.poll_wait > 0 else "short_poll",
             "os_platform": platform.system().lower(),
             "arch": platform.machine().lower(),
+            "hostname": detect_device_name(),
             "pid": os.getpid(),
             "local_port": self.local_port,
             "agent_home": str(Path(__file__).resolve().parent),
@@ -1562,6 +1600,7 @@ class VcatAgentRunner:
             "last_poll_error": self.last_poll_error,
             "os_platform": platform.system().lower(),
             "arch": platform.machine().lower(),
+            "hostname": detect_device_name(),
             "pid": os.getpid(),
         }
 
@@ -2579,7 +2618,7 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
         return None
 
 
-def _load_env_file(path: Path) -> None:
+def _load_env_file(path: Path, *, override: bool = False, override_keys: set[str] | None = None) -> None:
     if not path.is_file():
         return
     for raw_line in path.read_text(encoding="utf-8").splitlines():
@@ -2595,7 +2634,10 @@ def _load_env_file(path: Path) -> None:
         if key:
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
                 val = val[1:-1]
-            os.environ.setdefault(key, val)
+            if override or (override_keys is not None and key in override_keys):
+                os.environ[key] = val
+            else:
+                os.environ.setdefault(key, val)
 
 
 def persist_agent_env(state_dir: Path, server_url: str, *, local_port: int = 18899, sync_user_env: bool = True) -> dict[str, str]:
@@ -2644,7 +2686,11 @@ def persist_agent_env(state_dir: Path, server_url: str, *, local_port: int = 188
     for k, v in updates.items():
         os.environ[k] = v
 
-    if sync_user_env and os.environ.get("ACQ_SKIP_USER_ENV") != "1":
+    if (
+        sync_user_env
+        and os.environ.get("ACQ_SKIP_USER_ENV") != "1"
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
         if is_win:
             for k in ("ACQ_VCAT_AGENT_HOME", "ACQ_VCAT_AGENT_BIN", "ACQ_VCAT_AGENT_PYTHON", "VCAT_SERVER_URL"):
                 if k in updates:

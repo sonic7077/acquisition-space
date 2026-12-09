@@ -240,7 +240,10 @@ _MACOS_URL_HANDLERS: list[object] = []
 
 def main() -> int:
     state_dir = Path(os.environ.get("VCAT_STATE_DIR", str(Path.home() / ".acquisition-vcat-agent"))).expanduser()
-    vcat_agent._load_env_file(state_dir / "vcat_agent.env")
+    vcat_agent._load_env_file(
+        state_dir / "vcat_agent.env",
+        override_keys={"VCAT_SERVER_URL", "VCAT_MCP_URL", "VCAT_MCP_TOKEN", "VCAT_LOCAL_PORT", "VCAT_NODE_NAME"},
+    )
 
     handle_url = _extract_protocol_arg(sys.argv)
     local_port = int(os.environ.get("VCAT_LOCAL_PORT", "18899"))

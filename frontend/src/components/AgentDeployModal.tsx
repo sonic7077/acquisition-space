@@ -52,6 +52,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
   const [config, setConfig] = useState<Row | null>(null);
   const [osKey, setOsKey] = useState<string>(() => detectBrowserOsSync());
   const [label, setLabel] = useState<string>(() => `${ctx.me?.name || ctx.me?.username || "我的"}本机执行端`);
+  const labelDirtyRef = useRef<boolean>(false);
 
   // Live local detection & one-click web pairing state
   const [localHealth, setLocalHealth] = useState<Row | null>(null);
@@ -100,6 +101,10 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
       const data = (await resp.json()) as Row;
       setLocalHealth(data);
       setLocalOnline(true);
+      const detectedHost = typeof data.hostname === "string" ? data.hostname.trim() : "";
+      if (detectedHost && !labelDirtyRef.current) {
+        setLabel(detectedHost);
+      }
       return data;
     } catch {
       setLocalOnline(false);
@@ -124,12 +129,20 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
     setOsKey(nextOs);
   };
 
+  const resolveDeployLabel = (): string => {
+    if (labelDirtyRef.current && label.trim()) return label.trim();
+    const detectedHost = typeof localHealth?.hostname === "string" ? localHealth.hostname.trim() : "";
+    if (detectedHost) return detectedHost;
+    return label.trim() || "本机执行端";
+  };
+
   const triggerWebDirectPair = async () => {
     setPairingBusy(true);
     setPairMessage("");
+    const effectiveLabel = resolveDeployLabel();
     try {
       const pair = (await post("/ops/nodes/pair-code", {
-        label: label.trim() || "本机执行端",
+        label: effectiveLabel,
       })) as Row;
       let ticket = "";
       try {
@@ -149,7 +162,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
         body: JSON.stringify({
           server_url: window.location.origin,
           pair_code: pair.pair_code,
-          node_name: label.trim() || "本机执行端",
+          node_name: effectiveLabel,
           mcp_token: mcpTokenInput.trim() || undefined,
           force_rebind: true,
         }),
@@ -343,11 +356,15 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
           )}
         </div>
 
-        <Field label="本机执行端名称">
+        <Field label="本机执行端名称（默认自动取电脑名，可自定义）">
           <input
             aria-label="部署节点名称"
             value={label}
-            onChange={(e) => setLabel(e.target.value)}
+            onChange={(e) => {
+              labelDirtyRef.current = true;
+              setLabel(e.target.value);
+            }}
+            placeholder="例如：公司 MacBook、家里台式机"
             maxLength={60}
             required
           />

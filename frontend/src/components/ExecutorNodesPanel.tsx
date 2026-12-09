@@ -1,5 +1,5 @@
 import { Pagination, usePagination } from "./Pagination";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   RefreshCw,
   Radio,
@@ -31,6 +31,19 @@ function formatInstallerBytes(size?: number | null): string {
   if (!size || size <= 0) return "";
   const mb = size / (1024 * 1024);
   return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
+}
+
+function formatDeviceOs(osPlatform?: string | null, arch?: string | null): string {
+  const plat = String(osPlatform || "").toLowerCase();
+  const cpu = String(arch || "").toLowerCase();
+  if (plat === "darwin" || plat.includes("mac")) {
+    if (cpu.includes("arm") || cpu.includes("aarch")) return "macOS (Apple Silicon)";
+    if (cpu.includes("x86") || cpu.includes("amd64") || cpu.includes("x64")) return "macOS (Intel)";
+    return "macOS";
+  }
+  if (plat.startsWith("win")) return "Windows";
+  if (plat.includes("linux")) return "Linux";
+  return "桌面端";
 }
 
 export function channelLabel(channel?: string): string {
@@ -92,6 +105,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   const [deployOpen, setDeployOpen] = useState(false);
   const [upgradingId, setUpgradingId] = useState<string | null>(null);
   const [upgradeModal, setUpgradeModal] = useState<{ node: Row; plan: Row } | null>(null);
+  const [viewScope, setViewScope] = useState<"mine" | "all">("mine");
 
   // Local check & one-click repair modal state
   const [repairNode, setRepairNode] = useState<Row | null>(null);
@@ -141,11 +155,42 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   }, [ctx.version]);
 
   const nodes: Row[] = data?.nodes || [];
-  const nodePage = usePagination(nodes);
   const localNodeState = useLocalNodeStatus(data, ctx.me?.id);
   const localProbeId = localNodeState.localProbe?.node_id || null;
   const isAdmin = ctx.me?.role === "admin";
-  const latestVersion = data?.latest_agent_version || "3.1.0";
+  const latestVersion = data?.latest_agent_version || "3.2.2";
+
+  const myNodesCount = useMemo(
+    () => nodes.filter((n) => n.owner_user_id === ctx.me?.id || (localProbeId && n.id === localProbeId)).length,
+    [nodes, ctx.me?.id, localProbeId],
+  );
+  const hasOtherUsersNodes = isAdmin && nodes.length > myNodesCount;
+
+  const sortedVisibleNodes = useMemo(() => {
+    const filtered =
+      hasOtherUsersNodes && viewScope === "mine"
+        ? nodes.filter((n) => n.owner_user_id === ctx.me?.id || (localProbeId && n.id === localProbeId))
+        : nodes;
+    return [...filtered].sort((a, b) => {
+      const aLocal = localProbeId && a.id === localProbeId ? 0 : 1;
+      const bLocal = localProbeId && b.id === localProbeId ? 0 : 1;
+      if (aLocal !== bLocal) return aLocal - bLocal;
+      const aMine = a.owner_user_id === ctx.me?.id ? 0 : 1;
+      const bMine = b.owner_user_id === ctx.me?.id ? 0 : 1;
+      if (aMine !== bMine) return aMine - bMine;
+      const aRev = a.status === "revoked" ? 1 : 0;
+      const bRev = b.status === "revoked" ? 1 : 0;
+      if (aRev !== bRev) return aRev - bRev;
+      const aOn = a.status === "online" || a.status === "mcp_error" ? 0 : 1;
+      const bOn = b.status === "online" || b.status === "mcp_error" ? 0 : 1;
+      if (aOn !== bOn) return aOn - bOn;
+      const aDef = a.is_default ? 0 : 1;
+      const bDef = b.is_default ? 0 : 1;
+      return aDef - bDef;
+    });
+  }, [nodes, hasOtherUsersNodes, viewScope, ctx.me?.id, localProbeId]);
+
+  const nodePage = usePagination(sortedVisibleNodes);
 
   const canManage = (n: Row) =>
     typeof n.can_manage === "boolean" ? n.can_manage : isAdmin || n.owner_user_id === ctx.me?.id;
@@ -438,7 +483,25 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
           <span className="exec-live-dot" />
           <span>用户多节点 · 实时操作走当前本机 · 服务端最新 Agent v{latestVersion} · 每 4 秒自动刷新状态</span>
         </div>
-        <div className="button-row">
+        <div className="button-row" style={{ flexWrap: "wrap" }}>
+          {hasOtherUsersNodes && (
+            <div className="mode-switcher" role="group" aria-label="设备筛选">
+              <button
+                type="button"
+                className={"mode-pill" + (viewScope === "mine" ? " active" : "")}
+                onClick={() => setViewScope("mine")}
+              >
+                我的设备 ({myNodesCount})
+              </button>
+              <button
+                type="button"
+                className={"mode-pill" + (viewScope === "all" ? " active" : "")}
+                onClick={() => setViewScope("all")}
+              >
+                全部团队 ({nodes.length})
+              </button>
+            </div>
+          )}
           <button type="button" className="primary" onClick={() => setDeployOpen(true)}>
             <Download size={14} />
             部署 / 新增本机节点
@@ -450,13 +513,13 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
         </div>
       </div>
 
-      {nodes.length > 0 ? (
+      {sortedVisibleNodes.length > 0 ? (
         <div className="table-scroll">
           <table>
             <thead>
               <tr>
                 <th>执行端名称</th>
-                <th>本机端口</th>
+                <th>设备与系统</th>
                 <th>实时状态与心跳</th>
                 <th>通道与队列</th>
                 <th>版本</th>
@@ -467,6 +530,8 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
               {nodePage.items.map((n: Row) => {
                 const targetVer = n.latest_agent_version || latestVersion;
                 const isUpgrading = upgradingId === n.id;
+                const isCurrentLocal = Boolean(localProbeId && n.id === localProbeId);
+                const isConfirmedOtherMachine = Boolean(localProbeId && n.id !== localProbeId);
                 const agentOnline =
                   typeof n.agent_online === "boolean"
                     ? n.agent_online
@@ -474,8 +539,20 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                 const mcpOnline = typeof n.mcp_online === "boolean" ? n.mcp_online : n.status === "online";
                 const isRevoked = n.status === "revoked";
                 const needsRepair = !isRevoked && (!agentOnline || !mcpOnline);
+                const deviceHost =
+                  n.hostname ||
+                  n.capabilities?.hostname ||
+                  (isCurrentLocal ? localNodeState.localProbe?.hostname : null) ||
+                  "";
+                const deviceOs = formatDeviceOs(
+                  n.os_platform || n.capabilities?.os_platform,
+                  n.arch || n.capabilities?.arch,
+                );
                 return (
-                  <tr key={n.id}>
+                  <tr
+                    key={n.id}
+                    style={isCurrentLocal ? { background: "#f0fdf4" } : undefined}
+                  >
                     <td>
                       {editingId === n.id ? (
                         <div className="inline-rename">
@@ -495,12 +572,12 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                       ) : (
                         <div className="exec-node-name">
                           <strong>{n.name}</strong>
-                          {localProbeId && n.id === localProbeId && (
+                          {isCurrentLocal && (
                             <span className="badge good">当前本机</span>
                           )}
                           {n.is_default && <span className="badge">默认定时</span>}
                           {n.owner_user_id === ctx.me?.id ? (
-                            (!localProbeId || n.id !== localProbeId) && <span className="badge">我的设备</span>
+                            !isCurrentLocal && <span className="badge">其他电脑</span>
                           ) : (
                             <span className="badge">
                               {n.owner_name ? `${n.owner_name} · ` : ""}
@@ -512,7 +589,12 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                       )}
                     </td>
                     <td>
-                      <code>127.0.0.1:{n.local_port || 18899}</code>
+                      <div className="exec-status-cell" style={{ gap: 2 }}>
+                        <span>{deviceHost || "未上报设备名"}</span>
+                        <small className="muted">
+                          {deviceOs} · 端口 {n.local_port || 18899}
+                        </small>
+                      </div>
                     </td>
                     <td>
                       <div className="exec-status-cell" style={{ gap: 4 }}>
@@ -565,7 +647,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                     </td>
                     <td>
                       <div className="button-row" style={{ flexWrap: "wrap" }}>
-                        {canManage(n) && needsRepair && (
+                        {canManage(n) && needsRepair && !isConfirmedOtherMachine && (
                           <button
                             type="button"
                             className="primary"
