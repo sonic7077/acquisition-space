@@ -335,6 +335,7 @@ class AuthChallenge(Base):
     status: Mapped[str] = mapped_column(String, default='WAITING_SCAN', index=True)
     vendor_link_id: Mapped[str | None] = mapped_column(String, nullable=True)
     encrypted_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    baseline_accounts_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     expires_at: Mapped[str] = mapped_column(String)
     created_by: Mapped[str | None] = mapped_column(String, nullable=True)
     completed_by: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -448,6 +449,7 @@ def database(path):
             ('platform_accounts', 'remark', "TEXT DEFAULT ''"),
             ('platform_accounts', 'fans_total', 'INTEGER'),
             ('auth_challenges', 'vendor_link_id', 'TEXT'),
+            ('auth_challenges', 'baseline_accounts_json', 'JSON'),
             ('publish_targets', 'schedule_mode', "TEXT DEFAULT 'auto_publish'"),
             ('publish_targets', 'prepublish_lead_minutes', 'INTEGER DEFAULT 120'),
             ('publish_targets', 'prepublish_at_utc', 'TEXT'),

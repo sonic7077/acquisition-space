@@ -1,5 +1,5 @@
 import { Pagination, usePagination } from "../../components/Pagination";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   RefreshCw,
   ShieldCheck,
@@ -8,9 +8,12 @@ import {
   MessageSquarePlus,
   Plus,
   Download,
+  ExternalLink,
+  CheckCircle2,
+  AlertTriangle,
 } from "lucide-react";
 import { api, post, type Row } from "../../api";
-import { Badge, Card, Empty, Field, Modal, Notice, safeHttpUrl } from "../../components/ui";
+import { Badge, Card, Empty, Field, Modal, Notice, getError, safeHttpUrl } from "../../components/ui";
 import ExecutorNodesPanel from "../../components/ExecutorNodesPanel";
 import AgentDeployModal from "../../components/AgentDeployModal";
 import LocalNodeDeployBanner, { useLocalNodeStatus } from "../../components/LocalNodeDeployBanner";
@@ -37,13 +40,25 @@ export default function OpsAccounts(c: Ctx) {
     [selectedPlatform, setSelectedPlatform] = useState("抖音"),
     [channelsSubType, setChannelsSubType] = useState("1"),
     [challenge, setChallenge] = useState<Row | null>(null),
+    [creatingLogin, setCreatingLogin] = useState(false),
+    [iframeLoaded, setIframeLoaded] = useState(false),
+    [scanSuccessBanner, setScanSuccessBanner] = useState(""),
+    [elapsedSec, setElapsedSec] = useState(0),
+    [pollCount, setPollCount] = useState(0),
+    [pollStatusText, setPollStatusText] = useState(""),
+    [pollingNow, setPollingNow] = useState(false),
+    [highlightedAccountIds, setHighlightedAccountIds] = useState<string[]>([]),
     [removeTarget, setRemoveTarget] = useState<Row | null>(null),
+    [removeError, setRemoveError] = useState(""),
+    [removingAccount, setRemovingAccount] = useState(false),
     [remarkTarget, setRemarkTarget] = useState<Row | null>(null),
     [dupData, setDupData] = useState<Row | null>(null),
     [offlineAccountTarget, setOfflineAccountTarget] = useState<Row | null>(null),
     [softDeleteTarget, setSoftDeleteTarget] = useState<Row | null>(null),
     [hardDeleteTarget, setHardDeleteTarget] = useState<Row | null>(null),
     [busy, setBusy] = useState(false);
+  const pollInflightRef = useRef(false);
+  const loginReqSeqRef = useRef(0);
 
   const load = (
     showRemoved = includeRemoved,
@@ -80,39 +95,151 @@ export default function OpsAccounts(c: Ctx) {
     setBusy(false);
   }
 
-  async function createIframeLogin(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    const f = new FormData(e.currentTarget);
-    const plat = reloginAccount ? reloginAccount.platform_name : String(f.get("platform") || selectedPlatform);
-    const subTypeVal = Number(f.get("sub_type") || channelsSubType || 1);
-    const isChannels = reloginAccount ? reloginAccount.platform === "Channels" : plat === "视频号";
-    setBusy(true);
-    await c.run(async () => {
-      const ch = reloginAccount
-        ? await post(`/ops/accounts/${reloginAccount.id}/login-link`, isChannels ? { sub_type: subTypeVal } : {})
+  async function openChannelScan(
+    plat: string,
+    opts?: { subType?: string; relogin?: Row | null; cancelPrevious?: boolean },
+  ) {
+    const reqSeq = ++loginReqSeqRef.current;
+    const prevChallenge = challenge;
+    const nextSubType = opts?.subType ?? channelsSubType ?? "1";
+    const targetRelogin = opts?.relogin ?? null;
+    const isChannels = targetRelogin ? targetRelogin.platform === "Channels" : plat === "视频号";
+
+    setReloginAccount(targetRelogin);
+    setSelectedPlatform(plat);
+    setChannelsSubType(nextSubType);
+    setLoginModal(true);
+    setChallenge(null);
+    setCreatingLogin(true);
+    setIframeLoaded(false);
+    setScanSuccessBanner("");
+    setElapsedSec(0);
+    setPollCount(0);
+    setPollStatusText("");
+
+    if (opts?.cancelPrevious && prevChallenge?.id && prevChallenge.status === "WAITING_SCAN") {
+      void post(`/ops/auth-challenges/${prevChallenge.id}/cancel`, {}).catch(() => {});
+    }
+
+    try {
+      const ch = targetRelogin
+        ? await post(
+            `/ops/accounts/${targetRelogin.id}/login-link`,
+            isChannels ? { sub_type: Number(nextSubType) } : {},
+          )
         : await post("/ops/login-links", {
             platform: plat,
             ...(localState.localNode?.id ? { node_id: localState.localNode.id } : {}),
-            ...(isChannels ? { sub_type: subTypeVal } : {}),
+            ...(isChannels ? { sub_type: Number(nextSubType) } : {}),
           });
+      if (loginReqSeqRef.current !== reqSeq) return;
       setChallenge(ch);
-    }, "已获取登录助手链接，请扫码确认");
-    setBusy(false);
+      setPollStatusText("");
+    } catch (err: any) {
+      if (loginReqSeqRef.current !== reqSeq) return;
+      setPollStatusText(String(err?.message || "生成扫码登录页失败，请确认本机执行端在线后重试"));
+    } finally {
+      if (loginReqSeqRef.current === reqSeq) {
+        setCreatingLogin(false);
+      }
+    }
   }
+
+  async function pollChallengeOnce(
+    ch: Row,
+    opts?: { confirmRelogin?: boolean; manual?: boolean },
+  ) {
+    if (!ch?.id || pollInflightRef.current) return;
+    pollInflightRef.current = true;
+    if (opts?.manual) setPollingNow(true);
+    try {
+      const res = (await post(
+        `/ops/auth-challenges/${ch.id}/poll`,
+        opts?.confirmRelogin ? { confirm_relogin: true } : {},
+      )) as Row;
+      setPollCount((n) => n + 1);
+      if (res?.detected) {
+        const imported: Row[] = Array.isArray(res.imported_accounts) ? res.imported_accounts : [];
+        const importedIds = imported.map((a) => String(a.id || "")).filter(Boolean);
+        const msg = String(res.message || "已成功加入新业务账号");
+        setScanSuccessBanner(msg);
+        c.notify(msg);
+        load();
+        if (importedIds.length > 0) {
+          setHighlightedAccountIds(importedIds);
+          window.setTimeout(() => {
+            setHighlightedAccountIds((prev) => prev.filter((id) => !importedIds.includes(id)));
+          }, 5000);
+        }
+        window.setTimeout(() => {
+          setLoginModal(false);
+          setChallenge(null);
+          setReloginAccount(null);
+          setScanSuccessBanner("");
+          setPollStatusText("");
+        }, 700);
+        return;
+      }
+      if (res?.status === "CANCELLED" || res?.status === "EXPIRED") {
+        setPollStatusText(String(res.message || "本次登录链接已失效，请重新生成"));
+        setChallenge((prev) => (prev && prev.id === ch.id ? { ...prev, status: res.status } : prev));
+        return;
+      }
+      if (opts?.manual) {
+        setPollStatusText(String(res?.message || "暂未检测到新授权账号，请先在上方页面完成手机扫码确认"));
+      }
+    } catch {
+      if (opts?.manual) {
+        setPollStatusText("检测本机授权状态失败，请确认本机执行端与渠道推广器在线后重试");
+      }
+    } finally {
+      pollInflightRef.current = false;
+      if (opts?.manual) setPollingNow(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!loginModal || !challenge?.id || challenge.status !== "WAITING_SCAN" || scanSuccessBanner) return;
+    const activeChallenge = challenge;
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void pollChallengeOnce(activeChallenge);
+      }
+    }, 1500);
+    const secTimer = window.setInterval(() => {
+      setElapsedSec((s) => s + 1);
+    }, 1000);
+    return () => {
+      window.clearInterval(pollTimer);
+      window.clearInterval(secTimer);
+    };
+  }, [loginModal, challenge?.id, challenge?.status, scanSuccessBanner]);
 
   async function submitRemoveAccount(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!removeTarget) return;
+    if (!removeTarget || removingAccount) return;
     const f = new FormData(e.currentTarget);
-    await c.run(async () => {
-      await post(`/ops/accounts/${removeTarget.id}/remove`, {
+    setRemoveError("");
+    setRemovingAccount(true);
+    try {
+      const res = (await post(`/ops/accounts/${removeTarget.id}/remove`, {
         confirm: true,
         confirm_nickname: String(f.get("confirm_nickname") || ""),
         cancel_pending: f.get("cancel_pending") === "on",
-      });
+      })) as Row;
       setRemoveTarget(null);
+      setRemoveError("");
+      c.notify(
+        res?.already_missing_on_client
+          ? "本机执行端已无该账号，已同步标记为已移除（历史记录已保留）"
+          : "已从本机执行端移除该账号托管（历史记录已保留）",
+      );
       load();
-    }, "已从本机发布端移除该账号托管（历史记录已保留）");
+    } catch (err) {
+      setRemoveError(getError(err));
+    } finally {
+      setRemovingAccount(false);
+    }
   }
 
   async function submitRemark(e: FormEvent<HTMLFormElement>) {
@@ -185,21 +312,20 @@ export default function OpsAccounts(c: Ctx) {
         title={`平台业务账号 · ${accounts.length}`}
         subtitle="账号就绪后，可在「发布任务」中选择对应账号"
         action={
-          <div className="button-row">
-            <button
-              type="button"
-              disabled={busy || !myNode || myNode.status !== "online"}
-              onClick={() => {
-                setReloginAccount(null);
-                setSelectedPlatform("抖音");
-                setChannelsSubType("1");
-                setChallenge(null);
-                setLoginModal(true);
-              }}
-            >
-              <Plus size={15} />
-              扫码新增账号
-            </button>
+          <div className="button-row" style={{ flexWrap: "wrap", gap: 6 }}>
+            <span className="muted" style={{ fontSize: 12, marginRight: 2 }}>扫码新增：</span>
+            {PLATFORMS.map(([cn]) => (
+              <button
+                key={cn}
+                type="button"
+                disabled={busy || creatingLogin || !myNode || myNode.status !== "online"}
+                onClick={() => void openChannelScan(cn, { subType: "1" })}
+                style={{ padding: "5px 10px", fontSize: 13 }}
+              >
+                <Plus size={13} />
+                {cn}
+              </button>
+            ))}
             {c.me.role === "admin" && (
               <button
                 type="button"
@@ -272,10 +398,26 @@ export default function OpsAccounts(c: Ctx) {
                   const canManage = a.can_manage !== false;
                   const canOperateNode = a.can_operate_node !== false;
                   const canRemove = a.can_remove !== false;
+                  const isHighlighted = highlightedAccountIds.includes(String(a.id || ""));
                   return (
-                    <tr key={a.id} className={isDimmed ? "ops-row-dimmed" : undefined}>
+                    <tr
+                      key={a.id}
+                      className={isDimmed ? "ops-row-dimmed" : undefined}
+                      style={{
+                        background: isHighlighted ? "#f0fdf4" : undefined,
+                        transition: "background 0.4s ease",
+                      }}
+                    >
                       <td>
                         <strong>{a.nickname}</strong>
+                        {isHighlighted && (
+                          <span
+                            className="badge good"
+                            style={{ marginLeft: 6, fontSize: 11, padding: "1px 6px" }}
+                          >
+                            刚刚加入
+                          </span>
+                        )}
                         <small style={{ display: "block" }}>{a.vendor_uid}</small>
                         {a.remark && <small className="muted">备注：{a.remark}</small>}
                       </td>
@@ -319,22 +461,12 @@ export default function OpsAccounts(c: Ctx) {
                                 className="text-button"
                                 disabled={busy || liveDisabled}
                                 title={liveDisabled ? a.availability_reason || "当前不可实时执行" : undefined}
-                                onClick={async () => {
-                                  setBusy(true);
-                                  setReloginAccount(a);
-                                  setSelectedPlatform(a.platform_name || "视频号");
-                                  setChannelsSubType("1");
-                                  setChallenge(null);
-                                  await c.run(async () => {
-                                    const ch = await post(
-                                      `/ops/accounts/${a.id}/login-link`,
-                                      a.platform === "Channels" ? { sub_type: 1 } : {},
-                                    );
-                                    setChallenge(ch);
-                                    setLoginModal(true);
-                                  }, "已生成登录链接，请扫码完成登录");
-                                  setBusy(false);
-                                }}
+                                onClick={() =>
+                                  void openChannelScan(a.platform_name || "视频号", {
+                                    subType: "1",
+                                    relogin: a,
+                                  })
+                                }
                               >
                                 <QrCode size={14} />
                                 {avail === "platform_expired" || isLoginExpired(a.login_status) ? "扫码重登" : "获取登录链接"}
@@ -394,10 +526,13 @@ export default function OpsAccounts(c: Ctx) {
                               <button
                                 className="text-button"
                                 disabled={liveDisabled}
-                                onClick={() => setRemoveTarget(a)}
+                                onClick={() => {
+                                  setRemoveError("");
+                                  setRemoveTarget(a);
+                                }}
                               >
                                 <Trash2 size={14} />
-                                移除账号
+                                从执行端移除
                               </button>
                             )}
                             {canManage && (
@@ -461,66 +596,271 @@ export default function OpsAccounts(c: Ctx) {
 
       {loginModal && (
         <Modal
-          title={reloginAccount ? `扫码重登 · ${reloginAccount.nickname}` : "扫码新增平台业务账号"}
+          title={reloginAccount ? `扫码重登 · ${reloginAccount.nickname}` : `扫码新增业务账号 · ${selectedPlatform}`}
           onClose={() => {
+            loginReqSeqRef.current += 1;
             setLoginModal(false);
             setReloginAccount(null);
             setChallenge(null);
+            setCreatingLogin(false);
+            setIframeLoaded(false);
+            setScanSuccessBanner("");
+            setPollStatusText("");
           }}
         >
-          {!challenge ? (
-            <form onSubmit={createIframeLogin}>
-              {!reloginAccount && (
-                <Field label="选择目标平台">
-                  <select
-                    name="platform"
-                    value={selectedPlatform}
-                    onChange={(e) => setSelectedPlatform(e.target.value)}
-                  >
-                    {PLATFORMS.map(([cn]) => (
-                      <option key={cn} value={cn}>
+          <div>
+            {!reloginAccount && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  marginBottom: 10,
+                }}
+              >
+                <div className="button-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                  {PLATFORMS.map(([cn]) => {
+                    const active = selectedPlatform === cn;
+                    return (
+                      <button
+                        key={cn}
+                        type="button"
+                        className={active ? "primary" : undefined}
+                        disabled={creatingLogin && active}
+                        onClick={() => {
+                          if (active && challenge) return;
+                          void openChannelScan(cn, { subType: "1", cancelPrevious: true });
+                        }}
+                        style={{ padding: "5px 12px", fontSize: 13 }}
+                      >
                         {cn}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-              )}
-              {(reloginAccount ? reloginAccount.platform === "Channels" : selectedPlatform === "视频号") && (
-                <Field label="视频号登录方式">
-                  <select
-                    name="sub_type"
-                    value={channelsSubType}
-                    onChange={(e) => setChannelsSubType(e.target.value)}
-                  >
-                    <option value="1">视频号助手</option>
-                    <option value="2">带货助手</option>
-                  </select>
-                </Field>
-              )}
-              <div className="modal-actions">
-                <button className="primary" disabled={busy}>
-                  生成登录链接 / 二维码
-                </button>
-              </div>
-            </form>
-          ) : (
-            <div>
-              <Notice>请使用对应平台手机 App 扫描二维码或在下方官方登录页中完成登录授权。</Notice>
-              {safeHttpUrl(challenge.iframe_url) && (
-                <div style={{ margin: "12px 0" }}>
-                  <a className="button-link" href={safeHttpUrl(challenge.iframe_url)} target="_blank" rel="noreferrer">
-                    在新标签页打开官方登录页 ↗
-                  </a>
+                      </button>
+                    );
+                  })}
                 </div>
-              )}
-              <div style={{ textAlign: "center", margin: "12px 0" }}>
-                <img
-                  src={`/api/ops/auth-challenges/${challenge.id}/qr`}
-                  alt="平台登录二维码"
-                  style={{ maxWidth: 220, borderRadius: 8, border: "1px solid #e2e8f0" }}
-                />
+                {selectedPlatform === "视频号" && (
+                  <div className="button-row" style={{ gap: 4 }}>
+                    {(
+                      [
+                        ["1", "视频号助手"],
+                        ["2", "带货助手"],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={channelsSubType === val ? "primary" : undefined}
+                        onClick={() => {
+                          if (channelsSubType === val && challenge) return;
+                          void openChannelScan("视频号", { subType: val, cancelPrevious: true });
+                        }}
+                        style={{ padding: "3px 9px", fontSize: 12 }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
-              <div className="modal-actions">
+            )}
+
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                gap: 8,
+                padding: "8px 10px",
+                borderRadius: 10,
+                background: "#f8fafc",
+                border: "1px solid #e2e8f0",
+                fontSize: 12,
+                color: "#334155",
+                marginBottom: 10,
+              }}
+            >
+              <div>
+                <strong>1. 点击获取二维码</strong>
+                <div className="muted" style={{ fontSize: 11 }}>约 3~5 秒生成官方码</div>
+              </div>
+              <div>
+                <strong>2. 手机 App 扫码确认</strong>
+                <div className="muted" style={{ fontSize: 11 }}>用「{challenge?.platform_name || selectedPlatform}」直接扫</div>
+              </div>
+              <div>
+                <strong>3. 自动关闭并入库</strong>
+                <div className="muted" style={{ fontSize: 11 }}>确认后约 5~10 秒仅加此号</div>
+              </div>
+            </div>
+
+            <div
+              style={{
+                position: "relative",
+                height: 310,
+                overflow: "hidden",
+                border: "1px solid #e2e8f0",
+                borderRadius: 12,
+                background: "#fff",
+                margin: "8px 0",
+              }}
+            >
+              {scanSuccessBanner ? (
+                <div
+                  style={{
+                    position: "absolute",
+                    inset: 0,
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 10,
+                    background: "#f0fdf4",
+                    color: "#166534",
+                    padding: 20,
+                    textAlign: "center",
+                  }}
+                >
+                  <CheckCircle2 size={42} color="#16a34a" />
+                  <strong style={{ fontSize: 16 }}>{scanSuccessBanner}</strong>
+                  <span style={{ fontSize: 13 }}>即将自动关闭窗口并定位新账号…</span>
+                </div>
+              ) : (
+                <>
+                  {(creatingLogin || (challenge?.iframe_url && !iframeLoaded)) && (
+                    <div
+                      style={{
+                        position: "absolute",
+                        inset: 0,
+                        zIndex: 2,
+                        display: "flex",
+                        flexDirection: "column",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 10,
+                        background: "rgba(255, 255, 255, 0.94)",
+                        color: "#334155",
+                        fontSize: 13,
+                      }}
+                    >
+                      <RefreshCw size={24} className="ops-spin" color="#2563eb" />
+                      <strong>
+                        {creatingLogin
+                          ? `正在向本机执行端申请「${selectedPlatform}」专属扫码页…`
+                          : `正在加载「${challenge?.platform_name || selectedPlatform}」扫码页面…`}
+                      </strong>
+                      <span className="muted" style={{ fontSize: 12 }}>通常需要 1~3 秒，请稍候</span>
+                    </div>
+                  )}
+                  {safeHttpUrl(challenge?.iframe_url) ? (
+                    <iframe
+                      key={challenge?.id}
+                      src={safeHttpUrl(challenge?.iframe_url)}
+                      title={`${challenge?.platform_name || selectedPlatform}扫码登录`}
+                      referrerPolicy="no-referrer"
+                      onLoad={() => setIframeLoaded(true)}
+                      style={{
+                        width: "58.82%",
+                        height: 300,
+                        margin: "-82px auto 0",
+                        display: "block",
+                        border: "none",
+                        transform: "scale(1.7)",
+                        transformOrigin: "top center",
+                        background: "#fff",
+                      }}
+                    />
+                  ) : (
+                    !creatingLogin && (
+                      <div
+                        style={{
+                          height: "100%",
+                          display: "flex",
+                          flexDirection: "column",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          gap: 10,
+                          padding: 20,
+                          color: "#92400e",
+                          textAlign: "center",
+                        }}
+                      >
+                        <AlertTriangle size={24} color="#d97706" />
+                        <span>{pollStatusText || "未能获取扫码登录页，请重试"}</span>
+                        <button
+                          type="button"
+                          className="primary"
+                          onClick={() =>
+                            void openChannelScan(selectedPlatform, {
+                              subType: channelsSubType,
+                              relogin: reloginAccount,
+                            })
+                          }
+                        >
+                          重新获取扫码页
+                        </button>
+                      </div>
+                    )
+                  )}
+                </>
+              )}
+            </div>
+
+            {challenge && !scanSuccessBanner && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  padding: "8px 12px",
+                  borderRadius: 8,
+                  background: "#eff6ff",
+                  border: "1px solid #bfdbfe",
+                  fontSize: 12,
+                  color: "#1e40af",
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  {challenge.status === "WAITING_SCAN" && (
+                    <RefreshCw size={13} className="ops-spin" />
+                  )}
+                  {pollStatusText ||
+                    `正在持续监听「${challenge.platform_name || selectedPlatform}」授权结果 · 已等待 ${elapsedSec}s（第 ${pollCount} 次检测，手机确认后约 5~10 秒自动关闭并入库）`}
+                </span>
+                {safeHttpUrl(challenge.iframe_url) && (
+                  <a
+                    href={safeHttpUrl(challenge.iframe_url)}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 4, whiteSpace: "nowrap" }}
+                  >
+                    <ExternalLink size={12} />
+                    新标签页打开
+                  </a>
+                )}
+              </div>
+            )}
+
+            {(challenge?.platform === "Bili" || selectedPlatform === "哔哩哔哩") && (
+              <div
+                style={{
+                  marginTop: 8,
+                  padding: "8px 12px",
+                  borderRadius: 8,
+                  background: "#fffbeb",
+                  border: "1px solid #fde68a",
+                  color: "#92400e",
+                  fontSize: 12,
+                }}
+              >
+                提示：哔哩哔哩在执行端后台取码偶发延迟或长时间停留在加载中；如超过 15 秒未出码，建议直接在本机发布端客户端内登录哔哩哔哩账号，再点页面「同步业务账号」导入。
+              </div>
+            )}
+
+            <div className="modal-actions">
+              {challenge && (
                 <button
                   type="button"
                   onClick={() =>
@@ -528,41 +868,50 @@ export default function OpsAccounts(c: Ctx) {
                       await post(`/ops/auth-challenges/${challenge.id}/cancel`, {});
                       setChallenge(null);
                       setReloginAccount(null);
+                      setPollStatusText("");
+                      setScanSuccessBanner("");
                       setLoginModal(false);
                     }, "已取消待办并回收上号链接")
                   }
                 >
                   取消并回收链接
                 </button>
+              )}
+              {challenge && (
+                <button
+                  type="button"
+                  disabled={pollingNow || challenge.status !== "WAITING_SCAN"}
+                  onClick={() => void pollChallengeOnce(challenge, { manual: true })}
+                >
+                  <RefreshCw size={14} className={pollingNow ? "ops-spin" : undefined} />
+                  {pollingNow ? "检测中…" : "立即检测授权结果"}
+                </button>
+              )}
+              {challenge && reloginAccount && (
                 <button
                   type="button"
                   className="primary"
-                  onClick={() =>
-                    c.run(async () => {
-                      await post(`/ops/auth-challenges/${challenge.id}/complete`, {});
-                      const res = await post("/ops/accounts/sync", {
-                        node_id: challenge.node_id,
-                        ...(reloginAccount ? {} : { source: "web_iframe" }),
-                      });
-                      setAccounts(res.accounts || []);
-                      setReloginAccount(null);
-                      setLoginModal(false);
-                      load();
-                    }, "已同步最新入库账号")
-                  }
+                  disabled={pollingNow || challenge.status !== "WAITING_SCAN"}
+                  onClick={() => void pollChallengeOnce(challenge, { confirmRelogin: true, manual: true })}
                 >
-                  我已完成扫码 · 同步新账号
+                  我已完成重登 · 刷新该账号
                 </button>
-              </div>
+              )}
             </div>
-          )}
+          </div>
         </Modal>
       )}
 
       {removeTarget && (
-        <Modal title={`从本机发布端移除账号 · ${removeTarget.nickname}`} onClose={() => setRemoveTarget(null)}>
+        <Modal
+          title={`从本机执行端移除账号 · ${removeTarget.nickname}`}
+          onClose={() => {
+            setRemoveTarget(null);
+            setRemoveError("");
+          }}
+        >
           <Notice>
-            此操作仅从本机发布端软件中移除对该账号的托管，不会注销平台账号本身；获客空间历史作品与审计记录仍会保留。
+            此操作会从本机执行端软件中移除对该账号的托管（不会注销平台账号本身；如仅需在获客空间停用/隐藏且保留本机执行端账号，请使用「下线禁用」或「逻辑删除」）；获客空间历史作品与审计记录仍会保留。
           </Notice>
           <form onSubmit={submitRemoveAccount}>
             <Field label={`请输入账号昵称「${removeTarget.nickname}」以确认移除`}>
@@ -572,8 +921,15 @@ export default function OpsAccounts(c: Ctx) {
               <input type="checkbox" name="cancel_pending" />
               若存在排队中的待发任务，同时取消后再移除
             </label>
+            {removeError && (
+              <p className="error-text" role="alert" style={{ marginTop: 8 }}>
+                {removeError}
+              </p>
+            )}
             <div className="modal-actions">
-              <button className="primary">确认移除</button>
+              <button className="primary" disabled={removingAccount}>
+                {removingAccount ? "移除中…" : "确认移除"}
+              </button>
             </div>
           </form>
         </Modal>

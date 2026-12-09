@@ -251,8 +251,12 @@ def start_mock_mcp_server(token: str = "mock-mcp-token-secret") -> tuple[Threadi
                     }
                 elif tname == "vcat_remove_account":
                     uid_rem = str(args.get("uid") or "")
+                    before = len(state.accounts)
                     state.accounts = [a for a in state.accounts if a["uid"] != uid_rem]
-                    res = {"content": [{"type": "text", "text": json.dumps({"success": True, "uid": uid_rem})}]}
+                    if len(state.accounts) == before:
+                        res = {"isError": True, "content": [{"type": "text", "text": f"未找到账号：{uid_rem}"}]}
+                    else:
+                        res = {"content": [{"type": "text", "text": json.dumps({"success": True, "uid": uid_rem})}]}
                 elif tname == "vcat_delete_login_link":
                     del_id = str(args.get("id") or "")
                     state.login_links = [x for x in state.login_links if str(x.get("id")) != del_id]
@@ -2022,7 +2026,7 @@ def test_agent_version_reporting_remote_self_upgrade_and_offline_script(tmp_path
     from backend.app.operations.agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
     from executor.vcat_agent import AGENT_VERSION
 
-    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.2.2"
+    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.2.3"
     expected_bytes, expected_sha = read_current_agent_script()
 
     mcp_srv, mcp_url, _ = start_mock_mcp_server()
@@ -2844,7 +2848,7 @@ def test_vcat_launch_repair_action_and_deploy_config_download_url(tmp_path, monk
     app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
     cfg = admin.get("/api/ops/agent/deploy-config").json()
     assert cfg["vcat_download_url"] == "https://baoteyun.com/vcat"
-    assert cfg["latest_agent_version"] == "3.2.2"
+    assert cfg["latest_agent_version"] == "3.2.3"
 
     monkeypatch.setenv("VCAT_DOWNLOAD_URL", "https://custom.example.com/vcat-download")
     cfg_custom = admin.get("/api/ops/agent/deploy-config").json()
@@ -3058,3 +3062,206 @@ def test_agent_reports_hostname_and_nodes_api_exposes_device_metadata(tmp_path):
     assert nd["os_platform"] == "darwin"
     assert nd["arch"] == "arm64"
     assert nd["supports_gui_hot_upgrade"] is True
+
+
+def test_detect_vcat_running_ignores_cli_args_and_matches_executable_paths(monkeypatch):
+    """Ensure macOS/Linux process detection never matches concurrent pgrep/shell arguments."""
+    import subprocess
+    from executor import vcat_agent as agent_mod
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run_darwin_miss(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="/usr/bin/pgrep\n/bin/zsh\n/Applications/获客空间执行端.app/Contents/MacOS/获客空间执行端\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(agent_mod.subprocess, "run", fake_run_darwin_miss)
+    assert agent_mod.detect_vcat_running(system="darwin") is False
+    assert seen_cmds[-1] == ["ps", "-axo", "comm="]
+
+    def fake_run_darwin_hit(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="/bin/zsh\n/Applications/小V猫.app/Contents/MacOS/vcat\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(agent_mod.subprocess, "run", fake_run_darwin_hit)
+    assert agent_mod.detect_vcat_running(system="darwin") is True
+
+    def fake_run_linux_miss(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="pgrep -f /vcat($| )\n/bin/bash -c echo /opt/vcat/vcat\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(agent_mod.subprocess, "run", fake_run_linux_miss)
+    assert agent_mod.detect_vcat_running(system="linux") is False
+    assert seen_cmds[-1] == ["ps", "-eo", "args="]
+
+    def fake_run_linux_hit(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="/usr/bin/python3 app.py\n/opt/xiaovmao/vcat --headless\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(agent_mod.subprocess, "run", fake_run_linux_hit)
+    assert agent_mod.detect_vcat_running(system="linux") is True
+
+
+def test_get_vcat_status_serializes_concurrent_probes_with_lock(tmp_path):
+    """Concurrent /health calls must share a single locked probe within the 1.5s cache window."""
+    import concurrent.futures
+    import time
+    from executor.vcat_agent import VcatAgentRunner
+
+    calls = 0
+    active = 0
+    max_active = 0
+
+    def slow_inspector(mcp_url, *, mcp_ready, mcp_port_open, mcp_token_configured, mcp_error=None):
+        nonlocal calls, active, max_active
+        calls += 1
+        active += 1
+        max_active = max(max_active, active)
+        time.sleep(0.08)
+        active -= 1
+        return {
+            "status": "installed_not_running",
+            "status_message": "not running",
+            "installed": True,
+            "install_path": "/Applications/小V猫.app",
+            "running": False,
+            "can_launch": True,
+            "config_found": True,
+            "mcp_enabled": True,
+            "mcp_port": 3199,
+            "agent_mcp_port": 3199,
+            "port_mismatch": False,
+            "mcp_port_open": False,
+            "missing_write_modules": [],
+            "missing_write_module_labels": [],
+        }
+
+    runner = VcatAgentRunner(
+        server_url="http://127.0.0.1:8787",
+        mcp_url="http://127.0.0.1:3199/mcp",
+        mcp_token="",
+        state_dir=tmp_path / "agent_lock_state",
+        mcp_http_client=httpx.Client(),
+        vcat_inspector=slow_inspector,
+    )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        results = list(ex.map(lambda _: runner.health_snapshot(), range(6)))
+
+    assert calls == 1
+    assert max_active == 1
+    assert all(r["vcat"]["status"] == "installed_not_running" and r["vcat"]["running"] is False for r in results)
+
+
+def test_login_challenge_poll_imports_only_newly_scanned_account_not_existing(tmp_path):
+    """Polling a new_account_iframe challenge must import ONLY the newly added account, never pre-existing Vcat accounts."""
+    mcp_srv, mcp_url, mcp_state = start_mock_mcp_server()
+    mcp_state.accounts = [
+        {"uid": "pre_dy_1", "platform": "Douyin", "platformName": "抖音", "nickname": "存量抖音1", "loginStatus": "登录有效", "fansTotal": 100},
+        {"uid": "pre_xhs_1", "platform": "XiaoHongShu", "platformName": "小红书", "nickname": "存量小红书1", "loginStatus": "登录有效", "fansTotal": 200},
+        {"uid": "pre_ch_1", "platform": "Channels", "platformName": "视频号", "nickname": "存量视频号1", "loginStatus": "登录失效", "fansTotal": 50},
+    ]
+    try:
+        app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
+        with start_paired_agent(app, admin, mcp_url, tmp_path / "agent_poll_diff"):
+            # 0 accounts in acquisition-space initially
+            assert admin.get("/api/ops/accounts").json() == []
+
+            # 1. User opens scan modal for Douyin -> baseline captures the 3 pre-existing Vcat accounts
+            ch_resp = admin.post("/api/ops/login-links", json={"platform": "抖音"})
+            assert ch_resp.status_code == 200
+            ch = ch_resp.json()
+            assert ch["status"] == "WAITING_SCAN"
+            assert len(mcp_state.login_links) == 1
+
+            # 2. Poll before scanning -> detected=False, link kept alive, ZERO existing accounts imported
+            p0 = admin.post(f"/api/ops/auth-challenges/{ch['id']}/poll", json={})
+            assert p0.status_code == 200
+            d0 = p0.json()
+            assert d0["detected"] is False
+            assert d0["status"] == "WAITING_SCAN"
+            assert d0["imported_accounts"] == []
+            assert len(mcp_state.login_links) == 1
+            assert admin.get("/api/ops/accounts").json() == []
+
+            # 3. User scans Douyin QR -> ONLY 1 brand-new Douyin account appears in Vcat
+            mcp_state.accounts.append(
+                {
+                    "uid": "new_dy_999",
+                    "platform": "Douyin",
+                    "platformName": "抖音",
+                    "nickname": "刚扫的新抖音号",
+                    "loginStatus": "登录有效",
+                    "fansTotal": 12,
+                }
+            )
+            p1 = admin.post(f"/api/ops/auth-challenges/{ch['id']}/poll", json={})
+            assert p1.status_code == 200
+            d1 = p1.json()
+            assert d1["detected"] is True
+            assert d1["status"] == "VERIFIED"
+            assert len(d1["imported_accounts"]) == 1
+            assert d1["imported_accounts"][0]["vendor_uid"] == "new_dy_999"
+            assert d1["imported_accounts"][0]["nickname"] == "刚扫的新抖音号"
+            assert d1["imported_accounts"][0]["source"] == "web_iframe"
+            # Login link is cleaned up automatically
+            assert len(mcp_state.login_links) == 0
+
+            # CRITICAL: Only the newly scanned account exists in acquisition-space; none of the 3 pre-existing accounts were pulled in!
+            all_accs = admin.get("/api/ops/accounts").json()
+            assert [a["vendor_uid"] for a in all_accs] == ["new_dy_999"]
+
+            # 4. Relogin flow: expire new_dy_999 in DB & Vcat, create relogin link, poll auto-detects recovery without pulling other accounts
+            acc_id = all_accs[0]["id"]
+            with app.state.Session() as db:
+                row = db.get(PlatformAccount, acc_id)
+                row.login_status = "登录失效"
+                db.commit()
+            mcp_state.accounts[-1]["loginStatus"] = "登录失效"
+
+            rl = admin.post(f"/api/ops/accounts/{acc_id}/login-link", json={}).json()
+            assert rl["challenge_type"] == "account_relogin"
+            r_wait = admin.post(f"/api/ops/auth-challenges/{rl['id']}/poll", json={}).json()
+            assert r_wait["detected"] is False
+
+            mcp_state.accounts[-1]["loginStatus"] = "登录有效"
+            r_done = admin.post(f"/api/ops/auth-challenges/{rl['id']}/poll", json={}).json()
+            assert r_done["detected"] is True
+            assert r_done["status"] == "VERIFIED"
+            assert len(r_done["imported_accounts"]) == 1
+            assert r_done["imported_accounts"][0]["login_status"] == "登录有效"
+            # Still only that 1 account in acquisition-space!
+            assert [a["vendor_uid"] for a in admin.get("/api/ops/accounts").json()] == ["new_dy_999"]
+
+            # 5. Idempotent remove_account: if account was manually removed in local client first ("未找到账号"),
+            # removing from platform still succeeds cleanly instead of failing with 502.
+            mcp_state.accounts = [a for a in mcp_state.accounts if a["uid"] != "new_dy_999"]
+            rem_res = admin.post(
+                f"/api/ops/accounts/{acc_id}/remove",
+                json={"confirm": True, "confirm_nickname": "刚扫的新抖音号", "cancel_pending": False},
+            )
+            assert rem_res.status_code == 200
+            rem_body = rem_res.json()
+            assert rem_body["account_status"] == "removed"
+            assert rem_body.get("already_missing_on_client") is True
+            assert admin.get("/api/ops/accounts").json() == []
+    finally:
+        mcp_srv.shutdown()

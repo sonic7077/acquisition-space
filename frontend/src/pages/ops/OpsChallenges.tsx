@@ -1,6 +1,6 @@
 import { Pagination, usePagination } from "../../components/Pagination";
-import { useEffect, useState } from "react";
-import { RefreshCw, QrCode, CheckCircle2, XCircle } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { RefreshCw, QrCode, CheckCircle2, XCircle, ExternalLink } from "lucide-react";
 import { api, post, type Row } from "../../api";
 import { Badge, Card, Empty, Modal, Notice, fmt, safeHttpUrl } from "../../components/ui";
 import { type Ctx } from "../../context";
@@ -15,7 +15,13 @@ const challengeTypeLabel = (type?: string) =>
 export default function OpsChallenges(c: Ctx) {
   const [challenges, setChallenges] = useState<Row[]>([]),
     [offlineTasks, setOfflineTasks] = useState<Row[]>([]),
-    [qrItem, setQrItem] = useState<Row | null>(null);
+    [qrItem, setQrItem] = useState<Row | null>(null),
+    [iframeReady, setIframeReady] = useState(false),
+    [elapsedSec, setElapsedSec] = useState(0),
+    [pollCount, setPollCount] = useState(0),
+    [pollHint, setPollHint] = useState(""),
+    [polling, setPolling] = useState(false);
+  const pollBusyRef = useRef(false);
 
   const load = () => {
     api<Row[]>("/ops/auth-challenges").then(setChallenges).catch(() => {});
@@ -28,6 +34,60 @@ export default function OpsChallenges(c: Ctx) {
   useEffect(() => {
     load();
   }, [c.version, c.can("ops-tasks")]);
+
+  const pollChallengeItem = async (
+    item: Row,
+    opts?: { confirmRelogin?: boolean; manual?: boolean },
+  ) => {
+    if (!item?.id || pollBusyRef.current) return;
+    pollBusyRef.current = true;
+    if (opts?.manual) setPolling(true);
+    try {
+      const res = (await post(
+        `/ops/auth-challenges/${item.id}/poll`,
+        opts?.confirmRelogin ? { confirm_relogin: true } : {},
+      )) as Row;
+      setPollCount((n) => n + 1);
+      if (res?.detected) {
+        setQrItem(null);
+        setPollHint("");
+        c.notify(String(res.message || "已完成扫码授权并更新账号"));
+        load();
+        return;
+      }
+      if (opts?.manual) {
+        setPollHint(String(res?.message || "暂未检测到新授权账号，请先完成手机扫码确认"));
+      }
+    } catch {
+      if (opts?.manual) setPollHint("检测授权状态失败，请确认本机执行端在线后重试");
+    } finally {
+      pollBusyRef.current = false;
+      if (opts?.manual) setPolling(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!qrItem?.id || qrItem.challenge_type === "channels_face_verify" || qrItem.status !== "WAITING_SCAN") {
+      return;
+    }
+    const active = qrItem;
+    setIframeReady(false);
+    setElapsedSec(0);
+    setPollCount(0);
+    setPollHint("");
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void pollChallengeItem(active);
+      }
+    }, 1500);
+    const secTimer = window.setInterval(() => {
+      setElapsedSec((s) => s + 1);
+    }, 1000);
+    return () => {
+      window.clearInterval(pollTimer);
+      window.clearInterval(secTimer);
+    };
+  }, [qrItem?.id, qrItem?.challenge_type, qrItem?.status]);
 
   const offlinePage = usePagination(offlineTasks);
   const challengePage = usePagination(challenges);
@@ -120,7 +180,7 @@ export default function OpsChallenges(c: Ctx) {
                         {!["CANCELLED", "EXPIRED"].includes(ch.status) && (
                           <button className="text-button" onClick={() => setQrItem(ch)}>
                             <QrCode size={14} />
-                            展示二维码
+                            {ch.challenge_type === "channels_face_verify" ? "展示二维码" : "打开扫码登录"}
                           </button>
                         )}
                         {!["VERIFIED", "CANCELLED", "EXPIRED"].includes(ch.status) && (
@@ -166,48 +226,150 @@ export default function OpsChallenges(c: Ctx) {
 
       {qrItem && (
         <Modal
-          title={`${qrItem.platform_name}${qrItem.account_nickname ? ` · ${qrItem.account_nickname}` : ""} · ${qrItem.challenge_type === "channels_face_verify" ? "发布扫脸核验二维码" : "登录链接二维码"}`}
-          onClose={() => setQrItem(null)}
+          title={`${qrItem.platform_name}${qrItem.account_nickname ? ` · ${qrItem.account_nickname}` : ""} · ${qrItem.challenge_type === "channels_face_verify" ? "发布扫脸核验二维码" : "平台扫码登录"}`}
+          onClose={() => {
+            setQrItem(null);
+            setPollHint("");
+          }}
         >
-          <div className="ops-qr-wrap">
-            <img
-              src={`${qrItem.qr_endpoint}?v=${qrItem.id}`}
-              alt="授权验证二维码"
-              className="ops-qr-img"
-            />
-            <p className="muted">
-              {qrItem.challenge_type === "channels_face_verify"
-                ? "请使用微信扫描上方二维码完成视频号发布扫脸核验（仅适用于当前登录仍有效的视频号账号）。"
-                : "请使用微信/对应平台 App 扫描上方登录链接二维码（登录助手）完成注册或过期重登。"}
-            </p>
-          </div>
-          <div className="modal-actions">
-            {safeHttpUrl(qrItem.iframe_url) && (
-              <a
-                className="button-link"
-                href={safeHttpUrl(qrItem.iframe_url)}
-                target="_blank"
-                rel="noreferrer"
-              >
-                新窗口打开登录助手 ↗
-              </a>
-            )}
-            <button
-              className="primary"
-              onClick={() =>
-                c.run(async () => {
-                  await post(`/ops/auth-challenges/${qrItem.id}/complete`, {});
-                  if (qrItem.challenge_type !== "channels_face_verify") {
-                    await post("/ops/accounts/sync", { node_id: qrItem.node_id }).catch(() => {});
+          {qrItem.challenge_type === "channels_face_verify" ? (
+            <>
+              <div className="ops-qr-wrap">
+                <img
+                  src={`${qrItem.qr_endpoint}?v=${qrItem.id}`}
+                  alt="授权验证二维码"
+                  className="ops-qr-img"
+                />
+                <p className="muted">
+                  请使用微信扫描上方二维码完成视频号发布扫脸核验（仅适用于当前登录仍有效的视频号账号）。
+                </p>
+              </div>
+              <div className="modal-actions">
+                <button
+                  className="primary"
+                  onClick={() =>
+                    c.run(async () => {
+                      await post(`/ops/auth-challenges/${qrItem.id}/complete`, {});
+                      setQrItem(null);
+                      load();
+                    }, "已确认完成验证")
                   }
-                  setQrItem(null);
-                  load();
-                }, "已确认完成验证")
-              }
-            >
-              我已完成手机确认
-            </button>
-          </div>
+                >
+                  我已完成手机确认
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <Notice>
+                请在下方页面点击「获取登录二维码」，再用手机「{qrItem.platform_name}」App 直接扫码；授权成功后将自动关闭窗口，仅导入或更新本次扫码账号。
+              </Notice>
+              {safeHttpUrl(qrItem.iframe_url) ? (
+                <div style={{ margin: "10px 0" }}>
+                  <div
+                    style={{
+                      position: "relative",
+                      height: 310,
+                      overflow: "hidden",
+                      border: "1px solid #e2e8f0",
+                      borderRadius: 12,
+                      background: "#fff",
+                    }}
+                  >
+                    {!iframeReady && (
+                      <div
+                        style={{
+                          position: "absolute",
+                          inset: 0,
+                          zIndex: 2,
+                          display: "flex",
+                          flexDirection: "column",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          gap: 8,
+                          background: "rgba(255,255,255,0.94)",
+                          color: "#334155",
+                          fontSize: 13,
+                        }}
+                      >
+                        <RefreshCw size={22} className="ops-spin" color="#2563eb" />
+                        <span>正在加载「{qrItem.platform_name}」扫码页面…</span>
+                      </div>
+                    )}
+                    <iframe
+                      key={qrItem.id}
+                      src={safeHttpUrl(qrItem.iframe_url)}
+                      title={`${qrItem.platform_name}扫码登录`}
+                      referrerPolicy="no-referrer"
+                      onLoad={() => setIframeReady(true)}
+                      style={{
+                        width: "58.82%",
+                        height: 300,
+                        margin: "-82px auto 0",
+                        display: "block",
+                        border: "none",
+                        transform: "scale(1.7)",
+                        transformOrigin: "top center",
+                        background: "#fff",
+                      }}
+                    />
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: 8,
+                      marginTop: 8,
+                      padding: "8px 12px",
+                      borderRadius: 8,
+                      background: "#eff6ff",
+                      border: "1px solid #bfdbfe",
+                      fontSize: 12,
+                      color: "#1e40af",
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      {qrItem.status === "WAITING_SCAN" && <RefreshCw size={13} className="ops-spin" />}
+                      {pollHint || `正在持续监听「${qrItem.platform_name}」授权结果 · 已等待 ${elapsedSec}s（第 ${pollCount} 次检测）`}
+                    </span>
+                    <a
+                      href={safeHttpUrl(qrItem.iframe_url)}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 4, whiteSpace: "nowrap" }}
+                    >
+                      <ExternalLink size={12} />
+                      新标签页打开
+                    </a>
+                  </div>
+                </div>
+              ) : (
+                <Notice>未能获取登录页地址，请取消后重新发起扫码。</Notice>
+              )}
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  disabled={polling || qrItem.status !== "WAITING_SCAN"}
+                  onClick={() => void pollChallengeItem(qrItem, { manual: true })}
+                >
+                  <RefreshCw size={14} />
+                  {polling ? "检测中…" : "立即检测授权结果"}
+                </button>
+                {qrItem.challenge_type === "account_relogin" && (
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={polling || qrItem.status !== "WAITING_SCAN"}
+                    onClick={() => void pollChallengeItem(qrItem, { confirmRelogin: true, manual: true })}
+                  >
+                    我已完成重登 · 刷新该账号
+                  </button>
+                )}
+              </div>
+            </>
+          )}
         </Modal>
       )}
     </>

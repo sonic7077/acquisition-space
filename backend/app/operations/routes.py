@@ -452,6 +452,15 @@ def register_operations(app, authenticated_user):
     def complete_challenge(challenge_id: str, actor=Depends(actor_dep)):
         return service.complete_challenge(actor, challenge_id)
 
+    @app.post("/api/ops/auth-challenges/{challenge_id}/poll")
+    def poll_challenge(challenge_id: str, data: dict | None = None, actor=Depends(actor_dep)):
+        payload = data or {}
+        return service.poll_login_challenge(
+            actor,
+            challenge_id,
+            confirm_relogin=bool(payload.get("confirm_relogin", False)),
+        )
+
     @app.post("/api/ops/auth-challenges/{challenge_id}/cancel")
     def cancel_challenge(challenge_id: str, actor=Depends(actor_dep)):
         return service.cancel_challenge(actor, challenge_id)
