@@ -1,6 +1,7 @@
 """Resolve public video media via TikHub and transcribe its original audio."""
 from dataclasses import dataclass
 from hashlib import sha256
+import importlib.util
 import logging
 from math import ceil
 import os
@@ -44,6 +45,18 @@ SUPPORTED_AUDIO_ERROR = f'视频超过 {MAX_AUDIO_SECONDS // 60} 分钟转写上
 MAX_TEXT_CHARS = 20_000
 LOCAL_ASR = BoundedSemaphore(1)
 LOGGER = logging.getLogger(__name__)
+FASTER_WHISPER_FILES = (
+    ('config.json', 10),
+    ('model.bin', 10_000_000),
+    ('tokenizer.json', 10),
+    ('vocabulary.txt', 10),
+)
+FASTER_WHISPER_MIRRORS = (
+    'https://modelscope.cn/models/Systran/faster-whisper-{model}/resolve/master/{filename}',
+    'https://hf-mirror.com/Systran/faster-whisper-{model}/resolve/main/{filename}',
+    'https://huggingface.co/Systran/faster-whisper-{model}/resolve/main/{filename}',
+)
+_FASTER_WHISPER_MODELS: dict[str, object] = {}
 MEDIA_DOMAINS = {
     '抖音': ('douyinvod.com', 'douyinpic.com', 'bytecdn.cn', 'bytecdn.com',
            'v5-dy-ov-experiment.zjcdn.com', 'v3-dy-o.zjcdn.com'),
@@ -214,6 +227,20 @@ def read_platform_audio(http, urls, media, target, progress):
     raise IntegrationError('平台视频暂时无法读取，请核对原视频或手工补充逐字稿')
 
 
+def ffmpeg_executable() -> str | None:
+    found = shutil.which('ffmpeg')
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return exe
+    except Exception:
+        pass
+    return None
+
+
 def audio_file(source, target):
     try:
         with wave.open(str(source), 'rb') as wav:
@@ -223,7 +250,7 @@ def audio_file(source, target):
                 return source
     except (wave.Error, EOFError):
         pass
-    ffmpeg = shutil.which('ffmpeg')
+    ffmpeg = ffmpeg_executable()
     if not ffmpeg:
         raise HTTPException(409, '音轨提取需要本机安装 FFmpeg，请联系管理员或手工补充逐字稿')
     try:
@@ -256,19 +283,154 @@ def local_whisper():
         Path('/usr/local/bin/whisper'),
     ]
     binary = next((p for p in binary_candidates if p and p.is_file() and os.access(p, os.X_OK)), None)
-    if not binary:
-        return None
-    env_model = os.environ.get('WHISPER_MODEL_PATH', '').strip()
-    model_candidates = [
-        Path(env_model) if env_model else None,
-        Path(os.environ.get('XDG_CACHE_HOME') or user_dir / '.cache') / 'whisper' / 'base.pt',
-        Path('/var/lib/acquisition-space/whisper/base.pt'),
-        Path('/opt/acquisition-space/tools/whisper/base.pt'),
-    ]
-    model = next((p for p in model_candidates if p and p.is_file()), None)
-    if model:
-        return binary, model
+    if binary:
+        env_model = os.environ.get('WHISPER_MODEL_PATH', '').strip()
+        model_candidates = [
+            Path(env_model) if env_model else None,
+            Path(os.environ.get('XDG_CACHE_HOME') or user_dir / '.cache') / 'whisper' / 'base.pt',
+            Path('/var/lib/acquisition-space/whisper/base.pt'),
+            Path('/opt/acquisition-space/tools/whisper/base.pt'),
+        ]
+        model = next((p for p in model_candidates if p and p.is_file()), None)
+        if model:
+            return binary, model
+    if os.environ.get('WHISPER_DISABLE_FASTER', '').strip() != '1' and importlib.util.find_spec('faster_whisper'):
+        model_name = os.environ.get('FASTER_WHISPER_MODEL', 'base').strip() or 'base'
+        return 'faster-whisper', model_name
     return None
+
+
+def faster_whisper_model_dir(model_name: str, model_dir: Path | None = None) -> Path:
+    if model_dir is not None:
+        base = Path(model_dir)
+    elif env_dir := os.environ.get('WHISPER_MODEL_DIR', '').strip():
+        base = Path(env_dir)
+    else:
+        base = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'whisper'
+    return base / f'faster-whisper-{model_name}'
+
+
+def ensure_faster_whisper_model(model_name: str, model_dir: Path | None = None, stage_progress=None) -> Path:
+    target_dir = faster_whisper_model_dir(model_name, model_dir)
+    if all((target_dir / name).is_file() and (target_dir / name).stat().st_size >= min_bytes
+           for name, min_bytes in FASTER_WHISPER_FILES):
+        return target_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
+    with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(300.0, connect=20.0)) as http:
+        for name, min_bytes in FASTER_WHISPER_FILES:
+            dest = target_dir / name
+            if dest.is_file() and dest.stat().st_size >= min_bytes:
+                continue
+            last_error = None
+            downloaded_ok = False
+            for template in FASTER_WHISPER_MIRRORS:
+                url = template.format(model=model_name, filename=name)
+                part = target_dir / f'{name}.{uuid4().hex}.part'
+                try:
+                    with http.stream('GET', url) as resp:
+                        if resp.status_code != 200:
+                            last_error = f'HTTP {resp.status_code}'
+                            continue
+                        total = int(resp.headers.get('content-length') or 0)
+                        received = 0
+                        last_reported = -1
+                        if stage_progress and name == 'model.bin':
+                            stage_progress(60, '首次下载本机 Whisper 模型')
+                        with part.open('wb') as out:
+                            for chunk in resp.iter_bytes(262_144):
+                                if not chunk:
+                                    continue
+                                out.write(chunk)
+                                received += len(chunk)
+                                if stage_progress and name == 'model.bin' and total > 0:
+                                    pct = min(100, int(received * 100 / total))
+                                    if pct - last_reported >= 5 or pct == 100:
+                                        last_reported = pct
+                                        stage_progress(60 + pct * 12 // 100, f'首次下载本机 Whisper 模型（{pct}%）')
+                    if part.stat().st_size < min_bytes:
+                        last_error = f'文件大小异常（{part.stat().st_size}B）'
+                        part.unlink(missing_ok=True)
+                        continue
+                    os.replace(part, dest)
+                    downloaded_ok = True
+                    break
+                except HTTPException:
+                    part.unlink(missing_ok=True)
+                    raise
+                except Exception as exc:
+                    part.unlink(missing_ok=True)
+                    last_error = f'{type(exc).__name__}: {exc}'
+                    LOGGER.warning('Failed downloading %s from %s: %s', name, url, last_error)
+            if not downloaded_ok:
+                raise RetryableTranscriptError(f'本机 Whisper 模型下载失败（{name}：{last_error or "网络异常"}），等待自动重试')
+    return target_dir
+
+
+def _transcribe_faster_whisper(model_name, audio, progress, *, language=None, model_dir=None, stage_progress=None):
+    import numpy as np
+    from faster_whisper import WhisperModel
+
+    resolved_dir = ensure_faster_whisper_model(model_name, model_dir=model_dir, stage_progress=stage_progress)
+    cache_key = str(resolved_dir)
+    model = _FASTER_WHISPER_MODELS.get(cache_key)
+    if model is None:
+        if stage_progress:
+            stage_progress(73, '加载本机 Whisper 模型')
+        threads = max(1, min(4, os.cpu_count() or 2))
+        model = WhisperModel(cache_key, device='cpu', compute_type='int8', cpu_threads=threads, local_files_only=True)
+        _FASTER_WHISPER_MODELS[cache_key] = model
+
+    duration = 0.0
+    audio_input: object = str(audio)
+    try:
+        with wave.open(str(audio), 'rb') as wav:
+            rate = wav.getframerate()
+            channels = wav.getnchannels()
+            width = wav.getsampwidth()
+            frames = wav.getnframes()
+            if rate:
+                duration = frames / rate
+            if rate == 16_000 and channels == 1 and width == 2 and frames > 0:
+                pcm = wav.readframes(frames)
+                audio_input = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    except (wave.Error, EOFError):
+        duration = 0.0
+
+    timeout = local_asr_timeout(audio)
+    deadline = time.monotonic() + timeout
+    kwargs = {
+        'task': 'transcribe',
+        'beam_size': 5,
+        'temperature': 0.0,
+        'condition_on_previous_text': False if language else True,
+    }
+    if language:
+        kwargs['language'] = language
+    else:
+        kwargs['initial_prompt'] = '如果是中文口播，请按原话使用简体中文逐字记录。'
+
+    try:
+        segments, _info = model.transcribe(audio_input, vad_filter=True, **kwargs)
+    except Exception as exc:
+        LOGGER.warning('faster-whisper vad_filter failed (%s), retrying without VAD', type(exc).__name__)
+        segments, _info = model.transcribe(audio_input, vad_filter=False, **kwargs)
+
+    parts: list[str] = []
+    last_percent = -1
+    for seg in segments:
+        if time.monotonic() > deadline:
+            raise subprocess.TimeoutExpired(['faster-whisper'], timeout)
+        piece = (seg.text or '').strip()
+        if piece:
+            parts.append(piece)
+        if duration > 0:
+            percent = min(99, max(0, int(seg.end * 100 / duration)))
+            if percent > last_percent:
+                last_percent = percent
+                progress(percent)
+    if last_percent < 100:
+        progress(100)
+    return transcript_text('\n'.join(parts))
 
 
 def transcript_text(value):
@@ -289,11 +451,21 @@ def local_asr_timeout(audio):
     return max(MIN_LOCAL_ASR_TIMEOUT, ceil(seconds / 3))
 
 
-def transcribe_locally(spec, audio, folder, progress, *, language=None):
+def transcribe_locally(spec, audio, folder, progress, *, language=None, model_dir=None, stage_progress=None):
     if not LOCAL_ASR.acquire(timeout=3):
         raise RetryableTranscriptError('本机正在转写另一条视频，等待自动重试')
     binary, model = spec
     try:
+        if binary == 'faster-whisper':
+            try:
+                return _transcribe_faster_whisper(
+                    model, audio, progress, language=language, model_dir=model_dir, stage_progress=stage_progress,
+                )
+            except (HTTPException, IntegrationError):
+                raise
+            except (OSError, subprocess.SubprocessError, UnicodeError, RuntimeError, ValueError) as exc:
+                LOGGER.warning('faster-whisper transcription failed (%s: %s)', type(exc).__name__, exc)
+                raise IntegrationError('本机 Whisper 转写失败，请手工补充逐字稿') from None
         timeout = local_asr_timeout(audio)
         command = [str(binary), str(audio), '--model', str(model), '--device', 'cpu',
                    '--output_dir', str(folder), '--output_format', 'txt', '--task', 'transcribe',
@@ -643,9 +815,16 @@ def execute_transcript(app, key, prepared, audit):
             progress(60, '识别语音')
             if whisper:
                 try:
-                    text = transcribe_locally(
-                        whisper, audio, folder, lambda percent: progress(60 + percent * 35 // 100, '识别语音'),
-                    )
+                    if whisper[0] == 'faster-whisper':
+                        text = transcribe_locally(
+                            whisper, audio, folder, lambda percent: progress(60 + percent * 35 // 100, '识别语音'),
+                            model_dir=app.state.data_dir / 'whisper-models',
+                            stage_progress=progress,
+                        )
+                    else:
+                        text = transcribe_locally(
+                            whisper, audio, folder, lambda percent: progress(60 + percent * 35 // 100, '识别语音'),
+                        )
                 except RetryableTranscriptError:
                     raise
                 except IntegrationError:

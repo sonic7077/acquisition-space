@@ -13,8 +13,16 @@ dependencies = [
     "python-docx>=1.1,<2",
     "openpyxl>=3.1,<4",
     "pillow>=11.3,<13",
+    "faster-whisper>=1.1,<2",
+    "imageio-ffmpeg>=0.5,<1",
 ]
 [dependency-groups]
 dev = ["pytest>=8,<10"]
 [tool.pytest.ini_options]
 pythonpath = [".."]
+[tool.uv]
+required-environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]

@@ -190,3 +190,23 @@ def test_local_whisper_honors_env_paths(tmp_path, monkeypatch):
 
     found = transcript.local_whisper()
     assert found == (fake_bin, fake_model)
+
+
+def test_local_whisper_and_ffmpeg_fallback_to_bundled_engines(tmp_path, monkeypatch):
+    monkeypatch.delenv('WHISPER_BIN', raising=False)
+    monkeypatch.delenv('WHISPER_MODEL_PATH', raising=False)
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(transcript.shutil, 'which', lambda _name: None)
+    monkeypatch.setattr(transcript.Path, 'is_file', lambda self: False if 'whisper' in str(self) else self.exists())
+
+    assert transcript.local_whisper() == ('faster-whisper', 'base')
+    ff = transcript.ffmpeg_executable()
+    assert ff is not None and 'ffmpeg' in ff.lower()
+
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        _login(client, 'admin', 'admin')
+        st = client.get('/api/collection/status').json()
+        assert st['local_whisper_ready'] is True
+        assert st['whisper_engine'] == 'faster-whisper'
+        assert st['ffmpeg_ready'] is True

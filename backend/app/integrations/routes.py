@@ -79,6 +79,8 @@ def register(app, get_db, current, audit):
 
     @app.get('/api/collection/status')
     def status(user=Depends(current), db=Depends(get_db)):
+        from . import transcript as transcript_mod
+
         cfg = settings(db, 'collection')
         fs = settings(db, 'feishu')
         budget_date = business_today()
@@ -86,10 +88,17 @@ def register(app, get_db, current, audit):
             fs.get('enabled')
             and (fs.get('auth_mode') == 'cli' or (fs.get('app_id') and fs.get('app_secret_encrypted')))
         )
+        whisper_spec = transcript_mod.local_whisper()
+        whisper_engine = (
+            'faster-whisper' if whisper_spec and whisper_spec[0] == 'faster-whisper'
+            else ('cli' if whisper_spec else None)
+        )
         return {'configured': bool(cfg.get('api_key_encrypted')), 'enabled': bool(cfg.get('enabled')),
                 'daily_budget': int(cfg.get('daily_budget') or 100), 'today_calls': tikhub_budget_calls(db, user.id, budget_date),
                 'budget_date': budget_date, 'budget_scope': 'user',
                 'feishu_enabled': bool(fs.get('enabled')), 'feishu_ready': feishu_ready,
+                'local_whisper_ready': bool(whisper_spec), 'whisper_engine': whisper_engine,
+                'ffmpeg_ready': bool(transcript_mod.ffmpeg_executable()),
                 'platforms': list(PLATFORMS.values()), 'platform_ids': list(PLATFORMS)}
 
     @app.post('/api/collection/search')
