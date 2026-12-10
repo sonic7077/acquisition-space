@@ -31,15 +31,15 @@ export default function MiniMaxVoiceSettings({
   async function testConnection() {
     setChecking(true);
     setError("");
-    setCheckMsg({ text: "正在验证 MiniMax API Key 并读取已有克隆音色…" });
+    setCheckMsg({ text: "正在验证音频服务 API Key 并读取已有克隆音色…" });
     try {
       const res = await post("/settings/minimax-tts/check", {}) as { ok: boolean; cloned_voices?: ClonedVoice[] };
       const list = Array.isArray(res.cloned_voices) ? res.cloned_voices : [];
       setVoices(list);
       setCheckMsg({
         text: list.length
-          ? `MiniMax 连接正常，共读取到 ${list.length} 个可用音色。`
-          : "MiniMax 连接正常，当前账号尚未创建克隆音色（可在下方上传音频一键克隆）。",
+          ? `音频服务连接正常，共读取到 ${list.length} 个可用音色。`
+          : "音频服务连接正常，当前账号尚未创建克隆音色（可在下方上传音频一键克隆）。",
       });
     } catch (failure) {
       setCheckMsg({ text: getError(failure), error: true });
@@ -57,7 +57,7 @@ export default function MiniMaxVoiceSettings({
         }),
       });
       onSettingsUpdated(next);
-    }, `已设为默认 MiniMax 音色：${voice.voice_name}`);
+    }, `已设为默认音频音色：${voice.voice_name}`);
   }
 
   async function handleClone(event: FormEvent<HTMLFormElement>) {
@@ -73,7 +73,7 @@ export default function MiniMaxVoiceSettings({
       if (customVoiceId.trim()) form.append("voice_id", customVoiceId.trim());
       const res = await run(
         () => api<{ voice_id: string; voice_name: string }>("/settings/minimax-tts/clone", { method: "POST", body: form }),
-        "MiniMax 音色已克隆并设为默认音色",
+        "音频音色已克隆并设为默认音色",
       );
       if (res) {
         const refreshed = await api<Row>("/settings");
@@ -92,15 +92,15 @@ export default function MiniMaxVoiceSettings({
   }
 
   return <section className="schema-preview" aria-labelledby="minimax-voice-section">
-    <h3 id="minimax-voice-section">MiniMax 连通性测试与一键声音克隆</h3>
+    <h3 id="minimax-voice-section">音频连通性测试与一键声音克隆</h3>
     <p className="muted">
       保存 API Key 后，可测试连接并读取已有音色，或直接上传 10 秒–5 分钟清晰人声（MP3/M4A/WAV，≤20 MB）完成快速复刻并绑定为默认音色。
-      MiniMax 复刻音色需在 7 天内至少使用一次配音以长期保留。
+      复刻音色需在 7 天内至少使用一次配音以长期保留。
     </p>
     <p role="status">
       {config?.voice_id
-        ? `当前默认 MiniMax 音色：${config.voice_name ? `${config.voice_name}（${config.voice_id}）` : config.voice_id}`
-        : "尚未绑定默认 MiniMax 克隆音色（也可在视频生成时临时上传参考音频）"}
+        ? `当前默认音频音色：${config.voice_name ? `${config.voice_name}（${config.voice_id}）` : config.voice_id}`
+        : "尚未绑定默认克隆音色（也可在视频生成时临时上传参考音频）"}
     </p>
     <div className="button-row">
       <button type="button" disabled={checking || !hasKey} onClick={() => void testConnection()}>
@@ -170,7 +170,7 @@ export default function MiniMaxVoiceSettings({
             disabled={cloning}
             onChange={event => setAuthorized(event.target.checked)}
           />
-          我确认这是本人录音或已获得声音权利人授权，同意上传至 MiniMax 进行声音复刻。
+          我确认这是本人录音或已获得声音权利人授权，同意上传用于音频声音复刻。
         </label>
         <div className="form-actions start">
           <button type="submit" className="primary" disabled={cloning || !authorized || !hasKey}>

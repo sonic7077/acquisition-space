@@ -56,24 +56,24 @@ class ChanjingAgentClient(ChanjingClient):
             with self._http.stream('POST', AGENT_URL, headers=self._headers(), json=request, timeout=timeout) as response:
                 status = response.status_code
                 if not response.is_success:
-                    raise ChanjingError('蝉镜 Agent HTTP 请求失败', path='/mcp', http_status=status)
+                    raise ChanjingError('数字人 Agent HTTP 请求失败', path='/mcp', http_status=status)
                 if method == 'initialize':
                     self._session = response.headers.get('Mcp-Session-Id')
                     self._token = self._session or ''
                 if notify:
                     if status == 202:
                         return None
-                    raise ChanjingError('蝉镜 Agent 未接受会话初始化', path='/mcp', http_status=status)
+                    raise ChanjingError('数字人 Agent 未接受会话初始化', path='/mcp', http_status=status)
                 for message in self._messages(response, self._clock() + timeout):
                     if isinstance(message, dict) and message.get('id') == request['id']:
                         if isinstance(message.get('result'), dict):
                             return message['result']
                         error = message.get('error')
-                        raise ChanjingError('蝉镜 Agent 调用失败', path='/mcp',
+                        raise ChanjingError('数字人 Agent 调用失败', path='/mcp',
                                             code=self._safe(error.get('code')) if isinstance(error, dict) else None)
         except (httpx.HTTPError, ValueError) as exc:
-            raise ChanjingError('蝉镜 Agent HTTPS 响应不可用', path='/mcp', reason=type(exc).__name__) from None
-        raise ChanjingError('蝉镜 Agent 未返回对应的 MCP 响应', path='/mcp')
+            raise ChanjingError('数字人 Agent HTTPS 响应不可用', path='/mcp', reason=type(exc).__name__) from None
+        raise ChanjingError('数字人 Agent 未返回对应的 MCP 响应', path='/mcp')
 
     def _messages(self, response, expires):
         if not response.headers.get('Content-Type', '').startswith('text/event-stream'):
@@ -82,7 +82,7 @@ class ChanjingAgentClient(ChanjingClient):
         event = []
         for line in response.iter_lines():
             if self._clock() >= expires:
-                raise ChanjingError('等待蝉镜 Agent 响应超时', path='/mcp')
+                raise ChanjingError('等待数字人 Agent 响应超时', path='/mcp')
             if line.startswith('data:'):
                 event.append(line.removeprefix('data:').lstrip(' '))
             elif not line and event:
@@ -97,7 +97,7 @@ class ChanjingAgentClient(ChanjingClient):
                           deadline=deadline)
         version = hello.get('protocolVersion')
         if version not in MCP_VERSIONS:
-            raise ChanjingError('蝉镜 Agent 返回了不支持的 MCP 协议版本', path='/mcp')
+            raise ChanjingError('数字人 Agent 返回了不支持的 MCP 协议版本', path='/mcp')
         self._protocol = version
         self._rpc('notifications/initialized', {}, deadline=deadline, notify=True)
 
@@ -116,7 +116,7 @@ class ChanjingAgentClient(ChanjingClient):
             cursors.add(cursor)
             params = {'cursor': cursor}
         if set(TOOLS.values()) - tools:
-            raise ChanjingError('当前蝉镜 Agent 缺少口播流程所需工具', path='/mcp')
+            raise ChanjingError('当前数字人 Agent 缺少口播流程所需工具', path='/mcp')
         super().check_connection()
 
     @staticmethod
@@ -132,12 +132,12 @@ class ChanjingAgentClient(ChanjingClient):
                     continue
                 if isinstance(value, dict) and 'code' in value:
                     return value
-        raise ChanjingError('蝉镜 Agent 未返回可校验的业务响应', path='/mcp')
+        raise ChanjingError('数字人 Agent 未返回可校验的业务响应', path='/mcp')
 
     def _call(self, method, path, *, deadline=None, **options):
         tool = TOOLS.get(path)
         if not tool:
-            raise ChanjingError('当前流程不支持此蝉镜 Agent 工具', path='/mcp')
+            raise ChanjingError('当前流程不支持此数字人 Agent 工具', path='/mcp')
         start = self._clock()
         try:
             self._initialize(deadline)
@@ -156,5 +156,5 @@ class ChanjingAgentClient(ChanjingClient):
         valid = type(code) is int and code == 0 and result.get('isError') is not True
         self._emit({**meta, **(self._task_details(path, data) if valid else {})})
         if not valid:
-            raise ChanjingError('蝉镜 Agent 工具返回失败', **meta)
+            raise ChanjingError('数字人 Agent 工具返回失败', **meta)
         return data, meta

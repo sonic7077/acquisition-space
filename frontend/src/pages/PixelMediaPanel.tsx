@@ -2,10 +2,11 @@ import { X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, post } from "../api";
 import { Field, getError } from "../components/ui";
+import CartoonLoading from "../components/CartoonLoading";
 import type { Ctx } from "../context";
 
 type Gender = "male" | "female";
-type Voice = Gender | "clone" | "minimax" | "chanjing_self";
+type Voice = Gender | "minimax";
 type CloneSource = "saved" | "upload";
 type DigitalPerson = "public" | "self";
 type Cover = "portrait" | "landscape";
@@ -175,8 +176,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
   const [reload, setReload] = useState(0);
   const query = "/assets/pixel?" + new URLSearchParams({ draft_id: draftId, version: String(version) });
   const progressStage = job && job.status in stage ? stage[job.status as keyof typeof stage] : undefined;
-  const engineName = config?.clone_engine === "qwen" ? "Qwen3-TTS" : "Spark-TTS";
-  const canUseSaved = config?.clone_available && config.reference_configured;
 
   const schemes = config?.schemes ?? fallbackSchemes;
   const scheme = schemes.find(item => item.id === schemeId) ?? schemes[0];
@@ -186,18 +185,14 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
   const isFramevideo = scheme.id === "framevideo";
   const supportsTransition = !isFramevideo;
   const publicTransition = supportsTransition && transition && digitalPerson === "public";
-  const selectedVoice: Voice = isFramevideo
-    ? (voice === "female" || voice === "chanjing_self" || voice === "minimax" ? voice : "male")
-    : (voice === "chanjing_self" ? "male" : voice);
+  const selectedVoice: Voice = voice === "female" || voice === "minimax" ? voice : "male";
   const standardVoice = selectedVoice === "male" || selectedVoice === "female";
-  const usingLocalClone = !isFramevideo && selectedVoice === "clone";
   const usingMinimax = selectedVoice === "minimax";
-  const usingChanjingSelf = isFramevideo && selectedVoice === "chanjing_self";
-  const hasSavedSource = usingMinimax ? Boolean(config?.minimax_voice_configured) : Boolean(config?.reference_configured);
+  const hasSavedSource = Boolean(config?.minimax_voice_configured);
   const effectiveCloneSource: CloneSource = hasSavedSource ? cloneSource : "upload";
-  const usingSavedVoice = (usingLocalClone || usingMinimax) && effectiveCloneSource === "saved";
-  const usingUploadedClone = (usingLocalClone || usingMinimax) && effectiveCloneSource === "upload";
-  const sample = !isFramevideo && standardVoice ? voiceSamples[selectedVoice] : undefined;
+  const usingSavedVoice = usingMinimax && effectiveCloneSource === "saved";
+  const usingUploadedClone = usingMinimax && effectiveCloneSource === "upload";
+  const sample = standardVoice ? voiceSamples[selectedVoice] : undefined;
   const chooseFramevideoPerson = isFramevideo && variant.id !== "agent";
   const showsPerson = chooseFramevideoPerson || (supportsTransition && transition);
   const framevideoPublic = isFramevideo && (!chooseFramevideoPerson || digitalPerson === "public");
@@ -205,9 +200,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
   const pickTransitionGender = showPublicAvatars && !standardVoice;
   const avatarGender = standardVoice ? selectedVoice : transitionGender;
   const visibleAvatars = avatars ? dedupeAvatars(avatars, avatarGender) : undefined;
-  const canGenerateWithVoice = standardVoice
-    || (usingChanjingSelf && Boolean(config?.personal_voice))
-    || (usingLocalClone && Boolean(config?.clone_available && (usingSavedVoice ? canUseSaved : Boolean(audio) && authorized)))
+  const canGenerateWithVoice = (standardVoice && Boolean(config?.minimax_available ?? true))
     || (usingMinimax && Boolean(config?.minimax_available && (usingSavedVoice ? config?.minimax_voice_configured : Boolean(audio) && authorized)));
   const canGenerateWithPerson = (!supportsTransition || !transition || config?.transition_available)
     && (!showsPerson || digitalPerson === "public" || config?.personal_avatar);
@@ -230,11 +223,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
       setVariantId(result.job?.variant ?? firstVariant?.id ?? "arcade");
       setTransition(Boolean(result.job?.transition_person));
       setDigitalPerson(result.job?.framevideo_self ? "self" : result.job?.transition_person ?? "public");
-      setVoice(result.job?.voice ?? "male");
+      setVoice(result.job?.voice === "female" || result.job?.voice === "minimax" ? result.job.voice : "male");
       setCloneSource(
-        result.job?.voice === "clone" || result.job?.voice === "minimax"
+        result.job?.voice === "minimax"
           ? (result.job.saved_voice ? "saved" : "upload")
-          : ((settings.reference_configured || settings.minimax_voice_configured) ? "saved" : "upload"),
+          : (settings.minimax_voice_configured ? "saved" : "upload"),
       );
       setTransitionGender(result.job?.transition_gender ?? (result.job?.voice === "female" ? "female" : "male"));
       setPublicAvatar(result.job?.public_avatar_id ?? "");
@@ -413,14 +406,9 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
     autoCoverTriggered.current = job.id;
     void generateCovers();
   }, [needsAutoCover, job?.id, busy]);
-  const cloneUnavailable = config?.clone_unavailable_reason;
-  const voiceHint = !config?.clone_available
-    ? cloneUnavailable === "spark_disabled" ? "系统设置中的音色克隆未启用。"
-      : `运行主机尚未配置 ${engineName}，请联系管理员。`
-    : usingSavedVoice && !canUseSaved ? "本人录音已不可用，请重新选择配音。" : "";
   return <section className="pixel-media" aria-label="根据文案生成视频">
     <p className="muted">按当前稿件自动生成视频，并按需同时生成所选比例的封面。</p>
-    {!accessReady && !loadError && <p role="status">正在读取生成配置…</p>}
+    {!accessReady && !loadError && <CartoonLoading compact text="正在读取生成配置，请稍等…" />}
     {loadError && <div role="alert" className="error-text">
       <p>{loadError}</p>
       {!active && <button type="button" onClick={() => setReload(attempt => attempt + 1)}>重新读取</button>}
@@ -428,7 +416,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
     {error && <p role="alert" className="error-text">{error}</p>}
     {job?.status === "failed" && <p role="alert" className="error-text">{job.error || "生成失败，可以重新提交。"}</p>}
     {job?.recoverable && <div>
-      <p>蝉镜已生成视频（任务 {job.video_task_id}），可以继续用原素材制作成片和封面。</p>
+      <p>数字人已生成视频（任务 {job.video_task_id}），可以继续用原素材制作成片和封面。</p>
       <div className="pixel-media-actions">
         <button type="button" className="primary" disabled={busy} onClick={recoverVideo}>
           {busy ? "正在恢复…" : "恢复已生成视频"}
@@ -436,7 +424,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
       </div>
     </div>}
     {accessReady && !config.enabled && !active && !job?.recoverable && <div role="status">
-      <p>{config.reference_configured && "本人录音已保存。"}当前无法生成视频，请联系管理员检查开关和运行环境。</p>
+      <p>当前无法生成视频，请联系管理员检查「音频配置」与视频生成开关。</p>
     </div>}
     {accessReady && config.enabled && (!previewReady || editing) && !active && !job?.recoverable && <form onSubmit={generate}>
       <Field label="生成方案"><select value={scheme.id} disabled={busy} onChange={event => {
@@ -445,18 +433,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
           const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
           setSchemeId(next.id);
           setVariantId(nextVariant.id);
-          if (next.id === "framevideo") {
-            if (voice === "clone") {
-              setVoice("male");
-              setTransitionGender("male");
-              setPublicAvatar("");
-              setAudio(undefined);
-              setReference("");
-              setAuthorized(false);
-            }
-            if (nextVariant.id === "agent") setDigitalPerson("public");
-          } else if (voice === "chanjing_self") {
-            setVoice("male");
+          if (next.id === "framevideo" && nextVariant.id === "agent") {
+            setDigitalPerson("public");
           }
         }
       }}>
@@ -493,8 +471,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
           <input type="checkbox" checked={transition} disabled={busy || (!transition && !config.transition_available)}
             onChange={event => setTransition(event.target.checked)} />使用数字人转场
         </label>
-        {transition && <p className="muted">数字人开场出镜，随后缩入右上角圆框直到结尾。配音由系统在本机生成，仅将生成的音频发送给蝉镜做口型同步，可能消耗蝉豆。</p>}
-        {!config.transition_available && <p className="muted">请管理员启用蝉镜数字人后使用转场。</p>}
+        {transition && <p className="muted">数字人开场出镜，随后缩入右上角圆框直到结尾。配音由统一音频服务生成，仅将生成的音频发送给数字人做口型同步，可能消耗数字人时长额度。</p>}
+        {!config.transition_available && <p className="muted">请管理员启用数字人后使用转场。</p>}
       </>}
       {showsPerson && <Field label="数字人形象">
         <select value={digitalPerson} disabled={busy}
@@ -503,9 +481,9 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
             setDigitalPerson(next);
             if (next !== "public") setPublicAvatar("");
           }}>
-          <option value="public">蝉镜公共数字人</option>
+          <option value="public">公共数字人</option>
           <option value="self" disabled={!config.personal_avatar}>
-            {config.personal_avatar ? `本人数字人 · ${config.personal_avatar.name}` : "本人数字人（请先在系统设置完成蝉镜认证并绑定）"}
+            {config.personal_avatar ? `本人数字人 · ${config.personal_avatar.name}` : "本人数字人（请先在系统设置完成认证并绑定）"}
           </option>
         </select>
       </Field>}
@@ -516,45 +494,25 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
           setTransitionGender(next);
         } else if (next === "minimax") {
           setCloneSource(config.minimax_voice_configured ? "saved" : "upload");
-        } else if (next === "clone") {
-          setCloneSource(config.reference_configured ? "saved" : "upload");
         }
         setVoice(next);
         setAudio(undefined);
         setAuthorized(false);
       }} disabled={busy}
-        aria-describedby={isFramevideo ? "pixel-framevideo-notice" : voiceHint ? "pixel-voice-status" : undefined}>
-        <option value="male">{isFramevideo ? "蝉镜公共男声" : publicTransition ? "本地默认男声" : "默认男声"}</option>
-        <option value="female">{isFramevideo ? "蝉镜公共女声" : publicTransition ? "本地默认女声" : "默认女声"}</option>
-        {isFramevideo && (
-          <option value="chanjing_self" disabled={!config.personal_voice}>
-            {config.personal_voice
-              ? `蝉镜本人声音 · ${config.personal_voice.name}`
-              : "蝉镜本人声音（请先在系统设置绑定）"}
-          </option>
-        )}
-        {!isFramevideo && (
-          <option value="clone" disabled={!config.clone_available}>
-            {config.clone_available
-              ? (config.reference_configured ? "音色克隆（本地 · 已保存本人声音）" : "音色克隆（本地 · 本人/参考音频）")
-              : (config.reference_configured ? "音色克隆（本地 · 已保存本人声音，暂不可用）" : "音色克隆（本地 · 暂不可用）")}
-          </option>
-        )}
+        aria-describedby={isFramevideo ? "pixel-framevideo-notice" : undefined}>
+        <option value="male">默认男声</option>
+        <option value="female">默认女声</option>
         <option value="minimax" disabled={!config.minimax_available}>
           {config.minimax_available
             ? (config.minimax_voice_configured
-              ? `MiniMax 声音克隆 · ${config.minimax_voice_name || "默认音色"}`
-              : "MiniMax 声音克隆（上传参考音频）")
-            : "MiniMax 声音克隆（请在系统设置配置并启用）"}
+              ? `声音克隆 · ${config.minimax_voice_name || "默认音色"}`
+              : "声音克隆（上传参考音频）")
+            : "声音克隆（请在「系统设置 → 音频配置」启用）"}
         </option>
       </select></Field>
       {sample && <div className="pixel-voice-sample">
         <span className="muted">{sample.label}</span>
         <audio key={sample.url} aria-label={sample.label} controls preload="none" src={sample.url} />
-      </div>}
-      {usingChanjingSelf && config.personal_voice?.preview_url && <div className="pixel-voice-sample">
-        <span className="muted">试听蝉镜本人声音：{config.personal_voice.name}</span>
-        <audio key={config.personal_voice.id} aria-label="试听蝉镜本人声音" controls preload="none" src={config.personal_voice.preview_url} />
       </div>}
       {pickTransitionGender && <Field label="公共数字人形象性别"><select value={transitionGender} disabled={busy}
         onChange={event => { setTransitionGender(event.target.value as Gender); setPublicAvatar(""); }}>
@@ -566,7 +524,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
         <label className="check-row"><input type="radio" name="public-avatar" checked={!publicAvatar}
           onChange={() => setPublicAvatar("")} />按性别自动匹配</label>
         {avatarError && <p className="muted">暂时无法加载形象预览，可以使用自动匹配。</p>}
-        {!avatarError && !avatars && <p className="muted">正在加载公共形象…</p>}
+        {!avatarError && !avatars && <CartoonLoading compact text="正在加载公共形象，请稍等…" />}
         {visibleAvatars && <div className="pixel-avatar-options">
           {visibleAvatars.map(person => <label key={person.id}>
             <img src={person.thumbnail} alt="" loading="lazy" referrerPolicy="no-referrer" />
@@ -575,54 +533,14 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
           </label>)}
         </div>}
       </fieldset>}
-      {!isFramevideo && <>
-        {config.clone_available && usingLocalClone &&
-          <p className="muted">音色克隆引擎：{engineName}</p>}
-        {voiceHint && <p id="pixel-voice-status" role="status" className="muted">
-          {config.reference_configured && "本人录音已保存。"}{voiceHint}
-        </p>}
-        {usingLocalClone && config.clone_available && config.reference_configured && (
-          <fieldset className="field" disabled={busy}>
-            <legend>克隆音源</legend>
-            <div className="media-mode-options">
-              <label>
-                <input type="radio" name="clone-source" checked={effectiveCloneSource === "saved"}
-                  onChange={() => setCloneSource("saved")} />
-                使用已保存的本人声音
-              </label>
-              <label>
-                <input type="radio" name="clone-source" checked={effectiveCloneSource === "upload"}
-                  onChange={() => setCloneSource("upload")} />
-                临时上传参考音频
-              </label>
-            </div>
-          </fieldset>
-        )}
-        {usingLocalClone && usingSavedVoice && config.clone_available && (
-          <p className="muted">将直接使用系统设置中已保存的本人声音，无需重复上传。</p>
-        )}
-        {usingLocalClone && usingUploadedClone && config.clone_available && <>
-          <Field label="参考音频"><input type="file" accept=".wav,.mp3,.m4a,.flac" required aria-describedby="pixel-reference-hint"
-            onChange={event => setAudio(event.target.files?.[0])} disabled={busy} /></Field>
-          <p id="pixel-reference-hint" className="muted">
-            WAV、MP3、M4A 或 FLAC，建议 2–30 秒，最多 10 MB。长音频取前 30 秒。
-            {!config.reference_configured && "管理员也可在「系统设置 → 像素视频」保存本人声音以便每次复用。"}
-          </p>
-          <Field label="参考音频原文（可选）"><textarea rows={3} maxLength={500} value={reference}
-            onChange={event => setReference(event.target.value)} disabled={busy} /></Field>
-          <label className="check-row"><input type="checkbox" checked={authorized}
-            onChange={event => setAuthorized(event.target.checked)} disabled={busy} />
-            这是本人音频或已获得声音权利人授权。</label>
-        </>}
-      </>}
       {usingMinimax && config.minimax_available && <>
         <p className="muted">
-          音色克隆引擎：MiniMax（{config.minimax_model || "speech-2.8-hd"}）
-          {isFramevideo ? " · 先由 MiniMax 合成配音，再由蝉镜数字人完成口型同步" : ""}
+          音频模式：声音克隆
+          {isFramevideo ? " · 先由音频服务合成配音，再由数字人完成口型同步" : ""}
         </p>
         {config.minimax_voice_configured && (
           <fieldset className="field" disabled={busy}>
-            <legend>MiniMax 音源</legend>
+            <legend>克隆音源</legend>
             <div className="media-mode-options">
               <label>
                 <input type="radio" name="minimax-source" checked={effectiveCloneSource === "saved"}
@@ -638,17 +556,17 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
           </fieldset>
         )}
         {usingSavedVoice && config.minimax_voice_configured && (
-          <p className="muted">将直接使用系统设置中已绑定的 MiniMax 音色合成配音。</p>
+          <p className="muted">将直接使用系统设置中已绑定的默认音频音色合成配音。</p>
         )}
         {usingUploadedClone && <>
-          <Field label="MiniMax 参考音频"><input type="file" accept=".mp3,.m4a,.wav" required aria-describedby="minimax-reference-hint"
+          <Field label="参考音频"><input type="file" accept=".mp3,.m4a,.wav" required aria-describedby="minimax-reference-hint"
             onChange={event => setAudio(event.target.files?.[0])} disabled={busy} /></Field>
           <p id="minimax-reference-hint" className="muted">
-            MP3、M4A 或 WAV，建议 10 秒–5 分钟清晰人声，最多 20 MB。管理员也可在「系统设置 → MiniMax 声音克隆」保存默认音色。
+            MP3、M4A 或 WAV，建议 10 秒–5 分钟清晰人声，最多 20 MB。管理员也可在「系统设置 → 音频配置」保存默认音色。
           </p>
           <label className="check-row"><input type="checkbox" checked={authorized}
             onChange={event => setAuthorized(event.target.checked)} disabled={busy} />
-            这是本人音频或已获得声音权利人授权，同意上传至 MiniMax 合成配音。</label>
+            这是本人音频或已获得声音权利人授权，同意上传用于音频合成配音。</label>
         </>}
       </>}
       <fieldset className="field" disabled={busy}>
@@ -665,7 +583,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
       </fieldset>
       <p className="muted">配音语速 {config.narration_speed ?? 1.2} 倍</p>
       {isFramevideo && <p id="pixel-framevideo-notice" className="muted">
-        提交后，当前稿件正文将发送给蝉镜，生成可能消耗蝉豆。
+        提交后，当前稿件将由统一音频服务合成配音并驱动数字人生成视频，可能消耗数字人时长额度。
       </p>}
       {job && <>
         <Field label="调整提示词（可选）"><textarea rows={3} maxLength={600} value={prompt}

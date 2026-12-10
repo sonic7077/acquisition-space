@@ -24,14 +24,14 @@ LANSHU_STYLES = {
     'sitcom': ('小剧场', '场景台与对话气泡'),
 }
 FRAMEVIDEO_STYLES = {
-    'presenter': ('蝉镜数字人口播', '用蝉镜形象和公共音色生成 9:16 口播'),
-    'agent': ('蝉镜数字人口播', '用蝉镜形象和公共音色生成 9:16 口播'),
+    'presenter': ('数字人口播', '用数字人形象和统一音频生成 9:16 口播'),
+    'agent': ('数字人口播', '用数字人形象和统一音频生成 9:16 口播'),
 }
 STYLES = {'pixel': PIXEL_STYLES, 'lanshu': LANSHU_STYLES, 'framevideo': FRAMEVIDEO_STYLES}
 
 
-def catalog(*, framevideo_available=False, framevideo_description='需管理员启用蝉镜并配置运行环境',
-            agent_available=False, agent_description='需管理员启用蝉镜并配置凭证'):
+def catalog(*, framevideo_available=False, framevideo_description='需管理员启用数字人并配置运行环境',
+            agent_available=False, agent_description='需管理员启用数字人并配置凭证'):
     return [
         {'id': 'pixel', 'name': '像素风讲解', 'aspect': '9:16', 'variants': [
             {'id': key, 'name': name, 'description': description}
@@ -41,7 +41,7 @@ def catalog(*, framevideo_available=False, framevideo_description='需管理员�
             {'id': key, 'name': name, 'description': description}
             for key, (name, description) in LANSHU_STYLES.items()
         ]},
-        {'id': 'framevideo', 'name': '蝉镜数字人 · FrameVideo', 'aspect': '9:16', 'variants': [
+        {'id': 'framevideo', 'name': '数字人', 'aspect': '9:16', 'variants': [
             {'id': 'presenter', 'name': FRAMEVIDEO_STYLES['presenter'][0],
              'description': framevideo_description, 'available': bool(framevideo_available or agent_available)},
         ]},

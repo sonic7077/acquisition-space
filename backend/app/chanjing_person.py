@@ -36,7 +36,7 @@ def official_person(service, person_id):
     data, _ = service._call('GET', path, params={'id': person_id, 'source': 1})
     person = object_data(data, path)
     if person.get('id') != person_id or not ready_person(person):
-        raise ChanjingError('本人数字人尚未完成蝉镜认证、制作或已停用', path=path,
+        raise ChanjingError('本人数字人尚未完成认证、制作或已停用', path=path,
                             status=service._safe(person.get('status')),
                             msg=service._safe(person.get('err_reason') or person.get('reason')))
     return person
@@ -53,7 +53,7 @@ def register(app, get_db, current, audit):
     def credentials_for(db, *, required=True):
         credentials = framevideo_credentials(app, framevideo_settings(db))
         if not credentials and required:
-            raise HTTPException(409, '请先保存蝉镜数字人的 App ID 和 Secret Key')
+            raise HTTPException(409, '请先保存数字人的 App ID 和 Secret Key')
         return credentials
 
     @app.get('/api/settings/framevideo/person')
@@ -74,7 +74,7 @@ def register(app, get_db, current, audit):
                 items = data.get('list')
                 pagination = data.get('page_info')
                 if not isinstance(items, list):
-                    raise ChanjingError('蝉镜未返回有效的形象列表', path=path)
+                    raise ChanjingError('数字人服务未返回有效的形象列表', path=path)
                 people = [public_person(service, item) for item in items
                           if isinstance(item, dict) and isinstance(item.get('id'), str)]
                 total_pages = pagination.get('total_page') if isinstance(pagination, dict) else None
@@ -86,7 +86,7 @@ def register(app, get_db, current, audit):
     def bind_person(data: PersonInput, user=Depends(current), db=Depends(get_db)):
         admin_only(user)
         if not data.confirmed:
-            raise HTTPException(422, '请确认形象为本人且已在蝉镜完成授权认证')
+            raise HTTPException(422, '请确认形象为本人且已完成授权认证')
         credentials = credentials_for(db)
         db.commit()
         try:
@@ -99,7 +99,7 @@ def register(app, get_db, current, audit):
         db.refresh(user)
         admin_only(user)
         if not user.active or credentials_for(db) != credentials:
-            raise HTTPException(409, '账号或蝉镜配置已变更，请重新查询')
+            raise HTTPException(409, '账号或数字人配置已变更，请重新查询')
         key = binding_key(user.id)
         row = db.get(Record, key)
         person = {k: item[k] for k in ('id', 'name')}
@@ -109,7 +109,7 @@ def register(app, get_db, current, audit):
         else:
             row.payload = values
             row.updated_at = now()
-        audit(db, user, '绑定蝉镜本人数字人', person['id'])
+        audit(db, user, '绑定本人数字人', person['id'])
         return {'person': person}
 
     @app.delete('/api/settings/framevideo/person')
@@ -117,5 +117,5 @@ def register(app, get_db, current, audit):
         admin_only(user)
         if row := db.get(Record, binding_key(user.id)):
             db.delete(row)
-            audit(db, user, '解除蝉镜本人数字人绑定', row.payload['id'])
+            audit(db, user, '解除本人数字人绑定', row.payload['id'])
         return {'person': None}

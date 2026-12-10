@@ -108,6 +108,7 @@ def test_agent_variant_runs_in_existing_worker_with_agent_credentials(env, monke
     assert client.put('/api/settings', json={
         'framevideo': {'enabled': False, 'app_id': 'worker-shared', 'secret_key': 'worker-secret'},
         'chanjing_agent': {'enabled': True},
+        'minimax_tts': {'enabled': True, 'api_key': 'sk-test-audio'},
     }).is_success
     config = client.get(endpoint + '/config').json()
     variants = next(s for s in config['schemes'] if s['id'] == 'framevideo')['variants']
@@ -115,17 +116,25 @@ def test_agent_variant_runs_in_existing_worker_with_agent_credentials(env, monke
     response = client.post(endpoint, data=form)
     assert response.status_code == 202
 
-    def accept(service, body, *, gender, work):
+    def synth(work, payload, *_args, **_kwargs):
+        assert payload['body'] == draft['body'] and payload['voice'] == 'female'
+        (work / 'narration.wav').write_bytes(b'RIFFtest')
+        return 3.0
+
+    def accept_audio(service, narration, seconds, *, gender, work, **_kwargs):
         assert (service._app_id, service._secret) == ('worker-shared', 'worker-secret')
-        assert body == draft['body'] and gender == 'female'
+        assert narration.is_file() and seconds == 3.0 and gender == 'female'
         assert work.is_dir()
 
     def render(command, work, *_args, **_kwargs):
-        assert command[1].endswith('framevideo_compositor.py')
-        for filename, _ in pixel_media.OUTPUTS.values():
-            (work / filename).write_bytes(b'fixture')
+        if len(command) > 1 and str(command[1]).endswith('framevideo_compositor.py'):
+            for filename, _ in pixel_media.OUTPUTS.values():
+                (work / filename).write_bytes(b'fixture')
+        else:
+            (work / 'presenter.wav').write_bytes(b'RIFFpcm')
 
-    monkeypatch.setattr(ChanjingAgentClient, 'acceptance', accept)
+    monkeypatch.setattr(pixel_media, 'generate_minimax_narration', synth)
+    monkeypatch.setattr(ChanjingAgentClient, 'acceptance_with_audio', accept_audio)
     monkeypatch.setattr(pixel_media, 'run_command', render)
     assert pixel_media.run_once(app)
     attach = client.post(f"{endpoint}/{response.json()['id']}/attach", json={'cover': 'portrait'})

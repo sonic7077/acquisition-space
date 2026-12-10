@@ -6,9 +6,7 @@ import CartoonLoading from "../components/CartoonLoading";
 import ExecutorNodesPanel from "../components/ExecutorNodesPanel";
 import { type Ctx } from "../context";
 import ChanjingPersonSettings from "./ChanjingPersonSettings";
-import ChanjingVoiceSettings from "./ChanjingVoiceSettings";
 import MiniMaxVoiceSettings from "./MiniMaxVoiceSettings";
-import SparkVoiceSettings from "./SparkVoiceSettings";
 
 type RuntimeStatus = "checking" | "ready" | "missing" | "error";
 const CONFIG: Record<
@@ -58,7 +56,7 @@ const CONFIG: Record<
   },
   pixel_media: {
     name: "像素视频",
-    desc: "生成像素风短视频与双比例封面。音色克隆由运行主机本地推理。",
+    desc: "生成像素风短视频与双比例封面。视频配音统一使用「音频配置」服务。",
     fields: [],
   },
   image_generation: {
@@ -67,21 +65,21 @@ const CONFIG: Record<
     fields: [["base_url", "服务地址（包含 /v1）"], ["model", "生图模型"], ["api_key", "API Key", "password"]],
   },
   framevideo: {
-    name: "蝉镜数字人",
-    desc: "统一配置蝉镜开放平台 App ID 与 Secret Key，支持蝉镜数字人口播、本人数字人、本人声音绑定与数字人转场；运行主机用 FrameVideo 渲染视频和封面。",
+    name: "数字人",
+    desc: "统一配置数字人开放平台 App ID 与 Secret Key，支持数字人口播、本人数字人形象绑定与数字人转场；配音统一使用「音频配置」服务。",
     fields: [
       ["app_id", "App ID"],
       ["secret_key", "Secret Key", "password"],
     ],
   },
   minimax_tts: {
-    name: "MiniMax 声音克隆",
-    desc: "接入 MiniMax Speech 2.8 / 02 声音复刻与语音合成；启用后可在像素讲解、蓝书讲解和蝉镜数字人视频生成中选择 MiniMax 配音。",
+    name: "音频配置",
+    desc: "统一配置系统音频合成与声音克隆服务；启用后用于像素讲解、蓝书讲解和数字人视频的全部配音。",
     fields: [
-      ["base_url", "服务地址（国内默认 https://api.minimaxi.com/v1，海外 https://api.minimax.io/v1）"],
+      ["base_url", "音频服务地址"],
       ["api_key", "API Key", "password"],
-      ["group_id", "Group ID（可选，新版 sk-api 密钥请留空）"],
-      ["model", "语音合成模型", "minimax_model"],
+      ["group_id", "分组 ID（可选，新版密钥请留空）"],
+      ["model", "音频合成模型", "minimax_model"],
       ["voice_id", "默认克隆音色 ID（可选，也可下方上传音频克隆）"],
       ["voice_name", "默认音色名称（可选）"],
     ],
@@ -192,7 +190,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
     setBusy(true);
     setConnectionCheck(previous => ({
       ...previous,
-      [tab]: { message: "正在验证已保存的蝉镜统一凭据（开放平台直连 + Agent MCP）…" },
+      [tab]: { message: "正在验证已保存的数字人统一凭据（开放平台直连 + Agent MCP）…" },
     }));
     try {
       const [directRes, agentRes] = await Promise.allSettled([
@@ -203,19 +201,19 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       const agentOk = agentRes.status === "fulfilled" && agentRes.value?.ok === true;
       const directErr = directRes.status === "rejected"
         ? getError(directRes.reason)
-        : directOk ? "" : "未能验证蝉镜开放平台直连，请重试。";
+        : directOk ? "" : "未能验证数字人开放平台直连，请重试。";
       const agentErr = agentRes.status === "rejected"
         ? getError(agentRes.reason)
-        : agentOk ? "" : "未能验证蝉镜 Agent（官方 MCP）连接，请重试。";
+        : agentOk ? "" : "未能验证数字人 Agent MCP 连接，请重试。";
       if (directOk && agentOk) {
         setConnectionCheck(previous => ({
           ...previous,
-          [tab]: { message: "蝉镜连接测试通过（开放平台直连正常 · 蝉镜 Agent MCP 正常）" },
+          [tab]: { message: "数字人连接测试通过（开放平台直连正常 · Agent MCP 正常）" },
         }));
       } else {
         const parts = [
           directOk ? "开放平台直连正常" : `开放平台直连失败：${directErr}`,
-          agentOk ? "蝉镜 Agent MCP 正常" : `蝉镜 Agent MCP 失败：${agentErr}`,
+          agentOk ? "Agent MCP 正常" : `Agent MCP 失败：${agentErr}`,
         ];
         setConnectionCheck(previous => ({
           ...previous,
@@ -263,7 +261,6 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
     if (isChanjing || ["model","collection","feishu","image_generation","minimax_tts"].includes(tab)) data.enabled = f.get("enabled") === "on";
     if (tab === "pixel_media") {
       data.enabled = f.get("enabled") === "on";
-      data.clone_engine = f.get("clone_engine");
     }
     if (tab === "executor") {
       data.allow_client_local = f.get("allow_client_local") === "on";
@@ -331,7 +328,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                       : "")
                   }
                 >
-                  {type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "minimax_model" ? <select name={key} defaultValue={settings[tab]?.model || "speech-2.8-hd"}><option value="speech-2.8-hd">speech-2.8-hd（推荐 · 高拟真）</option><option value="speech-2.8-turbo">speech-2.8-turbo（极速低延迟）</option><option value="speech-02-hd">speech-02-hd（经典高拟真）</option><option value="speech-02-turbo">speech-02-turbo（经典极速）</option><option value="speech-2.6-hd">speech-2.6-hd</option><option value="speech-2.6-turbo">speech-2.6-turbo</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
+                  {type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "minimax_model" ? <select name={key} defaultValue={settings[tab]?.model || "speech-2.8-hd"}><option value="speech-2.8-hd">高拟真标准版（推荐）</option><option value="speech-2.8-turbo">极速低延迟版</option><option value="speech-02-hd">经典高拟真版</option><option value="speech-02-turbo">经典极速版</option><option value="speech-2.6-hd">标准版 2.6</option><option value="speech-2.6-turbo">极速版 2.6</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
                     name={key}
                     type={type === "int" || type === "float" ? "number" : (type || "text")}
                     step={tab === "discovery" || key === "overlap_max" || type === "float" ? "any" : type === "int" ? "1" : undefined}
@@ -367,30 +364,22 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
               {tab === "pixel_media" && <>
                 <label className="check-row"><input name="enabled" type="checkbox"
                   defaultChecked={settings.pixel_media?.enabled} />启用视频生成</label>
-                <Field label="音色克隆引擎">
-                  <select name="clone_engine" defaultValue={settings.pixel_media?.clone_engine ??
-                    (settings.pixel_media?.spark_enabled ? "spark" : "off")}>
-                    <option value="off">关闭音色克隆</option>
-                    <option value="qwen">Qwen3-TTS（本地）</option>
-                    <option value="spark">Spark-TTS（本地）</option>
-                  </select>
-                </Field>
-                <p className="muted">新生成的配音默认使用 1.2 倍语速。</p>
+                <p className="muted">新生成的配音默认使用 1.2 倍语速，音频合成与声音克隆统一在「音频配置」管理。</p>
               </>}
               {tab === "image_generation" && <label className="check-row">
                 <input name="enabled" type="checkbox" defaultChecked={settings.image_generation?.enabled} />启用封面生图
               </label>}
               {tab === "minimax_tts" && <label className="check-row">
-                <input name="enabled" type="checkbox" defaultChecked={Boolean(settings.minimax_tts?.enabled)} />启用 MiniMax 声音克隆（在视频生成中提供可选项）
+                <input name="enabled" type="checkbox" defaultChecked={Boolean(settings.minimax_tts?.enabled)} />启用统一音频服务（用于全站视频配音与声音克隆）
               </label>}
               {isChanjing && <>
                 <label className="check-row"><input name="enabled" type="checkbox"
-                  defaultChecked={Boolean(settings.framevideo?.enabled || settings.chanjing_agent?.enabled)} />启用蝉镜数字人</label>
+                  defaultChecked={Boolean(settings.framevideo?.enabled || settings.chanjing_agent?.enabled)} />启用数字人</label>
                 <p role="status" className="muted">
                   {videoRuntime === "ready" && agentRuntime === "ready"
-                    ? "运行主机已就绪，启用后可在待发布任务中选择「蝉镜数字人 · FrameVideo」。"
+                    ? "运行主机已就绪，启用后可在待发布任务中选择「数字人」。"
                     : videoRuntime === "missing" || agentRuntime === "missing"
-                      ? "运行主机尚未就绪。请检查蝉镜凭据和 FrameVideo 渲染环境。"
+                      ? "运行主机尚未就绪。请检查数字人凭据和渲染环境。"
                       : videoRuntime === "error" || agentRuntime === "error"
                         ? "暂时无法读取运行环境状态，请刷新后重试。"
                         : "正在检查运行主机…"}
@@ -428,7 +417,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
               {isChanjing && (
                 <p role={connectionCheck[tab]?.error ? "alert" : "status"}
                   className={connectionCheck[tab]?.error ? "error-text" : "muted"}>
-                  {connectionCheck[tab]?.message ?? "测试连接使用已保存的统一凭据，同时验证蝉镜开放平台直连与蝉镜 Agent（官方 MCP）。"}
+                  {connectionCheck[tab]?.message ?? "测试连接使用已保存的统一凭据，同时验证数字人开放平台直连与 Agent MCP。"}
                 </p>
               )}
               {CONFIG[tab].fields.some(([, , type]) => type === "password") && <p className="muted">
@@ -438,10 +427,9 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
           ) : (
             <CartoonLoading text="正在加载管理员设置，请稍等…" />
           )}
-          {tab === "framevideo" && settings && <>
+          {tab === "framevideo" && settings && (
             <ChanjingPersonSettings revision={c.version} />
-            <ChanjingVoiceSettings revision={c.version} />
-          </>}
+          )}
           {tab === "minimax_tts" && settings && (
             <MiniMaxVoiceSettings
               config={settings.minimax_tts}
@@ -449,7 +437,6 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
               onSettingsUpdated={setSettings}
             />
           )}
-          {tab === "pixel_media" && settings && <SparkVoiceSettings run={c.run} />}
           {tab === "rules" && <div className="schema-preview">
             <h3>自动阻塞项</h3>
             <ul>

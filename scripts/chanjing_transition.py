@@ -29,7 +29,7 @@ def compose(folder, hook_end, background='#151e2a'):
             or not 0 < narration_seconds <= 300 or not narration_seconds - .15 <= seconds <= narration_seconds + 3.1):
         raise ValueError('视频时长无效')
     if presenter_seconds < narration_seconds - 0.25:
-        raise ValueError('蝉镜人物视频没有覆盖完整配音')
+        raise ValueError('数字人人物视频没有覆盖完整配音')
     # The recap outlasts the spoken track. Keep the last picture in the badge.
     tail = max(.3, seconds - presenter_seconds + .3)
     width, height = video['width'], video['height']

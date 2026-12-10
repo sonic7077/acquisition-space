@@ -8,7 +8,9 @@ def test_person_binding_requires_official_ready_status(env, monkeypatch):
     endpoint = '/api/settings/framevideo/person'
     assert admin.put('/api/settings', json={'framevideo': {
         'enabled': True, 'app_id': 'fixture-app', 'secret_key': 'fixture-secret',
-    }, 'pixel_media': {'enabled': True}}).is_success
+    }, 'pixel_media': {'enabled': True}, 'minimax_tts': {
+        'enabled': True, 'api_key': 'sk-test-audio',
+    }}).is_success
     status = 1
 
     def detail(self, method, path, **options):
@@ -143,33 +145,30 @@ def test_transition_upload_and_composition_keep_original_audio(tmp_path, monkeyp
 
 
 def test_completed_transition_recovers_same_job_without_resubmitting(env, monkeypatch):
-    from backend.app import pixel_media, pixel_voice
+    from backend.app import pixel_media
     from backend.tests.test_pixel_media import short_draft
 
     app, admin, ip, users = env
     draft = short_draft(admin, ip)
     monkeypatch.setattr(pixel_media, 'lanshu_runtime_ready', lambda: True)
     monkeypatch.setattr(pixel_media, 'transition_runtime_ready', lambda: True)
-    monkeypatch.setattr(pixel_media, 'clone_runtime', lambda engine: {'spark_python': 'test-python'})
-    user_id = admin.get('/api/auth/me').json()['id']
-    pixel_voice.save_reference(app, user_id, b'RIFFsample', '本人录音。')
     assert admin.put('/api/settings', json={
         'framevideo': {'enabled': True, 'app_id': 'fixture-app', 'secret_key': 'fixture-key'},
-        'pixel_media': {'enabled': True, 'clone_engine': 'spark'},
+        'pixel_media': {'enabled': True},
+        'minimax_tts': {'enabled': True, 'api_key': 'sk-test-audio', 'voice_id': 'mm_default', 'voice_name': '本人克隆声'},
     }).is_success
     route = '/api/assets/pixel'
     form = {'draft_id': draft['id'], 'version': draft['version'], 'voice': 'female',
             'scheme': 'lanshu', 'variant': 'notebook', 'transition_person': 'public'}
     assert admin.post(route, data={**form, 'voice': 'clone'}).status_code == 422
-    form.update(voice='clone', use_saved_reference='true', transition_gender='female')
+    form.update(voice='minimax', use_saved_reference='true', transition_gender='female')
     job = admin.post(route, data=form)
     assert job.status_code == 202, job.text
-    assert job.json()['transition_gender'] == 'female' and job.json()['saved_voice'] is True
+    assert job.json()['transition_gender'] == 'female'
     key = job.json()['id']
 
-    def local(work, payload, stage):
-        assert (work / 'reference.wav').read_bytes() == b'RIFFsample'
-        assert payload['voice'] == 'clone' and payload['transition_gender'] == 'female'
+    def local(work, payload, stage, **_kwargs):
+        assert payload['voice'] == 'minimax' and payload['transition_gender'] == 'female'
         for filename in ('narration.wav', 'captions.json', 'video.mp4', 'cover-portrait.png', 'cover-landscape.png'):
             (work / filename).write_bytes(filename.encode())
 

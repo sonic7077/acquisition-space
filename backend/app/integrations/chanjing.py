@@ -22,7 +22,7 @@ from scripts.video_schemes import NARRATION_SPEED
 
 BASE_URL = 'https://open-api.chanjing.cc/open/v1'
 ENV_KEYS = ('CHANJING_APP_ID', 'CHANJING_SECRET_KEY')
-ACCEPTANCE_TEXT = '这是一条蝉镜开放平台接入验收语音。'
+ACCEPTANCE_TEXT = '这是一条数字人开放平台接入验收语音。'
 ROOT = Path(__file__).resolve().parents[3]
 MEDIA_LIMIT = 250 * 1024 * 1024
 MEDIA_DOWNLOAD_TIMEOUT = 600
@@ -133,13 +133,13 @@ def choose_person(items, *, portrait=False, gender=None, person_id=None):
 
 def object_data(value, path):
     if not isinstance(value, dict):
-        raise ChanjingError('蝉镜 data 结构与规范不符', path=path)
+        raise ChanjingError('数字人服务 data 结构与规范不符', path=path)
     return value
 
 
 def duration(value, path):
     if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-        raise ChanjingError('蝉镜未返回有效的秒级时长', path=path)
+        raise ChanjingError('数字人服务未返回有效的秒级时长', path=path)
     return value
 
 
@@ -185,7 +185,7 @@ def configured_credentials(config, secrets, *, fallback=True):
     try:
         return app_id, secrets.decrypt(encrypted)
     except (InvalidToken, TypeError, ValueError) as exc:
-        raise ChanjingError('蝉镜密钥无法解密，请在系统设置重新填写并保存') from exc
+        raise ChanjingError('数字人密钥无法解密，请在系统设置重新填写并保存') from exc
 
 
 def error_message(error):
@@ -225,7 +225,7 @@ class ChanjingClient:
 
     def check_connection(self):
         if not choose_voice(self._resources('/list_common_audio')):
-            raise ChanjingError('蝉镜账号未返回可用的公共音色', path='/list_common_audio')
+            raise ChanjingError('数字人账号未返回可用的公共音色', path='/list_common_audio')
         self._select_person(portrait=True)
 
     def _safe(self, value):
@@ -266,7 +266,7 @@ class ChanjingClient:
         token, expires = data.get('access_token'), data.get('expire_in')
         now = self._wall_clock()
         if not nonempty_text(token) or type(expires) is not int or expires <= now:
-            raise ChanjingError('蝉镜未返回可用的令牌和秒级过期时间', **meta)
+            raise ChanjingError('数字人服务未返回可用的令牌和秒级过期时间', **meta)
         self._token = token
         self._refresh_at = expires - min(60, (expires - now) * 0.1)
         return self._token
@@ -286,7 +286,7 @@ class ChanjingClient:
             try:
                 return self._http.request(method, BASE_URL + path, timeout=timeout, headers=headers, **options)
             except httpx.HTTPError as exc:
-                raise ChanjingError('蝉镜 HTTPS 请求失败', **base, reason=type(exc).__name__,
+                raise ChanjingError('数字人服务 HTTPS 请求失败', **base, reason=type(exc).__name__,
                                     retryable=transient_transport(exc)) from None
 
         # Signed URLs can allocate a file ID. Retry the actual object PUT only.
@@ -296,7 +296,7 @@ class ChanjingClient:
         try:
             envelope = object_data(response.json(), path)
         except (ValueError, ChanjingError):
-            raise ChanjingError('蝉镜未返回有效的 JSON 响应', **base) from None
+            raise ChanjingError('数字人服务未返回有效的 JSON 响应', **base) from None
 
         data = envelope.get('data')
         # Register an issued token before sanitizing even if another field echoes it.
@@ -308,9 +308,9 @@ class ChanjingClient:
         details = self._task_details(path, data) if type(code) is int and code == 0 else {}
         self._emit({**meta, **details})
         if type(code) is not int or code != 0:
-            raise ChanjingError('蝉镜业务请求失败，已停止', **meta)
+            raise ChanjingError('数字人业务请求失败，已停止', **meta)
         if not response.is_success:
-            raise ChanjingError('蝉镜 HTTP 请求失败，已停止', **meta)
+            raise ChanjingError('数字人 HTTP 请求失败，已停止', **meta)
         return data, meta
 
     def _task_details(self, path, data):
@@ -333,7 +333,7 @@ class ChanjingClient:
         data, meta = self._call('GET', path, params={'page': 1, 'size': 20})
         items = object_data(data, path).get('list')
         if not isinstance(items, list):
-            raise ChanjingError('蝉镜未返回可用的公共资源列表', **meta)
+            raise ChanjingError('数字人服务未返回可用的公共资源列表', **meta)
         return items
 
     def _poll(self, rule, task_id, evaluate, **options):
@@ -364,12 +364,12 @@ class ChanjingClient:
             if ready:
                 return data, round(self._clock() - start, 3)
             delay = min(delay * 2, rule.max_delay)
-        raise ChanjingError('蝉镜任务轮询超时，已停止', **last)
+        raise ChanjingError('数字人任务轮询超时，已停止', **last)
 
     @staticmethod
     def _audio_ready(data, last):
         if data.get('errMsg') or data.get('errReason'):
-            raise ChanjingError('蝉镜语音生成失败，已停止', **last)
+            raise ChanjingError('数字人语音生成失败，已停止', **last)
         full = data.get('full')
         return type(data.get('status')) is int and data['status'] == 9 and isinstance(full, dict) and nonempty_text(full.get('url'))
 
@@ -377,14 +377,14 @@ class ChanjingClient:
     def _video_ready(data, last):
         state = data.get('queue_status')
         if state == 'failed':
-            raise ChanjingError('蝉镜已接收任务，但视频合成失败。请用任务编号在蝉镜核对', **last)
+            raise ChanjingError('数字人服务已接收任务，但视频合成失败，请用任务编号核对', **last)
         if state not in ('queued', 'processing', 'completed'):
-            raise ChanjingError('蝉镜视频任务返回不可继续的状态，已停止', **last)
+            raise ChanjingError('数字人视频任务返回不可继续的状态，已停止', **last)
         return state == 'completed' and nonempty_text(data.get('video_url'))
 
     def _verify_url(self, value):
         if not nonempty_text(value):
-            raise ChanjingError('蝉镜未返回有效的 HTTPS 媒体 URL')
+            raise ChanjingError('数字人服务未返回有效的 HTTPS 媒体 URL')
         try:
             link = urlsplit(value)
             host = link.hostname or ''
@@ -395,7 +395,7 @@ class ChanjingClient:
                 return value
         except ValueError:
             pass
-        raise ChanjingError('蝉镜返回的媒体 URL 未通过 HTTPS 媒体域名或凭证校验')
+        raise ChanjingError('数字人服务返回的媒体 URL 未通过 HTTPS 媒体域名或凭证校验')
 
     def _probe(self, kind, url, destination=None, *, on_progress=None):
         checked_url = self._verify_url(url)
@@ -410,18 +410,18 @@ class ChanjingClient:
                 with media.stream('GET', url, headers={'Accept-Encoding': 'identity'}) as response:
                     status = response.status_code
                     if status in RETRYABLE_MEDIA_STATUS:
-                        raise ChanjingError('蝉镜媒体服务暂时不可用', media=kind, http_status=status, retryable=True)
+                        raise ChanjingError('数字人媒体服务暂时不可用', media=kind, http_status=status, retryable=True)
                     length = int(response.headers.get('content-length', 0))
                     content_type = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
                     if status != 200 or not 0 < length <= MEDIA_LIMIT:
-                        raise ChanjingError('蝉镜媒体未返回 HTTP 200 或文件大小不符合要求',
+                        raise ChanjingError('数字人媒体未返回 HTTP 200 或文件大小不符合要求',
                                             media=kind, http_status=status, bytes=length)
                     chunks = response.iter_raw(chunk_size=64 * 1024)
                     first_bytes = next(chunks, b'')
                     signature = (first_bytes[:4] in (b'RIFF', b'RF64') and first_bytes[8:12] == b'WAVE'
                                  if kind == 'audio' else first_bytes[4:8] == b'ftyp')
                     if not signature or not (content_type.startswith(kind + '/') or content_type == 'application/octet-stream'):
-                        raise ChanjingError('蝉镜响应未返回预期的媒体格式', media=kind, http_status=status)
+                        raise ChanjingError('数字人媒体响应未返回预期的媒体格式', media=kind, http_status=status)
                     if destination is not None:
                         with TemporaryDirectory(prefix='.media-', dir=destination.parent) as scratch:
                             pending = Path(scratch) / destination.name
@@ -433,10 +433,10 @@ class ChanjingClient:
                                     on_progress(last_percent)
                                 for chunk in chunks:
                                     if self._clock() - start > MEDIA_DOWNLOAD_TIMEOUT:
-                                        raise ChanjingError('蝉镜媒体下载超时', media=kind, reason='DownloadTimeout',
+                                        raise ChanjingError('数字人媒体下载超时', media=kind, reason='DownloadTimeout',
                                                             bytes=received, retryable=True)
                                     if received + len(chunk) > length:
-                                        raise ChanjingError('蝉镜媒体下载超过声明大小', media=kind)
+                                        raise ChanjingError('数字人媒体下载超过声明大小', media=kind)
                                     received += output.write(chunk)
                                     if on_progress:
                                         percent = min(100, received * 100 // length)
@@ -444,10 +444,10 @@ class ChanjingClient:
                                             last_percent = percent
                                             on_progress(percent)
                                 if received != length:
-                                    raise ChanjingError('蝉镜媒体下载不完整', media=kind, bytes=received, retryable=True)
+                                    raise ChanjingError('数字人媒体下载不完整', media=kind, bytes=received, retryable=True)
                             pending.replace(destination)
         except (httpx.HTTPError, ValueError, OSError) as exc:
-            raise ChanjingError('蝉镜媒体未能通过 HTTPS 访问检查', media=kind,
+            raise ChanjingError('数字人媒体未能通过 HTTPS 访问检查', media=kind,
                                 http_status=status, reason=type(exc).__name__, retryable=transient_transport(exc)) from None
         meta = {'media': kind, 'http_status': status, 'bytes': length, 'elapsed_seconds': round(self._clock() - start, 3)}
         self._emit(meta)
@@ -458,7 +458,7 @@ class ChanjingClient:
         if not person:
             if gender:
                 label = '男' if gender == 'male' else '女'
-                raise ChanjingError(f'当前蝉镜应用未返回可用的公共{label}数字人，请切换配音或核对平台资源',
+                raise ChanjingError(f'当前数字人应用未返回可用的公共{label}数字人，请切换配音或核对平台资源',
                                     path='/list_common_dp')
             raise ChanjingError('请确认当前账号可以访问含有效形态的公共数字人', path='/list_common_dp')
         self._emit({'selection': 'person', **person})
@@ -510,7 +510,7 @@ class ChanjingClient:
         info = object_data(data, endpoint)
         url, file_id = info.get('sign_url'), info.get('file_id')
         if not nonempty_text(url) or not nonempty_text(file_id):
-            raise ChanjingError('蝉镜未返回上传地址或文件 ID', **meta)
+            raise ChanjingError('数字人服务未返回上传地址或文件 ID', **meta)
         storage_host = 'chanjing-prod.oss-cn-shanghai.aliyuncs.com'
         try:
             link = urlsplit(url)
@@ -520,7 +520,7 @@ class ChanjingClient:
         except ValueError:
             allowed = False
         if not allowed:
-            raise ChanjingError('蝉镜签名上传域未通过验证', **meta)
+            raise ChanjingError('数字人签名上传域未通过验证', **meta)
 
         diagnostic = {'method': 'PUT', 'host': storage_host, 'trace_id': meta['trace_id']}
         headers = {'Content-Type': info.get('mime_type') or 'audio/x-wav'}
@@ -539,15 +539,15 @@ class ChanjingClient:
             try:
                 uploaded = self._http.put(url, content=content, headers=headers, timeout=120)
             except httpx.HTTPError as exc:
-                raise ChanjingError('蝉镜口型同步音频上传连接失败', **diagnostic, reason=type(exc).__name__,
+                raise ChanjingError('数字人口型同步音频上传连接失败', **diagnostic, reason=type(exc).__name__,
                                     retryable=transient_transport(exc)) from None
             if uploaded.status_code in (200, 204):
                 return file_id
             if not refreshed and expired_upload_signature(uploaded):
                 refreshed = True
                 target = None
-                raise ChanjingError('蝉镜音频上传签名已过期', **diagnostic, http_status=403, retryable=True)
-            raise ChanjingError('蝉镜口型同步音频上传被拒绝', **diagnostic, http_status=uploaded.status_code,
+                raise ChanjingError('数字人音频上传签名已过期', **diagnostic, http_status=403, retryable=True)
+            raise ChanjingError('数字人口型同步音频上传被拒绝', **diagnostic, http_status=uploaded.status_code,
                                 retryable=uploaded.status_code in RETRYABLE_MEDIA_STATUS)
 
         file_id = self._retry(upload)
@@ -556,7 +556,7 @@ class ChanjingClient:
 
     def _file_ready(self, data, last):
         if data.get('status') in (98, 99, 100):
-            raise ChanjingError('蝉镜配音不可用', **{**last, 'status': data['status'], 'msg': self._safe(data.get('msg'))})
+            raise ChanjingError('数字人配音不可用', **{**last, 'status': data['status'], 'msg': self._safe(data.get('msg'))})
         return data.get('status') == 1
 
     def video_for_audio(self, audio, person, seconds, output=None, *, personal=False, transition=False,
@@ -570,7 +570,7 @@ class ChanjingClient:
             request.update(hide_subtitle=True, add_compliance_watermark=True)
         task_id, meta = self._call('POST', '/create_video', json=request)
         if not nonempty_text(task_id):
-            raise ChanjingError('蝉镜未返回视频任务 ID 字符串', **meta)
+            raise ChanjingError('数字人服务未返回视频任务 ID 字符串', **meta)
         try:
             video, wait = self._poll(VIDEO_POLL, task_id, self._video_ready, params={'id': task_id})
         except ChanjingError as exc:
@@ -580,7 +580,7 @@ class ChanjingClient:
         actual = duration(video.get('duration'), VIDEO_POLL.path)
         difference = abs(actual - seconds)
         if difference > 2:
-            raise ChanjingError('蝉镜成片和 TTS 的时长差超过 2 秒', audio_duration=seconds,
+            raise ChanjingError('数字人成片和配音的时长差超过 2 秒', audio_duration=seconds,
                                 video_duration=actual, duration_difference=round(difference, 3))
         if before_download:
             before_download()
@@ -594,7 +594,7 @@ class ChanjingClient:
             raise ChanjingError('请输入语音合成文案')
         start = self._clock()
         if personal_voice:
-            voice = {'id': personal_voice['id'], 'name': personal_voice.get('name') or '蝉镜本人声音'}
+            voice = {'id': personal_voice['id'], 'name': personal_voice.get('name') or '本人声音'}
             self._emit({'selection': 'voice', 'id': voice['id'], 'name': voice['name'], 'personal': True})
         else:
             voice = choose_voice(self._resources('/list_common_audio'), gender)
@@ -620,7 +620,7 @@ class ChanjingClient:
             data, meta = self._call('POST', '/create_audio_task', json=audio_payload)
         audio_task_id = object_data(data, '/create_audio_task').get('task_id')
         if not nonempty_text(audio_task_id):
-            raise ChanjingError('蝉镜未返回语音任务 ID', **meta)
+            raise ChanjingError('数字人服务未返回语音任务 ID', **meta)
         audio, audio_wait = self._poll(AUDIO_POLL, audio_task_id, self._audio_ready, json={'task_id': audio_task_id})
         audio_url = self._verify_url(audio['full']['url'])
         audio_duration = duration(audio['full'].get('duration'), AUDIO_POLL.path)
@@ -687,7 +687,7 @@ class ChanjingClient:
         seconds = duration(audio['full'].get('duration'), AUDIO_POLL.path)
         video_seconds = duration(video.get('duration'), VIDEO_POLL.path)
         if abs(seconds - video_seconds) > 2:
-            raise ChanjingError('原蝉镜视频和配音的时长差超过 2 秒', audio_duration=seconds,
+            raise ChanjingError('原数字人视频和配音的时长差超过 2 秒', audio_duration=seconds,
                                 video_duration=video_seconds, task_id=self._safe(video_task_id))
         narration, picture = work / 'narration.wav', work / 'presenter-source.mp4'
         self._save_captions(work, audio, seconds)

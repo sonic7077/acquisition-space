@@ -108,54 +108,39 @@ def test_style_demos_are_available_by_scheme_and_support_streaming(env, monkeypa
     assert users['member'].get(demo_urls['pixel', 'arcade']).status_code == 403
 
 
-def test_saved_voice_only_uses_spark_even_when_qwen_is_configured(env, monkeypatch, tmp_path):
+UNIFIED_AUDIO_SETTINGS = {'enabled': True, 'api_key': 'sk-test-audio', 'voice_id': 'mm_default', 'voice_name': '默认音频'}
+
+
+def test_local_clone_is_retired_in_favor_of_unified_audio(env, monkeypatch, tmp_path):
     app, client, ip, _ = env
     from backend.app import pixel_media, pixel_voice
 
-    model = tmp_path / 'qwen-model'
-    (model / 'speech_tokenizer').mkdir(parents=True)
-    for file in ('config.json', 'model.safetensors', 'speech_tokenizer/model.safetensors'):
-        (model / file).write_bytes(b'model fixture')
-    python = tmp_path / 'voice-python'
-    python.touch(mode=0o700)
-    monkeypatch.setenv('ACQUISITION_QWEN_PYTHON', str(python))
-    monkeypatch.setenv('ACQUISITION_QWEN_MODEL_DIR', str(model))
-    for field in ('PYTHON', 'ROOT', 'MODEL_DIR'):
-        monkeypatch.delenv('ACQUISITION_SPARK_' + field, raising=False)
     monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
-
     user_id = client.get('/api/auth/me').json()['id']
     pixel_voice.save_reference(app, user_id, b'RIFFsample', '')
     draft = short_draft(client, ip)
-    assert client.put('/api/settings', json={'pixel_media': {'enabled': True, 'spark_enabled': True}}).is_success
+    assert client.put('/api/settings', json={
+        'pixel_media': {'enabled': True},
+        'minimax_tts': UNIFIED_AUDIO_SETTINGS,
+    }).is_success
 
     config = client.get('/api/assets/pixel/config').json()
     assert config['clone_available'] is False
-    assert config['reference_configured'] is True
-    form = {
+    assert config['reference_configured'] is False
+    assert config['minimax_available'] is True
+    rejected = client.post('/api/assets/pixel', data={
         'draft_id': draft['id'], 'version': draft['version'], 'voice': 'clone', 'use_saved_reference': 'true',
-    }
-    rejected = client.post('/api/assets/pixel', data=form)
-    assert rejected.status_code == 409 and 'Spark-TTS' in rejected.json()['detail']
+    })
+    assert rejected.status_code == 422
 
-    source = tmp_path / 'spark-source'
-    (source / 'cli').mkdir(parents=True)
-    (source / 'cli/SparkTTS.py').touch()
-    spark_model = tmp_path / 'spark-model'
-    spark_model.mkdir()
-    (spark_model / 'config.yaml').touch()
-    monkeypatch.setenv('ACQUISITION_SPARK_PYTHON', str(python))
-    monkeypatch.setenv('ACQUISITION_SPARK_ROOT', str(source))
-    monkeypatch.setenv('ACQUISITION_SPARK_MODEL_DIR', str(spark_model))
-    assert client.get('/api/assets/pixel/config').json()['clone_available'] is True
-    queued = client.post('/api/assets/pixel', data=form)
+    queued = client.post('/api/assets/pixel', data={
+        'draft_id': draft['id'], 'version': draft['version'], 'voice': 'minimax', 'use_saved_reference': 'true',
+    })
     assert queued.is_success, queued.text
 
-    def render(work, payload, stage):
-        assert payload['clone_engine'] == 'spark'
-        assert payload['spark_python'] == str(python)
-        assert payload['spark_root'] == str(source) and payload['spark_model_dir'] == str(spark_model)
-        assert work.joinpath('reference.wav').read_bytes() == b'RIFFsample'
+    def render(work, payload, stage, **_kwargs):
+        assert payload['voice'] == 'minimax'
+        assert payload['minimax_voice_id'] == 'mm_default'
         for filename, _ in pixel_media.OUTPUTS.values():
             (work / filename).write_bytes(b'test render')
 
@@ -181,7 +166,7 @@ def test_original_draft_must_still_be_approved_before_media_generation(env, monk
     _, client, ip, _ = env
     from backend.app import pixel_media
     monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
-    assert client.put('/api/settings', json={'pixel_media': {'enabled': True}}).is_success
+    assert client.put('/api/settings', json={'pixel_media': {'enabled': True}, 'minimax_tts': UNIFIED_AUDIO_SETTINGS}).is_success
     draft = short_draft(client, ip)
     assert client.post(f"/api/drafts/{draft['id']}/return", json={'reason': '请重新核对'}).is_success
     response = client.post('/api/assets/pixel', data={'draft_id': draft['id'], 'version': 1, 'voice': 'male'})
@@ -192,14 +177,13 @@ def test_pixel_preview_then_attach_is_versioned_and_idempotent(env, monkeypatch)
     app, client, ip, users = env
     draft = short_draft(client, ip)
     assert client.get('/api/assets/pixel/config').json()['enabled'] is False
-    response = client.put('/api/settings', json={'pixel_media': {'enabled': True}})
+    response = client.put('/api/settings', json={'pixel_media': {'enabled': True}, 'minimax_tts': UNIFIED_AUDIO_SETTINGS})
     assert response.is_success, response.text
     from backend.app import pixel_media
     monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
     config = client.get('/api/assets/pixel/config').json()
-    assert {k: config[k] for k in ('enabled', 'clone_available', 'reference_configured', 'clone_unavailable_reason')} == {
-        'enabled': True, 'clone_available': False, 'reference_configured': False,
-        'clone_unavailable_reason': 'spark_disabled',
+    assert {k: config[k] for k in ('enabled', 'clone_available', 'reference_configured', 'minimax_available')} == {
+        'enabled': True, 'clone_available': False, 'reference_configured': False, 'minimax_available': True,
     }
     data = {'draft_id': draft['id'], 'version': 1, 'voice': 'female'}
     assert users['member'].post('/api/assets/pixel', data=data).status_code == 403
@@ -214,7 +198,7 @@ def test_pixel_preview_then_attach_is_versioned_and_idempotent(env, monkeypatch)
     assert client.get('/api/assets/pixel', params={'draft_id': draft['id'], 'version': 1}).json()['job']['id'] == job['id']
     assert client.post(f"/api/assets/pixel/{job['id']}/attach", json={'cover': 'portrait'}).status_code == 409
 
-    def render(work, payload, stage):
+    def render(work, payload, stage, **_kwargs):
         assert payload['body'] == draft['body']
         assert payload['voice'] == 'female'
         stage('rendering', 40)
@@ -262,12 +246,12 @@ def test_deleted_generated_media_can_be_regenerated(env, monkeypatch):
     from backend.app import pixel_media
     monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
 
-    def render(work, payload, stage):
+    def render(work, payload, stage, **_kwargs):
         for filename, _ in pixel_media.OUTPUTS.values():
             (work / filename).write_bytes(b'test render')
 
     monkeypatch.setattr(pixel_media, 'generate', render)
-    assert client.put('/api/settings', json={'pixel_media': {'enabled': True}}).is_success
+    assert client.put('/api/settings', json={'pixel_media': {'enabled': True}, 'minimax_tts': UNIFIED_AUDIO_SETTINGS}).is_success
     draft = short_draft(client, ip)
     data = {'draft_id': draft['id'], 'version': 1}
     job = client.post('/api/assets/pixel', data={**data, 'voice': 'male'}).json()
@@ -293,23 +277,21 @@ def test_deleted_generated_media_can_be_regenerated(env, monkeypatch):
 
 def test_pixel_job_drops_failed_or_outdated_results_and_reference(env, monkeypatch):
     app, client, ip, _ = env
-    assert client.put('/api/settings', json={'pixel_media': {'enabled': True}}).is_success
+    assert client.put('/api/settings', json={
+        'pixel_media': {'enabled': True},
+        'minimax_tts': UNIFIED_AUDIO_SETTINGS,
+    }).is_success
     from backend.app import pixel_media
     monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
-    monkeypatch.setattr(pixel_media, 'spark_runtime', lambda: {
-        'spark_python': '/trusted/python', 'spark_root': '/trusted/source', 'spark_model_dir': '/trusted/model',
-    })
-    assert client.put('/api/settings', json={'pixel_media': {'spark_enabled': True}}).is_success
     draft = short_draft(client, ip)
-    form = {'draft_id': draft['id'], 'version': 1, 'voice': 'clone', 'reference_text': '参考语音文字。'}
+    form = {'draft_id': draft['id'], 'version': 1, 'voice': 'minimax'}
     clip = {'reference_audio': ('spoken.wav', b'sample', 'audio/wav')}
     assert client.post('/api/assets/pixel', data=form, files=clip).status_code == 422
     job = client.post('/api/assets/pixel', data={**form, 'authorized': 'true'}, files=clip).json()
     assert job['status'] == 'queued'
 
-    def render(work, payload, stage):
-        assert work.joinpath('reference.wav').read_bytes() == b'sample'
-        assert payload['reference_text'] == '参考语音文字。'
+    def render(work, payload, stage, **_kwargs):
+        assert work.joinpath(payload['reference_file']).read_bytes() == b'sample'
         assert client.patch('/api/drafts/' + draft['id'], json={'version': 1, 'body': '并发修改。'}).is_success
 
     monkeypatch.setattr(pixel_media, 'generate', render)
@@ -329,13 +311,13 @@ def test_worker_restart_allows_immediate_manual_video_retry(env, monkeypatch):
 
     app, client, ip, _ = env
     monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
-    client.put('/api/settings', json={'pixel_media': {'enabled': True}}).raise_for_status()
+    client.put('/api/settings', json={'pixel_media': {'enabled': True}, 'minimax_tts': UNIFIED_AUDIO_SETTINGS}).raise_for_status()
     draft = short_draft(client, ip)
     query = {'draft_id': draft['id'], 'version': draft['version']}
     form = {**query, 'voice': 'male'}
     first = client.post('/api/assets/pixel', data=form).json()
 
-    def interrupted(work, payload, stage):
+    def interrupted(work, payload, stage, **_kwargs):
         assert pixel_media.run_once(app) is False
         assert client.get('/api/assets/pixel', params=query).json()['job']['status'] == 'narrating'
         raise KeyboardInterrupt()
@@ -357,110 +339,27 @@ def test_worker_restart_allows_immediate_manual_video_retry(env, monkeypatch):
     assert client.post('/api/assets/pixel', data=retry).json()['id'] == next_job.json()['id']
 
 
-def test_saved_voice_presence_is_independent_of_cloning_runtime(env, monkeypatch):
-    from backend.app import pixel_media, pixel_voice
-
-    app, client, ip, users = env
-    actor = client.get('/api/auth/me').json()['id']
-    pixel_voice.save_reference(app, actor, b'RIFFsample', '')
-    monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
-    monkeypatch.setattr(pixel_media, 'spark_runtime', lambda: {})
-
-    config_path = '/api/assets/pixel/config'
-    assert client.put('/api/settings', json={'pixel_media': {'enabled': True, 'spark_enabled': True}}).is_success
-    config = client.get(config_path).json()
-    clone_fields = ('enabled', 'clone_available', 'reference_configured', 'clone_unavailable_reason', 'clone_engine')
-    assert {k: config[k] for k in clone_fields} == {
-        'enabled': True, 'clone_available': False, 'reference_configured': True,
-        'clone_unavailable_reason': 'clone_runtime_missing', 'clone_engine': 'spark',
-    }
-    assert users['member'].get(config_path).json()['reference_configured'] is False
-    draft = short_draft(client, ip)
-    response = client.post('/api/assets/pixel', data={
-        'draft_id': draft['id'], 'version': draft['version'], 'voice': 'clone', 'use_saved_reference': 'true',
-    })
-    assert response.status_code == 409
-
-    assert client.put('/api/settings', json={'pixel_media': {'spark_enabled': False}}).is_success
-    config = client.get(config_path).json()
-    assert config['reference_configured'] is True
-    assert config['clone_unavailable_reason'] == 'spark_disabled'
-
-
-def test_reusable_reference_is_account_scoped_and_checked_again_before_processing(env, monkeypatch):
-    from backend.app import pixel_media, pixel_voice
-
-    app, client, ip, users = env
-    monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
-    monkeypatch.setattr(pixel_media, 'spark_runtime', lambda: {'spark_python': '/trusted/python'})
-    source = {'value': (b'reference WAV', '本人参考音频。')}
-    with app.state.Session() as db:
-        from sqlalchemy import select
-        from backend.app.db import User
-        actor = db.scalar(select(User).where(User.username == 'admin')).id
-    monkeypatch.setattr(pixel_voice, 'has_reference', lambda app, user_id: user_id == actor and bool(source['value']))
-    monkeypatch.setattr(pixel_voice, 'read_reference', lambda app, user_id: source['value'] if user_id == actor else None)
-    assert client.put('/api/settings', json={'pixel_media': {'enabled': True, 'spark_enabled': True}}).is_success
-    assert client.get('/api/assets/pixel/config').json()['reference_configured'] is True
-    assert users['member'].get('/api/assets/pixel/config').json()['reference_configured'] is False
-
-    draft = short_draft(client, ip)
-    data = {'draft_id': draft['id'], 'version': draft['version'], 'voice': 'clone', 'use_saved_reference': 'true'}
-    job = client.post('/api/assets/pixel', data=data)
-    assert job.status_code == 202, job.text
-    key = job.json()['id']
-    assert not pixel_media.job_root(app, key).exists()
-
-    def render(work, payload, stage):
-        assert work.joinpath('reference.wav').read_bytes() == source['value'][0]
-        assert payload['reference_text'] == source['value'][1]
-        for filename, _ in pixel_media.OUTPUTS.values():
-            (work / filename).write_bytes(b'test render')
-
-    monkeypatch.setattr(pixel_media, 'generate', render)
-    assert pixel_media.run_once(app)
-    assert not pixel_media.job_root(app, key).joinpath('reference.wav').exists()
-    assert client.get('/api/assets/pixel', params={'draft_id': draft['id'], 'version': 1}).json()['job']['status'] == 'ready'
-    next_draft = short_draft(client, ip)
-    queued = client.post('/api/assets/pixel', data={**data, 'draft_id': next_draft['id']})
-    assert queued.status_code == 202, queued.text
-    source['value'] = None
-    assert pixel_media.run_once(app)
-    with app.state.Session() as db:
-        record = db.get(Record, queued.json()['id'])
-        assert record.payload['status'] == 'failed'
-        assert 'reference_text' not in record.payload and 'reference_digest' not in record.payload
-
-
-def test_admin_selects_local_qwen_for_new_jobs(env, monkeypatch):
+def test_unified_audio_requires_enabled_config_before_enabling_video(env, monkeypatch):
     from backend.app import pixel_media
-    app, admin, ip, _ = env
+
+    app, client, ip, _ = env
     monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
-    monkeypatch.setattr(pixel_media, 'qwen_runtime', lambda: {
-        'qwen_python': '/local/python', 'qwen_model_dir': '/local/model',
-    }, raising=False)
-    settings = admin.put('/api/settings', json={'pixel_media': {'enabled': True, 'clone_engine': 'qwen'}})
-    assert settings.is_success, settings.text
-    config = admin.get('/api/assets/pixel/config').json()
-    assert config['clone_engine'] == 'qwen' and config['clone_available']
-    draft = short_draft(admin, ip)
-    clip = {'reference_audio': ('sample.wav', b'sample', 'audio/wav')}
-    r = admin.post('/api/assets/pixel', data={'draft_id': draft['id'], 'version': draft['version'],
-                   'voice': 'clone', 'authorized': 'true'}, files=clip)
-    assert r.status_code == 202, r.text
+    config_path = '/api/assets/pixel/config'
+    assert client.put('/api/settings', json={'pixel_media': {'enabled': True}}).is_success
+    config = client.get(config_path).json()
+    assert config['enabled'] is False
+    assert config['minimax_available'] is False
+    draft = short_draft(client, ip)
+    assert client.post('/api/assets/pixel', data={
+        'draft_id': draft['id'], 'version': draft['version'], 'voice': 'male',
+    }).status_code == 409
 
-    def generate(work, payload, stage):
-        assert payload['clone_engine'] == 'qwen'
-        assert payload['qwen_model_dir'] == '/local/model'
-        assert payload['reference_audio'].endswith('reference.wav')
-        for name, _ in pixel_media.OUTPUTS.values():
-            (work / name).write_bytes(b'media')
-
-    monkeypatch.setattr(pixel_media, 'generate', generate)
-    assert pixel_media.run_once(app)
-    assert admin.get('/api/assets/pixel', params={
-        'draft_id': draft['id'], 'version': draft['version'],
-    }).json()['job']['status'] == 'ready'
+    assert client.put('/api/settings', json={'minimax_tts': UNIFIED_AUDIO_SETTINGS}).is_success
+    config = client.get(config_path).json()
+    assert config['enabled'] is True
+    assert config['minimax_available'] is True
+    assert config['clone_available'] is False
+    assert config['reference_configured'] is False
 
 
 def test_regeneration_keeps_previous_render_and_validates_plan(env, monkeypatch):
@@ -469,7 +368,10 @@ def test_regeneration_keeps_previous_render_and_validates_plan(env, monkeypatch)
     app, client, ip, _ = env
     monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
     monkeypatch.setattr(pixel_media, 'lanshu_runtime_ready', lambda: True)
-    assert client.put('/api/settings', json={'pixel_media': {'enabled': True}}).is_success
+    assert client.put('/api/settings', json={
+        'pixel_media': {'enabled': True},
+        'minimax_tts': UNIFIED_AUDIO_SETTINGS,
+    }).is_success
     draft = short_draft(client, ip)
     endpoint = '/api/assets/pixel'
     data = {'draft_id': draft['id'], 'version': draft['version'], 'voice': 'male'}
@@ -480,7 +382,7 @@ def test_regeneration_keeps_previous_render_and_validates_plan(env, monkeypatch)
 
     payloads = []
 
-    def render(work, payload, stage):
+    def render(work, payload, stage, **_kwargs):
         payloads.append(payload)
         for filename, _ in pixel_media.OUTPUTS.values():
             (work / filename).write_bytes(b'media')

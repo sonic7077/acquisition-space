@@ -346,6 +346,77 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
                 'target_id': None,
             })
 
+    # 7. Monitor & alert center (account login anomalies, abnormal works, cached punish feeds)
+    if has_feature(db, user, 'ops-monitors'):
+        ops_service = getattr(app.state, 'ops_service', None)
+        accounts = []
+        if ops_service is not None:
+            try:
+                accounts = ops_service.list_accounts(user)
+            except Exception:
+                accounts = []
+        for acc in accounts:
+            acc_id = acc.get('id') or ''
+            nick = acc.get('nickname') or acc.get('platform_name') or '平台账号'
+            platform_name = acc.get('platform_name') or acc.get('platform') or '平台'
+            login_status = str(acc.get('login_status') or '').strip()
+            ts = acc.get('updated_at') or acc.get('last_verified_at') or now()
+            if login_status and login_status != '登录有效':
+                items.append({
+                    'id': f'monitor-login:{acc_id}:{login_status}',
+                    'category': 'monitor',
+                    'level': 'error',
+                    'title': f'账号登录异常：{nick}',
+                    'message': f'{platform_name}当前状态为「{login_status}」，请前往监控与告警或账号与授权处理',
+                    'created_at': ts,
+                    'page': 'ops-monitors',
+                    'target_id': None,
+                })
+            abn_posts = int((acc.get('verify_summary') or {}).get('abnormalPostCount') or 0)
+            if abn_posts > 0:
+                items.append({
+                    'id': f'monitor-abn-posts:{acc_id}:{abn_posts}',
+                    'category': 'monitor',
+                    'level': 'warn',
+                    'title': f'异常作品告警：{nick}（{abn_posts} 条）',
+                    'message': f'{platform_name}检测到 {abn_posts} 条异常/违规作品，请前往监控与告警核查处理',
+                    'created_at': ts,
+                    'page': 'ops-monitors',
+                    'target_id': None,
+                })
+        punish_snaps = list(db.scalars(
+            select(Record).where(Record.kind == 'ops_punish_snapshot').order_by(Record.updated_at.desc()).limit(10)
+        ))
+        seen_punish: set[str] = set()
+        for snap in punish_snaps:
+            if not can_record(db, user, snap):
+                continue
+            payload = snap.payload or {}
+            snap_ts = payload.get('updated_at') or snap.updated_at or snap.created_at
+            for idx, entry in enumerate(payload.get('items') or []):
+                if not isinstance(entry, dict):
+                    continue
+                export_id = str(entry.get('exportId') or entry.get('id') or idx)
+                acc_id = str(entry.get('account_id') or '')
+                dedupe_key = f'{acc_id}:{export_id}'
+                if dedupe_key in seen_punish:
+                    continue
+                seen_punish.add(dedupe_key)
+                post_title = str(entry.get('title') or '未命名作品')
+                short_post = post_title[:22] + ('…' if len(post_title) > 22 else '')
+                reason = str(entry.get('reason') or entry.get('abnormalReason') or '检测到异常/违规状态，建议进入监控与告警设为仅自己可见')
+                nick = str(entry.get('nickname') or '视频号账号')
+                items.append({
+                    'id': f'monitor-punish:{acc_id}:{export_id}',
+                    'category': 'monitor',
+                    'level': 'error',
+                    'title': f'违规作品告警：{short_post}',
+                    'message': f'{nick}：{reason}'[:140],
+                    'created_at': entry.get('updated_at') or snap_ts,
+                    'page': 'ops-monitors',
+                    'target_id': None,
+                })
+
     items.sort(key=lambda item: str(item.get('created_at') or ''), reverse=True)
     return items[:limit]
 

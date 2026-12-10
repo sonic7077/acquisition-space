@@ -95,7 +95,7 @@ def build_covers(source, folder, title, seconds, colors):
             draw = ImageDraw.Draw(cover)
             draw.rounded_rectangle((32, 32, width - 32, height - 32), radius=35, outline=accent, width=3)
             portrait = height > width
-            draw.text((72, 85), '蝉镜数字人', font=font(28), fill=accent, anchor='lt')
+            draw.text((72, 85), '数字人', font=font(28), fill=accent, anchor='lt')
             draw.line((72, 136, 168, 136), fill=accent, width=5)
             position = (72, 165 if portrait else 298, width - 144 if portrait else 455)
             write_lines(draw, title, 66 if portrait else 72, position, fill=ink, limit=3)

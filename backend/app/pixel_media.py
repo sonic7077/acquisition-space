@@ -29,6 +29,7 @@ from .permissions import has_feature
 from . import pixel_voice
 from .integrations import minimax_tts, video_covers
 from .integrations.common import IntegrationError
+from .integrations.transcript import ffmpeg_executable
 from .security import can_record, require_record
 from scripts.video_schemes import NARRATION_SPEED, STYLES, catalog, render_options
 
@@ -109,14 +110,36 @@ def render_python():
     return os.environ.get('ACQUISITION_PIXEL_PYTHON') or shutil.which('python3.11') or sys.executable
 
 
+def cleanup_obsolete_local_tts_files(data_dir: Path | None = None) -> list[str]:
+    """Remove obsolete local Spark-TTS / Qwen3-TTS / Kokoro deployments to save disk space."""
+    removed: list[str] = []
+    targets: list[Path] = []
+    if data_dir is not None:
+        targets.append(Path(data_dir) / 'pixel-voices')
+    home = Path.home()
+    share = home / '.local' / 'share' / 'acquisition-space'
+    targets.extend([
+        share / 'spark-tts-test',
+        share / 'qwen-tts',
+        share / 'pixel-tts',
+        home / '.cache' / 'huggingface' / 'hub' / 'models--hexgrad--Kokoro-82M-v1.1-zh',
+    ])
+    for target in targets:
+        try:
+            if target.is_symlink():
+                target.unlink(missing_ok=True)
+                removed.append(str(target))
+            elif target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+                if not target.exists():
+                    removed.append(str(target))
+        except OSError:
+            continue
+    return removed
+
+
 def audio_ready():
-    tts_dir = voice_dir()
-    return all((
-        (tts_dir / 'bin/python').is_file(),
-        (tts_dir / '.ready').is_file(),
-        shutil.which('ffmpeg'),
-        shutil.which('ffprobe'),
-    ))
+    return bool(ffmpeg_executable())
 
 
 def render_ready():
@@ -329,8 +352,10 @@ def register(app, get_db, current, audit):
     @app.get('/api/assets/pixel/config')
     def config(user=Depends(current), db=Depends(get_db)):
         saved = settings(db)
-        pixel = bool(saved.get('enabled') and render_ready())
-        lanshu = bool(saved.get('enabled') and lanshu_runtime_ready())
+        minimax_cfg = minimax_settings(db)
+        minimax_enabled = minimax_tts.minimax_ready(minimax_cfg, app.state.secrets)
+        pixel = bool(saved.get('enabled') and render_ready() and minimax_enabled)
+        lanshu = bool(saved.get('enabled') and lanshu_runtime_ready() and minimax_enabled)
         local = pixel or lanshu
         frame_config = framevideo_settings(db)
         agent_config = framevideo_settings(db, agent=True)
@@ -339,27 +364,27 @@ def register(app, get_db, current, audit):
         frame_credentials = framevideo_credentials(app, frame_config)
         frame_ready = bool(runtime_ready and frame_credentials)
         agent_ready = bool(runtime_ready and framevideo_credentials(app, agent_config, agent=True))
-        enabled = local or (frame_on and frame_ready)
-        engine = clone_engine(saved)
-        clone_available = bool(local and clone_runtime(engine))
-        clone_unavailable_reason = None
-        if enabled and not clone_available:
-            clone_unavailable_reason = 'spark_disabled' if engine == 'off' else 'clone_runtime_missing'
-        frame_reason = (STYLES['framevideo']['presenter'][1] if frame_on and frame_ready else
-                        '缺少蝉镜服务端凭证或 FrameVideo 运行环境' if frame_on else '管理员尚未启用蝉镜数字人')
-        schemes = catalog(framevideo_available=frame_on and frame_ready, framevideo_description=frame_reason)
+        enabled = local or (frame_on and frame_ready and minimax_enabled)
+        frame_reason = (STYLES['framevideo']['presenter'][1] if frame_on and frame_ready and minimax_enabled else
+                        '请管理员先在「系统设置 → 音频配置」启用音频服务' if frame_on and frame_ready and not minimax_enabled else
+                        '缺少数字人服务端凭证或渲染运行环境' if frame_on else '管理员尚未启用数字人')
+        schemes = catalog(framevideo_available=frame_on and frame_ready and minimax_enabled, framevideo_description=frame_reason)
         for scheme in schemes:
             for variant in scheme['variants']:
                 if scheme['id'] == 'pixel':
                     variant['available'] = pixel
+                    if saved.get('enabled') and render_ready() and not minimax_enabled:
+                        variant['description'] = '请管理员先在「系统设置 → 音频配置」启用音频服务'
                 elif scheme['id'] == 'lanshu':
                     variant['available'] = lanshu
                     if not lanshu:
-                        variant['description'] = LANSHU_UNAVAILABLE
+                        variant['description'] = (
+                            '请管理员先在「系统设置 → 音频配置」启用音频服务'
+                            if saved.get('enabled') and lanshu_runtime_ready() and not minimax_enabled
+                            else LANSHU_UNAVAILABLE
+                        )
                 if style_demo_file(scheme['id'], variant['id']):
                     variant['demo_url'] = str(app.url_path_for('style_demo', scheme=scheme['id'], variant=variant['id']))
-        minimax_cfg = minimax_settings(db)
-        minimax_enabled = minimax_tts.minimax_ready(minimax_cfg, app.state.secrets)
         minimax_voice_id = (minimax_cfg.get('voice_id') or '').strip() if minimax_enabled else ''
         minimax_voice_name = ((minimax_cfg.get('voice_name') or '').strip() or minimax_voice_id) if minimax_voice_id else ''
         return {
@@ -371,15 +396,14 @@ def register(app, get_db, current, audit):
             'image_cover_enabled': bool(cover_settings(db).get('enabled')),
             'narration_speed': NARRATION_SPEED,
             'personal_avatar': person_binding(db, user, frame_credentials) if frame_on else None,
-            'personal_voice': voice_binding(db, user, frame_credentials) if frame_on else None,
+            'personal_voice': None,
             'minimax_available': minimax_enabled,
             'minimax_voice_configured': bool(minimax_voice_id),
             'minimax_voice_name': minimax_voice_name,
             'minimax_model': (minimax_cfg.get('model') or minimax_tts.DEFAULT_MODEL) if minimax_enabled else '',
-            'clone_available': clone_available,
-            **({'clone_engine': engine} if engine in CLONE_ENGINE_NAMES else {}),
-            'clone_unavailable_reason': clone_unavailable_reason,
-            'reference_configured': user.role == 'admin' and pixel_voice.has_reference(app, user.id),
+            'clone_available': False,
+            'clone_unavailable_reason': None,
+            'reference_configured': False,
         }
 
     @app.get('/api/assets/pixel/public-avatars')
@@ -392,13 +416,13 @@ def register(app, get_db, current, audit):
         agent_cfg = framevideo_settings(db, agent=True)
         credentials = framevideo_credentials(app, direct_cfg)
         if not (direct_cfg.get('enabled') or agent_cfg.get('enabled')) or not credentials:
-            raise HTTPException(409, '请管理员先启用蝉镜数字人')
+            raise HTTPException(409, '请管理员先启用数字人')
         db.commit()
         try:
             with ChanjingClient(*credentials) as client:
                 return client.transition_people()
         except ChanjingError:
-            raise HTTPException(502, '暂时无法读取蝉镜公共形象，请稍后重试') from None
+            raise HTTPException(502, '暂时无法读取公共数字人形象，请稍后重试') from None
 
     def style_demo_file(scheme, variant):
         if variant not in STYLES.get(scheme, {}):
@@ -449,13 +473,15 @@ def register(app, get_db, current, audit):
             if existing.payload['status'] in RUNNING | {'queued'}:
                 return job_view(existing)
             if existing.payload['status'] == 'failed':
-                raise HTTPException(409, '蝉镜已生成视频，请先恢复现有任务')
+                raise HTTPException(409, '数字人已生成视频，请先恢复现有任务')
         saved = settings(db)
         minimax_cfg = minimax_settings(db)
         variant = variant or next(iter(STYLES[scheme]))
         framevideo = scheme == 'framevideo'
         if variant not in STYLES[scheme]:
             raise HTTPException(422, '请选择当前方案支持的风格')
+        if not minimax_tts.minimax_ready(minimax_cfg, app.state.secrets):
+            raise HTTPException(409, '请管理员先在「系统设置 → 音频配置」启用并配置音频服务')
         if framevideo:
             agent = variant == 'agent'
             direct_config = framevideo_settings(db)
@@ -463,43 +489,39 @@ def register(app, get_db, current, audit):
             frame_config = agent_config if agent else direct_config
             frame_enabled = bool(direct_config.get('enabled') or agent_config.get('enabled'))
             if not frame_enabled or not framevideo_credentials(app, frame_config, agent=agent) or not framevideo_runtime_ready():
-                raise HTTPException(409, '请管理员启用蝉镜数字人并检查凭证和 FrameVideo 运行环境')
+                raise HTTPException(409, '请管理员启用数字人并检查凭证和渲染运行环境')
+            if not transition_runtime_ready():
+                raise HTTPException(409, '请管理员检查 FFmpeg 运行环境后再将音频接入数字人')
         transition = transition_person != 'none'
         if transition and framevideo:
             raise HTTPException(422, '数字人转场适用于像素风或蓝书图解，当前口播方案已使用数字人')
         if transition and not transition_runtime_ready():
-            raise HTTPException(409, '请管理员检查 FFmpeg 和 FFprobe 后再使用数字人转场')
+            raise HTTPException(409, '请管理员检查 FFmpeg 运行环境后再使用数字人转场')
         if framevideo_self and (not framevideo or variant != 'presenter'):
-            raise HTTPException(422, '本人形象请使用蝉镜数字人直连方案')
-        if voice == 'chanjing_self' and (not framevideo or variant != 'presenter'):
-            raise HTTPException(422, '蝉镜本人声音仅适用于蝉镜数字人方案')
+            raise HTTPException(422, '本人形象请使用数字人方案')
+        if voice in ('clone', 'chanjing_self'):
+            raise HTTPException(422, '本地音色克隆与独立数字人音色已下线，请统一使用「音频配置」默认男女声或声音克隆')
         person_id = None
         personal_voice = None
-        if transition or framevideo_self or voice == 'chanjing_self':
+        if transition or framevideo_self:
             direct = framevideo_settings(db)
             agent_cfg = framevideo_settings(db, agent=True)
             credentials = framevideo_credentials(app, direct)
             if not (direct.get('enabled') or agent_cfg.get('enabled')) or not credentials:
-                raise HTTPException(409, '请管理员启用蝉镜数字人并保存凭证')
+                raise HTTPException(409, '请管理员启用数字人并保存凭证')
             if transition_person == 'self' or framevideo_self:
                 binding = person_binding(db, user, credentials)
                 if not binding:
-                    raise HTTPException(409, '请在系统设置中绑定本人审核通过的蝉镜数字人')
+                    raise HTTPException(409, '请在系统设置中绑定本人审核通过的数字人形象')
                 person_id = binding['id']
-            if voice == 'chanjing_self':
-                personal_voice = voice_binding(db, user, credentials)
-                if not personal_voice:
-                    raise HTTPException(409, '请在系统设置中绑定本人审核通过的蝉镜声音')
-        if framevideo and voice == 'clone':
-            raise HTTPException(422, '蝉镜数字人不支持本地音色克隆，请选择蝉镜公共音色、蝉镜本人声音或 MiniMax 声音克隆')
-        if framevideo and voice != 'minimax' and (reference_audio or reference_text or authorized or use_saved_reference):
-            raise HTTPException(422, '当前蝉镜配音不需要上传参考音频')
+        if voice != 'minimax' and (reference_audio or reference_text or authorized or use_saved_reference):
+            raise HTTPException(422, '默认男女声不需要上传参考音频')
         allow_transition_gender = (
-            (transition_person == 'public' and voice in ('clone', 'minimax'))
-            or (framevideo and not framevideo_self and voice in ('chanjing_self', 'minimax'))
+            (transition_person == 'public' and voice == 'minimax')
+            or (framevideo and not framevideo_self and voice == 'minimax')
         )
         if transition_gender and not allow_transition_gender:
-            raise HTTPException(422, '公共数字人形象性别仅用于搭配克隆或本人配音')
+            raise HTTPException(422, '公共数字人形象性别仅用于搭配克隆配音')
         allow_public_avatar = transition_person == 'public' or (framevideo and not framevideo_self)
         if public_avatar_id and not allow_public_avatar:
             raise HTTPException(422, '所选形象仅适用于公共数字人')
@@ -515,7 +537,7 @@ def register(app, get_db, current, audit):
         options = render_options(prompt)
         if framevideo:
             if prompt and (not options or options.keys() - {'tone', 'cover', 'large_captions'}):
-                raise HTTPException(422, '蝉镜数字人支持暖色、冷色、大字幕和自定义封面文案')
+                raise HTTPException(422, '数字人支持暖色、冷色、大字幕和自定义封面文案')
         elif prompt and not options:
             raise HTTPException(422, '请输入可应用的改动，例如关闭配乐、暖色、大字幕、封面文案：正文标题、重点：保障责任')
         if framevideo or transition:
@@ -528,7 +550,7 @@ def register(app, get_db, current, audit):
             if blocked:
                 remote_id = blocked.payload.get('cloud_task_id')
                 suffix = f'（任务 {remote_id}）' if remote_id else ''
-                raise HTTPException(409, f'上一笔蝉镜任务状态待核对{suffix}，请管理员先在蝉镜核对，避免重复扣费')
+                raise HTTPException(409, f'上一笔数字人任务状态待核对{suffix}，请管理员先核对，避免重复扣费')
         if replace_job_id:
             if existing and existing.payload.get('replace_job_id') == replace_job_id and existing.payload['status'] != 'failed':
                 return job_view(existing)
@@ -569,51 +591,22 @@ def register(app, get_db, current, audit):
         if use_saved_reference and (voice not in ('clone', 'minimax') or reference_audio or reference_text):
             raise HTTPException(422, '请选择一种参考音频来源')
         clip = b''
-        if voice == 'clone':
-            if not use_saved_reference and (not reference_audio or not authorized):
-                raise HTTPException(422, '请上传有权使用的参考音频并确认授权')
-            engine = clone_engine(saved)
-            if engine == 'off':
-                raise HTTPException(409, '管理员尚未启用音色克隆')
-            if not clone_runtime(engine):
-                raise HTTPException(409, f'运行主机尚未配置 {CLONE_ENGINE_NAMES[engine]}，请联系管理员')
-            payload['clone_engine'] = engine
-        elif voice == 'minimax':
-            if not minimax_tts.minimax_ready(minimax_cfg, app.state.secrets):
-                raise HTTPException(409, '请管理员先启用并配置 MiniMax 声音克隆')
-            if framevideo and not transition_runtime_ready():
-                raise HTTPException(409, '请管理员检查 FFmpeg 和 FFprobe 后再将 MiniMax 声音接入蝉镜数字人')
+        if voice == 'minimax':
             if use_saved_reference:
                 saved_voice_id = (minimax_cfg.get('voice_id') or '').strip()
                 if not saved_voice_id:
-                    raise HTTPException(409, '系统设置尚未配置默认 MiniMax 克隆音色 ID，请上传参考音频或先在系统设置绑定')
+                    raise HTTPException(409, '系统设置尚未配置默认克隆音色 ID，请上传参考音频或先在「系统设置 → 音频配置」绑定')
                 payload['minimax_voice_id'] = saved_voice_id
             else:
                 if not reference_audio or not authorized:
-                    raise HTTPException(422, '请上传有权使用的参考音频并确认授权，或选择已配置的默认 MiniMax 音色')
+                    raise HTTPException(422, '请上传有权使用的参考音频并确认授权，或选择已配置的默认克隆音色')
                 extension = Path(reference_audio.filename or '').suffix.lower()
                 if extension not in minimax_tts.CLONE_MIME_TYPES:
-                    raise HTTPException(422, 'MiniMax 参考音频支持 MP3、M4A、WAV')
+                    raise HTTPException(422, '参考音频支持 MP3、M4A、WAV')
                 clip = reference_audio.file.read(minimax_tts.CLONE_AUDIO_LIMIT + 1)
                 if not 0 < len(clip) <= minimax_tts.CLONE_AUDIO_LIMIT:
-                    raise HTTPException(422, 'MiniMax 参考音频须大于 0 且不超过 20 MB')
+                    raise HTTPException(422, '参考音频须大于 0 且不超过 20 MB')
                 payload['reference_file'] = 'reference' + extension
-        if use_saved_reference and voice == 'clone':
-            reference = pixel_voice.read_reference(app, user.id) if user.role == 'admin' else None
-            if not reference:
-                raise HTTPException(409, '个人参考音频不可用，请到系统设置检查')
-            payload['reference_digest'] = reference_digest(*reference)
-        elif voice == 'clone':
-            extension = Path(reference_audio.filename or '').suffix.lower()
-            if extension not in ('.wav', '.mp3', '.m4a', '.flac'):
-                raise HTTPException(422, '参考音频支持 WAV、MP3、M4A、FLAC')
-            clip = reference_audio.file.read(REFERENCE_LIMIT + 1)
-            if not 0 < len(clip) <= REFERENCE_LIMIT:
-                raise HTTPException(422, '参考音频须大于 0 且不超过 10 MB')
-            if len(reference_text) > 500:
-                raise HTTPException(422, '参考音频文字不能超过 500 字')
-            filename = 'reference' + extension
-            payload.update(reference_file=filename, reference_text=reference_text.strip())
         if 'reference_file' in payload:
             work.mkdir(parents=True, mode=0o700)
             try:
@@ -659,7 +652,7 @@ def register(app, get_db, current, audit):
         if payload['status'] in RUNNING | {'queued', 'ready', 'attached'} and payload.get('recovering'):
             return job_view(row)
         if payload['status'] != 'failed' or not completed_cloud_video(payload):
-            raise HTTPException(409, '这条任务没有可恢复的蝉镜成片')
+            raise HTTPException(409, '这条任务没有可恢复的数字人成片')
         if not still_writable(db, row):
             raise HTTPException(409, '原任务已失去当前稿件的写入权限')
         work = job_root(app, key)
@@ -676,7 +669,7 @@ def register(app, get_db, current, audit):
             frame_config = framevideo_settings(db, agent=agent)
             credentials = framevideo_credentials(app, frame_config, agent=agent)
             if not frame_config.get('enabled') or not credentials or payload.get('cloud_app_id', credentials[0]) != credentials[0]:
-                raise HTTPException(409, '请管理员恢复原任务的蝉镜应用配置')
+                raise HTTPException(409, '请管理员恢复原任务的数字人应用配置')
         row.payload = {**payload, 'cloud_video_state': 'completed', 'recovering': True,
                        'status': 'queued', 'progress': 0, 'error': None}
         row.updated_at = now()
@@ -708,7 +701,7 @@ def register(app, get_db, current, audit):
         if current_job(db, draft.id, p['version']).id != row.id:
             raise HTTPException(409, '已有更新的生成任务，请刷新后选择最新预览')
         source_dir = job_root(app, row.id)
-        label = {'framevideo': '蝉镜数字人', 'lanshu': '蓝书'}.get(p.get('scheme'), '像素')
+        label = {'framevideo': '数字人', 'lanshu': '蓝书'}.get(p.get('scheme'), '像素')
         video_name = f'{label}口播.mp4' if p.get('scheme') == 'framevideo' else f'{label}短视频.mp4'
         media = [('video', 'video', video_name)]
         for index, cover_kind in enumerate(selected_covers):
@@ -885,10 +878,12 @@ def generate_minimax_narration(work, payload, config, secrets, stage=None):
         )
         with client:
             voice_id = (payload.get('minimax_voice_id') or '').strip()
+            if not voice_id and payload.get('voice') in ('male', 'female'):
+                voice_id = minimax_tts.default_system_voice(payload['voice'])
             if not voice_id:
                 ref_file = payload.get('reference_file')
                 if not ref_file:
-                    raise RenderError('缺少 MiniMax 克隆音色或参考音频')
+                    raise RenderError('缺少克隆音色或参考音频')
                 ref_path = work / ref_file
                 file_id = client.upload_clone_audio(ref_path.name, ref_path.read_bytes())
                 voice_id = f'acqtmp_{uid()[:16]}'
@@ -912,12 +907,12 @@ def generate_framevideo(work, payload, stage, checkpoint, *, credentials, minima
         if payload['voice'] in ('chanjing_self', 'minimax')
         else payload['voice']
     )
-    if payload['voice'] == 'minimax':
+    if payload['voice'] in ('minimax', 'male', 'female') and minimax_config and secrets:
         seconds = generate_minimax_narration(work, payload, minimax_config or {}, secrets, stage)
         narration = work / 'presenter.wav'
-        run_command(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(work / 'narration.wav'),
+        run_command([ffmpeg_executable() or 'ffmpeg', '-v', 'error', '-nostdin', '-i', str(work / 'narration.wav'),
                      '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(narration)],
-                    work, 30, '无法准备 MiniMax 配音供蝉镜数字人口型同步')
+                    work, 30, '无法准备配音供数字人口型同步')
         stage('presenting', 40)
         try:
             with chanjing_session(framevideo_client(payload), credentials, stage, checkpoint) as service:
@@ -959,7 +954,7 @@ def cloud_sources_ready(work, transition):
 
 
 def transition_runtime_ready():
-    return all(shutil.which(tool) for tool in ('ffmpeg', 'ffprobe'))
+    return bool(ffmpeg_executable())
 
 
 def recover_framevideo(work, payload, stage, *, credentials):
@@ -969,9 +964,9 @@ def recover_framevideo(work, payload, stage, *, credentials):
         stage('presenting', 40)
         try:
             with framevideo_client(payload)(*credentials) as service:
-                if payload.get('voice') == 'minimax' or not payload.get('audio_task_id'):
+                if payload.get('voice') in ('minimax', 'male', 'female') or not payload.get('audio_task_id'):
                     if not files_ready(work, ('narration.wav',)):
-                        raise RenderError('本地 MiniMax 配音已缺失，请重新生成')
+                        raise RenderError('本地配音文件已缺失，请重新生成')
                     service.recover_video(
                         payload['video_task_id'], work / 'presenter-source.mp4',
                         on_progress=lambda p: stage('presenting', 40 + p * 34 // 100),
@@ -1004,7 +999,7 @@ def generate_transition(work, payload, stage, checkpoint, credentials):
         raise RenderError('配音太短，无法插入数字人转场')
     (work / 'video.mp4').replace(work / 'explainer-source.mp4')
     narration = work / 'presenter.wav'
-    run_command(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(work / 'narration.wav'),
+    run_command([ffmpeg_executable() or 'ffmpeg', '-v', 'error', '-nostdin', '-i', str(work / 'narration.wav'),
                  '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(narration)],
                 work, 30, '无法准备数字人的全段配音')
     stage('presenting', 70)
@@ -1057,13 +1052,9 @@ def compose_transition(work, payload, stage):
 
 
 def generate(work, payload, stage, *, minimax_config=None, secrets=None):
-    if payload.get('voice') == 'minimax':
-        generate_minimax_narration(work, payload, minimax_config or {}, secrets, stage)
-        manifest = work / 'job.json'
-        manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
-    else:
-        generate_narration(work, payload)
-        manifest = work / 'job.json'
+    generate_minimax_narration(work, payload, minimax_config or {}, secrets, stage)
+    manifest = work / 'job.json'
+    manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
     if payload.get('scheme') == 'lanshu':
         stage('rendering', 45)
         run_command([sys.executable, str(ROOT / 'scripts/lanshu_video.py'), '--manifest', str(manifest)],
@@ -1166,7 +1157,7 @@ def run_locked(app):
         local_recovery = recovering and cloud_sources_ready(work, transition)
         personal_id = row.payload.get('personal_avatar_id')
         personal_voice_id = row.payload.get('personal_voice_id')
-        using_minimax = not (recovering or cover_only) and row.payload.get('voice') == 'minimax'
+        using_minimax = not (recovering or cover_only) and row.payload.get('voice') in ('minimax', 'male', 'female')
         agent = framevideo and row.payload.get('variant') == 'agent'
         ready = saved.get('enabled') and not recovering and not framevideo and (
             lanshu_runtime_ready() if scheme == 'lanshu' else render_ready())
@@ -1255,20 +1246,20 @@ def run_locked(app):
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             row = db.get(Record, key)
             if row.payload.get('lease_until') != lease:
-                raise RenderError('生成任务已被更新，请核对蝉镜任务状态')
+                raise RenderError('生成任务已被更新，请核对数字人任务状态')
             if state == 'submitting':
                 if not still_writable(db, row) or framevideo_settings(db, agent=agent) != frame_config:
-                    raise RenderError('稿件版本、权限或配置已变更，蝉镜未接收新的任务')
+                    raise RenderError('稿件版本、权限或配置已变更，数字人服务未接收新的任务')
                 if personal_id:
                     user = db.get(User, row.payload['requested_by'])
                     binding = person_binding(db, user, credentials) if user else None
                     if not binding or binding['id'] != personal_id:
-                        raise RenderError('本人数字人绑定已变更，蝉镜未接收新的任务')
+                        raise RenderError('本人数字人绑定已变更，数字人服务未接收新的任务')
                 if personal_voice_id:
                     user = db.get(User, row.payload['requested_by'])
                     v_binding = voice_binding(db, user, credentials) if user else None
                     if not v_binding or v_binding['id'] != personal_voice_id:
-                        raise RenderError('蝉镜本人声音绑定已变更，蝉镜未接收新的任务')
+                        raise RenderError('本人声音绑定已变更，数字人服务未接收新的任务')
             values = dict(row.payload)
             if state in ('submitting', 'submitted'):
                 values['cloud_pending'] = phase

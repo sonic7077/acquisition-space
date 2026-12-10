@@ -39,7 +39,7 @@ def public_voice(service, item):
             preview_url = None
     return {
         'id': item['id'],
-        'name': service._safe(item.get('name')) or '蝉镜本人声音',
+        'name': service._safe(item.get('name')) or '本人声音',
         'status': item.get('status'),
         'ready': ready_voice(item),
         'reason': service._safe(item.get('err_msg') or item.get('err_reason') or item.get('reason')),
@@ -55,7 +55,7 @@ def official_voice(service, voice_id, *, source=1):
     voice = object_data(data, path)
     if voice.get('id') != voice_id or not ready_voice(voice):
         raise ChanjingError(
-            '蝉镜本人声音尚未完成制作或已停用',
+            '本人声音尚未完成制作或已停用',
             path=path,
             status=service._safe(voice.get('status')),
             msg=service._safe(voice.get('err_msg') or voice.get('reason')),
@@ -74,7 +74,7 @@ def register(app, get_db, current, audit):
     def credentials_for(db, *, required=True):
         credentials = framevideo_credentials(app, framevideo_settings(db))
         if not credentials and required:
-            raise HTTPException(409, '请先保存蝉镜数字人的 App ID 和 Secret Key')
+            raise HTTPException(409, '请先保存数字人的 App ID 和 Secret Key')
         return credentials
 
     @app.get('/api/settings/framevideo/voice')
@@ -95,7 +95,7 @@ def register(app, get_db, current, audit):
                 items = data.get('list')
                 pagination = data.get('page_info')
                 if not isinstance(items, list):
-                    raise ChanjingError('蝉镜未返回有效的定制音色列表', path=path)
+                    raise ChanjingError('数字人服务未返回有效的定制音色列表', path=path)
                 voices = [
                     public_voice(service, item)
                     for item in items
@@ -110,7 +110,7 @@ def register(app, get_db, current, audit):
     def bind_voice(data: VoiceInput, user=Depends(current), db=Depends(get_db)):
         admin_only(user)
         if not data.confirmed:
-            raise HTTPException(422, '请确认该音色为本人且已在蝉镜完成授权制作')
+            raise HTTPException(422, '请确认该音色为本人且已完成授权制作')
         credentials = credentials_for(db)
         db.commit()
         try:
@@ -123,7 +123,7 @@ def register(app, get_db, current, audit):
         db.refresh(user)
         admin_only(user)
         if not user.active or credentials_for(db) != credentials:
-            raise HTTPException(409, '账号或蝉镜配置已变更，请重新查询')
+            raise HTTPException(409, '账号或数字人配置已变更，请重新查询')
         key = binding_key(user.id)
         row = db.get(Record, key)
         voice = {
@@ -138,7 +138,7 @@ def register(app, get_db, current, audit):
         else:
             row.payload = values
             row.updated_at = now()
-        audit(db, user, '绑定蝉镜本人声音', voice['id'])
+        audit(db, user, '绑定数字人本人声音', voice['id'])
         return {'voice': voice}
 
     @app.delete('/api/settings/framevideo/voice')
@@ -146,5 +146,5 @@ def register(app, get_db, current, audit):
         admin_only(user)
         if row := db.get(Record, binding_key(user.id)):
             db.delete(row)
-            audit(db, user, '解除蝉镜本人声音绑定', row.payload['id'])
+            audit(db, user, '解除数字人本人声音绑定', row.payload['id'])
         return {'voice': None}

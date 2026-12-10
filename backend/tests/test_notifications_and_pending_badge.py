@@ -210,3 +210,135 @@ def test_local_whisper_and_ffmpeg_fallback_to_bundled_engines(tmp_path, monkeypa
         assert st['local_whisper_ready'] is True
         assert st['whisper_engine'] == 'faster-whisper'
         assert st['ffmpeg_ready'] is True
+
+
+def test_monitor_alerts_appear_in_notifications_bell_with_isolation(tmp_path):
+    from backend.app.db import PlatformAccount
+
+    app = create_app(tmp_path)
+    with TestClient(app) as admin, TestClient(app) as leader_client:
+        _login(admin, 'admin', 'admin')
+        team = admin.post('/api/teams', json={'name': '监控组'}).json()
+        leader = admin.post('/api/users', json={
+            'username': 'mon_leader',
+            'name': '监控组长',
+            'password': 'LeaderPassword123!',
+            'role': 'leader',
+            'team_id': team['id'],
+            'ip_ids': [],
+        }).json()
+        _login(leader_client, 'mon_leader', 'LeaderPassword123!')
+
+        with app.state.Session() as db:
+            db.add(PlatformAccount(
+                id='acc-leader-bad',
+                vendor_uid='v-leader-1',
+                platform='Channels',
+                platform_name='视频号',
+                nickname='张伟视频号',
+                owner_user_id=leader['id'],
+                login_status='登录失效',
+                verify_summary_json={'abnormalPostCount': 2},
+                active=True,
+            ))
+            db.add(PlatformAccount(
+                id='acc-admin-bad',
+                vendor_uid='v-admin-1',
+                platform='Douyin',
+                platform_name='抖音',
+                nickname='管理员私号',
+                owner_user_id=admin.get('/api/auth/me').json()['id'],
+                login_status='登录过期',
+                verify_summary_json={},
+                active=True,
+            ))
+            db.add(Record(
+                id=f"ops-punish-snapshot-{leader['id']}",
+                kind='ops_punish_snapshot',
+                owner_id=leader['id'],
+                payload={
+                    'updated_at': now(),
+                    'items': [{
+                        'account_id': 'acc-leader-bad',
+                        'exportId': 'exp-999',
+                        'title': '商业保险避坑指南',
+                        'nickname': '张伟视频号',
+                        'reason': '涉嫌夸大宣传',
+                    }],
+                },
+            ))
+            db.commit()
+
+        leader_feed = leader_client.get('/api/notifications').json()
+        monitor_items = [i for i in leader_feed['items'] if i['category'] == 'monitor']
+        titles = [i['title'] for i in monitor_items]
+        assert any('账号登录异常：张伟视频号' in t for t in titles)
+        assert any('异常作品告警：张伟视频号（2 条）' in t for t in titles)
+        assert any('违规作品告警：商业保险避坑指南' in t for t in titles)
+        assert all(i['page'] == 'ops-monitors' for i in monitor_items)
+        assert not any('管理员私号' in t for t in titles)
+
+        admin_feed = admin.get('/api/notifications').json()
+        admin_titles = [i['title'] for i in admin_feed['items'] if i['category'] == 'monitor']
+        assert any('账号登录异常：管理员私号' in t for t in admin_titles)
+        assert any('违规作品告警：商业保险避坑指南' in t for t in admin_titles)
+
+
+def test_material_collector_name_is_admin_only(tmp_path):
+    app = create_app(tmp_path)
+    with TestClient(app) as admin, TestClient(app) as leader_client:
+        _login(admin, 'admin', 'admin')
+        team = admin.post('/api/teams', json={'name': '采集组'}).json()
+        ip = admin.post('/api/ips', json={'name': '采集IP', 'team_id': team['id']}).json()
+        admin.post('/api/users', json={
+            'username': 'col_leader',
+            'name': '张伟',
+            'password': 'LeaderPassword123!',
+            'role': 'leader',
+            'team_id': team['id'],
+            'ip_ids': [ip['id']],
+        })
+        _login(leader_client, 'col_leader', 'LeaderPassword123!')
+        created = leader_client.post('/api/records/materials', json={
+            'ip_id': ip['id'],
+            'title': '组长采集的爆款素材',
+            'platform': '抖音',
+            'likes': 500,
+        })
+        assert created.status_code == 200, created.text
+
+        admin_rows = admin.get('/api/records/materials').json()
+        admin_row = next(r for r in admin_rows if r['title'] == '组长采集的爆款素材')
+        assert admin_row['collector_name'] == '张伟'
+
+        leader_rows = leader_client.get('/api/records/materials').json()
+        leader_row = next(r for r in leader_rows if r['title'] == '组长采集的爆款素材')
+        assert 'collector_name' not in leader_row
+
+
+def test_cleanup_obsolete_local_tts_files_and_default_system_voices(tmp_path, monkeypatch):
+    from backend.app import pixel_media
+    from backend.app.integrations import minimax_tts
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    obsolete = [
+        tmp_path / 'data' / 'pixel-voices',
+        tmp_path / '.local' / 'share' / 'acquisition-space' / 'spark-tts-test',
+        tmp_path / '.local' / 'share' / 'acquisition-space' / 'qwen-tts',
+        tmp_path / '.local' / 'share' / 'acquisition-space' / 'pixel-tts',
+        tmp_path / '.cache' / 'huggingface' / 'hub' / 'models--hexgrad--Kokoro-82M-v1.1-zh',
+    ]
+    for path in obsolete:
+        path.mkdir(parents=True, exist_ok=True)
+        (path / 'dummy.bin').write_bytes(b'old-tts')
+    keep = tmp_path / '.local' / 'share' / 'acquisition-space' / 'lanshu'
+    keep.mkdir(parents=True, exist_ok=True)
+    (keep / 'keep.txt').write_text('ok', encoding='utf-8')
+
+    pixel_media.cleanup_obsolete_local_tts_files(tmp_path / 'data')
+    for path in obsolete:
+        assert not path.exists(), f'{path} should be removed'
+    assert (keep / 'keep.txt').is_file()
+    assert minimax_tts.default_system_voice('male')
+    assert minimax_tts.default_system_voice('female')
+    assert minimax_tts.default_system_voice('male') != minimax_tts.default_system_voice('female')

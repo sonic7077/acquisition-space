@@ -6478,7 +6478,38 @@ class VcatOperationsService:
                             items.append({**raw, "account_id": uid_to_acc[v_uid]})
                         elif not v_uid and len(uids) == 1:
                             items.append({**raw, "account_id": uid_to_acc[uids[0]]})
+        if not account_id:
+            self._save_punish_snapshot(actor.id, items)
         return {"list": items, "total": len(items)}
+
+    def _save_punish_snapshot(self, owner_id: str, items: list[dict[str, Any]]) -> None:
+        key = f"ops-punish-snapshot-{owner_id}"
+        ts = now()
+        trimmed = [
+            {
+                "account_id": item.get("account_id"),
+                "exportId": item.get("exportId"),
+                "title": item.get("title"),
+                "nickname": item.get("nickname"),
+                "reason": item.get("reason") or item.get("abnormalReason"),
+                "createTime": item.get("createTime"),
+                "updated_at": ts,
+            }
+            for item in items[:30]
+            if isinstance(item, dict)
+        ]
+        try:
+            with self.Session() as db:
+                row = db.get(Record, key)
+                payload = {"items": trimmed, "updated_at": ts}
+                if row is None:
+                    db.add(Record(id=key, kind="ops_punish_snapshot", owner_id=owner_id, payload=payload))
+                else:
+                    row.payload = payload
+                    row.updated_at = ts
+                db.commit()
+        except Exception:
+            pass
 
     def hide_punish_post(self, actor: User, account_id: str, export_id: str, confirm: bool = False) -> dict[str, Any]:
         if not confirm:
@@ -6495,6 +6526,19 @@ class VcatOperationsService:
         )
         if not res.ok:
             raise HTTPException(502, res.error_message or "隐藏异常作品失败")
+        try:
+            with self.Session() as db:
+                row = db.get(Record, f"ops-punish-snapshot-{actor.id}")
+                if row and isinstance(row.payload, dict):
+                    remaining = [
+                        it for it in (row.payload.get("items") or [])
+                        if str(it.get("exportId") or "") != str(export_id)
+                    ]
+                    row.payload = {**row.payload, "items": remaining, "updated_at": now()}
+                    row.updated_at = now()
+                    db.commit()
+        except Exception:
+            pass
         return res.payload if isinstance(res.payload, dict) else {"ok": True}
 
     def get_post_trend(

@@ -241,13 +241,13 @@ def test_chanjing_personal_voice_binding_and_enqueue(tmp_path, monkeypatch):
     assert bound.status_code == 200, bound.text
     assert bound.json()['voice']['name'] == '声韵融合'
 
-    # Pixel config exposes personal_voice for admin, None for member
+    # Pixel config unifies all voices under MiniMax audio and does not expose legacy Chanjing personal voice
     cfg = admin.get('/api/assets/pixel/config').json()
-    assert cfg['personal_voice']['id'] == 'C-VoiceClone-abc123'
+    assert cfg['personal_voice'] is None
     assert cfg['minimax_available'] is True
 
-    # Enqueue framevideo with Chanjing personal voice + female public avatar gender
-    job = admin.post('/api/assets/pixel', data={
+    # Legacy chanjing_self voice is rejected under unified audio
+    rejected = admin.post('/api/assets/pixel', data={
         'draft_id': draft['id'],
         'version': str(draft['version']),
         'scheme': 'framevideo',
@@ -255,12 +255,20 @@ def test_chanjing_personal_voice_binding_and_enqueue(tmp_path, monkeypatch):
         'voice': 'chanjing_self',
         'transition_gender': 'female',
     })
-    assert job.status_code == 202, job.text
-    assert job.json()['voice'] == 'chanjing_self'
-    assert job.json()['personal_voice_name'] == '声韵融合'
-    assert job.json()['transition_gender'] == 'female'
+    assert rejected.status_code == 422
 
-    # Enqueue framevideo with MiniMax saved default voice on a second draft
+    # Enqueue framevideo with unified default female voice
+    job = admin.post('/api/assets/pixel', data={
+        'draft_id': draft['id'],
+        'version': str(draft['version']),
+        'scheme': 'framevideo',
+        'variant': 'presenter',
+        'voice': 'female',
+    })
+    assert job.status_code == 202, job.text
+    assert job.json()['voice'] == 'female'
+
+    # Enqueue framevideo with unified cloned default voice on a second draft
     draft2 = make_approved_short_draft(admin, ip['id'])
     job2 = admin.post('/api/assets/pixel', data={
         'draft_id': draft2['id'],
@@ -274,6 +282,6 @@ def test_chanjing_personal_voice_binding_and_enqueue(tmp_path, monkeypatch):
     assert job2.status_code == 202, job2.text
     assert job2.json()['voice'] == 'minimax'
 
-    # Unbind Chanjing personal voice
+    # Unbind legacy Chanjing personal voice still succeeds
     assert admin.delete('/api/settings/framevideo/voice').status_code == 200
     assert admin.get('/api/assets/pixel/config').json()['personal_voice'] is None

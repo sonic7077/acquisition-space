@@ -4,6 +4,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import os
 from pathlib import Path
 import re
 import socket
@@ -17,12 +18,23 @@ from cryptography.fernet import InvalidToken
 import httpx
 
 from .common import IntegrationError
+from .transcript import ffmpeg_executable
 from scripts.pixel_narration import MAX_AUDIO_SECONDS, split_narration
 from scripts.video_schemes import NARRATION_SPEED
 
 
 DEFAULT_BASE_URL = 'https://api.minimaxi.com/v1'
 DEFAULT_MODEL = 'speech-2.8-hd'
+DEFAULT_SYSTEM_VOICES = {
+    'male': 'male-qn-qingse',
+    'female': 'female-shaonv',
+}
+
+
+def default_system_voice(gender: str) -> str:
+    if gender == 'female':
+        return (os.environ.get('MINIMAX_DEFAULT_FEMALE_VOICE') or '').strip() or DEFAULT_SYSTEM_VOICES['female']
+    return (os.environ.get('MINIMAX_DEFAULT_MALE_VOICE') or '').strip() or DEFAULT_SYSTEM_VOICES['male']
 SUPPORTED_MODELS = (
     'speech-2.8-hd',
     'speech-2.8-turbo',
@@ -61,9 +73,9 @@ def validate_base_url(base_url: str | None) -> str:
     parts = urlsplit(raw)
     if (parts.scheme != 'https' or not parts.hostname or parts.username or parts.password
             or parts.query or parts.fragment or parts.port not in (None, 443)):
-        raise ValueError('MiniMax 服务地址必须是有效的 HTTPS 地址（默认 https://api.minimaxi.com/v1）')
+        raise ValueError('音频服务地址必须是有效的 HTTPS 地址')
     if _is_forbidden_host(parts.hostname):
-        raise ValueError('MiniMax 服务地址不在允许的网络范围内')
+        raise ValueError('音频服务地址不在允许的网络范围内')
     if not parts.path:
         raw += '/v1'
     return raw
@@ -76,8 +88,8 @@ def validate_voice_id(voice_id: str | None, *, for_clone: bool = False) -> str:
     pattern = VOICE_ID_PATTERN if for_clone else EXISTING_VOICE_ID_PATTERN
     if not pattern.fullmatch(cleaned):
         if for_clone:
-            raise ValueError('MiniMax 克隆音色 ID 须为 8–256 位，以字母开头，仅含字母、数字、- 和 _，且不能以 - 或 _ 结尾')
-        raise ValueError('MiniMax 音色 ID 格式无效')
+            raise ValueError('克隆音色 ID 须为 8–256 位，以字母开头，仅含字母、数字、- 和 _，且不能以 - 或 _ 结尾')
+        raise ValueError('音频音色 ID 格式无效')
     return cleaned
 
 
@@ -89,7 +101,7 @@ def configured_api_key(config: dict | None, secrets) -> str:
     try:
         return (secrets.decrypt(encrypted) or '').strip()
     except (InvalidToken, TypeError, ValueError) as exc:
-        raise IntegrationError('MiniMax API Key 无法解密，请在系统设置重新填写并保存') from exc
+        raise IntegrationError('音频服务 API Key 无法解密，请在系统设置重新填写并保存') from exc
 
 
 def minimax_ready(config: dict | None, secrets) -> bool:
@@ -127,20 +139,21 @@ def _spoken_weight(text: str) -> int:
 
 def _decode_audio_to_pcm(audio_bytes: bytes, input_format: str = 'mp3') -> bytes:
     if not audio_bytes:
-        raise IntegrationError('MiniMax 未返回有效的音频数据')
+        raise IntegrationError('音频服务未返回有效的音频数据')
     fmt = 'wav' if audio_bytes[:4] in (b'RIFF', b'RF64') else input_format
+    ffmpeg = ffmpeg_executable() or 'ffmpeg'
     command = [
-        'ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error',
+        ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error',
         '-f', fmt, '-i', 'pipe:0',
         '-ac', '1', '-ar', str(SAMPLE_RATE), '-f', 's16le', 'pipe:1',
     ]
     try:
         completed = subprocess.run(command, input=audio_bytes, capture_output=True, check=True, timeout=60)
     except (subprocess.SubprocessError, OSError) as exc:
-        raise IntegrationError('无法解码 MiniMax 返回的音频，请检查 FFmpeg 运行环境') from exc
+        raise IntegrationError('无法解码返回的音频，请检查 FFmpeg 运行环境') from exc
     pcm = completed.stdout
     if not pcm or len(pcm) % 2:
-        raise IntegrationError('MiniMax 音频解码结果为空或格式异常')
+        raise IntegrationError('音频解码结果为空或格式异常')
     return pcm
 
 
@@ -157,7 +170,7 @@ class MiniMaxTTSClient:
     ):
         key = (api_key or '').strip()
         if not key:
-            raise IntegrationError('请先在系统设置中配置 MiniMax API Key')
+            raise IntegrationError('请先在系统设置中配置音频服务 API Key')
         try:
             self.base_url = validate_base_url(base_url)
         except ValueError as exc:
@@ -215,7 +228,7 @@ class MiniMaxTTSClient:
                     files=files,
                 )
             except httpx.HTTPError as exc:
-                last_error = IntegrationError(f'MiniMax 请求连接失败（{type(exc).__name__}）')
+                last_error = IntegrationError(f'音频服务请求连接失败（{type(exc).__name__}）')
                 if delay is not None:
                     self._sleep(delay)
                     continue
@@ -224,13 +237,13 @@ class MiniMaxTTSClient:
                 self._sleep(delay)
                 continue
             if response.status_code in (401, 403):
-                raise IntegrationError('MiniMax API Key 认证失败，请核对密钥与权限')
+                raise IntegrationError('音频服务 API Key 认证失败，请核对密钥与权限')
             try:
                 envelope = response.json()
             except ValueError:
-                raise IntegrationError(f'MiniMax 返回了无效响应（HTTP {response.status_code}）') from None
+                raise IntegrationError(f'音频服务返回了无效响应（HTTP {response.status_code}）') from None
             if not isinstance(envelope, dict):
-                raise IntegrationError('MiniMax 响应结构异常')
+                raise IntegrationError('音频服务响应结构异常')
             base_resp = envelope.get('base_resp') if isinstance(envelope.get('base_resp'), dict) else {}
             code = base_resp.get('status_code')
             msg = self._safe(base_resp.get('status_msg'))
@@ -240,18 +253,18 @@ class MiniMaxTTSClient:
             if code not in (None, 0):
                 if code in (1004, 2049):
                     if 'group' in msg.lower():
-                        raise IntegrationError('MiniMax Group ID 与当前 API Key 不匹配，新版 sk-api 密钥请将 Group ID 留空')
-                    raise IntegrationError('MiniMax API Key 无效或已过期，请核对配置')
+                        raise IntegrationError('分组 ID 与当前 API Key 不匹配，新版密钥请将分组 ID 留空')
+                    raise IntegrationError('音频服务 API Key 无效或已过期，请核对配置')
                 if code == 1008:
-                    raise IntegrationError('MiniMax 账户余额不足，请充值后重试')
+                    raise IntegrationError('音频服务账户余额不足，请充值后重试')
                 if code in (1002, 2038):
-                    raise IntegrationError('MiniMax 请求触发频率限制，请稍后重试')
+                    raise IntegrationError('音频服务请求触发频率限制，请稍后重试')
                 detail = f'（code={code}，{msg}）' if msg else f'（code={code}）'
-                raise IntegrationError(f'MiniMax 接口调用失败{detail}')
+                raise IntegrationError(f'音频接口调用失败{detail}')
             if not response.is_success:
-                raise IntegrationError(f'MiniMax HTTP 请求失败（HTTP {response.status_code}）')
+                raise IntegrationError(f'音频服务 HTTP 请求失败（HTTP {response.status_code}）')
             return envelope
-        raise last_error or IntegrationError('MiniMax 请求失败，请稍后重试')
+        raise last_error or IntegrationError('音频服务请求失败，请稍后重试')
 
     def check_connection(self) -> dict:
         data = self._request_json('POST', '/get_voice', json_body={'voice_type': 'all'}, retryable=True)
@@ -278,9 +291,9 @@ class MiniMaxTTSClient:
         ext = Path(filename or '').suffix.lower()
         mime = CLONE_MIME_TYPES.get(ext)
         if not mime:
-            raise IntegrationError('MiniMax 声音克隆参考音频支持 MP3、M4A、WAV 格式')
+            raise IntegrationError('参考音频支持 MP3、M4A、WAV 格式')
         if not 0 < len(content) <= CLONE_AUDIO_LIMIT:
-            raise IntegrationError('MiniMax 参考音频须大于 0 且不超过 20 MB')
+            raise IntegrationError('参考音频须大于 0 且不超过 20 MB')
         safe_name = f'voice-sample{ext}'
         data = self._request_json(
             'POST',
@@ -291,7 +304,7 @@ class MiniMaxTTSClient:
         file_obj = data.get('file') if isinstance(data.get('file'), dict) else {}
         file_id = file_obj.get('file_id')
         if not file_id:
-            raise IntegrationError('MiniMax 未返回上传文件 ID')
+            raise IntegrationError('音频服务未返回上传文件 ID')
         return file_id
 
     def clone_voice(
@@ -328,7 +341,7 @@ class MiniMaxTTSClient:
         except ValueError as exc:
             raise IntegrationError(str(exc)) from None
         if not checked_voice:
-            raise IntegrationError('缺少 MiniMax 克隆音色 ID')
+            raise IntegrationError('缺少音频音色 ID')
         bounded_speed = max(0.5, min(2.0, float(speed or NARRATION_SPEED)))
         payload = {
             'model': self.model,
@@ -352,11 +365,11 @@ class MiniMaxTTSClient:
         data = self._request_json('POST', '/t2a_v2', json_body=payload, retryable=True)
         audio_hex = (data.get('data') or {}).get('audio') if isinstance(data.get('data'), dict) else None
         if not isinstance(audio_hex, str) or not audio_hex.strip():
-            raise IntegrationError('MiniMax 未返回合成音频数据')
+            raise IntegrationError('音频服务未返回合成音频数据')
         try:
             return bytes.fromhex(audio_hex.strip())
         except ValueError as exc:
-            raise IntegrationError('MiniMax 返回的音频编码格式无效') from exc
+            raise IntegrationError('音频编码格式无效') from exc
 
     def synthesize_narration(
         self,
@@ -418,5 +431,5 @@ class MiniMaxTTSClient:
             pending_captions.replace(work / 'captions.json')
         seconds = cursor / SAMPLE_RATE
         if not math.isfinite(seconds) or seconds <= 0:
-            raise IntegrationError('MiniMax 配音时长无效')
+            raise IntegrationError('音频合成时长无效')
         return round(seconds, 4)

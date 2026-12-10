@@ -30,7 +30,7 @@ def register(app, get_db, current, audit):
         try:
             api_key = configured_api_key(cfg, app.state.secrets)
             if not api_key:
-                raise IntegrationError('请先保存 MiniMax API Key')
+                raise IntegrationError('请先保存音频服务 API Key')
             base_url = validate_base_url(cfg.get('base_url') or DEFAULT_BASE_URL)
         except (IntegrationError, ValueError) as exc:
             raise HTTPException(409, str(exc)) from None
@@ -68,7 +68,7 @@ def register(app, get_db, current, audit):
         filename = reference_audio.filename or 'voice-sample.mp3'
         ext = Path(filename).suffix.lower()
         if ext not in CLONE_MIME_TYPES:
-            raise HTTPException(422, 'MiniMax 声音克隆参考音频支持 MP3、M4A、WAV 格式')
+            raise HTTPException(422, '参考音频支持 MP3、M4A、WAV 格式')
         content = reference_audio.file.read(CLONE_AUDIO_LIMIT + 1)
         if not 0 < len(content) <= CLONE_AUDIO_LIMIT:
             raise HTTPException(422, '参考音频须大于 0 且不超过 20 MB')
@@ -101,5 +101,5 @@ def register(app, get_db, current, audit):
         else:
             row.payload = payload
             row.updated_at = now()
-        audit(db, user, '克隆并保存 MiniMax 音色', target_voice_id)
+        audit(db, user, '克隆并保存音频音色', target_voice_id)
         return {'voice_id': target_voice_id, 'voice_name': cleaned_name}

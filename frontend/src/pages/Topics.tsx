@@ -53,6 +53,85 @@ function transcriptSynced(row: Row) {
 function transcriptSyncTime(row: Row) {
   return Date.parse(row.transcript_synced_at || row.transcript_updated_at || row.feishu_synced_at || '') || collectedTime(row);
 }
+function viralTier(d: Row) {
+  if (d.excluded_reason) return 0;
+  if (d.recommended) {
+    if ((d.reasons?.length || 0) >= 2 || (d.multiplier != null && d.multiplier >= 5) || d.low_fan_hit) return 3;
+    return 2;
+  }
+  return 1;
+}
+function compareViral(a: Row, b: Row) {
+  const da = a.discovery || {}, db = b.discovery || {};
+  return (viralTier(db) - viralTier(da))
+    || ((db.reference_score ?? -1) - (da.reference_score ?? -1))
+    || ((db.multiplier ?? -1) - (da.multiplier ?? -1))
+    || ((b.likes || 0) - (a.likes || 0));
+}
+function describeViral(r: Row, d: Row) {
+  const tier = viralTier(d);
+  let verdict = '普通表现 · 仅供研究';
+  let tone = 'plain';
+  if (d.excluded_reason) {
+    verdict = '暂不推荐';
+    tone = 'muted';
+  } else if (tier === 3) {
+    verdict = '强爆款 · 建议复刻';
+    tone = 'strong';
+  } else if (tier === 2) {
+    verdict = '潜力爆款 · 推荐参考';
+    tone = 'good';
+  } else if ((d.multiplier != null && d.multiplier >= 1.5) || (r.likes || 0) >= 300 || (d.comment_ratio != null && d.comment_ratio >= 0.02 && (r.comments_count || 0) >= 10)) {
+    verdict = '表现尚可 · 仅供研究';
+    tone = 'mid';
+  }
+  const reasons: Array<{ key: string; tag: string; why: string }> = [];
+  for (const reason of (d.reasons || []) as string[]) {
+    if (reason === '超基线倍数达标') {
+      reasons.push({
+        key: reason,
+        tag: reason,
+        why: d.multiplier != null ? `点赞超该博主平时 ${d.multiplier.toFixed(1)} 倍` : '明显跑赢同博主平时水平',
+      });
+    } else if (reason === '低粉高赞') {
+      reasons.push({
+        key: reason,
+        tag: reason,
+        why: d.low_fan_ratio != null ? `小号出爆款（赞/粉 ${d.low_fan_ratio.toFixed(1)} 倍）` : '低粉丝撬动高点赞',
+      });
+    } else if (reason === '高评赞比') {
+      const per100 = d.comment_ratio != null ? Math.round(d.comment_ratio * 100) : null;
+      reasons.push({
+        key: reason,
+        tag: reason,
+        why: per100 != null ? `每100赞约 ${per100} 条评论，互动咨询活跃` : '评论互动显著活跃',
+      });
+    } else if (reason === '起量') {
+      reasons.push({
+        key: reason,
+        tag: reason,
+        why: d.likes_delta != null && d.likes_delta > 0 ? `近期涨赞 +${count(d.likes_delta)}，正在起量` : '新发布势头强，快速起量中',
+      });
+    } else {
+      reasons.push({ key: reason, tag: reason, why: '命中爆款规则' });
+    }
+  }
+  let noHitText = '';
+  if (!reasons.length) {
+    if (d.excluded_reason) {
+      noHitText = '触发排除条件，不纳入推荐池';
+    } else if ((r.author_sample_count || 0) < 3) {
+      noHitText = `该博主仅采 ${r.author_sample_count || 0} 条作品，暂不足 3 条算平时水平`;
+    } else if (r.author_sample_median_likes === 0) {
+      noHitText = '该博主平时中位赞为 0，暂无法计算倍数';
+    } else if (d.multiplier != null) {
+      noHitText = `约为博主平时 ${d.multiplier.toFixed(1)} 倍，未达爆款门槛`;
+    } else {
+      noHitText = '暂未触发高倍数、低粉高赞或高评赞比规则';
+    }
+  }
+  return { verdict, tone, reasons, noHitText };
+}
 export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | null}) {
   const [pulse,setPulse]=useState(0),[service,setService]=useState<Row>({}),
     [keywords,setKeywords]=useState(''),[advanced,setAdvanced]=useState(false),[busy,setBusy]=useState(false),
@@ -96,8 +175,9 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
     }, backgroundActive ? 3000 : 15000);
     return () => window.clearInterval(timer);
   }, [backgroundActive]);
-  const shown=rows.filter(r=>(tab==='all'||tab==='recommended'&&r.discovery?.recommended||tab==='candidate'&&r.discovery?.candidate||tab==='rising'&&r.discovery?.rising||tab==='low_fan'&&r.discovery?.low_fan_hit||tab==='unknown_time'&&['unknown','future'].includes(r.discovery?.freshness)||tab==='excluded'&&r.status==='excluded'||tab==='adopted'&&r.status==='adopted'||tab==='available'&&r.discovery?.available)&&(source==='all'||sourcePlatform(r)===source)&&`${r.title} ${r.body||''} ${authors.find(a=>a.id===r.author_id)?.title||r.author||''} ${(r.keywords||[r.keyword]).join(' ')}`.toLowerCase().includes(q.toLowerCase()))
-    .sort((a,b)=>sort==='transcript_sync'?((Number(transcriptSynced(b))-Number(transcriptSynced(a)))||(transcriptSyncTime(b)-transcriptSyncTime(a))||(collectedTime(b)-collectedTime(a))):sort==='multiplier'?(b.discovery?.multiplier??-1)-(a.discovery?.multiplier??-1):sort==='reference'?(b.discovery?.reference_score??-1)-(a.discovery?.reference_score??-1):sort==='date'?(b.published_at||0)-(a.published_at||0):sort==='comments'?(b.comments_count||0)-(a.comments_count||0):sort==='collected'?collectedTime(b)-collectedTime(a):(b.likes||0)-(a.likes||0));
+  const isAdmin = c.me.role === 'admin';
+  const shown=rows.filter(r=>(tab==='all'||tab==='recommended'&&r.discovery?.recommended||tab==='candidate'&&r.discovery?.candidate||tab==='rising'&&r.discovery?.rising||tab==='low_fan'&&r.discovery?.low_fan_hit||tab==='unknown_time'&&['unknown','future'].includes(r.discovery?.freshness)||tab==='excluded'&&r.status==='excluded'||tab==='adopted'&&r.status==='adopted'||tab==='available'&&r.discovery?.available)&&(source==='all'||sourcePlatform(r)===source)&&`${r.title} ${r.body||''} ${authors.find(a=>a.id===r.author_id)?.title||r.author||''} ${isAdmin ? (r.collector_name||'') : ''} ${(r.keywords||[r.keyword]).join(' ')}`.toLowerCase().includes(q.toLowerCase()))
+    .sort((a,b)=>sort==='transcript_sync'?((Number(transcriptSynced(b))-Number(transcriptSynced(a)))||(transcriptSyncTime(b)-transcriptSyncTime(a))||(collectedTime(b)-collectedTime(a))):sort==='multiplier'?compareViral(a,b):sort==='reference'?(b.discovery?.reference_score??-1)-(a.discovery?.reference_score??-1):sort==='date'?(b.published_at||0)-(a.published_at||0):sort==='comments'?(b.comments_count||0)-(a.comments_count||0):sort==='collected'?collectedTime(b)-collectedTime(a):(b.likes||0)-(a.likes||0));
   const materialPage = usePagination(shown, JSON.stringify([q, tab, source, sort]));
   const runPage = usePagination(runs);
   const searchTerms = [...new Set(keywords.split(/[,，、\n]/).map(s => s.trim()).filter(Boolean))];
@@ -190,11 +270,12 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
       </form>
     </Card>
     <Card title="爆款素材" subtitle={`当前范围 ${rows.length} 条内容 · 默认全部展示 · 筛选后 ${shown.length} 条`} action={<div className="button-row"><button type="button" disabled={syncingFeishu||!feishuReady} title={feishuReady?'将当前权限范围内的博主、作品、评论及已提取逐字稿同步到外部多维表':'请管理员先在系统设置配置并启用同步服务'} onClick={async()=>{setSyncingFeishu(true);try{const payload=c.me.role==='admin'?{all_scopes:true}:{writable_scopes:true};await c.run(()=>post('/integrations/feishu/sync',payload),'已提交数据同步任务，可在下方采集与同步记录查看进度');setPulse(value=>value+1);}finally{setSyncingFeishu(false);}}}><RefreshCw size={15}/>{syncingFeishu?'正在提交…':'同步数据'}</button><button onClick={()=>setModal(true)}><Plus size={15}/>手工新增素材</button></div>}>
-      <div className="toolbar topic-toolbar"><div className="tabs">{[['all','全部'],['recommended','推荐'],['candidate','候选池'],['rising','起量'],['low_fan','低粉高赞'],['unknown_time','时间待核实'],['available','可用素材'],['adopted','已写稿'],['excluded','已排除']].map(([k,t])=><button key={k} className={tab===k?'active':''} onClick={()=>setTab(k)}>{t}</button>)}</div><div className="button-row"><select aria-label="素材来源" value={source} onChange={e=>setSource(e.target.value)}><option value="all">全部平台来源</option>{['抖音','小红书','视频号',...Array.from(new Set(rows.map(sourcePlatform))).filter(p=>!['抖音','小红书','视频号'].includes(p))].map(p=><option key={p} value={p}>{p}</option>)}</select><select aria-label="列表排序" value={sort} onChange={e=>setSort(e.target.value)}><option value="collected">按采集时间倒序</option><option value="transcript_sync">是否同步逐字稿按时间倒序</option><option value="likes">按点赞排序</option><option value="multiplier">按样本倍数</option><option value="reference">按综合参考分</option><option value="date">按发布时间</option><option value="comments">按评论排序</option></select><div className="search-box"><Search size={15}/><input aria-label="搜索素材" placeholder="搜标题、文案或博主" value={q} onChange={e=>setQ(e.target.value)}/></div></div></div>
+      <div className="toolbar topic-toolbar"><div className="tabs">{[['all','全部'],['recommended','推荐'],['candidate','候选池'],['rising','起量'],['low_fan','低粉高赞'],['unknown_time','时间待核实'],['available','可用素材'],['adopted','已写稿'],['excluded','已排除']].map(([k,t])=><button key={k} className={tab===k?'active':''} onClick={()=>setTab(k)}>{t}</button>)}</div><div className="button-row"><select aria-label="素材来源" value={source} onChange={e=>setSource(e.target.value)}><option value="all">全部平台来源</option>{['抖音','小红书','视频号',...Array.from(new Set(rows.map(sourcePlatform))).filter(p=>!['抖音','小红书','视频号'].includes(p))].map(p=><option key={p} value={p}>{p}</option>)}</select><select aria-label="列表排序" value={sort} onChange={e=>setSort(e.target.value)}><option value="collected">按采集时间倒序</option><option value="transcript_sync">是否同步逐字稿按时间倒序</option><option value="likes">按点赞排序</option><option value="multiplier">按爆款指标</option><option value="reference">按综合参考分</option><option value="date">按发布时间</option><option value="comments">按评论排序</option></select><div className="search-box"><Search size={15}/><input aria-label="搜索素材" placeholder={isAdmin ? "搜标题、文案、博主或获取人" : "搜标题、文案或博主"} value={q} onChange={e=>setQ(e.target.value)}/></div></div></div>
       {(active || processingTranscripts) && <CartoonLoading compact text={active ? '搜索任务正在后台执行，内容与评论将自动刷新，请稍等…' : '逐字稿正在后台提取与同步，点击「调用写手」可看详情，请稍等…'} />}
       {materialsError && !rows.length && <div className="button-row"><p className="error-text" role="alert">素材列表读取失败：{materialsError}</p><button type="button" onClick={reloadMaterials}>重新加载</button></div>}
-      {materialsLoading && !rows.length ? <CartoonLoading text="正在加载爆款素材，请稍等…" /> : shown.length?<div className="table-scroll"><table className="topics-table"><thead><tr><th>素材 / 来源博主</th><th>发布时间</th><th>互动数据</th><th>评论自动入库</th><th>爆款参考</th><th>操作</th></tr></thead><tbody>{materialPage.items.map(r=>{
+      {materialsLoading && !rows.length ? <CartoonLoading text="正在加载爆款素材，请稍等…" /> : shown.length?<div className="table-scroll"><table className="topics-table"><thead><tr><th>素材 / 来源博主</th>{isAdmin && <th>获取人</th>}<th>发布时间</th><th>互动数据</th><th>爆款指标</th><th>操作</th></tr></thead><tbody>{materialPage.items.map(r=>{
         const a=authors.find(a=>a.id===r.author_id),d=r.discovery||{};
+        const viral = describeViral(r, d);
         const sourceKeyword = r.keywords?.join('、') || r.keyword;
         const transcript = transcriptLabel(r);
         const transcriptIncomplete = r.transcript_status && ['failed', 'queued', 'running'].includes(r.transcript_status);
@@ -219,14 +300,51 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
         <td><div className="topic-material"><div className="topic-cover">{r.cover?<img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={e=>{e.currentTarget.style.display='none'}}/>:<span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{sourcePlatform(r)}</span> <button className="text-button" onClick={()=>c.go('authors')}>{a?.title||r.author||'未记录作者'}</button> · 粉丝 {count(a?.followers)} · {r.duration!=null?`${r.duration}秒`:'时长未知'}</small><small>
           来源词：{sourceKeyword ? <mark className="topic-source-keyword">{sourceKeyword}</mark> : (r.legacy_source ? '保险行业历史存档' : '手工录入')}
         </small><div className="button-row">{r.source?.startsWith('https://')&&<a href={r.source} target="_blank" rel="noreferrer">看原内容 <ExternalLink size={12}/></a>}<Badge value={r.status}/></div></div></div></td>
+        {isAdmin && <td className="topic-collector"><strong>{r.collector_name || '—'}</strong></td>}
         <td>{date(r.published_at)}<small>采集：{r.collected_at?fmt(r.collected_at):r.legacy_source?'历史存档（采集时间未知）':'手工记录'}</small></td>
-        <td><strong>赞 {count(r.likes)}</strong><small>藏 {count(r.collects)} · 转 {count(r.shares)}</small><small>播放 {count(r.plays)}</small></td>
-        <td><strong>平台 {count(r.comments_count)}</strong><small>已入库 {r.collected_comments||0}</small><small className={r.comments_status==='failed'?'error-text':'muted'} title={r.comments_error||''}>{commentLabel(r)}</small><button className="text-button" onClick={()=>c.go('leads')}>查看客户线索</button></td>
-        <td><strong>{d.multiplier!=null?`样本倍数 ${d.multiplier.toFixed(1)} 倍`:r.author_sample_median_likes===0?'基线为0，倍数未知':'倍数未知 / 样本不足'}</strong><small>已采 {r.author_sample_count||0} 条有效样本 · 中位赞 {count(r.author_sample_median_likes)} · 分母 {count(d.denominator)}</small><small>{d.like_level||'点赞等级未知'} · 评赞比 {d.comment_ratio!=null?`${(d.comment_ratio*100).toFixed(1)}%（${d.comment_ratio_level}）`:'未知'}</small>{d.low_fan_hit&&<span className="badge">低粉高赞</span>}{d.rising&&<span className="badge">起量</span>}<small>{d.likes_delta!=null?`本轮涨赞 ${d.likes_delta} · 间隔 ${Math.round(d.observation_seconds/60)} 分钟`:'无两轮有效快照，涨赞未知'}</small>{d.reasons?.map((reason:string)=><small key={reason}>{reason}</small>)}{d.excluded_reason&&<small className="muted">{d.excluded_reason}</small>}<small>综合参考分 {d.reference_score??'未知'}</small><span className={'badge '+(d.recommended?'good':'')}>{d.recommended?'推荐参考':'仅供研究'}</span></td>
+        <td>
+          <div className="topic-metrics">
+            <strong>赞 {count(r.likes)} · 评 {count(r.comments_count)}</strong>
+            <small>藏 {count(r.collects)} · 转 {count(r.shares)} · 播 {count(r.plays)}</small>
+            <div className="topic-comment-sub">
+              <small className={r.comments_status==='failed'?'error-text':'muted'} title={r.comments_error||''}>
+                已入库评论 {r.collected_comments||0} 条 · {commentLabel(r)}
+              </small>
+              <button className="text-button" onClick={()=>c.go('leads')}>查看客户线索</button>
+            </div>
+          </div>
+        </td>
+        <td>
+          <div className="viral-cell">
+            <div className="viral-head">
+              <span className={`viral-verdict tone-${viral.tone}`}>{viral.verdict}</span>
+              {d.excluded_reason && <span className="badge">{d.excluded_reason}</span>}
+            </div>
+            <div className="viral-reasons">
+              {viral.reasons.length > 0 ? viral.reasons.map(item => (
+                <div className="viral-reason-row" key={item.key}>
+                  <span className="viral-tag">{item.tag}</span>
+                  <span className="viral-why">{item.why}</span>
+                </div>
+              )) : <small className="muted">{viral.noHitText}</small>}
+            </div>
+            <div className="viral-metrics-inline">
+              <span>倍数 <strong>{d.multiplier != null ? `${d.multiplier.toFixed(1)}倍` : '待补样本'}</strong></span>
+              <span>评赞比 <strong>{d.comment_ratio != null ? `${(d.comment_ratio * 100).toFixed(1)}%` : '—'}</strong></span>
+              <span>爆款分 <strong>{d.reference_score != null ? Number(d.reference_score).toFixed(2) : '—'}</strong></span>
+            </div>
+            <details className="viral-detail">
+              <summary>指标明细</summary>
+              <small>同博主有效样本 {r.author_sample_count || 0} 条 · 中位赞 {count(r.author_sample_median_likes)} · 分母 {count(d.denominator)}</small>
+              <small>点赞档位：{d.like_level || '未知'} · 评赞比档位：{d.comment_ratio_level || '未知'}</small>
+              <small>{d.likes_delta != null ? `本轮涨赞 ${d.likes_delta} · 观测间隔 ${Math.round(d.observation_seconds / 60)} 分钟` : '需至少两轮采集快照才可计算涨赞'}</small>
+            </details>
+          </div>
+        </td>
         <td><div className="topic-actions"><button className="text-button" onClick={()=>setWriting(r)}>调用写手</button>{r.read_only?<small>共享 · 只读</small>:<button className="text-button" onClick={()=>c.run(()=>patch(`/records/materials/${r.id}`,{status:r.status==='excluded'?'new':'excluded'}),'素材状态已更新')}>{r.status==='excluded'?'恢复':'不要'}</button>}{transcript&&<small className={r.transcript_status==='failed'?'error-text':'muted'} title={r.transcript_status==='failed'?(r.transcript_error||'逐字稿提取失败'):(r.transcript_stage||'')}>{transcript}</small>}{r.transcript_status==='failed'&&!r.read_only&&<button type="button" className="text-button" onClick={async()=>{await c.run(()=>post(`/materials/${r.id}/transcript?background=true`,{}),'已重新加入逐字稿提取队列');setPulse(v=>v+1)}}>重试提取</button>}<small className={syncStateError?'error-text':(transcriptIncomplete&&r.feishu_synced_at?'muted':undefined)} title={r.transcript_feishu_message||''}>{syncStateLabel}</small>{canRetryTranscriptFeishu&&<button type="button" className="text-button" onClick={async()=>{await c.run(()=>post(`/materials/${r.id}/transcript/feishu`,{}),'已提交逐字稿同步');setPulse(v=>v+1)}}>重新同步</button>}{r.transcript_status==='completed'&&c.can('reports')&&<button className="text-button" onClick={()=>c.go('reports',r.id)}>数据复盘</button>}</div></td>
       </tr>})}</tbody></table></div>:<Empty title="暂无符合条件的素材" body="在上方选择平台并搜索关键词，内容和评论会自动入库。"/>}
       <Pagination label="爆款素材" state={materialPage} />
-      <details className="topic-criteria"><summary>爆款参考怎么算？</summary><DiscoveryRules version={c.version}/></details>
+      <details className="topic-criteria"><summary>爆款指标怎么算？</summary><DiscoveryRules version={c.version}/></details>
     </Card>
     <Card title="采集与同步记录" subtitle="同一任务自动搜索并采集评论；重试会按原范围重新调用并去重，不会无限补采。" action={<button className="icon-button" aria-label="刷新采集记录" onClick={()=>setPulse(v=>v+1)}><RefreshCw size={16}/></button>}>
       {runs.length ? <div className="table-scroll"><table>

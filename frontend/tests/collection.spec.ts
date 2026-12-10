@@ -109,7 +109,7 @@ test('默认全部和平台过滤，搜索无需IP，未归属素材直接调用
   await expect(page.getByText('视频号内容',{exact:true})).toBeVisible();
   await page.getByLabel('素材来源').selectOption('小红书');
   await expect(page.getByText('视频号内容',{exact:true})).toHaveCount(0);
-  await expect(page.getByText('已入库 2',{exact:true})).toBeVisible();
+  await expect(page.getByText(/已入库评论 2 条/)).toBeVisible();
   await page.getByLabel('搜索关键词').fill('职场沟通,咨询服务');
   await page.getByLabel('抖音',{exact:true}).uncheck();
   await expect(page.getByLabel('归属IP（可选）',{exact:true})).toHaveCount(0);
@@ -514,4 +514,84 @@ test('逐字稿提取失败不与已同步同时出现，消息铃铛与待发�
   pendingCount = 0;
   await page.getByRole('button', { name: '刷新', exact: true }).click();
   await expect(badge).toHaveCount(0);
+});
+
+test('爆款指标小白可读、互动融入评论、获取人仅管理员可见且支持按爆款指标排序与监控告警通知', async ({ page, request }) => {
+  await request.post('/api/auth/login', { data: { username: 'admin', password: 'admin' } });
+  const team = await (await request.post('/api/teams', { data: { name: '爆款测试组' } })).json();
+  await request.post('/api/users', { data: {
+    username: 'viral-leader', name: '张伟组长', password: 'Leader-123456!', role: 'leader', team_id: team.id,
+  } });
+
+  await page.route(/\/api\/notifications(?:\?|$)/, route => route.fulfill({ json: {
+    unread_count: 1,
+    pending_publish: { count: 0, need_media: 0, need_publish: 0 },
+    items: [{
+      id: 'mon-1', category: 'monitor', level: 'error', read: false,
+      title: '账号登录异常：张伟视频号', message: '视频号当前状态为「登录失效」',
+      created_at: '2026-12-10T10:00:00Z', page: 'ops-monitors', target_id: null,
+    }],
+  } }));
+  await page.route('**/api/collection/status', route => route.fulfill({
+    json: { configured: true, enabled: true, daily_budget: 100, today_calls: 1, feishu_enabled: true, feishu_ready: true },
+  }));
+  await page.route('**/api/collection/runs', route => route.fulfill({ json: [] }));
+  await page.route('**/api/records/materials', route => route.fulfill({ json: [
+    {
+      id: 'plain-1', title: '普通素材样例', likes: 96, comments_count: 1, collected_comments: 1,
+      comments_fetched_at: '2026-12-10T09:00:00Z', collector_name: '张伟组长',
+      author_sample_count: 1, discovery: { recommended: false, reference_score: 0.12, comment_ratio: 0.01, reasons: [] },
+    },
+    {
+      id: 'strong-1', title: '强爆款样例', likes: 3000, comments_count: 240, collected_comments: 30,
+      comments_fetched_at: '2026-12-10T09:05:00Z', collector_name: '管理员',
+      author_sample_count: 5, author_sample_median_likes: 200,
+      discovery: {
+        recommended: true, multiplier: 15.0, denominator: 200, comment_ratio: 0.08,
+        comment_ratio_level: '高', low_fan_hit: true, low_fan_ratio: 6.0, reference_score: 3.55,
+        reasons: ['超基线倍数达标', '低粉高赞', '高评赞比'],
+      },
+    },
+  ] }));
+
+  // Admin view: sees 获取人, 爆款指标, no 评论自动入库, comments merged in 互动数据, 监控告警 in bell
+  await page.goto('/');
+  await page.getByLabel('用户名').fill('admin');
+  await page.getByLabel('密码', { exact: true }).fill('admin');
+  await page.getByRole('button', { name: '进入工作台' }).click();
+
+  await page.getByRole('button', { name: '消息通知' }).click();
+  const popover = page.getByRole('dialog', { name: '系统消息通知中心' });
+  await expect(popover).toContainText('监控告警');
+  await expect(popover).toContainText('账号登录异常：张伟视频号');
+  await popover.getByRole('button', { name: '关闭' }).click();
+
+  await page.getByRole('button', { name: '选题库', exact: true }).click();
+  const headers = page.locator('.topics-table thead th');
+  await expect(headers).toContainText(['素材 / 来源博主', '获取人', '发布时间', '互动数据', '爆款指标', '操作']);
+  await expect(page.locator('.topics-table thead')).not.toContainText('评论自动入库');
+  await expect(page.locator('.topics-table thead')).not.toContainText('爆款参考');
+
+  const strongRow = page.getByRole('row', { name: /强爆款样例/ });
+  await expect(strongRow).toContainText('强爆款 · 建议复刻');
+  await expect(strongRow).toContainText('点赞超该博主平时 15.0 倍');
+  await expect(strongRow).toContainText('赞 3,000 · 评 240');
+  await expect(strongRow).toContainText('已入库评论 30 条');
+  await expect(strongRow.getByRole('button', { name: '查看客户线索' })).toBeVisible();
+  await expect(page.getByRole('row', { name: /普通素材样例/ })).toContainText('张伟组长');
+
+  // Sort option 按爆款指标 puts strong viral first
+  const sortSelect = page.getByLabel('列表排序');
+  await expect(sortSelect.getByRole('option', { name: '按爆款指标' })).toHaveCount(1);
+  await expect(sortSelect.getByRole('option', { name: '按样本倍数' })).toHaveCount(0);
+  await sortSelect.selectOption('multiplier');
+  await expect(page.locator('.topics-table tbody tr .table-title').first()).toHaveText('强爆款样例');
+
+  // Non-admin (leader) view: 获取人 column is hidden
+  await page.getByRole('button', { name: '退出' }).click();
+  await page.getByLabel('用户名').fill('viral-leader');
+  await page.getByLabel('密码', { exact: true }).fill('Leader-123456!');
+  await page.getByRole('button', { name: '进入工作台' }).click();
+  await page.getByRole('button', { name: '选题库', exact: true }).click();
+  await expect(page.locator('.topics-table thead')).not.toContainText('获取人');
 });

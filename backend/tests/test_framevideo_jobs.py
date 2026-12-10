@@ -16,7 +16,10 @@ def test_framevideo_runs_through_draft_worker_and_attachment(env, monkeypatch):
     form = {'draft_id': draft['id'], 'version': draft['version'], 'scheme': 'framevideo',
             'variant': 'presenter', 'voice': 'female'}
     assert client.post(path, data=form).status_code == 409
-    patch = {'framevideo': {'enabled': True, 'app_id': 'worker-app', 'secret_key': 'worker-key'}}
+    patch = {
+        'framevideo': {'enabled': True, 'app_id': 'worker-app', 'secret_key': 'worker-key'},
+        'minimax_tts': {'enabled': True, 'api_key': 'sk-test-audio'},
+    }
     assert users['member'].put('/api/settings', json=patch).status_code == 403
     assert client.put('/api/settings', json=patch).is_success
     config = client.get(path + '/config').json()
@@ -31,7 +34,7 @@ def test_framevideo_runs_through_draft_worker_and_attachment(env, monkeypatch):
     job = response.json()
     assert client.post(path, data=form).json()['id'] == job['id']
 
-    def render(work, payload, stage, checkpoint, *, credentials):
+    def render(work, payload, stage, checkpoint, *, credentials, **_kwargs):
         assert payload['body'] == draft['body'] and payload['voice'] == 'female'
         assert credentials == ('worker-app', 'worker-key')
         checkpoint('audio', 'submitted', 'fixture-tts')
@@ -48,7 +51,7 @@ def test_framevideo_runs_through_draft_worker_and_attachment(env, monkeypatch):
     attach = client.post(f"{path}/{job['id']}/attach", json={'cover': 'portrait'})
     assert attach.is_success, attach.text
     assert {row['filename'] for row in client.get('/api/assets').json()} >= {
-        '蝉镜数字人口播.mp4', '蝉镜数字人封面-3x4.png',
+        '数字人口播.mp4', '数字人封面-3x4.png',
     }
 
 
@@ -56,15 +59,16 @@ def test_framevideo_uncertain_submission_blocks_duplicate_paid_jobs(env, monkeyp
     app, client, ip, _ = env
     draft = short_draft(client, ip)
     monkeypatch.setattr(pixel_media, 'framevideo_runtime_ready', lambda: True)
-    assert client.put('/api/settings', json={'framevideo': {
-        'enabled': True, 'app_id': 'worker-app', 'secret_key': 'worker-key',
-    }}).is_success
+    assert client.put('/api/settings', json={
+        'framevideo': {'enabled': True, 'app_id': 'worker-app', 'secret_key': 'worker-key'},
+        'minimax_tts': {'enabled': True, 'api_key': 'sk-test-audio'},
+    }).is_success
     path = '/api/assets/pixel'
     form = {'draft_id': draft['id'], 'version': draft['version'], 'scheme': 'framevideo',
             'voice': 'male'}
     job = client.post(path, data=form).json()
 
-    def interrupted(work, payload, stage, checkpoint, *, credentials):
+    def interrupted(work, payload, stage, checkpoint, *, credentials, **_kwargs):
         checkpoint('video', 'submitted', 'fixture-video')
         raise pixel_media.RenderError('任务状态未知')
 
@@ -118,14 +122,15 @@ def test_completed_cloud_video_can_be_recovered_without_resubmitting(env, monkey
     app, client, ip, users = env
     draft = short_draft(client, ip)
     monkeypatch.setattr(pixel_media, 'framevideo_runtime_ready', lambda: True)
-    assert client.put('/api/settings', json={'framevideo': {
-        'enabled': True, 'app_id': 'worker-app', 'secret_key': 'worker-key',
-    }}).is_success
+    assert client.put('/api/settings', json={
+        'framevideo': {'enabled': True, 'app_id': 'worker-app', 'secret_key': 'worker-key'},
+        'minimax_tts': {'enabled': True, 'api_key': 'sk-test-audio'},
+    }).is_success
     path = '/api/assets/pixel'
     form = {'draft_id': draft['id'], 'version': draft['version'], 'scheme': 'framevideo', 'voice': 'female'}
     key = client.post(path, data=form).json()['id']
 
-    def interrupted(work, payload, stage, checkpoint, *, credentials):
+    def interrupted(work, payload, stage, checkpoint, *, credentials, **_kwargs):
         checkpoint('audio', 'submitted', 'fixture-tts')
         checkpoint('audio', 'completed', None)
         checkpoint('video', 'submitted', 'fixture-video')
@@ -170,6 +175,7 @@ def test_framevideo_accepts_selected_public_avatar_for_direct_and_agent(env, mon
     assert client.put('/api/settings', json={
         'framevideo': {'enabled': False, 'app_id': 'worker-app', 'secret_key': 'worker-key'},
         'chanjing_agent': {'enabled': True},
+        'minimax_tts': {'enabled': True, 'api_key': 'sk-test-audio'},
     }).is_success
     monkeypatch.setattr(chanjing.ChanjingClient, 'transition_people', lambda self: [
         {'id': 'pub-f1', 'name': '晓洁', 'gender': 'female', 'thumbnail': 'https://res.chanjing.cc/f1.png'},
@@ -179,7 +185,7 @@ def test_framevideo_accepts_selected_public_avatar_for_direct_and_agent(env, mon
 
     seen = []
 
-    def render(work, payload, stage, checkpoint, *, credentials):
+    def render(work, payload, stage, checkpoint, *, credentials, **_kwargs):
         seen.append((payload['variant'], payload['voice'], payload.get('public_avatar_id')))
         for filename, _ in pixel_media.OUTPUTS.values():
             (work / filename).write_bytes(b'ok')

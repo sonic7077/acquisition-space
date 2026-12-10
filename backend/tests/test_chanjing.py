@@ -322,7 +322,7 @@ def test_terminal_video_failure_includes_existing_task_reference():
     service, _, requests = run_service({'/video': {
         'status': 40, 'progress': 75, 'queue_status': 'failed', 'msg': '任务失败，请重试',
     }})
-    with service, pytest.raises(ChanjingError, match='蝉镜已接收任务，但视频合成失败') as caught:
+    with service, pytest.raises(ChanjingError, match='数字人服务已接收任务，但视频合成失败') as caught:
         service.acceptance('验收')
     assert caught.value.details['task_id'] == 'video-job'
     assert caught.value.details['progress'] == 75

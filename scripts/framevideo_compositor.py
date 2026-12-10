@@ -166,10 +166,10 @@ def _narration_format(path):
         seconds = float(stream['duration'])
         rate, channels = int(stream['sample_rate']), stream['channels']
     except (subprocess.SubprocessError, OSError, KeyError, TypeError, ValueError) as exc:
-        raise CompositionError('无法读取蝉镜 WAV 配音') from exc
+        raise CompositionError('无法读取数字人 WAV 配音') from exc
     if (stream.get('codec_type') != 'audio' or not stream.get('codec_name', '').startswith('pcm_')
             or channels not in (1, 2) or rate not in (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000)):
-        raise CompositionError('蝉镜 WAV 配音格式无法用于成片')
+        raise CompositionError('数字人 WAV 配音格式无法用于成片')
     if not 0.25 <= seconds <= 300:
         raise CompositionError('配音时长必须在 0.25 秒至 5 分钟之间')
     return seconds, (rate, channels)
@@ -177,17 +177,17 @@ def _narration_format(path):
 
 def _source_video(source, seconds):
     if not source.is_file() or not 0 < source.stat().st_size <= MAX_VIDEO_BYTES:
-        raise CompositionError('无法读取蝉镜数字人视频')
+        raise CompositionError('无法读取数字人视频')
     report = probe(source)
     pictures = [stream for stream in report['streams'] if stream['codec_type'] == 'video']
     if len(pictures) != 1 or pictures[0].get('disposition', {}).get('attached_pic'):
-        raise CompositionError('蝉镜视频应包含一路人物画面')
+        raise CompositionError('数字人视频应包含一路人物画面')
     picture = pictures[0]
     if not all(64 <= picture[side] <= 4096 for side in ('width', 'height')):
-        raise CompositionError('蝉镜视频分辨率超出合成范围')
+        raise CompositionError('数字人视频分辨率超出合成范围')
     length = float(picture.get('duration') or report['format']['duration'])
     if not math.isfinite(length) or length <= 0 or abs(length - seconds) > 2.0:
-        raise CompositionError('蝉镜视频与配音的时长相差超过 2 秒')
+        raise CompositionError('数字人视频与配音的时长相差超过 2 秒')
     return picture
 
 

@@ -39,7 +39,7 @@ from .permissions import (
 from .writer_profiles import CONTENT_SKILLS, detach_writer_templates
 from .integrations import commons_images
 from .integrations.feishu_target import default_url as default_feishu_url
-from .pixel_media import SHORT_SKILLS, framevideo_settings, unified_chanjing_config
+from .pixel_media import SHORT_SKILLS, cleanup_obsolete_local_tts_files, framevideo_settings, unified_chanjing_config
 from . import writer_learning
 
 KINDS = {'materials', 'authors', 'needs', 'leads', 'metrics', 'rules'}
@@ -140,6 +140,7 @@ def create_app(data_dir=None):
     os.chmod(folder, 0o700)
     (folder / 'assets').mkdir(exist_ok=True)
     app.state.data_dir = folder
+    cleanup_obsolete_local_tts_files(folder)
     engine, Session = database(folder / 'system.db')
     app.state.Session = Session
     app.state.secrets = SecretStore(folder)
@@ -713,7 +714,7 @@ def create_app(data_dir=None):
                 )
                 raw_model = merged.get('model') or DEFAULT_MODEL
                 if raw_model not in SUPPORTED_MODELS:
-                    raise HTTPException(422, '请选择支持的 MiniMax 语音模型')
+                    raise HTTPException(422, '请选择支持的音频合成模型')
                 merged['model'] = raw_model
                 if merged.get('base_url') or merged.get('enabled'):
                     try:
@@ -726,7 +727,7 @@ def create_app(data_dir=None):
                     except ValueError as exc:
                         raise HTTPException(422, str(exc)) from None
                 if merged.get('group_id') and len(merged['group_id']) > 64:
-                    raise HTTPException(422, 'MiniMax Group ID 不能超过 64 字符')
+                    raise HTTPException(422, '分组 ID 不能超过 64 字符')
                 value[section] = merged
         from .integrations.feishu_target import parse_url
         from .integrations.common import IntegrationError
@@ -775,7 +776,7 @@ def create_app(data_dir=None):
         try:
             credentials = configured_credentials(config, app.state.secrets, fallback=fallback)
             if not all(credentials):
-                raise ChanjingError('请先保存蝉镜 App ID 和 Secret Key')
+                raise ChanjingError('请先保存数字人服务的 App ID 和 Secret Key')
         except ChanjingError as exc:
             raise HTTPException(409, error_message(exc)) from exc
         try:
@@ -1022,14 +1023,30 @@ def create_app(data_dir=None):
         if kind == 'rules':
             return [public_record(db, user, row) for row in visible(db, user, kind) if writer_learning.visible_rule(db, user, row)]
         if kind in ('materials', 'authors'):
-            materials, authors = discovery_records(visible(db, user, 'materials'), visible(db, user, 'authors'), rules_for(setting_data(db)))
-            writable = {r.id for r in visible(db, user, kind) if can_record(db, user, r, write=True)}
+            material_rows = visible(db, user, 'materials')
+            author_rows = visible(db, user, 'authors')
+            materials, authors = discovery_records(material_rows, author_rows, rules_for(setting_data(db)))
+            target_rows = material_rows if kind == 'materials' else author_rows
+            writable = {r.id for r in target_rows if can_record(db, user, r, write=True)}
             if kind == 'authors':
                 return [{**author, 'read_only': author['id'] not in writable} for author in authors]
             from .integrations.transcript import progress_view, supported_identity, transcript_key, transcript_states
             states = transcript_states(db)
+            material_owners = {r.id: r.owner_id for r in material_rows} if user.role == 'admin' else {}
+            owner_names = (
+                {u.id: (u.name or u.username) for u in db.scalars(select(User))}
+                if user.role == 'admin' else {}
+            )
             for material in materials:
                 material['read_only'] = material['id'] not in writable
+                if user.role == 'admin':
+                    owner_id = material_owners.get(material['id']) or material.get('owner_id')
+                    material['collector_name'] = (
+                        owner_names.get(owner_id)
+                        or ('历史存档' if material.get('legacy_source') else '系统')
+                    )
+                else:
+                    material.pop('collector_name', None)
                 identity = supported_identity(material)
                 material['transcript_supported'] = bool(identity)
                 if identity:
