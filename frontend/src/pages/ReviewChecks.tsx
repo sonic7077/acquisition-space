@@ -23,6 +23,7 @@ export interface ReviewCheck {
   phrases?: string[];
   hit_count?: number;
   format_hits?: { field: CopyField; line: number; text: string; reason: string }[];
+  style_hits?: { field: CopyField; field_label: string; category: string; matched: string; excerpt: string; suggestion: string }[];
   cleaned_fields?: CleanedFields;
   dictionary_ready?: boolean;
   matches?: { word: string; replacement: string; note: string; fields: string[] }[];
@@ -129,6 +130,16 @@ export function ReviewChecks({ checks, onReviewFacts, onCleanFormat, live, wordS
             </ul>
             {cleaned && onCleanFormat && <button type="button" className="review-fact-action"
               onClick={() => onCleanFormat(cleaned)}>清理排版标记</button>}
+          </>}
+          {!!check.style_hits?.length && <>
+            <small>发现 {check.hit_count ?? check.style_hits.length} 处高频模板词或禁用句式，建议改用自然平实的业务表达：</small>
+            <ul className="review-format-hits" aria-label="去 AI 味改稿提示">
+              {check.style_hits.map((hit, index) => <li key={`${hit.field}-${hit.matched}-${index}`}>
+                <span>{hit.field_label || fieldNames[hit.field]} · {hit.category} · 命中「{hit.matched}」</span>
+                <code>{hit.excerpt}</code>
+                <small>{hit.suggestion}</small>
+              </li>)}
+            </ul>
           </>}
           {check.id === "sensitive_words" && check.dictionary_ready === false && (
             <small>尚未读取飞书词表，请先更新词表。</small>

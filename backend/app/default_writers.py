@@ -10,6 +10,7 @@ from .knowledge import shared_documents, verified_document
 from .security import can_access_owner, can_record, require_ip, require_record, approver
 from .writing import SKILLS, ROOT, PUBLISH_COPY_INSTRUCTION, length_instruction
 from .writer_profiles import CONTENT_SKILLS
+from .anti_ai_style import BUILTIN_STYLE_RULES
 
 PREFIX = 'default:'
 LIMITS = {'original-video-writer':600,'gzh-writer':2500,'tietu-writer':500,'moments-writer':150}
@@ -87,7 +88,7 @@ def view(db,user,key,ip_id=None):
                    'changed':[d for k,d in current.items() if k in old and d!=old[k]],
                    'removed':[d for k,d in old.items() if k not in current]}
     return {**data,'ip_id':ip_id,'knowledge':ks,'enhancement_version':stored['version'],
-            'rules':rules,'inactive_rule_count':len(owned_rules)-len(rules),
+            'rules':rules,'builtin_style_rules':BUILTIN_STYLE_RULES,'inactive_rule_count':len(owned_rules)-len(rules),
             'candidates':[candidate for candidate in stored['candidates'] if accessible_rule(db, user, candidate)
                           and accessible_evidence(db, user, candidate)],
             'history':history}

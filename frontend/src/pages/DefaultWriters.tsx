@@ -11,9 +11,28 @@ export default function DefaultWriters(c:Ctx){
   const drafts=useRows('/drafts',c.version).filter(d=>d.history?.some((h:Row)=>h.body&&h.body!==d.body));
   const analyses=useRows('/writing/analyses',c.version);
   const current=defaults.find(w=>w.id===selected),manage=c.me.role!=='member';
+  const builtinStyleRules: Row[] = defaults.find((w: Row) => w.builtin_style_rules?.length)?.builtin_style_rules || [];
   async function action(fn:()=>Promise<any>,message:string){setBusy(true);try{return await c.run(fn,message)}finally{setBusy(false)}}
   async function save(e:FormEvent<HTMLFormElement>){e.preventDefault();if(!current||!proposal)return;const r=await action(()=>post(`/default-writers/${current.skill}/candidates`,{...proposal,version:current.enhancement_version}),'已保存候选建议，等待管理员或团队长采纳');if(r)setProposal(null)}
   return <Card title="默认8个写手SKILL" subtitle="5 个内容写手生成待审稿，3 个辅助写手生成分析结果。">
+    {!!builtinStyleRules.length && (
+      <details style={{ marginBottom: 12, padding: "10px 12px", borderRadius: 10, border: "1px solid #d7e4fb", background: "#f8fbff" }}>
+        <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+          系统内置去 AI 味表达规则 · {builtinStyleRules.length} 类（所有内容写手生成与审稿自动生效）
+        </summary>
+        <div style={{ display: "grid", gap: 10, marginTop: 10 }}>
+          {builtinStyleRules.map((group: Row) => (
+            <div key={group.id} className="default-rule">
+              <strong>{group.category} · {group.title}</strong>
+              <p className="muted" style={{ margin: "4px 0" }}>{group.summary}</p>
+              <ul style={{ margin: "4px 0 0 18px", padding: 0, display: "grid", gap: 4, fontSize: 13 }}>
+                {(group.items || []).map((line: string, idx: number) => <li key={idx}>{line}</li>)}
+              </ul>
+            </div>
+          ))}
+        </div>
+      </details>
+    )}
     <div className="default-writer-grid">{defaults.map(w=><article className="default-writer-card" key={w.id}><div className="default-writer-title"><h3>{w.name}</h3><span className="badge">{w.kind==='content'?'内容写作':'辅助分析'}</span></div><small>{w.knowledge?`有效知识 ${w.knowledge.count} 条`:'正在读取知识'}</small><p className="muted">{w.rules.length} 条生效规则{w.inactive_rule_count?` · ${w.inactive_rule_count} 条因知识失效停用`:''}</p><div className="button-row"><button onClick={()=>setSelected(w.id)}>规则与知识增强</button></div></article>)}</div>
     {current&&<Modal title={current.name+' · 规则与知识增强'} onClose={()=>setSelected('')}>
       {current.knowledge?<><Notice>当前有效知识 {current.knowledge.count} 条。知识更新用于新调用；历史任务保留快照。基础模板共享，以下规则应用于当前写手。</Notice><details><summary>知识版本与变化</summary><p className="muted">相对于最近规则变更时的知识快照：新增 {current.knowledge.changes.added.length} · 变更 {current.knowledge.changes.changed.length} · 移出有效范围 {current.knowledge.changes.removed.length}</p>{(['added','changed','removed'] as const).map((key,i)=><div key={key}><strong>{['新增','变更','移出有效范围'][i]}</strong>{current.knowledge.changes[key].map((d:Row)=><p key={d.id}>{d.title} · {d.category_path||'目录未记录'}</p>)}</div>)}</details></>:<Notice>正在读取知识。</Notice>}
