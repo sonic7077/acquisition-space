@@ -5,9 +5,9 @@ NARRATION_SPEED = 1.2
 
 # Local adaptations of the two upstream skills. Stable variant names are API identifiers.
 PIXEL_STYLES = {
-    'arcade': ('街机闯关', '角色、章节进度与道具卡'),
-    'console': ('科技终端', '青绿色像素界面，保留角色与章节进度'),
-    'quest': ('冒险图鉴', '暖棕色像素场景，保留角色与道具卡'),
+    'arcade': ('街机闯关', '红金霓虹像素、升级光束、金币得分 HUD 与成就徽章'),
+    'console': ('科技终端', '暗黑青绿 CRT 扫描线、命令行状态栏、进度遥测与指针图解'),
+    'quest': ('冒险图鉴', '暖琥珀 RPG 地图、像素地标与小镇群像、金柱财宝与对话气泡'),
 }
 LANSHU_STYLES = {
     'editorial': ('留白', '暖白纸与朱红重点，适合商业和条款讲解'),

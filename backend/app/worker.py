@@ -146,8 +146,17 @@ def _run_primary_locked(app):
             db.commit()
             return True
         lease_until = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
-        row.payload = {**row.payload, 'status': 'running', 'attempts': row.payload.get('attempts', 0) + 1, 'lease_until': lease_until}
-        row.updated_at = now()
+        started_at = now()
+        row.payload = {
+            **row.payload,
+            'status': 'running',
+            'progress': 20,
+            'stage': '正在组织上下文并调用模型',
+            'started_at': started_at,
+            'attempts': row.payload.get('attempts', 0) + 1,
+            'lease_until': lease_until,
+        }
+        row.updated_at = started_at
         db.commit()
     body = None
     parsed = None
@@ -188,6 +197,33 @@ def _run_primary_locked(app):
     except Exception as exc:
         logging.getLogger(__name__).warning('Writer job %s failed (%s)', job_id, type(exc).__name__)
         error = '模型请求处理失败，请管理员检查模型配置和服务日志。未自动重试。'
+
+    web_suggestions = None
+    if not error and ctx.get('skill') == 'tietu-writer' and isinstance(body, str) and body.strip():
+        with Session() as db:
+            j = db.get(Record, job_id)
+            if j and j.payload.get('status') == 'running' and j.payload.get('lease_until') == lease_until:
+                j.payload = {**j.payload, 'progress': 88, 'stage': '正在根据文案联网匹配配图'}
+                j.updated_at = now()
+                db.commit()
+        try:
+            from .integrations import web_images
+            draft_title = str((parsed or {}).get('title') or ctx.get('topic') or '')
+            draft_body = str((parsed or {}).get('body') or body)
+            draft_extras = str((parsed or {}).get('extras') or '')
+            matched = web_images.auto_match_for_draft(
+                draft_title,
+                draft_body,
+                draft_extras,
+                max_slots=3,
+                per_slot=2,
+                transport=getattr(app.state, 'web_image_transport', None),
+            )
+            if matched.get('queries') or matched.get('candidates'):
+                web_suggestions = matched
+        except Exception:
+            web_suggestions = None
+
     with Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         job = db.get(Record, job_id)
@@ -213,7 +249,13 @@ def _run_primary_locked(app):
             retain_raw = False
             error = '生成期间引用知识已变更，结果未写入稿件，请重新生成'
         if error:
-            job.payload = {**job.payload, 'status': 'failed', 'error': error, 'raw_output': body[:20000] if retain_raw and ctx.get('structured_output') and isinstance(body, str) else None}
+            job.payload = {
+                **job.payload,
+                'status': 'failed',
+                'stage': '生成失败',
+                'error': error,
+                'raw_output': body[:20000] if retain_raw and ctx.get('structured_output') and isinstance(body, str) else None,
+            }
         else:
             result_kind = 'drafts' if ctx['skill'] in CONTENT_SKILLS else 'writer_analysis'
             parent_draft = db.get(Record, ctx['parent_draft_id']) if ctx.get('publish_derivative') else None
@@ -224,6 +266,8 @@ def _run_primary_locked(app):
             draft.payload = {**draft.payload, **{k:ctx[k] for k in ('writer_snapshot','knowledge_snapshot','material_id','material_snapshot','author_id','comments','evolution_evidence','analysis_draft_snapshot','parent_draft_id','parent_version','generic_material','publish_derivative','reference','transcript_confirmed') if k in ctx}}
             if parsed:
                 draft.payload = {**draft.payload, **parsed, **{k:ctx[k] for k in ('writer_snapshot','word_limit','parent_draft_id','parent_version','root_draft_id','material_id','reference','transcript_confirmed','comments') if k in ctx}, 'original_body': ctx.get('original_body','')}
+            if result_kind == 'drafts' and web_suggestions:
+                draft.payload = {**draft.payload, 'web_image_suggestions': web_suggestions}
             db.add(draft)
             db.flush()
             if result_kind == 'drafts' and ctx.get('material_id'):
@@ -232,7 +276,13 @@ def _run_primary_locked(app):
                         and material.payload.get('status') != 'excluded'):
                     material.payload = {**material.payload, 'status': 'adopted'}
                     material.updated_at = now()
-            job.payload = {**job.payload, 'status': 'completed', ('draft_id' if result_kind == 'drafts' else 'analysis_id'): draft.id}
+            job.payload = {
+                **job.payload,
+                'status': 'completed',
+                'progress': 100,
+                'stage': '已完成',
+                ('draft_id' if result_kind == 'drafts' else 'analysis_id'): draft.id,
+            }
         job.updated_at = now()
         db.commit()
     return True

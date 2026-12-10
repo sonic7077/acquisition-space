@@ -319,51 +319,129 @@ def cue_time(beat, captions, timeline=None):
 
 
 def beat_backgrounds(px, variant, palette):
-    """Fit the installed skill's landscape stage artwork to the portrait canvas."""
+    """Build genuinely distinct portrait stage backgrounds per variant using pixkit's full background library."""
     width, height = px.LW, px.LH
     px.LW, px.LH = 480, 270
     try:
-        designs = {
-            'opening': (px.bg_city_night(), 325),
-            'scene': (px.bg_study(), 143),
-            'compare': (px.bg_chasm(), 240),
-            'steps': (px.bg_chalk_room(), 250),
-            'warning': (px.bg_chalk_room(), 320),
-            'number': (px.bg_hall(), 240),
-            'close': (px.bg_stage(), 240),
-        }
         if variant == 'console':
-            designs.update(scene=(px.bg_live_room(), 310), number=(px.bg_calendar(), 310))
+            cal = px.bg_calendar()
+            px.fill_calendar(cal, 14)
+            designs = {
+                'opening': (px.bg_live_room(), 290),
+                'scene': (px.bg_classroom(), 240),
+                'compare': (px.bg_chalk_room(), 250),
+                'steps': (cal, 250),
+                'warning': (px.bg_live_room(), 180),
+                'number': (cal, 310),
+                'close': (px.bg_hall(), 240),
+            }
+            tint_color, tint_alpha = (8, 36, 42), .28
         elif variant == 'quest':
-            street, _ = px.bg_street(width=480)
-            designs.update(scene=(street, 220), close=(px.bg_city_night(seed=12), 190))
+            street, _ = px.bg_street(width=480, seed=19)
+            study = px.bg_study()
+            px.desk(study)
+            designs = {
+                'opening': (px.bg_dusk_sky(), 300),
+                'scene': (px.bg_land(), 240),
+                'compare': (px.bg_chasm(), 240),
+                'steps': (px.bg_garage(), 240),
+                'warning': (study, 170),
+                'number': (px.bg_land(), 160),
+                'close': (street, 240),
+            }
+            tint_color, tint_alpha = (54, 24, 18), .24
+        else:  # arcade
+            street, _ = px.bg_street(width=480, seed=6)
+            designs = {
+                'opening': (px.bg_city_night(seed=5), 325),
+                'scene': (px.bg_stage(), 240),
+                'compare': (px.bg_chasm(), 240),
+                'steps': (street, 220),
+                'warning': (px.bg_chalk_room(), 310),
+                'number': (px.bg_hall(), 240),
+                'close': (px.bg_stage(), 240),
+            }
+            tint_color, tint_alpha = PALETTES[palette][0], .14
     finally:
         px.LW, px.LH = width, height
     backgrounds = {}
     for kind, (image, center) in designs.items():
         crop_width = 250 if kind == 'compare' else round(image.height * width / height)
-        left = center - crop_width // 2
+        left = max(0, min(image.width - crop_width, center - crop_width // 2))
         cropped = image.crop((left, 0, left + crop_width, image.height))
-        if palette:
-            tint = Image.new('RGBA', cropped.size, PALETTES[palette][0] + (255,))
-            cropped = Image.blend(cropped, tint, .14)
+        tint = Image.new('RGBA', cropped.size, tint_color + (255,))
+        cropped = Image.blend(cropped, tint, tint_alpha)
+        if variant == 'console':
+            d = ImageDraw.Draw(cropped)
+            for sy in range(0, cropped.height, 4):
+                d.line([(0, sy), (cropped.width, sy)], fill=(0, 18, 22, 42))
         backgrounds[kind] = cropped.resize((width, height), Image.Resampling.NEAREST)
     return backgrounds
 
 
-def stage_action(px, scene, kind, t, elapsed, trigger, prop, host, other, accent, steps):
-    """Draw the moving game metaphor under the high-resolution captions."""
-    local = max(0, t - trigger)
+def variant_characters(px, variant, accent):
+    """Distinct protagonist & supporting characters per style."""
+    if variant == 'console':
+        host = px.make_character(hair='slick', glasses='square', top='suit', mouth='normal',
+                                 top_color=(36, 98, 114))
+        other = px.make_character(hair='bob', glasses='round', top='suit', mouth='normal',
+                                  top_color=(56, 148, 132))
+    elif variant == 'quest':
+        host = px.make_character(hair='bob', glasses='round', top='tee', mouth='smile',
+                                 top_color=(196, 92, 54))
+        other = px.make_character(hair='spiky', top='suit', mouth='smile',
+                                  top_color=(148, 112, 64))
+    else:
+        host = px.make_character(hair='spiky', glasses=None, top='suit', mouth='smile',
+                                 top_color=px.mix(accent, (124, 42, 118), .52))
+        other = px.make_character(hair='bob', top='tee', mouth='smile',
+                                  top_color=(84, 174, 118))
+    return host, other
+
+
+def stage_action(px, scene, variant, kind, t, elapsed, trigger, prop, host, other, accent, steps, npcs):
+    """Draw rich variant-specific pixel animations harnessing pixkit's full visual primitives."""
+    local = max(0.0, t - trigger)
     travel = px.ease_out(px.clamp(local / .9))
-    floating_y = 146 + 3 * math.sin(elapsed * 3.0)
+    floating_y = 148 + 3 * math.sin(elapsed * 3.0)
     draw = ImageDraw.Draw(scene)
+
+    # Variant atmospheric low-res effects
+    if variant == 'arcade' and kind in ('opening', 'scene', 'close'):
+        px.stars(scene, elapsed)
+    elif variant == 'console':
+        px.cone(scene, (90, 0), (24, 245), (156, 245), (70, 235, 200), a=32, steps=3)
+    elif variant == 'quest':
+        if kind == 'opening':
+            px.draw_landmark(draw, 'school', 124, elapsed, g=222)
+        elif kind == 'scene':
+            px.draw_landmark(draw, 'house', 132, elapsed, g=222)
+            for idx, npc in enumerate(npcs[:2]):
+                px.draw_char(scene, npc, 118 + idx * 32, 224, elapsed, scale=2, flip=True, ph=idx * 1.4)
+        elif kind == 'steps':
+            car_x = int(52 + 78 * travel)
+            px.draw_car(draw, car_x, 226, body=(204, 108, 52))
+        elif kind == 'close':
+            px.draw_landmark(draw, 'tower', 134, elapsed, g=222)
+
     if kind == 'compare':
-        deck_y = 177
-        character_x = max(42, 49 + 82 * travel)
-        for step in range(round(10 * travel)):
-            x = 22 + step * 15
-            draw.rectangle((x, deck_y, x + 11, deck_y + 7), fill=(117, 83, 56))
-            draw.rectangle((x, deck_y, x + 11, deck_y + 2), fill=(238, 177, 102))
+        deck_y = 178
+        character_x = max(36, 44 + 86 * travel)
+        if variant == 'quest':
+            for step in range(round(10 * travel)):
+                x = 20 + step * 15
+                draw.rectangle((x, deck_y, x + 12, deck_y + 8), fill=(138, 86, 46))
+                draw.rectangle((x, deck_y, x + 12, deck_y + 2), fill=(244, 198, 112))
+        elif variant == 'console':
+            draw.line((20, deck_y + 3, 20 + int(140 * travel), deck_y + 3), fill=(96, 240, 210), width=4)
+            for step in range(round(8 * travel)):
+                x = 24 + step * 18
+                draw.rectangle((x, deck_y, x + 6, deck_y + 6), fill=(180, 255, 236))
+        else:
+            for step in range(round(10 * travel)):
+                x = 22 + step * 15
+                draw.rectangle((x, deck_y, x + 11, deck_y + 7), fill=(117, 83, 56))
+                draw.rectangle((x, deck_y, x + 11, deck_y + 2), fill=(255, 204, 88))
         px.draw_char(scene, other, 144, deck_y, elapsed, scale=2, flip=True)
         px.draw_char(scene, host, character_x, deck_y, elapsed, scale=2, walking=0 < local < .9)
     elif kind in ('steps', 'warning'):
@@ -371,54 +449,130 @@ def stage_action(px, scene, kind, t, elapsed, trigger, prop, host, other, accent
         mark = mark.resize((16, 16), Image.Resampling.NEAREST)
         for index, step_at in enumerate(steps):
             y = 117 + index * 32
-            draw.rectangle((13, y - 8, 31, y + 9), outline=accent)
+            box_fill = (16, 42, 46) if variant == 'console' else (52, 32, 24) if variant == 'quest' else (28, 22, 46)
+            draw.rectangle((13, y - 8, 31, y + 9), fill=box_fill, outline=accent)
             if t >= step_at:
                 px.put(scene, mark, 22, y, alpha=px.clamp((t - step_at) / .15))
         px.draw_char(scene, host, 138, 224, elapsed, scale=3)
-    else:
-        cx = 125 if kind == 'scene' else 90
-        if kind != 'scene':
-            draw.ellipse((cx - 30, 181, cx + 30, 190), fill=(35, 24, 25))
-            draw.rectangle((cx - 28, 166, cx + 28, 185), fill=(97, 66, 42))
-            draw.line((cx - 28, 165, cx + 28, 165), fill=accent, width=3)
+    elif kind == 'number':
+        if variant == 'quest':
+            for bar_i, bh in enumerate((42, 68, 96)):
+                px.gold_bar(scene, 78 + bar_i * 28, int(bh * travel), w=20)
+        elif variant == 'console':
+            for bar_i, bh in enumerate((38, 72, 102)):
+                bx = 78 + bar_i * 28
+                top_y = 212 - int(bh * travel)
+                draw.rectangle((bx, top_y, bx + 18, 212), fill=(48, 198, 178), outline=(170, 255, 240))
+        else:
+            px.pedestal(scene, 114, lit=travel)
+            for ci in range(3):
+                px.draw_coin(draw, 92 + ci * 22, int(152 - 14 * travel + 4 * math.sin(elapsed * 5 + ci)), elapsed * 4 + ci)
         if t >= trigger:
-            px.glow(scene, cx, floating_y, 29, accent, int(55 * travel))
-            px.put(scene, prop, cx, floating_y + (1 - travel) * 16, alpha=travel,
-                   scale=.62 + .38 * travel)
-        host_x = 40 + 19 * travel if kind == 'scene' else 48
+            px.put(scene, prop, 114, floating_y - 10 + (1 - travel) * 14, alpha=travel, scale=.65 + .35 * travel)
+        px.draw_char(scene, host, 44, 228, elapsed, scale=3)
+    else:
+        cx = 126 if kind == 'scene' else 100
+        if kind != 'scene':
+            if variant == 'arcade':
+                px.pedestal(scene, cx, lit=travel)
+            elif variant == 'console':
+                draw.rectangle((cx - 32, 168, cx + 32, 188), fill=(16, 46, 54), outline=(96, 240, 210))
+                draw.line((cx - 30, 172, cx + 30, 172), fill=(180, 255, 240), width=2)
+            else:
+                draw.ellipse((cx - 30, 181, cx + 30, 190), fill=(42, 24, 18))
+                draw.rectangle((cx - 28, 166, cx + 28, 185), fill=(116, 72, 42), outline=(238, 182, 94))
+        if t >= trigger:
+            px.glow(scene, cx, floating_y, 32, accent, int(68 * travel))
+            px.put(scene, prop, cx, floating_y + (1 - travel) * 16, alpha=travel, scale=.62 + .38 * travel)
+        host_x = 38 + 18 * travel if kind == 'scene' else 44
         px.draw_char(scene, host, host_x, 231, elapsed, scale=3, walking=kind == 'scene' and 0 < local < .9)
+
     if t >= trigger:
-        px.sparks(scene, t, trigger, 120, 142, n=8, seed=17)
+        if variant == 'arcade':
+            px.level_up_beam(scene, 48, t, trigger, ground=232)
+            px.sparks(scene, t, trigger, 114, 140, n=18, seed=17)
+        elif variant == 'quest':
+            px.sparks(scene, t, trigger, 108, 146, n=12, seed=29)
+        else:
+            px.sparks(scene, t, trigger, 96, 138, n=10, seed=41)
 
 
-def draw_variant(px, canvas, variant, accent, part, parts, t):
-    """Retain a distinct framing device for each arcade, terminal and quest preset."""
+def draw_variant(px, canvas, variant, accent, part, parts, t, beat_start, trigger, focus, head_img):
+    """Render unmistakably distinct UI chrome, HUD, and framing per style."""
     draw = ImageDraw.Draw(canvas)
+    progress = (part + 1) / max(1, parts)
+
     if variant == 'console':
-        # The scan line moves across a status display while the spoken point remains readable.
-        y = 372 + int(t * 119) % 480
-        for x in (24, px.W - 24):
-            draw.line((x, 355, x, 920), fill=px.mix(accent, (25, 36, 34), .5), width=2)
-            draw.rectangle((x - 6, y - 13, x + 6, y + 13), fill=accent)
+        # Cyber-terminal top telemetry strip + CRT scanline bars + arrow pointer
+        top_bar = Image.new('RGBA', (px.W - 48, 76), (8, 28, 34, 224))
+        td = ImageDraw.Draw(top_bar)
+        td.rectangle([0, 0, top_bar.width - 1, top_bar.height - 1], outline=(84, 232, 206, 255), width=3)
+        td.rectangle([14, 16, 26, 28], fill=(110, 250, 210, 255) if int(t * 3) % 2 == 0 else (30, 90, 90, 255))
+        px.put(top_bar, px.txt(f'SYS://ANALYZE · NODE {part + 1:02d}/{parts:02d}', 26, (130, 245, 220)), 38, 23, anchor='l')
+        pbar = px.progress_bar(top_bar.width - 48, 14, progress, fg=(96, 240, 205), bg=(18, 52, 58))
+        px.put(top_bar, pbar, 24, 54, anchor='l')
+        px.put(canvas, top_bar, px.W // 2, 104)
+        # Animated left/right terminal scanlines
+        y = 372 + int(t * 145) % 520
+        for x in (20, px.W - 20):
+            draw.line((x, 340, x, 940), fill=(44, 140, 134, 220), width=3)
+            draw.rectangle((x - 8, y - 16, x + 8, y + 16), fill=(120, 255, 225, 255))
+        if t >= trigger:
+            px.arrow(canvas, t, trigger, px.W // 2, 332, px.W // 2, 468, color=(110, 245, 215), width=8)
+        # Bottom cyber readout footer
+        footer = px.progress_bar(px.W - 120, 12, progress, fg=(96, 240, 205), bg=(16, 44, 48))
+        px.put(canvas, footer, px.W // 2, 1118)
+
     elif variant == 'quest':
-        draw.line((68, 1097, px.W - 68, 1097), fill=px.mix(accent, (47, 32, 31), .5), width=4)
+        # RPG Adventure Quest Header Banner + Dialogue Bubble + Milestone Route Trail
+        banner = px.panel(px.W - 72, 82, (238, 174, 86), (54, 28, 22)).copy()
+        px.put(banner, px.ICONS['scroll'].resize((44, 44), Image.Resampling.NEAREST), 42, 41)
+        px.put(banner, px.txt(f'冒险图鉴 · 第 {part + 1}/{parts} 站', 28, (255, 214, 128)), 82, 26, anchor='l')
+        px.put(banner, px.txt(focus[:16], 22, (242, 224, 198)), 82, 56, anchor='l')
+        px.put(canvas, banner, px.W // 2, 106)
+        if t >= trigger + 0.15:
+            px.bubble(canvas, t, trigger + 0.15, 268, 760, focus[:10], size=28, sfx=None)
+        # Adventure map trail with station nodes and bouncing pin
+        draw.line((68, 1104, px.W - 68, 1104), fill=(142, 94, 56, 255), width=6)
+        for st in range(parts):
+            sx = 68 + int((px.W - 136) * (0.5 if parts == 1 else st / (parts - 1)))
+            fill = (255, 196, 78, 255) if st <= part else (82, 54, 42, 255)
+            draw.ellipse((sx - 10, 1094, sx + 10, 1114), fill=fill, outline=(255, 236, 172, 255), width=2)
         travel = 1.0 if parts == 1 else part / (parts - 1)
         x = 68 + int((px.W - 136) * travel)
-        pin = px.ICONS['pin']
-        px.put(canvas, pin, x, 1076 + 4 * math.sin(t * 3.7))
+        px.put(canvas, px.ICONS['pin'], x, 1076 + 5 * math.sin(t * 4.2))
+
     else:
+        # Classic Arcade Game HUD (player_hud / badge / stage energy bar + pixel frame corners)
+        if part == 0:
+            px.badge(canvas, t, beat_start, '街机闯关', head_img=head_img, sub=f'STAGE 1/{parts}', color=accent)
+        else:
+            px.player_hud(canvas, t, beat_start, head_img, '主讲玩家', part + 1, focus[:7] or '闯关解析')
+        # Corner arcade cabinet brackets
+        for cx, cy, dx, dy in ((24, 68, 26, 26), (px.W - 24, 68, -26, 26),
+                               (24, 1140, 26, -26), (px.W - 24, 1140, -26, -26)):
+            draw.line((cx, cy, cx + dx, cy), fill=accent + (255,), width=5)
+            draw.line((cx, cy, cx, cy + dy), fill=accent + (255,), width=5)
+        # 12-cell arcade energy/stage meter
         count = 12
         done = max(1, math.ceil((part + 1) * count / parts))
         for index in range(count):
-            x = 116 + 42 * index
-            draw.rectangle((x, 1118, x + 29, 1124), fill=accent if index < done else (42, 39, 62))
+            x = 104 + 44 * index
+            draw.rectangle((x, 1112, x + 32, 1126),
+                           fill=(accent if index < done else (42, 36, 66)) + (255,),
+                           outline=(255, 232, 160, 180) if index < done else None)
 
 
 def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis, timeline):
     backgrounds = beat_backgrounds(px, variant, palette)
     accent = PALETTES[palette][3]
-    host = px.make_character(hair='bob', glasses='round', mouth='smile', top_color=px.mix(accent, (58, 33, 97), .5))
-    other = px.make_character(hair='spiky', top='tee', top_color=(96, 158, 107))
+    host, other = variant_characters(px, variant, accent)
+    npcs = px.random_npcs(3, seed=21)
+    idle = host['idle']
+    head_img = idle.crop((0, 0, idle.width, min(16, idle.height))).resize((64, 52), Image.Resampling.NEAREST)
+    vig = px.vignette() if variant == 'console' else None
+    panel_fill = (10, 30, 36) if variant == 'console' else (48, 24, 18) if variant == 'quest' else (22, 15, 34)
+    panel_border = (96, 240, 210) if variant == 'console' else (244, 174, 84) if variant == 'quest' else accent
     progress = 20
 
     def scene(index, beat):
@@ -435,9 +589,9 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
         sprite = cover_sprite(px, motif)
         prop = sprite.resize((37, 37), Image.Resampling.NEAREST)
         icon = sprite.resize((68, 68), Image.Resampling.NEAREST)
-        panel = px.panel(px.W - 120, 158, accent).copy()
+        panel = px.panel(px.W - 120, 152, panel_border, panel_fill).copy()
         px.put(panel, icon, 57, panel.height // 2)
-        title_block(px, panel, focus, (panel.width + 100) // 2, panel.height // 2, panel.width - 146, 40)
+        title_block(px, panel, focus, (panel.width + 100) // 2, panel.height // 2, panel.width - 146, 38)
         step_texts = ([match.group() for match in STEP.finditer(spoken_text)][:3]
                       if kind == 'steps' else [])
         step_cues = [(cue_time({**beat, 'cue': step}, captions, timeline), step) for step in step_texts]
@@ -445,6 +599,8 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
             step_cues = [(trigger, focus)]
         checks = [at for at, _ in step_cues]
         recap = [display_text(item['cue'])[:12] for item in beats[max(0, index - 3):index]]
+        num_match = NUMBER_TERM.search(spoken_text) if kind == 'number' else None
+        num_digits = int(re.sub(r'[^0-9]', '', num_match.group())) if num_match and re.search(r'[0-9]', num_match.group()) else None
 
         def low(t):
             nonlocal progress
@@ -453,20 +609,27 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                 progress = next_progress
                 print(f'PROGRESS {progress}', flush=True)
             image = background.copy()
-            stage_action(px, image, kind, t, t - start, trigger, prop, host, other, accent, checks)
+            stage_action(px, image, variant, kind, t, t - start, trigger, prop, host, other, accent, checks, npcs)
             return image
 
         def high(canvas, t):
+            if vig is not None:
+                canvas.alpha_composite(vig)
             center = px.W // 2
             if index == 0:
-                title_block(px, canvas, title, center, 192, px.W - 150, 50)
-            px.ring(canvas, t, trigger, center if kind != 'scene' else 500, 571, 83, color=accent, width=3)
+                title_block(px, canvas, title, center, 266, px.W - 140, 46)
+            px.ring(canvas, t, trigger, center if kind != 'scene' else 500, 571, 86, color=panel_border, width=4)
             if t >= trigger:
                 px.sfx_at(trigger, sound)
                 alpha, scale = px.pop_k(t, trigger)
-                px.put(canvas, panel, center, 348 if index == 0 else 242, alpha, scale)
-            if kind == 'number' and (number := NUMBER_TERM.search(spoken_text)):
-                px.label(canvas, t, trigger, center, 389, number.group().strip(), 74, px.GOLD, stroke=6)
+                px.put(canvas, panel, center, 412 if index == 0 else 284, alpha, scale)
+            if kind == 'number' and num_match:
+                num_text = (
+                    px.counter(t, trigger, 0.55, num_digits, done=num_match.group().strip())
+                    if (num_digits and 0 < num_digits <= 10_000_000)
+                    else num_match.group().strip()
+                )
+                px.label(canvas, t, trigger, center, 446, num_text, 74, px.GOLD, stroke=6)
             for step, (at, phrase) in enumerate(step_cues):
                 px.label(canvas, t, at, 158, (117 + step * 32) * px.S,
                          phrase[:12], 26, px.CHALK, stroke=3, sfx='ding' if step else None, anchor='l')
@@ -474,7 +637,7 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                 for item, phrase in enumerate(dict.fromkeys(recap)):
                     px.label(canvas, t, trigger + item * .21, center, 810 + item * 59,
                              phrase, 34, px.CHALK, stroke=4)
-            draw_variant(px, canvas, variant, accent, index, len(beats), t)
+            draw_variant(px, canvas, variant, accent, index, len(beats), t, start, trigger, focus, head_img)
 
         return start, end, low, high
 

@@ -14,10 +14,9 @@ SCRIPT = ROOT / 'scripts' / 'pixel_video.py'
 
 @pytest.fixture
 def renderer():
-    skill = Path(os.environ.get(
-        'PIXEL_TEST_SKILL_DIR', Path.home() / '.codex' / 'skills' / 'pixel-explainer-video',
-    ))
-    python = os.environ.get('PIXEL_TEST_PYTHON') or shutil.which('python3.11') or sys.executable
+    default_skill = ROOT if (ROOT / 'scripts' / 'pixkit.py').is_file() else Path.home() / '.codex' / 'skills' / 'pixel-explainer-video'
+    skill = Path(os.environ.get('PIXEL_TEST_SKILL_DIR', default_skill))
+    python = os.environ.get('PIXEL_TEST_PYTHON') or sys.executable
     if not (skill / 'scripts' / 'pixkit.py').is_file() or not all(shutil.which(cmd) for cmd in ('ffmpeg', 'ffprobe')):
         pytest.skip('真实像素渲染测试需要 pixkit、ffmpeg 和 ffprobe')
     dependencies = subprocess.run([python, '-c', 'import PIL, numpy'], capture_output=True)
@@ -100,3 +99,33 @@ for filename in ('cover-portrait.png', 'cover-landscape.png'):
         assert red > green > blue and blue >= 175
         assert ImageChops.difference(first, second).getbbox() is not None
 ''', str(tmp_path), str(skill)], cwd=ROOT, check=True, timeout=25)
+
+
+def test_three_pixel_variants_are_visually_distinct(renderer):
+    python, skill = renderer
+    subprocess.run([python, '-c', '''
+from pathlib import Path
+from sys import argv
+import numpy as np
+from PIL import Image
+from scripts.pixel_video import game_scenes, load_engine
+
+px = load_engine(Path(argv[1]))
+beats = [
+    {'start': 0.0, 'end': 2.0, 'kind': 'opening', 'label': '为什么没咨询', 'cue': '咨询', 'motif': 'shield', 'text': '不少做保险的朋友点赞有，咨询几乎没有。'},
+    {'start': 2.0, 'end': 4.0, 'kind': 'number', 'label': '提升3倍咨询', 'cue': '3倍', 'motif': 'money', 'text': '用对这套方法咨询量可以提升3倍以上。'},
+]
+captions = [(0.0, 2.0, beats[0]['text']), (2.0, 4.0, beats[1]['text'])]
+frames = {}
+for variant, palette in (('arcade', 0), ('console', 1), ('quest', 2)):
+    scenes = game_scenes(px, beats, captions, 4.0, '视频没人咨询，缺的是理由', variant, palette, '', None)
+    _, _, low_fn, high_fn = scenes[0]
+    lo = low_fn(1.2)
+    hi = lo.resize((px.W, px.H), Image.Resampling.NEAREST)
+    high_fn(hi, 1.2)
+    frames[variant] = np.asarray(hi.convert('RGB'), dtype=np.float32)
+
+for a, b in (('arcade', 'console'), ('arcade', 'quest'), ('console', 'quest')):
+    diff = float(np.mean(np.abs(frames[a] - frames[b])))
+    assert diff >= 18.0, f'{a} vs {b} visual diff too small: {diff:.1f}'
+''', str(skill)], cwd=ROOT, check=True, timeout=30)

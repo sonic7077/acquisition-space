@@ -25,6 +25,18 @@ FORMATS = {
     'portrait': ('1024x1536', (900, 1200), '竖向 3:4'),
     'landscape': ('1536x1024', (1200, 900), '横向 4:3'),
 }
+WECHAT_COVER_SPEC = {
+    'ratio': '2.35:1',
+    'api_size': '1536x1024',
+    'dimensions': (900, 383),
+    'label': '公众号头条主封面（2.35:1 · 900×383）',
+    'note': '微信公众号头条标准封面比例 2.35:1，同时核心主体居中于 1:1 安全区以兼容次条/转发方图裁切',
+}
+WECHAT_BODY_SPECS = {
+    '16:9': {'api_size': '1536x1024', 'dimensions': (1280, 720), 'label': '16:9 横图（1280×720，推荐正文插图）'},
+    '4:3': {'api_size': '1536x1024', 'dimensions': (1200, 900), 'label': '4:3 横图（1200×900，适合逻辑/对比图）'},
+    '1:1': {'api_size': '1024x1024', 'dimensions': (900, 900), 'label': '1:1 方图（900×900，适合次条封面/配图）'},
+}
 IMAGE_LIMIT = 16 * 1024 * 1024
 READ_TIMEOUT_SECONDS = 240.0
 CONNECT_TIMEOUT_SECONDS = 20.0
@@ -263,3 +275,144 @@ def generate(work, config, secrets, title, body, formats=None, *, transport=None
     except (InvalidToken, ValueError, binascii.Error, OSError, Image.DecompressionBombError) as exc:
         LOG.warning('HD cover generation failed (%s)', type(exc).__name__)
         raise IntegrationError(f'高清封面生成失败（{type(exc).__name__}），请核对生图 API 配置') from None
+
+
+def split_article_sections(title: str, body: str, count: int) -> list[tuple[str, str]]:
+    """Split a WeChat article into `count` balanced visual sections for body illustrations."""
+    if count <= 0:
+        return []
+    paras = [p.strip() for p in re.split(r'\n\s*\n+|\r?\n', body or '') if p.strip()]
+    if not paras:
+        return [(title or '正文主图', body or title or '')] * count
+    chunk_size = max(1, (len(paras) + count - 1) // count)
+    sections: list[tuple[str, str]] = []
+    for idx in range(count):
+        chunk = paras[idx * chunk_size:(idx + 1) * chunk_size]
+        if not chunk:
+            chunk = [paras[min(idx, len(paras) - 1)]]
+        heading = re.sub(r'^[#*\d一二三四五六七八九十、.\s]+', '', chunk[0]).strip()[:36] or f'第 {idx + 1} 节'
+        sections.append((heading, '\n'.join(chunk)[:600]))
+    return sections
+
+
+def wechat_cover_prompt(title: str, body: str) -> str:
+    return (
+        '根据下面的微信公众号文章创作一张 2.35:1 超宽横版头条封面图（最终裁切为 900×383）。'
+        '画面采用高级商业杂志编辑插画或干净现代摄影风格，光线通透、主题一眼看懂。'
+        '重要构图要求：核心主体必须完整落在画面正中央的 1:1 方形安全区内，左右两侧延展柔和场景与留白，'
+        '以便同时完美适配公众号头条 2.35:1 横幅与分享卡片 1:1 居中裁切。'
+        '画面不要堆砌长段文字，不要水印、不要品牌标志、不要乱码汉字。\n'
+        f'文章标题：{title}\n<文章节选>\n{(body or "")[:800]}\n</文章节选>'
+    )
+
+
+def wechat_body_prompt(ratio_label: str, title: str, heading: str, section: str, index: int, total: int) -> str:
+    return (
+        f'为微信公众号文章《{title}》创作第 {index}/{total} 张正文配图（比例：{ratio_label}）。'
+        '采用干净克制的现代商业编辑插画或真实质感场景画面，色彩统一、留白舒适、适配手机端阅读。'
+        '用直观的视觉隐喻或场景表达本段核心观点，画面中不要出现大段中文文字、不要水印、不要品牌标志、不要乱码。\n'
+        f'本节主题：{heading}\n<本节内容>\n{section}\n</本节内容>'
+    )
+
+
+def generate_wechat_images(
+    config: dict,
+    secrets,
+    *,
+    title: str,
+    body: str,
+    include_cover: bool = True,
+    body_count: int = 2,
+    body_ratio: str = '16:9',
+    on_progress=None,
+    transport=None,
+) -> list[dict]:
+    """Generate WeChat cover (2.35:1) and body illustrations (16:9 / 4:3 / 1:1) via admin's image API."""
+    if body_ratio not in WECHAT_BODY_SPECS:
+        raise IntegrationError('公众号正文配图比例仅支持 16:9、4:3 或 1:1')
+    body_count = max(0, min(3, int(body_count)))
+    tasks: list[dict] = []
+    if include_cover:
+        tasks.append({
+            'role': 'cover',
+            'ratio': WECHAT_COVER_SPEC['ratio'],
+            'api_size': WECHAT_COVER_SPEC['api_size'],
+            'dimensions': WECHAT_COVER_SPEC['dimensions'],
+            'filename': '公众号头条封面-2.35x1.png',
+            'label': WECHAT_COVER_SPEC['label'],
+            'prompt': wechat_cover_prompt(title, body),
+        })
+    body_spec = WECHAT_BODY_SPECS[body_ratio]
+    for idx, (heading, section) in enumerate(split_article_sections(title, body, body_count), start=1):
+        safe_ratio = body_ratio.replace(':', 'x')
+        tasks.append({
+            'role': 'image',
+            'ratio': body_ratio,
+            'api_size': body_spec['api_size'],
+            'dimensions': body_spec['dimensions'],
+            'filename': f'公众号配图-{idx}-{safe_ratio}.png',
+            'label': f'正文配图 {idx}（{body_ratio} · {heading[:14]}）',
+            'prompt': wechat_body_prompt(body_spec['label'], title, heading, section, idx, body_count),
+        })
+    if not tasks:
+        raise IntegrationError('请至少选择生成封面或 1 张正文配图')
+
+    try:
+        url = endpoint(config.get('base_url'))
+        if transport is None:
+            _ensure_public_host(url)
+    except ValueError as exc:
+        raise IntegrationError(str(exc)) from None
+
+    try:
+        key = secrets.decrypt(config.get('api_key_encrypted'))
+        model = (config.get('model') or '').strip()
+        if not key or not model:
+            raise IntegrationError('请管理员先在「系统设置 → 封面生图」填写模型名称和 API Key')
+        timeout = httpx.Timeout(
+            READ_TIMEOUT_SECONDS,
+            connect=CONNECT_TIMEOUT_SECONDS,
+            write=WRITE_TIMEOUT_SECONDS,
+            pool=POOL_TIMEOUT_SECONDS,
+        )
+        outputs: list[dict] = []
+        total = len(tasks)
+        with httpx.Client(
+            timeout=timeout, trust_env=False, follow_redirects=False, transport=transport,
+        ) as client:
+            for idx, task in enumerate(tasks):
+                if on_progress:
+                    pct = 10 + int(idx * 85 / total)
+                    on_progress(pct, f'正在生成 {task["label"]}（{idx + 1}/{total}）')
+                response = _post_with_retry(
+                    client, url, key,
+                    {'model': model, 'prompt': task['prompt'], 'n': 1, 'size': task['api_size'], 'quality': 'high'},
+                    allow_sleep=(transport is None),
+                )
+                raw = decoded_image(client, response, url)
+                with Image.open(BytesIO(raw), formats=('PNG', 'JPEG', 'WEBP')) as source:
+                    if source.width < 320 or source.height < 240 or source.width * source.height > 25_000_000:
+                        raise IntegrationError('生图 API 返回的图片分辨率异常，请更换模型或重试')
+                    fitted = ImageOps.fit(source.convert('RGB'), task['dimensions'], Image.Resampling.LANCZOS)
+                    buf = BytesIO()
+                    fitted.save(buf, format='PNG', optimize=True)
+                    png_bytes = buf.getvalue()
+                outputs.append({
+                    'role': task['role'],
+                    'ratio': task['ratio'],
+                    'dimensions': list(task['dimensions']),
+                    'filename': task['filename'],
+                    'label': task['label'],
+                    'bytes': png_bytes,
+                })
+        if on_progress:
+            on_progress(95, '正在保存并关联到公众号稿件')
+        return outputs
+    except IntegrationError:
+        raise
+    except httpx.TimeoutException as exc:
+        raise IntegrationError(f'公众号配图生成超时（{type(exc).__name__}），请稍后重试') from None
+    except httpx.HTTPError as exc:
+        raise IntegrationError(f'公众号配图生成网络异常（{type(exc).__name__}），请稍后重试') from None
+    except (InvalidToken, ValueError, binascii.Error, OSError, Image.DecompressionBombError) as exc:
+        raise IntegrationError(f'公众号配图生成失败（{type(exc).__name__}），请核对封面生图配置') from None

@@ -2287,6 +2287,8 @@ def create_app(data_dir=None):
     register_notifications(app, get_db, current)
     from .pixel_media import register as register_pixel_media
     register_pixel_media(app, get_db, current, audit)
+    from .draft_media_ai import register as register_draft_media_ai
+    register_draft_media_ai(app, get_db, current, audit)
     from .chanjing_person import register as register_chanjing_person
     register_chanjing_person(app, get_db, current, audit)
     from .chanjing_voice import register as register_chanjing_voice

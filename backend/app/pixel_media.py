@@ -98,7 +98,12 @@ class RenderError(Exception):
 
 def skill_dir():
     configured = os.environ.get('ACQUISITION_PIXEL_SKILL', '').strip()
-    return Path(configured).expanduser() if configured else Path.home() / '.codex/skills/pixel-explainer-video'
+    if configured:
+        return Path(configured).expanduser()
+    bundled = ROOT / 'scripts' / 'pixkit.py'
+    if bundled.is_file():
+        return ROOT
+    return Path.home() / '.codex/skills/pixel-explainer-video'
 
 
 def voice_dir():
@@ -107,7 +112,7 @@ def voice_dir():
 
 
 def render_python():
-    return os.environ.get('ACQUISITION_PIXEL_PYTHON') or shutil.which('python3.11') or sys.executable
+    return os.environ.get('ACQUISITION_PIXEL_PYTHON') or sys.executable
 
 
 def cleanup_obsolete_local_tts_files(data_dir: Path | None = None) -> list[str]:
@@ -387,15 +392,27 @@ def register(app, get_db, current, audit):
                     variant['demo_url'] = str(app.url_path_for('style_demo', scheme=scheme['id'], variant=variant['id']))
         minimax_voice_id = (minimax_cfg.get('voice_id') or '').strip() if minimax_enabled else ''
         minimax_voice_name = ((minimax_cfg.get('voice_name') or '').strip() or minimax_voice_id) if minimax_voice_id else ''
+        unavailable_reasons: list[str] = []
+        if not minimax_enabled:
+            unavailable_reasons.append('系统级「音频配置」尚未启用或未填写 API Key')
+        if not saved.get('enabled') and not frame_on:
+            unavailable_reasons.append('系统设置中「像素视频」和「数字人」开关均未开启')
+        elif not enabled:
+            if saved.get('enabled') and not render_ready() and not lanshu_runtime_ready():
+                unavailable_reasons.append('运行主机缺少像素/蓝书渲染环境或 FFmpeg')
+            if frame_on and not frame_ready:
+                unavailable_reasons.append('数字人缺少有效凭证或服务端渲染环境')
         return {
             'enabled': enabled,
+            'unavailable_reasons': unavailable_reasons,
+            'using_system_media': user.role != 'admin',
             'schemes': schemes,
             'framevideo_runtime_ready': frame_ready,
             'chanjing_agent_runtime_ready': agent_ready,
             'transition_available': bool(local and frame_on and frame_credentials and transition_runtime_ready()),
             'image_cover_enabled': bool(cover_settings(db).get('enabled')),
             'narration_speed': NARRATION_SPEED,
-            'personal_avatar': person_binding(db, user, frame_credentials) if frame_on else None,
+            'personal_avatar': person_binding(db, user, frame_credentials, allow_system_fallback=True) if frame_on else None,
             'personal_voice': None,
             'minimax_available': minimax_enabled,
             'minimax_voice_configured': bool(minimax_voice_id),
@@ -510,9 +527,9 @@ def register(app, get_db, current, audit):
             if not (direct.get('enabled') or agent_cfg.get('enabled')) or not credentials:
                 raise HTTPException(409, '请管理员启用数字人并保存凭证')
             if transition_person == 'self' or framevideo_self:
-                binding = person_binding(db, user, credentials)
+                binding = person_binding(db, user, credentials, allow_system_fallback=True)
                 if not binding:
-                    raise HTTPException(409, '请在系统设置中绑定本人审核通过的数字人形象')
+                    raise HTTPException(409, '请管理员先在系统设置中绑定审核通过的数字人形象')
                 person_id = binding['id']
         if voice != 'minimax' and (reference_audio or reference_text or authorized or use_saved_reference):
             raise HTTPException(422, '默认男女声不需要上传参考音频')
@@ -1171,7 +1188,7 @@ def run_locked(app):
                 framevideo_runtime_ready() if framevideo else ready and transition_runtime_ready())
             if personal_id and not recovering:
                 user = db.get(User, row.payload['requested_by'])
-                binding = person_binding(db, user, credentials) if user else None
+                binding = person_binding(db, user, credentials, allow_system_fallback=True) if user else None
                 ready = ready and binding and binding['id'] == personal_id
             if personal_voice_id and not recovering:
                 user = db.get(User, row.payload['requested_by'])
@@ -1252,9 +1269,9 @@ def run_locked(app):
                     raise RenderError('稿件版本、权限或配置已变更，数字人服务未接收新的任务')
                 if personal_id:
                     user = db.get(User, row.payload['requested_by'])
-                    binding = person_binding(db, user, credentials) if user else None
+                    binding = person_binding(db, user, credentials, allow_system_fallback=True) if user else None
                     if not binding or binding['id'] != personal_id:
-                        raise RenderError('本人数字人绑定已变更，数字人服务未接收新的任务')
+                        raise RenderError('系统数字人绑定已变更，数字人服务未接收新的任务')
                 if personal_voice_id:
                     user = db.get(User, row.payload['requested_by'])
                     v_binding = voice_binding(db, user, credentials) if user else None

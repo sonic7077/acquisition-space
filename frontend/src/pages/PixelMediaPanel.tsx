@@ -42,6 +42,8 @@ type JobState = { job: PixelJob | null; previous?: PixelJob };
 type PixelConfig = {
   schemes?: Scheme[];
   enabled: boolean;
+  unavailable_reasons?: string[];
+  using_system_media?: boolean;
   transition_available?: boolean;
   image_cover_enabled?: boolean;
   narration_speed?: number;
@@ -423,8 +425,16 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
         </button>
       </div>
     </div>}
+    {accessReady && config.using_system_media && config.enabled && (
+      <p className="muted" style={{ fontSize: 12 }}>当前使用管理员配置的系统级音视频服务与默认音色/形象。</p>
+    )}
     {accessReady && !config.enabled && !active && !job?.recoverable && <div role="status">
       <p>当前无法生成视频，请联系管理员检查「音频配置」与视频生成开关。</p>
+      {!!config.unavailable_reasons?.length && (
+        <ul className="muted" style={{ margin: "6px 0 0 18px", fontSize: 12, padding: 0 }}>
+          {config.unavailable_reasons.map((reason, idx) => <li key={idx}>{reason}</li>)}
+        </ul>
+      )}
     </div>}
     {accessReady && config.enabled && (!previewReady || editing) && !active && !job?.recoverable && <form onSubmit={generate}>
       <Field label="生成方案"><select value={scheme.id} disabled={busy} onChange={event => {

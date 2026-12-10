@@ -18,6 +18,8 @@ import { type Ctx, useRows } from "../context";
 import Teleprompter from "./Teleprompter";
 import PendingContentDialog from "./PendingContentDialog";
 import PixelMediaPanel from "./PixelMediaPanel";
+import WechatImagePanel from "./WechatImagePanel";
+import WebImageMatchPanel from "./WebImageMatchPanel";
 import { formatName, publishDraftLabel } from "./publishDraftLabel";
 
 const approvalTime = new Intl.DateTimeFormat("zh-CN", {
@@ -60,6 +62,17 @@ function generationLocked(draft?: Row) {
   return draft?.media_status === "generated" || draft?.media_status === "generated_incomplete";
 }
 
+function jobDisplayProgress(job: Row, nowMs: number): { percent: number; stage: string } {
+  const base = Math.max(0, Math.min(100, Math.round(Number(job.progress ?? 0))));
+  if (job.status === "completed") return { percent: 100, stage: job.stage || "已完成" };
+  if (job.status === "failed") return { percent: base, stage: job.stage || "生成失败" };
+  if (job.status === "queued") return { percent: Math.max(5, base || 5), stage: job.stage || "排队等待执行" };
+  const startedMs = job.started_at ? Date.parse(job.started_at) : NaN;
+  const elapsedSec = Number.isFinite(startedMs) ? Math.max(0, (nowMs - startedMs) / 1000) : 0;
+  const estimated = base >= 85 ? base : Math.min(86, Math.max(base || 20, Math.round(20 + (elapsedSec / 35) * 65)));
+  return { percent: estimated, stage: job.stage || "正在调用模型生成内容" };
+}
+
 export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const assets = useRows("/assets", c.version);
   const [groups, setGroups] = useState<Row[]>([]);
@@ -76,6 +89,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [myNode, setMyNode] = useState<Row | null>(null);
   const [pasteType, setPasteType] = useState<"video" | "cover" | "cover2" | "image">("video");
   const [pastePaths, setPastePaths] = useState("");
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const uploadPanel = useRef<HTMLDialogElement>(null);
   const uploadBody = useRef<HTMLDivElement>(null);
   const previewTrigger = useRef<HTMLButtonElement>(null);
@@ -115,6 +129,16 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       .then((res) => setMyNode(res?.my_node || null))
       .catch(() => {});
   }, [c.version]);
+
+  const hasActiveJobs = groups.some((parent) =>
+    (parent.jobs || []).some((job: Row) => ["queued", "running"].includes(job.status)),
+  );
+
+  useEffect(() => {
+    if (!hasActiveJobs) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveJobs]);
 
   const drafts = groups;
   const content = drafts.flatMap(parent => [parent, ...parent.children]);
@@ -382,15 +406,33 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                     <td>{parent.approved_at ? <time dateTime={parent.approved_at}>{approvalTime.format(new Date(parent.approved_at))}</time> : "未记录"}</td>
                     <td>{parent.media_status && <div className="pending-row-actions">{mediaActions(parent)}</div>}</td>
                   </tr>
-                  {(!hasChildren || open) && parent.jobs.map((job: Row) => (
+                  {(!hasChildren || open) && parent.jobs.map((job: Row) => {
+                    const activeJob = ["queued", "running"].includes(job.status);
+                    const prog = jobDisplayProgress(job, nowMs);
+                    return (
                     <tr className="pending-child" key={job.id}>
-                      <td>{formatName(job.skill)}{job.error && <p className="error-text">{job.error}</p>}</td>
-                      <td><Badge value={job.status} /></td>
+                      <td>
+                        <div>{formatName(job.skill)}</div>
+                        {activeJob && <small className="muted">{prog.stage}</small>}
+                        {job.error && <p className="error-text">{job.error}</p>}
+                      </td>
+                      <td>
+                        {activeJob ? (
+                          <div className="job-progress-inline">
+                            <div className="job-progress-head">
+                              <Badge value={job.status} />
+                              <strong>{prog.percent}%</strong>
+                            </div>
+                            <progress max={100} value={prog.percent} aria-label={`${formatName(job.skill)} 生成进度`} />
+                          </div>
+                        ) : <Badge value={job.status} />}
+                      </td>
                       <td>{job.status === "failed" && !parent.read_only && <button className="text-button" type="button" aria-haspopup="dialog"
                           onClick={event => openPreview(parent.id, event.currentTarget)}>重新选择</button>}
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                   {open && parent.children.map((child: Row) => (
                     <tr className="pending-child" key={child.id}>
                       <td>
@@ -448,6 +490,22 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
             {showGeneration ? <PixelMediaPanel key={selectedDraft.id + ":" + selectedDraft.version}
               draftId={selectedDraft.id} version={selectedDraft.version} run={c.run}
               onAttached={() => markGenerated(selectedDraft.id, selectedDraft.version)} /> : <div style={{ display: "grid", gap: 10 }}>
+              {isWechatDerivative && (
+                <WechatImagePanel
+                  key={`wx-${selectedDraft.id}:${selectedDraft.version}`}
+                  draft={selectedDraft}
+                  run={c.run}
+                  onGenerated={() => { void c.run(async () => {}); }}
+                />
+              )}
+              {isImageOnlyDerivative && (
+                <WebImageMatchPanel
+                  key={`web-${selectedDraft.id}:${selectedDraft.version}`}
+                  draft={selectedDraft}
+                  run={c.run}
+                  onAttached={() => { void c.run(async () => {}); }}
+                />
+              )}
               {generationLocked(selectedDraft) && <p className="muted">上传视频后，发布任务将选用自主上传的媒体。</p>}
               {!isWechatDerivative && (
                 <div style={{ padding: "12px", borderRadius: 10, border: "1px solid #cbd5e1", background: "#f8fafc" }}>
@@ -621,7 +679,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       </td>
                       <td>
                         {assetTypeLabel(a)}
-                        {a.source_type === "ai_generated" && <small style={{ display: "block" }}>AI生成 · 已人工核对</small>}
+                        {["ai_generated", "wechat_ai"].includes(a.source_type) && <small style={{ display: "block" }}>AI生成{a.ratio ? ` · ${a.ratio}` : ""}</small>}
+                        {a.source_type === "web_search" && <small style={{ display: "block" }}>联网配图</small>}
                       </td>
                       <td>
                         {content.find(item => item.id === a.draft_id)?.title || "稿件不可查看"}
@@ -667,7 +726,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
           setExpanded(items => items.includes(preview) ? items : [...items, preview]);
           closePreview();
         }} />}
-      {tele && <Teleprompter draft={tele} onClose={() => setTele(null)} />}
+      {tele && <Teleprompter draft={tele} run={c.run} onSaved={(updated) => setTele(updated)} onClose={() => setTele(null)} />}
     </>
   );
 }

@@ -25,8 +25,23 @@ def approved(row):
 
 
 def job_fields(job):
-    return {'id': job.id, 'skill': job.payload['context']['skill'], 'status': job.payload['status'],
-            'error': job.payload.get('error')}
+    p = job.payload
+    status = p['status']
+    default_progress = 100 if status == 'completed' else (20 if status == 'running' else (5 if status == 'queued' else 0))
+    default_stage = (
+        '已完成' if status == 'completed'
+        else ('正在调用模型生成内容' if status == 'running' else ('排队等待执行' if status == 'queued' else '生成失败'))
+    )
+    return {
+        'id': job.id,
+        'skill': p['context']['skill'],
+        'status': status,
+        'progress': int(p.get('progress') if p.get('progress') is not None else default_progress),
+        'stage': p.get('stage') or default_stage,
+        'started_at': p.get('started_at'),
+        'created_at': job.created_at,
+        'error': p.get('error'),
+    }
 
 
 def draft_fields(db, app, user, row, media_types):
@@ -157,7 +172,7 @@ def register(app, get_db, current, audit, review_image_fields):
                                      writer.payload['version'] if writer else 1,
                                      knowledge_query=source['body'][:5000], generic=ip is None)
                 job = Record(kind='jobs', ip_id=draft.ip_id, owner_id=user.id,
-                             payload={'context': ctx, 'status': 'queued', 'attempts': 0})
+                             payload={'context': ctx, 'status': 'queued', 'progress': 5, 'stage': '排队等待执行', 'attempts': 0})
                 db.add(job)
                 existing[skill] = job
             audit(db, user, '提交待发布内容生成', key)

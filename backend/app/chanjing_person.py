@@ -1,8 +1,9 @@
 """Per-user bindings to personal avatars certified on the Chanjing site."""
 from fastapi import Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 
-from .db import Record, now
+from .db import Record, User, now
 from .integrations.chanjing import ChanjingClient, ChanjingError, error_message, object_data
 from .security import admin_only
 
@@ -11,12 +12,35 @@ def binding_key(user_id):
     return f'chanjing-person:{user_id}'
 
 
-def person_binding(db, user, credentials):
-    if user.role != 'admin' or not credentials:
+def system_person_binding(db, credentials):
+    """Return an active admin's bound digital human for system-level sharing with non-admin users."""
+    if not credentials:
         return None
-    row = db.get(Record, binding_key(user.id))
-    if row and row.payload.get('app_id') == credentials[0]:
-        return {key: row.payload[key] for key in ('id', 'name')}
+    admin_ids = set(db.scalars(select(User.id).where(User.role == 'admin', User.active.is_(True))))
+    if not admin_ids:
+        return None
+    rows = list(db.scalars(
+        select(Record).where(Record.kind == 'chanjing_person').order_by(Record.updated_at.desc())
+    ))
+    for row in rows:
+        if row.owner_id in admin_ids and row.payload.get('app_id') == credentials[0]:
+            return {key: row.payload[key] for key in ('id', 'name')}
+    return None
+
+
+def person_binding(db, user, credentials, *, allow_system_fallback=False):
+    if not credentials:
+        return None
+    if user and user.role == 'admin':
+        row = db.get(Record, binding_key(user.id))
+        if row and row.payload.get('app_id') == credentials[0]:
+            return {key: row.payload[key] for key in ('id', 'name')}
+        if allow_system_fallback:
+            return system_person_binding(db, credentials)
+        return None
+    if allow_system_fallback:
+        return system_person_binding(db, credentials)
+    return None
 
 
 def ready_person(item):
