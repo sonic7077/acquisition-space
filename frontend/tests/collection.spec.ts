@@ -467,8 +467,13 @@ test('逐字稿提取失败不与已同步同时出现，消息铃铛与待发�
     } });
   });
   await page.route('**/api/collection/status', route => route.fulfill({
-    json: { configured: true, enabled: true, daily_budget: 100, today_calls: 1, feishu_enabled: true, feishu_ready: true },
+    json: { configured: true, enabled: true, daily_budget: 100, today_calls: 1, budget_date: '2026-12-10', feishu_enabled: true, feishu_ready: true },
   }));
+  await page.route('**/api/collection/usage-log*', route => route.fulfill({ json: {
+    date: '2026-12-10', scope: 'all', daily_budget: 100,
+    summary: [{ user_id: 'u1', user_name: '张伟组长', role: 'leader', calls: 7, daily_budget: 100, first_call_at: '2026-12-10T02:10:00Z', last_call_at: '2026-12-10T03:05:00Z' }],
+    items: [{ at: '2026-12-10T03:05:00Z', user_id: 'u1', user_name: '张伟组长', role: 'leader', feature: '逐字稿提取', api_path: '/api/materials/m1/transcript', target_id: 'm1', target_label: '[抖音] 强爆款样例', calls: 1, status: '已计次', source: 'recorded' }],
+  } }));
   await page.route('**/api/collection/runs', route => route.fulfill({ json: [] }));
   await page.route('**/api/records/materials', route => route.fulfill({ json: [
     {
@@ -533,8 +538,13 @@ test('爆款指标小白可读、互动融入评论、获取人仅管理员可�
     }],
   } }));
   await page.route('**/api/collection/status', route => route.fulfill({
-    json: { configured: true, enabled: true, daily_budget: 100, today_calls: 1, feishu_enabled: true, feishu_ready: true },
+    json: { configured: true, enabled: true, daily_budget: 100, today_calls: 1, budget_date: '2026-12-10', feishu_enabled: true, feishu_ready: true },
   }));
+  await page.route('**/api/collection/usage-log*', route => route.fulfill({ json: {
+    date: '2026-12-10', scope: 'all', daily_budget: 100,
+    summary: [{ user_id: 'u1', user_name: '张伟组长', role: 'leader', calls: 7, daily_budget: 100, first_call_at: '2026-12-10T02:10:00Z', last_call_at: '2026-12-10T03:05:00Z' }],
+    items: [{ at: '2026-12-10T03:05:00Z', user_id: 'u1', user_name: '张伟组长', role: 'leader', feature: '逐字稿提取', api_path: '/api/materials/m1/transcript', target_id: 'm1', target_label: '[抖音] 强爆款样例', calls: 1, status: '已计次', source: 'recorded' }],
+  } }));
   await page.route('**/api/collection/runs', route => route.fulfill({ json: [] }));
   await page.route('**/api/records/materials', route => route.fulfill({ json: [
     {
@@ -579,6 +589,14 @@ test('爆款指标小白可读、互动融入评论、获取人仅管理员可�
   await expect(strongRow).toContainText('已入库评论 30 条');
   await expect(strongRow.getByRole('button', { name: '查看客户线索' })).toBeVisible();
   await expect(page.getByRole('row', { name: /普通素材样例/ })).toContainText('张伟组长');
+
+  // Admin can inspect usage-log modal from 查看调用明细
+  await page.getByRole('button', { name: '查看调用明细' }).click();
+  const usageModal = page.getByRole('dialog');
+  await expect(usageModal).toContainText('张伟组长');
+  await expect(usageModal).toContainText('逐字稿提取');
+  await expect(usageModal).toContainText('[抖音] 强爆款样例');
+  await usageModal.getByRole('button', { name: '关闭' }).click();
 
   // Sort option 按爆款指标 puts strong viral first
   const sortSelect = page.getByLabel('列表排序');

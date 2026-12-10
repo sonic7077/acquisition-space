@@ -1,9 +1,11 @@
+from datetime import datetime, timedelta, timezone
 import re
 from typing import Literal
+from zoneinfo import ZoneInfo
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
-from ..db import Record, as_record, business_today
+from ..db import Record, User, as_record, business_today
 from ..discovery import rules_for
 from ..security import require_ip, admin_only, can_record, require_record, can_ip
 from .common import queue, IntegrationError, tikhub_budget_calls
@@ -100,6 +102,206 @@ def register(app, get_db, current, audit):
                 'local_whisper_ready': bool(whisper_spec), 'whisper_engine': whisper_engine,
                 'ffmpeg_ready': bool(transcript_mod.ffmpeg_executable()),
                 'platforms': list(PLATFORMS.values()), 'platform_ids': list(PLATFORMS)}
+
+    @app.get('/api/collection/usage-log')
+    def usage_log(date: str | None = None, user=Depends(current), db=Depends(get_db)):
+        budget_date = (date or business_today()).strip()
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', budget_date):
+            raise HTTPException(422, '日期格式须为 YYYY-MM-DD')
+        shanghai = ZoneInfo('Asia/Shanghai')
+        try:
+            day_start = datetime.strptime(budget_date, '%Y-%m-%d').replace(tzinfo=shanghai).astimezone(timezone.utc)
+        except ValueError:
+            raise HTTPException(422, '无效日期') from None
+        day_end = day_start + timedelta(days=1)
+
+        def parse_utc(ts):
+            if not ts or not isinstance(ts, str):
+                return None
+            try:
+                dt = datetime.fromisoformat(ts.replace('Z', '+00:00'))
+                return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+            except ValueError:
+                return None
+
+        def in_day(ts):
+            dt = parse_utc(ts)
+            return dt is not None and day_start <= dt < day_end
+
+        cfg = settings(db, 'collection')
+        daily_budget = int(cfg.get('daily_budget') or 100)
+        is_admin = user.role == 'admin'
+        users_by_id = {u.id: u for u in db.scalars(select(User))}
+
+        def user_info(uid_val):
+            u = users_by_id.get(uid_val) if uid_val else None
+            if u:
+                return u.name or u.username, u.role
+            return ('共享配额（历史记录）' if not uid_val else '已删除用户'), 'system'
+
+        prefix = f'tikhub-budget-{budget_date}'
+        all_ledgers = list(db.scalars(
+            select(Record).where(Record.kind == 'integration_budget')
+        ))
+        day_ledgers = []
+        for ledger in all_ledgers:
+            if ledger.id != prefix and not ledger.id.startswith(prefix + ':'):
+                continue
+            owner_id = ledger.owner_id or (ledger.payload or {}).get('user_id')
+            if not is_admin and owner_id != user.id:
+                continue
+            day_ledgers.append((owner_id, ledger))
+
+        summary = []
+        items = []
+        reconstruct_owners = set()
+        for owner_id, ledger in day_ledgers:
+            payload = ledger.payload or {}
+            calls = int(payload.get('calls') or 0)
+            uname, urole = user_info(owner_id)
+            events = [e for e in (payload.get('events') or []) if isinstance(e, dict)]
+            summary.append({
+                'user_id': owner_id,
+                'user_name': uname,
+                'role': urole,
+                'calls': calls,
+                'daily_budget': daily_budget,
+                'first_call_at': ledger.created_at,
+                'last_call_at': ledger.updated_at,
+                'recorded_events': len(events),
+            })
+            recorded_net = 0
+            for ev in events:
+                delta = int(ev.get('delta') or 1)
+                recorded_net += delta
+                items.append({
+                    'at': ev.get('at') or ledger.updated_at or ledger.created_at,
+                    'user_id': owner_id,
+                    'user_name': uname,
+                    'role': urole,
+                    'feature': ev.get('feature') or '采集接口调用',
+                    'api_path': ev.get('api_path') or '',
+                    'target_id': ev.get('target_id'),
+                    'target_label': ev.get('target_label') or '',
+                    'calls': delta,
+                    'status': '已退回' if delta < 0 else '已计次',
+                    'source': 'recorded',
+                })
+            if calls > recorded_net:
+                reconstruct_owners.add(owner_id)
+
+        if reconstruct_owners:
+            seen_targets = set()
+            # 1. Collection runs in that Beijing day
+            for run in db.scalars(select(Record).where(Record.kind == 'collection_runs')):
+                if run.owner_id not in reconstruct_owners:
+                    continue
+                p = run.payload or {}
+                if p.get('task') != 'collection' or int(p.get('calls') or 0) <= 0:
+                    continue
+                if not (in_day(run.created_at) or in_day(run.updated_at) or in_day(p.get('finished_at'))):
+                    continue
+                uname, urole = user_info(run.owner_id)
+                opts = p.get('options') or {}
+                feature = '作品评论补采' if opts.get('material_id') else ('采集手动重试' if opts.get('retry_of') else '关键词搜索采集')
+                label = opts.get('keywords') or opts.get('material_id') or ''
+                seen_targets.add(('run', run.id))
+                items.append({
+                    'at': p.get('finished_at') or run.updated_at or run.created_at,
+                    'user_id': run.owner_id,
+                    'user_name': uname,
+                    'role': urole,
+                    'feature': feature,
+                    'api_path': 'POST /api/collection/search',
+                    'target_id': run.id,
+                    'target_label': str(label)[:80],
+                    'calls': int(p.get('calls') or 0),
+                    'status': p.get('status') or 'completed',
+                    'source': 'reconstructed',
+                })
+
+            # 2. Material transcript extractions / retries in that Beijing day
+            audit_by_mat: dict[tuple[str | None, str], list[str]] = {}
+            for aud in db.scalars(select(Record).where(Record.kind == 'audit')):
+                if aud.owner_id not in reconstruct_owners or not in_day(aud.created_at):
+                    continue
+                ap = aud.payload or {}
+                if ap.get('action') == '提取素材逐字稿' and ap.get('object_id'):
+                    audit_by_mat.setdefault((aud.owner_id, ap['object_id']), []).append(aud.created_at)
+
+            for tr in db.scalars(select(Record).where(Record.kind == 'material_transcript')):
+                if tr.owner_id not in reconstruct_owners:
+                    continue
+                p = tr.payload or {}
+                mat_id = p.get('material_id')
+                audit_times = audit_by_mat.get((tr.owner_id, mat_id), []) if mat_id else []
+                if not (in_day(tr.updated_at) or in_day(tr.created_at) or audit_times):
+                    continue
+                mat = db.get(Record, mat_id) if mat_id else None
+                mp = (mat.payload or {}) if mat else {}
+                title = mp.get('title') or '视频素材'
+                plat = mp.get('platform') or ''
+                uname, urole = user_info(tr.owner_id)
+                retries = int(p.get('retries') or 0)
+                status = p.get('status') or 'unknown'
+                if status == 'completed':
+                    est_calls = max(1, len(audit_times))
+                    status_label = '转写完成（含后台自动/重试）'
+                elif status == 'failed':
+                    est_calls = max(1, retries + 1)
+                    status_label = f'提取失败（重试 {retries} 次）' if retries else '提取失败'
+                else:
+                    est_calls = max(1, retries)
+                    status_label = p.get('stage') or status
+                seen_targets.add(('mat', mat_id))
+                items.append({
+                    'at': (audit_times[-1] if audit_times else None) or tr.updated_at or tr.created_at,
+                    'user_id': tr.owner_id,
+                    'user_name': uname,
+                    'role': urole,
+                    'feature': '视频逐字稿提取（调用 TikHub 解析媒体地址）',
+                    'api_path': 'POST /api/materials/{id}/transcript',
+                    'target_id': mat_id,
+                    'target_label': f'[{plat}] {title}'[:80] if plat else str(title)[:80],
+                    'calls': est_calls,
+                    'status': status_label,
+                    'source': 'reconstructed',
+                })
+
+            # 3. Remaining audit rows for transcript/collection if material_transcript row was replaced
+            for aud in db.scalars(select(Record).where(Record.kind == 'audit')):
+                if aud.owner_id not in reconstruct_owners or not in_day(aud.created_at):
+                    continue
+                ap = aud.payload or {}
+                action = str(ap.get('action') or '')
+                obj_id = ap.get('object_id')
+                if action == '提取素材逐字稿' and ('mat', obj_id) not in seen_targets:
+                    uname, urole = user_info(aud.owner_id)
+                    mat = db.get(Record, obj_id) if obj_id else None
+                    title = ((mat.payload or {}).get('title') if mat else None) or str(obj_id or '视频素材')
+                    items.append({
+                        'at': aud.created_at,
+                        'user_id': aud.owner_id,
+                        'user_name': uname,
+                        'role': urole,
+                        'feature': '视频逐字稿提取',
+                        'api_path': 'POST /api/materials/{id}/transcript',
+                        'target_id': obj_id,
+                        'target_label': title[:80],
+                        'calls': 1,
+                        'status': '已完成',
+                        'source': 'reconstructed',
+                    })
+
+        summary.sort(key=lambda s: (-s['calls'], str(s.get('last_call_at') or '')))
+        items.sort(key=lambda it: str(it.get('at') or ''), reverse=True)
+        return {
+            'date': budget_date,
+            'scope': 'all' if is_admin else 'self',
+            'daily_budget': daily_budget,
+            'summary': summary,
+            'items': items,
+        }
 
     @app.post('/api/collection/search')
     def search(data: SearchInput, user=Depends(current), db=Depends(get_db)):

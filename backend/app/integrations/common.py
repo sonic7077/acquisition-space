@@ -72,6 +72,9 @@ def finish(app, key, error=None, uncertain=False):
            error=error, finished_at=now())
 
 
+MAX_BUDGET_EVENTS = 200
+
+
 def tikhub_budget_key(user_id, budget_date=None):
     day = budget_date or business_today()
     return f'tikhub-budget-{day}:{user_id}' if user_id else f'tikhub-budget-{day}'
@@ -80,6 +83,34 @@ def tikhub_budget_key(user_id, budget_date=None):
 def tikhub_budget_calls(db, user_id, budget_date=None):
     ledger = db.get(Record, tikhub_budget_key(user_id, budget_date))
     return ledger.payload.get('calls', 0) if ledger else 0
+
+
+def classify_tikhub_path(path: str) -> str:
+    low = (path or '').lower()
+    if 'comment' in low:
+        return '作品评论采集'
+    if 'search' in low:
+        return '关键词搜索采集'
+    if 'profile' in low or 'user' in low or 'author' in low:
+        return '博主详情采集'
+    if 'detail' in low or 'feed' in low or 'video' in low or 'note' in low:
+        return '作品详情采集'
+    return '内容采集接口'
+
+
+def append_tikhub_event(payload: dict | None, *, user_id, feature: str, api_path: str,
+                        target_id=None, target_label: str = '', delta: int = 1) -> list[dict]:
+    events = list((payload or {}).get('events') or [])
+    events.append({
+        'at': now(),
+        'user_id': user_id,
+        'feature': feature,
+        'api_path': api_path,
+        'target_id': target_id,
+        'target_label': str(target_label or '')[:80],
+        'delta': delta,
+    })
+    return events[-MAX_BUDGET_EVENTS:]
 
 
 def pending(app):

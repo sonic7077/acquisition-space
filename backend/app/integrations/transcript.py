@@ -27,7 +27,7 @@ from ..discovery import number
 from ..security import can_record, require_record
 from ..permissions import has_feature
 from . import tikhub
-from .common import client, IntegrationError, tikhub_budget_key
+from .common import client, IntegrationError, tikhub_budget_key, append_tikhub_event
 from .platforms import WX_DETAIL
 from .transcript_network import platform_media_candidates
 
@@ -566,17 +566,28 @@ def checked_settings(db, whisper):
     return collection, remote
 
 
-def reserve_budget(db, settings, user_id=None):
+def reserve_budget(db, settings, user_id=None, *, feature: str = '逐字稿提取', api_path: str = 'transcript',
+                   target_id=None, target_label: str = ''):
     key = tikhub_budget_key(user_id)
     ledger = db.get(Record, key)
     used = ledger.payload.get('calls', 0) if ledger else 0
     if used >= int(settings.get('daily_budget') or 100):
         raise HTTPException(429, '当前账号今日采集调用预算已耗尽，可手工补充对标逐字稿')
+    events = append_tikhub_event(
+        ledger.payload if ledger else None,
+        user_id=user_id,
+        feature=feature,
+        api_path=api_path,
+        target_id=target_id,
+        target_label=target_label,
+        delta=1,
+    )
     if ledger:
-        ledger.payload = {'calls': used + 1, **({'user_id': user_id} if user_id else {})}
+        ledger.payload = {'calls': used + 1, **({'user_id': user_id} if user_id else {}), 'events': events}
+        ledger.updated_at = now()
     else:
         db.add(Record(id=key, kind='integration_budget', owner_id=user_id,
-                      payload={'calls': 1, **({'user_id': user_id} if user_id else {})}))
+                      payload={'calls': 1, **({'user_id': user_id} if user_id else {}), 'events': events}))
 
 
 def require_material(db, user, key, *, write=False):
@@ -672,10 +683,18 @@ def authorized_material(db, user_id, material_id, key):
 
 
 def prepare_transcript(db, row):
-    authorized_material(db, row.owner_id, row.payload['material_id'], row.id)
+    _, material, identity = authorized_material(db, row.owner_id, row.payload['material_id'], row.id)
     whisper = local_whisper()
     collection, settings = checked_settings(db, whisper)
-    reserve_budget(db, collection, row.owner_id)
+    retries = int(row.payload.get('retries') or 0)
+    feature = f'逐字稿自动重试（第 {retries} 次）' if retries > 0 else '逐字稿提取'
+    reserve_budget(
+        db, collection, row.owner_id,
+        feature=feature,
+        api_path=identity.path,
+        target_id=material.id,
+        target_label=(material.payload.get('title') or '视频素材')[:60],
+    )
     token = uuid4().hex
     row.payload = {**row.payload, 'status': 'running', 'stage': '读取视频来源',
                    'progress': 5, 'token': token, 'lease_until': time.time() + TRANSCRIPT_LEASE_SECONDS,

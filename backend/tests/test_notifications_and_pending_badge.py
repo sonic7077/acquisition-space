@@ -342,3 +342,88 @@ def test_cleanup_obsolete_local_tts_files_and_default_system_voices(tmp_path, mo
     assert minimax_tts.default_system_voice('male')
     assert minimax_tts.default_system_voice('female')
     assert minimax_tts.default_system_voice('male') != minimax_tts.default_system_voice('female')
+
+
+def test_collection_usage_log_tracks_events_reconstructs_history_and_isolates_users(tmp_path):
+    from backend.app.db import business_today
+    from backend.app.integrations.common import tikhub_budget_key
+
+    app = create_app(tmp_path)
+    today = business_today()
+    with TestClient(app) as admin, TestClient(app) as leader_client:
+        _login(admin, 'admin', 'admin')
+        team = admin.post('/api/teams', json={'name': '配额排查组'}).json()
+        leader = admin.post('/api/users', json={
+            'username': 'quota_leader',
+            'name': '张伟',
+            'password': 'LeaderPassword123!',
+            'role': 'leader',
+            'team_id': team['id'],
+            'ip_ids': [],
+        }).json()
+        admin_me = admin.get('/api/auth/me').json()
+        _login(leader_client, 'quota_leader', 'LeaderPassword123!')
+
+        with app.state.Session() as db:
+            # Leader has a historical budget ledger (no events array yet) + completed transcript today
+            db.add(Record(
+                id=tikhub_budget_key(leader['id'], today),
+                kind='integration_budget',
+                owner_id=leader['id'],
+                payload={'calls': 3, 'user_id': leader['id']},
+            ))
+            db.add(Record(
+                id='mat-hist-1',
+                kind='materials',
+                owner_id=leader['id'],
+                payload={'title': '商业保险获客实战', 'platform': '抖音'},
+            ))
+            db.add(Record(
+                id='tr-hist-1',
+                kind='material_transcript',
+                owner_id=leader['id'],
+                payload={'material_id': 'mat-hist-1', 'status': 'completed', 'progress': 100, 'stage': '逐字稿已保存'},
+            ))
+            db.add(Record(
+                id='aud-hist-1',
+                kind='audit',
+                owner_id=leader['id'],
+                payload={'actor': '张伟', 'action': '提取素材逐字稿', 'object_id': 'mat-hist-1'},
+            ))
+            # Admin has recorded explicit event today
+            db.add(Record(
+                id=tikhub_budget_key(admin_me['id'], today),
+                kind='integration_budget',
+                owner_id=admin_me['id'],
+                payload={
+                    'calls': 1,
+                    'user_id': admin_me['id'],
+                    'events': [{
+                        'at': now(),
+                        'user_id': admin_me['id'],
+                        'feature': '关键词搜索采集',
+                        'api_path': '/api/v1/douyin/search',
+                        'target_id': 'run-admin-1',
+                        'target_label': '养老规划',
+                        'delta': 1,
+                    }],
+                },
+            ))
+            db.commit()
+
+        # Leader only sees own calls (reconstructed transcript item), never admin's
+        leader_log = leader_client.get(f'/api/collection/usage-log?date={today}').json()
+        assert leader_log['scope'] == 'self'
+        assert len(leader_log['summary']) == 1
+        assert leader_log['summary'][0]['user_name'] == '张伟'
+        assert leader_log['summary'][0]['calls'] == 3
+        assert any('商业保险获客实战' in i['target_label'] for i in leader_log['items'])
+        assert not any('养老规划' in i['target_label'] for i in leader_log['items'])
+
+        # Admin sees BOTH leader and admin
+        admin_log = admin.get(f'/api/collection/usage-log?date={today}').json()
+        assert admin_log['scope'] == 'all'
+        names = {s['user_name'] for s in admin_log['summary']}
+        assert {'张伟', '管理员'} <= names
+        assert any('商业保险获客实战' in i['target_label'] for i in admin_log['items'])
+        assert any('养老规划' in i['target_label'] and i['source'] == 'recorded' for i in admin_log['items'])

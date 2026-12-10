@@ -7,7 +7,10 @@ from ..discovery import snapshot_patch, number
 from ..demand_analysis import labels, analyze_comment
 from ..db import Record, User, as_record, business_today, live_record, now
 from ..security import can_record
-from .common import config, client, claim, update, finish, queue, authorized, lease, IntegrationError, tikhub_budget_key
+from .common import (
+    config, client, claim, update, finish, queue, authorized, lease,
+    IntegrationError, tikhub_budget_key, classify_tikhub_path, append_tikhub_event,
+)
 from . import tikhub, platforms
 from .transcript import enqueue_transcript
 
@@ -83,10 +86,24 @@ class Collector:
             used = ledger.payload.get('calls', 0) if ledger else 0
             if used >= budget:
                 raise IntegrationError('当前账号今日采集调用预算已耗尽；已取得的数据保留')
+            feature = classify_tikhub_path(path)
+            opts = job.payload.get('options') or {}
+            target_label = opts.get('keywords') or opts.get('material_id') or ''
+            events = append_tikhub_event(
+                ledger.payload if ledger else None,
+                user_id=owner_id,
+                feature=feature,
+                api_path=path,
+                target_id=job.id,
+                target_label=target_label,
+                delta=1,
+            )
             if ledger:
-                ledger.payload = {'calls': used + 1, 'user_id': owner_id}
+                ledger.payload = {'calls': used + 1, 'user_id': owner_id, 'events': events}
+                ledger.updated_at = now()
             else:
-                db.add(Record(id=key, kind='integration_budget', owner_id=owner_id, payload={'calls': 1, 'user_id': owner_id}))
+                db.add(Record(id=key, kind='integration_budget', owner_id=owner_id,
+                              payload={'calls': 1, 'user_id': owner_id, 'events': events}))
             job.payload = {**job.payload, 'calls': job.payload.get('calls', 0) + 1, 'lease_until': lease()}
             db.commit()
         mocked = getattr(self.app.state, 'integration_transport', None) is not None
@@ -104,7 +121,17 @@ class Collector:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             ledger = db.get(Record, key)
             if ledger and ledger.payload.get('calls', 0) > 0:
-                ledger.payload = {**ledger.payload, 'calls': ledger.payload['calls'] - 1}
+                refund_events = append_tikhub_event(
+                    ledger.payload,
+                    user_id=owner_id,
+                    feature=f'{feature}（上游400未扣费退回）',
+                    api_path=path,
+                    target_id=job.id,
+                    target_label=target_label,
+                    delta=-1,
+                )
+                ledger.payload = {**ledger.payload, 'calls': ledger.payload['calls'] - 1, 'events': refund_events}
+                ledger.updated_at = now()
             db.commit()
         raise IntegrationError('TikHub 返回 HTTP 400（上游平台接口临时异常，本次未扣费，已自动重试 3 次仍失败，请稍后手动重试或反馈 TikHub 支持）')
 

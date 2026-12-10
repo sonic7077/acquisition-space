@@ -143,6 +143,32 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
   const [budgetPulse, setBudgetPulse] = useState(0);
   const [budgetError, setBudgetError] = useState(false);
   const [syncingFeishu, setSyncingFeishu] = useState(false);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const [usageDate, setUsageDate] = useState('');
+  const [usageLoading, setUsageLoading] = useState(false);
+  const [usageError, setUsageError] = useState('');
+  const [usageData, setUsageData] = useState<Row | null>(null);
+  async function loadUsageLog(targetDate?: string) {
+    setUsageLoading(true);
+    setUsageError('');
+    try {
+      const d = targetDate || usageDate || service.budget_date || '';
+      const qs = d ? `?date=${encodeURIComponent(d)}` : '';
+      const res = await api<Row>('/collection/usage-log' + qs, { cache: 'no-store' });
+      setUsageData(res);
+      if (res.date) setUsageDate(res.date);
+    } catch (err) {
+      setUsageError(err instanceof Error ? err.message : '读取调用明细失败');
+    } finally {
+      setUsageLoading(false);
+    }
+  }
+  function openUsageLog(defaultDate?: string) {
+    const nextDate = defaultDate || service.budget_date || '';
+    setUsageDate(nextDate);
+    setUsageOpen(true);
+    void loadUsageLog(nextDate);
+  }
   const feishuReady = service.feishu_ready ?? Boolean(service.feishu_enabled);
   const version = c.version + pulse;
   const { rows: materials, loading: materialsLoading, error: materialsError, reload: reloadMaterials } = useRowsState('/records/materials', version);
@@ -253,7 +279,7 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
         </div>
         <div className="topic-help" aria-live="polite">
           {service.today_calls != null
-            ? <><strong>采集服务今日已用 {count(service.today_calls)} / {count(service.daily_budget)} 次</strong> {service.budget_date && <span className="muted">{service.budget_date}（北京时间）</span>} <span className="muted">· 当前账号独立配额，各用户互不占用</span></>
+            ? <><strong>采集服务今日已用 {count(service.today_calls)} / {count(service.daily_budget)} 次</strong> {service.budget_date && <span className="muted">{service.budget_date}（北京时间）</span>} <span className="muted">· 当前账号独立配额，各用户互不占用</span> <button type="button" className="text-button" onClick={() => openUsageLog(service.budget_date)}>查看调用明细</button></>
             : <span className="muted">{budgetError ? '调用统计暂时无法读取。' : '正在读取采集调用统计…'}</span>}
           {budgetError && service.today_calls != null && <p className="error-text">调用统计暂时无法刷新，显示上次结果。</p>}
         </div>
@@ -370,6 +396,38 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
     </Card>
     <Notice>评论自动按平台ID去重进入客户线索，标为研究评论；意向需人工核实。作品描述不等于语音逐字稿。飞书仅在管理员配置启用后同步。</Notice>
     {writing&&<MaterialWriterDialog c={c} material={writing} preferredWriter={c.preferredWriter} onClose={()=>{setWriting(null);setPulse(value=>value+1)}}/>}
+    {usageOpen&&<Modal title={isAdmin ? "采集服务调用明细（全员）" : "采集服务调用明细（当前账号）"} onClose={()=>setUsageOpen(false)}>
+      <div className="button-row" style={{marginBottom: 12, justifyContent: 'space-between', flexWrap: 'wrap'}}>
+        <label style={{display: 'flex', alignItems: 'center', gap: 8, fontSize: 13}}>
+          <span>统计日期（北京时间）：</span>
+          <input type="date" value={usageDate} onChange={e => { setUsageDate(e.target.value); void loadUsageLog(e.target.value); }} />
+        </label>
+        <button type="button" onClick={() => void loadUsageLog(usageDate)} disabled={usageLoading}><RefreshCw size={14}/>刷新明细</button>
+      </div>
+      <Notice>关键词搜索、评论/博主采集，以及视频逐字稿提取（含点击「调用写手」触发提取、后台队列自动重试）调用上游平台均计入所属账号当日配额。</Notice>
+      {usageError && <p className="error-text" role="alert">{usageError}</p>}
+      {usageLoading && !usageData ? <CartoonLoading compact text="正在查询调用明细，请稍等…" /> : usageData ? <>
+        {usageData.summary?.length ? <div className="table-scroll" style={{marginTop: 12, marginBottom: 12}}><table>
+          <thead><tr><th>调用用户</th><th>当日已用</th><th>首次调用时间</th><th>最近调用时间</th></tr></thead>
+          <tbody>{usageData.summary.map((s: Row, idx: number) => <tr key={s.user_id || idx}>
+            <td><strong>{s.user_name}</strong>{s.role && s.role !== 'system' && <small> · {s.role === 'admin' ? '管理员' : s.role === 'leader' ? '团队长' : '成员'}</small>}</td>
+            <td><strong>{count(s.calls)}</strong> / {count(s.daily_budget)} 次</td>
+            <td>{s.first_call_at ? fmt(s.first_call_at) : '—'}</td>
+            <td>{s.last_call_at ? fmt(s.last_call_at) : '—'}</td>
+          </tr>)}</tbody>
+        </table></div> : <Empty title="该日期暂无调用记录" body="切换上方日期可查看历史调用明细。"/>}
+        {usageData.items?.length > 0 && <div className="table-scroll"><table>
+          <thead><tr><th>时间</th><th>调用人</th><th>接口 / 功能</th><th>关联素材 / 关键词</th><th>次数 / 状态</th></tr></thead>
+          <tbody>{usageData.items.map((it: Row, idx: number) => <tr key={`${it.at}-${it.target_id}-${idx}`}>
+            <td>{it.at ? fmt(it.at) : '—'}</td>
+            <td>{it.user_name}</td>
+            <td><strong>{it.feature}</strong>{it.api_path && <small>{it.api_path}</small>}</td>
+            <td>{it.target_label || '—'}</td>
+            <td><strong>{it.calls > 0 ? `+${it.calls}` : it.calls} 次</strong><small>{it.status}{it.source === 'reconstructed' ? ' · 历史回溯' : ''}</small></td>
+          </tr>)}</tbody>
+        </table></div>}
+      </> : null}
+    </Modal>}
     {modal&&<Modal title="新增素材" onClose={()=>setModal(false)}><form onSubmit={e=>{e.preventDefault();const data=Object.fromEntries(new FormData(e.currentTarget));c.run(async()=>{await post('/records/materials',data);setModal(false)},'素材已保存')}}><Field label="标题"><input name="title" required/></Field><Field label="正文 / 原话"><textarea name="body" rows={5}/></Field><Field label="作者"><input name="author"/></Field><Field label="来源平台"><select name="platform"><option>抖音</option><option>小红书</option><option>视频号</option><option>其他</option></select></Field><Field label="来源链接"><input name="source"/></Field><div className="modal-actions"><button className="primary">保存素材</button></div></form></Modal>}
   </>;
 }
