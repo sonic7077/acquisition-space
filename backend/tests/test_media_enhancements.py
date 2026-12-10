@@ -409,3 +409,80 @@ def test_headless_server_pyav_and_builtin_framevideo_for_non_admin(tmp_path, mon
     chanjing_transition.compose(tr_dir, 0.4, '#151e2a')
     assert (tr_dir / 'video.mp4').stat().st_size > 10000
 
+
+def test_manual_upload_ai_cover_generate_preview_and_selective_attach(tmp_path):
+    app = create_app(data_dir=tmp_path)
+    app.state.ai_cover_sync = True
+
+    def mock_img(request):
+        body = json.loads(request.content)
+        w, h = map(int, body['size'].split('x'))
+        raw = BytesIO()
+        Image.new('RGB', (w, h), '#1e3a8a').save(raw, format='PNG')
+        return httpx.Response(200, json={'data': [{'b64_json': base64.b64encode(raw.getvalue()).decode()}]})
+
+    app.state.ai_cover_transport = httpx.MockTransport(mock_img)
+
+    with TestClient(app) as admin, TestClient(app) as leader:
+        _login(admin, 'admin', 'admin')
+        team = admin.post('/api/teams', json={'name': '封面组'}).json()
+        ip = admin.post('/api/ips', json={'name': '封面IP', 'team_id': team['id']}).json()
+        admin.post('/api/users', json={
+            'username': 'cover_leader', 'password': 'Password123!',
+            'name': '张伟封面', 'role': 'leader', 'team_id': team['id'], 'ip_ids': [ip['id']],
+        })
+        assert admin.put('/api/settings', json={
+            'image_generation': {
+                'enabled': True, 'base_url': 'https://images.example/v1',
+                'model': 'gpt-image-1', 'api_key': 'sk-cover-key',
+            },
+        }).status_code == 200
+
+        _login(leader, 'cover_leader', 'Password123!')
+        draft = leader.post('/api/drafts', json={
+            'ip_id': ip['id'], 'skill': 'original-video-writer',
+            'title': '视频没人咨询，缺的是理由',
+            'body': '不少做保险的朋友发了几十条视频没人咨询，真正缺的是让客户找你的理由。',
+        }).json()
+        leader.post(f"/api/drafts/{draft['id']}/approve", json={'version': draft['version']})
+
+        # 1. Generate both 3:4 & 4:3 previews with custom title
+        gen = leader.post(f"/api/assets/ai-covers/{draft['id']}/generate", json={
+            'version': draft['version'],
+            'ratios': ['portrait', 'landscape'],
+            'cover_title': '为什么发视频没人咨询',
+        })
+        assert gen.status_code == 202, gen.text
+        job = gen.json()['job']
+        assert job['status'] == 'ready'
+        assert job['progress'] == 100
+        assert len(job['previews']) == 2
+        assert [p['dimensions'] for p in job['previews']] == [[900, 1200], [1200, 900]]
+
+        # 2. Preview images are accessible & exact dimensions
+        p_resp = leader.get(job['previews'][0]['preview_url'])
+        assert p_resp.status_code == 200
+        with Image.open(BytesIO(p_resp.content)) as im:
+            assert im.size == (900, 1200)
+        l_resp = leader.get(job['previews'][1]['preview_url'])
+        assert l_resp.status_code == 200
+        with Image.open(BytesIO(l_resp.content)) as im:
+            assert im.size == (1200, 900)
+
+        # 3. User selectively attaches only landscape as cover2
+        att1 = leader.post(f"/api/assets/ai-covers/{job['id']}/attach", json={
+            'ratios': ['landscape'], 'target_role': 'cover2',
+        })
+        assert att1.status_code == 200, att1.text
+        assert len(att1.json()['assets']) == 1
+        assert att1.json()['assets'][0]['type'] == 'cover2'
+        assert att1.json()['assets'][0]['ratio'] == '4:3'
+
+        # 4. User attaches both as cover + cover2
+        att2 = leader.post(f"/api/assets/ai-covers/{job['id']}/attach", json={
+            'ratios': ['portrait', 'landscape'], 'target_role': 'auto',
+        })
+        assert att2.status_code == 200, att2.text
+        assert [(a['type'], a['ratio']) for a in att2.json()['assets']] == [('cover', '3:4'), ('cover2', '4:3')]
+
+

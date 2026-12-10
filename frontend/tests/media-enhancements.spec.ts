@@ -69,6 +69,20 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
             read_only: false,
             media_status: null,
           },
+          {
+            id: "child-video-1",
+            title: "保险视频没人咨询？缺的是理由",
+            body: "不少做保险的朋友发了几十条视频没人咨询，真正缺的是理由。",
+            skill: "original-video-writer",
+            version: 1,
+            approved_version: 1,
+            parent_draft_id: "parent-1",
+            parent_version: 1,
+            publish_derivative: true,
+            status: "approved",
+            read_only: false,
+            media_status: null,
+          },
         ],
       },
     ],
@@ -102,6 +116,34 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
   await page.route("**/api/assets/web-images/child-tietu-1/attach", async (route) => {
     attachedPayload = route.request().postDataJSON();
     await route.fulfill({ json: { assets: [{ id: "att-1", filename: "保险顾问.jpg" }] } });
+  });
+  await page.route("**/api/assets/ai-covers/child-video-1/status*", (route) => route.fulfill({ json: { job: null } }));
+  await page.route("**/api/assets/ai-covers/child-video-1/generate", (route) => route.fulfill({
+    status: 202,
+    json: {
+      job: {
+        id: "aicover-1",
+        status: "ready",
+        progress: 100,
+        stage: "已生成 2 张封面，请勾选需要关联的封面",
+        ratios: ["portrait", "landscape"],
+        previews: [
+          { ratio: "portrait", ratio_text: "3:4", label: "3:4 竖版封面", dimensions: [900, 1200], preview_url: "data:image/gif;base64,R0lGODlhAQABAAAAACw=" },
+          { ratio: "landscape", ratio_text: "4:3", label: "4:3 横版封面", dimensions: [1200, 900], preview_url: "data:image/gif;base64,R0lGODlhAQABAAAAACw=" },
+        ],
+        attached_ratios: [],
+      },
+    },
+  }));
+  let coverAttachPayload: any = null;
+  await page.route("**/api/assets/ai-covers/aicover-1/attach", async (route) => {
+    coverAttachPayload = route.request().postDataJSON();
+    await route.fulfill({
+      json: {
+        assets: [{ id: "cov-1", type: "cover2", ratio: "4:3", filename: "AI封面-4x3.png" }],
+        job: { id: "aicover-1", status: "attached", progress: 100, previews: [{ ratio: "landscape", ratio_text: "4:3", label: "4:3 横版封面", dimensions: [1200, 900], preview_url: "data:image/gif;base64,R0lGODlhAQABAAAAACw=" }], attached_ratios: ["landscape"] },
+      },
+    });
   });
 
   await page.goto("/#assets");
@@ -143,4 +185,33 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
   await drawer.getByRole("button", { name: /保险顾问与家庭沟通场景/ }).click();
   await drawer.getByRole("button", { name: /关联所选配图（1）/ }).click();
   await expect.poll(() => attachedPayload?.items?.[0]?.image_url).toBe("https://cdn.example.org/p1.jpg");
+  await drawer.getByRole("button", { name: "关闭" }).click();
+
+  // 5. Short-video manual upload rearranged buttons + selectable AI cover generation
+  const videoRow = page.getByRole("row", { name: /保险视频没人咨询/ });
+  await videoRow.getByRole("button", { name: "选择上传" }).click();
+  await expect(drawer.locator(".local-upload-actions")).toBeVisible();
+  const btnVideo = drawer.getByRole("button", { name: "选择本机视频" });
+  const btnCover = drawer.getByRole("button", { name: "选择本机封面" });
+  const btnCover2 = drawer.getByRole("button", { name: "选择本机第二封面" });
+  const btnImgs = drawer.getByRole("button", { name: "选择本机图文/长图（最多35张）" });
+  const [bVideo, bCover, bCover2, bImgs] = await Promise.all([
+    btnVideo.boundingBox(), btnCover.boundingBox(), btnCover2.boundingBox(), btnImgs.boundingBox(),
+  ]);
+  expect(bVideo && bCover && bCover2 && bImgs).toBeTruthy();
+  // Row 1: full-width video; Row 2: equal 2-col cover & cover2 on same row; Row 3: full-width images
+  expect(Math.abs(bCover!.y - bCover2!.y)).toBeLessThan(2);
+  expect(Math.abs(bCover!.width - bCover2!.width)).toBeLessThan(4);
+  expect(bVideo!.width).toBeGreaterThan(bCover!.width * 1.8);
+  expect(bImgs!.width).toBeGreaterThan(bCover!.width * 1.8);
+
+  const aiCoverBox = drawer.getByLabel("根据文案生成封面");
+  await expect(aiCoverBox).toBeVisible();
+  await aiCoverBox.getByRole("button", { name: "根据文案生成封面" }).click();
+  await expect(aiCoverBox).toContainText("已生成以下备选封面");
+  // Uncheck 3:4 portrait so only 4:3 landscape is selected, pick cover2 role, and attach
+  await aiCoverBox.locator("label.ai-cover-pick").filter({ hasText: "3:4 竖版封面" }).locator("input").uncheck();
+  await aiCoverBox.getByLabel("关联槽位").selectOption("cover2");
+  await aiCoverBox.getByRole("button", { name: /关联所选封面（1）/ }).click();
+  await expect.poll(() => coverAttachPayload).toEqual({ ratios: ["landscape"], target_role: "cover2" });
 });

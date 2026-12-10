@@ -20,6 +20,7 @@ import PendingContentDialog from "./PendingContentDialog";
 import PixelMediaPanel from "./PixelMediaPanel";
 import WechatImagePanel from "./WechatImagePanel";
 import WebImageMatchPanel from "./WebImageMatchPanel";
+import AiCoverPanel from "./AiCoverPanel";
 import { formatName, publishDraftLabel } from "./publishDraftLabel";
 
 const approvalTime = new Intl.DateTimeFormat("zh-CN", {
@@ -518,9 +519,9 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                   <p className="muted" style={{ marginBottom: 8, fontSize: 13 }}>
                     视频与图文直接保留在本机硬盘，仅向服务端登记绝对路径，发布时由本机发布端零拷贝直读。
                   </p>
-                  <div className="button-row" style={{ flexWrap: "wrap" }}>
+                  <div className={`local-upload-actions${isImageOnlyDerivative ? " is-single" : ""}`}>
                     {!isImageOnlyDerivative && (
-                      <button type="button" className="primary" disabled={busy} onClick={() => pickLocalFiles("video", false)}>
+                      <button type="button" className="primary local-upload-full" disabled={busy} onClick={() => pickLocalFiles("video", false)}>
                         <FolderOpen size={14} />
                         选择本机视频
                       </button>
@@ -535,12 +536,20 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                         </button>
                       </>
                     )}
-                    <button type="button" className={isImageOnlyDerivative ? "primary" : ""} disabled={busy} onClick={() => pickLocalFiles("image", true)}>
+                    <button type="button" className={`${isImageOnlyDerivative ? "primary " : ""}local-upload-full`} disabled={busy} onClick={() => pickLocalFiles("image", true)}>
                       <FolderOpen size={14} />
                       选择本机图文/长图（最多35张）
                     </button>
                   </div>
                 </div>
+              )}
+              {!isWechatDerivative && !isImageOnlyDerivative && (
+                <AiCoverPanel
+                  key={`aicover-${selectedDraft.id}:${selectedDraft.version}`}
+                  draft={selectedDraft}
+                  run={c.run}
+                  onAttached={() => { void c.run(async () => {}); }}
+                />
               )}
 
               <button className="dropzone" type="button" disabled={busy} onClick={() => input.current?.click()}>
@@ -558,7 +567,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                 onChange={(e) => upload(e.target.files)}
               />
               {!isWechatDerivative && !isImageOnlyDerivative && (
-                <div className="button-row" style={{ flexWrap: "wrap" }}>
+                <div className="secondary-upload-links">
                   <button type="button" className="text-button" disabled={busy} onClick={() => cover2Input.current?.click()}>
                     上传第二封面至服务端（cover2）
                   </button>
@@ -679,7 +688,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       </td>
                       <td>
                         {assetTypeLabel(a)}
-                        {["ai_generated", "wechat_ai"].includes(a.source_type) && <small style={{ display: "block" }}>AI生成{a.ratio ? ` · ${a.ratio}` : ""}</small>}
+                        {["ai_generated", "wechat_ai", "cover_ai"].includes(a.source_type) && <small style={{ display: "block" }}>AI生成{a.ratio ? ` · ${a.ratio}` : ""}</small>}
                         {a.source_type === "web_search" && <small style={{ display: "block" }}>联网配图</small>}
                       </td>
                       <td>

@@ -19,6 +19,11 @@ from .security import can_record, require_record
 
 LOG = logging.getLogger(__name__)
 WECHAT_JOB_KIND = 'wechat_image_jobs'
+COVER_JOB_KIND = 'ai_cover_jobs'
+COVER_META = {
+    'portrait': {'ratio': '3:4', 'dimensions': [900, 1200], 'label': '3:4 竖版封面'},
+    'landscape': {'ratio': '4:3', 'dimensions': [1200, 900], 'label': '4:3 横版封面'},
+}
 
 
 class WechatGenerateInput(BaseModel):
@@ -26,6 +31,17 @@ class WechatGenerateInput(BaseModel):
     include_cover: bool = True
     body_count: int = Field(default=2, ge=0, le=3)
     body_ratio: Literal['16:9', '4:3', '1:1'] = '16:9'
+
+
+class AiCoverGenerateInput(BaseModel):
+    version: int = Field(ge=1)
+    ratios: list[Literal['portrait', 'landscape']] = Field(default=['portrait', 'landscape'], min_length=1, max_length=2)
+    cover_title: str = Field(default='', max_length=120)
+
+
+class AiCoverAttachInput(BaseModel):
+    ratios: list[Literal['portrait', 'landscape']] = Field(min_length=1, max_length=2)
+    target_role: Literal['auto', 'cover', 'cover2'] = 'auto'
 
 
 class WebMatchInput(BaseModel):
@@ -71,6 +87,107 @@ def _require_draft(db, user, draft_id: str, *, write: bool = False, version: int
     if version is not None and row.payload.get('version') != version:
         raise HTTPException(409, '稿件版本已更新，请刷新后重试')
     return row
+
+
+def _latest_cover_job(db, draft_id: str, version: int):
+    return db.scalar(
+        select(Record).where(
+            Record.kind == COVER_JOB_KIND,
+            Record.payload['draft_id'].as_string() == draft_id,
+            Record.payload['version'].as_integer() == version,
+        ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1)
+    )
+
+
+def _cover_job_view(row: Record | None) -> dict | None:
+    if not row:
+        return None
+    p = row.payload or {}
+    return {
+        'id': row.id,
+        'draft_id': p.get('draft_id'),
+        'version': p.get('version'),
+        'status': p.get('status'),
+        'progress': int(p.get('progress') or 0),
+        'stage': p.get('stage') or '',
+        'error': p.get('error'),
+        'ratios': p.get('ratios') or [],
+        'cover_title': p.get('cover_title') or '',
+        'previews': p.get('previews') or [],
+        'attached_ratios': p.get('attached_ratios') or [],
+        'updated_at': row.updated_at,
+    }
+
+
+def _run_cover_job(app, job_id: str, cfg: dict, title: str, body: str, ratios: list[str], actor_name: str):
+    work: Path = app.state.data_dir / 'ai-covers' / job_id
+    work.mkdir(parents=True, exist_ok=True)
+
+    def set_progress(percent: int, stage: str):
+        with app.state.Session() as db:
+            row = db.get(Record, job_id)
+            if row and row.payload.get('status') in ('queued', 'running'):
+                row.payload = {**row.payload, 'status': 'running', 'progress': percent, 'stage': stage}
+                row.updated_at = now()
+                db.commit()
+
+    try:
+        set_progress(12, '正在整理文案核心卖点与封面提示词')
+        transport = getattr(app.state, 'ai_cover_transport', None)
+        previews: list[dict] = []
+        total = max(1, len(ratios))
+        for idx, ratio in enumerate(ratios):
+            meta = COVER_META[ratio]
+            pct_start = 18 + idx * (74 // total)
+            set_progress(pct_start, f'正在生成 {meta["label"]}（{idx + 1}/{total}）')
+            video_covers.generate(
+                work, cfg, app.state.secrets, title, body, [ratio], transport=transport,
+            )
+            previews.append({
+                'ratio': ratio,
+                'ratio_text': meta['ratio'],
+                'label': meta['label'],
+                'dimensions': meta['dimensions'],
+                'preview_url': f'/api/assets/ai-covers/{job_id}/preview/{ratio}',
+            })
+            pct_done = 18 + (idx + 1) * (74 // total)
+            set_progress(min(94, pct_done), f'已完成 {meta["label"]}（{idx + 1}/{total}）')
+
+        with app.state.Session() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            job = db.get(Record, job_id)
+            if not job:
+                return
+            job.payload = {
+                **job.payload,
+                'status': 'ready',
+                'progress': 100,
+                'stage': f'已生成 {len(previews)} 张封面，请勾选需要关联的封面',
+                'previews': previews,
+                'error': None,
+            }
+            job.updated_at = now()
+            db.add(Record(
+                kind='audit',
+                owner_id=job.payload.get('requested_by'),
+                payload={'actor': actor_name, 'action': '按文案生成备选封面', 'object_id': job.payload.get('draft_id')},
+            ))
+            db.commit()
+    except IntegrationError as exc:
+        with app.state.Session() as db:
+            job = db.get(Record, job_id)
+            if job:
+                job.payload = {**job.payload, 'status': 'failed', 'stage': '生成失败', 'error': str(exc)}
+                job.updated_at = now()
+                db.commit()
+    except Exception as exc:
+        LOG.warning('AI cover job %s failed (%s)', job_id, type(exc).__name__)
+        with app.state.Session() as db:
+            job = db.get(Record, job_id)
+            if job:
+                job.payload = {**job.payload, 'status': 'failed', 'stage': '生成失败', 'error': '封面生成中断，请稍后重试'}
+                job.updated_at = now()
+                db.commit()
 
 
 def _latest_wechat_job(db, draft_id: str, version: int):
@@ -322,6 +439,147 @@ def register(app, get_db, current, audit):
             daemon=True,
         ).start()
         return {'job': _job_view(job)}
+
+    @app.get('/api/assets/ai-covers/{draft_id}/status')
+    def ai_cover_status(draft_id: str, version: int, user=Depends(current), db=Depends(get_db)):
+        _require_draft(db, user, draft_id, version=version)
+        job = _latest_cover_job(db, draft_id, version)
+        return {'job': _cover_job_view(job)}
+
+    @app.post('/api/assets/ai-covers/{draft_id}/generate', status_code=202)
+    def generate_ai_covers(draft_id: str, data: AiCoverGenerateInput, user=Depends(current), db=Depends(get_db)):
+        draft = _require_draft(db, user, draft_id, write=True, version=data.version)
+        ratios = [r for r in ('portrait', 'landscape') if r in data.ratios]
+        if not ratios:
+            raise HTTPException(422, '请至少选择一种封面比例')
+        cfg = _image_cfg(db)
+        if not _image_gen_ready(cfg):
+            raise HTTPException(409, '请管理员先在「系统设置 → 封面生图」启用并配置生图服务')
+        existing = _latest_cover_job(db, draft_id, data.version)
+        if existing and existing.payload.get('status') in ('queued', 'running'):
+            return {'job': _cover_job_view(existing)}
+        cover_title = data.cover_title.strip() or str(draft.payload.get('cover') or draft.payload.get('title') or '精彩内容')
+        body = str(draft.payload.get('body') or '')
+        if not body.strip():
+            raise HTTPException(422, '当前稿件正文为空，无法根据文案生成封面')
+        job_id = uid()
+        job = Record(
+            id=job_id,
+            kind=COVER_JOB_KIND,
+            ip_id=draft.ip_id,
+            owner_id=draft.owner_id,
+            payload={
+                'draft_id': draft_id,
+                'version': data.version,
+                'requested_by': user.id,
+                'status': 'queued',
+                'progress': 5,
+                'stage': '已提交封面生成任务，准备开始生成',
+                'ratios': ratios,
+                'cover_title': cover_title,
+                'previews': [],
+                'attached_ratios': [],
+                'error': None,
+            },
+        )
+        db.add(job)
+        db.commit()
+        actor_name = user.name or user.username
+        if getattr(app.state, 'ai_cover_sync', False):
+            _run_cover_job(app, job_id, dict(cfg), cover_title, body, ratios, actor_name)
+            with app.state.Session() as fresh:
+                return {'job': _cover_job_view(fresh.get(Record, job_id))}
+        threading.Thread(
+            target=_run_cover_job,
+            args=(app, job_id, dict(cfg), cover_title, body, ratios, actor_name),
+            name=f'ai-cover-{job_id[:8]}',
+            daemon=True,
+        ).start()
+        return {'job': _cover_job_view(job)}
+
+    @app.get('/api/assets/ai-covers/{job_id}/preview/{ratio}')
+    def preview_ai_cover(job_id: str, ratio: Literal['portrait', 'landscape'], user=Depends(current), db=Depends(get_db)):
+        job = db.get(Record, job_id)
+        if not live_record(job, COVER_JOB_KIND):
+            raise HTTPException(404, '封面任务不存在')
+        _require_draft(db, user, job.payload['draft_id'])
+        path = app.state.data_dir / 'ai-covers' / job_id / f'cover-{ratio}.png'
+        if not path.is_file():
+            raise HTTPException(404, '封面预览文件不存在')
+        return FileResponse(path, media_type='image/png')
+
+    @app.post('/api/assets/ai-covers/{job_id}/attach')
+    def attach_ai_covers(job_id: str, data: AiCoverAttachInput, user=Depends(current), db=Depends(get_db)):
+        job = db.get(Record, job_id)
+        if not live_record(job, COVER_JOB_KIND):
+            raise HTTPException(404, '封面任务不存在')
+        p = job.payload or {}
+        if p.get('status') not in ('ready', 'attached'):
+            raise HTTPException(409, '请等待封面生成完成后再关联')
+        draft = _require_draft(db, user, p['draft_id'], write=True, version=p['version'])
+        chosen = [r for r in ('portrait', 'landscape') if r in data.ratios]
+        if not chosen:
+            raise HTTPException(422, '请至少勾选一张封面')
+        work = app.state.data_dir / 'ai-covers' / job_id
+        assets_dir = app.state.data_dir / 'assets'
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        written: list[Path] = []
+        created: list[dict] = []
+        try:
+            for idx, ratio in enumerate(chosen):
+                src = work / f'cover-{ratio}.png'
+                if not src.is_file():
+                    raise HTTPException(409, f'未找到已生成的 {COVER_META[ratio]["label"]}')
+                raw = src.read_bytes()
+                if len(chosen) == 1:
+                    asset_type = 'cover2' if data.target_role == 'cover2' else 'cover'
+                else:
+                    asset_type = 'cover' if idx == 0 else 'cover2'
+                meta = COVER_META[ratio]
+                filename = f'AI封面-{"3x4" if ratio == "portrait" else "4x3"}.png'
+                asset_id = uid()
+                target = assets_dir / asset_id
+                target.write_bytes(raw)
+                written.append(target)
+                payload = {
+                    'draft_id': draft.id,
+                    'draft_version': p['version'],
+                    'type': asset_type,
+                    'filename': filename,
+                    'mime': 'image/png',
+                    'bytes': len(raw),
+                    'hash': hashlib.sha256(raw).hexdigest(),
+                    'storage_mode': 'server_managed',
+                    'source_type': 'cover_ai',
+                    'ratio': meta['ratio'],
+                    'dimensions': meta['dimensions'],
+                    'label': meta['label'],
+                }
+                db.add(Record(
+                    id=asset_id,
+                    kind='assets',
+                    ip_id=draft.ip_id,
+                    owner_id=draft.owner_id,
+                    payload=payload,
+                ))
+                created.append({
+                    'id': asset_id,
+                    'type': asset_type,
+                    'ratio': meta['ratio'],
+                    'filename': filename,
+                    'dimensions': meta['dimensions'],
+                    'preview_url': f'/api/assets/{asset_id}/preview',
+                })
+            attached_ratios = list(dict.fromkeys([*(p.get('attached_ratios') or []), *chosen]))
+            job.payload = {**p, 'status': 'attached', 'attached_ratios': attached_ratios}
+            job.updated_at = now()
+            audit(db, user, f'按文案生成并关联 {len(created)} 张封面', draft.id)
+            db.commit()
+        except Exception:
+            for path in written:
+                path.unlink(missing_ok=True)
+            raise
+        return {'assets': created, 'job': _cover_job_view(job)}
 
     @app.get('/api/assets/web-images/{draft_id}/suggestions')
     def web_image_suggestions(draft_id: str, user=Depends(current), db=Depends(get_db)):
