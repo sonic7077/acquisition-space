@@ -254,6 +254,34 @@ def test_tietu_web_image_search_and_attach_with_derivative_progress(tmp_path):
         assert len(attached.json()['assets']) == 1
         assert attached.json()['assets'][0]['dimensions'] == [800, 600]
 
+        # Moments draft also supports web image match & attach and marks media_status complete
+        with app.state.Session() as db:
+            db.add(Record(
+                id='moments-child-1', kind='drafts', ip_id=ip['id'], owner_id=uid_admin,
+                payload={
+                    'title': '为什么客户愿意找你聊保险',
+                    'body': '今天和一对年轻夫妻聊完家庭保单整理，把保障顺序理顺后对方安心很多。',
+                    'skill': 'moments-writer', 'version': 1, 'approved_version': 1, 'status': 'approved',
+                    'parent_draft_id': parent['id'], 'parent_version': 1, 'publish_derivative': True,
+                },
+            ))
+            db.commit()
+        m_match = admin.post('/api/assets/web-images/moments-child-1/match', json={'auto': True})
+        assert m_match.status_code == 200 and m_match.json()['candidates']
+        m_attach = admin.post('/api/assets/web-images/moments-child-1/attach', json={
+            'version': 1,
+            'items': [{
+                'image_url': 'https://cdn.example.org/photo1.jpg',
+                'title': '朋友圈家庭沟通配图',
+                'source_name': '联网搜图',
+            }],
+        })
+        assert m_attach.status_code == 200, m_attach.text
+        pending_after = admin.get('/api/assets/pending-content').json()
+        p_after = next(p for p in pending_after if p['id'] == parent['id'])
+        m_row = next(c for c in p_after['children'] if c['id'] == 'moments-child-1')
+        assert m_row['media_status'] == 'complete'
+
         # SSRF protection rejects private IP
         bad = admin.post('/api/assets/web-images/tietu-child-1/attach', json={
             'version': 1,

@@ -199,7 +199,7 @@ def _run_primary_locked(app):
         error = '模型请求处理失败，请管理员检查模型配置和服务日志。未自动重试。'
 
     web_suggestions = None
-    if not error and ctx.get('skill') == 'tietu-writer' and isinstance(body, str) and body.strip():
+    if not error and ctx.get('skill') in ('tietu-writer', 'moments-writer') and isinstance(body, str) and body.strip():
         with Session() as db:
             j = db.get(Record, job_id)
             if j and j.payload.get('status') == 'running' and j.payload.get('lease_until') == lease_until:

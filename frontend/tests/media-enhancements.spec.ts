@@ -83,6 +83,20 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
             read_only: false,
             media_status: null,
           },
+          {
+            id: "child-moments-1",
+            title: "视频没人咨询，缺的是理由-朋友圈写手",
+            body: "今天和老客户复盘家庭保单，帮一家人理顺了保障顺序。",
+            skill: "moments-writer",
+            version: 1,
+            approved_version: 1,
+            parent_draft_id: "parent-1",
+            parent_version: 1,
+            publish_derivative: true,
+            status: "approved",
+            read_only: false,
+            media_status: null,
+          },
         ],
       },
     ],
@@ -117,6 +131,24 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
     attachedPayload = route.request().postDataJSON();
     await route.fulfill({ json: { assets: [{ id: "att-1", filename: "保险顾问.jpg" }] } });
   });
+  let momentsAttachPayload: any = null;
+  await page.route("**/api/assets/web-images/child-moments-1/suggestions", (route) => route.fulfill({
+    json: { queries: [{ section: "首图", query: "家庭保障 温暖" }], candidates: [] },
+  }));
+  await page.route("**/api/assets/web-images/child-moments-1/match", (route) => route.fulfill({
+    json: {
+      queries: [{ section: "首图", query: "家庭保障 温暖" }],
+      candidates: [{
+        id: "mom-1", title: "朋友圈家庭保单沟通场景", section: "首图",
+        image_url: "https://cdn.example.org/m1.jpg", preview_url: "data:image/gif;base64,R0lGODlhAQABAAAAACw=",
+        source_name: "联网搜图", width: 1080, height: 720,
+      }],
+    },
+  }));
+  await page.route("**/api/assets/web-images/child-moments-1/attach", async (route) => {
+    momentsAttachPayload = route.request().postDataJSON();
+    await route.fulfill({ json: { assets: [{ id: "m-att-1", filename: "朋友圈配图.jpg" }] } });
+  });
   await page.route("**/api/assets/ai-covers/child-video-1/status*", (route) => route.fulfill({ json: { job: null } }));
   await page.route("**/api/assets/ai-covers/child-video-1/generate", (route) => route.fulfill({
     status: 202,
@@ -150,7 +182,7 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
 
   // 1. Expand parent and check derivative generation progress bar & percentage
   await page.getByRole("button", { name: /展开视频没人咨询/ }).click();
-  const jobRow = page.getByRole("row", { name: /朋友圈写手/ });
+  const jobRow = page.getByRole("row", { name: /朋友圈写手/ }).filter({ has: page.getByRole("progressbar") });
   await expect(jobRow.getByRole("progressbar")).toBeVisible();
   await expect(jobRow).toContainText(/\d+%/);
   await expect(jobRow).toContainText("正在组织上下文并调用模型");
@@ -214,4 +246,15 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
   await aiCoverBox.getByLabel("关联槽位").selectOption("cover2");
   await aiCoverBox.getByRole("button", { name: /关联所选封面（1）/ }).click();
   await expect.poll(() => coverAttachPayload).toEqual({ ratios: ["landscape"], target_role: "cover2" });
+  await drawer.getByRole("button", { name: "关闭" }).click();
+
+  // 6. 朋友圈 (moments-writer) smart web image matching & attach
+  const momentsRow = page.getByRole("row", { name: /朋友圈写手/ }).filter({ has: page.getByRole("button", { name: "选择上传" }) });
+  await momentsRow.getByRole("button", { name: "选择上传" }).click();
+  await expect(drawer).toContainText("根据文案联网智能搜图搭配");
+  await expect(drawer).toContainText("朋友圈推荐 1–9 张");
+  await drawer.getByRole("button", { name: /按文案自动搜图/ }).click();
+  await drawer.getByRole("button", { name: /朋友圈家庭保单沟通场景/ }).click();
+  await drawer.getByRole("button", { name: /关联所选配图（1）/ }).click();
+  await expect.poll(() => momentsAttachPayload?.items?.[0]?.image_url).toBe("https://cdn.example.org/m1.jpg");
 });

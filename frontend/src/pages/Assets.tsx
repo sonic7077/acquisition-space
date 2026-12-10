@@ -152,6 +152,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const showGeneration = allowsGeneration && mediaMode === "generate";
   const isWechatDerivative = Boolean(selectedDraft?.publish_derivative && selectedDraft?.skill === "gzh-writer");
   const isImageOnlyDerivative = Boolean(selectedDraft?.publish_derivative && selectedDraft?.skill === "tietu-writer");
+  const supportsWebImageMatch = Boolean(selectedDraft && ["tietu-writer", "moments-writer"].includes(selectedDraft.skill));
   const busy = uploading || localBusy;
   const uploadDraftId = selectedDraft?.id;
 
@@ -499,7 +500,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                   onGenerated={() => { void c.run(async () => {}); }}
                 />
               )}
-              {isImageOnlyDerivative && (
+              {supportsWebImageMatch && (
                 <WebImageMatchPanel
                   key={`web-${selectedDraft.id}:${selectedDraft.version}`}
                   draft={selectedDraft}
@@ -543,7 +544,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                   </div>
                 </div>
               )}
-              {!isWechatDerivative && !isImageOnlyDerivative && (
+              {!isWechatDerivative && !supportsWebImageMatch && (
                 <AiCoverPanel
                   key={`aicover-${selectedDraft.id}:${selectedDraft.version}`}
                   draft={selectedDraft}

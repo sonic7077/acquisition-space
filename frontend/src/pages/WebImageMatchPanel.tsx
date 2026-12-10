@@ -24,6 +24,8 @@ export default function WebImageMatchPanel({
   const [attachPct, setAttachPct] = useState(0);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const isMoments = draft.skill === "moments-writer";
+  const kindLabel = isMoments ? "朋友圈" : "图文贴";
 
   useEffect(() => {
     let active = true;
@@ -105,7 +107,7 @@ export default function WebImageMatchPanel({
       }, `已下载并关联 ${chosen.length} 张联网配图`);
       setAttachPct(100);
       setSelectedUrls([]);
-      setNotice(`已关联 ${chosen.length} 张配图到当前图文贴，可在下方调整顺序。`);
+      setNotice(`已关联 ${chosen.length} 张配图到当前${kindLabel}，可在下方调整顺序。`);
       onAttached();
     } finally {
       window.clearInterval(timer);
@@ -126,7 +128,7 @@ export default function WebImageMatchPanel({
         <span className="badge good">多图源自动匹配</span>
       </div>
       <p className="muted" style={{ margin: "4px 0 8px", fontSize: 12, lineHeight: 1.6 }}>
-        根据图文贴标题与段落自动提取配图词，联网检索高相关性配图并过滤水印站点；支持多选后一键下载关联到稿件。
+        根据{kindLabel}标题与段落自动提取配图词，联网检索高相关性配图并过滤水印站点；支持多选{isMoments ? "（朋友圈推荐 1–9 张）" : ""}后一键下载关联到稿件。
       </p>
       {!!queries.length && (
         <div className="web-query-chips">

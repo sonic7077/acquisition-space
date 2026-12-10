@@ -687,7 +687,8 @@ def register(app, get_db, current, audit):
                     'dimensions': list(dims),
                     'preview_url': f'/api/assets/{asset_id}/preview',
                 })
-            audit(db, user, f'联网匹配并关联 {len(created)} 张图文贴配图', draft_id)
+            target_label = '朋友圈配图' if draft.payload.get('skill') == 'moments-writer' else '图文贴配图'
+            audit(db, user, f'联网匹配并关联 {len(created)} 张{target_label}', draft_id)
             db.commit()
         except Exception:
             for p in written:
