@@ -31,7 +31,7 @@ def test_lanshu_mix_puts_narration_at_the_start_even_if_rendered_audio_is_silent
 
 def test_lanshu_uses_full_render_entrypoint(tmp_path, monkeypatch):
     commands = []
-    monkeypatch.setattr(pixel_media, 'generate_narration', lambda *_: None)
+    monkeypatch.setattr(pixel_media, 'generate_minimax_narration', lambda *a, **kw: 1.0)
     monkeypatch.setattr(pixel_media, 'run_command', lambda command, *_a, **_kw: commands.append(command))
     monkeypatch.setattr(pixel_media, 'render_python', lambda: '/pixel-python')
 
@@ -45,7 +45,10 @@ def test_unavailable_full_runtime_blocks_lanshu_but_keeps_pixel_available(env, m
     _, client, ip, _ = env
     monkeypatch.setenv('ACQUISITION_LANSHU_RUNTIME', '/missing/lanshu')
     monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
-    assert client.put('/api/settings', json={'pixel_media': {'enabled': True}}).is_success
+    assert client.put('/api/settings', json={
+        'pixel_media': {'enabled': True},
+        'minimax_tts': {'enabled': True, 'api_key': 'sk-lanshu-test'},
+    }).is_success
     draft = short_draft(client, ip)
     form = {'draft_id': draft['id'], 'version': draft['version'], 'voice': 'female'}
     path = '/api/assets/pixel'
@@ -61,7 +64,10 @@ def test_lanshu_only_runtime_is_enough_to_queue_full_render(env, monkeypatch):
     _, client, ip, _ = env
     monkeypatch.setattr(pixel_media, 'render_ready', lambda: False)
     monkeypatch.setattr(pixel_media, 'lanshu_runtime_ready', lambda: True)
-    assert client.put('/api/settings', json={'pixel_media': {'enabled': True}}).is_success
+    assert client.put('/api/settings', json={
+        'pixel_media': {'enabled': True},
+        'minimax_tts': {'enabled': True, 'api_key': 'sk-lanshu-test'},
+    }).is_success
     draft = short_draft(client, ip)
     form = {'draft_id': draft['id'], 'version': draft['version'], 'voice': 'female'}
     path = '/api/assets/pixel'

@@ -490,7 +490,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
             </div>
             {showGeneration ? <PixelMediaPanel key={selectedDraft.id + ":" + selectedDraft.version}
               draftId={selectedDraft.id} version={selectedDraft.version} run={c.run}
-              onAttached={() => markGenerated(selectedDraft.id, selectedDraft.version)} /> : <div style={{ display: "grid", gap: 10 }}>
+              onAttached={() => markGenerated(selectedDraft.id, selectedDraft.version)} /> : <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10, minWidth: 0 }}>
               {isWechatDerivative && (
                 <WechatImagePanel
                   key={`wx-${selectedDraft.id}:${selectedDraft.version}`}

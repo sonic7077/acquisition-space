@@ -171,8 +171,24 @@ def render_ready():
 def lanshu_runtime_ready():
     from scripts.lanshu_runtime import runtime_ready
     from scripts.lanshu_video import cover_font
+    from scripts.lanshu_builtin import builtin_ready
 
-    return bool(audio_ready() and runtime_ready() and cover_font())
+    if not audio_ready():
+        return False
+    if runtime_ready() and cover_font():
+        return True
+    if os.environ.get('ACQUISITION_LANSHU_RUNTIME', '').strip():
+        return False
+    return builtin_ready()
+
+
+def auto_demo_enabled():
+    raw = os.environ.get('ACQUISITION_AUTO_DEMOS', '').strip().lower()
+    if raw in ('0', 'false', 'no', 'off'):
+        return False
+    if raw in ('1', 'true', 'yes', 'on'):
+        return True
+    return not bool(os.environ.get('PYTEST_CURRENT_TEST'))
 
 
 def framevideo_runtime_status():
@@ -413,7 +429,11 @@ def register(app, get_db, current, audit):
                             if saved.get('enabled') and lanshu_env_ok and not minimax_enabled
                             else LANSHU_UNAVAILABLE
                         )
-                if style_demo_file(scheme['id'], variant['id']):
+                if style_demo_file(scheme['id'], variant['id']) or (
+                    auto_demo_enabled()
+                    and scheme['id'] in ('pixel', 'lanshu')
+                    and variant.get('available') is not False
+                ):
                     variant['demo_url'] = str(app.url_path_for('style_demo', scheme=scheme['id'], variant=variant['id']))
         minimax_voice_id = (minimax_cfg.get('voice_id') or '').strip() if minimax_enabled else ''
         minimax_voice_name = ((minimax_cfg.get('voice_name') or '').strip() or minimax_voice_id) if minimax_voice_id else ''
@@ -502,10 +522,31 @@ def register(app, get_db, current, audit):
     @app.get('/api/assets/pixel/demos/{scheme}/{variant}')
     def style_demo(scheme: str, variant: str, user=Depends(current), db=Depends(get_db)):
         path = style_demo_file(scheme, variant)
+        if path is None and auto_demo_enabled() and scheme in ('pixel', 'lanshu') and variant in STYLES.get(scheme, {}):
+            db.commit()
+            try:
+                from scripts.style_demos import ensure_style_demo
+                path = ensure_style_demo(app.state.data_dir, scheme, variant, skill_dir=skill_dir())
+            except Exception as exc:
+                LOG.warning('Auto-generating style demo %s/%s failed: %s', scheme, variant, exc)
+                path = None
         if path is None:
             raise HTTPException(404, '当前风格暂无 Demo')
         db.commit()
         return FileResponse(path, media_type='video/mp4')
+
+    if auto_demo_enabled() and not os.environ.get('PYTEST_CURRENT_TEST'):
+        import threading
+
+        def _warmup_demos():
+            try:
+                from scripts.style_demos import ensure_style_demo
+                for v in STYLES['pixel']:
+                    ensure_style_demo(app.state.data_dir, 'pixel', v, skill_dir=skill_dir())
+            except Exception as exc:
+                LOG.warning('Warmup pixel demos skipped: %s', exc)
+
+        threading.Thread(target=_warmup_demos, name='demo-warmup', daemon=True).start()
 
     @app.get('/api/assets/pixel')
     def status(draft_id: str, version: int, user=Depends(current), db=Depends(get_db)):

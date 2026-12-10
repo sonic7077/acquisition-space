@@ -36,6 +36,7 @@ _USER_AGENT = (
 
 # Chinese business / insurance / creator visual topic mapping for better multi-source search recall
 _TOPIC_MAP: list[tuple[tuple[str, ...], str, str]] = [
+    (('工具人', '话术', '卖货', '推销', '转化', '私域', '变现'), '商务顾问 专业沟通 职场插画', 'business advisor professional communication'),
     (('保险', '保单', '重疾', '理赔', '保障', '免责', '合同'), '家庭保障 保险规划 温暖', 'family insurance financial planning'),
     (('咨询', '客户', '成交', '获客', '信任', '引流', '私信'), '商务咨询 客户沟通 咖啡厅', 'business consultant meeting client'),
     (('医疗', '医院', '生病', '体检', '健康', '看病'), '健康体检 医疗关怀', 'healthcare medical wellness'),
@@ -69,16 +70,24 @@ def extract_queries(title: str, body: str, extras: str = '', *, max_slots: int =
     seen_queries: set[str] = set()
 
     # 1. Explicit writer suggestions (`搜图词：...`) take highest priority
+    article_zh_hint, article_en_hint = _english_hint((title or '') + ' ' + (body or '')[:260])
+    _LITERAL_METAPHOR_WORDS = ('工具人', '螺丝', '螺絲', '工具', '齿轮', '砖头', '机器')
     for match in re.finditer(r'搜图词[：:]\s*([^\n\r；;。]+)', extras or ''):
-        term = match.group(1).strip()[:80]
-        if term and term not in seen_queries:
+        raw_term = match.group(1).strip()[:80]
+        if not raw_term:
+            continue
+        term = raw_term
+        if any(w in raw_term for w in _LITERAL_METAPHOR_WORDS) and article_zh_hint:
+            # Avoid literal hardware matches (screwdrivers/bolts) for figurative copy like "工具人".
+            term = article_zh_hint
+        if term not in seen_queries:
             seen_queries.add(term)
             _, en = _english_hint(term + ' ' + (title or ''))
             slots.append({
                 'section': f'配图建议 {len(slots) + 1}',
                 'after_paragraph': len(slots),
                 'query': term,
-                'query_en': term if re.search(r'[A-Za-z]{3,}', term) else en,
+                'query_en': term if re.search(r'[A-Za-z]{3,}', term) else (en or article_en_hint),
             })
             if len(slots) >= max_slots:
                 return slots

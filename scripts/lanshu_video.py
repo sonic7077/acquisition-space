@@ -7,12 +7,16 @@ from pathlib import Path
 import subprocess
 
 if __package__:
-    from .lanshu_runtime import OUTRO_TAIL_SECONDS, render_lanshu
+    from .lanshu_builtin import render_builtin_lanshu
+    from .lanshu_runtime import OUTRO_TAIL_SECONDS, render_lanshu, runtime_ready
+    from .pyav_media import extract_frame_rgb, ffmpeg_bin, find_any_font, load_font
     from .video_schemes import render_options
     from .video_story import prepare_storyboard
     from .video_validation import verify_render
 else:
-    from lanshu_runtime import OUTRO_TAIL_SECONDS, render_lanshu
+    from lanshu_builtin import render_builtin_lanshu
+    from lanshu_runtime import OUTRO_TAIL_SECONDS, render_lanshu, runtime_ready
+    from pyav_media import extract_frame_rgb, ffmpeg_bin, find_any_font, load_font
     from video_schemes import render_options
     from video_story import prepare_storyboard
     from video_validation import verify_render
@@ -24,13 +28,18 @@ CJK_FONTS = (
     '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc',
     '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
     '/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc',
+    '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
 )
 
 
 def cover_font():
     configured = os.environ.get('ACQUISITION_LANSHU_FONT')
     candidates = (configured,) if configured else CJK_FONTS
-    return next((Path(path) for path in candidates if Path(path).is_file()), None)
+    found = next((Path(path) for path in candidates if path and Path(path).is_file()), None)
+    if found:
+        return found
+    any_font = find_any_font(allow_download=False)
+    return Path(any_font) if any_font else None
 
 
 def lines_that_fit(title, font, available_width):
@@ -49,25 +58,33 @@ def lines_that_fit(title, font, available_width):
 def render_covers(work, title, storyboard):
     from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-    font = cover_font()
-    if not font:
-        raise RuntimeError('蓝书封面缺少中文字体')
+    font_path = cover_font()
     target = next((beat for beat in storyboard['beats'] if beat['kind'] not in ('opening', 'close')),
                   storyboard['beats'][0])
     at = min(target['end'] - .01, max(target['start'], target['cue_at']) + .35)
-    frame = subprocess.run(
-        ['ffmpeg', '-v', 'error', '-nostdin', '-ss', str(max(0, at)), '-i', str(work / 'video.mp4'),
-         '-frames:v', '1', '-vf', 'crop=iw:ih*0.86:0:0', '-c:v', 'png', '-f', 'image2pipe', 'pipe:1'],
-        check=True, capture_output=True, timeout=35,
-    )
-    source = Image.open(BytesIO(frame.stdout)).convert('RGB')
+    ff = ffmpeg_bin()
+    source = None
+    if ff:
+        try:
+            frame = subprocess.run(
+                [ff, '-v', 'error', '-nostdin', '-ss', str(max(0, at)), '-i', str(work / 'video.mp4'),
+                 '-frames:v', '1', '-vf', 'crop=iw:ih*0.86:0:0', '-c:v', 'png', '-f', 'image2pipe', 'pipe:1'],
+                check=True, capture_output=True, timeout=35,
+            )
+            source = Image.open(BytesIO(frame.stdout)).convert('RGB')
+        except (OSError, subprocess.SubprocessError):
+            source = None
+    if source is None:
+        raw_img = extract_frame_rgb(work / 'video.mp4', at_seconds=max(0.0, at))
+        source = raw_img.crop((0, 0, raw_img.width, int(raw_img.height * 0.86)))
     title = ' '.join(title.split())[:72]
     for name, (width, height) in (('portrait', (900, 1200)), ('landscape', (1200, 900))):
         canvas = ImageOps.fit(source, (width, height), centering=(.57, .38))
-        text_face = ImageFont.truetype(str(font), round(width * .072))
+        sz = round(width * .072)
+        text_face = ImageFont.truetype(str(font_path), sz) if font_path else load_font(sz, allow_download=True)
         margin = round(width * .07)
         rows = lines_that_fit(title, text_face, width - 2 * margin)
-        line_height = round(text_face.size * 1.23)
+        line_height = round(sz * 1.23)
         block = line_height * len(rows) + margin * 2
         shade = Image.new('RGBA', canvas.size)
         overlay = ImageDraw.Draw(shade)
@@ -86,8 +103,9 @@ def render_covers(work, title, storyboard):
 def mix_narration(work):
     video = work / 'video.mp4'
     mixed = work / 'video-mixed.mp4'
+    ff = ffmpeg_bin() or 'ffmpeg'
     subprocess.run([
-        'ffmpeg', '-y', '-v', 'error', '-xerror', '-nostdin', '-i', str(video),
+        ff, '-y', '-v', 'error', '-xerror', '-nostdin', '-i', str(video),
         '-i', str(work / 'narration.wav'), '-i', str(work / 'lanshu-project/assets/audio/sfx.wav'),
         '-filter_complex', '[1:a]asetpts=PTS-STARTPTS,apad[voice];[2:a]asetpts=PTS-STARTPTS[bed];'
         '[voice][bed]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:latency=1[audio]',
@@ -98,7 +116,7 @@ def mix_narration(work):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser()
     parser.add_argument('--manifest', type=Path, required=True)
     args = parser.parse_args()
     manifest = args.manifest.resolve()
@@ -106,8 +124,11 @@ def main():
     work = manifest.parent
     storyboard = prepare_storyboard(work, spec)
     title = render_options(spec.get('prompt', '')).get('cover') or spec.get('cover') or spec['title']
-    render_lanshu(manifest)
-    mix_narration(work)
+    if runtime_ready():
+        render_lanshu(manifest)
+        mix_narration(work)
+    else:
+        render_builtin_lanshu(work, spec, storyboard)
     if not spec.get('external_covers'):
         render_covers(work, title, storyboard)
     verify_render(work, 'lanshu', storyboard['duration'] + OUTRO_TAIL_SECONDS, covers=not spec.get('external_covers'))

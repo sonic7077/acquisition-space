@@ -486,3 +486,77 @@ def test_manual_upload_ai_cover_generate_preview_and_selective_attach(tmp_path):
         assert [(a['type'], a['ratio']) for a in att2.json()['assets']] == [('cover', '3:4'), ('cover2', '4:3')]
 
 
+def test_builtin_lanshu_auto_demos_and_metaphor_query_fix(tmp_path, monkeypatch):
+    """Verify headless Lanshu 12-style rendering, on-demand Demo streaming, and web image metaphor mapping."""
+    import wave
+    import numpy as np
+    from scripts import lanshu_runtime, lanshu_video, pyav_media
+    from backend.app.integrations import web_images
+
+    # 1. Metaphor query fix: "工具人" in an insurance post should map to business/insurance visuals, not literal hardware
+    queries = web_images.extract_queries(
+        '保险视频没人咨询，缺的是理由',
+        '不少做保险的朋友一直在当工具人，只讲产品参数没人找你咨询。',
+        extras='搜图词：工具人 螺丝钉',
+    )
+    assert queries and not any('螺丝' in q['query'] for q in queries)
+
+    # 2. Simulate headless Linux (no HyperFrames, no ffmpeg/ffprobe, auto demos ON)
+    monkeypatch.setattr(lanshu_runtime, 'runtime_ready', lambda: False)
+    monkeypatch.delenv('ACQUISITION_LANSHU_RUNTIME', raising=False)
+    monkeypatch.setattr(pyav_media, 'ffmpeg_bin', lambda: None)
+    monkeypatch.setattr(pyav_media, 'ffprobe_bin', lambda: None)
+    monkeypatch.setenv('ACQUISITION_AUTO_DEMOS', '1')
+
+    assert pixel_media.lanshu_runtime_ready() is True
+
+    # Real 1920x1080 built-in Lanshu render + cover + verify_render
+    lwork = tmp_path / 'lanshu_job'
+    lwork.mkdir()
+    sr = 24000
+    t = np.linspace(0, 1.2, int(sr * 1.2), endpoint=False)
+    pcm = (np.sin(2 * np.pi * 440 * t) * 10000).astype(np.int16)
+    with wave.open(str(lwork / 'narration.wav'), 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    (lwork / 'captions.json').write_text(
+        json.dumps([[0.0, 0.6, '蓝书内置渲染测试'], [0.6, 1.2, '十二种风格全部可用']], ensure_ascii=False),
+        encoding='utf-8',
+    )
+    manifest = lwork / 'job.json'
+    manifest.write_text(json.dumps({
+        'title': '蓝书风格服务端测试',
+        'body': '蓝书内置渲染测试。十二种风格全部可用。',
+        'scheme': 'lanshu', 'variant': 'chalkboard', 'external_covers': False, 'prompt': '',
+    }, ensure_ascii=False), encoding='utf-8')
+    from scripts.video_story import prepare_storyboard
+    from scripts.video_validation import verify_render
+    sb = prepare_storyboard(lwork, json.loads(manifest.read_text(encoding='utf-8')))
+    lanshu_video.render_builtin_lanshu(lwork, json.loads(manifest.read_text(encoding='utf-8')), sb)
+    lanshu_video.render_covers(lwork, '蓝书风格服务端测试', sb)
+    info = verify_render(lwork, 'lanshu', sb['duration'] + lanshu_runtime.OUTRO_TAIL_SECONDS, covers=True)
+    assert (info['width'], info['height'], info['fps']) == (1920, 1080, 30)
+
+    # 3. Auto-demo URL exposure and on-demand streaming for both pixel and lanshu
+    app = create_app(data_dir=tmp_path / 'demo_data')
+    with TestClient(app) as admin:
+        _login(admin, 'admin', 'admin')
+        assert admin.put('/api/settings', json={
+            'pixel_media': {'enabled': True},
+            'minimax_tts': {'enabled': True, 'api_key': 'sk-demo-key'},
+        }).status_code == 200
+        cfg = admin.get('/api/assets/pixel/config').json()
+        schemes = {s['id']: s['variants'] for s in cfg['schemes']}
+        assert len(schemes['lanshu']) == 12
+        assert all(v['available'] and v.get('demo_url') for v in schemes['lanshu'])
+        assert all(v['available'] and v.get('demo_url') for v in schemes['pixel'])
+
+        demo_resp = admin.get('/api/assets/pixel/demos/lanshu/editorial', headers={'Range': 'bytes=0-1023'})
+        assert demo_resp.status_code in (200, 206)
+        assert demo_resp.headers['content-type'] == 'video/mp4'
+        assert len(demo_resp.content) > 512
+
+
+
