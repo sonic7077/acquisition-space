@@ -11,9 +11,6 @@ required-markers = [
     "platform_machine == 'x86_64' and sys_platform == 'darwin'",
 ]
 
-[options]
-exclude-newer = "2026-12-01T00:00:00Z"
-
 [[package]]
 name = "acquisition-system"
 version = "0.1.0"
