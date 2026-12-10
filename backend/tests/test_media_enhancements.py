@@ -587,4 +587,134 @@ def test_builtin_lanshu_auto_demos_and_metaphor_query_fix(tmp_path, monkeypatch)
         assert len(demo_resp.content) > 512
 
 
+def test_social_cards_for_wechat_tietu_and_moments_with_non_admin_and_security(tmp_path):
+    """Verify clean-room pure-Python social card & WeChat cover-pair generation, security, and attach."""
+    app = create_app(tmp_path)
+    app.state.social_card_sync = True
+
+    with TestClient(app) as admin, TestClient(app) as leader:
+        _login(admin, 'admin', 'admin')
+        team = admin.post('/api/teams', json={'name': '卡片排版组'}).json()
+        ip = admin.post('/api/ips', json={'name': '卡片IP', 'team_id': team['id']}).json()
+        admin.post('/api/users', json={
+            'username': 'card_leader', 'name': '李顾问', 'password': 'LeaderPassword123!',
+            'role': 'leader', 'team_id': team['id'], 'ip_ids': [ip['id']],
+        })
+        _login(leader, 'card_leader', 'LeaderPassword123!')
+
+        # 1. Presets accessible by non-admin
+        presets = leader.get('/api/assets/cards/presets')
+        assert presets.status_code == 200
+        pdata = presets.json()
+        assert {s['id'] for s in pdata['styles']} == {'editorial', 'grid'}
+        assert len(pdata['palettes']) == 6
+
+        # Create approved parent + 3 derivative drafts (gzh, tietu, moments)
+        parent = leader.post('/api/drafts', json={
+            'ip_id': ip['id'], 'skill': 'original-video-writer',
+            'title': '为什么发视频没咨询',
+            'body': '第一段讲顾问发科普视频没人私信的痛点。\n\n第二段讲怎么用真实场景建立信任。\n\n第三段讲结尾给客户留一个自然沟通的理由。',
+        }).json()
+        approve_res = leader.post(f"/api/drafts/{parent['id']}/approve", json={'version': parent['version']})
+        assert approve_res.status_code == 200, approve_res.text
+        uid_leader = leader.get('/api/auth/me').json()['id']
+        rich_body = (
+            '很多顾问天天发科普视频，点赞不少，但几乎没人私信。问题不是你拍得不够多，而是你一直在当工具人。\n\n'
+            '误区对比：不要只讲产品条款和晦涩参数，而是要把客户真实纠结的场景说透。\n\n'
+            '核心数据：连续坚持 30 天做真实案例拆解，精准咨询率提升 3 倍。\n\n'
+            '实操步骤：\n1、先讲客户顾虑；\n2、再用清单对比；\n3、最后给低门槛沟通理由。'
+        )
+        with app.state.Session() as db:
+            for cid, skill in [
+                ('sc-gzh-1', 'gzh-writer'),
+                ('sc-tietu-1', 'tietu-writer'),
+                ('sc-moments-1', 'moments-writer'),
+            ]:
+                db.add(Record(
+                    id=cid, kind='drafts', ip_id=ip['id'], owner_id=uid_leader,
+                    payload={
+                        'title': '视频没人咨询，缺的是让人找你的理由',
+                        'body': rich_body,
+                        'skill': skill, 'version': 1, 'approved_version': 1, 'status': 'approved',
+                        'parent_draft_id': parent['id'], 'parent_version': 1, 'publish_derivative': True,
+                    },
+                ))
+            db.commit()
+
+        # 2. WeChat full: 2.35:1 main + 1:1 square short title + 2x 16:9 info cards
+        st_gzh = leader.get('/api/assets/cards/sc-gzh-1/status', params={'version': 1}).json()
+        assert st_gzh['default_short_title'] == '视频没人咨询'
+        gen_wx = leader.post('/api/assets/cards/sc-gzh-1/generate', json={
+            'version': 1, 'mode': 'wechat_full', 'style': 'grid', 'palette': 'cobalt_clean',
+            'info_count': 2, 'info_ratio': '16:9', 'short_title': '没人咨询？',
+        })
+        assert gen_wx.status_code == 202, gen_wx.text
+        wx_job = gen_wx.json()['job']
+        assert wx_job['status'] == 'ready' and wx_job['progress'] == 100
+        assert len(wx_job['previews']) == 4
+        assert [(p['role'], p['ratio'], p['dimensions']) for p in wx_job['previews'][:2]] == [
+            ('cover', '2.35:1', [1800, 766]),
+            ('cover2', '1:1', [1080, 1080]),
+        ]
+        assert wx_job['previews'][2]['dimensions'] == [1600, 900]
+
+        # Preview PNG verification & path traversal block
+        for pv, exp_size in [(wx_job['previews'][0], (1800, 766)), (wx_job['previews'][1], (1080, 1080))]:
+            resp = leader.get(pv['preview_url'])
+            assert resp.status_code == 200
+            with Image.open(BytesIO(resp.content)) as im:
+                assert im.size == exp_size
+        assert leader.get(f"/api/assets/cards/{wx_job['id']}/preview/unknown.png").status_code == 404
+        assert leader.get(f"/api/assets/cards/{wx_job['id']}/preview/..%2Fsecret.png").status_code == 404
+
+        # Attach cover pair only -> gzh-writer media_status becomes complete with source_type='social_card'
+        att_wx = leader.post(f"/api/assets/cards/{wx_job['id']}/attach", json={
+            'filenames': ['wechat-cover-2.35x1.png', 'wechat-cover-1x1.png'],
+        })
+        assert att_wx.status_code == 200, att_wx.text
+        assert [a['type'] for a in att_wx.json()['assets']] == ['cover', 'cover2']
+        pending_after_wx = leader.get('/api/assets/pending-content').json()
+        gzh_child = next(c for p in pending_after_wx for c in p['children'] if c['id'] == 'sc-gzh-1')
+        assert gzh_child['media_status'] == 'complete'
+
+        # 3. 图文贴 carousel with embedded existing photo (1080x1440 x 5)
+        up = leader.post(
+            '/api/assets',
+            data={'draft_id': 'sc-tietu-1', 'draft_version': '1', 'media_role': 'image'},
+            files={'file': ('real-photo.png', _png_bytes(800, 600, (120, 160, 200)), 'image/png')},
+        )
+        assert up.status_code in (200, 201), up.text
+        st_tt = leader.get('/api/assets/cards/sc-tietu-1/status', params={'version': 1}).json()
+        assert st_tt['has_existing_photo'] is True
+
+        gen_tt = leader.post('/api/assets/cards/sc-tietu-1/generate', json={
+            'version': 1, 'mode': 'carousel', 'style': 'editorial', 'palette': 'bone_vermilion',
+            'page_count': 5, 'use_existing_photo': True,
+        })
+        assert gen_tt.status_code == 202, gen_tt.text
+        tt_job = gen_tt.json()['job']
+        assert len(tt_job['previews']) == 5
+        assert all(p['dimensions'] == [1080, 1440] and p['role'] == 'image' for p in tt_job['previews'])
+        chosen = [p['filename'] for p in tt_job['previews'][:3]]
+        att_tt = leader.post(f"/api/assets/cards/{tt_job['id']}/attach", json={'filenames': chosen})
+        assert att_tt.status_code == 200, att_tt.text
+        assert len(att_tt.json()['assets']) == 3
+
+        # 4. 朋友圈 single dark card
+        gen_mm = leader.post('/api/assets/cards/sc-moments-1/generate', json={
+            'version': 1, 'mode': 'moments_card', 'style': 'grid', 'palette': 'midnight_gold',
+        })
+        assert gen_mm.status_code == 202, gen_mm.text
+        mm_job = gen_mm.json()['job']
+        assert len(mm_job['previews']) == 1 and mm_job['previews'][0]['dimensions'] == [1080, 1440]
+        att_mm = leader.post(f"/api/assets/cards/{mm_job['id']}/attach", json={
+            'filenames': [mm_job['previews'][0]['filename']],
+        })
+        assert att_mm.status_code == 200, att_mm.text
+        all_assets = leader.get('/api/assets').json()
+        card_assets = [a for a in all_assets if a.get('source_type') == 'social_card']
+        assert len(card_assets) == 6
+
+
+
 

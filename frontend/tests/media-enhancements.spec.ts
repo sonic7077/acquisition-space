@@ -101,6 +101,85 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
       },
     ],
   }));
+  await page.route("**/api/assets/cards/presets", (route) => route.fulfill({
+    json: {
+      styles: [
+        { id: "editorial", name: "杂志留白风", description: "克制留白、社论级字距" },
+        { id: "grid", name: "商务网格风", description: "结构网格、强对比模块卡" },
+      ],
+      palettes: [
+        { id: "bone_vermilion", name: "暖白朱红", style_hint: "editorial", swatch: ["#F6F2EA", "#C8442C", "#181613"] },
+        { id: "cobalt_clean", name: "克莱因蓝", style_hint: "grid", swatch: ["#F8FAFD", "#1D4ED8", "#101724"] },
+        { id: "midnight_gold", name: "暗夜鎏金", style_hint: "grid", swatch: ["#111622", "#EAB308", "#F4F2EC"] },
+      ],
+    },
+  }));
+  await page.route("**/api/assets/cards/*/status*", (route) => route.fulfill({
+    json: {
+      job: null,
+      default_cover_title: "视频没人咨询，缺的是让人找你的理由",
+      default_short_title: "视频没人咨询",
+      has_existing_photo: false,
+    },
+  }));
+  let cardGenPayload: any = null;
+  let cardAttachPayload: any = null;
+  await page.route("**/api/assets/cards/child-gzh-1/generate", async (route) => {
+    cardGenPayload = route.request().postDataJSON();
+    await route.fulfill({
+      status: 202,
+      json: {
+        job: {
+          id: "card-job-gzh",
+          status: "ready",
+          progress: 100,
+          stage: "已排版完成 3 张卡片",
+          previews: [
+            { filename: "wechat-cover-2.35x1.png", role: "cover", ratio: "2.35:1", dimensions: [1800, 766], label: "公众号头条主封面（2.35:1）", preview_url: "data:image/gif;base64,R0lGODlhAQABAAAAACw=" },
+            { filename: "wechat-cover-1x1.png", role: "cover2", ratio: "1:1", dimensions: [1080, 1080], label: "公众号次条/分享方图（1:1）", preview_url: "data:image/gif;base64,R0lGODlhAQABAAAAACw=" },
+            { filename: "wechat-info-1.png", role: "image", ratio: "16:9", dimensions: [1600, 900], label: "正文信息卡 #1（16:9）", preview_url: "data:image/gif;base64,R0lGODlhAQABAAAAACw=" },
+          ],
+          attached_filenames: [],
+        },
+      },
+    });
+  });
+  await page.route("**/api/assets/cards/card-job-gzh/attach", async (route) => {
+    cardAttachPayload = route.request().postDataJSON();
+    await route.fulfill({
+      json: {
+        assets: [{ id: "sc-1", type: "cover", filename: "wechat-cover-2.35x1.png" }],
+        job: {
+          id: "card-job-gzh",
+          status: "attached",
+          progress: 100,
+          previews: [
+            { filename: "wechat-cover-2.35x1.png", role: "cover", ratio: "2.35:1", dimensions: [1800, 766], label: "公众号头条主封面（2.35:1）", preview_url: "data:image/gif;base64,R0lGODlhAQABAAAAACw=" },
+            { filename: "wechat-cover-1x1.png", role: "cover2", ratio: "1:1", dimensions: [1080, 1080], label: "公众号次条/分享方图（1:1）", preview_url: "data:image/gif;base64,R0lGODlhAQABAAAAACw=" },
+            { filename: "wechat-info-1.png", role: "image", ratio: "16:9", dimensions: [1600, 900], label: "正文信息卡 #1（16:9）", preview_url: "data:image/gif;base64,R0lGODlhAQABAAAAACw=" },
+          ],
+          attached_filenames: cardAttachPayload.filenames,
+        },
+      },
+    });
+  });
+  await page.route("**/api/assets/cards/child-tietu-1/generate", async (route) => {
+    await route.fulfill({
+      status: 202,
+      json: {
+        job: {
+          id: "card-job-tietu",
+          status: "ready",
+          progress: 100,
+          previews: [
+            { filename: "card-01-cover.png", role: "image", ratio: "3:4", dimensions: [1080, 1440], label: "第 1 张 · 封面卡", preview_url: "data:image/gif;base64,R0lGODlhAQABAAAAACw=" },
+            { filename: "card-02-compare.png", role: "image", ratio: "3:4", dimensions: [1080, 1440], label: "第 2 张 · 误区对比", preview_url: "data:image/gif;base64,R0lGODlhAQABAAAAACw=" },
+          ],
+          attached_filenames: [],
+        },
+      },
+    });
+  });
   await page.route("**/api/assets/wechat-images/child-gzh-1/status*", (route) => route.fulfill({ json: { job: null } }));
   await page.route("**/api/assets/wechat-images/child-gzh-1/generate", (route) => route.fulfill({
     status: 202,
@@ -199,19 +278,44 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
   await expect(teleDialog.locator(".teleprompter")).toContainText("不少做保险的朋友");
   await teleDialog.getByRole("button", { name: "关闭" }).click();
 
-  // 3. WeChat Official Account AI image generation panel (2.35:1 + 16:9)
+  // 3. WeChat Official Account: SocialCard cover-pair tab + AI image generation tab
   const gzhRow = page.getByRole("row", { name: /公众号写手/ });
   await gzhRow.getByRole("button", { name: "选择上传" }).click();
   const drawer = page.locator("dialog.media-upload-drawer");
+  await expect(drawer).toContainText("公众号双比例封面对 + 正文信息卡");
+  await drawer.getByRole("radio", { name: /商务网格风/ }).click();
+  await drawer.getByRole("radio", { name: /克莱因蓝/ }).click();
+  await drawer.getByLabel("1:1 方图短标题（4–12字）").fill("没人咨询？");
+  await drawer.getByRole("button", { name: /一键生成排版卡片/ }).click();
+  await expect.poll(() => cardGenPayload?.short_title).toBe("没人咨询？");
+  await expect(drawer).toContainText("公众号头条主封面（2.35:1）");
+  // Lightbox preview opens and closes cleanly
+  await drawer.getByRole("button", { name: /放大预览 公众号头条主封面/ }).click();
+  await expect(drawer.locator(".social-lightbox")).toBeVisible();
+  await drawer.getByRole("button", { name: "关闭大图预览" }).click();
+  await expect(drawer.locator(".social-lightbox")).toHaveCount(0);
+  // Attach all 3 cards
+  await drawer.getByRole("button", { name: /关联所选卡片（3）/ }).click();
+  await expect.poll(() => cardAttachPayload?.filenames?.length).toBe(3);
+
+  // Switch to AI 绘画生图 tab
+  await drawer.getByRole("tab", { name: "AI 绘画生图" }).click();
   await expect(drawer).toContainText("根据文案生成公众号封面与配图");
   await expect(drawer).toContainText("2.35:1");
   await drawer.getByRole("button", { name: /根据文案一键生图/ }).click();
   await expect(drawer).toContainText("已生成并关联 3 张公众号图片");
   await drawer.getByRole("button", { name: "关闭" }).click();
 
-  // 4. 图文贴 smart web image matching & attach
+  // 4. 图文贴: 文案一键排版卡片 tab (with no horizontal overflow) + 联网智能搜图 tab
   const tietuRow = page.getByRole("row", { name: /图文贴写手/ });
   await tietuRow.getByRole("button", { name: "选择上传" }).click();
+  await expect(drawer).toContainText("图文贴文案一键排版组图（3:4）");
+  await drawer.getByRole("button", { name: /一键生成排版卡片/ }).click();
+  await expect(drawer).toContainText("第 1 张 · 封面卡");
+  const overflow = await drawer.locator(".modal-body").evaluate((el) => el.scrollWidth - el.clientWidth);
+  expect(overflow).toBeLessThanOrEqual(2);
+
+  await drawer.getByRole("tab", { name: "联网智能搜图" }).click();
   await expect(drawer).toContainText("根据文案联网智能搜图搭配");
   await drawer.getByRole("button", { name: /按文案自动搜图/ }).click();
   await drawer.getByRole("button", { name: /保险顾问与家庭沟通场景/ }).click();
@@ -248,9 +352,11 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
   await expect.poll(() => coverAttachPayload).toEqual({ ratios: ["landscape"], target_role: "cover2" });
   await drawer.getByRole("button", { name: "关闭" }).click();
 
-  // 6. 朋友圈 (moments-writer) smart web image matching & attach
+  // 6. 朋友圈 (moments-writer): 文案一键排版卡片 tab + 联网智能搜图 tab
   const momentsRow = page.getByRole("row", { name: /朋友圈写手/ }).filter({ has: page.getByRole("button", { name: "选择上传" }) });
   await momentsRow.getByRole("button", { name: "选择上传" }).click();
+  await expect(drawer).toContainText("朋友圈金句/要点排版卡片");
+  await drawer.getByRole("tab", { name: "联网智能搜图" }).click();
   await expect(drawer).toContainText("根据文案联网智能搜图搭配");
   await expect(drawer).toContainText("朋友圈推荐 1–9 张");
   await drawer.getByRole("button", { name: /按文案自动搜图/ }).click();

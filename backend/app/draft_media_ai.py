@@ -16,10 +16,12 @@ from .db import Record, live_record, now, uid
 from .integrations import video_covers, web_images
 from .integrations.common import IntegrationError
 from .security import can_record, require_record
+from scripts import social_cards
 
 LOG = logging.getLogger(__name__)
 WECHAT_JOB_KIND = 'wechat_image_jobs'
 COVER_JOB_KIND = 'ai_cover_jobs'
+SOCIAL_CARD_JOB_KIND = 'social_card_jobs'
 COVER_META = {
     'portrait': {'ratio': '3:4', 'dimensions': [900, 1200], 'label': '3:4 竖版封面'},
     'landscape': {'ratio': '4:3', 'dimensions': [1200, 900], 'label': '4:3 横版封面'},
@@ -65,6 +67,23 @@ class WebAttachInput(BaseModel):
     items: list[WebAttachItem] = Field(min_length=1, max_length=9)
 
 
+class SocialCardGenerateInput(BaseModel):
+    version: int = Field(ge=1)
+    mode: Literal['carousel', 'wechat_pair', 'wechat_full', 'wechat_info', 'moments_card'] = 'carousel'
+    style: Literal['editorial', 'grid'] = 'editorial'
+    palette: str = Field(default='bone_vermilion', max_length=40)
+    page_count: int = Field(default=5, ge=2, le=8)
+    info_count: int = Field(default=2, ge=0, le=3)
+    info_ratio: Literal['16:9', '4:3'] = '16:9'
+    cover_title: str = Field(default='', max_length=120)
+    short_title: str = Field(default='', max_length=40)
+    use_existing_photo: bool = True
+
+
+class SocialCardAttachInput(BaseModel):
+    filenames: list[str] = Field(min_length=1, max_length=9)
+
+
 def _image_cfg(db) -> dict:
     row = db.get(Record, 'system-settings')
     return (row.payload.get('image_generation') or {}) if row else {}
@@ -97,6 +116,146 @@ def _latest_cover_job(db, draft_id: str, version: int):
             Record.payload['version'].as_integer() == version,
         ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1)
     )
+
+
+def _latest_social_card_job(db, draft_id: str, version: int):
+    return db.scalar(
+        select(Record).where(
+            Record.kind == SOCIAL_CARD_JOB_KIND,
+            Record.payload['draft_id'].as_string() == draft_id,
+            Record.payload['version'].as_integer() == version,
+        ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1)
+    )
+
+
+def _social_card_job_view(row: Record | None) -> dict | None:
+    if not row:
+        return None
+    p = row.payload or {}
+    return {
+        'id': row.id,
+        'draft_id': p.get('draft_id'),
+        'version': p.get('version'),
+        'mode': p.get('mode'),
+        'style': p.get('style'),
+        'palette': p.get('palette'),
+        'status': p.get('status'),
+        'progress': int(p.get('progress') or 0),
+        'stage': p.get('stage') or '',
+        'error': p.get('error'),
+        'cover_title': p.get('cover_title') or '',
+        'short_title': p.get('short_title') or '',
+        'previews': p.get('previews') or [],
+        'attached_filenames': p.get('attached_filenames') or [],
+        'updated_at': row.updated_at,
+    }
+
+
+def _find_existing_photo_path(app, db, draft_id: str, version: int) -> Path | None:
+    rows = list(db.scalars(
+        select(Record).where(Record.kind == 'assets').order_by(Record.created_at.desc(), Record.id.desc())
+    ))
+    for row in rows:
+        if not live_record(row, 'assets'):
+            continue
+        p = row.payload or {}
+        if (
+            p.get('draft_id') == draft_id
+            and p.get('draft_version') == version
+            and p.get('type') in ('image', 'cover')
+            and p.get('source_type') != 'social_card'
+            and p.get('storage_mode') != 'local_path'
+        ):
+            candidate = app.state.data_dir / 'assets' / row.id
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _run_social_card_job(
+    app,
+    job_id: str,
+    *,
+    mode: str,
+    title: str,
+    body: str,
+    style: str,
+    palette: str,
+    page_count: int,
+    info_count: int,
+    info_ratio: str,
+    cover_title: str,
+    short_title: str,
+    cover_photo: bytes | None,
+    actor_name: str,
+):
+    work: Path = app.state.data_dir / 'social-cards' / job_id
+    work.mkdir(parents=True, exist_ok=True)
+
+    def set_progress(percent: int, stage: str):
+        with app.state.Session() as db:
+            row = db.get(Record, job_id)
+            if row and row.payload.get('status') in ('queued', 'running'):
+                row.payload = {**row.payload, 'status': 'running', 'progress': percent, 'stage': stage}
+                row.updated_at = now()
+                db.commit()
+
+    try:
+        set_progress(10, '正在拆解文案结构与版式规划')
+        rendered = social_cards.generate_social_cards(
+            mode=mode,
+            title=title,
+            body=body,
+            style=style,
+            palette_id=palette,
+            page_count=page_count,
+            info_count=info_count,
+            info_ratio=info_ratio,
+            cover_title=cover_title,
+            short_title=short_title,
+            cover_photo=cover_photo,
+            on_progress=set_progress,
+        )
+        previews: list[dict] = []
+        for item in rendered:
+            fname = Path(item['filename']).name
+            (work / fname).write_bytes(item['bytes'])
+            previews.append({
+                'filename': fname,
+                'role': item['role'],
+                'ratio': item['ratio'],
+                'dimensions': list(item['dimensions']),
+                'label': item['label'],
+                'preview_url': f'/api/assets/cards/{job_id}/preview/{fname}',
+            })
+        with app.state.Session() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            job = db.get(Record, job_id)
+            if not job:
+                return
+            job.payload = {
+                **job.payload,
+                'status': 'ready',
+                'progress': 100,
+                'stage': f'已排版完成 {len(previews)} 张卡片，勾选需要关联的图片即可使用',
+                'previews': previews,
+                'error': None,
+            }
+            job.updated_at = now()
+            db.add(Record(
+                kind='audit',
+                owner_id=job.payload.get('requested_by'),
+                payload={'actor': actor_name, 'action': f'生成 {len(previews)} 张排版内容卡片', 'object_id': job.payload.get('draft_id')},
+            ))
+            db.commit()
+    except Exception as exc:
+        LOG.warning('Social card job %s failed (%s: %s)', job_id, type(exc).__name__, exc)
+        with app.state.Session() as db:
+            job = db.get(Record, job_id)
+            if job:
+                job.payload = {**job.payload, 'status': 'failed', 'stage': '排版失败', 'error': '卡片排版渲染中断，请稍后重试'}
+                job.updated_at = now()
+                db.commit()
 
 
 def _cover_job_view(row: Record | None) -> dict | None:
@@ -695,3 +854,211 @@ def register(app, get_db, current, audit):
                 p.unlink(missing_ok=True)
             raise
         return {'assets': created}
+
+    @app.get('/api/assets/cards/presets')
+    def social_card_presets(user=Depends(current)):
+        return social_cards.preset_catalog()
+
+    @app.get('/api/assets/cards/{draft_id}/status')
+    def social_card_status(draft_id: str, version: int, user=Depends(current), db=Depends(get_db)):
+        draft = _require_draft(db, user, draft_id, version=version)
+        job = _latest_social_card_job(db, draft_id, version)
+        base_title = str(draft.payload.get('cover') or draft.payload.get('title') or '').strip()
+        return {
+            'job': _social_card_job_view(job),
+            'default_cover_title': base_title,
+            'default_short_title': social_cards.shorten_title_for_square(base_title),
+            'has_existing_photo': bool(_find_existing_photo_path(app, db, draft_id, version)),
+        }
+
+    @app.post('/api/assets/cards/{draft_id}/generate', status_code=202)
+    def generate_social_cards_api(draft_id: str, data: SocialCardGenerateInput, user=Depends(current), db=Depends(get_db)):
+        draft = _require_draft(db, user, draft_id, write=True, version=data.version)
+        body = str(draft.payload.get('body') or '')
+        if not body.strip():
+            raise HTTPException(422, '当前稿件正文为空，无法排版生成卡片')
+        if data.mode == 'wechat_info' and data.info_count < 1:
+            raise HTTPException(422, '正文信息卡至少需要生成 1 张')
+        existing = _latest_social_card_job(db, draft_id, data.version)
+        if existing and existing.payload.get('status') in ('queued', 'running'):
+            return {'job': _social_card_job_view(existing)}
+
+        palette = data.palette if data.palette in social_cards.PALETTES else 'bone_vermilion'
+        title = str(draft.payload.get('title') or '精选内容')
+        cover_title = data.cover_title.strip() or str(draft.payload.get('cover') or title)
+        short_title = data.short_title.strip() or social_cards.shorten_title_for_square(cover_title)
+
+        cover_photo: bytes | None = None
+        if data.use_existing_photo:
+            photo_path = _find_existing_photo_path(app, db, draft_id, data.version)
+            if photo_path:
+                try:
+                    cover_photo = photo_path.read_bytes()
+                except OSError:
+                    cover_photo = None
+
+        job_id = uid()
+        job = Record(
+            id=job_id,
+            kind=SOCIAL_CARD_JOB_KIND,
+            ip_id=draft.ip_id,
+            owner_id=draft.owner_id,
+            payload={
+                'draft_id': draft_id,
+                'version': data.version,
+                'requested_by': user.id,
+                'mode': data.mode,
+                'style': data.style,
+                'palette': palette,
+                'page_count': data.page_count,
+                'info_count': data.info_count,
+                'info_ratio': data.info_ratio,
+                'cover_title': cover_title,
+                'short_title': short_title,
+                'status': 'queued',
+                'progress': 5,
+                'stage': '已提交排版卡片任务，准备渲染',
+                'previews': [],
+                'attached_filenames': [],
+                'error': None,
+            },
+        )
+        db.add(job)
+        db.commit()
+
+        actor_name = user.name or user.username
+        kwargs = dict(
+            mode=data.mode,
+            title=title,
+            body=body,
+            style=data.style,
+            palette=palette,
+            page_count=data.page_count,
+            info_count=data.info_count,
+            info_ratio=data.info_ratio,
+            cover_title=cover_title,
+            short_title=short_title,
+            cover_photo=cover_photo,
+            actor_name=actor_name,
+        )
+        if getattr(app.state, 'social_card_sync', False):
+            _run_social_card_job(app, job_id, **kwargs)
+            with app.state.Session() as fresh:
+                return {'job': _social_card_job_view(fresh.get(Record, job_id))}
+        threading.Thread(
+            target=_run_social_card_job,
+            args=(app, job_id),
+            kwargs=kwargs,
+            name=f'social-card-{job_id[:8]}',
+            daemon=True,
+        ).start()
+        return {'job': _social_card_job_view(job)}
+
+    @app.get('/api/assets/cards/{job_id}/preview/{filename}')
+    def preview_social_card(job_id: str, filename: str, user=Depends(current), db=Depends(get_db)):
+        job = db.get(Record, job_id)
+        if not live_record(job, SOCIAL_CARD_JOB_KIND):
+            raise HTTPException(404, '卡片排版任务不存在')
+        _require_draft(db, user, job.payload['draft_id'])
+        if '/' in filename or '\\' in filename or '..' in filename or Path(filename).name != filename:
+            raise HTTPException(404, '卡片预览文件不存在')
+        allowed = {item.get('filename') for item in (job.payload.get('previews') or [])}
+        if filename not in allowed:
+            raise HTTPException(404, '卡片预览文件不存在')
+        path = app.state.data_dir / 'social-cards' / job_id / filename
+        if not path.is_file():
+            raise HTTPException(404, '卡片预览文件不存在')
+        return FileResponse(path, media_type='image/png')
+
+    @app.post('/api/assets/cards/{job_id}/attach')
+    def attach_social_cards(job_id: str, data: SocialCardAttachInput, user=Depends(current), db=Depends(get_db)):
+        job = db.get(Record, job_id)
+        if not live_record(job, SOCIAL_CARD_JOB_KIND):
+            raise HTTPException(404, '卡片排版任务不存在')
+        p = job.payload or {}
+        if p.get('status') not in ('ready', 'attached'):
+            raise HTTPException(409, '请等待卡片排版完成后再关联')
+        draft = _require_draft(db, user, p['draft_id'], write=True, version=p['version'])
+
+        preview_map = {item['filename']: item for item in (p.get('previews') or []) if item.get('filename')}
+        chosen_names = list(dict.fromkeys(data.filenames))
+        missing = [name for name in chosen_names if name not in preview_map]
+        if missing:
+            raise HTTPException(422, '所选卡片不存在，请刷新后重试')
+
+        chosen_items = [preview_map[name] for name in chosen_names]
+        new_image_count = sum(1 for item in chosen_items if item.get('role') == 'image')
+        if new_image_count:
+            existing_count = sum(
+                1 for a in db.scalars(select(Record).where(Record.kind == 'assets'))
+                if live_record(a, 'assets')
+                and a.payload.get('draft_id') == draft.id
+                and a.payload.get('draft_version') == p['version']
+                and a.payload.get('type') == 'image'
+            )
+            if existing_count + new_image_count > 35:
+                raise HTTPException(422, f'当前稿件已有 {existing_count} 张配图，最多关联 35 张')
+
+        work = app.state.data_dir / 'social-cards' / job_id
+        assets_dir = app.state.data_dir / 'assets'
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        written: list[Path] = []
+        created: list[dict] = []
+        try:
+            sort_order = _next_image_sort_order(db, draft.id, p['version'])
+            for item in chosen_items:
+                fname = item['filename']
+                src = work / fname
+                if not src.is_file():
+                    raise HTTPException(409, f'未找到已排版的卡片文件：{fname}')
+                raw = src.read_bytes()
+                role = item.get('role') if item.get('role') in ('cover', 'cover2', 'image') else 'image'
+                asset_id = uid()
+                target = assets_dir / asset_id
+                target.write_bytes(raw)
+                written.append(target)
+                payload = {
+                    'draft_id': draft.id,
+                    'draft_version': p['version'],
+                    'type': role,
+                    'filename': fname,
+                    'mime': 'image/png',
+                    'bytes': len(raw),
+                    'hash': hashlib.sha256(raw).hexdigest(),
+                    'storage_mode': 'server_managed',
+                    'source_type': 'social_card',
+                    'ratio': item.get('ratio') or '3:4',
+                    'dimensions': item.get('dimensions') or [1080, 1440],
+                    'label': item.get('label') or fname,
+                    'card_style': p.get('style'),
+                    'card_palette': p.get('palette'),
+                }
+                if role == 'image':
+                    payload['sort_order'] = sort_order
+                    sort_order += 1
+                db.add(Record(
+                    id=asset_id,
+                    kind='assets',
+                    ip_id=draft.ip_id,
+                    owner_id=draft.owner_id,
+                    payload=payload,
+                ))
+                created.append({
+                    'id': asset_id,
+                    'type': role,
+                    'filename': fname,
+                    'ratio': payload['ratio'],
+                    'dimensions': payload['dimensions'],
+                    'label': payload['label'],
+                    'preview_url': f'/api/assets/{asset_id}/preview',
+                })
+            attached_filenames = list(dict.fromkeys([*(p.get('attached_filenames') or []), *chosen_names]))
+            job.payload = {**p, 'status': 'attached', 'attached_filenames': attached_filenames}
+            job.updated_at = now()
+            audit(db, user, f'排版生成并关联 {len(created)} 张内容卡片', draft.id)
+            db.commit()
+        except Exception:
+            for path in written:
+                path.unlink(missing_ok=True)
+            raise
+        return {'assets': created, 'job': _social_card_job_view(job)}

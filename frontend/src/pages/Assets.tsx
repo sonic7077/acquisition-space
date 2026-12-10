@@ -21,6 +21,7 @@ import PixelMediaPanel from "./PixelMediaPanel";
 import WechatImagePanel from "./WechatImagePanel";
 import WebImageMatchPanel from "./WebImageMatchPanel";
 import AiCoverPanel from "./AiCoverPanel";
+import SocialCardPanel from "./SocialCardPanel";
 import { formatName, publishDraftLabel } from "./publishDraftLabel";
 
 const approvalTime = new Intl.DateTimeFormat("zh-CN", {
@@ -87,6 +88,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [localBusy, setLocalBusy] = useState(false);
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [mediaMode, setMediaMode] = useState<"upload" | "generate">("upload");
+  const [mediaSubTab, setMediaSubTab] = useState<"card" | "alt">("card");
   const [myNode, setMyNode] = useState<Row | null>(null);
   const [pasteType, setPasteType] = useState<"video" | "cover" | "cover2" | "image">("video");
   const [pastePaths, setPastePaths] = useState("");
@@ -191,6 +193,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
     setPastePaths("");
     const d = uploadOptions.find(item => item.id === draftId);
     setMediaMode(generationLocked(d) ? "generate" : "upload");
+    setMediaSubTab("card");
     setPasteType(d?.publish_derivative && d?.skill === "tietu-writer" ? "image" : "video");
     setTarget(draftId);
     setPreview("");
@@ -493,20 +496,84 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               draftId={selectedDraft.id} version={selectedDraft.version} run={c.run}
               onAttached={() => markGenerated(selectedDraft.id, selectedDraft.version)} /> : <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10, minWidth: 0 }}>
               {isWechatDerivative && (
-                <WechatImagePanel
-                  key={`wx-${selectedDraft.id}:${selectedDraft.version}`}
-                  draft={selectedDraft}
-                  run={c.run}
-                  onGenerated={() => { void c.run(async () => {}); }}
-                />
+                <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8, minWidth: 0 }}>
+                  <div className="media-subtabs" role="tablist" aria-label="公众号配图方式">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mediaSubTab === "card"}
+                      className={mediaSubTab === "card" ? "is-active" : ""}
+                      onClick={() => setMediaSubTab("card")}
+                    >
+                      排版封面对 / 信息卡
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mediaSubTab === "alt"}
+                      className={mediaSubTab === "alt" ? "is-active" : ""}
+                      onClick={() => setMediaSubTab("alt")}
+                    >
+                      AI 绘画生图
+                    </button>
+                  </div>
+                  {mediaSubTab === "card" ? (
+                    <SocialCardPanel
+                      key={`sc-wx-${selectedDraft.id}:${selectedDraft.version}`}
+                      draft={selectedDraft}
+                      run={c.run}
+                      variant="wechat"
+                      onAttached={() => { void c.run(async () => {}); }}
+                    />
+                  ) : (
+                    <WechatImagePanel
+                      key={`wx-${selectedDraft.id}:${selectedDraft.version}`}
+                      draft={selectedDraft}
+                      run={c.run}
+                      onGenerated={() => { void c.run(async () => {}); }}
+                    />
+                  )}
+                </div>
               )}
               {supportsWebImageMatch && (
-                <WebImageMatchPanel
-                  key={`web-${selectedDraft.id}:${selectedDraft.version}`}
-                  draft={selectedDraft}
-                  run={c.run}
-                  onAttached={() => { void c.run(async () => {}); }}
-                />
+                <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8, minWidth: 0 }}>
+                  <div className="media-subtabs" role="tablist" aria-label="图文卡片与搜图方式">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mediaSubTab === "card"}
+                      className={mediaSubTab === "card" ? "is-active" : ""}
+                      onClick={() => setMediaSubTab("card")}
+                    >
+                      文案一键排版卡片
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mediaSubTab === "alt"}
+                      className={mediaSubTab === "alt" ? "is-active" : ""}
+                      onClick={() => setMediaSubTab("alt")}
+                    >
+                      联网智能搜图
+                    </button>
+                  </div>
+                  {mediaSubTab === "card" ? (
+                    <SocialCardPanel
+                      key={`sc-sm-${selectedDraft.id}:${selectedDraft.version}`}
+                      draft={selectedDraft}
+                      run={c.run}
+                      variant={selectedDraft.skill === "moments-writer" ? "moments" : "tietu"}
+                      onAttached={() => { void c.run(async () => {}); }}
+                    />
+                  ) : (
+                    <WebImageMatchPanel
+                      key={`web-${selectedDraft.id}:${selectedDraft.version}`}
+                      draft={selectedDraft}
+                      run={c.run}
+                      onAttached={() => { void c.run(async () => {}); }}
+                    />
+                  )}
+                </div>
               )}
               {generationLocked(selectedDraft) && <p className="muted">上传视频后，发布任务将选用自主上传的媒体。</p>}
               {!isWechatDerivative && (
@@ -690,6 +757,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       <td>
                         {assetTypeLabel(a)}
                         {["ai_generated", "wechat_ai", "cover_ai"].includes(a.source_type) && <small style={{ display: "block" }}>AI生成{a.ratio ? ` · ${a.ratio}` : ""}</small>}
+                        {a.source_type === "social_card" && <small style={{ display: "block" }}>排版卡片{a.ratio ? ` · ${a.ratio}` : ""}</small>}
                         {a.source_type === "web_search" && <small style={{ display: "block" }}>联网配图</small>}
                       </td>
                       <td>

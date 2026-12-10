@@ -55,7 +55,12 @@ def draft_fields(db, app, user, row, media_types):
         if skill in SHORT_SKILLS:
             complete = 'video' in types
         elif row.payload.get('publish_derivative'):
-            complete = bool(types & {'video', 'image'}) if skill == 'moments-writer' else 'image' in types
+            if skill == 'moments-writer':
+                complete = bool(types & {'video', 'image'})
+            elif skill == 'gzh-writer':
+                complete = bool(types & {'image', 'cover'})
+            else:
+                complete = 'image' in types
         else:
             complete = bool(types & {'video', 'image'})
         status = 'complete' if complete else None
