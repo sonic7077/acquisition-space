@@ -37,7 +37,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.2.2"
+AGENT_VERSION = "3.2.3"
 
 ALLOWED_AGENT_TOOLS = {
     "internal_self_upgrade",
@@ -413,14 +413,25 @@ def detect_vcat_running(system: str | None = None) -> bool:
     app_label = _PROMOTER_APP_LABEL
     try:
         if sys_name == "darwin":
+            # Use `ps -axo comm=` (executable path only, never CLI args) so concurrent
+            # health probes or unrelated shell/pgrep commands cannot falsely match.
             proc = subprocess.run(
-                ["pgrep", "-f", rf"{re.escape(app_label)}\.app/Contents/MacOS/|/Contents/MacOS/vcat"],
+                ["ps", "-axo", "comm="],
                 capture_output=True,
                 text=True,
-                timeout=1.5,
+                timeout=2.0,
                 check=False,
             )
-            return proc.returncode == 0
+            if proc.returncode != 0:
+                return False
+            app_marker = f"{app_label}.app/Contents/MacOS/"
+            for raw_line in proc.stdout.splitlines():
+                comm = raw_line.strip()
+                if not comm:
+                    continue
+                if app_marker in comm or comm.endswith("/Contents/MacOS/vcat"):
+                    return True
+            return False
         if sys_name.startswith("win"):
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.run(
@@ -440,13 +451,22 @@ def detect_vcat_running(system: str | None = None) -> bool:
                     return True
             return False
         proc = subprocess.run(
-            ["pgrep", "-f", r"/vcat($| )"],
+            ["ps", "-eo", "args="],
             capture_output=True,
             text=True,
-            timeout=1.5,
+            timeout=2.0,
             check=False,
         )
-        return proc.returncode == 0
+        if proc.returncode != 0:
+            return False
+        for raw_line in proc.stdout.splitlines():
+            parts = raw_line.strip().split(None, 1)
+            if not parts:
+                continue
+            exe = parts[0]
+            if exe == "vcat" or exe.endswith("/vcat"):
+                return True
+        return False
     except Exception:
         return False
 
@@ -1113,6 +1133,7 @@ class VcatAgentRunner:
         self._vcat_launcher = vcat_launcher
         self._vcat_cache: dict[str, Any] | None = None
         self._vcat_cache_ts = 0.0
+        self._vcat_status_lock = threading.Lock()
         self.install_kind = detect_install_kind()
         self.last_mcp_ready = False
         self.last_mcp_port_open = False
@@ -1522,49 +1543,50 @@ class VcatAgentRunner:
                 pass
 
     def get_vcat_status(self, *, refresh: bool = False) -> dict[str, Any]:
-        now = time.monotonic()
-        if not refresh and self._vcat_cache is not None and (now - self._vcat_cache_ts) < 1.5:
-            return dict(self._vcat_cache)
-        token_configured = bool((self.mcp_token or "").strip())
-        if self._mcp_client is None:
-            self._maybe_sync_mcp_port()
-            host, port = _parse_mcp_host_port(self.mcp_url)
-            port_open = _probe_tcp_port(host, port, timeout=0.4)
-            self.last_mcp_port_open = port_open
-            if port_open and token_configured and not self.last_mcp_ready:
-                try:
-                    self.probe_local_mcp()
-                except Exception:
-                    pass
-            elif not port_open and self.last_mcp_ready:
-                self.last_mcp_ready = False
-                self._mcp_session_id = None
-                self.last_mcp_error = f"本机发布端 ({host}:{port}) 未启动或未开启 MCP 服务"
-        else:
-            port_open = self.last_mcp_port_open
+        with self._vcat_status_lock:
+            now = time.monotonic()
+            if not refresh and self._vcat_cache is not None and (now - self._vcat_cache_ts) < 1.5:
+                return dict(self._vcat_cache)
+            token_configured = bool((self.mcp_token or "").strip())
+            if self._mcp_client is None:
+                self._maybe_sync_mcp_port()
+                host, port = _parse_mcp_host_port(self.mcp_url)
+                port_open = _probe_tcp_port(host, port, timeout=0.4)
+                self.last_mcp_port_open = port_open
+                if port_open and token_configured and not self.last_mcp_ready:
+                    try:
+                        self.probe_local_mcp()
+                    except Exception:
+                        pass
+                elif not port_open and self.last_mcp_ready:
+                    self.last_mcp_ready = False
+                    self._mcp_session_id = None
+                    self.last_mcp_error = f"本机发布端 ({host}:{port}) 未启动或未开启 MCP 服务"
+            else:
+                port_open = self.last_mcp_port_open
 
-        if callable(self._vcat_inspector):
-            info = dict(
-                self._vcat_inspector(
+            if callable(self._vcat_inspector):
+                info = dict(
+                    self._vcat_inspector(
+                        self.mcp_url,
+                        mcp_ready=self.last_mcp_ready,
+                        mcp_port_open=port_open,
+                        mcp_token_configured=token_configured,
+                        mcp_error=self.last_mcp_error,
+                    )
+                )
+            else:
+                info = inspect_local_vcat(
                     self.mcp_url,
                     mcp_ready=self.last_mcp_ready,
                     mcp_port_open=port_open,
                     mcp_token_configured=token_configured,
                     mcp_error=self.last_mcp_error,
+                    vcat_home=self._vcat_home,
                 )
-            )
-        else:
-            info = inspect_local_vcat(
-                self.mcp_url,
-                mcp_ready=self.last_mcp_ready,
-                mcp_port_open=port_open,
-                mcp_token_configured=token_configured,
-                mcp_error=self.last_mcp_error,
-                vcat_home=self._vcat_home,
-            )
-        self._vcat_cache = dict(info)
-        self._vcat_cache_ts = now
-        return info
+            self._vcat_cache = dict(info)
+            self._vcat_cache_ts = time.monotonic()
+            return info
 
     def health_snapshot(self) -> dict[str, Any]:
         vcat_info = self.get_vcat_status(refresh=False)
@@ -2388,7 +2410,10 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
             self._write_cors_headers(origin)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def _can_bootstrap_origin(self, raw_origin: str) -> bool:
             if not raw_origin:

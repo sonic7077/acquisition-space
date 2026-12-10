@@ -42,6 +42,16 @@ function formatBytes(size?: number | null): string {
   return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
 }
 
+function normalizeServerOrigin(raw?: string | null): string {
+  const s = String(raw || "").trim().replace(/\/+$/, "");
+  if (!s) return "";
+  try {
+    return new URL(s).origin.toLowerCase();
+  } catch {
+    return s.toLowerCase();
+  }
+}
+
 type Props = {
   ctx: Ctx;
   onClose: () => void;
@@ -63,6 +73,11 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
   const [vcatLaunching, setVcatLaunching] = useState<boolean>(false);
   const [vcatFeedback, setVcatFeedback] = useState<string>("");
   const autoPairedRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
+  const inflightProbeRef = useRef<Promise<Row | null> | null>(null);
+  const consecutiveProbeFailuresRef = useRef<number>(0);
+  const localOnlineRef = useRef<boolean>(false);
+  const localHealthRef = useRef<Row | null>(null);
 
   useEffect(() => {
     // Refine macOS CPU architecture asynchronously via User-Agent Client Hints when supported (Chromium)
@@ -91,32 +106,69 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
   }, []);
 
   const probeLocalSilent = async (): Promise<Row | null> => {
-    const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 1400);
-    try {
-      const resp = await fetch("http://127.0.0.1:18899/health", { signal: ctrl.signal });
-      if (!resp.ok) throw new Error("not ok");
-      const data = (await resp.json()) as Row;
-      setLocalHealth(data);
-      setLocalOnline(true);
-      return data;
-    } catch {
-      setLocalOnline(false);
-      setLocalHealth(null);
-      return null;
-    } finally {
-      window.clearTimeout(timer);
+    if (inflightProbeRef.current) {
+      return inflightProbeRef.current;
     }
+    const run = (async (): Promise<Row | null> => {
+      const ctrl = new AbortController();
+      const timer = window.setTimeout(() => ctrl.abort(), 3000);
+      try {
+        const resp = await fetch("http://127.0.0.1:18899/health", { signal: ctrl.signal });
+        if (!resp.ok) throw new Error("not ok");
+        const data = (await resp.json()) as Row;
+        consecutiveProbeFailuresRef.current = 0;
+        localHealthRef.current = data;
+        localOnlineRef.current = true;
+        if (mountedRef.current) {
+          setLocalHealth(data);
+          setLocalOnline(true);
+        }
+        return data;
+      } catch {
+        consecutiveProbeFailuresRef.current += 1;
+        // Debounce single transient timeout/jitter when the local agent is already confirmed online
+        if (localOnlineRef.current && consecutiveProbeFailuresRef.current < 2) {
+          return localHealthRef.current;
+        }
+        localOnlineRef.current = false;
+        localHealthRef.current = null;
+        if (mountedRef.current) {
+          setLocalOnline(false);
+          setLocalHealth(null);
+        }
+        return null;
+      } finally {
+        window.clearTimeout(timer);
+        inflightProbeRef.current = null;
+      }
+    })();
+    inflightProbeRef.current = run;
+    return run;
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     void probeLocalSilent();
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         void probeLocalSilent();
       }
     }, 2500);
-    return () => window.clearInterval(timer);
+    const pairedServerOrigin = normalizeServerOrigin(localHealth?.server_url);
+  const currentPageOrigin =
+    typeof window !== "undefined" ? normalizeServerOrigin(window.location.origin) : "";
+  const pairedToDifferentServer = Boolean(
+    localHealth?.paired &&
+      pairedServerOrigin &&
+      currentPageOrigin &&
+      pairedServerOrigin !== currentPageOrigin,
+  );
+  const pairedToCurrentServer = Boolean(localHealth?.paired && !pairedToDifferentServer);
+
+  return () => {
+      mountedRef.current = false;
+      window.clearInterval(timer);
+    };
   }, []);
 
   const handleOsChange = (nextOs: string) => {
@@ -322,6 +374,17 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
   const installerMeta: Row | null = config?.installers?.[osKey] || null;
   const isMac = osKey === "macos_arm64" || osKey === "macos_x64";
 
+  const pairedServerOrigin = normalizeServerOrigin(localHealth?.server_url);
+  const currentPageOrigin =
+    typeof window !== "undefined" ? normalizeServerOrigin(window.location.origin) : "";
+  const pairedToDifferentServer = Boolean(
+    localHealth?.paired &&
+      pairedServerOrigin &&
+      currentPageOrigin &&
+      pairedServerOrigin !== currentPageOrigin,
+  );
+  const pairedToCurrentServer = Boolean(localHealth?.paired && !pairedToDifferentServer);
+
   return (
     <Modal title="部署 / 配对我的本机执行端" onClose={onClose}>
       <Notice>
@@ -449,7 +512,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
             <div style={{ display: "grid", gap: 8 }}>
               <strong>第 3 步：自动连接并配对本机执行端</strong>
               {localOnline ? (
-                localHealth?.paired ? (
+                pairedToCurrentServer ? (
                   <div
                     style={{
                       display: "flex",
@@ -467,7 +530,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
                   >
                     <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
                       <CheckCircle2 size={15} color="#16a34a" />
-                      已连接本机执行端「{localHealth.node_name || "本机"}」（v{localHealth.agent_version || "?"}）
+                      已连接本机执行端「{localHealth?.node_name || "本机"}」（v{localHealth?.agent_version || "?"}）
                     </span>
                     <button
                       type="button"
@@ -485,6 +548,40 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
                     >
                       {pairingBusy ? "配对中…" : "重新配对"}
                     </button>
+                  </div>
+                ) : pairedToDifferentServer ? (
+                  <div
+                    style={{
+                      display: "grid",
+                      gap: 8,
+                      padding: "10px 12px",
+                      borderRadius: 8,
+                      border: "1px solid #fcd34d",
+                      background: "#fffbeb",
+                      color: "#92400e",
+                      fontSize: 13,
+                    }}
+                  >
+                    <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <ShieldAlert size={15} color="#d97706" />
+                      <strong>
+                        本机执行端当前配对的是另一套服务（{localHealth?.server_url}），尚未配对到当前环境（{window.location.origin}）
+                      </strong>
+                    </span>
+                    <span style={{ fontSize: 12 }}>
+                      如需切换到当前环境，请先在系统托盘中解除原配对，再点击下方按钮完成本环境配对。
+                    </span>
+                    <div className="button-row" style={{ flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={pairingBusy}
+                        onClick={triggerProtocolPair}
+                      >
+                        <ExternalLink size={13} />
+                        唤起本机执行端切换到当前环境
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   <div style={{ display: "grid", gap: 8 }}>
@@ -530,7 +627,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
               {pairMessage && <Notice>{pairMessage}</Notice>}
 
               {/* Step 4: Single-path Xiaovmao detection -> download / launch -> guide & token */}
-              {localOnline && (localHealth?.paired || pairSucceeded) && (
+              {localOnline && (pairedToCurrentServer || pairSucceeded) && (
                 <VcatOnboardingCard
                   localHealth={localHealth}
                   vcatDownloadUrl={config?.vcat_download_url || "https://baoteyun.com/vcat"}

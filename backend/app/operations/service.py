@@ -1888,6 +1888,7 @@ class VcatOperationsService:
         items: list[dict[str, Any]],
         default_source: str = "agent_sync",
         mark_missing: bool = True,
+        allow_revive_deleted: bool = False,
     ) -> tuple[int, int]:
         returned_uids: set[str] = set()
         synced = 0
@@ -1935,9 +1936,17 @@ class VcatOperationsService:
                     soft_deleted_stmt = soft_deleted_stmt.where(PlatformAccount.node_id == node.id)
                 if plat_code:
                     soft_deleted_stmt = soft_deleted_stmt.where(PlatformAccount.platform == plat_code)
-                if db.scalar(soft_deleted_stmt):
-                    continue
-            if existing and not existing.active and ((existing.account_status or "") == "deleted" or existing.deleted_at):
+                soft_deleted_row = db.scalar(soft_deleted_stmt)
+                if soft_deleted_row:
+                    if not allow_revive_deleted:
+                        continue
+                    existing = soft_deleted_row
+            if (
+                existing
+                and not existing.active
+                and ((existing.account_status or "") == "deleted" or existing.deleted_at)
+                and not allow_revive_deleted
+            ):
                 continue
             plat_name = str(raw.get("platformName") or PLATFORM_CN_MAP.get(plat_code, plat_code))
             raw_tags = raw.get("tags") if isinstance(raw.get("tags"), list) else []
@@ -1969,6 +1978,8 @@ class VcatOperationsService:
                 existing.active = True
                 if (existing.account_status or "active") != "disabled":
                     existing.account_status = "active"
+                if allow_revive_deleted:
+                    existing.deleted_at = None
                 existing.removed_at = None
                 existing.updated_at = now()
             else:
@@ -2401,8 +2412,13 @@ class VcatOperationsService:
             arguments={"uid": vendor_uid, "onlyRemoveFromSubUser": False},
             requires_rate_limit=True,
         )
+        already_missing = False
         if not res.ok:
-            raise HTTPException(502, res.error_message or "从发布端移除账号失败")
+            err_lower = str(res.error_message or "").strip().lower()
+            if any(k in err_lower for k in ("未找到账号", "账号不存在", "找不到账号", "not found", "does not exist")):
+                already_missing = True
+            else:
+                raise HTTPException(502, res.error_message or "从执行端移除账号失败")
 
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -2415,7 +2431,10 @@ class VcatOperationsService:
             acc.team_id = None
             acc.updated_at = now()
             db.commit()
-            return _account_dict(acc, exec_node)
+            out = _account_dict(acc, exec_node)
+            if already_missing:
+                out["already_missing_on_client"] = True
+            return out
 
     def _can_manage_account(
         self,
@@ -2754,6 +2773,24 @@ class VcatOperationsService:
         chosen = matched[0]
         expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
 
+        # Snapshot existing accounts on this node so subsequent poll imports ONLY the newly scanned account
+        baseline_snapshot: dict[str, Any] = {"captured": False, "accounts": {}}
+        try:
+            _, baseline_items, _ = self._fetch_all_remote_accounts(actor, node_id=node.id)
+            baseline_snapshot = {
+                "captured": True,
+                "accounts": {
+                    str(it["uid"]): {
+                        "platform": str(it.get("platform") or ""),
+                        "login_status": str(it.get("loginStatus") or ""),
+                    }
+                    for it in baseline_items
+                    if isinstance(it, dict) and it.get("uid")
+                },
+            }
+        except Exception:
+            baseline_snapshot = {"captured": False, "accounts": {}}
+
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             acc = db.get(PlatformAccount, account_id) if account_id else None
@@ -2766,6 +2803,7 @@ class VcatOperationsService:
                 status="WAITING_SCAN",
                 vendor_link_id=str(chosen.get("id") or ""),
                 encrypted_url=self.app.state.secrets.encrypt(str(chosen["url"])),
+                baseline_accounts_json=baseline_snapshot,
                 expires_at=expires,
                 created_by=actor.id,
             )
@@ -2924,6 +2962,186 @@ class VcatOperationsService:
             ch = db.get(AuthChallenge, challenge_id)
             acc = db.get(PlatformAccount, ch.account_id) if ch and ch.account_id else None
             return self._challenge_dict(ch, include_url=False, account=acc)
+
+    def poll_login_challenge(
+        self,
+        actor: User,
+        challenge_id: str,
+        *,
+        confirm_relogin: bool = False,
+    ) -> dict[str, Any]:
+        """Poll local promoter client for newly authorized account(s) vs baseline and import ONLY the diff."""
+        with self.Session() as db:
+            c = db.get(AuthChallenge, challenge_id)
+            if not c:
+                raise HTTPException(404, "授权挑战不存在")
+            if not can_access_owner(db, actor, c.created_by, write=True):
+                raise HTTPException(403, "无权轮询此挑战")
+            acc = db.get(PlatformAccount, c.account_id) if c.account_id else None
+            if c.status == "VERIFIED":
+                return {
+                    "detected": True,
+                    "status": "VERIFIED",
+                    "imported_accounts": [],
+                    "message": "已完成扫码授权",
+                    "challenge": self._challenge_dict(c, include_url=False, account=acc),
+                }
+            if c.status in ("CANCELLED", "EXPIRED") or c.expires_at < now():
+                if c.status not in ("CANCELLED", "EXPIRED"):
+                    c.status = "EXPIRED"
+                    c.updated_at = now()
+                    db.commit()
+                return {
+                    "detected": False,
+                    "status": c.status,
+                    "imported_accounts": [],
+                    "message": "本次登录链接已失效或已取消，请重新生成",
+                    "challenge": self._challenge_dict(c, include_url=False, account=acc),
+                }
+            if c.challenge_type not in LOGIN_LINK_CHALLENGE_TYPES:
+                return {
+                    "detected": False,
+                    "status": c.status,
+                    "imported_accounts": [],
+                    "message": "当前挑战类型不支持自动账号轮询",
+                    "challenge": self._challenge_dict(c, include_url=False, account=acc),
+                }
+            target_nid = c.node_id
+            ref_node = db.get(ExecutorNode, target_nid) if target_nid else None
+            if not ref_node or ref_node.status == "revoked":
+                target_nid = None
+            challenge_type = c.challenge_type
+            challenge_platform = c.platform
+            target_account_id = c.account_id
+            target_vendor_uid = acc.vendor_uid if acc else None
+            target_prev_login_status = acc.login_status if acc else None
+            baseline_raw = c.baseline_accounts_json if isinstance(c.baseline_accounts_json, dict) else {}
+
+        resolved_node, remote_items, _ = self._fetch_all_remote_accounts(actor, node_id=target_nid)
+        baseline_captured = bool(baseline_raw.get("captured"))
+        baseline_map: dict[str, dict[str, Any]] = (
+            baseline_raw.get("accounts") if isinstance(baseline_raw.get("accounts"), dict) else {}
+        )
+
+        matched_items: list[dict[str, Any]] = []
+        if challenge_type == "account_relogin" and target_account_id and target_vendor_uid:
+            target_raw = next(
+                (it for it in remote_items if isinstance(it, dict) and str(it.get("uid") or "") == target_vendor_uid),
+                None,
+            )
+            if target_raw is not None:
+                base_entry = baseline_map.get(target_vendor_uid) or {}
+                base_status = str(base_entry.get("login_status") or target_prev_login_status or "")
+                new_status = str(target_raw.get("loginStatus") or "")
+                was_expired = _is_login_expired(base_status)
+                now_valid = bool(new_status.strip()) and not _is_login_expired(new_status)
+                if (was_expired and now_valid) or confirm_relogin:
+                    matched_items = [target_raw]
+        else:
+            # new_account_iframe: strictly import ONLY newly added / newly re-authorized account(s), never existing ones
+            if not baseline_captured:
+                with self.Session() as db:
+                    owner_id = resolved_node.owner_user_id or actor.id
+                    existing_uids = {
+                        row.vendor_uid
+                        for row in db.scalars(
+                            select(PlatformAccount).where(PlatformAccount.owner_user_id == owner_id)
+                        )
+                    }
+                    baseline_map = {uid_k: {"platform": "", "login_status": "登录有效"} for uid_k in existing_uids}
+
+            brand_new = [
+                it for it in remote_items
+                if isinstance(it, dict) and it.get("uid") and str(it["uid"]) not in baseline_map
+            ]
+            plat_brand_new = [
+                it for it in brand_new
+                if str(it.get("platform") or "") == challenge_platform
+            ]
+            if plat_brand_new:
+                matched_items = plat_brand_new
+            elif brand_new:
+                matched_items = brand_new
+            else:
+                # Fallback: same-platform account that was expired in baseline and just became valid
+                reauthed = [
+                    it
+                    for it in remote_items
+                    if isinstance(it, dict)
+                    and it.get("uid")
+                    and str(it["uid"]) in baseline_map
+                    and str(it.get("platform") or "") == challenge_platform
+                    and _is_login_expired(str((baseline_map.get(str(it["uid"])) or {}).get("login_status") or ""))
+                    and bool(str(it.get("loginStatus") or "").strip())
+                    and not _is_login_expired(str(it.get("loginStatus") or ""))
+                ]
+                if reauthed:
+                    matched_items = reauthed
+
+        if not matched_items:
+            with self.Session() as db:
+                ch = db.get(AuthChallenge, challenge_id)
+                acc_row = db.get(PlatformAccount, ch.account_id) if ch and ch.account_id else None
+                return {
+                    "detected": False,
+                    "status": ch.status if ch else "WAITING_SCAN",
+                    "imported_accounts": [],
+                    "message": "等待手机扫码授权中…",
+                    "challenge": self._challenge_dict(ch, include_url=True, account=acc_row) if ch else None,
+                }
+
+        matched_uids = [str(it["uid"]) for it in matched_items if it.get("uid")]
+        imported_dicts: list[dict[str, Any]] = []
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            node_row = db.get(ExecutorNode, resolved_node.id)
+            self._upsert_platform_accounts(
+                db,
+                node=node_row,
+                actor=actor,
+                items=matched_items,
+                default_source="web_iframe",
+                mark_missing=False,
+                allow_revive_deleted=True,
+            )
+            ch = db.get(AuthChallenge, challenge_id)
+            if ch:
+                ch.status = "VERIFIED"
+                ch.completed_by = actor.id
+                ch.updated_at = now()
+            owner_id = (node_row.owner_user_id if node_row else None) or actor.id
+            imported_rows = list(
+                db.scalars(
+                    select(PlatformAccount).where(
+                        PlatformAccount.owner_user_id == owner_id,
+                        PlatformAccount.vendor_uid.in_(matched_uids),
+                        PlatformAccount.active.is_(True),
+                    )
+                )
+            )
+            imported_dicts = [_account_dict(r, node_row) for r in imported_rows]
+            db.commit()
+            ch_for_cleanup = ch
+
+        if ch_for_cleanup is not None:
+            self._cleanup_login_link(actor, ch_for_cleanup)
+
+        with self.Session() as db:
+            ch_final = db.get(AuthChallenge, challenge_id)
+            acc_final = db.get(PlatformAccount, ch_final.account_id) if ch_final and ch_final.account_id else None
+            names = "、".join(a["nickname"] for a in imported_dicts if a.get("nickname"))
+            msg = (
+                f"已完成重登并刷新账号「{names}」"
+                if challenge_type == "account_relogin" and names
+                else (f"已成功加入新业务账号「{names}」" if names else "已完成扫码授权")
+            )
+            return {
+                "detected": True,
+                "status": "VERIFIED",
+                "imported_accounts": imported_dicts,
+                "message": msg,
+                "challenge": self._challenge_dict(ch_final, include_url=False, account=acc_final) if ch_final else None,
+            }
 
     def cancel_challenge(self, actor: User, challenge_id: str) -> dict[str, Any]:
         with self.Session() as db:
