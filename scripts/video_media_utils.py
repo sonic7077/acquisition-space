@@ -1,7 +1,6 @@
-"""Shared FFmpeg, typography, palette, and built-in cover helpers for video compositors."""
+"""Shared FFmpeg/PyAV, typography, palette, and built-in cover helpers for video compositors."""
 
 from functools import lru_cache
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -10,8 +9,10 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 if __package__:
     from .pixel_video import wrap
+    from .pyav_media import extract_frame_rgb, ffmpeg_bin, find_any_font, probe_media
 else:
     from pixel_video import wrap
+    from pyav_media import extract_frame_rgb, ffmpeg_bin, find_any_font, probe_media
 
 
 COVER_SIZES = {'cover-portrait.png': (900, 1200), 'cover-landscape.png': (1200, 900)}
@@ -19,9 +20,11 @@ FFMPEG = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error']
 LOCAL_MP4 = ['-protocol_whitelist', 'file', '-f', 'mov', '-enable_drefs', '0', '-use_absolute_path', '0']
 FONT_CANDIDATES = (
     '/System/Library/Fonts/Hiragino Sans GB.ttc',
+    '/System/Library/Fonts/PingFang.ttc',
     '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc',
     '/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc',
     '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+    '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
 )
 
 
@@ -29,20 +32,26 @@ class CompositionError(Exception):
     pass
 
 
+def ffmpeg_cmd():
+    return [ffmpeg_bin() or 'ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error']
+
+
 @lru_cache(maxsize=16)
 def font(size):
     for path in (os.environ.get('PIXKIT_FONT'), *FONT_CANDIDATES):
         if path and Path(path).is_file():
             return ImageFont.truetype(path, size)
-    raise CompositionError('缺少视频合成所需的中文字体')
+    found = find_any_font(allow_download=True)
+    if found:
+        return ImageFont.truetype(found, size)
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def probe(path):
-    result = subprocess.run(
-        ['ffprobe', '-v', 'error', *LOCAL_MP4, '-show_streams', '-show_format', '-of', 'json', str(path)],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=25,
-    )
-    return json.loads(result.stdout)
+    return probe_media(path)
 
 
 def palette(tone):
@@ -57,7 +66,7 @@ def rows(text, face, width, limit):
     lines = list(wrap((text,), face, width))
     if len(lines) > limit:
         lines = lines[:limit]
-        while face.getlength(lines[-1] + '…') > width:
+        while lines[-1] and face.getlength(lines[-1] + '…') > width:
             lines[-1] = lines[-1][:-1]
         lines[-1] += '…'
     return lines
@@ -82,13 +91,23 @@ def square_scale(width, height):
 
 def build_covers(source, folder, title, seconds, colors):
     frame = folder / 'presenter-still.png'
-    subprocess.run(
-        [*FFMPEG, '-xerror', '-ss', f'{min(0.65, seconds * 0.25):.4f}', *LOCAL_MP4,
-         '-i', str(source), '-map', '0:v:0', '-frames:v', '1', '-vf', square_scale(960, 960),
-         '-threads', '2', str(frame)], check=True, timeout=40,
-    )
-    paper, ink, accent = colors
-    with Image.open(frame) as still:
+    ff = ffmpeg_bin()
+    still_img = None
+    if ff:
+        try:
+            subprocess.run(
+                [ff, '-nostdin', '-hide_banner', '-loglevel', 'error', '-xerror',
+                 '-ss', f'{min(0.65, seconds * 0.25):.4f}', *LOCAL_MP4,
+                 '-i', str(source), '-map', '0:v:0', '-frames:v', '1', '-vf', square_scale(960, 960),
+                 '-threads', '2', str(frame)], check=True, timeout=40,
+            )
+            still_img = Image.open(frame).convert('RGB')
+        except (OSError, subprocess.SubprocessError):
+            still_img = None
+    if still_img is None:
+        still_img = extract_frame_rgb(source, at_seconds=min(0.65, seconds * 0.25))
+    try:
+        paper, ink, accent = colors
         for name, size in COVER_SIZES.items():
             width, height = size
             cover = Image.new('RGB', size, paper)
@@ -102,6 +121,8 @@ def build_covers(source, folder, title, seconds, colors):
             widget = (72, 450, width - 72, height - 70) if portrait else (565, 68, width - 67, height - 68)
             left, top, right, bottom = widget
             draw.rounded_rectangle(widget, radius=22, fill=ink)
-            content = ImageOps.contain(still.convert('RGB'), (right - left - 12, bottom - top - 12))
+            content = ImageOps.contain(still_img, (right - left - 12, bottom - top - 12))
             cover.paste(content, (left + (right - left - content.width) // 2, top + (bottom - top - content.height) // 2))
             cover.save(folder / name)
+    finally:
+        still_img.close()

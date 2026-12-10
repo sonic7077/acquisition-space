@@ -260,3 +260,152 @@ def test_tietu_web_image_search_and_attach_with_derivative_progress(tmp_path):
             'items': [{'image_url': 'http://127.0.0.1/secret.png', 'title': 'bad'}],
         })
         assert bad.status_code == 422
+
+
+def test_headless_server_pyav_and_builtin_framevideo_for_non_admin(tmp_path, monkeypatch):
+    """Simulate headless Linux server: no ffmpeg/ffprobe, no FrameVideo CLI, stale env paths."""
+    import wave
+    import numpy as np
+    from scripts import chanjing_transition, framevideo_compositor, pixel_video, pyav_media
+    from backend.app.integrations import minimax_tts, transcript
+
+    # Block external ffmpeg, ffprobe, and FrameVideo CLI + inject stale env vars
+    monkeypatch.setattr(pyav_media, 'ffmpeg_bin', lambda: None)
+    monkeypatch.setattr(pyav_media, 'ffprobe_bin', lambda: None)
+    monkeypatch.setattr(transcript, 'ffmpeg_executable', lambda: None)
+    monkeypatch.setattr(pixel_media, 'ffmpeg_executable', lambda: None)
+    monkeypatch.setattr(minimax_tts, 'ffmpeg_executable', lambda: None)
+    monkeypatch.setenv('FRAMEVIDEO_RUNTIME_DIR', str(tmp_path / 'no-framevideo-cli'))
+    monkeypatch.setenv('ACQUISITION_PIXEL_SKILL', str(tmp_path / 'missing-skill-dir'))
+    monkeypatch.setenv('ACQUISITION_PIXEL_PYTHON', str(tmp_path / 'missing-python-bin'))
+
+    # 1. Readiness checks must fall back cleanly to bundled pixkit + sys.executable + PyAV + builtin compositor
+    assert pixel_media.audio_ready() is True
+    assert pixel_media.render_ready() is True
+    assert pixel_media.transition_runtime_ready() is True
+    assert pixel_media.framevideo_runtime_ready() is True
+    assert framevideo_compositor.compositor_status()['mode'] == 'builtin'
+
+    # 2. Non-admin config & enqueue succeed without ffmpeg or FrameVideo CLI
+    app = create_app(data_dir=tmp_path / 'data')
+    with TestClient(app) as admin:
+        _login(admin, 'admin', 'admin')
+        team = admin.post('/api/teams', json={'name': '无FFmpeg组'}).json()
+        ip = admin.post('/api/ips', json={'name': '测试IP', 'team_id': team['id']}).json()
+        admin.post('/api/users', json={
+            'username': 'headless_leader', 'password': 'Password123!',
+            'name': '张伟测试', 'role': 'leader', 'team_id': team['id'], 'ip_ids': [ip['id']],
+        })
+        assert admin.put('/api/settings', json={
+            'pixel_media': {'enabled': True},
+            'framevideo': {'enabled': True, 'app_id': 'cj-app-1', 'secret_key': 'cj-sec-1'},
+            'minimax_tts': {'enabled': True, 'api_key': 'sk-api-headless-key', 'voice_id': 'SystemVoice01', 'voice_name': '系统音色'},
+        }).status_code == 200
+        with app.state.Session() as db:
+            uid_admin = admin.get('/api/auth/me').json()['id']
+            db.add(Record(
+                id=f'chanjing-person:{uid_admin}', kind='chanjing_person', owner_id=uid_admin,
+                payload={'id': 'person-sys', 'name': '系统数字人', 'app_id': 'cj-app-1'},
+            ))
+            db.commit()
+
+    with TestClient(app) as leader:
+        _login(leader, 'headless_leader', 'Password123!')
+        cfg = leader.get('/api/assets/pixel/config').json()
+        assert cfg['enabled'] is True
+        assert cfg['unavailable_reasons'] == []
+        assert cfg['using_system_media'] is True
+        assert cfg['framevideo_runtime_ready'] is True
+        assert cfg['diagnostics']['frame_runtime_mode'] == 'builtin'
+        assert cfg['personal_avatar'] == {'id': 'person-sys', 'name': '系统数字人'}
+        pixel_scheme = next(s for s in cfg['schemes'] if s['id'] == 'pixel')
+        fv_scheme = next(s for s in cfg['schemes'] if s['id'] == 'framevideo')
+        assert all(v['available'] for v in pixel_scheme['variants'])
+        assert fv_scheme['variants'][0]['available'] is True
+
+        draft = leader.post('/api/drafts', json={
+            'ip_id': ip['id'], 'skill': 'original-video-writer',
+            'title': '无FFmpeg环境验证', 'body': '这是一条验证无系统FFmpeg时非管理员依然可提交视频生成的口播稿件。',
+        }).json()
+        leader.post(f"/api/drafts/{draft['id']}/approve", json={'version': draft['version']})
+        sub_pixel = leader.post('/api/assets/pixel', data={
+            'draft_id': draft['id'], 'version': str(draft['version']),
+            'scheme': 'pixel', 'variant': 'arcade', 'voice': 'male',
+        })
+        assert sub_pixel.status_code == 202, sub_pixel.text
+
+    # 3. Real PyAV-only audio decode & WAV conversion (no ffmpeg)
+    sr = 24000
+    t = np.linspace(0, 1.2, int(sr * 1.2), endpoint=False)
+    pcm_in = (np.sin(2 * np.pi * 440 * t) * 12000).astype(np.int16)
+    wav_24k = tmp_path / 'sample24k.wav'
+    with wave.open(str(wav_24k), 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm_in.tobytes())
+    decoded_pcm = minimax_tts._decode_audio_to_pcm(wav_24k.read_bytes(), input_format='wav')
+    assert len(decoded_pcm) > 10000
+    wav_16k = tmp_path / 'sample16k.wav'
+    transcript.audio_file(wav_24k, wav_16k)
+    with wave.open(str(wav_16k), 'rb') as wf:
+        assert wf.getframerate() == 16000 and wf.getnchannels() == 1 and wf.getnframes() > 16000
+
+    # 4. Real PyAV-only pixel video render + verify_render (no ffmpeg/ffprobe)
+    pix_dir = tmp_path / 'pix_job'
+    pix_dir.mkdir()
+    (pix_dir / 'narration.wav').write_bytes(wav_24k.read_bytes())
+    (pix_dir / 'captions.json').write_text(
+        json.dumps([[0.0, 0.6, '无FFmpeg纯PyAV像素渲染'], [0.6, 1.2, '三种风格清晰呈现']], ensure_ascii=False),
+        encoding='utf-8',
+    )
+    manifest = pix_dir / 'job.json'
+    manifest.write_text(json.dumps({
+        'title': '无FFmpeg像素验证',
+        'body': '无FFmpeg纯PyAV像素渲染。三种风格清晰呈现。',
+        'scheme': 'pixel', 'variant': 'arcade', 'external_covers': False,
+    }, ensure_ascii=False), encoding='utf-8')
+    import scripts.pixkit as pixkit_mod
+    monkeypatch.setattr(pixkit_mod, 'find_ffmpeg', lambda: None)
+    # Also force pixel_video's dynamically loaded pixkit to see no ffmpeg via env/which
+    monkeypatch.setattr('shutil.which', lambda _name: None)
+    import imageio_ffmpeg
+    monkeypatch.setattr(imageio_ffmpeg, 'get_ffmpeg_exe', lambda: (_ for _ in ()).throw(RuntimeError('disabled')))
+    pixel_video.render(manifest, pixel_media.skill_dir())
+    assert (pix_dir / 'video.mp4').stat().st_size > 10000
+    assert (pix_dir / 'cover-portrait.png').is_file()
+    assert (pix_dir / 'cover-landscape.png').is_file()
+
+    # 5. Real builtin digital human compositor render (no FrameVideo CLI / Chrome / ffmpeg / ffprobe)
+    fv_dir = tmp_path / 'fv_job'
+    fv_dir.mkdir()
+    (fv_dir / 'narration.wav').write_bytes(wav_16k.read_bytes())
+    (fv_dir / 'captions.json').write_text(
+        json.dumps([[0.0, 0.6, '数字人内置合成测试'], [0.6, 1.2, '无需浏览器与外部工具']], ensure_ascii=False),
+        encoding='utf-8',
+    )
+    (fv_dir / 'job.json').write_text(json.dumps({
+        'title': '数字人内置合成验证', 'body': '数字人内置合成测试。', 'aspect_ratio': '9:16',
+        'prompt': '', 'external_covers': False,
+    }, ensure_ascii=False), encoding='utf-8')
+    # Build synthetic presenter-source.mp4 using PyAV
+    presenter_frames = [
+        np.full((320, 180, 3), (40 + i * 5, 100, 180), dtype=np.uint8)
+        for i in range(30)
+    ]
+    pyav_media.encode_video_pyav(presenter_frames, 180, 320, 24, fv_dir / 'presenter-source.mp4')
+    res = framevideo_compositor.render(fv_dir)
+    assert res['mode'] == 'builtin'
+    assert (fv_dir / 'video.mp4').stat().st_size > 10000
+    assert (fv_dir / 'cover-portrait.png').is_file()
+    assert (fv_dir / 'cover-landscape.png').is_file()
+
+    # 6. Real PyAV-only digital human transition compose (no ffmpeg/ffprobe)
+    tr_dir = tmp_path / 'tr_job'
+    tr_dir.mkdir()
+    (tr_dir / 'explainer-source.mp4').write_bytes((pix_dir / 'video.mp4').read_bytes())
+    (tr_dir / 'presenter-source.mp4').write_bytes((fv_dir / 'presenter-source.mp4').read_bytes())
+    (tr_dir / 'narration.wav').write_bytes(wav_16k.read_bytes())
+    chanjing_transition.compose(tr_dir, 0.4, '#151e2a')
+    assert (tr_dir / 'video.mp4').stat().st_size > 10000
+

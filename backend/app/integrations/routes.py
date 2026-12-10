@@ -100,7 +100,7 @@ def register(app, get_db, current, audit):
                 'budget_date': budget_date, 'budget_scope': 'user',
                 'feishu_enabled': bool(fs.get('enabled')), 'feishu_ready': feishu_ready,
                 'local_whisper_ready': bool(whisper_spec), 'whisper_engine': whisper_engine,
-                'ffmpeg_ready': bool(transcript_mod.ffmpeg_executable()),
+                'ffmpeg_ready': bool(transcript_mod.ffmpeg_executable() or transcript_mod.pyav_available()),
                 'platforms': list(PLATFORMS.values()), 'platform_ids': list(PLATFORMS)}
 
     @app.get('/api/collection/usage-log')

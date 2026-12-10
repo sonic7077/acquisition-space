@@ -29,7 +29,7 @@ from .permissions import has_feature
 from . import pixel_voice
 from .integrations import minimax_tts, video_covers
 from .integrations.common import IntegrationError
-from .integrations.transcript import ffmpeg_executable
+from .integrations.transcript import ffmpeg_executable, pyav_available
 from .security import can_record, require_record
 from scripts.video_schemes import NARRATION_SPEED, STYLES, catalog, render_options
 
@@ -99,10 +99,14 @@ class RenderError(Exception):
 def skill_dir():
     configured = os.environ.get('ACQUISITION_PIXEL_SKILL', '').strip()
     if configured:
-        return Path(configured).expanduser()
+        cand = Path(configured).expanduser()
+        if (cand / 'scripts/pixkit.py').is_file():
+            return cand
     bundled = ROOT / 'scripts' / 'pixkit.py'
     if bundled.is_file():
         return ROOT
+    if configured:
+        return Path(configured).expanduser()
     return Path.home() / '.codex/skills/pixel-explainer-video'
 
 
@@ -112,7 +116,12 @@ def voice_dir():
 
 
 def render_python():
-    return os.environ.get('ACQUISITION_PIXEL_PYTHON') or sys.executable
+    configured = os.environ.get('ACQUISITION_PIXEL_PYTHON', '').strip()
+    if configured:
+        cand = Path(configured).expanduser()
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return sys.executable
 
 
 def cleanup_obsolete_local_tts_files(data_dir: Path | None = None) -> list[str]:
@@ -144,7 +153,15 @@ def cleanup_obsolete_local_tts_files(data_dir: Path | None = None) -> list[str]:
 
 
 def audio_ready():
-    return bool(ffmpeg_executable())
+    return bool(ffmpeg_executable() or pyav_available())
+
+
+def audio_backend_name():
+    try:
+        from scripts.pyav_media import media_backend
+        return media_backend()
+    except Exception:
+        return 'ffmpeg' if ffmpeg_executable() else 'none'
 
 
 def render_ready():
@@ -158,12 +175,16 @@ def lanshu_runtime_ready():
     return bool(audio_ready() and runtime_ready() and cover_font())
 
 
-def framevideo_runtime_ready():
+def framevideo_runtime_status():
     try:
-        from scripts.framevideo_compositor import status
-        return bool(status().get('ready'))
+        from scripts.framevideo_compositor import compositor_status
+        return compositor_status()
     except (ImportError, OSError):
-        return False
+        return {'ready': False, 'mode': 'none', 'reason': '无法加载数字人合成组件'}
+
+
+def framevideo_runtime_ready():
+    return bool(framevideo_runtime_status().get('ready'))
 
 
 def unified_chanjing_config(payload, *, agent=False):
@@ -359,53 +380,84 @@ def register(app, get_db, current, audit):
         saved = settings(db)
         minimax_cfg = minimax_settings(db)
         minimax_enabled = minimax_tts.minimax_ready(minimax_cfg, app.state.secrets)
-        pixel = bool(saved.get('enabled') and render_ready() and minimax_enabled)
-        lanshu = bool(saved.get('enabled') and lanshu_runtime_ready() and minimax_enabled)
+        pixel_env_ok = render_ready()
+        lanshu_env_ok = lanshu_runtime_ready()
+        pixel = bool(saved.get('enabled') and pixel_env_ok and minimax_enabled)
+        lanshu = bool(saved.get('enabled') and lanshu_env_ok and minimax_enabled)
         local = pixel or lanshu
         frame_config = framevideo_settings(db)
         agent_config = framevideo_settings(db, agent=True)
         frame_on = bool(frame_config.get('enabled') or agent_config.get('enabled'))
         runtime_ready = framevideo_runtime_ready()
+        fv_status = framevideo_runtime_status() if not runtime_ready else {'ready': True, 'mode': framevideo_runtime_status().get('mode', 'builtin')}
         frame_credentials = framevideo_credentials(app, frame_config)
         frame_ready = bool(runtime_ready and frame_credentials)
         agent_ready = bool(runtime_ready and framevideo_credentials(app, agent_config, agent=True))
         enabled = local or (frame_on and frame_ready and minimax_enabled)
         frame_reason = (STYLES['framevideo']['presenter'][1] if frame_on and frame_ready and minimax_enabled else
                         '请管理员先在「系统设置 → 音频配置」启用音频服务' if frame_on and frame_ready and not minimax_enabled else
-                        '缺少数字人服务端凭证或渲染运行环境' if frame_on else '管理员尚未启用数字人')
+                        '数字人尚未填写有效凭证' if frame_on and not frame_credentials else
+                        '缺少数字人服务端合成环境' if frame_on else '管理员尚未启用数字人')
         schemes = catalog(framevideo_available=frame_on and frame_ready and minimax_enabled, framevideo_description=frame_reason)
         for scheme in schemes:
             for variant in scheme['variants']:
                 if scheme['id'] == 'pixel':
                     variant['available'] = pixel
-                    if saved.get('enabled') and render_ready() and not minimax_enabled:
+                    if saved.get('enabled') and pixel_env_ok and not minimax_enabled:
                         variant['description'] = '请管理员先在「系统设置 → 音频配置」启用音频服务'
                 elif scheme['id'] == 'lanshu':
                     variant['available'] = lanshu
                     if not lanshu:
                         variant['description'] = (
                             '请管理员先在「系统设置 → 音频配置」启用音频服务'
-                            if saved.get('enabled') and lanshu_runtime_ready() and not minimax_enabled
+                            if saved.get('enabled') and lanshu_env_ok and not minimax_enabled
                             else LANSHU_UNAVAILABLE
                         )
                 if style_demo_file(scheme['id'], variant['id']):
                     variant['demo_url'] = str(app.url_path_for('style_demo', scheme=scheme['id'], variant=variant['id']))
         minimax_voice_id = (minimax_cfg.get('voice_id') or '').strip() if minimax_enabled else ''
         minimax_voice_name = ((minimax_cfg.get('voice_name') or '').strip() or minimax_voice_id) if minimax_voice_id else ''
+        audio_ok = audio_ready()
+        pixkit_ok = (skill_dir() / 'scripts/pixkit.py').is_file()
+        py_ok = Path(render_python()).is_file()
         unavailable_reasons: list[str] = []
         if not minimax_enabled:
             unavailable_reasons.append('系统级「音频配置」尚未启用或未填写 API Key')
         if not saved.get('enabled') and not frame_on:
             unavailable_reasons.append('系统设置中「像素视频」和「数字人」开关均未开启')
         elif not enabled:
-            if saved.get('enabled') and not render_ready() and not lanshu_runtime_ready():
-                unavailable_reasons.append('运行主机缺少像素/蓝书渲染环境或 FFmpeg')
+            if saved.get('enabled') and not pixel_env_ok and not lanshu_env_ok:
+                if not audio_ok:
+                    unavailable_reasons.append('运行主机缺少音视频编解码组件（FFmpeg / PyAV）')
+                if not pixkit_ok:
+                    unavailable_reasons.append('运行主机缺少像素渲染引擎脚本（scripts/pixkit.py）')
+                if not py_ok:
+                    unavailable_reasons.append('运行主机像素渲染 Python 解释器不可用')
+                if audio_ok and pixkit_ok and py_ok:
+                    unavailable_reasons.append('运行主机像素渲染环境未就绪')
             if frame_on and not frame_ready:
-                unavailable_reasons.append('数字人缺少有效凭证或服务端渲染环境')
+                if not frame_credentials:
+                    unavailable_reasons.append('数字人尚未配置有效的 App ID 与 Secret Key')
+                if not runtime_ready:
+                    detail = (fv_status.get('reason') or '').strip()
+                    unavailable_reasons.append(f'数字人服务端合成环境未就绪（{detail}）' if detail else '数字人服务端合成环境未就绪')
         return {
             'enabled': enabled,
             'unavailable_reasons': unavailable_reasons,
             'using_system_media': user.role != 'admin',
+            'diagnostics': {
+                'minimax_ready': minimax_enabled,
+                'pixel_enabled': bool(saved.get('enabled')),
+                'audio_backend': audio_backend_name(),
+                'pixkit_ready': pixkit_ok,
+                'python_ready': py_ok,
+                'pixel_ready': pixel,
+                'lanshu_ready': lanshu,
+                'frame_enabled': frame_on,
+                'frame_credentials_ready': bool(frame_credentials),
+                'frame_runtime_mode': fv_status.get('mode', 'none') if runtime_ready else 'none',
+                'frame_ready': frame_ready,
+            },
             'schemes': schemes,
             'framevideo_runtime_ready': frame_ready,
             'chanjing_agent_runtime_ready': agent_ready,
@@ -680,7 +732,7 @@ def register(app, get_db, current, audit):
             if not transition_runtime_ready():
                 raise HTTPException(409, '请管理员检查 FFmpeg 和 FFprobe 后再恢复')
         elif not framevideo_runtime_ready():
-            raise HTTPException(409, '请管理员检查 FrameVideo 运行环境后再恢复')
+            raise HTTPException(409, '请管理员检查数字人服务端合成环境后再恢复')
         if not cloud_sources_ready(work, transition):
             agent = payload.get('variant') == 'agent'
             frame_config = framevideo_settings(db, agent=agent)
@@ -772,11 +824,13 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
     # Kill the process group, including FFmpeg children of the renderer.
     env = {key: os.environ[key] for key in (
         'PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME',
-        'HF_HOME', 'HF_HUB_OFFLINE', 'PIXKIT_FONT', 'PIXKIT_FFMPEG',
+        'HF_HOME', 'HF_HUB_OFFLINE', 'PIXKIT_FONT', 'PIXKIT_FFMPEG', 'IMAGEIO_FFMPEG_EXE',
         'ACQUISITION_PRESENTER_FONT', 'ACQUISITION_LANSHU_RUNTIME', 'ACQUISITION_LANSHU_FONT',
         'ACQUISITION_PIXEL_TTS_DIR', 'ACQUISITION_PIXEL_SKILL',
-        'FRAMEVIDEO_RUNTIME_DIR', 'FRAMEVIDEO_BROWSER_PATH',
+        'FRAMEVIDEO_RUNTIME_DIR', 'FRAMEVIDEO_BROWSER_PATH', 'PYTHONPATH',
     ) if key in os.environ}
+    existing_pp = env.get('PYTHONPATH', '')
+    env['PYTHONPATH'] = f'{ROOT}{os.pathsep}{existing_pp}' if existing_pp else str(ROOT)
     log_path = work / 'output.log'
     deadline = monotonic() + timeout
     with log_path.open('ab') as log, log_path.open('rb') as reader:
@@ -916,6 +970,20 @@ def generate_minimax_narration(work, payload, config, secrets, stage=None):
         raise RenderError(str(exc)) from exc
 
 
+def prepare_presenter_wav(src, dst, work, error_msg):
+    ff = ffmpeg_executable()
+    if ff:
+        run_command([ff, '-v', 'error', '-nostdin', '-i', str(src),
+                     '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(dst)],
+                    work, 30, error_msg)
+        return
+    try:
+        from scripts.pyav_media import convert_audio_to_wav
+        convert_audio_to_wav(src, dst, sample_rate=16000, channels=1)
+    except Exception as exc:
+        raise RenderError(error_msg) from exc
+
+
 def generate_framevideo(work, payload, stage, checkpoint, *, credentials, minimax_config=None, secrets=None):
     from .integrations.chanjing import ChanjingError, error_message
 
@@ -927,9 +995,7 @@ def generate_framevideo(work, payload, stage, checkpoint, *, credentials, minima
     if payload['voice'] in ('minimax', 'male', 'female') and minimax_config and secrets:
         seconds = generate_minimax_narration(work, payload, minimax_config or {}, secrets, stage)
         narration = work / 'presenter.wav'
-        run_command([ffmpeg_executable() or 'ffmpeg', '-v', 'error', '-nostdin', '-i', str(work / 'narration.wav'),
-                     '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(narration)],
-                    work, 30, '无法准备配音供数字人口型同步')
+        prepare_presenter_wav(work / 'narration.wav', narration, work, '无法准备配音供数字人口型同步')
         stage('presenting', 40)
         try:
             with chanjing_session(framevideo_client(payload), credentials, stage, checkpoint) as service:
@@ -971,7 +1037,7 @@ def cloud_sources_ready(work, transition):
 
 
 def transition_runtime_ready():
-    return bool(ffmpeg_executable())
+    return bool(ffmpeg_executable() or pyav_available())
 
 
 def recover_framevideo(work, payload, stage, *, credentials):
@@ -1003,7 +1069,7 @@ def compose_framevideo(work, payload, stage):
     manifest = {key: payload[key] for key in ('title', 'cover', 'body', 'prompt', 'external_covers')}
     (work / 'job.json').write_text(json.dumps({**manifest, 'aspect_ratio': '9:16'}, ensure_ascii=False), encoding='utf-8')
     run_command([sys.executable, str(ROOT / 'scripts/framevideo_compositor.py'), 'render', '--job-dir', str(work)],
-                work, FRAMEVIDEO_RENDER_TIMEOUT, 'FrameVideo 本地渲染失败，请联系管理员检查运行环境',
+                work, FRAMEVIDEO_RENDER_TIMEOUT, '数字人视频合成失败，请联系管理员检查运行环境',
                 progress=lambda percent: stage('rendering', 75 + (percent - 45) * 23 // 53))
 
 
@@ -1016,9 +1082,7 @@ def generate_transition(work, payload, stage, checkpoint, credentials):
         raise RenderError('配音太短，无法插入数字人转场')
     (work / 'video.mp4').replace(work / 'explainer-source.mp4')
     narration = work / 'presenter.wav'
-    run_command([ffmpeg_executable() or 'ffmpeg', '-v', 'error', '-nostdin', '-i', str(work / 'narration.wav'),
-                 '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(narration)],
-                work, 30, '无法准备数字人的全段配音')
+    prepare_presenter_wav(work / 'narration.wav', narration, work, '无法准备数字人的全段配音')
     stage('presenting', 70)
     try:
         with chanjing_session(ChanjingClient, credentials,

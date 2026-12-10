@@ -229,16 +229,24 @@ def read_platform_audio(http, urls, media, target, progress):
 
 def ffmpeg_executable() -> str | None:
     found = shutil.which('ffmpeg')
-    if found:
+    if found and os.access(found, os.X_OK):
         return found
     try:
         import imageio_ffmpeg
         exe = imageio_ffmpeg.get_ffmpeg_exe()
-        if exe and Path(exe).is_file():
+        if exe and Path(exe).is_file() and os.access(exe, os.X_OK):
             return exe
     except Exception:
         pass
     return None
+
+
+def pyav_available() -> bool:
+    try:
+        from scripts.pyav_media import pyav_available as _pyav_ok
+        return _pyav_ok()
+    except Exception:
+        return False
 
 
 def audio_file(source, target):
@@ -251,23 +259,27 @@ def audio_file(source, target):
     except (wave.Error, EOFError):
         pass
     ffmpeg = ffmpeg_executable()
-    if not ffmpeg:
-        raise HTTPException(409, '音轨提取需要本机安装 FFmpeg，请联系管理员或手工补充逐字稿')
+    if not ffmpeg and not pyav_available():
+        raise HTTPException(409, '音轨提取需要本机安装 FFmpeg 或 PyAV，请联系管理员或手工补充逐字稿')
     try:
-        subprocess.run(
-            [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-protocol_whitelist', 'file',
-             '-format_whitelist', 'mov,matroska,webm,mp3,wav,ogg,aac,flac,m4v',
-             '-threads', '1', '-i', str(source), '-map', '0:a:0', '-ac', '1', '-ar', '16000',
-             '-c:a', 'pcm_s16le', '-t', str(MAX_AUDIO_SECONDS + 1), str(target)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=90, check=True,
-        )
+        if ffmpeg:
+            subprocess.run(
+                [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-protocol_whitelist', 'file',
+                 '-format_whitelist', 'mov,matroska,webm,mp3,wav,ogg,aac,flac,m4v',
+                 '-threads', '1', '-i', str(source), '-map', '0:a:0', '-ac', '1', '-ar', '16000',
+                 '-c:a', 'pcm_s16le', '-t', str(MAX_AUDIO_SECONDS + 1), str(target)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=90, check=True,
+            )
+        else:
+            from scripts.pyav_media import convert_audio_to_wav
+            convert_audio_to_wav(source, target, sample_rate=16000, channels=1, max_seconds=MAX_AUDIO_SECONDS + 1)
         with wave.open(str(target), 'rb') as wav:
             if wav.getnframes() > 16_000 * MAX_AUDIO_SECONDS:
                 raise HTTPException(422, SUPPORTED_AUDIO_ERROR)
             if not wav.getnframes():
                 raise IntegrationError('视频没有可转写的音轨，请手工补充逐字稿')
-    except (OSError, subprocess.SubprocessError, wave.Error, EOFError):
+    except (OSError, subprocess.SubprocessError, wave.Error, EOFError, ValueError):
         raise IntegrationError('无法读取视频音轨，可能已加密或没有声音，请手工补充逐字稿') from None
     return target
 

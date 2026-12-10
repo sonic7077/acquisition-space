@@ -14,15 +14,20 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from PIL import Image, ImageDraw, ImageOps
+import numpy as np
+
 if __package__:
     from .video_media_utils import (COVER_SIZES, FFMPEG, LOCAL_MP4, CompositionError,
                                     build_covers, font, palette, probe, rows, square_scale)
     from .pixel_video import display_text, read_caption_rows
+    from .pyav_media import encode_video_pyav, ffmpeg_bin, media_ready
     from .video_schemes import render_options
 else:
     from video_media_utils import (COVER_SIZES, FFMPEG, LOCAL_MP4, CompositionError,
                                    build_covers, font, palette, probe, rows, square_scale)
     from pixel_video import display_text, read_caption_rows
+    from pyav_media import encode_video_pyav, ffmpeg_bin, media_ready
     from video_schemes import render_options
 
 
@@ -112,7 +117,24 @@ def status():
         return {'ready': False, 'version': VERSION, 'reason': str(exc)}
     except (OSError, ValueError, subprocess.SubprocessError):
         return {'ready': False, 'version': VERSION, 'reason': '无法检查 FrameVideo 本机环境'}
-    return {'ready': True, 'version': VERSION, 'reason': ''}
+    return {'ready': True, 'mode': 'framevideo', 'version': VERSION, 'reason': ''}
+
+
+def builtin_status():
+    if not media_ready():
+        return {'ready': False, 'mode': 'none', 'version': VERSION, 'reason': '缺少音视频编解码组件（FFmpeg / PyAV）'}
+    try:
+        font(24)
+    except Exception as exc:
+        return {'ready': False, 'mode': 'none', 'version': VERSION, 'reason': f'缺少视频合成字体（{exc}）'}
+    return {'ready': True, 'mode': 'builtin', 'version': VERSION, 'reason': ''}
+
+
+def compositor_status():
+    cli_state = status()
+    if cli_state.get('ready'):
+        return cli_state
+    return builtin_status()
 
 
 def _cli(root, cwd, *args, timeout=40):
@@ -160,12 +182,12 @@ def install():
 
 def _narration_format(path):
     try:
-        raw = _run(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file', '-f', 'wav',
-                    '-show_streams', '-show_format', '-of', 'json', str(path)], timeout=15)
-        stream, = json.loads(raw)['streams']
-        seconds = float(stream['duration'])
-        rate, channels = int(stream['sample_rate']), stream['channels']
-    except (subprocess.SubprocessError, OSError, KeyError, TypeError, ValueError) as exc:
+        report = probe(path)
+        audio_streams = [s for s in report.get('streams', []) if s.get('codec_type') == 'audio']
+        stream = audio_streams[0]
+        seconds = float(stream.get('duration') or report['format']['duration'])
+        rate, channels = int(stream['sample_rate']), int(stream['channels'])
+    except (subprocess.SubprocessError, OSError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise CompositionError('无法读取数字人 WAV 配音') from exc
     if (stream.get('codec_type') != 'audio' or not stream.get('codec_name', '').startswith('pcm_')
             or channels not in (1, 2) or rate not in (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000)):
@@ -285,9 +307,142 @@ def _verify(movie, size, seconds, audio_format):
           '-map', '0:a:0', '-f', 'null', '-'], timeout=150)
 
 
+def _read_narration_pcm16(path, rate, channels):
+    import av
+
+    layout = 'mono' if channels == 1 else 'stereo'
+    resampler = av.AudioResampler(format='s16', layout=layout, rate=rate)
+    chunks = []
+    with av.open(str(path)) as container:
+        astream = container.streams.audio[0]
+        for frame in container.decode(astream):
+            for rf in resampler.resample(frame):
+                chunks.append(rf.to_ndarray().tobytes())
+        for rf in resampler.resample(None):
+            chunks.append(rf.to_ndarray().tobytes())
+    arr = np.frombuffer(b''.join(chunks), dtype=np.int16)
+    return arr.reshape(-1, channels) if channels > 1 else arr
+
+
+def _render_builtin(folder, spec, source, narration, seconds, audio_format, size, frames, title, colors, cover_text, captions, large_captions):
+    """Pure Python Pillow + PyAV digital human compositor (works without Node/Chrome/FrameVideo CLI)."""
+    import av
+
+    width, height = size
+    paper, ink, accent = colors
+    title_font = font(32)
+    title_lines = rows(title, title_font, width - 112, 2)
+    caption_size = 36 if large_captions else 29
+    caption_font = font(caption_size)
+    cue_lines = [(start, end, rows(text, caption_font, width - 104, 3)) for start, end, text in captions]
+    max_cue_lines = max((len(lines) for _, _, lines in cue_lines), default=0)
+    bottom = 38 + math.ceil(1.5 * caption_size * max_cue_lines)
+    box_left, box_top = 36, 140
+    box_w, box_h = width - 72, max(160, height - 140 - bottom)
+
+    base = Image.new('RGB', size, paper)
+    bdraw = ImageDraw.Draw(base)
+    bar_h = max(48, len(title_lines) * 44)
+    bdraw.rectangle((36, 28, 41, 28 + bar_h), fill=accent)
+    for idx, line in enumerate(title_lines):
+        bdraw.text((54, 28 + idx * 46), line, font=title_font, fill=ink, anchor='lt')
+    bdraw.rectangle((box_left, box_top, box_left + box_w, box_top + box_h), fill=ink)
+
+    def active_caption(t):
+        for start, end, lines in cue_lines:
+            if start <= t < end:
+                return lines
+        return ()
+
+    def frame_stream():
+        with av.open(str(source)) as container:
+            vstream = container.streams.video[0]
+            tb = float(vstream.time_base) if vstream.time_base else (1.0 / FPS)
+            decoded = container.decode(vstream)
+            last_img = None
+            next_pair = None
+
+            def pull():
+                try:
+                    vf = next(decoded)
+                except StopIteration:
+                    return None
+                pts = float(vf.pts * tb) if vf.pts is not None else 0.0
+                return pts, vf.to_image().convert('RGB')
+
+            next_pair = pull()
+            if next_pair is not None:
+                last_img = next_pair[1]
+            last_report = 25
+            for idx in range(frames):
+                t = idx / FPS
+                while next_pair is not None and next_pair[0] <= t + 0.5 / FPS:
+                    last_img = next_pair[1]
+                    next_pair = pull()
+                canvas = base.copy()
+                if last_img is not None:
+                    fitted = ImageOps.contain(last_img, (box_w, box_h))
+                    px = box_left + (box_w - fitted.width) // 2
+                    py = box_top + (box_h - fitted.height) // 2
+                    canvas.paste(fitted, (px, py))
+                lines = active_caption(t)
+                if lines:
+                    draw = ImageDraw.Draw(canvas)
+                    line_step = int(round(caption_size * 1.38))
+                    start_y = height - 22 - len(lines) * line_step
+                    for l_idx, text in enumerate(lines):
+                        draw.text((width // 2, start_y + l_idx * line_step), text,
+                                  font=caption_font, fill=ink, anchor='mt')
+                pct = 25 + int((idx + 1) * 60 / max(1, frames))
+                if pct >= last_report + 5:
+                    print(f'PROGRESS {pct}', file=sys.stderr, flush=True)
+                    last_report = pct
+                yield canvas
+
+    rate, channels = audio_format
+    pcm = _read_narration_pcm16(narration, rate, channels)
+    layout = 'mono' if channels == 1 else 'stereo'
+    with TemporaryDirectory(prefix='.framevideo-builtin-', dir=folder) as scratch:
+        work = Path(scratch)
+        movie = work / 'video.mp4'
+        encode_video_pyav(
+            frame_stream(), width, height, FPS, movie,
+            pcm_audio=pcm, audio_rate=rate, audio_layout=layout,
+            crf=19, preset='veryfast', audio_bitrate=96000,
+        )
+        print('PROGRESS 90', file=sys.stderr, flush=True)
+        report = probe(movie)
+        v_streams = [s for s in report['streams'] if s['codec_type'] == 'video']
+        a_streams = [s for s in report['streams'] if s['codec_type'] == 'audio']
+        if (len(v_streams) != 1 or len(a_streams) != 1
+                or (v_streams[0]['width'], v_streams[0]['height']) != size
+                or abs(float(report['format']['duration']) - seconds) > 0.25):
+            raise CompositionError('数字人成片的画幅、音轨或时长未通过校验')
+        if movie.stat().st_size > MAX_VIDEO_BYTES:
+            raise CompositionError('数字人成片超过 100 MB')
+        output_covers = () if spec.get('external_covers') else tuple(COVER_SIZES)
+        if output_covers:
+            build_covers(source, work, cover_text, seconds, colors)
+        for name in ('video.mp4', *output_covers):
+            (work / name).replace(folder / name)
+    print('PROGRESS 100', file=sys.stderr, flush=True)
+    result = {'video': 'video.mp4', 'width': size[0], 'height': size[1],
+              'duration': seconds, 'framevideo_version': VERSION, 'mode': 'builtin'}
+    if output_covers:
+        result.update(cover_portrait='cover-portrait.png', cover_landscape='cover-landscape.png')
+    return result
+
+
 def render(job_dir):
     root = runtime_dir()
-    _check_runtime(root)
+    use_cli = True
+    try:
+        _check_runtime(root)
+    except CompositionError:
+        bstat = builtin_status()
+        if not bstat.get('ready'):
+            raise CompositionError(bstat.get('reason') or '服务端缺少数字人合成环境') from None
+        use_cli = False
     folder = Path(job_dir).resolve()
     spec = json.loads((folder / 'job.json').read_text(encoding='utf-8'))
     source, narration = folder / 'presenter-source.mp4', folder / 'narration.wav'
@@ -305,6 +460,11 @@ def render(job_dir):
     cue_path = folder / 'captions.json'
     captions = read_caption_rows(cue_path, seconds) if cue_path.is_file() else []
     print('PROGRESS 8', file=sys.stderr, flush=True)
+    if not use_cli:
+        return _render_builtin(
+            folder, spec, source, narration, seconds, audio_format, size, frames,
+            title, colors, cover_text, captions, options.get('large_captions'),
+        )
     with TemporaryDirectory(prefix='.framevideo-', dir=folder) as scratch:
         work = Path(scratch)
         project = work / 'project'

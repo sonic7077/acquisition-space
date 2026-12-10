@@ -141,17 +141,24 @@ def _decode_audio_to_pcm(audio_bytes: bytes, input_format: str = 'mp3') -> bytes
     if not audio_bytes:
         raise IntegrationError('音频服务未返回有效的音频数据')
     fmt = 'wav' if audio_bytes[:4] in (b'RIFF', b'RF64') else input_format
-    ffmpeg = ffmpeg_executable() or 'ffmpeg'
-    command = [
-        ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error',
-        '-f', fmt, '-i', 'pipe:0',
-        '-ac', '1', '-ar', str(SAMPLE_RATE), '-f', 's16le', 'pipe:1',
-    ]
-    try:
-        completed = subprocess.run(command, input=audio_bytes, capture_output=True, check=True, timeout=60)
-    except (subprocess.SubprocessError, OSError) as exc:
-        raise IntegrationError('无法解码返回的音频，请检查 FFmpeg 运行环境') from exc
-    pcm = completed.stdout
+    ffmpeg = ffmpeg_executable()
+    if ffmpeg:
+        command = [
+            ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error',
+            '-f', fmt, '-i', 'pipe:0',
+            '-ac', '1', '-ar', str(SAMPLE_RATE), '-f', 's16le', 'pipe:1',
+        ]
+        try:
+            completed = subprocess.run(command, input=audio_bytes, capture_output=True, check=True, timeout=60)
+            pcm = completed.stdout
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise IntegrationError('无法解码返回的音频，请检查音视频运行环境') from exc
+    else:
+        try:
+            from scripts.pyav_media import decode_audio_to_pcm as _pyav_decode
+            pcm = _pyav_decode(audio_bytes, sample_rate=SAMPLE_RATE, channels=1, input_format=fmt)
+        except Exception as exc:
+            raise IntegrationError('无法解码返回的音频，请检查音视频运行环境') from exc
     if not pcm or len(pcm) % 2:
         raise IntegrationError('音频解码结果为空或格式异常')
     return pcm

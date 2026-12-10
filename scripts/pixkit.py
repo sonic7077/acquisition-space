@@ -28,7 +28,22 @@ GREEN = (110, 210, 120)
 CHALK = (236, 236, 226)
 
 
+def _import_pyav_media():
+    try:
+        from scripts import pyav_media
+        return pyav_media
+    except ImportError:
+        import pyav_media
+        return pyav_media
+
+
 def find_font():
+    try:
+        found = _import_pyav_media().find_any_font(allow_download=True)
+        if found:
+            return found
+    except Exception:
+        pass
     for p in [r"C:\Windows\Fonts\msyhbd.ttc", r"C:\Windows\Fonts\simhei.ttf",
               "/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/STHeiti Medium.ttc",
               "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
@@ -44,23 +59,23 @@ def find_font():
         hits = glob.glob(pattern, recursive=True)
         if hits:
             return hits[0]
-    raise RuntimeError("找不到中文字体，请设置环境变量 PIXKIT_FONT")
+    return ""
 
 
 def find_ffmpeg():
     cand = [os.environ.get("PIXKIT_FFMPEG"), shutil.which("ffmpeg"),
             os.path.join(os.path.expanduser("~"), "tools", "ffbin", "ffmpeg.exe")]
     for c in cand:
-        if c and os.path.exists(c):
+        if c and os.path.exists(c) and os.access(c, os.X_OK):
             return c
     try:
         import imageio_ffmpeg
         bundled = imageio_ffmpeg.get_ffmpeg_exe()
-        if bundled and os.path.exists(bundled):
+        if bundled and os.path.exists(bundled) and os.access(bundled, os.X_OK):
             return bundled
     except Exception:
         pass
-    raise RuntimeError("找不到 ffmpeg：请安装 ffmpeg 或 imageio-ffmpeg，或设置 PIXKIT_FFMPEG")
+    return None
 
 
 FONT = os.environ.get("PIXKIT_FONT") or find_font()
@@ -380,7 +395,13 @@ _fonts, _cache = {}, {}
 
 def font(size):
     if size not in _fonts:
-        _fonts[size] = ImageFont.truetype(FONT, size)
+        if FONT and os.path.exists(FONT):
+            _fonts[size] = ImageFont.truetype(FONT, size)
+        else:
+            try:
+                _fonts[size] = ImageFont.load_default(size=size)
+            except TypeError:
+                _fonts[size] = ImageFont.load_default()
     return _fonts[size]
 
 
@@ -1313,29 +1334,80 @@ class Video:
         base = os.path.splitext(out)[0]
         silent, sfx = base + "_video_only.mp4", base + "_sfx.wav"
         SFX_EVENTS.clear()
-        p = subprocess.Popen([ff, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
-                              "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "17",
-                              "-pix_fmt", "yuv420p", silent], stdin=subprocess.PIPE)
         n0, n1 = int(t_from * FPS), int(t_to * FPS)
-        for f in range(n0, n1):
-            p.stdin.write(self.frame(f / FPS).tobytes())
-            if f % (FPS * log_every) == 0:
-                print(f"{f / FPS:7.1f}s / {t_to:.1f}s", flush=True)
-        p.stdin.close()
-        p.wait()
-        build_audio(sfx, self.duration, SFX_EVENTS, self.chapters, self.cuts, self.bgm, self.bgm_vol, self.extra_sfx)
-        inputs = ["-i", silent]
-        if self.voice:
-            inputs += ["-ss", str(t_from), "-i", self.voice]
-        inputs += ["-ss", str(t_from), "-i", sfx]
-        if self.voice:
-            fc = ("[1:a]apad,aformat=channel_layouts=stereo[v];[2:a]aformat=channel_layouts=stereo[s];"
-                  "[v][s]amix=inputs=2:normalize=0:duration=first,volume=3dB,alimiter=limit=0.95[a]")
+        if ff:
+            p = subprocess.Popen([ff, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
+                                  "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "17",
+                                  "-pix_fmt", "yuv420p", silent], stdin=subprocess.PIPE)
+            for f in range(n0, n1):
+                p.stdin.write(self.frame(f / FPS).tobytes())
+                if f % (FPS * log_every) == 0:
+                    print(f"{f / FPS:7.1f}s / {t_to:.1f}s", flush=True)
+            p.stdin.close()
+            rc = p.wait()
+            if rc != 0:
+                raise RuntimeError(f"ffmpeg 渲染画面失败（退出码 {rc}）")
+            build_audio(sfx, self.duration, SFX_EVENTS, self.chapters, self.cuts, self.bgm, self.bgm_vol, self.extra_sfx)
+            inputs = ["-i", silent]
+            if self.voice:
+                inputs += ["-ss", str(t_from), "-i", self.voice]
+            inputs += ["-ss", str(t_from), "-i", sfx]
+            if self.voice:
+                fc = ("[1:a]apad,aformat=channel_layouts=stereo[v];[2:a]aformat=channel_layouts=stereo[s];"
+                      "[v][s]amix=inputs=2:normalize=0:duration=first,volume=3dB,alimiter=limit=0.95[a]")
+            else:
+                fc = "[1:a]aformat=channel_layouts=stereo,volume=3dB,alimiter=limit=0.95[a]"
+            subprocess.run([ff, "-y", "-v", "error"] + inputs + ["-filter_complex", fc, "-map", "0:v", "-map", "[a]",
+                            "-t", str(t_to - t_from), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                            "-movflags", "+faststart", out], check=True)
         else:
-            fc = "[1:a]aformat=channel_layouts=stereo,volume=3dB,alimiter=limit=0.95[a]"
-        subprocess.run([ff, "-y", "-v", "error"] + inputs + ["-filter_complex", fc, "-map", "0:v", "-map", "[a]",
-                        "-t", str(t_to - t_from), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                        "-movflags", "+faststart", out], check=True)
+            # Pure-Python PyAV path (zero external ffmpeg binary dependency).
+            pyav_media = _import_pyav_media()
+            # Pre-render video frames while populating SFX_EVENTS into a silent stream, or render frames into PyAV
+            # Because SFX_EVENTS are collected during self.frame(t), we encode video via PyAV to silent first,
+            # or collect SFX during frame generation into a temporary video-only PyAV pass, then mux audio.
+            import av
+            with av.open(silent, mode="w") as vout:
+                vs = vout.add_stream("libx264", rate=int(FPS))
+                vs.width, vs.height, vs.pix_fmt = int(W), int(H), "yuv420p"
+                vs.options = {"preset": "veryfast", "crf": "18"}
+                for f in range(n0, n1):
+                    img = self.frame(f / FPS)
+                    vf = av.VideoFrame.from_ndarray(np.asarray(img, dtype=np.uint8), format="rgb24")
+                    for pkt in vs.encode(vf):
+                        vout.mux(pkt)
+                    if f % (FPS * log_every) == 0:
+                        print(f"{f / FPS:7.1f}s / {t_to:.1f}s", flush=True)
+                for pkt in vs.encode():
+                    vout.mux(pkt)
+            build_audio(sfx, self.duration, SFX_EVENTS, self.chapters, self.cuts, self.bgm, self.bgm_vol, self.extra_sfx)
+            mixed = pyav_media.mix_audio_tracks_pcm16(
+                self.voice, sfx, t_from=float(t_from), duration=float(t_to - t_from), sample_rate=44100,
+            )
+            with av.open(silent, mode="r") as vin, av.open(out, mode="w", options={"movflags": "+faststart"}) as fout:
+                in_vs = vin.streams.video[0]
+                out_vs = fout.add_stream_from_template(in_vs)
+                out_as = fout.add_stream("aac", rate=44100)
+                out_as.layout = "stereo"
+                out_as.bit_rate = 192000
+                for pkt in vin.demux(in_vs):
+                    if pkt.dts is None:
+                        continue
+                    pkt.stream = out_vs
+                    fout.mux(pkt)
+                resampler = av.AudioResampler(format="fltp", layout="stereo", rate=44100)
+                for offset in range(0, mixed.shape[0], 1024):
+                    chunk = np.ascontiguousarray(mixed[offset:offset + 1024], dtype=np.int16)
+                    af = av.AudioFrame.from_ndarray(chunk.reshape(1, -1), format="s16", layout="stereo")
+                    af.sample_rate = 44100
+                    for rf in resampler.resample(af):
+                        for pkt in out_as.encode(rf):
+                            fout.mux(pkt)
+                for rf in resampler.resample(None):
+                    for pkt in out_as.encode(rf):
+                        fout.mux(pkt)
+                for pkt in out_as.encode():
+                    fout.mux(pkt)
         for tmp in (silent, sfx):
             try:
                 os.remove(tmp)
@@ -1360,8 +1432,18 @@ class Video:
 
 
 def audio_duration(path):
+    try:
+        with wave.open(str(path), "rb") as wf:
+            return wf.getnframes() / float(wf.getframerate())
+    except Exception:
+        pass
+    try:
+        info = _import_pyav_media().probe_media(path)
+        return float(info["format"]["duration"])
+    except Exception:
+        pass
     ff = find_ffmpeg()
-    probe = ff.replace("ffmpeg", "ffprobe")
+    probe = ff.replace("ffmpeg", "ffprobe") if ff else (shutil.which("ffprobe") or "ffprobe")
     out = subprocess.run([probe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
                          capture_output=True, text=True).stdout.strip()
     return float(out)

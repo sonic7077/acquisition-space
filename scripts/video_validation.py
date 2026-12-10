@@ -1,9 +1,13 @@
 """Check generated media before it can enter the pending publication queue."""
 from fractions import Fraction
-import json
 import subprocess
 
 from PIL import Image
+
+if __package__:
+    from .pyav_media import ffmpeg_bin, probe_media, sample_gray_frames_pyav
+else:
+    from pyav_media import ffmpeg_bin, probe_media, sample_gray_frames_pyav
 
 
 RENDER_FORMATS = {'pixel': (720, 1280, 24), 'lanshu': (1920, 1080, 30)}
@@ -27,12 +31,7 @@ def has_visible_movement(raw_frames):
 
 def verify_render(directory, scheme, expected_duration, *, covers=True):
     video = directory / 'video.mp4'
-    raw = subprocess.run(
-        ['ffprobe', '-v', 'error', '-show_entries',
-         'stream=codec_type,width,height,avg_frame_rate,duration:format=duration', '-of', 'json', str(video)],
-        check=True, capture_output=True, timeout=20,
-    )
-    info = json.loads(raw.stdout)
+    info = probe_media(video)
     clips = [stream for stream in info.get('streams', []) if stream.get('codec_type') == 'video']
     audio = [stream for stream in info.get('streams', []) if stream.get('codec_type') == 'audio']
     if len(audio) != 1 or len(clips) != 1:
@@ -52,13 +51,18 @@ def verify_render(directory, scheme, expected_duration, *, covers=True):
 
     # Sample at least eight frames and keep reading through EOF so a damaged tail
     # fails validation even after a visibly animated frame has been found.
-    sample_filter = f'fps={max(2, 8 / duration):.6f},scale={SAMPLING_WIDTH}:{SAMPLING_HEIGHT},format=gray'
-    samples = subprocess.run(
-        ['ffmpeg', '-v', 'error', '-xerror', '-nostdin', '-i', str(video),
-         '-map', '0:v:0', '-vf', sample_filter, '-f', 'rawvideo', 'pipe:1',
-         '-map', '0:a:0', '-f', 'null', '-'],
-        check=True, capture_output=True, timeout=240,
-    )
-    if not has_visible_movement(samples.stdout):
+    ff = ffmpeg_bin()
+    if ff:
+        sample_filter = f'fps={max(2, 8 / duration):.6f},scale={SAMPLING_WIDTH}:{SAMPLING_HEIGHT},format=gray'
+        samples = subprocess.run(
+            [ff, '-v', 'error', '-xerror', '-nostdin', '-i', str(video),
+             '-map', '0:v:0', '-vf', sample_filter, '-f', 'rawvideo', 'pipe:1',
+             '-map', '0:a:0', '-f', 'null', '-'],
+            check=True, capture_output=True, timeout=240,
+        )
+        raw_frames = samples.stdout
+    else:
+        raw_frames = sample_gray_frames_pyav(video, width=SAMPLING_WIDTH, height=SAMPLING_HEIGHT, min_samples=8)
+    if not has_visible_movement(raw_frames):
         raise ValueError('static frames')
     return {'width': width, 'height': height, 'fps': fps, 'duration': round(duration, 2)}
