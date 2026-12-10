@@ -137,6 +137,11 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
           导入 / 新建稿件
         </button>
       </div>
+      {draftsLoading && !rows.length ? (
+        <Card>
+          <CartoonLoading text="正在加载稿件列表，请稍等…" />
+        </Card>
+      ) : (
       <div className="review-layout">
         <Card title={`稿件 · ${rows.length}`} className="draft-list">
           <div className="search-box">
@@ -163,11 +168,9 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               </button>
             ))}
           <Pagination label="稿件" state={draftPage} />
-          {draftsLoading && !rows.length ? (
-            <CartoonLoading compact text="正在加载稿件列表，请稍等…" />
-          ) : !rows.length ? (
+          {!rows.length && (
             <Empty title="还没有稿件" body="新建稿件，或从选题库调用写手生成待审稿。" />
-          ) : null}
+          )}
         </Card>
         <Card>
           {current ? (
@@ -285,6 +288,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
           )}
         </Card>
       </div>
+      )}
       {edit && (
         <Modal
           title={edit.id ? "编辑稿件" : "新建稿件"}
