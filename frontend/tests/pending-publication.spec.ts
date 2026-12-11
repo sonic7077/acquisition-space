@@ -206,6 +206,9 @@ test("通过已审批稿件生成子项，并分别上传短视频和多张图�
     await expect(draftPicker).toHaveValue(png[0].draft_id);
     await expect(draftPicker.getByRole("option", { name: /先核对已有保障/ })).toHaveCount(0);
     await expect(publish.getByLabel("发布标题")).toHaveValue("一张图读懂保单");
+    await expect(publish.getByRole("button", { name: "图文 / 长图发布", exact: true })).toHaveClass(/primary/);
+    await expect(publish).toContainText("图一.png、图二.png");
+    await publish.getByRole("button", { name: "切换为人工发布" }).click();
     await expect(publish.getByLabel("执行方式")).toHaveValue("manual");
     await expect(publish).toContainText("图一.png、图二.png");
     await publish.getByLabel("发布账号名称").fill("图文测试账号");

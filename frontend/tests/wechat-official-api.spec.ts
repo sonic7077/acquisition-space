@@ -258,3 +258,138 @@ test("非管理员通过「管理 → 个人配置」独立配置个人微信公
   await expect(page.getByText(/微信公众号接口连通正常（当前草稿箱已有 4 篇草稿）/)).toBeVisible();
 });
 
+test("非视频图文贴/公众号在新建发布任务中可选图文贴自动发布入口，且公众号不重复展示配图和本机节点名", async ({ page }) => {
+  let createdPayload: any = null;
+
+  await page.route("**/api/auth/me", (route) => route.fulfill({
+    json: {
+      id: "leader-2", name: "张伟", role: "leader",
+      features: ["assets", "drafts", "ops-accounts", "ops-tasks", "ops-calendar"],
+    },
+  }));
+  await page.route("**/api/ops/nodes", (route) => route.fulfill({ json: { nodes: [], my_node: null } }));
+  await page.route(/\/api\/notifications(?:\?|$)/, (route) => route.fulfill({
+    json: { unread_count: 0, items: [], pending_publish: { count: 0, need_media: 0, need_publish: 0 } },
+  }));
+  await page.route("**/api/ops/publish-tasks", (route) => route.fulfill({ json: [] }));
+  await page.route("**/api/schedules", async (route) => {
+    if (route.request().method() === "POST") {
+      createdPayload = route.request().postDataJSON();
+      await route.fulfill({ json: { id: "sch-pics-1", publish_task_id: "att-pics-1" } });
+      return;
+    }
+    await route.fulfill({ json: [] });
+  });
+  await page.route("**/api/drafts/options", (route) => route.fulfill({
+    json: [
+      { id: "tietu-d1", title: "视频没人咨询，缺的往往是让人找你的理由", skill: "tietu-writer", version: 1, approved_version: 1, read_only: false },
+      { id: "gzh-d2", title: "视频没人咨询，缺的是让人找你的理由", skill: "gzh-writer", version: 1, approved_version: 1, read_only: false },
+    ],
+  }));
+  await page.route("**/api/schedules/content-options**", (route) => {
+    const url = new URL(route.request().url());
+    const did = url.searchParams.get("draft_id");
+    if (did === "tietu-d1") {
+      return route.fulfill({
+        json: {
+          version: 1,
+          title: "视频没人咨询，缺的往往是让人找你的理由",
+          publish_copy: "第一张图讲痛点，第二张图给清单。",
+          video: null,
+          cover: null,
+          images: ["card-01-cover.png", "card-02-compare.png"],
+          image_metas: [
+            { id: "img-1", filename: "card-01-cover.png", storage_mode: "server", bytes: 120000 },
+            { id: "img-2", filename: "card-02-compare.png", storage_mode: "server", bytes: 130000 },
+          ],
+          default_content_type: "pics",
+        },
+      });
+    }
+    return route.fulfill({
+      json: {
+        version: 1,
+        title: "视频没人咨询，缺的是让人找你的理由",
+        publish_copy: "公众号长文正文。",
+        video: null,
+        cover: "公众号头条封面-2.35x1.png",
+        cover_meta: { id: "cov-gzh", filename: "公众号头条封面-2.35x1.png", storage_mode: "server", bytes: 420000 },
+        images: ["公众号配图-1-16x9.png", "公众号配图-2-16x9.png"],
+        image_metas: [
+          { id: "gimg-1", filename: "公众号配图-1-16x9.png", storage_mode: "server", bytes: 200000 },
+          { id: "gimg-2", filename: "公众号配图-2-16x9.png", storage_mode: "server", bytes: 210000 },
+        ],
+        default_content_type: "pics",
+      },
+    });
+  });
+  await page.route("**/api/ops/schedule-accounts**", (route) => {
+    const url = new URL(route.request().url());
+    const plat = url.searchParams.get("platform");
+    if (plat === "公众号") {
+      return route.fulfill({
+        json: [{
+          id: "wx-farm-z",
+          nickname: "农场主Z",
+          node_id: null,
+          node_name: "服务端直连微信官方 API",
+          wechat_configured: true,
+          wechat_certified: false,
+        }],
+      });
+    }
+    return route.fulfill({
+      json: [{
+        id: plat === "抖音" ? "dy-acc-1" : "xhs-acc-1",
+        nickname: plat === "抖音" ? "张伟抖音号" : "张伟小红书号",
+        node_name: "zhangweiar的MacBook Air",
+      }],
+    });
+  });
+  await page.route("**/api/ops/publish-options/**", (route) => {
+    const u = route.request().url();
+    if (u.includes("GongZhongHao")) {
+      return route.fulfill({ json: { platform: "GongZhongHao", contentTypes: ["wechat_draft"], high_freq_fields: [] } });
+    }
+    // Even if upstream schema only returns ["video"], Douyin/XiaoHongShu must still expose "pics"
+    return route.fulfill({ json: { platform: "Douyin", contentTypes: ["video"], high_freq_fields: [] } });
+  });
+
+  await page.goto("/#ops-tasks");
+  await page.getByRole("button", { name: /新建发布任务/ }).click();
+  const modal = page.locator(".modal").last();
+
+  // 1. Check gzh-writer: no duplicate "配图 ..." paragraph, clear 官方API label (not MacBook Air)
+  await modal.getByLabel("当前批准稿件").selectOption("gzh-d2");
+  await expect(modal.getByLabel("明确发布账号")).toContainText("农场主Z · 官方API · 推草稿箱");
+  await expect(modal.getByLabel("明确发布账号")).not.toContainText("MacBook Air");
+  await expect(modal.locator("p", { hasText: /^配图 / })).toHaveCount(0);
+  await expect(modal).toContainText("公众号配图-1-16x9.png、公众号配图-2-16x9.png");
+
+  // Switching non-video gzh-writer to 抖音 automatically selects 图文 / 长图发布
+  await modal.getByLabel("发布平台").selectOption("抖音");
+  await expect(modal.getByRole("button", { name: "图文 / 长图发布", exact: true })).toHaveClass(/primary/);
+
+  // 2. Select tietu-writer (non-video) -> opens in auto pics mode (NOT locked to 人工发布!)
+  await modal.getByLabel("当前批准稿件").selectOption("tietu-d1");
+  await expect(modal.getByLabel("发布平台")).toHaveValue("小红书");
+  await expect(modal.getByLabel("明确发布账号")).toBeVisible();
+  await expect(modal.getByRole("button", { name: "图文 / 长图发布", exact: true })).toHaveClass(/primary/);
+  await expect(modal.locator("p", { hasText: /^配图 / })).toHaveCount(0);
+  await expect(modal).toContainText("card-01-cover.png、card-02-compare.png");
+
+  // Switch platform to 抖音 -> still has 明确发布账号 & 图文 / 长图发布, and creates pics auto_publish task!
+  await modal.getByLabel("发布平台").selectOption("抖音");
+  await expect(modal.getByRole("button", { name: "图文 / 长图发布", exact: true })).toHaveClass(/primary/);
+  await modal.getByLabel("明确发布账号").selectOption("dy-acc-1");
+  await modal.getByLabel("计划时间（北京时间）").fill("2027-06-01T10:30");
+  await modal.getByRole("button", { name: "创建发布任务" }).click();
+
+  await expect.poll(() => createdPayload?.content_type).toBe("pics");
+  expect(createdPayload?.account_id).toBe("dy-acc-1");
+  expect(createdPayload?.platform).toBe("抖音");
+  expect(createdPayload?.mode).toBe("publish");
+  expect(createdPayload?.schedule_mode).toBe("auto_publish");
+});
+
+

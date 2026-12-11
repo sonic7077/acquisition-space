@@ -138,7 +138,15 @@ export default function PublishOptionsFields({
     fetchSchema(false);
   }, [platCode]);
 
-  const supportedTypes: string[] = schema?.contentTypes || (wechat ? ["wechat_draft"] : ["video"]);
+  const defaultTypes = wechat
+    ? ["wechat_draft"]
+    : (platCode === "Douyin" || platCode === "XiaoHongShu")
+      ? ["video", "pics"]
+      : ["video"];
+  const rawSupportedTypes: string[] = schema?.contentTypes?.length ? schema.contentTypes : defaultTypes;
+  const supportedTypes: string[] = (platCode === "Douyin" || platCode === "XiaoHongShu") && !rawSupportedTypes.includes("pics")
+    ? [...rawSupportedTypes, "pics"]
+    : rawSupportedTypes;
   const highFreqFields: Row[] = schema?.high_freq_fields || [];
   const parsedTags = parseTagsInput(tagsText);
 
@@ -169,7 +177,12 @@ export default function PublishOptionsFields({
             <div style={{ marginTop: 4 }}>
               <strong>正文插图：</strong>
               {imageMetas.length > 0 ? (
-                <span>已关联 {imageMetas.length} 张服务端配图，推送时自动转存微信素材库并插入文章段落</span>
+                <>
+                  <span>已关联 {imageMetas.length} 张服务端配图，推送时自动转存微信素材库并插入文章段落</span>
+                  <div className="muted" style={{ marginTop: 2, wordBreak: "break-all" }}>
+                    {imageMetas.map((x) => x.filename).join("、")}
+                  </div>
+                </>
               ) : (
                 <span className="muted">无正文插图（纯文字富文本排版）</span>
               )}
@@ -267,10 +280,15 @@ export default function PublishOptionsFields({
             <div>
               <strong>图文素材：</strong>
               {imageMetas.length > 0 ? (
-                <span>
-                  已关联 {imageMetas.length} 张图片（
-                  {imageMetas.some((x) => x.storage_mode === "local_path") ? "含本机路径零上传" : "服务端托管"}）
-                </span>
+                <>
+                  <span>
+                    已关联 {imageMetas.length} 张图片（
+                    {imageMetas.some((x) => x.storage_mode === "local_path") ? "含本机路径零上传" : "服务端托管"}）
+                  </span>
+                  <div className="muted" style={{ marginTop: 2, wordBreak: "break-all" }}>
+                    {imageMetas.map((x) => x.filename).join("、")}
+                  </div>
+                </>
               ) : (
                 <span className="error-text">当前批准版本尚未关联图文图片，请先前往「待发布任务」关联图片</span>
               )}

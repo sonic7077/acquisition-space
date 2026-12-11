@@ -34,7 +34,7 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
 }) {
   const drafts = useRows("/drafts/options", c.version).filter(
     draft => draft.approved_version === draft.version && !draft.read_only &&
-      (!calendar || !["tietu-writer", "moments-writer"].includes(draft.skill)),
+      (!calendar || draft.skill !== "moments-writer"),
   );
   const [requestedDraftId, setDraftId] = useState(initialDraftId);
   const [platformChoice, setPlatform] = useState("");
@@ -59,33 +59,44 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
   const platform = platformChoice || (skill === "gzh-writer" ? "公众号"
     : skill === "tietu-writer" ? "小红书" : skill === "moments-writer" ? "朋友圈" : "抖音");
   const content = contentResult?.draftId === draftId ? contentResult : null;
-  const manual = skill === "tietu-writer" || (skill === "moments-writer" &&
-    (platform === "朋友圈" || (content?.content != null && !content.content.video)));
+  const hasVideo = Boolean(content?.content?.video);
+  const imageCount = (content?.content?.image_metas || content?.content?.images || []).length;
+  const supportsAutoPics = platform === "抖音" || platform === "小红书";
+  const canManual = !calendar && (skill === "tietu-writer" || skill === "moments-writer");
+  const forcedManual =
+    platform === "朋友圈" ||
+    (canManual && !supportsAutoPics && platform !== "公众号" && content?.content != null && !hasVideo);
+  const manual = forcedManual || (canManual && action === "manual");
   const query = draftId && !manual ? new URLSearchParams({ platform }).toString() : "";
   const result = query && accountResult?.query === query ? accountResult : null;
   const accounts = result?.accounts ?? [];
   const selectedAccount = accounts.find((a) => a.id === accountId);
   const wechat = !manual && platform === "公众号";
   const wechatCertified = Boolean(selectedAccount?.wechat_certified && selectedAccount?.wechat_configured);
-  const effectiveContentType: "video" | "pics" | "wechat_draft" = wechat ? "wechat_draft" : contentType;
+  const effectiveContentType: "video" | "pics" | "wechat_draft" = wechat
+    ? "wechat_draft"
+    : supportsAutoPics
+      ? (contentType === "wechat_draft"
+          ? (hasVideo ? "video" : "pics")
+          : contentType)
+      : "video";
   const effectiveAction = manual
     ? "manual"
     : wechat
-      ? (action === "auto_publish" && !wechatCertified ? "immediate_draft" : action)
-      : action;
+      ? (action === "auto_publish" && !wechatCertified ? "immediate_draft" : action === "manual" ? "immediate_draft" : action)
+      : (action === "manual" ? "auto_publish" : action);
   const immediate = effectiveAction === "immediate_draft";
   const formal = effectiveAction === "auto_publish";
-  const imageCount = (content?.content?.image_metas || content?.content?.images || []).length;
   const hasLocalWxImage = Boolean((content?.content?.image_metas || []).some((m) => m.storage_mode === "local_path"));
   const mediaReady = Boolean(
     content?.content && (
       manual
-        ? (imageCount > 0 || Boolean(content.content.video))
+        ? (imageCount > 0 || hasVideo)
         : wechat
           ? (content.content.cover_meta?.storage_mode !== "local_path" && !hasLocalWxImage)
           : effectiveContentType === "pics"
             ? imageCount > 0
-            : Boolean(content.content.video)
+            : hasVideo
     ),
   );
   const canCreate = !saving && Boolean((immediate || plannedTime) && mediaReady && (
@@ -94,16 +105,28 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
 
   useEffect(() => {
     if (!draftId) return;
+    if (platform === "公众号") {
+      setContentType("wechat_draft");
+      setAction((prev) => (prev === "auto_publish" || prev === "manual" ? "immediate_draft" : prev));
+    } else if (platform === "朋友圈") {
+      setAction("manual");
+    } else if (platform === "抖音" || platform === "小红书") {
+      setAction((prev) => (prev === "manual" ? "auto_publish" : prev));
+      if (skill === "tietu-writer" || skill === "gzh-writer") {
+        setContentType("pics");
+      }
+    } else {
+      setContentType("video");
+    }
+  }, [draftId, platform, skill]);
+
+  useEffect(() => {
+    if (!draftId) return;
     const controller = new AbortController();
     api<ScheduleContentInfo>(`/schedules/content-options?draft_id=${encodeURIComponent(draftId)}`, { signal: controller.signal })
       .then((value) => {
         if (!controller.signal.aborted) {
           setContentResult({ draftId, content: value });
-          if (platform !== "公众号") {
-            const canPics = platform === "抖音" || platform === "小红书";
-            const nextType = value.video ? "video" : (canPics && (value.image_metas?.length || value.images?.length) ? "pics" : "video");
-            setContentType(nextType);
-          }
         }
       })
       .catch((error) => {
@@ -111,6 +134,20 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
       });
     return () => controller.abort();
   }, [draftId]);
+
+  useEffect(() => {
+    const info = content?.content;
+    if (!info || platform === "公众号" || platform === "朋友圈") return;
+    if (platform === "抖音" || platform === "小红书") {
+      const hasImgs = Boolean(info.image_metas?.length || info.images?.length);
+      const nextType = info.video
+        ? "video"
+        : ((hasImgs || skill === "tietu-writer" || skill === "gzh-writer") ? "pics" : "video");
+      setContentType(nextType);
+    } else {
+      setContentType("video");
+    }
+  }, [draftId, content?.content, platform, skill]);
 
   useEffect(() => {
     if (!query) return;
@@ -197,6 +234,7 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
         <Field label="当前批准稿件">
           <select name="draft_id" required value={draftId} disabled={saving} onChange={(e) => {
             setPlatform("");
+            setAction("auto_publish");
             setContentResult(null);
             setDraftId(e.target.value);
             setAccountId("");
@@ -224,7 +262,12 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
             if (nextPlat === "公众号") {
               setContentType("wechat_draft");
               setAction("immediate_draft");
-            } else if (nextPlat !== "抖音" && nextPlat !== "小红书" && contentType === "pics") {
+            } else if (nextPlat === "朋友圈") {
+              setAction("manual");
+            } else if (nextPlat === "抖音" || nextPlat === "小红书") {
+              if (action === "manual") setAction("auto_publish");
+              setContentType(hasVideo ? "video" : ((imageCount > 0 || skill === "tietu-writer" || skill === "gzh-writer") ? "pics" : "video"));
+            } else {
               setContentType("video");
             }
             setSaveError("");
@@ -243,11 +286,35 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
             setSaveError("");
           }}>
             <option value="">{!query ? "请先选择稿件" : !result ? "正在加载业务账号…" : "请选择业务账号"}</option>
-            {accounts.map((a) => (
-              <option key={a.id} value={a.id}>{a.nickname || "未命名账号"}{a.node_name && ` · ${a.node_name}`}</option>
-            ))}
+            {accounts.map((a) => {
+              const suffix = wechat
+                ? (a.wechat_configured
+                    ? (a.wechat_certified ? "官方API · 已认证可发表" : "官方API · 推草稿箱")
+                    : "未配置API密钥")
+                : a.node_name;
+              return (
+                <option key={a.id} value={a.id}>
+                  {a.nickname || "未命名账号"}{suffix ? ` · ${suffix}` : ""}
+                </option>
+              );
+            })}
           </select>
         </Field>}
+        {wechat && selectedAccount && !selectedAccount.wechat_configured && (
+          <Notice>
+            当前公众号尚未配置 AppID / AppSecret，推送时仅生成本地占位记录。请前往
+            {c.me.role === "admin" ? "「运营 → 账号与授权」或「管理 → 系统设置 → 微信公众号」" : "「管理 → 个人配置 → 微信公众号」"}
+            填写密钥并测试连通。
+            {c.me.role !== "admin" && (
+              <>
+                {" "}
+                <button type="button" className="text-button" onClick={() => { close(); c.go("my-settings"); }}>
+                  去配置我的公众号
+                </button>
+              </>
+            )}
+          </Notice>
+        )}
         {result?.error && <p className="error-text" role="alert">{result.error}</p>}
         {result && !result.error && !accounts.length && (
           <Notice>
@@ -263,7 +330,17 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
                 </>
               )
             ) : (
-              `没有可用的${platform}账号。请在「运营 → 账号与授权」检查是否已授权并同步账号。`
+              <>
+                没有可用的{platform}账号。请在「运营 → 账号与授权」检查是否已授权并同步账号。
+                {canManual && (
+                  <>
+                    {" "}
+                    <button type="button" className="text-button" onClick={() => { setAction("manual"); setSaveError(""); }}>
+                      切换为人工发布
+                    </button>
+                  </>
+                )}
+              </>
             )}
           </Notice>
         )}
@@ -279,7 +356,7 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
               <p>视频 {content.content.video || "缺少当前批准版本的视频"} · 封面 {content.content.cover || "未上传"}</p>
             )}
           </>}
-          {Boolean(content.content.images?.length) && (
+          {Boolean(content.content.images?.length) && (manual || (!wechat && effectiveContentType === "video")) && (
             <p>配图 {(content.content.images || []).map((x) => (typeof x === "string" ? x : x.filename)).join("、")}</p>
           )}
           {manual && content.content.video && <p>视频 {content.content.video}</p>}
@@ -302,25 +379,27 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
           />
         )}
         <Field label="执行方式">
-          <select value={effectiveAction} disabled={saving || manual} onChange={(e) => {
+          <select value={effectiveAction} disabled={saving || forcedManual} onChange={(e) => {
             setAction(e.target.value);
             setSaveError("");
           }}>
-            {manual ? (
+            {forcedManual ? (
               <option value="manual">人工发布</option>
-            ) : wechat ? (
+            ) : platform === "公众号" ? (
               <>
                 <option value="immediate_draft">立即推送公众号草稿箱</option>
                 <option value="scheduled_draft">定时推送公众号草稿箱</option>
                 <option value="auto_publish" disabled={!wechatCertified}>
                   {wechatCertified ? "定时自动正式发表（已认证公众号）" : "定时自动正式发表（需已认证且已配置公众号 API）"}
                 </option>
+                {canManual && <option value="manual">人工发布（手动录入账号）</option>}
               </>
             ) : (
               <>
                 <option value="auto_publish">正式发布</option>
                 <option value="scheduled_draft">定时推送草稿箱</option>
                 <option value="immediate_draft">立即推送草稿箱</option>
+                {canManual && <option value="manual">人工发布（无需绑定账号）</option>}
               </>
             )}
           </select>
@@ -337,7 +416,9 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
           <input type="datetime-local" required value={plannedTime} disabled={saving}
             onChange={e => { setPlannedTime(e.target.value); setSaveError(""); }} />
         </Field>}
-        <Notice>{manual ? "创建后可在发布任务查看正文和媒体。请在平台发表后登记凭证。"
+        <Notice>{forcedManual && platform !== "朋友圈"
+          ? `${platform}暂不支持自动图文发布，已自动切换为人工发布（如需自动图文发布，可将平台切换为「小红书」或「抖音」）。`
+          : manual ? "创建后可在发布任务查看正文和媒体。请在平台发表后登记凭证。"
           : wechat
             ? (formal
               ? "服务端将在计划时间通过微信官方 API 自动上传封面与正文插图，并提交正式发表（freepublish），完成后自动回填文章链接。"

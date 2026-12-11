@@ -376,3 +376,182 @@ def test_personal_wechat_settings_strict_per_user_isolation(tmp_path, monkeypatc
         assert leader_b.get('/api/my/wechat-settings').json()['app_secret_configured'] is True
         assert member_c.get('/api/my/wechat-settings').json()['app_secret_configured'] is True
 
+
+def test_wechat_account_dedup_no_desktop_node_name_and_tietu_pics_auto_publish(tmp_path):
+    """Verify:
+    1) WeChat accounts never display local desktop node names (MacBook Air) and deduplicate same-name legacy rows.
+    2) Non-video tietu-writer drafts support automatic pics publishing on 抖音/小红书 with body fallback.
+    """
+    from backend.app.db import ExecutorNode, PlatformAccount, PublishTarget, User
+
+    app = create_app(tmp_path)
+    with TestClient(app) as admin, TestClient(app) as leader:
+        _login(admin, 'admin', 'admin')
+        team = admin.post('/api/teams', json={'name': '去重图文测试组'}).json()
+        ip = admin.post('/api/ips', json={'name': '图文与公众号IP', 'team_id': team['id']}).json()
+        leader_u = admin.post('/api/users', json={
+            'username': 'dedup_leader', 'name': '张伟', 'password': 'Password12345!',
+            'role': 'leader', 'team_id': team['id'], 'ip_ids': [ip['id']],
+        }).json()
+
+        # Seed an online MacBook Air node + a legacy desktop-synced GongZhongHao account "农场主Z" + a Douyin account
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with app.state.Session.begin() as db:
+            node = ExecutorNode(
+                id='node-mac-1',
+                name='zhangweiar的MacBook Air',
+                node_scope='user_local',
+                owner_user_id=leader_u['id'],
+                transport_mode='agent_relay',
+                status='online',
+                last_heartbeat_at=now_iso,
+            )
+            db.add(node)
+            db.add(PlatformAccount(
+                id='wx-legacy-sync-1',
+                node_id='node-mac-1',
+                owner_user_id=leader_u['id'],
+                vendor_uid='vcat_wx_legacy_01',
+                platform='GongZhongHao',
+                platform_name='公众号',
+                nickname='农场主Z',
+                source='agent_sync',
+                team_id=team['id'],
+                bound_by=leader_u['id'],
+                login_status='登录有效',
+                account_status='active',
+                active=True,
+            ))
+            db.add(PlatformAccount(
+                id='dy-acc-pics-1',
+                node_id='node-mac-1',
+                owner_user_id=leader_u['id'],
+                vendor_uid='dy_uid_01',
+                platform='Douyin',
+                platform_name='抖音',
+                nickname='张伟抖音号',
+                source='agent_sync',
+                team_id=team['id'],
+                bound_by=leader_u['id'],
+                login_status='登录有效',
+                account_status='active',
+                active=True,
+            ))
+            # Also seed a stale publish-options cache missing "pics" for Douyin to confirm resilience
+            db.add(Record(
+                id='publish-options-cache:Douyin',
+                kind='publish_options_cache',
+                payload={'vcat_version': '', 'cached_at': now_iso, 'data': {'contentTypes': ['video']}},
+            ))
+
+        _login(leader, 'dedup_leader', 'Password12345!')
+
+        # 1a. Before personal config: list_accounts & schedule-accounts MUST NOT show MacBook Air for GongZhongHao
+        wx_list_before = leader.get('/api/ops/schedule-accounts', params={'platform': '公众号'}).json()
+        assert len(wx_list_before) == 1
+        assert wx_list_before[0]['node_name'] == '服务端直连微信官方 API'
+        assert wx_list_before[0]['node_id'] is None
+        all_accs_before = leader.get('/api/ops/accounts').json()
+        wx_acc_row = next(a for a in all_accs_before if a['id'] == 'wx-legacy-sync-1')
+        assert wx_acc_row['node_name'] == '服务端直连微信官方 API'
+
+        # 1b. Saving personal WeChat settings with same nickname "农场主Z" reuses existing row instead of duplicating!
+        saved_personal = leader.put('/api/my/wechat-settings', json={
+            'nickname': '农场主Z',
+            'app_id': 'wx_farm_z_12345',
+            'app_secret': 'farm_z_secret_001',
+            'author': '农场主Z',
+            'enabled': True,
+            'enable_freepublish': False,
+        })
+        assert saved_personal.status_code == 200, saved_personal.text
+        assert saved_personal.json()['account_id'] == 'wx-legacy-sync-1'
+
+        # 1c. Even if a second duplicate legacy desktop-synced "农场主Z" row already exists in DB,
+        # schedule-accounts deduplicates and prioritizes the configured official-API account!
+        with app.state.Session.begin() as db:
+            db.add(PlatformAccount(
+                id='wx-legacy-dup-2',
+                node_id='node-mac-1',
+                owner_user_id=leader_u['id'],
+                vendor_uid='vcat_wx_dup_02',
+                platform='GongZhongHao',
+                platform_name='公众号',
+                nickname='农场主Z',
+                source='agent_sync',
+                team_id=team['id'],
+                bound_by=leader_u['id'],
+                login_status='登录有效',
+                account_status='active',
+                active=True,
+            ))
+        wx_list_after = leader.get('/api/ops/schedule-accounts', params={'platform': '公众号'}).json()
+        assert len(wx_list_after) == 1
+        assert wx_list_after[0]['id'] == 'wx-legacy-sync-1'
+        assert wx_list_after[0]['wechat_configured'] is True
+        assert wx_list_after[0]['node_name'] == '服务端直连微信官方 API'
+
+        # 1d. VCAT sync of a same-name GongZhongHao does not re-create a duplicate
+        with app.state.Session.begin() as db:
+            actor_row = db.get(User, leader_u['id'])
+            node_row = db.get(ExecutorNode, 'node-mac-1')
+            app.state.ops_service._upsert_platform_accounts(
+                db,
+                node=node_row,
+                actor=actor_row,
+                items=[{'uid': 'vcat_wx_new_99', 'platform': 'GongZhongHao', 'platformName': '公众号', 'nickname': '农场主Z'}],
+                mark_missing=False,
+            )
+        with app.state.Session() as db:
+            new_dup = db.query(PlatformAccount).filter(PlatformAccount.vendor_uid == 'vcat_wx_new_99').first()
+            assert new_dup is None
+
+        # 2. Non-video tietu-writer draft: Douyin publish-options preserves "pics" even with stale cache,
+        # content-options exposes default_content_type == "pics" & body fallback, and auto pics schedule succeeds!
+        dy_opts = leader.get('/api/ops/publish-options/Douyin').json()
+        assert 'pics' in dy_opts['contentTypes']
+
+        tietu = leader.post('/api/drafts', json={
+            'ip_id': ip['id'],
+            'skill': 'tietu-writer',
+            'title': '视频没人咨询，缺的往往是让人找你的理由',
+            'body': '第一张图先讲痛点，第二张图给低门槛自查清单。',
+            'fact_status': 'none',
+        }).json()
+        assert leader.post(f"/api/drafts/{tietu['id']}/approve", json={'version': 1}).status_code == 200
+        for idx in (1, 2):
+            assert leader.post(
+                '/api/assets',
+                data={'draft_id': tietu['id'], 'draft_version': '1', 'media_role': 'image'},
+                files={'file': (f'card-0{idx}.png', _img_bytes('PNG'), 'image/png')},
+            ).status_code in (200, 201)
+
+        co = leader.get('/api/schedules/content-options', params={'draft_id': tietu['id']}).json()
+        assert co['default_content_type'] == 'pics'
+        assert co['images'] == ['card-01.png', 'card-02.png']
+        assert '低门槛自查清单' in co['publish_copy']
+
+        sched = leader.post('/api/schedules', json={
+            'draft_id': tietu['id'],
+            'draft_version': 1,
+            'platform': '抖音',
+            'account_id': 'dy-acc-pics-1',
+            'mode': 'publish',
+            'content_type': 'pics',
+            'schedule_mode': 'auto_publish',
+            'schedule_owner': 'server',
+            'planned_at': (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+            'tags': ['保险干货'],
+        })
+        assert sched.status_code in (200, 201), sched.text
+        sched_data = sched.json()
+        assert sched_data['content_type'] == 'pics'
+        assert sched_data['publish_task_id']
+        with app.state.Session() as db:
+            target = db.query(PublishTarget).filter(PublishTarget.schedule_id == sched_data['id']).first()
+            assert target is not None
+            assert target.content_type == 'pics'
+            assert '低门槛自查清单' in target.approved_snapshot_json['desc']
+            assert len(target.approved_snapshot_json['images']) == 2
+
+

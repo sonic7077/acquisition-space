@@ -892,8 +892,28 @@ def create_app(data_dir=None):
         # Auto-sync a dedicated personal GongZhongHao publish account strictly owned by user.id
         acc_id = merged.get('account_id')
         acc = db.get(PlatformAccount, acc_id) if acc_id else None
-        if acc and (acc.owner_user_id != user.id or acc.platform != 'GongZhongHao'):
+        if acc and (not acc.active or acc.owner_user_id != user.id or acc.platform != 'GongZhongHao'):
             acc = None
+        if not acc and (nickname or app_id):
+            existing_wx = db.scalars(
+                select(PlatformAccount).where(
+                    PlatformAccount.owner_user_id == user.id,
+                    PlatformAccount.platform == 'GongZhongHao',
+                    PlatformAccount.active.is_(True),
+                )
+            ).all()
+            acc = next((row for row in existing_wx if row.source == 'user_wechat_settings'), None)
+            if not acc and app_id:
+                acc = next((row for row in existing_wx if (row.vendor_uid or '').strip() == app_id), None)
+            if not acc and nickname:
+                acc = next(
+                    (row for row in existing_wx if (row.nickname or '').strip().lower() == nickname.lower()),
+                    None,
+                )
+            if acc:
+                acc.node_id = None
+                acc.source = 'user_wechat_settings'
+                merged['account_id'] = acc.id
         if not acc and (nickname or app_id):
             acc = PlatformAccount(
                 id=uid(),
@@ -917,6 +937,7 @@ def create_app(data_dir=None):
             db.flush()
             merged['account_id'] = acc.id
         elif acc:
+            acc.node_id = None
             acc.active = True
             acc.deleted_at = None
             acc.account_status = 'active' if enabled else 'disabled'
@@ -2108,10 +2129,13 @@ def create_app(data_dir=None):
         cover = assets.get('cover')
         cover2 = assets.get('cover2')
         images = assets.get('images') or schedule_images(db, user, draft)
+        publish_copy_text = video_publish_copy(draft.payload)
+        if not publish_copy_text and draft.payload.get('skill') in ('tietu-writer', 'moments-writer', 'gzh-writer'):
+            publish_copy_text = str(draft.payload.get('body') or '').strip()[:1000]
         return {
             'title': draft.payload['title'],
             'version': draft.payload['version'],
-            'publish_copy': video_publish_copy(draft.payload),
+            'publish_copy': publish_copy_text,
             'video': video.payload['filename'] if video else None,
             'cover': cover.payload['filename'] if cover else None,
             'cover2': cover2.payload['filename'] if cover2 else None,

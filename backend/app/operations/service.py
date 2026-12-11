@@ -1970,6 +1970,18 @@ class VcatOperationsService:
             ):
                 continue
             plat_name = str(raw.get("platformName") or PLATFORM_CN_MAP.get(plat_code, plat_code))
+            raw_nickname = str(raw.get("nickname") or "").strip()
+            if not existing and plat_code == "GongZhongHao" and owner_id and raw_nickname:
+                dup_wx = db.scalars(
+                    select(PlatformAccount).where(
+                        PlatformAccount.owner_user_id == owner_id,
+                        PlatformAccount.platform == "GongZhongHao",
+                        PlatformAccount.active.is_(True),
+                        PlatformAccount.source.in_(("wechat_api", "user_wechat_settings")),
+                    )
+                ).all()
+                if any((row.nickname or "").strip().lower() == raw_nickname.lower() for row in dup_wx):
+                    continue
             raw_tags = raw.get("tags") if isinstance(raw.get("tags"), list) else []
             tags_clean = [str(t.get("name") if isinstance(t, dict) else t).strip() for t in raw_tags if str(t.get("name") if isinstance(t, dict) else t).strip()]
             group_name = str(raw.get("groupName") or "").strip() or None
@@ -2341,28 +2353,54 @@ class VcatOperationsService:
                 cred_row = db.get(Record, f"wechat-cred-{acc.id}")
                 prev_cp = dict(cred_row.payload or {}) if (cred_row and isinstance(cred_row.payload, dict)) else {}
             else:
-                acc = PlatformAccount(
-                    id=uid(),
-                    node_id=None,
-                    promoter_account_id=None,
-                    owner_user_id=actor.id,
-                    vendor_uid=f"wxmp_{clean_app_id or uid()[:10]}",
-                    platform="GongZhongHao",
-                    platform_name="公众号",
-                    nickname=clean_name,
-                    source="wechat_api",
-                    remark=clean_remark,
-                    team_id=actor.team_id,
-                    ip_id=clean_ip_id,
-                    bound_by=actor.id,
-                    login_status="待测试",
-                    account_status="active",
-                    active=True,
-                )
-                db.add(acc)
-                db.flush()
-                cred_row = None
-                prev_cp = {}
+                acc = None
+                existing_wx = db.scalars(
+                    select(PlatformAccount).where(
+                        PlatformAccount.owner_user_id == actor.id,
+                        PlatformAccount.platform == "GongZhongHao",
+                        PlatformAccount.active.is_(True),
+                    )
+                ).all()
+                if clean_app_id:
+                    acc = next((row for row in existing_wx if (row.vendor_uid or "").strip() == clean_app_id), None)
+                if acc is None:
+                    acc = next(
+                        (
+                            row for row in existing_wx
+                            if (row.nickname or "").strip().lower() == clean_name.lower()
+                            and row.source != "wechat_api"
+                        ),
+                        None,
+                    )
+                if acc is not None:
+                    acc.node_id = None
+                    if acc.source not in ("user_wechat_settings", "wechat_api"):
+                        acc.source = "wechat_api"
+                    cred_row = db.get(Record, f"wechat-cred-{acc.id}")
+                    prev_cp = dict(cred_row.payload or {}) if (cred_row and isinstance(cred_row.payload, dict)) else {}
+                else:
+                    acc = PlatformAccount(
+                        id=uid(),
+                        node_id=None,
+                        promoter_account_id=None,
+                        owner_user_id=actor.id,
+                        vendor_uid=f"wxmp_{clean_app_id or uid()[:10]}",
+                        platform="GongZhongHao",
+                        platform_name="公众号",
+                        nickname=clean_name,
+                        source="wechat_api",
+                        remark=clean_remark,
+                        team_id=actor.team_id,
+                        ip_id=clean_ip_id,
+                        bound_by=actor.id,
+                        login_status="待测试",
+                        account_status="active",
+                        active=True,
+                    )
+                    db.add(acc)
+                    db.flush()
+                    cred_row = None
+                    prev_cp = {}
 
             acc.nickname = clean_name
             acc.remark = clean_remark
@@ -2494,23 +2532,34 @@ class VcatOperationsService:
             for a in rows:
                 if ip_id and a.ip_id != ip_id:
                     continue
-                node = self._resolve_display_node(a, nodes, actor=actor)
-                if self._can_access_account(db, actor, a, node):
+                is_wx = a.platform == "GongZhongHao"
+                node = None if is_wx else self._resolve_display_node(a, nodes, actor=actor)
+                access_node = (
+                    self._resolve_display_node(a, nodes, actor=actor)
+                    if (is_wx and not a.owner_user_id)
+                    else node
+                )
+                if self._can_access_account(db, actor, a, access_node):
                     active_poll = bool(relay_bus and node and relay_bus.is_long_polling(node.id))
                     item = _account_dict(a, node, active_poll=active_poll)
-                    owner_id = a.owner_user_id or (node.owner_user_id if node else None) or a.bound_by
+                    owner_id = a.owner_user_id or (access_node.owner_user_id if access_node else None) or a.bound_by
                     owner = users.get(owner_id) if owner_id else None
-                    can_operate_node = bool(actor.role == "admin" or owner_id == actor.id or (node and node.owner_user_id == actor.id))
-                    item["effective_node_id"] = node.id if node else None
+                    can_operate_node = bool(
+                        actor.role == "admin"
+                        or owner_id == actor.id
+                        or (access_node and access_node.owner_user_id == actor.id)
+                    )
+                    item["effective_node_id"] = None if is_wx else (node.id if node else None)
                     item["owner_user_id"] = owner_id
-                    item["node_owner_user_id"] = node.owner_user_id if node else None
+                    item["node_owner_user_id"] = None if is_wx else (node.owner_user_id if node else None)
                     item["owner_name"] = (owner.name or owner.username) if owner else None
-                    item["can_manage"] = self._can_manage_account(db, actor, a, node)
+                    item["can_manage"] = self._can_manage_account(db, actor, a, access_node)
                     item["can_operate_node"] = can_operate_node
                     item["can_remove"] = can_operate_node
-                    if a.platform == "GongZhongHao":
+                    if is_wx:
                         wx_creds = self._wechat_creds_for_account(db, a)
-                        item["node_name"] = item.get("node_name") or "服务端直连微信官方 API"
+                        item["node_id"] = None
+                        item["node_name"] = "服务端直连微信官方 API"
                         item["node_status"] = "online"
                         item["wechat_configured"] = wx_creds["configured"]
                         item["wechat_certified"] = wx_creds["certified"]
@@ -2555,23 +2604,66 @@ class VcatOperationsService:
                 )
             )
             out = []
+            wx_candidates: list[tuple[PlatformAccount, dict[str, Any]]] = []
             for account in accounts:
-                node = self._resolve_display_node(account, nodes, actor=actor)
-                if not self._schedule_account_error(db, actor, account, node, ip_id, platform_code):
-                    entry: dict[str, Any] = {
+                is_wx = platform_code == "GongZhongHao"
+                node = None if is_wx else self._resolve_display_node(account, nodes, actor=actor)
+                access_node = (
+                    self._resolve_display_node(account, nodes, actor=actor)
+                    if (is_wx and not account.owner_user_id)
+                    else node
+                )
+                if not self._schedule_account_error(db, actor, account, access_node, ip_id, platform_code):
+                    if is_wx:
+                        wx_candidates.append((account, self._wechat_creds_for_account(db, account)))
+                    else:
+                        out.append({
+                            "id": account.id,
+                            "nickname": account.nickname,
+                            "vendor_uid": account.vendor_uid,
+                            "node_id": node.id if node else account.node_id,
+                            "node_name": node.name if node else None,
+                        })
+            if platform_code == "GongZhongHao":
+                wx_candidates.sort(
+                    key=lambda pair: (
+                        0 if pair[1]["configured"] else 1,
+                        0 if pair[0].source in ("user_wechat_settings", "wechat_api") else 1,
+                        0 if pair[0].is_verified else 1,
+                        (pair[0].nickname or "").strip().lower(),
+                        pair[0].id,
+                    )
+                )
+                seen_wx: dict[tuple[str, str], str] = {}
+                for account, wx_creds in wx_candidates:
+                    owner_key = account.owner_user_id or ""
+                    norm_name = (account.nickname or "").strip().lower()
+                    app_id_val = (wx_creds.get("app_id") or "").strip()
+                    dedup_key = (owner_key, norm_name)
+                    if norm_name and dedup_key in seen_wx:
+                        prev_app_id = seen_wx[dedup_key]
+                        if (
+                            app_id_val == prev_app_id
+                            or not wx_creds["configured"]
+                            or account.source not in ("user_wechat_settings", "wechat_api")
+                        ):
+                            continue
+                    elif norm_name:
+                        seen_wx[dedup_key] = app_id_val
+                    out.append({
                         "id": account.id,
                         "nickname": account.nickname,
                         "vendor_uid": account.vendor_uid,
-                        "node_id": node.id if node else account.node_id,
-                        "node_name": node.name if node else ("服务端直连微信官方 API" if platform_code == "GongZhongHao" else None),
-                    }
-                    if platform_code == "GongZhongHao":
-                        wx_creds = self._wechat_creds_for_account(db, account)
-                        entry["wechat_configured"] = wx_creds["configured"]
-                        entry["wechat_certified"] = wx_creds["certified"]
-                        entry["wechat_author"] = wx_creds["author"]
-                        entry["wechat_need_open_comment"] = wx_creds["need_open_comment"]
-                    out.append(entry)
+                        "node_id": None,
+                        "node_name": "服务端直连微信官方 API",
+                        "source": account.source,
+                        "wechat_configured": wx_creds["configured"],
+                        "wechat_certified": wx_creds["certified"],
+                        "wechat_author": wx_creds["author"],
+                        "wechat_need_open_comment": wx_creds["need_open_comment"],
+                        "wechat_cred_source": wx_creds["source"],
+                        "wechat_app_id_masked": wx_creds["app_id_masked"],
+                    })
             return out
 
     def require_schedule_account(self, db, actor: User, account_id: str, ip_id: str | None, platform: str) -> PlatformAccount:
@@ -3604,21 +3696,29 @@ class VcatOperationsService:
     }
 
     @staticmethod
-    def _normalize_content_types(raw_types: Any, fallback: list[str]) -> list[str]:
+    def _normalize_content_types(raw_types: Any, fallback: list[str], *, platform_code: str = "") -> list[str]:
         if not isinstance(raw_types, list) or not raw_types:
-            return list(fallback)
-        out: list[str] = []
-        for item in raw_types:
-            s = str(item or "").strip().lower()
-            if s in ("video", "视频"):
-                val = "video"
-            elif s in ("pics", "pic", "image", "images", "图文", "图片", "note"):
-                val = "pics"
-            else:
-                continue
-            if val not in out:
-                out.append(val)
-        return out or list(fallback)
+            out = list(fallback)
+        else:
+            out = []
+            for item in raw_types:
+                s = str(item or "").strip().lower()
+                if s in ("video", "视频"):
+                    val = "video"
+                elif s in (
+                    "pics", "pic", "pic_text", "pics_text", "image", "images", "image_text",
+                    "photo", "photos", "tuwen", "graphic", "图文", "图文贴", "图片", "长图", "图文/长图", "note",
+                ):
+                    val = "pics"
+                else:
+                    continue
+                if val not in out:
+                    out.append(val)
+            if not out:
+                out = list(fallback)
+        if platform_code in ("Douyin", "XiaoHongShu") and "pics" not in out:
+            out.append("pics")
+        return out
 
     def get_publish_options(self, actor: User, platform: str, *, refresh: bool = False) -> dict[str, Any]:
         plat_code = PLATFORM_CODE_MAP.get(platform, platform)
@@ -3680,7 +3780,9 @@ class VcatOperationsService:
 
         if cached_payload is not None:
             merged = {**profile, **cached_payload}
-            merged["contentTypes"] = self._normalize_content_types(merged.get("contentTypes"), profile["contentTypes"])
+            merged["contentTypes"] = self._normalize_content_types(
+                merged.get("contentTypes"), profile["contentTypes"], platform_code=plat_code,
+            )
             merged["high_freq_fields"] = profile.get("high_freq_fields") or []
             merged["supports_cover2"] = bool(profile.get("supports_cover2"))
             merged["mcp_supported"] = True
@@ -3711,7 +3813,9 @@ class VcatOperationsService:
                             db.add(Record(id=cache_key, kind="publish_options_cache", payload=val))
                         db.commit()
                 merged = {**profile, **upstream}
-                merged["contentTypes"] = self._normalize_content_types(merged.get("contentTypes"), profile["contentTypes"])
+                merged["contentTypes"] = self._normalize_content_types(
+                    merged.get("contentTypes"), profile["contentTypes"], platform_code=plat_code,
+                )
                 merged["high_freq_fields"] = profile.get("high_freq_fields") or []
                 merged["supports_cover2"] = bool(profile.get("supports_cover2"))
                 merged["mcp_supported"] = True
@@ -4207,7 +4311,7 @@ class VcatOperationsService:
             cache_row = db.get(Record, f"publish-options-cache:{acc.platform}")
             cached_ct = (cache_row.payload or {}).get("data", {}).get("contentTypes") if (cache_row and isinstance(cache_row.payload, dict)) else None
             profile_ct = (self._PLATFORM_PUBLISH_PROFILES.get(acc.platform) or {}).get("contentTypes") or ["video", "pics"]
-            allowed_ct = self._normalize_content_types(cached_ct, profile_ct)
+            allowed_ct = self._normalize_content_types(cached_ct, profile_ct, platform_code=acc.platform)
             if "pics" not in allowed_ct:
                 raise HTTPException(422, f"平台「{PLATFORM_CN_MAP.get(acc.platform, acc.platform)}」当前仅支持视频发布，不支持图文/长图")
             media_to_check = list(image_assets) + ([cover_asset] if cover_asset else [])
@@ -4270,7 +4374,14 @@ class VcatOperationsService:
         snapshot: dict[str, Any] = {
             "content_type": resolved_content_type,
             "title": draft.payload.get("title", ""),
-            "desc": draft.payload.get("body", "") if is_wechat else video_publish_copy(draft.payload),
+            "desc": (
+                draft.payload.get("body", "")
+                if is_wechat
+                else (
+                    video_publish_copy(draft.payload)
+                    or (str(draft.payload.get("body") or "").strip()[:1000] if resolved_content_type == "pics" else "")
+                )
+            ),
             "video_asset_id": use_video.id if use_video else None,
             "video_storage_mode": (use_video.payload.get("storage_mode") or "server") if use_video else None,
             "video_local_path": use_video.payload.get("local_path") if use_video else None,
@@ -5934,7 +6045,14 @@ class VcatOperationsService:
             fresh_snapshot = {
                 "content_type": content_type,
                 "title": draft.payload.get("title", ""),
-                "desc": draft.payload.get("body", "") if target.platform == "GongZhongHao" else video_publish_copy(draft.payload),
+                "desc": (
+                    draft.payload.get("body", "")
+                    if target.platform == "GongZhongHao"
+                    else (
+                        video_publish_copy(draft.payload)
+                        or (str(draft.payload.get("body") or "").strip()[:1000] if content_type == "pics" else "")
+                    )
+                ),
                 "video_asset_id": v_meta["asset_id"] if v_meta else None,
                 "video_hash": v_meta["hash"] if v_meta else None,
                 "video_filename": v_meta["filename"] if v_meta else None,
