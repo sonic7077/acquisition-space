@@ -2218,8 +2218,18 @@ class VcatOperationsService:
                     )
                 )
 
-    def _wechat_creds_for_account(self, db, acc: PlatformAccount | None) -> dict[str, Any]:
+    def _wechat_creds_for_account(
+        self,
+        db,
+        acc: PlatformAccount | None,
+        *,
+        fallback_owner: User | None = None,
+    ) -> dict[str, Any]:
         owner = db.get(User, acc.owner_user_id) if (acc and acc.owner_user_id) else None
+        if owner is None and acc and acc.bound_by:
+            owner = db.get(User, acc.bound_by)
+        if owner is None and fallback_owner is not None:
+            owner = fallback_owner
         is_non_admin_owner = bool(owner and owner.role != "admin")
 
         cred_row = db.get(Record, f"wechat-cred-{acc.id}") if acc else None
@@ -4894,7 +4904,7 @@ class VcatOperationsService:
                 return _attempt_dict(att, target, acc)
 
             if target.platform == "GongZhongHao":
-                wx_creds = self._wechat_creds_for_account(db, acc)
+                wx_creds = self._wechat_creds_for_account(db, acc, fallback_owner=owner)
                 app_id = wx_creds["app_id"]
                 app_secret = wx_creds["app_secret"]
                 wx_opts = snap.get("platform_options") or {}
@@ -5956,7 +5966,12 @@ class VcatOperationsService:
             self._enforce_local_node_owner(actor, acc, node)
             self._require_live_publish_schedule(db, target)
             self._ensure_account_usable_for_publish(db, acc)
-            if src.state not in ("REJECTED", "RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE", "MISSED", "CANCELLED"):
+            allow_manual_wx_retry = bool(
+                target.platform == "GongZhongHao"
+                and src.state == "DRAFT_PUSHED"
+                and (not src.vendor_draft_id or str(src.vendor_draft_id).startswith("manual-"))
+            )
+            if not allow_manual_wx_retry and src.state not in ("REJECTED", "RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE", "MISSED", "CANCELLED"):
                 raise HTTPException(409, f"当前状态 {src.state} 不允许再次发布（结果未知请先核对状态）")
 
             draft = db.get(Record, target.draft_id)
@@ -6026,7 +6041,7 @@ class VcatOperationsService:
                 )
 
             if target.platform == "GongZhongHao":
-                wx_creds = self._wechat_creds_for_account(db, acc)
+                wx_creds = self._wechat_creds_for_account(db, acc, fallback_owner=actor)
                 req_mode = mode or target.execution_mode
                 next_mode = "publish" if (req_mode == "publish" and wx_creds["configured"] and wx_creds["certified"]) else "draft"
             else:
@@ -6122,8 +6137,8 @@ class VcatOperationsService:
                 attempt_no=new_no,
                 idempotency_key=f"republish:{target.id}:{new_no}:{uid()[:8]}",
                 state="QUEUED",
-                node_id=node.id if node else acc.node_id,
-                node_name_snapshot=node.name if node else None,
+                node_id=None if target.platform == "GongZhongHao" else (node.id if node else acc.node_id),
+                node_name_snapshot="服务端直连微信官方 API" if target.platform == "GongZhongHao" else (node.name if node else None),
                 verification_status="pending",
             )
             db.add(new_att)

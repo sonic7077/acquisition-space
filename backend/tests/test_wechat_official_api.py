@@ -555,3 +555,73 @@ def test_wechat_account_dedup_no_desktop_node_name_and_tietu_pics_auto_publish(t
             assert len(target.approved_snapshot_json['images']) == 2
 
 
+def test_wechat_manual_placeholder_draft_can_republish_once_api_ready(tmp_path, monkeypatch):
+    """If an earlier WeChat attempt fell back to manual-xxxx placeholder, republish immediately pushes via official API."""
+    app = create_app(tmp_path)
+
+    def handler(request: httpx.Request):
+        url = str(request.url)
+        if 'cgi-bin/stable_token' in url:
+            return httpx.Response(200, json={'access_token': 'TOK_RECOVER_1', 'expires_in': 7200})
+        if 'cgi-bin/material/add_material' in url:
+            return httpx.Response(200, json={'media_id': 'COVER_RECOVER_1'})
+        if 'cgi-bin/draft/add' in url:
+            return httpx.Response(200, json={'media_id': 'REAL_DRAFT_MEDIA_777'})
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+
+    def mock_client(*args, **kwargs):
+        kwargs['transport'] = httpx.MockTransport(handler)
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setattr('backend.app.operations.wechat_draft.httpx.Client', mock_client)
+
+    with TestClient(app) as admin, TestClient(app) as leader:
+        _login(admin, 'admin', 'admin')
+        team = admin.post('/api/teams', json={'name': '重试组'}).json()
+        ip = admin.post('/api/ips', json={'name': '重试IP', 'team_id': team['id']}).json()
+        admin.post('/api/users', json={
+            'username': 'wx_retry_leader', 'name': '张伟', 'password': 'Password12345!',
+            'role': 'leader', 'team_id': team['id'], 'ip_ids': [ip['id']],
+        })
+        _login(leader, 'wx_retry_leader', 'Password12345!')
+
+        # Create personal account WITHOUT secret first -> schedule falls back to manual-xxx placeholder
+        cfg = leader.put('/api/my/wechat-settings', json={'nickname': '森系奶爸', 'app_id': '', 'enabled': True}).json()
+        draft = leader.post('/api/drafts', json={
+            'ip_id': ip['id'], 'skill': 'gzh-writer', 'title': '重新推送测试文章',
+            'body': '正文内容。', 'fact_status': 'none',
+        }).json()
+        assert leader.post(f"/api/drafts/{draft['id']}/approve", json={'version': 1}).status_code == 200
+        assert leader.post(
+            '/api/assets',
+            data={'draft_id': draft['id'], 'draft_version': '1', 'media_role': 'cover'},
+            files={'file': ('cover.png', _img_bytes('PNG'), 'image/png')},
+        ).status_code in (200, 201)
+
+        sched = leader.post('/api/schedules', json={
+            'draft_id': draft['id'], 'draft_version': 1, 'platform': '公众号',
+            'account_id': cfg['account_id'], 'mode': 'draft', 'schedule_mode': 'immediate_draft',
+            'schedule_owner': 'server', 'content_type': 'wechat_draft',
+            'planned_at': datetime.now(timezone.utc).isoformat(),
+        }).json()
+        old_att_id = sched['publish_task_id']
+        assert run_publish_worker_once(app) is True
+        t_before = next(t for t in leader.get('/api/ops/publish-tasks').json() if t['id'] == old_att_id)
+        assert t_before['state'] == 'DRAFT_PUSHED'
+        assert str(t_before['vendor_draft_id']).startswith('manual-')
+
+        # Now configure real AppID + AppSecret and click republish -> pushes real draft!
+        assert leader.put('/api/my/wechat-settings', json={
+            'nickname': '森系奶爸', 'app_id': 'wx_senxi_12345', 'app_secret': 'senxi_secret_001', 'enabled': True,
+        }).status_code == 200
+        rep = leader.post(f'/api/ops/publish-tasks/{old_att_id}/republish', json={})
+        assert rep.status_code == 200, rep.text
+        rep_data = rep.json()
+        assert rep_data['state'] == 'DRAFT_PUSHED'
+        assert rep_data['vendor_draft_id'] == 'REAL_DRAFT_MEDIA_777'
+        assert rep_data['error_message'] is None
+
+
+

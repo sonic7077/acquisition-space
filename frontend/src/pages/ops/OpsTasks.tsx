@@ -501,6 +501,15 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                               一键转正式发布
                             </button>
                           )}
+                          {t.can_operate_node !== false && t.state === "DRAFT_PUSHED" && t.platform === "GongZhongHao" && (!t.vendor_draft_id || String(t.vendor_draft_id).startsWith("manual-")) && (
+                            <button
+                              className="text-button primary-text"
+                              onClick={() => republish(t)}
+                            >
+                              <RotateCw size={14} />
+                              重新推草稿箱
+                            </button>
+                          )}
                           {t.can_operate_node !== false && t.state === "DRAFT_PUSHED" && t.platform === "GongZhongHao" && t.wechat_certified && t.vendor_draft_id && !String(t.vendor_draft_id).startsWith("manual-") && (
                             <button
                               className="text-button primary-text"
@@ -672,7 +681,7 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
         close={() => setCreateDraftId(null)} onCreated={load} />}
 
       {detail && <Modal title={`发布任务详情 · ${detail.title || "未命名稿件"}`} onClose={() => setDetailKey("")}>
-        <p>{detail.platform} · {detail.account_nickname} · {publishMode(detail)}</p>
+        <p>{detail.platform === "GongZhongHao" ? "公众号" : detail.platform} · {detail.account_nickname} · {publishMode(detail)}</p>
         <Badge value={detail.state} />
         <p>计划时间 {fmt(detail.planned_at_utc)}</p>
         {detail.prepublish_at_utc && <p>计划推送草稿 {fmt(detail.prepublish_at_utc)}</p>}
