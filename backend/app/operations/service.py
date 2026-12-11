@@ -100,6 +100,18 @@ ACTIVE_DAILY_ATTEMPT_STATES = {
     "PUBLISHED",
     "UNKNOWN",
 }
+IN_FLIGHT_PUBLISH_STATES = (
+    "QUEUED",
+    "WAITING_CLIENT_ONLINE",
+    "SUBMITTING",
+    "ACCEPTED",
+    "PUBLISHING",
+    "REVIEWING",
+    "UNKNOWN",
+    "PLATFORM_SCHEDULED",
+)
+MISSING_REMOTE_TASK_TIMEOUT_SEC = 1800.0
+MAX_RECONCILE_WINDOW_SEC = 86400.0
 PLATFORM_CODE_MAP = {
     "抖音": "Douyin",
     "小红书": "XiaoHongShu",
@@ -4652,6 +4664,9 @@ class VcatOperationsService:
                     verify_kind = "draft"
                 else:
                     att.vendor_local_id = _extract_remote_local_id(res.payload)
+                    remote_batch = payload.get("batchSource") or payload.get("batchName")
+                    if isinstance(remote_batch, str) and remote_batch.strip():
+                        att.vendor_batch_name = remote_batch.strip()
                     att.state = "PLATFORM_SCHEDULED" if target.schedule_owner == "platform" else "PUBLISHING"
                     att.verification_status = "verifying"
                     att.verification_detail = (
@@ -5442,6 +5457,90 @@ class VcatOperationsService:
             db.commit()
             return _attempt_dict(att, target, acc)
 
+    @staticmethod
+    def _is_remote_task_not_found_error(error_message: str | None) -> bool:
+        msg = (error_message or "").strip().lower()
+        if not msg:
+            return False
+        return any(
+            token in msg
+            for token in (
+                "发布任务不存在",
+                "任务不存在",
+                "not found",
+                "does not exist",
+                "no such task",
+            )
+        )
+
+    @staticmethod
+    def _timeout_anchor_dt(att: PublishAttempt, target: PublishTarget | None) -> datetime | None:
+        anchor_dt = _parse_iso(att.submit_started_at) or _parse_iso(att.created_at)
+        if att.state == "PLATFORM_SCHEDULED" and target is not None:
+            planned_dt = _parse_iso(target.planned_at_utc)
+            if planned_dt is not None and (anchor_dt is None or planned_dt > anchor_dt):
+                return planned_dt
+        return anchor_dt
+
+    @staticmethod
+    def _find_published_sibling(db, target_id: str, exclude_attempt_id: str) -> PublishAttempt | None:
+        return db.scalar(
+            select(PublishAttempt)
+            .where(
+                PublishAttempt.target_id == target_id,
+                PublishAttempt.id != exclude_attempt_id,
+                PublishAttempt.state == "PUBLISHED",
+            )
+            .order_by(PublishAttempt.attempt_no.desc())
+        )
+
+    @staticmethod
+    def _has_newer_live_attempt(db, target_id: str, att: PublishAttempt) -> bool:
+        siblings = list(
+            db.scalars(
+                select(PublishAttempt).where(
+                    PublishAttempt.target_id == target_id,
+                    PublishAttempt.id != att.id,
+                )
+            )
+        )
+        for sib in siblings:
+            if sib.state == "PUBLISHED":
+                return True
+            if sib.attempt_no > att.attempt_no and sib.state in IN_FLIGHT_PUBLISH_STATES:
+                return True
+        return False
+
+    @staticmethod
+    def _settle_superseded_attempts(
+        db,
+        target: PublishTarget,
+        winning_attempt: PublishAttempt,
+        *,
+        now_iso: str,
+    ) -> int:
+        siblings = list(
+            db.scalars(
+                select(PublishAttempt).where(
+                    PublishAttempt.target_id == target.id,
+                    PublishAttempt.id != winning_attempt.id,
+                    PublishAttempt.state.in_(IN_FLIGHT_PUBLISH_STATES),
+                )
+            )
+        )
+        settled = 0
+        for other in siblings:
+            other.state = "CANCELLED"
+            other.remote_status = other.remote_status or "superseded"
+            other.verification_status = "cancelled"
+            other.verification_detail = (
+                f"同排期第 {winning_attempt.attempt_no} 次执行已确认发布成功，本次记录已自动收口"
+            )
+            other.last_verified_at = now_iso
+            other.updated_at = now_iso
+            settled += 1
+        return settled
+
     def _reconcile_publish_attempt_internal(
         self,
         attempt_id: str,
@@ -5450,6 +5549,7 @@ class VcatOperationsService:
         raise_on_error: bool = True,
         deep: bool = False,
     ) -> dict[str, Any]:
+        superseded_by_no: int | None = None
         with self.Session() as db:
             att = db.get(PublishAttempt, attempt_id)
             if not att:
@@ -5462,6 +5562,10 @@ class VcatOperationsService:
             node = self._resolve_display_node(acc, nodes, actor=actor)
             if actor is not None and not self._can_access_account(db, actor, acc, node):
                 raise HTTPException(403, "没有此账号的操作权限")
+            if att.state in IN_FLIGHT_PUBLISH_STATES:
+                pub_sib = self._find_published_sibling(db, target.id, att.id)
+                if pub_sib is not None:
+                    superseded_by_no = pub_sib.attempt_no
             if (att.state == "DRAFT_PUSHED" or target.execution_mode == "draft") and att.vendor_draft_id and not att.vendor_local_id:
                 is_draft_only = True
             else:
@@ -5470,8 +5574,11 @@ class VcatOperationsService:
             node_id = None
             account_id = acc.id
             batch_name = (att.vendor_batch_name or "").strip()
-            snap_title = str((target.approved_snapshot_json or {}).get("title") or "").strip()
+            snap = target.approved_snapshot_json or {}
+            snap_title = str(snap.get("title") or "").strip()
+            snap_desc = str(snap.get("desc") or "").strip()
             anchor_iso = att.submit_started_at or att.created_at
+            timeout_anchor_dt = self._timeout_anchor_dt(att, target)
 
             if target.platform == "GongZhongHao":
                 wx_creds = self._wechat_creds_for_account(db, acc)
@@ -5481,6 +5588,25 @@ class VcatOperationsService:
                 wx_creds = None
                 wx_publish_id = ""
                 wx_state = ""
+
+        if superseded_by_no is not None:
+            with self.Session() as db:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                att = db.get(PublishAttempt, attempt_id)
+                target = db.get(PublishTarget, att.target_id)
+                acc = db.get(PlatformAccount, target.account_id)
+                if att.state in IN_FLIGHT_PUBLISH_STATES:
+                    now_iso = now()
+                    att.state = "CANCELLED"
+                    att.remote_status = att.remote_status or "superseded"
+                    att.verification_status = "cancelled"
+                    att.verification_detail = (
+                        f"同排期第 {superseded_by_no} 次执行已确认发布成功，本次记录已自动收口"
+                    )
+                    att.last_verified_at = now_iso
+                    att.updated_at = now_iso
+                db.commit()
+                return _attempt_dict(att, target, acc)
 
         if wx_creds is not None:
             return self._reconcile_wechat_publish_attempt(
@@ -5499,6 +5625,7 @@ class VcatOperationsService:
         tasks: list[dict[str, Any]] = []
         last_res: VcatActionResult | None = None
         queried_ok = False
+        remote_list_complete = False
         if batch_name:
             _, res_batch = self._execute_mcp(
                 actor=actor,
@@ -5515,6 +5642,9 @@ class VcatOperationsService:
                 raw = res_batch.payload.get("list") or res_batch.payload.get("tasks") or res_batch.payload.get("items") or []
                 if isinstance(raw, list):
                     tasks = raw
+                    if tasks:
+                        remote_total = int(res_batch.payload.get("total") or len(tasks))
+                        remote_list_complete = len(tasks) >= remote_total
 
         # Fallback: full uid task list if batchSource returned empty (some vcat versions filter differently)
         if not tasks:
@@ -5533,6 +5663,8 @@ class VcatOperationsService:
                 raw = res.payload.get("list") or res.payload.get("tasks") or res.payload.get("items") or []
                 if isinstance(raw, list):
                     tasks = raw
+                    remote_total = int(res.payload.get("total") or len(tasks))
+                    remote_list_complete = len(tasks) >= remote_total
 
         if not queried_ok:
             err_msg = (last_res.error_message if last_res else None) or "查询本机发布端发布任务列表失败"
@@ -5552,13 +5684,25 @@ class VcatOperationsService:
                 return _attempt_dict(att, target, acc)
 
         matched_post_fallback: dict[str, Any] | None = None
+        posts_checked_ok = False
         with self.Session() as db:
             att_ro = db.get(PublishAttempt, attempt_id)
             target_ro = db.get(PublishTarget, att_ro.target_id) if att_ro else None
             pre_matched = _match_remote_publish_task(tasks, att_ro, target_ro) if (att_ro and target_ro) else None
 
-        # Optional deep reconciliation: cross-check vcat_list_posts when task already fell out of active task queue
-        if not pre_matched and deep and snap_title:
+        now_probe_dt = datetime.now(timezone.utc)
+        pre_timeout_elapsed = (
+            max(0.0, (now_probe_dt - timeout_anchor_dt).total_seconds())
+            if timeout_anchor_dt
+            else 0.0
+        )
+        should_deep_check = bool(
+            not pre_matched
+            and (deep or pre_timeout_elapsed > MISSING_REMOTE_TASK_TIMEOUT_SEC)
+        )
+
+        # Deep reconciliation: cross-check vcat_list_posts when task fell out of active task queue
+        if should_deep_check and (snap_title or snap_desc):
             _, posts_res = self._execute_mcp(
                 actor=actor,
                 node_id=node_id,
@@ -5569,17 +5713,23 @@ class VcatOperationsService:
                 requires_rate_limit=False,
             )
             if posts_res.ok and isinstance(posts_res.payload, dict):
+                posts_checked_ok = True
                 posts_list = posts_res.payload.get("list") or []
                 anchor_dt = _parse_iso(anchor_iso)
                 now_utc_dt = datetime.now(timezone.utc)
-                title_prefix = snap_title[:16]
+                match_needle = snap_title or snap_desc
+                needle_prefix = match_needle[:16]
                 for p in posts_list:
                     if not isinstance(p, dict):
                         continue
-                    ptitle = str(p.get("title") or "").strip()
+                    ptitle = str(p.get("title") or p.get("desc") or "").strip()
                     if not ptitle:
                         continue
-                    if not (ptitle == snap_title or title_prefix in ptitle or ptitle[:16] in snap_title):
+                    if not (
+                        ptitle == match_needle
+                        or (needle_prefix and needle_prefix in ptitle)
+                        or (len(ptitle) >= 8 and ptitle[:16] in match_needle)
+                    ):
                         continue
                     pdt = _parse_post_time_utc(p.get("postTime"), None)
                     if anchor_dt and pdt:
@@ -5594,16 +5744,35 @@ class VcatOperationsService:
             target = db.get(PublishTarget, att.target_id)
             acc = db.get(PlatformAccount, target.account_id)
             prev_state = att.state
+            prev_target_status = target.status
             now_dt = datetime.now(timezone.utc)
             now_iso = now_dt.isoformat()
             anchor_dt = _parse_iso(att.submit_started_at) or _parse_iso(att.created_at)
             elapsed_sec = max(0.0, (now_dt - anchor_dt).total_seconds()) if anchor_dt else 0.0
+            eff_anchor_dt = self._timeout_anchor_dt(att, target)
+            timeout_elapsed_sec = max(0.0, (now_dt - eff_anchor_dt).total_seconds()) if eff_anchor_dt else 0.0
             actor_label = (actor.username or actor.id) if actor else "system:publish-service"
+
+            if att.state in IN_FLIGHT_PUBLISH_STATES:
+                pub_sib = self._find_published_sibling(db, target.id, att.id)
+                if pub_sib is not None:
+                    att.state = "CANCELLED"
+                    att.remote_status = att.remote_status or "superseded"
+                    att.verification_status = "cancelled"
+                    att.verification_detail = (
+                        f"同排期第 {pub_sib.attempt_no} 次执行已确认发布成功，本次记录已自动收口"
+                    )
+                    att.last_verified_at = now_iso
+                    att.updated_at = now_iso
+                    db.commit()
+                    return _attempt_dict(att, target, acc)
 
             matched = _match_remote_publish_task(tasks, att, target)
             if matched:
                 _apply_remote_publish_task(att, target, matched)
                 att.last_progress_at = now_iso
+                if att.state != "PUBLISHED" and self._has_newer_live_attempt(db, target.id, att):
+                    target.status = prev_target_status
                 if att.state in ("ACCEPTED", "PUBLISHING", "REVIEWING") and elapsed_sec >= 10:
                     elapsed_hint = f"（已持续 {_format_elapsed(elapsed_sec)}）"
                     if elapsed_hint not in (att.verification_detail or ""):
@@ -5611,6 +5780,7 @@ class VcatOperationsService:
                 if prev_state != "PUBLISHED" and att.state == "PUBLISHED":
                     target.published_at_utc = target.published_at_utc or now_iso
                     target.last_error_stage = None
+                    self._settle_superseded_attempts(db, target, att, now_iso=now_iso)
                     _record_publish_event(
                         db,
                         target=target,
@@ -5625,7 +5795,8 @@ class VcatOperationsService:
                         },
                     )
                 elif prev_state != "REJECTED" and att.state == "REJECTED":
-                    target.last_error_stage = "publish"
+                    if not self._has_newer_live_attempt(db, target.id, att):
+                        target.last_error_stage = "publish"
                     _record_publish_event(
                         db,
                         target=target,
@@ -5657,6 +5828,7 @@ class VcatOperationsService:
                 att.error_class = None
                 att.error_message = None
                 if prev_state != "PUBLISHED":
+                    self._settle_superseded_attempts(db, target, att, now_iso=now_iso)
                     _record_publish_event(
                         db,
                         target=target,
@@ -5673,12 +5845,45 @@ class VcatOperationsService:
             else:
                 att.last_verified_at = now_iso
                 att.verify_attempts = (att.verify_attempts or 0) + 1
-                if elapsed_sec <= 600:
+                if timeout_elapsed_sec <= 600:
                     att.verification_status = "verifying"
                     att.verification_detail = f"发布端正在处理或排队中（已持续 {_format_elapsed(elapsed_sec)}），系统将持续自动核对"
-                elif elapsed_sec <= 1800:
+                elif timeout_elapsed_sec <= MISSING_REMOTE_TASK_TIMEOUT_SEC:
                     att.verification_status = "verifying"
                     att.verification_detail = f"大视频上传或平台转码耗时较长（已持续 {_format_elapsed(elapsed_sec)}），系统继续自动核对中"
+                elif remote_list_complete and (
+                    posts_checked_ok
+                    or not (snap_title or snap_desc)
+                    or timeout_elapsed_sec > 3600
+                ):
+                    reason = (
+                        f"超过 30 分钟仍未在本机发布端队列和已发布作品列表中查到该任务"
+                        f"（已持续 {_format_elapsed(elapsed_sec)}），已自动判定发布失败，请核对平台后台后按需重新发布"
+                    )
+                    att.state = "REJECTED"
+                    att.remote_status = "task_missing"
+                    att.error_class = "REMOTE_TASK_MISSING"
+                    att.error_message = reason
+                    att.verification_status = "confirmed_failed"
+                    att.verification_detail = reason
+                    if not self._has_newer_live_attempt(db, target.id, att):
+                        target.status = "REJECTED"
+                        target.last_error_stage = "publish"
+                    if prev_state != "REJECTED":
+                        _record_publish_event(
+                            db,
+                            target=target,
+                            attempt_id=att.id,
+                            event_type="PUBLISH_FAILED",
+                            status_after="failed",
+                            actor=actor_label,
+                            detail={
+                                "error_class": att.error_class,
+                                "error_message": att.error_message,
+                                "remote_status": att.remote_status,
+                                "auto_settled": True,
+                            },
+                        )
                 else:
                     att.verification_status = "unverified"
                     att.verification_detail = f"超过 30 分钟仍未在发布任务列表中查到该任务（已持续 {_format_elapsed(elapsed_sec)}），可点击「深度核对」检查已发布作品列表"
@@ -5747,6 +5952,7 @@ class VcatOperationsService:
                 att.error_class = None
                 att.error_message = None
                 if prev_state != "PUBLISHED":
+                    self._settle_superseded_attempts(db, target, att, now_iso=now_iso)
                     _record_publish_event(
                         db,
                         target=target,
@@ -5845,6 +6051,7 @@ class VcatOperationsService:
             # Prioritize never-verified and oldest-verified tasks so every active task gets fair turns
             candidates.sort(key=lambda a: (a.last_verified_at is not None, a.last_verified_at or "", a.updated_at or ""))
             expired_dirty = False
+            settled_inline = 0
             for att in candidates:
                 t = targets.get(att.target_id)
                 if not t:
@@ -5859,7 +6066,24 @@ class VcatOperationsService:
 
                 anchor_dt = _parse_iso(att.submit_started_at) or _parse_iso(att.created_at)
                 age_sec = max(0.0, (now_dt - anchor_dt).total_seconds()) if anchor_dt else 0.0
+                timeout_anchor_dt = self._timeout_anchor_dt(att, t)
+                timeout_age_sec = max(0.0, (now_dt - timeout_anchor_dt).total_seconds()) if timeout_anchor_dt else 0.0
                 last_dt = _parse_iso(att.last_verified_at)
+
+                if att.state in IN_FLIGHT_PUBLISH_STATES:
+                    pub_sib = self._find_published_sibling(db, t.id, att.id)
+                    if pub_sib is not None:
+                        att.state = "CANCELLED"
+                        att.remote_status = att.remote_status or "superseded"
+                        att.verification_status = "cancelled"
+                        att.verification_detail = (
+                            f"同排期第 {pub_sib.attempt_no} 次执行已确认发布成功，本次记录已自动收口"
+                        )
+                        att.last_verified_at = now_iso
+                        att.updated_at = now_iso
+                        expired_dirty = True
+                        settled_inline += 1
+                        continue
 
                 if att.state == "DRAFT_PUSHED":
                     # Only re-verify unconfirmed draft pushes within 2 hours
@@ -5882,13 +6106,35 @@ class VcatOperationsService:
                     if (att.verification_status or "pending") not in ("pending", "verifying") and planned_dt and planned_dt > now_dt:
                         continue
 
-                # Stop automatic polling after 24h window and leave clear prompt for manual deep reconcile
-                if age_sec > 86400:
-                    if (att.verification_status or "pending") in ("pending", "verifying"):
-                        att.verification_status = "unverified"
-                        att.verification_detail = "已超过 24 小时自动核对窗口，请手动点击「深度核对」或前往平台后台确认"
-                        att.updated_at = now_iso
-                        expired_dirty = True
+                # Settle into terminal failure after 24h window so no publish task stays stuck forever
+                if timeout_age_sec > MAX_RECONCILE_WINDOW_SEC:
+                    reason = "超过 24 小时仍未收到平台最终确认结果，已自动超时收口，请核对平台后台后按需重新发布"
+                    att.state = "REJECTED"
+                    att.remote_status = "timeout"
+                    att.error_class = "PUBLISH_TIMEOUT"
+                    att.error_message = reason
+                    att.verification_status = "confirmed_failed"
+                    att.verification_detail = reason
+                    att.last_verified_at = now_iso
+                    att.updated_at = now_iso
+                    if not self._has_newer_live_attempt(db, t.id, att):
+                        t.status = "REJECTED"
+                        t.last_error_stage = "publish"
+                    _record_publish_event(
+                        db,
+                        target=t,
+                        attempt_id=att.id,
+                        event_type="PUBLISH_FAILED",
+                        status_after="failed",
+                        actor=(actor.username or actor.id) if actor else "system:publish-service",
+                        detail={
+                            "error_class": "PUBLISH_TIMEOUT",
+                            "error_message": reason,
+                            "auto_settled": True,
+                        },
+                    )
+                    expired_dirty = True
+                    settled_inline += 1
                     continue
 
                 if last_dt is not None:
@@ -5923,7 +6169,7 @@ class VcatOperationsService:
             except Exception:
                 pass
         return {
-            "reconciled": reconciled,
+            "reconciled": reconciled + settled_inline,
             "items": self.list_attempts(actor, ip_id=ip_id) if actor is not None else [],
         }
 
@@ -5958,6 +6204,26 @@ class VcatOperationsService:
             self._ensure_account_usable_for_publish(db, acc)
             if src.state not in ("REJECTED", "RETRYABLE_FAILED", "WAITING_CLIENT_ONLINE", "MISSED", "CANCELLED"):
                 raise HTTPException(409, f"当前状态 {src.state} 不允许再次发布（结果未知请先核对状态）")
+            siblings = list(
+                db.scalars(
+                    select(PublishAttempt).where(
+                        PublishAttempt.target_id == target.id,
+                        PublishAttempt.id != src.id,
+                    )
+                )
+            )
+            published_sib = next((s for s in siblings if s.state == "PUBLISHED"), None)
+            if published_sib is not None:
+                raise HTTPException(
+                    409,
+                    f"该排期目标已在第 {published_sib.attempt_no} 次执行中发布成功，无需再次发布",
+                )
+            in_flight_sib = next((s for s in siblings if s.state in IN_FLIGHT_PUBLISH_STATES), None)
+            if in_flight_sib is not None:
+                raise HTTPException(
+                    409,
+                    f"该排期目标已有进行中的发布任务（第 {in_flight_sib.attempt_no} 次，状态 {in_flight_sib.state}），请等待完成或取消后再试",
+                )
 
             draft = db.get(Record, target.draft_id)
             if not draft or draft.kind != "drafts":
@@ -6148,15 +6414,34 @@ class VcatOperationsService:
                 raise HTTPException(403, "没有此账号的操作权限")
             self._enforce_local_node_owner(actor, acc, node)
             self._require_live_publish_schedule(db, target)
+            if att.state == "CANCELLED":
+                return _attempt_dict(att, target, acc)
             if att.state in ("QUEUED", "WAITING_CLIENT_ONLINE", "RETRYABLE_FAILED", "MISSED", "DRAFT_PUSHED"):
+                now_iso = now()
                 att.state = "CANCELLED"
-                target.status = "CANCELLED"
-                att.updated_at = now()
+                att.verification_status = "cancelled"
+                att.verification_detail = "任务已取消"
+                if target.status != "PUBLISHED" and not self._has_newer_live_attempt(db, target.id, att):
+                    target.status = "CANCELLED"
+                att.updated_at = now_iso
                 db.commit()
                 return _attempt_dict(att, target, acc)
             if att.state == "PUBLISHED":
                 raise HTTPException(409, "已发表作品不能通过取消任务撤回")
             if not att.vendor_local_id:
+                pub_sib = self._find_published_sibling(db, target.id, att.id)
+                if pub_sib is not None:
+                    now_iso = now()
+                    att.state = "CANCELLED"
+                    att.remote_status = att.remote_status or "superseded"
+                    att.verification_status = "cancelled"
+                    att.verification_detail = (
+                        f"同排期第 {pub_sib.attempt_no} 次执行已确认发布成功，本次记录已取消收口"
+                    )
+                    att.last_verified_at = now_iso
+                    att.updated_at = now_iso
+                    db.commit()
+                    return _attempt_dict(att, target, acc)
                 raise HTTPException(409, "未知远端任务ID，请先核对任务状态")
             local_id = att.vendor_local_id
             account_id = acc.id
@@ -6171,15 +6456,25 @@ class VcatOperationsService:
             arguments={"localId": local_id},
             requires_rate_limit=True,
         )
-        if not res.ok:
+        remote_missing = (not res.ok) and self._is_remote_task_not_found_error(res.error_message)
+        if not res.ok and not remote_missing:
             raise HTTPException(502, res.error_message or "取消远端任务失败")
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             att = db.get(PublishAttempt, attempt_id)
             target = db.get(PublishTarget, att.target_id)
+            now_iso = now()
             att.state = "CANCELLED"
-            target.status = "CANCELLED"
-            att.updated_at = now()
+            att.verification_status = "cancelled"
+            if remote_missing:
+                att.remote_status = "task_missing"
+                att.verification_detail = "远端发布任务已不存在，已在本地收口为已取消"
+            else:
+                att.verification_detail = "已取消发布任务"
+            att.last_verified_at = now_iso
+            if target.status != "PUBLISHED" and not self._has_newer_live_attempt(db, target.id, att):
+                target.status = "CANCELLED"
+            att.updated_at = now_iso
             db.commit()
             return _attempt_dict(att, target, db.get(PlatformAccount, target.account_id))
 
@@ -6369,6 +6664,7 @@ class VcatOperationsService:
             target.status = "PUBLISHED"
             target.published_at_utc = target.published_at_utc or pub_ts
             target.last_error_stage = None
+            self._settle_superseded_attempts(db, target, att, now_iso=pub_ts)
             _record_publish_event(
                 db,
                 target=target,
