@@ -392,8 +392,9 @@ test("非视频图文贴/公众号在新建发布任务中可选图文贴自动�
   expect(createdPayload?.schedule_mode).toBe("auto_publish");
 });
 
-test("评论与私信页展示去重账号筛选下拉框并支持按账号切换拉取评论和私信", async ({ page }) => {
-  const commentQueries: string[] = [];
+test("评论与私信页支持获取周期、账号切换、状态筛选与结构化私信对话展示", async ({ page }) => {
+  const commentQueries: Array<{ aid: string; days: string }> = [];
+  const sessionQueries: Array<{ aid: string; days: string }> = [];
 
   await page.route("**/api/auth/me", (route) => route.fulfill({
     json: {
@@ -416,58 +417,150 @@ test("评论与私信页展示去重账号筛选下拉框并支持按账号切�
   await page.route(/\/api\/ops\/comments(?:\?|$)/, (route) => {
     const url = new URL(route.request().url());
     const aid = url.searchParams.get("account_id") || "";
-    commentQueries.push(aid);
+    const days = url.searchParams.get("days") || "0";
+    commentQueries.push({ aid, days });
+    const rows = aid === "acc-xhs-1"
+      ? [
+          {
+            commentId: "cmt-xhs-1",
+            content: "小红书怎么联系？",
+            postTitle: "招聘公告详情",
+            nickname: "咨询客户",
+            replied: false,
+            likeCount: 3,
+            createTime: "2026-12-11 20:00",
+            account_id: "acc-xhs-1",
+            account_nickname: "小刺猬先生",
+            platform: "XiaoHongShu",
+            platform_name: "小红书",
+          },
+          {
+            commentId: "cmt-xhs-2",
+            content: "已收到感谢",
+            postTitle: "面试攻略",
+            nickname: "已回复粉丝",
+            replied: true,
+            createTime: "2026-12-10 18:00",
+            account_id: "acc-xhs-1",
+            account_nickname: "小刺猬先生",
+            platform: "XiaoHongShu",
+            platform_name: "小红书",
+          },
+        ]
+      : [
+          {
+            commentId: "cmt-dy",
+            content: "抖音怎么咨询？",
+            postTitle: "核心方案拆解",
+            nickname: "咨询客户",
+            replied: false,
+            createTime: "2026-12-11 20:00",
+            account_id: "acc-dy-1",
+            account_nickname: "张伟抖音号",
+            platform: "Douyin",
+            platform_name: "抖音",
+          },
+        ];
     return route.fulfill({
       json: {
         allow_interaction_write: true,
-        total: 1,
-        list: [{
-          commentId: aid === "acc-xhs-1" ? "cmt-xhs" : "cmt-dy",
-          content: aid === "acc-xhs-1" ? "小红书怎么联系？" : "抖音怎么咨询？",
-          nickname: "咨询客户",
-          replied: false,
-          createTime: "2026-12-11 20:00:00",
-          account_id: aid || "acc-dy-1",
-          account_nickname: aid === "acc-xhs-1" ? "小刺猬先生" : "张伟抖音号",
-          platform_name: aid === "acc-xhs-1" ? "小红书" : "抖音",
-        }],
+        period_days: Number(days),
+        fetched_at: "2026-12-11 23:30:00",
+        total: rows.length,
+        list: rows,
       },
     });
   });
   await page.route(/\/api\/ops\/messages\/sessions(?:\?|$)/, (route) => {
     const url = new URL(route.request().url());
     const aid = url.searchParams.get("account_id") || "";
+    const days = url.searchParams.get("days") || "0";
+    sessionQueries.push({ aid, days });
     return route.fulfill({
       json: {
         allow_interaction_write: true,
-        total: 1,
-        list: [{
-          sessionId: "sess-1",
-          peerNickname: "私信意向客户",
-          lastMessage: "发一下资料吧",
-          unreadCount: 1,
-          lastTime: "2026-12-11 20:10:00",
-          account_id: aid || "acc-dy-1",
-          account_nickname: aid === "acc-xhs-1" ? "小刺猬先生" : "张伟抖音号",
-          platform_name: aid === "acc-xhs-1" ? "小红书" : "抖音",
-        }],
+        period_days: Number(days),
+        fetched_at: "2026-12-11 23:30:00",
+        total: 2,
+        list: [
+          {
+            sessionId: "sess-1",
+            peerNickname: "私信意向客户",
+            lastMessage: "[笔记] 招聘信息",
+            messageType: "note",
+            unreadCount: 2,
+            lastTime: "2026-12-11 20:10",
+            account_id: aid || "acc-dy-1",
+            account_nickname: aid === "acc-xhs-1" ? "小刺猬先生" : "张伟抖音号",
+            platform: aid === "acc-xhs-1" ? "XiaoHongShu" : "Douyin",
+            platform_name: aid === "acc-xhs-1" ? "小红书" : "抖音",
+          },
+          {
+            sessionId: "sess-2",
+            peerNickname: "已读联系人",
+            lastMessage: "好的收到",
+            messageType: "text",
+            unreadCount: 0,
+            lastTime: "2026-12-09",
+            account_id: aid || "acc-dy-1",
+            account_nickname: aid === "acc-xhs-1" ? "小刺猬先生" : "张伟抖音号",
+            platform: aid === "acc-xhs-1" ? "XiaoHongShu" : "Douyin",
+            platform_name: aid === "acc-xhs-1" ? "小红书" : "抖音",
+          },
+        ],
       },
     });
   });
+  await page.route("**/api/ops/messages/sessions/sess-1/messages**", (route) =>
+    route.fulfill({
+      json: {
+        total: 2,
+        fetched_at: "2026-12-11 23:30:05",
+        list: [
+          { id: "m1", senderName: "私信意向客户", direction: "in", isSelf: false, text: "[笔记] 招聘信息", messageType: "note", createTime: "2026-12-11 20:08" },
+          { id: "m2", senderName: "小刺猬先生", direction: "out", isSelf: true, text: "您好，发您报名链接", messageType: "text", createTime: "2026-12-11 20:10" },
+        ],
+      },
+    }),
+  );
 
   await page.goto("/#ops-interactions");
+  const periodPicker = page.getByLabel("获取周期");
   const picker = page.getByLabel("选择互动账号");
+  await expect(periodPicker).toHaveValue("30");
   await expect(picker).toBeVisible();
   // Deduplicated: 1 "全部" option + 2 unique accounts (duplicate dy_1 collapsed)
   await expect(picker.locator("option")).toHaveCount(3);
   await expect(page.getByText("抖音怎么咨询？")).toBeVisible();
-  await expect(page.getByRole("cell", { name: "抖音 · 张伟抖音号" }).first()).toBeVisible();
+  await expect(page.getByText("作品：核心方案拆解")).toBeVisible();
   await expect(page.getByText("私信意向客户")).toBeVisible();
+  await expect(page.getByText("已读联系人")).toBeVisible();
 
+  // Switch period to 7 days
+  await periodPicker.selectOption("7");
+  await expect.poll(() => commentQueries.some((q) => q.days === "7")).toBe(true);
+  await expect.poll(() => sessionQueries.some((q) => q.days === "7")).toBe(true);
+
+  // Switch account to Xiaohongshu and test comment status tabs
   await picker.selectOption("acc-xhs-1");
-  await expect.poll(() => commentQueries.includes("acc-xhs-1")).toBe(true);
+  await expect.poll(() => commentQueries.some((q) => q.aid === "acc-xhs-1")).toBe(true);
   await expect(page.getByText("小红书怎么联系？")).toBeVisible();
-  await expect(page.getByRole("cell", { name: "小红书 · 小刺猬先生" }).first()).toBeVisible();
+  await expect(page.getByText("已收到感谢")).toBeVisible();
+  await page.getByRole("button", { name: /^待回复/ }).click();
+  await expect(page.getByText("小红书怎么联系？")).toBeVisible();
+  await expect(page.getByText("已收到感谢")).toHaveCount(0);
+
+  // Test unread-only DM filter & structured chat bubble modal
+  await page.getByRole("button", { name: /^仅看未读/ }).click();
+  await expect(page.getByText("私信意向客户")).toBeVisible();
+  await expect(page.getByText("已读联系人")).toHaveCount(0);
+
+  await page.getByRole("button", { name: "查看消息" }).first().click();
+  const dlg = page.getByRole("dialog");
+  await expect(dlg).toContainText("您好，发您报名链接");
+  await expect(dlg.locator(".dm-msg.is-peer")).toHaveCount(1);
+  await expect(dlg.locator(".dm-msg.is-self")).toHaveCount(1);
+  await expect(dlg.getByRole("button", { name: "刷新对话" })).toBeVisible();
 });
 
 

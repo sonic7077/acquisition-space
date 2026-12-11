@@ -7363,7 +7363,10 @@ class VcatOperationsService:
                     continue
                 # Flatten per-account grouped responses like [{"uid": "...", "comments": [...]}]
                 nested_found = False
-                for sub_key in ("comments", "commentList", "sessions", "sessionList", "conversations", "list", "items"):
+                for sub_key in (
+                    "comments", "commentList", "sessions", "sessionList",
+                    "conversations", "messages", "messageList", "msgList", "list", "items",
+                ):
                     sub = x.get(sub_key)
                     if isinstance(sub, list) and sub and all(isinstance(it, dict) for it in sub):
                         parent_uid = x.get("accountUid") or x.get("uid") or x.get("vendor_uid")
@@ -7388,7 +7391,7 @@ class VcatOperationsService:
         for key in (
             "list", "items", "comments", "commentList", "comment_list",
             "sessions", "sessionList", "session_list", "conversations", "dialogs", "chats",
-            "records", "rows", "messages", "accounts",
+            "records", "rows", "messages", "messageList", "msgList", "accounts",
         ):
             val = payload.get(key)
             if isinstance(val, list):
@@ -7435,20 +7438,162 @@ class VcatOperationsService:
         return cands
 
     @staticmethod
-    def _format_interaction_time(val: Any) -> str:
+    def _parse_interaction_timestamp(val: Any, *, now_bj: datetime | None = None) -> tuple[str, int | None]:
+        """Parse heterogeneous platform/VCAT timestamps into Beijing time string and Unix seconds."""
         if val is None or val == "":
-            return ""
+            return "", None
+        tz_bj = timezone(timedelta(hours=8))
+        ref = now_bj or datetime.now(tz_bj)
         if isinstance(val, (int, float)) or (isinstance(val, str) and val.strip().isdigit() and len(val.strip()) in (10, 13)):
             try:
                 num = float(val)
                 if num > 1e11:
                     num = num / 1000.0
                 if num > 1e8:
-                    tz_bj = timezone(timedelta(hours=8))
-                    return datetime.fromtimestamp(num, tz=tz_bj).strftime("%Y-%m-%d %H:%M:%S")
+                    dt = datetime.fromtimestamp(num, tz=tz_bj)
+                    return dt.strftime("%Y-%m-%d %H:%M"), int(dt.timestamp())
             except Exception:
                 pass
-        return str(val).strip()
+        s = str(val).strip()
+        if not s:
+            return "", None
+        if s == "刚刚":
+            return ref.strftime("%Y-%m-%d %H:%M"), int(ref.timestamp())
+        m = re.match(r"^(\d+)\s*分钟前$", s)
+        if m:
+            dt = ref - timedelta(minutes=int(m.group(1)))
+            return dt.strftime("%Y-%m-%d %H:%M"), int(dt.timestamp())
+        m = re.match(r"^(\d+)\s*小时前$", s)
+        if m:
+            dt = ref - timedelta(hours=int(m.group(1)))
+            return dt.strftime("%Y-%m-%d %H:%M"), int(dt.timestamp())
+        m = re.match(r"^(\d+)\s*天前$", s)
+        if m:
+            dt = ref - timedelta(days=int(m.group(1)))
+            return dt.strftime("%Y-%m-%d"), int(dt.replace(hour=23, minute=59, second=59, microsecond=0).timestamp())
+        m = re.match(r"^(今天|昨天|前天)(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$", s)
+        if m:
+            day_offset = {"今天": 0, "昨天": 1, "前天": 2}[m.group(1)]
+            base = ref - timedelta(days=day_offset)
+            if m.group(2) is not None:
+                dt = base.replace(hour=int(m.group(2)), minute=int(m.group(3)), second=int(m.group(4) or 0), microsecond=0)
+                return dt.strftime("%Y-%m-%d %H:%M"), int(dt.timestamp())
+            dt_end = base.replace(hour=23, minute=59, second=59, microsecond=0)
+            return base.strftime("%Y-%m-%d"), int(dt_end.timestamp())
+        # Full ISO / standard datetime
+        if "T" in s:
+            try:
+                iso_dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                if iso_dt.tzinfo is None:
+                    iso_dt = iso_dt.replace(tzinfo=tz_bj)
+                else:
+                    iso_dt = iso_dt.astimezone(tz_bj)
+                return iso_dt.strftime("%Y-%m-%d %H:%M"), int(iso_dt.timestamp())
+            except Exception:
+                pass
+        m = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$", s)
+        if m:
+            try:
+                y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                if m.group(4) is not None:
+                    dt = datetime(y, mo, d, int(m.group(4)), int(m.group(5)), int(m.group(6) or 0), tzinfo=tz_bj)
+                    return dt.strftime("%Y-%m-%d %H:%M"), int(dt.timestamp())
+                dt_end = datetime(y, mo, d, 23, 59, 59, tzinfo=tz_bj)
+                return f"{y:04d}-{mo:02d}-{d:02d}", int(dt_end.timestamp())
+            except ValueError:
+                pass
+        # Short MM-DD or MM-DD HH:mm (e.g. Xiaovmao Xiaohongshu DM list: "12-10", "11-23")
+        m = re.match(r"^(\d{1,2})[-/月](\d{1,2})日?(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$", s)
+        if m:
+            try:
+                mo, d = int(m.group(1)), int(m.group(2))
+                year = ref.year
+                try:
+                    probe = datetime(year, mo, d, tzinfo=tz_bj)
+                except ValueError:
+                    year -= 1
+                    probe = datetime(year, mo, d, tzinfo=tz_bj)
+                if probe > ref + timedelta(days=2):
+                    year -= 1
+                if m.group(3) is not None:
+                    dt = datetime(year, mo, d, int(m.group(3)), int(m.group(4)), int(m.group(5) or 0), tzinfo=tz_bj)
+                    return dt.strftime("%Y-%m-%d %H:%M"), int(dt.timestamp())
+                dt_end = datetime(year, mo, d, 23, 59, 59, tzinfo=tz_bj)
+                return f"{year:04d}-{mo:02d}-{d:02d}", int(dt_end.timestamp())
+            except ValueError:
+                pass
+        return s, None
+
+    @staticmethod
+    def _format_interaction_time(val: Any) -> str:
+        formatted, _ = VcatOperationsService._parse_interaction_timestamp(val)
+        return formatted
+
+    @staticmethod
+    def _within_interaction_period(time_ts: int | None, days: int, *, now_bj: datetime) -> bool:
+        if days <= 0 or time_ts is None:
+            return True
+        if days == 1:
+            start_today = now_bj.replace(hour=0, minute=0, second=0, microsecond=0)
+            return time_ts >= int(start_today.timestamp())
+        cutoff = now_bj - timedelta(days=days)
+        return time_ts >= int(cutoff.timestamp())
+
+    @staticmethod
+    def _format_interaction_content(raw_val: Any, raw_row: dict[str, Any] | None = None) -> tuple[str, str]:
+        """Normalize message/comment body whitespace and classify messageType."""
+        raw_txt = VcatOperationsService._unwrap_text_field(raw_val)
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in raw_txt.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+        clean_txt = "\n".join(ln for ln in lines if ln).strip()
+
+        msg_type = "text"
+        if isinstance(raw_row, dict):
+            raw_type = str(
+                raw_row.get("messageType")
+                or raw_row.get("message_type")
+                or raw_row.get("msgType")
+                or raw_row.get("contentType")
+                or raw_row.get("type")
+                or ""
+            ).strip().lower()
+            if raw_type in ("image", "img", "pic", "picture", "photo", "2"):
+                msg_type = "image"
+            elif raw_type in ("video", "4"):
+                msg_type = "video"
+            elif raw_type in ("audio", "voice", "3"):
+                msg_type = "audio"
+            elif raw_type in ("note", "post", "share_note", "feed", "article"):
+                msg_type = "note"
+            elif raw_type in ("card", "share", "link", "product", "goods"):
+                msg_type = "card"
+            elif raw_type in ("emoji", "sticker", "emotion"):
+                msg_type = "emoji"
+
+        if msg_type == "text" and clean_txt:
+            if clean_txt.startswith("[笔记]"):
+                msg_type = "note"
+            elif clean_txt.startswith(("[图片]", "[图像]", "[照片]")):
+                msg_type = "image"
+            elif clean_txt.startswith("[视频]"):
+                msg_type = "video"
+            elif clean_txt.startswith("[语音]"):
+                msg_type = "audio"
+            elif clean_txt.startswith(("[卡片]", "[链接]", "[分享]", "[商品]")):
+                msg_type = "card"
+            elif re.match(r"^(?:\[[^\[\]\n]{1,12}\]\s*)+$", clean_txt):
+                msg_type = "emoji"
+
+        if not clean_txt and msg_type != "text":
+            fallback_labels = {
+                "image": "[图片]",
+                "video": "[视频]",
+                "audio": "[语音]",
+                "note": "[笔记]",
+                "card": "[卡片]",
+                "emoji": "[表情]",
+            }
+            clean_txt = fallback_labels.get(msg_type, "")
+        return clean_txt, msg_type
 
     @staticmethod
     def _unwrap_text_field(val: Any) -> str:
@@ -7598,12 +7743,12 @@ class VcatOperationsService:
         last_err: str | None = None
         attempts: list[tuple[dict[str, Any], bool]] = []
         if uids:
-            attempts.append(({"uids": uids[:20], "page": 1, "pageSize": 30}, len(uids) == 1))
+            attempts.append(({"uids": uids[:20], "page": 1, "pageSize": 50}, len(uids) == 1))
             if len(uids) == 1:
-                attempts.append(({"uid": uids[0], "page": 1, "pageSize": 30}, True))
+                attempts.append(({"uid": uids[0], "page": 1, "pageSize": 50}, True))
                 if platform_code:
-                    attempts.append(({"uid": uids[0], "platform": platform_code, "page": 1, "pageSize": 30}, True))
-        attempts.append(({"page": 1, "pageSize": 30}, False))
+                    attempts.append(({"uid": uids[0], "platform": platform_code, "page": 1, "pageSize": 50}, True))
+        attempts.append(({"page": 1, "pageSize": 50}, False))
 
         last_meta: dict[str, Any] = {}
         for idx, (args, is_single_scoped) in enumerate(attempts):
@@ -7634,16 +7779,37 @@ class VcatOperationsService:
             last_meta = {"attempt": idx, "args_keys": list(args.keys()), "error": last_err}
         return [], last_err, False, last_meta
 
-    def list_comments(self, actor: User, account_id: str | None = None) -> dict[str, Any]:
+    def list_comments(
+        self,
+        actor: User,
+        account_id: str | None = None,
+        *,
+        days: int = 0,
+        status: str = "all",
+    ) -> dict[str, Any]:
+        days_clamped = max(0, min(int(days or 0), 365))
+        status_norm = (status or "all").strip().lower()
+        if status_norm not in ("all", "unreplied", "replied"):
+            status_norm = "all"
+        tz_bj = timezone(timedelta(hours=8))
+        now_bj = datetime.now(tz_bj)
         with self.Session() as db:
             allow_write = bool(self._settings(db).get("executor", {}).get("allow_interaction_write", False))
         _, uid_to_acc, nick_to_acc, by_node, wx_notice = self._interaction_query_targets(actor, account_id=account_id)
         if not by_node:
-            out: dict[str, Any] = {"list": [], "total": 0, "allow_interaction_write": allow_write}
+            out: dict[str, Any] = {
+                "list": [],
+                "total": 0,
+                "period_days": days_clamped,
+                "status": status_norm,
+                "summary_counts": {"total": 0, "unreplied": 0, "replied": 0},
+                "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
+                "allow_interaction_write": allow_write,
+            }
             if wx_notice:
                 out["notice"] = wx_notice
             return out
-        items: list[dict[str, Any]] = []
+        in_period: list[dict[str, Any]] = []
         errors: list[str] = []
         seen_ids: set[str] = set()
         diag: list[dict[str, Any]] = []
@@ -7678,8 +7844,9 @@ class VcatOperationsService:
                     continue
                 if dedup_k:
                     seen_ids.add(dedup_k)
-                content_txt = self._unwrap_text_field(
-                    raw.get("content") or raw.get("text") or raw.get("comment") or raw.get("commentText") or raw.get("comment_content") or raw.get("body")
+                content_txt, msg_type = self._format_interaction_content(
+                    raw.get("content") or raw.get("text") or raw.get("comment") or raw.get("commentText") or raw.get("comment_content") or raw.get("body"),
+                    raw,
                 )
                 commenter_nick = self._extract_nested_name(
                     raw,
@@ -7692,22 +7859,58 @@ class VcatOperationsService:
                 if replied_flag is None:
                     r_stat = str(raw.get("replyStatus") or raw.get("status") or "").strip().lower()
                     replied_flag = r_stat in ("1", "replied", "done", "true") or int(raw.get("replyCount") or raw.get("reply_count") or 0) > 0
-                c_time = self._format_interaction_time(
-                    raw.get("createTime") or raw.get("create_time") or raw.get("commentTime") or raw.get("comment_time") or raw.get("time") or raw.get("createdAt") or raw.get("timestamp")
+                c_time, c_ts = self._parse_interaction_timestamp(
+                    raw.get("createTime") or raw.get("create_time") or raw.get("commentTime") or raw.get("comment_time") or raw.get("time") or raw.get("createdAt") or raw.get("timestamp"),
+                    now_bj=now_bj,
                 )
-                items.append({
+                if not self._within_interaction_period(c_ts, days_clamped, now_bj=now_bj):
+                    continue
+                post_obj = raw.get("post") if isinstance(raw.get("post"), dict) else (raw.get("note") if isinstance(raw.get("note"), dict) else {})
+                post_title = self._unwrap_text_field(
+                    raw.get("postTitle") or raw.get("title") or raw.get("workTitle") or raw.get("noteTitle") or post_obj.get("title")
+                )
+                try:
+                    like_count = int(raw.get("likeCount") or raw.get("like_count") or raw.get("likes") or raw.get("diggCount") or 0)
+                except (TypeError, ValueError):
+                    like_count = 0
+                in_period.append({
                     **raw,
                     "commentId": cid or raw.get("commentId"),
                     "content": content_txt,
+                    "messageType": msg_type,
                     "nickname": commenter_nick,
                     "replied": bool(replied_flag),
+                    "likeCount": like_count,
                     "createTime": c_time,
-                    "postTitle": raw.get("postTitle") or raw.get("title") or raw.get("workTitle") or raw.get("noteTitle") or "",
+                    "timeTs": c_ts,
+                    "postTitle": post_title,
                     "account_id": acc_info["id"] if acc_info else None,
                     "account_nickname": (acc_info.get("nickname") if acc_info else None) or raw.get("accountNickname") or raw.get("accountName") or "",
+                    "platform": (acc_info.get("platform") if acc_info else None) or raw.get("platform") or "",
                     "platform_name": (acc_info.get("platform_name") if acc_info else None) or PLATFORM_CN_MAP.get(str(raw.get("platform") or ""), str(raw.get("platform") or "")),
                 })
-        result: dict[str, Any] = {"list": items, "total": len(items), "allow_interaction_write": allow_write, "meta": diag}
+        summary_counts = {
+            "total": len(in_period),
+            "unreplied": sum(1 for x in in_period if not x["replied"]),
+            "replied": sum(1 for x in in_period if x["replied"]),
+        }
+        if status_norm == "unreplied":
+            items = [x for x in in_period if not x["replied"]]
+        elif status_norm == "replied":
+            items = [x for x in in_period if x["replied"]]
+        else:
+            items = list(in_period)
+        items.sort(key=lambda x: (x["timeTs"] is None, -(x["timeTs"] or 0)))
+        result: dict[str, Any] = {
+            "list": items,
+            "total": len(items),
+            "period_days": days_clamped,
+            "status": status_norm,
+            "summary_counts": summary_counts,
+            "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
+            "allow_interaction_write": allow_write,
+            "meta": diag,
+        }
         if not items and errors:
             result["notice"] = errors[0]
         return result
@@ -7753,16 +7956,35 @@ class VcatOperationsService:
                     break
         return out
 
-    def list_message_sessions(self, actor: User, account_id: str | None = None) -> dict[str, Any]:
+    def list_message_sessions(
+        self,
+        actor: User,
+        account_id: str | None = None,
+        *,
+        days: int = 0,
+        unread_only: bool = False,
+    ) -> dict[str, Any]:
+        days_clamped = max(0, min(int(days or 0), 365))
+        tz_bj = timezone(timedelta(hours=8))
+        now_bj = datetime.now(tz_bj)
         with self.Session() as db:
             allow_write = bool(self._settings(db).get("executor", {}).get("allow_interaction_write", False))
         _, uid_to_acc, nick_to_acc, by_node, wx_notice = self._interaction_query_targets(actor, account_id=account_id)
         if not by_node:
-            out: dict[str, Any] = {"list": [], "total": 0, "allow_interaction_write": allow_write}
+            out: dict[str, Any] = {
+                "list": [],
+                "total": 0,
+                "period_days": days_clamped,
+                "unread_only": bool(unread_only),
+                "unread_total": 0,
+                "summary_counts": {"total": 0, "unread_sessions": 0, "unread_messages": 0},
+                "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
+                "allow_interaction_write": allow_write,
+            }
             if wx_notice:
                 out["notice"] = wx_notice
             return out
-        items: list[dict[str, Any]] = []
+        in_period: list[dict[str, Any]] = []
         errors: list[str] = []
         seen_ids: set[str] = set()
         diag: list[dict[str, Any]] = []
@@ -7819,8 +8041,9 @@ class VcatOperationsService:
                     ("peerNickname", "peer_nickname", "peerName", "peer_name", "targetNickname", "fromNickname", "userNickname", "nickname", "userName", "fromName", "name"),
                     ("peer", "target", "user", "from", "fromUser", "contact"),
                 )
-                last_msg = self._unwrap_text_field(
-                    raw.get("lastMessage") or raw.get("last_message") or raw.get("lastMsg") or raw.get("lastMsgContent") or raw.get("lastContent") or raw.get("latestMessage") or raw.get("content") or raw.get("text") or raw.get("snippet") or raw.get("preview")
+                last_msg, msg_type = self._format_interaction_content(
+                    raw.get("lastMessage") or raw.get("last_message") or raw.get("lastMsg") or raw.get("lastMsgContent") or raw.get("lastContent") or raw.get("latestMessage") or raw.get("content") or raw.get("text") or raw.get("snippet") or raw.get("preview"),
+                    raw,
                 )
                 unread_val = raw.get("unreadCount")
                 if unread_val is None:
@@ -7828,26 +8051,55 @@ class VcatOperationsService:
                         if raw.get(uk) is not None:
                             unread_val = raw[uk]
                             break
-                last_time = self._format_interaction_time(
-                    raw.get("lastTime") or raw.get("last_time") or raw.get("lastMsgTime") or raw.get("updateTime") or raw.get("update_time") or raw.get("updatedAt") or raw.get("createTime") or raw.get("time") or raw.get("timestamp")
+                try:
+                    unread_cnt = max(0, int(unread_val or 0))
+                except (TypeError, ValueError):
+                    unread_cnt = 0
+                last_time, last_ts = self._parse_interaction_timestamp(
+                    raw.get("lastTime") or raw.get("last_time") or raw.get("lastMsgTime") or raw.get("updateTime") or raw.get("update_time") or raw.get("updatedAt") or raw.get("createTime") or raw.get("time") or raw.get("timestamp"),
+                    now_bj=now_bj,
                 )
-                items.append({
+                if not self._within_interaction_period(last_ts, days_clamped, now_bj=now_bj):
+                    continue
+                in_period.append({
                     **raw,
                     "sessionId": sid or raw.get("sessionId"),
                     "peerNickname": peer_nick,
                     "lastMessage": last_msg,
-                    "unreadCount": int(unread_val or 0),
+                    "messageType": msg_type,
+                    "unreadCount": unread_cnt,
                     "lastTime": last_time,
+                    "timeTs": last_ts,
                     "account_id": acc_info["id"] if acc_info else None,
                     "account_nickname": (acc_info.get("nickname") if acc_info else None) or raw.get("accountNickname") or raw.get("accountName") or "",
+                    "platform": (acc_info.get("platform") if acc_info else None) or raw.get("platform") or "",
                     "platform_name": (acc_info.get("platform_name") if acc_info else None) or PLATFORM_CN_MAP.get(str(raw.get("platform") or ""), str(raw.get("platform") or "")),
                 })
-        result: dict[str, Any] = {"list": items, "total": len(items), "allow_interaction_write": allow_write, "meta": diag}
+        summary_counts = {
+            "total": len(in_period),
+            "unread_sessions": sum(1 for x in in_period if x["unreadCount"] > 0),
+            "unread_messages": sum(x["unreadCount"] for x in in_period),
+        }
+        items = [x for x in in_period if x["unreadCount"] > 0] if unread_only else list(in_period)
+        items.sort(key=lambda x: (0 if x["unreadCount"] > 0 else 1, x["timeTs"] is None, -(x["timeTs"] or 0)))
+        result: dict[str, Any] = {
+            "list": items,
+            "total": len(items),
+            "period_days": days_clamped,
+            "unread_only": bool(unread_only),
+            "unread_total": summary_counts["unread_messages"],
+            "summary_counts": summary_counts,
+            "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
+            "allow_interaction_write": allow_write,
+            "meta": diag,
+        }
         if not items and errors:
             result["notice"] = errors[0]
         return result
 
     def get_session_messages(self, actor: User, session_id: str, account_id: str, refresh: bool = False) -> dict[str, Any]:
+        tz_bj = timezone(timedelta(hours=8))
+        now_bj = datetime.now(tz_bj)
         acc, _ = self._resolve_accessible_account(actor, account_id, write=refresh)
         _, res = self._execute_mcp(
             actor=actor,
@@ -7860,7 +8112,73 @@ class VcatOperationsService:
         )
         if not res.ok:
             raise HTTPException(502, res.error_message or "获取私信聊天记录失败")
-        return res.payload if isinstance(res.payload, dict) else {"list": []}
+        raw_rows = self._extract_interaction_rows(res.payload)
+        formatted: list[tuple[int, dict[str, Any]]] = []
+        for idx, raw in enumerate(raw_rows):
+            msg_id = str(raw.get("id") or raw.get("msgId") or raw.get("messageId") or raw.get("message_id") or f"msg_{idx}")
+            sender_uid = str(
+                raw.get("senderUid")
+                or raw.get("sender_uid")
+                or raw.get("fromUid")
+                or raw.get("from_uid")
+                or (raw.get("sender") if isinstance(raw.get("sender"), dict) else {}).get("uid")
+                or ""
+            ).strip()
+            sender_name = self._extract_nested_name(
+                raw,
+                ("senderName", "sender_name", "fromNickname", "fromName", "nickname", "userName"),
+                ("sender", "from", "fromUser", "user"),
+            )
+            raw_dir = str(raw.get("direction") or raw.get("dir") or "").strip().lower()
+            is_self_explicit = None
+            for flag_key in ("isSelf", "is_self", "fromMe", "from_me", "isMe"):
+                if raw.get(flag_key) is not None:
+                    is_self_explicit = bool(raw.get(flag_key))
+                    break
+            if is_self_explicit is not None:
+                is_self = is_self_explicit
+            elif raw_dir in ("out", "outbound", "send", "sent", "self", "me"):
+                is_self = True
+            elif raw_dir in ("in", "inbound", "recv", "received", "peer", "other"):
+                is_self = False
+            elif sender_uid and acc.vendor_uid and sender_uid == acc.vendor_uid:
+                is_self = True
+            elif sender_name and acc.nickname and sender_name == acc.nickname:
+                is_self = True
+            else:
+                is_self = False
+            if not sender_name:
+                sender_name = (acc.nickname or "我") if is_self else "对方"
+            text_val, msg_type = self._format_interaction_content(
+                raw.get("text") or raw.get("content") or raw.get("message") or raw.get("msg") or raw.get("body"),
+                raw,
+            )
+            c_time, c_ts = self._parse_interaction_timestamp(
+                raw.get("createTime") or raw.get("create_time") or raw.get("sendTime") or raw.get("send_time") or raw.get("time") or raw.get("timestamp") or raw.get("createdAt"),
+                now_bj=now_bj,
+            )
+            formatted.append((idx, {
+                **raw,
+                "id": msg_id,
+                "senderName": sender_name,
+                "direction": "out" if is_self else "in",
+                "isSelf": is_self,
+                "text": text_val,
+                "messageType": msg_type,
+                "createTime": c_time,
+                "timeTs": c_ts,
+            }))
+        if sum(1 for _, item in formatted if item["timeTs"] is not None) >= 2:
+            formatted.sort(key=lambda pair: (pair[1]["timeTs"] is None, pair[1]["timeTs"] or 0, pair[0]))
+        out_list = [item for _, item in formatted]
+        return {
+            "list": out_list,
+            "total": len(out_list),
+            "sessionId": session_id,
+            "account_id": acc.id,
+            "account_nickname": acc.nickname,
+            "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
+        }
 
     def draft_interaction_reply(
         self,

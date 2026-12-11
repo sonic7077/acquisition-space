@@ -613,12 +613,25 @@ def register_operations(app, authenticated_user):
         return service.update_post_visibility(actor, post_id, visible=data.visible, confirm=data.confirm)
 
     @app.get("/api/ops/comments")
-    def list_comments(account_id: str | None = None, actor=Depends(actor_dep)):
+    def list_comments(
+        account_id: str | None = None,
+        days: int = 0,
+        status: str = "all",
+        actor=Depends(actor_dep),
+    ):
         try:
-            return service.list_comments(actor, account_id=account_id)
+            return service.list_comments(actor, account_id=account_id, days=days, status=status)
         except HTTPException as exc:
             if exc.status_code in (409, 502):
-                return {"list": [], "total": 0, "allow_interaction_write": False, "notice": exc.detail}
+                return {
+                    "list": [],
+                    "total": 0,
+                    "period_days": max(0, min(int(days or 0), 365)),
+                    "status": (status or "all").strip().lower(),
+                    "summary_counts": {"total": 0, "unreplied": 0, "replied": 0},
+                    "allow_interaction_write": False,
+                    "notice": exc.detail,
+                }
             raise
 
     @app.get("/api/ops/comments/summary")
@@ -653,12 +666,26 @@ def register_operations(app, authenticated_user):
         return service.top_comment(actor, comment_id, data.account_id)
 
     @app.get("/api/ops/messages/sessions")
-    def list_message_sessions(account_id: str | None = None, actor=Depends(actor_dep)):
+    def list_message_sessions(
+        account_id: str | None = None,
+        days: int = 0,
+        unread_only: bool = False,
+        actor=Depends(actor_dep),
+    ):
         try:
-            return service.list_message_sessions(actor, account_id=account_id)
+            return service.list_message_sessions(actor, account_id=account_id, days=days, unread_only=unread_only)
         except HTTPException as exc:
             if exc.status_code in (409, 502):
-                return {"list": [], "total": 0, "allow_interaction_write": False, "notice": exc.detail}
+                return {
+                    "list": [],
+                    "total": 0,
+                    "period_days": max(0, min(int(days or 0), 365)),
+                    "unread_only": bool(unread_only),
+                    "unread_total": 0,
+                    "summary_counts": {"total": 0, "unread_sessions": 0, "unread_messages": 0},
+                    "allow_interaction_write": False,
+                    "notice": exc.detail,
+                }
             raise
 
     @app.get("/api/ops/messages/sessions/{session_id}/messages")

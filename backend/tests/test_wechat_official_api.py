@@ -883,6 +883,190 @@ def test_interactions_exclude_official_wechat_uids_dedupe_and_fallback_on_stale_
         assert xhs_sess['list'][0]['unreadCount'] == 1
 
 
+def test_ops_interactions_period_filter_and_structured_formatting(tmp_path, monkeypatch):
+    """Comments, DM sessions, and DM conversation threads support period filtering and structured formatting."""
+    app = create_app(tmp_path)
+
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from backend.app.db import ExecutorNode, PlatformAccount
+    from backend.app.operations.transport import VcatActionResult
+
+    tz_bj = timezone(timedelta(hours=8))
+    now_bj = datetime.now(tz_bj)
+    dt_2d = now_bj - timedelta(days=2)
+    dt_20d = now_bj - timedelta(days=20)
+    dt_60d = now_bj - timedelta(days=60)
+    mmdd_1d = (now_bj - timedelta(days=1)).strftime('%m-%d')
+    mmdd_18d = (now_bj - timedelta(days=18)).strftime('%m-%d')
+
+    dummy_node = SimpleNamespace(id='node-fmt-1')
+
+    def _res(ok: bool, payload=None, error_message: str | None = None):
+        return dummy_node, VcatActionResult(
+            action_id='fmt-act',
+            status='ok' if ok else 'failed',
+            ok=ok,
+            payload=payload or {},
+            error_message=error_message,
+        )
+
+    def fake_mcp(self, *, actor, node_id, account_id, action_type, tool_name, arguments, requires_rate_limit=False):
+        if tool_name == 'vcat_list_comments':
+            return _res(True, payload={
+                'commentList': [
+                    {
+                        'cid': 'c_old',
+                        'accountUid': 'xhs_u1',
+                        'commentText': '很久之前的评论',
+                        'postTitle': '老作品标题',
+                        'user': {'nickname': '老粉'},
+                        'replied': True,
+                        'createTime': dt_60d.strftime('%Y-%m-%d %H:%M:%S'),
+                    },
+                    {
+                        'cid': 'c_mid',
+                        'accountUid': 'xhs_u1',
+                        'commentText': '怎么报名\n\n\n   求回复',
+                        'postTitle': '招聘公告解读',
+                        'user': {'nickname': '李开心'},
+                        'replied': False,
+                        'likeCount': 5,
+                        'createTime': dt_20d.strftime('%Y-%m-%d %H:%M:%S'),
+                    },
+                    {
+                        'cid': 'c_new',
+                        'accountUid': 'xhs_u1',
+                        'commentText': '[抱拳R]',
+                        'postTitle': '最新视频',
+                        'user': {'nickname': 'Aa. 小胖子'},
+                        'replied': True,
+                        'createTime': int(dt_2d.timestamp()),
+                    },
+                ],
+            })
+        if tool_name == 'vcat_list_message_sessions':
+            return _res(True, payload={
+                'sessionList': [
+                    {
+                        'conversationId': 's_18d',
+                        'accountUid': 'xhs_u1',
+                        'peer': {'nickname': '聚宝彭呀'},
+                        'lastMessage': '[笔记] 招聘信息',
+                        'unreadCount': 0,
+                        'lastTime': mmdd_18d,
+                    },
+                    {
+                        'conversationId': 's_1d_read',
+                        'accountUid': 'xhs_u1',
+                        'peer': {'nickname': '猫猫小力士'},
+                        'lastMessage': '再等等其他的吧',
+                        'unreadCount': 0,
+                        'lastTime': mmdd_1d,
+                    },
+                    {
+                        'conversationId': 's_1d_unread',
+                        'accountUid': 'xhs_u1',
+                        'peer': {'nickname': '离线中，勿扰'},
+                        'lastMessage': '[抱拳R]',
+                        'unreadCount': 3,
+                        'lastTime': mmdd_1d,
+                    },
+                ],
+            })
+        if tool_name == 'vcat_get_session_messages':
+            return _res(True, payload={
+                'data': {
+                    'messages': [
+                        {
+                            'msgId': 'm2',
+                            'senderUid': 'xhs_u1',
+                            'senderName': '小刺猬先生',
+                            'content': '已发您报名表',
+                            'createTime': int((now_bj - timedelta(minutes=2)).timestamp()),
+                        },
+                        {
+                            'msgId': 'm1',
+                            'senderUid': 'peer_999',
+                            'senderName': '猫猫小力士',
+                            'content': '[笔记] 招聘信息',
+                            'createTime': int((now_bj - timedelta(minutes=10)).timestamp()),
+                        },
+                    ],
+                },
+            })
+        return _res(True, payload={})
+
+    monkeypatch.setattr(app.state.ops_service.__class__, '_execute_mcp', fake_mcp)
+
+    with TestClient(app) as admin:
+        _login(admin, 'admin', 'admin')
+        me = admin.get('/api/auth/me').json()
+        with app.state.Session.begin() as db:
+            db.add(ExecutorNode(
+                id='node-fmt-1', name='MacBook Air', node_scope='user_local',
+                owner_user_id=me['id'], transport_mode='agent_relay', status='online',
+                last_heartbeat_at=datetime.now(timezone.utc).isoformat(),
+            ))
+            db.add(PlatformAccount(
+                id='acc-fmt-xhs', node_id='node-fmt-1', owner_user_id=me['id'],
+                vendor_uid='xhs_u1', platform='XiaoHongShu', platform_name='小红书',
+                nickname='小刺猬先生', source='agent_sync', login_status='登录有效',
+                account_status='active', active=True,
+            ))
+
+        # 1. Comments: 30-day window excludes 60d item, sorts newest-first, normalizes text & messageType
+        c30 = admin.get('/api/ops/comments', params={'account_id': 'acc-fmt-xhs', 'days': 30}).json()
+        assert c30['period_days'] == 30
+        assert c30['total'] == 2
+        assert c30['summary_counts'] == {'total': 2, 'unreplied': 1, 'replied': 1}
+        assert [row['commentId'] for row in c30['list']] == ['c_new', 'c_mid']
+        assert c30['list'][0]['messageType'] == 'emoji'
+        assert c30['list'][1]['content'] == '怎么报名\n求回复'
+        assert c30['list'][1]['postTitle'] == '招聘公告解读'
+        assert c30['list'][1]['likeCount'] == 5
+
+        # 2. Comments: status=unreplied filter preserves summary_counts for period
+        c30_un = admin.get('/api/ops/comments', params={'account_id': 'acc-fmt-xhs', 'days': 30, 'status': 'unreplied'}).json()
+        assert c30_un['total'] == 1
+        assert c30_un['list'][0]['commentId'] == 'c_mid'
+        assert c30_un['summary_counts'] == {'total': 2, 'unreplied': 1, 'replied': 1}
+
+        # 3. Comments: 7-day window keeps only c_new; days=0 returns all 3
+        c7 = admin.get('/api/ops/comments', params={'account_id': 'acc-fmt-xhs', 'days': 7}).json()
+        assert [row['commentId'] for row in c7['list']] == ['c_new']
+        c_all = admin.get('/api/ops/comments', params={'account_id': 'acc-fmt-xhs', 'days': 0}).json()
+        assert c_all['total'] == 3
+
+        # 4. DM sessions: MM-DD parsed into YYYY-MM-DD, unread-first ordering, messageType tagging, period filter
+        s30 = admin.get('/api/ops/messages/sessions', params={'account_id': 'acc-fmt-xhs', 'days': 30}).json()
+        assert s30['total'] == 3
+        assert s30['unread_total'] == 3
+        assert s30['summary_counts'] == {'total': 3, 'unread_sessions': 1, 'unread_messages': 3}
+        assert s30['list'][0]['sessionId'] == 's_1d_unread'
+        assert s30['list'][0]['messageType'] == 'emoji'
+        assert len(s30['list'][0]['lastTime']) == 10  # YYYY-MM-DD
+        note_sess = next(r for r in s30['list'] if r['sessionId'] == 's_18d')
+        assert note_sess['messageType'] == 'note'
+
+        s7 = admin.get('/api/ops/messages/sessions', params={'account_id': 'acc-fmt-xhs', 'days': 7}).json()
+        assert s7['total'] == 2
+        s_unread = admin.get('/api/ops/messages/sessions', params={'account_id': 'acc-fmt-xhs', 'days': 30, 'unread_only': True}).json()
+        assert [r['sessionId'] for r in s_unread['list']] == ['s_1d_unread']
+
+        # 5. DM session messages: normalized, direction/isSelf inferred, sorted chronologically ascending
+        msgs = admin.get('/api/ops/messages/sessions/s_1d_read/messages', params={'account_id': 'acc-fmt-xhs'}).json()
+        assert msgs['total'] == 2
+        assert [m['id'] for m in msgs['list']] == ['m1', 'm2']
+        assert msgs['list'][0]['isSelf'] is False
+        assert msgs['list'][0]['direction'] == 'in'
+        assert msgs['list'][0]['messageType'] == 'note'
+        assert msgs['list'][1]['isSelf'] is True
+        assert msgs['list'][1]['direction'] == 'out'
+        assert msgs['list'][1]['createTime']
+
+
+
 
 
 
