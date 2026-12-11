@@ -78,6 +78,17 @@ ANTI_AI_PROMPT_RULES = (
     '请直接用自然、平实、具体的事实与口语叙述替代上述模板化表达。'
 )
 
+
+def format_anti_ai_skill_markdown() -> str:
+    """Format built-in anti-AI-flavor rules as a Markdown section embedded into every default writer SKILL."""
+    lines = ['', '## 去 AI 味儿表达规则（内置生效）', '所有输出与改写均默认遵守以下约束（繁简体同样生效）：']
+    for idx, group in enumerate(BUILTIN_STYLE_RULES, 1):
+        lines.append(f"\n### {idx}. {group['category']} · {group['title']}")
+        lines.append(group['summary'])
+        for item in group.get('items', []):
+            lines.append(f'- {item}')
+    return '\n'.join(lines) + '\n'
+
 # (pattern, category, label, suggestion)
 _EXACT_VOCAB_TERMS: tuple[tuple[str, str], ...] = (
     ('接住', '改用具体动作，如「承接」「回应」「处理」'),

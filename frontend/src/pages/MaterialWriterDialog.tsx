@@ -191,7 +191,7 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
     </Field>
     {writersLoading && !chosen && <CartoonLoading compact text="正在加载可用写手，请稍等…" />}
     {writersError && !chosen && <div className="button-row"><p className="error-text" role="alert">写手列表读取失败：{writersError}</p><button type="button" onClick={reloadWriters}>重新加载写手</button></div>}
-    {isMaterial && !writersLoading && !writersError && !chosen && <Notice>先在「写手管理」生成并启用一个自建写手。</Notice>}
+    {isMaterial && !writersLoading && !writersError && !chosen && <Notice>先在「规则管理」生成并启用一个老板档案。</Notice>}
     <Notice>{isMaterial ? '生成可供审稿的通用口播稿。写手提供表达风格，所选需求提供改写方向。' : aux?'此能力输出辅助分析报告，不生成可发表稿件；建议须单独审核后才能成为规则。':'此能力生成独立待审稿，并匹配共享库里与文体和任务相关的已核验资料。'}{chosen?.knowledge?` 当前有效知识 ${chosen.knowledge.count} 条。`:''}</Notice>
     {extract && <div className="transcript-status">
       {(transcriptPending || transcript.text) && <>

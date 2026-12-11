@@ -108,6 +108,20 @@ def pending_publish_summary(db, app, user) -> dict[str, int]:
     return {'count': need_media, 'need_media': need_media, 'need_publish': need_publish}
 
 
+def unread_dm_summary(db, user) -> dict[str, int | str]:
+    """Return latest unread DM count from background/in-page heartbeat snapshot."""
+    if not has_feature(db, user, 'ops-interactions'):
+        return {'count': 0, 'sessions': 0, 'updated_at': ''}
+    row = db.get(Record, f'ops-dm-snapshot-{user.id}')
+    if not row or not isinstance(row.payload, dict):
+        return {'count': 0, 'sessions': 0, 'updated_at': ''}
+    return {
+        'count': max(0, int(row.payload.get('unread_total') or 0)),
+        'sessions': max(0, int(row.payload.get('unread_sessions') or 0)),
+        'updated_at': str(row.payload.get('updated_at') or ''),
+    }
+
+
 def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
     items: list[dict] = []
 
@@ -423,6 +437,36 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
                     'target_id': None,
                 })
 
+    # 8. Unread DM alerts from heartbeat snapshot
+    if has_feature(db, user, 'ops-interactions'):
+        dm_snap = db.get(Record, f'ops-dm-snapshot-{user.id}')
+        if dm_snap and isinstance(dm_snap.payload, dict):
+            snap_ts = str(dm_snap.payload.get('updated_at') or dm_snap.updated_at or dm_snap.created_at or '')
+            for idx, entry in enumerate(dm_snap.payload.get('items') or []):
+                if not isinstance(entry, dict):
+                    continue
+                unread_cnt = max(0, int(entry.get('unreadCount') or 0))
+                if unread_cnt <= 0:
+                    continue
+                acc_id = str(entry.get('account_id') or '')
+                sid = str(entry.get('sessionId') or idx)
+                last_time = str(entry.get('lastTime') or '')
+                peer = str(entry.get('peerNickname') or '私信用户')
+                plat = str(entry.get('platform_name') or '平台')
+                acc_nick = str(entry.get('account_nickname') or '')
+                last_msg = str(entry.get('lastMessage') or '发来一条新消息')
+                prefix = f'{plat} · {acc_nick}：' if acc_nick else f'{plat}：'
+                items.append({
+                    'id': f'dm-unread:{acc_id}:{sid}:{last_time}:{unread_cnt}',
+                    'category': 'dm',
+                    'level': 'info',
+                    'title': f'新私信（{unread_cnt} 条未读）：{peer}',
+                    'message': f'{prefix}{last_msg}'[:140],
+                    'created_at': entry.get('updated_at') or snap_ts,
+                    'page': 'ops-interactions',
+                    'target_id': acc_id or None,
+                })
+
     items.sort(key=lambda item: str(item.get('created_at') or ''), reverse=True)
     return items[:limit]
 
@@ -435,6 +479,13 @@ def register(app, get_db, current):
     @app.get('/api/notifications')
     def list_notifications(limit: int = 40, user=Depends(current), db=Depends(get_db)):
         bounded = max(1, min(limit, 80))
+        if has_feature(db, user, 'ops-interactions'):
+            ops_service = getattr(app.state, 'ops_service', None)
+            if ops_service is not None:
+                try:
+                    ops_service.trigger_idle_dm_heartbeat(user)
+                except Exception:
+                    pass
         read_ids, read_all_before = _load_read_state(db, user.id)
         raw_items = collect_notifications(db, app, user, limit=bounded)
         result = []
@@ -449,6 +500,7 @@ def register(app, get_db, current):
             'unread_count': unread,
             'items': result,
             'pending_publish': pending_publish_summary(db, app, user),
+            'unread_dm': unread_dm_summary(db, user),
         }
 
     @app.post('/api/notifications/read')

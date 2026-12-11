@@ -14,6 +14,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   media: "视频生成",
   publish: "发布",
   auth: "授权",
+  dm: "私信",
   monitor: "监控告警",
   system: "执行端",
 };

@@ -839,6 +839,11 @@ class VcatOperationsService:
         self.router = TransportRouter(app)
         self._activate_jobs_lock = threading.Lock()
         self._activate_jobs: dict[str, dict[str, Any]] = {}
+        self._dm_hb_lock = threading.Lock()
+        self._dm_hb_inflight: set[str] = set()
+        self._dm_hb_last_run: dict[str, float] = {}
+        self._dm_hb_backoff_until: dict[str, float] = {}
+        self._dm_hb_fail_streak: dict[str, int] = {}
 
     def _settings(self, db) -> dict[str, Any]:
         row = db.get(Record, "system-settings")
@@ -7810,6 +7815,7 @@ class VcatOperationsService:
                 out["notice"] = wx_notice
             return out
         in_period: list[dict[str, Any]] = []
+        all_fetched: list[dict[str, Any]] = []
         errors: list[str] = []
         seen_ids: set[str] = set()
         diag: list[dict[str, Any]] = []
@@ -7985,6 +7991,7 @@ class VcatOperationsService:
                 out["notice"] = wx_notice
             return out
         in_period: list[dict[str, Any]] = []
+        all_fetched: list[dict[str, Any]] = []
         errors: list[str] = []
         seen_ids: set[str] = set()
         diag: list[dict[str, Any]] = []
@@ -8059,9 +8066,7 @@ class VcatOperationsService:
                     raw.get("lastTime") or raw.get("last_time") or raw.get("lastMsgTime") or raw.get("updateTime") or raw.get("update_time") or raw.get("updatedAt") or raw.get("createTime") or raw.get("time") or raw.get("timestamp"),
                     now_bj=now_bj,
                 )
-                if not self._within_interaction_period(last_ts, days_clamped, now_bj=now_bj):
-                    continue
-                in_period.append({
+                entry = {
                     **raw,
                     "sessionId": sid or raw.get("sessionId"),
                     "peerNickname": peer_nick,
@@ -8074,7 +8079,13 @@ class VcatOperationsService:
                     "account_nickname": (acc_info.get("nickname") if acc_info else None) or raw.get("accountNickname") or raw.get("accountName") or "",
                     "platform": (acc_info.get("platform") if acc_info else None) or raw.get("platform") or "",
                     "platform_name": (acc_info.get("platform_name") if acc_info else None) or PLATFORM_CN_MAP.get(str(raw.get("platform") or ""), str(raw.get("platform") or "")),
-                })
+                }
+                all_fetched.append(entry)
+                if not self._within_interaction_period(last_ts, days_clamped, now_bj=now_bj):
+                    continue
+                in_period.append(entry)
+        if not errors or all_fetched:
+            self._save_dm_unread_snapshot(actor.id, all_fetched, account_id=account_id)
         summary_counts = {
             "total": len(in_period),
             "unread_sessions": sum(1 for x in in_period if x["unreadCount"] > 0),
@@ -8096,6 +8107,176 @@ class VcatOperationsService:
         if not items and errors:
             result["notice"] = errors[0]
         return result
+
+    def _save_dm_unread_snapshot(
+        self,
+        owner_id: str,
+        sessions: list[dict[str, Any]],
+        *,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist current unread DM summary so notifications bell and left nav badge stay in sync."""
+        key = f"ops-dm-snapshot-{owner_id}"
+        ts = now()
+        fresh_unread = [
+            {
+                "account_id": str(s.get("account_id") or ""),
+                "account_nickname": str(s.get("account_nickname") or ""),
+                "platform": str(s.get("platform") or ""),
+                "platform_name": str(s.get("platform_name") or ""),
+                "sessionId": str(s.get("sessionId") or ""),
+                "peerNickname": str(s.get("peerNickname") or s.get("nickname") or "用户"),
+                "lastMessage": str(s.get("lastMessage") or "")[:160],
+                "unreadCount": max(0, int(s.get("unreadCount") or 0)),
+                "lastTime": str(s.get("lastTime") or ""),
+                "timeTs": s.get("timeTs"),
+                "updated_at": ts,
+            }
+            for s in sessions
+            if isinstance(s, dict) and int(s.get("unreadCount") or 0) > 0
+        ]
+        try:
+            with self.Session() as db:
+                row = db.get(Record, key)
+                existing_items = list((row.payload or {}).get("items") or []) if row and isinstance(row.payload, dict) else []
+                if account_id:
+                    kept = [it for it in existing_items if isinstance(it, dict) and str(it.get("account_id") or "") != account_id]
+                    merged = fresh_unread + kept
+                else:
+                    merged = fresh_unread
+                merged.sort(key=lambda x: (x.get("timeTs") is None, -(int(x.get("timeTs") or 0))))
+                trimmed = merged[:30]
+                unread_total = sum(max(0, int(it.get("unreadCount") or 0)) for it in trimmed)
+                payload = {
+                    "items": trimmed,
+                    "unread_total": unread_total,
+                    "unread_sessions": len(trimmed),
+                    "updated_at": ts,
+                }
+                if row is None:
+                    db.add(Record(id=key, kind="ops_dm_unread_snapshot", owner_id=owner_id, payload=payload))
+                else:
+                    row.payload = payload
+                    row.updated_at = ts
+                db.commit()
+                return payload
+        except Exception:
+            return {"items": [], "unread_total": 0, "unread_sessions": 0, "updated_at": ts}
+
+    def _clear_dm_session_unread(self, owner_id: str, account_id: str, session_id: str) -> None:
+        key = f"ops-dm-snapshot-{owner_id}"
+        try:
+            with self.Session() as db:
+                row = db.get(Record, key)
+                if not row or not isinstance(row.payload, dict):
+                    return
+                items = [
+                    it for it in (row.payload.get("items") or [])
+                    if isinstance(it, dict) and not (
+                        str(it.get("account_id") or "") == str(account_id)
+                        and str(it.get("sessionId") or "") == str(session_id)
+                    )
+                ]
+                ts = now()
+                row.payload = {
+                    "items": items,
+                    "unread_total": sum(max(0, int(it.get("unreadCount") or 0)) for it in items),
+                    "unread_sessions": len(items),
+                    "updated_at": ts,
+                }
+                row.updated_at = ts
+                db.commit()
+        except Exception:
+            pass
+
+    def _has_idle_online_node_for_actor(self, actor: User) -> bool:
+        try:
+            with self.Session() as db:
+                q = select(ExecutorNode).where(
+                    ExecutorNode.revoked_at.is_(None),
+                    ExecutorNode.status == "online",
+                )
+                if actor.role != "admin":
+                    q = q.where(ExecutorNode.owner_user_id == actor.id)
+                nodes = list(db.scalars(q))
+                if not nodes:
+                    return False
+                node_ids = [n.id for n in nodes]
+                busy_cmd = db.scalar(
+                    select(AgentCommand.id).where(
+                        AgentCommand.node_id.in_(node_ids),
+                        AgentCommand.status.in_(("queued", "running")),
+                    ).limit(1)
+                )
+                return busy_cmd is None
+        except Exception:
+            return False
+
+    def trigger_idle_dm_heartbeat(self, actor: User, *, interval_sec: float = 90.0, force: bool = False) -> bool:
+        """Non-blocking background DM cache heartbeat: skips when node is busy/offline, single-flight & backoff guarded."""
+        if not force:
+            if os.environ.get("ACQ_DISABLE_BG_DM_HEARTBEAT", "").strip() == "1":
+                return False
+            if "PYTEST_CURRENT_TEST" in os.environ:
+                return False
+        now_mono = time.monotonic()
+        with self._dm_hb_lock:
+            if actor.id in self._dm_hb_inflight:
+                return False
+            if not force:
+                if now_mono < self._dm_hb_backoff_until.get(actor.id, 0.0):
+                    return False
+                if now_mono - self._dm_hb_last_run.get(actor.id, 0.0) < interval_sec:
+                    return False
+            if not self._has_idle_online_node_for_actor(actor):
+                return False
+            self._dm_hb_inflight.add(actor.id)
+            self._dm_hb_last_run[actor.id] = now_mono
+
+        actor_snapshot = User(
+            id=actor.id,
+            username=actor.username,
+            name=actor.name,
+            role=actor.role,
+            team_id=actor.team_id,
+            active=actor.active,
+        )
+
+        def _run() -> None:
+            ok = False
+            try:
+                res = self.list_message_sessions(actor_snapshot, account_id=None, days=0, unread_only=False)
+                ok = not bool(res.get("notice")) or bool(res.get("list"))
+            except Exception:
+                ok = False
+            finally:
+                with self._dm_hb_lock:
+                    self._dm_hb_inflight.discard(actor_snapshot.id)
+                    if ok:
+                        self._dm_hb_fail_streak[actor_snapshot.id] = 0
+                        self._dm_hb_backoff_until.pop(actor_snapshot.id, None)
+                    else:
+                        streak = self._dm_hb_fail_streak.get(actor_snapshot.id, 0) + 1
+                        self._dm_hb_fail_streak[actor_snapshot.id] = streak
+                        delay = min(300.0, 60.0 * (2 ** min(streak - 1, 3)))
+                        self._dm_hb_backoff_until[actor_snapshot.id] = time.monotonic() + delay
+
+        t = threading.Thread(target=_run, daemon=True, name=f"dm-hb-{actor.id[:8]}")
+        t.start()
+        return True
+
+    def get_dm_heartbeat_status(self, actor: User, *, trigger: bool = False) -> dict[str, Any]:
+        triggered = self.trigger_idle_dm_heartbeat(actor, force=True) if trigger else False
+        with self.Session() as db:
+            row = db.get(Record, f"ops-dm-snapshot-{actor.id}")
+            payload = row.payload if row and isinstance(row.payload, dict) else {}
+        return {
+            "triggered": triggered,
+            "unread_total": int(payload.get("unread_total") or 0),
+            "unread_sessions": int(payload.get("unread_sessions") or 0),
+            "updated_at": payload.get("updated_at") or "",
+            "inflight": actor.id in self._dm_hb_inflight,
+        }
 
     def get_session_messages(self, actor: User, session_id: str, account_id: str, refresh: bool = False) -> dict[str, Any]:
         tz_bj = timezone(timedelta(hours=8))
@@ -8278,6 +8459,7 @@ class VcatOperationsService:
         )
         if not res.ok:
             raise HTTPException(502, res.error_message or "发送私信失败")
+        self._clear_dm_session_unread(actor.id, acc.id, session_id)
         return res.payload if isinstance(res.payload, dict) else {"ok": True}
 
     def list_monitors(self, actor: User, node_id: str | None = None) -> dict[str, Any]:

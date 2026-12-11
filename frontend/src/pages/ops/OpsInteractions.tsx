@@ -1,6 +1,6 @@
 import { Pagination, usePagination } from "../../components/Pagination";
-import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { RefreshCw, MessageSquare, ThumbsUp, Pin, Sparkles, Clock } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { RefreshCw, MessageSquare, ThumbsUp, Pin, Sparkles, Clock, Radio } from "lucide-react";
 import { api, post, type Row } from "../../api";
 import { Card, Empty, Field, Modal, Notice, getError } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
@@ -14,6 +14,14 @@ const PERIOD_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "0", label: "全部周期" },
 ];
 
+const HEARTBEAT_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "30", label: "私信心跳：每 30 秒" },
+  { value: "60", label: "私信心跳：每 60 秒" },
+  { value: "0", label: "私信心跳：关闭" },
+];
+
+const HEARTBEAT_STORAGE_KEY = "acq_ops_dm_heartbeat_sec";
+
 const MSG_TYPE_LABEL: Record<string, string> = {
   image: "图片",
   note: "笔记",
@@ -22,6 +30,16 @@ const MSG_TYPE_LABEL: Record<string, string> = {
   card: "卡片",
   emoji: "表情",
 };
+
+function loadInitialHeartbeat(): string {
+  try {
+    const saved = localStorage.getItem(HEARTBEAT_STORAGE_KEY);
+    if (saved === "0" || saved === "30" || saved === "60") return saved;
+  } catch {
+    // ignore storage restriction
+  }
+  return "30";
+}
 
 function periodLabelOf(days: string): string {
   return PERIOD_OPTIONS.find((opt) => opt.value === days)?.label || "全部周期";
@@ -42,10 +60,23 @@ function shortClock(fetchedAt?: string): string {
   return parts.length > 1 ? parts[1] : fetchedAt;
 }
 
-export default function OpsInteractions(c: Ctx) {
+type OpsInteractionsProps = Ctx & {
+  initialAccountId?: string;
+  onUnreadChange?: () => void;
+};
+
+export default function OpsInteractions({
+  initialAccountId,
+  onUnreadChange,
+  ...c
+}: OpsInteractionsProps) {
   const [accounts, setAccounts] = useState<Row[]>([]),
-    [selectedAcc, setSelectedAcc] = useState(""),
+    [selectedAcc, setSelectedAcc] = useState(initialAccountId || ""),
     [periodDays, setPeriodDays] = useState("30"),
+    [heartbeatSec, setHeartbeatSec] = useState<string>(loadInitialHeartbeat),
+    [hbState, setHbState] = useState<"active" | "paused" | "backoff">(() =>
+      loadInitialHeartbeat() === "0" ? "paused" : "active",
+    ),
     [commentStatus, setCommentStatus] = useState<"all" | "unreplied" | "replied">("all"),
     [unreadOnly, setUnreadOnly] = useState(false),
     [comments, setComments] = useState<Row[]>([]),
@@ -62,6 +93,58 @@ export default function OpsInteractions(c: Ctx) {
     [msgFetchedAt, setMsgFetchedAt] = useState(""),
     [msgLoading, setMsgLoading] = useState(false),
     [msgDraft, setMsgDraft] = useState("");
+
+  const dmHbInFlightRef = useRef(false);
+  const msgHbInFlightRef = useRef(false);
+  const failStreakRef = useRef(0);
+  const prevUnreadMapRef = useRef<Map<string, { unread: number; lastTime: string }>>(new Map());
+  const seededUnreadRef = useRef(false);
+  const onUnreadChangeRef = useRef(onUnreadChange);
+  onUnreadChangeRef.current = onUnreadChange;
+
+  useEffect(() => {
+    if (initialAccountId) setSelectedAcc(initialAccountId);
+  }, [initialAccountId]);
+
+  const updateHeartbeatSec = (val: string) => {
+    setHeartbeatSec(val);
+    failStreakRef.current = 0;
+    setHbState(val === "0" ? "paused" : "active");
+    try {
+      localStorage.setItem(HEARTBEAT_STORAGE_KEY, val);
+    } catch {
+      // ignore storage restriction
+    }
+  };
+
+  const syncUnreadTracking = (rows: Row[], { notifyNew }: { notifyNew: boolean }) => {
+    const nextMap = new Map<string, { unread: number; lastTime: string }>();
+    const newlyArrived: Row[] = [];
+    for (const s of rows) {
+      const k = `${s.account_id || ""}:${s.sessionId || ""}`;
+      const unread = Number(s.unreadCount || 0);
+      const lastTime = String(s.lastTime || "");
+      nextMap.set(k, { unread, lastTime });
+      if (notifyNew && seededUnreadRef.current && unread > 0) {
+        const prev = prevUnreadMapRef.current.get(k);
+        if (!prev || unread > prev.unread || (lastTime && lastTime !== prev.lastTime)) {
+          newlyArrived.push(s);
+        }
+      }
+    }
+    prevUnreadMapRef.current = nextMap;
+    seededUnreadRef.current = true;
+    if (newlyArrived.length > 0) {
+      const first = newlyArrived[0];
+      const peer = first.peerNickname || first.nickname || "新联系人";
+      c.notify(
+        newlyArrived.length === 1
+          ? `收到来自「${peer}」的新私信`
+          : `收到 ${newlyArrived.length} 个会话的新私信（含「${peer}」）`,
+      );
+      onUnreadChangeRef.current?.();
+    }
+  };
 
   const loadAccounts = () => {
     api<Row[]>("/ops/accounts")
@@ -109,10 +192,13 @@ export default function OpsInteractions(c: Ctx) {
         if (d.notice && !notices.includes(String(d.notice))) notices.push(String(d.notice));
       }),
       api<Row>(`/ops/messages/sessions${qs}`).then((d) => {
-        setSessions(d.list || []);
+        const rows = d.list || [];
+        setSessions(rows);
+        syncUnreadTracking(rows, { notifyNew: false });
         if (d.allow_interaction_write !== undefined) setAllowWrite(Boolean(d.allow_interaction_write));
         if (d.fetched_at) latestFetch = String(d.fetched_at);
         if (d.notice && !notices.includes(String(d.notice))) notices.push(String(d.notice));
+        onUnreadChangeRef.current?.();
       }),
     ])
       .then((results) => {
@@ -135,6 +221,117 @@ export default function OpsInteractions(c: Ctx) {
   useEffect(() => {
     load(selectedAcc, periodDays);
   }, [c.version, selectedAcc, periodDays]);
+
+  // Scheme A: Page-level adaptive DM sessions heartbeat (local cache only, visibility-aware, single-flight, exponential backoff)
+  useEffect(() => {
+    const baseSec = Number(heartbeatSec);
+    if (!baseSec || baseSec <= 0) {
+      setHbState("paused");
+      return;
+    }
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const scheduleNext = (delaySec: number) => {
+      if (cancelled) return;
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        void runTick();
+      }, delaySec * 1000);
+    };
+
+    const runTick = async () => {
+      if (cancelled) return;
+      if (document.visibilityState === "hidden") {
+        setHbState("paused");
+        return;
+      }
+      if (dmHbInFlightRef.current) {
+        scheduleNext(baseSec);
+        return;
+      }
+      dmHbInFlightRef.current = true;
+      try {
+        const params = new URLSearchParams();
+        if (selectedAcc) params.set("account_id", selectedAcc);
+        if (periodDays && periodDays !== "0") params.set("days", periodDays);
+        const qs = params.toString() ? `?${params.toString()}` : "";
+        const d = await api<Row>(`/ops/messages/sessions${qs}`, { cache: "no-store" });
+        if (cancelled) return;
+        const rows = d.list || [];
+        setSessions(rows);
+        if (d.fetched_at) setFetchedAt(String(d.fetched_at));
+        if (d.allow_interaction_write !== undefined) setAllowWrite(Boolean(d.allow_interaction_write));
+        syncUnreadTracking(rows, { notifyNew: true });
+        onUnreadChangeRef.current?.();
+        failStreakRef.current = 0;
+        setHbState("active");
+        scheduleNext(baseSec);
+      } catch {
+        if (cancelled) return;
+        failStreakRef.current += 1;
+        setHbState("backoff");
+        const nextDelay = Math.min(180, baseSec * Math.pow(2, Math.min(failStreakRef.current, 3)));
+        scheduleNext(nextDelay);
+      } finally {
+        dmHbInFlightRef.current = false;
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        setHbState(failStreakRef.current > 0 ? "backoff" : "active");
+        void runTick();
+      } else {
+        if (timer) window.clearTimeout(timer);
+        setHbState("paused");
+      }
+    };
+
+    setHbState(document.visibilityState === "hidden" ? "paused" : "active");
+    scheduleNext(baseSec);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [heartbeatSec, selectedAcc, periodDays]);
+
+  // Scheme A: Open DM conversation modal heartbeat (15s cache-first, throttled live refresh every 3rd beat)
+  useEffect(() => {
+    const baseSec = Number(heartbeatSec);
+    if (!msgTarget?.account_id || !baseSec || baseSec <= 0) return;
+    let cancelled = false;
+    let beatCount = 0;
+    const pollModal = async () => {
+      if (cancelled || document.visibilityState === "hidden" || msgHbInFlightRef.current) return;
+      msgHbInFlightRef.current = true;
+      beatCount += 1;
+      const shouldRefreshLive = beatCount % 3 === 0;
+      try {
+        const d = await api<Row>(
+          `/ops/messages/sessions/${msgTarget.sessionId}/messages?account_id=${encodeURIComponent(msgTarget.account_id)}&refresh=${shouldRefreshLive ? "true" : "false"}`,
+          { cache: "no-store" },
+        );
+        if (!cancelled) {
+          setMessages(d.list || []);
+          if (d.fetched_at) setMsgFetchedAt(String(d.fetched_at));
+        }
+      } catch {
+        // silent failure during modal heartbeat
+      } finally {
+        msgHbInFlightRef.current = false;
+      }
+    };
+    const timer = window.setInterval(() => {
+      void pollModal();
+    }, 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [msgTarget?.sessionId, msgTarget?.account_id, heartbeatSec]);
 
   const commentCounts = useMemo(() => {
     let unreplied = 0;
@@ -241,6 +438,7 @@ export default function OpsInteractions(c: Ctx) {
       );
       setMessages(d.list || []);
       setMsgFetchedAt(String(d.fetched_at || ""));
+      onUnreadChangeRef.current?.();
     }, "私信已发送");
   }
 
@@ -268,13 +466,22 @@ export default function OpsInteractions(c: Ctx) {
     .filter(Boolean)
     .join(" · ");
 
+  const hbStatusText =
+    heartbeatSec === "0"
+      ? "心跳已关闭"
+      : hbState === "backoff"
+        ? "退避重试中"
+        : hbState === "paused"
+          ? "后台暂停"
+          : `心跳中 · ${heartbeatSec}s`;
+
   return (
     <>
       <Notice>
         {notice ||
           (allowWrite
-            ? "当前已开启受控互动外发：回复评论、点赞、置顶与发送私信均须本人点击确认并记入审计日志。"
-            : "当前处于只读模式（仅浏览评论、私信记录与生成 AI 建议草稿）；外发写入需管理员在「系统设置 → 发布执行器」开启。")}
+            ? "当前已开启受控互动外发：回复评论、点赞、置顶与发送私信均须本人点击确认并记入审计日志；私信会话支持自适应心跳同步与铃铛未读提醒。"
+            : "当前处于只读模式（仅浏览评论、私信记录与生成 AI 建议草稿）；私信会话已支持自适应心跳同步与未读提醒。")}
       </Notice>
 
       <Card
@@ -282,6 +489,21 @@ export default function OpsInteractions(c: Ctx) {
         subtitle={commentSubtitle}
         action={
           <div className="button-row ops-interactions-controls">
+            <span className={`dm-hb-status is-${heartbeatSec === "0" ? "paused" : hbState}`} title="仅读取本地缓存，切走标签页自动暂停，异常自动退避">
+              <span className="dm-hb-dot" />
+              {hbStatusText}
+            </span>
+            <select
+              aria-label="私信心跳频率"
+              value={heartbeatSec}
+              onChange={(e) => updateHeartbeatSec(e.target.value)}
+            >
+              {HEARTBEAT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
             <select
               aria-label="获取周期"
               value={periodDays}
@@ -630,6 +852,11 @@ export default function OpsInteractions(c: Ctx) {
               )}
               <span className="ops-account-name">{msgTarget.account_nickname || "当前账号"}</span>
               <span className="muted">· 共 {messages.length} 条消息</span>
+              {heartbeatSec !== "0" && (
+                <span className="muted dm-sync-clock" title="窗口开启时每 15 秒静默同步">
+                  <Radio size={12} /> 自动同步
+                </span>
+              )}
               {msgFetchedAt && (
                 <span className="muted dm-sync-clock">
                   <Clock size={12} /> {shortClock(msgFetchedAt)}

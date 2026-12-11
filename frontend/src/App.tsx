@@ -92,7 +92,7 @@ const GROUPS = [
     name: "内容基础",
     items: [
       ["knowledge", "知识库", BookOpen],
-      ["writers", "写手管理", BrainCircuit],
+      ["writers", "规则管理", BrainCircuit],
       ["help", "使用说明", BookOpen],
     ],
   },
@@ -127,6 +127,7 @@ export default function App() {
     [selectedScheduleId, setSelectedScheduleId] = useState<string>(),
     [publishDraftId, setPublishDraftId] = useState<string>(),
     [selectedSettingsTab, setSelectedSettingsTab] = useState<string>(),
+    [selectedInteractionAccountId, setSelectedInteractionAccountId] = useState<string>(),
     [version, setVersion] = useState(0),
     [error, setError] = useState(""),
     [toast, setToast] = useState(""),
@@ -137,6 +138,7 @@ export default function App() {
     [notifItems, setNotifItems] = useState<Row[]>([]),
     [notifUnread, setNotifUnread] = useState(0),
     [pendingPublishCount, setPendingPublishCount] = useState(0),
+    [unreadDmCount, setUnreadDmCount] = useState(0),
     [notifPulse, setNotifPulse] = useState(0);
   const can = (feature: string) =>
     canUseFeature(me, feature) || (feature === "ops-calendar" && canUseFeature(me, "ops-tasks"));
@@ -204,6 +206,7 @@ export default function App() {
       setNotifItems([]);
       setNotifUnread(0);
       setPendingPublishCount(0);
+      setUnreadDmCount(0);
       return;
     }
     let active = true;
@@ -215,6 +218,7 @@ export default function App() {
           setNotifItems(Array.isArray(res.items) ? res.items : []);
           setNotifUnread(Number(res.unread_count || 0));
           setPendingPublishCount(Number(res.pending_publish?.count || 0));
+          setUnreadDmCount(Number(res.unread_dm?.count || 0));
         })
         .catch(() => {});
     };
@@ -263,6 +267,7 @@ export default function App() {
     setSelectedScheduleId(next === "ops-tasks" ? selectedId : undefined);
     setPublishDraftId(next === "ops-tasks/new" ? selectedId : undefined);
     setSelectedSettingsTab(next === "settings" ? selectedId : undefined);
+    setSelectedInteractionAccountId(next === "ops-interactions" ? selectedId : undefined);
     setReportMaterialId(next === "reports" ? selectedId : undefined);
     const destination = next === "ops-tasks/new" ? "ops-tasks" : next;
     location.hash = next === "reports" && selectedId ? destination + "?material=" + encodeURIComponent(selectedId) : destination;
@@ -331,9 +336,11 @@ export default function App() {
                     title={
                       id === "assets" && pendingPublishCount > 0
                         ? `待发布任务（${pendingPublishCount} 条已审核稿件待上传或生成媒体）`
-                        : id === "users" && me.role === "leader"
-                          ? "数据分享"
-                          : label as string
+                        : id === "ops-interactions" && unreadDmCount > 0
+                          ? `评论与私信（${unreadDmCount} 条未读私信）`
+                          : id === "users" && me.role === "leader"
+                            ? "数据分享"
+                            : label as string
                     }
                     onClick={() => go(id as string)}
                   >
@@ -346,6 +353,15 @@ export default function App() {
                         aria-hidden="true"
                       >
                         {pendingPublishCount > 99 ? "99+" : pendingPublishCount}
+                      </span>
+                    )}
+                    {id === "ops-interactions" && unreadDmCount > 0 && (
+                      <span
+                        className="nav-alert-badge"
+                        data-testid="unread-dm-badge"
+                        aria-hidden="true"
+                      >
+                        {unreadDmCount > 99 ? "99+" : unreadDmCount}
                       </span>
                     )}
                     {page === id && <ChevronRight size={14} />}
@@ -589,7 +605,7 @@ export default function App() {
                     knowledge: "让已有知识成为写手的可靠依据。",
                     settings: "统一管理模型、密钥与外部服务。",
                     "my-settings": "仅对当前账号有效的个人配置与微信公众号接入，数据独立隔离。",
-                    writers: "结合写手资料和知识库，生成可用于素材改写的专属 Skill。",
+                    writers: "完善老板档案并生成老板说明书存入知识库，统一管理默认写手表达规则。",
                   } as Row
                 )[page] || "每一步有记录，让团队协作更清晰。"}
               </p>
@@ -655,7 +671,11 @@ export default function App() {
           ) : page === "ops-posts" ? (
             <OpsPosts {...ctx} />
           ) : page === "ops-interactions" ? (
-            <OpsInteractions {...ctx} />
+            <OpsInteractions
+              {...ctx}
+              initialAccountId={selectedInteractionAccountId}
+              onUnreadChange={() => setNotifPulse((n) => n + 1)}
+            />
           ) : page === "ops-monitors" ? (
             <OpsMonitors {...ctx} />
           ) : page === "reports" ? (

@@ -3791,3 +3791,246 @@ footer {
   padding: 24px 0;
   margin: 0;
 }
+
+/* Question hint hover/click popover with copyable example */
+.writer-q-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.writer-q-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.writer-q-head label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1e293b;
+  margin: 0;
+}
+.q-hint-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.q-hint-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #475569;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.q-hint-trigger:hover,
+.q-hint-trigger:focus-visible {
+  border-color: #2563eb;
+  color: #2563eb;
+  background: #eff6ff;
+}
+.q-hint-popover {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  z-index: 60;
+  width: min(360px, 82vw);
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: left;
+}
+.writer-q-field:nth-child(even) .q-hint-popover {
+  left: auto;
+  right: 0;
+}
+@media (max-width: 700px) {
+  .writer-q-field:nth-child(even) .q-hint-popover {
+    left: 0;
+    right: auto;
+  }
+}
+.q-hint-section p {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #334155;
+}
+.q-hint-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #1d4ed8;
+  letter-spacing: 0.02em;
+}
+.q-hint-example-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+.q-hint-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  border-radius: 6px;
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  color: #1d4ed8;
+  cursor: pointer;
+}
+.q-hint-copy-btn:hover {
+  background: #dbeafe;
+}
+.q-hint-example-box {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #0f172a;
+  user-select: text;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Default writer active rules collapsible accordion & oral file upload */
+.default-rule-accordion {
+  border: 1px solid #e2e8f0;
+  border-radius: 9px;
+  padding: 8px 12px;
+  background: #ffffff;
+  margin-bottom: 8px;
+}
+.default-rule-accordion.is-owner-manual {
+  border-color: #bfdbfe;
+  background: #f8fbff;
+}
+.default-rule-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13.5px;
+  color: #0f172a;
+  list-style: none;
+}
+.default-rule-summary::-webkit-details-marker {
+  display: none;
+}
+.default-rule-summary::before {
+  content: "▶";
+  font-size: 10px;
+  color: #64748b;
+  transition: transform 0.15s ease;
+  margin-right: 4px;
+  flex-shrink: 0;
+}
+.default-rule-accordion[open] > .default-rule-summary::before {
+  transform: rotate(90deg);
+  color: #2563eb;
+}
+.default-rule-title-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+.default-rule-body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed #dbe2ee;
+  font-size: 13px;
+}
+.rule-ref-block {
+  margin-top: 6px;
+}
+.rule-ref-preview {
+  margin: 4px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: #1e293b;
+  max-height: 240px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+}
+.oral-upload-panel {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid #dbe2ee;
+  background: #f8fafc;
+  margin-bottom: 12px;
+}
+.oral-parse-preview {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid #bfdbfe;
+  font-size: 12.5px;
+}
+.oral-parse-preview ul {
+  margin: 6px 0 0 18px;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+/* DM Heartbeat live status indicator */
+.dm-hb-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #475569;
+  white-space: nowrap;
+}
+.dm-hb-status.is-active {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+  color: #15803d;
+}
+.dm-hb-status.is-backoff {
+  border-color: #fde68a;
+  background: #fffbeb;
+  color: #b45309;
+}
+.dm-hb-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #94a3b8;
+}
+.dm-hb-status.is-active .dm-hb-dot {
+  background: #16a34a;
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.22);
+}
+.dm-hb-status.is-backoff .dm-hb-dot {
+  background: #d97706;
+}

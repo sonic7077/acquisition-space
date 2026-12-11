@@ -66,7 +66,14 @@ def writer_context(db,user,ctx,writer_id,writer_version,*,knowledge_query='', ge
     content = ctx['skill'] in CONTENT_SKILLS
     if p.get('skill') and ctx['skill'] != p['skill'] and (not content or p['skill'] not in CONTENT_SKILLS):
         raise HTTPException(422, '辅助分析写手须使用对应的基础 Skill')
-    attach_knowledge(ctx, shared_documents(db, user), knowledge_query=knowledge_query,
+    docs = shared_documents(db, user)
+    if generic:
+        docs = [
+            doc for doc in docs
+            if (doc.payload or {}).get('source_writer_id') != row.id
+            and (doc.payload or {}).get('source') != 'owner_profile'
+        ]
+    attach_knowledge(ctx, docs, knowledge_query=knowledge_query,
                      pinned_ids=p.get('knowledge_ids', []),
                      preferred_ids=[source['id'] for source in p.get('knowledge_sources', [])])
     sources = [{k: source[k] for k in ('id', 'title', 'hash', 'category_id', 'category_path')}
