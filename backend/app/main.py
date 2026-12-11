@@ -1165,6 +1165,8 @@ def create_app(data_dir=None):
         if patch.get('status', row.payload['status']) not in ('pending', 'verified', 'template', 'archived'):
             raise HTTPException(422, '知识状态无效')
         merged = {**row.payload, **patch}
+        if 'category_id' in patch:
+            merged.pop('previous_product_category', None)
         if not merged.get('text', '').strip():
             raise HTTPException(422, '知识内容不能为空')
         if merged['status'] == 'verified' and template_text(merged['path'], merged['text']):
