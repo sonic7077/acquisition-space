@@ -71,6 +71,8 @@ from .transport import (
     sign_local_ticket,
 )
 from .wechat_draft import (
+    fetch_official_account_posts,
+    fetch_official_account_stats,
     get_official_account_publish_status,
     push_official_account_draft,
     submit_official_account_publish,
@@ -2390,7 +2392,7 @@ class VcatOperationsService:
                         (
                             row for row in existing_wx
                             if (row.nickname or "").strip().lower() == clean_name.lower()
-                            and row.source != "wechat_api"
+                            and row.source == "user_wechat_settings"
                         ),
                         None,
                     )
@@ -6842,6 +6844,42 @@ class VcatOperationsService:
 
     # ---------- Posts, Stats, Comments, Messages, Monitors ----------
 
+    @staticmethod
+    def _is_official_api_wechat_account(acc: PlatformAccount) -> bool:
+        if acc.platform != "GongZhongHao":
+            return False
+        vuid = str(acc.vendor_uid or "").strip()
+        return acc.source in ("user_wechat_settings", "wechat_api") or vuid.startswith(("wx", "wxmp_", "wxpersonal_"))
+
+    @staticmethod
+    def _clean_vcat_sync_error(msg: str | None, default_msg: str) -> str:
+        raw = str(msg or "").strip()
+        if not raw:
+            return default_msg
+        if "vcat_list_accounts" in raw or "未找到账号" in raw:
+            return "本机执行端未找到该账号，请确认该账号已在本机发布端登录，并先在「账号与授权」点击「同步账号」"
+        return raw
+
+    def _resolve_vcat_wechat_uid(self, actor: User, nickname: str) -> str | None:
+        clean_nick = (nickname or "").strip().lower()
+        if not clean_nick:
+            return None
+        try:
+            node_id = self._owned_operation_node(actor, None)
+            if not node_id:
+                return None
+            _, items, _ = self._fetch_all_remote_accounts(actor, node_id=node_id)
+        except HTTPException:
+            return None
+        for raw in items:
+            if not isinstance(raw, dict):
+                continue
+            if str(raw.get("platform") or "") == "GongZhongHao" and str(raw.get("nickname") or "").strip().lower() == clean_nick:
+                uid_val = str(raw.get("uid") or "").strip()
+                if uid_val:
+                    return uid_val
+        return None
+
     def refresh_account_stats(self, actor: User, account_id: str) -> dict[str, Any]:
         with self.Session() as db:
             acc = db.get(PlatformAccount, account_id)
@@ -6851,7 +6889,95 @@ class VcatOperationsService:
             node = self._resolve_display_node(acc, nodes, actor=actor)
             if not self._can_access_account(db, actor, acc, node, write=True):
                 raise HTTPException(403, "无权刷新该账号")
-            vendor_uid, ip_id = acc.vendor_uid, acc.ip_id
+            vendor_uid, ip_id, acc_nickname = acc.vendor_uid, acc.ip_id, acc.nickname
+            is_wx_api = self._is_official_api_wechat_account(acc)
+            wx_creds = self._wechat_creds_for_account(db, acc, fallback_owner=actor) if is_wx_api else None
+
+        if is_wx_api:
+            wx_err: str | None = None
+            if wx_creds and wx_creds["configured"]:
+                wstats = fetch_official_account_stats(app_id=wx_creds["app_id"], app_secret=wx_creds["app_secret"])
+                if wstats.ok:
+                    total = {"fans": wstats.fans_total, "like": wstats.likes, "favorite": wstats.favorites}
+                    daily = wstats.daily
+                    with self.Session() as db:
+                        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                        today = business_today()
+                        snap = db.scalar(
+                            select(MetricSnapshot).where(
+                                MetricSnapshot.subject_type == "account",
+                                MetricSnapshot.subject_id == account_id,
+                                MetricSnapshot.observed_date == today,
+                                MetricSnapshot.metric_type == "cumulative",
+                            )
+                        )
+                        vals = {
+                            "fans_total": clean_metric_number(total.get("fans")),
+                            "likes": clean_metric_number(total.get("like")),
+                            "favorites": clean_metric_number(total.get("favorite")),
+                        }
+                        if snap:
+                            for k, v in vals.items():
+                                setattr(snap, k, v)
+                            snap.updated_at = now()
+                        else:
+                            db.add(
+                                MetricSnapshot(
+                                    id=uid(),
+                                    subject_type="account",
+                                    subject_id=account_id,
+                                    ip_id=ip_id,
+                                    observed_date=today,
+                                    metric_type="cumulative",
+                                    **vals,
+                                )
+                            )
+                        for d in daily:
+                            if not isinstance(d, dict) or not d.get("date"):
+                                continue
+                            obs = str(d["date"])[:10]
+                            dsnap = db.scalar(
+                                select(MetricSnapshot).where(
+                                    MetricSnapshot.subject_type == "account",
+                                    MetricSnapshot.subject_id == account_id,
+                                    MetricSnapshot.observed_date == obs,
+                                    MetricSnapshot.metric_type == "daily_delta",
+                                )
+                            )
+                            dvals = {
+                                "views": clean_metric_number(d.get("view")),
+                                "likes": clean_metric_number(d.get("like")),
+                                "comments": clean_metric_number(d.get("comment")),
+                                "forwards": clean_metric_number(d.get("forward")),
+                                "favorites": clean_metric_number(d.get("favorite")),
+                                "fans_total": clean_metric_number(d.get("fansTotal")),
+                                "fans_add": clean_metric_number(d.get("fansAdd")),
+                            }
+                            if dsnap:
+                                for k, v in dvals.items():
+                                    setattr(dsnap, k, v)
+                                dsnap.updated_at = now()
+                            else:
+                                db.add(
+                                    MetricSnapshot(
+                                        id=uid(),
+                                        subject_type="account",
+                                        subject_id=account_id,
+                                        ip_id=ip_id,
+                                        observed_date=obs,
+                                        metric_type="daily_delta",
+                                        **dvals,
+                                    )
+                                )
+                        db.commit()
+                    return {"account_id": account_id, "total": total, "daily_count": len(daily), "source": "wechat_api"}
+                wx_err = wstats.error_message
+            else:
+                wx_err = "当前公众号尚未配置 AppID / AppSecret，请先在「管理 → 个人配置」或「账号与授权」完成配置"
+            matched_vcat_uid = self._resolve_vcat_wechat_uid(actor, acc_nickname)
+            if not matched_vcat_uid:
+                raise HTTPException(409, wx_err or "当前公众号暂不支持通过官方 API 同步统计数据")
+            vendor_uid = matched_vcat_uid
 
         exec_node, ref_res = self._execute_mcp(
             actor=actor,
@@ -6863,7 +6989,7 @@ class VcatOperationsService:
             requires_rate_limit=True,
         )
         if not ref_res.ok:
-            raise HTTPException(502, ref_res.error_message or "刷新账号统计失败")
+            raise HTTPException(502, self._clean_vcat_sync_error(ref_res.error_message, "刷新账号统计失败"))
 
         _, get_res = self._execute_mcp(
             actor=actor,
@@ -6875,7 +7001,7 @@ class VcatOperationsService:
             requires_rate_limit=False,
         )
         if not get_res.ok or not isinstance(get_res.payload, dict):
-            raise HTTPException(502, get_res.error_message or "读取账号统计失败")
+            raise HTTPException(502, self._clean_vcat_sync_error(get_res.error_message, "读取账号统计失败"))
         data = get_res.payload
         total = data.get("total") or {}
         daily = data.get("daily") or []
@@ -6960,7 +7086,60 @@ class VcatOperationsService:
             node = self._resolve_display_node(acc, nodes, actor=actor)
             if not self._can_access_account(db, actor, acc, node, write=True):
                 raise HTTPException(403, "无权同步该账号作品")
-            vendor_uid, ip_id = acc.vendor_uid, acc.ip_id
+            vendor_uid, ip_id, acc_nickname = acc.vendor_uid, acc.ip_id, acc.nickname
+            is_wx_api = self._is_official_api_wechat_account(acc)
+            wx_creds = self._wechat_creds_for_account(db, acc, fallback_owner=actor) if is_wx_api else None
+
+        if is_wx_api:
+            wx_err: str | None = None
+            if wx_creds and wx_creds["configured"]:
+                wposts = fetch_official_account_posts(app_id=wx_creds["app_id"], app_secret=wx_creds["app_secret"])
+                if wposts.ok:
+                    upserted = 0
+                    with self.Session() as db:
+                        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                        for p in wposts.items:
+                            pid = str(p.get("postId") or "").strip()
+                            if not pid:
+                                continue
+                            row = db.scalar(
+                                select(PublishedPost).where(
+                                    PublishedPost.platform == "GongZhongHao",
+                                    PublishedPost.vendor_uid == vendor_uid,
+                                    PublishedPost.vendor_post_id == pid,
+                                )
+                            )
+                            if not row:
+                                row = PublishedPost(
+                                    id=uid(),
+                                    platform="GongZhongHao",
+                                    account_id=account_id,
+                                    ip_id=ip_id,
+                                    vendor_uid=vendor_uid,
+                                    vendor_post_id=pid,
+                                    title=str(p.get("title") or ""),
+                                    url=str(p.get("url") or ""),
+                                    publish_status=str(p.get("publishStatus") or "published"),
+                                    post_time_utc=p.get("postTime"),
+                                    last_synced_at=now(),
+                                )
+                                db.add(row)
+                            else:
+                                row.title = str(p.get("title") or row.title)
+                                row.url = str(p.get("url") or row.url)
+                                row.post_time_utc = p.get("postTime") or row.post_time_utc
+                                row.last_synced_at = now()
+                                row.updated_at = now()
+                            upserted += 1
+                        db.commit()
+                    return {"account_id": account_id, "synced": upserted, "source": "wechat_api"}
+                wx_err = wposts.error_message
+            else:
+                wx_err = "当前公众号尚未配置 AppID / AppSecret，请先在「管理 → 个人配置」或「账号与授权」完成配置"
+            matched_vcat_uid = self._resolve_vcat_wechat_uid(actor, acc_nickname)
+            if not matched_vcat_uid:
+                raise HTTPException(409, wx_err or "当前公众号暂不支持通过官方 API 拉取已发布作品")
+            vendor_uid = matched_vcat_uid
 
         exec_node, start_res = self._execute_mcp(
             actor=actor,
@@ -6972,7 +7151,7 @@ class VcatOperationsService:
             requires_rate_limit=True,
         )
         if not start_res.ok:
-            raise HTTPException(502, start_res.error_message or "启动作品同步失败")
+            raise HTTPException(502, self._clean_vcat_sync_error(start_res.error_message, "启动作品同步失败"))
 
         for _ in range(8):
             _, st_res = self._execute_mcp(

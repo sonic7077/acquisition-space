@@ -10,7 +10,8 @@ Supports:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import html
 from io import BytesIO
 from pathlib import Path
@@ -76,6 +77,25 @@ class WechatPublishStatusResult:
     status: str  # published | publishing | failed
     article_url: str | None = None
     article_id: str | None = None
+    error_message: str | None = None
+
+
+@dataclass(frozen=True)
+class WechatStatsResult:
+    ok: bool
+    fans_total: int | None = None
+    likes: int | None = None
+    favorites: int | None = None
+    daily: list[dict] = field(default_factory=list)
+    unauthorized: bool = False
+    error_message: str | None = None
+
+
+@dataclass(frozen=True)
+class WechatPostsResult:
+    ok: bool
+    items: list[dict] = field(default_factory=list)
+    unauthorized: bool = False
     error_message: str | None = None
 
 
@@ -513,4 +533,206 @@ def get_official_account_publish_status(
             ok=False,
             status="failed",
             error_message=_sanitize_error(f"查询发表状态异常（{type(exc).__name__}）", (app_secret, access_token)),
+        )
+
+
+def fetch_official_account_stats(*, app_id: str, app_secret: str) -> WechatStatsResult:
+    """Fetch follower and article summary metrics via Official WeChat REST API."""
+    app_id = (app_id or "").strip()
+    app_secret = (app_secret or "").strip()
+    if not app_id or not app_secret:
+        return WechatStatsResult(ok=False, error_message="尚未配置微信公众号 AppID 与 AppSecret")
+    access_token = ""
+    try:
+        with httpx.Client(timeout=20, follow_redirects=False, trust_env=False) as client:
+            token, err, _ = _get_stable_token(client, app_id, app_secret)
+            if not token:
+                return WechatStatsResult(ok=False, error_message=err)
+            access_token = token
+
+            tz_bj = timezone(timedelta(hours=8))
+            yesterday = (datetime.now(tz_bj) - timedelta(days=1)).date()
+            begin_str = (yesterday - timedelta(days=6)).isoformat()
+            end_str = yesterday.isoformat()
+
+            daily_map: dict[str, dict] = {}
+            fans_total: int | None = None
+            likes_sum: int | None = None
+            fav_sum: int | None = None
+            got_any = False
+            saw_unauth = False
+            last_err: str | None = None
+
+            # 1. Cumulative follower count (up to 7-day range)
+            r_cum = client.post(
+                f"{WECHAT_API_BASE}/datacube/getusercumulate",
+                params={"access_token": access_token},
+                json={"begin_date": begin_str, "end_date": end_str},
+            )
+            r_cum.raise_for_status()
+            d_cum = r_cum.json()
+            if not d_cum.get("errcode"):
+                got_any = True
+                for item in d_cum.get("list") or []:
+                    ref = str(item.get("ref_date") or "")[:10]
+                    val = item.get("cumulate_user")
+                    if isinstance(val, (int, float)):
+                        fans_total = int(val)
+                        if ref:
+                            daily_map.setdefault(ref, {"date": ref})["fansTotal"] = int(val)
+            elif int(d_cum.get("errcode") or 0) == 48001:
+                saw_unauth = True
+            else:
+                last_err, _ = _format_wx_error("读取粉丝统计失败", d_cum, (app_secret, access_token))
+
+            # 2. Daily new followers
+            r_sum = client.post(
+                f"{WECHAT_API_BASE}/datacube/getusersummary",
+                params={"access_token": access_token},
+                json={"begin_date": begin_str, "end_date": end_str},
+            )
+            r_sum.raise_for_status()
+            d_sum = r_sum.json()
+            if not d_sum.get("errcode"):
+                got_any = True
+                for item in d_sum.get("list") or []:
+                    ref = str(item.get("ref_date") or "")[:10]
+                    if not ref:
+                        continue
+                    slot = daily_map.setdefault(ref, {"date": ref})
+                    slot["fansAdd"] = int(slot.get("fansAdd") or 0) + int(item.get("new_user") or 0)
+            elif int(d_sum.get("errcode") or 0) == 48001:
+                saw_unauth = True
+
+            # 3. Yesterday article daily summary (API supports max 1-day range)
+            r_art = client.post(
+                f"{WECHAT_API_BASE}/datacube/getarticlesummary",
+                params={"access_token": access_token},
+                json={"begin_date": end_str, "end_date": end_str},
+            )
+            r_art.raise_for_status()
+            d_art = r_art.json()
+            if not d_art.get("errcode"):
+                got_any = True
+                l_acc = 0
+                f_acc = 0
+                for item in d_art.get("list") or []:
+                    ref = str(item.get("ref_date") or end_str)[:10]
+                    slot = daily_map.setdefault(ref, {"date": ref})
+                    slot["view"] = int(slot.get("view") or 0) + int(item.get("int_page_read_count") or 0)
+                    slot["like"] = int(slot.get("like") or 0) + int(item.get("like_num") or 0)
+                    slot["forward"] = int(slot.get("forward") or 0) + int(item.get("share_count") or 0)
+                    slot["favorite"] = int(slot.get("favorite") or 0) + int(item.get("add_to_fav_count") or 0)
+                    l_acc += int(item.get("like_num") or 0)
+                    f_acc += int(item.get("add_to_fav_count") or 0)
+                if d_art.get("list"):
+                    likes_sum = l_acc
+                    fav_sum = f_acc
+            elif int(d_art.get("errcode") or 0) == 48001:
+                saw_unauth = True
+
+            # 4. Fallback to /cgi-bin/user/get total count if datacube unavailable
+            if fans_total is None:
+                r_usr = client.get(
+                    f"{WECHAT_API_BASE}/cgi-bin/user/get",
+                    params={"access_token": access_token},
+                )
+                r_usr.raise_for_status()
+                d_usr = r_usr.json()
+                if not d_usr.get("errcode") and isinstance(d_usr.get("total"), (int, float)):
+                    fans_total = int(d_usr["total"])
+                    got_any = True
+                elif int(d_usr.get("errcode") or 0) == 48001:
+                    saw_unauth = True
+
+            if got_any:
+                daily = [daily_map[k] for k in sorted(daily_map.keys())]
+                return WechatStatsResult(
+                    ok=True,
+                    fans_total=fans_total,
+                    likes=likes_sum,
+                    favorites=fav_sum,
+                    daily=daily,
+                )
+            if saw_unauth:
+                return WechatStatsResult(
+                    ok=False,
+                    unauthorized=True,
+                    error_message="当前公众号为未认证订阅号，微信官方 API 未开放粉丝与阅读统计接口（errcode=48001）。如需自动同步统计数据，可使用已认证公众号，或在本机执行端登录该公众号后再同步。",
+                )
+            return WechatStatsResult(ok=False, error_message=last_err or "读取公众号统计失败")
+    except httpx.HTTPStatusError as exc:
+        return WechatStatsResult(ok=False, error_message=f"公众号统计接口返回 HTTP {exc.response.status_code}")
+    except httpx.HTTPError as exc:
+        return WechatStatsResult(ok=False, error_message=f"公众号统计接口网络异常（{type(exc).__name__}）")
+    except Exception as exc:
+        return WechatStatsResult(
+            ok=False,
+            error_message=_sanitize_error(f"公众号统计接口异常（{type(exc).__name__}）", (app_secret, access_token)),
+        )
+
+
+def fetch_official_account_posts(*, app_id: str, app_secret: str, limit: int = 20) -> WechatPostsResult:
+    """Fetch published articles via Official WeChat REST API (`freepublish/batchget`)."""
+    app_id = (app_id or "").strip()
+    app_secret = (app_secret or "").strip()
+    if not app_id or not app_secret:
+        return WechatPostsResult(ok=False, error_message="尚未配置微信公众号 AppID 与 AppSecret")
+    access_token = ""
+    try:
+        with httpx.Client(timeout=20, follow_redirects=False, trust_env=False) as client:
+            token, err, _ = _get_stable_token(client, app_id, app_secret)
+            if not token:
+                return WechatPostsResult(ok=False, error_message=err)
+            access_token = token
+            resp = client.post(
+                f"{WECHAT_API_BASE}/cgi-bin/freepublish/batchget",
+                params={"access_token": access_token},
+                json={"offset": 0, "count": max(1, min(int(limit or 20), 20)), "no_content": 1},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            code = int(data.get("errcode") or 0)
+            if code == 48001:
+                return WechatPostsResult(
+                    ok=False,
+                    unauthorized=True,
+                    error_message="当前公众号为未认证订阅号，微信官方 API 未开放已发布作品拉取接口（errcode=48001）。可在「发布任务」点击「确认群发链接」手动登记已发文章，或在本机执行端登录该公众号后再同步。",
+                )
+            if code != 0:
+                err_msg, _ = _format_wx_error("拉取公众号已发布文章失败", data, (app_secret, access_token))
+                return WechatPostsResult(ok=False, error_message=err_msg)
+
+            out: list[dict] = []
+            for entry in data.get("item") or []:
+                if not isinstance(entry, dict):
+                    continue
+                art_id = str(entry.get("article_id") or "").strip()
+                upd_ts = entry.get("update_time")
+                post_time_utc = None
+                if isinstance(upd_ts, (int, float)) and upd_ts > 0:
+                    post_time_utc = datetime.fromtimestamp(int(upd_ts), tz=timezone.utc).isoformat()
+                news_items = (entry.get("content") or {}).get("news_item") or []
+                for idx, news in enumerate(news_items, start=1):
+                    if not isinstance(news, dict):
+                        continue
+                    title = str(news.get("title") or "").strip()
+                    url = str(news.get("url") or "").strip()
+                    pid = f"{art_id}_{idx}" if art_id else (url or f"wx_{idx}")
+                    out.append({
+                        "postId": pid,
+                        "title": title,
+                        "url": url,
+                        "postTime": post_time_utc,
+                        "publishStatus": "published",
+                    })
+            return WechatPostsResult(ok=True, items=out)
+    except httpx.HTTPStatusError as exc:
+        return WechatPostsResult(ok=False, error_message=f"拉取公众号作品返回 HTTP {exc.response.status_code}")
+    except httpx.HTTPError as exc:
+        return WechatPostsResult(ok=False, error_message=f"拉取公众号作品网络异常（{type(exc).__name__}）")
+    except Exception as exc:
+        return WechatPostsResult(
+            ok=False,
+            error_message=_sanitize_error(f"拉取公众号作品异常（{type(exc).__name__}）", (app_secret, access_token)),
         )

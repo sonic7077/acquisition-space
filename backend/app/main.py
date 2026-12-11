@@ -905,11 +905,6 @@ def create_app(data_dir=None):
             acc = next((row for row in existing_wx if row.source == 'user_wechat_settings'), None)
             if not acc and app_id:
                 acc = next((row for row in existing_wx if (row.vendor_uid or '').strip() == app_id), None)
-            if not acc and nickname:
-                acc = next(
-                    (row for row in existing_wx if (row.nickname or '').strip().lower() == nickname.lower()),
-                    None,
-                )
             if acc:
                 acc.node_id = None
                 acc.source = 'user_wechat_settings'

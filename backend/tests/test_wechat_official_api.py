@@ -455,7 +455,8 @@ def test_wechat_account_dedup_no_desktop_node_name_and_tietu_pics_auto_publish(t
         wx_acc_row = next(a for a in all_accs_before if a['id'] == 'wx-legacy-sync-1')
         assert wx_acc_row['node_name'] == '服务端直连微信官方 API'
 
-        # 1b. Saving personal WeChat settings with same nickname "农场主Z" reuses existing row instead of duplicating!
+        # 1b. Saving personal WeChat settings with same nickname "农场主Z" keeps its own official-API account
+        # (never overwriting/destroying the legacy VCAT-synced row's vendor_uid), while schedule-accounts deduplicates!
         saved_personal = leader.put('/api/my/wechat-settings', json={
             'nickname': '农场主Z',
             'app_id': 'wx_farm_z_12345',
@@ -465,31 +466,29 @@ def test_wechat_account_dedup_no_desktop_node_name_and_tietu_pics_auto_publish(t
             'enable_freepublish': False,
         })
         assert saved_personal.status_code == 200, saved_personal.text
-        assert saved_personal.json()['account_id'] == 'wx-legacy-sync-1'
+        personal_acc_id = saved_personal.json()['account_id']
+        assert personal_acc_id and personal_acc_id != 'wx-legacy-sync-1'
 
-        # 1c. Even if a second duplicate legacy desktop-synced "农场主Z" row already exists in DB,
+        # 1c. Even with both the configured personal "农场主Z" and legacy desktop-synced "农场主Z" rows in DB,
         # schedule-accounts deduplicates and prioritizes the configured official-API account!
-        with app.state.Session.begin() as db:
-            db.add(PlatformAccount(
-                id='wx-legacy-dup-2',
-                node_id='node-mac-1',
-                owner_user_id=leader_u['id'],
-                vendor_uid='vcat_wx_dup_02',
-                platform='GongZhongHao',
-                platform_name='公众号',
-                nickname='农场主Z',
-                source='agent_sync',
-                team_id=team['id'],
-                bound_by=leader_u['id'],
-                login_status='登录有效',
-                account_status='active',
-                active=True,
-            ))
         wx_list_after = leader.get('/api/ops/schedule-accounts', params={'platform': '公众号'}).json()
         assert len(wx_list_after) == 1
-        assert wx_list_after[0]['id'] == 'wx-legacy-sync-1'
+        assert wx_list_after[0]['id'] == personal_acc_id
         assert wx_list_after[0]['wechat_configured'] is True
         assert wx_list_after[0]['node_name'] == '服务端直连微信官方 API'
+
+        # Renaming personal WeChat settings to "森系奶爸" preserves the VCAT-synced "农场主Z" so BOTH coexist!
+        renamed = leader.put('/api/my/wechat-settings', json={
+            'nickname': '森系奶爸',
+            'app_id': 'wx_senxi_99999',
+            'enabled': True,
+        })
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json()['account_id'] == personal_acc_id
+        both_wx = leader.get('/api/ops/schedule-accounts', params={'platform': '公众号'}).json()
+        assert {a['nickname'] for a in both_wx} == {'森系奶爸', '农场主Z'}
+        # Restore nickname to 农场主Z for step 1d check
+        leader.put('/api/my/wechat-settings', json={'nickname': '农场主Z', 'enabled': True})
 
         # 1d. VCAT sync of a same-name GongZhongHao does not re-create a duplicate
         with app.state.Session.begin() as db:
@@ -622,6 +621,96 @@ def test_wechat_manual_placeholder_draft_can_republish_once_api_ready(tmp_path, 
         assert rep_data['state'] == 'DRAFT_PUSHED'
         assert rep_data['vendor_draft_id'] == 'REAL_DRAFT_MEDIA_777'
         assert rep_data['error_message'] is None
+
+
+def test_wechat_official_api_stats_and_posts_sync_and_friendly_48001(tmp_path, monkeypatch):
+    """Verify Official-API WeChat accounts sync stats/posts via WeChat REST API and never leak raw vcat_list_accounts."""
+    app = create_app(tmp_path)
+    state = {'unauth': False}
+
+    def handler(request: httpx.Request):
+        url = str(request.url)
+        if 'cgi-bin/stable_token' in url:
+            return httpx.Response(200, json={'access_token': 'TOK_STATS_1', 'expires_in': 7200})
+        if state['unauth']:
+            return httpx.Response(200, json={'errcode': 48001, 'errmsg': 'api unauthorized'})
+        if 'datacube/getusercumulate' in url:
+            return httpx.Response(200, json={'list': [{'ref_date': '2026-12-10', 'cumulate_user': 321}]})
+        if 'datacube/getusersummary' in url:
+            return httpx.Response(200, json={'list': [{'ref_date': '2026-12-10', 'new_user': 12}]})
+        if 'datacube/getarticlesummary' in url:
+            return httpx.Response(200, json={'list': [{
+                'ref_date': '2026-12-10', 'int_page_read_count': 880, 'like_num': 42, 'share_count': 15, 'add_to_fav_count': 9,
+            }]})
+        if 'cgi-bin/freepublish/batchget' in url:
+            return httpx.Response(200, json={
+                'total_count': 1,
+                'item': [{
+                    'article_id': 'ART_SYNC_001',
+                    'update_time': 1765350000,
+                    'content': {
+                        'news_item': [{
+                            'title': '公众号实测已发文章',
+                            'url': 'https://mp.weixin.qq.com/s/synced_art_1',
+                        }],
+                    },
+                }],
+            })
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+
+    def mock_client(*args, **kwargs):
+        kwargs['transport'] = httpx.MockTransport(handler)
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setattr('backend.app.operations.wechat_draft.httpx.Client', mock_client)
+
+    with TestClient(app) as admin, TestClient(app) as leader:
+        _login(admin, 'admin', 'admin')
+        team = admin.post('/api/teams', json={'name': '数据同步组'}).json()
+        ip = admin.post('/api/ips', json={'name': '数据IP', 'team_id': team['id']}).json()
+        admin.post('/api/users', json={
+            'username': 'wx_stats_leader', 'name': '张伟', 'password': 'Password12345!',
+            'role': 'leader', 'team_id': team['id'], 'ip_ids': [ip['id']],
+        })
+        _login(leader, 'wx_stats_leader', 'Password12345!')
+
+        cfg = leader.put('/api/my/wechat-settings', json={
+            'nickname': '森系奶爸', 'app_id': 'wx33e826cd8b5fec83', 'app_secret': 'secret_senxi_01',
+            'enabled': True, 'enable_freepublish': True,
+        }).json()
+        acc_id = cfg['account_id']
+
+        # 1. Certified WeChat account: stats & posts sync directly via Official API without desktop node
+        r_stats = leader.post(f'/api/ops/accounts/{acc_id}/stats/refresh', json={})
+        assert r_stats.status_code == 200, r_stats.text
+        assert r_stats.json()['source'] == 'wechat_api'
+        assert r_stats.json()['total']['fans'] == 321
+
+        snap_list = leader.get('/api/ops/stats/accounts').json()
+        row = next(x for x in snap_list if x['id'] == acc_id)
+        assert row['stats']['fans_total'] == 321
+        assert row['stats']['likes'] == 42
+
+        r_posts = leader.post(f'/api/ops/accounts/{acc_id}/posts/sync', json={})
+        assert r_posts.status_code == 200, r_posts.text
+        assert r_posts.json()['synced'] == 1
+        posts = leader.get('/api/ops/posts').json()
+        assert any(p['title'] == '公众号实测已发文章' and p['url'] == 'https://mp.weixin.qq.com/s/synced_art_1' for p in posts)
+
+        # 2. Uncertified subscription account (48001) & no matching desktop account -> clean Chinese 409, NO vcat_list_accounts!
+        state['unauth'] = True
+        r_stats_48001 = leader.post(f'/api/ops/accounts/{acc_id}/stats/refresh', json={})
+        assert r_stats_48001.status_code == 409
+        assert '48001' in r_stats_48001.json()['detail']
+        assert 'vcat_list_accounts' not in r_stats_48001.json()['detail']
+
+        r_posts_48001 = leader.post(f'/api/ops/accounts/{acc_id}/posts/sync', json={})
+        assert r_posts_48001.status_code == 409
+        assert '48001' in r_posts_48001.json()['detail']
+        assert 'vcat_list_accounts' not in r_posts_48001.json()['detail']
+
 
 
 
