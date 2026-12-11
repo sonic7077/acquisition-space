@@ -251,9 +251,20 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
         {result?.error && <p className="error-text" role="alert">{result.error}</p>}
         {result && !result.error && !accounts.length && (
           <Notice>
-            {wechat
-              ? "尚未接入公众号账号。请前往「运营 → 账号与授权」点击「接入公众号（官方API）」添加公众号。"
-              : `没有可用的${platform}账号。请在「运营 → 账号与授权」检查是否已授权并同步账号。`}
+            {wechat ? (
+              c.me.role === "admin" ? (
+                "尚未接入公众号账号。请前往「运营 → 账号与授权」点击「接入公众号（官方API）」添加公众号。"
+              ) : (
+                <>
+                  尚未配置个人微信公众号。请前往左侧「管理 → 个人配置」填写你的 AppID / AppSecret，保存后即可直接选用。{" "}
+                  <button type="button" className="text-button" onClick={() => { close(); c.go("my-settings"); }}>
+                    去配置我的公众号
+                  </button>
+                </>
+              )
+            ) : (
+              `没有可用的${platform}账号。请在「运营 → 账号与授权」检查是否已授权并同步账号。`
+            )}
           </Notice>
         )}
         {draftId && !content && <p className="muted" role="status">正在读取稿件和媒体…</p>}

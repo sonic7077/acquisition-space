@@ -546,7 +546,11 @@ export default function OpsAccounts(c: Ctx) {
                             </small>
                             {a.wechat_cred_source && a.wechat_cred_source !== "none" && (
                               <small className="muted" style={{ display: "block" }}>
-                                {a.wechat_cred_source === "system" ? "继承系统默认密钥" : `独立密钥 ${a.wechat_app_id_masked || ""}`}
+                                {a.wechat_cred_source === "personal"
+                                  ? `个人配置密钥 ${a.wechat_app_id_masked || ""}`
+                                  : a.wechat_cred_source === "system"
+                                    ? "系统默认密钥"
+                                    : `独立密钥 ${a.wechat_app_id_masked || ""}`}
                               </small>
                             )}
                           </div>
@@ -1223,7 +1227,9 @@ export default function OpsAccounts(c: Ctx) {
                 onChange={(e) => setWxCredMode(e.target.value as "system" | "custom")}
               >
                 <option value="custom">为此公众号单独填写 AppID / AppSecret（多号推荐）</option>
-                <option value="system">继承「系统设置 → 微信公众号」默认配置</option>
+                <option value="system">
+                  {c.me.role === "admin" ? "继承「系统设置 → 微信公众号」默认配置" : "继承我的「个人配置 → 微信公众号」密钥"}
+                </option>
               </select>
             </Field>
             {wxCredMode === "custom" && (

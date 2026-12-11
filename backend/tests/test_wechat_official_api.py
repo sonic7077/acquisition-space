@@ -116,10 +116,21 @@ def test_wechat_official_api_full_lifecycle(tmp_path, monkeypatch):
         assert ok_chk.status_code == 200
         assert ok_chk.json() == {'ok': True, 'draft_count': 7}
 
-        # 2. Non-admin leader adds 2 WeChat accounts with ZERO local desktop nodes:
-        #    (a) certified account with independent credentials
-        #    (b) uncertified account inheriting system credentials
+        # 2. Non-admin leader configures personal WeChat settings AND adds an independent account (ZERO desktop nodes):
         _login(leader, 'wx_ops_leader', 'LeaderPassword123!')
+        my_wx = leader.put('/api/my/wechat-settings', json={
+            'nickname': '我的个人订阅号',
+            'app_id': 'wx_personal_11223344',
+            'app_secret': 'personal_secret_001',
+            'author': '张伟',
+            'enabled': True,
+            'enable_freepublish': False,
+            'need_open_comment': False,
+        })
+        assert my_wx.status_code == 200, my_wx.text
+        assert my_wx.json()['configured'] is True
+        assert my_wx.json()['account_id']
+
         acc_cert = leader.post('/api/ops/accounts/wechat', json={
             'nickname': '张伟深度保险专栏',
             'app_id': 'wx_acc_9988776655',
@@ -147,13 +158,14 @@ def test_wechat_official_api_full_lifecycle(tmp_path, monkeypatch):
         })
         assert acc_uncert.status_code == 200, acc_uncert.text
         acc_uncert_data = acc_uncert.json()
-        assert acc_uncert_data['wechat_cred_source'] == 'system'
+        # Non-admin inherits ONLY their own personal WeChat config, never admin's system config
+        assert acc_uncert_data['wechat_cred_source'] == 'personal'
         assert acc_uncert_data['wechat_certified'] is False
         assert acc_uncert_data['availability_status'] == 'ready'
 
-        # Both appear in /api/ops/schedule-accounts?platform=公众号 with zero desktop nodes
+        # All personal WeChat accounts appear in /api/ops/schedule-accounts?platform=公众号 with zero desktop nodes
         sched_accs = leader.get('/api/ops/schedule-accounts', params={'platform': '公众号'}).json()
-        assert {a['id'] for a in sched_accs} == {acc_cert_data['id'], acc_uncert_data['id']}
+        assert {acc_cert_data['id'], acc_uncert_data['id'], my_wx.json()['account_id']} == {a['id'] for a in sched_accs}
 
         # 3. Create approved gzh-writer draft via real API with WebP cover + 2 PNG body images
         draft_res = leader.post('/api/drafts', json={
@@ -257,3 +269,110 @@ def test_wechat_official_api_full_lifecycle(tmp_path, monkeypatch):
             assert post_row is not None
             assert post_row.url == 'https://mp.weixin.qq.com/s/wx_live_123'
             assert post_row.draft_id == draft_id
+
+
+def test_personal_wechat_settings_strict_per_user_isolation(tmp_path, monkeypatch):
+    """Verify non-admin personal WeChat config & accounts are 100% isolated per user (even within same team/sharing)."""
+    app = create_app(tmp_path)
+
+    def handler(request: httpx.Request):
+        url = str(request.url)
+        if 'cgi-bin/stable_token' in url:
+            body = json.loads(request.content.decode('utf-8'))
+            return httpx.Response(200, json={'access_token': f"tok_{body.get('appid')}", 'expires_in': 7200})
+        if 'cgi-bin/draft/count' in url:
+            return httpx.Response(200, json={'total_count': 3})
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+
+    def mock_client(*args, **kwargs):
+        kwargs['transport'] = httpx.MockTransport(handler)
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setattr('backend.app.operations.wechat_draft.httpx.Client', mock_client)
+
+    with TestClient(app) as admin, TestClient(app) as leader_a, TestClient(app) as leader_b, TestClient(app) as member_c:
+        _login(admin, 'admin', 'admin')
+        team = admin.post('/api/teams', json={'name': '隔离测试团队'}).json()
+        ip = admin.post('/api/ips', json={'name': '共享IP', 'team_id': team['id']}).json()
+
+        admin.post('/api/users', json={
+            'username': 'iso_leader_a', 'name': '团队长A', 'password': 'Password12345!',
+            'role': 'leader', 'team_id': team['id'], 'ip_ids': [ip['id']],
+        })
+        admin.post('/api/users', json={
+            'username': 'iso_leader_b', 'name': '团队长B', 'password': 'Password12345!',
+            'role': 'leader', 'team_id': team['id'], 'ip_ids': [ip['id']],
+        })
+        u_member = admin.post('/api/users', json={
+            'username': 'iso_member_c', 'name': '成员C', 'password': 'Password12345!',
+            'role': 'member', 'team_id': team['id'], 'ip_ids': [ip['id']],
+        }).json()
+
+        # Admin configures global system WeChat
+        assert admin.put('/api/settings', json={
+            'wechat': {'enabled': True, 'app_id': 'wx_admin_only', 'app_secret': 'admin_wx_secret', 'enable_freepublish': True},
+        }).status_code == 200
+
+        _login(leader_a, 'iso_leader_a', 'Password12345!')
+        _login(leader_b, 'iso_leader_b', 'Password12345!')
+        _login(member_c, 'iso_member_c', 'Password12345!')
+
+        # Enable data sharing from leader_a -> member_c (personal WeChat MUST STILL remain strictly isolated!)
+        assert leader_a.put('/api/users/data-sharing', json={'member_ids': [u_member['id']]}).status_code == 200
+
+        # Non-admins remain blocked from admin /api/settings
+        for cli in (leader_a, leader_b, member_c):
+            assert cli.get('/api/settings').status_code == 403
+            assert cli.post('/api/settings/wechat/check', json={}).status_code == 403
+            # Before configuring their own personal WeChat, they do NOT inherit admin's wx_admin_only
+            init_cfg = cli.get('/api/my/wechat-settings').json()
+            assert init_cfg['configured'] is False
+            assert init_cfg['app_id'] == ''
+
+        # Each non-admin saves their own independent personal WeChat Official Account
+        cfg_a = leader_a.put('/api/my/wechat-settings', json={
+            'nickname': '团队长A专属号', 'app_id': 'wx_leader_a_111', 'app_secret': 'sec_a_111',
+            'author': '队长A', 'enabled': True, 'enable_freepublish': True,
+        }).json()
+        cfg_b = leader_b.put('/api/my/wechat-settings', json={
+            'nickname': '团队长B专属号', 'app_id': 'wx_leader_b_222', 'app_secret': 'sec_b_222',
+            'author': '队长B', 'enabled': True, 'enable_freepublish': False,
+        }).json()
+        cfg_c = member_c.put('/api/my/wechat-settings', json={
+            'nickname': '成员C专属号', 'app_id': 'wx_member_c_333', 'app_secret': 'sec_c_333',
+            'author': '成员C', 'enabled': True, 'enable_freepublish': False,
+        }).json()
+
+        assert leader_a.post('/api/my/wechat-settings/check', json={}).json() == {'ok': True, 'draft_count': 3}
+        assert member_c.post('/api/my/wechat-settings/check', json={}).json() == {'ok': True, 'draft_count': 3}
+
+        # Verify GET /api/my/wechat-settings returns strictly own config
+        assert leader_a.get('/api/my/wechat-settings').json()['app_id'] == 'wx_leader_a_111'
+        assert leader_b.get('/api/my/wechat-settings').json()['app_id'] == 'wx_leader_b_222'
+        assert member_c.get('/api/my/wechat-settings').json()['app_id'] == 'wx_member_c_333'
+
+        # Verify /api/ops/accounts & /api/ops/schedule-accounts?platform=公众号 strictly isolate per user
+        assert [a['id'] for a in leader_a.get('/api/ops/schedule-accounts', params={'platform': '公众号'}).json()] == [cfg_a['account_id']]
+        assert [a['id'] for a in leader_b.get('/api/ops/schedule-accounts', params={'platform': '公众号'}).json()] == [cfg_b['account_id']]
+        assert [a['id'] for a in member_c.get('/api/ops/schedule-accounts', params={'platform': '公众号'}).json()] == [cfg_c['account_id']]
+        # Even admin does NOT see non-admins' private user_wechat_settings accounts mixed into admin's publish list
+        assert admin.get('/api/ops/schedule-accounts', params={'platform': '公众号'}).json() == []
+
+        # Cross-account access & modification attempts MUST return 403
+        assert leader_a.post(f"/api/ops/accounts/{cfg_c['account_id']}/wechat/verify").status_code == 403
+        assert leader_a.post(f"/api/ops/accounts/{cfg_b['account_id']}/wechat/verify").status_code == 403
+        assert member_c.post(f"/api/ops/accounts/{cfg_a['account_id']}/wechat/verify").status_code == 403
+        assert leader_b.put(f"/api/ops/accounts/{cfg_a['account_id']}/wechat", json={'nickname': '篡改'}).status_code == 403
+
+        # Disabling & clearing secret on leader_a affects ONLY leader_a
+        assert leader_a.put('/api/my/wechat-settings', json={'enabled': False}).status_code == 200
+        assert leader_a.get('/api/ops/schedule-accounts', params={'platform': '公众号'}).json() == []
+        assert [a['id'] for a in leader_b.get('/api/ops/schedule-accounts', params={'platform': '公众号'}).json()] == [cfg_b['account_id']]
+
+        cleared = leader_a.delete('/api/my/wechat-settings/secret').json()
+        assert cleared['app_secret_configured'] is False
+        assert leader_b.get('/api/my/wechat-settings').json()['app_secret_configured'] is True
+        assert member_c.get('/api/my/wechat-settings').json()['app_secret_configured'] is True
+

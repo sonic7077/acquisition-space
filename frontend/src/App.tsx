@@ -42,6 +42,7 @@ import Knowledge from "./pages/Knowledge";
 import Writers from "./pages/Writers";
 import { type WriterPreference } from "./pages/MaterialWriterDialog";
 import SettingsPage from "./pages/SettingsPage";
+import PersonalSettingsPage from "./pages/PersonalSettingsPage";
 import UsersPage from "./pages/UsersPage";
 import Leads from "./pages/Leads";
 import Topics from "./pages/Topics";
@@ -100,6 +101,7 @@ const GROUPS = [
     items: [
       ["users", "用户管理", Users],
       ["settings", "系统设置", Settings],
+      ["my-settings", "个人配置", Settings],
     ],
   },
 ];
@@ -586,6 +588,7 @@ export default function App() {
                     leads: "按来源查看评论和咨询，从有效需求直接创建选题。",
                     knowledge: "让已有知识成为写手的可靠依据。",
                     settings: "统一管理模型、密钥与外部服务。",
+                    "my-settings": "仅对当前账号有效的个人配置与微信公众号接入，数据独立隔离。",
                     writers: "结合写手资料和知识库，生成可用于素材改写的专属 Skill。",
                   } as Row
                 )[page] || "每一步有记录，让团队协作更清晰。"}
@@ -632,6 +635,8 @@ export default function App() {
             }} />
           ) : page === "settings" ? (
             <SettingsPage {...ctx} initialTab={selectedSettingsTab} />
+          ) : page === "my-settings" ? (
+            <PersonalSettingsPage {...ctx} />
           ) : page === "users" ? (
             <UsersPage {...ctx} />
           ) : page === "drafts" ? (

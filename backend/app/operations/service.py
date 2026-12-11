@@ -1816,6 +1816,11 @@ class VcatOperationsService:
         self, db, actor: User, acc: PlatformAccount, node: ExecutorNode | None,
         *, write=False,
     ) -> bool:
+        if acc.platform == "GongZhongHao" and acc.owner_user_id:
+            if acc.source == "user_wechat_settings":
+                return acc.owner_user_id == actor.id
+            if actor.role != "admin":
+                return acc.owner_user_id == actor.id
         if actor.role == "admin":
             return True
         if acc.ip_id and not active_ip(db.get(Record, acc.ip_id)):
@@ -2202,18 +2207,67 @@ class VcatOperationsService:
                 )
 
     def _wechat_creds_for_account(self, db, acc: PlatformAccount | None) -> dict[str, Any]:
-        sys_cfg = self._settings(db).get("wechat") or {}
-        sys_app_id = str(sys_cfg.get("app_id") or "").strip()
-        sys_secret = self.app.state.secrets.decrypt(sys_cfg.get("app_secret_encrypted", ""))
-        sys_author = str(sys_cfg.get("author") or "").strip()
-        sys_certified = bool(sys_cfg.get("enable_freepublish"))
-        sys_comment = bool(sys_cfg.get("need_open_comment"))
+        owner = db.get(User, acc.owner_user_id) if (acc and acc.owner_user_id) else None
+        is_non_admin_owner = bool(owner and owner.role != "admin")
 
         cred_row = db.get(Record, f"wechat-cred-{acc.id}") if acc else None
         cp = (cred_row.payload or {}) if (cred_row and isinstance(cred_row.payload, dict)) else {}
         acc_app_id = str(cp.get("app_id") or "").strip()
         acc_secret = self.app.state.secrets.decrypt(cp.get("app_secret_encrypted", ""))
         acc_author = str(cp.get("author") or "").strip()
+
+        # Non-admin accounts strictly isolate credentials to that user's own personal config (never inherit admin system settings)
+        if is_non_admin_owner and owner is not None:
+            p_row = db.get(Record, f"user-wechat-{owner.id}")
+            pp = (p_row.payload or {}) if (p_row and isinstance(p_row.payload, dict)) else {}
+            p_enabled = bool(pp.get("enabled", True))
+            p_app_id = str(pp.get("app_id") or "").strip() if p_enabled else ""
+            p_secret = self.app.state.secrets.decrypt(pp.get("app_secret_encrypted", "")) if p_enabled else ""
+            p_author = str(pp.get("author") or "").strip()
+            p_certified = bool(pp.get("enable_freepublish"))
+            p_comment = bool(pp.get("need_open_comment"))
+
+            if acc_app_id and acc_secret:
+                return {
+                    "app_id": acc_app_id,
+                    "app_secret": acc_secret,
+                    "app_id_masked": _mask_app_id(acc_app_id),
+                    "author": acc_author or p_author,
+                    "certified": bool(cp.get("certified")),
+                    "need_open_comment": bool(cp.get("need_open_comment")) if "need_open_comment" in cp else p_comment,
+                    "configured": True,
+                    "source": "personal" if (acc and acc.source == "user_wechat_settings") else "account",
+                }
+            if p_app_id and p_secret:
+                return {
+                    "app_id": p_app_id,
+                    "app_secret": p_secret,
+                    "app_id_masked": _mask_app_id(p_app_id),
+                    "author": acc_author or p_author,
+                    "certified": bool(cp.get("certified")) if "certified" in cp else p_certified,
+                    "need_open_comment": bool(cp.get("need_open_comment")) if "need_open_comment" in cp else p_comment,
+                    "configured": True,
+                    "source": "personal",
+                }
+            return {
+                "app_id": "",
+                "app_secret": "",
+                "app_id_masked": _mask_app_id(acc_app_id or p_app_id),
+                "author": acc_author or p_author,
+                "certified": bool(cp.get("certified")) if "certified" in cp else p_certified,
+                "need_open_comment": bool(cp.get("need_open_comment")) if "need_open_comment" in cp else p_comment,
+                "configured": False,
+                "source": "none",
+            }
+
+        # Admin-owned or legacy unowned accounts may inherit system-level WeChat settings
+        sys_cfg = self._settings(db).get("wechat") or {}
+        sys_enabled = bool(sys_cfg.get("enabled", True))
+        sys_app_id = str(sys_cfg.get("app_id") or "").strip() if sys_enabled else ""
+        sys_secret = self.app.state.secrets.decrypt(sys_cfg.get("app_secret_encrypted", "")) if sys_enabled else ""
+        sys_author = str(sys_cfg.get("author") or "").strip()
+        sys_certified = bool(sys_cfg.get("enable_freepublish"))
+        sys_comment = bool(sys_cfg.get("need_open_comment"))
 
         if acc_app_id and acc_secret:
             return {

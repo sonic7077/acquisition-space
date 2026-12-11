@@ -10,6 +10,7 @@ export type Ctx = {
 };
 export function canUseFeature(user: Row | null, feature: string) {
   if (!user) return false;
+  if (feature === "my-settings") return user.role !== "admin";
   return user.role === "admin" || (feature === "users" && user.role === "leader") ||
     (Array.isArray(user.features) && user.features.includes(feature));
 }

@@ -812,6 +812,215 @@ def create_app(data_dir=None):
             raise HTTPException(502, res.error_message or '微信公众号接口连通校验失败')
         return {'ok': True, 'draft_count': res.draft_count}
 
+    def _personal_wechat_view(db, user) -> dict:
+        from .db import PlatformAccount
+        rec = db.get(Record, f'user-wechat-{user.id}')
+        p = (rec.payload or {}) if (rec and isinstance(rec.payload, dict)) else {}
+        acc_id = p.get('account_id')
+        acc = db.get(PlatformAccount, acc_id) if acc_id else None
+        if acc and (not acc.active or acc.owner_user_id != user.id or acc.platform != 'GongZhongHao'):
+            acc = None
+        configured = bool((p.get('app_id') or '').strip() and p.get('app_secret_encrypted'))
+        return {
+            'enabled': bool(p.get('enabled', True)),
+            'nickname': str(p.get('nickname') or ''),
+            'app_id': str(p.get('app_id') or ''),
+            'app_secret_configured': bool(p.get('app_secret_encrypted')),
+            'configured': configured,
+            'author': str(p.get('author') or ''),
+            'enable_freepublish': bool(p.get('enable_freepublish', False)),
+            'need_open_comment': bool(p.get('need_open_comment', False)),
+            'account_id': acc.id if acc else None,
+            'account_nickname': acc.nickname if acc else str(p.get('nickname') or ''),
+            'login_status': acc.login_status if acc else ('已配置待测' if configured else '待配置密钥'),
+            'is_verified': bool(acc.is_verified) if acc else False,
+            'last_verified_at': (acc.last_verified_at if acc else None) or p.get('last_verified_at'),
+            'verify_summary': (acc.verify_summary_json if acc else None) or (p.get('verify_summary') or {}),
+            'owner_user_id': user.id,
+            'owner_name': user.name or user.username,
+        }
+
+    @app.get('/api/my/wechat-settings')
+    def get_my_wechat_settings(user=Depends(current), db=Depends(get_db)):
+        return _personal_wechat_view(db, user)
+
+    @app.put('/api/my/wechat-settings')
+    def update_my_wechat_settings(data: dict, user=Depends(current), db=Depends(get_db)):
+        from .db import PlatformAccount
+        if not isinstance(data, dict):
+            raise HTTPException(422, '配置格式无效')
+        allowed = {'enabled', 'nickname', 'app_id', 'app_secret', 'author', 'enable_freepublish', 'need_open_comment'}
+        unknown = set(data.keys()) - allowed
+        if unknown:
+            raise HTTPException(422, '包含未知配置字段')
+
+        rec_id = f'user-wechat-{user.id}'
+        rec = db.get(Record, rec_id)
+        merged = dict(rec.payload or {}) if (rec and isinstance(rec.payload, dict)) else {}
+
+        for key, val in data.items():
+            if key in ('enabled', 'enable_freepublish', 'need_open_comment'):
+                if not isinstance(val, bool):
+                    raise HTTPException(422, '开关字段必须为布尔值')
+                merged[key] = val
+            elif key == 'app_secret':
+                if val is None:
+                    merged.pop('app_secret_encrypted', None)
+                elif isinstance(val, str):
+                    if val.strip():
+                        merged['app_secret_encrypted'] = app.state.secrets.encrypt(val.strip())
+                else:
+                    raise HTTPException(422, 'AppSecret 格式无效')
+            else:
+                if val is not None and (not isinstance(val, str) or len(val) > 200):
+                    raise HTTPException(422, '文本配置字段长度不能超过 200 字符')
+                clean_v = (val or '').strip()
+                if key == 'author':
+                    clean_v = clean_v[:8]
+                elif key == 'nickname':
+                    clean_v = clean_v[:80]
+                elif key == 'app_id':
+                    clean_v = clean_v[:64]
+                merged[key] = clean_v
+
+        merged.setdefault('enabled', True)
+        nickname = str(merged.get('nickname') or '').strip()
+        app_id = str(merged.get('app_id') or '').strip()
+        has_secret = bool(merged.get('app_secret_encrypted'))
+        enabled = bool(merged.get('enabled', True))
+
+        # Auto-sync a dedicated personal GongZhongHao publish account strictly owned by user.id
+        acc_id = merged.get('account_id')
+        acc = db.get(PlatformAccount, acc_id) if acc_id else None
+        if acc and (acc.owner_user_id != user.id or acc.platform != 'GongZhongHao'):
+            acc = None
+        if not acc and (nickname or app_id):
+            acc = PlatformAccount(
+                id=uid(),
+                node_id=None,
+                promoter_account_id=None,
+                owner_user_id=user.id,
+                vendor_uid=app_id or f'wxpersonal_{user.id[:12]}',
+                platform='GongZhongHao',
+                platform_name='公众号',
+                nickname=nickname or f'{user.name or user.username}的公众号',
+                source='user_wechat_settings',
+                remark='个人配置自动绑定',
+                team_id=user.team_id,
+                ip_id=None,
+                bound_by=user.id,
+                login_status='已配置待测' if (app_id and has_secret) else '待配置密钥',
+                account_status='active' if enabled else 'disabled',
+                active=True,
+            )
+            db.add(acc)
+            db.flush()
+            merged['account_id'] = acc.id
+        elif acc:
+            acc.active = True
+            acc.deleted_at = None
+            acc.account_status = 'active' if enabled else 'disabled'
+            acc.disabled_at = None if enabled else now()
+            if nickname:
+                acc.nickname = nickname
+            if app_id:
+                acc.vendor_uid = app_id
+            if not (app_id and has_secret):
+                acc.login_status = '待配置密钥'
+                acc.is_verified = False
+            elif acc.login_status != 'API已连通':
+                acc.login_status = '已配置待测'
+            acc.updated_at = now()
+
+        if acc:
+            cred_id = f'wechat-cred-{acc.id}'
+            cred_row = db.get(Record, cred_id)
+            cred_payload = {
+                'account_id': acc.id,
+                'app_id': app_id,
+                'author': str(merged.get('author') or ''),
+                'certified': bool(merged.get('enable_freepublish', False)),
+                'need_open_comment': bool(merged.get('need_open_comment', False)),
+                'personal_owner_id': user.id,
+            }
+            if merged.get('app_secret_encrypted'):
+                cred_payload['app_secret_encrypted'] = merged['app_secret_encrypted']
+            if cred_row:
+                cred_row.payload = cred_payload
+                cred_row.updated_at = now()
+            else:
+                db.add(Record(id=cred_id, kind='wechat_account_creds', owner_id=user.id, payload=cred_payload))
+
+        if rec:
+            rec.payload = merged
+            rec.updated_at = now()
+        else:
+            db.add(Record(id=rec_id, kind='user_wechat_settings', owner_id=user.id, payload=merged))
+        audit(db, user, '更新个人微信公众号配置', rec_id)
+        db.commit()
+        return _personal_wechat_view(db, user)
+
+    @app.delete('/api/my/wechat-settings/secret')
+    def clear_my_wechat_secret(user=Depends(current), db=Depends(get_db)):
+        from .db import PlatformAccount
+        rec_id = f'user-wechat-{user.id}'
+        rec = db.get(Record, rec_id)
+        if rec and isinstance(rec.payload, dict):
+            updated = dict(rec.payload)
+            updated.pop('app_secret_encrypted', None)
+            rec.payload = updated
+            rec.updated_at = now()
+            acc_id = updated.get('account_id')
+            acc = db.get(PlatformAccount, acc_id) if acc_id else None
+            if acc and acc.owner_user_id == user.id and acc.platform == 'GongZhongHao':
+                acc.login_status = '待配置密钥'
+                acc.is_verified = False
+                acc.updated_at = now()
+                cred_row = db.get(Record, f'wechat-cred-{acc.id}')
+                if cred_row and isinstance(cred_row.payload, dict):
+                    cp = dict(cred_row.payload)
+                    cp.pop('app_secret_encrypted', None)
+                    cred_row.payload = cp
+                    cred_row.updated_at = now()
+            audit(db, user, '清除个人微信公众号密钥', rec_id)
+            db.commit()
+        return _personal_wechat_view(db, user)
+
+    @app.post('/api/my/wechat-settings/check')
+    def check_my_wechat_settings(data: dict | None = None, user=Depends(current), db=Depends(get_db)):
+        from .db import PlatformAccount
+        from .operations.wechat_draft import verify_official_account
+        payload = data or {}
+        rec_id = f'user-wechat-{user.id}'
+        rec = db.get(Record, rec_id)
+        p = dict(rec.payload or {}) if (rec and isinstance(rec.payload, dict)) else {}
+        app_id = str(payload.get('app_id') or p.get('app_id') or '').strip()
+        raw_secret = str(payload.get('app_secret') or '').strip()
+        app_secret = raw_secret or app.state.secrets.decrypt(p.get('app_secret_encrypted', ''))
+        res = verify_official_account(app_id=app_id, app_secret=app_secret)
+        ts = now()
+        if rec:
+            p['last_verified_at'] = ts
+            p['verify_summary'] = (
+                {'ok': True, 'draft_count': res.draft_count}
+                if res.ok
+                else {'ok': False, 'error': res.error_message, 'ip_hint': res.ip_hint}
+            )
+            rec.payload = p
+            rec.updated_at = ts
+            acc_id = p.get('account_id')
+            acc = db.get(PlatformAccount, acc_id) if acc_id else None
+            if acc and acc.owner_user_id == user.id and acc.platform == 'GongZhongHao':
+                acc.last_verified_at = ts
+                acc.login_status = 'API已连通' if res.ok else 'API异常'
+                acc.is_verified = bool(res.ok)
+                acc.verify_summary_json = p['verify_summary']
+                acc.updated_at = ts
+            db.commit()
+        if not res.ok:
+            raise HTTPException(502, res.error_message or '个人微信公众号接口连通校验失败')
+        return {'ok': True, 'draft_count': res.draft_count}
+
     @app.get('/api/audit')
     def audits(user=Depends(current), db=Depends(get_db)):
         admin_only(user)
