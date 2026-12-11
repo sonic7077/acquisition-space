@@ -7344,44 +7344,227 @@ class VcatOperationsService:
                 raise HTTPException(403, "没有此账号的操作权限")
             return acc, node
 
+    @staticmethod
+    def _extract_interaction_rows(payload: Any) -> list[dict[str, Any]]:
+        if isinstance(payload, list):
+            return [x for x in payload if isinstance(x, dict)]
+        if not isinstance(payload, dict):
+            return []
+        for key in ("list", "items", "comments", "sessions", "records", "rows"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+        data = payload.get("data")
+        if isinstance(data, list):
+            return [x for x in data if isinstance(x, dict)]
+        if isinstance(data, dict):
+            for key in ("list", "items", "comments", "sessions", "records", "rows"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    return [x for x in val if isinstance(x, dict)]
+        return []
+
+    @staticmethod
+    def _extract_row_uid(raw: dict[str, Any]) -> str:
+        for key in ("uid", "accountUid", "account_uid", "authorUid", "author_uid", "platformUid", "platform_uid"):
+            val = raw.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        acc_obj = raw.get("account")
+        if isinstance(acc_obj, dict):
+            for key in ("uid", "accountUid", "vendor_uid"):
+                val = acc_obj.get(key)
+                if val is not None and str(val).strip():
+                    return str(val).strip()
+        return ""
+
+    def _interaction_query_targets(
+        self,
+        actor: User,
+        account_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]], dict[str, list[str]], str | None]:
+        """Prepare deduplicated VCAT node->uids batches for comments/messages, skipping official-API WeChat UIDs."""
+        all_accs = [
+            a for a in self.list_accounts(actor)
+            if a.get("can_operate_node") and (a.get("account_status") or "active") != "disabled"
+        ]
+        if account_id:
+            all_accs = [a for a in all_accs if a["id"] == account_id]
+        if not all_accs:
+            return [], {}, {}, {}, None
+
+        def _is_official_wx_dict(a: dict[str, Any]) -> bool:
+            if a.get("platform") != "GongZhongHao":
+                return False
+            vuid = str(a.get("vendor_uid") or "").strip()
+            return a.get("source") in ("user_wechat_settings", "wechat_api") or vuid.startswith(("wx", "wxmp_", "wxpersonal_"))
+
+        # Prefer ready accounts when deduplicating identical vendor_uids across admin/team copies
+        ordered = sorted(
+            all_accs,
+            key=lambda a: (
+                0 if a.get("availability_status") == "ready" else 1,
+                0 if a.get("owner_user_id") == actor.id else 1,
+                str(a.get("id") or ""),
+            ),
+        )
+        fallback_nid = self._owned_operation_node(actor, None)
+        uid_to_acc: dict[str, dict[str, Any]] = {}
+        nick_to_acc: dict[tuple[str, str], dict[str, Any]] = {}
+        by_node: dict[str, list[str]] = {}
+        seen_node_uid: set[tuple[str, str]] = set()
+        wx_only_notice: str | None = None
+
+        for a in ordered:
+            is_wx_api = _is_official_wx_dict(a)
+            vuid = str(a.get("vendor_uid") or "").strip()
+            nid = a.get("effective_node_id") or fallback_nid
+            if is_wx_api:
+                if account_id:
+                    matched_uid = self._resolve_vcat_wechat_uid(actor, str(a.get("nickname") or ""))
+                    if matched_uid and fallback_nid:
+                        vuid = matched_uid
+                        nid = fallback_nid
+                    else:
+                        wx_only_notice = (
+                            f"公众号「{a.get('nickname') or '未命名'}」通过微信官方 API 接入，暂不支持在此拉取评论与私信；"
+                            "如需在本页查看，可在本机执行端登录该公众号，或前往微信公众平台后台查看。"
+                        )
+                        continue
+                else:
+                    # Never poison multi-account VCAT batches with WeChat AppIDs (wx...)
+                    continue
+            if not vuid or not nid:
+                continue
+            uid_to_acc.setdefault(vuid, a)
+            plat_key = str(a.get("platform") or "").strip().lower()
+            nick_key = str(a.get("nickname") or "").strip().lower()
+            if nick_key:
+                nick_to_acc.setdefault((plat_key, nick_key), a)
+                nick_to_acc.setdefault(("", nick_key), a)
+            if (nid, vuid) not in seen_node_uid:
+                seen_node_uid.add((nid, vuid))
+                by_node.setdefault(nid, []).append(vuid)
+        return ordered, uid_to_acc, nick_to_acc, by_node, wx_only_notice
+
+    def _match_interaction_account(
+        self,
+        raw: dict[str, Any],
+        uids: list[str],
+        uid_to_acc: dict[str, dict[str, Any]],
+        nick_to_acc: dict[tuple[str, str], dict[str, Any]],
+    ) -> tuple[dict[str, Any] | None, str]:
+        v_uid = self._extract_row_uid(raw)
+        if v_uid and v_uid in uid_to_acc:
+            return uid_to_acc[v_uid], v_uid
+        if not v_uid and len(uids) == 1:
+            return uid_to_acc.get(uids[0]), uids[0]
+        raw_plat = str(raw.get("platform") or (raw.get("account") or {}).get("platform") or "").strip().lower()
+        raw_acc_nick = ""
+        for k in ("accountNickname", "account_nickname", "accountName", "account_name"):
+            if raw.get(k):
+                raw_acc_nick = str(raw.get(k)).strip().lower()
+                break
+        if not raw_acc_nick and isinstance(raw.get("account"), dict):
+            raw_acc_nick = str(raw["account"].get("nickname") or raw["account"].get("name") or "").strip().lower()
+        if raw_acc_nick:
+            matched = nick_to_acc.get((raw_plat, raw_acc_nick)) or nick_to_acc.get(("", raw_acc_nick))
+            if matched:
+                return matched, v_uid or str(matched.get("vendor_uid") or "")
+        return None, v_uid
+
+    def _query_vcat_interaction_list(
+        self,
+        *,
+        actor: User,
+        node_id: str,
+        account_id: str | None,
+        uids: list[str],
+        action_type: str,
+        tool_name: str,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Resiliently call vcat_list_comments / vcat_list_message_sessions with automatic fallback if a stale UID poisons the batch."""
+        last_err: str | None = None
+        attempts: list[dict[str, Any]] = []
+        if uids:
+            attempts.append({"uids": uids[:20], "page": 1, "pageSize": 30})
+            if len(uids) == 1:
+                attempts.append({"uid": uids[0], "page": 1, "pageSize": 30})
+        attempts.append({"page": 1, "pageSize": 30})
+
+        for idx, args in enumerate(attempts):
+            _, res = self._execute_mcp(
+                actor=actor,
+                node_id=node_id,
+                account_id=account_id,
+                action_type=action_type,
+                tool_name=tool_name,
+                arguments=args,
+                requires_rate_limit=False,
+            )
+            if res.ok:
+                rows = self._extract_interaction_rows(res.payload)
+                if rows or idx == len(attempts) - 1:
+                    return rows, None
+                # If filtered query returned 0 rows and we haven't tried unfiltered fallback yet, try next attempt
+                continue
+            last_err = self._clean_vcat_sync_error(res.error_message, f"{tool_name} 调用失败")
+        return [], last_err
+
     def list_comments(self, actor: User, account_id: str | None = None) -> dict[str, Any]:
         with self.Session() as db:
             allow_write = bool(self._settings(db).get("executor", {}).get("allow_interaction_write", False))
-        accs = [a for a in self.list_accounts(actor) if a.get("can_operate_node")]
-        if account_id:
-            accs = [a for a in accs if a["id"] == account_id]
-        if not accs:
-            return {"list": [], "total": 0, "allow_interaction_write": allow_write}
-        uid_to_acc = {a["vendor_uid"]: a["id"] for a in accs}
-        fallback_nid = self._owned_operation_node(actor, None)
-        by_node: dict[str, list[str]] = {}
-        for a in accs:
-            nid = a.get("effective_node_id") or fallback_nid
-            if nid:
-                by_node.setdefault(nid, []).append(a["vendor_uid"])
+        _, uid_to_acc, nick_to_acc, by_node, wx_notice = self._interaction_query_targets(actor, account_id=account_id)
         if not by_node:
-            return {"list": [], "total": 0, "allow_interaction_write": allow_write}
+            out: dict[str, Any] = {"list": [], "total": 0, "allow_interaction_write": allow_write}
+            if wx_notice:
+                out["notice"] = wx_notice
+            return out
         items: list[dict[str, Any]] = []
+        errors: list[str] = []
+        seen_ids: set[str] = set()
         for nid, uids in by_node.items():
-            _, res = self._execute_mcp(
+            rows, err = self._query_vcat_interaction_list(
                 actor=actor,
                 node_id=nid,
                 account_id=account_id,
+                uids=uids,
                 action_type="list_comments",
                 tool_name="vcat_list_comments",
-                arguments={"uids": uids[:20], "page": 1, "pageSize": 30},
-                requires_rate_limit=False,
             )
-            if res.ok and isinstance(res.payload, dict):
-                for raw in res.payload.get("list") or []:
-                    if isinstance(raw, dict):
-                        v_uid = str(raw.get("uid") or raw.get("accountUid") or "")
-                        local_id = uid_to_acc.get(v_uid) if v_uid else None
-                        if not v_uid and len(uids) == 1:
-                            local_id = uid_to_acc[uids[0]]
-                        if local_id and (not v_uid or v_uid in uids):
-                            items.append({**raw, "account_id": local_id})
-        return {"list": items, "total": len(items), "allow_interaction_write": allow_write}
+            if err:
+                errors.append(err)
+            for raw in rows:
+                acc_info, v_uid = self._match_interaction_account(raw, uids, uid_to_acc, nick_to_acc)
+                if account_id and (not acc_info or acc_info["id"] != account_id):
+                    continue
+                if not acc_info:
+                    if actor.role != "admin" or account_id:
+                        continue
+                elif v_uid and v_uid not in uids and acc_info.get("vendor_uid") not in uids:
+                    continue
+                cid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("id") or "")
+                dedup_k = f"{acc_info['id'] if acc_info else ''}:{cid}" if cid else ""
+                if dedup_k and dedup_k in seen_ids:
+                    continue
+                if dedup_k:
+                    seen_ids.add(dedup_k)
+                items.append({
+                    **raw,
+                    "commentId": cid or raw.get("commentId"),
+                    "content": raw.get("content") or raw.get("text") or raw.get("comment") or "",
+                    "nickname": raw.get("nickname") or raw.get("userName") or raw.get("user_name") or raw.get("authorName") or raw.get("commenterName") or "",
+                    "replied": bool(raw.get("replied") if raw.get("replied") is not None else (raw.get("isReplied") or (raw.get("replyCount") or 0) > 0)),
+                    "createTime": raw.get("createTime") or raw.get("create_time") or raw.get("time") or raw.get("createdAt") or "",
+                    "postTitle": raw.get("postTitle") or raw.get("title") or raw.get("workTitle") or "",
+                    "account_id": acc_info["id"] if acc_info else None,
+                    "account_nickname": (acc_info.get("nickname") if acc_info else None) or raw.get("accountNickname") or raw.get("accountName") or "",
+                    "platform_name": (acc_info.get("platform_name") if acc_info else None) or PLATFORM_CN_MAP.get(str(raw.get("platform") or ""), str(raw.get("platform") or "")),
+                })
+        result: dict[str, Any] = {"list": items, "total": len(items), "allow_interaction_write": allow_write}
+        if not items and errors:
+            result["notice"] = errors[0]
+        return result
 
     def get_comment_summary(self, actor: User, node_id: str | None = None) -> dict[str, Any]:
         if actor.role != "admin":
@@ -7398,47 +7581,90 @@ class VcatOperationsService:
             requires_rate_limit=False,
         )
         if not res.ok:
-            raise HTTPException(502, res.error_message or "获取评论概况失败")
-        return res.payload if isinstance(res.payload, dict) else {"raw": res.payload}
+            raise HTTPException(502, self._clean_vcat_sync_error(res.error_message, "获取评论概况失败"))
+        if not isinstance(res.payload, dict):
+            return {"raw": res.payload}
+        p = res.payload
+        inner = p.get("data") if isinstance(p.get("data"), dict) else p
+        out = dict(p)
+        if "todayNew" not in out:
+            for k in ("todayNew", "today_new", "todayCount", "today_count", "newToday"):
+                if inner.get(k) is not None:
+                    out["todayNew"] = inner[k]
+                    break
+        if "unreplied" not in out:
+            for k in ("unreplied", "unrepliedCount", "unreplied_count", "pendingReply", "pending_reply", "waitReply"):
+                if inner.get(k) is not None:
+                    out["unreplied"] = inner[k]
+                    break
+        return out
 
     def list_message_sessions(self, actor: User, account_id: str | None = None) -> dict[str, Any]:
         with self.Session() as db:
             allow_write = bool(self._settings(db).get("executor", {}).get("allow_interaction_write", False))
-        accs = [a for a in self.list_accounts(actor) if a.get("can_operate_node")]
-        if account_id:
-            accs = [a for a in accs if a["id"] == account_id]
-        if not accs:
-            return {"list": [], "total": 0, "allow_interaction_write": allow_write}
-        uid_to_acc = {a["vendor_uid"]: a["id"] for a in accs}
-        fallback_nid = self._owned_operation_node(actor, None)
-        by_node: dict[str, list[str]] = {}
-        for a in accs:
-            nid = a.get("effective_node_id") or fallback_nid
-            if nid:
-                by_node.setdefault(nid, []).append(a["vendor_uid"])
+        _, uid_to_acc, nick_to_acc, by_node, wx_notice = self._interaction_query_targets(actor, account_id=account_id)
         if not by_node:
-            return {"list": [], "total": 0, "allow_interaction_write": allow_write}
+            out: dict[str, Any] = {"list": [], "total": 0, "allow_interaction_write": allow_write}
+            if wx_notice:
+                out["notice"] = wx_notice
+            return out
         items: list[dict[str, Any]] = []
+        errors: list[str] = []
+        seen_ids: set[str] = set()
         for nid, uids in by_node.items():
-            _, res = self._execute_mcp(
+            rows, err = self._query_vcat_interaction_list(
                 actor=actor,
                 node_id=nid,
                 account_id=account_id,
+                uids=uids,
                 action_type="list_message_sessions",
                 tool_name="vcat_list_message_sessions",
-                arguments={"uids": uids[:20], "page": 1, "pageSize": 30},
-                requires_rate_limit=False,
             )
-            if res.ok and isinstance(res.payload, dict):
-                for raw in res.payload.get("list") or []:
-                    if isinstance(raw, dict):
-                        v_uid = str(raw.get("uid") or raw.get("accountUid") or "")
-                        local_id = uid_to_acc.get(v_uid) if v_uid else None
-                        if not v_uid and len(uids) == 1:
-                            local_id = uid_to_acc[uids[0]]
-                        if local_id and (not v_uid or v_uid in uids):
-                            items.append({**raw, "account_id": local_id})
-        return {"list": items, "total": len(items), "allow_interaction_write": allow_write}
+            if err:
+                errors.append(err)
+            if not rows:
+                # Supplemental check against unread messages if session list returned empty
+                _, unread_res = self._execute_mcp(
+                    actor=actor,
+                    node_id=nid,
+                    account_id=account_id,
+                    action_type="get_unread_messages",
+                    tool_name="vcat_get_unread_messages",
+                    arguments={},
+                    requires_rate_limit=False,
+                )
+                if unread_res.ok:
+                    rows = self._extract_interaction_rows(unread_res.payload)
+            for raw in rows:
+                acc_info, v_uid = self._match_interaction_account(raw, uids, uid_to_acc, nick_to_acc)
+                if account_id and (not acc_info or acc_info["id"] != account_id):
+                    continue
+                if not acc_info:
+                    if actor.role != "admin" or account_id:
+                        continue
+                elif v_uid and v_uid not in uids and acc_info.get("vendor_uid") not in uids:
+                    continue
+                sid = str(raw.get("sessionId") or raw.get("session_id") or raw.get("id") or "")
+                dedup_k = f"{acc_info['id'] if acc_info else ''}:{sid}" if sid else ""
+                if dedup_k and dedup_k in seen_ids:
+                    continue
+                if dedup_k:
+                    seen_ids.add(dedup_k)
+                items.append({
+                    **raw,
+                    "sessionId": sid or raw.get("sessionId"),
+                    "peerNickname": raw.get("peerNickname") or raw.get("peer_nickname") or raw.get("peerName") or raw.get("nickname") or raw.get("userName") or raw.get("fromName") or "",
+                    "lastMessage": raw.get("lastMessage") or raw.get("last_message") or raw.get("lastMsg") or raw.get("content") or raw.get("text") or raw.get("snippet") or "",
+                    "unreadCount": raw.get("unreadCount") if raw.get("unreadCount") is not None else (raw.get("unread_count") if raw.get("unread_count") is not None else (raw.get("unread") or 0)),
+                    "lastTime": raw.get("lastTime") or raw.get("last_time") or raw.get("updateTime") or raw.get("updatedAt") or raw.get("createTime") or "",
+                    "account_id": acc_info["id"] if acc_info else None,
+                    "account_nickname": (acc_info.get("nickname") if acc_info else None) or raw.get("accountNickname") or raw.get("accountName") or "",
+                    "platform_name": (acc_info.get("platform_name") if acc_info else None) or PLATFORM_CN_MAP.get(str(raw.get("platform") or ""), str(raw.get("platform") or "")),
+                })
+        result: dict[str, Any] = {"list": items, "total": len(items), "allow_interaction_write": allow_write}
+        if not items and errors:
+            result["notice"] = errors[0]
+        return result
 
     def get_session_messages(self, actor: User, session_id: str, account_id: str, refresh: bool = False) -> dict[str, Any]:
         acc, _ = self._resolve_accessible_account(actor, account_id, write=refresh)

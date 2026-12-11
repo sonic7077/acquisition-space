@@ -392,4 +392,83 @@ test("非视频图文贴/公众号在新建发布任务中可选图文贴自动�
   expect(createdPayload?.schedule_mode).toBe("auto_publish");
 });
 
+test("评论与私信页展示去重账号筛选下拉框并支持按账号切换拉取评论和私信", async ({ page }) => {
+  const commentQueries: string[] = [];
+
+  await page.route("**/api/auth/me", (route) => route.fulfill({
+    json: {
+      id: "admin-1", name: "管理员", role: "admin",
+      features: ["ops-accounts", "ops-interactions"],
+    },
+  }));
+  await page.route("**/api/ops/nodes", (route) => route.fulfill({ json: { nodes: [], my_node: null } }));
+  await page.route(/\/api\/notifications(?:\?|$)/, (route) => route.fulfill({
+    json: { unread_count: 0, items: [], pending_publish: { count: 0, need_media: 0, need_publish: 0 } },
+  }));
+  await page.route("**/api/ops/accounts", (route) => route.fulfill({
+    json: [
+      { id: "acc-dy-1", platform: "Douyin", platform_name: "抖音", nickname: "张伟抖音号", vendor_uid: "dy_1", availability_status: "ready", can_operate_node: true, account_status: "active" },
+      { id: "acc-dy-dup", platform: "Douyin", platform_name: "抖音", nickname: "张伟抖音号", vendor_uid: "dy_1", availability_status: "node_offline", can_operate_node: true, account_status: "active" },
+      { id: "acc-xhs-1", platform: "XiaoHongShu", platform_name: "小红书", nickname: "小刺猬先生", vendor_uid: "xhs_1", availability_status: "ready", can_operate_node: true, account_status: "active" },
+    ],
+  }));
+  await page.route("**/api/ops/comments/summary", (route) => route.fulfill({ json: { todayNew: 3, unreplied: 2 } }));
+  await page.route(/\/api\/ops\/comments(?:\?|$)/, (route) => {
+    const url = new URL(route.request().url());
+    const aid = url.searchParams.get("account_id") || "";
+    commentQueries.push(aid);
+    return route.fulfill({
+      json: {
+        allow_interaction_write: true,
+        total: 1,
+        list: [{
+          commentId: aid === "acc-xhs-1" ? "cmt-xhs" : "cmt-dy",
+          content: aid === "acc-xhs-1" ? "小红书怎么联系？" : "抖音怎么咨询？",
+          nickname: "咨询客户",
+          replied: false,
+          createTime: "2026-12-11 20:00:00",
+          account_id: aid || "acc-dy-1",
+          account_nickname: aid === "acc-xhs-1" ? "小刺猬先生" : "张伟抖音号",
+          platform_name: aid === "acc-xhs-1" ? "小红书" : "抖音",
+        }],
+      },
+    });
+  });
+  await page.route(/\/api\/ops\/messages\/sessions(?:\?|$)/, (route) => {
+    const url = new URL(route.request().url());
+    const aid = url.searchParams.get("account_id") || "";
+    return route.fulfill({
+      json: {
+        allow_interaction_write: true,
+        total: 1,
+        list: [{
+          sessionId: "sess-1",
+          peerNickname: "私信意向客户",
+          lastMessage: "发一下资料吧",
+          unreadCount: 1,
+          lastTime: "2026-12-11 20:10:00",
+          account_id: aid || "acc-dy-1",
+          account_nickname: aid === "acc-xhs-1" ? "小刺猬先生" : "张伟抖音号",
+          platform_name: aid === "acc-xhs-1" ? "小红书" : "抖音",
+        }],
+      },
+    });
+  });
+
+  await page.goto("/#ops-interactions");
+  const picker = page.getByLabel("选择互动账号");
+  await expect(picker).toBeVisible();
+  // Deduplicated: 1 "全部" option + 2 unique accounts (duplicate dy_1 collapsed)
+  await expect(picker.locator("option")).toHaveCount(3);
+  await expect(page.getByText("抖音怎么咨询？")).toBeVisible();
+  await expect(page.getByRole("cell", { name: "抖音 · 张伟抖音号" }).first()).toBeVisible();
+  await expect(page.getByText("私信意向客户")).toBeVisible();
+
+  await picker.selectOption("acc-xhs-1");
+  await expect.poll(() => commentQueries.includes("acc-xhs-1")).toBe(true);
+  await expect(page.getByText("小红书怎么联系？")).toBeVisible();
+  await expect(page.getByRole("cell", { name: "小红书 · 小刺猬先生" }).first()).toBeVisible();
+});
+
+
 

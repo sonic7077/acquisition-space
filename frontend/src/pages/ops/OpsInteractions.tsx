@@ -2,42 +2,88 @@ import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useState, type FormEvent } from "react";
 import { RefreshCw, MessageSquare, ThumbsUp, Pin, Sparkles } from "lucide-react";
 import { api, post, type Row } from "../../api";
-import { Card, Empty, Field, Modal, Notice } from "../../components/ui";
+import { Card, Empty, Field, Modal, Notice, getError } from "../../components/ui";
+import CartoonLoading from "../../components/CartoonLoading";
 import { type Ctx } from "../../context";
 
 export default function OpsInteractions(c: Ctx) {
-  const [comments, setComments] = useState<Row[]>([]),
+  const [accounts, setAccounts] = useState<Row[]>([]),
+    [selectedAcc, setSelectedAcc] = useState(""),
+    [comments, setComments] = useState<Row[]>([]),
     [sessions, setSessions] = useState<Row[]>([]),
     [summary, setSummary] = useState<Row | null>(null),
     [allowWrite, setAllowWrite] = useState(false),
     [notice, setNotice] = useState(""),
+    [loading, setLoading] = useState(false),
     [replyTarget, setReplyTarget] = useState<Row | null>(null),
     [replyDraft, setReplyDraft] = useState(""),
     [msgTarget, setMsgTarget] = useState<Row | null>(null),
     [messages, setMessages] = useState<Row[]>([]),
     [msgDraft, setMsgDraft] = useState("");
 
-  const load = () => {
-    api<Row>("/ops/comments")
-      .then((d) => {
-        setComments(d.list || []);
-        setAllowWrite(Boolean(d.allow_interaction_write));
-        if (d.notice) setNotice(d.notice);
-      })
-      .catch(() => {});
-    api<Row>("/ops/comments/summary").then(setSummary).catch(() => {});
-    api<Row>("/ops/messages/sessions")
-      .then((d) => {
-        setSessions(d.list || []);
-        if (d.allow_interaction_write !== undefined) setAllowWrite(Boolean(d.allow_interaction_write));
-        if (d.notice && !notice) setNotice(d.notice);
+  const loadAccounts = () => {
+    api<Row[]>("/ops/accounts")
+      .then((rows) => {
+        const operable = (rows || []).filter((a) => a.can_operate_node !== false && (a.account_status || "active") !== "disabled");
+        // Deduplicate identical (platform, vendor_uid) copies while preferring ready accounts
+        const sorted = [...operable].sort((a, b) => {
+          const ar = a.availability_status === "ready" ? 0 : 1;
+          const br = b.availability_status === "ready" ? 0 : 1;
+          if (ar !== br) return ar - br;
+          return String(a.nickname || "").localeCompare(String(b.nickname || ""));
+        });
+        const seen = new Set<string>();
+        const dedup: Row[] = [];
+        for (const a of sorted) {
+          const key = `${a.platform || ""}:${a.vendor_uid || a.id}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          dedup.push(a);
+        }
+        setAccounts(dedup);
       })
       .catch(() => {});
   };
 
+  const load = (accId = selectedAcc) => {
+    const qs = accId ? `?account_id=${encodeURIComponent(accId)}` : "";
+    setLoading(true);
+    setNotice("");
+    const notices: string[] = [];
+    Promise.allSettled([
+      api<Row>(`/ops/comments${qs}`).then((d) => {
+        setComments(d.list || []);
+        setAllowWrite(Boolean(d.allow_interaction_write));
+        if (d.notice) notices.push(String(d.notice));
+      }),
+      api<Row>("/ops/comments/summary").then((d) => {
+        setSummary(d);
+      }),
+      api<Row>(`/ops/messages/sessions${qs}`).then((d) => {
+        setSessions(d.list || []);
+        if (d.allow_interaction_write !== undefined) setAllowWrite(Boolean(d.allow_interaction_write));
+        if (d.notice && !notices.includes(String(d.notice))) notices.push(String(d.notice));
+      }),
+    ])
+      .then((results) => {
+        for (const r of results) {
+          if (r.status === "rejected") {
+            const msg = getError(r.reason);
+            if (msg && !notices.includes(msg)) notices.push(msg);
+          }
+        }
+        if (notices.length) setNotice(notices[0]);
+      })
+      .finally(() => setLoading(false));
+  };
+
   useEffect(() => {
-    load();
+    loadAccounts();
   }, [c.version]);
+
+  useEffect(() => {
+    load(selectedAcc);
+  }, [c.version, selectedAcc]);
 
   async function submitCommentReply(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -87,17 +133,50 @@ export default function OpsInteractions(c: Ctx) {
             : undefined
         }
         action={
-          <button onClick={load}>
-            <RefreshCw size={15} />
-            刷新互动
-          </button>
+          <div className="button-row">
+            <select
+              aria-label="选择互动账号"
+              value={selectedAcc}
+              disabled={loading}
+              onChange={(e) => setSelectedAcc(e.target.value)}
+            >
+              <option value="">
+                {accounts.length ? `全部可同步账号（${accounts.length}）` : "暂无可同步账号"}
+              </option>
+              {accounts.map((a) => {
+                const isWxApi =
+                  a.platform === "GongZhongHao" &&
+                  (a.source === "user_wechat_settings" ||
+                    a.source === "wechat_api" ||
+                    String(a.vendor_uid || "").startsWith("wx"));
+                const tag = isWxApi
+                  ? " · 官方API"
+                  : a.availability_status && a.availability_status !== "ready"
+                    ? " · 离线/待登录"
+                    : "";
+                return (
+                  <option key={a.id} value={a.id}>
+                    {a.platform_name || a.platform} · {a.nickname || "未命名账号"}
+                    {tag}
+                  </option>
+                );
+              })}
+            </select>
+            <button disabled={loading} onClick={() => { loadAccounts(); load(selectedAcc); }}>
+              <RefreshCw size={15} />
+              {loading ? "拉取中…" : "刷新互动"}
+            </button>
+          </div>
         }
       >
-        {comments.length ? (
+        {loading && !comments.length ? (
+          <CartoonLoading compact text="正在从本机执行端拉取评论与私信，请稍等…" />
+        ) : comments.length ? (
           <div className="table-scroll">
             <table>
               <thead>
                 <tr>
+                  <th>所属账号</th>
                   <th>评论内容</th>
                   <th>评论者</th>
                   <th>回复状态</th>
@@ -108,6 +187,11 @@ export default function OpsInteractions(c: Ctx) {
               <tbody>
                 {commentPage.items.map((cm, idx) => (
                   <tr key={cm.commentId || idx}>
+                    <td>
+                      {cm.platform_name || cm.account_nickname
+                        ? `${cm.platform_name || ""}${cm.platform_name && cm.account_nickname ? " · " : ""}${cm.account_nickname || ""}`
+                        : "—"}
+                    </td>
                     <td>{cm.content || "—"}</td>
                     <td>{cm.nickname || cm.userName || "—"}</td>
                     <td>{cm.replied ? "已回复" : "待处理"}</td>
@@ -180,11 +264,14 @@ export default function OpsInteractions(c: Ctx) {
       </Card>
 
       <Card title={`私信会话 · ${sessions.length}`}>
-        {sessions.length ? (
+        {loading && !sessions.length ? (
+          <CartoonLoading compact text="正在拉取私信会话列表，请稍等…" />
+        ) : sessions.length ? (
           <div className="table-scroll">
             <table>
               <thead>
                 <tr>
+                  <th>所属账号</th>
                   <th>对方昵称</th>
                   <th>最新消息</th>
                   <th>未读数</th>
@@ -195,6 +282,11 @@ export default function OpsInteractions(c: Ctx) {
               <tbody>
                 {sessionPage.items.map((s, idx) => (
                   <tr key={s.sessionId || idx}>
+                    <td>
+                      {s.platform_name || s.account_nickname
+                        ? `${s.platform_name || ""}${s.platform_name && s.account_nickname ? " · " : ""}${s.account_nickname || ""}`
+                        : "—"}
+                    </td>
                     <td>{s.peerNickname || s.nickname || "—"}</td>
                     <td>{s.lastMessage || "—"}</td>
                     <td>{s.unreadCount ?? 0}</td>

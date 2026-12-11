@@ -712,5 +712,127 @@ def test_wechat_official_api_stats_and_posts_sync_and_friendly_48001(tmp_path, m
         assert 'vcat_list_accounts' not in r_posts_48001.json()['detail']
 
 
+def test_interactions_exclude_official_wechat_uids_dedupe_and_fallback_on_stale_uid(tmp_path, monkeypatch):
+    """Verify comments & message sessions:
+    1) Never send official-API WeChat AppIDs (wx...) to VCAT batches.
+    2) Deduplicate duplicate vendor_uids across admin/team copies.
+    3) Automatically fall back to unfiltered query if a stale UID causes VCAT error, and enrich account_nickname/platform_name.
+    """
+    from backend.app.db import ExecutorNode, PlatformAccount
+    from backend.app.operations.transport import VcatActionResult
+
+    app = create_app(tmp_path)
+    mcp_calls: list[tuple[str, dict]] = []
+
+    from types import SimpleNamespace
+    dummy_node = SimpleNamespace(id='node-inter-1', name='MacBook Air')
+
+    def _res(ok: bool, payload=None, error_message: str | None = None):
+        return dummy_node, VcatActionResult(action_id='test-act', status='ok' if ok else 'failed', ok=ok, payload=payload or {}, error_message=error_message)
+
+    def fake_execute_mcp(self, *, actor, node_id, account_id, action_type, tool_name, arguments, requires_rate_limit=False):
+        mcp_calls.append((tool_name, dict(arguments)))
+        if tool_name == 'vcat_list_comments':
+            uids = arguments.get('uids')
+            # Simulate VCAT failing when stale_uid_999 is included in uids
+            if uids and 'stale_uid_999' in uids:
+                return _res(False, error_message='未找到账号：stale_uid_999，可先调用 vcat_list_accounts 查看')
+            return _res(True, payload={
+                'data': {
+                    'items': [
+                        {
+                            'comment_id': 'c_real_1',
+                            'account_uid': 'dy_live_01',
+                            'text': '请问怎么咨询方案？',
+                            'user_name': '意向客户小王',
+                            'create_time': '2026-12-11 20:00:00',
+                        },
+                    ],
+                },
+            })
+        if tool_name == 'vcat_list_message_sessions':
+            uids = arguments.get('uids')
+            if uids and 'stale_uid_999' in uids:
+                return _res(False, error_message='未找到账号：stale_uid_999')
+            return _res(True, payload={'list': []})
+        if tool_name == 'vcat_get_unread_messages':
+            return _res(True, payload={
+                'list': [{
+                    'session_id': 's_unread_1',
+                    'accountUid': 'dy_live_01',
+                    'peerName': '私信客户小李',
+                    'lastMsg': '可以加微信聊吗',
+                    'unread': 2,
+                    'updateTime': '2026-12-11 20:10:00',
+                }],
+            })
+        if tool_name == 'vcat_list_accounts':
+            return _res(True, payload={'list': []})
+        return _res(True, payload={})
+
+    monkeypatch.setattr(app.state.ops_service.__class__, '_execute_mcp', fake_execute_mcp)
+
+    with TestClient(app) as admin:
+        _login(admin, 'admin', 'admin')
+        me = admin.get('/api/auth/me').json()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with app.state.Session.begin() as db:
+            db.add(ExecutorNode(
+                id='node-inter-1', name='MacBook Air', node_scope='user_local',
+                owner_user_id=me['id'], transport_mode='agent_relay', status='online', last_heartbeat_at=now_iso,
+            ))
+            # Duplicate dy_live_01 + stale_uid_999 + official WeChat API wx33e826cd8b5fec83
+            db.add(PlatformAccount(
+                id='acc-dy-1', node_id='node-inter-1', owner_user_id=me['id'], vendor_uid='dy_live_01',
+                platform='Douyin', platform_name='抖音', nickname='张伟抖音号', source='agent_sync',
+                login_status='登录有效', account_status='active', active=True,
+            ))
+            db.add(PlatformAccount(
+                id='acc-dy-dup', node_id='node-inter-1', owner_user_id=None, vendor_uid='dy_live_01',
+                platform='Douyin', platform_name='抖音', nickname='张伟抖音号', source='agent_sync',
+                login_status='登录有效', account_status='active', active=True,
+            ))
+            db.add(PlatformAccount(
+                id='acc-stale', node_id='node-inter-1', owner_user_id=me['id'], vendor_uid='stale_uid_999',
+                platform='XiaoHongShu', platform_name='小红书', nickname='过期小红书', source='agent_sync',
+                login_status='登录有效', account_status='active', active=True,
+            ))
+            db.add(PlatformAccount(
+                id='acc-wx-api', node_id=None, owner_user_id=me['id'], vendor_uid='wx33e826cd8b5fec83',
+                platform='GongZhongHao', platform_name='公众号', nickname='森系奶爸', source='wechat_api',
+                login_status='API已连通', account_status='active', active=True,
+            ))
+
+        # 1. Comments: excludes wx..., dedupes dy_live_01, recovers from stale_uid_999 via unfiltered fallback!
+        cmts_res = admin.get('/api/ops/comments')
+        assert cmts_res.status_code == 200, cmts_res.text
+        cmts = cmts_res.json()
+        assert cmts['total'] == 1
+        assert cmts['list'][0]['content'] == '请问怎么咨询方案？'
+        assert cmts['list'][0]['account_id'] == 'acc-dy-1'
+        assert cmts['list'][0]['account_nickname'] == '张伟抖音号'
+        assert cmts['list'][0]['platform_name'] == '抖音'
+
+        first_cmt_call = next(args for name, args in mcp_calls if name == 'vcat_list_comments')
+        assert 'wx33e826cd8b5fec83' not in (first_cmt_call.get('uids') or [])
+        assert (first_cmt_call.get('uids') or []).count('dy_live_01') == 1
+
+        # 2. Message sessions: falls back to vcat_get_unread_messages when sessions list is empty!
+        sess_res = admin.get('/api/ops/messages/sessions')
+        assert sess_res.status_code == 200, sess_res.text
+        sess = sess_res.json()
+        assert sess['total'] == 1
+        assert sess['list'][0]['peerNickname'] == '私信客户小李'
+        assert sess['list'][0]['lastMessage'] == '可以加微信聊吗'
+        assert sess['list'][0]['account_id'] == 'acc-dy-1'
+        assert sess['list'][0]['account_nickname'] == '张伟抖音号'
+
+        # 3. Filtering directly by official-API WeChat account returns friendly notice (no crash, no raw vcat error)
+        wx_cmt = admin.get('/api/ops/comments', params={'account_id': 'acc-wx-api'}).json()
+        assert wx_cmt['list'] == []
+        assert '微信官方 API' in (wx_cmt.get('notice') or '')
+
+
+
 
 
