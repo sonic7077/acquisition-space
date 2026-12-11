@@ -6,9 +6,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from .db import AuthChallenge, ExecutorNode, PublishTarget, PublishedPost, Record, live_record, now
-from .pending_publication import approved
+from .pending_publication import approved, draft_media_state
 from .permissions import has_feature
-from .pixel_media import SHORT_SKILLS, package_assets, package_for
 from .security import can_access_owner, can_record
 
 NOTIFICATION_STATE_PREFIX = 'notification-state-'
@@ -78,28 +77,35 @@ def pending_publish_summary(db, app, user) -> dict[str, int]:
         if p.get('source_type') != 'ai_generated' and app.state.ops_service._asset_record_available(asset):
             media_types.setdefault((p.get('draft_id'), p.get('draft_version')), set()).add(p.get('type'))
 
+    approved_parent_versions = {
+        row.id: row.payload.get('version')
+        for row in drafts
+        if not row.payload.get('publish_derivative')
+    }
+    parents_with_approved_children = {
+        row.payload.get('parent_draft_id')
+        for row in drafts
+        if row.payload.get('publish_derivative')
+        and row.payload.get('parent_draft_id') in approved_parent_versions
+        and row.payload.get('parent_version') == approved_parent_versions.get(row.payload.get('parent_draft_id'))
+    }
+
     need_media = 0
     need_publish = 0
     for row in drafts:
         version = row.payload.get('version')
         if row.id in published_draft_ids or (row.id, version) in published_versions:
             continue
-        skill = row.payload.get('skill')
-        types = media_types.get((row.id, version), set())
-        if pkg := package_for(db, row):
-            has_media = bool(package_assets(db, app, user, row, pkg))
-        elif skill in SHORT_SKILLS:
-            has_media = 'video' in types
-        elif row.payload.get('publish_derivative'):
-            has_media = bool(types & {'video', 'image'}) if skill == 'moments-writer' else 'image' in types
-        else:
-            has_media = bool(types & {'video', 'image'})
+        if not row.payload.get('publish_derivative') and row.id in parents_with_approved_children:
+            continue
+        media_status, _ = draft_media_state(db, app, user, row, media_types)
+        has_media = media_status in ('complete', 'generated')
         if has_media:
             need_publish += 1
         else:
             need_media += 1
 
-    return {'count': need_media + need_publish, 'need_media': need_media, 'need_publish': need_publish}
+    return {'count': need_media, 'need_media': need_media, 'need_publish': need_publish}
 
 
 def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:

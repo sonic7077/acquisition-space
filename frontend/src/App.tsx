@@ -207,7 +207,7 @@ export default function App() {
     let active = true;
     const fetchNotifications = () => {
       if (document.visibilityState === "hidden") return;
-      api<Row>("/notifications?limit=40")
+      api<Row>("/notifications?limit=40", { cache: "no-store" })
         .then((res) => {
           if (!active || !res) return;
           setNotifItems(Array.isArray(res.items) ? res.items : []);
@@ -328,7 +328,7 @@ export default function App() {
                     aria-label={id === "users" && me.role === "leader" ? "数据分享" : label as string}
                     title={
                       id === "assets" && pendingPublishCount > 0
-                        ? `待发布任务（${pendingPublishCount} 条已审核稿件待生成视频或待发布）`
+                        ? `待发布任务（${pendingPublishCount} 条已审核稿件待上传或生成媒体）`
                         : id === "users" && me.role === "leader"
                           ? "数据分享"
                           : label as string

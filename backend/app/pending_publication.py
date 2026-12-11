@@ -44,9 +44,7 @@ def job_fields(job):
     }
 
 
-def draft_fields(db, app, user, row, media_types):
-    fields = ('title', 'body', 'cover', 'publish_copy', 'skill', 'version', 'status',
-              'approved_version', 'approved_at', 'parent_draft_id', 'parent_version', 'publish_derivative')
+def draft_media_state(db, app, user, row, media_types) -> tuple[str | None, set[str]]:
     skill = row.payload.get('skill')
     types = media_types.get((row.id, row.payload['version']), set())
     if package := package_for(db, row):
@@ -64,6 +62,13 @@ def draft_fields(db, app, user, row, media_types):
         else:
             complete = bool(types & {'video', 'image'})
         status = 'complete' if complete else None
+    return status, types
+
+
+def draft_fields(db, app, user, row, media_types):
+    fields = ('title', 'body', 'cover', 'publish_copy', 'skill', 'version', 'status',
+              'approved_version', 'approved_at', 'parent_draft_id', 'parent_version', 'publish_derivative')
+    status, types = draft_media_state(db, app, user, row, media_types)
     return {**{key: row.payload.get(key) for key in fields}, 'id': row.id, 'ip_id': row.ip_id,
             'read_only': not can_record(db, user, row, write=True), 'media_status': status,
             'has_video': status == 'generated' or 'video' in types}

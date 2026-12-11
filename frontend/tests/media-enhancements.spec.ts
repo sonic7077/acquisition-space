@@ -5,8 +5,9 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
     json: { id: "leader-1", name: "张伟", role: "leader", features: ["assets", "drafts", "ops-tasks"] },
   }));
   await page.route("**/api/ops/nodes", (route) => route.fulfill({ json: { nodes: [], my_node: null } }));
+  let pendingBadgeCount = 2;
   await page.route(/\/api\/notifications(?:\?|$)/, (route) => route.fulfill({
-    json: { unread_count: 0, items: [], pending_publish: { count: 1, need_media: 1, need_publish: 0 } },
+    json: { unread_count: 0, items: [], pending_publish: { count: pendingBadgeCount, need_media: pendingBadgeCount, need_publish: 0 } },
   }));
   await page.route("**/api/assets", (route) => route.fulfill({ json: [] }));
   await page.route("**/api/assets/media-ai/config", (route) => route.fulfill({
@@ -146,6 +147,7 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
   });
   await page.route("**/api/assets/cards/card-job-gzh/attach", async (route) => {
     cardAttachPayload = route.request().postDataJSON();
+    pendingBadgeCount = Math.max(0, pendingBadgeCount - 1);
     await route.fulfill({
       json: {
         assets: [{ id: "sc-1", type: "cover", filename: "wechat-cover-2.35x1.png" }],
@@ -294,9 +296,11 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
   await expect(drawer.locator(".social-lightbox")).toBeVisible();
   await drawer.getByRole("button", { name: "关闭大图预览" }).click();
   await expect(drawer.locator(".social-lightbox")).toHaveCount(0);
-  // Attach all 3 cards
+  // Attach all 3 cards -> sidebar red badge immediately decrements 2 -> 1
+  await expect(page.getByTestId("pending-publish-badge")).toHaveText("2");
   await drawer.getByRole("button", { name: /关联所选卡片（3）/ }).click();
   await expect.poll(() => cardAttachPayload?.filenames?.length).toBe(3);
+  await expect(page.getByTestId("pending-publish-badge")).toHaveText("1");
 
   // Switch to AI 绘画生图 tab
   await drawer.getByRole("tab", { name: "AI 绘画生图" }).click();

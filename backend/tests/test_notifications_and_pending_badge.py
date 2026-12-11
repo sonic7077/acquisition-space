@@ -427,3 +427,86 @@ def test_collection_usage_log_tracks_events_reconstructs_history_and_isolates_us
         assert {'张伟', '管理员'} <= names
         assert any('商业保险获客实战' in i['target_label'] for i in admin_log['items'])
         assert any('养老规划' in i['target_label'] and i['source'] == 'recorded' for i in admin_log['items'])
+
+
+def test_pending_publish_badge_decrements_when_media_completed_and_skips_split_parent(tmp_path):
+    """Red badge count dynamically decrements as soon as each draft's media status reaches 已完成."""
+    app = create_app(tmp_path)
+    png = b'\x89PNG\r\n\x1a\n' + b'0' * 32
+    mp4 = b'\x00\x00\x00\x18ftypmp42' + b'0' * 32
+
+    with TestClient(app) as client:
+        admin = _login(client, 'admin', 'admin')
+        parent = client.post('/api/drafts', json={
+            'title': '为什么发视频没咨询',
+            'body': '第一段讲获客痛点。\n\n第二段讲信任建立。\n\n第三段讲行动理由。',
+            'fact_status': 'none',
+        }).json()
+        assert client.post(f'/api/drafts/{parent["id"]}/approve', json={'version': parent['version']}).status_code == 200
+        # Before splitting into derivative children, parent counts as 1
+        assert client.get('/api/assets/pending-count').json()['count'] == 1
+
+        # Create 4 approved derivative children (moments, tietu, gzh, original-video)
+        with app.state.Session() as db:
+            for cid, skill in [
+                ('c-moments', 'moments-writer'),
+                ('c-tietu', 'tietu-writer'),
+                ('c-gzh', 'gzh-writer'),
+                ('c-video', 'original-video-writer'),
+            ]:
+                db.add(Record(
+                    id=cid, kind='drafts', owner_id=admin['id'],
+                    payload={
+                        'title': f'子稿-{skill}',
+                        'body': '这是一段完整的子稿内容，用于验证红点动态扣减。',
+                        'skill': skill, 'version': 1, 'approved_version': 1, 'status': 'approved',
+                        'parent_draft_id': parent['id'], 'parent_version': parent['version'],
+                        'publish_derivative': True,
+                    },
+                ))
+            db.commit()
+
+        # Parent container is superseded by its 4 approved children -> count is 4 (not 5)
+        assert client.get('/api/assets/pending-count').json() == {
+            'count': 4, 'need_media': 4, 'need_publish': 0,
+        }
+
+        # 1. Complete moments-writer -> 4 -> 3
+        up1 = client.post('/api/assets', data={'draft_id': 'c-moments', 'draft_version': '1'},
+                          files={'file': ('m.png', png, 'image/png')})
+        assert up1.status_code in (200, 201), up1.text
+        assert client.get('/api/assets/pending-count').json() == {
+            'count': 3, 'need_media': 3, 'need_publish': 1,
+        }
+
+        # 2. Complete gzh-writer via cover only -> 3 -> 2
+        up2 = client.post('/api/assets', data={'draft_id': 'c-gzh', 'draft_version': '1', 'media_role': 'cover'},
+                          files={'file': ('wx-cover.png', png, 'image/png')})
+        assert up2.status_code in (200, 201), up2.text
+        assert client.get('/api/assets/pending-count').json() == {
+            'count': 2, 'need_media': 2, 'need_publish': 2,
+        }
+
+        # 3. Complete original-video-writer -> 2 -> 1 (only tietu-writer left!)
+        up3 = client.post('/api/assets', data={'draft_id': 'c-video', 'draft_version': '1'},
+                          files={'file': ('clip.mp4', mp4, 'video/mp4')})
+        assert up3.status_code in (200, 201), up3.text
+        assert client.get('/api/assets/pending-count').json() == {
+            'count': 1, 'need_media': 1, 'need_publish': 3,
+        }
+
+        # 4. Complete tietu-writer -> 1 -> 0
+        up4 = client.post('/api/assets', data={'draft_id': 'c-tietu', 'draft_version': '1'},
+                          files={'file': ('card.png', png, 'image/png')})
+        assert up4.status_code in (200, 201), up4.text
+        tietu_asset_id = up4.json()['id']
+        assert client.get('/api/assets/pending-count').json() == {
+            'count': 0, 'need_media': 0, 'need_publish': 4,
+        }
+
+        # 5. Deleting tietu-writer's asset reverts status from 已完成 -> 选择上传, count dynamically restores to 1
+        assert client.delete(f'/api/assets/{tietu_asset_id}').status_code == 200
+        assert client.get('/api/assets/pending-count').json() == {
+            'count': 1, 'need_media': 1, 'need_publish': 3,
+        }
+
