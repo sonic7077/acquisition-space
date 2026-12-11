@@ -39,6 +39,37 @@ import httpx
 
 AGENT_VERSION = "3.2.3"
 
+
+def _raise_for_status(resp: Any) -> Any:
+    """Normalize HTTPStatusError from compatible HTTP clients (e.g. httpx2/TestClient) to httpx.HTTPStatusError."""
+    try:
+        return resp.raise_for_status()
+    except httpx.HTTPStatusError:
+        raise
+    except Exception as exc:
+        raw_resp = getattr(exc, "response", None)
+        if type(exc).__name__ == "HTTPStatusError" and raw_resp is not None and hasattr(raw_resp, "status_code"):
+            req = getattr(exc, "request", None) or getattr(raw_resp, "request", None)
+            method = getattr(req, "method", "GET") if req is not None else "GET"
+            url = str(getattr(req, "url", None) or getattr(raw_resp, "url", ""))
+            httpx_req = httpx.Request(method, url)
+            try:
+                content = raw_resp.content
+            except Exception:
+                try:
+                    content = raw_resp.read()
+                except Exception:
+                    content = b""
+            raw_headers = getattr(raw_resp, "headers", None)
+            httpx_resp = httpx.Response(
+                status_code=int(raw_resp.status_code),
+                headers=list(raw_headers.items()) if raw_headers is not None else None,
+                content=content,
+                request=httpx_req,
+            )
+            raise httpx.HTTPStatusError(str(exc), request=httpx_req, response=httpx_resp) from exc
+        raise
+
 ALLOWED_AGENT_TOOLS = {
     "internal_self_upgrade",
     "internal_self_uninstall",
@@ -1272,7 +1303,7 @@ class VcatAgentRunner:
         else:
             with httpx.Client(base_url=self.server_url, timeout=20, follow_redirects=False, trust_env=False) as c:
                 resp = c.post("/internal/agents/register", json=reg_body)
-        resp.raise_for_status()
+        _raise_for_status(resp)
         data = resp.json()
         with self._state_lock:
             self.node_id = data["node_id"]
@@ -1350,7 +1381,7 @@ class VcatAgentRunner:
         sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
         if sid:
             self._mcp_session_id = sid
-        resp.raise_for_status()
+        _raise_for_status(resp)
         if notification:
             return {}
         return _parse_mcp_response(resp.headers.get("Content-Type", ""), resp.text)
@@ -1489,7 +1520,7 @@ class VcatAgentRunner:
             payload["node_name"] = self.node_name
         try:
             resp = self._post_server("/internal/agents/heartbeat", payload)
-            resp.raise_for_status()
+            _raise_for_status(resp)
             data = resp.json()
         except httpx.HTTPStatusError as exc:
             self.last_heartbeat_ok = False
@@ -1889,7 +1920,7 @@ class VcatAgentRunner:
 
         def _consume_stream(resp: httpx.Response) -> None:
             nonlocal downloaded, last_report, total_expected
-            resp.raise_for_status()
+            _raise_for_status(resp)
             cl = resp.headers.get("content-length")
             if cl and cl.isdigit():
                 total_expected = int(cl)
@@ -2088,7 +2119,7 @@ class VcatAgentRunner:
             raise ValueError("拒绝从非官方内部路径下载 Agent 升级包")
 
         resp = self._get_server(package_path, timeout=45.0)
-        resp.raise_for_status()
+        _raise_for_status(resp)
         new_code = resp.content
         if len(new_code) < 1024:
             raise ValueError("升级包内容异常过短，已中止升级")
@@ -2181,7 +2212,7 @@ class VcatAgentRunner:
                 )
             else:
                 resp = self._post_server("/internal/agents/poll", {})
-            resp.raise_for_status()
+            _raise_for_status(resp)
             self.last_poll_ok = True
             self.last_poll_error = None
         except httpx.HTTPStatusError as exc:
@@ -2205,14 +2236,14 @@ class VcatAgentRunner:
         action_id = str(cmd["action_id"])
         receipts = self._load_receipts()
         if action_id in receipts:
-            self._post_server(f"/internal/agents/commands/{action_id}/result", receipts[action_id]).raise_for_status()
+            _raise_for_status(self._post_server(f"/internal/agents/commands/{action_id}/result", receipts[action_id]))
             return True
 
         tool_name = str(cmd["tool_name"])
         if tool_name not in ALLOWED_AGENT_TOOLS:
             res = {"ok": False, "status": "FAILED", "payload": None, "error_message": f"拒绝执行未授权工具: {tool_name}"}
             self._save_receipt(action_id, res)
-            self._post_server(f"/internal/agents/commands/{action_id}/result", res).raise_for_status()
+            _raise_for_status(self._post_server(f"/internal/agents/commands/{action_id}/result", res))
             return True
 
         if tool_name == "internal_self_upgrade":
@@ -2222,7 +2253,7 @@ class VcatAgentRunner:
             except Exception as exc:
                 res = {"ok": False, "status": "FAILED", "payload": None, "error_message": str(exc)}
             self._save_receipt(action_id, res)
-            self._post_server(f"/internal/agents/commands/{action_id}/result", res).raise_for_status()
+            _raise_for_status(self._post_server(f"/internal/agents/commands/{action_id}/result", res))
             return True
 
         if tool_name == "internal_self_uninstall":
@@ -2232,7 +2263,7 @@ class VcatAgentRunner:
             except Exception as exc:
                 res = {"ok": False, "status": "FAILED", "payload": None, "error_message": str(exc)}
             self._save_receipt(action_id, res)
-            self._post_server(f"/internal/agents/commands/{action_id}/result", res).raise_for_status()
+            _raise_for_status(self._post_server(f"/internal/agents/commands/{action_id}/result", res))
             return True
 
         stop_renew = threading.Event()
@@ -2309,7 +2340,7 @@ class VcatAgentRunner:
                 renew_thread.join(timeout=1.0)
 
         self._save_receipt(action_id, res)
-        self._post_server(f"/internal/agents/commands/{action_id}/result", res).raise_for_status()
+        _raise_for_status(self._post_server(f"/internal/agents/commands/{action_id}/result", res))
         return True
 
 
