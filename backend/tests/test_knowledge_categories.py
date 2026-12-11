@@ -26,14 +26,17 @@ def test_leaf_required_and_preview_confirm_destination(env):
     for category in [None,'products','product-critical-illness','product-medical','unknown']:
         assert upload(c,ip['id'],category).status_code==422
     tree=c.get('/api/knowledge/categories');assert tree.status_code==200
-    roots=tree.json()['tree'];assert len(roots)==8
-    assert roots[2]['name']=='重疾险'
+    roots=tree.json()['tree']
+    assert [root['name'] for root in roots] == [
+        '0-录音处理', '1-老板说明书', '2-产品库', '3-客户需求库',
+        '4-素材案例库', '5-方法论库', '6-内容生产',
+    ]
     r=upload(c);assert r.status_code==200,r.text
-    batch=r.json();assert batch['category_path']=='重疾险/长期/终身重疾险'
+    batch=r.json();assert batch['category_path']=='2-产品库/重疾险/长期/终身重疾险'
     assert batch.get('ip_id') is None
     assert batch['items'][0]['category_id']=='product-critical-long-term'
     doc=c.post('/api/knowledge/confirm',json={'batch_id':batch['id'],'category_id':'products'}).json()['items'][0]
-    assert doc['path']=='条款.md' and doc['category_path']=='重疾险/长期/终身重疾险'
+    assert doc['path']=='条款.md' and doc['category_path']=='2-产品库/重疾险/长期/终身重疾险'
     assert doc['status']=='pending'
     assert doc['ip_id'] is None
     assert c.post('/api/knowledge/confirm',json={'batch_id':batch['id']}).json()['items'][0]['id']==doc['id']
@@ -54,7 +57,7 @@ def test_dedup_scoped_to_directory_and_zip_keeps_paths(env):
     other=upload(c,ip['id'],'product-life-increasing',name='资料.zip',content=z.getvalue()).json()
     assert not other['items'][0]['duplicate']
     d=c.post('/api/knowledge/confirm',json={'batch_id':other['id']}).json()['items'][0]
-    assert d['path']=='原库/条款.md' and d['category_path']=='终身寿险/增额终身寿险'
+    assert d['path']=='原库/条款.md' and d['category_path']=='2-产品库/终身寿险/增额终身寿险'
 
 
 def test_history_migration_and_metadata_move_preserve_verification(env):
@@ -80,7 +83,7 @@ def test_history_migration_and_metadata_move_preserve_verification(env):
     r=c.patch('/api/knowledge/legacy',json={'category_id':'product-critical-long-term'});assert r.status_code==200,r.text
     assert r.json()['status']=='verified' and r.json()['hash']=='keep-hash' and len(r.json()['history'])==1
     ctx=c.post('/api/writing/context',json={'ip_id':ip['id'],'topic':'保障条款','skill':'original-video-writer'}).json()
-    assert next(s for s in ctx['sources'] if s['id']=='legacy')['category_path']=='重疾险/长期/终身重疾险'
+    assert next(s for s in ctx['sources'] if s['id']=='legacy')['category_path']=='2-产品库/重疾险/长期/终身重疾险'
 
 
 def test_category_move_and_upload_permissions(env):
@@ -144,8 +147,8 @@ def test_ambiguous_legacy_paths_stay_unclassified_and_outside_leader_cannot_move
     from backend.app.knowledge_categories import infer
     assert infer('原库/重疾险.md')['category_id'] is None
     assert infer('原库/2-产品库/重疾险/5-方法论库/专业判断/规则.md')['category_id'] is None
-    assert infer('知识库架子/0-录音处理/待处理/放录音转写稿.md')['category_id'] is None
-    assert infer('知识库架子/5-方法论库/专业判断/怎么给客户做规划.md')['category_id'] is None
+    assert infer('知识库架子/0-录音处理/待处理/放录音转写稿.md')['category_id'] == 'recordings-pending'
+    assert infer('知识库架子/5-方法论库/专业判断/怎么给客户做规划.md')['category_id'] == 'methods-judgment'
     assert infer('原库/定期寿险.md')['category_id'] is None
     assert infer('原库/定期寿险/条款.md')['category_id'] == 'product-term-life'
     app,c,ip,team,path=env
@@ -163,7 +166,8 @@ def test_product_catalog_and_migration_preserve_document_and_manual_move(env):
     from backend.app.knowledge_categories import infer
     app, client, _, _, data_dir = env
     catalog = client.get('/api/knowledge/categories').json()
-    assert {node['name']: [child['name'] for child in node['children']] for node in catalog['tree']} == {
+    products = next(node for node in catalog['tree'] if node['id'] == 'products')
+    assert {node['name']: [child['name'] for child in node['children']] for node in products['children']} == {
         '意外险': ['小意外险', '大意外险'],
         '医疗险': ['常规医疗险', '简易健告医疗险', '免健告医疗险', '防癌医疗险', '税优医疗/防癌险'],
         '重疾险': ['一年期重疾险', '长期/终身重疾险'],
@@ -173,7 +177,7 @@ def test_product_catalog_and_migration_preserve_document_and_manual_move(env):
         '护理险': ['常规护理险', '税优护理险'],
         '财产险': [],
     }
-    assert sum(node['leaf'] for node in catalog['categories']) == 18
+    assert sum(node['leaf'] for node in catalog['categories'] if node['path'].startswith('2-产品库/')) == 18
     assert infer('原库/产品库/医疗险/税优医疗/防癌险/条款.md')['category_id'] == 'product-medical-tax'
 
     title = '医疗险直付绿通续保常问问题'
@@ -181,20 +185,27 @@ def test_product_catalog_and_migration_preserve_document_and_manual_move(env):
         owner = db.scalar(select(User)).id
         db.add(Record(id='old-faq', kind='knowledge', owner_id=owner, payload={
             'title': title, 'path': f'{title}.md', 'text': '保留正文', 'hash': 'same', 'status': 'verified',
-            'category_id': 'needs-faq', 'category_path': '3-客户需求库/常问问题',
+            'category_id': 'product-medical-standard', 'category_path': '医疗险/常规医疗险',
+            'previous_product_category': '3-客户需求库/常问问题',
         }))
     restarted = TestClient(create_app(data_dir))
     restarted.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'})
     result = restarted.get('/api/knowledge/old-faq').json()
-    assert result['category_path'] == '医疗险/常规医疗险'
+    assert result['category_path'] == '3-客户需求库/常问问题'
+    context = restarted.post('/api/writing/context', json={'topic': '保留正文', 'skill': 'original-video-writer'}).json()
+    assert next(src for src in context['sources'] if src['id'] == 'old-faq')['category_path'] == result['category_path']
     assert (result['id'], result['text'], result['hash'], result['status']) == ('old-faq', '保留正文', 'same', 'verified')
     assert restarted.patch('/api/knowledge/old-faq', json={'category_id': 'product-medical-no-disclosure'}).is_success
     restarted = TestClient(create_app(data_dir))
     restarted.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'})
     assert restarted.get('/api/knowledge/old-faq').json()['category_id'] == 'product-medical-no-disclosure'
+    assert restarted.patch('/api/knowledge/old-faq', json={'category_id': 'product-medical-standard'}).is_success
+    restarted = TestClient(create_app(data_dir))
+    restarted.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'})
+    assert restarted.get('/api/knowledge/old-faq').json()['category_path'] == '2-产品库/医疗险/常规医疗险'
 
 
-def test_removed_folders_and_in_flight_import_survive_migration(env):
+def test_restored_folders_and_in_flight_import_survive_migration(env):
     app, client, _, _, data_dir = env
     batch = upload(client, category='product-property').json()
     with app.state.Session.begin() as db:
@@ -205,20 +216,26 @@ def test_removed_folders_and_in_flight_import_survive_migration(env):
         owner = db.scalar(select(User)).id
         for key, category, path in [
             ('general-note', 'methods-sales', '5-方法论库/营销与销售'),
+            ('unfiled-case', None, None),
+            ('unknown-history', None, None),
             ('existing-property', 'product-property', '产品库/财产险'),
         ]:
             db.add(Record(id=key, kind='knowledge', owner_id=owner, payload={
                 'title': key, 'path': f'{key}.md', 'text': '保留资料', 'hash': key, 'status': 'verified',
                 'category_id': category, 'category_path': path,
+                'previous_product_category': {
+                    'unfiled-case': '4-素材案例库/客户案例', 'unknown-history': '未知目录/不应猜测',
+                }.get(key),
             }))
 
     restarted = TestClient(create_app(data_dir))
     restarted.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'})
     documents = {doc['id']: doc for doc in restarted.get('/api/knowledge').json()}
-    assert documents['general-note']['category_id'] is None
-    assert documents['general-note']['category_path'] is None
+    assert documents['general-note']['category_id'] == 'methods-sales'
+    assert documents['general-note']['category_path'] == '5-方法论库/营销与销售'
     assert documents['general-note']['status'] == 'verified'
-    assert documents['general-note']['previous_product_category'] == '5-方法论库/营销与销售'
-    assert documents['existing-property']['category_path'] == '财产险'
+    assert documents['unfiled-case']['category_id'] == 'cases-customers'
+    assert documents['unknown-history']['category_id'] is None
+    assert documents['existing-property']['category_path'] == '2-产品库/财产险'
     confirm = restarted.post('/api/knowledge/confirm', json={'batch_id': batch['id']})
-    assert confirm.is_success and confirm.json()['items'][0]['category_path'] == '财产险'
+    assert confirm.is_success and confirm.json()['items'][0]['category_path'] == '2-产品库/财产险'

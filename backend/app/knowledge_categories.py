@@ -8,36 +8,51 @@ def node(key,name,children=None):
 
 
 TREE = [
-    node('product-accident', '意外险', [
-        node('product-accident-small', '小意外险'),
-        node('product-accident-large', '大意外险'),
+    node('recordings','0-录音处理',[node('recordings-pending','待处理'),node('recordings-processed','已处理')]),
+    node('owner','1-老板说明书',[node('owner-manual','老板说明书')]),
+    node('products', '2-产品库', [
+        node('product-accident', '意外险', [
+            node('product-accident-small', '小意外险'),
+            node('product-accident-large', '大意外险'),
+        ]),
+        node('product-medical', '医疗险', [
+            node('product-medical-standard', '常规医疗险'),
+            node('product-medical-simple', '简易健告医疗险'),
+            node('product-medical-no-disclosure', '免健告医疗险'),
+            node('product-medical-cancer', '防癌医疗险'),
+            node('product-medical-tax', '税优医疗/防癌险'),
+        ]),
+        node('product-critical-illness', '重疾险', [
+            node('product-critical-annual', '一年期重疾险'),
+            node('product-critical-long-term', '长期/终身重疾险'),
+        ]),
+        node('product-term-life', '定期寿险'),
+        node('product-whole-life', '终身寿险', [
+            node('product-life-increasing', '增额终身寿险'),
+            node('product-life-leveraged', '杠杆终身寿险'),
+        ]),
+        node('product-annuity', '年金险', [
+            node('product-annuity-fast', '快返养老年金险'),
+            node('product-annuity-standard', '常规养老年金险'),
+            node('product-annuity-personal', '个人养老年金险'),
+        ]),
+        node('product-nursing', '护理险', [
+            node('product-nursing-standard', '常规护理险'),
+            node('product-nursing-tax', '税优护理险'),
+        ]),
+        node('product-property', '财产险'),
     ]),
-    node('product-medical', '医疗险', [
-        node('product-medical-standard', '常规医疗险'),
-        node('product-medical-simple', '简易健告医疗险'),
-        node('product-medical-no-disclosure', '免健告医疗险'),
-        node('product-medical-cancer', '防癌医疗险'),
-        node('product-medical-tax', '税优医疗/防癌险'),
-    ]),
-    node('product-critical-illness', '重疾险', [
-        node('product-critical-annual', '一年期重疾险'),
-        node('product-critical-long-term', '长期/终身重疾险'),
-    ]),
-    node('product-term-life', '定期寿险'),
-    node('product-whole-life', '终身寿险', [
-        node('product-life-increasing', '增额终身寿险'),
-        node('product-life-leveraged', '杠杆终身寿险'),
-    ]),
-    node('product-annuity', '年金险', [
-        node('product-annuity-fast', '快返养老年金险'),
-        node('product-annuity-standard', '常规养老年金险'),
-        node('product-annuity-personal', '个人养老年金险'),
-    ]),
-    node('product-nursing', '护理险', [
-        node('product-nursing-standard', '常规护理险'),
-        node('product-nursing-tax', '税优护理险'),
-    ]),
-    node('product-property', '财产险'),
+    node('customer-needs','3-客户需求库',[
+        node('needs-faq','常问问题'),node('needs-feedback','成交反馈'),
+        node('needs-quotes','客户原话集'),node('needs-lost','未成交记录')]),
+    node('cases','4-素材案例库',[
+        node('cases-pitfalls','踩坑经验'),node('cases-customers','客户案例'),
+        node('cases-stories','我的故事'),node('cases-quotes','行业金句')]),
+    node('methods','5-方法论库',[
+        node('methods-service','服务交付'),node('methods-content','内容创作'),
+        node('methods-sales','营销与销售'),node('methods-judgment','专业判断')]),
+    node('production','6-内容生产',[
+        node('production-finished','成稿'),node('production-topics','选题'),node('production-notes','随手记')]),
 ]
 
 
@@ -51,6 +66,11 @@ def flatten(nodes=TREE,parent=''):
 
 
 CATEGORIES={n['id']:n for n in flatten()}
+PRODUCT_PATH_PREFIX = CATEGORIES['products']['path'] + '/'
+GENERAL_LEAVES_BY_PATH = {
+    c['path']: c['id'] for c in CATEGORIES.values()
+    if c['leaf'] and not c['path'].startswith(PRODUCT_PATH_PREFIX)
+}
 
 LEGACY_PRODUCTS = {
     'product-savings': '储蓄险',
@@ -82,7 +102,10 @@ def path_matches(path):
     if parts:
         parts[-1] = PurePosixPath(parts[-1]).stem
     paths = [(c['id'], c['path']) for c in CATEGORIES.values() if c['leaf']]
-    paths.extend((key, f'产品库/{path}') for key, path in paths.copy())
+    for key, name in paths.copy():
+        if name.startswith(PRODUCT_PATH_PREFIX):
+            product_path = name.removeprefix(PRODUCT_PATH_PREFIX)
+            paths.extend(((key, product_path), (key, f'产品库/{product_path}')))
     paths.extend((key, f'2-产品库/{name}') for key, name in LEGACY_PRODUCTS.items())
     matches = set()
     for key, name in paths:
@@ -137,9 +160,16 @@ def migrate(db, Record):
         title = payload.get('title') or ''
         path = payload.get('path') or ''
         previous = payload.get('category_path')
-        if ('previous_product_category' not in payload and title in MEDICAL_REFERENCE_FILINGS
-                and MEDICAL_REFERENCE_FILINGS[title] == key and path == f'{title}.md'):
-            destination = leaf('product-medical-standard')
+        original = payload.get('previous_product_category')
+        restored = GENERAL_LEAVES_BY_PATH.get(original) if isinstance(original, str) else None
+        # The product-only release unfiled general documents and moved five known
+        # reference files to standard medical insurance. Restore only those moves.
+        if restored and (not key or (
+            key == 'product-medical-standard'
+            and MEDICAL_REFERENCE_FILINGS.get(title) == restored
+            and path == f'{title}.md'
+        )):
+            destination = leaf(restored)
         elif key in LEGACY_PRODUCTS:
             target = legacy_product_destination(key, title)
             destination = leaf(target) if target else UNCLASSIFIED
@@ -150,7 +180,6 @@ def migrate(db, Record):
         else:
             continue
         if any(payload.get(field) != value for field, value in destination.items()) or 'category_id' not in payload:
-            original = payload.get('previous_product_category') or previous
             row.payload = {**payload, **destination}
-            if original:
-                row.payload = {**row.payload, 'previous_product_category': original}
+            if not original and previous:
+                row.payload = {**row.payload, 'previous_product_category': previous}
