@@ -408,7 +408,11 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                         <strong>{t.title || "未命名稿件"}</strong>
                         <small>
                           第 {t.attempt_no} 次执行
-                          {t.content_type === "pics" ? ` · 图文(${t.image_count || 0}张)` : t.content_type === "wechat_draft" ? " · 公众号草稿" : " · 视频"}
+                          {t.content_type === "pics"
+                            ? ` · 图文(${t.image_count || 0}张)`
+                            : t.content_type === "wechat_draft"
+                              ? (t.execution_mode === "publish" ? " · 公众号正式发表" : " · 公众号草稿")
+                              : " · 视频"}
                           {t.video_storage_mode === "local_path" ? " · 本机路径" : ""}
                         </small>
                       </td>
@@ -497,6 +501,22 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                               一键转正式发布
                             </button>
                           )}
+                          {t.can_operate_node !== false && t.state === "DRAFT_PUSHED" && t.platform === "GongZhongHao" && t.wechat_certified && t.vendor_draft_id && !String(t.vendor_draft_id).startsWith("manual-") && (
+                            <button
+                              className="text-button primary-text"
+                              onClick={() =>
+                                c.run(async () => {
+                                  const res = await post(`/ops/publish-tasks/${t.id}/publish-draft`, { confirm: true });
+                                  reportAttemptResult(res);
+                                  load();
+                                  return res;
+                                }, "已提交微信官方正式发表（freepublish）")
+                              }
+                            >
+                              <Rocket size={14} />
+                              一键转正式发表
+                            </button>
+                          )}
                           {isFailed && (
                             <>
                               <button
@@ -572,6 +592,24 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                                   </button>
                                 )}
                               </>
+                            )}
+                          {t.can_operate_node !== false &&
+                            t.platform === "GongZhongHao" &&
+                            ["PUBLISHING", "ACCEPTED", "REVIEWING", "UNKNOWN"].includes(t.state) &&
+                            t.platform_post_id && (
+                              <button
+                                className="text-button"
+                                onClick={() =>
+                                  c.run(async () => {
+                                    const res = await post(`/ops/publish-tasks/${t.id}/reconcile`, {});
+                                    reportAttemptResult(res);
+                                    load();
+                                    return res;
+                                  })
+                                }
+                              >
+                                核对发表状态
+                              </button>
                             )}
                           {t.state === "DRAFT_PUSHED" && t.platform === "GongZhongHao" && (
                             <button className="text-button" onClick={() => setWechatModal(t)}>

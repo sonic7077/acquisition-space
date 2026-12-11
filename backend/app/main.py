@@ -614,7 +614,7 @@ def create_app(data_dir=None):
             'pixel_media': {'enabled', 'spark_enabled', 'clone_engine'},
             'framevideo': {'enabled', 'app_id', 'secret_key'},
             'chanjing_agent': {'enabled', 'app_id', 'secret_key'},
-            'wechat': {'app_id', 'app_secret', 'webhook'},
+            'wechat': {'enabled', 'app_id', 'app_secret', 'author', 'enable_freepublish', 'need_open_comment', 'webhook'},
             'executor': {
                 'prepublish_lead_minutes', 'catchup_minutes', 'preflight_minutes',
                 'draft_retry_max', 'draft_retry_interval_minutes',
@@ -658,7 +658,7 @@ def create_app(data_dir=None):
                         prev_urls.update(cleaned_urls)
                         merged['agent_download_urls'] = {k: v for k, v in prev_urls.items() if v}
                     continue
-                if key in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete') and not isinstance(val, bool):
+                if key in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'enable_freepublish', 'need_open_comment') and not isinstance(val, bool):
                     raise HTTPException(422, '启用开关必须是布尔值')
                 if key == 'daily_budget' and (not isinstance(val, (int, float)) or isinstance(val, bool) or not 1 <= val <= 100000):
                     raise HTTPException(422, '每日调用预算须为1至100000')
@@ -668,9 +668,9 @@ def create_app(data_dir=None):
                     raise HTTPException(422, '草稿重试次数须为0至20')
                 if key == 'draft_retry_interval_minutes' and (not isinstance(val, int) or isinstance(val, bool) or not 1 <= val <= 120):
                     raise HTTPException(422, '草稿重试间隔须为1至120分钟')
-                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'draft_retry_max', 'draft_retry_interval_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
+                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'enable_freepublish', 'need_open_comment', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'draft_retry_max', 'draft_retry_interval_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
                     raise HTTPException(422, '配置字段必须为文本且不超过10000字符')
-                if section in ('framevideo', 'chanjing_agent', 'minimax_tts') and isinstance(val, str):
+                if section in ('framevideo', 'chanjing_agent', 'minimax_tts', 'wechat') and isinstance(val, str):
                     val = val.strip()
                 if section == 'chanjing_agent' and key in ('app_id', 'secret_key'):
                     shared = dict(value.get('framevideo') or {})
@@ -797,6 +797,20 @@ def create_app(data_dir=None):
         from .integrations.chanjing_agent import ChanjingAgentClient
         admin_only(user)
         return check_chanjing_connection(db, 'chanjing_agent', ChanjingAgentClient, fallback=True)
+
+    @app.post('/api/settings/wechat/check')
+    def check_wechat_connection(data: dict | None = None, user=Depends(current), db=Depends(get_db)):
+        from .operations.wechat_draft import verify_official_account
+        admin_only(user)
+        payload = data or {}
+        cfg = setting_data(db).get('wechat') or {}
+        app_id = str(payload.get('app_id') or cfg.get('app_id') or '').strip()
+        raw_secret = str(payload.get('app_secret') or '').strip()
+        app_secret = raw_secret or app.state.secrets.decrypt(cfg.get('app_secret_encrypted', ''))
+        res = verify_official_account(app_id=app_id, app_secret=app_secret)
+        if not res.ok:
+            raise HTTPException(502, res.error_message or '微信公众号接口连通校验失败')
+        return {'ok': True, 'draft_count': res.draft_count}
 
     @app.get('/api/audit')
     def audits(user=Depends(current), db=Depends(get_db)):
@@ -1962,12 +1976,15 @@ def create_app(data_dir=None):
                     prepublish_lead_minutes = lead_val
                 except (TypeError, ValueError):
                     raise HTTPException(422, '提前推草稿分钟数须为 0~1440 的整数')
-            if (mode == 'draft' and owner != 'server') or (platform == '公众号' and mode != 'draft'):
-                raise HTTPException(422, '推送草稿箱使用服务器调度，公众号仅支持草稿')
+            if (mode == 'draft' and owner != 'server') or (platform == '公众号' and owner != 'server'):
+                raise HTTPException(422, '推送草稿箱与公众号官方接口均使用服务器定时调度')
             if not isinstance(options, dict) or len(json.dumps(options, ensure_ascii=False)) > 8000:
                 raise HTTPException(422, '平台扩展参数须为不超过 8000 字的 JSON 对象')
             if platform == '公众号' and options:
-                raise HTTPException(422, '公众号草稿不支持扩展参数')
+                allowed_wx_opts = {'author', 'digest', 'content_source_url', 'need_open_comment', 'only_fans_can_comment'}
+                unknown = set(options.keys()) - allowed_wx_opts
+                if unknown:
+                    raise HTTPException(422, '公众号仅支持作者、摘要、原文链接与留言开关参数')
             if raw_content_type and raw_content_type not in ('video', 'pics', 'wechat_draft'):
                 raise HTTPException(422, '内容形态仅支持 video / pics / wechat_draft')
             if raw_content_type == 'pics' and platform not in ('抖音', '小红书'):
@@ -2012,25 +2029,28 @@ def create_app(data_dir=None):
         elif content_type == 'wechat_draft':
             if cover and (cover.payload or {}).get('storage_mode') == 'local_path':
                 raise HTTPException(422, '公众号封面图必须上传至服务端托管，不支持本机路径模式')
+            if any((img.payload or {}).get('storage_mode') == 'local_path' for img in images):
+                raise HTTPException(422, '公众号正文配图需上传至服务端托管，不支持本机路径模式')
         else:
             if not video and (not account_id or platform != '公众号'):
                 raise HTTPException(409, '当前批准版本尚无视频资产')
 
         primary_asset = video if content_type != 'pics' else (images[0] if images else None)
+        include_images = content_type in ('pics', 'wechat_draft') or manual
         payload = {
             'draft_id': draft.id, 'title': p['title'], 'version': p['version'], 'platform': platform,
             'content_type': content_type,
             'account': account, 'planned_at': planned_utc.isoformat(), 'status': 'planned',
             'asset_id': primary_asset.id if primary_asset else None,
-            'image_asset_ids': [img.id for img in images] if (content_type == 'pics' or manual) else [],
+            'image_asset_ids': [img.id for img in images] if include_images else [],
             'snapshot': {
                 'publish_copy': video_publish_copy(p),
                 'asset_hash': primary_asset.payload['hash'] if primary_asset else None,
                 'video_filename': video.payload['filename'] if video else None,
                 'cover_filename': cover.payload['filename'] if cover else None,
                 'cover2_filename': cover2.payload['filename'] if cover2 else None,
-                'images': [img.payload['filename'] for img in images] if (content_type == 'pics' or manual) else [],
-                'image_asset_ids': [img.id for img in images] if (content_type == 'pics' or manual) else [],
+                'images': [img.payload['filename'] for img in images] if include_images else [],
+                'image_asset_ids': [img.id for img in images] if include_images else [],
             },
         }
         if account_id:

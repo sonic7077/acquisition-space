@@ -10,7 +10,16 @@ import PublishOptionsFields, {
   type ScheduleContentInfo,
 } from "../../components/PublishOptionsFields";
 
-type ScheduleAccount = { id: string; nickname: string; vendor_uid?: string; node_name: string };
+type ScheduleAccount = {
+  id: string;
+  nickname: string;
+  vendor_uid?: string;
+  node_name: string;
+  wechat_configured?: boolean;
+  wechat_certified?: boolean;
+  wechat_author?: string;
+  wechat_need_open_comment?: boolean;
+};
 
 const platforms = ["抖音", "视频号", "小红书", "哔哩哔哩", "公众号"];
 
@@ -55,18 +64,25 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
   const query = draftId && !manual ? new URLSearchParams({ platform }).toString() : "";
   const result = query && accountResult?.query === query ? accountResult : null;
   const accounts = result?.accounts ?? [];
+  const selectedAccount = accounts.find((a) => a.id === accountId);
   const wechat = !manual && platform === "公众号";
+  const wechatCertified = Boolean(selectedAccount?.wechat_certified && selectedAccount?.wechat_configured);
   const effectiveContentType: "video" | "pics" | "wechat_draft" = wechat ? "wechat_draft" : contentType;
-  const effectiveAction = manual ? "manual" : wechat ? "immediate_draft" : action;
+  const effectiveAction = manual
+    ? "manual"
+    : wechat
+      ? (action === "auto_publish" && !wechatCertified ? "immediate_draft" : action)
+      : action;
   const immediate = effectiveAction === "immediate_draft";
   const formal = effectiveAction === "auto_publish";
   const imageCount = (content?.content?.image_metas || content?.content?.images || []).length;
+  const hasLocalWxImage = Boolean((content?.content?.image_metas || []).some((m) => m.storage_mode === "local_path"));
   const mediaReady = Boolean(
     content?.content && (
       manual
         ? (imageCount > 0 || Boolean(content.content.video))
         : wechat
-          ? content.content.cover_meta?.storage_mode !== "local_path"
+          ? (content.content.cover_meta?.storage_mode !== "local_path" && !hasLocalWxImage)
           : effectiveContentType === "pics"
             ? imageCount > 0
             : Boolean(content.content.video)
@@ -119,9 +135,18 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
       setSaveError("计划时间需晚于当前时间");
       return;
     }
-    const mergedOpts = (wechat || manual)
+    const wechatOpts: Record<string, any> = {};
+    if (wechat) {
+      if (structuredOptions.author?.trim()) wechatOpts.author = structuredOptions.author.trim();
+      if (structuredOptions.digest?.trim()) wechatOpts.digest = structuredOptions.digest.trim();
+      if (structuredOptions.content_source_url?.trim()) wechatOpts.content_source_url = structuredOptions.content_source_url.trim();
+      if (structuredOptions.need_open_comment !== undefined) wechatOpts.need_open_comment = Boolean(structuredOptions.need_open_comment);
+    }
+    const mergedOpts = manual
       ? { ok: true as const, value: {} }
-      : buildMergedPlatformOptions(structuredOptions, extraJsonText);
+      : wechat
+        ? { ok: true as const, value: wechatOpts }
+        : buildMergedPlatformOptions(structuredOptions, extraJsonText);
     if (!mergedOpts.ok) {
       setSaveError(mergedOpts.error);
       return;
@@ -144,7 +169,7 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
               mode: formal ? "publish" : "draft",
               content_type: effectiveContentType,
               schedule_mode: effectiveAction,
-              schedule_owner: formal ? scheduleOwner : "server",
+              schedule_owner: wechat ? "server" : (formal ? scheduleOwner : "server"),
               platform_options: mergedOpts.value,
               ...(tags.length ? { tags } : {}),
               ...(comment ? { comment } : {}),
@@ -198,6 +223,7 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
             setExtraJsonText("");
             if (nextPlat === "公众号") {
               setContentType("wechat_draft");
+              setAction("immediate_draft");
             } else if (nextPlat !== "抖音" && nextPlat !== "小红书" && contentType === "pics") {
               setContentType("video");
             }
@@ -224,7 +250,11 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
         </Field>}
         {result?.error && <p className="error-text" role="alert">{result.error}</p>}
         {result && !result.error && !accounts.length && (
-          <Notice>没有可用的{platform}账号。请在「运营 → 账号与授权」检查是否已授权并同步账号。</Notice>
+          <Notice>
+            {wechat
+              ? "尚未接入公众号账号。请前往「运营 → 账号与授权」点击「接入公众号（官方API）」添加公众号。"
+              : `没有可用的${platform}账号。请在「运营 → 账号与授权」检查是否已授权并同步账号。`}
+          </Notice>
         )}
         {draftId && !content && <p className="muted" role="status">正在读取稿件和媒体…</p>}
         {content?.error && <p className="error-text" role="alert">{content.error}</p>}
@@ -261,18 +291,30 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
           />
         )}
         <Field label="执行方式">
-          <select value={effectiveAction} disabled={saving || wechat || manual} onChange={(e) => {
+          <select value={effectiveAction} disabled={saving || manual} onChange={(e) => {
             setAction(e.target.value);
             setSaveError("");
           }}>
-            {!wechat && !manual && <>
-              <option value="auto_publish">正式发布</option>
-              <option value="scheduled_draft">定时推送草稿箱</option>
-            </>}
-            {manual ? <option value="manual">人工发布</option> : <option value="immediate_draft">立即推送草稿箱</option>}
+            {manual ? (
+              <option value="manual">人工发布</option>
+            ) : wechat ? (
+              <>
+                <option value="immediate_draft">立即推送公众号草稿箱</option>
+                <option value="scheduled_draft">定时推送公众号草稿箱</option>
+                <option value="auto_publish" disabled={!wechatCertified}>
+                  {wechatCertified ? "定时自动正式发表（已认证公众号）" : "定时自动正式发表（需已认证且已配置公众号 API）"}
+                </option>
+              </>
+            ) : (
+              <>
+                <option value="auto_publish">正式发布</option>
+                <option value="scheduled_draft">定时推送草稿箱</option>
+                <option value="immediate_draft">立即推送草稿箱</option>
+              </>
+            )}
           </select>
         </Field>
-        {formal && (
+        {formal && !wechat && (
           <Field label="定时调度方式">
             <select value={scheduleOwner} disabled={saving} onChange={(e) => setScheduleOwner(e.target.value)}>
               <option value="server">服务器到点执行</option>
@@ -285,7 +327,12 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
             onChange={e => { setPlannedTime(e.target.value); setSaveError(""); }} />
         </Field>}
         <Notice>{manual ? "创建后可在发布任务查看正文和媒体。请在平台发表后登记凭证。"
-          : wechat ? "稿件进入公众号草稿流程，群发后可在发布任务登记公开链接。"
+          : wechat
+            ? (formal
+              ? "服务端将在计划时间通过微信官方 API 自动上传封面与正文插图，并提交正式发表（freepublish），完成后自动回填文章链接。"
+              : immediate
+                ? "创建后服务端将立即通过微信官方 API 推送图文到公众号草稿箱（含封面与正文插图）；认证号可在发布任务中一键转正式发表。"
+                : "服务端将在计划时间自动把图文推送到公众号草稿箱（含封面与正文插图）。")
           : immediate ? "创建后，后台会推送草稿箱。"
           : !formal ? "到计划时间推送草稿箱。"
           : scheduleOwner === "platform" ? "创建后，后台会提前向平台提交定时发布任务。"

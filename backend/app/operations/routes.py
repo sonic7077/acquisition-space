@@ -80,6 +80,18 @@ class BindAccountInput(BaseModel):
     ip_id: str = Field(min_length=1)
 
 
+class WechatAccountInput(BaseModel):
+    nickname: str = Field(min_length=1, max_length=80)
+    app_id: str = Field(default="", max_length=64)
+    app_secret: str = Field(default="", max_length=128)
+    author: str = Field(default="", max_length=16)
+    certified: bool = False
+    need_open_comment: bool = False
+    remark: str = Field(default="", max_length=200)
+    ip_id: str | None = Field(default=None, max_length=64)
+    verify: bool = True
+
+
 class LoginLinkInput(BaseModel):
     platform: str = Field(min_length=1, max_length=32)
     node_id: str | None = None
@@ -353,6 +365,42 @@ def register_operations(app, authenticated_user):
         if source not in ("local_agent", "promoter_import", "web_iframe"):
             raise HTTPException(400, "source 仅支持 local_agent / web_iframe")
         return service.sync_accounts(actor, node_id=payload.get("node_id"), default_source=source)
+
+    @app.post("/api/ops/accounts/wechat")
+    def create_wechat_account(data: WechatAccountInput, actor=Depends(actor_dep)):
+        return service.upsert_wechat_account(
+            actor,
+            account_id=None,
+            nickname=data.nickname,
+            app_id=data.app_id,
+            app_secret=data.app_secret,
+            author=data.author,
+            certified=data.certified,
+            need_open_comment=data.need_open_comment,
+            remark=data.remark,
+            ip_id=data.ip_id,
+            verify=data.verify,
+        )
+
+    @app.put("/api/ops/accounts/{account_id}/wechat")
+    def update_wechat_account(account_id: str, data: WechatAccountInput, actor=Depends(actor_dep)):
+        return service.upsert_wechat_account(
+            actor,
+            account_id=account_id,
+            nickname=data.nickname,
+            app_id=data.app_id,
+            app_secret=data.app_secret,
+            author=data.author,
+            certified=data.certified,
+            need_open_comment=data.need_open_comment,
+            remark=data.remark,
+            ip_id=data.ip_id,
+            verify=data.verify,
+        )
+
+    @app.post("/api/ops/accounts/{account_id}/wechat/verify")
+    def verify_wechat_account(account_id: str, actor=Depends(actor_dep)):
+        return service.verify_wechat_account(actor, account_id)
 
     @app.get("/api/ops/accounts/duplicates")
     def list_duplicate_accounts(node_id: str | None = None, actor=Depends(actor_dep)):

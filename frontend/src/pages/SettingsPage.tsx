@@ -84,6 +84,15 @@ const CONFIG: Record<
       ["voice_name", "默认音色名称（可选）"],
     ],
   },
+  wechat: {
+    name: "微信公众号",
+    desc: "配置微信公众平台默认 AppID / AppSecret（服务端直连官方 API）。保存后可在「账号与授权」接入多个公众号，支持继承本组默认密钥或逐号独立配置。",
+    fields: [
+      ["app_id", "默认 AppID"],
+      ["app_secret", "默认 AppSecret", "password"],
+      ["author", "默认作者名（最多 8 字，可选）"],
+    ],
+  },
   executor: {
     name: "发布执行器",
     desc: "1:1 本机伴生模式：每位操作者在个人电脑运行本机执行端，此处仅配置定时调度窗口、安全开关与安装包地址。",
@@ -224,6 +233,29 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       setBusy(false);
     }
   }
+  async function checkWechatConnection() {
+    setBusy(true);
+    setConnectionCheck(previous => ({
+      ...previous,
+      wechat: { message: "正在测试已保存的微信公众号 AppID / AppSecret 与草稿箱权限…" },
+    }));
+    try {
+      const res = await post("/settings/wechat/check", {});
+      setConnectionCheck(previous => ({
+        ...previous,
+        wechat: {
+          message: `微信公众号接口连通正常（当前草稿箱已有 ${res?.draft_count ?? 0} 篇草稿）`,
+        },
+      }));
+    } catch (err) {
+      setConnectionCheck(previous => ({
+        ...previous,
+        wechat: { message: getError(err), error: true },
+      }));
+    } finally {
+      setBusy(false);
+    }
+  }
   async function clearCredentials() {
     setBusy(true);
     try {
@@ -258,7 +290,11 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
         data[key] = Number(v);
       } else data[key] = key === "overlap_max" ? Number(v) / 100 : type === "number" ? Number(v) : v;
     });
-    if (isChanjing || ["model","collection","feishu","image_generation","minimax_tts"].includes(tab)) data.enabled = f.get("enabled") === "on";
+    if (isChanjing || ["model","collection","feishu","image_generation","minimax_tts","wechat"].includes(tab)) data.enabled = f.get("enabled") === "on";
+    if (tab === "wechat") {
+      data.enable_freepublish = f.get("enable_freepublish") === "on";
+      data.need_open_comment = f.get("need_open_comment") === "on";
+    }
     if (tab === "pixel_media") {
       data.enabled = f.get("enabled") === "on";
     }
@@ -372,6 +408,21 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
               {tab === "minimax_tts" && <label className="check-row">
                 <input name="enabled" type="checkbox" defaultChecked={Boolean(settings.minimax_tts?.enabled)} />启用统一音频服务（用于全站视频配音与声音克隆）
               </label>}
+              {tab === "wechat" && <>
+                <label className="check-row">
+                  <input name="enabled" type="checkbox" defaultChecked={Boolean(settings.wechat?.enabled ?? true)} />启用系统默认微信公众号官方 API 配置
+                </label>
+                <label className="check-row">
+                  <input name="enable_freepublish" type="checkbox" defaultChecked={Boolean(settings.wechat?.enable_freepublish)} />默认公众号已通过微信认证，允许自动正式发表（freepublish）
+                </label>
+                <label className="check-row">
+                  <input name="need_open_comment" type="checkbox" defaultChecked={Boolean(settings.wechat?.need_open_comment)} />推送草稿时默认开启文章留言功能
+                </label>
+                <p className="muted" style={{ fontSize: 12, lineHeight: 1.6 }}>
+                  使用前请在微信公众平台「设置与开发 → 基本配置」获取 AppID 与 AppSecret，并将本系统服务器出口 IP 加入「IP 白名单」。
+                  未认证订阅号可正常自动推草稿箱（含封面与正文插图）；已认证公众号勾选上方开关后支持定时自动正式发表与自动回填文章链接。
+                </p>
+              </>}
               {isChanjing && <>
                 <label className="check-row"><input name="enabled" type="checkbox"
                   defaultChecked={Boolean(settings.framevideo?.enabled || settings.chanjing_agent?.enabled)} />启用数字人</label>
@@ -399,6 +450,11 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                     测试连接
                   </button>
                 )}
+                {tab === "wechat" && (
+                  <button type="button" disabled={busy} onClick={checkWechatConnection}>
+                    测试微信连通性
+                  </button>
+                )}
                 {CONFIG[tab].fields.some(
                   (f) =>
                     f[2] === "password" &&
@@ -418,6 +474,12 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                 <p role={connectionCheck[tab]?.error ? "alert" : "status"}
                   className={connectionCheck[tab]?.error ? "error-text" : "muted"}>
                   {connectionCheck[tab]?.message ?? "测试连接使用已保存的统一凭据，同时验证数字人开放平台直连与 Agent MCP。"}
+                </p>
+              )}
+              {tab === "wechat" && connectionCheck.wechat && (
+                <p role={connectionCheck.wechat.error ? "alert" : "status"}
+                  className={connectionCheck.wechat.error ? "error-text" : "muted"}>
+                  {connectionCheck.wechat.message}
                 </p>
               )}
               {CONFIG[tab].fields.some(([, , type]) => type === "password") && <p className="muted">

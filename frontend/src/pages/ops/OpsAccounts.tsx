@@ -56,6 +56,18 @@ export default function OpsAccounts(c: Ctx) {
     [offlineAccountTarget, setOfflineAccountTarget] = useState<Row | null>(null),
     [softDeleteTarget, setSoftDeleteTarget] = useState<Row | null>(null),
     [hardDeleteTarget, setHardDeleteTarget] = useState<Row | null>(null),
+    [wechatModal, setWechatModal] = useState<{ mode: "create" | "edit"; account?: Row } | null>(null),
+    [wxName, setWxName] = useState(""),
+    [wxCredMode, setWxCredMode] = useState<"system" | "custom">("custom"),
+    [wxAppId, setWxAppId] = useState(""),
+    [wxAppSecret, setWxAppSecret] = useState(""),
+    [wxAuthor, setWxAuthor] = useState(""),
+    [wxCertified, setWxCertified] = useState(false),
+    [wxComment, setWxComment] = useState(false),
+    [wxRemark, setWxRemark] = useState(""),
+    [wxVerifyNow, setWxVerifyNow] = useState(true),
+    [wxError, setWxError] = useState(""),
+    [wxSaving, setWxSaving] = useState(false),
     [busy, setBusy] = useState(false);
   const pollInflightRef = useRef(false);
   const loginReqSeqRef = useRef(0);
@@ -255,6 +267,78 @@ export default function OpsAccounts(c: Ctx) {
     }, "账号备注已更新");
   }
 
+  function openWechatModal(account?: Row) {
+    setWxError("");
+    if (account) {
+      setWechatModal({ mode: "edit", account });
+      setWxName(String(account.nickname || ""));
+      const isCustom = account.wechat_cred_source === "account";
+      setWxCredMode(isCustom ? "custom" : "system");
+      setWxAppId(isCustom && account.vendor_uid && !String(account.vendor_uid).startsWith("wxmp_") ? String(account.vendor_uid) : "");
+      setWxAppSecret("");
+      setWxAuthor(String(account.wechat_author || ""));
+      setWxCertified(Boolean(account.wechat_certified));
+      setWxComment(Boolean(account.wechat_need_open_comment));
+      setWxRemark(String(account.remark || ""));
+      setWxVerifyNow(true);
+    } else {
+      setWechatModal({ mode: "create" });
+      setWxName("");
+      setWxCredMode("custom");
+      setWxAppId("");
+      setWxAppSecret("");
+      setWxAuthor("");
+      setWxCertified(false);
+      setWxComment(false);
+      setWxRemark("");
+      setWxVerifyNow(true);
+    }
+  }
+
+  async function submitWechatAccount(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!wechatModal || wxSaving) return;
+    setWxSaving(true);
+    setWxError("");
+    try {
+      const payload = {
+        nickname: wxName.trim(),
+        app_id: wxCredMode === "custom" ? wxAppId.trim() : "",
+        app_secret: wxCredMode === "custom" ? wxAppSecret.trim() : "",
+        author: wxAuthor.trim(),
+        certified: wxCertified,
+        need_open_comment: wxComment,
+        remark: wxRemark.trim(),
+        verify: wxVerifyNow,
+      };
+      const res = await c.run(async () => {
+        try {
+          if (wechatModal.mode === "edit" && wechatModal.account) {
+            return await api<Row>(`/ops/accounts/${wechatModal.account.id}/wechat`, {
+              method: "PUT",
+              body: JSON.stringify(payload),
+            });
+          }
+          return await post("/ops/accounts/wechat", payload);
+        } catch (err) {
+          setWxError(getError(err));
+          throw err;
+        }
+      });
+      if (res) {
+        if (res.verify_warning) {
+          c.notify(`公众号已保存，但连通测试未通过：${res.verify_warning}`);
+        } else {
+          c.notify(wechatModal.mode === "edit" ? `公众号「${res.nickname}」配置已更新` : `公众号「${res.nickname}」已接入`);
+        }
+        setWechatModal(null);
+        load();
+      }
+    } finally {
+      setWxSaving(false);
+    }
+  }
+
   const accountPage = usePagination(accounts, JSON.stringify([includeRemoved, filterAvailability]));
 
   return (
@@ -326,6 +410,16 @@ export default function OpsAccounts(c: Ctx) {
                 {cn}
               </button>
             ))}
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              onClick={() => openWechatModal()}
+              style={{ padding: "5px 10px", fontSize: 13 }}
+            >
+              <Plus size={13} />
+              接入公众号（官方API）
+            </button>
             {c.me.role === "admin" && (
               <button
                 type="button"
@@ -443,6 +537,19 @@ export default function OpsAccounts(c: Ctx) {
                       <td>
                         {a.platform === "Channels" ? (
                           <small>{a.is_verified ? "已诊断" : "未诊断"}</small>
+                        ) : a.platform === "GongZhongHao" ? (
+                          <div>
+                            <small>
+                              {a.wechat_configured
+                                ? (a.wechat_certified ? "官方API · 已认证可发表" : "官方API · 推草稿箱")
+                                : "未配置密钥"}
+                            </small>
+                            {a.wechat_cred_source && a.wechat_cred_source !== "none" && (
+                              <small className="muted" style={{ display: "block" }}>
+                                {a.wechat_cred_source === "system" ? "继承系统默认密钥" : `独立密钥 ${a.wechat_app_id_masked || ""}`}
+                              </small>
+                            )}
+                          </div>
                         ) : (
                           <small className="muted">—</small>
                         )}
@@ -455,6 +562,27 @@ export default function OpsAccounts(c: Ctx) {
                                 <MessageSquarePlus size={14} />
                                 备注
                               </button>
+                            )}
+                            {canManage && a.platform === "GongZhongHao" && (
+                              <>
+                                <button className="text-button" disabled={busy} onClick={() => openWechatModal(a)}>
+                                  配置API
+                                </button>
+                                <button
+                                  className="text-button"
+                                  disabled={busy || !a.wechat_configured}
+                                  onClick={() =>
+                                    c.run(async () => {
+                                      const res = await post(`/ops/accounts/${a.id}/wechat/verify`, {});
+                                      load();
+                                      return res;
+                                    }, `公众号「${a.nickname}」官方接口连通正常`)
+                                  }
+                                >
+                                  <ShieldCheck size={14} />
+                                  测试连通
+                                </button>
+                              </>
                             )}
                             {canOperateNode && a.platform !== "GongZhongHao" && (
                               <button
@@ -522,7 +650,7 @@ export default function OpsAccounts(c: Ctx) {
                                 </button>
                               </>
                             )}
-                            {canRemove && (
+                            {canRemove && a.platform !== "GongZhongHao" && (
                               <button
                                 className="text-button"
                                 disabled={liveDisabled}
@@ -1064,6 +1192,119 @@ export default function OpsAccounts(c: Ctx) {
                 取消
               </button>
               <button className="danger">确认永久物理删除</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+      {wechatModal && (
+        <Modal
+          title={wechatModal.mode === "edit" ? `配置公众号官方 API · ${wechatModal.account?.nickname}` : "接入微信公众号（官方 API）"}
+          onClose={() => !wxSaving && setWechatModal(null)}
+        >
+          <Notice>
+            微信公众号由服务端直接调用微信官方 REST API，无需本机桌面执行端在线。
+            请在微信公众平台「设置与开发 → 基本配置」获取 AppID / AppSecret，并将服务器出口 IP 加入 IP 白名单。
+          </Notice>
+          <form onSubmit={submitWechatAccount} style={{ display: "grid", gap: 10 }}>
+            <Field label="公众号名称（必填）">
+              <input
+                required
+                maxLength={80}
+                value={wxName}
+                disabled={wxSaving}
+                placeholder="例如：张伟保险规划笔记"
+                onChange={(e) => setWxName(e.target.value)}
+              />
+            </Field>
+            <Field label="接口密钥来源">
+              <select
+                value={wxCredMode}
+                disabled={wxSaving}
+                onChange={(e) => setWxCredMode(e.target.value as "system" | "custom")}
+              >
+                <option value="custom">为此公众号单独填写 AppID / AppSecret（多号推荐）</option>
+                <option value="system">继承「系统设置 → 微信公众号」默认配置</option>
+              </select>
+            </Field>
+            {wxCredMode === "custom" && (
+              <div className="ai-media-grid">
+                <Field label="公众号 AppID">
+                  <input
+                    maxLength={64}
+                    value={wxAppId}
+                    disabled={wxSaving}
+                    placeholder="wx..."
+                    onChange={(e) => setWxAppId(e.target.value)}
+                  />
+                </Field>
+                <Field label={wechatModal.mode === "edit" ? "AppSecret（留空保留原值）" : "公众号 AppSecret"}>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    maxLength={128}
+                    value={wxAppSecret}
+                    disabled={wxSaving}
+                    placeholder={wechatModal.mode === "edit" ? "留空保持已保存密钥" : "请输入 AppSecret"}
+                    onChange={(e) => setWxAppSecret(e.target.value)}
+                  />
+                </Field>
+              </div>
+            )}
+            <div className="ai-media-grid">
+              <Field label="默认文章作者（最多 8 字）">
+                <input
+                  maxLength={8}
+                  value={wxAuthor}
+                  disabled={wxSaving}
+                  placeholder="可选，如：张伟"
+                  onChange={(e) => setWxAuthor(e.target.value)}
+                />
+              </Field>
+              <Field label="备注">
+                <input
+                  maxLength={200}
+                  value={wxRemark}
+                  disabled={wxSaving}
+                  placeholder="例如：主号 / 服务号"
+                  onChange={(e) => setWxRemark(e.target.value)}
+                />
+              </Field>
+            </div>
+            <label className="check-row" style={{ margin: 0 }}>
+              <input
+                type="checkbox"
+                checked={wxCertified}
+                disabled={wxSaving}
+                onChange={(e) => setWxCertified(e.target.checked)}
+              />
+              该公众号已通过微信认证（开启后支持定时自动正式发表 freepublish）
+            </label>
+            <label className="check-row" style={{ margin: 0 }}>
+              <input
+                type="checkbox"
+                checked={wxComment}
+                disabled={wxSaving}
+                onChange={(e) => setWxComment(e.target.checked)}
+              />
+              默认开启文章留言功能
+            </label>
+            <label className="check-row" style={{ margin: 0 }}>
+              <input
+                type="checkbox"
+                checked={wxVerifyNow}
+                disabled={wxSaving}
+                onChange={(e) => setWxVerifyNow(e.target.checked)}
+              />
+              保存时立即测试微信接口连通性
+            </label>
+            {wxError && <p className="error-text" role="alert">{wxError}</p>}
+            <div className="modal-actions">
+              <button type="button" disabled={wxSaving} onClick={() => setWechatModal(null)}>
+                取消
+              </button>
+              <button className="primary" disabled={wxSaving || !wxName.trim()}>
+                {wxSaving ? "正在保存…" : wechatModal.mode === "edit" ? "保存修改" : "保存并接入"}
+              </button>
             </div>
           </form>
         </Modal>
