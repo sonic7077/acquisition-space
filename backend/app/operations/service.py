@@ -7345,37 +7345,139 @@ class VcatOperationsService:
             return acc, node
 
     @staticmethod
-    def _extract_interaction_rows(payload: Any) -> list[dict[str, Any]]:
+    def _extract_interaction_rows(payload: Any, _depth: int = 0) -> list[dict[str, Any]]:
+        if _depth > 3:
+            return []
+        if isinstance(payload, str):
+            txt = payload.strip()
+            if txt.startswith(("{", "[")):
+                try:
+                    return VcatOperationsService._extract_interaction_rows(json.loads(txt), _depth + 1)
+                except Exception:
+                    return []
+            return []
         if isinstance(payload, list):
-            return [x for x in payload if isinstance(x, dict)]
+            out: list[dict[str, Any]] = []
+            for x in payload:
+                if not isinstance(x, dict):
+                    continue
+                # Flatten per-account grouped responses like [{"uid": "...", "comments": [...]}]
+                nested_found = False
+                for sub_key in ("comments", "commentList", "sessions", "sessionList", "conversations", "list", "items"):
+                    sub = x.get(sub_key)
+                    if isinstance(sub, list) and sub and all(isinstance(it, dict) for it in sub):
+                        parent_uid = x.get("accountUid") or x.get("uid") or x.get("vendor_uid")
+                        parent_nick = x.get("accountNickname") or x.get("nickname") or x.get("accountName")
+                        parent_plat = x.get("platform")
+                        for it in sub:
+                            merged = dict(it)
+                            if parent_uid and not merged.get("accountUid"):
+                                merged["accountUid"] = parent_uid
+                            if parent_nick and not merged.get("accountNickname"):
+                                merged["accountNickname"] = parent_nick
+                            if parent_plat and not merged.get("platform"):
+                                merged["platform"] = parent_plat
+                            out.append(merged)
+                        nested_found = True
+                        break
+                if not nested_found:
+                    out.append(x)
+            return out
         if not isinstance(payload, dict):
             return []
-        for key in ("list", "items", "comments", "sessions", "records", "rows"):
+        for key in (
+            "list", "items", "comments", "commentList", "comment_list",
+            "sessions", "sessionList", "session_list", "conversations", "dialogs", "chats",
+            "records", "rows", "messages", "accounts",
+        ):
             val = payload.get(key)
             if isinstance(val, list):
-                return [x for x in val if isinstance(x, dict)]
-        data = payload.get("data")
-        if isinstance(data, list):
-            return [x for x in data if isinstance(x, dict)]
-        if isinstance(data, dict):
-            for key in ("list", "items", "comments", "sessions", "records", "rows"):
-                val = data.get(key)
-                if isinstance(val, list):
-                    return [x for x in val if isinstance(x, dict)]
+                return VcatOperationsService._extract_interaction_rows(val, _depth + 1)
+        for wrap in ("data", "result", "payload"):
+            inner = payload.get(wrap)
+            if isinstance(inner, (dict, list, str)):
+                found = VcatOperationsService._extract_interaction_rows(inner, _depth + 1)
+                if found:
+                    return found
         return []
 
     @staticmethod
-    def _extract_row_uid(raw: dict[str, Any]) -> str:
-        for key in ("uid", "accountUid", "account_uid", "authorUid", "author_uid", "platformUid", "platform_uid"):
+    def _extract_candidate_uids(raw: dict[str, Any]) -> list[str]:
+        """Collect all candidate account UIDs from a comment/session row, preferring explicit accountUid fields over generic uid."""
+        cands: list[str] = []
+        primary_keys = (
+            "accountUid", "account_uid", "accountId", "account_id",
+            "ownerUid", "owner_uid", "belongUid", "myUid", "selfUid",
+            "platformUid", "platform_uid", "vendor_uid",
+        )
+        secondary_keys = ("uid", "authorUid", "author_uid")
+        for key in primary_keys:
             val = raw.get(key)
             if val is not None and str(val).strip():
-                return str(val).strip()
-        acc_obj = raw.get("account")
-        if isinstance(acc_obj, dict):
-            for key in ("uid", "accountUid", "vendor_uid"):
-                val = acc_obj.get(key)
-                if val is not None and str(val).strip():
-                    return str(val).strip()
+                s = str(val).strip()
+                if s not in cands:
+                    cands.append(s)
+        for obj_key in ("account", "accountInfo", "account_info", "owner", "myAccount", "selfAccount"):
+            acc_obj = raw.get(obj_key)
+            if isinstance(acc_obj, dict):
+                for key in ("uid", "accountUid", "account_uid", "vendor_uid", "id"):
+                    val = acc_obj.get(key)
+                    if val is not None and str(val).strip():
+                        s = str(val).strip()
+                        if s not in cands:
+                            cands.append(s)
+        for key in secondary_keys:
+            val = raw.get(key)
+            if val is not None and str(val).strip():
+                s = str(val).strip()
+                if s not in cands:
+                    cands.append(s)
+        return cands
+
+    @staticmethod
+    def _format_interaction_time(val: Any) -> str:
+        if val is None or val == "":
+            return ""
+        if isinstance(val, (int, float)) or (isinstance(val, str) and val.strip().isdigit() and len(val.strip()) in (10, 13)):
+            try:
+                num = float(val)
+                if num > 1e11:
+                    num = num / 1000.0
+                if num > 1e8:
+                    tz_bj = timezone(timedelta(hours=8))
+                    return datetime.fromtimestamp(num, tz=tz_bj).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
+        return str(val).strip()
+
+    @staticmethod
+    def _unwrap_text_field(val: Any) -> str:
+        if val is None:
+            return ""
+        if isinstance(val, dict):
+            for k in ("text", "content", "msg", "message", "summary", "body", "snippet"):
+                if val.get(k) not in (None, ""):
+                    return str(val[k]).strip()
+            return ""
+        return str(val).strip()
+
+    @staticmethod
+    def _extract_nested_name(raw: dict[str, Any], flat_keys: tuple[str, ...], obj_keys: tuple[str, ...]) -> str:
+        for k in flat_keys:
+            val = raw.get(k)
+            if val not in (None, "") and not isinstance(val, (dict, list)):
+                s = str(val).strip()
+                if s:
+                    return s
+        for ok in obj_keys:
+            obj = raw.get(ok)
+            if isinstance(obj, dict):
+                for nk in ("nickname", "nickName", "name", "userName", "user_name", "displayName"):
+                    val = obj.get(nk)
+                    if val not in (None, ""):
+                        s = str(val).strip()
+                        if s:
+                            return s
         return ""
 
     def _interaction_query_targets(
@@ -7453,25 +7555,33 @@ class VcatOperationsService:
         uids: list[str],
         uid_to_acc: dict[str, dict[str, Any]],
         nick_to_acc: dict[tuple[str, str], dict[str, Any]],
+        *,
+        scoped_to_single_uid: bool = False,
     ) -> tuple[dict[str, Any] | None, str]:
-        v_uid = self._extract_row_uid(raw)
-        if v_uid and v_uid in uid_to_acc:
-            return uid_to_acc[v_uid], v_uid
-        if not v_uid and len(uids) == 1:
-            return uid_to_acc.get(uids[0]), uids[0]
-        raw_plat = str(raw.get("platform") or (raw.get("account") or {}).get("platform") or "").strip().lower()
-        raw_acc_nick = ""
-        for k in ("accountNickname", "account_nickname", "accountName", "account_name"):
-            if raw.get(k):
-                raw_acc_nick = str(raw.get(k)).strip().lower()
-                break
-        if not raw_acc_nick and isinstance(raw.get("account"), dict):
-            raw_acc_nick = str(raw["account"].get("nickname") or raw["account"].get("name") or "").strip().lower()
+        cand_uids = self._extract_candidate_uids(raw)
+        for cand in cand_uids:
+            if cand in uid_to_acc:
+                return uid_to_acc[cand], cand
+        raw_plat = str(
+            raw.get("platform")
+            or (raw.get("account") if isinstance(raw.get("account"), dict) else {}).get("platform")
+            or (raw.get("accountInfo") if isinstance(raw.get("accountInfo"), dict) else {}).get("platform")
+            or ""
+        ).strip().lower()
+        raw_acc_nick = self._extract_nested_name(
+            raw,
+            ("accountNickname", "account_nickname", "accountName", "account_name", "myNickname", "ownerNickname", "ownerName"),
+            ("account", "accountInfo", "account_info", "owner", "myAccount", "selfAccount"),
+        ).lower()
         if raw_acc_nick:
             matched = nick_to_acc.get((raw_plat, raw_acc_nick)) or nick_to_acc.get(("", raw_acc_nick))
             if matched:
-                return matched, v_uid or str(matched.get("vendor_uid") or "")
-        return None, v_uid
+                return matched, str(matched.get("vendor_uid") or "")
+        # If VCAT was explicitly queried with a single account UID (or raw omitted account UID on a single-account node),
+        # trust the scoped account so commenter/peer UIDs or platform display IDs never cause rows to be dropped.
+        if len(uids) == 1 and (scoped_to_single_uid or not cand_uids):
+            return uid_to_acc.get(uids[0]), uids[0]
+        return None, (cand_uids[0] if cand_uids else "")
 
     def _query_vcat_interaction_list(
         self,
@@ -7480,19 +7590,23 @@ class VcatOperationsService:
         node_id: str,
         account_id: str | None,
         uids: list[str],
+        platform_code: str | None = None,
         action_type: str,
         tool_name: str,
-    ) -> tuple[list[dict[str, Any]], str | None]:
+    ) -> tuple[list[dict[str, Any]], str | None, bool, dict[str, Any]]:
         """Resiliently call vcat_list_comments / vcat_list_message_sessions with automatic fallback if a stale UID poisons the batch."""
         last_err: str | None = None
-        attempts: list[dict[str, Any]] = []
+        attempts: list[tuple[dict[str, Any], bool]] = []
         if uids:
-            attempts.append({"uids": uids[:20], "page": 1, "pageSize": 30})
+            attempts.append(({"uids": uids[:20], "page": 1, "pageSize": 30}, len(uids) == 1))
             if len(uids) == 1:
-                attempts.append({"uid": uids[0], "page": 1, "pageSize": 30})
-        attempts.append({"page": 1, "pageSize": 30})
+                attempts.append(({"uid": uids[0], "page": 1, "pageSize": 30}, True))
+                if platform_code:
+                    attempts.append(({"uid": uids[0], "platform": platform_code, "page": 1, "pageSize": 30}, True))
+        attempts.append(({"page": 1, "pageSize": 30}, False))
 
-        for idx, args in enumerate(attempts):
+        last_meta: dict[str, Any] = {}
+        for idx, (args, is_single_scoped) in enumerate(attempts):
             _, res = self._execute_mcp(
                 actor=actor,
                 node_id=node_id,
@@ -7504,12 +7618,21 @@ class VcatOperationsService:
             )
             if res.ok:
                 rows = self._extract_interaction_rows(res.payload)
+                payload_keys = list(res.payload.keys())[:12] if isinstance(res.payload, dict) else [type(res.payload).__name__]
+                sample_keys = list(rows[0].keys())[:15] if rows and isinstance(rows[0], dict) else []
+                last_meta = {
+                    "attempt": idx,
+                    "args_keys": list(args.keys()),
+                    "raw_count": len(rows),
+                    "payload_keys": payload_keys,
+                    "sample_keys": sample_keys,
+                }
                 if rows or idx == len(attempts) - 1:
-                    return rows, None
-                # If filtered query returned 0 rows and we haven't tried unfiltered fallback yet, try next attempt
+                    return rows, None, is_single_scoped, last_meta
                 continue
             last_err = self._clean_vcat_sync_error(res.error_message, f"{tool_name} 调用失败")
-        return [], last_err
+            last_meta = {"attempt": idx, "args_keys": list(args.keys()), "error": last_err}
+        return [], last_err, False, last_meta
 
     def list_comments(self, actor: User, account_id: str | None = None) -> dict[str, Any]:
         with self.Session() as db:
@@ -7523,45 +7646,68 @@ class VcatOperationsService:
         items: list[dict[str, Any]] = []
         errors: list[str] = []
         seen_ids: set[str] = set()
+        diag: list[dict[str, Any]] = []
         for nid, uids in by_node.items():
-            rows, err = self._query_vcat_interaction_list(
+            single_plat = str(uid_to_acc[uids[0]].get("platform") or "") if len(uids) == 1 and uids[0] in uid_to_acc else None
+            rows, err, scoped_single, meta = self._query_vcat_interaction_list(
                 actor=actor,
                 node_id=nid,
                 account_id=account_id,
                 uids=uids,
+                platform_code=single_plat,
                 action_type="list_comments",
                 tool_name="vcat_list_comments",
             )
+            diag.append(meta)
             if err:
                 errors.append(err)
             for raw in rows:
-                acc_info, v_uid = self._match_interaction_account(raw, uids, uid_to_acc, nick_to_acc)
+                acc_info, v_uid = self._match_interaction_account(
+                    raw, uids, uid_to_acc, nick_to_acc, scoped_to_single_uid=scoped_single,
+                )
                 if account_id and (not acc_info or acc_info["id"] != account_id):
                     continue
                 if not acc_info:
                     if actor.role != "admin" or account_id:
                         continue
-                elif v_uid and v_uid not in uids and acc_info.get("vendor_uid") not in uids:
+                elif not scoped_single and v_uid and v_uid not in uids and acc_info.get("vendor_uid") not in uids:
                     continue
-                cid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("id") or "")
+                cid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("cid") or raw.get("id") or "")
                 dedup_k = f"{acc_info['id'] if acc_info else ''}:{cid}" if cid else ""
                 if dedup_k and dedup_k in seen_ids:
                     continue
                 if dedup_k:
                     seen_ids.add(dedup_k)
+                content_txt = self._unwrap_text_field(
+                    raw.get("content") or raw.get("text") or raw.get("comment") or raw.get("commentText") or raw.get("comment_content") or raw.get("body")
+                )
+                commenter_nick = self._extract_nested_name(
+                    raw,
+                    ("nickname", "nickName", "userName", "user_name", "commenterName", "fromNickname", "fromUserName", "authorName"),
+                    ("user", "commenter", "from", "fromUser", "author"),
+                )
+                replied_flag = raw.get("replied")
+                if replied_flag is None:
+                    replied_flag = raw.get("isReplied") if raw.get("isReplied") is not None else raw.get("is_replied")
+                if replied_flag is None:
+                    r_stat = str(raw.get("replyStatus") or raw.get("status") or "").strip().lower()
+                    replied_flag = r_stat in ("1", "replied", "done", "true") or int(raw.get("replyCount") or raw.get("reply_count") or 0) > 0
+                c_time = self._format_interaction_time(
+                    raw.get("createTime") or raw.get("create_time") or raw.get("commentTime") or raw.get("comment_time") or raw.get("time") or raw.get("createdAt") or raw.get("timestamp")
+                )
                 items.append({
                     **raw,
                     "commentId": cid or raw.get("commentId"),
-                    "content": raw.get("content") or raw.get("text") or raw.get("comment") or "",
-                    "nickname": raw.get("nickname") or raw.get("userName") or raw.get("user_name") or raw.get("authorName") or raw.get("commenterName") or "",
-                    "replied": bool(raw.get("replied") if raw.get("replied") is not None else (raw.get("isReplied") or (raw.get("replyCount") or 0) > 0)),
-                    "createTime": raw.get("createTime") or raw.get("create_time") or raw.get("time") or raw.get("createdAt") or "",
-                    "postTitle": raw.get("postTitle") or raw.get("title") or raw.get("workTitle") or "",
+                    "content": content_txt,
+                    "nickname": commenter_nick,
+                    "replied": bool(replied_flag),
+                    "createTime": c_time,
+                    "postTitle": raw.get("postTitle") or raw.get("title") or raw.get("workTitle") or raw.get("noteTitle") or "",
                     "account_id": acc_info["id"] if acc_info else None,
                     "account_nickname": (acc_info.get("nickname") if acc_info else None) or raw.get("accountNickname") or raw.get("accountName") or "",
                     "platform_name": (acc_info.get("platform_name") if acc_info else None) or PLATFORM_CN_MAP.get(str(raw.get("platform") or ""), str(raw.get("platform") or "")),
                 })
-        result: dict[str, Any] = {"list": items, "total": len(items), "allow_interaction_write": allow_write}
+        result: dict[str, Any] = {"list": items, "total": len(items), "allow_interaction_write": allow_write, "meta": diag}
         if not items and errors:
             result["notice"] = errors[0]
         return result
@@ -7585,17 +7731,25 @@ class VcatOperationsService:
         if not isinstance(res.payload, dict):
             return {"raw": res.payload}
         p = res.payload
-        inner = p.get("data") if isinstance(p.get("data"), dict) else p
+        inner = p.get("data") if isinstance(p.get("data"), dict) else (p.get("result") if isinstance(p.get("result"), dict) else p)
         out = dict(p)
         if "todayNew" not in out:
-            for k in ("todayNew", "today_new", "todayCount", "today_count", "newToday"):
+            for k in ("todayNew", "today_new", "todayCount", "today_count", "newToday", "todayComment", "today"):
                 if inner.get(k) is not None:
                     out["todayNew"] = inner[k]
                     break
         if "unreplied" not in out:
-            for k in ("unreplied", "unrepliedCount", "unreplied_count", "pendingReply", "pending_reply", "waitReply"):
+            for k in (
+                "unreplied", "unrepliedCount", "unreplied_count", "todayUnreplied", "today_unreplied",
+                "unreplyCount", "unreply_count", "unreply", "pendingReply", "pending_reply", "waitReply", "noReplyCount",
+            ):
                 if inner.get(k) is not None:
                     out["unreplied"] = inner[k]
+                    break
+        if "total" not in out:
+            for k in ("total", "totalCount", "total_count", "commentCount", "count"):
+                if inner.get(k) is not None:
+                    out["total"] = inner[k]
                     break
         return out
 
@@ -7611,57 +7765,84 @@ class VcatOperationsService:
         items: list[dict[str, Any]] = []
         errors: list[str] = []
         seen_ids: set[str] = set()
+        diag: list[dict[str, Any]] = []
         for nid, uids in by_node.items():
-            rows, err = self._query_vcat_interaction_list(
+            single_plat = str(uid_to_acc[uids[0]].get("platform") or "") if len(uids) == 1 and uids[0] in uid_to_acc else None
+            rows, err, scoped_single, meta = self._query_vcat_interaction_list(
                 actor=actor,
                 node_id=nid,
                 account_id=account_id,
                 uids=uids,
+                platform_code=single_plat,
                 action_type="list_message_sessions",
                 tool_name="vcat_list_message_sessions",
             )
+            diag.append(meta)
             if err:
                 errors.append(err)
             if not rows:
-                # Supplemental check against unread messages if session list returned empty
-                _, unread_res = self._execute_mcp(
-                    actor=actor,
-                    node_id=nid,
-                    account_id=account_id,
-                    action_type="get_unread_messages",
-                    tool_name="vcat_get_unread_messages",
-                    arguments={},
-                    requires_rate_limit=False,
-                )
-                if unread_res.ok:
-                    rows = self._extract_interaction_rows(unread_res.payload)
+                try:
+                    _, unread_res = self._execute_mcp(
+                        actor=actor,
+                        node_id=nid,
+                        account_id=account_id,
+                        action_type="get_unread_messages",
+                        tool_name="vcat_get_unread_messages",
+                        arguments={},
+                        requires_rate_limit=False,
+                    )
+                    if unread_res.ok:
+                        rows = self._extract_interaction_rows(unread_res.payload)
+                        scoped_single = False
+                        diag.append({"fallback": "unread_messages", "raw_count": len(rows)})
+                except HTTPException:
+                    pass
             for raw in rows:
-                acc_info, v_uid = self._match_interaction_account(raw, uids, uid_to_acc, nick_to_acc)
+                acc_info, v_uid = self._match_interaction_account(
+                    raw, uids, uid_to_acc, nick_to_acc, scoped_to_single_uid=scoped_single,
+                )
                 if account_id and (not acc_info or acc_info["id"] != account_id):
                     continue
                 if not acc_info:
                     if actor.role != "admin" or account_id:
                         continue
-                elif v_uid and v_uid not in uids and acc_info.get("vendor_uid") not in uids:
+                elif not scoped_single and v_uid and v_uid not in uids and acc_info.get("vendor_uid") not in uids:
                     continue
-                sid = str(raw.get("sessionId") or raw.get("session_id") or raw.get("id") or "")
+                sid = str(raw.get("sessionId") or raw.get("session_id") or raw.get("conversationId") or raw.get("dialogId") or raw.get("chatId") or raw.get("id") or "")
                 dedup_k = f"{acc_info['id'] if acc_info else ''}:{sid}" if sid else ""
                 if dedup_k and dedup_k in seen_ids:
                     continue
                 if dedup_k:
                     seen_ids.add(dedup_k)
+                peer_nick = self._extract_nested_name(
+                    raw,
+                    ("peerNickname", "peer_nickname", "peerName", "peer_name", "targetNickname", "fromNickname", "userNickname", "nickname", "userName", "fromName", "name"),
+                    ("peer", "target", "user", "from", "fromUser", "contact"),
+                )
+                last_msg = self._unwrap_text_field(
+                    raw.get("lastMessage") or raw.get("last_message") or raw.get("lastMsg") or raw.get("lastMsgContent") or raw.get("lastContent") or raw.get("latestMessage") or raw.get("content") or raw.get("text") or raw.get("snippet") or raw.get("preview")
+                )
+                unread_val = raw.get("unreadCount")
+                if unread_val is None:
+                    for uk in ("unread_count", "unread", "unreadNum", "unReadCount"):
+                        if raw.get(uk) is not None:
+                            unread_val = raw[uk]
+                            break
+                last_time = self._format_interaction_time(
+                    raw.get("lastTime") or raw.get("last_time") or raw.get("lastMsgTime") or raw.get("updateTime") or raw.get("update_time") or raw.get("updatedAt") or raw.get("createTime") or raw.get("time") or raw.get("timestamp")
+                )
                 items.append({
                     **raw,
                     "sessionId": sid or raw.get("sessionId"),
-                    "peerNickname": raw.get("peerNickname") or raw.get("peer_nickname") or raw.get("peerName") or raw.get("nickname") or raw.get("userName") or raw.get("fromName") or "",
-                    "lastMessage": raw.get("lastMessage") or raw.get("last_message") or raw.get("lastMsg") or raw.get("content") or raw.get("text") or raw.get("snippet") or "",
-                    "unreadCount": raw.get("unreadCount") if raw.get("unreadCount") is not None else (raw.get("unread_count") if raw.get("unread_count") is not None else (raw.get("unread") or 0)),
-                    "lastTime": raw.get("lastTime") or raw.get("last_time") or raw.get("updateTime") or raw.get("updatedAt") or raw.get("createTime") or "",
+                    "peerNickname": peer_nick,
+                    "lastMessage": last_msg,
+                    "unreadCount": int(unread_val or 0),
+                    "lastTime": last_time,
                     "account_id": acc_info["id"] if acc_info else None,
                     "account_nickname": (acc_info.get("nickname") if acc_info else None) or raw.get("accountNickname") or raw.get("accountName") or "",
                     "platform_name": (acc_info.get("platform_name") if acc_info else None) or PLATFORM_CN_MAP.get(str(raw.get("platform") or ""), str(raw.get("platform") or "")),
                 })
-        result: dict[str, Any] = {"list": items, "total": len(items), "allow_interaction_write": allow_write}
+        result: dict[str, Any] = {"list": items, "total": len(items), "allow_interaction_write": allow_write, "meta": diag}
         if not items and errors:
             result["notice"] = errors[0]
         return result

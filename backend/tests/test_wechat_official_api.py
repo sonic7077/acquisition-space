@@ -832,6 +832,57 @@ def test_interactions_exclude_official_wechat_uids_dedupe_and_fallback_on_stale_
         assert wx_cmt['list'] == []
         assert '微信官方 API' in (wx_cmt.get('notice') or '')
 
+        # 4. Xiaohongshu single-account query where row's `uid` is commenter/peer UID (NOT host vendor_uid)
+        #    and account display ID differs (e.g. 797858484 vs 5e1325c5...) -> MUST NOT drop the comment/session!
+        with app.state.Session.begin() as db:
+            db.add(PlatformAccount(
+                id='acc-xhs-hedgehog', node_id='node-inter-1', owner_user_id=me['id'],
+                vendor_uid='5e1325c5000001000100abcd', platform='XiaoHongShu', platform_name='小红书',
+                nickname='小刺猬先生', source='agent_sync', login_status='登录有效', account_status='active', active=True,
+            ))
+
+        def fake_xhs_mcp(self, *, actor, node_id, account_id, action_type, tool_name, arguments, requires_rate_limit=False):
+            if tool_name == 'vcat_list_comments':
+                return _res(True, payload={
+                    'commentList': [{
+                        'cid': 'xhs_cmt_1',
+                        'uid': 'commenter_fan_999',  # commenter UID, NOT host account UID!
+                        'accountInfo': {'nickname': '小刺猬先生', 'redId': '797858484'},
+                        'commentText': '怎么报名',
+                        'user': {'nickname': 'Aa. 小胖子'},
+                        'createTime': 1765096196,
+                    }],
+                })
+            if tool_name == 'vcat_list_message_sessions':
+                return _res(True, payload={
+                    'sessionList': [{
+                        'conversationId': 'xhs_sess_1',
+                        'uid': 'peer_cat_777',  # peer UID, NOT host account UID!
+                        'accountUid': '5e1325c5000001000100abcd',
+                        'peer': {'nickname': '猫猫小力士'},
+                        'lastMessage': {'text': '再等等其他的吧'},
+                        'unreadNum': 1,
+                        'updateTime': 1765350000000,
+                    }],
+                })
+            return _res(True, payload={})
+
+        monkeypatch.setattr(app.state.ops_service.__class__, '_execute_mcp', fake_xhs_mcp)
+        xhs_cmts = admin.get('/api/ops/comments', params={'account_id': 'acc-xhs-hedgehog'}).json()
+        assert xhs_cmts['total'] == 1
+        assert xhs_cmts['list'][0]['content'] == '怎么报名'
+        assert xhs_cmts['list'][0]['nickname'] == 'Aa. 小胖子'
+        assert xhs_cmts['list'][0]['account_id'] == 'acc-xhs-hedgehog'
+        assert xhs_cmts['list'][0]['createTime'].startswith('2025-') or xhs_cmts['list'][0]['createTime'].startswith('2026-')
+
+        xhs_sess = admin.get('/api/ops/messages/sessions', params={'account_id': 'acc-xhs-hedgehog'}).json()
+        assert xhs_sess['total'] == 1
+        assert xhs_sess['list'][0]['peerNickname'] == '猫猫小力士'
+        assert xhs_sess['list'][0]['lastMessage'] == '再等等其他的吧'
+        assert xhs_sess['list'][0]['account_id'] == 'acc-xhs-hedgehog'
+        assert xhs_sess['list'][0]['unreadCount'] == 1
+
+
 
 
 

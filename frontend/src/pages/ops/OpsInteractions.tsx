@@ -58,6 +58,7 @@ export default function OpsInteractions(c: Ctx) {
       }),
       api<Row>("/ops/comments/summary").then((d) => {
         setSummary(d);
+        if (d.notice && !notices.includes(String(d.notice))) notices.push(String(d.notice));
       }),
       api<Row>(`/ops/messages/sessions${qs}`).then((d) => {
         setSessions(d.list || []);
@@ -128,8 +129,14 @@ export default function OpsInteractions(c: Ctx) {
       <Card
         title={`评论聚合 · ${comments.length}`}
         subtitle={
-          summary && (summary.todayNew !== undefined || summary.unreplied !== undefined)
-            ? `今日新增评论 ${summary.todayNew ?? 0} · 今日待回复 ${summary.unreplied ?? 0}`
+          summary && (summary.todayNew !== undefined || summary.unreplied !== undefined || summary.total !== undefined)
+            ? [
+                summary.todayNew !== undefined ? `今日新增评论 ${summary.todayNew}` : "",
+                summary.unreplied !== undefined ? `待回复 ${summary.unreplied}` : "",
+                summary.total !== undefined ? `累计 ${summary.total}` : "",
+              ]
+                .filter(Boolean)
+                .join(" · ")
             : undefined
         }
         action={

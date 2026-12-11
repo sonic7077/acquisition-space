@@ -86,6 +86,7 @@ ALLOWED_AGENT_TOOLS = {
     "vcat_get_post_daily",
     "vcat_list_comments",
     "vcat_get_comment_summary",
+    "vcat_get_unread_messages",
     "vcat_list_message_sessions",
     "vcat_get_session_messages",
     "vcat_draft_reply",
