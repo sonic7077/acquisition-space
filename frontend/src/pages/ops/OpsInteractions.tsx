@@ -260,6 +260,23 @@ export default function OpsInteractions({
     );
   };
 
+  const mergeSessionDirection = (target: Row, payload?: Row | null) => {
+    if (!payload || payload.lastDirectionVerified !== true) return;
+    const isSelf = Boolean(payload.lastSelfSend === true || payload.lastDirection === "out");
+    setSessions((prev) =>
+      prev.map((item) => {
+        if (item.sessionId !== target.sessionId || item.account_id !== target.account_id) return item;
+        return {
+          ...item,
+          lastSelfSend: isSelf,
+          lastDirection: isSelf ? "out" : "in",
+          lastDirectionVerified: true,
+          directionSource: "verified_thread",
+        };
+      }),
+    );
+  };
+
   const syncUnreadTracking = (rows: Row[], { notifyNew }: { notifyNew: boolean }) => {
     const nextMap = new Map<string, { unread: number; lastTime: string }>();
     const newlyArrived: Row[] = [];
@@ -537,6 +554,7 @@ export default function OpsInteractions({
           setMessages(d.list || []);
           if (d.fetched_at) setMsgFetchedAt(String(d.fetched_at));
           if (d.relatedPost) mergeSessionRelatedPost(msgTarget, d.relatedPost);
+          mergeSessionDirection(msgTarget, d);
         }
       } catch {
         // silent failure during modal heartbeat
@@ -608,15 +626,57 @@ export default function OpsInteractions({
   const sessionCounts = useMemo(() => {
     let unreadSessions = 0;
     let unreadMessages = 0;
+    let unverifiedDirection = 0;
     for (const s of enrichedSessions) {
       const cnt = Number(s.unreadCount || 0);
       if (cnt > 0) {
         unreadSessions += 1;
         unreadMessages += cnt;
       }
+      if (s.lastDirectionVerified === false) {
+        unverifiedDirection += 1;
+      }
     }
-    return { total: enrichedSessions.length, unreadSessions, unreadMessages };
+    return { total: enrichedSessions.length, unreadSessions, unreadMessages, unverifiedDirection };
   }, [enrichedSessions]);
+
+  // While backend background calibration is verifying historical DM directions, poll every 10s (up to 6 ticks)
+  useEffect(() => {
+    if (sessionCounts.unverifiedDirection <= 0) return;
+    let cancelled = false;
+    let attempts = 0;
+    const tick = async () => {
+      if (cancelled || document.visibilityState === "hidden" || dmHbInFlightRef.current) return;
+      attempts += 1;
+      dmHbInFlightRef.current = true;
+      try {
+        const params = new URLSearchParams();
+        if (selectedAcc) params.set("account_id", selectedAcc);
+        if (periodDays && periodDays !== "0") params.set("days", periodDays);
+        const qs = params.toString() ? `?${params.toString()}` : "";
+        const d = await api<Row>(`/ops/messages/sessions${qs}`, { cache: "no-store" });
+        if (!cancelled) {
+          setSessions(d.list || []);
+          if (d.fetched_at) setSessionFetchedAt(String(d.fetched_at));
+        }
+      } catch {
+        // silent background calibration refresh
+      } finally {
+        dmHbInFlightRef.current = false;
+      }
+    };
+    const timer = window.setInterval(() => {
+      if (attempts >= 6) {
+        window.clearInterval(timer);
+        return;
+      }
+      void tick();
+    }, 10_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [sessionCounts.unverifiedDirection > 0, selectedAcc, periodDays]);
 
   const filteredSessions = useMemo(
     () => (unreadOnly ? enrichedSessions.filter((s) => Number(s.unreadCount || 0) > 0) : enrichedSessions),
@@ -635,6 +695,7 @@ export default function OpsInteractions({
       setMessages(d.list || []);
       setMsgFetchedAt(String(d.fetched_at || ""));
       if (d.relatedPost) mergeSessionRelatedPost(s, d.relatedPost);
+      mergeSessionDirection(s, d);
       if (opts?.withAiDraft) {
         const res = await post("/ops/interactions/draft-reply", {
           account_id: s.account_id,
@@ -658,6 +719,7 @@ export default function OpsInteractions({
       setMessages(d.list || []);
       setMsgFetchedAt(String(d.fetched_at || ""));
       if (d.relatedPost) mergeSessionRelatedPost(msgTarget, d.relatedPost);
+      mergeSessionDirection(msgTarget, d);
     } catch (err) {
       setNotice(getError(err));
     } finally {
@@ -691,6 +753,7 @@ export default function OpsInteractions({
       const d = await api<Row>(buildSessionMessagesUrl(msgTarget, true));
       setMessages(d.list || []);
       setMsgFetchedAt(String(d.fetched_at || ""));
+      mergeSessionDirection(msgTarget, d);
       onUnreadChangeRef.current?.();
     }, "私信已发送");
   }
@@ -714,6 +777,9 @@ export default function OpsInteractions({
     sessionCounts.unreadMessages > 0
       ? `未读会话 ${sessionCounts.unreadSessions} 个（共 ${sessionCounts.unreadMessages} 条未读）`
       : "当前周期无未读私信",
+    sessionCounts.unverifiedDirection > 0
+      ? `正在校准 ${sessionCounts.unverifiedDirection} 条历史发言方…`
+      : "",
     sessionFetchedAt ? `同步于 ${shortClock(sessionFetchedAt)}` : "",
   ]
     .filter(Boolean)
@@ -1070,7 +1136,14 @@ export default function OpsInteractions({
                       </td>
                       <td>
                         <div className="ops-content-main">
-                          {s.lastSelfSend === true || s.lastDirection === "out" ? (
+                          {s.lastDirectionVerified === false ? (
+                            <span
+                              className="ops-dir-tag is-pending"
+                              title="正在从对话记录自动校准是我方还是对方发言，稍候自动更新"
+                            >
+                              待校准
+                            </span>
+                          ) : s.lastSelfSend === true || s.lastDirection === "out" ? (
                             <span className="ops-dir-tag is-self">我方</span>
                           ) : s.lastSelfSend === false || s.lastDirection === "in" ? (
                             <span className="ops-dir-tag is-peer">对方</span>

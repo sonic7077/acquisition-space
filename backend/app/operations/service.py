@@ -848,6 +848,10 @@ class VcatOperationsService:
         self._post_lookup_cache: dict[tuple[str, tuple[str, ...]], tuple[float, list[dict[str, str]]]] = {}
         self._comment_peer_post_cache: dict[tuple[str, str, str], dict[str, str]] = {}
         self._dm_session_post_cache: dict[tuple[str, str, str], dict[str, str]] = {}
+        self._dm_dir_lock = threading.Lock()
+        self._dm_dir_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._dm_dir_calib_inflight: set[str] = set()
+        self._dm_dir_calib_tried: dict[tuple[str, str, str], float] = {}
 
     def _settings(self, db) -> dict[str, Any]:
         row = db.get(Record, "system-settings")
@@ -8644,11 +8648,12 @@ class VcatOperationsService:
             return out
         in_period: list[dict[str, Any]] = []
         all_fetched: list[dict[str, Any]] = []
-        pending_enrich: list[tuple[dict[str, Any], str, str, dict[str, str], list[str], str]] = []
+        pending_enrich: list[tuple[dict[str, Any], str, str, str, dict[str, str], list[str], str]] = []
         needed_post_ids: set[str] = set()
         errors: list[str] = []
         seen_ids: set[str] = set()
         diag: list[dict[str, Any]] = []
+        dir_cache = self._load_dm_direction_cache(actor.id)
         for nid, uids in by_node.items():
             single_plat = str(uid_to_acc[uids[0]].get("platform") or "") if len(uids) == 1 and uids[0] in uid_to_acc else None
             rows, err, scoped_single, meta = self._query_vcat_interaction_list(
@@ -8752,6 +8757,8 @@ class VcatOperationsService:
                     "lastMessage": last_msg,
                     "lastSelfSend": last_self_send,
                     "lastDirection": ("out" if last_self_send is True else ("in" if last_self_send is False else "")),
+                    "lastDirectionVerified": bool(last_self_send is True or unread_cnt > 0),
+                    "directionSource": ("vcat_self" if last_self_send is True else ("unread" if unread_cnt > 0 else "unverified_vcat")),
                     "messageType": msg_type,
                     "unreadCount": unread_cnt,
                     "lastTime": last_time,
@@ -8772,11 +8779,78 @@ class VcatOperationsService:
                     continue
                 in_period.append(entry)
                 peer_keys = [k for k in (peer_uid, peer_nick) if k]
-                pending_enrich.append((entry, eff_vuid, plat_val, direct_post, peer_keys, last_msg))
+                pending_enrich.append((entry, nid, eff_vuid, plat_val, direct_post, peer_keys, last_msg))
         if pending_enrich:
+            # Calibrate lastSelfSend for read sessions where Xiaovmao session list often returns stale lastSelfSend=False
+            dir_updates: dict[tuple[str, str], dict[str, Any]] = {}
+            bg_calib_targets: list[dict[str, Any]] = []
+            cache_probe_budget = 15
+            for entry, nid, eff_vuid, plat_val, _, _, last_msg in pending_enrich:
+                if entry.get("lastDirectionVerified"):
+                    continue
+                acc_id_s = str(entry.get("account_id") or "")
+                sid_s = str(entry.get("sessionId") or "")
+                if not (acc_id_s and sid_s):
+                    continue
+                ckey = f"{acc_id_s}:{sid_s}"
+                cached_dir = dir_cache.get(ckey)
+                if cached_dir and self._direction_cache_matches(cached_dir, last_msg, str(entry.get("lastTime") or ""), entry.get("timeTs")):
+                    real_self = bool(cached_dir["last_self_send"])
+                    entry["lastSelfSend"] = real_self
+                    entry["lastDirection"] = "out" if real_self else "in"
+                    entry["lastDirectionVerified"] = True
+                    entry["directionSource"] = "verified_thread"
+                    continue
+                probed = False
+                if cache_probe_budget > 0 and eff_vuid:
+                    cache_probe_budget -= 1
+                    try:
+                        _, mres = self._execute_mcp(
+                            actor=actor,
+                            node_id=nid,
+                            account_id=acc_id_s,
+                            action_type="get_session_messages",
+                            tool_name="vcat_get_session_messages",
+                            arguments={"sessionId": sid_s, "uid": eff_vuid, "limit": 10, "refresh": False},
+                            requires_rate_limit=False,
+                        )
+                        if mres.ok:
+                            info = self._extract_latest_msg_direction(
+                                mres.payload,
+                                account_uid=eff_vuid,
+                                account_nickname=str(entry.get("account_nickname") or ""),
+                                peer_uid=str(entry.get("peerUid") or ""),
+                                peer_nickname=str(entry.get("peerNickname") or ""),
+                                now_bj=now_bj,
+                            )
+                            if info:
+                                real_self = bool(info["last_self_send"])
+                                entry["lastSelfSend"] = real_self
+                                entry["lastDirection"] = "out" if real_self else "in"
+                                entry["lastDirectionVerified"] = True
+                                entry["directionSource"] = "verified_thread"
+                                dir_updates[(acc_id_s, sid_s)] = info
+                                probed = True
+                    except Exception:
+                        pass
+                if not probed and eff_vuid:
+                    bg_calib_targets.append({
+                        "node_id": nid,
+                        "account_id": acc_id_s,
+                        "vendor_uid": eff_vuid,
+                        "session_id": sid_s,
+                        "account_nickname": str(entry.get("account_nickname") or ""),
+                        "peer_uid": str(entry.get("peerUid") or ""),
+                        "peer_nickname": str(entry.get("peerNickname") or ""),
+                    })
+            if dir_updates:
+                self._save_dm_direction_cache(actor.id, dir_updates)
+            if bg_calib_targets:
+                self._schedule_dm_direction_calibration(actor, bg_calib_targets)
+
             has_post_hint = bool(needed_post_ids) or any(
                 self._extract_first_http_url(lm) or self._strip_shared_post_prefix(lm)[1]
-                for _, _, _, _, _, lm in pending_enrich
+                for _, _, _, _, _, _, lm in pending_enrich
             )
             post_lookup = self._build_interaction_post_lookup(
                 actor,
@@ -8785,7 +8859,7 @@ class VcatOperationsService:
                 needed_post_ids=needed_post_ids,
                 fetch_missing_accounts=has_post_hint,
             )
-            for entry, eff_vuid, plat_val, direct_post, peer_keys, last_msg in pending_enrich:
+            for entry, _nid, eff_vuid, plat_val, direct_post, peer_keys, last_msg in pending_enrich:
                 resolved, source = self._resolve_interaction_post(
                     post_lookup,
                     v_uid=eff_vuid,
@@ -8817,6 +8891,7 @@ class VcatOperationsService:
             "unread_sessions": sum(1 for x in in_period if x["unreadCount"] > 0),
             "unread_messages": sum(x["unreadCount"] for x in in_period),
         }
+        unverified_dir_cnt = sum(1 for x in in_period if not x.get("lastDirectionVerified"))
         items = [x for x in in_period if x["unreadCount"] > 0] if unread_only else list(in_period)
         items.sort(key=lambda x: (0 if x["unreadCount"] > 0 else 1, x["timeTs"] is None, -(x["timeTs"] or 0)))
         result: dict[str, Any] = {
@@ -8825,6 +8900,7 @@ class VcatOperationsService:
             "period_days": days_clamped,
             "unread_only": bool(unread_only),
             "unread_total": summary_counts["unread_messages"],
+            "unverified_direction_count": unverified_dir_cnt,
             "summary_counts": summary_counts,
             "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
             "allow_interaction_write": allow_write,
@@ -8833,6 +8909,212 @@ class VcatOperationsService:
         if not items and errors:
             result["notice"] = errors[0]
         return result
+
+    def _load_dm_direction_cache(self, owner_id: str) -> dict[str, dict[str, Any]]:
+        key = f"ops-dm-dir-cache-{owner_id}"
+        merged: dict[str, dict[str, Any]] = {}
+        try:
+            with self.Session() as db:
+                row = db.get(Record, key)
+                if row and isinstance(row.payload, dict) and isinstance(row.payload.get("items"), dict):
+                    for k, v in row.payload["items"].items():
+                        if isinstance(v, dict) and isinstance(v.get("last_self_send"), bool):
+                            merged[str(k)] = dict(v)
+        except Exception:
+            pass
+        with self._dm_dir_lock:
+            for (oid, acc_id, sid), v in self._dm_dir_cache.items():
+                if oid == owner_id and isinstance(v, dict):
+                    merged[f"{acc_id}:{sid}"] = dict(v)
+        return merged
+
+    def _save_dm_direction_cache(self, owner_id: str, updates: dict[tuple[str, str], dict[str, Any]]) -> None:
+        if not updates:
+            return
+        ts = now()
+        with self._dm_dir_lock:
+            if len(self._dm_dir_cache) > 1000:
+                self._dm_dir_cache.clear()
+            for (acc_id, sid), val in updates.items():
+                self._dm_dir_cache[(owner_id, acc_id, sid)] = {**val, "updated_at": ts}
+        key = f"ops-dm-dir-cache-{owner_id}"
+        try:
+            with self.Session() as db:
+                row = db.get(Record, key)
+                items = dict((row.payload or {}).get("items") or {}) if (row and isinstance(row.payload, dict)) else {}
+                for (acc_id, sid), val in updates.items():
+                    items[f"{acc_id}:{sid}"] = {
+                        "last_self_send": bool(val.get("last_self_send")),
+                        "last_msg": str(val.get("last_msg") or "")[:160],
+                        "last_time": str(val.get("last_time") or ""),
+                        "last_ts": val.get("last_ts"),
+                        "updated_at": ts,
+                    }
+                if len(items) > 300:
+                    sorted_keys = sorted(items.keys(), key=lambda k: str(items[k].get("updated_at") or ""), reverse=True)[:300]
+                    items = {k: items[k] for k in sorted_keys}
+                payload = {"items": items, "updated_at": ts}
+                if row is None:
+                    db.add(Record(id=key, kind="ops_dm_direction_cache", owner_id=owner_id, payload=payload))
+                else:
+                    row.payload = payload
+                    row.updated_at = ts
+                db.commit()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _direction_cache_matches(cached: dict[str, Any], last_msg: str, last_time: str, last_ts: int | None) -> bool:
+        if not isinstance(cached, dict) or not isinstance(cached.get("last_self_send"), bool):
+            return False
+        c_msg = str(cached.get("last_msg") or "").strip()
+        c_time = str(cached.get("last_time") or "").strip()
+        c_ts = cached.get("last_ts")
+        if c_ts is not None and last_ts is not None:
+            diff = abs(int(c_ts) - int(last_ts))
+            if diff <= 10:
+                return True
+            if diff <= 180 and c_msg and last_msg and c_msg == last_msg.strip():
+                return True
+        if c_time and last_time and c_time == last_time.strip() and (not c_msg or not last_msg or c_msg == last_msg.strip()):
+            return True
+        return False
+
+    def _extract_latest_msg_direction(
+        self,
+        payload: Any,
+        *,
+        account_uid: str,
+        account_nickname: str,
+        peer_uid: str,
+        peer_nickname: str,
+        now_bj: datetime,
+    ) -> dict[str, Any] | None:
+        raw_rows = self._extract_interaction_rows(payload)
+        if not raw_rows:
+            return None
+        parsed: list[tuple[int, int | None, bool, str, str]] = []
+        for idx, raw in enumerate(raw_rows):
+            if not isinstance(raw, dict):
+                continue
+            sender_name = self._extract_nested_name(
+                raw,
+                ("senderName", "sender_name", "fromNickname", "fromName", "nickname", "userName"),
+                ("sender", "from", "fromUser", "user"),
+            )
+            is_self = self._infer_message_direction(
+                raw,
+                account_uid=account_uid,
+                account_nickname=account_nickname,
+                peer_uid=peer_uid,
+                peer_nickname=peer_nickname,
+                sender_name=sender_name,
+            )
+            txt, _ = self._format_interaction_content(
+                raw.get("text") or raw.get("content") or raw.get("message") or raw.get("msg") or raw.get("body"),
+                raw,
+            )
+            c_time, c_ts = self._parse_interaction_timestamp(
+                raw.get("createTime") or raw.get("create_time") or raw.get("sendTime") or raw.get("send_time") or raw.get("time") or raw.get("timestamp") or raw.get("createdAt"),
+                now_bj=now_bj,
+            )
+            parsed.append((idx, c_ts, bool(is_self), txt, c_time))
+        if not parsed:
+            return None
+        if sum(1 for item in parsed if item[1] is not None) >= 2:
+            parsed.sort(key=lambda item: (item[1] is None, item[1] or 0, item[0]))
+        _, latest_ts, latest_self, latest_txt, latest_time = parsed[-1]
+        return {
+            "last_self_send": latest_self,
+            "last_msg": latest_txt,
+            "last_time": latest_time,
+            "last_ts": latest_ts,
+        }
+
+    def _schedule_dm_direction_calibration(
+        self,
+        actor: User,
+        targets: list[dict[str, Any]],
+        *,
+        force: bool = False,
+    ) -> int:
+        """Background single-flight worker that calibrates historical DM lastSelfSend via vcat_get_session_messages(refresh=True)."""
+        if not targets:
+            return 0
+        if not force:
+            if os.environ.get("ACQ_DISABLE_BG_DM_HEARTBEAT", "").strip() == "1":
+                return 0
+            if "PYTEST_CURRENT_TEST" in os.environ:
+                return 0
+        now_mono = time.monotonic()
+        due: list[dict[str, Any]] = []
+        with self._dm_dir_lock:
+            if actor.id in self._dm_dir_calib_inflight:
+                return 0
+            for t in targets:
+                tk = (actor.id, str(t["account_id"]), str(t["session_id"]))
+                if not force and now_mono - self._dm_dir_calib_tried.get(tk, 0.0) < 300.0:
+                    continue
+                due.append(t)
+                if len(due) >= 25:
+                    break
+            if not due:
+                return 0
+            self._dm_dir_calib_inflight.add(actor.id)
+            for t in due:
+                self._dm_dir_calib_tried[(actor.id, str(t["account_id"]), str(t["session_id"]))] = now_mono
+
+        actor_snap = User(
+            id=actor.id,
+            username=actor.username,
+            name=actor.name,
+            role=actor.role,
+            team_id=actor.team_id,
+            active=actor.active,
+        )
+
+        def _worker() -> None:
+            tz_bj = timezone(timedelta(hours=8))
+            try:
+                for item in due:
+                    try:
+                        _, mres = self._execute_mcp(
+                            actor=actor_snap,
+                            node_id=item.get("node_id"),
+                            account_id=item["account_id"],
+                            action_type="get_session_messages",
+                            tool_name="vcat_get_session_messages",
+                            arguments={
+                                "sessionId": item["session_id"],
+                                "uid": item["vendor_uid"],
+                                "limit": 10,
+                                "refresh": True,
+                            },
+                            requires_rate_limit=False,
+                        )
+                        if mres.ok:
+                            info = self._extract_latest_msg_direction(
+                                mres.payload,
+                                account_uid=str(item.get("vendor_uid") or ""),
+                                account_nickname=str(item.get("account_nickname") or ""),
+                                peer_uid=str(item.get("peer_uid") or ""),
+                                peer_nickname=str(item.get("peer_nickname") or ""),
+                                now_bj=datetime.now(tz_bj),
+                            )
+                            if info:
+                                self._save_dm_direction_cache(
+                                    actor_snap.id,
+                                    {(str(item["account_id"]), str(item["session_id"])): info},
+                                )
+                    except Exception:
+                        pass
+                    time.sleep(0.35)
+            finally:
+                with self._dm_dir_lock:
+                    self._dm_dir_calib_inflight.discard(actor_snap.id)
+
+        threading.Thread(target=_worker, daemon=True, name=f"dm-dir-{actor.id[:8]}").start()
+        return len(due)
 
     def _save_dm_unread_snapshot(
         self,
@@ -9139,6 +9421,21 @@ class VcatOperationsService:
         if related_post:
             self._remember_dm_session_post(actor.id, acc.id, session_id, related_post)
             related_post = {**related_post, "postMatchSource": related_source}
+        latest_self_send: bool | None = None
+        if out_list:
+            latest = out_list[-1]
+            latest_self_send = bool(latest.get("isSelf"))
+            self._save_dm_direction_cache(
+                actor.id,
+                {
+                    (acc.id, session_id): {
+                        "last_self_send": latest_self_send,
+                        "last_msg": str(latest.get("text") or ""),
+                        "last_time": str(latest.get("createTime") or ""),
+                        "last_ts": latest.get("timeTs"),
+                    }
+                },
+            )
         return {
             "list": out_list,
             "total": len(out_list),
@@ -9147,6 +9444,9 @@ class VcatOperationsService:
             "account_nickname": resolved_acc_nick or acc.nickname,
             "peerUid": resolved_peer_uid,
             "peerNickname": resolved_peer_nick,
+            "lastSelfSend": latest_self_send,
+            "lastDirection": ("out" if latest_self_send is True else ("in" if latest_self_send is False else "")),
+            "lastDirectionVerified": latest_self_send is not None,
             "relatedPost": related_post,
             "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
         }
@@ -9250,6 +9550,18 @@ class VcatOperationsService:
         if not res.ok:
             raise HTTPException(502, res.error_message or "发送私信失败")
         self._clear_dm_session_unread(actor.id, acc.id, session_id)
+        now_bj = datetime.now(timezone(timedelta(hours=8)))
+        self._save_dm_direction_cache(
+            actor.id,
+            {
+                (acc.id, session_id): {
+                    "last_self_send": True,
+                    "last_msg": text.strip(),
+                    "last_time": now_bj.strftime("%Y-%m-%d %H:%M"),
+                    "last_ts": int(now_bj.timestamp()),
+                }
+            },
+        )
         return res.payload if isinstance(res.payload, dict) else {"ok": True}
 
     def list_monitors(self, actor: User, node_id: str | None = None) -> dict[str, Any]:

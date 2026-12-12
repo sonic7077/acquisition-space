@@ -1398,6 +1398,154 @@ def test_interactions_original_post_enrichment_and_dm_correlation(tmp_path):
         assert by_nick2['主页直接私信用户']['postMatchSource'] == 'session'
 
 
+def test_dm_session_direction_calibration_overrides_stale_vcat_last_self_send(tmp_path):
+    """Correct Xiaovmao's stale lastSelfSend=False via cached/refreshed thread messages and persist in SQLite."""
+    from datetime import datetime, timezone
+    from backend.app.db import ExecutorNode, PlatformAccount
+    from backend.app.operations.transport import VcatActionResult
+
+    app = create_app(tmp_path)
+    orig_exec = app.state.ops_service._execute_mcp
+    msg_probe_calls: list[tuple[str, bool]] = []
+
+    def fake_exec(*, actor, node_id, account_id, action_type, tool_name, arguments, requires_rate_limit=False):
+        if tool_name == 'vcat_list_message_sessions':
+            return 'node-cal-1', VcatActionResult(ok=True, action_id='a-s', status='succeeded', payload={
+                'total': 3,
+                'list': [
+                    {
+                        'sessionId': 'u_xhs|peer_strawberry',
+                        'uid': 'u_xhs',
+                        'platform': 'XiaoHongShu',
+                        'account': '小刺猬先生',
+                        'nickname': '小草莓🍓W-',
+                        'toUserId': 'peer_strawberry',
+                        'lastMsgTime': '2026-12-07 17:17:32',
+                        'lastMsgContent': '这个没有了',
+                        'lastSelfSend': False,
+                        'unread': 0,
+                    },
+                    {
+                        'sessionId': 'u_xhs|peer_00',
+                        'uid': 'u_xhs',
+                        'platform': 'XiaoHongShu',
+                        'account': '小刺猬先生',
+                        'nickname': '00',
+                        'toUserId': 'peer_00',
+                        'lastMsgTime': '2026-12-08 11:54:02',
+                        'lastMsgContent': '好',
+                        'lastSelfSend': False,
+                        'unread': 0,
+                    },
+                    {
+                        'sessionId': 'u_xhs|peer_uncached',
+                        'uid': 'u_xhs',
+                        'platform': 'XiaoHongShu',
+                        'account': '小刺猬先生',
+                        'nickname': '摇滚风向标',
+                        'toUserId': 'peer_uncached',
+                        'lastMsgTime': '2026-11-19 18:25:41',
+                        'lastMsgContent': '我们是做人力资源的三方公司 有偿推荐岗位，签订合同安排面试',
+                        'lastSelfSend': False,
+                        'unread': 0,
+                    },
+                ],
+            })
+        if tool_name == 'vcat_get_session_messages':
+            sid = str(arguments.get('sessionId') or '')
+            refresh = bool(arguments.get('refresh'))
+            msg_probe_calls.append((sid, refresh))
+            if sid == 'u_xhs|peer_strawberry':
+                return 'node-cal-1', VcatActionResult(ok=True, action_id='a-m1', status='succeeded', payload={
+                    'session': {'account': '小刺猬先生', 'nickname': '小草莓🍓W-', 'toUserId': 'peer_strawberry'},
+                    'messages': [
+                        {'msgId': 'm1', 'time': '2026-12-07 15:12:44', 'fromSelf': False, 'type': 'text', 'content': '您好，请问这个岗位还在招聘吗？'},
+                        # Note 1-second skew vs session lastMsgTime (17:17:31 vs 17:17:32)
+                        {'msgId': 'm2', 'time': '2026-12-07 17:17:31', 'fromSelf': True, 'type': 'text', 'content': '这个没有了'},
+                    ],
+                })
+            if sid == 'u_xhs|peer_00':
+                return 'node-cal-1', VcatActionResult(ok=True, action_id='a-m2', status='succeeded', payload={
+                    'session': {'account': '小刺猬先生', 'nickname': '00', 'toUserId': 'peer_00'},
+                    'messages': [
+                        {'msgId': 'm3', 'time': '2026-12-03 06:17:31', 'fromSelf': True, 'type': 'text', 'content': '应该是已经结束了'},
+                        {'msgId': 'm4', 'time': '2026-12-08 11:54:01', 'fromSelf': False, 'type': 'text', 'content': '好'},
+                    ],
+                })
+            if sid == 'u_xhs|peer_uncached':
+                if not refresh:
+                    return 'node-cal-1', VcatActionResult(ok=True, action_id='a-m3', status='succeeded', payload={
+                        'session': {'account': '小刺猬先生', 'nickname': '摇滚风向标', 'toUserId': 'peer_uncached'},
+                        'messages': [],
+                    })
+                return 'node-cal-1', VcatActionResult(ok=True, action_id='a-m4', status='succeeded', payload={
+                    'session': {'account': '小刺猬先生', 'nickname': '摇滚风向标', 'toUserId': 'peer_uncached'},
+                    'messages': [
+                        {'msgId': 'm5', 'time': '2026-11-19 17:57:24', 'fromSelf': False, 'type': 'text', 'content': 'dd'},
+                        {'msgId': 'm6', 'time': '2026-11-19 18:25:41', 'fromSelf': True, 'type': 'text', 'content': '我们是做人力资源的三方公司 有偿推荐岗位，签订合同安排面试'},
+                    ],
+                })
+        return orig_exec(
+            actor=actor, node_id=node_id, account_id=account_id,
+            action_type=action_type, tool_name=tool_name, arguments=arguments,
+            requires_rate_limit=requires_rate_limit,
+        )
+
+    app.state.ops_service._execute_mcp = fake_exec
+
+    with TestClient(app) as admin:
+        _login(admin, 'admin', 'admin')
+        me = admin.get('/api/auth/me').json()
+        with app.state.Session.begin() as db:
+            db.add(ExecutorNode(
+                id='node-cal-1', name='MacBook Air', node_scope='user_local',
+                owner_user_id=me['id'], transport_mode='agent_relay', status='online',
+                last_heartbeat_at=datetime.now(timezone.utc).isoformat(),
+            ))
+            db.add(PlatformAccount(
+                id='acc-cal-xhs', node_id='node-cal-1', owner_user_id=me['id'],
+                vendor_uid='u_xhs', platform='XiaoHongShu', platform_name='小红书',
+                nickname='小刺猬先生', source='agent_sync', login_status='登录有效',
+                account_status='active', active=True,
+            ))
+
+        # 1. First list call calibrates cached threads via refresh=False; uncached stays lastDirectionVerified=False
+        r1 = admin.get('/api/ops/messages/sessions', params={'account_id': 'acc-cal-xhs', 'days': 0}).json()
+        by_nick = {s['peerNickname']: s for s in r1['list']}
+        assert by_nick['小草莓🍓W-']['lastSelfSend'] is True
+        assert by_nick['小草莓🍓W-']['lastDirection'] == 'out'
+        assert by_nick['小草莓🍓W-']['lastDirectionVerified'] is True
+        assert by_nick['00']['lastSelfSend'] is False
+        assert by_nick['00']['lastDirection'] == 'in'
+        assert by_nick['00']['lastDirectionVerified'] is True
+        assert by_nick['摇滚风向标']['lastDirectionVerified'] is False
+        assert r1['unverified_direction_count'] == 1
+
+        # 2. Second list call reuses SQLite persisted cache for 小草莓🍓W- and 00 (no redundant probe!)
+        msg_probe_calls.clear()
+        r2 = admin.get('/api/ops/messages/sessions', params={'account_id': 'acc-cal-xhs', 'days': 0}).json()
+        probed_sids = [sid for sid, _ in msg_probe_calls]
+        assert 'u_xhs|peer_strawberry' not in probed_sids
+        assert 'u_xhs|peer_00' not in probed_sids
+        assert {s['peerNickname']: s['lastSelfSend'] for s in r2['list']}['小草莓🍓W-'] is True
+
+        # 3. Opening 摇滚风向标 with refresh=True calibrates & persists -> next list returns 我方!
+        m_res = admin.get(
+            '/api/ops/messages/sessions/u_xhs|peer_uncached/messages',
+            params={'account_id': 'acc-cal-xhs', 'refresh': 'true'},
+        ).json()
+        assert m_res['lastSelfSend'] is True
+        assert m_res['lastDirection'] == 'out'
+        assert m_res['lastDirectionVerified'] is True
+
+        r3 = admin.get('/api/ops/messages/sessions', params={'account_id': 'acc-cal-xhs', 'days': 0}).json()
+        by_nick3 = {s['peerNickname']: s for s in r3['list']}
+        assert by_nick3['摇滚风向标']['lastSelfSend'] is True
+        assert by_nick3['摇滚风向标']['lastDirection'] == 'out'
+        assert by_nick3['摇滚风向标']['lastDirectionVerified'] is True
+        assert r3['unverified_direction_count'] == 0
+
+
 
 
 

@@ -515,9 +515,25 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
             lastMessage: "好的收到",
             lastSelfSend: true,
             lastDirection: "out",
+            lastDirectionVerified: true,
             messageType: "text",
             unreadCount: 0,
             lastTime: "2026-12-09",
+            account_id: aid || "acc-dy-1",
+            account_nickname: aid === "acc-xhs-1" ? "小刺猬先生" : "张伟抖音号",
+            platform: aid === "acc-xhs-1" ? "XiaoHongShu" : "Douyin",
+            platform_name: aid === "acc-xhs-1" ? "小红书" : "抖音",
+          },
+          {
+            sessionId: "sess-3",
+            peerNickname: "待校准历史联系人",
+            lastMessage: "这个没有了",
+            lastSelfSend: false,
+            lastDirection: "in",
+            lastDirectionVerified: false,
+            messageType: "text",
+            unreadCount: 0,
+            lastTime: "2026-12-07 17:17",
             account_id: aid || "acc-dy-1",
             account_nickname: aid === "acc-xhs-1" ? "小刺猬先生" : "张伟抖音号",
             platform: aid === "acc-xhs-1" ? "XiaoHongShu" : "Douyin",
@@ -527,6 +543,21 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
       },
     });
   });
+  await page.route("**/api/ops/messages/sessions/sess-3/messages**", (route) =>
+    route.fulfill({
+      json: {
+        total: 2,
+        lastSelfSend: true,
+        lastDirection: "out",
+        lastDirectionVerified: true,
+        fetched_at: "2026-12-11 23:30:06",
+        list: [
+          { id: "s3-1", senderName: "待校准历史联系人", direction: "in", isSelf: false, fromSelf: false, text: "请问还在招吗", messageType: "text", createTime: "2026-12-07 15:12" },
+          { id: "s3-2", senderName: "小刺猬先生", direction: "out", isSelf: true, fromSelf: true, text: "这个没有了", messageType: "text", createTime: "2026-12-07 17:17" },
+        ],
+      },
+    }),
+  );
   await page.route("**/api/ops/messages/sessions/sess-1/messages**", (route) =>
     route.fulfill({
       json: {
@@ -596,9 +627,16 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
   await expect(page.getByText("小红书怎么联系？")).toBeVisible();
   await expect(page.getByText("已收到感谢")).toHaveCount(0);
 
-  // Session list displays 我方 / 对方 direction tags
+  // Session list displays 我方 / 对方 / 待校准 tags (never mislabels unverified historical sessions as 对方)
   await expect(page.locator(".ops-dir-tag.is-peer")).toHaveCount(1);
   await expect(page.locator(".ops-dir-tag.is-self")).toHaveCount(1);
+  await expect(page.locator(".ops-dir-tag.is-pending")).toHaveCount(1);
+  // Opening unverified session immediately calibrates its row from 待校准 -> 我方
+  const pendingRow = page.locator("tr", { hasText: "待校准历史联系人" });
+  await pendingRow.getByRole("button", { name: "查看消息" }).click();
+  await page.getByRole("button", { name: "关闭" }).click();
+  await expect(pendingRow.locator(".ops-dir-tag.is-self")).toHaveText("我方");
+  await expect(page.locator(".ops-dir-tag.is-pending")).toHaveCount(0);
 
   // Test unread-only DM filter & structured chat bubble modal
   await page.getByRole("button", { name: /^仅看未读/ }).click();
