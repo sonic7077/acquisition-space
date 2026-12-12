@@ -42,9 +42,19 @@ test("规则管理页：老板档案无数据时隐藏下拉框、问题悬停�
       },
     }),
   );
-  await page.route("**/api/writers/reference", (route) =>
+  await page.route("**/api/writers/reference**", (route) =>
     route.fulfill({ json: { questions, question_guides: questionGuides, templates: [], rule_kinds: {} } }),
   );
+  await page.route("**/api/writers/question-guides", async (route) => {
+    const body = route.request().postDataJSON() || {};
+    const ind = String(body.industry || "").trim();
+    const guides = Array.from({ length: 12 }, (_, idx) => ({
+      tip: `【${ind}】第 ${idx + 1} 问行业填写说明`,
+      example: idx === 10 ? "600" : `【${ind}】第 ${idx + 1} 问专属参考示例`,
+      placeholder: idx === 10 ? "600" : `例如：【${ind}】第 ${idx + 1} 问专属参考示例`,
+    }));
+    await route.fulfill({ json: { industry: ind, matched_label: ind, source: `curated:${ind}`, guides } });
+  });
   await page.route("**/api/writers", (route) => route.fulfill({ json: [] }));
   await page.route("**/api/drafts", (route) => route.fulfill({ json: [] }));
   await page.route("**/api/records/rules", (route) => route.fulfill({ json: [] }));
@@ -128,15 +138,40 @@ test("规则管理页：老板档案无数据时隐藏下拉框、问题悬停�
   await expect(page.getByText("系统内置去 AI 味表达规则")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "生成老板说明书" })).toBeVisible();
 
-  // 2. Questionnaire: Q3 omits 免费资料; hovering Q1 hint icon displays tip + copyable example
+  // 2. Questionnaire: Q3 omits 免费资料; hovering Q1 hint icon displays tip + copyable example; ? icon aligns with question text
   await page.getByText(/老板内容完善/).click();
   await expect(page.getByText("3. 你卖什么？主产品、价位区间")).toBeVisible();
   await expect(page.getByText(/免费资料想给什么/)).toHaveCount(0);
-  await page.getByRole("button", { name: "第1问填写提示与示例" }).hover();
+
+  const q1Head = page.locator(".writer-q-head").first();
+  const q1LabelBox = await q1Head.locator("label").boundingBox();
+  const q1TriggerBtn = page.getByRole("button", { name: "第1问填写提示与示例" });
+  const q1TriggerBox = await q1TriggerBtn.boundingBox();
+  expect(q1LabelBox).not.toBeNull();
+  expect(q1TriggerBox).not.toBeNull();
+  expect(q1TriggerBox!.width).toBeLessThanOrEqual(20);
+  expect(q1TriggerBox!.height).toBeLessThanOrEqual(20);
+  expect(Math.abs(q1TriggerBox!.width - q1TriggerBox!.height)).toBeLessThanOrEqual(1);
+  const labelCenterY = q1LabelBox!.y + q1LabelBox!.height / 2;
+  const triggerCenterY = q1TriggerBox!.y + q1TriggerBox!.height / 2;
+  expect(Math.abs(labelCenterY - triggerCenterY)).toBeLessThanOrEqual(2.5);
+
+  await q1TriggerBtn.hover();
   const tip = page.getByRole("tooltip");
   await expect(tip).toContainText("第 1 问填写说明");
   await expect(tip).toContainText("第 1 问参考示例内容");
   await expect(tip.getByRole("button", { name: "复制示例" })).toBeVisible();
+
+  // 2b. Confirming 所属行业 = 宠物 updates all 12 hints & textarea placeholders while preserving typed answers
+  await page.getByLabel("第1问", { exact: true }).fill("本人已填写的真实宠物经历");
+  await page.getByLabel("所属行业", { exact: true }).fill("宠物");
+  await page.getByRole("button", { name: "确认", exact: true }).click();
+  await expect(page.getByText("已按「宠物」对齐提示")).toBeVisible();
+  await expect(page.getByLabel("第1问", { exact: true })).toHaveValue("本人已填写的真实宠物经历");
+  await expect(page.getByLabel("第2问", { exact: true })).toHaveAttribute("placeholder", /【宠物】第 2 问专属参考示例/);
+  await q1TriggerBtn.hover();
+  await expect(page.getByRole("tooltip")).toContainText("填写说明 · 宠物");
+  await expect(page.getByRole("tooltip")).toContainText("【宠物】第 1 问专属参考示例");
 
   // 3. Default writer modal: no 知识版本与变化; owner manual is default 1st rule with triangle expand
   await page.getByRole("button", { name: "规则与知识增强" }).click();

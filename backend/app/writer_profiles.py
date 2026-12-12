@@ -9,6 +9,7 @@ from .db import Record, User, as_record, now, uid, live_record, mark_deleted
 from .knowledge import search_documents, shared_documents, verified_document
 from .knowledge_categories import leaf as knowledge_leaf
 from .security import require_ip, require_record, can_record, approver
+from .writer_examples import GENERAL_QUESTION_GUIDES, build_question_guides
 from .writing import SKILLS, ROOT
 
 CONTENT_SKILLS = ('viral-rewrite-writer','original-video-writer','gzh-writer','tietu-writer','moments-writer')
@@ -29,54 +30,8 @@ QUESTIONS = [
  '你发哪些平台？哪个平台最重要？',
 ]
 QUESTION_GUIDES = [
-    {
-        'tip': '用一句话说清从业年限、核心身份与可核验的服务规模，避免空泛头衔。',
-        'example': '从事家庭风险与保障规划 9 年的独立顾问，累计为 600+ 户家庭做过保单体检与方案配置。',
-    },
-    {
-        'tip': '写清楚目标客户的年龄段、家庭/职业身份，以及当下最迫切想解决的焦虑点。',
-        'example': '30–45 岁一二线城市已婚有娃的家庭支柱，最焦虑买错产品花冤枉钱、真出事时理赔扯皮。',
-    },
-    {
-        'tip': '写明主推产品/服务类型和常规价位区间，方便内容自然承接业务范围。',
-        'example': '家庭全险定制规划与保单托管服务；主力家庭年缴方案区间在 8000–30000 元，企业团险按人数定制。',
-    },
-    {
-        'tip': '给出 3 条可出示来源的真实背书（如真实理赔案例、执业资质、数据记录），未核实请写“待核实”。',
-        'example': '1. 持有国家认可保险经纪执业证；2. 近三年协助客户完成 47 起医疗与重疾理赔；3. 合作覆盖 40+ 保司条款横向对比库。',
-    },
-    {
-        'tip': '列出私信、评论区或面谈中客户反复追问的高频问题，写得越具体越好。',
-        'example': '预算 1 万一家三口怎么配？体检查出结节还能买吗？以前买的返还型要不要退？百万医疗会停售吗？理赔时谁来跟进？',
-    },
-    {
-        'tip': '写明行业里常见的误导话术或你坚决不认同的观点，用来建立鲜明的专业立场。',
-        'example': '最看不惯“有病也能随便买”“一张保单管一辈子”“收益保证翻倍”这类只讲卖点不讲免责条款和适用条件的说法。',
-    },
-    {
-        'tip': '明确内容禁区、合规底线，以及多个账号之间的定位分工（没有可写“无”）。',
-        'example': '不泄露客户真实姓名和病历隐私，不承诺刚兑收益，不拉踩特定公司；主号讲家庭保障科普，副号专门答疑带病投保。',
-    },
-    {
-        'tip': '描述日常说话节奏，并附上 2–3 句你平时真实会说出口的原话。',
-        'example': '直接、耐心、像给老朋友拆账。原话：“先把最怕的风险列出来，再看预算够不够。”“条款没写进去的承诺，一律当没说过。”',
-    },
-    {
-        'tip': '写明高频口头禅、开头/结尾固定句式（没有请直接填“无”）。',
-        'example': '固定结尾：“把条款看明白了，再掏钱不迟。”',
-    },
-    {
-        'tip': '写清楚习惯怎么称呼观众，以及绝对不要出现的称呼。',
-        'example': '平时称呼“你”或“各位朋友”；反感且禁用“家人们”“宝子们”“韭菜”等称呼。',
-    },
-    {
-        'tip': '填写单条短视频口播的最大字数（含标点，1–10000 的正整数，通常 450–800 字）。',
-        'example': '600',
-    },
-    {
-        'tip': '列出正在运营的分发平台，并标注最核心的主阵地平台。',
-        'example': '主要发视频号、抖音、小红书和公众号，其中视频号与小红书最重要。',
-    },
+    {**item, 'placeholder': item['example'] if idx == 10 else f"例如：{item['example']}"}
+    for idx, item in enumerate(GENERAL_QUESTION_GUIDES)
 ]
 RULE_KINDS = {'delete':'删掉','add':'加上','replace':'换词','reorder':'挪动'}
 RULE_SOURCES = {'manual': '人工设定偏好', 'learned': '改稿证据规律', 'feishu_style': '飞书文档语感'}
@@ -108,6 +63,10 @@ class ExampleInput(BaseModel):
     ip_id: str | None = None
     skill: str = 'viral-rewrite-writer'
     answers: list[str] = Field(default_factory=list,max_length=12)
+
+
+class QuestionGuidesInput(BaseModel):
+    industry: str = Field(default='', max_length=100)
 
 
 class Version(BaseModel):
@@ -348,13 +307,21 @@ def remove_owner_manual_knowledge(db, writer_row: Record, actor_id: str) -> None
 
 def register(app,get_db,current,audit):
     @app.get('/api/writers/reference')
-    def reference(user=Depends(current)):
+    def reference(industry: str = '', user=Depends(current)):
+        guide_bundle = build_question_guides(industry, questions=QUESTIONS, app=app)
         return {
             'questions': QUESTIONS,
-            'question_guides': QUESTION_GUIDES,
+            'question_guides': guide_bundle['guides'],
+            'industry': guide_bundle['industry'],
+            'matched_label': guide_bundle['matched_label'],
+            'guide_source': guide_bundle['source'],
             'templates': reference_templates(),
             'rule_kinds': RULE_KINDS,
         }
+
+    @app.post('/api/writers/question-guides')
+    def question_guides(data: QuestionGuidesInput, user=Depends(current)):
+        return build_question_guides(data.industry, questions=QUESTIONS, app=app)
 
     @app.get('/api/writers')
     def writers(user=Depends(current),db=Depends(get_db)):

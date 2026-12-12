@@ -33,15 +33,18 @@ function feishuSourceUrl(value: unknown) {
 interface QuestionGuide {
   tip: string;
   example: string;
+  placeholder?: string;
 }
 
 function QuestionHint({
   index,
   guide,
+  industryLabel,
   onCopySuccess,
 }: {
   index: number;
   guide?: QuestionGuide;
+  industryLabel?: string;
   onCopySuccess: (msg: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -94,7 +97,7 @@ function QuestionHint({
         onClick={() => setOpen((v) => !v)}
         onFocus={cancelClose}
       >
-        <HelpCircle size={15} />
+        <HelpCircle size={13} strokeWidth={2.1} />
       </button>
       {open && (
         <div
@@ -105,14 +108,18 @@ function QuestionHint({
         >
           {guide.tip && (
             <div className="q-hint-section">
-              <div className="q-hint-title">填写说明</div>
+              <div className="q-hint-title">
+                填写说明{industryLabel ? ` · ${industryLabel}` : ''}
+              </div>
               <p>{guide.tip}</p>
             </div>
           )}
           {guide.example && (
             <div className="q-hint-section">
               <div className="q-hint-example-head">
-                <span className="q-hint-title">参考示例</span>
+                <span className="q-hint-title">
+                  参考示例{industryLabel ? `（${industryLabel}）` : ''}
+                </span>
                 <button type="button" className="q-hint-copy-btn" onClick={copyExample}>
                   {copied ? <Check size={12} /> : <Copy size={12} />}
                   {copied ? '已复制' : '复制示例'}
@@ -155,6 +162,10 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
   const [saved, setSaved] = useState<Row | null>(null);
   const [changes, setChanges] = useState<{ fields: WriterForm; version?: number } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [activeGuides, setActiveGuides] = useState<QuestionGuide[] | null>(null);
+  const [confirmedIndustry, setConfirmedIndustry] = useState('');
+  const [guidesLoading, setGuidesLoading] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [skillEditor, setSkillEditor] = useState<{ id: string; version: number; text: string } | null>(null);
   const [skillError, setSkillError] = useState('');
 
@@ -179,11 +190,63 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
   const completed = data.answers.filter(answer => answer.trim()).length;
   const lengthLimit = data.answers[10];
   const validLimit = /^[0-9]+$/.test(lengthLimit) && Number(lengthLimit) >= 1 && Number(lengthLimit) <= 10000;
-  const questionGuides: QuestionGuide[] = Array.isArray(refs?.question_guides) ? refs.question_guides : [];
+  const questionGuides: QuestionGuide[] = activeGuides ?? (Array.isArray(refs?.question_guides) ? refs.question_guides : []);
+  const trimmedIndustry = data.industry.trim();
+  const industryDirty = Boolean(trimmedIndustry) && trimmedIndustry !== confirmedIndustry;
+
+  async function applyIndustryGuides(
+    industryText: string,
+    opts?: { notify?: boolean; openSection?: boolean },
+  ) {
+    const clean = industryText.trim();
+    if (!clean) {
+      setActiveGuides(null);
+      setConfirmedIndustry('');
+      if (opts?.notify) c.notify('已恢复通用行业填写提示');
+      return;
+    }
+    setGuidesLoading(true);
+    try {
+      const res = await post('/writers/question-guides', { industry: clean });
+      if (Array.isArray(res?.guides) && res.guides.length === 12) {
+        setActiveGuides(res.guides);
+        setConfirmedIndustry(clean);
+        if (opts?.openSection) setDetailsOpen(true);
+        if (opts?.notify) c.notify(`已按「${clean}」更新 12 项填写提示与参考示例`);
+      }
+    } catch (err) {
+      if (opts?.notify) c.notify(getError(err));
+    } finally {
+      setGuidesLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    const savedIndustry = String(current?.industry || '').trim();
+    if (!savedIndustry) {
+      setActiveGuides(null);
+      setConfirmedIndustry('');
+      return;
+    }
+    let active = true;
+    post('/writers/question-guides', { industry: savedIndustry })
+      .then((res) => {
+        if (active && Array.isArray(res?.guides) && res.guides.length === 12) {
+          setActiveGuides(res.guides);
+          setConfirmedIndustry(savedIndustry);
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [current?.id, current?.industry]);
 
   function selectWriter(id: string) {
     setSelected(id);
     setChanges(null);
+    if (!id) {
+      setActiveGuides(null);
+      setConfirmedIndustry('');
+    }
   }
 
   function changeFields(patch: Partial<WriterForm>) {
@@ -294,27 +357,77 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
           <Field label="老板名称">
             <input required disabled={!canEdit || busy} maxLength={80} value={data.name} placeholder="例如：张伟" onChange={event => changeFields({ name: event.target.value })} />
           </Field>
-          <Field label="所属行业">
-            <input disabled={!canEdit || busy} maxLength={100} value={data.industry} placeholder="例如：保险咨询" onChange={event => changeFields({ industry: event.target.value })} />
-          </Field>
+          <div className="field">
+            <label className="field-label" htmlFor="boss-industry-input">所属行业</label>
+            <div className="industry-confirm-row">
+              <input
+                id="boss-industry-input"
+                disabled={!canEdit || busy || guidesLoading}
+                maxLength={100}
+                value={data.industry}
+                placeholder="例如：宠物、财税咨询、装修设计"
+                onChange={event => {
+                  const val = event.target.value;
+                  changeFields({ industry: val });
+                  if (!val.trim() && confirmedIndustry) {
+                    setActiveGuides(null);
+                    setConfirmedIndustry('');
+                  }
+                }}
+                onKeyDown={event => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    if (trimmedIndustry && canEdit && !busy && !guidesLoading) {
+                      void applyIndustryGuides(trimmedIndustry, { notify: true, openSection: true });
+                    }
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className={industryDirty ? 'primary industry-confirm-btn' : 'industry-confirm-btn'}
+                disabled={!canEdit || busy || guidesLoading || !trimmedIndustry}
+                onClick={() => void applyIndustryGuides(trimmedIndustry, { notify: true, openSection: true })}
+              >
+                <Check size={14} />
+                {guidesLoading ? '更新中…' : '确认'}
+              </button>
+            </div>
+          </div>
         </div>
 
-        <details className="ip-skill-section" key={current?.id || 'new'}>
-          <summary>老板内容完善（已填 {completed}/12 项）</summary>
-          <p className="muted">没有的内容可填“无”，尚未核实的事实填“待核实”。鼠标移至每题后的「?」图标可查看填写说明并复制示例。</p>
+        <details className="ip-skill-section" open={detailsOpen} key={current?.id || 'new'}>
+          <summary onClick={(e) => { e.preventDefault(); setDetailsOpen((v) => !v); }}>
+            <span>老板内容完善（已填 {completed}/12 项）</span>
+            {confirmedIndustry && <span className="industry-aligned-pill">已按「{confirmedIndustry}」对齐提示</span>}
+          </summary>
+          <p className="muted writer-q-intro">
+            {confirmedIndustry
+              ? `当前 12 项填写提示与示例已按「${confirmedIndustry}」行业对齐；没有的内容可填“无”，尚未核实的事实填“待核实”。鼠标移至每题后的「?」图标可查看行业说明并复制示例。`
+              : industryDirty
+                ? `已输入所属行业「${trimmedIndustry}」，请点击上方「确认」按钮，将下方 12 项提示与示例切换为该行业专属内容。`
+                : '请先在上方填写「所属行业」并点击「确认」，12 项填写说明与示例将自动按所属行业定制。没有的内容可填“无”，尚未核实的事实填“待核实”。'}
+          </p>
           {!refs && <CartoonLoading compact text="正在读取老板档案问题，请稍等…" />}
           <div className="writer-questionnaire">
             {refs?.questions.map((question: string, index: number) => {
               const inputId = `boss-q-${index + 1}`;
+              const guide = questionGuides[index];
+              const fieldPlaceholder = guide?.placeholder || (guide?.example ? (index === 10 ? guide.example : `例如：${guide.example}`) : '');
               return (
                 <div className="field writer-q-field" key={index}>
                   <div className="writer-q-head">
                     <label htmlFor={inputId}>{`${index + 1}. ${question}`}</label>
-                    <QuestionHint index={index} guide={questionGuides[index]} onCopySuccess={c.notify} />
+                    <QuestionHint
+                      index={index}
+                      guide={guide}
+                      industryLabel={confirmedIndustry || undefined}
+                      onCopySuccess={c.notify}
+                    />
                   </div>
                   {index === 10
-                    ? <input id={inputId} type="number" min={1} max={10000} aria-label={`第${index + 1}问`} disabled={!canEdit || busy} value={data.answers[index]} onChange={event => changeFields({ answers: data.answers.map((answer, i) => i === index ? event.target.value : answer) })} />
-                    : <textarea id={inputId} rows={2} maxLength={5000} aria-label={`第${index + 1}问`} disabled={!canEdit || busy} value={data.answers[index]} onChange={event => changeFields({ answers: data.answers.map((answer, i) => i === index ? event.target.value : answer) })} />}
+                    ? <input id={inputId} type="number" min={1} max={10000} aria-label={`第${index + 1}问`} disabled={!canEdit || busy} placeholder={fieldPlaceholder} value={data.answers[index]} onChange={event => changeFields({ answers: data.answers.map((answer, i) => i === index ? event.target.value : answer) })} />
+                    : <textarea id={inputId} rows={2} maxLength={5000} aria-label={`第${index + 1}问`} disabled={!canEdit || busy} placeholder={fieldPlaceholder} value={data.answers[index]} onChange={event => changeFields({ answers: data.answers.map((answer, i) => i === index ? event.target.value : answer) })} />}
                 </div>
               );
             })}
