@@ -474,6 +474,7 @@ def run_sync_job(app, key):
             raise IntegrationError('；'.join(schema['warnings']))
         refs, processed = {}, 0
         synced_material_ids = []
+        sync_counts = {'authors': 0, 'works': 0, 'comments': 0, 'transcripts': 0}
         for name, kind in KINDS.items():
             with app.state.Session() as db:
                 rows = sync_rows(db,kind,run)
@@ -489,13 +490,16 @@ def run_sync_job(app, key):
                 refs[row.id] = ref
                 if name == 'works':
                     synced_material_ids.append(row.id)
+                    if (row.payload or {}).get('transcript_status') == 'completed':
+                        sync_counts['transcripts'] += 1
+                sync_counts[name] += 1
                 with app.state.Session() as db:
                     db.connection().exec_driver_sql('BEGIN IMMEDIATE')
                     local = db.get(Record, row.id)
                     local.payload = {**local.payload, 'feishu_record_id': ref['record_id'], 'feishu_table_id': ref['table_id'], 'feishu_synced_at': now(), 'feishu_snapshot': api.last_fields}
                     db.commit()
                 processed += 1
-                update(app, key, processed=processed, progress=f'{TABLE_NAMES[name]}：已同步 {processed} 条')
+                update(app, key, processed=processed, sync_counts=dict(sync_counts), progress=f'{TABLE_NAMES[name]}：已同步 {processed} 条')
         if synced_material_ids:
             from .transcript import requeue_unsynced_transcripts
             with app.state.Session() as db:

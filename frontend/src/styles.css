@@ -3181,6 +3181,35 @@ footer {
   overflow-wrap: anywhere;
   white-space: normal;
 }
+.notif-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 8px;
+  margin: 6px 0 6px;
+}
+.notif-metric-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #f4f7fc;
+  border: 1px solid #e6edf7;
+}
+.notif-metric-label {
+  font-size: 11px;
+  color: #64748b;
+  white-space: nowrap;
+}
+.notif-metric-val {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #1e293b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .notif-body small {
   font-size: 10px;
 }

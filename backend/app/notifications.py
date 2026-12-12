@@ -5,13 +5,14 @@ from fastapi import Depends
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from .db import AuthChallenge, ExecutorNode, PublishTarget, PublishedPost, Record, live_record, now
+from .db import PublishTarget, PublishedPost, Record, live_record, now
 from .pending_publication import approved, draft_media_state
 from .permissions import has_feature
 from .security import can_access_owner, can_record
 
 NOTIFICATION_STATE_PREFIX = 'notification-state-'
 MAX_READ_IDS = 500
+PLATFORM_LABELS = {'douyin': '抖音', 'xiaohongshu': '小红书', 'wechat_channels': '视频号'}
 
 
 class ReadNotificationInput(BaseModel):
@@ -122,10 +123,45 @@ def unread_dm_summary(db, user) -> dict[str, int | str]:
     }
 
 
+def _sync_notification_details(payload: dict) -> tuple[str, list[dict[str, str]]]:
+    total = int(payload.get('processed') or 0)
+    sync_counts = payload.get('sync_counts') if isinstance(payload.get('sync_counts'), dict) else {}
+    lib_counts = payload.get('library_counts') if isinstance(payload.get('library_counts'), dict) else {}
+    opts = payload.get('options') if isinstance(payload.get('options'), dict) else {}
+    if sync_counts:
+        authors_n = int(sync_counts.get('authors') or 0)
+        works_n = int(sync_counts.get('works') or 0)
+        comments_n = int(sync_counts.get('comments') or 0)
+        transcripts_n = int(sync_counts.get('transcripts') or 0)
+        metrics: list[dict[str, str]] = [
+            {'label': '同步总计', 'value': f'{total} 条'},
+            {'label': '对标博主', 'value': f'{authors_n} 位'},
+            {'label': '爆款作品', 'value': f'{works_n} 条'},
+            {'label': '客户评论', 'value': f'{comments_n} 条'},
+        ]
+        if transcripts_n > 0:
+            metrics.append({'label': '含逐字稿', 'value': f'{transcripts_n} 条'})
+        for key, lbl, unit in (('knowledge', '知识库', '份'), ('writers', '写手规则', '个'), ('drafts', '改写稿件', '篇')):
+            val = int(lib_counts.get(key) or 0)
+            if val > 0:
+                metrics.append({'label': lbl, 'value': f'{val} {unit}'})
+        msg = f'共完成 {total} 条数据同步（博主 {authors_n} 位 · 作品 {works_n} 条 · 评论 {comments_n} 条）'
+        return msg, metrics
+    scope_label = '全量范围' if opts.get('all_scopes') else ('当前账号范围' if opts.get('writable_scopes') else '当前工作区')
+    content_label = '博主 · 作品 · 评论 · 资料库' if opts.get('include_library') else '博主 · 作品 · 评论'
+    metrics = [
+        {'label': '同步总计', 'value': f'{total} 条'},
+        {'label': '同步范围', 'value': scope_label},
+        {'label': '数据类型', 'value': content_label},
+        {'label': '同步状态', 'value': '已完成'},
+    ]
+    return f'共完成 {total} 条数据同步', metrics
+
+
 def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
     items: list[dict] = []
 
-    # 1. Collection & data sync runs
+    # 1. Completed collection & data sync runs (exclude partial/failed exception notices)
     if has_feature(db, user, 'materials'):
         runs = list(db.scalars(
             select(Record).where(Record.kind == 'collection_runs').order_by(Record.updated_at.desc()).limit(30)
@@ -135,72 +171,39 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
                 continue
             p = row.payload or {}
             status = p.get('status')
-            if status not in ('completed', 'partial', 'failed'):
+            if status != 'completed':
                 continue
             is_sync = p.get('task') == 'feishu_sync'
-            label = '数据同步' if is_sync else (p.get('options') or {}).get('keywords') or '内容采集'
-            if status == 'completed':
-                level = 'success'
-                title = f'{label}已完成'
-                msg = f"已同步 {p.get('processed', 0)} 条记录" if is_sync else f"入库 {p.get('materials', 0)} 条作品 / {p.get('comments', 0)} 条评论"
-            elif status == 'partial':
-                level = 'warn'
-                title = f'{label}部分完成'
-                msg = (p.get('error') or '部分步骤存在异常，可进入选题库查看详情')[:140]
+            opts = p.get('options') if isinstance(p.get('options'), dict) else {}
+            label = '数据同步' if is_sync else opts.get('keywords') or '内容采集'
+            if is_sync:
+                msg, metrics = _sync_notification_details(p)
             else:
-                level = 'error'
-                title = f'{label}失败'
-                msg = (p.get('error') or '任务执行失败，可手动重试')[:140]
+                mats_n = int(p.get('materials') or 0)
+                authors_n = int(p.get('authors') or 0)
+                comments_n = int(p.get('comments') or 0)
+                plats = [PLATFORM_LABELS.get(str(x), str(x)) for x in (opts.get('platforms') or []) if x]
+                metrics = [
+                    {'label': '入库作品', 'value': f'{mats_n} 条'},
+                    {'label': '入库评论', 'value': f'{comments_n} 条'},
+                    {'label': '关联博主', 'value': f'{authors_n} 位'},
+                ]
+                if plats:
+                    metrics.append({'label': '采集平台', 'value': ' · '.join(plats)})
+                msg = f'入库 {mats_n} 条作品 / {comments_n} 条评论'
             items.append({
                 'id': f'run:{row.id}:{status}',
                 'category': 'sync' if is_sync else 'collection',
-                'level': level,
-                'title': title,
+                'level': 'success',
+                'title': f'{label}已完成',
                 'message': msg,
+                'metrics': metrics,
                 'created_at': p.get('finished_at') or row.updated_at or row.created_at,
                 'page': 'materials',
                 'target_id': None,
             })
 
-        # 2. Material transcript completions & final failures
-        transcripts = list(db.scalars(
-            select(Record).where(Record.kind == 'material_transcript').order_by(Record.updated_at.desc()).limit(30)
-        ))
-        for row in transcripts:
-            if not can_record(db, user, row):
-                continue
-            p = row.payload or {}
-            status = p.get('status')
-            mat_id = p.get('material_id')
-            mat = db.get(Record, mat_id) if mat_id else None
-            mat_title = ((mat.payload or {}).get('title') if mat else None) or '视频素材'
-            short_title = mat_title[:24] + ('…' if len(mat_title) > 24 else '')
-            if status == 'failed':
-                items.append({
-                    'id': f'transcript:{row.id}:failed:{row.updated_at}',
-                    'category': 'transcript',
-                    'level': 'error',
-                    'title': f'逐字稿提取失败：{short_title}',
-                    'message': (p.get('error') or '多次重试后仍提取失败，可在选题库手动重试或补录')[:140],
-                    'created_at': row.updated_at or row.created_at,
-                    'page': 'materials',
-                    'target_id': None,
-                })
-            elif status == 'completed':
-                feishu_state = p.get('feishu') or {}
-                if feishu_state.get('status') in ('failed', 'conflict'):
-                    items.append({
-                        'id': f'transcript-sync:{row.id}:{feishu_state.get("status")}:{row.updated_at}',
-                        'category': 'sync',
-                        'level': 'warn',
-                        'title': f'逐字稿同步异常：{short_title}',
-                        'message': (feishu_state.get('message') or '逐字稿已在本地保存，可在选题库点击重新同步')[:140],
-                        'created_at': row.updated_at or row.created_at,
-                        'page': 'materials',
-                        'target_id': None,
-                    })
-
-    # 3. AI writing & derivative generation jobs
+    # 2. Completed AI writing & derivative generation jobs
     jobs = list(db.scalars(
         select(Record).where(Record.kind == 'jobs').order_by(Record.updated_at.desc()).limit(25)
     ))
@@ -208,8 +211,7 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
         if not can_record(db, user, row):
             continue
         p = row.payload or {}
-        status = p.get('status')
-        if status not in ('completed', 'failed'):
+        if p.get('status') != 'completed':
             continue
         ctx = p.get('context') or {}
         topic = (ctx.get('topic') or 'AI 写作任务')[:24]
@@ -217,30 +219,18 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
         is_analysis = bool(p.get('analysis_id'))
         page = 'assets' if is_deriv else ('writers' if is_analysis else 'drafts')
         target_id = p.get('draft_id') if page in ('drafts', 'assets') else None
-        if status == 'completed':
-            items.append({
-                'id': f'job:{row.id}:completed',
-                'category': 'writing',
-                'level': 'success',
-                'title': f'{"待发布内容" if is_deriv else ("写手分析" if is_analysis else "待审稿件")}已生成：{topic}',
-                'message': '点击前往查看结果并继续下一步流程',
-                'created_at': row.updated_at or row.created_at,
-                'page': page,
-                'target_id': target_id,
-            })
-        else:
-            items.append({
-                'id': f'job:{row.id}:failed',
-                'category': 'writing',
-                'level': 'error',
-                'title': f'AI 写作失败：{topic}',
-                'message': (p.get('error') or '生成任务失败，请核对模型配置后重试')[:140],
-                'created_at': row.updated_at or row.created_at,
-                'page': page,
-                'target_id': None,
-            })
+        items.append({
+            'id': f'job:{row.id}:completed',
+            'category': 'writing',
+            'level': 'success',
+            'title': f'{"待发布内容" if is_deriv else ("写手分析" if is_analysis else "待审稿件")}已生成：{topic}',
+            'message': '点击前往查看结果并继续下一步流程',
+            'created_at': row.updated_at or row.created_at,
+            'page': page,
+            'target_id': target_id,
+        })
 
-    # 4. Draft review reminders for approvers (admin / leader)
+    # 3. Draft review reminders for approvers (admin / leader)
     if user.role in ('admin', 'leader') and has_feature(db, user, 'drafts'):
         drafts = list(db.scalars(
             select(Record).where(Record.kind == 'drafts').order_by(Record.updated_at.desc()).limit(20)
@@ -262,7 +252,7 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
                     'target_id': row.id,
                 })
 
-    # 5. Video generation jobs (pixel_media_jobs)
+    # 4. Completed video generation jobs (pixel_media_jobs)
     if has_feature(db, user, 'assets'):
         media_jobs = list(db.scalars(
             select(Record).where(Record.kind == 'pixel_media_jobs').order_by(Record.updated_at.desc()).limit(20)
@@ -271,29 +261,27 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
             if not can_record(db, user, row):
                 continue
             p = row.payload or {}
-            status = p.get('status')
-            if status not in ('completed', 'failed'):
+            if p.get('status') != 'completed':
                 continue
             draft_id = p.get('draft_id')
             draft = db.get(Record, draft_id) if draft_id else None
             dtitle = ((draft.payload or {}).get('title') if draft else None) or '成片任务'
             items.append({
-                'id': f'media-job:{row.id}:{status}',
+                'id': f'media-job:{row.id}:completed',
                 'category': 'media',
-                'level': 'success' if status == 'completed' else 'error',
-                'title': f'视频生成{"完成" if status == "completed" else "失败"}：{dtitle[:24]}',
-                'message': (p.get('error') or '已生成视频与封面，可直接前往待发布任务安排发布')[:140]
-                if status == 'failed' else '已生成视频资产并关联到稿件，可安排发布',
+                'level': 'success',
+                'title': f'视频生成完成：{dtitle[:24]}',
+                'message': '已生成视频资产并关联到稿件，可安排发布',
                 'created_at': row.updated_at or row.created_at,
                 'page': 'assets',
                 'target_id': draft_id,
             })
 
-    # 6. Publish targets, auth challenges & executor nodes
+    # 5. Published targets (success only)
     if has_feature(db, user, 'ops-tasks'):
         targets = list(db.scalars(
             select(PublishTarget).where(
-                PublishTarget.status.in_(('PUBLISHED', 'FAILED', 'REJECTED', 'MISSED', 'UNKNOWN'))
+                PublishTarget.status == 'PUBLISHED',
             ).order_by(PublishTarget.updated_at.desc()).limit(25)
         ))
         for target in targets:
@@ -304,140 +292,18 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
             elif user.role != 'admin' and not (draft and can_record(db, user, draft)):
                 continue
             dtitle = ((draft.payload or {}).get('title') if draft else None) or target.platform
-            status = target.status
-            if status == 'PUBLISHED':
-                level, heading, msg = 'success', f'发布成功：{dtitle[:24]}', f'{target.platform} 已确认公开发布'
-            elif status == 'MISSED':
-                level, heading, msg = 'warn', f'发布已错过窗口：{dtitle[:24]}', f'{target.platform} 超过追发窗口，请到发布日历改期'
-            elif status == 'UNKNOWN':
-                level, heading, msg = 'warn', f'发布结果待核对：{dtitle[:24]}', f'{target.platform} 状态不明，已停止自动重发，请人工核对'
-            else:
-                level, heading, msg = 'error', f'发布失败：{dtitle[:24]}', f'{target.platform} 发布未成功，请检查账号或节点状态'
             items.append({
-                'id': f'publish:{target.id}:{status}',
+                'id': f'publish:{target.id}:PUBLISHED',
                 'category': 'publish',
-                'level': level,
-                'title': heading,
-                'message': msg,
+                'level': 'success',
+                'title': f'发布成功：{dtitle[:24]}',
+                'message': f'{target.platform} 已确认公开发布',
                 'created_at': target.published_at_utc or target.updated_at or target.created_at,
                 'page': 'ops-tasks',
                 'target_id': target.schedule_id,
             })
 
-    if has_feature(db, user, 'ops-challenges'):
-        challenges = list(db.scalars(
-            select(AuthChallenge).where(AuthChallenge.status == 'WAITING_SCAN')
-            .order_by(AuthChallenge.created_at.desc()).limit(10)
-        ))
-        for ch in challenges:
-            if ch.created_by:
-                if not can_access_owner(db, user, ch.created_by):
-                    continue
-            elif user.role != 'admin':
-                continue
-            items.append({
-                'id': f'challenge:{ch.id}:{ch.status}',
-                'category': 'auth',
-                'level': 'warn',
-                'title': f'账号待扫码授权：{ch.platform}',
-                'message': '请前往授权中心扫码验证，避免定时发布中断',
-                'created_at': ch.updated_at or ch.created_at,
-                'page': 'ops-challenges',
-                'target_id': None,
-            })
-
-    if has_feature(db, user, 'ops-accounts'):
-        nodes = list(db.scalars(
-            select(ExecutorNode).where(
-                ExecutorNode.owner_user_id == user.id,
-                ExecutorNode.revoked_at.is_(None),
-                ExecutorNode.status.in_(('offline', 'mcp_error')),
-            ).order_by(ExecutorNode.updated_at.desc()).limit(5)
-        ))
-        for node in nodes:
-            items.append({
-                'id': f'node:{node.id}:{node.status}:{node.updated_at}',
-                'category': 'system',
-                'level': 'warn',
-                'title': f'本机执行端异常：{node.name}',
-                'message': '发布端服务异常，请前往账号与授权检查修复' if node.status == 'mcp_error' else '执行端当前离线，自有视频发布与定时任务需要本机在线',
-                'created_at': node.updated_at or node.created_at,
-                'page': 'ops-accounts',
-                'target_id': None,
-            })
-
-    # 7. Monitor & alert center (account login anomalies, abnormal works, cached punish feeds)
-    if has_feature(db, user, 'ops-monitors'):
-        ops_service = getattr(app.state, 'ops_service', None)
-        accounts = []
-        if ops_service is not None:
-            try:
-                accounts = ops_service.list_accounts(user)
-            except Exception:
-                accounts = []
-        for acc in accounts:
-            acc_id = acc.get('id') or ''
-            nick = acc.get('nickname') or acc.get('platform_name') or '平台账号'
-            platform_name = acc.get('platform_name') or acc.get('platform') or '平台'
-            login_status = str(acc.get('login_status') or '').strip()
-            ts = acc.get('updated_at') or acc.get('last_verified_at') or now()
-            if login_status and login_status != '登录有效':
-                items.append({
-                    'id': f'monitor-login:{acc_id}:{login_status}',
-                    'category': 'monitor',
-                    'level': 'error',
-                    'title': f'账号登录异常：{nick}',
-                    'message': f'{platform_name}当前状态为「{login_status}」，请前往监控与告警或账号与授权处理',
-                    'created_at': ts,
-                    'page': 'ops-monitors',
-                    'target_id': None,
-                })
-            abn_posts = int((acc.get('verify_summary') or {}).get('abnormalPostCount') or 0)
-            if abn_posts > 0:
-                items.append({
-                    'id': f'monitor-abn-posts:{acc_id}:{abn_posts}',
-                    'category': 'monitor',
-                    'level': 'warn',
-                    'title': f'异常作品告警：{nick}（{abn_posts} 条）',
-                    'message': f'{platform_name}检测到 {abn_posts} 条异常/违规作品，请前往监控与告警核查处理',
-                    'created_at': ts,
-                    'page': 'ops-monitors',
-                    'target_id': None,
-                })
-        punish_snaps = list(db.scalars(
-            select(Record).where(Record.kind == 'ops_punish_snapshot').order_by(Record.updated_at.desc()).limit(10)
-        ))
-        seen_punish: set[str] = set()
-        for snap in punish_snaps:
-            if not can_record(db, user, snap):
-                continue
-            payload = snap.payload or {}
-            snap_ts = payload.get('updated_at') or snap.updated_at or snap.created_at
-            for idx, entry in enumerate(payload.get('items') or []):
-                if not isinstance(entry, dict):
-                    continue
-                export_id = str(entry.get('exportId') or entry.get('id') or idx)
-                acc_id = str(entry.get('account_id') or '')
-                dedupe_key = f'{acc_id}:{export_id}'
-                if dedupe_key in seen_punish:
-                    continue
-                seen_punish.add(dedupe_key)
-                post_title = str(entry.get('title') or '未命名作品')
-                short_post = post_title[:22] + ('…' if len(post_title) > 22 else '')
-                reason = str(entry.get('reason') or entry.get('abnormalReason') or '检测到异常/违规状态，建议进入监控与告警设为仅自己可见')
-                nick = str(entry.get('nickname') or '视频号账号')
-                items.append({
-                    'id': f'monitor-punish:{acc_id}:{export_id}',
-                    'category': 'monitor',
-                    'level': 'error',
-                    'title': f'违规作品告警：{short_post}',
-                    'message': f'{nick}：{reason}'[:140],
-                    'created_at': entry.get('updated_at') or snap_ts,
-                    'page': 'ops-monitors',
-                    'target_id': None,
-                })
-
-    # 8. Unread DM alerts from heartbeat snapshot
+    # 6. Unread DM notices from heartbeat snapshot
     if has_feature(db, user, 'ops-interactions'):
         dm_snap = db.get(Record, f'ops-dm-snapshot-{user.id}')
         if dm_snap and isinstance(dm_snap.payload, dict):

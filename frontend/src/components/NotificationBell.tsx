@@ -3,7 +3,7 @@ import { Bell, CheckCheck } from "lucide-react";
 import { post, type Row } from "../api";
 import { fmt } from "./ui";
 
-type FilterTab = "all" | "unread" | "alert";
+type FilterTab = "all" | "unread";
 
 const CATEGORY_LABELS: Record<string, string> = {
   collection: "采集",
@@ -13,10 +13,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   review: "审稿",
   media: "视频生成",
   publish: "发布",
-  auth: "授权",
   dm: "私信",
-  monitor: "监控告警",
-  system: "执行端",
 };
 
 export default function NotificationBell({
@@ -46,14 +43,16 @@ export default function NotificationBell({
     return () => document.removeEventListener("mousedown", onDown);
   }, [open]);
 
-  const filtered = items.filter((item) => {
+  const normalItems = items.filter((item) => item.level !== "error" && item.level !== "warn");
+  const visibleUnread = normalItems.filter((item) => !item.read).length;
+  const effectiveUnread = normalItems.length === items.length ? unreadCount : visibleUnread;
+  const filtered = normalItems.filter((item) => {
     if (filter === "unread") return !item.read;
-    if (filter === "alert") return item.level === "error" || item.level === "warn";
     return true;
   });
 
   async function markAllRead() {
-    if (busy || unreadCount === 0) return;
+    if (busy || effectiveUnread === 0) return;
     setBusy(true);
     try {
       await post("/notifications/read", { all: true });
@@ -81,16 +80,16 @@ export default function NotificationBell({
     <div className="notif-wrap" ref={wrapRef}>
       <button
         type="button"
-        className={"icon-button notif-bell-btn" + (unreadCount > 0 ? " has-unread" : "")}
+        className={"icon-button notif-bell-btn" + (effectiveUnread > 0 ? " has-unread" : "")}
         aria-label="消息通知"
         aria-expanded={open}
-        title={unreadCount > 0 ? `消息通知（${unreadCount} 条未读）` : "消息通知"}
+        title={effectiveUnread > 0 ? `消息通知（${effectiveUnread} 条未读）` : "消息通知"}
         onClick={() => setOpen((v) => !v)}
       >
         <Bell size={17} />
-        {unreadCount > 0 && (
+        {effectiveUnread > 0 && (
           <span className="notif-badge" aria-hidden="true">
-            {unreadCount > 99 ? "99+" : unreadCount}
+            {effectiveUnread > 99 ? "99+" : effectiveUnread}
           </span>
         )}
       </button>
@@ -100,11 +99,11 @@ export default function NotificationBell({
             <div>
               <strong>消息通知</strong>
               <small className="muted">
-                {unreadCount > 0 ? `${unreadCount} 条未读` : "全部已读"} · 共 {items.length} 条
+                {effectiveUnread > 0 ? `${effectiveUnread} 条未读` : "全部已读"} · 共 {normalItems.length} 条
               </small>
             </div>
             <div className="button-row">
-              {unreadCount > 0 && (
+              {effectiveUnread > 0 && (
                 <button
                   type="button"
                   className="text-button"
@@ -123,8 +122,7 @@ export default function NotificationBell({
             {(
               [
                 ["all", "全部"],
-                ["unread", `未读 (${unreadCount})`],
-                ["alert", "告警"],
+                ["unread", `未读 (${effectiveUnread})`],
               ] as [FilterTab, string][]
             ).map(([key, label]) => (
               <button
@@ -152,7 +150,18 @@ export default function NotificationBell({
                       <strong>{item.title}</strong>
                       <span className="notif-cat">{CATEGORY_LABELS[item.category] || "通知"}</span>
                     </div>
-                    <p>{item.message}</p>
+                    {Array.isArray(item.metrics) && item.metrics.length > 0 ? (
+                      <div className="notif-metrics-grid">
+                        {item.metrics.map((m: Row, idx: number) => (
+                          <div className="notif-metric-cell" key={`${m.label}-${idx}`}>
+                            <span className="notif-metric-label">{m.label}</span>
+                            <strong className="notif-metric-val">{m.value}</strong>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p>{item.message}</p>
+                    )}
                     <small className="muted">{item.created_at ? fmt(item.created_at) : ""}</small>
                   </div>
                 </button>
@@ -160,7 +169,7 @@ export default function NotificationBell({
             ) : (
               <div className="notif-empty">
                 <p className="muted">
-                  {filter === "unread" ? "暂无未读消息" : filter === "alert" ? "暂无异常告警消息" : "暂无系统通知记录"}
+                  {filter === "unread" ? "暂无未读消息" : "暂无系统通知记录"}
                 </p>
               </div>
             )}

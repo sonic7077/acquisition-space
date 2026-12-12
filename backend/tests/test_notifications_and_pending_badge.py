@@ -91,7 +91,7 @@ def test_notifications_feed_read_state_and_user_isolation(tmp_path):
         assert leader_res.status_code == 200, leader_res.text
         leader = _login(leader_client, 'notif-leader', 'Leader-123456!')
 
-        # Seed notifications owned by admin vs leader
+        # Seed notifications owned by admin vs leader (mix of completed + error/partial/anomaly items)
         with app.state.Session() as db:
             db.add(Record(
                 id='run-leader-1',
@@ -101,8 +101,34 @@ def test_notifications_feed_read_state_and_user_isolation(tmp_path):
                     'task': 'collection',
                     'status': 'completed',
                     'materials': 6,
+                    'authors': 3,
                     'comments': 14,
-                    'options': {'keywords': '保险获客'},
+                    'options': {'keywords': '保险获客', 'platforms': ['douyin', 'xiaohongshu']},
+                    'finished_at': now(),
+                },
+            ))
+            db.add(Record(
+                id='run-leader-sync',
+                kind='collection_runs',
+                owner_id=leader['id'],
+                payload={
+                    'task': 'feishu_sync',
+                    'status': 'completed',
+                    'processed': 154,
+                    'sync_counts': {'authors': 12, 'works': 30, 'comments': 112, 'transcripts': 18},
+                    'options': {'writable_scopes': True},
+                    'finished_at': now(),
+                },
+            ))
+            db.add(Record(
+                id='run-leader-partial',
+                kind='collection_runs',
+                owner_id=leader['id'],
+                payload={
+                    'task': 'collection',
+                    'status': 'partial',
+                    'error': '采集发生异常，请管理员核对接口响应',
+                    'options': {'keywords': '税优健康险'},
                     'finished_at': now(),
                 },
             ))
@@ -112,8 +138,9 @@ def test_notifications_feed_read_state_and_user_isolation(tmp_path):
                 owner_id=admin['id'],
                 payload={
                     'task': 'collection',
-                    'status': 'failed',
-                    'error': '仅管理员可见失败',
+                    'status': 'completed',
+                    'materials': 2,
+                    'comments': 4,
                     'options': {'keywords': '管理员私有词'},
                     'finished_at': now(),
                 },
@@ -154,16 +181,27 @@ def test_notifications_feed_read_state_and_user_isolation(tmp_path):
             ))
             db.commit()
 
-        # Leader sees only their own notifications, NEVER admin's private run
+        # Leader sees ONLY non-exception own notifications, with structured sync/collection metrics
         feed = leader_client.get('/api/notifications').json()
         titles = [item['title'] for item in feed['items']]
         assert any('保险获客已完成' in t for t in titles)
-        assert any('逐字稿提取失败：团队长失败视频' in t for t in titles)
-        assert any('账号待扫码授权：douyin' in t for t in titles)
-        assert any('本机执行端异常：张伟Mac' in t for t in titles)
+        assert any('数据同步已完成' in t for t in titles)
+        sync_item = next(i for i in feed['items'] if i['category'] == 'sync')
+        assert sync_item['metrics'] == [
+            {'label': '同步总计', 'value': '154 条'},
+            {'label': '对标博主', 'value': '12 位'},
+            {'label': '爆款作品', 'value': '30 条'},
+            {'label': '客户评论', 'value': '112 条'},
+            {'label': '含逐字稿', 'value': '18 条'},
+        ]
+        # No error / warn / exception / partial / offline items appear in notification feed
+        assert all(i['level'] not in ('error', 'warn') for i in feed['items'])
+        assert not any('税优健康险' in t for t in titles)
+        assert not any('逐字稿提取失败' in t for t in titles)
+        assert not any('本机执行端异常' in t for t in titles)
         assert not any('管理员私有词' in t for t in titles)
         assert feed['unread_count'] == len(feed['items'])
-        assert feed['unread_count'] >= 4
+        assert feed['unread_count'] == 2
 
         # Mark single item read
         first_id = feed['items'][0]['id']
@@ -270,18 +308,12 @@ def test_monitor_alerts_appear_in_notifications_bell_with_isolation(tmp_path):
             db.commit()
 
         leader_feed = leader_client.get('/api/notifications').json()
-        monitor_items = [i for i in leader_feed['items'] if i['category'] == 'monitor']
-        titles = [i['title'] for i in monitor_items]
-        assert any('账号登录异常：张伟视频号' in t for t in titles)
-        assert any('异常作品告警：张伟视频号（2 条）' in t for t in titles)
-        assert any('违规作品告警：商业保险避坑指南' in t for t in titles)
-        assert all(i['page'] == 'ops-monitors' for i in monitor_items)
-        assert not any('管理员私号' in t for t in titles)
+        assert [i for i in leader_feed['items'] if i['category'] == 'monitor'] == []
+        assert all(i['level'] not in ('error', 'warn') for i in leader_feed['items'])
 
         admin_feed = admin.get('/api/notifications').json()
-        admin_titles = [i['title'] for i in admin_feed['items'] if i['category'] == 'monitor']
-        assert any('账号登录异常：管理员私号' in t for t in admin_titles)
-        assert any('违规作品告警：商业保险避坑指南' in t for t in admin_titles)
+        assert [i for i in admin_feed['items'] if i['category'] == 'monitor'] == []
+        assert all(i['level'] not in ('error', 'warn') for i in admin_feed['items'])
 
 
 def test_material_collector_name_is_admin_only(tmp_path):

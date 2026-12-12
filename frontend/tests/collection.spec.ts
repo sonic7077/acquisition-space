@@ -521,7 +521,7 @@ test('非管理员可见并点击同步飞书按钮，支持按是否同步逐�
   await expect(titles.nth(2)).toHaveText('未同步最新素材');
 });
 
-test('逐字稿提取失败不与已同步同时出现，消息铃铛与待发布任务红点角标实时联动', async ({ page }) => {
+test('消息铃铛过滤异常类信息、结构化展示同步数据并与待发布任务红点角标实时联动', async ({ page }) => {
   let pendingCount = 3;
   let unread = 2;
   let readAllCalled = false;
@@ -536,8 +536,19 @@ test('逐字稿提取失败不与已同步同时出现，消息铃铛与待发�
       pending_publish: { count: pendingCount, need_media: pendingCount > 0 ? 1 : 0, need_publish: Math.max(0, pendingCount - 1) },
       items: [
         {
-          id: 'n1', category: 'transcript', level: 'error', read: unread === 0,
+          id: 'n-err', category: 'transcript', level: 'error', read: false,
           title: '逐字稿提取失败：示例视频', message: '多次重试后仍提取失败',
+          created_at: '2026-12-09T15:05:00Z', page: 'materials', target_id: null,
+        },
+        {
+          id: 'n-sync', category: 'sync', level: 'success', read: unread === 0,
+          title: '数据同步已完成', message: '共完成 154 条数据同步',
+          metrics: [
+            { label: '同步总计', value: '154 条' },
+            { label: '对标博主', value: '12 位' },
+            { label: '爆款作品', value: '30 条' },
+            { label: '客户评论', value: '112 条' },
+          ],
           created_at: '2026-12-09T15:00:00Z', page: 'materials', target_id: null,
         },
         {
@@ -576,16 +587,20 @@ test('逐字稿提取失败不与已同步同时出现，消息铃铛与待发�
   await expect(badge).toBeVisible();
   await expect(badge).toHaveText('3');
 
-  // Top-right Notification Bell opens, filters, and marks all read
+  // Top-right Notification Bell hides exception items, renders structured sync metrics, and marks all read
   const bell = page.getByRole('button', { name: '消息通知' });
   await expect(bell).toBeVisible();
   await expect(bell.locator('.notif-badge')).toHaveText('2');
   await bell.click();
   const popover = page.getByRole('dialog', { name: '系统消息通知中心' });
-  await expect(popover).toContainText('逐字稿提取失败：示例视频');
-  await popover.getByRole('button', { name: '告警' }).click();
-  await expect(popover).toContainText('逐字稿提取失败：示例视频');
-  await expect(popover).not.toContainText('待审核稿件：保险获客脚本');
+  await expect(popover.getByRole('button', { name: '告警' })).toHaveCount(0);
+  await expect(popover).not.toContainText('逐字稿提取失败：示例视频');
+  await expect(popover).toContainText('数据同步已完成');
+  await expect(popover.locator('.notif-metrics-grid')).toContainText('154 条');
+  await expect(popover.locator('.notif-metrics-grid')).toContainText('12 位');
+  await expect(popover.locator('.notif-metrics-grid')).toContainText('30 条');
+  await expect(popover.locator('.notif-metrics-grid')).toContainText('112 条');
+  await expect(popover).toContainText('待审核稿件：保险获客脚本');
   await popover.getByRole('button', { name: '全部已读' }).click();
   await expect.poll(() => readAllCalled).toBe(true);
   await expect(bell.locator('.notif-badge')).toHaveCount(0);
@@ -654,8 +669,7 @@ test('爆款指标小白可读、互动融入评论、获取人仅管理员可�
 
   await page.getByRole('button', { name: '消息通知' }).click();
   const popover = page.getByRole('dialog', { name: '系统消息通知中心' });
-  await expect(popover).toContainText('监控告警');
-  await expect(popover).toContainText('账号登录异常：张伟视频号');
+  await expect(popover).not.toContainText('账号登录异常：张伟视频号');
   await popover.getByRole('button', { name: '关闭' }).click();
 
   await page.getByRole('button', { name: '选题库', exact: true }).click();
