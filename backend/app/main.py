@@ -28,7 +28,7 @@ from .writing import (
     DRAFT_LIMITS, DRAFT_TEXT_INSTRUCTION, SKILLS, build_context, clean_format_markers,
     draft_checks, is_generic_draft, length_instruction, reference_context, relative_length_ranges, transcript_available, video_publish_copy,
 )
-from .demand_analysis import labels, patch_labels, demand_view, demand_snapshot, attach_demand, public_record
+from .demand_analysis import labels, patch_labels, demand_view, demand_snapshot, attach_demand, public_record, get_user_eval_rubric
 from .discovery import DEFAULT_RULES, rules_for, validate_rules, author_patch, discovery_records
 from .validation import record_input, text_fields
 from .knowledge_categories import TREE, flatten, leaf, migrate as migrate_knowledge
@@ -1310,7 +1310,10 @@ def create_app(data_dir=None):
                         if state['feishu'].get('message'):
                             material['transcript_feishu_message'] = state['feishu']['message']
             return materials
-        return [demand_view(db, user, r) if kind == 'needs' else ({**public_record(db, user, r), **labels(r.payload)} if kind == 'leads' else public_record(db, user, r)) for r in visible(db, user, kind)]
+        if kind == 'leads':
+            rubric = get_user_eval_rubric(db, user)
+            return [{**public_record(db, user, r), **labels(r.payload, rubric=rubric)} for r in visible(db, user, kind)]
+        return [demand_view(db, user, r) if kind == 'needs' else public_record(db, user, r) for r in visible(db, user, kind)]
 
     @app.post('/api/records/{kind}')
     def create_record(kind: str, data: dict, user=Depends(current), db=Depends(get_db)):
@@ -1337,7 +1340,7 @@ def create_app(data_dir=None):
         if kind == 'needs':
             payload = {k: v for k, v in payload.items() if k in ('title', 'body', 'source', 'sel_topic', 'doc_name', 'product', 'note', 'status')}
         if kind == 'leads':
-            payload = patch_labels({}, payload)
+            payload = patch_labels({}, payload, rubric=get_user_eval_rubric(db, user))
         row = Record(kind=kind, ip_id=data.get('ip_id') or None, owner_id=owner_id, payload=payload)
         db.add(row)
         db.flush()
@@ -1349,11 +1352,11 @@ def create_app(data_dir=None):
             raise HTTPException(422, '此类型不允许直接更新')
         row = row_for(db, user, key, kind, write=True)
         data = record_input(data)
-        patch = {k: v for k, v in data.items() if k in ('title', 'body', 'status', 'intent', 'owner', 'next_followup', 'reply', 'source', 'reason', 'content_type', 'sel_topic', 'doc_name', 'product', 'note')}
+        patch = {k: v for k, v in data.items() if k in ('title', 'body', 'status', 'intent', 'lead_grade', 'owner', 'next_followup', 'reply', 'source', 'reason', 'content_type', 'sel_topic', 'doc_name', 'product', 'note')}
         if kind == 'authors':
             patch.update(author_patch(data))
         if kind == 'leads':
-            patch = patch_labels(row.payload, patch)
+            patch = patch_labels(row.payload, patch, rubric=get_user_eval_rubric(db, user))
         row.payload = {**row.payload, **patch}
         row.updated_at = now()
         audit(db, user, '更新' + kind, key)
@@ -2496,7 +2499,8 @@ def create_app(data_dir=None):
         for r in sorted(metrics, key=lambda x: (x.payload['date'], x.updated_at, x.id)):
             latest[(r.owner_id, r.payload['platform'], r.payload['work_id'])] = r.payload
         rows = list(latest.values())
-        effective_count = sum(labels(r.payload)['effective_demand'] for r in leads)
+        lead_rubric = get_user_eval_rubric(db, user)
+        effective_count = sum(labels(r.payload, rubric=lead_rubric)['effective_demand'] for r in leads)
         contactable_count = sum(r.payload.get('contactable', True) is not False for r in leads)
         return {'material': work, 'metrics': [as_record(row) for row in metrics], 'works': len(rows), 'views': sum(r.get('views') or 0 for r in rows), 'leads': sum(r.get('leads') or 0 for r in rows), 'missing_views': sum(r.get('views') is None for r in rows), 'sections': [
             {'title': '本期概况', 'body': f'已导入{len(rows)}条独立平台作品，使用每条作品最后一个累计快照；不能当作本周新增。'},

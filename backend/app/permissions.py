@@ -34,7 +34,7 @@ _FEATURE_BY_RESOURCE = {
     'authors': 'authors', 'drafts': 'drafts', 'assets': 'assets', 'schedules': 'ops-tasks',
     'knowledge': 'knowledge', 'writers': 'writers', 'default-writers': 'writers',
     'writing': 'writers', 'rules': 'writers', 'demand-topics': 'leads',
-    'demands': 'leads', 'comments': 'leads', 'metrics': 'reports', 'reports': 'reports',
+    'demands': 'leads', 'comments': 'leads', 'leads': 'leads', 'metrics': 'reports', 'reports': 'reports',
     'dashboard': 'dashboard', 'jobs': 'dashboard',
 }
 _FEATURE_BY_OPS_RESOURCE = {
@@ -69,6 +69,9 @@ _SHARED_ROUTES = {
     '/api/ops/auth-challenges/{challenge_id}/cancel': ('ops-accounts', 'ops-challenges'),
     '/api/integrations/feishu/preview': ('materials',),
     '/api/integrations/feishu/sync': ('materials',),
+    '/api/leads/evaluation-rules': ('leads', 'writers'),
+    '/api/leads/evaluation-rules/preview': ('leads', 'writers'),
+    '/api/leads/ai-review': ('leads',),
 }
 
 
