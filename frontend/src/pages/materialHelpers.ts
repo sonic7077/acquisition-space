@@ -1,0 +1,147 @@
+import type { Row } from '../api';
+
+export const PLATFORMS = [['douyin', '抖音'], ['xiaohongshu', '小红书'], ['wechat_channels', '视频号']] as const;
+
+export const count = (n: any) => (n == null ? '—' : Number(n).toLocaleString('zh-CN'));
+
+export function collectedTime(row: Row) {
+  if (typeof row.collected_at === 'number') return row.collected_at * 1000;
+  return Date.parse(row.collected_at || (row.legacy_source ? '' : row.created_at)) || 0;
+}
+
+export const date = (n: any) => (n ? new Date(Number(n) * 1000).toLocaleDateString('zh-CN') : '未知');
+
+export function sourcePlatform(r: Row) {
+  if (r.platform) return r.platform;
+  const url = r.source || '';
+  if (/douyin\.com/.test(url)) return '抖音';
+  if (/xiaohongshu\.com|xhslink\./.test(url)) return '小红书';
+  if (/weixin\.qq\.com\/sph|channels\.weixin/.test(url)) return '视频号';
+  if (/mp\.weixin\.qq\.com/.test(url)) return '公众号';
+  return '其他';
+}
+
+export const commentLabel = (r: Row) =>
+  r.comments_status === 'legacy_partial'
+    ? '历史存档评论，非全量'
+    : r.comments_status === 'failed'
+      ? '评论入库失败'
+      : r.comments_status === 'pending'
+        ? '评论自动入库中'
+        : r.comments_has_more
+          ? '已采本次页数，仍有更多评论'
+          : r.comments_fetched_at
+            ? '本次评论已入库'
+            : '尚未采集';
+
+export function transcriptLabel(row: Row) {
+  switch (row.transcript_status) {
+    case 'queued':
+      if (row.transcript_retries && row.transcript_retries > 0) {
+        return row.transcript_stage || `等待自动重试提取（${row.transcript_retries}/${row.transcript_max_retries ?? 3}）`;
+      }
+      return row.transcript_stage && row.transcript_stage !== '已排队' ? row.transcript_stage : '逐字稿已排队';
+    case 'running':
+      return `逐字稿提取中 ${row.transcript_progress ?? 0}%`;
+    case 'completed':
+      return '';
+    case 'failed':
+      return '逐字稿提取失败';
+    default:
+      return row.transcript_supported ? '逐字稿待提取' : '';
+  }
+}
+
+export function transcriptSynced(row: Row) {
+  return row.transcript_status === 'completed' && row.transcript_feishu_status === 'synced';
+}
+
+export function transcriptSyncTime(row: Row) {
+  return Date.parse(row.transcript_synced_at || row.transcript_updated_at || row.feishu_synced_at || '') || collectedTime(row);
+}
+
+export function viralTier(d: Row) {
+  if (d.excluded_reason) return 0;
+  if (d.recommended) {
+    if ((d.reasons?.length || 0) >= 2 || (d.multiplier != null && d.multiplier >= 5) || d.low_fan_hit) return 3;
+    return 2;
+  }
+  return 1;
+}
+
+export function compareViral(a: Row, b: Row) {
+  const da = a.discovery || {}, db = b.discovery || {};
+  return (viralTier(db) - viralTier(da))
+    || ((db.reference_score ?? -1) - (da.reference_score ?? -1))
+    || ((db.multiplier ?? -1) - (da.multiplier ?? -1))
+    || ((b.likes || 0) - (a.likes || 0));
+}
+
+export function describeViral(r: Row, d: Row) {
+  const tier = viralTier(d);
+  let verdict = '普通表现 · 仅供研究';
+  let tone = 'plain';
+  if (d.excluded_reason) {
+    verdict = '暂不推荐';
+    tone = 'muted';
+  } else if (tier === 3) {
+    verdict = '强爆款 · 建议复刻';
+    tone = 'strong';
+  } else if (tier === 2) {
+    verdict = '潜力爆款 · 推荐参考';
+    tone = 'good';
+  } else if (
+    (d.multiplier != null && d.multiplier >= 1.5)
+    || (r.likes || 0) >= 300
+    || (d.comment_ratio != null && d.comment_ratio >= 0.02 && (r.comments_count || 0) >= 10)
+  ) {
+    verdict = '表现尚可 · 仅供研究';
+    tone = 'mid';
+  }
+  const reasons: Array<{ key: string; tag: string; why: string }> = [];
+  for (const reason of (d.reasons || []) as string[]) {
+    if (reason === '超基线倍数达标') {
+      reasons.push({
+        key: reason,
+        tag: reason,
+        why: d.multiplier != null ? `点赞超该博主平时 ${d.multiplier.toFixed(1)} 倍` : '明显跑赢同博主平时水平',
+      });
+    } else if (reason === '低粉高赞') {
+      reasons.push({
+        key: reason,
+        tag: reason,
+        why: d.low_fan_ratio != null ? `小号出爆款（赞/粉 ${d.low_fan_ratio.toFixed(1)} 倍）` : '低粉丝撬动高点赞',
+      });
+    } else if (reason === '高评赞比') {
+      const per100 = d.comment_ratio != null ? Math.round(d.comment_ratio * 100) : null;
+      reasons.push({
+        key: reason,
+        tag: reason,
+        why: per100 != null ? `每100赞约 ${per100} 条评论，互动咨询活跃` : '评论互动显著活跃',
+      });
+    } else if (reason === '起量') {
+      reasons.push({
+        key: reason,
+        tag: reason,
+        why: d.likes_delta != null && d.likes_delta > 0 ? `近期涨赞 +${count(d.likes_delta)}，正在起量` : '新发布势头强，快速起量中',
+      });
+    } else {
+      reasons.push({ key: reason, tag: reason, why: '命中爆款规则' });
+    }
+  }
+  let noHitText = '';
+  if (!reasons.length) {
+    if (d.excluded_reason) {
+      noHitText = '触发排除条件，不纳入推荐池';
+    } else if ((r.author_sample_count || 0) < 3) {
+      noHitText = `该博主仅采 ${r.author_sample_count || 0} 条作品，暂不足 3 条算平时水平`;
+    } else if (r.author_sample_median_likes === 0) {
+      noHitText = '该博主平时中位赞为 0，暂无法计算倍数';
+    } else if (d.multiplier != null) {
+      noHitText = `约为博主平时 ${d.multiplier.toFixed(1)} 倍，未达爆款门槛`;
+    } else {
+      noHitText = '暂未触发高倍数、低粉高赞或高评赞比规则';
+    }
+  }
+  return { verdict, tone, reasons, noHitText };
+}

@@ -24,6 +24,8 @@ class MaterialInput(BaseModel):
     comment_ids:list[str]=Field(default_factory=list,max_length=50)
     evidence_ids:list[str]=Field(default_factory=list,max_length=30)
     need_id:str|None=None
+    allow_any_lead:bool=False
+    topic_title:str=Field(default='',max_length=200)
     instructions:str=Field(default='',max_length=2000)
     request_id:str=Field(default='',max_length=100)
 
@@ -102,8 +104,38 @@ def register(app,get_db,current,audit):
         ctx['prompt']+='\n选择的原作品评论：\n'+json.dumps(comments,ensure_ascii=False)+'\n真实改稿对照证据：\n'+json.dumps(evidence,ensure_ascii=False)
         if skill=='writer-self-evolve' and len({d['root_id'] for d in evidence})<3:
             ctx['prompt']+='\n缺少3篇独立真实改稿证据，只能提候选建议，不得声称形成长期语感规律。'
-        attach_demand(db,user,ctx,data.need_id)
+        attach_demand(db,user,ctx,data.need_id,allow_any_lead=bool(data.allow_any_lead))
+        if data.topic_title.strip():
+            ctx['topic_title'] = data.topic_title.strip()
+            ctx['prompt'] += (
+                '\n本次二次改稿结合的客户评论选题方向（请把该选题疑问与原素材结构自然融合，作为核心切入点）：\n'
+                + data.topic_title.strip()
+            )
         ctx=writer_context(db,user,ctx,data.writer_id,data.writer_version,knowledge_query=knowledge_query,generic=generic)
+        if source_kind == 'materials':
+            recent_drafts = [
+                d for d in db.scalars(select(Record).where(Record.kind == 'drafts').order_by(Record.created_at.desc()))
+                if live_record(d, 'drafts') and can_record(db, user, d)
+            ]
+            same_mat_titles = []
+            other_titles = []
+            for d in recent_drafts:
+                t = str(d.payload.get('title') or '').strip()
+                if not t:
+                    continue
+                if d.payload.get('material_id') == material_id:
+                    if t not in same_mat_titles:
+                        same_mat_titles.append(t)
+                elif t not in other_titles:
+                    other_titles.append(t)
+            avoid_titles = (same_mat_titles + other_titles)[:15]
+            if avoid_titles:
+                ctx['prompt'] += (
+                    '\n【标题与表达差异化要求】以下为近期已生成过的历史标题，本次新稿标题必须另起切入角度，严禁与下列标题重复或仅替换一两个字：\n'
+                    + json.dumps(avoid_titles, ensure_ascii=False)
+                    + '\n请围绕本条素材独有的具体场景、人群、案例数字或关联客户问题拟定差异化标题（如疑问式、反差对比式、具体场景式或结论判断式），'
+                    '且正文中不要每篇都机械复用相同的固定过渡句（如反复出现「这里记住一点」「先看……再看……」）。'
+                )
         if source_kind == 'materials' and skill in ORAL_SKILLS:
             settings = db.get(Record, 'system-settings')
             rules_config = settings.payload.get('rules', {}) if settings else {}

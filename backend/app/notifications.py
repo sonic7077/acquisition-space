@@ -362,10 +362,16 @@ def register(app, get_db, current):
             if not is_read:
                 unread += 1
             result.append({**item, 'read': is_read})
+        pending_mat_count = 0
+        if has_feature(db, user, 'materials'):
+            for mrow in db.scalars(select(Record).where(Record.kind == 'materials')):
+                if live_record(mrow, 'materials') and can_record(db, user, mrow) and (mrow.payload or {}).get('status') == 'pending_rewrite':
+                    pending_mat_count += 1
         return {
             'unread_count': unread,
             'items': result,
             'pending_publish': pending_publish_summary(db, app, user),
+            'pending_materials': {'count': pending_mat_count},
             'unread_dm': unread_dm_summary(db, user),
         }
 

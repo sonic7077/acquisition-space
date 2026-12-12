@@ -71,6 +71,8 @@ _SHARED_ROUTES = {
     '/api/leads/evaluation-rules': ('materials', 'writers'),
     '/api/leads/evaluation-rules/preview': ('materials', 'writers'),
     '/api/leads/ai-review': ('materials', 'writers'),
+    '/api/materials/{key}/leads': ('materials', 'drafts'),
+    '/api/leads/{key}/topic-keywords': ('materials', 'drafts'),
 }
 
 

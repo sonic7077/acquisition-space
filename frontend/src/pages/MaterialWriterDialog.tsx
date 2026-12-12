@@ -19,9 +19,25 @@ type TranscriptResult = {
   feishu?: FeishuTranscriptResult;
 };
 
-export default function MaterialWriterDialog({c,material,onClose,preferredWriter,sourceKind='materials'}:{c:Ctx;material:Row;onClose:()=>void;preferredWriter?:WriterPreference|null;sourceKind?:'materials'|'drafts'}){
+export default function MaterialWriterDialog({
+  c,
+  material,
+  onClose,
+  preferredWriter,
+  sourceKind = 'materials',
+  initialTopicLead = null,
+  initialTopicTitle = '',
+}: {
+  c: Ctx;
+  material: Row;
+  onClose: () => void;
+  preferredWriter?: WriterPreference | null;
+  sourceKind?: 'materials' | 'drafts';
+  initialTopicLead?: Row | null;
+  initialTopicTitle?: string;
+}) {
   const isMaterial = sourceKind === 'materials';
-  const [manualWriterId,setManualWriterId]=useState<string|null>(null),[reference,setReference]=useState(''),[confirmed,setConfirmed]=useState(false),[instructions,setInstructions]=useState(''),[commentIds,setCommentIds]=useState<string[]>([]),[needId,setNeedId]=useState(''),[evidenceIds,setEvidenceIds]=useState<string[]>([]),[context,setContext]=useState<Row|null>(null),[busy,setBusy]=useState(false),[job,setJob]=useState<Row|null>(null),[requestId,setRequestId]=useState(()=>crypto.randomUUID()),[pollError,setPollError]=useState('');
+  const [manualWriterId,setManualWriterId]=useState<string|null>(null),[reference,setReference]=useState(''),[confirmed,setConfirmed]=useState(false),[instructions,setInstructions]=useState(''),[commentIds,setCommentIds]=useState<string[]>([]),[needId,setNeedId]=useState(initialTopicLead?.id || ''),[topicTitle,setTopicTitle]=useState(initialTopicTitle || ''),[evidenceIds,setEvidenceIds]=useState<string[]>([]),[context,setContext]=useState<Row|null>(null),[busy,setBusy]=useState(false),[job,setJob]=useState<Row|null>(null),[requestId,setRequestId]=useState(()=>crypto.randomUUID()),[pollError,setPollError]=useState('');
   const extract = sourceKind === 'materials' && material.transcript_supported === true;
   const transcriptPath = `/materials/${material.id}/transcript`;
   const [transcript, setTranscript] = useState<TranscriptResult>({});
@@ -119,10 +135,14 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
     .sort((a,b)=>Number(Boolean(b.is_default))-Number(Boolean(a.is_default))
       || String(b.updated_at||'').localeCompare(String(a.updated_at||'')));
   const leads=useRows((c.can('materials') || c.can('drafts')) ? '/records/leads' : '',c.version);
-  const demands = isMaterial
+  const baseDemands = isMaterial
     ? leads.filter(lead => lead.material_id === material.id && lead.effective_demand === true)
     : effectiveLeads(leads);
+  const demands = initialTopicLead && !baseDemands.some(lead => lead.id === initialTopicLead.id)
+    ? [initialTopicLead, ...baseDemands]
+    : baseDemands;
   const selectedNeedId=demands.some(lead=>lead.id===needId)?needId:'';
+  const selectedLeadObj = demands.find(lead => lead.id === selectedNeedId) || null;
   const drafts=useRows(c.can('drafts') ? '/drafts' : '',c.version).filter(d=>d.history?.some((h:Row)=>h.body&&h.body!==d.body));
   const initWriter = defaults.find(w => w.id === 'default:ip-writer-skill-builder');
   const materialDefaults = initWriter ? [initWriter] : [];
@@ -167,7 +187,16 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
     if (!chosen) return;
     setBusy(true);
     try {
-      const inputs = { writer_id: chosen.id, writer_version: chosen.version, reference, need_id: selectedNeedId || null, request_id: requestId };
+      const allowAnyLead = Boolean(initialTopicLead && selectedNeedId === initialTopicLead.id);
+      const inputs = {
+        writer_id: chosen.id,
+        writer_version: chosen.version,
+        reference,
+        need_id: selectedNeedId || null,
+        allow_any_lead: allowAnyLead,
+        topic_title: allowAnyLead ? topicTitle.trim() : '',
+        request_id: requestId,
+      };
       const analysis = { source_version: material.version, enhancement_version: chosen.enhancement_version,
         transcript_confirmed: confirmed, comment_ids: commentIds, evidence_ids: evidenceIds, instructions };
       const path = `/${sourceKind}/${material.id}/${isMaterial ? 'writing' : 'analysis'}${generate ? '' : '/context'}`;
@@ -239,6 +268,26 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
       <Field label="任务要求"><textarea aria-label="任务要求" disabled={!!job} rows={2} maxLength={2000} value={instructions} onChange={e=>{setInstructions(e.target.value);invalidate()}}/></Field>
     </>}
     <LeadDemandSelect leads={demands} showSource={!isMaterial} disabled={!!job} value={selectedNeedId} onChange={id=>{setNeedId(id);invalidate()}}/>
+    {selectedLeadObj && (
+      <div className="writer-selected-lead-box">
+        <div className="writer-selected-lead-head">
+          <strong>已结合评论原话（完整展示，不截断）</strong>
+          {initialTopicLead && selectedNeedId === initialTopicLead.id && <span className="badge good">评论转选题二次改稿</span>}
+        </div>
+        <p className="topic-lead-body">{selectedLeadObj.body || selectedLeadObj.title || '未记录原话'}</p>
+        {isMaterial && initialTopicLead && selectedNeedId === initialTopicLead.id && (
+          <Field label="选题改稿切入点（可微调）">
+            <input
+              disabled={!!job}
+              maxLength={200}
+              value={topicTitle}
+              onChange={(e) => { setTopicTitle(e.target.value); invalidate(); }}
+              placeholder="输入本次结合该评论重点回应的方向"
+            />
+          </Field>
+        )}
+      </div>
+    )}
     {!isMaterial&&<WorkCommentPicker materialId={material.material_id}
       sourceRestricted={material.reference_restricted} version={c.version} leads={leads} selected={commentIds}
       disabled={!!job} onChange={ids=>{setCommentIds(ids);invalidate()}}/>}

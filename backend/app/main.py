@@ -1509,6 +1509,11 @@ def create_app(data_dir=None):
         audit(db, user, '更新' + kind, key)
         return public_record(db, user, row)
 
+    @app.delete('/api/records/materials/{key}')
+    def delete_material_record(key: str, user=Depends(current), db=Depends(get_db)):
+        row = row_for(db, user, key, 'materials', write=True)
+        return delete_record(db, user, row, '素材')
+
     @app.post('/api/materials/{key}/adopt')
     def adopt(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
         mat = row_for(db, user, key, 'materials', write=True)

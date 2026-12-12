@@ -2,6 +2,7 @@ import { Fragment, useEffect, useState } from "react";
 import {
   LayoutDashboard,
   Lightbulb,
+  ListTodo,
   Users,
   FileCheck,
   Clapperboard,
@@ -43,7 +44,8 @@ import { type WriterPreference } from "./pages/MaterialWriterDialog";
 import SettingsPage from "./pages/SettingsPage";
 import PersonalSettingsPage from "./pages/PersonalSettingsPage";
 import UsersPage from "./pages/UsersPage";
-import Topics from "./pages/Topics";
+import Topics, { type TopicSearchRequest } from "./pages/Topics";
+import PendingMaterials from "./pages/PendingMaterials";
 import Drafts from "./pages/Drafts";
 import Assets from "./pages/Assets";
 import Reports from "./pages/Reports";
@@ -62,6 +64,7 @@ const GROUPS = [
     name: "内容生产",
     items: [
       ["materials", "选题库", Lightbulb],
+      ["pending-materials", "待处理素材", ListTodo],
       ["authors", "对标博主", Users],
       ["drafts", "审稿", FileCheck],
       ["assets", "待发布任务", Clapperboard],
@@ -135,7 +138,9 @@ export default function App() {
     [notifItems, setNotifItems] = useState<Row[]>([]),
     [notifUnread, setNotifUnread] = useState(0),
     [pendingPublishCount, setPendingPublishCount] = useState(0),
+    [pendingMaterialsCount, setPendingMaterialsCount] = useState(0),
     [unreadDmCount, setUnreadDmCount] = useState(0),
+    [topicSearchReq, setTopicSearchReq] = useState<TopicSearchRequest | null>(null),
     [notifPulse, setNotifPulse] = useState(0);
   const can = (feature: string) =>
     canUseFeature(me, feature) || (feature === "ops-calendar" && canUseFeature(me, "ops-tasks"));
@@ -203,6 +208,7 @@ export default function App() {
       setNotifItems([]);
       setNotifUnread(0);
       setPendingPublishCount(0);
+      setPendingMaterialsCount(0);
       setUnreadDmCount(0);
       return;
     }
@@ -215,6 +221,7 @@ export default function App() {
           setNotifItems(Array.isArray(res.items) ? res.items : []);
           setNotifUnread(Number(res.unread_count || 0));
           setPendingPublishCount(Number(res.pending_publish?.count || 0));
+          setPendingMaterialsCount(Number(res.pending_materials?.count || 0));
           setUnreadDmCount(Number(res.unread_dm?.count || 0));
         })
         .catch(() => {});
@@ -333,16 +340,27 @@ export default function App() {
                     title={
                       id === "assets" && pendingPublishCount > 0
                         ? `待发布任务（${pendingPublishCount} 条已审核稿件待上传或生成媒体）`
-                        : id === "ops-interactions" && unreadDmCount > 0
-                          ? `评论与私信（${unreadDmCount} 条未读私信）`
-                          : id === "users" && me.role === "leader"
-                            ? "数据分享"
-                            : label as string
+                        : id === "pending-materials" && pendingMaterialsCount > 0
+                          ? `待处理素材（${pendingMaterialsCount} 条待复写素材）`
+                          : id === "ops-interactions" && unreadDmCount > 0
+                            ? `评论与私信（${unreadDmCount} 条未读私信）`
+                            : id === "users" && me.role === "leader"
+                              ? "数据分享"
+                              : label as string
                     }
                     onClick={() => go(id as string)}
                   >
                     <Icon size={18} />
                     <span>{id === "users" && me.role === "leader" ? "数据分享" : label as string}</span>
+                    {id === "pending-materials" && pendingMaterialsCount > 0 && (
+                      <span
+                        className="nav-count-badge"
+                        data-testid="pending-materials-badge"
+                        aria-hidden="true"
+                      >
+                        {pendingMaterialsCount > 99 ? "99+" : pendingMaterialsCount}
+                      </span>
+                    )}
                     {id === "assets" && pendingPublishCount > 0 && (
                       <span
                         className="nav-alert-badge"
@@ -632,7 +650,21 @@ export default function App() {
           ) : page === "dashboard" ? (
             <Dashboard {...ctx} />
           ) : page === "materials" ? (
-            <Topics {...ctx} preferredWriter={preferredWriter} />
+            <Topics
+              {...ctx}
+              preferredWriter={preferredWriter}
+              initialSearch={topicSearchReq}
+              onConsumeInitialSearch={() => setTopicSearchReq(null)}
+            />
+          ) : page === "pending-materials" ? (
+            <PendingMaterials
+              {...ctx}
+              preferredWriter={preferredWriter}
+              onSearchFromTopic={(keywords, autoRun) => {
+                setTopicSearchReq({ keywords, autoRun, nonce: Date.now() });
+                go("materials");
+              }}
+            />
           ) : page === "authors" ? (
             <Authors {...ctx} />
           ) : page === "help" ? (

@@ -26,6 +26,7 @@ export const STATE: Row = {
   needs_review: "需重新审核",
   candidate: "候选",
   adopted: "已采纳",
+  pending_rewrite: "待处理",
   excluded: "已排除",
   queued: "排队中",
   running: "生成中",
@@ -107,6 +108,7 @@ export function Badge({ value }: { value: string }) {
                 "switched_away",
                 "promoter_switched",
                 "disabled",
+                "pending_rewrite",
                 "WAITING_CLIENT_ONLINE",
                 "WAITING_MEDIA_SOURCE_ONLINE",
                 "WAITING_AUTH",
@@ -201,11 +203,13 @@ export function Modal({
   children,
   onClose,
   closeOnBackdrop = true,
+  className = "",
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
   closeOnBackdrop?: boolean;
+  className?: string;
 }) {
   return (
     <div className="modal-backdrop" onClick={closeOnBackdrop ? onClose : undefined}>
@@ -213,7 +217,7 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="modal"
+        className={className ? `modal ${className}` : "modal"}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="card-head modal-header">

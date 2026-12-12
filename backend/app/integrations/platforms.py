@@ -78,7 +78,13 @@ def raw_published_at(platform, raw):
         note = raw.get('note_card') or raw.get('note') or raw
         if not isinstance(note, dict):
             return None
-        return timestamp(note.get('time') or note.get('create_time'))
+        return timestamp(
+            note.get('timestamp')
+            or note.get('time')
+            or note.get('create_time')
+            or note.get('update_time')
+            or note.get('last_update_time')
+        )
     return timestamp(raw.get('create_time') or raw.get('publish_time'))
 
 
@@ -171,8 +177,41 @@ def keyword_is_partial_drift(keyword, candidate_text):
     return 0 < len(hits) < len(parts)
 
 
+def _raw_engagement(platform, raw):
+    """Return (has_known_stats, score, is_zero_dead) for ranking and dropping 0-like/0-comment dead hits."""
+    if not isinstance(raw, dict):
+        return False, 0, False
+    if platform == 'douyin':
+        stats = raw.get('statistics') or {}
+        if not isinstance(stats, dict) or not stats:
+            return False, 0, False
+        likes = num(stats.get('digg_count'))
+        cmts = num(stats.get('comment_count'))
+        collects = num(stats.get('collect_count'))
+    elif platform == 'xiaohongshu':
+        note = raw.get('note_card') or raw.get('note') or raw
+        if not isinstance(note, dict):
+            return False, 0, False
+        stats = note.get('interact_info') or note
+        if not isinstance(stats, dict):
+            return False, 0, False
+        likes = num(stats.get('liked_count', stats.get('likes')))
+        cmts = num(stats.get('comment_count', stats.get('comments_count')))
+        collects = num(stats.get('collected_count'))
+    else:
+        likes = num(raw.get('like_count'))
+        cmts = num(raw.get('comment_count'))
+        collects = num(raw.get('fav_count'))
+    known = any(v is not None for v in (likes, cmts, collects))
+    if not known:
+        return False, 0, False
+    l_val, c_val, col_val = likes or 0, cmts or 0, collects or 0
+    score = l_val + c_val * 3 + col_val
+    return True, score, (l_val == 0 and c_val == 0 and col_val == 0)
+
+
 def filter_relevant_items(platform, keyword, items):
-    """Prefer keyword-matched items on a search page and drop split-word drift items."""
+    """Prefer keyword-matched items on a search page, drop split-word drift, and prioritize engaged works over 0-like/0-comment dead notes."""
     if not items or not str(keyword or '').strip():
         return items
     matched = []
@@ -183,7 +222,18 @@ def filter_relevant_items(platform, keyword, items):
             matched.append(raw)
         elif not keyword_is_partial_drift(keyword, searchable):
             neutral.append(raw)
-    return matched if matched else neutral
+    pool = matched if matched else neutral
+    if len(pool) <= 1:
+        return pool
+    analyzed = [(idx, raw, *_raw_engagement(platform, raw)) for idx, raw in enumerate(pool)]
+    has_engaged = any(known and score > 0 for _, _, known, score, _ in analyzed)
+    if has_engaged:
+        # Avoid letting 0-like/0-comment/0-collect dead posts crowd out engaged relevant posts.
+        kept = [row for row in analyzed if not row[4]]
+        if kept:
+            analyzed = kept
+        analyzed.sort(key=lambda row: (1 if row[2] and row[3] > 0 else 0, row[3], -row[0]), reverse=True)
+    return [row[1] for row in analyzed]
 
 
 def _extract_douyin_awemes(data):
@@ -252,10 +302,18 @@ def normalize(request, platform, raw):
         cover=note.get('cover') or {};images=note.get('images_list') or []
         if not cover and images:cover=images[0]
         if not isinstance(cover,dict):cover={}
-        a={'platform':'小红书','platform_id':author_id,'title':user.get('nickname') or user.get('nick_name') or '未知作者','body':'','followers':num(user.get('fans')),'avatar':user.get('avatar') or user.get('image') or '', 'source':f'https://www.xiaohongshu.com/user/profile/{author_id}' if author_id else '', 'source_type':'tikhub'}
+        a={'platform':'小红书','platform_id':author_id,'title':user.get('nickname') or user.get('nick_name') or '未知作者','body':'','followers':num(user.get('fans')),'avatar':user.get('avatar') or user.get('image') or user.get('images') or '', 'source':f'https://www.xiaohongshu.com/user/profile/{author_id}' if author_id else '', 'source_type':'tikhub'}
         title=text(note.get('display_title') or note.get('title') or note.get('desc'))
         duration=note.get('duration') or (note.get('video') or {}).get('duration')
-        m={'platform':'小红书','platform_id':key,'title':title or '无标题笔记','body':text(note.get('desc') or title),'author':a['title'],'source':f'https://www.xiaohongshu.com/explore/{key}','duration':num(duration),'cover':cover.get('url_default') or cover.get('url') or '', 'published_at':timestamp(note.get('time') or note.get('create_time')),'likes':num(stats.get('liked_count',stats.get('likes'))),'comments_count':num(stats.get('comment_count',stats.get('comments_count'))),'collects':num(stats.get('collected_count')),'shares':num(stats.get('share_count')),'plays':None,'source_type':'tikhub','content_type':note.get('type','note'),'unavailable':False}
+        pub_ts = timestamp(
+            note.get('timestamp')
+            or note.get('time')
+            or note.get('create_time')
+            or note.get('update_time')
+            or note.get('last_update_time')
+        )
+        share_val = stats.get('share_count') if stats.get('share_count') is not None else stats.get('shared_count')
+        m={'platform':'小红书','platform_id':key,'title':title or '无标题笔记','body':text(note.get('desc') or title),'author':a['title'],'source':f'https://www.xiaohongshu.com/explore/{key}','duration':num(duration),'cover':cover.get('url_default') or cover.get('url') or '', 'published_at':pub_ts,'likes':num(stats.get('liked_count',stats.get('likes'))),'comments_count':num(stats.get('comment_count',stats.get('comments_count'))),'collects':num(stats.get('collected_count')),'shares':num(share_val),'plays':None,'source_type':'tikhub','content_type':note.get('type','note'),'unavailable':False}
         return m,a
     export=str(raw.get('exportId') or '')
     jump=raw.get('jumpInfo') or {};ext=jump.get('extInfo') or {}

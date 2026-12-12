@@ -64,10 +64,11 @@ test('选题库提交有界采集、展示视频作者和研究评论、管理�
   await page.getByRole('button',{name:'选题库',exact:true}).click();
   const testWorkRow = page.getByRole('row', { name: /先问清楚服务范围/ });
   await testWorkRow.getByRole('button', { name: /查看客户线索/ }).click();
-  const commentDrawer = page.getByRole('region', { name: '先问清楚服务范围 客户评论' });
-  await expect(commentDrawer).toBeVisible();
-  await expect(commentDrawer.getByText('研究评论', { exact: true })).toBeVisible();
-  await expect(commentDrawer.getByText('请问多少钱？', { exact: true })).toBeVisible();
+  const commentModal = page.getByRole('dialog', { name: '客户线索与回复评论' });
+  await expect(commentModal).toBeVisible();
+  await expect(commentModal.getByText('请问多少钱？', { exact: true })).toBeVisible();
+  await expect(commentModal.getByRole('button', { name: '转为选题' })).toBeVisible();
+  await commentModal.getByRole('button', { name: '关闭' }).click();
   await page.getByRole('button',{name:'系统设置',exact:true}).click();
   await page.getByRole('button',{name:'TikHub采集',exact:true}).click();
   await page.getByLabel('API Key · 未配置').fill('e2e-fake-key');
