@@ -175,7 +175,7 @@ export function Card({
   children,
   className = "",
 }: {
-  title?: string;
+  title?: ReactNode;
   subtitle?: string;
   action?: ReactNode;
   children: ReactNode;

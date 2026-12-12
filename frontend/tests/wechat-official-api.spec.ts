@@ -424,7 +424,10 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
           {
             commentId: "cmt-xhs-1",
             content: "小红书怎么联系？",
+            postId: "6afec3cb000000002500803f",
             postTitle: "招聘公告详情",
+            postType: "图文",
+            postUrl: "https://www.xiaohongshu.com/explore/6afec3cb000000002500803f?xsec_token=DEMO1",
             nickname: "咨询客户",
             replied: false,
             likeCount: 3,
@@ -437,7 +440,9 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
           {
             commentId: "cmt-xhs-2",
             content: "已收到感谢",
+            postId: "6afec3cb0000000025008040",
             postTitle: "面试攻略",
+            postUrl: "https://www.xiaohongshu.com/explore/6afec3cb0000000025008040",
             nickname: "已回复粉丝",
             replied: true,
             createTime: "2026-12-10 18:00",
@@ -451,7 +456,9 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
           {
             commentId: "cmt-dy",
             content: "抖音怎么咨询？",
+            postId: "7450000000001",
             postTitle: "核心方案拆解",
+            postUrl: "https://www.douyin.com/video/7450000000001",
             nickname: "咨询客户",
             replied: false,
             createTime: "2026-12-11 20:00",
@@ -492,6 +499,11 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
             messageType: "note",
             unreadCount: 2,
             lastTime: "2026-12-11 20:10",
+            postId: "6afec3cb000000002500803f",
+            postTitle: "招聘信息",
+            postType: "图文",
+            postUrl: "https://www.xiaohongshu.com/explore/6afec3cb000000002500803f?xsec_token=DEMO1",
+            postMatchSource: "message",
             account_id: aid || "acc-dy-1",
             account_nickname: aid === "acc-xhs-1" ? "小刺猬先生" : "张伟抖音号",
             platform: aid === "acc-xhs-1" ? "XiaoHongShu" : "Douyin",
@@ -537,7 +549,36 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
   // Deduplicated: 1 "全部" option + 2 unique accounts (duplicate dy_1 collapsed)
   await expect(picker.locator("option")).toHaveCount(3);
   await expect(page.getByText("抖音怎么咨询？")).toBeVisible();
-  await expect(page.getByText("作品：核心方案拆解")).toBeVisible();
+  // Both 评论聚合 and 私信会话 tables have dedicated 原始帖子内容 column with clickable target="_blank" links
+  await expect(page.getByRole("columnheader", { name: "原始帖子内容" })).toHaveCount(2);
+  const cmtPostLink = page.locator("a.ops-post-link", { hasText: "核心方案拆解" });
+  await expect(cmtPostLink).toBeVisible();
+  await expect(cmtPostLink).toHaveAttribute("href", "https://www.douyin.com/video/7450000000001");
+  await expect(cmtPostLink).toHaveAttribute("target", "_blank");
+
+  const dmPostLink = page.locator("a.ops-post-link", { hasText: "招聘信息" });
+  await expect(dmPostLink).toBeVisible();
+  await expect(dmPostLink).toHaveAttribute("href", "https://www.xiaohongshu.com/explore/6afec3cb000000002500803f?xsec_token=DEMO1");
+  await expect(dmPostLink).toHaveAttribute("target", "_blank");
+
+  // Independent heartbeats: comments default 5m (300s) + toggle off; DM default 30s + toggle off
+  const cmtHbSelect = page.getByLabel("评论心跳频率");
+  await expect(cmtHbSelect).toHaveValue("300");
+  await expect(page.getByText("评论心跳 · 5分钟")).toBeVisible();
+  await cmtHbSelect.selectOption("0");
+  await expect(page.getByText("评论心跳已关闭")).toBeVisible();
+
+  const dmHbSelect = page.getByLabel("私信心跳频率");
+  await expect(dmHbSelect).toHaveValue("30");
+  await expect(page.getByText("心跳中 · 30s", { exact: true })).toBeVisible();
+  await dmHbSelect.selectOption("0");
+  await expect(page.getByText("心跳已关闭", { exact: true })).toBeVisible();
+
+  // Red numeric unread alert indicators on 私信会话 card title, filter tab, and row cell
+  await expect(page.getByTestId("dm-unread-alert-pill")).toContainText("未读预警 2");
+  await expect(page.getByTestId("dm-unread-tab-count")).toHaveText("1");
+  await expect(page.getByTestId("dm-row-unread-badge")).toHaveText("2");
+
   await expect(page.getByText("私信意向客户")).toBeVisible();
   await expect(page.getByText("已读联系人")).toBeVisible();
 
@@ -566,6 +607,10 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
 
   await page.getByRole("button", { name: "查看消息" }).first().click();
   const dlg = page.getByRole("dialog");
+  await expect(dlg.locator("a.ops-post-link", { hasText: "原帖：招聘信息" })).toHaveAttribute(
+    "href",
+    "https://www.xiaohongshu.com/explore/6afec3cb000000002500803f?xsec_token=DEMO1",
+  );
   await expect(dlg).toContainText("您好，发您报名链接");
   await expect(dlg.locator(".dm-msg.is-peer")).toHaveCount(2);
   await expect(dlg.locator(".dm-msg.is-self")).toHaveCount(1);

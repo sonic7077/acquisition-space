@@ -1202,6 +1202,202 @@ def test_dm_session_messages_from_self_direction_and_share_video_type(tmp_path, 
         assert edge['list'][1]['senderName'] == '小刺猬先生'
 
 
+def test_interactions_original_post_enrichment_and_dm_correlation(tmp_path):
+    """Comments & DM sessions resolve original post title + clickable browser URL from PublishedPost, vcat_list_posts, message card & commenter history."""
+    from datetime import datetime, timezone
+    from backend.app.db import ExecutorNode, PlatformAccount, PublishedPost
+    from backend.app.operations.transport import VcatActionResult
+
+    app = create_app(tmp_path)
+    orig_exec = app.state.ops_service._execute_mcp
+    list_posts_calls: list[dict] = []
+
+    def fake_exec(*, actor, node_id, account_id, action_type, tool_name, arguments, requires_rate_limit=False):
+        if tool_name == 'vcat_list_posts':
+            list_posts_calls.append(dict(arguments))
+            return 'node-post-1', VcatActionResult(ok=True, action_id='a-posts', status='succeeded', payload={
+                'total': 1,
+                'list': [
+                    {
+                        'postId': '6afec3cb000000002500803f',
+                        'uid': 'xhs_u_1',
+                        'platform': 'XiaoHongShu',
+                        'title': '招聘信息',
+                        'desc': '上海核心团队招聘，点击查看详情',
+                        'postType': '图文',
+                        'url': 'https://www.xiaohongshu.com/explore/6afec3cb000000002500803f?xsec_token=TOKEN_ABC',
+                    },
+                ],
+            })
+        if tool_name == 'vcat_list_comments':
+            return 'node-post-1', VcatActionResult(ok=True, action_id='a-cmts', status='succeeded', payload={
+                'total': 2,
+                'list': [
+                    {
+                        'commentId': 'c_xhs_1',
+                        'uid': 'xhs_u_1',
+                        'platform': 'XiaoHongShu',
+                        'account': '小刺猬先生',
+                        'nickname': 'Aa. 小胖子',
+                        'content': '怎么报名',
+                        'createTime': '2026-12-11 16:29:56',
+                        'like': 5,
+                        'hasAuthorReply': False,
+                        'postId': '6afec3cb000000002500803f',
+                    },
+                    {
+                        'commentId': 'c_xhs_2',
+                        'uid': 'xhs_u_1',
+                        'platform': 'XiaoHongShu',
+                        'account': '小刺猬先生',
+                        'nickname': '已回复粉丝',
+                        'content': '请问在哪个区',
+                        'createTime': '2026-12-11 15:00:00',
+                        'like': 2,
+                        'hasAuthorReply': True,
+                        'postId': '6afec3cb_fallback_id',
+                    },
+                ],
+            })
+        if tool_name == 'vcat_list_message_sessions':
+            return 'node-post-1', VcatActionResult(ok=True, action_id='a-sess', status='succeeded', payload={
+                'total': 4,
+                'list': [
+                    {
+                        'sessionId': 'xhs_u_1|peer_card',
+                        'uid': 'xhs_u_1',
+                        'platform': 'XiaoHongShu',
+                        'account': '小刺猬先生',
+                        'nickname': '聚宝彭呀',
+                        'toUserId': 'peer_card',
+                        'lastMsgTime': '2026-12-11 20:00:00',
+                        'lastMsgContent': '[笔记] 招聘信息',
+                        'lastSelfSend': False,
+                        'unread': 3,
+                    },
+                    {
+                        'sessionId': 'xhs_u_1|peer_cmt',
+                        'uid': 'xhs_u_1',
+                        'platform': 'XiaoHongShu',
+                        'account': '小刺猬先生',
+                        'nickname': 'Aa. 小胖子',
+                        'toUserId': 'peer_cmt',
+                        'lastMsgTime': '2026-12-11 19:00:00',
+                        'lastMsgContent': '好的收到',
+                        'lastSelfSend': False,
+                        'unread': 1,
+                    },
+                    {
+                        'sessionId': 'xhs_u_1|peer_db',
+                        'uid': 'xhs_u_1',
+                        'platform': 'XiaoHongShu',
+                        'account': '小刺猬先生',
+                        'nickname': '老客户',
+                        'toUserId': 'peer_db',
+                        'lastMsgTime': '2026-12-11 18:00:00',
+                        'lastMsgContent': '发一下报价单',
+                        'lastSelfSend': False,
+                        'unread': 0,
+                        'postId': 'db_post_999',
+                    },
+                    {
+                        'sessionId': 'xhs_u_1|peer_none',
+                        'uid': 'xhs_u_1',
+                        'platform': 'XiaoHongShu',
+                        'account': '小刺猬先生',
+                        'nickname': '主页直接私信用户',
+                        'toUserId': 'peer_none',
+                        'lastMsgTime': '2026-12-11 17:00:00',
+                        'lastMsgContent': '你好在吗',
+                        'lastSelfSend': False,
+                        'unread': 0,
+                    },
+                ],
+            })
+        if tool_name == 'vcat_get_session_messages':
+            return 'node-post-1', VcatActionResult(ok=True, action_id='a-msgs', status='succeeded', payload={
+                'session': {'account': '小刺猬先生', 'nickname': '主页直接私信用户', 'toUserId': 'peer_none'},
+                'list': [
+                    {'id': 'm1', 'fromSelf': False, 'content': '[笔记] 招聘信息', 'createTime': '2026-12-11 16:59:00'},
+                    {'id': 'm2', 'fromSelf': False, 'content': '你好在吗', 'createTime': '2026-12-11 17:00:00'},
+                ],
+            })
+        return orig_exec(
+            actor=actor, node_id=node_id, account_id=account_id,
+            action_type=action_type, tool_name=tool_name, arguments=arguments,
+            requires_rate_limit=requires_rate_limit,
+        )
+
+    app.state.ops_service._execute_mcp = fake_exec
+
+    with TestClient(app) as admin:
+        _login(admin, 'admin', 'admin')
+        me = admin.get('/api/auth/me').json()
+        with app.state.Session.begin() as db:
+            db.add(ExecutorNode(
+                id='node-post-1', name='MacBook Air', node_scope='user_local',
+                owner_user_id=me['id'], transport_mode='agent_relay', status='online',
+                last_heartbeat_at=datetime.now(timezone.utc).isoformat(),
+            ))
+            db.add(PlatformAccount(
+                id='acc-post-xhs', node_id='node-post-1', owner_user_id=me['id'],
+                vendor_uid='xhs_u_1', platform='XiaoHongShu', platform_name='小红书',
+                nickname='小刺猬先生', source='agent_sync', login_status='登录有效',
+                account_status='active', active=True,
+            ))
+            db.add(PublishedPost(
+                id='pp-db-999', platform='XiaoHongShu', account_id='acc-post-xhs',
+                vendor_uid='xhs_u_1', vendor_post_id='db_post_999',
+                title='家庭保障体检指南', desc='3步看懂保单',
+                url='https://www.xiaohongshu.com/explore/db_post_999?xsec_token=DB_TOK',
+            ))
+
+        # 1. Comments: resolve full URL + title from vcat_list_posts, synthesize fallback URL for unknown postId, read hasAuthorReply & like
+        cmts = admin.get('/api/ops/comments', params={'account_id': 'acc-post-xhs', 'days': 0}).json()
+        assert cmts['total'] == 2
+        by_cid = {c['commentId']: c for c in cmts['list']}
+        assert by_cid['c_xhs_1']['postTitle'] == '招聘信息'
+        assert by_cid['c_xhs_1']['postUrl'] == 'https://www.xiaohongshu.com/explore/6afec3cb000000002500803f?xsec_token=TOKEN_ABC'
+        assert by_cid['c_xhs_1']['postType'] == '图文'
+        assert by_cid['c_xhs_1']['likeCount'] == 5
+        assert by_cid['c_xhs_1']['replied'] is False
+        assert by_cid['c_xhs_2']['postUrl'] == 'https://www.xiaohongshu.com/explore/6afec3cb_fallback_id'
+        assert by_cid['c_xhs_2']['replied'] is True
+        assert len(list_posts_calls) == 1
+
+        # 2. DM sessions: message card match, commenter correlation, DB PublishedPost match, and clean empty for unrelated profile DM
+        sess = admin.get('/api/ops/messages/sessions', params={'account_id': 'acc-post-xhs', 'days': 0}).json()
+        assert sess['total'] == 4
+        assert sess['unread_total'] == 4
+        by_nick = {s['peerNickname']: s for s in sess['list']}
+        assert by_nick['聚宝彭呀']['postTitle'] == '招聘信息'
+        assert by_nick['聚宝彭呀']['postUrl'] == 'https://www.xiaohongshu.com/explore/6afec3cb000000002500803f?xsec_token=TOKEN_ABC'
+        assert by_nick['聚宝彭呀']['postMatchSource'] == 'message'
+        assert by_nick['Aa. 小胖子']['postTitle'] == '招聘信息'
+        assert by_nick['Aa. 小胖子']['postUrl'] == 'https://www.xiaohongshu.com/explore/6afec3cb000000002500803f?xsec_token=TOKEN_ABC'
+        assert by_nick['Aa. 小胖子']['postMatchSource'] == 'comment'
+        assert by_nick['老客户']['postTitle'] == '家庭保障体检指南'
+        assert by_nick['老客户']['postUrl'] == 'https://www.xiaohongshu.com/explore/db_post_999?xsec_token=DB_TOK'
+        assert by_nick['老客户']['postMatchSource'] == 'direct'
+        assert by_nick['主页直接私信用户']['postTitle'] == ''
+        assert by_nick['主页直接私信用户']['postUrl'] == ''
+        # vcat_list_posts was cached — NOT called again on DM sessions poll!
+        assert len(list_posts_calls) == 1
+
+        # 3. Opening DM thread scans message history for [笔记] 招聘信息, returns relatedPost & caches it for future sessions poll
+        msgs = admin.get(
+            '/api/ops/messages/sessions/xhs_u_1|peer_none/messages',
+            params={'account_id': 'acc-post-xhs'},
+        ).json()
+        assert msgs['relatedPost']['postTitle'] == '招聘信息'
+        assert msgs['relatedPost']['postUrl'] == 'https://www.xiaohongshu.com/explore/6afec3cb000000002500803f?xsec_token=TOKEN_ABC'
+
+        sess2 = admin.get('/api/ops/messages/sessions', params={'account_id': 'acc-post-xhs', 'days': 0}).json()
+        by_nick2 = {s['peerNickname']: s for s in sess2['list']}
+        assert by_nick2['主页直接私信用户']['postTitle'] == '招聘信息'
+        assert by_nick2['主页直接私信用户']['postMatchSource'] == 'session'
+
+
 
 
 

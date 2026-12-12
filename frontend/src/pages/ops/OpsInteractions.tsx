@@ -1,8 +1,8 @@
 import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { RefreshCw, MessageSquare, ThumbsUp, Pin, Sparkles, Clock, Radio } from "lucide-react";
+import { RefreshCw, MessageSquare, ThumbsUp, Pin, Sparkles, Clock, Radio, ExternalLink } from "lucide-react";
 import { api, post, type Row } from "../../api";
-import { Card, Empty, Field, Modal, Notice, getError } from "../../components/ui";
+import { Card, Empty, Field, Modal, Notice, getError, safeHttpUrl } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
 import { type Ctx } from "../../context";
 
@@ -20,7 +20,20 @@ const HEARTBEAT_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "0", label: "私信心跳：关闭" },
 ];
 
+const COMMENT_HEARTBEAT_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "300", label: "评论心跳：每 5 分钟" },
+  { value: "600", label: "评论心跳：每 10 分钟" },
+  { value: "0", label: "评论心跳：关闭" },
+];
+
 const HEARTBEAT_STORAGE_KEY = "acq_ops_dm_heartbeat_sec";
+const COMMENT_HEARTBEAT_STORAGE_KEY = "acq_ops_comment_heartbeat_sec";
+
+const POST_MATCH_SOURCE_LABEL: Record<string, string> = {
+  comment: "关联同用户评论",
+  message: "来自私信提及",
+  session: "来自会话记录",
+};
 
 const MSG_TYPE_LABEL: Record<string, string> = {
   image: "图片",
@@ -51,6 +64,59 @@ function loadInitialHeartbeat(): string {
     // ignore storage restriction
   }
   return "30";
+}
+
+function loadInitialCommentHeartbeat(): string {
+  try {
+    const saved = localStorage.getItem(COMMENT_HEARTBEAT_STORAGE_KEY);
+    if (saved === "0" || saved === "300" || saved === "600") return saved;
+  } catch {
+    // ignore storage restriction
+  }
+  return "300";
+}
+
+function renderOriginalPostCell(row: Row, { showMatchHint = false }: { showMatchHint?: boolean } = {}) {
+  const postUrl = safeHttpUrl(row.postUrl);
+  const postTitle = String(row.postTitle || "").trim();
+  const postExcerpt = String(row.postExcerpt || "").trim();
+  const postType = String(row.postType || "").trim();
+  const postId = String(row.postId || "").trim();
+  const label = postTitle || postExcerpt || (postId ? `原帖 ${postId.slice(0, 10)}` : "");
+  const matchHint = showMatchHint ? POST_MATCH_SOURCE_LABEL[String(row.postMatchSource || "")] || "" : "";
+
+  if (!postUrl && !label) {
+    return <span className="muted">—</span>;
+  }
+
+  return (
+    <div className="ops-post-cell">
+      {postUrl ? (
+        <a
+          href={postUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="ops-post-link"
+          title={`在浏览器中打开原帖：${label || postUrl}`}
+        >
+          {postType && <span className="ops-post-type-tag">{postType}</span>}
+          <span className="ops-post-title">{label || "打开原始帖子"}</span>
+          <ExternalLink size={12} className="ops-post-ext-icon" />
+        </a>
+      ) : (
+        <span className="ops-post-plain" title={label}>
+          {postType && <span className="ops-post-type-tag">{postType}</span>}
+          <span className="ops-post-title">{label}</span>
+        </span>
+      )}
+      {postExcerpt && postExcerpt !== postTitle && (
+        <div className="ops-post-excerpt" title={postExcerpt}>
+          {postExcerpt}
+        </div>
+      )}
+      {matchHint && <div className="ops-post-source-hint">{matchHint}</div>}
+    </div>
+  );
 }
 
 function periodLabelOf(days: string): string {
@@ -89,28 +155,38 @@ export default function OpsInteractions({
     [hbState, setHbState] = useState<"active" | "paused" | "backoff">(() =>
       loadInitialHeartbeat() === "0" ? "paused" : "active",
     ),
+    [commentHeartbeatSec, setCommentHeartbeatSec] = useState<string>(loadInitialCommentHeartbeat),
+    [commentHbState, setCommentHbState] = useState<"active" | "paused" | "backoff">(() =>
+      loadInitialCommentHeartbeat() === "0" ? "paused" : "active",
+    ),
     [commentStatus, setCommentStatus] = useState<"all" | "unreplied" | "replied">("all"),
     [unreadOnly, setUnreadOnly] = useState(false),
     [comments, setComments] = useState<Row[]>([]),
     [sessions, setSessions] = useState<Row[]>([]),
     [summary, setSummary] = useState<Row | null>(null),
-    [fetchedAt, setFetchedAt] = useState(""),
+    [commentFetchedAt, setCommentFetchedAt] = useState(""),
+    [sessionFetchedAt, setSessionFetchedAt] = useState(""),
     [allowWrite, setAllowWrite] = useState(false),
     [notice, setNotice] = useState(""),
     [loading, setLoading] = useState(false),
     [replyTarget, setReplyTarget] = useState<Row | null>(null),
     [replyDraft, setReplyDraft] = useState(""),
     [msgTarget, setMsgTarget] = useState<Row | null>(null),
+    [msgRelatedPost, setMsgRelatedPost] = useState<Row | null>(null),
     [messages, setMessages] = useState<Row[]>([]),
     [msgFetchedAt, setMsgFetchedAt] = useState(""),
     [msgLoading, setMsgLoading] = useState(false),
     [msgDraft, setMsgDraft] = useState("");
 
   const dmHbInFlightRef = useRef(false);
+  const commentHbInFlightRef = useRef(false);
   const msgHbInFlightRef = useRef(false);
   const failStreakRef = useRef(0);
+  const commentFailStreakRef = useRef(0);
   const prevUnreadMapRef = useRef<Map<string, { unread: number; lastTime: string }>>(new Map());
   const seededUnreadRef = useRef(false);
+  const prevCommentIdsRef = useRef<Set<string>>(new Set());
+  const seededCommentsRef = useRef(false);
   const onUnreadChangeRef = useRef(onUnreadChange);
   onUnreadChangeRef.current = onUnreadChange;
 
@@ -127,6 +203,61 @@ export default function OpsInteractions({
     } catch {
       // ignore storage restriction
     }
+  };
+
+  const updateCommentHeartbeatSec = (val: string) => {
+    setCommentHeartbeatSec(val);
+    commentFailStreakRef.current = 0;
+    setCommentHbState(val === "0" ? "paused" : "active");
+    try {
+      localStorage.setItem(COMMENT_HEARTBEAT_STORAGE_KEY, val);
+    } catch {
+      // ignore storage restriction
+    }
+  };
+
+  const syncCommentTracking = (rows: Row[], { notifyNew }: { notifyNew: boolean }) => {
+    const nextIds = new Set<string>();
+    const newlyArrived: Row[] = [];
+    for (const cm of rows) {
+      const k = `${cm.account_id || ""}:${cm.commentId || ""}`;
+      if (!cm.commentId) continue;
+      nextIds.add(k);
+      if (notifyNew && seededCommentsRef.current && !cm.replied && !prevCommentIdsRef.current.has(k)) {
+        newlyArrived.push(cm);
+      }
+    }
+    prevCommentIdsRef.current = nextIds;
+    seededCommentsRef.current = true;
+    if (newlyArrived.length > 0) {
+      const first = newlyArrived[0];
+      const peer = first.nickname || first.userName || "用户";
+      c.notify(
+        newlyArrived.length === 1
+          ? `收到来自「${peer}」的新评论`
+          : `收到 ${newlyArrived.length} 条新待回复评论（含「${peer}」）`,
+      );
+    }
+  };
+
+  const mergeSessionRelatedPost = (target: Row, relatedPost?: Row | null) => {
+    if (!relatedPost || (!relatedPost.postTitle && !relatedPost.postUrl)) return;
+    setMsgRelatedPost(relatedPost);
+    setSessions((prev) =>
+      prev.map((item) => {
+        if (item.sessionId !== target.sessionId || item.account_id !== target.account_id) return item;
+        if (item.postUrl && item.postTitle) return item;
+        return {
+          ...item,
+          postId: item.postId || relatedPost.postId || "",
+          postTitle: item.postTitle || relatedPost.postTitle || "",
+          postExcerpt: item.postExcerpt || relatedPost.postExcerpt || "",
+          postUrl: item.postUrl || relatedPost.postUrl || "",
+          postType: item.postType || relatedPost.postType || "",
+          postMatchSource: item.postMatchSource || relatedPost.postMatchSource || "session",
+        };
+      }),
+    );
   };
 
   const syncUnreadTracking = (rows: Row[], { notifyNew }: { notifyNew: boolean }) => {
@@ -191,12 +322,13 @@ export default function OpsInteractions({
     setLoading(true);
     setNotice("");
     const notices: string[] = [];
-    let latestFetch = "";
     Promise.allSettled([
       api<Row>(`/ops/comments${qs}`).then((d) => {
-        setComments(d.list || []);
+        const rows = d.list || [];
+        setComments(rows);
+        syncCommentTracking(rows, { notifyNew: false });
         setAllowWrite(Boolean(d.allow_interaction_write));
-        if (d.fetched_at) latestFetch = String(d.fetched_at);
+        if (d.fetched_at) setCommentFetchedAt(String(d.fetched_at));
         if (d.notice) notices.push(String(d.notice));
       }),
       api<Row>("/ops/comments/summary").then((d) => {
@@ -208,7 +340,7 @@ export default function OpsInteractions({
         setSessions(rows);
         syncUnreadTracking(rows, { notifyNew: false });
         if (d.allow_interaction_write !== undefined) setAllowWrite(Boolean(d.allow_interaction_write));
-        if (d.fetched_at) latestFetch = String(d.fetched_at);
+        if (d.fetched_at) setSessionFetchedAt(String(d.fetched_at));
         if (d.notice && !notices.includes(String(d.notice))) notices.push(String(d.notice));
         onUnreadChangeRef.current?.();
       }),
@@ -220,7 +352,6 @@ export default function OpsInteractions({
             if (msg && !notices.includes(msg)) notices.push(msg);
           }
         }
-        if (latestFetch) setFetchedAt(latestFetch);
         if (notices.length) setNotice(notices[0]);
       })
       .finally(() => setLoading(false));
@@ -272,7 +403,7 @@ export default function OpsInteractions({
         if (cancelled) return;
         const rows = d.list || [];
         setSessions(rows);
-        if (d.fetched_at) setFetchedAt(String(d.fetched_at));
+        if (d.fetched_at) setSessionFetchedAt(String(d.fetched_at));
         if (d.allow_interaction_write !== undefined) setAllowWrite(Boolean(d.allow_interaction_write));
         syncUnreadTracking(rows, { notifyNew: true });
         onUnreadChangeRef.current?.();
@@ -310,6 +441,85 @@ export default function OpsInteractions({
     };
   }, [heartbeatSec, selectedAcc, periodDays]);
 
+  // Independent comments heartbeat (default 5 minutes = 300s, toggleable off, visibility-aware, single-flight, exponential backoff)
+  useEffect(() => {
+    const baseSec = Number(commentHeartbeatSec);
+    if (!baseSec || baseSec <= 0) {
+      setCommentHbState("paused");
+      return;
+    }
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const scheduleNext = (delaySec: number) => {
+      if (cancelled) return;
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        void runTick();
+      }, delaySec * 1000);
+    };
+
+    const runTick = async () => {
+      if (cancelled) return;
+      if (document.visibilityState === "hidden") {
+        setCommentHbState("paused");
+        return;
+      }
+      if (commentHbInFlightRef.current) {
+        scheduleNext(baseSec);
+        return;
+      }
+      commentHbInFlightRef.current = true;
+      try {
+        const params = new URLSearchParams();
+        if (selectedAcc) params.set("account_id", selectedAcc);
+        if (periodDays && periodDays !== "0") params.set("days", periodDays);
+        const qs = params.toString() ? `?${params.toString()}` : "";
+        const [d, sum] = await Promise.all([
+          api<Row>(`/ops/comments${qs}`, { cache: "no-store" }),
+          api<Row>("/ops/comments/summary", { cache: "no-store" }).catch(() => null),
+        ]);
+        if (cancelled) return;
+        const rows = d.list || [];
+        setComments(rows);
+        syncCommentTracking(rows, { notifyNew: true });
+        if (sum) setSummary(sum);
+        if (d.fetched_at) setCommentFetchedAt(String(d.fetched_at));
+        if (d.allow_interaction_write !== undefined) setAllowWrite(Boolean(d.allow_interaction_write));
+        commentFailStreakRef.current = 0;
+        setCommentHbState("active");
+        scheduleNext(baseSec);
+      } catch {
+        if (cancelled) return;
+        commentFailStreakRef.current += 1;
+        setCommentHbState("backoff");
+        const nextDelay = Math.min(600, baseSec * Math.pow(2, Math.min(commentFailStreakRef.current, 2)));
+        scheduleNext(nextDelay);
+      } finally {
+        commentHbInFlightRef.current = false;
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        setCommentHbState(commentFailStreakRef.current > 0 ? "backoff" : "active");
+        void runTick();
+      } else {
+        if (timer) window.clearTimeout(timer);
+        setCommentHbState("paused");
+      }
+    };
+
+    setCommentHbState(document.visibilityState === "hidden" ? "paused" : "active");
+    scheduleNext(baseSec);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [commentHeartbeatSec, selectedAcc, periodDays]);
+
   // Scheme A: Open DM conversation modal heartbeat (15s cache-first, throttled live refresh every 3rd beat)
   useEffect(() => {
     const baseSec = Number(heartbeatSec);
@@ -326,6 +536,7 @@ export default function OpsInteractions({
         if (!cancelled) {
           setMessages(d.list || []);
           if (d.fetched_at) setMsgFetchedAt(String(d.fetched_at));
+          if (d.relatedPost) mergeSessionRelatedPost(msgTarget, d.relatedPost);
         }
       } catch {
         // silent failure during modal heartbeat
@@ -358,27 +569,64 @@ export default function OpsInteractions({
     return comments;
   }, [comments, commentStatus]);
 
+  const commentPostByPeer = useMemo(() => {
+    const map = new Map<string, Row>();
+    for (const cm of comments) {
+      if (!cm.postTitle && !cm.postUrl) continue;
+      const nick = String(cm.nickname || cm.userName || "").trim().toLowerCase();
+      if (!nick) continue;
+      const info: Row = {
+        postId: cm.postId || "",
+        postTitle: cm.postTitle || "",
+        postExcerpt: cm.postExcerpt || "",
+        postUrl: cm.postUrl || "",
+        postType: cm.postType || "",
+        postMatchSource: "comment",
+      };
+      const k1 = `${cm.account_id || ""}:${nick}`;
+      if (!map.has(k1)) map.set(k1, info);
+      const k2 = `${cm.platform || ""}:${cm.account_nickname || ""}:${nick}`;
+      if (!map.has(k2)) map.set(k2, info);
+    }
+    return map;
+  }, [comments]);
+
+  const enrichedSessions = useMemo(
+    () =>
+      sessions.map((s) => {
+        if (s.postTitle || s.postUrl) return s;
+        const nick = String(s.peerNickname || s.nickname || "").trim().toLowerCase();
+        if (!nick) return s;
+        const matched =
+          commentPostByPeer.get(`${s.account_id || ""}:${nick}`) ||
+          commentPostByPeer.get(`${s.platform || ""}:${s.account_nickname || ""}:${nick}`);
+        return matched ? { ...s, ...matched } : s;
+      }),
+    [sessions, commentPostByPeer],
+  );
+
   const sessionCounts = useMemo(() => {
     let unreadSessions = 0;
     let unreadMessages = 0;
-    for (const s of sessions) {
+    for (const s of enrichedSessions) {
       const cnt = Number(s.unreadCount || 0);
       if (cnt > 0) {
         unreadSessions += 1;
         unreadMessages += cnt;
       }
     }
-    return { total: sessions.length, unreadSessions, unreadMessages };
-  }, [sessions]);
+    return { total: enrichedSessions.length, unreadSessions, unreadMessages };
+  }, [enrichedSessions]);
 
   const filteredSessions = useMemo(
-    () => (unreadOnly ? sessions.filter((s) => Number(s.unreadCount || 0) > 0) : sessions),
-    [sessions, unreadOnly],
+    () => (unreadOnly ? enrichedSessions.filter((s) => Number(s.unreadCount || 0) > 0) : enrichedSessions),
+    [enrichedSessions, unreadOnly],
   );
 
   async function openSessionModal(s: Row, opts?: { withAiDraft?: boolean }) {
     if (!s.account_id) return;
     setMsgTarget(s);
+    setMsgRelatedPost(s.postTitle || s.postUrl ? s : null);
     setMsgDraft("");
     setMessages([]);
     setMsgLoading(true);
@@ -386,6 +634,7 @@ export default function OpsInteractions({
       const d = await api<Row>(buildSessionMessagesUrl(s, true));
       setMessages(d.list || []);
       setMsgFetchedAt(String(d.fetched_at || ""));
+      if (d.relatedPost) mergeSessionRelatedPost(s, d.relatedPost);
       if (opts?.withAiDraft) {
         const res = await post("/ops/interactions/draft-reply", {
           account_id: s.account_id,
@@ -408,6 +657,7 @@ export default function OpsInteractions({
       const d = await api<Row>(buildSessionMessagesUrl(msgTarget, true));
       setMessages(d.list || []);
       setMsgFetchedAt(String(d.fetched_at || ""));
+      if (d.relatedPost) mergeSessionRelatedPost(msgTarget, d.relatedPost);
     } catch (err) {
       setNotice(getError(err));
     } finally {
@@ -454,7 +704,7 @@ export default function OpsInteractions({
     `周期：${periodLabel}`,
     `当前周期 ${commentCounts.total} 条（待回复 ${commentCounts.unreplied} / 已回复 ${commentCounts.replied}）`,
     summary && summary.todayNew !== undefined ? `今日新增 ${summary.todayNew}` : "",
-    fetchedAt ? `同步于 ${shortClock(fetchedAt)}` : "",
+    commentFetchedAt ? `同步于 ${shortClock(commentFetchedAt)}` : "",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -464,7 +714,7 @@ export default function OpsInteractions({
     sessionCounts.unreadMessages > 0
       ? `未读会话 ${sessionCounts.unreadSessions} 个（共 ${sessionCounts.unreadMessages} 条未读）`
       : "当前周期无未读私信",
-    fetchedAt ? `同步于 ${shortClock(fetchedAt)}` : "",
+    sessionFetchedAt ? `同步于 ${shortClock(sessionFetchedAt)}` : "",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -478,13 +728,23 @@ export default function OpsInteractions({
           ? "后台暂停"
           : `心跳中 · ${heartbeatSec}s`;
 
+  const commentHbMinutes = Math.max(1, Math.round(Number(commentHeartbeatSec || 0) / 60));
+  const commentHbStatusText =
+    commentHeartbeatSec === "0"
+      ? "评论心跳已关闭"
+      : commentHbState === "backoff"
+        ? "评论退避重试中"
+        : commentHbState === "paused"
+          ? "评论后台暂停"
+          : `评论心跳 · ${commentHbMinutes}分钟`;
+
   return (
     <>
       <Notice>
         {notice ||
           (allowWrite
-            ? "当前已开启受控互动外发：回复评论、点赞、置顶与发送私信均须本人点击确认并记入审计日志；私信会话支持自适应心跳同步与铃铛未读提醒。"
-            : "当前处于只读模式（仅浏览评论、私信记录与生成 AI 建议草稿）；私信会话已支持自适应心跳同步与未读提醒。")}
+            ? "当前已开启受控互动外发：回复评论、点赞、置顶与发送私信均须本人点击确认并记入审计日志；评论聚合默认每 5 分钟心跳同步、私信会话默认每 30 秒心跳同步（均可随时关闭）。"
+            : "当前处于只读模式（仅浏览评论、私信记录与生成 AI 建议草稿）；评论聚合默认每 5 分钟心跳同步、私信会话默认每 30 秒心跳同步（均可随时关闭）。")}
       </Notice>
 
       <Card
@@ -492,16 +752,19 @@ export default function OpsInteractions({
         subtitle={commentSubtitle}
         action={
           <div className="button-row ops-interactions-controls">
-            <span className={`dm-hb-status is-${heartbeatSec === "0" ? "paused" : hbState}`} title="仅读取本地缓存，切走标签页自动暂停，异常自动退避">
+            <span
+              className={`dm-hb-status is-${commentHeartbeatSec === "0" ? "paused" : commentHbState}`}
+              title="评论聚合默认每 5 分钟自动静默同步，切走标签页自动暂停，可随时关闭"
+            >
               <span className="dm-hb-dot" />
-              {hbStatusText}
+              {commentHbStatusText}
             </span>
             <select
-              aria-label="私信心跳频率"
-              value={heartbeatSec}
-              onChange={(e) => updateHeartbeatSec(e.target.value)}
+              aria-label="评论心跳频率"
+              value={commentHeartbeatSec}
+              onChange={(e) => updateCommentHeartbeatSec(e.target.value)}
             >
-              {HEARTBEAT_OPTIONS.map((opt) => (
+              {COMMENT_HEARTBEAT_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
                   {opt.label}
                 </option>
@@ -586,7 +849,8 @@ export default function OpsInteractions({
               <thead>
                 <tr>
                   <th>平台 / 账号</th>
-                  <th>评论内容与来源作品</th>
+                  <th>原始帖子内容</th>
+                  <th>评论内容</th>
                   <th>评论者</th>
                   <th>回复状态</th>
                   <th>时间</th>
@@ -608,13 +872,13 @@ export default function OpsInteractions({
                           <span className="ops-account-name">{cm.account_nickname || "—"}</span>
                         </div>
                       </td>
+                      <td>{renderOriginalPostCell(cm)}</td>
                       <td>
                         <div className="ops-content-cell">
                           <div className="ops-content-main">
                             {typeTag && <span className="ops-msg-type-tag">{typeTag}</span>}
                             <span>{cm.content || "—"}</span>
                           </div>
-                          {cm.postTitle && <div className="ops-content-sub">作品：{cm.postTitle}</div>}
                         </div>
                       </td>
                       <td>
@@ -707,24 +971,64 @@ export default function OpsInteractions({
       </Card>
 
       <Card
-        title={`私信会话 · ${filteredSessions.length}`}
+        title={
+          <span className="ops-card-title-with-alert">
+            <span>私信会话 · {filteredSessions.length}</span>
+            {sessionCounts.unreadMessages > 0 && (
+              <span
+                className="ops-unread-alert-pill"
+                data-testid="dm-unread-alert-pill"
+                title={`当前有 ${sessionCounts.unreadSessions} 个会话共 ${sessionCounts.unreadMessages} 条未读私信`}
+              >
+                <span className="ops-unread-pulse" aria-hidden="true" />
+                未读预警 {sessionCounts.unreadMessages > 99 ? "99+" : sessionCounts.unreadMessages}
+              </span>
+            )}
+          </span>
+        }
         subtitle={sessionSubtitle}
         action={
-          <div className="ops-filter-tabs" role="tablist" aria-label="私信会话筛选">
-            <button
-              type="button"
-              className={`ops-filter-pill ${!unreadOnly ? "active" : ""}`}
-              onClick={() => setUnreadOnly(false)}
+          <div className="button-row ops-interactions-controls">
+            <span
+              className={`dm-hb-status is-${heartbeatSec === "0" ? "paused" : hbState}`}
+              title="私信会话默认每 30 秒静默同步本地缓存，切走标签页自动暂停，异常自动退避，可随时关闭"
             >
-              全部会话 <span>{sessionCounts.total}</span>
-            </button>
-            <button
-              type="button"
-              className={`ops-filter-pill ${unreadOnly ? "active" : ""}`}
-              onClick={() => setUnreadOnly(true)}
+              <span className="dm-hb-dot" />
+              {hbStatusText}
+            </span>
+            <select
+              aria-label="私信心跳频率"
+              value={heartbeatSec}
+              onChange={(e) => updateHeartbeatSec(e.target.value)}
             >
-              仅看未读 <span>{sessionCounts.unreadSessions}</span>
-            </button>
+              {HEARTBEAT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <div className="ops-filter-tabs" role="tablist" aria-label="私信会话筛选">
+              <button
+                type="button"
+                className={`ops-filter-pill ${!unreadOnly ? "active" : ""}`}
+                onClick={() => setUnreadOnly(false)}
+              >
+                全部会话 <span>{sessionCounts.total}</span>
+              </button>
+              <button
+                type="button"
+                className={`ops-filter-pill ${unreadOnly ? "active" : ""} ${sessionCounts.unreadSessions > 0 ? "has-unread-alert" : ""}`}
+                onClick={() => setUnreadOnly(true)}
+              >
+                仅看未读{" "}
+                <span
+                  className={sessionCounts.unreadSessions > 0 ? "ops-unread-pill-count" : undefined}
+                  data-testid="dm-unread-tab-count"
+                >
+                  {sessionCounts.unreadSessions > 99 ? "99+" : sessionCounts.unreadSessions}
+                </span>
+              </button>
+            </div>
           </div>
         }
       >
@@ -736,6 +1040,7 @@ export default function OpsInteractions({
               <thead>
                 <tr>
                   <th>平台 / 账号</th>
+                  <th>原始帖子内容</th>
                   <th>对方昵称</th>
                   <th>最新消息</th>
                   <th>未读</th>
@@ -759,6 +1064,7 @@ export default function OpsInteractions({
                           <span className="ops-account-name">{s.account_nickname || "—"}</span>
                         </div>
                       </td>
+                      <td>{renderOriginalPostCell(s, { showMatchHint: true })}</td>
                       <td>
                         <span className="ops-peer-name">{s.peerNickname || s.nickname || "—"}</span>
                       </td>
@@ -775,7 +1081,14 @@ export default function OpsInteractions({
                       </td>
                       <td>
                         {unread > 0 ? (
-                          <span className="ops-unread-badge">{unread}</span>
+                          <span
+                            className="ops-unread-badge is-alert"
+                            data-testid="dm-row-unread-badge"
+                            title={`${unread} 条未读私信待处理`}
+                          >
+                            <span className="ops-unread-dot" aria-hidden="true" />
+                            {unread > 99 ? "99+" : unread}
+                          </span>
                         ) : (
                           <span className="muted">0</span>
                         )}
@@ -826,6 +1139,20 @@ export default function OpsInteractions({
         <Modal title="回复评论" onClose={() => setReplyTarget(null)}>
           <Notice>
             原评论（{replyTarget.nickname || "用户"} · {replyTarget.createTime || "未知时间"}）：{replyTarget.content}
+            {safeHttpUrl(replyTarget.postUrl) && (
+              <>
+                {" · "}
+                <a
+                  href={safeHttpUrl(replyTarget.postUrl)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="ops-post-link inline"
+                >
+                  原帖：{replyTarget.postTitle || "打开查看"}
+                  <ExternalLink size={12} className="ops-post-ext-icon" />
+                </a>
+              </>
+            )}
           </Notice>
           <form onSubmit={submitCommentReply}>
             <Field label="回复正文">
@@ -849,7 +1176,10 @@ export default function OpsInteractions({
       {msgTarget && (
         <Modal
           title={`私信对话 · ${msgTarget.peerNickname || msgTarget.nickname || "对方"}`}
-          onClose={() => setMsgTarget(null)}
+          onClose={() => {
+            setMsgTarget(null);
+            setMsgRelatedPost(null);
+          }}
         >
           <div className="dm-thread-toolbar">
             <div className="ops-account-cell">
@@ -860,6 +1190,25 @@ export default function OpsInteractions({
               )}
               <span className="ops-account-name">{msgTarget.account_nickname || "当前账号"}</span>
               <span className="muted">· 共 {messages.length} 条消息</span>
+              {(() => {
+                const rp = msgRelatedPost || (msgTarget.postTitle || msgTarget.postUrl ? msgTarget : null);
+                const rpUrl = safeHttpUrl(rp?.postUrl);
+                if (!rp || (!rp.postTitle && !rpUrl)) return null;
+                return rpUrl ? (
+                  <a
+                    href={rpUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="ops-post-link inline"
+                    title={`在浏览器中打开原帖：${rp.postTitle || rpUrl}`}
+                  >
+                    原帖：{rp.postTitle || "打开查看"}
+                    <ExternalLink size={12} className="ops-post-ext-icon" />
+                  </a>
+                ) : (
+                  <span className="muted">· 原帖：{rp.postTitle}</span>
+                );
+              })()}
               {heartbeatSec !== "0" && (
                 <span className="muted dm-sync-clock" title="窗口开启时每 15 秒静默同步">
                   <Radio size={12} /> 自动同步
