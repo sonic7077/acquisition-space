@@ -47,6 +47,11 @@ def upsert(db, kind, ip_id, owner, platform_id, payload):
                     local[k] = row.payload[k]
             if 'intent' not in labels(row.payload)['manual_labels']:
                 local.pop('intent', None)
+        if kind == 'authors':
+            existing_followers = number(row.payload.get('followers'))
+            incoming_followers = number(payload.get('followers'))
+            if existing_followers and existing_followers > 0 and (incoming_followers is None or incoming_followers == 0):
+                payload = {**payload, 'followers': existing_followers}
         row.payload = {**row.payload, **payload, **local}
         if kind == 'leads':
             row.payload = {**row.payload, **labels(row.payload)}
@@ -193,6 +198,46 @@ class Collector:
     def search(self, opts):
         errors=[]
         candidates, authors={},{}
+        enriched_uids = set()
+        enriched_count = 0
+
+        def enrich_douyin_author_now(author_dict):
+            nonlocal enriched_count
+            if not opts.get('enrich_authors') or not author_dict or author_dict.get('platform') != '抖音':
+                return
+            uid = str(author_dict.get('platform_id') or '')
+            if not uid or uid in enriched_uids or enriched_count >= opts['max_videos']:
+                return
+            enriched_uids.add(uid)
+            enriched_count += 1
+            try:
+                data = self.request(tikhub.PROFILE, uid=uid)
+                raw = data.get('user') or data.get('user_info') or (data.get('data') if isinstance(data.get('data'), dict) else None) or data
+                follow_info = raw.get('follow_info') if isinstance(raw, dict) and isinstance(raw.get('follow_info'), dict) else {}
+                has_profile = isinstance(raw, dict) and (
+                    'nickname' in raw or 'follower_count' in raw or 'follower_count' in follow_info
+                )
+                if not has_profile:
+                    raise IntegrationError('TikHub 作者详情缺少昵称和粉丝数，已保留搜索时的作者资料')
+                returned_uid = raw.get('uid') or raw.get('id_str') or raw.get('id')
+                if returned_uid and str(returned_uid) != uid:
+                    raise IntegrationError('TikHub 作者详情与搜索结果的 UID 不一致，已保留搜索时的作者资料')
+                details = tikhub.author(raw)
+                fields = {'platform': author_dict['platform'], 'collected_at': now()}
+                if raw.get('nickname'):
+                    fields['title'] = details['title']
+                if details['followers'] is not None:
+                    fields['followers'] = details['followers']
+                for field in ('avatar', 'body', 'source', 'sec_uid'):
+                    if details[field]:
+                        fields[field] = details[field]
+                with self.app.state.Session() as db:
+                    updated_row = upsert(db, 'authors', self.run['ip_id'], self.run['owner_id'], uid, fields)
+                    authors[updated_row.id] = as_record(updated_row)
+                    db.commit()
+            except (IntegrationError, httpx.HTTPError) as exc:
+                errors.append('抖音作者详情：' + (str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'))
+
         selected=list(dict.fromkeys(opts.get('platforms') or ['douyin']))
         for platform in selected:
             platform_materials={}
@@ -253,6 +298,9 @@ class Collector:
                                     if raw_id:seen_results[raw_id]=material
                                     db.commit()
                                 self.progress(materials=len(candidates),authors=len(authors),processed=len(candidates),progress=f"{platforms.PLATFORMS[platform]} · {keyword}：第 {page} 页，自动采集评论")
+                                # Enrich Douyin author profile right away so real followers display immediately instead of 0/unknown.
+                                if platform == 'douyin' and author_row is not None:
+                                    enrich_douyin_author_now(authors.get(author_row.id))
                                 # Every admitted work gets comments, including low-like/short works.
                                 try:
                                     self.comments(material,opts['comment_pages'])
@@ -276,34 +324,8 @@ class Collector:
                         break
                 if attempts>=opts['max_videos']:break
         if opts.get('enrich_authors'):
-            for a in [a for a in authors.values() if a.get('platform')=='抖音'][:opts['max_videos']]:
-                try:
-                    uid = a['platform_id']
-                    data = self.request(tikhub.PROFILE, uid=uid)
-                    raw = data.get('user') or data.get('user_info') or (data.get('data') if isinstance(data.get('data'), dict) else None) or data
-                    follow_info = raw.get('follow_info') if isinstance(raw, dict) and isinstance(raw.get('follow_info'), dict) else {}
-                    has_profile = isinstance(raw, dict) and (
-                        'nickname' in raw or 'follower_count' in raw or 'follower_count' in follow_info
-                    )
-                    if not has_profile:
-                        raise IntegrationError('TikHub 作者详情缺少昵称和粉丝数，已保留搜索时的作者资料')
-                    returned_uid = raw.get('uid') or raw.get('id_str') or raw.get('id')
-                    if returned_uid and str(returned_uid) != uid:
-                        raise IntegrationError('TikHub 作者详情与搜索结果的 UID 不一致，已保留搜索时的作者资料')
-                    details = tikhub.author(raw)
-                    fields = {'platform': a['platform'], 'collected_at': now()}
-                    if raw.get('nickname'):
-                        fields['title'] = details['title']
-                    if details['followers'] is not None:
-                        fields['followers'] = details['followers']
-                    for field in ('avatar', 'body', 'source', 'sec_uid'):
-                        if details[field]:
-                            fields[field] = details[field]
-                    with self.app.state.Session() as db:
-                        upsert(db, 'authors', self.run['ip_id'], self.run['owner_id'], uid, fields)
-                        db.commit()
-                except (IntegrationError,httpx.HTTPError) as exc:
-                    errors.append('抖音作者详情：'+(str(exc) if isinstance(exc,IntegrationError) else '连接失败或超时'))
+            for a in [a for a in authors.values() if a.get('platform')=='抖音']:
+                enrich_douyin_author_now(a)
         if errors:
             raise IntegrationError('；'.join(dict.fromkeys(errors))[:2000])
 

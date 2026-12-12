@@ -354,7 +354,7 @@ export default function App() {
                     <span>{id === "users" && me.role === "leader" ? "数据分享" : label as string}</span>
                     {id === "pending-materials" && pendingMaterialsCount > 0 && (
                       <span
-                        className="nav-count-badge"
+                        className="nav-alert-badge"
                         data-testid="pending-materials-badge"
                         aria-hidden="true"
                       >

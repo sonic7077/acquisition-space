@@ -209,3 +209,94 @@ def test_pending_excluded_materials_and_two_way_topic_conversion_plus_title_dive
     # 5. Soft delete from excluded bucket removes material from visible list
     assert client.delete(f"/api/records/materials/{mat['id']}").status_code == 200
     assert all(m['id'] != mat['id'] for m in client.get('/api/records/materials').raise_for_status().json())
+
+
+def test_douyin_drops_zero_comment_or_zero_like_and_never_saves_zero_search_followers(setup):
+    app, client, ip, _ = setup
+    now_ts = int(time.time()) - 3 * 86400
+    dy_cards = [
+        {
+            'aweme_info': {
+                'aweme_id': 'dy-zero-cmt',
+                'desc': '个人养老金年底缴费倒计时',
+                'create_time': now_ts,
+                'author': {'uid': 'u-zero', 'nickname': '零评博主', 'follower_count': 0},
+                'statistics': {'digg_count': 10, 'comment_count': 0, 'collect_count': 2},
+                'video': {'duration': 90000},
+            }
+        },
+        {
+            'aweme_info': {
+                'aweme_id': 'dy-zero-like',
+                'desc': '个人养老金怎么缴最划算',
+                'create_time': now_ts,
+                'author': {'uid': 'u-zerolike', 'nickname': '零赞博主', 'follower_count': 0},
+                'statistics': {'digg_count': 0, 'comment_count': 5, 'collect_count': 1},
+                'video': {'duration': 90000},
+            }
+        },
+        {
+            'aweme_info': {
+                'aweme_id': 'dy-good',
+                'desc': '个人养老金退税一文讲清',
+                'create_time': now_ts,
+                'author': {'uid': 'u-good', 'nickname': '财商博主', 'follower_count': 0},
+                'statistics': {'digg_count': 460, 'comment_count': 31, 'collect_count': 120},
+                'video': {'duration': 120000},
+            }
+        },
+    ]
+
+    profile_calls = []
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith('fetch_general_search_v1'):
+            return httpx.Response(200, json={'code': 200, 'data': {'data': dy_cards, 'has_more': 0}})
+        if path.endswith('fetch_user_profile_by_uid'):
+            profile_calls.append(request.url.params.get('uid'))
+            return httpx.Response(200, json={'code': 200, 'data': {'data': {
+                'id': 'u-good',
+                'nickname': '财商博主',
+                'follow_info': {'follower_count': 82450},
+                'sec_uid': 'sec-u-good',
+            }}})
+        if path.endswith('fetch_video_comments'):
+            return httpx.Response(200, json={'code': 200, 'data': {'comments': [], 'has_more': 0}})
+        raise AssertionError(str(request.url))
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    job = client.post('/api/collection/search', json={
+        'ip_id': ip['id'],
+        'platforms': ['douyin'],
+        'keywords': '个人养老金',
+        'publish_time': '30',
+        'pages': 1,
+        'max_videos': 10,
+        'comment_pages': 1,
+        'enrich_authors': True,
+    }).raise_for_status().json()
+    run_collection_job(app, job['id'])
+
+    mats = client.get('/api/records/materials').raise_for_status().json()
+    assert [m['platform_id'] for m in mats] == ['dy-good']
+    authors = client.get('/api/records/authors').raise_for_status().json()
+    assert len(authors) == 1 and authors[0]['followers'] == 82450
+    assert profile_calls == ['u-good']
+
+    # Re-searching the same author with enrich_authors=False and search placeholder follower_count=0 must NOT overwrite 82450!
+    job2 = client.post('/api/collection/search', json={
+        'ip_id': ip['id'],
+        'platforms': ['douyin'],
+        'keywords': '个人养老金',
+        'publish_time': '30',
+        'pages': 1,
+        'max_videos': 10,
+        'comment_pages': 1,
+        'enrich_authors': False,
+    }).raise_for_status().json()
+    run_collection_job(app, job2['id'])
+    authors2 = client.get('/api/records/authors').raise_for_status().json()
+    assert authors2[0]['followers'] == 82450
+    assert profile_calls == ['u-good']
+

@@ -236,20 +236,28 @@ nav {
 }
 .nav-group button {
   display: flex;
+  align-items: center;
   width: 100%;
-  padding: 10px 13px;
+  padding: 10px 12px;
   background: transparent;
   color: #9eacc3;
   border: 0;
   border-radius: 7px;
   text-align: left;
   margin-bottom: 3px;
-  gap: 11px;
+  gap: 10px;
   font-size: 12px;
   min-height: 38px;
 }
-.nav-group button > span {
-  flex: 1;
+.nav-group button > svg {
+  flex: 0 0 auto;
+}
+.nav-group button > span:not(.nav-alert-badge) {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .nav-group button:hover {
   background: #1c2c46;
@@ -4991,20 +4999,31 @@ footer {
 .modal.modal-wide {
   width: min(880px, 95vw);
 }
-.nav-count-badge {
-  margin-left: auto;
-  min-width: 20px;
-  height: 20px;
-  padding: 0 6px;
-  border-radius: 999px;
-  background: #2563eb;
-  color: #fff;
-  font-size: 11px;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  line-height: 1;
+tr.is-row-busy {
+  opacity: 0.58;
+  background: #f8fafc;
+}
+.inline-spin {
+  animation: inline-spin-rot 0.9s linear infinite;
+}
+@keyframes inline-spin-rot {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+.leads-empty-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px dashed #cbd5e1;
+}
+.leads-empty-box p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
 }
 .topic-action-pending {
   color: #b45309 !important;

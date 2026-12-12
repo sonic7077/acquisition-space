@@ -178,23 +178,23 @@ def keyword_is_partial_drift(keyword, candidate_text):
 
 
 def _raw_engagement(platform, raw):
-    """Return (has_known_stats, score, is_zero_dead) for ranking and dropping 0-like/0-comment dead hits."""
+    """Return (has_known_stats, score, likes, comments, collects) for ranking and dropping 0-like/0-comment hits."""
     if not isinstance(raw, dict):
-        return False, 0, False
+        return False, 0, 0, 0, 0
     if platform == 'douyin':
         stats = raw.get('statistics') or {}
         if not isinstance(stats, dict) or not stats:
-            return False, 0, False
+            return False, 0, 0, 0, 0
         likes = num(stats.get('digg_count'))
         cmts = num(stats.get('comment_count'))
         collects = num(stats.get('collect_count'))
     elif platform == 'xiaohongshu':
         note = raw.get('note_card') or raw.get('note') or raw
         if not isinstance(note, dict):
-            return False, 0, False
+            return False, 0, 0, 0, 0
         stats = note.get('interact_info') or note
         if not isinstance(stats, dict):
-            return False, 0, False
+            return False, 0, 0, 0, 0
         likes = num(stats.get('liked_count', stats.get('likes')))
         cmts = num(stats.get('comment_count', stats.get('comments_count')))
         collects = num(stats.get('collected_count'))
@@ -204,14 +204,14 @@ def _raw_engagement(platform, raw):
         collects = num(raw.get('fav_count'))
     known = any(v is not None for v in (likes, cmts, collects))
     if not known:
-        return False, 0, False
+        return False, 0, 0, 0, 0
     l_val, c_val, col_val = likes or 0, cmts or 0, collects or 0
     score = l_val + c_val * 3 + col_val
-    return True, score, (l_val == 0 and c_val == 0 and col_val == 0)
+    return True, score, l_val, c_val, col_val
 
 
 def filter_relevant_items(platform, keyword, items):
-    """Prefer keyword-matched items on a search page, drop split-word drift, and prioritize engaged works over 0-like/0-comment dead notes."""
+    """Prefer keyword-matched items on a search page, drop split-word drift, and drop 0-like or 0-comment hits when interactive works exist."""
     if not items or not str(keyword or '').strip():
         return items
     matched = []
@@ -226,13 +226,20 @@ def filter_relevant_items(platform, keyword, items):
     if len(pool) <= 1:
         return pool
     analyzed = [(idx, raw, *_raw_engagement(platform, raw)) for idx, raw in enumerate(pool)]
-    has_engaged = any(known and score > 0 for _, _, known, score, _ in analyzed)
-    if has_engaged:
-        # Avoid letting 0-like/0-comment/0-collect dead posts crowd out engaged relevant posts.
-        kept = [row for row in analyzed if not row[4]]
-        if kept:
-            analyzed = kept
-        analyzed.sort(key=lambda row: (1 if row[2] and row[3] > 0 else 0, row[3], -row[0]), reverse=True)
+    # Tier 1 (strictest): works with BOTH likes > 0 AND comments > 0 so 0-comment/0-like posts don't crowd the list.
+    both_positive = [row for row in analyzed if row[2] and row[4] > 0 and row[5] > 0]
+    if both_positive:
+        # Keep items whose stats are unknown (e.g. WeChat before detail fetch) alongside confirmed interactive items.
+        unknown_stats = [row for row in analyzed if not row[2]]
+        analyzed = both_positive + unknown_stats
+        analyzed.sort(key=lambda row: (1 if row[2] else 0, row[3], -row[0]), reverse=True)
+    else:
+        # Fallback Tier 2: any positive engagement (likes > 0 or comments > 0 or collects > 0) beats 0-0-0 dead posts.
+        any_positive = [row for row in analyzed if row[2] and row[3] > 0]
+        if any_positive:
+            unknown_stats = [row for row in analyzed if not row[2]]
+            analyzed = any_positive + unknown_stats
+            analyzed.sort(key=lambda row: (1 if row[2] else 0, row[3], -row[0]), reverse=True)
     return [row[1] for row in analyzed]
 
 
@@ -290,7 +297,7 @@ def search(request, platform, keyword, opts, page, state):
 
 def normalize(request, platform, raw):
     if platform=='douyin':
-        return tikhub.material(raw),tikhub.author(raw.get('author') or {})
+        return tikhub.material(raw),tikhub.author(raw.get('author') or {}, from_search=True)
     if platform=='xiaohongshu':
         note=raw.get('note_card') or raw.get('note') or raw
         if not isinstance(note,dict):return None,None

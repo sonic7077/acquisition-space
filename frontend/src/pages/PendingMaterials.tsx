@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ExternalLink, MessageSquareText, RefreshCw, Search } from 'lucide-react';
+import { ExternalLink, Loader2, MessageSquareText, RefreshCw, Search } from 'lucide-react';
 import { patch, post, type Row } from '../api';
 import { Badge, Card, Empty, fmt } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
@@ -32,17 +32,40 @@ export default function PendingMaterials(
   const [sort, setSort] = useState('collected');
   const [writing, setWriting] = useState<{ material: Row; topicLead?: Row | null; topicTitle?: string } | null>(null);
   const [leadsMaterial, setLeadsMaterial] = useState<Row | null>(null);
+  const [rowActionBusy, setRowActionBusy] = useState<{ id: string; action: string; label: string } | null>(null);
+
+  async function runRowAction(id: string, action: string, label: string, fn: () => Promise<any>, successMsg: string) {
+    if (rowActionBusy) return;
+    setRowActionBusy({ id, action, label });
+    try {
+      await c.run(fn, successMsg);
+      setPulse((v) => v + 1);
+    } finally {
+      setRowActionBusy(null);
+    }
+  }
 
   const version = c.version + pulse;
   const { rows: materials, loading: materialsLoading, error: materialsError, reload: reloadMaterials } = useRowsState('/records/materials', version);
   const authors = useRows(c.can('authors') ? '/records/authors' : '', version);
   const allLeads = useRows((c.can('materials') || c.can('drafts')) ? '/records/leads' : '', version);
 
-  const leadsCountByMaterial = new Map<string, number>();
+  const leadsByMaterial = new Map<string, Row[]>();
   for (const lead of allLeads) {
     const mid = String(lead.material_id || '');
     if (!mid) continue;
-    leadsCountByMaterial.set(mid, (leadsCountByMaterial.get(mid) || 0) + 1);
+    const list = leadsByMaterial.get(mid) || [];
+    list.push(lead);
+    leadsByMaterial.set(mid, list);
+  }
+  for (const list of leadsByMaterial.values()) {
+    list.sort(
+      (a, b) =>
+        (Number(b.lead_score || 0) - Number(a.lead_score || 0))
+        || (Number(b.effective_demand ? 1 : 0) - Number(a.effective_demand ? 1 : 0))
+        || (Number(b.likes || 0) - Number(a.likes || 0))
+        || (Number(b.published_at || 0) - Number(a.published_at || 0)),
+    );
   }
 
   const pendingRows = materials.filter((r) => r.status === 'pending_rewrite');
@@ -101,7 +124,7 @@ export default function PendingMaterials(
         }
       >
         <div className="toolbar topic-toolbar">
-          <div className="muted">在「选题库」点击右侧「待处理」即可将想要复写的素材集中收纳到这里处理。</div>
+          <div className="muted">在「选题库」点击右侧「选为对标素材」即可将想要复写的素材集中收纳到这里处理。</div>
           <div className="button-row">
             <select aria-label="素材来源" value={source} onChange={(e) => setSource(e.target.value)}>
               <option value="all">全部平台来源</option>
@@ -130,6 +153,9 @@ export default function PendingMaterials(
           </div>
         </div>
 
+        {rowActionBusy && (
+          <CartoonLoading compact text={rowActionBusy.label} />
+        )}
         {processingTranscripts && (
           <CartoonLoading compact text="部分待处理素材的逐字稿正在后台提取与同步，点击「调用写手」可看详情，请稍等…" />
         )}
@@ -162,9 +188,15 @@ export default function PendingMaterials(
                   const viral = describeViral(r, d);
                   const sourceKeyword = r.keywords?.join('、') || r.keyword;
                   const transcript = transcriptLabel(r);
-                  const leadCount = leadsCountByMaterial.get(r.id) ?? Number(r.collected_comments || 0);
+                  const materialLeads = leadsByMaterial.get(r.id) || [];
+                  const leadCount = materialLeads.length || Number(r.collected_comments || 0);
+                  const isRowBusy = rowActionBusy?.id === r.id;
+                  const followersDisplay =
+                    a?.followers == null || (sourcePlatform(r) === '抖音' && Number(a.followers) === 0)
+                      ? '—'
+                      : count(a.followers);
                   return (
-                    <tr key={r.id}>
+                    <tr key={r.id} className={isRowBusy ? 'is-row-busy' : undefined}>
                       <td>
                         <div className="topic-material">
                           <div className="topic-cover">
@@ -189,7 +221,7 @@ export default function PendingMaterials(
                               <button className="text-button" onClick={() => c.go('authors')}>
                                 {a?.title || r.author || '未记录作者'}
                               </button>{' '}
-                              · 粉丝 {count(a?.followers)} · {r.duration != null ? `${r.duration}秒` : '时长未知'}
+                              · 粉丝 {followersDisplay} · {r.duration != null ? `${r.duration}秒` : '时长未知'}
                             </small>
                             <small>
                               来源词：
@@ -285,28 +317,38 @@ export default function PendingMaterials(
                           </button>
                           {!r.read_only && (
                             <button
+                              type="button"
                               className="text-button"
+                              disabled={Boolean(rowActionBusy)}
                               onClick={() =>
-                                c.run(
+                                void runRowAction(
+                                  r.id,
+                                  'restore',
+                                  '正在将素材移回「选题库」，请稍等…',
                                   () => patch(`/records/materials/${r.id}`, { status: 'new' }),
                                   '已移回「选题库」',
                                 )
                               }
                             >
-                              移回选题库
+                              {isRowBusy && rowActionBusy?.action === 'restore' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '移回选题库'}
                             </button>
                           )}
                           {!r.read_only && (
                             <button
+                              type="button"
                               className="text-button"
+                              disabled={Boolean(rowActionBusy)}
                               onClick={() =>
-                                c.run(
+                                void runRowAction(
+                                  r.id,
+                                  'exclude',
+                                  '正在将该素材移至选题库底部不要池，请稍等…',
                                   () => patch(`/records/materials/${r.id}`, { status: 'excluded' }),
                                   '已标记不要并移至选题库底部存放',
                                 )
                               }
                             >
-                              不要
+                              {isRowBusy && rowActionBusy?.action === 'exclude' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '不要'}
                             </button>
                           )}
                           {r.read_only && <small>共享 · 只读</small>}
@@ -349,7 +391,7 @@ export default function PendingMaterials(
         ) : (
           <Empty
             title="暂无待处理素材"
-            body="在「选题库 → 爆款素材」列表中点击操作栏的「待处理」，即可将想复写的素材移到这里集中处理。"
+            body="在「选题库 → 爆款素材」列表中点击操作栏的「选为对标素材」，即可将想复写的素材移到这里集中处理。"
           >
             <button className="primary" onClick={() => c.go('materials')}>
               去选题库挑选素材
@@ -363,6 +405,7 @@ export default function PendingMaterials(
         <MaterialLeadsModal
           c={c}
           material={leadsMaterial}
+          initialLeads={leadsByMaterial.get(leadsMaterial.id) || []}
           onClose={() => setLeadsMaterial(null)}
           onSearchKeywords={(kws, autoRun) => {
             setLeadsMaterial(null);

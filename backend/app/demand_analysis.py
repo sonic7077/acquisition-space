@@ -1398,11 +1398,14 @@ def register(app, get_db, current, audit):
             raise HTTPException(404, '素材不存在')
         require_record(db, user, material)
         rubric = get_user_eval_rubric(db, user)
+        mat_source = str((material.payload or {}).get('source') or '').strip()
         rows = []
         for r in db.scalars(select(Record).where(Record.kind == 'leads').order_by(Record.created_at.desc(), Record.id)):
             if not live_record(r, 'leads'):
                 continue
-            if r.payload.get('material_id') != key:
+            lead_mid = (r.payload or {}).get('material_id')
+            matched_by_source = bool(not lead_mid and mat_source and str((r.payload or {}).get('source') or '').strip() == mat_source)
+            if lead_mid != key and not matched_by_source:
                 continue
             # Allow any visible lead, plus unowned platform comments attached to this visible material.
             if not (can_record(db, user, r) or (r.owner_id is None and r.payload.get('source_type') == 'platform_comment')):

@@ -9,20 +9,25 @@ import { sourcePlatform } from './materialHelpers';
 export default function MaterialLeadsModal({
   c,
   material,
+  initialLeads = [],
   onClose,
   onSearchKeywords,
   onRewriteWithTopic,
 }: {
   c: Ctx;
   material: Row;
+  initialLeads?: Row[];
   onClose: () => void;
   onSearchKeywords: (keywords: string, autoRun: boolean) => void;
   onRewriteWithTopic: (material: Row, lead: Row, topicTitle: string) => void;
 }) {
-  const [leads, setLeads] = useState<Row[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [leads, setLeads] = useState<Row[]>(() => initialLeads);
+  const [loading, setLoading] = useState(() => initialLeads.length === 0);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [reloadTick, setReloadTick] = useState(0);
+  const [recollecting, setRecollecting] = useState(false);
+  const [recollectHint, setRecollectHint] = useState('');
   const [filter, setFilter] = useState<'all' | 'effective' | 'high'>('all');
 
   // Topic conversion flow (step 2 inside modal)
@@ -37,21 +42,63 @@ export default function MaterialLeadsModal({
 
   useEffect(() => {
     const controller = new AbortController();
-    setLoading(true);
+    const hasSeed = leads.length > 0;
+    if (!hasSeed) setLoading(true);
+    else setRefreshing(true);
     setError('');
     api<Row[]>(`/materials/${material.id}/leads`, { signal: controller.signal, cache: 'no-store' })
       .then((rows) => {
         if (controller.signal.aborted) return;
-        setLeads(Array.isArray(rows) ? rows : []);
+        const list = Array.isArray(rows) ? rows : [];
+        if (list.length > 0 || initialLeads.length === 0) {
+          setLeads(list);
+        }
+        if (list.length > 0) {
+          setRecollecting(false);
+          setRecollectHint('');
+        }
         setLoading(false);
+        setRefreshing(false);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
-        setError(err instanceof Error ? err.message : '加载客户评论失败，请重试');
+        // Keep initialLeads if already available; only show error when empty
+        if (leads.length === 0 && initialLeads.length === 0) {
+          setError(err instanceof Error ? err.message : '加载客户评论失败，请重试');
+        }
         setLoading(false);
+        setRefreshing(false);
       });
     return () => controller.abort();
   }, [material.id, reloadTick]);
+
+  // Auto-poll while comments are being collected in background
+  const commentsPending = material.comments_status === 'pending' || recollecting;
+  useEffect(() => {
+    if (!commentsPending || leads.length > 0) return;
+    const timer = window.setInterval(() => {
+      setReloadTick((v) => v + 1);
+    }, 3500);
+    return () => window.clearInterval(timer);
+  }, [commentsPending, leads.length]);
+
+  async function triggerRecollectComments() {
+    if (recollecting || material.read_only) return;
+    setRecollecting(true);
+    setRecollectHint('已提交补采评论任务，正在后台拉取该素材评论，请稍等…');
+    setError('');
+    try {
+      await c.run(
+        () => post(`/collection/materials/${material.id}/comments`, { pages: 1 }),
+        '已提交评论补采任务，入库后将自动刷新',
+      );
+      window.setTimeout(() => setReloadTick((v) => v + 1), 2500);
+    } catch (err) {
+      setRecollecting(false);
+      setRecollectHint('');
+      setError(err instanceof Error ? err.message : '提交补采评论失败，请稍后重试');
+    }
+  }
 
   async function fetchTopicKeywords(lead: Row, customTopicText: string) {
     setKwLoading(true);
@@ -124,6 +171,7 @@ export default function MaterialLeadsModal({
         ? Boolean(l.effective_demand)
         : ['S', 'A'].includes(String(l.lead_grade || '')),
   );
+  const canRecollect = !material.read_only && Boolean(material.platform_id) && ['抖音', '小红书', '视频号'].includes(sourcePlatform(material));
 
   const modalTitle = topicLead ? '评论转为选题' : '客户线索与回复评论';
 
@@ -175,10 +223,10 @@ export default function MaterialLeadsModal({
                 className="icon-button"
                 aria-label="刷新评论线索"
                 title="刷新评论线索"
-                disabled={loading}
+                disabled={loading || refreshing}
                 onClick={() => setReloadTick((v) => v + 1)}
               >
-                <RefreshCw size={14} />
+                <RefreshCw size={14} className={refreshing ? 'inline-spin' : undefined} />
               </button>
             </div>
           </div>
@@ -229,10 +277,31 @@ export default function MaterialLeadsModal({
                 );
               })}
             </div>
+          ) : leads.length === 0 ? (
+            <div className="leads-empty-box">
+              {commentsPending ? (
+                <CartoonLoading compact text={recollectHint || '该素材的评论正在后台自动入库中，将自动刷新，请稍等…'} />
+              ) : (
+                <>
+                  <p className={material.comments_status === 'failed' ? 'error-text' : 'muted'}>
+                    {material.comments_status === 'failed'
+                      ? `该素材评论入库失败：${material.comments_error || '上游平台评论接口临时异常，未扣费'}`
+                      : Number(material.comments_count || 0) > 0
+                        ? `原作品在平台有 ${material.comments_count} 条评论，当前尚未入库，可点击下方按钮立即补采。`
+                        : '该素材原作品暂无公开评论，因此暂无可展示的客户线索。'}
+                  </p>
+                  {canRecollect && (
+                    <div className="button-row">
+                      <button type="button" className="primary" onClick={() => void triggerRecollectComments()}>
+                        <RefreshCw size={14} /> 立即补采评论
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
           ) : (
-            <p className="muted topic-leads-empty">
-              {leads.length === 0 ? '该素材暂无已入库的回复评论。' : '当前筛选条件下暂无匹配评论。'}
-            </p>
+            <p className="muted topic-leads-empty">当前筛选条件下暂无匹配评论。</p>
           )}
         </div>
       ) : (

@@ -5,7 +5,7 @@ import MaterialWriterDialog, { type WriterPreference } from './MaterialWriterDia
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Search, Plus, ExternalLink, RefreshCw, ArrowUpRight, SlidersHorizontal,
-  Link2, ChevronDown, Check, HelpCircle, MessageSquareText, RotateCcw, Trash2,
+  Link2, ChevronDown, Check, HelpCircle, MessageSquareText, RotateCcw, Trash2, Loader2,
 } from 'lucide-react';
 import { api, post, patch, type Row } from '../api';
 import { Card, Field, Notice, Badge, Empty, Modal, fmt } from '../components/ui';
@@ -117,8 +117,26 @@ export default function Topics(
     [modal, setModal] = useState(false),
     [writing, setWriting] = useState<{ material: Row; topicLead?: Row | null; topicTitle?: string } | null>(null),
     [leadsMaterial, setLeadsMaterial] = useState<Row | null>(null),
+    [rowActionBusy, setRowActionBusy] = useState<{ id: string; action: string; label: string } | null>(null),
     [linkInput, setLinkInput] = useState(''),
     [importingLink, setImportingLink] = useState(false);
+
+  async function runRowAction(
+    id: string,
+    action: string,
+    label: string,
+    fn: () => Promise<any>,
+    successMsg: string,
+  ) {
+    if (rowActionBusy) return;
+    setRowActionBusy({ id, action, label });
+    try {
+      await c.run(fn, successMsg);
+      setPulse((v) => v + 1);
+    } finally {
+      setRowActionBusy(null);
+    }
+  }
 
   const publishMenuRef = useRef<HTMLDivElement | null>(null);
   const searchCardRef = useRef<HTMLDivElement | null>(null);
@@ -198,11 +216,22 @@ export default function Topics(
   const authors = useRows(c.can('authors') ? '/records/authors' : '', version);
   const allLeads = useRows((c.can('materials') || c.can('drafts')) ? '/records/leads' : '', version);
 
-  const leadsCountByMaterial = new Map<string, number>();
+  const leadsByMaterial = new Map<string, Row[]>();
   for (const lead of allLeads) {
     const mid = String(lead.material_id || '');
     if (!mid) continue;
-    leadsCountByMaterial.set(mid, (leadsCountByMaterial.get(mid) || 0) + 1);
+    const list = leadsByMaterial.get(mid) || [];
+    list.push(lead);
+    leadsByMaterial.set(mid, list);
+  }
+  for (const list of leadsByMaterial.values()) {
+    list.sort(
+      (a, b) =>
+        (Number(b.lead_score || 0) - Number(a.lead_score || 0))
+        || (Number(b.effective_demand ? 1 : 0) - Number(a.effective_demand ? 1 : 0))
+        || (Number(b.likes || 0) - Number(a.likes || 0))
+        || (Number(b.published_at || 0) - Number(a.published_at || 0)),
+    );
   }
 
   const rows = materials;
@@ -537,6 +566,9 @@ export default function Topics(
         </div>
       </div>
 
+      {rowActionBusy && (
+        <CartoonLoading compact text={rowActionBusy.label} />
+      )}
       {(active || processingTranscripts) && <CartoonLoading compact text={active ? '搜索任务正在后台执行，内容与评论将自动刷新，请稍等…' : '逐字稿正在后台提取与同步，点击「调用写手」可看详情，请稍等…'} />}
       {materialsError && !rows.length && <div className="button-row"><p className="error-text" role="alert">素材列表读取失败：{materialsError}</p><button type="button" onClick={reloadMaterials}>重新加载</button></div>}
       {materialsLoading && !rows.length ? <CartoonLoading text="正在加载爆款素材，请稍等…" /> : shown.length ? <div className="table-scroll"><table className="topics-table"><thead><tr><th>素材 / 来源博主</th>{isAdmin && <th>获取人</th>}<th>发布时间</th><th>互动数据</th><th>爆款指标</th><th>操作</th></tr></thead><tbody>{materialPage.items.map((r) => {
@@ -562,9 +594,15 @@ export default function Topics(
         const syncStateError = r.transcript_feishu_status === 'failed' || r.transcript_feishu_status === 'conflict';
         const canRetryTranscriptFeishu = !r.read_only && feishuReady && r.transcript_status === 'completed'
           && r.transcript_feishu_status && !['synced', 'pending'].includes(r.transcript_feishu_status);
-        const leadCount = leadsCountByMaterial.get(r.id) ?? Number(r.collected_comments || 0);
-        return <tr key={r.id}>
-          <td><div className="topic-material"><div className="topic-cover">{r.cover ? <img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{sourcePlatform(r)}</span> <button className="text-button" onClick={() => c.go('authors')}>{a?.title || r.author || '未记录作者'}</button> · 粉丝 {count(a?.followers)} · {r.duration != null ? `${r.duration}秒` : '时长未知'}</small><small>
+        const materialLeads = leadsByMaterial.get(r.id) || [];
+        const leadCount = materialLeads.length || Number(r.collected_comments || 0);
+        const isRowBusy = rowActionBusy?.id === r.id;
+        const followersDisplay =
+          a?.followers == null || (sourcePlatform(r) === '抖音' && Number(a.followers) === 0)
+            ? '—'
+            : count(a.followers);
+        return <tr key={r.id} className={isRowBusy ? 'is-row-busy' : undefined}>
+          <td><div className="topic-material"><div className="topic-cover">{r.cover ? <img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{sourcePlatform(r)}</span> <button className="text-button" onClick={() => c.go('authors')}>{a?.title || r.author || '未记录作者'}</button> · 粉丝 {followersDisplay} · {r.duration != null ? `${r.duration}秒` : '时长未知'}</small><small>
             来源词：{sourceKeyword ? <mark className="topic-source-keyword">{sourceKeyword}</mark> : (r.legacy_source ? '保险行业历史存档' : '手工录入')}
           </small><div className="button-row">{r.source?.startsWith('https://') && <a href={r.source} target="_blank" rel="noreferrer">看原内容 <ExternalLink size={12} /></a>}<Badge value={r.status} /></div></div></div></td>
           {isAdmin && <td className="topic-collector"><strong>{r.collector_name || '—'}</strong></td>}
@@ -577,15 +615,35 @@ export default function Topics(
                 <small className={r.comments_status === 'failed' ? 'error-text' : 'muted'} title={r.comments_error || ''}>
                   已入库评论 {r.collected_comments || 0} 条 · {commentLabel(r)}
                 </small>
-                <button
-                  type="button"
-                  className="text-button topic-leads-toggle"
-                  onClick={() => setLeadsMaterial(r)}
-                >
-                  <MessageSquareText size={13} />
-                  <span>查看客户线索</span>
-                  {leadCount > 0 && <span className="topic-leads-count">{leadCount}</span>}
-                </button>
+                <div className="button-row" style={{ gap: 8 }}>
+                  <button
+                    type="button"
+                    className="text-button topic-leads-toggle"
+                    onClick={() => setLeadsMaterial(r)}
+                  >
+                    <MessageSquareText size={13} />
+                    <span>查看客户线索</span>
+                    {leadCount > 0 && <span className="topic-leads-count">{leadCount}</span>}
+                  </button>
+                  {r.comments_status === 'failed' && !r.read_only && r.platform_id && (
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={Boolean(rowActionBusy)}
+                      onClick={() =>
+                        void runRowAction(
+                          r.id,
+                          'recollect-comments',
+                          '正在提交重新采集评论任务，请稍等…',
+                          () => post(`/collection/materials/${r.id}/comments`, { pages: 1 }),
+                          '已提交评论补采任务，入库后将自动刷新',
+                        )
+                      }
+                    >
+                      重试采评
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </td>
@@ -626,16 +684,34 @@ export default function Topics(
                   <button
                     type="button"
                     className="text-button topic-action-pending"
-                    onClick={() => c.run(() => patch(`/records/materials/${r.id}`, { status: 'pending_rewrite' }), '已移入左侧「待处理素材」')}
+                    disabled={Boolean(rowActionBusy)}
+                    onClick={() =>
+                      void runRowAction(
+                        r.id,
+                        'pending',
+                        '正在将素材选为对标素材并移入左侧「待处理素材」，请稍等…',
+                        () => patch(`/records/materials/${r.id}`, { status: 'pending_rewrite' }),
+                        '已选为对标素材，移入左侧「待处理素材」',
+                      )
+                    }
                   >
-                    待处理
+                    {isRowBusy && rowActionBusy?.action === 'pending' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '选为对标素材'}
                   </button>
                   <button
                     type="button"
                     className="text-button"
-                    onClick={() => c.run(() => patch(`/records/materials/${r.id}`, { status: 'excluded' }), '已移至底部「已标记不要的素材」')}
+                    disabled={Boolean(rowActionBusy)}
+                    onClick={() =>
+                      void runRowAction(
+                        r.id,
+                        'exclude',
+                        '正在将该素材移至底部「已标记不要的素材」，请稍等…',
+                        () => patch(`/records/materials/${r.id}`, { status: 'excluded' }),
+                        '已移至底部「已标记不要的素材」',
+                      )
+                    }
                   >
-                    不要
+                    {isRowBusy && rowActionBusy?.action === 'exclude' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '不要'}
                   </button>
                 </>
               )}
@@ -723,26 +799,51 @@ export default function Topics(
                               <button
                                 type="button"
                                 className="text-button"
-                                onClick={() => c.run(() => patch(`/records/materials/${r.id}`, { status: 'new' }), '已恢复到爆款素材列表')}
+                                disabled={Boolean(rowActionBusy)}
+                                onClick={() =>
+                                  void runRowAction(
+                                    r.id,
+                                    'restore',
+                                    '正在恢复素材到爆款素材列表，请稍等…',
+                                    () => patch(`/records/materials/${r.id}`, { status: 'new' }),
+                                    '已恢复到爆款素材列表',
+                                  )
+                                }
                               >
-                                <RotateCcw size={12} /> 恢复到爆款素材
+                                {rowActionBusy?.id === r.id && rowActionBusy?.action === 'restore' ? <><Loader2 size={12} className="inline-spin" /> 恢复中…</> : <><RotateCcw size={12} /> 恢复到爆款素材</>}
                               </button>
                               <button
                                 type="button"
                                 className="text-button topic-action-pending"
-                                onClick={() => c.run(() => patch(`/records/materials/${r.id}`, { status: 'pending_rewrite' }), '已移入左侧「待处理素材」')}
+                                disabled={Boolean(rowActionBusy)}
+                                onClick={() =>
+                                  void runRowAction(
+                                    r.id,
+                                    'pending',
+                                    '正在将素材选为对标素材并移入左侧「待处理素材」，请稍等…',
+                                    () => patch(`/records/materials/${r.id}`, { status: 'pending_rewrite' }),
+                                    '已选为对标素材，移入左侧「待处理素材」',
+                                  )
+                                }
                               >
-                                转入待处理
+                                {rowActionBusy?.id === r.id && rowActionBusy?.action === 'pending' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '选为对标素材'}
                               </button>
                               <button
                                 type="button"
                                 className="text-button error-text"
+                                disabled={Boolean(rowActionBusy)}
                                 onClick={() => {
                                   if (!window.confirm(`确定彻底移除「${r.title}」吗？`)) return;
-                                  void c.run(() => api(`/records/materials/${r.id}`, { method: 'DELETE' }), '已移除该素材');
+                                  void runRowAction(
+                                    r.id,
+                                    'delete',
+                                    '正在移除该素材，请稍等…',
+                                    () => api(`/records/materials/${r.id}`, { method: 'DELETE' }),
+                                    '已移除该素材',
+                                  );
                                 }}
                               >
-                                <Trash2 size={12} /> 删除
+                                {rowActionBusy?.id === r.id && rowActionBusy?.action === 'delete' ? <><Loader2 size={12} className="inline-spin" /> 删除中…</> : <><Trash2 size={12} /> 删除</>}
                               </button>
                             </>
                           )}
@@ -792,6 +893,7 @@ export default function Topics(
       <MaterialLeadsModal
         c={c}
         material={leadsMaterial}
+        initialLeads={leadsByMaterial.get(leadsMaterial.id) || []}
         onClose={() => setLeadsMaterial(null)}
         onSearchKeywords={(kws, autoRun) => {
           setLeadsMaterial(null);
