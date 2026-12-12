@@ -1,13 +1,19 @@
 export default function CartoonLoading({
   text = "加载中，请稍等…",
   compact = false,
+  floating = false,
 }: {
   text?: string;
   compact?: boolean;
+  floating?: boolean;
 }) {
   return (
     <div
-      className={"cartoon-loading" + (compact ? " cartoon-loading-compact" : " cartoon-loading-page")}
+      className={
+        "cartoon-loading" +
+        (compact ? " cartoon-loading-compact" : " cartoon-loading-page") +
+        (floating ? " cartoon-loading-floating" : "")
+      }
       role="status"
       aria-live="polite"
     >

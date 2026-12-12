@@ -156,7 +156,7 @@ export default function PendingMaterials(
         </div>
 
         {rowActionBusy && (
-          <CartoonLoading compact text={rowActionBusy.label} />
+          <CartoonLoading compact floating text={rowActionBusy.label} />
         )}
         {processingTranscripts && (
           <CartoonLoading compact text="部分待处理素材的逐字稿正在后台提取与同步，点击「调用写手」可看详情，请稍等…" />
@@ -356,9 +356,16 @@ export default function PendingMaterials(
                           {r.read_only && <small>共享 · 只读</small>}
                           {transcript && (
                             <small
-                              className={r.transcript_status === 'failed' ? 'error-text' : 'muted'}
+                              className={
+                                r.transcript_status === 'failed'
+                                  ? 'error-text'
+                                  : ['queued', 'running'].includes(r.transcript_status)
+                                    ? 'transcript-inline-busy'
+                                    : 'muted'
+                              }
                               title={r.transcript_status === 'failed' ? r.transcript_error || '逐字稿提取失败' : r.transcript_stage || ''}
                             >
+                              {['queued', 'running'].includes(r.transcript_status) && <Loader2 size={12} className="inline-spin" />}
                               {transcript}
                             </small>
                           )}
