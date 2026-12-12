@@ -475,6 +475,12 @@ def run_sync_job(app, key):
         refs, processed = {}, 0
         synced_material_ids = []
         sync_counts = {'authors': 0, 'works': 0, 'comments': 0, 'transcripts': 0}
+        completed_transcript_material_ids: set[str] = set()
+        with app.state.Session() as db:
+            for tr in db.scalars(select(Record).where(Record.kind == 'material_transcript')):
+                tp = tr.payload or {}
+                if tp.get('material_id') and tp.get('status') == 'completed' and str(tp.get('text') or '').strip():
+                    completed_transcript_material_ids.add(str(tp['material_id']))
         for name, kind in KINDS.items():
             with app.state.Session() as db:
                 rows = sync_rows(db,kind,run)
@@ -490,7 +496,7 @@ def run_sync_job(app, key):
                 refs[row.id] = ref
                 if name == 'works':
                     synced_material_ids.append(row.id)
-                    if (row.payload or {}).get('transcript_status') == 'completed':
+                    if row.id in completed_transcript_material_ids:
                         sync_counts['transcripts'] += 1
                 sync_counts[name] += 1
                 with app.state.Session() as db:

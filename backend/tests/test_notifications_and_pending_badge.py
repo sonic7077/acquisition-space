@@ -542,3 +542,65 @@ def test_pending_publish_badge_decrements_when_media_completed_and_skips_split_p
             'count': 1, 'need_media': 1, 'need_publish': 3,
         }
 
+
+def test_legacy_sync_notification_reconstructs_detailed_category_breakdown(tmp_path):
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        _login(client, 'admin', 'admin')
+        me = client.get('/api/auth/me').json()
+        owner_id = me['id']
+
+        t_start = '2026-12-12T03:48:00+00:00'
+        t_mid = '2026-12-12T03:48:20+00:00'
+        t_end = '2026-12-12T03:48:34+00:00'
+        with app.state.Session() as db:
+            # 2 authors, 3 works (1 with completed transcript), 4 platform comments = 9 records total;
+            # simulate legacy run with processed=10 (so 1 record deleted later -> 其他/已清理 1 条)
+            for idx in range(2):
+                db.add(Record(
+                    id=f'leg-auth-{idx}', kind='authors', ip_id=None, owner_id=owner_id,
+                    created_at=t_start,
+                    payload={'title': f'博主{idx}', 'platform': '抖音', 'feishu_record_id': f'recA{idx}', 'feishu_synced_at': t_mid},
+                ))
+            for idx in range(3):
+                db.add(Record(
+                    id=f'leg-mat-{idx}', kind='materials', ip_id=None, owner_id=owner_id,
+                    created_at=t_start,
+                    payload={'title': f'作品{idx}', 'platform': '抖音', 'feishu_record_id': f'recW{idx}', 'feishu_synced_at': t_mid},
+                ))
+            db.add(Record(
+                id='tr-leg-mat-0', kind='material_transcript', ip_id=None, owner_id=owner_id,
+                payload={'material_id': 'leg-mat-0', 'status': 'completed', 'text': '已完成转写逐字稿文本'},
+            ))
+            for idx in range(4):
+                db.add(Record(
+                    id=f'leg-lead-{idx}', kind='leads', ip_id=None, owner_id=owner_id,
+                    created_at=t_start,
+                    payload={'title': f'用户{idx}', 'body': '求资料', 'source_type': 'platform_comment',
+                             'feishu_record_id': f'recC{idx}', 'feishu_synced_at': t_mid},
+                ))
+            db.add(Record(
+                id='legacy-sync-run-1', kind='collection_runs', ip_id=None, owner_id=owner_id,
+                created_at=t_start, updated_at=t_end,
+                payload={
+                    'task': 'feishu_sync',
+                    'status': 'completed',
+                    'processed': 10,
+                    'started_at': t_start,
+                    'finished_at': t_end,
+                    'options': {'all_scopes': False, 'writable_scopes': False},
+                },
+            ))
+            db.commit()
+
+        feed = client.get('/api/notifications').raise_for_status().json()
+        sync_item = next(i for i in feed['items'] if i['id'] == 'run:legacy-sync-run-1:completed')
+        metrics = {m['label']: m['value'] for m in sync_item['metrics']}
+        assert metrics['同步总计'] == '10 条'
+        assert metrics['对标博主'] == '2 位'
+        assert metrics['爆款作品'] == '3 条'
+        assert metrics['客户评论'] == '4 条'
+        assert metrics['含逐字稿'] == '1 条'
+        assert metrics['其他/已清理'] == '1 条'
+
+

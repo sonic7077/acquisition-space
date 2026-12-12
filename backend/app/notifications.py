@@ -1,6 +1,7 @@
 """System notification feed, persistent read-state, and pending-publication counter."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from fastapi import Depends
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -123,16 +124,120 @@ def unread_dm_summary(db, user) -> dict[str, int | str]:
     }
 
 
-def _sync_notification_details(payload: dict) -> tuple[str, list[dict[str, str]]]:
+def _parse_iso_dt(value: str | None) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _reconstruct_legacy_sync_counts(db, run_row: Record) -> tuple[dict[str, int], dict[str, int], bool]:
+    """Reconstruct per-category breakdown for historical sync runs created before sync_counts existed."""
+    from .integrations.feishu import KINDS, sync_rows
+
+    p = run_row.payload or {}
+    opts = p.get('options') if isinstance(p.get('options'), dict) else {}
+    total = int(p.get('processed') or 0)
+    if total <= 0:
+        return {}, {}, False
+
+    run_dict = {'id': run_row.id, 'ip_id': run_row.ip_id, 'owner_id': run_row.owner_id, 'options': opts}
+    start_dt = _parse_iso_dt(p.get('started_at') or run_row.created_at)
+    end_dt = _parse_iso_dt(p.get('finished_at') or run_row.updated_at or run_row.created_at)
+    win_start = (start_dt - timedelta(seconds=15)) if start_dt else None
+    win_end = (end_dt + timedelta(seconds=30)) if end_dt else None
+
+    completed_tr_ids = {
+        str((tr.payload or {}).get('material_id'))
+        for tr in db.scalars(select(Record).where(Record.kind == 'material_transcript'))
+        if (tr.payload or {}).get('material_id')
+        and (tr.payload or {}).get('status') == 'completed'
+        and str((tr.payload or {}).get('text') or '').strip()
+    }
+
+    def _in_window(ts_str: str | None) -> bool:
+        dt = _parse_iso_dt(ts_str)
+        if dt is None:
+            return False
+        if win_start and dt < win_start:
+            return False
+        if win_end and dt > win_end:
+            return False
+        return True
+
+    def _existed_by_end(r: Record) -> bool:
+        if not win_end:
+            return True
+        created = _parse_iso_dt(r.created_at)
+        return created is None or created <= win_end
+
+    # Pass 1: exact feishu_synced_at time window match
+    win_counts = {'authors': 0, 'works': 0, 'comments': 0, 'transcripts': 0}
+    scope_counts = {'authors': 0, 'works': 0, 'comments': 0, 'transcripts': 0}
+    for name, kind in KINDS.items():
+        for rec in sync_rows(db, kind, run_dict):
+            rp = rec.payload or {}
+            synced_at = rp.get('feishu_synced_at')
+            if synced_at and _in_window(synced_at):
+                win_counts[name] += 1
+                if name == 'works' and rec.id in completed_tr_ids:
+                    win_counts['transcripts'] += 1
+            if (rp.get('feishu_record_id') or synced_at) and _existed_by_end(rec):
+                scope_counts[name] += 1
+                if name == 'works' and rec.id in completed_tr_ids:
+                    scope_counts['transcripts'] += 1
+
+    win_lib: dict[str, int] = {}
+    scope_lib: dict[str, int] = {}
+    if opts.get('include_library'):
+        for lib_kind in ('knowledge', 'writers', 'drafts', 'ips'):
+            win_lib[lib_kind] = 0
+            scope_lib[lib_kind] = 0
+            for rec in sync_rows(db, lib_kind, run_dict):
+                rp = rec.payload or {}
+                synced_at = rp.get('feishu_synced_at')
+                if synced_at and _in_window(synced_at):
+                    win_lib[lib_kind] += 1
+                if (rp.get('feishu_record_id') or synced_at) and _existed_by_end(rec):
+                    scope_lib[lib_kind] += 1
+
+    win_total = win_counts['authors'] + win_counts['works'] + win_counts['comments'] + sum(win_lib.values())
+    scope_total = scope_counts['authors'] + scope_counts['works'] + scope_counts['comments'] + sum(scope_lib.values())
+
+    if win_total == total:
+        return win_counts, win_lib, False
+    if scope_total == total:
+        return scope_counts, scope_lib, False
+    if win_total > 0 and win_total >= scope_total:
+        return win_counts, win_lib, True
+    if scope_total > 0:
+        return scope_counts, scope_lib, True
+    return {}, {}, False
+
+
+def _sync_notification_details(db, run_row: Record) -> tuple[str, list[dict[str, str]]]:
+    payload = run_row.payload or {}
     total = int(payload.get('processed') or 0)
     sync_counts = payload.get('sync_counts') if isinstance(payload.get('sync_counts'), dict) else {}
     lib_counts = payload.get('library_counts') if isinstance(payload.get('library_counts'), dict) else {}
     opts = payload.get('options') if isinstance(payload.get('options'), dict) else {}
+    reconstructed_approx = False
+    if not sync_counts and total > 0:
+        sync_counts, rec_lib, reconstructed_approx = _reconstruct_legacy_sync_counts(db, run_row)
+        if not lib_counts and rec_lib:
+            lib_counts = rec_lib
+
+    scope_label = '全量范围' if opts.get('all_scopes') else ('当前账号范围' if opts.get('writable_scopes') else '当前工作区')
     if sync_counts:
         authors_n = int(sync_counts.get('authors') or 0)
         works_n = int(sync_counts.get('works') or 0)
         comments_n = int(sync_counts.get('comments') or 0)
         transcripts_n = int(sync_counts.get('transcripts') or 0)
+        lib_total = sum(int(lib_counts.get(k) or 0) for k in ('knowledge', 'writers', 'drafts', 'ips'))
+        summed = authors_n + works_n + comments_n + lib_total
         metrics: list[dict[str, str]] = [
             {'label': '同步总计', 'value': f'{total} 条'},
             {'label': '对标博主', 'value': f'{authors_n} 位'},
@@ -141,13 +246,20 @@ def _sync_notification_details(payload: dict) -> tuple[str, list[dict[str, str]]
         ]
         if transcripts_n > 0:
             metrics.append({'label': '含逐字稿', 'value': f'{transcripts_n} 条'})
-        for key, lbl, unit in (('knowledge', '知识库', '份'), ('writers', '写手规则', '个'), ('drafts', '改写稿件', '篇')):
+        for key, lbl, unit in (
+            ('knowledge', '知识库', '份'),
+            ('writers', '写手规则', '个'),
+            ('drafts', '改写稿件', '篇'),
+            ('ips', 'IP账号', '个'),
+        ):
             val = int(lib_counts.get(key) or 0)
             if val > 0:
                 metrics.append({'label': lbl, 'value': f'{val} {unit}'})
+        if reconstructed_approx and summed < total:
+            metrics.append({'label': '其他/已清理', 'value': f'{total - summed} 条'})
         msg = f'共完成 {total} 条数据同步（博主 {authors_n} 位 · 作品 {works_n} 条 · 评论 {comments_n} 条）'
         return msg, metrics
-    scope_label = '全量范围' if opts.get('all_scopes') else ('当前账号范围' if opts.get('writable_scopes') else '当前工作区')
+
     content_label = '博主 · 作品 · 评论 · 资料库' if opts.get('include_library') else '博主 · 作品 · 评论'
     metrics = [
         {'label': '同步总计', 'value': f'{total} 条'},
@@ -177,7 +289,7 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
             opts = p.get('options') if isinstance(p.get('options'), dict) else {}
             label = '数据同步' if is_sync else opts.get('keywords') or '内容采集'
             if is_sync:
-                msg, metrics = _sync_notification_details(p)
+                msg, metrics = _sync_notification_details(db, row)
             else:
                 mats_n = int(p.get('materials') or 0)
                 authors_n = int(p.get('authors') or 0)
