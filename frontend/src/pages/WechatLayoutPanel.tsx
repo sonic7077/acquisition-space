@@ -1,0 +1,483 @@
+import { useEffect, useState } from "react";
+import { Check, Copy, Link2, Palette, RefreshCw, Sparkles, Wand2 } from "lucide-react";
+import { api, post, type Row } from "../api";
+import { Field, getError } from "../components/ui";
+import CartoonLoading from "../components/CartoonLoading";
+import type { Ctx } from "../context";
+
+type MofangTheme = {
+  id: string;
+  name: string;
+  category: string;
+  industries: string[];
+  description: string;
+  palette: Record<string, string>;
+};
+
+type SkeletonItem = {
+  index: number;
+  type: string;
+  label: string;
+  preview: string;
+};
+
+type Feasibility = {
+  similarity_pct: number;
+  level: "green" | "yellow" | "red";
+  component_types: number;
+  component_total: number;
+  svg_count: number;
+  major_colors: number;
+  risks: string[];
+  recommendation: string;
+};
+
+function buildPreviewDoc(title: string, innerHtml: string): string {
+  const safeTitle = title
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  body { margin: 0; padding: 14px 12px 24px; background: #f3f4f6; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; }
+  .wx-header { max-width: 780px; margin: 0 auto 12px; padding: 0 4px; }
+  .wx-title { font-size: 20px; font-weight: 700; color: #111827; line-height: 1.4; margin: 0 0 6px; }
+  .wx-meta { font-size: 12px; color: #6b7280; }
+</style>
+</head>
+<body>
+  <div class="wx-header">
+    <h1 class="wx-title">${safeTitle || "公众号文章预览"}</h1>
+    <div class="wx-meta">微信公众号移动端排版预览</div>
+  </div>
+  ${innerHtml}
+</body>
+</html>`;
+}
+
+export default function WechatLayoutPanel({
+  draft,
+  run,
+  onSaved,
+}: {
+  draft: Row;
+  run: Ctx["run"];
+  onSaved?: () => void;
+}) {
+  const savedCfg = (draft.wechat_layout && typeof draft.wechat_layout === "object" ? draft.wechat_layout : {}) as Row;
+  const [themes, setThemes] = useState<MofangTheme[]>([]);
+  const [themeId, setThemeId] = useState<string>(String(savedCfg.theme_id || "elegant-gold"));
+  const [customPrimary, setCustomPrimary] = useState<string>(String(savedCfg.custom_primary || ""));
+  const [customPalette, setCustomPalette] = useState<Record<string, string> | null>(
+    savedCfg.custom_palette && typeof savedCfg.custom_palette === "object" ? savedCfg.custom_palette : null,
+  );
+  const [skeleton, setSkeleton] = useState<SkeletonItem[]>(Array.isArray(savedCfg.skeleton) ? savedCfg.skeleton : []);
+  const [refUrl, setRefUrl] = useState<string>(String(savedCfg.reference_url || ""));
+  const [refHtml, setRefHtml] = useState<string>("");
+  const [refTitle, setRefTitle] = useState<string>(String(savedCfg.reference_title || ""));
+  const [feasibility, setFeasibility] = useState<Feasibility | null>(null);
+  const [extractedPalette, setExtractedPalette] = useState<Record<string, string> | null>(null);
+  const [showRefTools, setShowRefTools] = useState<boolean>(Boolean(savedCfg.skeleton?.length));
+
+  const [previewHtml, setPreviewHtml] = useState<string>("");
+  const [componentsUsed, setComponentsUsed] = useState<string[]>([]);
+  const [activePalette, setActivePalette] = useState<Record<string, string>>({});
+  const [loadingInit, setLoadingInit] = useState<boolean>(true);
+  const [rendering, setRendering] = useState<boolean>(false);
+  const [analyzing, setAnalyzing] = useState<boolean>(false);
+  const [saving, setSaving] = useState<boolean>(false);
+  const [error, setError] = useState<string>("");
+  const [notice, setNotice] = useState<string>("");
+
+  const renderPreview = async (overrides?: {
+    theme_id?: string;
+    custom_primary?: string | null;
+    custom_palette?: Record<string, string> | null;
+    skeleton?: SkeletonItem[];
+    save_to_draft?: boolean;
+  }) => {
+    const nextTheme = overrides?.theme_id ?? themeId;
+    const nextPrimary = overrides?.custom_primary !== undefined ? overrides.custom_primary : customPrimary;
+    const nextPalette = overrides?.custom_palette !== undefined ? overrides.custom_palette : customPalette;
+    const nextSkeleton = overrides?.skeleton ?? skeleton;
+    const isSave = Boolean(overrides?.save_to_draft);
+    if (isSave) setSaving(true);
+    else setRendering(true);
+    setError("");
+    try {
+      const res = await post("/wechat/layout/preview", {
+        draft_id: draft.id,
+        theme_id: nextTheme,
+        custom_primary: nextPrimary || null,
+        custom_palette: nextPalette || null,
+        skeleton: nextSkeleton,
+        reference_title: refTitle,
+        reference_url: refUrl,
+        save_to_draft: isSave,
+      });
+      setPreviewHtml(String(res.html || ""));
+      setComponentsUsed(Array.isArray(res.component_labels) ? res.component_labels : []);
+      if (res.palette && typeof res.palette === "object") setActivePalette(res.palette);
+      if (isSave) {
+        setNotice(`已保存「${res.theme_name || nextTheme}」排版方案，推送微信公众号草稿箱或正式发表时将自动套用。`);
+        onSaved?.();
+      }
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setRendering(false);
+      setSaving(false);
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    setLoadingInit(true);
+    setError("");
+    Promise.all([
+      api<{ themes: MofangTheme[]; default_theme_id?: string }>("/wechat/layout/themes"),
+      post("/wechat/layout/preview", {
+        draft_id: draft.id,
+        theme_id: String(savedCfg.theme_id || "elegant-gold"),
+        custom_primary: savedCfg.custom_primary || null,
+        custom_palette: savedCfg.custom_palette || null,
+        skeleton: Array.isArray(savedCfg.skeleton) ? savedCfg.skeleton : [],
+      }),
+    ])
+      .then(([themeRes, prevRes]) => {
+        if (!active) return;
+        setThemes(themeRes.themes || []);
+        setPreviewHtml(String(prevRes.html || ""));
+        setComponentsUsed(Array.isArray(prevRes.component_labels) ? prevRes.component_labels : []);
+        if (prevRes.palette && typeof prevRes.palette === "object") setActivePalette(prevRes.palette);
+        if (prevRes.theme_id) setThemeId(String(prevRes.theme_id));
+      })
+      .catch((err) => {
+        if (active) setError(getError(err));
+      })
+      .finally(() => {
+        if (active) setLoadingInit(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [draft.id, draft.version]);
+
+  async function selectTheme(id: string) {
+    setThemeId(id);
+    setCustomPrimary("");
+    setCustomPalette(null);
+    setNotice("");
+    await renderPreview({ theme_id: id, custom_primary: null, custom_palette: null });
+  }
+
+  async function applyBrandColor() {
+    const clean = customPrimary.trim();
+    if (!/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(clean)) {
+      setError("请输入合法的主色 HEX 值，例如 #B8623A 或 #1F4F8A");
+      return;
+    }
+    setError("");
+    try {
+      const res = await post("/wechat/layout/derive-palette", { primary: clean });
+      setCustomPalette(res.palette);
+      setNotice(`已根据品牌主色 ${clean} 自动推导完整 10 项微信安全色板`);
+      await renderPreview({ custom_primary: clean, custom_palette: res.palette });
+    } catch (err) {
+      setError(getError(err));
+    }
+  }
+
+  async function analyzeReference() {
+    if (!refUrl.trim() && !refHtml.trim()) {
+      setError("请输入对标公众号文章 URL 或粘贴网页 HTML 源码");
+      return;
+    }
+    setAnalyzing(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await post("/wechat/layout/analyze", {
+        url: refUrl.trim(),
+        html: refHtml.trim(),
+      });
+      const skel: SkeletonItem[] = Array.isArray(res.skeleton) ? res.skeleton : [];
+      setFeasibility(res.feasibility || null);
+      setExtractedPalette(res.extracted_palette || null);
+      setRefTitle(String(res.title || ""));
+      if (res.notice && !skel.length) {
+        setError(String(res.notice));
+      } else if (skel.length) {
+        setSkeleton(skel);
+        setNotice(`已识别 ${skel.length} 个排版骨架节点${res.title ? `（${res.title}）` : ""}，并自动按参考节奏预览。`);
+        await renderPreview({ skeleton: skel });
+      }
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setAnalyzing(false);
+    }
+  }
+
+  async function applyExtractedPalette() {
+    if (!extractedPalette) return;
+    setCustomPalette(extractedPalette);
+    setCustomPrimary(extractedPalette.primary || "");
+    setNotice("已套用参考文章提取的配色方案");
+    await renderPreview({ custom_primary: extractedPalette.primary || null, custom_palette: extractedPalette });
+  }
+
+  async function clearSkeleton() {
+    setSkeleton([]);
+    setFeasibility(null);
+    setNotice("已恢复 18 组件智能自动排版模式");
+    await renderPreview({ skeleton: [] });
+  }
+
+  async function copyRichWechatHtml() {
+    if (!previewHtml) return;
+    try {
+      if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            "text/html": new Blob([previewHtml], { type: "text/html" }),
+            "text/plain": new Blob([previewHtml], { type: "text/plain" }),
+          }),
+        ]);
+      } else {
+        await navigator.clipboard.writeText(previewHtml);
+      }
+      setNotice("已复制微信兼容富文本，可直接粘贴到公众号后台编辑器");
+    } catch {
+      setError("浏览器拒绝访问剪贴板，请改用「复制 HTML 源码」");
+    }
+  }
+
+  async function copyRawHtml() {
+    if (!previewHtml) return;
+    try {
+      await navigator.clipboard.writeText(previewHtml);
+      setNotice("已复制微信纯内联 HTML 源码");
+    } catch {
+      setError("复制失败，请检查浏览器剪贴板权限");
+    }
+  }
+
+  if (loadingInit) {
+    return <CartoonLoading compact text="正在加载公众号魔方排版主题与预览…" />;
+  }
+
+  const levelBadge =
+    feasibility?.level === "green"
+      ? { cls: "good", text: `绿灯推荐 · 预估还原度 ${feasibility.similarity_pct}%` }
+      : feasibility?.level === "yellow"
+        ? { cls: "warn", text: `黄灯降级 · 预估还原度 ${feasibility.similarity_pct}%` }
+        : feasibility
+          ? { cls: "bad", text: `红灯警示 · 预估还原度 ${feasibility.similarity_pct}%` }
+          : null;
+
+  return (
+    <div className="mofang-panel">
+      <div className="mofang-header">
+        <div>
+          <strong>公众号魔方排版（18 组件微信安全内联样式）</strong>
+          <small className="muted" style={{ display: "block", marginTop: 2 }}>
+            自动识别导语、章节编号、步骤卡片、对比双栏、数据网格、FAQ 问答与结语判断卡片，推送微信草稿箱时直接生效。
+          </small>
+        </div>
+        <button
+          type="button"
+          className="text-button"
+          onClick={() => setShowRefTools((v) => !v)}
+        >
+          <Link2 size={14} />
+          {showRefTools ? "收起对标骨架模仿" : "模仿对标文章骨架"}
+        </button>
+      </div>
+
+      {error && <div className="mofang-alert is-error">{error}</div>}
+      {notice && <div className="mofang-alert is-ok">{notice}</div>}
+
+      <div className="mofang-theme-grid" role="radiogroup" aria-label="选择公众号排版主题">
+        {themes.map((t) => {
+          const active = themeId === t.id && !customPalette;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              className={`mofang-theme-card ${active ? "is-active" : ""}`}
+              onClick={() => void selectTheme(t.id)}
+              title={t.description}
+            >
+              <div className="mofang-theme-swatches">
+                <span style={{ background: t.palette.primary }} />
+                <span style={{ background: t.palette.accent }} />
+                <span style={{ background: t.palette.card_bg, border: "1px solid #e2e8f0" }} />
+                <span style={{ background: t.palette.quote_bg }} />
+              </div>
+              <div className="mofang-theme-meta">
+                <strong>{t.name}</strong>
+                <span>{t.category}</span>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="mofang-brand-row">
+        <label className="mofang-brand-label">
+          <Palette size={14} />
+          <span>自定义品牌主色</span>
+        </label>
+        <input
+          type="color"
+          aria-label="选择品牌主色"
+          value={/^#[0-9a-fA-F]{6}$/.test(customPrimary) ? customPrimary : (activePalette.primary || "#B68944")}
+          onChange={(e) => setCustomPrimary(e.target.value.toUpperCase())}
+          className="mofang-color-input"
+        />
+        <input
+          type="text"
+          aria-label="品牌主色 HEX"
+          placeholder="例如 #B8623A"
+          value={customPrimary}
+          onChange={(e) => setCustomPrimary(e.target.value)}
+          className="mofang-hex-input"
+        />
+        <button type="button" onClick={() => void applyBrandColor()} disabled={rendering}>
+          <Wand2 size={14} />
+          推导色板
+        </button>
+        {customPalette && (
+          <button type="button" className="text-button" onClick={() => void selectTheme(themeId)}>
+            恢复预设主题
+          </button>
+        )}
+      </div>
+
+      {showRefTools && (
+        <div className="mofang-ref-box">
+          <div className="mofang-ref-head">
+            <strong>对标公众号文章骨架模仿 &amp; 四维可行性自评</strong>
+            {skeleton.length > 0 && (
+              <button type="button" className="text-button" onClick={() => void clearSkeleton()}>
+                清除参考骨架
+              </button>
+            )}
+          </div>
+          <Field label="参考公众号文章链接（选填，若遇微信验证请直接粘贴下方源码）">
+            <input
+              value={refUrl}
+              onChange={(e) => setRefUrl(e.target.value)}
+              placeholder="https://mp.weixin.qq.com/s/..."
+            />
+          </Field>
+          <Field label="或直接粘贴网页 HTML / 编辑器源码（选填）">
+            <textarea
+              rows={3}
+              value={refHtml}
+              onChange={(e) => setRefHtml(e.target.value)}
+              placeholder="浏览器右键查看源码或从排版编辑器复制 HTML 粘贴到此处，可绕过微信网页验证"
+            />
+          </Field>
+          <div className="button-row">
+            <button type="button" disabled={analyzing} onClick={() => void analyzeReference()}>
+              <Sparkles size={14} />
+              {analyzing ? "正在抽取骨架…" : "抽取骨架与可行性评估"}
+            </button>
+            {extractedPalette && (
+              <button type="button" className="text-button" onClick={() => void applyExtractedPalette()}>
+                <Palette size={14} />
+                套用参考文章配色（{extractedPalette.primary}）
+              </button>
+            )}
+          </div>
+
+          {feasibility && levelBadge && (
+            <div className={`mofang-feasibility is-${feasibility.level}`} data-testid="mofang-feasibility">
+              <div className="mofang-feasibility-top">
+                <span className={`badge ${levelBadge.cls}`}>{levelBadge.text}</span>
+                <span className="muted">
+                  组件 {feasibility.component_total} 个 · {feasibility.component_types} 类 · SVG {feasibility.svg_count} 处 · 主色 {feasibility.major_colors} 种
+                </span>
+              </div>
+              <p style={{ margin: "6px 0 0", fontSize: 13 }}>{feasibility.recommendation}</p>
+              {feasibility.risks.length > 0 && (
+                <ul className="mofang-risk-list">
+                  {feasibility.risks.map((r, i) => (
+                    <li key={i}>{r}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {skeleton.length > 0 && (
+            <div className="mofang-skeleton-chips">
+              <span className="muted">当前套用骨架（{skeleton.length} 块）：</span>
+              {skeleton.slice(0, 12).map((s) => (
+                <span key={s.index} className="mofang-chip" title={s.preview}>
+                  {s.index}. {s.label}
+                </span>
+              ))}
+              {skeleton.length > 12 && <span className="muted">…共 {skeleton.length} 块</span>}
+            </div>
+          )}
+        </div>
+      )}
+
+      {componentsUsed.length > 0 && (
+        <div className="mofang-used-row">
+          <span className="muted">本次自动匹配组件：</span>
+          {componentsUsed.map((lbl) => (
+            <span key={lbl} className="mofang-chip is-used">
+              {lbl}
+            </span>
+          ))}
+        </div>
+      )}
+
+      <div className="mofang-preview-wrap">
+        {rendering ? (
+          <CartoonLoading compact text="正在实时生成公众号排版预览…" />
+        ) : (
+          <iframe
+            title="公众号魔方排版预览"
+            sandbox=""
+            className="mofang-preview-frame"
+            srcDoc={buildPreviewDoc(String(draft.title || ""), previewHtml)}
+          />
+        )}
+      </div>
+
+      <div className="button-row" style={{ marginTop: 10 }}>
+        <button
+          type="button"
+          className="primary"
+          disabled={saving || rendering}
+          onClick={() => void run(async () => { await renderPreview({ save_to_draft: true }); })}
+        >
+          <Check size={15} />
+          {saving ? "保存中…" : "保存排版方案到稿件"}
+        </button>
+        <button type="button" disabled={!previewHtml} onClick={() => void copyRichWechatHtml()}>
+          <Copy size={14} />
+          复制微信富文本
+        </button>
+        <button type="button" className="text-button" disabled={!previewHtml} onClick={() => void copyRawHtml()}>
+          复制 HTML 源码
+        </button>
+        <button type="button" className="text-button" disabled={rendering} onClick={() => void renderPreview()}>
+          <RefreshCw size={14} />
+          刷新预览
+        </button>
+      </div>
+    </div>
+  );
+}

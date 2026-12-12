@@ -1049,6 +1049,105 @@ def create_app(data_dir=None):
             raise HTTPException(502, res.error_message or '个人微信公众号接口连通校验失败')
         return {'ok': True, 'draft_count': res.draft_count}
 
+    @app.get('/api/wechat/layout/themes')
+    def wechat_layout_themes(user=Depends(current)):
+        from .operations.wechat_mofang import COMPONENT_LABELS, DEFAULT_THEME_ID, list_mofang_themes
+        return {
+            'default_theme_id': DEFAULT_THEME_ID,
+            'themes': list_mofang_themes(),
+            'component_labels': COMPONENT_LABELS,
+        }
+
+    @app.post('/api/wechat/layout/derive-palette')
+    def wechat_layout_derive_palette(data: dict, user=Depends(current)):
+        from .operations.wechat_mofang import derive_palette
+        primary = str(data.get('primary') or '').strip()
+        if not primary:
+            raise HTTPException(422, '请填写主色 HEX 值（例如 #B68944）')
+        return {
+            'palette': derive_palette(
+                primary,
+                text_hex=str(data.get('text_main') or '').strip() or None,
+                bg_hex=str(data.get('bg_main') or '').strip() or None,
+            )
+        }
+
+    @app.post('/api/wechat/layout/analyze')
+    def wechat_layout_analyze(data: dict, user=Depends(current)):
+        from .operations.wechat_mofang import analyze_reference_article
+        url = str(data.get('url') or '').strip()
+        html_source = str(data.get('html') or '').strip()
+        if not url and not html_source:
+            raise HTTPException(422, '请输入参考文章 URL 或粘贴 HTML 源码')
+        try:
+            return analyze_reference_article(url=url, html_source=html_source)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        except Exception as exc:
+            raise HTTPException(502, f'抓取参考文章失败：{exc}')
+
+    @app.post('/api/wechat/layout/preview')
+    def wechat_layout_preview(data: dict, user=Depends(current), db=Depends(get_db)):
+        from .operations.wechat_mofang import DEFAULT_THEME_ID, render_mofang_wechat_html
+        draft_id = str(data.get('draft_id') or '').strip()
+        save_to_draft = bool(data.get('save_to_draft', False))
+        draft = None
+        body = str(data.get('body') or '')
+        title = str(data.get('title') or '')
+        image_urls: list[str] = [u for u in (data.get('image_urls') or []) if isinstance(u, str)]
+        saved_layout: dict = {}
+
+        if draft_id:
+            draft = row_for(db, user, draft_id, 'drafts', write=save_to_draft)
+            if not body:
+                body = str(draft.payload.get('body') or '')
+            if not title:
+                title = str(draft.payload.get('title') or '')
+            if isinstance(draft.payload.get('wechat_layout'), dict):
+                saved_layout = dict(draft.payload['wechat_layout'])
+            if not image_urls:
+                imgs = schedule_images(db, user, draft)
+                image_urls = [f'/api/assets/{img.id}/file' for img in imgs if (img.payload.get('storage_mode') or 'server') != 'local_path']
+
+        theme_id = str(data.get('theme_id') or saved_layout.get('theme_id') or DEFAULT_THEME_ID).strip()
+        custom_primary = data['custom_primary'] if 'custom_primary' in data else saved_layout.get('custom_primary')
+        custom_palette = data['custom_palette'] if 'custom_palette' in data else saved_layout.get('custom_palette')
+        skeleton = data['skeleton'] if 'skeleton' in data else saved_layout.get('skeleton')
+        ref_title = str(data.get('reference_title') if 'reference_title' in data else saved_layout.get('reference_title') or '').strip()
+        ref_url = str(data.get('reference_url') if 'reference_url' in data else saved_layout.get('reference_url') or '').strip()
+
+        rendered = render_mofang_wechat_html(
+            body,
+            image_urls=image_urls,
+            theme_id=theme_id,
+            custom_primary=custom_primary,
+            custom_palette=custom_palette if isinstance(custom_palette, dict) else None,
+            skeleton=skeleton if isinstance(skeleton, list) else None,
+        )
+        layout_cfg = {
+            'theme_id': rendered['theme_id'],
+            'theme_name': rendered['theme_name'],
+            'custom_primary': str(custom_primary or '').strip() or None,
+            'custom_palette': rendered['palette'],
+            'skeleton': skeleton[:40] if isinstance(skeleton, list) and skeleton else [],
+            'reference_title': ref_title,
+            'reference_url': ref_url,
+            'updated_at': now(),
+        }
+        if save_to_draft and draft is not None:
+            p = dict(draft.payload or {})
+            p['wechat_layout'] = layout_cfg
+            draft.payload = p
+            draft.updated_at = now()
+            audit(db, user, '保存公众号魔方排版方案', f"{draft.id}:{layout_cfg['theme_id']}")
+            db.commit()
+        return {
+            **rendered,
+            'title': title,
+            'layout_config': layout_cfg,
+            'saved': bool(save_to_draft and draft is not None),
+        }
+
     @app.get('/api/audit')
     def audits(user=Depends(current), db=Depends(get_db)):
         admin_only(user)
@@ -2193,6 +2292,7 @@ def create_app(data_dir=None):
             'images': [row.payload['filename'] for row in images],
             'image_metas': [_asset_option_meta(img) for img in images],
             'default_content_type': 'video' if video else ('pics' if images else 'video'),
+            'wechat_layout': draft.payload.get('wechat_layout') if isinstance(draft.payload.get('wechat_layout'), dict) else None,
         }
 
     @app.post('/api/schedules')

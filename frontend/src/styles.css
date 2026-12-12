@@ -4013,6 +4013,213 @@ footer {
   font-size: 11px;
   color: #94a3b8;
 }
+
+/* WeChat Mofang 18-component layout panel */
+.mofang-panel {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid #dbe4f0;
+  background: #ffffff;
+}
+.mofang-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.mofang-alert {
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.mofang-alert.is-error {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+}
+.mofang-alert.is-ok {
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  color: #15803d;
+}
+.mofang-theme-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 8px;
+}
+.mofang-theme-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 9px 10px;
+  min-height: 0;
+  border-radius: 9px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+.mofang-theme-card:hover {
+  border-color: #93c5fd;
+  background: #ffffff;
+}
+.mofang-theme-card.is-active {
+  border-color: #2563eb;
+  background: #eff6ff;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
+}
+.mofang-theme-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.mofang-theme-swatches span {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  display: inline-block;
+}
+.mofang-theme-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+}
+.mofang-theme-meta strong {
+  font-size: 12.5px;
+  color: #0f172a;
+  line-height: 1.3;
+}
+.mofang-theme-meta span {
+  font-size: 11px;
+  color: #64748b;
+}
+.mofang-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+.mofang-brand-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #334155;
+}
+.mofang-color-input {
+  width: 34px;
+  height: 30px;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  cursor: pointer;
+}
+.mofang-hex-input {
+  width: 124px;
+  padding: 5px 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+}
+.mofang-ref-box {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px dashed #94a3b8;
+}
+.mofang-ref-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mofang-feasibility {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+}
+.mofang-feasibility.is-green {
+  border-color: #86efac;
+  background: #f0fdf4;
+}
+.mofang-feasibility.is-yellow {
+  border-color: #fde68a;
+  background: #fffbeb;
+}
+.mofang-feasibility.is-red {
+  border-color: #fca5a5;
+  background: #fef2f2;
+}
+.mofang-feasibility-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mofang-risk-list {
+  margin: 6px 0 0 18px;
+  padding: 0;
+  font-size: 12px;
+  color: #475569;
+  line-height: 1.55;
+}
+.mofang-skeleton-chips,
+.mofang-used-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.mofang-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1d4ed8;
+  font-size: 11.5px;
+}
+.mofang-chip.is-used {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #334155;
+}
+.mofang-preview-wrap {
+  border-radius: 12px;
+  border: 1px solid #cbd5e1;
+  background: #f3f4f6;
+  overflow: hidden;
+  display: flex;
+  justify-content: center;
+  padding: 10px;
+}
+.mofang-preview-frame {
+  width: 100%;
+  max-width: 440px;
+  height: 520px;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.08);
+}
 .ops-time-cell {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;

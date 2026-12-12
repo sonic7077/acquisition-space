@@ -1,0 +1,1336 @@
+"""WeChat Official Account typography & reference-skeleton layout engine (42-魔方排版).
+
+Decouples article structural rhythm (18 WeChat-safe inline-styled HTML components)
+from color skin (12 calibrated themes, custom brand-color derivation, or
+reference-article palette extraction), plus SSRF-safe reference article skeleton
+extraction with 4-dimension feasibility scoring.
+"""
+from __future__ import annotations
+
+import colorsys
+from collections import Counter
+import html
+import re
+from typing import Any
+from urllib.parse import urljoin
+
+import httpx
+
+from ..integrations.link_import import _is_safe_public_url
+
+PALETTE_KEYS: tuple[str, ...] = (
+    "primary",
+    "accent",
+    "bg_main",
+    "bg_outer",
+    "text_main",
+    "text_dark_bg",
+    "card_bg",
+    "quote_bg",
+    "highlight_bg",
+    "divider",
+)
+
+SAFE_COLOR_RE = re.compile(
+    r"^(?:#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|transparent)$"
+)
+HEX_COLOR_RE = re.compile(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b")
+RGB_COLOR_RE = re.compile(r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*(?:,\s*[\d.]+\s*)?\)")
+
+COMPONENT_LABELS: dict[str, str] = {
+    "section_heading": "章节标题（编号方块+渐变线）",
+    "subheading": "小节标题（左竖线）",
+    "paragraph": "正文段落",
+    "intro_card": "引言/摘要卡片（深色底）",
+    "blockquote": "引用框（浅底+左边框）",
+    "info_box": "核心要点信息框",
+    "two_column": "对比双栏",
+    "steps_card": "步骤卡片",
+    "numbered_list": "带编号列表",
+    "accent_paragraph": "左边框重点段落",
+    "centered_quote": "居中金句卡片",
+    "divider": "虚线分割线",
+    "bullet_list": "小圆环无序列表",
+    "data_grid": "多列数据卡片网格",
+    "info_grid": "结构化信息网格",
+    "verdict_card": "结尾深色判断卡片",
+    "qa_block": "FAQ 问答块",
+    "image": "配图",
+    "image_chart": "图表/SVG（自动降级）",
+}
+
+# 12 calibrated WeChat themes (repaired mobile body-text contrast + complete 10-token palettes)
+MOFANG_THEMES: list[dict[str, Any]] = [
+    {
+        "id": "elegant-gold",
+        "name": "雅致·古铜金",
+        "category": "金融商务",
+        "industries": ["保险", "金融", "财税", "咨询", "法律"],
+        "description": "沉稳古铜金与暖白底，适合保险规划、专业科普与高客单咨询长文",
+        "palette": {
+            "primary": "#B68944",
+            "accent": "#7A5B2B",
+            "bg_main": "#FFFFFF",
+            "bg_outer": "#E8DFD1",
+            "text_main": "#333333",
+            "text_dark_bg": "#FFFFFF",
+            "card_bg": "#FAF7F2",
+            "quote_bg": "#2B2824",
+            "highlight_bg": "rgba(182, 137, 68, 0.14)",
+            "divider": "#DDD2C0",
+        },
+    },
+    {
+        "id": "yuelu-zaowu",
+        "name": "月鹿造物·编辑暖调",
+        "category": "杂志专栏",
+        "industries": ["综合", "保险", "教育", "商业", "专栏"],
+        "description": "莫兰迪绿灰外框 + 橘棕强调 + 暖米白纸感，极佳长文阅读质感",
+        "palette": {
+            "primary": "#B8623A",
+            "accent": "#C27840",
+            "bg_main": "#F4EFE6",
+            "bg_outer": "#8A9A88",
+            "text_main": "#3E3830",
+            "text_dark_bg": "#F4EFE6",
+            "card_bg": "#EEE8DC",
+            "quote_bg": "#3E3830",
+            "highlight_bg": "rgba(194, 120, 64, 0.16)",
+            "divider": "#C8B89C",
+        },
+    },
+    {
+        "id": "minimal-navy",
+        "name": "简约·深海蓝",
+        "category": "金融商务",
+        "industries": ["保险", "金融", "企业服务", "B2B"],
+        "description": "深海蓝主色搭配炭黑正文，理性专业、建立高信任感",
+        "palette": {
+            "primary": "#1F4F8A",
+            "accent": "#2E6BB5",
+            "bg_main": "#FFFFFF",
+            "bg_outer": "#D9E4F0",
+            "text_main": "#1F2937",
+            "text_dark_bg": "#FFFFFF",
+            "card_bg": "#F4F7FB",
+            "quote_bg": "#1A2B42",
+            "highlight_bg": "rgba(31, 79, 138, 0.12)",
+            "divider": "#C4D4E6",
+        },
+    },
+    {
+        "id": "focus-navy",
+        "name": "聚焦·青蓝报告",
+        "category": "深度长文",
+        "industries": ["行业研究", "政策解读", "保险", "投研"],
+        "description": "强层次聚焦阅读体验，适合深度报告与产品对比拆解",
+        "palette": {
+            "primary": "#1D4ED8",
+            "accent": "#3B82F6",
+            "bg_main": "#FFFFFF",
+            "bg_outer": "#DCE7FA",
+            "text_main": "#1E293B",
+            "text_dark_bg": "#FFFFFF",
+            "card_bg": "#F8FAFC",
+            "quote_bg": "#0F172A",
+            "highlight_bg": "rgba(37, 99, 235, 0.12)",
+            "divider": "#CBD5E1",
+        },
+    },
+    {
+        "id": "nyt-classic",
+        "name": "纽约时报经典",
+        "category": "深度观点",
+        "industries": ["观点", "财经", "新闻", "深度"],
+        "description": "克制权威的灰蓝报刊调性，适合观点输出与避坑指南",
+        "palette": {
+            "primary": "#326891",
+            "accent": "#567B95",
+            "bg_main": "#FFFFFF",
+            "bg_outer": "#E2E8EE",
+            "text_main": "#222222",
+            "text_dark_bg": "#FFFFFF",
+            "card_bg": "#F7F9FB",
+            "quote_bg": "#1F2A33",
+            "highlight_bg": "rgba(50, 104, 145, 0.13)",
+            "divider": "#CBD5DF",
+        },
+    },
+    {
+        "id": "sspai-red",
+        "name": "少数派红",
+        "category": "效率测评",
+        "industries": ["测评", "工具", "干货", "教程"],
+        "description": "鲜明朱红点缀搭配纯净白底，干货重点一目了然",
+        "palette": {
+            "primary": "#D71A1B",
+            "accent": "#E64A4B",
+            "bg_main": "#FFFFFF",
+            "bg_outer": "#F2DADA",
+            "text_main": "#262626",
+            "text_dark_bg": "#FFFFFF",
+            "card_bg": "#FDF7F7",
+            "quote_bg": "#2B1E1E",
+            "highlight_bg": "rgba(215, 26, 27, 0.11)",
+            "divider": "#E8CFCF",
+        },
+    },
+    {
+        "id": "chinese",
+        "name": "国风朱砂",
+        "category": "文化品牌",
+        "industries": ["品牌", "文化", "国学", "大健康"],
+        "description": "故宫朱砂红与宣纸米白，温润典雅、适合人物故事与品牌宣言",
+        "palette": {
+            "primary": "#8B1E22",
+            "accent": "#B34B3E",
+            "bg_main": "#FAF7F2",
+            "bg_outer": "#D9CCC0",
+            "text_main": "#2F2724",
+            "text_dark_bg": "#FAF7F2",
+            "card_bg": "#F3ECE3",
+            "quote_bg": "#3A1E1F",
+            "highlight_bg": "rgba(139, 30, 34, 0.12)",
+            "divider": "#D6C5B8",
+        },
+    },
+    {
+        "id": "apple",
+        "name": "苹果极简蓝",
+        "category": "科技产品",
+        "industries": ["科技", "AI", "互联网", "产品"],
+        "description": "克制现代的蓝白留白体系，适合科技产品介绍与 AI 工具解读",
+        "palette": {
+            "primary": "#0071E3",
+            "accent": "#2997FF",
+            "bg_main": "#FFFFFF",
+            "bg_outer": "#E5E5EA",
+            "text_main": "#1D1D1F",
+            "text_dark_bg": "#FFFFFF",
+            "card_bg": "#F5F5F7",
+            "quote_bg": "#1D1D1F",
+            "highlight_bg": "rgba(0, 113, 227, 0.11)",
+            "divider": "#D2D2D7",
+        },
+    },
+    {
+        "id": "mint-fresh",
+        "name": "薄荷清新",
+        "category": "健康生活",
+        "industries": ["健康", "医疗", "母婴", "生活"],
+        "description": "温和翡翠薄荷绿，清爽减压，适合医疗科普与生活方式内容",
+        "palette": {
+            "primary": "#1A7A5A",
+            "accent": "#2BAE85",
+            "bg_main": "#FFFFFF",
+            "bg_outer": "#D4ECE3",
+            "text_main": "#26332E",
+            "text_dark_bg": "#FFFFFF",
+            "card_bg": "#F3FAF7",
+            "quote_bg": "#17382D",
+            "highlight_bg": "rgba(26, 122, 90, 0.12)",
+            "divider": "#C1DFD4",
+        },
+    },
+    {
+        "id": "coffee-house",
+        "name": "暖棕咖啡屋",
+        "category": "故事案例",
+        "industries": ["案例", "情感", "育儿", "成长"],
+        "description": "焦糖暖棕与奶油底色，亲切温和，适合真实客户故事与复盘",
+        "palette": {
+            "primary": "#6F4E37",
+            "accent": "#A67B5B",
+            "bg_main": "#FCF9F5",
+            "bg_outer": "#DDD0C2",
+            "text_main": "#382C25",
+            "text_dark_bg": "#FCF9F5",
+            "card_bg": "#F4ECE4",
+            "quote_bg": "#3A2A20",
+            "highlight_bg": "rgba(111, 78, 55, 0.13)",
+            "divider": "#D4C2B2",
+        },
+    },
+    {
+        "id": "monochrome",
+        "name": "黑白极简",
+        "category": "极简美学",
+        "industries": ["设计", "思考", "极简", "管理"],
+        "description": "深炭灰 + 纯净灰阶，零色彩干扰，突出文字本身力量",
+        "palette": {
+            "primary": "#2C2C2C",
+            "accent": "#666666",
+            "bg_main": "#FFFFFF",
+            "bg_outer": "#E5E7EB",
+            "text_main": "#1F2937",
+            "text_dark_bg": "#FFFFFF",
+            "card_bg": "#F5F5F5",
+            "quote_bg": "#1F1F1F",
+            "highlight_bg": "rgba(44, 44, 44, 0.10)",
+            "divider": "#D4D4D8",
+        },
+    },
+    {
+        "id": "wechat-native",
+        "name": "微信原生绿",
+        "category": "清爽通用",
+        "industries": ["通用", "社群", "通知", "运营"],
+        "description": "贴近微信原生视觉体系，轻量无负担，适合高频日更账号",
+        "palette": {
+            "primary": "#07C160",
+            "accent": "#06964B",
+            "bg_main": "#FFFFFF",
+            "bg_outer": "#D9F2E4",
+            "text_main": "#222222",
+            "text_dark_bg": "#FFFFFF",
+            "card_bg": "#F4FBF7",
+            "quote_bg": "#163324",
+            "highlight_bg": "rgba(7, 193, 96, 0.13)",
+            "divider": "#C8E6D5",
+        },
+    },
+]
+
+THEMES_BY_ID: dict[str, dict[str, Any]] = {t["id"]: t for t in MOFANG_THEMES}
+DEFAULT_THEME_ID = "elegant-gold"
+
+
+def list_mofang_themes() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": t["id"],
+            "name": t["name"],
+            "category": t["category"],
+            "industries": list(t["industries"]),
+            "description": t["description"],
+            "palette": dict(t["palette"]),
+        }
+        for t in MOFANG_THEMES
+    ]
+
+
+def _hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
+    h = hex_str.strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) != 6:
+        raise ValueError(f"Invalid hex color: {hex_str}")
+    return int(h[:2], 16), int(h[2:4], 16), int(h[4:], 16)
+
+
+def _rgb_to_hex(r: int, g: int, b: int) -> str:
+    return f"#{max(0, min(255, r)):02X}{max(0, min(255, g)):02X}{max(0, min(255, b)):02X}"
+
+
+def _brightness(rgb: tuple[int, int, int]) -> float:
+    return (rgb[0] * 299 + rgb[1] * 587 + rgb[2] * 114) / 1000.0
+
+
+def _saturation(rgb: tuple[int, int, int]) -> float:
+    _, _, s = colorsys.rgb_to_hls(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
+    return s
+
+
+def _sanitize_color(val: Any, fallback: str) -> str:
+    s = str(val or "").strip()
+    if s and SAFE_COLOR_RE.match(s):
+        return s
+    return fallback
+
+
+def derive_palette(
+    primary_hex: str,
+    text_hex: str | None = None,
+    bg_hex: str | None = None,
+) -> dict[str, str]:
+    """Derive a complete 10-token WeChat-safe palette from 1-3 brand hex colors."""
+    try:
+        pr = _hex_to_rgb(primary_hex)
+    except ValueError:
+        return dict(THEMES_BY_ID[DEFAULT_THEME_ID]["palette"])
+
+    h, l, s = colorsys.rgb_to_hls(pr[0] / 255.0, pr[1] / 255.0, pr[2] / 255.0)
+    accent_rgb = colorsys.hls_to_rgb(h, min(0.82, max(0.22, l + (0.08 if l < 0.5 else -0.08))), min(1.0, s))
+    accent = _rgb_to_hex(int(accent_rgb[0] * 255), int(accent_rgb[1] * 255), int(accent_rgb[2] * 255))
+
+    outer_rgb = colorsys.hls_to_rgb(h, 0.88, min(0.28, s * 0.45))
+    bg_outer = _rgb_to_hex(int(outer_rgb[0] * 255), int(outer_rgb[1] * 255), int(outer_rgb[2] * 255))
+
+    card_rgb = colorsys.hls_to_rgb(h, 0.96, min(0.25, s * 0.35))
+    card_bg = _rgb_to_hex(int(card_rgb[0] * 255), int(card_rgb[1] * 255), int(card_rgb[2] * 255))
+
+    div_rgb = colorsys.hls_to_rgb(h, 0.80, min(0.32, s * 0.45))
+    divider = _rgb_to_hex(int(div_rgb[0] * 255), int(div_rgb[1] * 255), int(div_rgb[2] * 255))
+
+    quote_rgb = colorsys.hls_to_rgb(h, 0.18, min(0.35, s * 0.55))
+    quote_bg = _rgb_to_hex(int(quote_rgb[0] * 255), int(quote_rgb[1] * 255), int(quote_rgb[2] * 255))
+
+    clean_primary = _rgb_to_hex(*pr)
+    bg_main = _sanitize_color(bg_hex, "#FFFFFF")
+    text_main = _sanitize_color(text_hex, "#2B2D33")
+    text_dark_bg = bg_main if bg_main.startswith("#") and _brightness(_hex_to_rgb(bg_main)) > 190 else "#FFFFFF"
+
+    return {
+        "primary": clean_primary,
+        "accent": accent,
+        "bg_main": bg_main,
+        "bg_outer": bg_outer,
+        "text_main": text_main,
+        "text_dark_bg": text_dark_bg,
+        "card_bg": card_bg,
+        "quote_bg": quote_bg,
+        "highlight_bg": f"rgba({pr[0]}, {pr[1]}, {pr[2]}, 0.13)",
+        "divider": divider,
+    }
+
+
+def resolve_palette(
+    theme_id: str | None = None,
+    custom_primary: str | None = None,
+    custom_palette: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Resolve effective theme metadata + sanitized 10-token palette."""
+    theme = THEMES_BY_ID.get((theme_id or "").strip()) or THEMES_BY_ID[DEFAULT_THEME_ID]
+    if custom_primary and str(custom_primary).strip():
+        base = derive_palette(str(custom_primary).strip())
+    else:
+        base = dict(theme["palette"])
+    if isinstance(custom_palette, dict):
+        for k in PALETTE_KEYS:
+            if custom_palette.get(k):
+                base[k] = _sanitize_color(custom_palette[k], base[k])
+    return theme, base
+
+
+def _strip_tags(raw_html: str) -> str:
+    txt = re.sub(r"<script[\s\S]*?</script>", "", raw_html, flags=re.IGNORECASE)
+    txt = re.sub(r"<style[\s\S]*?</style>", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"<[^>]+>", "", txt)
+    return html.unescape(txt).strip()
+
+
+def _extract_js_content(full_html: str) -> str:
+    if "js_content" not in full_html:
+        return full_html
+    patterns = (
+        r'<div[^>]*id="js_content"[^>]*>([\s\S]*?)</div>\s*<div[^>]*class="(?:ct_mpda_wrp|qr_code|rich_media_area_extra)',
+        r'id="js_content"[^>]*>([\s\S]*?)<div[^>]*class="rich_media_area_extra"',
+        r'<div[^>]*id="js_content"[^>]*>([\s\S]*?)</div>\s*(?:<script|$)',
+    )
+    for pat in patterns:
+        m = re.search(pat, full_html, flags=re.IGNORECASE)
+        if m:
+            return m.group(1)
+    return full_html
+
+
+def _extract_html_title(full_html: str) -> str:
+    for pat in (
+        r'id="activity-name"[^>]*>([\s\S]*?)</h\d>',
+        r'property="og:title"\s+content="([^"]+)"',
+        r"<title[^>]*>([\s\S]*?)</title>",
+    ):
+        m = re.search(pat, full_html, flags=re.IGNORECASE)
+        if m:
+            t = _strip_tags(m.group(1)).strip()
+            if t:
+                return t[:120]
+    return ""
+
+
+def _split_top_level(body_html: str, tags_pattern: str = "section|div|p|h1|h2|h3|h4|h5|h6|hr|img|svg|blockquote|table|ul|ol") -> list[str]:
+    blocks: list[str] = []
+    i = 0
+    n = len(body_html)
+    tag_re = re.compile(rf"<(/?)({tags_pattern})(\s[^>]*)?>", flags=re.IGNORECASE)
+    while i < n:
+        m = tag_re.search(body_html, i)
+        if not m:
+            break
+        is_close = m.group(1) == "/"
+        tag = m.group(2).lower()
+        if is_close:
+            i = m.end()
+            continue
+        if tag in ("hr", "img"):
+            blocks.append(body_html[m.start():m.end()])
+            i = m.end()
+            continue
+        depth = 1
+        search_from = m.end()
+        close_re = re.compile(rf"<(/?){tag}(\s[^>]*)?>", flags=re.IGNORECASE)
+        end_pos = m.end()
+        while depth > 0:
+            cm = close_re.search(body_html, search_from)
+            if not cm:
+                end_pos = n
+                break
+            if cm.group(1) == "/":
+                depth -= 1
+                end_pos = cm.end()
+                search_from = cm.end()
+            else:
+                depth += 1
+                search_from = cm.end()
+        blocks.append(body_html[m.start():end_pos])
+        i = end_pos
+    return blocks
+
+
+def _peel_wrappers(body_html: str, max_depth: int = 8, threshold: int = 4) -> str:
+    for _ in range(max_depth):
+        body_html = body_html.strip()
+        blocks = _split_top_level(body_html)
+        if not blocks:
+            return body_html
+        biggest = max(blocks, key=len)
+        ratio = len(biggest) / max(len(body_html), 1)
+        if len(blocks) >= threshold and ratio < 0.72:
+            return body_html
+        m = re.match(r"^<(section|div)(\s[^>]*)?>([\s\S]*)</\1>\s*$", biggest.strip(), flags=re.IGNORECASE)
+        if m:
+            body_html = m.group(3).strip()
+            continue
+        break
+    return body_html
+
+
+def _classify_html_component(tag_html: str, inner_text: str) -> str:
+    s = tag_html.lower()
+    text_len = len(inner_text.strip())
+
+    if "<h2" in s or ("display:table" in s.replace(" ", "") and re.search(r">\s*0?\d+\s*<", tag_html) and text_len < 60):
+        return "section_heading"
+    if "<h3" in s:
+        return "subheading"
+    if "<blockquote" in s:
+        return "blockquote"
+
+    bg_match = re.search(r"background(?:-color)?:\s*#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})", tag_html)
+    if bg_match:
+        try:
+            br = _brightness(_hex_to_rgb("#" + bg_match.group(1)))
+        except ValueError:
+            br = 255.0
+        is_centered = "text-align:center" in s.replace(" ", "")
+        if br < 100:
+            return "centered_quote" if (is_centered or text_len < 24) else "intro_card"
+        if br < 175 and (is_centered or text_len < 45):
+            return "centered_quote"
+
+    if re.search(r"(?:^|\n|\s)(?:Q[:：]|问[:：])[\s\S]{2,120}(?:A[:：]|答[:：])", inner_text):
+        return "qa_block"
+    if re.search(r"第[一二三四五六七八九十\d]+步|step\s*\d", inner_text, flags=re.IGNORECASE):
+        return "steps_card"
+
+    cell_cnt = s.count("table-cell") + s.count("<td")
+    if cell_cnt >= 3 and re.search(r"\d+(?:\.\d+)?[%万亿元岁倍]", inner_text):
+        return "data_grid"
+    if cell_cnt == 2 and "width" in s:
+        return "two_column"
+    if cell_cnt >= 2 and re.search(r"(?:背景|参数|年龄|公司|产品|费用|周期)", inner_text):
+        return "info_grid"
+
+    if "border-left" in s and ("background" in s or "rgba" in s) and text_len < 220:
+        return "blockquote"
+    if "border-left" in s and "background" not in s and text_len < 220:
+        return "accent_paragraph"
+
+    p_count = len(re.findall(r"<p\b", tag_html, flags=re.IGNORECASE))
+    if "background" in s and "border" in s and p_count >= 2:
+        return "info_box"
+    if "<ol" in s or re.search(r"<(?:span|strong)[^>]*>\s*\d+[\.、]", tag_html):
+        return "numbered_list"
+    if "<ul" in s or (p_count >= 2 and (re.search(r"border-radius:\s*50%", s) or re.search(r"[•●▪]", inner_text))):
+        return "bullet_list"
+    if "<svg" in s:
+        return "image_chart"
+    if "<img" in s:
+        return "image"
+    if ("border-top" in s or "<hr" in s) and text_len < 5:
+        return "divider"
+    return "paragraph"
+
+
+def extract_palette_from_html(body_html: str) -> dict[str, str]:
+    """Extract a complete 10-token palette from reference article HTML."""
+    counter: Counter[tuple[int, int, int]] = Counter()
+    for m in HEX_COLOR_RE.finditer(body_html):
+        try:
+            counter[_hex_to_rgb(m.group(0))] += 1
+        except ValueError:
+            pass
+    for m in RGB_COLOR_RE.finditer(body_html):
+        try:
+            r, g, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if r <= 255 and g <= 255 and b <= 255:
+                counter[(r, g, b)] += 1
+        except ValueError:
+            pass
+
+    non_extreme = [(rgb, cnt) for rgb, cnt in counter.most_common() if rgb not in ((255, 255, 255), (0, 0, 0))]
+    if not non_extreme:
+        return dict(THEMES_BY_ID[DEFAULT_THEME_ID]["palette"])
+
+    saturated = sorted(non_extreme, key=lambda x: (-_saturation(x[0]), -x[1]))
+    primary_rgb = next((rgb for rgb, _ in saturated if _saturation(rgb) > 0.25 and 45 < _brightness(rgb) < 210), saturated[0][0])
+    primary_hex = _rgb_to_hex(*primary_rgb)
+
+    bright = sorted(non_extreme, key=lambda x: (-_brightness(x[0]), -x[1]))
+    bg_rgb = next((rgb for rgb, _ in bright if _brightness(rgb) > 225), None)
+    bg_hex = _rgb_to_hex(*bg_rgb) if bg_rgb else "#FFFFFF"
+
+    dark = sorted(non_extreme, key=lambda x: (_brightness(x[0]), -x[1]))
+    text_rgb = next((rgb for rgb, _ in dark if _brightness(rgb) < 85), None)
+    text_hex = _rgb_to_hex(*text_rgb) if text_rgb else "#2B2D33"
+
+    derived = derive_palette(primary_hex, text_hex=text_hex, bg_hex=bg_hex)
+    accent_rgb = next(
+        (
+            rgb
+            for rgb, _ in saturated
+            if _rgb_to_hex(*rgb) != primary_hex and _saturation(rgb) > 0.22 and 45 < _brightness(rgb) < 210
+        ),
+        None,
+    )
+    if accent_rgb:
+        derived["accent"] = _rgb_to_hex(*accent_rgb)
+    return derived
+
+
+def extract_wechat_skeleton(full_html: str, max_components: int = 40) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Extract component skeleton + 4-dimension feasibility assessment from reference HTML."""
+    body_html = _extract_js_content(full_html)
+    peeled = _peel_wrappers(body_html)
+    blocks = _split_top_level(peeled)
+
+    raw_items: list[dict[str, str]] = []
+    for blk in blocks:
+        txt = _strip_tags(blk)
+        if not txt and "<img" not in blk.lower() and "<svg" not in blk.lower() and "<hr" not in blk.lower():
+            continue
+        comp = _classify_html_component(blk, txt)
+        preview = (txt[:36] + ("…" if len(txt) > 36 else "")) if txt else COMPONENT_LABELS.get(comp, comp)
+        raw_items.append({"type": comp, "label": COMPONENT_LABELS.get(comp, comp), "preview": preview})
+
+    # Convert trailing intro_card into verdict_card if positioned at article end
+    if raw_items and raw_items[-1]["type"] == "intro_card" and len(raw_items) >= 3:
+        raw_items[-1]["type"] = "verdict_card"
+        raw_items[-1]["label"] = COMPONENT_LABELS["verdict_card"]
+
+    merged: list[dict[str, Any]] = []
+    for item in raw_items:
+        if merged and merged[-1]["type"] == "paragraph" and item["type"] == "paragraph":
+            if "（多段）" not in merged[-1]["preview"]:
+                merged[-1]["preview"] = merged[-1]["preview"][:28] + "…（多段）"
+            continue
+        merged.append({**item, "index": len(merged) + 1})
+    skeleton = merged[:max_components]
+
+    # 4-dimension feasibility self-assessment (from 42-魔方排版 SKILL.md)
+    non_para_types = {it["type"] for it in skeleton if it["type"] not in ("paragraph", "image")}
+    variety_count = len(non_para_types)
+    if variety_count <= 2:
+        dim_variety = 5
+    elif variety_count <= 5:
+        dim_variety = 4
+    elif variety_count <= 8:
+        dim_variety = 3
+    else:
+        dim_variety = 2
+
+    # Style consistency: detect repetitive section headings vs chaotic mixed inline styles
+    svg_count = len(re.findall(r"<svg\b", body_html, flags=re.IGNORECASE))
+    has_foreign_obj = bool(re.search(r"foreignobject|<filter\b", body_html, flags=re.IGNORECASE))
+    has_hscroll = bool(re.search(r"overflow-x:\s*(?:auto|scroll)", body_html, flags=re.IGNORECASE))
+    flex_count = len(re.findall(r"display:\s*flex", body_html, flags=re.IGNORECASE))
+
+    if svg_count >= 8 or has_foreign_obj or has_hscroll or flex_count >= 12:
+        dim_svg = 1
+    elif svg_count >= 3 or flex_count >= 5:
+        dim_svg = 3
+    else:
+        dim_svg = 5
+
+    # Unique chromatic colors
+    color_counter: Counter[tuple[int, int, int]] = Counter()
+    for m in HEX_COLOR_RE.finditer(body_html):
+        try:
+            rgb = _hex_to_rgb(m.group(0))
+            if _saturation(rgb) > 0.22 and 35 < _brightness(rgb) < 230:
+                color_counter[(rgb[0] // 24, rgb[1] // 24, rgb[2] // 24)] += 1
+        except ValueError:
+            pass
+    major_colors = len([k for k, v in color_counter.items() if v >= 2]) or len(color_counter)
+    if major_colors <= 3:
+        dim_colors = 5
+    elif major_colors <= 6:
+        dim_colors = 3
+    else:
+        dim_colors = 2
+
+    if dim_svg == 1 and dim_colors <= 3:
+        dim_consistency = 1
+    elif variety_count >= 7 or major_colors >= 6:
+        dim_consistency = 3
+    else:
+        dim_consistency = 5
+
+    avg_score = (dim_variety + dim_consistency + dim_svg + dim_colors) / 4.0
+    similarity_pct = int(round(avg_score * 20))
+    # Hard red-light gate per 42-魔方排版 SKILL.md: SVG-dense, foreignObject, horizontal scroll, or heavy custom flex
+    if dim_svg == 1:
+        similarity_pct = min(similarity_pct, 36)
+
+    risks: list[str] = []
+    if svg_count >= 3:
+        risks.append(f"原文章含 {svg_count} 处 SVG 元素，微信草稿箱会清理滤镜与外部引用，已自动降级为文字/配图块")
+    if has_hscroll:
+        risks.append("原文章含横向滑动容器，已降级为稳定纵向卡片流")
+    if flex_count >= 5:
+        risks.append(f"原文章含 {flex_count} 处复杂 Flex 布局，已映射为微信稳定的 Table 网格组件")
+    if major_colors > 4:
+        risks.append(f"原文章主色偏多（约 {major_colors} 种），建议套用系统精选校准主题保持阅读克制")
+    if not skeleton:
+        risks.append("未能识别有效正文骨架，可能触发了微信页面验证，建议直接复制网页 HTML 源码粘贴解析")
+
+    if similarity_pct >= 70 and skeleton:
+        level = "green"
+        recommendation = "结构规整，非常适合模仿此骨架节奏，可直接套用并配合选定主题色一键排版。"
+    elif similarity_pct >= 45 and skeleton:
+        level = "yellow"
+        recommendation = "可模仿主体节奏，但部分定制样式会自动降级为微信安全组件；也可直接使用系统内置主题。"
+    else:
+        level = "red"
+        recommendation = "该文章属于高复杂度/SVG 密集型或正文受限，建议换一篇结构规整的文章，或直接选用系统精选主题。"
+
+    feasibility = {
+        "similarity_pct": similarity_pct if skeleton else 0,
+        "level": level,
+        "component_types": len(non_para_types),
+        "component_total": len(skeleton),
+        "svg_count": svg_count,
+        "major_colors": major_colors,
+        "dimensions": {
+            "variety": dim_variety,
+            "consistency": dim_consistency,
+            "svg_safety": dim_svg,
+            "color_discipline": dim_colors,
+        },
+        "risks": risks,
+        "recommendation": recommendation,
+    }
+    return skeleton, feasibility
+
+
+def fetch_reference_html_safe(url: str) -> tuple[str, str]:
+    """Fetch public HTML safely with SSRF validation on every redirect hop."""
+    current = (url or "").strip()
+    if not current:
+        raise ValueError("请输入参考文章 URL 或直接粘贴 HTML 源码")
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    with httpx.Client(timeout=15.0, follow_redirects=False, trust_env=False) as client:
+        for _ in range(3):
+            if not _is_safe_public_url(current, resolve_dns=True):
+                raise ValueError("仅允许解析公网 http/https 文章链接，已拒绝内网或无效地址")
+            resp = client.get(current, headers=headers)
+            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                current = urljoin(current, resp.headers["location"])
+                continue
+            resp.raise_for_status()
+            text = resp.text[:1_500_000]
+            if any(marker in text for marker in ("环境异常", "完成验证后即可继续访问", "请在微信客户端打开链接")):
+                return "", "微信网页触发了安全验证（环境异常），请在浏览器打开原文章后右键「查看网页源代码」或从编辑器复制 HTML 粘贴到下方源码框解析。"
+            return text, ""
+    raise ValueError("文章链接重定向次数过多")
+
+
+def analyze_reference_article(*, url: str = "", html_source: str = "") -> dict[str, Any]:
+    """Analyze a reference WeChat article (by URL or pasted HTML) for skeleton + palette + feasibility."""
+    raw_html = (html_source or "").strip()
+    notice = ""
+    if not raw_html:
+        raw_html, notice = fetch_reference_html_safe(url)
+    if not raw_html:
+        return {
+            "ok": False,
+            "title": "",
+            "skeleton": [],
+            "feasibility": {
+                "similarity_pct": 0,
+                "level": "red",
+                "component_types": 0,
+                "component_total": 0,
+                "svg_count": 0,
+                "major_colors": 0,
+                "risks": [notice or "未获取到文章正文内容"],
+                "recommendation": notice or "请粘贴参考文章 HTML 源码后重试。",
+            },
+            "extracted_palette": dict(THEMES_BY_ID[DEFAULT_THEME_ID]["palette"]),
+            "notice": notice or "未获取到文章正文内容",
+        }
+
+    title = _extract_html_title(raw_html)
+    body_html = _extract_js_content(raw_html)
+    skeleton, feasibility = extract_wechat_skeleton(raw_html)
+    extracted_palette = extract_palette_from_html(body_html)
+    return {
+        "ok": bool(skeleton),
+        "title": title,
+        "skeleton": skeleton,
+        "feasibility": feasibility,
+        "extracted_palette": extracted_palette,
+        "notice": notice,
+    }
+
+
+def _render_inline_rich(text: str, pal: dict[str, str]) -> str:
+    """Apply HTML-escaped inline emphasis: ==highlight==, **bold-primary**, __underline__."""
+    esc = html.escape(text)
+    esc = re.sub(
+        r"==([^=\n]{1,80})==",
+        lambda m: f'<span style="background-color:{pal["highlight_bg"]};padding:1px 5px;border-radius:3px;">{m.group(1)}</span>',
+        esc,
+    )
+    esc = re.sub(
+        r"\*\*([^*\n]{1,100})\*\*",
+        lambda m: f'<strong style="color:{pal["primary"]};font-weight:700;">{m.group(1)}</strong>',
+        esc,
+    )
+    esc = re.sub(
+        r"__([^_\n]{1,100})__",
+        lambda m: f'<span style="border-bottom:2px solid {pal["accent"]};padding-bottom:1px;">{m.group(1)}</span>',
+        esc,
+    )
+    return esc
+
+
+def _render_inline_on_dark(text: str, pal: dict[str, str]) -> str:
+    esc = html.escape(text)
+    esc = re.sub(
+        r"\*\*([^*\n]{1,100})\*\*",
+        lambda m: f'<strong style="color:{pal["accent"]};font-weight:700;">{m.group(1)}</strong>',
+        esc,
+    )
+    esc = re.sub(
+        r"==([^=\n]{1,80})==",
+        lambda m: f'<strong style="color:{pal["accent"]};font-weight:700;">{m.group(1)}</strong>',
+        esc,
+    )
+    return esc
+
+
+def _parse_markdown_blocks(body: str) -> list[dict[str, Any]]:
+    """Parse structured/Markdown WeChat article copy into typed blocks covering all 18 components."""
+    raw_lines = (body or "").splitlines()
+    blocks: list[dict[str, Any]] = []
+    i = 0
+    n = len(raw_lines)
+
+    while i < n:
+        line = raw_lines[i].strip()
+        if not line:
+            i += 1
+            continue
+
+        # Divider ---
+        if re.match(r"^[-_*]{3,}$", line):
+            blocks.append({"type": "divider"})
+            i += 1
+            continue
+
+        # Markdown table -> two_column (2 cols) or data_grid (3-4 cols)
+        if line.startswith("|") and line.endswith("|") and i + 1 < n and re.match(r"^\|[\s:|\-]+\|$", raw_lines[i + 1].strip()):
+            headers = [c.strip() for c in line.strip("|").split("|")]
+            i += 2
+            rows: list[list[str]] = []
+            while i < n and raw_lines[i].strip().startswith("|") and raw_lines[i].strip().endswith("|"):
+                rows.append([c.strip() for c in raw_lines[i].strip().strip("|").split("|")])
+                i += 1
+            if len(headers) == 2 and rows:
+                blocks.append({"type": "two_column", "headers": headers, "rows": rows})
+            elif len(headers) >= 3 and rows:
+                blocks.append({"type": "data_grid", "headers": headers, "rows": rows})
+            else:
+                blocks.append({"type": "paragraph", "text": " | ".join(headers)})
+            continue
+
+        # Explicit tagged blocks: 【导语】/导语：, 【要点】/要点：, 【金句】/金句：, 【结论】/结论：
+        m_tag = re.match(r"^(?:【(导语|摘要|引言|要点|核心要点|提示|金句|结论|总结|判断)】[:：]?|(导语|摘要|引言|要点|核心要点|提示|金句|结论|总结|判断)[:：])\s*(.*)$", line)
+        if m_tag:
+            tag = m_tag.group(1) or m_tag.group(2)
+            rest = (m_tag.group(3) or "").strip()
+            collected = [rest] if rest else []
+            i += 1
+            while i < n and raw_lines[i].strip() and not re.match(r"^(?:#{1,3}\s|【|---|[-*•]\s|\d+[\.、]\s)", raw_lines[i].strip()):
+                collected.append(raw_lines[i].strip())
+                i += 1
+            joined = " ".join(collected).strip()
+            if tag in ("导语", "摘要", "引言"):
+                blocks.append({"type": "intro_card", "text": joined})
+            elif tag == "金句":
+                blocks.append({"type": "centered_quote", "text": joined})
+            elif tag in ("结论", "总结", "判断"):
+                blocks.append({"type": "verdict_card", "text": joined})
+            else:
+                blocks.append({"type": "info_box", "title": tag, "items": collected or [joined]})
+            continue
+
+        # Headings: ### -> subheading, ## / # / 一、 -> section_heading
+        if line.startswith("### "):
+            blocks.append({"type": "subheading", "text": line[4:].strip()})
+            i += 1
+            continue
+        if line.startswith("## "):
+            blocks.append({"type": "section_heading", "text": line[3:].strip()})
+            i += 1
+            continue
+        if line.startswith("# "):
+            blocks.append({"type": "section_heading", "text": line[2:].strip()})
+            i += 1
+            continue
+        if re.match(r"^(?:[一二三四五六七八九十]+[、.．]|0?[1-9][、.．]\s*[^\d])", line) and len(line) <= 32 and not re.match(r"^\d+[\.、]\s+", line):
+            clean_h = re.sub(r"^(?:[一二三四五六七八九十]+|0?[1-9])[、.．]\s*", "", line).strip()
+            blocks.append({"type": "section_heading", "text": clean_h or line})
+            i += 1
+            continue
+
+        # Steps card: consecutive 第X步 / Step X
+        if re.match(r"^(?:第[一二三四五六七八九十\d]+步|Step\s*\d+)[:：]?\s*", line, flags=re.IGNORECASE):
+            steps: list[tuple[str, str]] = []
+            while i < n:
+                cur = raw_lines[i].strip()
+                ms = re.match(r"^(第[一二三四五六七八九十\d]+步|Step\s*\d+)[:：]?\s*(.*)$", cur, flags=re.IGNORECASE)
+                if not ms:
+                    break
+                steps.append((ms.group(1), ms.group(2).strip()))
+                i += 1
+            if len(steps) >= 2:
+                blocks.append({"type": "steps_card", "steps": steps})
+            else:
+                blocks.append({"type": "section_heading", "text": f"{steps[0][0]} {steps[0][1]}".strip()})
+            continue
+
+        # Q&A block: Q:/问： followed by A:/答：
+        mq = re.match(r"^(?:Q|问)\s*[:：]\s*(.+)$", line, flags=re.IGNORECASE)
+        if mq and i + 1 < n:
+            ma = re.match(r"^(?:A|答)\s*[:：]\s*(.+)$", raw_lines[i + 1].strip(), flags=re.IGNORECASE)
+            if ma:
+                blocks.append({"type": "qa_block", "question": mq.group(1).strip(), "answer": ma.group(1).strip()})
+                i += 2
+                continue
+
+        # Blockquote > ...
+        if line.startswith("> "):
+            q_lines = []
+            while i < n and raw_lines[i].strip().startswith("> "):
+                q_lines.append(raw_lines[i].strip()[2:].strip())
+                i += 1
+            joined_q = " ".join(q_lines)
+            if not blocks and len(joined_q) >= 24:
+                blocks.append({"type": "intro_card", "text": joined_q})
+            else:
+                blocks.append({"type": "blockquote", "text": joined_q})
+            continue
+
+        # Numbered list: 1. ... / 2. ...
+        if re.match(r"^\d+[\.、]\s+", line):
+            items: list[tuple[str, str]] = []
+            while i < n and re.match(r"^\d+[\.、]\s+", raw_lines[i].strip()):
+                cur = re.sub(r"^\d+[\.、]\s+", "", raw_lines[i].strip())
+                if "：" in cur and len(cur.split("：", 1)[0]) <= 18:
+                    k, v = cur.split("：", 1)
+                    items.append((k.strip(), v.strip()))
+                else:
+                    items.append((cur, ""))
+                i += 1
+            blocks.append({"type": "numbered_list", "items": items})
+            continue
+
+        # Bullet list: - / * / •
+        if re.match(r"^[-*•·]\s+", line):
+            b_items: list[str] = []
+            while i < n and re.match(r"^[-*•·]\s+", raw_lines[i].strip()):
+                b_items.append(re.sub(r"^[-*•·]\s+", "", raw_lines[i].strip()))
+                i += 1
+            blocks.append({"type": "bullet_list", "items": b_items})
+            continue
+
+        # Structured key: value info_grid (2+ consecutive short-label lines)
+        mkv = re.match(r"^([^：:]{2,10})[:：]\s*(.{4,})$", line)
+        if mkv and not line.startswith(("http://", "https://")):
+            kv_rows: list[tuple[str, str]] = []
+            j = i
+            while j < n:
+                cur = raw_lines[j].strip()
+                m2 = re.match(r"^([^：:]{2,10})[:：]\s*(.{2,})$", cur)
+                if not m2 or cur.startswith(("http://", "https://")):
+                    break
+                kv_rows.append((m2.group(1).strip(), m2.group(2).strip()))
+                j += 1
+            if len(kv_rows) >= 2:
+                blocks.append({"type": "info_grid", "rows": kv_rows})
+                i = j
+                continue
+
+        # Default paragraph
+        blocks.append({"type": "paragraph", "text": line})
+        i += 1
+
+    # Auto-promote first short lead paragraph to intro_card if no intro_card exists and article is multi-block
+    if blocks and len(blocks) >= 4 and blocks[0]["type"] == "paragraph" and not any(b["type"] == "intro_card" for b in blocks):
+        if 20 <= len(blocks[0]["text"]) <= 160:
+            blocks[0] = {"type": "intro_card", "text": blocks[0]["text"]}
+
+    return blocks
+
+
+def _apply_skeleton_cadence(blocks: list[dict[str, Any]], skeleton: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Map user's parsed draft blocks to echo a reference article's structural cadence."""
+    if not blocks or not skeleton:
+        return blocks
+    skel_types = [str(s.get("type") or "") for s in skeleton if isinstance(s, dict)]
+    if not skel_types:
+        return blocks
+
+    out = [dict(b) for b in blocks]
+    # Collect accent/rhythm slots from skeleton (excluding basic paragraph/heading/image)
+    rhythm_accents = [
+        t for t in skel_types
+        if t in ("blockquote", "accent_paragraph", "centered_quote", "info_box")
+    ]
+    wants_verdict = "verdict_card" in skel_types or (len(skel_types) >= 4 and skel_types[-1] in ("intro_card", "centered_quote"))
+    wants_dividers = "divider" in skel_types
+
+    # Promote selected mid-article short paragraphs into the reference article's signature rhythm components
+    para_indices = [idx for idx, b in enumerate(out) if b["type"] == "paragraph" and 16 <= len(b.get("text", "")) <= 140]
+    if rhythm_accents and para_indices:
+        stride = max(2, len(para_indices) // min(len(rhythm_accents), 4))
+        used_accent = 0
+        for p_pos in range(stride - 1, len(para_indices), stride):
+            if used_accent >= len(rhythm_accents) or used_accent >= 4:
+                break
+            b_idx = para_indices[p_pos]
+            if b_idx == len(out) - 1 and wants_verdict:
+                continue
+            target_t = rhythm_accents[used_accent]
+            txt = out[b_idx]["text"]
+            if target_t == "info_box":
+                out[b_idx] = {"type": "info_box", "title": "关键要点", "items": [txt]}
+            else:
+                out[b_idx] = {"type": target_t, "text": txt}
+            used_accent += 1
+
+    # Promote final summary paragraph to verdict_card if skeleton closes with a dark card
+    if wants_verdict and len(out) >= 3 and out[-1]["type"] == "paragraph" and 15 <= len(out[-1].get("text", "")) <= 220:
+        out[-1] = {"type": "verdict_card", "text": out[-1]["text"]}
+
+    # Insert dividers before section headings (except first) if reference uses dividers
+    if wants_dividers:
+        with_div: list[dict[str, Any]] = []
+        seen_heading = False
+        for b in out:
+            if b["type"] == "section_heading":
+                if seen_heading and (not with_div or with_div[-1]["type"] != "divider"):
+                    with_div.append({"type": "divider"})
+                seen_heading = True
+            with_div.append(b)
+        out = with_div
+
+    return out
+
+
+def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_num: int, is_first: bool, is_last: bool) -> str:
+    btype = block["type"]
+
+    if btype == "section_heading":
+        txt = _render_inline_rich(block["text"], pal)
+        return (
+            '<section style="margin:34px 0 18px 0;box-sizing:border-box;">'
+            '<section style="display:table;width:100%;box-sizing:border-box;">'
+            '<section style="display:table-cell;width:38px;vertical-align:middle;">'
+            f'<span style="display:inline-block;width:28px;height:28px;background-color:{pal["primary"]};'
+            f'color:{pal["text_dark_bg"]};text-align:center;line-height:28px;font-weight:700;border-radius:4px;font-size:14px;">{section_num}</span>'
+            "</section>"
+            '<section style="display:table-cell;padding-left:10px;vertical-align:middle;">'
+            f'<h2 style="font-size:18px;color:{pal["text_main"]};margin:0;font-weight:700;line-height:1.4;">{txt}</h2>'
+            "</section>"
+            "</section>"
+            f'<section style="height:2px;background:linear-gradient(to right,{pal["accent"]} 0%,{pal["divider"]} 65%,transparent 100%);margin-top:10px;"></section>'
+            "</section>"
+        )
+
+    if btype == "subheading":
+        txt = _render_inline_rich(block["text"], pal)
+        return (
+            f'<section style="margin:24px 0 14px 0;border-left:4px solid {pal["accent"]};padding-left:12px;box-sizing:border-box;">'
+            f'<h3 style="font-size:16px;color:{pal["primary"]};margin:0;font-weight:700;line-height:1.45;">{txt}</h3>'
+            "</section>"
+        )
+
+    if btype == "intro_card":
+        margin = "0 0 24px 0" if is_first else "24px 0"
+        txt = _render_inline_on_dark(block["text"], pal)
+        return (
+            f'<section style="background-color:{pal["quote_bg"]};padding:20px 18px;margin:{margin};border-radius:6px;box-sizing:border-box;">'
+            f'<p style="font-size:15px;color:{pal["text_dark_bg"]};line-height:1.85;margin:0;letter-spacing:0.3px;">{txt}</p>'
+            "</section>"
+        )
+
+    if btype == "verdict_card":
+        margin = "28px 0 0 0" if is_last else "24px 0"
+        txt = _render_inline_on_dark(block["text"], pal)
+        return (
+            f'<section style="background-color:{pal["quote_bg"]};padding:20px 18px;margin:{margin};border-radius:6px;box-sizing:border-box;">'
+            f'<p style="font-size:15px;color:{pal["text_dark_bg"]};line-height:1.85;margin:0;letter-spacing:0.4px;">{txt}</p>'
+            "</section>"
+        )
+
+    if btype == "blockquote":
+        txt = _render_inline_rich(block["text"], pal)
+        return (
+            f'<section style="background-color:{pal["highlight_bg"]};border-left:4px solid {pal["accent"]};'
+            f'padding:14px 16px;margin:20px 0;border-radius:0 6px 6px 0;box-sizing:border-box;">'
+            f'<p style="font-size:14.5px;color:{pal["text_main"]};line-height:1.8;margin:0;">{txt}</p>'
+            "</section>"
+        )
+
+    if btype == "accent_paragraph":
+        txt = _render_inline_rich(block["text"], pal)
+        return (
+            f'<p style="font-size:14.5px;color:{pal["text_main"]};line-height:1.8;margin:16px 0;'
+            f'padding-left:14px;border-left:3px solid {pal["accent"]};box-sizing:border-box;">{txt}</p>'
+        )
+
+    if btype == "centered_quote":
+        txt = _render_inline_on_dark(block["text"], pal)
+        return (
+            f'<section style="background-color:{pal["primary"]};padding:22px 18px;margin:28px 0;border-radius:6px;text-align:center;box-sizing:border-box;">'
+            f'<p style="font-size:16px;color:{pal["text_dark_bg"]};line-height:1.75;margin:0;letter-spacing:0.8px;"><strong>{txt}</strong></p>'
+            "</section>"
+        )
+
+    if btype == "info_box":
+        title_txt = html.escape(block.get("title") or "核心要点")
+        items_html = "".join(
+            f'<p style="font-size:14px;color:{pal["text_main"]};line-height:1.8;margin:0 0 8px 0;">{_render_inline_rich(it, pal)}</p>'
+            for it in (block.get("items") or [])
+        )
+        return (
+            f'<section style="background-color:{pal["card_bg"]};padding:18px;margin:24px 0;border:1px solid {pal["divider"]};border-radius:6px;box-sizing:border-box;">'
+            f'<p style="font-size:15px;color:{pal["primary"]};margin:0 0 10px 0;"><strong>{title_txt}</strong></p>'
+            f"{items_html}"
+            "</section>"
+        )
+
+    if btype == "two_column":
+        headers = block.get("headers") or ["对比 A", "对比 B"]
+        rows = block.get("rows") or []
+        left_body = "<br/>".join(_render_inline_rich(r[0], pal) for r in rows if len(r) > 0)
+        right_body = "<br/>".join(_render_inline_rich(r[1], pal) for r in rows if len(r) > 1)
+        return (
+            '<section style="display:table;width:100%;border-spacing:8px;margin:24px 0;box-sizing:border-box;">'
+            f'<section style="display:table-cell;width:48%;background-color:{pal["card_bg"]};padding:14px;border-left:4px solid {pal["primary"]};vertical-align:top;border-radius:0 6px 6px 0;box-sizing:border-box;">'
+            f'<p style="font-size:13.5px;color:{pal["primary"]};margin:0 0 8px 0;"><strong>{html.escape(headers[0])}</strong></p>'
+            f'<p style="font-size:13.5px;color:{pal["text_main"]};line-height:1.75;margin:0;">{left_body}</p>'
+            "</section>"
+            f'<section style="display:table-cell;width:48%;background-color:{pal["card_bg"]};padding:14px;border-left:4px solid {pal["accent"]};vertical-align:top;border-radius:0 6px 6px 0;box-sizing:border-box;">'
+            f'<p style="font-size:13.5px;color:{pal["accent"]};margin:0 0 8px 0;"><strong>{html.escape(headers[1])}</strong></p>'
+            f'<p style="font-size:13.5px;color:{pal["text_main"]};line-height:1.75;margin:0;">{right_body}</p>'
+            "</section>"
+            "</section>"
+        )
+
+    if btype == "data_grid":
+        headers = block.get("headers") or []
+        rows = block.get("rows") or []
+        cells = []
+        for idx, h_lbl in enumerate(headers[:4]):
+            val = rows[0][idx] if rows and idx < len(rows[0]) else ""
+            sub = "<br/>".join(html.escape(r[idx]) for r in rows[1:3] if idx < len(r))
+            cells.append(
+                f'<section style="display:table-cell;background-color:{pal["bg_main"]};border:1px solid {pal["divider"]};border-radius:8px;padding:12px 8px;text-align:center;vertical-align:top;box-sizing:border-box;">'
+                f'<p style="font-size:12.5px;color:{pal["accent"]};margin:0 0 4px 0;">{html.escape(h_lbl)}</p>'
+                f'<p style="font-size:16px;color:{pal["primary"]};font-weight:700;margin:0 0 4px 0;">{html.escape(val)}</p>'
+                + (f'<p style="font-size:12px;color:{pal["text_main"]};opacity:0.78;line-height:1.45;margin:0;">{sub}</p>' if sub else "")
+                + "</section>"
+            )
+        return (
+            '<section style="display:table;width:100%;table-layout:fixed;border-spacing:6px;margin:20px 0;box-sizing:border-box;">'
+            f'<section style="display:table-row;">{"".join(cells)}</section>'
+            "</section>"
+        )
+
+    if btype == "steps_card":
+        steps = block.get("steps") or []
+        parts = []
+        for idx, (label, desc) in enumerate(steps):
+            border_css = f"margin-bottom:14px;padding-bottom:14px;border-bottom:1px solid {pal['divider']};" if idx < len(steps) - 1 else ""
+            parts.append(
+                f'<section style="{border_css}">'
+                f'<p style="font-size:12.5px;color:{pal["text_dark_bg"]};background-color:{pal["primary"]};display:inline-block;padding:2px 10px;margin:0 0 8px 0;border-radius:3px;font-weight:600;">{html.escape(label)}</p>'
+                f'<p style="font-size:14px;color:{pal["text_main"]};line-height:1.8;margin:0;">{_render_inline_rich(desc, pal)}</p>'
+                "</section>"
+            )
+        return (
+            f'<section style="background-color:{pal["card_bg"]};border:1px solid {pal["divider"]};padding:18px;margin:24px 0;border-radius:6px;box-sizing:border-box;">'
+            f"{''.join(parts)}"
+            "</section>"
+        )
+
+    if btype == "numbered_list":
+        items = block.get("items") or []
+        parts = []
+        for idx, (head, desc) in enumerate(items, start=1):
+            parts.append(
+                f'<p style="font-size:14.5px;color:{pal["text_main"]};line-height:1.8;margin:0 0 {6 if desc else 10}px 0;">'
+                f'<span style="color:{pal["primary"]};font-weight:700;">{idx}.</span> '
+                + (f'<strong style="color:{pal["text_main"]};font-weight:600;">{_render_inline_rich(head, pal)}</strong>' if desc else _render_inline_rich(head, pal))
+                + "</p>"
+            )
+            if desc:
+                parts.append(
+                    f'<p style="font-size:14px;color:{pal["text_main"]};line-height:1.75;margin:0 0 12px 0;padding-left:18px;">{_render_inline_rich(desc, pal)}</p>'
+                )
+        return (
+            f'<section style="background-color:{pal["card_bg"]};padding:16px 18px;border-radius:6px;margin:20px 0;box-sizing:border-box;">'
+            f"{''.join(parts)}"
+            "</section>"
+        )
+
+    if btype == "bullet_list":
+        items = block.get("items") or []
+        parts = [
+            f'<p style="font-size:14.5px;color:{pal["text_main"]};line-height:1.8;margin:0 0 10px 0;padding-left:6px;">'
+            f'<span style="display:inline-block;width:7px;height:7px;border:2px solid {pal["primary"]};border-radius:50%;margin-right:8px;vertical-align:middle;"></span>'
+            f"{_render_inline_rich(it, pal)}</p>"
+            for it in items
+        ]
+        return f'<section style="margin:16px 0;box-sizing:border-box;">{"".join(parts)}</section>'
+
+    if btype == "info_grid":
+        rows = block.get("rows") or []
+        parts = [
+            '<section style="display:table;width:100%;margin:0 0 9px 0;">'
+            f'<section style="display:table-cell;width:96px;font-size:13.5px;color:{pal["accent"]};font-weight:600;vertical-align:top;padding-top:2px;">{html.escape(k)}</section>'
+            f'<section style="display:table-cell;font-size:14px;color:{pal["text_main"]};line-height:1.75;vertical-align:top;">{_render_inline_rich(v, pal)}</section>'
+            "</section>"
+            for k, v in rows
+        ]
+        return (
+            f'<section style="background-color:{pal["card_bg"]};padding:14px 16px;border-radius:6px;margin:18px 0;box-sizing:border-box;">'
+            f"{''.join(parts)}"
+            "</section>"
+        )
+
+    if btype == "qa_block":
+        return (
+            f'<section style="background-color:{pal["card_bg"]};padding:16px 18px;margin:18px 0;border-radius:6px;border-left:3px solid {pal["primary"]};box-sizing:border-box;">'
+            f'<p style="font-size:15px;color:{pal["primary"]};font-weight:700;line-height:1.7;margin:0 0 8px 0;">Q：{html.escape(block["question"])}</p>'
+            f'<p style="font-size:14.5px;color:{pal["text_main"]};line-height:1.8;margin:0;">{_render_inline_rich(block["answer"], pal)}</p>'
+            "</section>"
+        )
+
+    if btype == "divider":
+        return f'<section style="border-top:2px dashed {pal["divider"]};margin:26px 0;"></section>'
+
+    # Default paragraph
+    txt = _render_inline_rich(block.get("text", ""), pal)
+    return f'<p style="font-size:15px;color:{pal["text_main"]};line-height:1.85;margin:0 0 18px 0;letter-spacing:0.3px;">{txt}</p>'
+
+
+def render_mofang_wechat_html(
+    body: str,
+    image_urls: list[str] | None = None,
+    *,
+    theme_id: str | None = None,
+    custom_primary: str | None = None,
+    custom_palette: dict[str, Any] | None = None,
+    skeleton: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Render Markdown/plain WeChat copy into Mofang 18-component inline HTML."""
+    theme, pal = resolve_palette(theme_id=theme_id, custom_primary=custom_primary, custom_palette=custom_palette)
+    parsed = _parse_markdown_blocks(body)
+    skeleton_applied = False
+    if skeleton:
+        parsed = _apply_skeleton_cadence(parsed, skeleton)
+        skeleton_applied = True
+
+    rendered: list[str] = []
+    components_used: list[str] = []
+    sec_num = 0
+    total = len(parsed)
+    for idx, blk in enumerate(parsed):
+        if blk["type"] == "section_heading":
+            sec_num += 1
+        if blk["type"] not in components_used:
+            components_used.append(blk["type"])
+        rendered.append(
+            _render_block_html(
+                blk,
+                pal,
+                section_num=max(1, sec_num),
+                is_first=(idx == 0),
+                is_last=(idx == total - 1),
+            )
+        )
+
+    if not rendered:
+        rendered.append(f'<p style="font-size:15px;color:{pal["text_main"]};margin:0;"></p>')
+
+    # Interleave uploaded WeChat CDN or preview image URLs evenly
+    urls = [u for u in (image_urls or []) if isinstance(u, str) and (u.startswith(("http://", "https://", "/api/")))]
+    if urls:
+        n_blocks = len(rendered)
+        n_imgs = len(urls)
+        step = max(1, n_blocks // (n_imgs + 1))
+        merged: list[str] = []
+        img_idx = 0
+        for idx, blk_html in enumerate(rendered, start=1):
+            merged.append(blk_html)
+            if img_idx < n_imgs and idx % step == 0 and idx < n_blocks:
+                safe_u = html.escape(urls[img_idx], quote=True)
+                merged.append(
+                    '<p style="text-align:center;margin:22px 0;">'
+                    f'<img src="{safe_u}" style="max-width:100%;height:auto;border-radius:8px;display:block;margin:0 auto;" />'
+                    "</p>"
+                )
+                img_idx += 1
+        while img_idx < n_imgs:
+            safe_u = html.escape(urls[img_idx], quote=True)
+            merged.append(
+                '<p style="text-align:center;margin:22px 0;">'
+                f'<img src="{safe_u}" style="max-width:100%;height:auto;border-radius:8px;display:block;margin:0 auto;" />'
+                "</p>"
+            )
+            img_idx += 1
+        rendered = merged
+        if "image" not in components_used:
+            components_used.append("image")
+
+    inner = "".join(rendered)
+    outer_html = (
+        f'<section style="background-color:{pal["bg_outer"]};padding:6px;border-radius:12px;box-sizing:border-box;'
+        'font-family:-apple-system,BlinkMacSystemFont,\'PingFang SC\',\'Helvetica Neue\',sans-serif;">'
+        f'<section style="background-color:{pal["bg_main"]};border-radius:10px;padding:22px 16px;max-width:780px;margin:0 auto;box-sizing:border-box;">'
+        f"{inner}"
+        "</section>"
+        "</section>"
+    )
+    return {
+        "html": outer_html,
+        "theme_id": theme["id"],
+        "theme_name": theme["name"],
+        "palette": pal,
+        "components_used": components_used,
+        "component_labels": [COMPONENT_LABELS.get(c, c) for c in components_used],
+        "block_count": len(parsed),
+        "skeleton_applied": skeleton_applied,
+    }

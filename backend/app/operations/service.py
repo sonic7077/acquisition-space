@@ -4440,6 +4440,16 @@ class VcatOperationsService:
             "tags": clean_tags,
             "comment": clean_comment,
             "platform_options": platform_options or {},
+            **(
+                {
+                    "wechat_layout": (
+                        (platform_options or {}).get("wechat_layout")
+                        or (draft.payload.get("wechat_layout") if isinstance(draft.payload.get("wechat_layout"), dict) else None)
+                    )
+                }
+                if is_wechat
+                else {}
+            ),
         }
         snap_hash = _publish_snapshot_hash(snapshot)
         idem_mode = effective_mode if schedule_mode is None else f"{effective_mode}:{resolved_schedule_mode}"
@@ -4972,6 +4982,9 @@ class VcatOperationsService:
                 att.state = "SUBMITTING"
                 att.submit_started_at = current_utc
                 db.commit()
+                wx_layout = wx_opts.get("wechat_layout") or snap.get("wechat_layout")
+                if not wx_layout and wx_opts.get("theme_id"):
+                    wx_layout = {"theme_id": str(wx_opts["theme_id"])}
                 wres = push_official_account_draft(
                     app_id=app_id,
                     app_secret=app_secret,
@@ -4985,6 +4998,7 @@ class VcatOperationsService:
                     need_open_comment=need_open_comment,
                     only_fans_can_comment=only_fans,
                     auto_publish=want_auto_publish,
+                    layout_config=wx_layout if isinstance(wx_layout, dict) else None,
                 )
                 with self.Session() as db2:
                     db2.connection().exec_driver_sql("BEGIN IMMEDIATE")

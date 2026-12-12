@@ -35,7 +35,28 @@ export type ScheduleContentInfo = {
   images?: (string | MediaOptionMeta)[];
   image_metas?: MediaOptionMeta[];
   default_content_type?: "video" | "pics";
+  wechat_layout?: {
+    theme_id?: string;
+    theme_name?: string;
+    skeleton?: any[];
+    reference_title?: string;
+  } | null;
 };
+
+const WECHAT_THEME_QUICK_OPTIONS: Array<{ id: string; label: string }> = [
+  { id: "elegant-gold", label: "雅致·古铜金（金融/保险推荐）" },
+  { id: "yuelu-zaowu", label: "月鹿造物·编辑暖调（杂志专栏）" },
+  { id: "minimal-navy", label: "简约·深海蓝（商务信任）" },
+  { id: "focus-navy", label: "聚焦·青蓝报告（深度拆解）" },
+  { id: "nyt-classic", label: "纽约时报经典（权威观点）" },
+  { id: "sspai-red", label: "少数派红（干货测评）" },
+  { id: "chinese", label: "国风朱砂（文化品牌）" },
+  { id: "apple", label: "苹果极简蓝（科技产品）" },
+  { id: "mint-fresh", label: "薄荷清新（健康生活）" },
+  { id: "coffee-house", label: "暖棕咖啡屋（案例故事）" },
+  { id: "monochrome", label: "黑白极简（理性思辨）" },
+  { id: "wechat-native", label: "微信原生绿（清爽通用）" },
+];
 
 export function parseTagsInput(raw: string): string[] {
   const parts = raw
@@ -214,6 +235,24 @@ export default function PublishOptionsFields({
             />
           </Field>
         </div>
+        <Field label="正文魔方排版主题">
+          <select
+            disabled={disabled}
+            value={String(structuredOptions.theme_id ?? content?.wechat_layout?.theme_id ?? "elegant-gold")}
+            onChange={(e) => onStructuredOptionsChange({ ...structuredOptions, theme_id: e.target.value })}
+          >
+            {WECHAT_THEME_QUICK_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+          {Boolean(content?.wechat_layout?.skeleton?.length) && (
+            <small className="muted" style={{ display: "block", marginTop: 4 }}>
+              当前稿件已绑定对标参考骨架（{content?.wechat_layout?.skeleton?.length} 块{content?.wechat_layout?.reference_title ? ` · ${content.wechat_layout.reference_title}` : ""}），推送草稿箱时自动沿用；可在「待发布任务 → 文章魔方排版」中调整。
+            </small>
+          )}
+        </Field>
         <Field label="文章摘要（最多 120 字，留空自动提取）">
           <input
             maxLength={120}

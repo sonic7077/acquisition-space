@@ -621,5 +621,115 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
   await expect(dlg.getByRole("button", { name: "刷新对话" })).toBeVisible();
 });
 
+test("公众号魔方排版：待发布任务中切换主题、推导品牌色、模仿对标文章骨架并保存至稿件", async ({ page }) => {
+  let savedLayoutReq: any = null;
+
+  await page.route("**/api/auth/me", (route) => route.fulfill({
+    json: { id: "admin-1", name: "管理员", role: "admin", features: ["assets", "drafts", "ops-tasks"] },
+  }));
+  await page.route("**/api/ops/nodes", (route) => route.fulfill({ json: { nodes: [], my_node: null } }));
+  await page.route(/\/api\/notifications(?:\?|$)/, (route) => route.fulfill({
+    json: { unread_count: 0, items: [], pending_publish: { count: 1, need_media: 0, need_publish: 1 } },
+  }));
+  await page.route("**/api/assets", (route) => route.fulfill({ json: [] }));
+  await page.route("**/api/assets/pending-content", (route) => route.fulfill({
+    json: [
+      {
+        id: "draft-gzh-mofang",
+        title: "家庭保单避坑实操指南",
+        skill: "gzh-writer",
+        version: 1,
+        approved_version: 1,
+        publish_derivative: true,
+        media_status: "pending",
+        status: "approved",
+        body: "导语：先看条款再看价格。\n\n一、核心原则\n\n第一步：梳理负债。\n第二步：配齐医疗。",
+        platforms: ["公众号"],
+        children: [],
+        jobs: [],
+      },
+    ],
+  }));
+  await page.route("**/api/assets/cards/presets", (route) => route.fulfill({ json: { styles: [], palettes: [] } }));
+  await page.route("**/api/assets/cards/draft-gzh-mofang/status**", (route) => route.fulfill({ json: { job: null } }));
+  await page.route("**/api/wechat/layout/themes", (route) => route.fulfill({
+    json: {
+      default_theme_id: "elegant-gold",
+      themes: [
+        {
+          id: "elegant-gold", name: "雅致·古铜金", category: "金融商务", industries: ["保险"],
+          description: "沉稳古铜金",
+          palette: { primary: "#B68944", accent: "#7A5B2B", bg_main: "#FFFFFF", bg_outer: "#E8DFD1", text_main: "#333333", text_dark_bg: "#FFFFFF", card_bg: "#FAF7F2", quote_bg: "#2B2824", highlight_bg: "rgba(182,137,68,0.14)", divider: "#DDD2C0" },
+        },
+        {
+          id: "yuelu-zaowu", name: "月鹿造物·编辑暖调", category: "杂志专栏", industries: ["综合"],
+          description: "莫兰迪绿灰+橘棕",
+          palette: { primary: "#B8623A", accent: "#C27840", bg_main: "#F4EFE6", bg_outer: "#8A9A88", text_main: "#3E3830", text_dark_bg: "#F4EFE6", card_bg: "#EEE8DC", quote_bg: "#3E3830", highlight_bg: "rgba(194,120,64,0.16)", divider: "#C8B89C" },
+        },
+      ],
+    },
+  }));
+  await page.route("**/api/wechat/layout/analyze", (route) => route.fulfill({
+    json: {
+      ok: true,
+      title: "爆款参考排版示例",
+      skeleton: [
+        { index: 1, type: "intro_card", label: "引言/摘要卡片（深色底）", preview: "导语" },
+        { index: 2, type: "section_heading", label: "章节标题（编号方块+渐变线）", preview: "01 核心判断" },
+        { index: 3, type: "verdict_card", label: "结尾深色判断卡片", preview: "总结" },
+      ],
+      feasibility: {
+        similarity_pct: 90,
+        level: "green",
+        component_types: 3,
+        component_total: 3,
+        svg_count: 0,
+        major_colors: 2,
+        risks: [],
+        recommendation: "结构规整，非常适合模仿此骨架节奏。",
+      },
+      extracted_palette: { primary: "#1F4F8A", accent: "#2E6BB5", bg_main: "#FFFFFF", bg_outer: "#D9E4F0", text_main: "#1F2937", text_dark_bg: "#FFFFFF", card_bg: "#F4F7FB", quote_bg: "#1A2B42", highlight_bg: "rgba(31,79,138,0.12)", divider: "#C4D4E6" },
+    },
+  }));
+  await page.route("**/api/wechat/layout/preview", async (route) => {
+    const body = route.request().postDataJSON() || {};
+    if (body.save_to_draft) savedLayoutReq = body;
+    const tid = body.theme_id || "elegant-gold";
+    await route.fulfill({
+      json: {
+        html: `<section data-theme="${tid}"><p>排版预览内容（${tid}）</p></section>`,
+        theme_id: tid,
+        theme_name: tid === "yuelu-zaowu" ? "月鹿造物·编辑暖调" : "雅致·古铜金",
+        palette: { primary: tid === "yuelu-zaowu" ? "#B8623A" : "#B68944" },
+        components_used: ["intro_card", "section_heading", "steps_card"],
+        component_labels: ["引言/摘要卡片（深色底）", "章节标题（编号方块+渐变线）", "步骤卡片"],
+        saved: Boolean(body.save_to_draft),
+      },
+    });
+  });
+
+  await page.goto("/#assets");
+  await page.getByRole("button", { name: "选择上传" }).click();
+  await page.getByRole("tab", { name: "文章魔方排版" }).click();
+  await expect(page.getByText("公众号魔方排版（18 组件微信安全内联样式）")).toBeVisible();
+  await expect(page.locator("iframe[title='公众号魔方排版预览']")).toBeVisible();
+
+  // Switch theme to 月鹿造物·编辑暖调
+  await page.getByRole("radio", { name: /月鹿造物·编辑暖调/ }).click();
+
+  // Analyze reference HTML skeleton
+  await page.getByRole("button", { name: "模仿对标文章骨架" }).click();
+  await page.getByLabel(/直接粘贴网页 HTML/).fill("<div id='js_content'><h2>01 标题</h2><p>正文</p></div>");
+  await page.getByRole("button", { name: "抽取骨架与可行性评估" }).click();
+  await expect(page.getByTestId("mofang-feasibility")).toContainText("绿灯推荐 · 预估还原度 90%");
+  await expect(page.getByText("当前套用骨架（3 块）")).toBeVisible();
+
+  // Save layout config to draft
+  await page.getByRole("button", { name: "保存排版方案到稿件" }).click();
+  await expect.poll(() => Boolean(savedLayoutReq?.save_to_draft)).toBe(true);
+  expect(savedLayoutReq?.theme_id).toBe("yuelu-zaowu");
+  expect(savedLayoutReq?.skeleton?.length).toBe(3);
+});
+
 
 

@@ -1,0 +1,209 @@
+"""Tests for 42-魔方排版 WeChat 18-component typography, theme derivation, and skeleton imitation."""
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from backend.app.main import create_app
+from backend.app.operations.wechat_draft import render_wechat_html
+from backend.app.operations.wechat_mofang import (
+    PALETTE_KEYS,
+    analyze_reference_article,
+    derive_palette,
+    list_mofang_themes,
+)
+
+
+def _login(client: TestClient, username: str, password: str) -> None:
+    r = client.post('/api/auth/login', json={'username': username, 'password': password})
+    assert r.status_code == 200, r.text
+
+
+def test_mofang_themes_and_palette_derivation():
+    themes = list_mofang_themes()
+    assert len(themes) >= 12
+    for t in themes:
+        pal = t['palette']
+        for k in PALETTE_KEYS:
+            assert k in pal and pal[k], f"{t['id']} missing {k}"
+        # Ensure calibrated body text contrast (not washed out #767676 or bright blue)
+        assert pal['text_main'].upper() not in ('#767676', '#1F4F8A')
+
+    derived = derive_palette('#B8623A')
+    for k in PALETTE_KEYS:
+        assert k in derived and derived[k]
+    assert derived['primary'] == '#B8623A'
+
+
+def test_mofang_reference_skeleton_feasibility_and_ssrf_guard():
+    clean_html = """
+    <html><head><title>爆款保险避坑指南</title></head><body>
+    <div id="js_content">
+      <section style="background-color:#2b2824;padding:18px;"><p style="color:#fff;">买错一份重疾险，往往不是因为价格太贵，而是忽略了最关键的三条免责条款。</p></section>
+      <h2>01 为什么先看条款再看价格</h2>
+      <p>很多家庭买保险只看首年保费，却忽略了长期续保稳定性。</p>
+      <section style="background-color:#faf7f2;border-left:4px solid #b68944;padding:12px;"><p>核心原则：先保大风险，再补小医疗。</p></section>
+      <section style="background-color:#b68944;padding:20px;text-align:center;"><p style="color:#fff;">好方案一定先替你兜底最坏情况。</p></section>
+      <section style="border-top:2px dashed #ddd;"></section>
+      <section style="background-color:#2b2824;padding:18px;"><p style="color:#fff;">总结：配置家庭保障前先做保单体检，每年至少复核一次家庭责任变化。</p></section>
+    </div></body></html>
+    """
+    res = analyze_reference_article(html_source=clean_html)
+    assert res['ok'] is True
+    assert res['title'] == '爆款保险避坑指南'
+    types = [s['type'] for s in res['skeleton']]
+    assert 'intro_card' in types
+    assert 'section_heading' in types
+    assert 'verdict_card' in types
+    assert res['feasibility']['level'] == 'green'
+    assert res['feasibility']['similarity_pct'] >= 70
+    for k in PALETTE_KEYS:
+        assert res['extracted_palette'].get(k)
+
+    # SVG-dense + foreignObject + horizontal scroll -> red warning!
+    svg_dense_html = (
+        '<div id="js_content" style="overflow-x:auto;">'
+        + ''.join(f'<svg><filter id="f{i}"></filter><foreignObject>x</foreignObject></svg>' for i in range(10))
+        + ''.join(f'<div style="display:flex;color:#{i:02x}80{9-i:02x}0;">块{i}</div>' for i in range(1, 13))
+        + '</div>'
+    )
+    bad = analyze_reference_article(html_source=svg_dense_html)
+    assert bad['feasibility']['level'] == 'red'
+    assert bad['feasibility']['svg_count'] >= 10
+    assert any('SVG' in r for r in bad['feasibility']['risks'])
+
+
+def test_mofang_18_components_xss_escaping_and_api_end_to_end(tmp_path):
+    rich_body = """【导语】家庭风险规划前先看清<script>alert(1)</script>三条底线，避免多花冤枉钱。
+
+## 第一章 核心判断框架
+
+普通正文包含 ==高亮关键词==、**加粗重点观点** 以及 __下划线结论语__。
+
+### 1.1 方案对比
+
+| 常规方案 | 定制规划方案 |
+| --- | --- |
+| 盲目堆砌附加险 | 按家庭负债与现金流精确测算 |
+
+### 1.2 收益测算对比
+
+| 60岁 | 70岁 | 80岁 |
+| --- | --- | --- |
+| 68.4万 | 128.6万 | 192.1万 |
+| 现价稳健 | 累计领31万 | 终身保障 |
+
+第一步：梳理家庭现有保单与房贷负债。
+第二步：优先配齐百万医疗与定期寿险。
+第三步：再用闲置资金做长期稳健储蓄。
+
+股东背景：北京市西城区国资委控股
+成立年限：超过20年稳健经营
+
+Q：有甲状腺结节还能买医疗险吗？
+A：可以通过智能核保或人工预核保，优先选择不留拒保记录的产品。
+
+1. 先保大人：家庭经济支柱优先配置。
+2. 再保孩子：重点覆盖大病与意外。
+
+- 明确预算不超过年收入 10%
+- 核对等待期与免责条款
+
+---
+
+【金句】保险不是买最贵的，而是买最匹配家庭责任的。
+
+【结论】先体检再配置，每年复核一次保单结构。
+"""
+    html_out = render_wechat_html(
+        rich_body,
+        image_urls=['https://mmbiz.qpic.cn/demo_img_1.png'],
+        layout_config={'theme_id': 'yuelu-zaowu'},
+    )
+    assert '<script>' not in html_out
+    assert '&lt;script&gt;alert(1)&lt;/script&gt;' in html_out
+    assert '#B8623A' in html_out  # yuelu-zaowu primary
+    assert '#F4EFE6' in html_out  # yuelu-zaowu bg_main
+    assert 'https://mmbiz.qpic.cn/demo_img_1.png' in html_out
+    assert 'display:table-cell' in html_out
+    assert 'border-top:2px dashed' in html_out
+    assert 'Q：有甲状腺结节还能买医疗险吗？' in html_out
+
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        _login(client, 'admin', 'admin')
+
+        # 1. Themes endpoint
+        t_res = client.get('/api/wechat/layout/themes')
+        assert t_res.status_code == 200
+        assert len(t_res.json()['themes']) >= 12
+
+        # 2. Brand color derivation endpoint
+        d_res = client.post('/api/wechat/layout/derive-palette', json={'primary': '#1F4F8A'})
+        assert d_res.status_code == 200
+        assert d_res.json()['palette']['quote_bg']
+        assert d_res.json()['palette']['divider']
+
+        # 3. Analyze endpoint blocks private loopback SSRF URLs
+        ssrf = client.post('/api/wechat/layout/analyze', json={'url': 'http://127.0.0.1:8787/api/health'})
+        assert ssrf.status_code == 422
+
+        # 4. Create approved gzh-writer draft, preview & save layout -> reflected in /api/schedules/content-options
+        ip_res = client.post('/api/ips', json={'name': '魔方排版测试IP', 'positioning': '家庭风险规划'})
+        assert ip_res.status_code in (200, 201), ip_res.text
+        ip_id = ip_res.json()['id']
+        api_body = """导语：家庭风险规划前先看清三条底线，避免多花冤枉钱。
+
+一、核心判断框架
+
+很多家庭在配置方案时容易只看首年支出，却忽略了长期续保稳定性与免责条款边界。
+
+第一步：梳理家庭现有保单与房贷负债。
+第二步：优先配齐医疗与定期保障。
+
+股东背景：北京市西城区国资委控股
+成立年限：稳健经营超过二十年
+
+问：有甲状腺结节还能配置吗？
+答：可以通过智能核保或人工预核保，优先选择不留拒保记录的方案。
+
+结论：先体检再配置，每年复核一次保单结构。
+"""
+        draft_res = client.post('/api/drafts', json={
+            'ip_id': ip_id,
+            'title': '家庭保障体检实操指南',
+            'skill': 'gzh-writer',
+            'body': api_body,
+            'fact_status': 'none',
+        })
+        assert draft_res.status_code in (200, 201), draft_res.text
+        draft = draft_res.json()
+        app_res = client.post(f"/api/drafts/{draft['id']}/approve", json={'version': 1})
+        assert app_res.status_code == 200, app_res.text
+
+        prev = client.post('/api/wechat/layout/preview', json={
+            'draft_id': draft['id'],
+            'theme_id': 'yuelu-zaowu',
+            'skeleton': [
+                {'index': 1, 'type': 'intro_card', 'label': '引言卡片'},
+                {'index': 2, 'type': 'section_heading', 'label': '章节标题'},
+                {'index': 3, 'type': 'centered_quote', 'label': '居中金句'},
+                {'index': 4, 'type': 'verdict_card', 'label': '结尾判断卡片'},
+            ],
+            'reference_title': '爆款保险避坑指南',
+            'save_to_draft': True,
+        })
+        assert prev.status_code == 200, prev.text
+        pdata = prev.json()
+        assert pdata['saved'] is True
+        assert pdata['skeleton_applied'] is True
+        assert pdata['theme_id'] == 'yuelu-zaowu'
+        assert 'intro_card' in pdata['components_used']
+        assert 'steps_card' in pdata['components_used']
+        assert 'info_grid' in pdata['components_used']
+        assert 'qa_block' in pdata['components_used']
+        assert 'verdict_card' in pdata['components_used']
+
+        co = client.get('/api/schedules/content-options', params={'draft_id': draft['id']}).json()
+        assert co['wechat_layout']['theme_id'] == 'yuelu-zaowu'
+        assert co['wechat_layout']['reference_title'] == '爆款保险避坑指南'
+        assert len(co['wechat_layout']['skeleton']) == 4

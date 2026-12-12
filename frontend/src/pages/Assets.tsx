@@ -22,6 +22,7 @@ import WechatImagePanel from "./WechatImagePanel";
 import WebImageMatchPanel from "./WebImageMatchPanel";
 import AiCoverPanel from "./AiCoverPanel";
 import SocialCardPanel from "./SocialCardPanel";
+import WechatLayoutPanel from "./WechatLayoutPanel";
 import { formatName, publishDraftLabel } from "./publishDraftLabel";
 
 const approvalTime = new Intl.DateTimeFormat("zh-CN", {
@@ -88,7 +89,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [localBusy, setLocalBusy] = useState(false);
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [mediaMode, setMediaMode] = useState<"upload" | "generate">("upload");
-  const [mediaSubTab, setMediaSubTab] = useState<"card" | "alt">("card");
+  const [mediaSubTab, setMediaSubTab] = useState<"card" | "alt" | "layout">("card");
   const [myNode, setMyNode] = useState<Row | null>(null);
   const [pasteType, setPasteType] = useState<"video" | "cover" | "cover2" | "image">("video");
   const [pastePaths, setPastePaths] = useState("");
@@ -152,9 +153,15 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const media = selectedDraft && mediaChoices(selectedDraft);
   const allowsGeneration = !!selectedDraft && isShortVideo(selectedDraft);
   const showGeneration = allowsGeneration && mediaMode === "generate";
-  const isWechatDerivative = Boolean(selectedDraft?.publish_derivative && selectedDraft?.skill === "gzh-writer");
+  const isWechatDerivative = Boolean(selectedDraft && selectedDraft.skill === "gzh-writer");
   const isImageOnlyDerivative = Boolean(selectedDraft?.publish_derivative && selectedDraft?.skill === "tietu-writer");
   const supportsWebImageMatch = Boolean(selectedDraft && ["tietu-writer", "moments-writer"].includes(selectedDraft.skill));
+
+  useEffect(() => {
+    if (!isWechatDerivative && mediaSubTab === "layout") {
+      setMediaSubTab("card");
+    }
+  }, [isWechatDerivative, mediaSubTab]);
   const busy = uploading || localBusy;
   const uploadDraftId = selectedDraft?.id;
 
@@ -516,6 +523,15 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                     >
                       AI 绘画生图
                     </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mediaSubTab === "layout"}
+                      className={mediaSubTab === "layout" ? "is-active" : ""}
+                      onClick={() => setMediaSubTab("layout")}
+                    >
+                      文章魔方排版
+                    </button>
                   </div>
                   {mediaSubTab === "card" ? (
                     <SocialCardPanel
@@ -525,12 +541,19 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       variant="wechat"
                       onAttached={() => { void c.run(async () => {}); }}
                     />
-                  ) : (
+                  ) : mediaSubTab === "alt" ? (
                     <WechatImagePanel
                       key={`wx-${selectedDraft.id}:${selectedDraft.version}`}
                       draft={selectedDraft}
                       run={c.run}
                       onGenerated={() => { void c.run(async () => {}); }}
+                    />
+                  ) : (
+                    <WechatLayoutPanel
+                      key={`mf-${selectedDraft.id}:${selectedDraft.version}`}
+                      draft={selectedDraft}
+                      run={c.run}
+                      onSaved={() => { void c.run(async () => {}); }}
                     />
                   )}
                 </div>

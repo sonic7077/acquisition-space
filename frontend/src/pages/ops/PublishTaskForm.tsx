@@ -178,6 +178,21 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
       if (structuredOptions.digest?.trim()) wechatOpts.digest = structuredOptions.digest.trim();
       if (structuredOptions.content_source_url?.trim()) wechatOpts.content_source_url = structuredOptions.content_source_url.trim();
       if (structuredOptions.need_open_comment !== undefined) wechatOpts.need_open_comment = Boolean(structuredOptions.need_open_comment);
+      const savedLayout = content?.content?.wechat_layout;
+      const chosenTheme = structuredOptions.theme_id || savedLayout?.theme_id;
+      if (chosenTheme) {
+        wechatOpts.theme_id = chosenTheme;
+        if (savedLayout && savedLayout.theme_id === chosenTheme) {
+          wechatOpts.wechat_layout = savedLayout;
+        } else {
+          wechatOpts.wechat_layout = {
+            ...(savedLayout || {}),
+            theme_id: chosenTheme,
+            custom_primary: null,
+            custom_palette: null,
+          };
+        }
+      }
     }
     const mergedOpts = manual
       ? { ok: true as const, value: {} }

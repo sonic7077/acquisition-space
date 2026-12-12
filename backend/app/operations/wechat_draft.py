@@ -173,88 +173,29 @@ def _render_inline_md(escaped_text: str) -> str:
     return re.sub(r"\*\*([^*]{1,80})\*\*", r'<strong style="color:#111827;font-weight:700;">\1</strong>', escaped_text)
 
 
-def render_wechat_html(body: str, image_urls: list[str] | None = None) -> str:
+def render_wechat_html(
+    body: str,
+    image_urls: list[str] | None = None,
+    layout_config: dict | None = None,
+) -> str:
     """Convert plain/markdown draft copy + uploaded WeChat CDN image URLs into clean mobile HTML.
 
-    All user text is HTML-escaped BEFORE wrapping in inline-styled WeChat tags.
+    Uses the 18-component Mofang WeChat layout engine with calibrated theme palettes
+    and optional reference-article skeleton cadence. All user text is HTML-escaped BEFORE
+    wrapping in inline-styled WeChat-safe tags.
     """
-    urls = [u for u in (image_urls or []) if isinstance(u, str) and u.startswith(("http://", "https://"))]
-    blocks: list[str] = []
-    raw_lines = [ln.strip() for ln in (body or "").splitlines() if ln.strip()]
+    from .wechat_mofang import DEFAULT_THEME_ID, render_mofang_wechat_html
 
-    for line in raw_lines:
-        if line.startswith("### "):
-            txt = _render_inline_md(html.escape(line[4:].strip()))
-            blocks.append(
-                f'<h3 style="margin:22px 0 10px;font-size:17px;font-weight:700;color:#111827;line-height:1.5;">{txt}</h3>'
-            )
-        elif line.startswith("## "):
-            txt = _render_inline_md(html.escape(line[3:].strip()))
-            blocks.append(
-                f'<h2 style="margin:26px 0 12px;padding-left:10px;border-left:4px solid #2563eb;'
-                f'font-size:18px;font-weight:700;color:#0f172a;line-height:1.45;">{txt}</h2>'
-            )
-        elif line.startswith("# "):
-            txt = _render_inline_md(html.escape(line[2:].strip()))
-            blocks.append(
-                f'<h2 style="margin:26px 0 12px;padding-left:10px;border-left:4px solid #2563eb;'
-                f'font-size:19px;font-weight:700;color:#0f172a;line-height:1.45;">{txt}</h2>'
-            )
-        elif line.startswith("> "):
-            txt = _render_inline_md(html.escape(line[2:].strip()))
-            blocks.append(
-                f'<blockquote style="margin:16px 0;padding:12px 14px;background:#f8fafc;'
-                f'border-left:3px solid #94a3b8;color:#334155;font-size:15px;line-height:1.75;">{txt}</blockquote>'
-            )
-        elif re.match(r"^(?:[一二三四五六七八九十]+[、.．]|第[一二三四五六七八九十0-9]+[步点条项部分])", line) and len(line) <= 28:
-            txt = _render_inline_md(html.escape(line))
-            blocks.append(
-                f'<h2 style="margin:24px 0 10px;padding-left:10px;border-left:4px solid #2563eb;'
-                f'font-size:18px;font-weight:700;color:#0f172a;line-height:1.45;">{txt}</h2>'
-            )
-        elif re.match(r"^[-*•·]\s+", line):
-            txt = _render_inline_md(html.escape(re.sub(r"^[-*•·]\s+", "", line)))
-            blocks.append(
-                f'<p style="margin:10px 0;padding-left:12px;font-size:16px;color:#1f2937;line-height:1.8;">• {txt}</p>'
-            )
-        else:
-            txt = _render_inline_md(html.escape(line))
-            blocks.append(
-                f'<p style="margin:14px 0;font-size:16px;color:#1f2937;line-height:1.85;letter-spacing:0.3px;">{txt}</p>'
-            )
-
-    if not blocks:
-        blocks.append("<p></p>")
-
-    if urls:
-        # Interleave uploaded body images evenly across the article paragraphs
-        n_blocks = len(blocks)
-        n_imgs = len(urls)
-        step = max(1, n_blocks // (n_imgs + 1))
-        merged: list[str] = []
-        img_idx = 0
-        for idx, blk in enumerate(blocks, start=1):
-            merged.append(blk)
-            if img_idx < n_imgs and idx % step == 0 and idx < n_blocks:
-                safe_url = html.escape(urls[img_idx], quote=True)
-                merged.append(
-                    f'<p style="margin:20px 0;text-align:center;">'
-                    f'<img src="{safe_url}" style="max-width:100%;height:auto;border-radius:8px;display:block;margin:0 auto;" />'
-                    f'</p>'
-                )
-                img_idx += 1
-        while img_idx < n_imgs:
-            safe_url = html.escape(urls[img_idx], quote=True)
-            merged.append(
-                f'<p style="margin:20px 0;text-align:center;">'
-                f'<img src="{safe_url}" style="max-width:100%;height:auto;border-radius:8px;display:block;margin:0 auto;" />'
-                f'</p>'
-            )
-            img_idx += 1
-        blocks = merged
-
-    inner = "".join(blocks)
-    return f'<section style="font-family:-apple-system,BlinkMacSystemFont,\'PingFang SC\',\'Helvetica Neue\',sans-serif;">{inner}</section>'
+    cfg = layout_config if isinstance(layout_config, dict) else {}
+    rendered = render_mofang_wechat_html(
+        body or "",
+        image_urls=image_urls,
+        theme_id=str(cfg.get("theme_id") or DEFAULT_THEME_ID),
+        custom_primary=cfg.get("custom_primary"),
+        custom_palette=cfg.get("custom_palette") if isinstance(cfg.get("custom_palette"), dict) else None,
+        skeleton=cfg.get("skeleton") if isinstance(cfg.get("skeleton"), list) else None,
+    )
+    return str(rendered["html"])
 
 
 def verify_official_account(*, app_id: str, app_secret: str) -> WechatVerifyResult:
@@ -299,6 +240,7 @@ def push_official_account_draft(
     need_open_comment: int = 0,
     only_fans_can_comment: int = 0,
     auto_publish: bool = False,
+    layout_config: dict | None = None,
 ) -> WechatDraftResult:
     app_id = (app_id or "").strip()
     app_secret = (app_secret or "").strip()
@@ -354,7 +296,7 @@ def push_official_account_draft(
                 body_urls.append(cdn_url)
 
             # 3. Render clean mobile-ready WeChat HTML and create draft
-            html_content = render_wechat_html(body, body_urls)
+            html_content = render_wechat_html(body, body_urls, layout_config=layout_config)
             clean_digest = (digest or "").strip() or re.sub(r"\s+", " ", (body or "")).strip()[:120]
             article: dict[str, object] = {
                 "title": (title or "未命名草稿").strip()[:64],
