@@ -759,6 +759,9 @@ def register(app, get_db, current, audit):
         title = str(draft.payload.get('title') or '')
         body = str(draft.payload.get('body') or '')
         extras = str(draft.payload.get('extras') or '')
+        can_write = can_record(db, user, draft, write=True)
+        # Release SQLite BEGIN IMMEDIATE write lock before external web image search HTTP calls.
+        db.rollback()
         transport = getattr(app.state, 'web_image_transport', None)
         query = data.query.strip()
         if query:
@@ -775,15 +778,20 @@ def register(app, get_db, current, audit):
             result = web_images.auto_match_for_draft(
                 title, body, extras, max_slots=data.max_slots, transport=transport,
             )
-            if can_record(db, user, draft, write=True):
-                draft.payload = {**draft.payload, 'web_image_suggestions': result}
-                draft.updated_at = now()
-                db.commit()
+            if can_write:
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                fresh = db.get(Record, draft_id)
+                if fresh and live_record(fresh, 'drafts') and can_record(db, user, fresh, write=True):
+                    fresh.payload = {**fresh.payload, 'web_image_suggestions': result}
+                    fresh.updated_at = now()
+                    db.commit()
+                else:
+                    db.rollback()
         return result
 
     @app.post('/api/assets/web-images/{draft_id}/attach')
     def attach_web_images(draft_id: str, data: WebAttachInput, user=Depends(current), db=Depends(get_db)):
-        draft = _require_draft(db, user, draft_id, write=True, version=data.version)
+        _require_draft(db, user, draft_id, write=True, version=data.version)
         existing_count = sum(
             1 for a in db.scalars(select(Record).where(Record.kind == 'assets'))
             if live_record(a, 'assets')
@@ -793,6 +801,8 @@ def register(app, get_db, current, audit):
         )
         if existing_count + len(data.items) > 35:
             raise HTTPException(422, f'当前稿件已有 {existing_count} 张配图，最多关联 35 张')
+        # Release SQLite BEGIN IMMEDIATE write lock before downloading remote images over HTTP.
+        db.rollback()
 
         transport = getattr(app.state, 'web_image_transport', None)
         downloaded: list[tuple[WebAttachItem, bytes, str, tuple[int, int]]] = []
@@ -805,6 +815,17 @@ def register(app, get_db, current, audit):
         written: list[Path] = []
         created: list[dict] = []
         try:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            draft = _require_draft(db, user, draft_id, write=True, version=data.version)
+            existing_count = sum(
+                1 for a in db.scalars(select(Record).where(Record.kind == 'assets'))
+                if live_record(a, 'assets')
+                and a.payload.get('draft_id') == draft_id
+                and a.payload.get('draft_version') == data.version
+                and a.payload.get('type') == 'image'
+            )
+            if existing_count + len(downloaded) > 35:
+                raise HTTPException(422, f'当前稿件已有 {existing_count} 张配图，最多关联 35 张')
             sort_order = _next_image_sort_order(db, draft_id, data.version)
             for idx, (item, raw, mime, dims) in enumerate(downloaded, start=1):
                 ext = {'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp'}[mime]

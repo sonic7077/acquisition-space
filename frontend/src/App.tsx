@@ -184,20 +184,28 @@ export default function App() {
   useEffect(() => {
     if (!sessionId) return;
     let active = true;
+    let inFlight = false;
+    let controller: AbortController | null = null;
     const refreshPermissions = () => {
-      if (document.visibilityState !== "visible") return;
-      api<Row>("/auth/me").then(user => {
+      if (document.visibilityState !== "visible" || inFlight) return;
+      inFlight = true;
+      controller?.abort();
+      controller = new AbortController();
+      api<Row>("/auth/me", { signal: controller.signal }).then(user => {
         if (!active) return;
         setMe(current => current && current.id === user.id &&
           current.role === user.role && current.data_revision === user.data_revision &&
           JSON.stringify(current.features) === JSON.stringify(user.features) ? current : user);
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => {
+        inFlight = false;
+      });
     };
     refreshPermissions();
     const timer = window.setInterval(refreshPermissions, 15000);
     document.addEventListener("visibilitychange", refreshPermissions);
     return () => {
       active = false;
+      controller?.abort();
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", refreshPermissions);
     };
@@ -213,9 +221,14 @@ export default function App() {
       return;
     }
     let active = true;
+    let inFlight = false;
+    let controller: AbortController | null = null;
     const fetchNotifications = () => {
-      if (document.visibilityState === "hidden") return;
-      api<Row>("/notifications?limit=40", { cache: "no-store" })
+      if (document.visibilityState === "hidden" || inFlight) return;
+      inFlight = true;
+      controller?.abort();
+      controller = new AbortController();
+      api<Row>("/notifications?limit=40", { cache: "no-store", signal: controller.signal })
         .then((res) => {
           if (!active || !res) return;
           setNotifItems(Array.isArray(res.items) ? res.items : []);
@@ -224,13 +237,17 @@ export default function App() {
           setPendingMaterialsCount(Number(res.pending_materials?.count || 0));
           setUnreadDmCount(Number(res.unread_dm?.count || 0));
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
     };
     fetchNotifications();
     const timer = window.setInterval(fetchNotifications, 15000);
     document.addEventListener("visibilitychange", fetchNotifications);
     return () => {
       active = false;
+      controller?.abort();
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", fetchNotifications);
     };
@@ -241,8 +258,22 @@ export default function App() {
       setExecOpen(false);
       return;
     }
+    let active = true;
+    let inFlight = false;
+    let controller: AbortController | null = null;
     const fetchExec = () => {
-      api<Row>("/ops/nodes").then(setExecInfo).catch(() => {});
+      if (inFlight) return;
+      inFlight = true;
+      controller?.abort();
+      controller = new AbortController();
+      api<Row>("/ops/nodes", { signal: controller.signal })
+        .then((res) => {
+          if (active) setExecInfo(res);
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
     };
     fetchExec();
     const timer = window.setInterval(() => {
@@ -250,7 +281,11 @@ export default function App() {
         fetchExec();
       }
     }, 60000);
-    return () => window.clearInterval(timer);
+    return () => {
+      active = false;
+      controller?.abort();
+      window.clearInterval(timer);
+    };
   }, [canManageAccounts, version]);
   const localNodeState = useLocalNodeStatus(execInfo, me?.id, canManageAccounts ? 30000 : 0);
   useEffect(() => {

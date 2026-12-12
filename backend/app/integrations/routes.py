@@ -470,7 +470,21 @@ def register(app, get_db, current, audit):
     @app.post('/api/integrations/feishu/prepare')
     def prepare(user=Depends(current), db=Depends(get_db)):
         admin_only(user)
-        result = schema_action(db, True)
+        feishu_cfg = settings(db, 'feishu')
+        # Release write lock before calling external Feishu API.
+        db.rollback()
+        connection = None
+        try:
+            connection = Feishu(app, feishu_cfg)
+            result = connection.prepare()
+        except IntegrationError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except Exception:
+            raise HTTPException(409, '飞书连接或字段映射无效，请核对系统设置') from None
+        finally:
+            if connection:
+                connection.http.close()
+        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         audit(db, user, '准备飞书同步字段（保留原字段和公式）')
         return result
 
@@ -478,13 +492,13 @@ def register(app, get_db, current, audit):
     def prepare_library(user=Depends(current), db=Depends(get_db)):
         from .feishu_library import schema as library_schema
         admin_only(user)
+        feishu_cfg = settings(db, 'feishu')
+        db.rollback()
         connection=None
         try:
-            connection=Feishu(app,settings(db,'feishu'))
+            connection=Feishu(app, feishu_cfg)
             connection.prepare()
             result=library_schema(connection,prepare=True)
-            audit(db,user,'准备飞书材料表（知识库、写手SKILL、改写任务、IP账号）')
-            return result
         except IntegrationError as exc:
             raise HTTPException(409,str(exc)) from None
         except Exception:
@@ -492,6 +506,9 @@ def register(app, get_db, current, audit):
         finally:
             if connection:
                 connection.http.close()
+        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        audit(db,user,'准备飞书材料表（知识库、写手SKILL、改写任务、IP账号）')
+        return result
 
     @app.post('/api/integrations/feishu/preview')
     def preview(data: SyncInput, user=Depends(current), db=Depends(get_db)):

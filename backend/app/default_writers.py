@@ -415,7 +415,7 @@ def _extract_oral_style_locally(text: str, filename: str) -> dict:
     }
 
 
-def _analyze_oral_transcript(app, db, text: str, filename: str, speaker: str = '') -> dict:
+def _analyze_oral_transcript(app, db, text: str, filename: str, speaker: str = '', *, model_cfg: dict | None = None) -> dict:
     snippet = text.strip()
     if speaker:
         try:
@@ -427,8 +427,9 @@ def _analyze_oral_transcript(app, db, text: str, filename: str, speaker: str = '
             pass
 
     excerpt = snippet[:3000]
-    row = db.get(Record, 'system-settings')
-    model_cfg = (row.payload or {}).get('model', {}) if row else {}
+    if model_cfg is None:
+        row = db.get(Record, 'system-settings')
+        model_cfg = dict((row.payload or {}).get('model', {}) or {}) if row else {}
     if model_cfg.get('enabled') and all(model_cfg.get(k) for k in ('base_url', 'model', 'api_key_encrypted')):
         try:
             from .integrations.common import client as http_client
@@ -498,9 +499,14 @@ def register(app, get_db, current, audit):
     ):
         builtin(PREFIX + skill)
         filename = file.filename or '口播样本.txt'
+        settings_row = db.get(Record, 'system-settings')
+        model_cfg = dict((settings_row.payload or {}).get('model', {}) or {}) if settings_row else {}
+        # Release SQLite BEGIN IMMEDIATE write lock before reading upload, audio transcription, or LLM HTTP calls.
+        db.rollback()
         raw = file.file.read(MAX_ORAL_MEDIA_FILE + 1)
         transcript_text = _extract_oral_text_from_upload(filename, raw)
-        result = _analyze_oral_transcript(app, db, transcript_text, filename, speaker=speaker.strip())
+        result = _analyze_oral_transcript(app, db, transcript_text, filename, speaker=speaker.strip(), model_cfg=model_cfg)
+        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         audit(db, user, '解析老板日常口播文件', f'{skill}:{result["filename"]}')
         return result
 

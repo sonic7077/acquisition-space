@@ -2476,24 +2476,12 @@ class VcatOperationsService:
             db.flush()
 
             resolved = self._wechat_creds_for_account(db, acc)
-            verify_note = None
-            if verify and resolved["configured"]:
-                vres = verify_official_account(app_id=resolved["app_id"], app_secret=resolved["app_secret"])
-                acc.last_verified_at = now()
-                if vres.ok:
-                    acc.login_status = "API已连通"
-                    acc.is_verified = True
-                    acc.verify_summary_json = {"ok": True, "draft_count": vres.draft_count, "source": resolved["source"]}
-                else:
-                    acc.login_status = "API异常"
-                    acc.is_verified = False
-                    acc.verify_summary_json = {"ok": False, "error": vres.error_message, "ip_hint": vres.ip_hint}
-                    verify_note = vres.error_message
-            elif resolved["configured"]:
-                acc.login_status = acc.login_status if acc.login_status == "API已连通" else "已配置待测"
-            else:
+            saved_account_id = acc.id
+            if not resolved["configured"]:
                 acc.login_status = "待配置密钥"
                 acc.is_verified = False
+            elif not verify:
+                acc.login_status = acc.login_status if acc.login_status == "API已连通" else "已配置待测"
 
             acc.updated_at = now()
             db.add(Record(
@@ -2502,19 +2490,42 @@ class VcatOperationsService:
                 payload={"actor": actor.name or actor.username, "action": "配置微信公众号官方API账号", "object_id": acc.id},
             ))
             db.commit()
-            item = _account_dict(acc, None)
-            item.update(
-                node_name="服务端直连微信官方 API",
-                node_status="online",
-                wechat_configured=resolved["configured"],
-                wechat_certified=resolved["certified"],
-                wechat_author=resolved["author"],
-                wechat_app_id_masked=resolved["app_id_masked"],
-                wechat_cred_source=resolved["source"],
-                wechat_need_open_comment=resolved["need_open_comment"],
-                verify_warning=verify_note,
-            )
-            return item
+            base_item = _account_dict(acc, None)
+
+        verify_note = None
+        if verify and resolved["configured"]:
+            # Run external WeChat API verification outside any SQLite session/transaction.
+            vres = verify_official_account(app_id=resolved["app_id"], app_secret=resolved["app_secret"])
+            with self.Session() as db2:
+                db2.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                acc2 = db2.get(PlatformAccount, saved_account_id)
+                if acc2:
+                    acc2.last_verified_at = now()
+                    if vres.ok:
+                        acc2.login_status = "API已连通"
+                        acc2.is_verified = True
+                        acc2.verify_summary_json = {"ok": True, "draft_count": vres.draft_count, "source": resolved["source"]}
+                    else:
+                        acc2.login_status = "API异常"
+                        acc2.is_verified = False
+                        acc2.verify_summary_json = {"ok": False, "error": vres.error_message, "ip_hint": vres.ip_hint}
+                        verify_note = vres.error_message
+                    acc2.updated_at = now()
+                    db2.commit()
+                    base_item = _account_dict(acc2, None)
+
+        base_item.update(
+            node_name="服务端直连微信官方 API",
+            node_status="online",
+            wechat_configured=resolved["configured"],
+            wechat_certified=resolved["certified"],
+            wechat_author=resolved["author"],
+            wechat_app_id_masked=resolved["app_id_masked"],
+            wechat_cred_source=resolved["source"],
+            wechat_need_open_comment=resolved["need_open_comment"],
+            verify_warning=verify_note,
+        )
+        return base_item
 
     def verify_wechat_account(self, actor: User, account_id: str) -> dict[str, Any]:
         with self.Session() as db:
@@ -4861,17 +4872,111 @@ class VcatOperationsService:
                 count += 1
         return count
 
-    def _execute_draft_or_publish_attempt(
+    def _dispatch_wechat_attempt(
         self,
         attempt_id: str,
         *,
-        actor: User | None = None,
-        force_prepublish_draft: bool = False,
-        now_dt: datetime | None = None,
+        actor_label: str,
+        wx_call: dict[str, Any],
     ) -> dict[str, Any]:
-        actor_label = (actor.username or actor.id) if actor else "system:publish-service"
-        current_dt = now_dt or datetime.now(timezone.utc)
-        current_utc = current_dt.isoformat()
+        # Run WeChat cover/image upload & draft push completely outside any DB session.
+        wres = push_official_account_draft(**wx_call)
+        with self.Session() as db2:
+            db2.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            a2 = db2.get(PublishAttempt, attempt_id)
+            t2 = db2.get(PublishTarget, a2.target_id)
+            if wres.ok and wres.published_state == "submitted" and wres.publish_id:
+                a2.state = "PUBLISHING"
+                a2.vendor_draft_id = wres.media_id
+                a2.platform_post_id = wres.publish_id
+                a2.remote_status = "freepublish_submitted"
+                a2.error_message = None
+                a2.verification_status = "verifying"
+                img_note = f"（含 {wres.uploaded_body_images} 张正文插图）" if wres.uploaded_body_images else ""
+                a2.verification_detail = f"已推送草稿并提交微信正式发表{img_note}，系统将自动核对发表状态并回填文章链接"
+                a2.last_verified_at = now()
+                t2.status = "PUBLISHING"
+                t2.vcat_draft_id = wres.media_id
+                t2.draft_pushed_at_utc = now()
+                t2.last_error_stage = None
+                _record_publish_event(
+                    db2,
+                    target=t2,
+                    attempt_id=a2.id,
+                    event_type="PUBLISH_SUBMITTED",
+                    status_after="publishing",
+                    actor=actor_label,
+                    detail={
+                        "vcat_draft_id": wres.media_id,
+                        "publish_id": wres.publish_id,
+                        "uploaded_body_images": wres.uploaded_body_images,
+                        "mode": wres.mode,
+                    },
+                )
+            elif wres.ok:
+                a2.state = "DRAFT_PUSHED"
+                a2.vendor_draft_id = wres.media_id or f"manual-{a2.id[:8]}"
+                img_note = f"（含 {wres.uploaded_body_images} 张正文插图）" if wres.uploaded_body_images else ""
+                if wres.warning_message:
+                    a2.error_message = wres.warning_message
+                    a2.verification_detail = wres.warning_message
+                elif wres.mode == "official_api":
+                    a2.error_message = None
+                    a2.verification_detail = f"已推送至微信公众号草稿箱{img_note}，可一键转正式发表或前往公众平台后台群发"
+                else:
+                    a2.error_message = "已登记为公众号草稿待人工后台群发（未配置公众号API密钥）"
+                    a2.verification_detail = a2.error_message
+                a2.verification_status = "confirmed_success"
+                a2.last_verified_at = now()
+                t2.status = "DRAFT_PUSHED"
+                t2.vcat_draft_id = a2.vendor_draft_id
+                t2.draft_pushed_at_utc = now()
+                t2.last_error_stage = None
+                _record_publish_event(
+                    db2,
+                    target=t2,
+                    attempt_id=a2.id,
+                    event_type="DRAFT_SUCCEEDED",
+                    status_after="draft_ready",
+                    actor=actor_label,
+                    detail={
+                        "vcat_draft_id": a2.vendor_draft_id,
+                        "uploaded_body_images": wres.uploaded_body_images,
+                        "mode": wres.mode,
+                    },
+                )
+            else:
+                a2.state = "RETRYABLE_FAILED"
+                a2.error_class = "WECHAT_DRAFT_ERROR"
+                a2.error_message = wres.error_message
+                a2.verification_status = "confirmed_failed"
+                a2.verification_detail = f"公众号推送失败：{wres.error_message}"
+                a2.last_verified_at = now()
+                t2.status = "RETRYABLE_FAILED"
+                t2.last_error_stage = "draft"
+                _record_publish_event(
+                    db2,
+                    target=t2,
+                    attempt_id=a2.id,
+                    event_type="DRAFT_FAILED",
+                    status_after="failed",
+                    actor=actor_label,
+                    detail={"error_message": wres.error_message},
+                )
+            a2.updated_at = now()
+            db2.commit()
+            return _attempt_dict(a2, t2, db2.get(PlatformAccount, t2.account_id))
+
+    def _prepare_publish_attempt(
+        self,
+        attempt_id: str,
+        *,
+        actor: User | None,
+        actor_label: str,
+        force_prepublish_draft: bool,
+        current_dt: datetime,
+        current_utc: str,
+    ) -> dict[str, Any]:
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             att = db.get(PublishAttempt, attempt_id)
@@ -4883,7 +4988,7 @@ class VcatOperationsService:
             if actor and not self._can_access_target(db, actor, target, write=True):
                 raise HTTPException(403, "无权执行该发布任务")
             if att.state != "QUEUED":
-                return _attempt_dict(att, target, acc)
+                return {"kind": "done", "attempt": _attempt_dict(att, target, acc)}
 
             schedule = db.get(Record, target.schedule_id)
             owner_id = target.created_by or (schedule.owner_id if schedule else None)
@@ -4941,7 +5046,7 @@ class VcatOperationsService:
                     detail={"error_class": "DRAFT_INVALID", "error_message": err},
                 )
                 db.commit()
-                return _attempt_dict(att, target, acc)
+                return {"kind": "done", "attempt": _attempt_dict(att, target, acc)}
 
             if target.platform == "GongZhongHao":
                 wx_creds = self._wechat_creds_for_account(db, acc, fallback_owner=owner)
@@ -4989,106 +5094,24 @@ class VcatOperationsService:
                 wx_layout = wx_opts.get("wechat_layout") or snap.get("wechat_layout")
                 if not wx_layout and wx_opts.get("theme_id"):
                     wx_layout = {"theme_id": str(wx_opts["theme_id"])}
-                wres = push_official_account_draft(
-                    app_id=app_id,
-                    app_secret=app_secret,
-                    title=snap.get("title", ""),
-                    body=snap.get("desc", ""),
-                    cover_path=cover_path,
-                    author=author,
-                    body_image_paths=body_image_paths,
-                    digest=digest,
-                    content_source_url=source_url,
-                    need_open_comment=need_open_comment,
-                    only_fans_can_comment=only_fans,
-                    auto_publish=want_auto_publish,
-                    layout_config=wx_layout if isinstance(wx_layout, dict) else None,
-                )
-                with self.Session() as db2:
-                    db2.connection().exec_driver_sql("BEGIN IMMEDIATE")
-                    a2 = db2.get(PublishAttempt, attempt_id)
-                    t2 = db2.get(PublishTarget, a2.target_id)
-                    if wres.ok and wres.published_state == "submitted" and wres.publish_id:
-                        a2.state = "PUBLISHING"
-                        a2.vendor_draft_id = wres.media_id
-                        a2.platform_post_id = wres.publish_id
-                        a2.remote_status = "freepublish_submitted"
-                        a2.error_message = None
-                        a2.verification_status = "verifying"
-                        img_note = f"（含 {wres.uploaded_body_images} 张正文插图）" if wres.uploaded_body_images else ""
-                        a2.verification_detail = f"已推送草稿并提交微信正式发表{img_note}，系统将自动核对发表状态并回填文章链接"
-                        a2.last_verified_at = now()
-                        t2.status = "PUBLISHING"
-                        t2.vcat_draft_id = wres.media_id
-                        t2.draft_pushed_at_utc = now()
-                        t2.last_error_stage = None
-                        _record_publish_event(
-                            db2,
-                            target=t2,
-                            attempt_id=a2.id,
-                            event_type="PUBLISH_SUBMITTED",
-                            status_after="publishing",
-                            actor=actor_label,
-                            detail={
-                                "vcat_draft_id": wres.media_id,
-                                "publish_id": wres.publish_id,
-                                "uploaded_body_images": wres.uploaded_body_images,
-                                "mode": wres.mode,
-                            },
-                        )
-                    elif wres.ok:
-                        a2.state = "DRAFT_PUSHED"
-                        a2.vendor_draft_id = wres.media_id or f"manual-{a2.id[:8]}"
-                        img_note = f"（含 {wres.uploaded_body_images} 张正文插图）" if wres.uploaded_body_images else ""
-                        if wres.warning_message:
-                            a2.error_message = wres.warning_message
-                            a2.verification_detail = wres.warning_message
-                        elif wres.mode == "official_api":
-                            a2.error_message = None
-                            a2.verification_detail = f"已推送至微信公众号草稿箱{img_note}，可一键转正式发表或前往公众平台后台群发"
-                        else:
-                            a2.error_message = "已登记为公众号草稿待人工后台群发（未配置公众号API密钥）"
-                            a2.verification_detail = a2.error_message
-                        a2.verification_status = "confirmed_success"
-                        a2.last_verified_at = now()
-                        t2.status = "DRAFT_PUSHED"
-                        t2.vcat_draft_id = a2.vendor_draft_id
-                        t2.draft_pushed_at_utc = now()
-                        t2.last_error_stage = None
-                        _record_publish_event(
-                            db2,
-                            target=t2,
-                            attempt_id=a2.id,
-                            event_type="DRAFT_SUCCEEDED",
-                            status_after="draft_ready",
-                            actor=actor_label,
-                            detail={
-                                "vcat_draft_id": a2.vendor_draft_id,
-                                "uploaded_body_images": wres.uploaded_body_images,
-                                "mode": wres.mode,
-                            },
-                        )
-                    else:
-                        a2.state = "RETRYABLE_FAILED"
-                        a2.error_class = "WECHAT_DRAFT_ERROR"
-                        a2.error_message = wres.error_message
-                        a2.verification_status = "confirmed_failed"
-                        a2.verification_detail = f"公众号推送失败：{wres.error_message}"
-                        a2.last_verified_at = now()
-                        t2.status = "RETRYABLE_FAILED"
-                        t2.last_error_stage = "draft"
-                        _record_publish_event(
-                            db2,
-                            target=t2,
-                            attempt_id=a2.id,
-                            event_type="DRAFT_FAILED",
-                            status_after="failed",
-                            actor=actor_label,
-                            detail={"error_message": wres.error_message},
-                        )
-                    a2.updated_at = now()
-                    db2.commit()
-                    return _attempt_dict(a2, t2, db2.get(PlatformAccount, t2.account_id))
+                return {
+                    "kind": "wechat",
+                    "wx_call": {
+                        "app_id": app_id,
+                        "app_secret": app_secret,
+                        "title": snap.get("title", ""),
+                        "body": snap.get("desc", ""),
+                        "cover_path": cover_path,
+                        "author": author,
+                        "body_image_paths": body_image_paths,
+                        "digest": digest,
+                        "content_source_url": source_url,
+                        "need_open_comment": need_open_comment,
+                        "only_fans_can_comment": only_fans,
+                        "auto_publish": want_auto_publish,
+                        "layout_config": wx_layout if isinstance(wx_layout, dict) else None,
+                    },
+                }
 
             # Unified user multi-node / local-machine availability check before SUBMITTING
             is_draft_call = force_prepublish_draft or target.execution_mode == "draft"
@@ -5111,10 +5134,11 @@ class VcatOperationsService:
                     detail={"error_class": "CLIENT_OFFLINE", "error_message": att.error_message},
                 )
                 db.commit()
-                return _attempt_dict(att, target, acc)
+                return {"kind": "done", "attempt": _attempt_dict(att, target, acc)}
             att.node_id = node.id
             att.node_name_snapshot = node.name
             exec_node_id = node.id
+            account_id = acc.id
 
             description = video_publish_copy(draft.payload)
             if snap.get("desc") != description:
@@ -5235,24 +5259,61 @@ class VcatOperationsService:
                 )
             attempt_no = att.attempt_no
             db.commit()
+            return {
+                "kind": "mcp",
+                "exec_node_id": exec_node_id,
+                "account_id": account_id,
+                "tool_name": tool_name,
+                "args": args,
+                "media_refs": media_refs,
+                "attempt_no": attempt_no,
+            }
+
+    def _execute_draft_or_publish_attempt(
+        self,
+        attempt_id: str,
+        *,
+        actor: User | None = None,
+        force_prepublish_draft: bool = False,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        actor_label = (actor.username or actor.id) if actor else "system:publish-service"
+        current_dt = now_dt or datetime.now(timezone.utc)
+        current_utc = current_dt.isoformat()
+        plan = self._prepare_publish_attempt(
+            attempt_id,
+            actor=actor,
+            actor_label=actor_label,
+            force_prepublish_draft=force_prepublish_draft,
+            current_dt=current_dt,
+            current_utc=current_utc,
+        )
+        if plan["kind"] == "done":
+            return plan["attempt"]
+        if plan["kind"] == "wechat":
+            return self._dispatch_wechat_attempt(
+                attempt_id,
+                actor_label=actor_label,
+                wx_call=plan["wx_call"],
+            )
 
         _, res = self._execute_mcp(
             actor=actor,
-            node_id=exec_node_id,
-            account_id=acc.id,
+            node_id=plan["exec_node_id"],
+            account_id=plan["account_id"],
             action_type="execute_publish",
-            tool_name=tool_name,
-            arguments=args,
-            media_refs=media_refs,
+            tool_name=plan["tool_name"],
+            arguments=plan["args"],
+            media_refs=plan["media_refs"],
             requires_rate_limit=True,
             sync_wait_sec=45.0,
             timeout_sec=300,
-            action_id=f"attempt-{attempt_id}-{attempt_no}",
+            action_id=f"attempt-{attempt_id}-{plan['attempt_no']}",
         )
 
         return self._finalize_attempt_from_result(
             attempt_id,
-            tool_name=tool_name,
+            tool_name=plan["tool_name"],
             res=res,
             actor=actor,
             force_prepublish_draft=force_prepublish_draft,
@@ -9197,30 +9258,42 @@ class VcatOperationsService:
         except Exception:
             pass
 
-    def _has_idle_online_node_for_actor(self, actor: User) -> bool:
+    def _has_idle_online_node_for_actor(self, actor: User, *, db=None) -> bool:
+        def _query(session) -> bool:
+            q = select(ExecutorNode).where(
+                ExecutorNode.revoked_at.is_(None),
+                ExecutorNode.status == "online",
+            )
+            if actor.role != "admin":
+                q = q.where(ExecutorNode.owner_user_id == actor.id)
+            nodes = list(session.scalars(q))
+            if not nodes:
+                return False
+            node_ids = [n.id for n in nodes]
+            busy_cmd = session.scalar(
+                select(AgentCommand.id).where(
+                    AgentCommand.node_id.in_(node_ids),
+                    AgentCommand.status.in_(("queued", "running")),
+                ).limit(1)
+            )
+            return busy_cmd is None
+
         try:
-            with self.Session() as db:
-                q = select(ExecutorNode).where(
-                    ExecutorNode.revoked_at.is_(None),
-                    ExecutorNode.status == "online",
-                )
-                if actor.role != "admin":
-                    q = q.where(ExecutorNode.owner_user_id == actor.id)
-                nodes = list(db.scalars(q))
-                if not nodes:
-                    return False
-                node_ids = [n.id for n in nodes]
-                busy_cmd = db.scalar(
-                    select(AgentCommand.id).where(
-                        AgentCommand.node_id.in_(node_ids),
-                        AgentCommand.status.in_(("queued", "running")),
-                    ).limit(1)
-                )
-                return busy_cmd is None
+            if db is not None:
+                return _query(db)
+            with self.Session() as fresh_db:
+                return _query(fresh_db)
         except Exception:
             return False
 
-    def trigger_idle_dm_heartbeat(self, actor: User, *, interval_sec: float = 90.0, force: bool = False) -> bool:
+    def trigger_idle_dm_heartbeat(
+        self,
+        actor: User,
+        *,
+        interval_sec: float = 90.0,
+        force: bool = False,
+        db=None,
+    ) -> bool:
         """Non-blocking background DM cache heartbeat: skips when node is busy/offline, single-flight & backoff guarded."""
         if not force:
             if os.environ.get("ACQ_DISABLE_BG_DM_HEARTBEAT", "").strip() == "1":
@@ -9236,7 +9309,7 @@ class VcatOperationsService:
                     return False
                 if now_mono - self._dm_hb_last_run.get(actor.id, 0.0) < interval_sec:
                     return False
-            if not self._has_idle_online_node_for_actor(actor):
+            if not self._has_idle_online_node_for_actor(actor, db=db):
                 return False
             self._dm_hb_inflight.add(actor.id)
             self._dm_hb_last_run[actor.id] = now_mono

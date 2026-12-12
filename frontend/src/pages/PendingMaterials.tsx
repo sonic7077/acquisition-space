@@ -75,7 +75,9 @@ export default function PendingMaterials(
 
   useEffect(() => {
     if (!processingTranscripts) return;
-    const timer = window.setInterval(() => setPulse((v) => v + 1), 3500);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') setPulse((v) => v + 1);
+    }, 5000);
     return () => window.clearInterval(timer);
   }, [processingTranscripts]);
 

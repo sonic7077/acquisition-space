@@ -242,15 +242,21 @@ export default function Topics(
 
   useEffect(() => {
     let current = true;
-    api<Row>('/collection/status', { cache: 'no-store' }).then((result) => {
+    const controller = new AbortController();
+    api<Row>('/collection/status', { cache: 'no-store', signal: controller.signal }).then((result) => {
       if (current) {
         setService(result);
         setBudgetError(false);
       }
-    }).catch(() => {
-      if (current) setBudgetError(true);
+    }).catch((err) => {
+      if (current && !(err instanceof DOMException && err.name === 'AbortError')) {
+        setBudgetError(true);
+      }
     });
-    return () => { current = false; };
+    return () => {
+      current = false;
+      controller.abort();
+    };
   }, [version, budgetPulse]);
 
   const active = runs.some((r) => r.task === 'collection' && ['queued', 'running'].includes(r.status));
@@ -262,9 +268,10 @@ export default function Topics(
 
   useEffect(() => {
     const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
       if (backgroundActive) setPulse((value) => value + 1);
       else setBudgetPulse((value) => value + 1);
-    }, backgroundActive ? 3000 : 15000);
+    }, backgroundActive ? 5000 : 30000);
     return () => window.clearInterval(timer);
   }, [backgroundActive]);
 

@@ -1208,15 +1208,15 @@ def register(app, get_db, current, audit):
                 'notice': '当前没有待 AI 语义复判的灰区或目标线索',
             }
 
-        row_by_id = {r.id: r for r in targets}
-        all_results: list[dict[str, Any]] = []
+        batch_chunks: list[list[dict[str, Any]]] = []
         chunk_size = 10
         thresholds = rubric.get('grade_thresholds') or {'S': 5, 'A': 3, 'B': 2}
         min_eff = int(rubric.get('min_effective_score', 2))
+        target_ids = [r.id for r in targets]
 
         for start in range(0, len(targets), chunk_size):
             batch = targets[start: start + chunk_size]
-            batch_input = [
+            batch_chunks.append([
                 {
                     'id': r.id,
                     'body': str((r.payload or {}).get('body') or '')[:600],
@@ -1228,64 +1228,76 @@ def register(app, get_db, current, audit):
                     },
                 }
                 for r in batch
-            ]
-            ai_rows = _call_llm_review_chunk(app, model_cfg, rubric, owner_title, owner_text, batch_input)
-            ts = now()
-            for item in ai_rows:
-                rid = str(item.get('id') or '')
-                row = row_by_id.get(rid)
-                if row is None:
-                    continue
-                p = row.payload or {}
-                manual = set(p.get('manual_labels') or [])
-                ctype = item.get('content_type') if item.get('content_type') in TYPES else '待核实'
-                intent = item.get('intent') if item.get('intent') in INTENTS else '待核实'
-                try:
-                    score = max(0, min(5, int(item.get('lead_score') or 0)))
-                except (TypeError, ValueError):
-                    score = int(WEIGHTS.get(intent, 0))
-                grade = str(item.get('lead_grade') or score_to_grade(score, thresholds)).upper()
-                if grade not in GRADES:
-                    grade = score_to_grade(score, thresholds)
-                eff = bool(item.get('effective_demand')) and ctype != '反对' and intent in WEIGHTS and score >= min_eff
-                reason = str(item.get('reason') or 'AI结合评价体系语义复判').strip()[:140]
-                suggested_action = str(item.get('suggested_action') or '').strip()[:80]
-                ai_record = {
-                    'body_hash': _body_hash(p.get('body')),
-                    'content_type': ctype,
-                    'intent': intent,
-                    'lead_grade': grade,
-                    'lead_score': score,
-                    'effective_demand': eff,
-                    'reason': reason,
-                    'suggested_action': suggested_action,
-                    'reviewed_at': ts,
-                    'model': str(model_cfg.get('model') or ''),
-                    'owner_manual_title': owner_title,
-                    'rubric_name': str(rubric.get('name') or ''),
-                }
-                next_payload = {**p, 'ai_review': ai_record}
-                refreshed = labels(next_payload, rubric=rubric)
-                row.payload = {**next_payload, **refreshed}
-                row.updated_at = ts
-                all_results.append({
-                    'id': rid,
-                    'body': str(p.get('body') or '')[:80],
-                    'lead_grade': refreshed['lead_grade'],
-                    'lead_score': refreshed['lead_score'],
-                    'content_type': refreshed['content_type'],
-                    'intent': refreshed['intent'],
-                    'effective_demand': refreshed['effective_demand'],
-                    'reason': reason,
-                    'suggested_action': suggested_action,
-                    'preserved_manual': bool(manual),
-                })
+            ])
+
+        # Release SQLite BEGIN IMMEDIATE write lock BEFORE calling external LLM APIs!
+        db.rollback()
+        collected_ai_rows: list[dict[str, Any]] = []
+        for batch_input in batch_chunks:
+            collected_ai_rows.extend(_call_llm_review_chunk(app, model_cfg, rubric, owner_title, owner_text, batch_input))
+
+        # Re-acquire write lock only for the brief (<5ms) persistence phase.
+        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        all_results: list[dict[str, Any]] = []
+        ts = now()
+        target_id_set = set(target_ids)
+        for item in collected_ai_rows:
+            rid = str(item.get('id') or '')
+            if rid not in target_id_set:
+                continue
+            row = db.get(Record, rid)
+            if not live_record(row, 'leads'):
+                continue
+            p = row.payload or {}
+            manual = set(p.get('manual_labels') or [])
+            ctype = item.get('content_type') if item.get('content_type') in TYPES else '待核实'
+            intent = item.get('intent') if item.get('intent') in INTENTS else '待核实'
+            try:
+                score = max(0, min(5, int(item.get('lead_score') or 0)))
+            except (TypeError, ValueError):
+                score = int(WEIGHTS.get(intent, 0))
+            grade = str(item.get('lead_grade') or score_to_grade(score, thresholds)).upper()
+            if grade not in GRADES:
+                grade = score_to_grade(score, thresholds)
+            eff = bool(item.get('effective_demand')) and ctype != '反对' and intent in WEIGHTS and score >= min_eff
+            reason = str(item.get('reason') or 'AI结合评价体系语义复判').strip()[:140]
+            suggested_action = str(item.get('suggested_action') or '').strip()[:80]
+            ai_record = {
+                'body_hash': _body_hash(p.get('body')),
+                'content_type': ctype,
+                'intent': intent,
+                'lead_grade': grade,
+                'lead_score': score,
+                'effective_demand': eff,
+                'reason': reason,
+                'suggested_action': suggested_action,
+                'reviewed_at': ts,
+                'model': str(model_cfg.get('model') or ''),
+                'owner_manual_title': owner_title,
+                'rubric_name': str(rubric.get('name') or ''),
+            }
+            next_payload = {**p, 'ai_review': ai_record}
+            refreshed = labels(next_payload, rubric=rubric)
+            row.payload = {**next_payload, **refreshed}
+            row.updated_at = ts
+            all_results.append({
+                'id': rid,
+                'body': str(p.get('body') or '')[:80],
+                'lead_grade': refreshed['lead_grade'],
+                'lead_score': refreshed['lead_score'],
+                'content_type': refreshed['content_type'],
+                'intent': refreshed['intent'],
+                'effective_demand': refreshed['effective_demand'],
+                'reason': reason,
+                'suggested_action': suggested_action,
+                'preserved_manual': bool(manual),
+            })
 
         db.flush()
-        audit(db, user, 'AI语义复判客户线索', f'{len(all_results)}/{len(targets)}')
+        audit(db, user, 'AI语义复判客户线索', f'{len(all_results)}/{len(target_ids)}')
         return {
             'reviewed': len(all_results),
-            'total_candidates': len(targets),
+            'total_candidates': len(target_ids),
             'owner_manual_used': owner_title or None,
             'results': all_results,
         }
@@ -1508,9 +1520,10 @@ def register(app, get_db, current, audit):
         keywords = rule_keywords
         source = 'rule'
 
-        # Try AI keyword generation when model is enabled; gracefully fall back to rule keywords on any issue.
+        # Try AI keyword generation when model is enabled; release DB transaction before external HTTP I/O.
         settings_row = db.get(Record, 'system-settings')
-        model_cfg = (settings_row.payload or {}).get('model', {}) if settings_row else {}
+        model_cfg = dict((settings_row.payload or {}).get('model', {}) if settings_row else {})
+        db.rollback()
         if model_cfg.get('enabled') and all(model_cfg.get(k) for k in ('base_url', 'model', 'api_key_encrypted')):
             try:
                 api_key = app.state.secrets.decrypt(model_cfg['api_key_encrypted'])

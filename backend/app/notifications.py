@@ -349,7 +349,7 @@ def register(app, get_db, current):
             ops_service = getattr(app.state, 'ops_service', None)
             if ops_service is not None:
                 try:
-                    ops_service.trigger_idle_dm_heartbeat(user)
+                    ops_service.trigger_idle_dm_heartbeat(user, db=db)
                 except Exception:
                     pass
         read_ids, read_all_before = _load_read_state(db, user.id)

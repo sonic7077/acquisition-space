@@ -228,18 +228,37 @@ def create_app(data_dir=None):
             response.headers['Cache-Control'] = 'no-store'
         return response
 
+    _READONLY_POST_SUFFIXES = ('/context', '/preview', '/topic-keywords', '/examples', '/derive-palette')
+
     def get_db(request: Request):
-        is_write = request.method not in ('GET', 'HEAD', 'OPTIONS')
+        path = request.url.path
+        is_write = (
+            request.method not in ('GET', 'HEAD', 'OPTIONS')
+            and not (request.method == 'POST' and path.endswith(_READONLY_POST_SUFFIXES))
+        )
         with Session() as db:
             if is_write:
                 # BEGIN IMMEDIATE serializes read/check/write invariants across processes.
-                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                # Retry briefly on transient SQLite lock contention before bubbling up.
+                from sqlalchemy.exc import OperationalError as SAOperationalError
+                for attempt in range(3):
+                    try:
+                        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                        break
+                    except SAOperationalError as exc:
+                        msg = str(exc).lower()
+                        if attempt < 2 and ('locked' in msg or 'busy' in msg):
+                            db.rollback()
+                            time.sleep(0.08 * (attempt + 1))
+                            continue
+                        raise
             try:
                 yield db
-                if is_write:
+                if is_write and db.in_transaction():
                     db.commit()
             except Exception:
-                db.rollback()
+                if db.in_transaction():
+                    db.rollback()
                 raise
 
     def authenticated_user(request: Request, db):
@@ -313,7 +332,7 @@ def create_app(data_dir=None):
 
     @app.get('/api/health')
     def health():
-        return {'status': 'ok', 'version': '0.1.0'}
+        return {'status': 'ok', 'version': '0.1.0', 'db_pool': type(engine.pool).__name__}
 
     def session_profile(db, user):
         scope = []
@@ -819,6 +838,7 @@ def create_app(data_dir=None):
         app_id = str(payload.get('app_id') or cfg.get('app_id') or '').strip()
         raw_secret = str(payload.get('app_secret') or '').strip()
         app_secret = raw_secret or app.state.secrets.decrypt(cfg.get('app_secret_encrypted', ''))
+        db.rollback()
         res = verify_official_account(app_id=app_id, app_secret=app_secret)
         if not res.ok:
             raise HTTPException(502, res.error_message or '微信公众号接口连通校验失败')
@@ -1025,26 +1045,33 @@ def create_app(data_dir=None):
         app_id = str(payload.get('app_id') or p.get('app_id') or '').strip()
         raw_secret = str(payload.get('app_secret') or '').strip()
         app_secret = raw_secret or app.state.secrets.decrypt(p.get('app_secret_encrypted', ''))
+        has_rec = rec is not None
+        # Release write lock before calling external WeChat API.
+        db.rollback()
         res = verify_official_account(app_id=app_id, app_secret=app_secret)
         ts = now()
-        if rec:
-            p['last_verified_at'] = ts
-            p['verify_summary'] = (
-                {'ok': True, 'draft_count': res.draft_count}
-                if res.ok
-                else {'ok': False, 'error': res.error_message, 'ip_hint': res.ip_hint}
-            )
-            rec.payload = p
-            rec.updated_at = ts
-            acc_id = p.get('account_id')
-            acc = db.get(PlatformAccount, acc_id) if acc_id else None
-            if acc and acc.owner_user_id == user.id and acc.platform == 'GongZhongHao':
-                acc.last_verified_at = ts
-                acc.login_status = 'API已连通' if res.ok else 'API异常'
-                acc.is_verified = bool(res.ok)
-                acc.verify_summary_json = p['verify_summary']
-                acc.updated_at = ts
-            db.commit()
+        if has_rec:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            rec = db.get(Record, rec_id)
+            if rec:
+                p = dict(rec.payload or {}) if isinstance(rec.payload, dict) else {}
+                p['last_verified_at'] = ts
+                p['verify_summary'] = (
+                    {'ok': True, 'draft_count': res.draft_count}
+                    if res.ok
+                    else {'ok': False, 'error': res.error_message, 'ip_hint': res.ip_hint}
+                )
+                rec.payload = p
+                rec.updated_at = ts
+                acc_id = p.get('account_id')
+                acc = db.get(PlatformAccount, acc_id) if acc_id else None
+                if acc and acc.owner_user_id == user.id and acc.platform == 'GongZhongHao':
+                    acc.last_verified_at = ts
+                    acc.login_status = 'API已连通' if res.ok else 'API异常'
+                    acc.is_verified = bool(res.ok)
+                    acc.verify_summary_json = p['verify_summary']
+                    acc.updated_at = ts
+                db.commit()
         if not res.ok:
             raise HTTPException(502, res.error_message or '个人微信公众号接口连通校验失败')
         return {'ok': True, 'draft_count': res.draft_count}

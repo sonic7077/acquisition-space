@@ -251,6 +251,7 @@ class _TikHubLinkClient:
         if not self.enabled or not self.key:
             raise IntegrationError('管理员尚未配置或启用采集服务')
         db = self.db
+        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         sys_row = db.get(Record, 'system-settings')
         setting = (sys_row.payload or {}).get('collection', {}) if sys_row else {}
         if not setting.get('enabled') or not setting.get('api_key_encrypted'):
@@ -297,6 +298,7 @@ class _TikHubLinkClient:
                 time.sleep(1.2 * (attempt + 1))
 
         # Refund uncharged upstream 400
+        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         ledger = db.get(Record, bkey)
         if ledger and ledger.payload.get('calls', 0) > 0:
             refund_events = append_tikhub_event(
@@ -792,6 +794,8 @@ def import_author_by_link(
     raw_url = extract_source_url(source_input)
     if not raw_url:
         raise HTTPException(422, '请粘贴有效的来源链接（支持抖音、小红书、视频号、公众号链接或分享口令）')
+    # Release upfront BEGIN IMMEDIATE write lock before DNS checks and external HTTP/TikHub calls.
+    db.rollback()
     mocked = getattr(app.state, 'integration_transport', None) is not None
     if not _is_safe_public_url(raw_url, resolve_dns=not mocked):
         raise HTTPException(422, '来源链接必须是公开可访问的 http/https 网址')
@@ -800,6 +804,7 @@ def import_author_by_link(
     platform_key = detect_platform(resolved_url)
     hint = extract_share_hint(source_input)
     th = _TikHubLinkClient(app, db, user.id, '链接导入博主', hint or resolved_url)
+    db.rollback()
     author_payload: dict[str, Any] | None = None
     resolve_mode = ''
     try:
@@ -853,6 +858,7 @@ def import_author_by_link(
     clean_tier = (tier or '未分层').strip() or '未分层'
     clean_note = (note or '').strip()[:2000]
 
+    db.connection().exec_driver_sql('BEGIN IMMEDIATE')
     row = upsert(db, 'authors', ip_id, user.id, author_payload['platform_id'], author_payload)
     row.payload = {
         **row.payload,
@@ -885,6 +891,8 @@ def import_material_by_link(
     raw_url = extract_source_url(source_input)
     if not raw_url:
         raise HTTPException(422, '请粘贴有效的来源链接（支持抖音、小红书、视频号、公众号等作品链接或分享口令）')
+    # Release upfront BEGIN IMMEDIATE write lock before DNS checks and external HTTP/TikHub calls.
+    db.rollback()
     mocked = getattr(app.state, 'integration_transport', None) is not None
     if not _is_safe_public_url(raw_url, resolve_dns=not mocked):
         raise HTTPException(422, '来源链接必须是公开可访问的 http/https 网址')
@@ -893,6 +901,7 @@ def import_material_by_link(
     platform_key = detect_platform(resolved_url)
     hint = extract_share_hint(source_input)
     th = _TikHubLinkClient(app, db, user.id, '链接导入素材', hint or resolved_url)
+    db.rollback()
     mat_payload: dict[str, Any] | None = None
     author_payload: dict[str, Any] | None = None
     resolve_mode = ''
@@ -960,6 +969,7 @@ def import_material_by_link(
     transcript_queued = False
     author_record = None
     author_row = None
+    db.connection().exec_driver_sql('BEGIN IMMEDIATE')
     if author_payload and author_payload.get('platform_id'):
         author_payload['collected_at'] = author_payload.get('collected_at') or now()
         author_row = upsert(db, 'authors', ip_id, user.id, author_payload['platform_id'], author_payload)

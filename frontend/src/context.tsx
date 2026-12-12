@@ -53,15 +53,18 @@ export function useRowsState(path: string, version: number) {
     }));
 
     let timer: number | undefined;
+    let controller: AbortController | null = null;
     const fetchWithRetry = async (attempt: number) => {
+      controller?.abort();
+      controller = new AbortController();
       try {
-        const rows = await api<Row[]>(path);
+        const rows = await api<Row[]>(path, { signal: controller.signal });
         if (!active) return;
         const list = Array.isArray(rows) ? rows : [];
         rowsCache.set(path, list);
         setState({ path, rows: list, loading: false, error: "" });
       } catch (err) {
-        if (!active) return;
+        if (!active || (err instanceof DOMException && err.name === "AbortError")) return;
         if (attempt < 2) {
           timer = window.setTimeout(() => void fetchWithRetry(attempt + 1), attempt === 0 ? 500 : 1200);
           return;
@@ -78,6 +81,7 @@ export function useRowsState(path: string, version: number) {
     void fetchWithRetry(0);
     return () => {
       active = false;
+      controller?.abort();
       window.clearTimeout(timer);
     };
   }, [path, version, nonce]);

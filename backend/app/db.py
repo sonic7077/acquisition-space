@@ -4,6 +4,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 from sqlalchemy import create_engine, event, String, Text, JSON, Integer, Boolean, Float, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy.pool import NullPool
 
 
 def now():
@@ -404,13 +405,27 @@ class VcatActionLog(Base):
 
 
 def database(path):
-    engine = create_engine(f'sqlite:///{path}', connect_args={'check_same_thread': False, 'timeout': 30})
+    is_memory = str(path) == ':memory:'
+    engine_kwargs = {'connect_args': {'check_same_thread': False, 'timeout': 30}}
+    if not is_memory:
+        # File-based SQLite handles concurrent multi-threaded FastAPI workers best with NullPool:
+        # each Session opens a lightweight local handle (<0.1ms) and closes immediately on exit,
+        # preventing SQLAlchemy 2.0's default QueuePool(5+10=15) exhaustion and re-entrant deadlocks.
+        engine_kwargs['poolclass'] = NullPool
+    engine = create_engine(f'sqlite:///{path}', **engine_kwargs)
+
     @event.listens_for(engine, 'connect')
     def configure(dbapi, _):
-        dbapi.execute('PRAGMA journal_mode=WAL')
+        # Connection-local pragmas only (lock-free); persistent WAL mode is configured once at startup below.
+        dbapi.execute('PRAGMA busy_timeout=30000')
         dbapi.execute('PRAGMA synchronous=NORMAL')
         dbapi.execute('PRAGMA foreign_keys=ON')
-        dbapi.execute('PRAGMA busy_timeout=30000')
+        dbapi.execute('PRAGMA temp_store=MEMORY')
+
+    if not is_memory:
+        with engine.connect() as conn:
+            conn.exec_driver_sql('PRAGMA journal_mode=WAL')
+            conn.exec_driver_sql('PRAGMA wal_autocheckpoint=1000')
     Base.metadata.create_all(engine)
     with engine.begin() as conn:
         added_cols: set[tuple[str, str]] = set()
