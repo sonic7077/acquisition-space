@@ -355,7 +355,7 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
 
         <div className="ip-skill-essentials">
           <Field label="老板名称">
-            <input required disabled={!canEdit || busy} maxLength={80} value={data.name} placeholder="例如：张伟" onChange={event => changeFields({ name: event.target.value })} />
+            <input required disabled={!canEdit || busy} maxLength={80} value={data.name} placeholder="例如：张总、李总" onChange={event => changeFields({ name: event.target.value })} />
           </Field>
           <div className="field">
             <label className="field-label" htmlFor="boss-industry-input">所属行业</label>
@@ -627,7 +627,7 @@ function WriterManagement({ c, writer, drafts, busy, hasUnsavedChanges, command 
             value={learning.url} onChange={event => setLearning({ ...learning, url: event.target.value })} />
         </Field>
         <Field label="要学习的发言人">
-          <input required maxLength={100} placeholder="例如：张伟" disabled={saving}
+          <input required maxLength={100} placeholder="例如：张总、李总" disabled={saving}
             value={learning.speaker} onChange={event => setLearning({ ...learning, speaker: event.target.value })} />
         </Field>
         {learningError && <p role="alert" className="error-text">{learningError}</p>}
