@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import hashlib
 import statistics
 import time
@@ -12,6 +13,7 @@ from .common import (
     IntegrationError, tikhub_budget_key, classify_tikhub_path, append_tikhub_event,
 )
 from . import tikhub, platforms
+from .author_profile import fetch_author_profile, is_valid_xhs_user_id
 from .transcript import enqueue_transcript
 
 
@@ -255,8 +257,9 @@ class Collector:
     def search(self, opts):
         errors=[]
         candidates, authors={},{}
-        enriched_uids = set()
-        enriched_count = 0
+        enriched_keys = set()
+        enriched_counts: dict[str, int] = {}
+        mocked = getattr(self.app.state, 'integration_transport', None) is not None
         disabled_pids, disabled_sec_uids, disabled_names, disabled_no_id_names = self._load_disabled_authors()
 
         def is_disabled_author(platform: str, *, uid: str = '', sec_uid: str = '', name: str = '') -> bool:
@@ -276,45 +279,54 @@ class Collector:
                 return True
             return False
 
-        def enrich_douyin_author_now(author_dict):
-            nonlocal enriched_count
-            if not opts.get('enrich_authors') or not author_dict or author_dict.get('platform') != '抖音':
-                return
-            uid = str(author_dict.get('platform_id') or '')
-            if not uid or uid in enriched_uids or enriched_count >= opts['max_videos']:
-                return
-            enriched_uids.add(uid)
-            enriched_count += 1
+        def recently_refreshed_with_followers(author_dict: dict) -> bool:
+            fans = number(author_dict.get('followers'))
+            refreshed_at = author_dict.get('profile_refreshed_at')
+            if not fans or fans <= 0 or not isinstance(refreshed_at, str) or not refreshed_at:
+                return False
             try:
-                data = self.request(tikhub.PROFILE, uid=uid)
-                raw = data.get('user') or data.get('user_info') or (data.get('data') if isinstance(data.get('data'), dict) else None) or data
-                follow_info = raw.get('follow_info') if isinstance(raw, dict) and isinstance(raw.get('follow_info'), dict) else {}
-                has_profile = isinstance(raw, dict) and (
-                    'nickname' in raw
-                    or 'follower_count' in raw
-                    or 'follower_count' in follow_info
-                    or 'mplatform_followers_count' in raw
-                )
-                if not has_profile:
-                    raise IntegrationError('TikHub 作者详情缺少昵称和粉丝数，已保留搜索时的作者资料')
-                returned_uid = raw.get('uid') or raw.get('id_str') or raw.get('id')
-                if returned_uid and str(returned_uid) != uid:
-                    raise IntegrationError('TikHub 作者详情与搜索结果的 UID 不一致，已保留搜索时的作者资料')
-                details = tikhub.author(raw)
-                fields = {'platform': author_dict['platform'], 'collected_at': now()}
-                if raw.get('nickname'):
-                    fields['title'] = details['title']
-                if details['followers'] is not None:
-                    fields['followers'] = details['followers']
+                dt = datetime.fromisoformat(refreshed_at.replace('Z', '+00:00'))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return datetime.now(timezone.utc) - dt < timedelta(hours=24)
+            except ValueError:
+                return False
+
+        def enrich_author_now(author_dict):
+            if not opts.get('enrich_authors') or not author_dict:
+                return
+            plat_cn = str(author_dict.get('platform') or '')
+            if plat_cn not in ('抖音', '小红书'):
+                return
+            pid = str(author_dict.get('platform_id') or '').strip()
+            if not pid:
+                return
+            if plat_cn == '小红书' and not is_valid_xhs_user_id(pid, mocked=mocked):
+                return
+            if recently_refreshed_with_followers(author_dict):
+                return
+            ekey = (plat_cn, pid)
+            if ekey in enriched_keys or enriched_counts.get(plat_cn, 0) >= opts['max_videos']:
+                return
+            enriched_keys.add(ekey)
+            enriched_counts[plat_cn] = enriched_counts.get(plat_cn, 0) + 1
+            try:
+                parsed = fetch_author_profile(self.request, author_dict, allow_fallback=True, mocked=mocked)
+                fields = {'platform': plat_cn, 'collected_at': now(), 'profile_refreshed_at': now()}
+                if parsed.get('title'):
+                    fields['title'] = parsed['title']
+                if parsed.get('followers') is not None and parsed['followers'] > 0:
+                    fields['followers'] = parsed['followers']
+                    fields['followers_unavailable_reason'] = None
                 for field in ('avatar', 'body', 'source', 'sec_uid'):
-                    if details[field]:
-                        fields[field] = details[field]
+                    if parsed.get(field):
+                        fields[field] = parsed[field]
                 with self.app.state.Session() as db:
-                    updated_row = upsert(db, 'authors', self.run['ip_id'], self.run['owner_id'], uid, fields)
+                    updated_row = upsert(db, 'authors', self.run['ip_id'], self.run['owner_id'], pid, fields)
                     authors[updated_row.id] = as_record(updated_row)
                     db.commit()
             except (IntegrationError, httpx.HTTPError) as exc:
-                errors.append('抖音作者详情：' + (str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'))
+                errors.append(f'{plat_cn}作者详情：' + (str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'))
 
         selected=list(dict.fromkeys(opts.get('platforms') or ['douyin']))
         for platform in selected:
@@ -390,9 +402,9 @@ class Collector:
                                     if raw_id:seen_results[raw_id]=material
                                     db.commit()
                                 self.progress(materials=len(candidates),authors=len(authors),processed=len(candidates),progress=f"{platforms.PLATFORMS[platform]} · {keyword}：第 {page} 页，自动采集评论")
-                                # Enrich Douyin author profile right away so real followers display immediately instead of 0/unknown.
-                                if platform == 'douyin' and author_row is not None:
-                                    enrich_douyin_author_now(authors.get(author_row.id))
+                                # Enrich Douyin / Xiaohongshu author profiles right away so real followers display immediately.
+                                if platform in ('douyin', 'xiaohongshu') and author_row is not None:
+                                    enrich_author_now(authors.get(author_row.id))
                                 # Every admitted work gets comments, including low-like/short works.
                                 try:
                                     self.comments(material,opts['comment_pages'])
@@ -416,8 +428,8 @@ class Collector:
                         break
                 if attempts>=opts['max_videos']:break
         if opts.get('enrich_authors'):
-            for a in [a for a in authors.values() if a.get('platform')=='抖音']:
-                enrich_douyin_author_now(a)
+            for a in [a for a in authors.values() if a.get('platform') in ('抖音', '小红书')]:
+                enrich_author_now(a)
         if errors:
             raise IntegrationError('；'.join(dict.fromkeys(errors))[:2000])
 

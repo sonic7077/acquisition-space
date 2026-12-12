@@ -335,7 +335,7 @@ export default function Topics(
   const estimate = invalidLimits.length || !validKeywords || !platforms.length ? null :
     searchTerms.length * pages * platforms.length + maxWorksPerPlatform * (
       commentPages * platforms.length + Number(platforms.includes('wechat_channels')) +
-      Number(platforms.includes('douyin'))
+      Number(platforms.includes('douyin')) + Number(platforms.includes('xiaohongshu'))
     );
 
   function buildSearchOptionsFor(kwString: string) {
@@ -540,7 +540,7 @@ export default function Topics(
                   ? <span className="error-text">调整采集范围后估算调用次数。{invalidLimits.map(({ label, min, max }) => `${label}需为 ${min}–${max} 的整数`).join('，')}。</span>
                   : estimate == null
                     ? '填写 1 至 5 个有效关键词并选择平台后，可查看本次调用上界。'
-                    : <>本次采集最多调用 <strong>{count(estimate)}</strong> 次，包括搜索、评论、视频号作品详情及抖音作者详情。已入库视频的逐字稿提取与重试优先复用本地缓存与视频直链，不占用搜索配额。</>}
+                    : <>本次采集最多调用 <strong>{count(estimate)}</strong> 次，包括搜索、评论、视频号作品详情及抖音/小红书作者详情（24 小时内已补齐粉丝数的博主不重复计次）。已入库视频的逐字稿提取与重试优先复用本地缓存与视频直链，不占用搜索配额。</>}
               </p>
               <p className="muted topic-help">作品入库后，按系统设置中的作品推荐规则统一计算。</p>
               {(!service.configured || !service.enabled) && <p className="muted topic-help">请管理员在系统设置中配置并启用采集服务。{c.me.role === 'admin' && <button type="button" className="text-button" onClick={() => c.go('settings')}>打开系统设置 <ArrowUpRight size={13} /></button>}</p>}
@@ -632,16 +632,17 @@ export default function Topics(
         const isRowBusy = rowActionBusy?.id === r.id;
         const platName = sourcePlatform(r);
         const followersDisplay =
-          a?.followers == null || (platName === '抖音' && Number(a.followers) === 0)
+          a?.followers == null || ((platName === '抖音' || platName === '视频号') && Number(a.followers) === 0)
             ? '—'
             : count(a.followers);
         const followersHint =
           followersDisplay === '—'
-            ? platName === '小红书'
-              ? '小红书关键词搜索接口不返回作者粉丝数'
-              : platName === '视频号'
-                ? '微信视频号官方不公开创作者粉丝数'
-                : '历史采集或当日配额耗尽时未补齐抖音作者详情，配额充足后再次采集该作者将自动补齐'
+            ? (a?.followers_unavailable_reason
+              || (platName === '小红书'
+                ? '历史采集未拉取小红书博主详情，可前往「对标博主」页一键补全粉丝数'
+                : platName === '视频号'
+                  ? '微信视频号默认搜索不返回粉丝数，可前往「对标博主」页尝试刷新（部分账号未公开）'
+                  : '历史采集或当日配额耗尽时未补齐抖音作者详情，可前往「对标博主」页一键补全粉丝数'))
             : '';
         return <tr key={r.id} className={isRowBusy ? 'is-row-busy' : undefined}>
           <td><div className="topic-material"><div className="topic-cover">{r.cover ? <img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{platName}</span> <button className="text-button" onClick={() => c.go('authors')}>{a?.title || r.author || '未记录作者'}</button> · <span title={followersHint}>粉丝 {followersDisplay}</span> · {r.duration != null ? `${r.duration}秒` : '时长未知'}</small><small>

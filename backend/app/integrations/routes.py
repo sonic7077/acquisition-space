@@ -59,7 +59,15 @@ def search_options(data):
     opts['platforms'] = list(dict.fromkeys(data.platforms))
     opts['keywords_list'] = keywords
     maximum = min(data.max_videos, data.per_word_limit * len(keywords))
-    opts['estimated_calls'] = len(keywords) * data.pages * len(opts['platforms']) + maximum * (data.comment_pages * len(opts['platforms']) + int('wechat_channels' in opts['platforms']) + int(data.enrich_authors and 'douyin' in opts['platforms']))
+    opts['estimated_calls'] = (
+        len(keywords) * data.pages * len(opts['platforms'])
+        + maximum * (
+            data.comment_pages * len(opts['platforms'])
+            + int('wechat_channels' in opts['platforms'])
+            + int(data.enrich_authors and 'douyin' in opts['platforms'])
+            + int(data.enrich_authors and 'xiaohongshu' in opts['platforms'])
+        )
+    )
     return opts
 
 
@@ -96,6 +104,12 @@ class MaterialLinkImportInput(BaseModel):
     @classmethod
     def empty_material_ip(cls, value):
         return value or None
+
+
+class BackfillFollowersInput(BaseModel):
+    limit: int = Field(default=15, ge=1, le=30)
+    platform: str | None = None
+    include_channels: bool = False
 
 
 def register(app, get_db, current, audit):
@@ -380,6 +394,31 @@ def register(app, get_db, current, audit):
             is_own=data.is_own,
         )
         audit(db, user, '链接导入对标博主', result['author']['id'])
+        return result
+
+    @app.post('/api/authors/{key}/refresh-profile')
+    def refresh_author_profile_route(key: str, user=Depends(current), db=Depends(get_db)):
+        from .author_profile import refresh_single_author
+        if not has_feature(db, user, 'authors'):
+            raise HTTPException(403, '当前账号无权刷新对标博主资料')
+        result = refresh_single_author(app, db, user, key)
+        audit(db, user, '刷新对标博主粉丝资料', key)
+        return result
+
+    @app.post('/api/authors/backfill-followers')
+    def backfill_author_followers_route(data: BackfillFollowersInput, user=Depends(current), db=Depends(get_db)):
+        from .author_profile import backfill_missing_followers
+        if not has_feature(db, user, 'authors'):
+            raise HTTPException(403, '当前账号无权批量补全对标博主粉丝数')
+        result = backfill_missing_followers(
+            app,
+            db,
+            user,
+            limit=data.limit,
+            platform=data.platform,
+            include_channels=data.include_channels,
+        )
+        audit(db, user, '批量补全对标博主粉丝数', f"updated={result['updated']}/attempted={result['attempted']}")
         return result
 
     @app.post('/api/materials/import-link')

@@ -363,31 +363,16 @@ def _parse_douyin_video(data: dict[str, Any], fallback_url: str) -> tuple[dict[s
 
 
 def _parse_xhs_user(data: dict[str, Any], fallback_url: str) -> dict[str, Any] | None:
-    raw = _unwrap_dict_candidate(data, ('user_info', 'user', 'basic_info'))
-    if not isinstance(raw, dict):
+    from .author_profile import parse_xhs_profile
+
+    parsed = parse_xhs_profile(data, fallback_url=fallback_url)
+    if not parsed:
         return None
-    user_id = str(raw.get('user_id') or raw.get('userid') or raw.get('id') or '').strip()
-    nick = str(raw.get('nickname') or raw.get('nick_name') or raw.get('name') or '').strip()
-    if not user_id and not nick:
-        return None
-    interactions = raw.get('interactions') if isinstance(raw.get('interactions'), list) else []
-    fans = platforms.num(raw.get('fans') if raw.get('fans') is not None else raw.get('follower_count'))
-    if fans is None:
-        for item in interactions:
-            if isinstance(item, dict) and str(item.get('type') or '').lower() in ('fans', 'followers'):
-                fans = platforms.num(item.get('count'))
-                break
-    return {
-        'platform': '小红书',
-        'platform_id': user_id or hashlib.sha256((nick + fallback_url).encode()).hexdigest()[:16],
-        'title': nick or '未命名小红书博主',
-        'body': platforms.text(raw.get('desc') or raw.get('signature') or raw.get('introduction') or ''),
-        'followers': fans,
-        'avatar': raw.get('images') or raw.get('imageb') or raw.get('avatar') or raw.get('image') or '',
-        'source': f'https://www.xiaohongshu.com/user/profile/{user_id}' if user_id else fallback_url,
-        'source_type': 'tikhub',
-        'collected_at': now(),
-    }
+    if not parsed.get('platform_id'):
+        parsed['platform_id'] = hashlib.sha256((parsed.get('title', '') + fallback_url).encode()).hexdigest()[:16]
+    parsed['source_type'] = 'tikhub'
+    parsed['collected_at'] = now()
+    return parsed
 
 
 def _parse_xhs_note(data: dict[str, Any], fallback_url: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -610,11 +595,11 @@ def _resolve_author_via_tikhub(
                 vdata = th.request(DOUYIN_SHARE, share_url=resolved_url)
             _, auth = _parse_douyin_video(vdata, resolved_url)
             if auth:
-                # Enrich author profile with follower_count / bio if missing
-                if auth.get('followers') is None and auth.get('platform_id') and auth['platform_id'].isdigit():
+                # Enrich author profile with follower_count / bio if missing or placeholder 0
+                if not auth.get('followers'):
                     try:
-                        pdata = th.request(tikhub.PROFILE, uid=auth['platform_id'])
-                        enriched = _parse_douyin_user(pdata, auth.get('source') or resolved_url)
+                        from .author_profile import fetch_author_profile
+                        enriched = fetch_author_profile(th.request, auth, allow_fallback=True, mocked=th.mocked)
                         if enriched:
                             auth = {**auth, **{k: v for k, v in enriched.items() if v not in (None, '')}}
                     except Exception:

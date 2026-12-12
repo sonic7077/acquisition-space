@@ -1,12 +1,26 @@
 import { Pagination, usePagination } from "../components/Pagination";
 import { useState, type FormEvent } from 'react';
-import { Plus, Search, ExternalLink, Link2, Loader2 } from 'lucide-react';
+import { Plus, Search, ExternalLink, Link2, Loader2, RefreshCw } from 'lucide-react';
 import { post, patch, type Row } from '../api';
 import { Card, Empty, Field, Modal, Notice, fmt } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
 import { useRowsState, type Ctx } from '../context';
 const tiers=['未分层','头部同行','低粉黑马','跨界结构'];
 const count=(v:any)=>v==null?'未知':Number(v).toLocaleString('zh-CN');
+const XHS_UID_RE=/^[a-fA-F0-9]{24}$/;
+function hasMissingFollowers(r: Row): boolean {
+  if (r.followers == null) return true;
+  return (r.platform === '抖音' || r.platform === '视频号') && Number(r.followers) === 0;
+}
+function canRefreshAuthor(r: Row): boolean {
+  if (r.read_only) return false;
+  const pid = String(r.platform_id || '').trim();
+  const src = String(r.source || '').trim();
+  if (r.platform === '抖音') return Boolean(pid || r.sec_uid || /\/user\/[A-Za-z0-9_\-]+/.test(src));
+  if (r.platform === '小红书') return XHS_UID_RE.test(pid) || /\/user\/profile\/[a-fA-F0-9]{24}/.test(src);
+  if (r.platform === '视频号') return pid.endsWith('@finder');
+  return false;
+}
 function detectLinkPlatform(raw: string): string {
   const m = raw.match(/https?:\/\/[^\s<>"'，。！？、；：）】》]+/i);
   if (!m) return '';
@@ -19,9 +33,10 @@ function detectLinkPlatform(raw: string): string {
 }
 export default function Authors(c:Ctx) {
   const { rows, loading, error, reload } = useRowsState('/records/authors', c.version);
-  const [q,setQ]=useState(''),[platform,setPlatform]=useState('all'),[tier,setTier]=useState('all'),[state,setState]=useState('all'),[modal,setModal]=useState<Row|null>(null),[busy,setBusy]=useState(false),[linkInput,setLinkInput]=useState(''),[togglingAuthor,setTogglingAuthor]=useState<{id:string;nextEnabled:boolean;label:string}|null>(null);
+  const [q,setQ]=useState(''),[platform,setPlatform]=useState('all'),[tier,setTier]=useState('all'),[state,setState]=useState('all'),[modal,setModal]=useState<Row|null>(null),[busy,setBusy]=useState(false),[linkInput,setLinkInput]=useState(''),[togglingAuthor,setTogglingAuthor]=useState<{id:string;nextEnabled:boolean;label:string}|null>(null),[refreshingAuthor,setRefreshingAuthor]=useState<{id:string;label:string}|null>(null),[backfilling,setBackfilling]=useState(false);
+  const actionLocked = Boolean(togglingAuthor || refreshingAuthor || backfilling);
   async function toggleAuthorEnabled(author: Row) {
-    if (togglingAuthor || author.read_only) return;
+    if (actionLocked || author.read_only) return;
     const nextEnabled = author.enabled === false;
     setTogglingAuthor({
       id: author.id,
@@ -39,6 +54,38 @@ export default function Authors(c:Ctx) {
       );
     } finally {
       setTogglingAuthor(null);
+    }
+  }
+  async function refreshSingleAuthor(author: Row) {
+    if (actionLocked || !canRefreshAuthor(author)) return;
+    setRefreshingAuthor({
+      id: author.id,
+      label: `正在获取博主「${author.title}」最新粉丝数与资料，请稍等…`,
+    });
+    try {
+      const res = await c.run(() => post('/authors/' + author.id + '/refresh-profile', {}));
+      if (res?.notice) c.notify(res.notice);
+    } finally {
+      setRefreshingAuthor(null);
+    }
+  }
+  const refillableRows = rows.filter((r) =>
+    hasMissingFollowers(r)
+    && canRefreshAuthor(r)
+    && (platform === '视频号' ? r.platform === '视频号' : (platform === 'all' ? (r.platform === '抖音' || r.platform === '小红书') : r.platform === platform)),
+  );
+  async function backfillMissing() {
+    if (actionLocked || !refillableRows.length) return;
+    setBackfilling(true);
+    try {
+      const res = await c.run(() => post('/authors/backfill-followers', {
+        limit: Math.min(15, refillableRows.length),
+        platform: platform === 'all' ? null : platform,
+        include_channels: platform === '视频号',
+      }));
+      if (res?.notice) c.notify(res.notice);
+    } finally {
+      setBackfilling(false);
     }
   }
   const shown=rows.filter(r=>(platform==='all'||r.platform===platform)&&(tier==='all'||(r.tier||'未分层')===tier)&&(state==='all'||state==='own'&&r.is_own||state==='enabled'&&r.enabled!==false&&!r.is_own||state==='disabled'&&r.enabled===false)&&[r.title,r.platform_id,r.body,r.note,...r.keywords||[]].join(' ').toLowerCase().includes(q.toLowerCase())).sort((a,b)=>Number(!!b.is_own)-Number(!!a.is_own)||String(b.last_discovered_at||b.created_at).localeCompare(String(a.last_discovered_at||a.created_at)));
@@ -83,21 +130,31 @@ export default function Authors(c:Ctx) {
   }
   return <>
     <Notice>支持关键词搜索发现作品作者，也可点击「新增对标博主」粘贴博主主页或作品来源链接，系统自动检索匹配资料加载入库。</Notice>
-    <Card title="对标博主列表" subtitle={`当前范围 ${rows.length} 位 · 筛选后 ${shown.length} 位`} action={<div className="button-row"><button onClick={()=>c.go('materials')}><Search size={15}/>关键词发现博主</button><button className="primary" onClick={openCreateModal}><Plus size={15}/>新增对标博主</button></div>}>
+    <Card title="对标博主列表" subtitle={`当前范围 ${rows.length} 位 · 筛选后 ${shown.length} 位`} action={<div className="button-row">{refillableRows.length > 0 && <button type="button" disabled={actionLocked} onClick={()=>void backfillMissing()}><RefreshCw size={15} className={backfilling ? 'inline-spin' : undefined}/>{backfilling ? '正在补全粉丝数…' : `补全缺失粉丝数（${refillableRows.length}）`}</button>}<button onClick={()=>c.go('materials')}><Search size={15}/>关键词发现博主</button><button className="primary" onClick={openCreateModal}><Plus size={15}/>新增对标博主</button></div>}>
       <div className="toolbar"><select aria-label="博主平台" value={platform} onChange={e=>setPlatform(e.target.value)}><option value="all">全部平台</option>{Array.from(new Set(['抖音','小红书','视频号',...rows.map(r=>r.platform).filter(Boolean)])).map(p=><option key={p}>{p}</option>)}</select><select aria-label="分层筛选" value={tier} onChange={e=>setTier(e.target.value)}><option value="all">全部分层</option>{tiers.map(t=><option key={t}>{t}</option>)}</select><select aria-label="博主状态" value={state} onChange={e=>setState(e.target.value)}><option value="all">全部账号</option><option value="enabled">启用的对标</option><option value="own">我的账号</option><option value="disabled">已停用</option></select><div className="search-box"><Search size={15}/><input aria-label="搜索博主" value={q} placeholder="名称、平台ID、命中词或备注" onChange={e=>setQ(e.target.value)}/></div></div>
       {togglingAuthor && <CartoonLoading compact floating text={togglingAuthor.label} />}
+      {refreshingAuthor && <CartoonLoading compact floating text={refreshingAuthor.label} />}
+      {backfilling && <CartoonLoading compact floating text={`正在批量补全缺失的博主粉丝数（本批最多 ${Math.min(15, refillableRows.length)} 位），请稍等…`} />}
       {loading && !rows.length ? <CartoonLoading text="正在加载对标博主，请稍等…" /> : error && !rows.length ? <div className="empty"><p className="error-text" role="alert">{error}</p><button type="button" onClick={reload}>重新加载</button></div> : shown.length?<div className="table-scroll"><table><thead><tr><th>博主 / 平台账号</th><th>管理标记</th><th>粉丝 / 作品样本</th><th>发现记录</th><th>操作</th></tr></thead><tbody>{authorPage.items.map(r=>{
         const isDisabled = r.enabled === false;
-        const isRowBusy = togglingAuthor?.id === r.id;
-        const followersText = r.followers == null || (r.platform === '抖音' && Number(r.followers) === 0) ? '—' : count(r.followers);
-        const followersTip = followersText === '—'
-          ? r.platform === '小红书'
-            ? '小红书关键词搜索接口不返回作者粉丝数'
-            : r.platform === '视频号'
-              ? '微信视频号官方不公开创作者粉丝数'
-              : '历史采集或当日配额耗尽时未补齐抖音作者详情'
+        const isToggleBusy = togglingAuthor?.id === r.id;
+        const isRefreshBusy = refreshingAuthor?.id === r.id;
+        const isRowBusy = isToggleBusy || isRefreshBusy;
+        const missingFollowers = hasMissingFollowers(r);
+        const followersText = missingFollowers ? '—' : count(r.followers);
+        const followersTip = missingFollowers
+          ? (r.followers_unavailable_reason
+            || (r.platform === '小红书'
+              ? '历史采集未拉取小红书博主详情，点击右侧「刷新粉丝」或上方「补全缺失粉丝数」可立即补全'
+              : r.platform === '视频号'
+                ? '微信视频号搜索不返回粉丝数，可点击右侧「刷新粉丝」尝试获取（部分账号未公开）'
+                : '历史采集或当日配额耗尽时未补齐抖音作者详情，点击右侧「刷新粉丝」或上方「补全缺失粉丝数」可立即补全'))
           : '';
-        return <tr key={r.id} className={isRowBusy ? 'is-row-busy' : undefined}><td><strong className="table-title">{r.title}</strong><small>{r.platform||'平台未记录'}</small>{r.source?.startsWith('https://')&&<a href={r.source} target="_blank" rel="noreferrer">来源链接 <ExternalLink size={12}/></a>}{r.note&&<small>{r.note}</small>}</td><td><span className={'badge '+(isDisabled?'':'good')}>{isDisabled?'已停用':'启用'}</span><small><span className="badge">{r.tier||'未分层'}</span>{r.is_own&&<span className="badge">我的账号</span>}</small></td><td><strong title={followersTip}>粉丝 {followersText}</strong><small>已采作品 {r.work_count||0} · 有效样本 {r.sample_count||0}</small><small>样本中位赞 {count(r.sample_median_likes)}</small>{r.legacy_baseline&&<small>旧库中位赞 {count(r.legacy_baseline.median_likes)}（窗口未知，仅供核对）</small>}</td><td><small>命中词：{r.keywords?.join('、')||'未记录'}</small><small>首次发现：{r.first_discovered_at?fmt(r.first_discovered_at):'未记录'}</small><small>最近发现：{r.last_discovered_at?fmt(r.last_discovered_at):'未记录'}</small><small>最近采集：{r.collected_at?fmt(r.collected_at):r.legacy_source?'历史存档，非实时数据':'手工登记'}</small></td><td><div className="topic-actions"><button type="button" className="text-button" onClick={()=>setModal(r)}>{r.read_only?'查看':'查看 / 编辑'}</button>{!r.read_only && <button type="button" className={'text-button '+(isDisabled?'':'topic-action-pending')} disabled={Boolean(togglingAuthor)} onClick={()=>void toggleAuthorEnabled(r)}>{isRowBusy ? <><Loader2 size={12} className="inline-spin" /> {togglingAuthor?.nextEnabled?'恢复中…':'停用中…'}</> : isDisabled ? '恢复' : '停用'}</button>}</div></td></tr>;
+        const needsMoreSamples = r.sample_median_likes == null && Number(r.sample_count || 0) < 3;
+        const medianText = r.sample_median_likes != null ? count(r.sample_median_likes) : (needsMoreSamples ? '需≥3条作品' : '未知');
+        const medianTip = needsMoreSamples ? '单个博主需累计入库至少 3 条有效点赞作品后才计算样本中位赞，避免单条偶然数据拉偏基线' : '';
+        const refreshable = canRefreshAuthor(r);
+        return <tr key={r.id} className={isRowBusy ? 'is-row-busy' : undefined}><td><strong className="table-title">{r.title}</strong><small>{r.platform||'平台未记录'}</small>{r.source?.startsWith('https://')&&<a href={r.source} target="_blank" rel="noreferrer">来源链接 <ExternalLink size={12}/></a>}{r.note&&<small>{r.note}</small>}</td><td><span className={'badge '+(isDisabled?'':'good')}>{isDisabled?'已停用':'启用'}</span><small><span className="badge">{r.tier||'未分层'}</span>{r.is_own&&<span className="badge">我的账号</span>}</small></td><td><strong title={followersTip}>粉丝 {followersText}</strong>{missingFollowers && r.followers_unavailable_reason && <small className="muted">{r.followers_unavailable_reason}</small>}<small>已采作品 {r.work_count||0} · 有效样本 {r.sample_count||0}</small><small title={medianTip}>样本中位赞 {medianText}</small>{r.legacy_baseline&&<small>旧库中位赞 {count(r.legacy_baseline.median_likes)}（窗口未知，仅供核对）</small>}</td><td><small>命中词：{r.keywords?.join('、')||'未记录'}</small><small>首次发现：{r.first_discovered_at?fmt(r.first_discovered_at):'未记录'}</small><small>最近发现：{r.last_discovered_at?fmt(r.last_discovered_at):'未记录'}</small><small>最近采集：{r.collected_at?fmt(r.collected_at):r.legacy_source?'历史存档，非实时数据':'手工登记'}</small></td><td><div className="topic-actions"><button type="button" className="text-button" onClick={()=>setModal(r)}>{r.read_only?'查看':'查看 / 编辑'}</button>{refreshable && <button type="button" className="text-button" disabled={actionLocked} onClick={()=>void refreshSingleAuthor(r)}>{isRefreshBusy ? <><Loader2 size={12} className="inline-spin" /> 刷新中…</> : '刷新粉丝'}</button>}{!r.read_only && <button type="button" className={'text-button '+(isDisabled?'':'topic-action-pending')} disabled={actionLocked} onClick={()=>void toggleAuthorEnabled(r)}>{isToggleBusy ? <><Loader2 size={12} className="inline-spin" /> {togglingAuthor?.nextEnabled?'恢复中…':'停用中…'}</> : isDisabled ? '恢复' : '停用'}</button>}</div></td></tr>;
       })}</tbody></table></div>:<Empty title="暂无匹配博主" body="通过关键词搜索作品发现作者，或点击「新增对标博主」粘贴来源链接直接加入。"/>}
       <Pagination label="对标博主" state={authorPage} />
     </Card>

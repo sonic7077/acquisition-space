@@ -195,16 +195,17 @@ export default function PendingMaterials(
                   const isRowBusy = rowActionBusy?.id === r.id;
                   const platName = sourcePlatform(r);
                   const followersDisplay =
-                    a?.followers == null || (platName === '抖音' && Number(a.followers) === 0)
+                    a?.followers == null || ((platName === '抖音' || platName === '视频号') && Number(a.followers) === 0)
                       ? '—'
                       : count(a.followers);
                   const followersHint =
                     followersDisplay === '—'
-                      ? platName === '小红书'
-                        ? '小红书关键词搜索接口不返回作者粉丝数'
-                        : platName === '视频号'
-                          ? '微信视频号官方不公开创作者粉丝数'
-                          : '历史采集或当日配额耗尽时未补齐抖音作者详情，配额充足后再次采集该作者将自动补齐'
+                      ? (a?.followers_unavailable_reason
+                        || (platName === '小红书'
+                          ? '历史采集未拉取小红书博主详情，可前往「对标博主」页一键补全粉丝数'
+                          : platName === '视频号'
+                            ? '微信视频号默认搜索不返回粉丝数，可前往「对标博主」页尝试刷新（部分账号未公开）'
+                            : '历史采集或当日配额耗尽时未补齐抖音作者详情，可前往「对标博主」页一键补全粉丝数'))
                       : '';
                   return (
                     <tr key={r.id} className={isRowBusy ? 'is-row-busy' : undefined}>
