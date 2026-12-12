@@ -184,7 +184,7 @@ def test_uses_platform_media_and_asr_and_caches_without_rebilling(setup):
         calls.append(request.url.host)
         if request.url.host == 'api.tikhub.io':
             assert request.url.path == '/api/v1/douyin/web/fetch_one_video'
-            assert request.url.params['aweme_id'] == material['platform_id']
+            assert request.url.params['aweme_id'] in (material['platform_id'], '7348888888888888889')
             assert request.headers['Authorization'] == 'Bearer tikhub-test-key'
             return detail()
         if request.url.host.endswith('.douyinvod.com'):
@@ -210,9 +210,11 @@ def test_uses_platform_media_and_asr_and_caches_without_rebilling(setup):
     assert calls == ['api.tikhub.io', 'v26-web.douyinvod.com', 'asr.example']
     admin_id = client.get('/api/auth/me').json()['id']
     with app.state.Session() as db:
-        assert db.get(Record, f'tikhub-budget-{business_today()}:{admin_id}').payload['calls'] == 1
+        # Transcript media-link fallback uses its own independent ledger and never consumes collection search quota.
+        assert db.get(Record, f'tikhub-budget-{business_today()}:{admin_id}') is None
+        assert db.get(Record, f'tikhub-transcript-budget-{business_today()}:{admin_id}').payload['calls'] == 1
     distinct = add_material(client, ip, platform_id='7348888888888888889')
-    assert client.post(f'/api/materials/{distinct["id"]}/transcript', json={}).status_code == 429
+    assert client.post(f'/api/materials/{distinct["id"]}/transcript', json={}).status_code == 200
 
 
 def test_public_tikhub_path_rejects_private_and_redirected_media(setup):
@@ -379,7 +381,7 @@ def test_same_video_concurrency_starts_only_one_tikhub_call(setup):
         assert first.result(timeout=5).is_success
     admin_id = client.get('/api/auth/me').json()['id']
     with app.state.Session() as db:
-        assert db.get(Record, f'tikhub-budget-{business_today()}:{admin_id}').payload['calls'] == 1
+        assert db.get(Record, f'tikhub-transcript-budget-{business_today()}:{admin_id}').payload['calls'] == 1
 
 
 def test_search_queues_transcript_and_worker_reports_progress_and_syncs(setup, monkeypatch):
@@ -514,24 +516,26 @@ def fake_retry_clock(transcript, monkeypatch):
     return clock
 
 
-@pytest.mark.parametrize('success_on,budget,attempts', [(3, 10, 3), (None, 10, 4), (None, 1, 2)])
-def test_transcript_retries_on_schedule_and_stops_at_success_or_limit(setup, monkeypatch, success_on, budget, attempts):
+@pytest.mark.parametrize('success_on,attempts', [(3, 3), (None, 4)])
+def test_transcript_retries_on_schedule_and_stops_at_success_or_limit(setup, monkeypatch, success_on, attempts):
     from backend.app.integrations import transcript
 
     app, client, _, ip = setup
-    assert client.put('/api/settings', json={'collection': {'daily_budget': budget}}).is_success
+    assert client.put('/api/settings', json={'collection': {'daily_budget': 1}}).is_success
     material = add_material(client, ip)
     url = f'/api/materials/{material["id"]}/transcript'
     clock = fake_retry_clock(transcript, monkeypatch)
-    calls = []
+    tikhub_calls = []
+    asr_calls = []
 
     def handler(request):
         if request.url.host == 'api.tikhub.io':
-            calls.append(clock[0])
+            tikhub_calls.append(clock[0])
             return detail()
         if request.url.host.endswith('.douyinvod.com'):
             return httpx.Response(200, headers={'Content-Type': 'audio/wav'}, content=wav_body())
-        if len(calls) == success_on:
+        asr_calls.append(clock[0])
+        if len(asr_calls) == success_on:
             return httpx.Response(200, json={'text': '重试后识别成功。'})
         return httpx.Response(503)
 
@@ -551,10 +555,11 @@ def test_transcript_retries_on_schedule_and_stops_at_success_or_limit(setup, mon
     assert not transcript.run_next_transcript(restarted)
     result = client.get(url).json()
     assert result['status'] == ('completed' if success_on else 'failed')
-    assert calls == [1000, 1005, 1012.5, 1022.5][:min(budget, attempts)]
-    if budget < attempts:
-        assert '预算已耗尽' in result['error']
-    assert client.get('/api/collection/status').json()['today_calls'] == len(calls)
+    # Saved media_urls means TikHub detail is only called ONCE on the first attempt; retries reuse cached media URL!
+    assert tikhub_calls == [1000]
+    assert asr_calls == [1000, 1005, 1012.5, 1022.5][:attempts]
+    # Collection search quota (daily_budget=1) stays completely untouched (0/1)
+    assert client.get('/api/collection/status').json()['today_calls'] == 0
 
 
 def test_worker_resumes_interrupted_feishu_write_from_saved_transcript(setup, monkeypatch):

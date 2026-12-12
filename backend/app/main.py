@@ -14,6 +14,7 @@ import time
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, Request, Depends, HTTPException, UploadFile, File, Form
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -147,6 +148,7 @@ def detach_ip_teams(db):
 
 def create_app(data_dir=None):
     app = FastAPI(title='获客空间', version='0.1.0')
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     folder = Path(data_dir or os.environ.get('ACQUISITION_DATA_DIR', '.data')).resolve()
     folder.mkdir(parents=True, exist_ok=True)
     os.chmod(folder, 0o700)
@@ -237,6 +239,8 @@ def create_app(data_dir=None):
             and not (request.method == 'POST' and path.endswith(_READONLY_POST_SUFFIXES))
         )
         with Session() as db:
+            if not is_write:
+                db.info['_perm_memo'] = {'ip': {}, 'owner': {}}
             if is_write:
                 # BEGIN IMMEDIATE serializes read/check/write invariants across processes.
                 # Retry briefly on transient SQLite lock contention before bubbling up.

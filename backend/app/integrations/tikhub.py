@@ -92,14 +92,34 @@ def author(data, *, from_search=False):
             'source_type': 'tikhub', 'collected_at': None}
 
 
+def _douyin_search_media_urls(data):
+    video = data.get('video')
+    if not isinstance(video, dict):
+        return []
+    from .transcript_network import douyin_urls
+    from .transcript import media_url
+    try:
+        candidates = list(douyin_urls({'aweme_detail': data}))
+    except Exception:
+        return []
+    return list(dict.fromkeys(
+        u for raw in candidates
+        if (u := media_url(raw, '抖音', allow_http_upgrade=True))
+    ))[:3]
+
+
 def material(data):
     key = str(data.get('aweme_id') or '')
     stats, video = data.get('statistics') or {}, data.get('video') or {}
-    return {'platform': '抖音', 'platform_id': key, 'title': data.get('desc') or '无标题作品',
-            'body': data.get('desc') or '', 'source': f'https://www.douyin.com/video/{key}',
-            'author': (data.get('author') or {}).get('nickname', '未知作者'),
-            'duration': number(video.get('duration')) / 1000, 'cover': url(video.get('cover')),
-            'published_at': data.get('create_time'), 'likes': number(stats['digg_count']) if stats.get('digg_count') is not None else None,
-            'comments_count': number(stats.get('comment_count')), 'collects': number(stats.get('collect_count')),
-            'shares': number(stats.get('share_count')), 'plays': stats.get('play_count'),
-            'source_type': 'tikhub', 'unavailable': bool((data.get('status') or {}).get('is_delete') or (data.get('status') or {}).get('is_private'))}
+    cached_urls = _douyin_search_media_urls(data)
+    out = {'platform': '抖音', 'platform_id': key, 'title': data.get('desc') or '无标题作品',
+           'body': data.get('desc') or '', 'source': f'https://www.douyin.com/video/{key}',
+           'author': (data.get('author') or {}).get('nickname', '未知作者'),
+           'duration': number(video.get('duration')) / 1000, 'cover': url(video.get('cover')),
+           'published_at': data.get('create_time'), 'likes': number(stats['digg_count']) if stats.get('digg_count') is not None else None,
+           'comments_count': number(stats.get('comment_count')), 'collects': number(stats.get('collect_count')),
+           'shares': number(stats.get('share_count')), 'plays': stats.get('play_count'),
+           'source_type': 'tikhub', 'unavailable': bool((data.get('status') or {}).get('is_delete') or (data.get('status') or {}).get('is_private'))}
+    if cached_urls:
+        out['media_urls'] = cached_urls
+    return out

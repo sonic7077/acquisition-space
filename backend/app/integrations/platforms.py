@@ -320,7 +320,15 @@ def normalize(request, platform, raw):
             or note.get('last_update_time')
         )
         share_val = stats.get('share_count') if stats.get('share_count') is not None else stats.get('shared_count')
+        from .transcript_network import xhs_video_urls
+        from .transcript import media_url
+        xhs_urls = list(dict.fromkeys(
+            u for raw_u in xhs_video_urls(note)
+            if (u := media_url(raw_u, '小红书', allow_http_upgrade=True))
+        ))[:3]
         m={'platform':'小红书','platform_id':key,'title':title or '无标题笔记','body':text(note.get('desc') or title),'author':a['title'],'source':f'https://www.xiaohongshu.com/explore/{key}','duration':num(duration),'cover':cover.get('url_default') or cover.get('url') or '', 'published_at':pub_ts,'likes':num(stats.get('liked_count',stats.get('likes'))),'comments_count':num(stats.get('comment_count',stats.get('comments_count'))),'collects':num(stats.get('collected_count')),'shares':num(share_val),'plays':None,'source_type':'tikhub','content_type':note.get('type','note'),'unavailable':False}
+        if xhs_urls:
+            m['media_urls'] = xhs_urls
         return m,a
     export=str(raw.get('exportId') or '')
     jump=raw.get('jumpInfo') or {};ext=jump.get('extInfo') or {}
@@ -337,7 +345,20 @@ def normalize(request, platform, raw):
     a={'platform':'视频号','platform_id':uid,'title':detail.get('nickname') or jump.get('nickName') or '未知作者','body':'','followers':None,'source':'','source_type':'tikhub'}
     media=detail.get('media') or {};media=media if isinstance(media,dict) else {}
     # Do not store encrypted media URLs, tokens or decode keys as source-page URLs.
+    from .transcript import media_url as _safe_media_url
+    wx_urls = []
+    if not media.get('decode_key'):
+        raw_wx_url = media.get('full_url') or (
+            (media.get('url') + (media.get('url_token') or ''))
+            if isinstance(media.get('url'), str) and isinstance(media.get('url_token') or '', str)
+            else ''
+        )
+        safe_wx = _safe_media_url(raw_wx_url, '视频号', allow_http_upgrade=True) if raw_wx_url else None
+        if safe_wx:
+            wx_urls = [safe_wx]
     m={'platform':'视频号','platform_id':key,'title':text(detail.get('title') or raw.get('title')) or '无标题视频','body':text(detail.get('title') or raw.get('desc') or raw.get('title')),'author':a['title'],'source':raw.get('share_url') or detail.get('share_url') or '', 'duration':num(detail.get('duration')),'cover':media.get('thumb_url') or media.get('cover_url') or '', 'published_at':timestamp(detail.get('create_time')),'likes':num(detail.get('like_count')),'comments_count':num(detail.get('comment_count')),'collects':num(detail.get('fav_count')),'shares':num(detail.get('forward_count')),'plays':num(detail.get('read_count')),'source_type':'tikhub','unavailable':False}
+    if wx_urls:
+        m['media_urls'] = wx_urls
     return m,a
 
 

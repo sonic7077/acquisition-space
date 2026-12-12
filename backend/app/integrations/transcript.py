@@ -47,6 +47,7 @@ MIN_LOCAL_ASR_TIMEOUT = 240
 MAX_LOCAL_ASR_TIMEOUT = 600
 TRANSCRIPT_LEASE_SECONDS = 660
 MAX_RETRIES = 3
+TRANSCRIPT_LINK_DAILY_CAP = 200
 SUPPORTED_AUDIO_ERROR = f'视频超过 {MAX_AUDIO_SECONDS // 60} 分钟转写上限，请手工补充逐字稿'
 MAX_TEXT_CHARS = 20_000
 LOCAL_ASR = BoundedSemaphore(1)
@@ -810,11 +811,26 @@ def request_cloud_asr(http, url, key, model, audio):
     return text.strip()
 
 
-def checked_settings(db, whisper):
+def cached_material_media_urls(payload: dict | None) -> list[str]:
+    if not isinstance(payload, dict):
+        return []
+    platform = payload.get('platform')
+    if platform not in MEDIA_DOMAINS:
+        return []
+    raw_list = payload.get('media_urls')
+    if not isinstance(raw_list, list):
+        return []
+    return list(dict.fromkeys(
+        u for item in raw_list
+        if (u := media_url(item, platform, allow_http_upgrade=True))
+    ))[:3]
+
+
+def checked_settings(db, whisper, *, require_collection: bool = True):
     row = db.get(Record, 'system-settings')
     settings = row.payload if row else {}
     collection = settings.get('collection') or {}
-    if not collection.get('enabled') or not collection.get('api_key_encrypted'):
+    if require_collection and (not collection.get('enabled') or not collection.get('api_key_encrypted')):
         raise HTTPException(409, '请管理员在系统设置启用并配置 TikHub')
     transcription = settings.get('transcription') or {}
     parsed = parsed_url(transcription.get('base_url'))
@@ -823,6 +839,37 @@ def checked_settings(db, whisper):
     if not whisper and not remote:
         raise HTTPException(409, '请管理员配置音频转写服务、模型和 API Key，或安装本机 Whisper')
     return collection, remote
+
+
+def transcript_link_budget_key(user_id, budget_date=None):
+    day = budget_date or business_today()
+    return f'tikhub-transcript-budget-{day}:{user_id}' if user_id else f'tikhub-transcript-budget-{day}'
+
+
+def reserve_transcript_link_budget(db, settings, user_id=None, *, feature: str = '逐字稿媒体换链', api_path: str = 'transcript',
+                                   target_id=None, target_label: str = ''):
+    """Independent safety cap for transcript media-URL refresh fallback; never consumes or blocks on the 100-call search quota."""
+    key = transcript_link_budget_key(user_id)
+    ledger = db.get(Record, key)
+    used = ledger.payload.get('calls', 0) if ledger else 0
+    cap = max(TRANSCRIPT_LINK_DAILY_CAP, int((settings or {}).get('daily_budget') or 100) * 2)
+    if used >= cap:
+        raise HTTPException(429, f'今日视频直链刷新已达安全上限（{used}/{cap} 次），请明日再试或手工补充对标逐字稿')
+    events = append_tikhub_event(
+        ledger.payload if ledger else None,
+        user_id=user_id,
+        feature=feature,
+        api_path=api_path,
+        target_id=target_id,
+        target_label=target_label,
+        delta=1,
+    )
+    if ledger:
+        ledger.payload = {'calls': used + 1, **({'user_id': user_id} if user_id else {}), 'events': events}
+        ledger.updated_at = now()
+    else:
+        db.add(Record(id=key, kind='integration_budget', owner_id=user_id,
+                      payload={'calls': 1, **({'user_id': user_id} if user_id else {}), 'events': events}))
 
 
 def reserve_budget(db, settings, user_id=None, *, feature: str = '逐字稿提取', api_path: str = 'transcript',
@@ -942,25 +989,24 @@ def authorized_material(db, user_id, material_id, key):
 
 
 def prepare_transcript(db, row, *, app=None):
-    _, material, identity = authorized_material(db, row.owner_id, row.payload['material_id'], row.id)
+    _, material, _ = authorized_material(db, row.owner_id, row.payload['material_id'], row.id)
     whisper = local_whisper()
-    collection, settings = checked_settings(db, whisper)
     resuming_checkpoint = has_resumable_audio_checkpoint(app, row.id)
-    if not resuming_checkpoint:
-        retries = int(row.payload.get('retries') or 0)
-        feature = f'逐字稿自动重试（第 {retries} 次）' if retries > 0 else '逐字稿提取'
-        reserve_budget(
-            db, collection, row.owner_id,
-            feature=feature,
-            api_path=identity.path,
-            target_id=material.id,
-            target_label=(material.payload.get('title') or '视频素材')[:60],
-        )
+    has_saved_urls = bool(cached_material_media_urls(material.payload))
+    # Do not tie transcript extraction/retry to the 100-call collection search quota.
+    # Local Whisper + cached checkpoint/media_urls run with 0 TikHub calls; TikHub detail fallback
+    # is only invoked lazily inside execute_transcript if no local/cached media works.
+    collection, settings = checked_settings(db, whisper, require_collection=not (resuming_checkpoint or has_saved_urls))
     token = uuid4().hex
+    stage = (
+        '从断点恢复分段转写'
+        if resuming_checkpoint
+        else ('读取已缓存视频直链' if has_saved_urls else '读取视频来源')
+    )
     row.payload = {
         **row.payload,
         'status': 'running',
-        'stage': '从断点恢复分段转写' if resuming_checkpoint else '读取视频来源',
+        'stage': stage,
         'progress': max(int(row.payload.get('progress') or 0), 55) if resuming_checkpoint else 5,
         'token': token,
         'lease_until': time.time() + TRANSCRIPT_LEASE_SECONDS,
@@ -1130,7 +1176,10 @@ def execute_transcript(app, key, prepared, audit):
         with app.state.Session() as db:
             row = db.get(Record, key)
             user_id, material_id = row.owner_id, row.payload['material_id']
-            _, _, identity = authorized_material(db, user_id, material_id, key)
+            _, material_row, identity = authorized_material(db, user_id, material_id, key)
+            saved_urls = cached_material_media_urls(material_row.payload)
+            material_title = (material_row.payload.get('title') or '视频素材')[:60]
+            retries_so_far = int(row.payload.get('retries') or 0)
         with client(app) as http:
             ckpt = load_checkpoint(cache_dir)
             audio_target = cache_dir / 'audio.wav'
@@ -1142,9 +1191,39 @@ def execute_transcript(app, key, prepared, audit):
                 keep_cache = True
                 progress(56, '复用本地音频断点，准备分段续传转写')
             else:
-                urls = response_media(http, identity, app.state.secrets.decrypt(collection['api_key_encrypted']))
                 media_path = cache_dir / 'original.media'
-                audio = read_platform_audio(http, urls, media_path, audio_target, progress)
+                audio = None
+                if saved_urls:
+                    try:
+                        audio = read_platform_audio(http, saved_urls, media_path, audio_target, progress)
+                    except (IntegrationError, RetryableTranscriptError, MediaTooLarge, httpx.HTTPError):
+                        # Saved CDN link may have expired; fall back to refreshing fresh media URLs below.
+                        audio = None
+                if audio is None:
+                    if not collection.get('enabled') or not collection.get('api_key_encrypted'):
+                        raise HTTPException(409, '视频直链已过期且未启用采集服务，请管理员配置后再试或手工补充逐字稿')
+                    with app.state.Session() as db:
+                        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                        reserve_transcript_link_budget(
+                            db,
+                            collection,
+                            user_id,
+                            feature=f'逐字稿直链刷新（第 {retries_so_far} 次重试）' if retries_so_far > 0 else '逐字稿直链刷新',
+                            api_path=identity.path,
+                            target_id=material_id,
+                            target_label=material_title,
+                        )
+                        db.commit()
+                    urls = response_media(http, identity, app.state.secrets.decrypt(collection['api_key_encrypted']))
+                    if urls:
+                        with app.state.Session() as db:
+                            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                            fresh_mat = db.get(Record, material_id)
+                            if fresh_mat and fresh_mat.kind == 'materials':
+                                fresh_mat.payload = {**fresh_mat.payload, 'media_urls': urls[:3]}
+                                fresh_mat.updated_at = now()
+                                db.commit()
+                    audio = read_platform_audio(http, urls, media_path, audio_target, progress)
                 duration = wav_duration_seconds(audio)
                 if duration > seg_threshold:
                     # Persist normalized audio.wav & checkpoint for long videos; remove raw video immediately to save disk.
@@ -1338,15 +1417,12 @@ def register(app, audit, authenticated_user):
                 raise HTTPException(409, '此视频正在提取逐字稿，请稍后查看')
             require_record(db, user, material, write=True)
             cache_id_probe = transcript_key(material.id, identity)
-            if background and not has_resumable_audio_checkpoint(app, cache_id_probe):
-                collection_cfg, _ = checked_settings(db, local_whisper())
-                daily_budget = int(collection_cfg.get('daily_budget') or 100)
-                used = tikhub_budget_calls(db, user.id)
-                if used >= daily_budget:
-                    raise HTTPException(
-                        429,
-                        f'当前账号今日采集服务调用次数已用满（{used}/{daily_budget} 次），明日 00:00（北京时间）自动重置，也可联系管理员调高配额或手工补充对标逐字稿',
-                    )
+            has_free_source = (
+                has_resumable_audio_checkpoint(app, cache_id_probe)
+                or bool(cached_material_media_urls(material.payload))
+            )
+            if background:
+                checked_settings(db, local_whisper(), require_collection=not has_free_source)
             row = enqueue_transcript(db, material, user.id, retry=True)
             cache_id = row.id
             if background:

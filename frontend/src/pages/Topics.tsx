@@ -526,7 +526,7 @@ export default function Topics(
                 {budgetError && service.today_calls != null && <p className="error-text">调用统计暂时无法刷新，显示上次结果。</p>}
                 {budgetExhausted && (
                   <p className="error-text" role="alert">
-                    今日采集服务调用次数已用满（{count(service.today_calls)} / {count(service.daily_budget)} 次），明日 00:00（北京时间）自动重置或联系管理员调高每日配额。关键词搜索、补采评论、新视频逐字稿提取与链接导入共享该配额。
+                    今日采集服务调用次数已用满（{count(service.today_calls)} / {count(service.daily_budget)} 次），明日 00:00（北京时间）自动重置或联系管理员调高每日配额。关键词搜索、补采评论与链接导入共享该配额；已入库视频的逐字稿提取与重试不受此限制。
                   </p>
                 )}
                 {!budgetExhausted && remainingBudget != null && estimate != null && estimate > remainingBudget && (
@@ -540,7 +540,7 @@ export default function Topics(
                   ? <span className="error-text">调整采集范围后估算调用次数。{invalidLimits.map(({ label, min, max }) => `${label}需为 ${min}–${max} 的整数`).join('，')}。</span>
                   : estimate == null
                     ? '填写 1 至 5 个有效关键词并选择平台后，可查看本次调用上界。'
-                    : <>本次采集最多调用 <strong>{count(estimate)}</strong> 次，包括搜索、评论、视频号作品详情及抖音作者详情。逐字稿提取及其重试各用 1 次，计入同一日预算。</>}
+                    : <>本次采集最多调用 <strong>{count(estimate)}</strong> 次，包括搜索、评论、视频号作品详情及抖音作者详情。已入库视频的逐字稿提取与重试优先复用本地缓存与视频直链，不占用搜索配额。</>}
               </p>
               <p className="muted topic-help">作品入库后，按系统设置中的作品推荐规则统一计算。</p>
               {(!service.configured || !service.enabled) && <p className="muted topic-help">请管理员在系统设置中配置并启用采集服务。{c.me.role === 'admin' && <button type="button" className="text-button" onClick={() => c.go('settings')}>打开系统设置 <ArrowUpRight size={13} /></button>}</p>}
@@ -1014,7 +1014,7 @@ export default function Topics(
         </label>
         <button type="button" onClick={() => void loadUsageLog(usageDate)} disabled={usageLoading}><RefreshCw size={14} />刷新明细</button>
       </div>
-      <Notice>关键词搜索、评论/博主采集，以及视频逐字稿提取（含点击「调用写手」触发提取、后台队列自动重试）调用上游平台均计入所属账号当日配额。</Notice>
+      <Notice>关键词搜索、评论/博主采集与链接导入计入所属账号当日 100 次采集配额；已入库视频的逐字稿提取与重试优先使用本机转写与视频直链，不占用采集搜索配额。</Notice>
       {usageError && <p className="error-text" role="alert">{usageError}</p>}
       {usageLoading && !usageData ? <CartoonLoading compact text="正在查询调用明细，请稍等…" /> : usageData ? <>
         {usageData.summary?.length ? <div className="table-scroll" style={{ marginTop: 12, marginBottom: 12 }}><table>

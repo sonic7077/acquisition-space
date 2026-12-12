@@ -45,17 +45,32 @@ def active_ip(row):
 
 
 def can_ip(db, user, ip_id):
+    memo = db.info.get('_perm_memo')
+    if memo is not None:
+        mkey = (user.id, ip_id)
+        if mkey in memo['ip']:
+            return memo['ip'][mkey]
     ip = db.get(Record, ip_id)
     if not active_ip(ip):
-        return False
-    if user.role == 'admin':
-        return True
-    if ip.id in (user.ip_ids or []):
-        return True
-    if user.role != 'leader' or not user.team_id:
-        return False
-    members = db.scalars(select(User).where(User.role == 'member', User.team_id == user.team_id, User.active.is_(True)))
-    return any(ip.id in (member.ip_ids or []) for member in members)
+        result = False
+    elif user.role == 'admin':
+        result = True
+    elif ip.id in (user.ip_ids or []):
+        result = True
+    elif user.role != 'leader' or not user.team_id:
+        result = False
+    else:
+        if memo is not None and ('team_member_ips', user.team_id) in memo['ip']:
+            member_ips = memo['ip'][('team_member_ips', user.team_id)]
+        else:
+            members = db.scalars(select(User).where(User.role == 'member', User.team_id == user.team_id, User.active.is_(True)))
+            member_ips = {mid for member in members for mid in (member.ip_ids or [])}
+            if memo is not None:
+                memo['ip'][('team_member_ips', user.team_id)] = member_ips
+        result = ip.id in member_ips
+    if memo is not None:
+        memo['ip'][(user.id, ip_id)] = result
+    return result
 
 
 def require_ip(db, user, ip_id):
@@ -72,16 +87,27 @@ def can_access_owner(db, user, owner_id, *, write=False):
         return True
     if not owner_id or not user.team_id:
         return False
+    memo = db.info.get('_perm_memo')
+    if memo is not None:
+        mkey = (user.id, owner_id, bool(write))
+        if mkey in memo['owner']:
+            return memo['owner'][mkey]
     owner = db.get(User, owner_id)
     if not owner or owner.team_id != user.team_id:
-        return False
-    if user.role == 'leader':
-        return owner.role == 'member'
-    if write or user.role != 'member' or owner.role != 'leader' or not owner.active:
-        return False
-    grant = db.get(Record, sharing_key(owner_id))
-    return bool(grant and grant.payload.get('team_id') == user.team_id
-                and user.id in grant.payload.get('member_ids', []))
+        result = False
+    elif user.role == 'leader':
+        result = owner.role == 'member'
+    elif write or user.role != 'member' or owner.role != 'leader' or not owner.active:
+        result = False
+    else:
+        grant = db.get(Record, sharing_key(owner_id))
+        result = bool(
+            grant and grant.payload.get('team_id') == user.team_id
+            and user.id in grant.payload.get('member_ids', [])
+        )
+    if memo is not None:
+        memo['owner'][(user.id, owner_id, bool(write))] = result
+    return result
 
 
 def can_record(db, user, row, *, write=False):

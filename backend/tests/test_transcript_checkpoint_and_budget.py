@@ -97,10 +97,68 @@ def test_budget_exhausted_blocks_search_retry_comments_and_transcript_upfront(tm
     assert res_cmt.status_code == 429, res_cmt.text
     assert '已用满' in res_cmt.json()['detail']
 
-    # 3. Transcript background retry blocked upfront with 429 when no cached audio exists
+    # 3. Transcript background retry is DECOUPLED from the 100-call collection search quota and stays allowed (202)
     res_tr = client.post(f'/api/materials/{mat["id"]}/transcript?background=true', json={})
-    assert res_tr.status_code == 429, res_tr.text
-    assert '已用满' in res_tr.json()['detail']
+    assert res_tr.status_code == 202, res_tr.text
+    # Collection search quota count remains untouched at 1/1
+    assert client.get('/api/collection/status').json()['today_calls'] == 1
+
+
+def test_saved_media_urls_transcribe_with_zero_tikhub_calls_and_gzip_enabled(tmp_path, monkeypatch):
+    """Materials carrying saved media_urls from search transcribe with 0 TikHub calls even when collection quota is exhausted."""
+    app, client, ip = _setup_app(tmp_path, daily_budget=1)
+    monkeypatch.setattr(transcript, 'local_whisper', lambda: ('faster-whisper', 'base'))
+    monkeypatch.setattr(transcript, 'transcribe_locally', lambda *a, **kw: '免TikHub直链转写成功。')
+
+    wav = _make_wav_bytes(2, rate=16_000)
+    tikhub_calls = []
+    cdn_calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == 'api.tikhub.io':
+            tikhub_calls.append(str(request.url))
+            return httpx.Response(500)
+        if request.url.host.endswith('.zjcdn.com'):
+            cdn_calls.append(str(request.url))
+            return httpx.Response(200, headers={'Content-Type': 'audio/wav', 'Content-Length': str(len(wav))}, content=wav)
+        return httpx.Response(404)
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+
+    # Exhaust collection search quota 1/1
+    me = client.get('/api/auth/me').json()
+    with app.state.Session() as db:
+        db.add(Record(
+            id=tikhub_budget_key(me['id'], business_today()),
+            kind='integration_budget',
+            owner_id=me['id'],
+            payload={'calls': 1, 'user_id': me['id'], 'events': []},
+        ))
+        db.commit()
+
+    mat = client.post('/api/records/materials', json={
+        'ip_id': ip['id'],
+        'title': '带缓存直链素材',
+        'body': '测试正文' * 300,
+        'platform': '抖音',
+        'platform_id': '7123456789012345601',
+        'source': 'https://www.douyin.com/video/7123456789012345601',
+        'source_type': 'tikhub',
+        'duration': 20,
+        'media_urls': ['https://v3-dy-o.zjcdn.com/cached.wav'],
+    }).json()
+
+    res = client.post(f'/api/materials/{mat["id"]}/transcript', json={})
+    assert res.status_code == 200, res.text
+    assert res.json()['text'] == '免TikHub直链转写成功。'
+    assert tikhub_calls == []
+    assert len(cdn_calls) == 1
+    assert client.get('/api/collection/status').json()['today_calls'] == 1
+
+    # Verify GZipMiddleware compresses large JSON responses cleanly
+    gz = client.get('/api/records/materials', headers={'Accept-Encoding': 'gzip'})
+    assert gz.status_code == 200
+    assert gz.headers.get('content-encoding') == 'gzip'
 
 
 def test_download_media_resumes_from_http_range_checkpoint(tmp_path):
@@ -215,8 +273,9 @@ def test_long_video_segmented_checkpoint_resumes_without_extra_tikhub_budget(tmp
     assert len(cdn_calls) == 1
     assert transcribed_chunks == ['chunk-000.wav', 'chunk-001.wav', 'chunk-002.wav']
 
-    # Budget is now 1/1 (EXHAUSTED!), yet resuming from saved audio checkpoint must succeed with 0 extra TikHub calls!
-    assert client.get('/api/collection/status').json()['today_calls'] == 1
+    # Collection search quota is NOT touched by transcript link refresh (0/1),
+    # while independent transcript link ledger records 1 call, and resuming uses 0 extra calls!
+    assert client.get('/api/collection/status').json()['today_calls'] == 0
     # Fast-forward retry_at so worker picks it immediately
     with app.state.Session() as db:
         for r in db.query(Record).filter(Record.kind == 'material_transcript').all():
