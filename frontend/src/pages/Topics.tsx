@@ -821,7 +821,7 @@ export default function Topics(
     <Card
       className="topic-excluded-card"
       title={`已标记不要的素材（${excludedRows.length}）`}
-      subtitle="在上方点击「不要」的素材将集中存放在此卡片，支持恢复到爆款素材、转入待处理或彻底删除。"
+      subtitle="在上方点击「不要」的素材将集中存放在此卡片，支持恢复到爆款素材或彻底删除。"
       action={excludedRows.length > 0 ? (
         <div className="search-box">
           <Search size={15} />
@@ -901,22 +901,6 @@ export default function Topics(
                                 }
                               >
                                 {rowActionBusy?.id === r.id && rowActionBusy?.action === 'restore' ? <><Loader2 size={12} className="inline-spin" /> 恢复中…</> : <><RotateCcw size={12} /> 恢复到爆款素材</>}
-                              </button>
-                              <button
-                                type="button"
-                                className="text-button topic-action-pending"
-                                disabled={Boolean(rowActionBusy)}
-                                onClick={() =>
-                                  void runRowAction(
-                                    r.id,
-                                    'pending',
-                                    '正在将素材选为对标素材并移入左侧「待处理素材」，请稍等…',
-                                    () => patch(`/records/materials/${r.id}`, { status: 'pending_rewrite' }),
-                                    '已选为对标素材，移入左侧「待处理素材」',
-                                  )
-                                }
-                              >
-                                {rowActionBusy?.id === r.id && rowActionBusy?.action === 'pending' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '选为对标素材'}
                               </button>
                               <button
                                 type="button"
