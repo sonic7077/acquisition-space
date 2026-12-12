@@ -611,3 +611,63 @@ def test_non_admin_writable_scopes_feishu_sync_respects_isolation_and_requeues_t
     assert list(mock.rows['tbl-works'].values())[0]['标题'] == '团队长自己的素材'
     # Failed transcript writeback should be automatically re-queued to pending.
     assert leader.get(f'/api/materials/{own_mat["id"]}/transcript').json()['feishu']['status'] == 'pending'
+
+
+def test_disabled_author_is_skipped_during_search_and_resumes_when_restored(setup):
+    from backend.app.integrations.collection import run_collection_job
+
+    app, client, ip, _ = setup
+    # 1. Register & disable one Douyin author ("停用测试博主", uid=u-blocked)
+    blocked_author = client.post('/api/records/authors', json={
+        'ip_id': ip['id'],
+        'title': '停用测试博主',
+        'platform': '抖音',
+        'platform_id': 'u-blocked',
+        'enabled': False,
+    }).json()
+    assert blocked_author['enabled'] is False
+
+    profile_calls = []
+    comment_calls = []
+
+    def handler(request):
+        if request.url.path.endswith('fetch_general_search_v1'):
+            v_blocked = video('aweme-blocked-1')
+            v_blocked['desc'] = '轻创业避坑指南'
+            v_blocked['author'] = {'uid': 'u-blocked', 'sec_uid': 'sec-blocked', 'nickname': '停用测试博主', 'follower_count': 0}
+            v_active = video('aweme-active-1')
+            v_active['desc'] = '轻创业实操经验'
+            v_active['author'] = {'uid': 'u-active', 'sec_uid': 'sec-active', 'nickname': '正常对标博主', 'follower_count': 0}
+            return httpx.Response(200, json={'code': 200, 'data': {'data': [{'aweme_info': v_blocked}, {'aweme_info': v_active}], 'has_more': 0}})
+        if request.url.path.endswith('fetch_user_profile_by_uid'):
+            uid_val = request.url.params.get('uid')
+            profile_calls.append(uid_val)
+            return httpx.Response(200, json={'code': 200, 'data': {'user': {'uid': uid_val, 'nickname': '正常对标博主', 'follower_count': 12000}}})
+        if request.url.path.endswith('fetch_video_comments'):
+            comment_calls.append(request.url.params.get('aweme_id'))
+            return httpx.Response(200, json={'code': 200, 'data': {'comments': [], 'has_more': 0, 'total': 0}})
+        return httpx.Response(404)
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    # Ask for max_videos=1: disabled author must be skipped WITHOUT consuming the 1-work slot!
+    job1 = client.post('/api/collection/search', json=options(
+        ip['id'], keywords='轻创业', max_videos=1, per_word_limit=1, enrich_authors=True,
+    )).json()
+    run_collection_job(app, job1['id'])
+
+    mats1 = client.get('/api/records/materials').json()
+    assert [m['platform_id'] for m in mats1] == ['aweme-active-1']
+    assert profile_calls == ['u-active']
+    assert comment_calls == ['aweme-active-1']
+
+    # 2. Restore the author via PATCH {enabled: true} -> next search collects their video cleanly
+    restored = client.patch(f'/api/records/authors/{blocked_author["id"]}', json={'enabled': True})
+    assert restored.status_code == 200 and restored.json()['enabled'] is True
+
+    job2 = client.post('/api/collection/search', json=options(
+        ip['id'], keywords='轻创业', max_videos=2, per_word_limit=2, enrich_authors=True,
+    )).json()
+    run_collection_job(app, job2['id'])
+
+    mats2 = client.get('/api/records/materials').json()
+    assert {'aweme-active-1', 'aweme-blocked-1'}.issubset({m['platform_id'] for m in mats2})

@@ -195,11 +195,86 @@ class Collector:
             patch = {section: row.payload.get(section, 0) + count, 'processed': row.payload.get('processed', 0) + count}
         self.progress(**patch)
 
+    def _load_disabled_authors(self):
+        disabled_pids: set[tuple[str, str]] = set()
+        disabled_sec_uids: set[tuple[str, str]] = set()
+        disabled_names: set[tuple[str, str]] = set()
+        disabled_no_id_names: set[tuple[str, str]] = set()
+        run_ip = self.run.get('ip_id')
+        run_owner = self.run.get('owner_id')
+        with self.app.state.Session() as db:
+            for row in db.scalars(select(Record).where(Record.kind == 'authors')):
+                if not live_record(row, 'authors'):
+                    continue
+                if run_owner and row.owner_id != run_owner:
+                    continue
+                if run_ip and row.ip_id not in (run_ip, None):
+                    continue
+                p = row.payload or {}
+                if p.get('enabled') is not False:
+                    continue
+                plat_cn = str(p.get('platform') or '').strip()
+                if not plat_cn:
+                    continue
+                pid = str(p.get('platform_id') or '').strip()
+                sec_uid = str(p.get('sec_uid') or '').strip()
+                name = str(p.get('title') or '').strip().lower()
+                if pid:
+                    disabled_pids.add((plat_cn, pid))
+                if sec_uid:
+                    disabled_sec_uids.add((plat_cn, sec_uid))
+                if name:
+                    disabled_names.add((plat_cn, name))
+                    if not pid and not sec_uid:
+                        disabled_no_id_names.add((plat_cn, name))
+        return disabled_pids, disabled_sec_uids, disabled_names, disabled_no_id_names
+
+    @staticmethod
+    def _raw_author_identity(platform: str, raw: dict):
+        if not isinstance(raw, dict):
+            return '', '', ''
+        if platform == 'douyin':
+            a = raw.get('author') if isinstance(raw.get('author'), dict) else {}
+            uid = str(a.get('uid') or a.get('id_str') or a.get('id') or '').strip()
+            sec_uid = str(a.get('sec_uid') or '').strip()
+            name = str(a.get('nickname') or '').strip()
+            return uid, sec_uid, name
+        if platform == 'xiaohongshu':
+            note = raw.get('note_card') or raw.get('note') or raw
+            user = (note.get('user') or note.get('user_info') or {}) if isinstance(note, dict) else {}
+            if not isinstance(user, dict):
+                user = {}
+            uid = str(user.get('user_id') or user.get('userid') or user.get('id') or '').strip()
+            name = str(user.get('nickname') or user.get('nick_name') or '').strip()
+            return uid, '', name
+        jump = raw.get('jumpInfo') if isinstance(raw.get('jumpInfo'), dict) else {}
+        uid = str(raw.get('username') or '').strip()
+        name = str(raw.get('nickname') or jump.get('nickName') or '').strip()
+        return uid, '', name
+
     def search(self, opts):
         errors=[]
         candidates, authors={},{}
         enriched_uids = set()
         enriched_count = 0
+        disabled_pids, disabled_sec_uids, disabled_names, disabled_no_id_names = self._load_disabled_authors()
+
+        def is_disabled_author(platform: str, *, uid: str = '', sec_uid: str = '', name: str = '') -> bool:
+            if not (disabled_pids or disabled_sec_uids or disabled_names):
+                return False
+            plat_cn = platforms.PLATFORMS.get(platform, platform)
+            clean_uid = str(uid or '').strip()
+            clean_sec = str(sec_uid or '').strip()
+            clean_name = str(name or '').strip().lower()
+            if clean_uid and (plat_cn, clean_uid) in disabled_pids:
+                return True
+            if clean_sec and (plat_cn, clean_sec) in disabled_sec_uids:
+                return True
+            if clean_name and (plat_cn, clean_name) in disabled_no_id_names:
+                return True
+            if clean_name and (not clean_uid or platform == 'wechat_channels') and (plat_cn, clean_name) in disabled_names:
+                return True
+            return False
 
         def enrich_douyin_author_now(author_dict):
             nonlocal enriched_count
@@ -275,6 +350,11 @@ class Collector:
                                     if raw_id:
                                         seen_results[raw_id] = None
                                     continue
+                            raw_uid, raw_sec_uid, raw_author_name = self._raw_author_identity(platform, raw)
+                            if is_disabled_author(platform, uid=raw_uid, sec_uid=raw_sec_uid, name=raw_author_name):
+                                if raw_id:
+                                    seen_results[raw_id] = None
+                                continue
                             if attempts>=opts['max_videos'] or word_attempts>=opts.get('per_word_limit', 20):
                                 break
                             attempts+=1
@@ -283,6 +363,15 @@ class Collector:
                             try:
                                 m,a=platforms.normalize(self.request,platform,raw)
                                 if not m or not m.get('platform_id'):continue
+                                if a and is_disabled_author(
+                                    platform,
+                                    uid=str(a.get('platform_id') or ''),
+                                    sec_uid=str(a.get('sec_uid') or ''),
+                                    name=str(a.get('title') or ''),
+                                ):
+                                    attempts = max(0, attempts - 1)
+                                    word_attempts = max(0, word_attempts - 1)
+                                    continue
                                 if cutoff_ts is not None and m.get('published_at') and m['published_at'] < cutoff_ts:
                                     continue
                                 with self.app.state.Session() as db:

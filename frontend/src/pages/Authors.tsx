@@ -1,6 +1,6 @@
 import { Pagination, usePagination } from "../components/Pagination";
 import { useState, type FormEvent } from 'react';
-import { Plus, Search, ExternalLink, Link2 } from 'lucide-react';
+import { Plus, Search, ExternalLink, Link2, Loader2 } from 'lucide-react';
 import { post, patch, type Row } from '../api';
 import { Card, Empty, Field, Modal, Notice, fmt } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
@@ -19,7 +19,28 @@ function detectLinkPlatform(raw: string): string {
 }
 export default function Authors(c:Ctx) {
   const { rows, loading, error, reload } = useRowsState('/records/authors', c.version);
-  const [q,setQ]=useState(''),[platform,setPlatform]=useState('all'),[tier,setTier]=useState('all'),[state,setState]=useState('all'),[modal,setModal]=useState<Row|null>(null),[busy,setBusy]=useState(false),[linkInput,setLinkInput]=useState('');
+  const [q,setQ]=useState(''),[platform,setPlatform]=useState('all'),[tier,setTier]=useState('all'),[state,setState]=useState('all'),[modal,setModal]=useState<Row|null>(null),[busy,setBusy]=useState(false),[linkInput,setLinkInput]=useState(''),[togglingAuthor,setTogglingAuthor]=useState<{id:string;nextEnabled:boolean;label:string}|null>(null);
+  async function toggleAuthorEnabled(author: Row) {
+    if (togglingAuthor || author.read_only) return;
+    const nextEnabled = author.enabled === false;
+    setTogglingAuthor({
+      id: author.id,
+      nextEnabled,
+      label: nextEnabled
+        ? `正在恢复博主「${author.title}」，请稍等…`
+        : `正在停用博主「${author.title}」，后续搜索将跳过其内容…`,
+    });
+    try {
+      await c.run(
+        () => patch('/records/authors/' + author.id, { enabled: nextEnabled }),
+        nextEnabled
+          ? `已恢复博主「${author.title}」，后续搜索素材将重新纳入其内容`
+          : `已停用博主「${author.title}」，后续搜索素材将不再采集其内容`,
+      );
+    } finally {
+      setTogglingAuthor(null);
+    }
+  }
   const shown=rows.filter(r=>(platform==='all'||r.platform===platform)&&(tier==='all'||(r.tier||'未分层')===tier)&&(state==='all'||state==='own'&&r.is_own||state==='enabled'&&r.enabled!==false&&!r.is_own||state==='disabled'&&r.enabled===false)&&[r.title,r.platform_id,r.body,r.note,...r.keywords||[]].join(' ').toLowerCase().includes(q.toLowerCase())).sort((a,b)=>Number(!!b.is_own)-Number(!!a.is_own)||String(b.last_discovered_at||b.created_at).localeCompare(String(a.last_discovered_at||a.created_at)));
   const authorPage = usePagination(shown, JSON.stringify([q, platform, tier, state]));
   const detectedPlatform = detectLinkPlatform(linkInput);
@@ -64,10 +85,23 @@ export default function Authors(c:Ctx) {
     <Notice>支持关键词搜索发现作品作者，也可点击「新增对标博主」粘贴博主主页或作品来源链接，系统自动检索匹配资料加载入库。</Notice>
     <Card title="对标博主列表" subtitle={`当前范围 ${rows.length} 位 · 筛选后 ${shown.length} 位`} action={<div className="button-row"><button onClick={()=>c.go('materials')}><Search size={15}/>关键词发现博主</button><button className="primary" onClick={openCreateModal}><Plus size={15}/>新增对标博主</button></div>}>
       <div className="toolbar"><select aria-label="博主平台" value={platform} onChange={e=>setPlatform(e.target.value)}><option value="all">全部平台</option>{Array.from(new Set(['抖音','小红书','视频号',...rows.map(r=>r.platform).filter(Boolean)])).map(p=><option key={p}>{p}</option>)}</select><select aria-label="分层筛选" value={tier} onChange={e=>setTier(e.target.value)}><option value="all">全部分层</option>{tiers.map(t=><option key={t}>{t}</option>)}</select><select aria-label="博主状态" value={state} onChange={e=>setState(e.target.value)}><option value="all">全部账号</option><option value="enabled">启用的对标</option><option value="own">我的账号</option><option value="disabled">已停用</option></select><div className="search-box"><Search size={15}/><input aria-label="搜索博主" value={q} placeholder="名称、平台ID、命中词或备注" onChange={e=>setQ(e.target.value)}/></div></div>
-      {loading && !rows.length ? <CartoonLoading text="正在加载对标博主，请稍等…" /> : error && !rows.length ? <div className="empty"><p className="error-text" role="alert">{error}</p><button type="button" onClick={reload}>重新加载</button></div> : shown.length?<div className="table-scroll"><table><thead><tr><th>博主 / 平台账号</th><th>管理标记</th><th>粉丝 / 作品样本</th><th>发现记录</th><th>操作</th></tr></thead><tbody>{authorPage.items.map(r=><tr key={r.id}><td><strong className="table-title">{r.title}</strong><small>{r.platform||'平台未记录'}</small>{r.source?.startsWith('https://')&&<a href={r.source} target="_blank" rel="noreferrer">来源链接 <ExternalLink size={12}/></a>}{r.note&&<small>{r.note}</small>}</td><td><span className={'badge '+(r.enabled!==false?'good':'')}>{r.enabled===false?'已停用':'启用'}</span><small><span className="badge">{r.tier||'未分层'}</span>{r.is_own&&<span className="badge">我的账号</span>}</small></td><td><strong>粉丝 {count(r.followers)}</strong><small>已采作品 {r.work_count||0} · 有效样本 {r.sample_count||0}</small><small>样本中位赞 {count(r.sample_median_likes)}</small>{r.legacy_baseline&&<small>旧库中位赞 {count(r.legacy_baseline.median_likes)}（窗口未知，仅供核对）</small>}</td><td><small>命中词：{r.keywords?.join('、')||'未记录'}</small><small>首次发现：{r.first_discovered_at?fmt(r.first_discovered_at):'未记录'}</small><small>最近发现：{r.last_discovered_at?fmt(r.last_discovered_at):'未记录'}</small><small>最近采集：{r.collected_at?fmt(r.collected_at):r.legacy_source?'历史存档，非实时数据':'手工登记'}</small></td><td><button className="text-button" onClick={()=>setModal(r)}>{r.read_only?'查看':'查看 / 编辑'}</button></td></tr>)}</tbody></table></div>:<Empty title="暂无匹配博主" body="通过关键词搜索作品发现作者，或点击「新增对标博主」粘贴来源链接直接加入。"/>}
+      {togglingAuthor && <CartoonLoading compact floating text={togglingAuthor.label} />}
+      {loading && !rows.length ? <CartoonLoading text="正在加载对标博主，请稍等…" /> : error && !rows.length ? <div className="empty"><p className="error-text" role="alert">{error}</p><button type="button" onClick={reload}>重新加载</button></div> : shown.length?<div className="table-scroll"><table><thead><tr><th>博主 / 平台账号</th><th>管理标记</th><th>粉丝 / 作品样本</th><th>发现记录</th><th>操作</th></tr></thead><tbody>{authorPage.items.map(r=>{
+        const isDisabled = r.enabled === false;
+        const isRowBusy = togglingAuthor?.id === r.id;
+        const followersText = r.followers == null || (r.platform === '抖音' && Number(r.followers) === 0) ? '—' : count(r.followers);
+        const followersTip = followersText === '—'
+          ? r.platform === '小红书'
+            ? '小红书关键词搜索接口不返回作者粉丝数'
+            : r.platform === '视频号'
+              ? '微信视频号官方不公开创作者粉丝数'
+              : '历史采集或当日配额耗尽时未补齐抖音作者详情'
+          : '';
+        return <tr key={r.id} className={isRowBusy ? 'is-row-busy' : undefined}><td><strong className="table-title">{r.title}</strong><small>{r.platform||'平台未记录'}</small>{r.source?.startsWith('https://')&&<a href={r.source} target="_blank" rel="noreferrer">来源链接 <ExternalLink size={12}/></a>}{r.note&&<small>{r.note}</small>}</td><td><span className={'badge '+(isDisabled?'':'good')}>{isDisabled?'已停用':'启用'}</span><small><span className="badge">{r.tier||'未分层'}</span>{r.is_own&&<span className="badge">我的账号</span>}</small></td><td><strong title={followersTip}>粉丝 {followersText}</strong><small>已采作品 {r.work_count||0} · 有效样本 {r.sample_count||0}</small><small>样本中位赞 {count(r.sample_median_likes)}</small>{r.legacy_baseline&&<small>旧库中位赞 {count(r.legacy_baseline.median_likes)}（窗口未知，仅供核对）</small>}</td><td><small>命中词：{r.keywords?.join('、')||'未记录'}</small><small>首次发现：{r.first_discovered_at?fmt(r.first_discovered_at):'未记录'}</small><small>最近发现：{r.last_discovered_at?fmt(r.last_discovered_at):'未记录'}</small><small>最近采集：{r.collected_at?fmt(r.collected_at):r.legacy_source?'历史存档，非实时数据':'手工登记'}</small></td><td><div className="topic-actions"><button type="button" className="text-button" onClick={()=>setModal(r)}>{r.read_only?'查看':'查看 / 编辑'}</button>{!r.read_only && <button type="button" className={'text-button '+(isDisabled?'':'topic-action-pending')} disabled={Boolean(togglingAuthor)} onClick={()=>void toggleAuthorEnabled(r)}>{isRowBusy ? <><Loader2 size={12} className="inline-spin" /> {togglingAuthor?.nextEnabled?'恢复中…':'停用中…'}</> : isDisabled ? '恢复' : '停用'}</button>}</div></td></tr>;
+      })}</tbody></table></div>:<Empty title="暂无匹配博主" body="通过关键词搜索作品发现作者，或点击「新增对标博主」粘贴来源链接直接加入。"/>}
       <Pagination label="对标博主" state={authorPage} />
     </Card>
-    <Notice>“我的账号”和停用博主不参与对标推荐，历史作品与评论仍保留在全部列表。关键词搜索仍可能命中这些账号，已产生的接口调用正常计入预算。</Notice>
+    <Notice>已停用的博主在关键词搜索素材时将自动跳过，不再入库其新作品、不再采评与转写，也不占用采集名额；点击「恢复」可重新参与搜索与对标。历史已入库作品与评论仍保留查看。</Notice>
     {modal&&modal.id&&<Modal title={modal.read_only?'查看共享博主':'编辑博主'} onClose={()=>setModal(null)}><form onSubmit={submitEdit}><fieldset className="record-fields" disabled={modal.read_only}>
       <Field label="作者名称"><input name="title" required defaultValue={modal.title}/></Field>
       <Field label="简介"><textarea name="body" defaultValue={modal.body} rows={3}/></Field><Field label="来源链接或说明"><input name="source" defaultValue={modal.source}/></Field>
