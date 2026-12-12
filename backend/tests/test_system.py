@@ -376,7 +376,7 @@ def test_worker_success_against_controlled_model(env):
     ('read_timeout', '等待模型响应超时'),
     ('connect_error', '无法连接模型服务'),
     ('invalid_envelope', '模型响应缺少可用正文'),
-    ('tool_call_only', '模型返回了工具调用'),
+    ('tool_call_only', '返回了工具调用'),
 ])
 def test_worker_reports_safe_model_failure(env, monkeypatch, failure, message):
     import httpx
@@ -429,7 +429,82 @@ def test_worker_reports_safe_model_failure(env, monkeypatch, failure, message):
     assert message in result['error']
     assert 'upstream-private-detail' not in result['error']
     assert not result.get('draft_id')
-    assert len(calls) == 1
+    assert len(calls) == (2 if failure == 'tool_call_only' else 1)
+
+
+def test_worker_recovers_from_tool_call_arguments_and_single_retry(env, monkeypatch):
+    import json
+    import httpx
+    import backend.app.worker as worker
+
+    app, admin, users, ip, _ = env
+    admin.put('/api/settings', json={'model': {
+        'base_url': 'https://example.org/v1', 'model': 'relay-model', 'api_key': 'local-test', 'enabled': True,
+    }}).raise_for_status()
+    member = users['member']
+
+    # Case 1: Model wraps valid structured JSON inside tool_calls arguments -> recovered immediately in 1 call
+    calls_1 = []
+    class ToolWrappedClient:
+        def __init__(self, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def post(self, url, **kwargs):
+            calls_1.append(kwargs['json'])
+            return httpx.Response(200, json={'choices': [{
+                'finish_reason': 'tool_calls',
+                'message': {
+                    'content': None,
+                    'tool_calls': [{'type': 'function', 'function': {
+                        'name': 'submit_draft',
+                        'arguments': json.dumps({'output': {'title': '保险获客怎么选', 'body': '先把客户常问的问题讲透，再核对条款细节。', 'fact_check': '条款待核实'}}, ensure_ascii=False),
+                    }}],
+                },
+            }]}, request=httpx.Request('POST', url))
+
+    job1 = member.post('/api/writing/generate', json={
+        'ip_id': ip['id'], 'topic': '保险获客', 'skill': 'original-video-writer',
+    }).raise_for_status().json()
+    # Mark job1 structured_output=True as material writing does
+    with app.state.Session.begin() as db:
+        from backend.app.db import Record
+        r = db.get(Record, job1['id'])
+        r.payload = {**r.payload, 'context': {**r.payload['context'], 'structured_output': True}}
+    monkeypatch.setattr(worker.httpx, 'Client', ToolWrappedClient)
+    assert worker.run_once(app)
+    res1 = member.get('/api/jobs/' + job1['id']).raise_for_status().json()
+    assert res1['status'] == 'completed' and res1.get('draft_id') and len(calls_1) == 1
+
+    # Case 2: Attempt 1 returns bogus empty tool_call -> auto-retries once with response_format=json_object and succeeds
+    calls_2 = []
+    class RetrySuccessClient:
+        def __init__(self, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def post(self, url, **kwargs):
+            calls_2.append(kwargs['json'])
+            if len(calls_2) == 1:
+                return httpx.Response(200, json={'choices': [{
+                    'finish_reason': 'tool_calls',
+                    'message': {'content': None, 'tool_calls': [{'type': 'function', 'function': {'name': 'write', 'arguments': '{}'}}]},
+                }]}, request=httpx.Request('POST', url))
+            assert kwargs['json'].get('response_format') == {'type': 'json_object'}
+            return httpx.Response(200, json={'choices': [{
+                'finish_reason': 'stop',
+                'message': {'content': json.dumps({'title': '单一代理也能获客', 'body': '专注把一家公司的核心条款和理赔边界讲透。', 'fact_check': '条款待核实'}, ensure_ascii=False)},
+            }]}, request=httpx.Request('POST', url))
+
+    job2 = member.post('/api/writing/generate', json={
+        'ip_id': ip['id'], 'topic': '单一代理获客', 'skill': 'original-video-writer',
+    }).raise_for_status().json()
+    with app.state.Session.begin() as db:
+        from backend.app.db import Record
+        r = db.get(Record, job2['id'])
+        r.payload = {**r.payload, 'context': {**r.payload['context'], 'structured_output': True}}
+    monkeypatch.setattr(worker.httpx, 'Client', RetrySuccessClient)
+    assert worker.run_once(app)
+    res2 = member.get('/api/jobs/' + job2['id']).raise_for_status().json()
+    assert res2['status'] == 'completed' and res2.get('draft_id') and len(calls_2) == 2
 
 
 def test_overlap_counts_every_occurrence_without_double_count():
