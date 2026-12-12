@@ -206,6 +206,7 @@ class Collector:
                 for page in range(1,opts['pages']+1):
                     try:
                         items, more, nxt=platforms.search(self.request,platform,keyword,opts,page,state)
+                        items = platforms.filter_relevant_items(platform, keyword, items)
                         for raw in items:
                             # Dedupe repeated search hits before the paid Channels detail request.
                             raw_id=str(raw.get('aweme_id') or raw.get('id') or raw.get('note_id') or raw.get('exportId') or '')

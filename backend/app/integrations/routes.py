@@ -23,7 +23,7 @@ class SearchInput(BaseModel):
     per_word_limit: int = Field(default=10, ge=1, le=20)
     comment_pages: int = Field(default=1, ge=1, le=5)
     enrich_authors: bool = False
-    sort_type: Literal['0', '1', '2'] = '1'
+    sort_type: Literal['0', '1', '2'] = '0'
     publish_time: str = 'platform_default'
 
     @field_validator('publish_time', mode='before')

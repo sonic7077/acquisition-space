@@ -152,7 +152,7 @@ def test_import_xhs_note_author_and_wechat_channels_and_search_fallback(env):
         if req.url.path.endswith('/douyin/web/fetch_one_video_by_share_url'):
             # Simulate direct share fetch failure -> triggers search fallback using bracketed title hint
             return httpx.Response(500, json={'code': 500, 'message': 'temp err'})
-        if req.url.path.endswith('/douyin/search/fetch_video_search_v1'):
+        if req.url.path.endswith('/douyin/search/fetch_general_search_v1'):
             body = json.loads(req.content)
             assert '宠物洗护避坑' in body['keyword']
             return httpx.Response(200, json={

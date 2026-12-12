@@ -413,7 +413,7 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
       max_videos: maxVideos,
       comment_pages: commentPages,
       enrich_authors: true,
-      sort_type: '1',
+      sort_type: '0',
       publish_time: publishTime,
     };
   }
@@ -532,7 +532,7 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
         </div>
       </form>
     </Card>
-    <Card title="爆款素材" subtitle={`当前范围 ${rows.length} 条内容 · 默认全部展示 · 筛选后 ${shown.length} 条`} action={<div className="button-row"><button type="button" disabled={syncingFeishu||!feishuReady} title={feishuReady?'将当前权限范围内的博主、作品、评论及已提取逐字稿同步到外部多维表':'请管理员先在系统设置配置并启用同步服务'} onClick={async()=>{setSyncingFeishu(true);try{const payload=c.me.role==='admin'?{all_scopes:true}:{writable_scopes:true};await c.run(()=>post('/integrations/feishu/sync',payload),'已提交数据同步任务，可在下方采集与同步记录查看进度');setPulse(value=>value+1);}finally{setSyncingFeishu(false);}}}><RefreshCw size={15}/>{syncingFeishu?'正在提交…':'同步数据'}</button><button onClick={()=>{setLinkInput('');setModal(true)}}><Plus size={15}/>手工新增素材</button></div>}>
+    <Card title="爆款素材" subtitle={`当前范围 ${rows.length} 条内容 · 默认全部展示 · 筛选后 ${shown.length} 条`} action={<div className="button-row"><button type="button" disabled={syncingFeishu||!feishuReady} title={feishuReady?'将当前权限范围内的博主、作品、评论及已提取逐字稿同步到外部多维表':'请管理员先在系统设置配置并启用同步服务'} onClick={async()=>{setSyncingFeishu(true);try{const payload=c.me.role==='admin'?{all_scopes:true}:{writable_scopes:true};await c.run(()=>post('/integrations/feishu/sync',payload),isAdmin?'已提交数据同步任务，可在下方采集与同步记录查看进度':'已提交数据同步任务，完成后将在右上角消息通知展示结果');setPulse(value=>value+1);}finally{setSyncingFeishu(false);}}}><RefreshCw size={15}/>{syncingFeishu?'正在提交…':'同步数据'}</button><button onClick={()=>{setLinkInput('');setModal(true)}}><Plus size={15}/>手工新增素材</button></div>}>
       <div className="toolbar topic-toolbar"><div className="tabs">{[['all','全部'],['recommended','推荐'],['candidate','候选池'],['rising','起量'],['low_fan','低粉高赞'],['unknown_time','时间待核实'],['available','可用素材'],['adopted','已写稿'],['excluded','已排除']].map(([k,t])=><button key={k} className={tab===k?'active':''} onClick={()=>setTab(k)}>{t}</button>)}</div><div className="button-row"><select aria-label="素材来源" value={source} onChange={e=>setSource(e.target.value)}><option value="all">全部平台来源</option>{['抖音','小红书','视频号',...Array.from(new Set(rows.map(sourcePlatform))).filter(p=>!['抖音','小红书','视频号'].includes(p))].map(p=><option key={p} value={p}>{p}</option>)}</select><select aria-label="列表排序" value={sort} onChange={e=>setSort(e.target.value)}><option value="collected">按采集时间倒序</option><option value="transcript_sync">是否同步逐字稿按时间倒序</option><option value="likes">按点赞排序</option><option value="multiplier">按爆款指标</option><option value="reference">按综合参考分</option><option value="date">按发布时间</option><option value="comments">按评论排序</option></select><div className="search-box"><Search size={15}/><input aria-label="搜索素材" placeholder={isAdmin ? "搜标题、文案、博主或获取人" : "搜标题、文案或博主"} value={q} onChange={e=>setQ(e.target.value)}/></div></div></div>
       {(active || processingTranscripts) && <CartoonLoading compact text={active ? '搜索任务正在后台执行，内容与评论将自动刷新，请稍等…' : '逐字稿正在后台提取与同步，点击「调用写手」可看详情，请稍等…'} />}
       {materialsError && !rows.length && <div className="button-row"><p className="error-text" role="alert">素材列表读取失败：{materialsError}</p><button type="button" onClick={reloadMaterials}>重新加载</button></div>}
@@ -724,7 +724,7 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
       <Pagination label="爆款素材" state={materialPage} />
       <details className="topic-criteria"><summary>爆款指标怎么算？</summary><DiscoveryRules version={c.version}/></details>
     </Card>
-    <Card title="采集与同步记录" subtitle="同一任务自动搜索并采集评论；重试会按原范围重新调用并去重，不会无限补采。" action={<button className="icon-button" aria-label="刷新采集记录" onClick={()=>setPulse(v=>v+1)}><RefreshCw size={16}/></button>}>
+    {isAdmin && <Card title="采集与同步记录" subtitle="同一任务自动搜索并采集评论；重试会按原范围重新调用并去重，不会无限补采。" action={<button className="icon-button" aria-label="刷新采集记录" onClick={()=>setPulse(v=>v+1)}><RefreshCw size={16}/></button>}>
       {runs.length ? <div className="table-scroll"><table>
         <thead><tr><th>任务 / 范围</th><th>状态</th><th>调用 / 处理</th><th>结果说明</th><th>时间</th></tr></thead>
         <tbody>{runPage.items.map(r => {
@@ -745,7 +745,7 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
         })}</tbody>
       </table></div> : <Empty title="暂无采集记录" body="提交后显示搜索和评论入库进度、调用次数与错误。"/>}
       <Pagination label="采集与同步记录" state={runPage} />
-    </Card>
+    </Card>}
     <Notice>评论自动按平台ID去重入库，可在每条素材的「查看客户线索」中直接下拉展开查看与复判；意向需人工核实。作品描述不等于语音逐字稿。</Notice>
     {writing&&<MaterialWriterDialog c={c} material={writing} preferredWriter={c.preferredWriter} onClose={()=>{setWriting(null);setPulse(value=>value+1)}}/>}
     {editingLead && (

@@ -62,7 +62,7 @@ def test_default_collection_options_match_new_saved_search_options(env):
         'per_word_limit': 10,
         'comment_pages': 1,
         'enrich_authors': False,
-        'sort_type': '1',
+        'sort_type': '0',
         'publish_time': 'platform_default',
         'keywords_list': ['咨询服务'],
         'estimated_calls': 22,
@@ -322,3 +322,63 @@ def test_custom_publish_time_validation_and_exact_cutoff(env):
     mats = client.get('/api/records/materials').json()
     assert {m['platform_id'] for m in mats} == {'dy-new', 'xhs-new', '1002'}
     assert set(comment_targets) == {'dy-new', 'xhs-new', '1002'}
+
+
+def test_douyin_general_search_relevance_sort_and_compound_keyword_drift_filter(env):
+    app, client, _, _ = env
+    seen_paths = []
+    seen_sorts = []
+    comment_targets = []
+
+    def handler(req):
+        path = req.url.path
+        if 'douyin/search' in path:
+            seen_paths.append(path)
+            body = json.loads(req.content)
+            seen_sorts.append(('douyin', body['sort_type']))
+            data = {
+                'data': [
+                    # Classic split-word drift: talks about 社保养老金上调, missing 个人
+                    {'aweme_info': {'aweme_id': 'drift-1', 'desc': '定调2027年养老金上调，两类人都受益 #养老金 #社保', 'author': {'uid': 'd1', 'nickname': '财经号'}, 'statistics': {'digg_count': 40625}, 'video': {'duration': 60000}}},
+                    {'aweme_info': {'aweme_id': 'drift-2', 'desc': '养老金不涨了？补发取消？#养老金 #退休金', 'author': {'uid': 'd2', 'nickname': '民生号'}, 'statistics': {'digg_count': 15062}, 'video': {'duration': 60000}}},
+                    # Relevant compound match in standard card
+                    {'aweme_info': {'aweme_id': 'hit-1', 'desc': '个人养老金账户每年12000元值不值得买 #个人养老金', 'author': {'uid': 'h1', 'nickname': '保险顾问'}, 'statistics': {'digg_count': 2137}, 'video': {'duration': 90000}}},
+                    # Relevant compound match nested inside general search sub_card_list
+                    {'sub_card_list': [
+                        {'aweme_info': {'aweme_id': 'hit-2', 'desc': '一口气讲透个人养老金退税政策', 'author': {'uid': 'h2', 'nickname': '财税科普'}, 'statistics': {'digg_count': 453}, 'video': {'duration': 90000}}},
+                    ]},
+                ],
+                'has_more': 0,
+            }
+        elif 'douyin/web/fetch_video_comments' in path:
+            comment_targets.append(req.url.params['aweme_id'])
+            data = {'comments': [{'cid': 'c-' + req.url.params['aweme_id'], 'text': '怎么抵税？', 'user': {'uid': 'u1', 'nickname': '观众'}}], 'has_more': 0}
+        elif path.endswith('search_notes'):
+            seen_sorts.append(('xiaohongshu', req.url.params['sort_type']))
+            data = {'data': {'items': [
+                {'id': 'xhs-drift', 'model_type': 'note', 'note_card': {'note_id': 'xhs-drift', 'display_title': '2027年退休养老金补发通知', 'type': 'normal', 'user': {'user_id': 'xu1', 'nickname': '社保号'}, 'interact_info': {'liked_count': '9999'}}},
+                {'id': 'xhs-hit', 'model_type': 'note', 'note_card': {'note_id': 'xhs-hit', 'display_title': '个人养老金抵税攻略', 'type': 'normal', 'user': {'user_id': 'xu2', 'nickname': '理财号'}, 'interact_info': {'liked_count': '320'}}},
+            ], 'has_more': False, 'search_id': 'sid', 'search_session_id': 'ss'}}
+        elif path.endswith('get_note_comments'):
+            comment_targets.append(req.url.params['note_id'])
+            data = {'data': {'comments': [], 'has_more': False, 'cursor': 'end', 'index': 1, 'pageArea': 'UNFOLDED'}}
+        elif path.endswith('fetch_search_videos'):
+            body = json.loads(req.content)
+            seen_sorts.append(('wechat_channels', body['sort']))
+            # Entire page drifted to 社保养老金 -> all should be dropped before WX_DETAIL!
+            data = {'items': [
+                {'title': '2027年养老金迎来上调，退休老人必看', 'exportId': 'exp-drift', 'jumpInfo': {'extInfo': {'feedNonceId': 1}}},
+            ], 'continue_flag': False}
+        else:
+            raise AssertionError(path)
+        return httpx.Response(200, json={'code': 200, 'data': data})
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    r = client.post('/api/collection/search', json={'keywords': '个人养老金', 'platforms': ['douyin', 'xiaohongshu', 'wechat_channels'], 'pages': 1, 'max_videos': 10, 'comment_pages': 1})
+    assert r.status_code == 200 and r.json()['options']['sort_type'] == '0'
+    run_collection_job(app, r.json()['id'])
+    assert seen_paths == ['/api/v1/douyin/search/fetch_general_search_v1']
+    assert seen_sorts == [('douyin', '0'), ('xiaohongshu', 'general'), ('wechat_channels', 'default')]
+    mats = client.get('/api/records/materials').json()
+    assert {m['platform_id'] for m in mats} == {'hit-1', 'hit-2', 'xhs-hit'}
+    assert set(comment_targets) == {'hit-1', 'hit-2', 'xhs-hit'}

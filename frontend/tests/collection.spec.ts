@@ -250,7 +250,7 @@ test('采集表单使用爆款系统的默认设置', async ({ page }) => {
     max_videos: 20,
     comment_pages: 1,
     enrich_authors: true,
-    sort_type: '1',
+    sort_type: '0',
     publish_time: '30',
   });
   await expect(page.getByLabel('视频号', { exact: true })).not.toBeChecked();
@@ -701,13 +701,14 @@ test('爆款指标小白可读、互动融入评论、获取人仅管理员可�
   await sortSelect.selectOption('multiplier');
   await expect(page.locator('.topics-table tbody tr .table-title').first()).toHaveText('强爆款样例');
 
-  // Non-admin (leader) view: 获取人 column is hidden
+  // Non-admin (leader) view: 获取人 column and 采集与同步记录 card are hidden
   await page.getByRole('button', { name: '退出' }).click();
   await page.getByLabel('用户名').fill('viral-leader');
   await page.getByLabel('密码', { exact: true }).fill('Leader-123456!');
   await page.getByRole('button', { name: '进入工作台' }).click();
   await page.getByRole('button', { name: '选题库', exact: true }).click();
   await expect(page.locator('.topics-table thead')).not.toContainText('获取人');
+  await expect(page.getByRole('heading', { name: '采集与同步记录', exact: true })).toHaveCount(0);
 });
 
 test('新增博主与手工新增素材支持粘贴来源链接点击加入自动匹配加载入库', async ({ page }) => {

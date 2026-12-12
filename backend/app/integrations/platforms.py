@@ -82,13 +82,145 @@ def raw_published_at(platform, raw):
     return timestamp(raw.get('create_time') or raw.get('publish_time'))
 
 
+def raw_searchable_text(platform, raw):
+    if not isinstance(raw, dict):
+        return ''
+    parts = []
+    if platform == 'douyin':
+        parts.append(text(raw.get('desc')))
+        for extra in raw.get('text_extra') or []:
+            if isinstance(extra, dict) and extra.get('hashtag_name'):
+                parts.append(text(extra.get('hashtag_name')))
+        seo = raw.get('seo_info')
+        if isinstance(seo, dict) and seo.get('ocr_content'):
+            parts.append(text(seo.get('ocr_content')))
+    elif platform == 'xiaohongshu':
+        note = raw.get('note_card') or raw.get('note') or raw
+        if isinstance(note, dict):
+            parts.append(text(note.get('display_title') or note.get('title')))
+            parts.append(text(note.get('desc')))
+            for tag in note.get('tag_list') or []:
+                if isinstance(tag, dict) and tag.get('name'):
+                    parts.append(text(tag.get('name')))
+    else:
+        parts.append(text(raw.get('title')))
+        parts.append(text(raw.get('desc')))
+    return ' '.join(p for p in parts if p).strip()
+
+
+def _normalize_match_text(value):
+    return re.sub(r'[\s#＃【】\[\]()（）「」『』《》“”"\'、，,。！？!?：:；;·\-—_]+', '', str(value or '')).lower()
+
+
+def _keyword_parts(keyword):
+    raw = str(keyword or '').strip()
+    if not raw:
+        return [], False
+    tokens = [t for t in re.split(r'[\s、，,/+|]+', raw) if t]
+    if len(tokens) > 1:
+        return [_normalize_match_text(t) for t in tokens if _normalize_match_text(t)], True
+    compact = _normalize_match_text(raw)
+    if not compact:
+        return [], False
+    cjk_only = bool(re.fullmatch(r'[\u4e00-\u9fff]+', compact))
+    if cjk_only and len(compact) >= 4:
+        # Compound Chinese business terms (e.g. 个人养老金 -> 个人 + 养老金, 税优健康险 -> 税优 + 健康险)
+        if len(compact) <= 5:
+            return [compact[:2], compact[2:]], False
+        parts = [compact[i:i + 2] for i in range(0, len(compact) - 1, 2)]
+        if len(compact) % 2 == 1:
+            parts[-1] = compact[-3:]
+        return parts, False
+    return [compact], False
+
+
+def keyword_matches_text(keyword, candidate_text):
+    compact_kw = _normalize_match_text(keyword)
+    compact_text = _normalize_match_text(candidate_text)
+    if not compact_kw or not compact_text:
+        return False
+    if compact_kw in compact_text:
+        return True
+    parts, is_multi_token = _keyword_parts(keyword)
+    if len(parts) <= 1:
+        return False
+    if is_multi_token:
+        hits = sum(1 for p in parts if p in compact_text)
+        required = len(parts) if len(parts) <= 2 else max(2, (len(parts) * 3 + 3) // 4)
+        return hits >= required
+    # Continuous Chinese compound term: require ALL constituent modifier + head parts
+    return all(p in compact_text for p in parts)
+
+
+def keyword_is_partial_drift(keyword, candidate_text):
+    """Detect split-word drift on specific compound terms (e.g. 个人养老金 -> only 养老金 without 个人)."""
+    if keyword_matches_text(keyword, candidate_text):
+        return False
+    compact_kw = _normalize_match_text(keyword)
+    compact_text = _normalize_match_text(candidate_text)
+    if not compact_kw or not compact_text:
+        return False
+    parts, is_multi_token = _keyword_parts(keyword)
+    if len(parts) < 2:
+        return False
+    # Only enforce strict all-page drift drop for multi-token phrases or 5+ char CJK compound terms
+    # (e.g. 个人养老金, 税优健康险, 百万医疗险, 增额终身寿), so short 4-char natural phrases are not over-pruned.
+    if not is_multi_token and len(compact_kw) < 5:
+        return False
+    hits = [p for p in parts if p in compact_text]
+    return 0 < len(hits) < len(parts)
+
+
+def filter_relevant_items(platform, keyword, items):
+    """Prefer keyword-matched items on a search page and drop split-word drift items."""
+    if not items or not str(keyword or '').strip():
+        return items
+    matched = []
+    neutral = []
+    for raw in items:
+        searchable = raw_searchable_text(platform, raw)
+        if keyword_matches_text(keyword, searchable):
+            matched.append(raw)
+        elif not keyword_is_partial_drift(keyword, searchable):
+            neutral.append(raw)
+    return matched if matched else neutral
+
+
+def _extract_douyin_awemes(data):
+    """Extract video aweme_info objects from both general_search_v1 and video_search_v1 cards."""
+    entries = listing(data, 'data')
+    items = []
+    seen = set()
+
+    def add_aweme(info):
+        if not isinstance(info, dict):
+            return
+        aid = str(info.get('aweme_id') or '')
+        if not aid or aid in seen:
+            return
+        # Skip pure image/article cards when video-only is requested
+        if info.get('aweme_type') == 68 and not info.get('video'):
+            return
+        seen.add(aid)
+        items.append(info)
+
+    for card in entries:
+        add_aweme(card.get('aweme_info'))
+        for sub in card.get('sub_card_list') or []:
+            if isinstance(sub, dict):
+                add_aweme(sub.get('aweme_info'))
+        for aweme in card.get('aweme_list') or []:
+            add_aweme(aweme)
+    return items
+
+
 def search(request, platform, keyword, opts, page, state):
     publish_time, _ = resolve_publish_time(platform, opts['publish_time'])
     if platform=='douyin':
         if page > 1 and not state.get('search_id'):
             raise IntegrationError('抖音未返回翻页所需的搜索 ID，已保留已采集数据')
         data=request(tikhub.SEARCH,body={'keyword':keyword,'cursor':state.get('cursor',0),'search_id':state.get('search_id',''),'backtrace':state.get('backtrace',''),'sort_type':opts['sort_type'],'publish_time':publish_time,'filter_duration':'0','content_type':'1'})
-        items=[x['aweme_info'] for x in listing(data,'data') if isinstance(x.get('aweme_info'),dict) and x['aweme_info'].get('aweme_id')]
+        items=_extract_douyin_awemes(data)
         log = data.get('log_pb')
         log = log if isinstance(log, dict) else {}
         search_id = data.get('search_id') or log.get('search_id') or log.get('impr_id') or state.get('search_id', '')

@@ -37,7 +37,7 @@ def test_keyword_collection_routes_and_pagination(setup):
     def handler(req):
         assert req.headers['authorization'] == 'Bearer test-tikhub-private'
         seen.append((req.method, req.url.path, dict(req.url.params), json.loads(req.content) if req.content else None))
-        if 'fetch_video_search_v1' in req.url.path:
+        if 'fetch_general_search_v1' in req.url.path:
             body = json.loads(req.content)
             if body['cursor'] == 0:
                 data = {'data': [{'aweme_info': video()}], 'cursor': 12, 'log_pb': {'impr_id': 'sid-1'}, 'backtrace': 'bt-1', 'has_more': 1}
@@ -430,7 +430,7 @@ def test_missing_douyin_search_id_does_not_spend_a_second_search_call(setup):
     search_calls = []
 
     def handler(request):
-        if 'fetch_video_search' in request.url.path:
+        if 'fetch_general_search' in request.url.path:
             search_calls.append(json.loads(request.content))
             data = {'data': [{'aweme_info': video()}], 'cursor': 10, 'has_more': 1}
         else:
