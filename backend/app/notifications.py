@@ -6,7 +6,7 @@ import threading
 import time
 from fastapi import Depends
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 
 from .db import PublishTarget, PublishedPost, Record, live_record, now
 from .pending_publication import approved, draft_media_state
@@ -134,6 +134,96 @@ def unread_dm_summary(db, user) -> dict[str, int | str]:
         'count': max(0, int(row.payload.get('unread_total') or 0)),
         'sessions': max(0, int(row.payload.get('unread_sessions') or 0)),
         'updated_at': str(row.payload.get('updated_at') or ''),
+    }
+
+
+def transcript_queue_summary(db, user) -> dict:
+    """Return active/queued/syncing transcript extraction progress visible to current user."""
+    empty = {'active_count': 0, 'running_count': 0, 'queued_count': 0, 'syncing_count': 0, 'items': []}
+    if not has_feature(db, user, 'materials'):
+        return empty
+
+    from .integrations.transcript import progress_view
+
+    rows = list(
+        db.scalars(
+            select(Record)
+            .where(
+                Record.kind == 'material_transcript',
+                func.json_extract(Record.payload, '$.deleted_at').is_(None),
+                or_(
+                    func.json_extract(Record.payload, '$.status').in_(('running', 'queued')),
+                    and_(
+                        func.json_extract(Record.payload, '$.status') == 'completed',
+                        func.json_extract(Record.payload, '$.feishu.status') == 'pending',
+                    ),
+                ),
+            )
+            .order_by(Record.created_at.asc(), Record.id.asc())
+        )
+    )
+    if not rows:
+        return empty
+
+    running_items: list[dict] = []
+    queued_items: list[dict] = []
+    syncing_items: list[dict] = []
+
+    for row in rows:
+        p = row.payload or {}
+        material_id = str(p.get('material_id') or '').strip()
+        if not material_id:
+            continue
+        material = db.get(Record, material_id)
+        if not live_record(material, 'materials') or not can_record(db, user, material):
+            continue
+        state = progress_view(p)
+        st = state.get('status')
+        if st == 'running':
+            item_status = 'running'
+        elif st == 'queued':
+            item_status = 'queued'
+        elif st == 'completed' and (state.get('feishu') or {}).get('status') == 'pending':
+            item_status = 'syncing'
+        else:
+            continue
+
+        mp = material.payload or {}
+        entry = {
+            'id': row.id,
+            'material_id': material.id,
+            'title': str(mp.get('title') or '未命名视频素材')[:42],
+            'platform': str(mp.get('platform') or ''),
+            'status': item_status,
+            'progress': max(0, min(100, int(state.get('progress') or (100 if item_status == 'syncing' else 0)))),
+            'stage': (
+                '正在同步逐字稿数据'
+                if item_status == 'syncing'
+                else str(state.get('stage') or ('正在提取逐字稿' if item_status == 'running' else '排队等待提取'))
+            ),
+            'retries': int(state.get('retries') or 0),
+            'max_retries': int(state.get('max_retries') or 3),
+            'queue_position': None,
+            'page': 'pending-materials' if mp.get('status') == 'pending_rewrite' else 'materials',
+            'updated_at': row.updated_at or row.created_at,
+        }
+        if item_status == 'running':
+            running_items.append(entry)
+        elif item_status == 'queued':
+            queued_items.append(entry)
+        else:
+            syncing_items.append(entry)
+
+    for idx, qitem in enumerate(queued_items, start=1):
+        qitem['queue_position'] = idx
+
+    ordered = [*running_items, *queued_items, *syncing_items]
+    return {
+        'active_count': len(ordered),
+        'running_count': len(running_items),
+        'queued_count': len(queued_items),
+        'syncing_count': len(syncing_items),
+        'items': ordered[:30],
     }
 
 
@@ -563,6 +653,7 @@ def register(app, get_db, current):
             'pending_publish': pending_publish_summary(db, app, user),
             'pending_materials': {'count': pending_mat_count},
             'unread_dm': unread_dm_summary(db, user),
+            'transcript_queue': transcript_queue_summary(db, user),
         }
 
     @app.post('/api/notifications/read')

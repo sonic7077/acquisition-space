@@ -27,7 +27,7 @@ import { api, post, type Row } from "./api";
 
 import { ROLE, Empty, Card, Badge } from "./components/ui";
 import CartoonLoading from "./components/CartoonLoading";
-import NotificationBell from "./components/NotificationBell";
+import NotificationBell, { type TranscriptQueue } from "./components/NotificationBell";
 import {
   channelLabel,
   formatHeartbeatAge,
@@ -140,6 +140,13 @@ export default function App() {
     [pendingPublishCount, setPendingPublishCount] = useState(0),
     [pendingMaterialsCount, setPendingMaterialsCount] = useState(0),
     [unreadDmCount, setUnreadDmCount] = useState(0),
+    [transcriptQueue, setTranscriptQueue] = useState<TranscriptQueue>({
+      active_count: 0,
+      running_count: 0,
+      queued_count: 0,
+      syncing_count: 0,
+      items: [],
+    }),
     [topicSearchReq, setTopicSearchReq] = useState<TopicSearchRequest | null>(null),
     [notifPulse, setNotifPulse] = useState(0);
   const can = (feature: string) =>
@@ -218,13 +225,28 @@ export default function App() {
       setPendingPublishCount(0);
       setPendingMaterialsCount(0);
       setUnreadDmCount(0);
+      setTranscriptQueue({ active_count: 0, running_count: 0, queued_count: 0, syncing_count: 0, items: [] });
       return;
     }
     let active = true;
     let inFlight = false;
     let controller: AbortController | null = null;
+    let timer: number | undefined;
+    let queueActive = false;
+
+    const scheduleNext = () => {
+      if (!active) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(fetchNotifications, queueActive ? 4000 : 15000);
+    };
+
     const fetchNotifications = () => {
-      if (document.visibilityState === "hidden" || inFlight) return;
+      if (!active) return;
+      if (document.visibilityState === "hidden") {
+        scheduleNext();
+        return;
+      }
+      if (inFlight) return;
       inFlight = true;
       controller?.abort();
       controller = new AbortController();
@@ -236,20 +258,35 @@ export default function App() {
           setPendingPublishCount(Number(res.pending_publish?.count || 0));
           setPendingMaterialsCount(Number(res.pending_materials?.count || 0));
           setUnreadDmCount(Number(res.unread_dm?.count || 0));
+          const tq = res.transcript_queue;
+          const nextQueue: TranscriptQueue = tq && typeof tq === "object"
+            ? {
+                active_count: Number(tq.active_count || 0),
+                running_count: Number(tq.running_count || 0),
+                queued_count: Number(tq.queued_count || 0),
+                syncing_count: Number(tq.syncing_count || 0),
+                items: Array.isArray(tq.items) ? tq.items : [],
+              }
+            : { active_count: 0, running_count: 0, queued_count: 0, syncing_count: 0, items: [] };
+          queueActive = nextQueue.active_count > 0;
+          setTranscriptQueue(nextQueue);
         })
         .catch(() => {})
         .finally(() => {
           inFlight = false;
+          scheduleNext();
         });
     };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") fetchNotifications();
+    };
     fetchNotifications();
-    const timer = window.setInterval(fetchNotifications, 15000);
-    document.addEventListener("visibilitychange", fetchNotifications);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       active = false;
       controller?.abort();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", fetchNotifications);
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [sessionId, version, notifPulse]);
   useEffect(() => {
@@ -607,6 +644,7 @@ export default function App() {
             <NotificationBell
               items={notifItems}
               unreadCount={notifUnread}
+              transcriptQueue={transcriptQueue}
               onNavigate={go}
               onRefresh={() => setNotifPulse((n) => n + 1)}
             />

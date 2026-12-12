@@ -679,4 +679,89 @@ def test_materials_lead_count_and_sql_filtered_material_leads_and_indexes(tmp_pa
         assert feed['pending_materials']['count'] == 1
 
 
+def test_transcript_queue_progress_in_notifications_with_isolation(tmp_path):
+    import time as _time
+
+    app = create_app(tmp_path)
+    with TestClient(app) as admin, TestClient(app) as leader_client:
+        _login(admin, 'admin', 'admin')
+        team = admin.post('/api/teams', json={'name': '转写队列组'}).json()
+        leader = admin.post('/api/users', json={
+            'username': 'tr_queue_leader',
+            'name': '李敏',
+            'password': 'LeaderPassword123!',
+            'role': 'leader',
+            'team_id': team['id'],
+            'ip_ids': [],
+        }).json()
+        _login(leader_client, 'tr_queue_leader', 'LeaderPassword123!')
+        admin_id = admin.get('/api/auth/me').json()['id']
+
+        with app.state.Session() as db:
+            db.add(Record(
+                id='mat-run', kind='materials', owner_id=leader['id'],
+                payload={'title': '正在提取的视频A', 'platform': '抖音', 'status': 'new'},
+            ))
+            db.add(Record(
+                id='mat-q1', kind='materials', owner_id=leader['id'],
+                payload={'title': '排队第一的视频B', 'platform': '抖音', 'status': 'pending_rewrite'},
+            ))
+            db.add(Record(
+                id='mat-q2', kind='materials', owner_id=leader['id'],
+                payload={'title': '排队第二的视频C', 'platform': '小红书', 'status': 'new'},
+            ))
+            db.add(Record(
+                id='mat-admin-only', kind='materials', owner_id=admin_id,
+                payload={'title': '管理员私有视频D', 'platform': '抖音', 'status': 'new'},
+            ))
+            # Active running transcript
+            db.add(Record(
+                id='tr-run', kind='material_transcript', owner_id=leader['id'],
+                created_at='2026-12-12T10:00:00+00:00',
+                payload={
+                    'material_id': 'mat-run',
+                    'status': 'running',
+                    'progress': 42,
+                    'stage': '正在本机转写音频',
+                    'lease_until': _time.time() + 300,
+                },
+            ))
+            # Queued #1 (older created_at)
+            db.add(Record(
+                id='tr-q1', kind='material_transcript', owner_id=leader['id'],
+                created_at='2026-12-12T10:01:00+00:00',
+                payload={'material_id': 'mat-q1', 'status': 'queued', 'progress': 0, 'stage': '已排队'},
+            ))
+            # Queued #2 (newer created_at)
+            db.add(Record(
+                id='tr-q2', kind='material_transcript', owner_id=leader['id'],
+                created_at='2026-12-12T10:02:00+00:00',
+                payload={'material_id': 'mat-q2', 'status': 'queued', 'progress': 0, 'stage': '已排队'},
+            ))
+            # Other tenant's queued transcript (must not leak to leader)
+            db.add(Record(
+                id='tr-admin', kind='material_transcript', owner_id=admin_id,
+                created_at='2026-12-12T09:59:00+00:00',
+                payload={'material_id': 'mat-admin-only', 'status': 'queued', 'progress': 0, 'stage': '已排队'},
+            ))
+            db.commit()
+
+        feed = leader_client.get('/api/notifications?limit=40').raise_for_status().json()
+        tq = feed['transcript_queue']
+        assert tq['active_count'] == 3
+        assert tq['running_count'] == 1
+        assert tq['queued_count'] == 2
+        assert tq['syncing_count'] == 0
+        assert [i['material_id'] for i in tq['items']] == ['mat-run', 'mat-q1', 'mat-q2']
+        assert tq['items'][0]['status'] == 'running'
+        assert tq['items'][0]['progress'] == 42
+        assert tq['items'][0]['page'] == 'materials'
+        assert tq['items'][1]['status'] == 'queued'
+        assert tq['items'][1]['queue_position'] == 1
+        assert tq['items'][1]['page'] == 'pending-materials'
+        assert tq['items'][2]['queue_position'] == 2
+        assert all(i['material_id'] != 'mat-admin-only' for i in tq['items'])
+
+
+
 
