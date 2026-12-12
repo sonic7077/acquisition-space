@@ -969,7 +969,7 @@ export default function Topics(
               {!isFeishu && r.estimated_calls > 0 && <small>采集预计上界 {count(r.estimated_calls)} 次</small>}
               <small>{isFeishu ? `已同步 ${r.processed || 0} 条` : `${r.materials || 0} 作品 / ${r.authors || 0} 博主 / ${r.comments || 0} 评论处理`}</small>
             </td>
-            <td><span className={r.error ? 'error-text' : 'muted'}>{r.error || r.progress || '等待后台执行'}</span>{r.conflict && <details><summary>查看字段差异</summary><pre className="sync-conflict">{JSON.stringify(r.conflict, null, 2)}</pre></details>}{r.sync_run_id && <small>另有飞书同步任务</small>}</td>
+            <td><span className={r.error ? 'error-text' : 'muted'}>{r.error || r.progress || '等待后台执行'}</span>{r.conflict && <details><summary>查看字段差异</summary><pre className="sync-conflict">{JSON.stringify(r.conflict, null, 2)}</pre></details>}{r.sync_run_id && <small>另有数据同步任务</small>}</td>
             <td>{fmt(r.created_at)}</td>
           </tr>;
         })}</tbody>
