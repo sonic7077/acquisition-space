@@ -576,7 +576,7 @@ export default function Topics(
       {rowActionBusy && (
         <CartoonLoading compact floating text={rowActionBusy.label} />
       )}
-      {(active || processingTranscripts) && <CartoonLoading compact text={active ? '搜索任务正在后台执行，内容与评论将自动刷新，请稍等…' : '逐字稿正在后台提取与同步，点击「调用写手」可看详情，请稍等…'} />}
+      {(active || processingTranscripts) && <CartoonLoading compact text={active ? '搜索任务正在后台执行，内容与评论将自动刷新，请稍等…' : '逐字稿正在后台提取与同步，选为对标素材后可在「待处理素材」查看详情，请稍等…'} />}
       {materialsError && !rows.length && <div className="button-row"><p className="error-text" role="alert">素材列表读取失败：{materialsError}</p><button type="button" onClick={reloadMaterials}>重新加载</button></div>}
       {materialsLoading && !rows.length ? <CartoonLoading text="正在加载爆款素材，请稍等…" /> : shown.length ? <div className="table-scroll"><table className="topics-table"><thead><tr><th>素材 / 来源博主</th>{isAdmin && <th>获取人</th>}<th>发布时间</th><th>互动数据</th><th>爆款指标</th><th>操作</th></tr></thead><tbody>{materialPage.items.map((r) => {
         const a = authors.find((item) => item.id === r.author_id), d = r.discovery || {};
@@ -683,7 +683,6 @@ export default function Topics(
           </td>
           <td>
             <div className="topic-actions">
-              <button className="text-button" onClick={() => setWriting({ material: r })}>调用写手</button>
               {r.read_only ? (
                 <small>共享 · 只读</small>
               ) : (

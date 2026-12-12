@@ -335,24 +335,6 @@ export default function PendingMaterials(
                               {isRowBusy && rowActionBusy?.action === 'restore' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '移回选题库'}
                             </button>
                           )}
-                          {!r.read_only && (
-                            <button
-                              type="button"
-                              className="text-button"
-                              disabled={Boolean(rowActionBusy)}
-                              onClick={() =>
-                                void runRowAction(
-                                  r.id,
-                                  'exclude',
-                                  '正在将该素材移至选题库底部不要池，请稍等…',
-                                  () => patch(`/records/materials/${r.id}`, { status: 'excluded' }),
-                                  '已标记不要并移至选题库底部存放',
-                                )
-                              }
-                            >
-                              {isRowBusy && rowActionBusy?.action === 'exclude' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '不要'}
-                            </button>
-                          )}
                           {r.read_only && <small>共享 · 只读</small>}
                           {transcript && (
                             <small
