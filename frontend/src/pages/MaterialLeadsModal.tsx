@@ -34,6 +34,7 @@ export default function MaterialLeadsModal({
   const [recollectHint, setRecollectHint] = useState('');
   const [filter, setFilter] = useState<'all' | 'effective' | 'high'>('all');
   const [localBudgetState, setLocalBudgetState] = useState<{ exhausted: boolean; notice: string } | null>(null);
+  const [quotaPopup, setQuotaPopup] = useState<string | null>(null);
 
   // Topic conversion flow (step 2 inside modal)
   const [topicLead, setTopicLead] = useState<Row | null>(null);
@@ -81,7 +82,7 @@ export default function MaterialLeadsModal({
   const effectiveBudgetNotice =
     budgetNotice
     || localBudgetState?.notice
-    || '当前账号今日采集服务调用次数已用满，明日 00:00（北京时间）自动重置或联系管理员调高配额，暂不可补采评论。';
+    || '当日请求额度已经用完，请明日再试。「补采评论」与「关键词采集」共用同一套每日采集次数限制，明日 00:00（北京时间）自动重置。';
 
   // Auto-poll while comments are being collected in background
   const commentsPending = material.comments_status === 'pending' || recollecting;
@@ -109,7 +110,7 @@ export default function MaterialLeadsModal({
         setLocalBudgetState({
           exhausted,
           notice: exhausted
-            ? `当前账号今日采集服务调用次数已用满（${used}/${limit} 次），明日 00:00（北京时间）自动重置或联系管理员调高配额，暂不可补采评论。`
+            ? `当日请求额度已经用完，请明日再试（今日已用 ${used}/${limit} 次）。「补采评论」与「关键词采集」共用同一套每日采集次数限制，明日 00:00（北京时间）自动重置。`
             : '',
         });
       })
@@ -123,22 +124,27 @@ export default function MaterialLeadsModal({
   async function triggerRecollectComments() {
     if (recollecting || material.read_only) return;
     if (effectiveBudgetExhausted) {
-      c.notify(effectiveBudgetNotice);
+      setQuotaPopup(effectiveBudgetNotice);
       return;
     }
     setRecollecting(true);
     setRecollectHint('已提交补采评论任务，正在后台拉取该素材评论，请稍等…');
     setError('');
     try {
-      await c.run(
-        () => post(`/collection/materials/${material.id}/comments`, { pages: 1 }),
-        '已提交评论补采任务，入库后将自动刷新',
-      );
+      await post(`/collection/materials/${material.id}/comments`, { pages: 1 });
+      c.notify('已提交评论补采任务，入库后将自动刷新');
       window.setTimeout(() => setReloadTick((v) => v + 1), 2500);
     } catch (err) {
       setRecollecting(false);
       setRecollectHint('');
-      setError(err instanceof Error ? err.message : '提交补采评论失败，请稍后重试');
+      const msg = err instanceof Error ? err.message : '提交补采评论失败，请稍后重试';
+      if (msg.includes('已用满') || msg.includes('额度')) {
+        const notice = '当日请求额度已经用完，请明日再试。「补采评论」与「关键词采集」共用同一套每日采集次数限制，明日 00:00（北京时间）自动重置。';
+        setLocalBudgetState({ exhausted: true, notice });
+        setQuotaPopup(notice);
+      } else {
+        setError(msg);
+      }
     }
   }
 
@@ -334,17 +340,17 @@ export default function MaterialLeadsModal({
                   {canRecollect && (
                     <>
                       {effectiveBudgetExhausted && (
-                        <p className="error-text" role="alert">{effectiveBudgetNotice}</p>
+                        <p className="error-text" role="alert">当日请求额度已经用完，请明日再试（与关键词采集共用每日次数限制）。</p>
                       )}
                       <div className="button-row">
                         <button
                           type="button"
                           className="primary"
-                          disabled={effectiveBudgetExhausted}
-                          title={effectiveBudgetExhausted ? effectiveBudgetNotice : '消耗 1 次采集配额补采该作品评论'}
+                          disabled={recollecting}
+                          title={effectiveBudgetExhausted ? '当日请求额度已经用完，请明日再试' : '消耗 1 次采集配额补采该作品评论'}
                           onClick={() => void triggerRecollectComments()}
                         >
-                          <RefreshCw size={14} /> {effectiveBudgetExhausted ? '今日配额已用满' : '立即补采评论'}
+                          <RefreshCw size={14} /> 立即补采评论
                         </button>
                       </div>
                     </>
@@ -498,6 +504,21 @@ export default function MaterialLeadsModal({
             </section>
           </div>
         </div>
+      )}
+      {quotaPopup && (
+        <Modal title="当日请求额度已经用完" onClose={() => setQuotaPopup(null)}>
+          <p style={{ margin: '4px 0 12px', fontSize: 15, fontWeight: 600, color: '#b91c1c' }}>
+            当日请求额度已经用完，请明日再试。
+          </p>
+          <p className="muted" style={{ margin: '0 0 16px', lineHeight: 1.6 }}>
+            {quotaPopup}
+          </p>
+          <div className="modal-actions">
+            <button type="button" className="primary" onClick={() => setQuotaPopup(null)}>
+              我知道了
+            </button>
+          </div>
+        </Modal>
       )}
     </Modal>
   );

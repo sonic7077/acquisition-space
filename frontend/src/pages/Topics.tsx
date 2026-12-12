@@ -181,6 +181,7 @@ export default function Topics(
   const [budgetPulse, setBudgetPulse] = useState(0);
   const [budgetError, setBudgetError] = useState(false);
   const [budgetAutoRetries, setBudgetAutoRetries] = useState(0);
+  const [quotaAlert, setQuotaAlert] = useState<{ title: string; detail: string } | null>(null);
   const [syncingFeishu, setSyncingFeishu] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
   const [usageDate, setUsageDate] = useState('');
@@ -420,6 +421,40 @@ export default function Topics(
       await c.run(() => post('/collection/search', options), '搜索任务已提交，视频入库后将自动排队转写');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleRecollectComments(r: Row) {
+    if (rowActionBusy) return;
+    if (budgetExhausted) {
+      const usage = service.today_calls != null && service.daily_budget != null
+        ? `（今日已用 ${count(service.today_calls)} / ${count(service.daily_budget)} 次）`
+        : '';
+      setQuotaAlert({
+        title: '当日请求额度已经用完',
+        detail: `当日请求额度已经用完，请明日再试${usage}。「重试采评」与「关键词采集」共用同一套每日采集次数限制，明日 00:00（北京时间）自动重置。`,
+      });
+      return;
+    }
+    setRowActionBusy({ id: r.id, action: 'recollect-comments', label: '正在提交重新采集评论任务，请稍等…' });
+    try {
+      await post(`/collection/materials/${r.id}/comments`, { pages: 1 });
+      c.notify('已提交评论补采任务，入库后将自动刷新');
+      setPulse((v) => v + 1);
+      setBudgetPulse((v) => v + 1);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '提交重新采集评论失败，请稍后重试';
+      if (msg.includes('已用满') || msg.includes('额度')) {
+        setBudgetPulse((v) => v + 1);
+        setQuotaAlert({
+          title: '当日请求额度已经用完',
+          detail: `当日请求额度已经用完，请明日再试。「重试采评」与「关键词采集」共用同一套每日采集次数限制，明日 00:00（北京时间）自动重置。`,
+        });
+      } else {
+        c.notify(msg);
+      }
+    } finally {
+      setRowActionBusy(null);
     }
   }
 
@@ -682,23 +717,15 @@ export default function Topics(
                     <button
                       type="button"
                       className="text-button"
-                      disabled={Boolean(rowActionBusy) || budgetExhausted}
+                      disabled={Boolean(rowActionBusy)}
                       title={
                         budgetExhausted
-                          ? `今日采集配额已用满（${count(service.today_calls)}/${count(service.daily_budget)} 次），明日 00:00（北京时间）自动重置`
-                          : '消耗 1 次采集配额补采该作品评论'
+                          ? '当日请求额度已经用完，请明日再试（与关键词采集共用每日次数限制）'
+                          : '消耗 1 次采集配额补采该作品评论（与关键词采集共用每日次数限制）'
                       }
-                      onClick={() =>
-                        void runRowAction(
-                          r.id,
-                          'recollect-comments',
-                          '正在提交重新采集评论任务，请稍等…',
-                          () => post(`/collection/materials/${r.id}/comments`, { pages: 1 }),
-                          '已提交评论补采任务，入库后将自动刷新',
-                        )
-                      }
+                      onClick={() => void handleRecollectComments(r)}
                     >
-                      {budgetExhausted ? '重试采评（今日配额已满）' : '重试采评'}
+                      重试采评
                     </button>
                   )}
                 </div>
@@ -985,7 +1012,7 @@ export default function Topics(
         budgetExhausted={serviceLoaded ? budgetExhausted : undefined}
         budgetNotice={
           budgetExhausted
-            ? `当前账号今日采集服务调用次数已用满（${count(service.today_calls)}/${count(service.daily_budget)} 次），明日 00:00（北京时间）自动重置或联系管理员调高配额，暂不可补采评论。`
+            ? `当日请求额度已经用完，请明日再试（今日已用 ${count(service.today_calls)}/${count(service.daily_budget)} 次）。「重试采评 / 补采评论」与「关键词采集」共用同一套每日采集次数限制，明日 00:00（北京时间）自动重置。`
             : undefined
         }
         onClose={() => setLeadsMaterial(null)}
@@ -1009,6 +1036,28 @@ export default function Topics(
         preferredWriter={c.preferredWriter}
         onClose={() => { setWriting(null); setPulse((value) => value + 1); }}
       />
+    )}
+
+    {quotaAlert && (
+      <Modal title={quotaAlert.title} onClose={() => setQuotaAlert(null)}>
+        <p style={{ margin: '4px 0 12px', fontSize: 15, fontWeight: 600, color: '#b91c1c' }}>
+          当日请求额度已经用完，请明日再试。
+        </p>
+        <p className="muted" style={{ margin: '0 0 16px', lineHeight: 1.6 }}>
+          {quotaAlert.detail}
+          {isAdmin ? ' 如需今日继续采集，可在系统设置中调高每日配额。' : ' 如需今日继续采集，可联系管理员调高每日配额；已入库视频的逐字稿「重试提取」不受此额度限制。'}
+        </p>
+        <div className="modal-actions">
+          {isAdmin && (
+            <button type="button" onClick={() => { setQuotaAlert(null); c.go('settings'); }}>
+              打开系统设置 <ArrowUpRight size={13} />
+            </button>
+          )}
+          <button type="button" className="primary" onClick={() => setQuotaAlert(null)}>
+            我知道了
+          </button>
+        </div>
+      </Modal>
     )}
 
     {usageOpen && <Modal title={isAdmin ? '采集服务调用明细（全员）' : '采集服务调用明细（当前账号）'} onClose={() => setUsageOpen(false)}>
