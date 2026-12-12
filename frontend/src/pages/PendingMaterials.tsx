@@ -193,10 +193,19 @@ export default function PendingMaterials(
                   const materialLeads = leadsByMaterial.get(r.id) || [];
                   const leadCount = materialLeads.length || Number(r.collected_comments || 0);
                   const isRowBusy = rowActionBusy?.id === r.id;
+                  const platName = sourcePlatform(r);
                   const followersDisplay =
-                    a?.followers == null || (sourcePlatform(r) === '抖音' && Number(a.followers) === 0)
+                    a?.followers == null || (platName === '抖音' && Number(a.followers) === 0)
                       ? '—'
                       : count(a.followers);
+                  const followersHint =
+                    followersDisplay === '—'
+                      ? platName === '小红书'
+                        ? '小红书关键词搜索接口不返回作者粉丝数'
+                        : platName === '视频号'
+                          ? '微信视频号官方不公开创作者粉丝数'
+                          : '历史采集或当日配额耗尽时未补齐抖音作者详情，配额充足后再次采集该作者将自动补齐'
+                      : '';
                   return (
                     <tr key={r.id} className={isRowBusy ? 'is-row-busy' : undefined}>
                       <td>
@@ -219,11 +228,11 @@ export default function PendingMaterials(
                           <div>
                             <strong className="table-title">{r.title}</strong>
                             <small>
-                              <span className="badge">{sourcePlatform(r)}</span>{' '}
+                              <span className="badge">{platName}</span>{' '}
                               <button className="text-button" onClick={() => c.go('authors')}>
                                 {a?.title || r.author || '未记录作者'}
                               </button>{' '}
-                              · 粉丝 {followersDisplay} · {r.duration != null ? `${r.duration}秒` : '时长未知'}
+                              · <span title={followersHint}>粉丝 {followersDisplay}</span> · {r.duration != null ? `${r.duration}秒` : '时长未知'}
                             </small>
                             <small>
                               来源词：

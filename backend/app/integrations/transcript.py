@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import importlib.util
+import json
 import logging
 from math import ceil
 import os
@@ -11,7 +12,6 @@ import re
 import shutil
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore
 import time
 from urllib.parse import urlsplit
@@ -28,7 +28,7 @@ from ..discovery import number
 from ..security import can_record, require_record
 from ..permissions import has_feature
 from . import tikhub
-from .common import client, IntegrationError, tikhub_budget_key, append_tikhub_event
+from .common import client, IntegrationError, tikhub_budget_key, tikhub_budget_calls, append_tikhub_event
 from .platforms import WX_DETAIL
 from .transcript_network import platform_media_candidates
 
@@ -39,6 +39,10 @@ MAX_MEDIA_BYTES = 120_000_000
 MEDIA_TRANSFER_SECONDS = 180
 MAX_AUDIO_SECONDS = 20 * 60
 MAX_CLOUD_AUDIO_SECONDS = 10 * 60
+LONG_VIDEO_SEGMENT_THRESHOLD = 150
+AUDIO_SEGMENT_SECONDS = 120
+DOWNLOAD_RESUME_ATTEMPTS = 3
+TRANSCRIPT_CACHE_TTL_SECONDS = 48 * 3600
 MIN_LOCAL_ASR_TIMEOUT = 240
 MAX_LOCAL_ASR_TIMEOUT = 600
 TRANSCRIPT_LEASE_SECONDS = 660
@@ -171,40 +175,214 @@ def media_url(value, platform, *, allow_http_upgrade=False):
     return None
 
 
+def transcript_cache_dir(app, key: str) -> Path:
+    root = app.state.data_dir / 'transcript-cache'
+    root.mkdir(parents=True, exist_ok=True)
+    digest = sha256(str(key).encode('utf-8')).hexdigest()[:32]
+    folder = root / digest
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def load_checkpoint(folder: Path) -> dict:
+    path = folder / 'checkpoint.json'
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_checkpoint(folder: Path, data: dict) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / 'checkpoint.json'
+    tmp = folder / f'checkpoint.{uuid4().hex[:8]}.tmp'
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+    os.replace(tmp, target)
+
+
+def has_resumable_audio_checkpoint(app, key: str) -> bool:
+    if app is None:
+        return False
+    root = getattr(app.state, 'data_dir', None)
+    if root is None:
+        return False
+    folder = root / 'transcript-cache' / sha256(str(key).encode('utf-8')).hexdigest()[:32]
+    audio_path = folder / 'audio.wav'
+    if not audio_path.is_file() or audio_path.stat().st_size <= 44:
+        return False
+    ckpt = load_checkpoint(folder)
+    return bool(ckpt.get('segmented') and ckpt.get('audio_done'))
+
+
+def cleanup_transcript_cache(app, key: str) -> None:
+    root = getattr(app.state, 'data_dir', None)
+    if root is None:
+        return
+    folder = root / 'transcript-cache' / sha256(str(key).encode('utf-8')).hexdigest()[:32]
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def prune_stale_transcript_caches(app) -> None:
+    root = getattr(app.state, 'data_dir', None)
+    if root is None:
+        return
+    cache_root = root / 'transcript-cache'
+    if not cache_root.is_dir():
+        return
+    cutoff = time.time() - TRANSCRIPT_CACHE_TTL_SECONDS
+    for child in cache_root.iterdir():
+        try:
+            if child.is_dir() and child.stat().st_mtime < cutoff:
+                shutil.rmtree(child, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def wav_duration_seconds(wav_path: Path) -> float:
+    try:
+        with wave.open(str(wav_path), 'rb') as wav:
+            rate = wav.getframerate()
+            return (wav.getnframes() / rate) if rate else 0.0
+    except (wave.Error, EOFError, OSError):
+        return 0.0
+
+
+def split_wav_segments(audio_path: Path, folder: Path, segment_seconds: int = AUDIO_SEGMENT_SECONDS) -> list[Path]:
+    segments: list[Path] = []
+    with wave.open(str(audio_path), 'rb') as wav:
+        params = wav.getparams()
+        rate = wav.getframerate()
+        total_frames = wav.getnframes()
+        if not rate or not total_frames:
+            return [audio_path]
+        frames_per_seg = max(rate * 10, int(rate * segment_seconds))
+        idx = 0
+        while True:
+            frames = wav.readframes(frames_per_seg)
+            if not frames:
+                break
+            chunk_path = folder / f'chunk-{idx:03d}.wav'
+            if not (chunk_path.is_file() and chunk_path.stat().st_size > 44):
+                tmp_path = folder / f'chunk-{idx:03d}.{uuid4().hex[:6]}.tmp'
+                with wave.open(str(tmp_path), 'wb') as out:
+                    out.setparams(params)
+                    out.writeframes(frames)
+                os.replace(tmp_path, chunk_path)
+            segments.append(chunk_path)
+            idx += 1
+    return segments or [audio_path]
+
+
+def _parse_content_range_total(header_value: str, expected_start: int) -> int | None:
+    match = re.fullmatch(r'bytes\s+(\d+)-(\d+)/(\d+|\*)', (header_value or '').strip(), flags=re.IGNORECASE)
+    if not match or int(match.group(1)) != expected_start:
+        return None
+    return int(match.group(3)) if match.group(3).isdigit() else 0
+
+
 def download_media(http, url, path, started, progress):
     # CDN requests carry no API credentials and cannot follow a redirect.
-    with http.stream('GET', url, headers={'Accept-Encoding': 'identity'}, timeout=20) as response:
-        media_type = response.headers.get('content-type', '').partition(';')[0].lower()
-        if response.status_code != 200 or not (media_type.startswith(('audio/', 'video/')) or media_type == 'application/octet-stream'):
-            raise IntegrationError('平台视频暂时无法读取，请核对原视频或手工补充逐字稿')
-        if response.headers.get('content-encoding', 'identity').lower() != 'identity':
-            raise IntegrationError('平台返回了无法读取的视频编码，请手工补充逐字稿')
-        length = response.headers.get('content-length', '')
-        expected = int(length) if length.isdigit() else 0
-        if expected > MAX_MEDIA_BYTES:
+    # Supports HTTP Range checkpoint resume across transient mid-stream drops.
+    path = Path(path)
+    if path.is_file() and path.stat().st_size > 0:
+        return
+    part_path = Path(str(path) + '.part')
+    url_sig = sha256(url.encode('utf-8')).hexdigest()[:16]
+    sig_path = Path(str(path) + '.url')
+    if part_path.is_file():
+        prev_sig = sig_path.read_text(encoding='utf-8').strip() if sig_path.is_file() else ''
+        if prev_sig and prev_sig != url_sig:
+            part_path.unlink(missing_ok=True)
+    sig_path.write_text(url_sig, encoding='utf-8')
+
+    reported = 15
+    for attempt in range(DOWNLOAD_RESUME_ATTEMPTS):
+        offset = part_path.stat().st_size if part_path.is_file() else 0
+        if offset > MAX_MEDIA_BYTES:
+            part_path.unlink(missing_ok=True)
             raise MediaTooLarge()
-        total = 0
-        reported = 15
-        with path.open('wb') as stream:
-            for chunk in response.iter_bytes(256_000):
-                total += len(chunk)
-                if total > MAX_MEDIA_BYTES:
-                    raise MediaTooLarge()
-                if time.monotonic() - started > MEDIA_TRANSFER_SECONDS:
-                    raise RetryableTranscriptError('视频下载超时，将自动重试提取')
-                stream.write(chunk)
-                if expected:
-                    percent = 15 + min(23, total * 23 // expected)
-                    if percent >= reported + 4:
-                        progress(percent, '下载视频')
-                        reported = percent
-        if not total:
-            raise IntegrationError('平台返回的视频为空，请手工补充逐字稿')
+        headers = {'Accept-Encoding': 'identity'}
+        if offset > 0:
+            headers['Range'] = f'bytes={offset}-'
+        try:
+            with http.stream('GET', url, headers=headers, timeout=20) as response:
+                if response.status_code == 416 and offset > 0:
+                    part_path.unlink(missing_ok=True)
+                    continue
+                resumed = response.status_code == 206 and offset > 0
+                if response.status_code not in (200, 206):
+                    raise IntegrationError('平台视频暂时无法读取，请核对原视频或手工补充逐字稿')
+                media_type = response.headers.get('content-type', '').partition(';')[0].lower()
+                if not (media_type.startswith(('audio/', 'video/')) or media_type == 'application/octet-stream'):
+                    raise IntegrationError('平台视频暂时无法读取，请核对原视频或手工补充逐字稿')
+                if response.headers.get('content-encoding', 'identity').lower() != 'identity':
+                    raise IntegrationError('平台返回了无法读取的视频编码，请手工补充逐字稿')
+
+                if resumed:
+                    range_total = _parse_content_range_total(response.headers.get('content-range', ''), offset)
+                    if range_total is None:
+                        part_path.unlink(missing_ok=True)
+                        continue
+                    expected = range_total
+                    if expected > MAX_MEDIA_BYTES:
+                        part_path.unlink(missing_ok=True)
+                        raise MediaTooLarge()
+                    total = offset
+                    mode = 'ab'
+                    stage_label = '断点续传视频'
+                else:
+                    length = response.headers.get('content-length', '')
+                    expected = int(length) if length.isdigit() else 0
+                    if expected > MAX_MEDIA_BYTES:
+                        part_path.unlink(missing_ok=True)
+                        raise MediaTooLarge()
+                    total = 0
+                    mode = 'wb'
+                    stage_label = '下载视频'
+
+                with part_path.open(mode) as stream:
+                    for chunk in response.iter_bytes():
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > MAX_MEDIA_BYTES:
+                            part_path.unlink(missing_ok=True)
+                            raise MediaTooLarge()
+                        if time.monotonic() - started > MEDIA_TRANSFER_SECONDS:
+                            raise RetryableTranscriptError('视频下载超时，已保留断点，将自动续传提取')
+                        stream.write(chunk)
+                        stream.flush()
+                        if expected:
+                            percent = 15 + min(23, total * 23 // expected)
+                            if percent >= reported + 4:
+                                progress(percent, stage_label)
+                                reported = percent
+                if not total:
+                    part_path.unlink(missing_ok=True)
+                    raise IntegrationError('平台返回的视频为空，请手工补充逐字稿')
+                if expected and total < expected:
+                    if attempt < DOWNLOAD_RESUME_ATTEMPTS - 1 and (time.monotonic() - started) < MEDIA_TRANSFER_SECONDS:
+                        continue
+                    raise RetryableTranscriptError('视频下载不完整，已保留断点，将自动续传提取')
+                os.replace(part_path, path)
+                sig_path.unlink(missing_ok=True)
+                return
+        except httpx.HTTPError:
+            partial_bytes = part_path.stat().st_size if part_path.is_file() else 0
+            if partial_bytes > 0 and attempt < DOWNLOAD_RESUME_ATTEMPTS - 1 and (time.monotonic() - started) < MEDIA_TRANSFER_SECONDS:
+                progress(reported, '网络波动，正在断点续传视频')
+                continue
+            if partial_bytes > 0:
+                raise RetryableTranscriptError('视频下载中断，已保留断点，将自动续传提取') from None
+            raise
 
 
 def read_platform_audio(http, urls, media, target, progress):
     started = time.monotonic()
-    size_failure = audio_failure = None
+    size_failure = audio_failure = retryable_failure = None
     for index, url in enumerate(urls):
         if time.monotonic() - started > MEDIA_TRANSFER_SECONDS:
             break
@@ -214,6 +392,9 @@ def read_platform_audio(http, urls, media, target, progress):
         except MediaTooLarge as error:
             size_failure = error
             continue
+        except RetryableTranscriptError as error:
+            retryable_failure = error
+            continue
         except (IntegrationError, httpx.HTTPError):
             continue
         progress(42, '提取音轨')
@@ -222,10 +403,13 @@ def read_platform_audio(http, urls, media, target, progress):
         except IntegrationError as error:
             audio_failure = error
             target.unlink(missing_ok=True)
+            Path(media).unlink(missing_ok=True)
     if audio_failure:
         raise audio_failure
     if size_failure:
         raise size_failure
+    if retryable_failure:
+        raise retryable_failure
     raise IntegrationError('平台视频暂时无法读取，请核对原视频或手工补充逐字稿')
 
 
@@ -757,23 +941,32 @@ def authorized_material(db, user_id, material_id, key):
     return user, material, identity
 
 
-def prepare_transcript(db, row):
+def prepare_transcript(db, row, *, app=None):
     _, material, identity = authorized_material(db, row.owner_id, row.payload['material_id'], row.id)
     whisper = local_whisper()
     collection, settings = checked_settings(db, whisper)
-    retries = int(row.payload.get('retries') or 0)
-    feature = f'逐字稿自动重试（第 {retries} 次）' if retries > 0 else '逐字稿提取'
-    reserve_budget(
-        db, collection, row.owner_id,
-        feature=feature,
-        api_path=identity.path,
-        target_id=material.id,
-        target_label=(material.payload.get('title') or '视频素材')[:60],
-    )
+    resuming_checkpoint = has_resumable_audio_checkpoint(app, row.id)
+    if not resuming_checkpoint:
+        retries = int(row.payload.get('retries') or 0)
+        feature = f'逐字稿自动重试（第 {retries} 次）' if retries > 0 else '逐字稿提取'
+        reserve_budget(
+            db, collection, row.owner_id,
+            feature=feature,
+            api_path=identity.path,
+            target_id=material.id,
+            target_label=(material.payload.get('title') or '视频素材')[:60],
+        )
     token = uuid4().hex
-    row.payload = {**row.payload, 'status': 'running', 'stage': '读取视频来源',
-                   'progress': 5, 'token': token, 'lease_until': time.time() + TRANSCRIPT_LEASE_SECONDS,
-                   'retry_at': 0, 'error': None}
+    row.payload = {
+        **row.payload,
+        'status': 'running',
+        'stage': '从断点恢复分段转写' if resuming_checkpoint else '读取视频来源',
+        'progress': max(int(row.payload.get('progress') or 0), 55) if resuming_checkpoint else 5,
+        'token': token,
+        'lease_until': time.time() + TRANSCRIPT_LEASE_SECONDS,
+        'retry_at': 0,
+        'error': None,
+    }
     row.updated_at = now()
     return collection, settings, whisper, token
 
@@ -911,37 +1104,116 @@ def execute_transcript(app, key, prepared, audit):
         last_db_stage = label
         last_db_at = now_mono
 
+    def _transcribe_single_audio(http, audio_path: Path, work_dir: Path, pct_callback, stage_cb):
+        if whisper:
+            try:
+                if whisper[0] == 'faster-whisper':
+                    return transcribe_locally(
+                        whisper, audio_path, work_dir, pct_callback,
+                        model_dir=app.state.data_dir / 'whisper-models',
+                        stage_progress=stage_cb,
+                    )
+                return transcribe_locally(whisper, audio_path, work_dir, pct_callback)
+            except RetryableTranscriptError:
+                raise
+            except IntegrationError:
+                if not settings:
+                    raise
+                stage_cb(65, '使用云端服务识别语音')
+                return transcribe_remotely(http, app, settings, audio_path)
+        return transcribe_remotely(http, app, settings, audio_path)
+
+    cache_dir = transcript_cache_dir(app, key)
+    keep_cache = False
     try:
+        prune_stale_transcript_caches(app)
         with app.state.Session() as db:
             row = db.get(Record, key)
             user_id, material_id = row.owner_id, row.payload['material_id']
             _, _, identity = authorized_material(db, user_id, material_id, key)
-        with client(app) as http, TemporaryDirectory(prefix='acquisition-transcript-') as temp:
-            folder = Path(temp)
-            urls = response_media(http, identity, app.state.secrets.decrypt(collection['api_key_encrypted']))
-            audio = read_platform_audio(http, urls, folder / 'original.media', folder / 'audio.wav', progress)
-            progress(60, '识别语音')
-            if whisper:
-                try:
-                    if whisper[0] == 'faster-whisper':
-                        text = transcribe_locally(
-                            whisper, audio, folder, lambda percent: progress(60 + percent * 35 // 100, '识别语音'),
-                            model_dir=app.state.data_dir / 'whisper-models',
-                            stage_progress=progress,
-                        )
-                    else:
-                        text = transcribe_locally(
-                            whisper, audio, folder, lambda percent: progress(60 + percent * 35 // 100, '识别语音'),
-                        )
-                except RetryableTranscriptError:
-                    raise
-                except IntegrationError:
-                    if not settings:
-                        raise
-                    progress(65, '使用云端服务识别语音')
-                    text = transcribe_remotely(http, app, settings, audio)
+        with client(app) as http:
+            ckpt = load_checkpoint(cache_dir)
+            audio_target = cache_dir / 'audio.wav'
+            resumed_audio = has_resumable_audio_checkpoint(app, key)
+            seg_seconds = AUDIO_SEGMENT_SECONDS if whisper else MAX_CLOUD_AUDIO_SECONDS
+            seg_threshold = LONG_VIDEO_SEGMENT_THRESHOLD if whisper else MAX_CLOUD_AUDIO_SECONDS
+            if resumed_audio:
+                audio = audio_target
+                keep_cache = True
+                progress(56, '复用本地音频断点，准备分段续传转写')
             else:
-                text = transcribe_remotely(http, app, settings, audio)
+                urls = response_media(http, identity, app.state.secrets.decrypt(collection['api_key_encrypted']))
+                media_path = cache_dir / 'original.media'
+                audio = read_platform_audio(http, urls, media_path, audio_target, progress)
+                duration = wav_duration_seconds(audio)
+                if duration > seg_threshold:
+                    # Persist normalized audio.wav & checkpoint for long videos; remove raw video immediately to save disk.
+                    if audio != audio_target:
+                        shutil.copyfile(audio, audio_target)
+                        audio = audio_target
+                    media_path.unlink(missing_ok=True)
+                    Path(str(media_path) + '.part').unlink(missing_ok=True)
+                    Path(str(media_path) + '.url').unlink(missing_ok=True)
+                    same_plan = (
+                        abs(float(ckpt.get('duration') or 0) - duration) < 2.0
+                        and int(ckpt.get('chunk_seconds') or 0) == seg_seconds
+                    )
+                    prev_chunks = ckpt.get('completed_chunks') if same_plan else {}
+                    ckpt = {
+                        'segmented': True,
+                        'audio_done': True,
+                        'duration': round(duration, 2),
+                        'chunk_seconds': seg_seconds,
+                        'completed_chunks': prev_chunks if isinstance(prev_chunks, dict) else {},
+                    }
+                    save_checkpoint(cache_dir, ckpt)
+                    keep_cache = True
+
+            duration = wav_duration_seconds(audio)
+            if duration > seg_threshold:
+                keep_cache = True
+                chunks = split_wav_segments(audio, cache_dir, seg_seconds)
+                total_chunks = len(chunks)
+                completed_chunks: dict[str, str] = dict(ckpt.get('completed_chunks') or {})
+                ckpt['total_chunks'] = total_chunks
+                save_checkpoint(cache_dir, ckpt)
+                prior_done = sum(1 for i in range(total_chunks) if str(i) in completed_chunks)
+                for idx, chunk_path in enumerate(chunks):
+                    if str(idx) in completed_chunks:
+                        continue
+                    seg_base = 60 + (idx * 35) // total_chunks
+                    seg_span = max(1, 35 // total_chunks)
+                    seg_label = f'分段转写 {idx + 1}/{total_chunks}' + ('（断点续传）' if prior_done > 0 else '')
+                    progress(seg_base, seg_label)
+                    try:
+                        chunk_text = _transcribe_single_audio(
+                            http,
+                            chunk_path,
+                            cache_dir,
+                            lambda pct, b=seg_base, sp=seg_span, lb=seg_label: progress(b + pct * sp // 100, lb),
+                            lambda _p, lb, b=seg_base, i=idx, tot=total_chunks: progress(b, f'分段 {i + 1}/{tot} · {lb}'),
+                        )
+                    except IntegrationError as exc:
+                        # Allow silent BGM-only tail/intro segments without failing the entire long video.
+                        if '没有返回可用文字' in str(exc):
+                            chunk_text = ''
+                        else:
+                            raise
+                    completed_chunks[str(idx)] = chunk_text
+                    ckpt['completed_chunks'] = completed_chunks
+                    save_checkpoint(cache_dir, ckpt)
+                    progress(60 + ((idx + 1) * 35) // total_chunks, f'已保存分段 {idx + 1}/{total_chunks}')
+                merged = '\n'.join(completed_chunks.get(str(i), '').strip() for i in range(total_chunks) if completed_chunks.get(str(i), '').strip())
+                text = transcript_text(merged)
+            else:
+                progress(60, '识别语音')
+                text = _transcribe_single_audio(
+                    http,
+                    audio,
+                    cache_dir,
+                    lambda percent: progress(60 + percent * 35 // 100, '识别语音'),
+                    progress,
+                )
         with app.state.Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             user, _, _ = authorized_material(db, user_id, material_id, key)
@@ -954,6 +1226,7 @@ def execute_transcript(app, key, prepared, audit):
             row.updated_at = now()
             audit(db, user, '提取素材逐字稿', material_id)
             db.commit()
+        cleanup_transcript_cache(app, key)
     except Exception as exc:
         if isinstance(exc, HTTPException):
             error = exc
@@ -966,6 +1239,9 @@ def execute_transcript(app, key, prepared, audit):
         else:
             LOGGER.warning('Unexpected transcript failure for %s at %s (%s)', key, stage, type(exc).__name__)
             error = HTTPException(502, f'{stage}失败，请重试提取或手工补充逐字稿')
+        has_partial_download = (cache_dir / 'original.media.part').is_file()
+        if not (keep_cache or (has_partial_download and error.status_code >= 500)):
+            cleanup_transcript_cache(app, key)
         with app.state.Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             row = db.get(Record, key)
@@ -1013,7 +1289,7 @@ def run_next_transcript(app):
             return False
         key, material_id = row.id, row.payload['material_id']
         try:
-            prepared = prepare_transcript(db, row)
+            prepared = prepare_transcript(db, row, app=app)
         except HTTPException as exc:
             record_failure(row, exc.detail)
             db.commit()
@@ -1061,12 +1337,22 @@ def register(app, audit, authenticated_user):
                     return JSONResponse(status, status_code=202)
                 raise HTTPException(409, '此视频正在提取逐字稿，请稍后查看')
             require_record(db, user, material, write=True)
+            cache_id_probe = transcript_key(material.id, identity)
+            if background and not has_resumable_audio_checkpoint(app, cache_id_probe):
+                collection_cfg, _ = checked_settings(db, local_whisper())
+                daily_budget = int(collection_cfg.get('daily_budget') or 100)
+                used = tikhub_budget_calls(db, user.id)
+                if used >= daily_budget:
+                    raise HTTPException(
+                        429,
+                        f'当前账号今日采集服务调用次数已用满（{used}/{daily_budget} 次），明日 00:00（北京时间）自动重置，也可联系管理员调高配额或手工补充对标逐字稿',
+                    )
             row = enqueue_transcript(db, material, user.id, retry=True)
             cache_id = row.id
             if background:
                 db.commit()
                 return JSONResponse(progress_view(row.payload), status_code=202)
-            prepared = prepare_transcript(db, row)
+            prepared = prepare_transcript(db, row, app=app)
             db.commit()
         text, user_id = execute_transcript(app, cache_id, prepared, audit)
         feishu = sync_transcript(app, cache_id, user_id, key, automatic=True)

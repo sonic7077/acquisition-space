@@ -324,6 +324,14 @@ export default function Topics(
   const { pages, max_videos: maxVideos, comment_pages: commentPages } = limits;
   const effectivePerWord = Math.max(1, Math.min(maxVideos, Math.ceil(maxVideos / Math.max(1, searchTerms.length))));
   const maxWorksPerPlatform = Math.min(maxVideos, effectivePerWord * Math.max(1, searchTerms.length));
+  const budgetExhausted =
+    service.today_calls != null
+    && service.daily_budget != null
+    && Number(service.today_calls) >= Number(service.daily_budget);
+  const remainingBudget =
+    service.today_calls != null && service.daily_budget != null
+      ? Math.max(0, Number(service.daily_budget) - Number(service.today_calls))
+      : null;
   const estimate = invalidLimits.length || !validKeywords || !platforms.length ? null :
     searchTerms.length * pages * platforms.length + maxWorksPerPlatform * (
       commentPages * platforms.length + Number(platforms.includes('wechat_channels')) +
@@ -376,6 +384,10 @@ export default function Topics(
       c.notify('已填入选题关键词；采集服务尚未启用，请管理员检查系统设置');
       return;
     }
+    if (budgetExhausted) {
+      c.notify(`当前账号今日采集次数已用满（${count(service.today_calls)}/${count(service.daily_budget)} 次），明日 00:00（北京时间）自动重置或联系管理员调高配额`);
+      return;
+    }
     const options = buildSearchOptionsFor(kwString);
     if (!options) return;
     setBusy(true);
@@ -399,6 +411,10 @@ export default function Topics(
 
   async function collect(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (budgetExhausted) {
+      c.notify(`当前账号今日采集次数已用满（${count(service.today_calls)}/${count(service.daily_budget)} 次），明日 00:00（北京时间）自动重置，或联系管理员调高每日配额`);
+      return;
+    }
     const options = buildSearchOptionsFor(keywords);
     if (!options) return;
     setBusy(true);
@@ -508,6 +524,16 @@ export default function Topics(
                   ? <><strong>采集服务今日已用 {count(service.today_calls)} / {count(service.daily_budget)} 次</strong> <button type="button" className="text-button" onClick={() => openUsageLog(service.budget_date)}>查看调用明细</button></>
                   : <span className="muted">{budgetError ? '调用统计暂时无法读取。' : '正在读取采集调用统计…'}</span>}
                 {budgetError && service.today_calls != null && <p className="error-text">调用统计暂时无法刷新，显示上次结果。</p>}
+                {budgetExhausted && (
+                  <p className="error-text" role="alert">
+                    今日采集服务调用次数已用满（{count(service.today_calls)} / {count(service.daily_budget)} 次），明日 00:00（北京时间）自动重置或联系管理员调高每日配额。关键词搜索、补采评论、新视频逐字稿提取与链接导入共享该配额。
+                  </p>
+                )}
+                {!budgetExhausted && remainingBudget != null && estimate != null && estimate > remainingBudget && (
+                  <p className="muted" style={{ color: '#b45309' }}>
+                    提示：今日剩余配额 <strong>{count(remainingBudget)}</strong> 次，低于本次预估上限 {count(estimate)} 次；达到配额上限后将自动停止并保留已获取的数据。
+                  </p>
+                )}
               </div>
               <p className="muted topic-help">
                 {invalidLimits.length > 0
@@ -520,7 +546,7 @@ export default function Topics(
               {(!service.configured || !service.enabled) && <p className="muted topic-help">请管理员在系统设置中配置并启用采集服务。{c.me.role === 'admin' && <button type="button" className="text-button" onClick={() => c.go('settings')}>打开系统设置 <ArrowUpRight size={13} /></button>}</p>}
             </div>
             <div className="topic-search-submit">
-              <button className="primary" disabled={busy || !service.enabled || !service.configured || !platforms.length}><Search size={16} />{busy ? '正在提交…' : '搜索并自动入库'}</button>
+              <button className="primary" disabled={busy || budgetExhausted || !service.enabled || !service.configured || !platforms.length}><Search size={16} />{budgetExhausted ? '今日配额已用满' : busy ? '正在提交…' : '搜索并自动入库'}</button>
             </div>
           </div>
         </form>
@@ -604,12 +630,21 @@ export default function Topics(
         const materialLeads = leadsByMaterial.get(r.id) || [];
         const leadCount = materialLeads.length || Number(r.collected_comments || 0);
         const isRowBusy = rowActionBusy?.id === r.id;
+        const platName = sourcePlatform(r);
         const followersDisplay =
-          a?.followers == null || (sourcePlatform(r) === '抖音' && Number(a.followers) === 0)
+          a?.followers == null || (platName === '抖音' && Number(a.followers) === 0)
             ? '—'
             : count(a.followers);
+        const followersHint =
+          followersDisplay === '—'
+            ? platName === '小红书'
+              ? '小红书关键词搜索接口不返回作者粉丝数'
+              : platName === '视频号'
+                ? '微信视频号官方不公开创作者粉丝数'
+                : '历史采集或当日配额耗尽时未补齐抖音作者详情，配额充足后再次采集该作者将自动补齐'
+            : '';
         return <tr key={r.id} className={isRowBusy ? 'is-row-busy' : undefined}>
-          <td><div className="topic-material"><div className="topic-cover">{r.cover ? <img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{sourcePlatform(r)}</span> <button className="text-button" onClick={() => c.go('authors')}>{a?.title || r.author || '未记录作者'}</button> · 粉丝 {followersDisplay} · {r.duration != null ? `${r.duration}秒` : '时长未知'}</small><small>
+          <td><div className="topic-material"><div className="topic-cover">{r.cover ? <img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{platName}</span> <button className="text-button" onClick={() => c.go('authors')}>{a?.title || r.author || '未记录作者'}</button> · <span title={followersHint}>粉丝 {followersDisplay}</span> · {r.duration != null ? `${r.duration}秒` : '时长未知'}</small><small>
             来源词：{sourceKeyword ? <mark className="topic-source-keyword">{sourceKeyword}</mark> : (r.legacy_source ? '保险行业历史存档' : '手工录入')}
           </small><div className="button-row">{r.source?.startsWith('https://') && <a href={r.source} target="_blank" rel="noreferrer">看原内容 <ExternalLink size={12} /></a>}<Badge value={r.status} /></div></div></div></td>
           {isAdmin && <td className="topic-collector"><strong>{r.collector_name || '—'}</strong></td>}

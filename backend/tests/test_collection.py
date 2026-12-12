@@ -472,11 +472,10 @@ def test_collection_budget_is_isolated_per_user(setup):
     assert leader.get('/api/collection/status').json()['today_calls'] == 0
     assert admin.get('/api/collection/status').json()['today_calls'] == 0
 
-    # Member's second search is blocked by their own exhausted quota
-    m_job2 = member.post('/api/collection/search', json=options(ip['id'], pages=1)).json()
-    run_collection_job(app, m_job2['id'])
-    m_run2 = next(r for r in member.get('/api/collection/runs').json() if r['id'] == m_job2['id'])
-    assert m_run2['status'] == 'failed' and '预算' in m_run2['error']
+    # Member's second search is blocked upfront with HTTP 429 by their own exhausted quota
+    m_res2 = member.post('/api/collection/search', json=options(ip['id'], pages=1))
+    assert m_res2.status_code == 429, m_res2.text
+    assert '已用满' in m_res2.json()['detail']
 
     # Leader and Admin each still have their independent 1/1 daily quota
     l_job = leader.post('/api/collection/search', json=options(ip['id'], pages=1)).json()

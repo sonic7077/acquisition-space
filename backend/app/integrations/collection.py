@@ -215,7 +215,10 @@ class Collector:
                 raw = data.get('user') or data.get('user_info') or (data.get('data') if isinstance(data.get('data'), dict) else None) or data
                 follow_info = raw.get('follow_info') if isinstance(raw, dict) and isinstance(raw.get('follow_info'), dict) else {}
                 has_profile = isinstance(raw, dict) and (
-                    'nickname' in raw or 'follower_count' in raw or 'follower_count' in follow_info
+                    'nickname' in raw
+                    or 'follower_count' in raw
+                    or 'follower_count' in follow_info
+                    or 'mplatform_followers_count' in raw
                 )
                 if not has_profile:
                     raise IntegrationError('TikHub 作者详情缺少昵称和粉丝数，已保留搜索时的作者资料')

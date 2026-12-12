@@ -78,6 +78,9 @@ def author(data, *, from_search=False):
     followers = data.get('follower_count')
     if followers is None:
         followers = follow_info.get('follower_count')
+    mplatform = data.get('mplatform_followers_count')
+    if (followers is None or followers == 0) and mplatform is not None and number(mplatform) > 0:
+        followers = number(mplatform)
     # Douyin general_search_v1 masks follower_count as literal 0 on search cards; treat 0 from search as unknown (None)
     # so we never overwrite real follower counts or display false "粉丝 0" before profile enrichment.
     if from_search and followers == 0:

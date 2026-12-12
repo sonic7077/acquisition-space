@@ -51,6 +51,15 @@ export function useLocalNodeStatus(
     }
   }, []);
 
+  const hasRegisteredOwnNode = useMemo(() => {
+    const allNodes: Row[] = Array.isArray(nodesInfo?.nodes) ? nodesInfo!.nodes : [];
+    return allNodes.some(
+      (n) => n.status !== "revoked" && (!currentUserId || n.owner_user_id === currentUserId),
+    );
+  }, [nodesInfo, currentUserId]);
+  const shouldPollLocalHealth =
+    pollIntervalMs > 0 && (hasRegisteredOwnNode || Boolean(localProbe?.reachable));
+
   useEffect(() => {
     const unsub = subscribeLocalAgentProbe((p) => {
       setLocalProbe(p);
@@ -58,10 +67,28 @@ export function useLocalNodeStatus(
     });
     const cached = getCachedLocalAgentProbe();
     if (!cached || cached.probed_at === 0) {
-      void probeLocalAgentHealth(false).finally(() => setChecking(false));
+      if (hasRegisteredOwnNode || cached?.reachable) {
+        void probeLocalAgentHealth(false).finally(() => setChecking(false));
+      } else if (nodesInfo) {
+        // Current user has no registered local node yet: avoid firing repeated 127.0.0.1:18899/health errors in DevTools.
+        setChecking(false);
+        setLocalProbe((prev) =>
+          prev ?? {
+            reachable: false,
+            paired: false,
+            node_id: null,
+            node_name: null,
+            mcp_ready: false,
+            mcp_error: null,
+            agent_version: null,
+            local_port: 18899,
+            probed_at: Date.now(),
+          },
+        );
+      }
     }
     let timer: number | undefined;
-    if (pollIntervalMs > 0) {
+    if (shouldPollLocalHealth) {
       timer = window.setInterval(() => {
         if (document.visibilityState === "visible") {
           void probeLocalAgentHealth(true);
@@ -72,7 +99,7 @@ export function useLocalNodeStatus(
       unsub();
       if (timer) window.clearInterval(timer);
     };
-  }, [pollIntervalMs]);
+  }, [pollIntervalMs, shouldPollLocalHealth, hasRegisteredOwnNode, nodesInfo]);
 
   return useMemo(() => {
     const allNodes: Row[] = Array.isArray(nodesInfo?.nodes) ? nodesInfo!.nodes : [];

@@ -108,6 +108,16 @@ def register(app, get_db, current, audit):
         if not cfg.get('enabled') or not cfg.get('api_key_encrypted'):
             raise HTTPException(409, '请管理员在系统设置中配置并启用采集服务')
 
+    def require_budget(db, user):
+        cfg = settings(db, 'collection')
+        daily_budget = int(cfg.get('daily_budget') or 100)
+        used = tikhub_budget_calls(db, user.id)
+        if used >= daily_budget:
+            raise HTTPException(
+                429,
+                f'当前账号今日采集服务调用次数已用满（{used}/{daily_budget} 次），明日 00:00（北京时间）自动重置，或联系管理员在系统设置调高每日配额',
+            )
+
     def enqueue(db, user, ip_id, task, opts):
         if ip_id:
             require_ip(db, user, ip_id)
@@ -347,6 +357,7 @@ def register(app, get_db, current, audit):
         if data.ip_id:
             require_ip(db, user, data.ip_id)
         ready(db)
+        require_budget(db, user)
         opts = search_options(data)
         return enqueue(db, user, data.ip_id, 'collection', opts)
 
@@ -436,6 +447,7 @@ def register(app, get_db, current, audit):
             raise HTTPException(409, '只能重试失败或部分完成任务')
         if row.payload['task'] == 'collection':
             ready(db)
+            require_budget(db, user)
         return enqueue(db, user, row.ip_id, row.payload['task'], {**row.payload['options'], 'retry_of': key})
 
     @app.post('/api/collection/materials/{key}/comments')
@@ -445,6 +457,7 @@ def register(app, get_db, current, audit):
             raise HTTPException(404, '素材不存在')
         require_record(db, user, row, write=True)
         ready(db)
+        require_budget(db, user)
         if row.payload.get('source_type') != 'tikhub' or not row.payload.get('platform_id'):
             raise HTTPException(422, '仅支持TikHub获取的作品')
         return enqueue(db, user, row.ip_id, 'collection', {'material_id': key, 'pages': data.pages, 'estimated_calls': data.pages})
