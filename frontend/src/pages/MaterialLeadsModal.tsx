@@ -10,6 +10,8 @@ export default function MaterialLeadsModal({
   c,
   material,
   initialLeads = [],
+  budgetExhausted,
+  budgetNotice,
   onClose,
   onSearchKeywords,
   onRewriteWithTopic,
@@ -17,6 +19,8 @@ export default function MaterialLeadsModal({
   c: Ctx;
   material: Row;
   initialLeads?: Row[];
+  budgetExhausted?: boolean;
+  budgetNotice?: string;
   onClose: () => void;
   onSearchKeywords: (keywords: string, autoRun: boolean) => void;
   onRewriteWithTopic: (material: Row, lead: Row, topicTitle: string) => void;
@@ -29,6 +33,7 @@ export default function MaterialLeadsModal({
   const [recollecting, setRecollecting] = useState(false);
   const [recollectHint, setRecollectHint] = useState('');
   const [filter, setFilter] = useState<'all' | 'effective' | 'high'>('all');
+  const [localBudgetState, setLocalBudgetState] = useState<{ exhausted: boolean; notice: string } | null>(null);
 
   // Topic conversion flow (step 2 inside modal)
   const [topicLead, setTopicLead] = useState<Row | null>(null);
@@ -72,6 +77,12 @@ export default function MaterialLeadsModal({
     return () => controller.abort();
   }, [material.id, reloadTick]);
 
+  const effectiveBudgetExhausted = budgetExhausted ?? localBudgetState?.exhausted ?? false;
+  const effectiveBudgetNotice =
+    budgetNotice
+    || localBudgetState?.notice
+    || '当前账号今日采集服务调用次数已用满，明日 00:00（北京时间）自动重置或联系管理员调高配额，暂不可补采评论。';
+
   // Auto-poll while comments are being collected in background
   const commentsPending = material.comments_status === 'pending' || recollecting;
   useEffect(() => {
@@ -82,8 +93,39 @@ export default function MaterialLeadsModal({
     return () => window.clearInterval(timer);
   }, [commentsPending, leads.length]);
 
+  const canRecollect = !material.read_only && Boolean(material.platform_id) && ['抖音', '小红书', '视频号'].includes(sourcePlatform(material));
+
+  // If caller didn't pass budgetExhausted and empty state offers recollect, check quota once to prevent 429 clicks
+  useEffect(() => {
+    if (budgetExhausted !== undefined || !canRecollect || loading || leads.length > 0 || localBudgetState !== null) return;
+    let active = true;
+    const controller = new AbortController();
+    api<Row>('/collection/status', { cache: 'no-store', signal: controller.signal })
+      .then((res) => {
+        if (!active || !res) return;
+        const used = Number(res.today_calls ?? 0);
+        const limit = Number(res.daily_budget ?? 100);
+        const exhausted = res.today_calls != null && res.daily_budget != null && used >= limit;
+        setLocalBudgetState({
+          exhausted,
+          notice: exhausted
+            ? `当前账号今日采集服务调用次数已用满（${used}/${limit} 次），明日 00:00（北京时间）自动重置或联系管理员调高配额，暂不可补采评论。`
+            : '',
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [budgetExhausted, canRecollect, loading, leads.length, localBudgetState]);
+
   async function triggerRecollectComments() {
     if (recollecting || material.read_only) return;
+    if (effectiveBudgetExhausted) {
+      c.notify(effectiveBudgetNotice);
+      return;
+    }
     setRecollecting(true);
     setRecollectHint('已提交补采评论任务，正在后台拉取该素材评论，请稍等…');
     setError('');
@@ -171,7 +213,6 @@ export default function MaterialLeadsModal({
         ? Boolean(l.effective_demand)
         : ['S', 'A'].includes(String(l.lead_grade || '')),
   );
-  const canRecollect = !material.read_only && Boolean(material.platform_id) && ['抖音', '小红书', '视频号'].includes(sourcePlatform(material));
 
   const modalTitle = topicLead ? '评论转为选题' : '客户线索与回复评论';
 
@@ -291,11 +332,22 @@ export default function MaterialLeadsModal({
                         : '该素材原作品暂无公开评论，因此暂无可展示的客户线索。'}
                   </p>
                   {canRecollect && (
-                    <div className="button-row">
-                      <button type="button" className="primary" onClick={() => void triggerRecollectComments()}>
-                        <RefreshCw size={14} /> 立即补采评论
-                      </button>
-                    </div>
+                    <>
+                      {effectiveBudgetExhausted && (
+                        <p className="error-text" role="alert">{effectiveBudgetNotice}</p>
+                      )}
+                      <div className="button-row">
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={effectiveBudgetExhausted}
+                          title={effectiveBudgetExhausted ? effectiveBudgetNotice : '消耗 1 次采集配额补采该作品评论'}
+                          onClick={() => void triggerRecollectComments()}
+                        >
+                          <RefreshCw size={14} /> {effectiveBudgetExhausted ? '今日配额已用满' : '立即补采评论'}
+                        </button>
+                      </div>
+                    </>
                   )}
                 </>
               )}

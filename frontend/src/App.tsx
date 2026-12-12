@@ -191,7 +191,7 @@ export default function App() {
       inFlight = true;
       controller?.abort();
       controller = new AbortController();
-      api<Row>("/auth/me", { signal: controller.signal }).then(user => {
+      api<Row>("/auth/me", { signal: controller.signal, retries: 1 }).then(user => {
         if (!active) return;
         setMe(current => current && current.id === user.id &&
           current.role === user.role && current.data_revision === user.data_revision &&
@@ -228,7 +228,7 @@ export default function App() {
       inFlight = true;
       controller?.abort();
       controller = new AbortController();
-      api<Row>("/notifications?limit=40", { cache: "no-store", signal: controller.signal })
+      api<Row>("/notifications?limit=40", { cache: "no-store", signal: controller.signal, retries: 1 })
         .then((res) => {
           if (!active || !res) return;
           setNotifItems(Array.isArray(res.items) ? res.items : []);
@@ -266,7 +266,7 @@ export default function App() {
       inFlight = true;
       controller?.abort();
       controller = new AbortController();
-      api<Row>("/ops/nodes", { signal: controller.signal })
+      api<Row>("/ops/nodes", { signal: controller.signal, retries: 1 })
         .then((res) => {
           if (active) setExecInfo(res);
         })

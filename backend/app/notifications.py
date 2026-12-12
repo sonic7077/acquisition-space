@@ -2,18 +2,31 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import threading
+import time
 from fastapi import Depends
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from .db import PublishTarget, PublishedPost, Record, live_record, now
 from .pending_publication import approved, draft_media_state
 from .permissions import has_feature
-from .security import can_access_owner, can_record
+from .security import can_access_owner, can_ip, can_record
 
 NOTIFICATION_STATE_PREFIX = 'notification-state-'
 MAX_READ_IDS = 500
 PLATFORM_LABELS = {'douyin': '抖音', 'xiaohongshu': '小红书', 'wechat_channels': '视频号'}
+_LEGACY_SYNC_CACHE_TTL_SEC = 600.0
+_LEGACY_SYNC_CACHE_MAX = 128
+_LEGACY_SYNC_CACHE_LOCK = threading.Lock()
+
+
+def _can_live_row_meta(db, user, kind: str, ip_id: str | None, owner_id: str | None) -> bool:
+    if kind == 'import_batch':
+        return user.role == 'admin' or owner_id == user.id
+    if ip_id and not can_ip(db, user, ip_id):
+        return False
+    return can_access_owner(db, user, owner_id, write=False)
 
 
 class ReadNotificationInput(BaseModel):
@@ -218,7 +231,7 @@ def _reconstruct_legacy_sync_counts(db, run_row: Record) -> tuple[dict[str, int]
     return {}, {}, False
 
 
-def _sync_notification_details(db, run_row: Record) -> tuple[str, list[dict[str, str]]]:
+def _sync_notification_details(db, run_row: Record, app=None) -> tuple[str, list[dict[str, str]]]:
     payload = run_row.payload or {}
     total = int(payload.get('processed') or 0)
     sync_counts = payload.get('sync_counts') if isinstance(payload.get('sync_counts'), dict) else {}
@@ -226,7 +239,29 @@ def _sync_notification_details(db, run_row: Record) -> tuple[str, list[dict[str,
     opts = payload.get('options') if isinstance(payload.get('options'), dict) else {}
     reconstructed_approx = False
     if not sync_counts and total > 0:
-        sync_counts, rec_lib, reconstructed_approx = _reconstruct_legacy_sync_counts(db, run_row)
+        cache = None
+        cache_key = (run_row.id, str(run_row.updated_at or ''), total)
+        if app is not None:
+            with _LEGACY_SYNC_CACHE_LOCK:
+                cache = getattr(app.state, '_legacy_sync_counts_cache', None)
+                if cache is None:
+                    cache = {}
+                    app.state._legacy_sync_counts_cache = cache
+                cached = cache.get(cache_key)
+                if cached and (time.monotonic() - cached[0]) < _LEGACY_SYNC_CACHE_TTL_SEC:
+                    sync_counts, rec_lib, reconstructed_approx = cached[1]
+                else:
+                    cached = None
+        else:
+            cached = None
+        if cached is None:
+            sync_counts, rec_lib, reconstructed_approx = _reconstruct_legacy_sync_counts(db, run_row)
+            if cache is not None:
+                with _LEGACY_SYNC_CACHE_LOCK:
+                    if len(cache) >= _LEGACY_SYNC_CACHE_MAX:
+                        oldest_key = min(cache, key=lambda k: cache[k][0])
+                        cache.pop(oldest_key, None)
+                    cache[cache_key] = (time.monotonic(), (dict(sync_counts), dict(rec_lib), reconstructed_approx))
         if not lib_counts and rec_lib:
             lib_counts = rec_lib
 
@@ -289,7 +324,7 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
             opts = p.get('options') if isinstance(p.get('options'), dict) else {}
             label = '数据同步' if is_sync else opts.get('keywords') or '内容采集'
             if is_sync:
-                msg, metrics = _sync_notification_details(db, row)
+                msg, metrics = _sync_notification_details(db, row, app=app)
             else:
                 mats_n = int(p.get('materials') or 0)
                 authors_n = int(p.get('authors') or 0)
@@ -315,54 +350,91 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
                 'target_id': None,
             })
 
-    # 2. Completed AI writing & derivative generation jobs
-    jobs = list(db.scalars(
-        select(Record).where(Record.kind == 'jobs').order_by(Record.updated_at.desc()).limit(25)
-    ))
-    for row in jobs:
-        if not can_record(db, user, row):
+    # 2. Completed AI writing & derivative generation jobs (lightweight SQL projection avoids loading multi-MB job payloads)
+    job_rows = db.execute(
+        select(
+            Record.id,
+            Record.ip_id,
+            Record.owner_id,
+            Record.created_at,
+            Record.updated_at,
+            func.json_extract(Record.payload, '$.context.topic'),
+            func.json_extract(Record.payload, '$.context.publish_derivative'),
+            func.json_extract(Record.payload, '$.analysis_id'),
+            func.json_extract(Record.payload, '$.draft_id'),
+        )
+        .where(
+            Record.kind == 'jobs',
+            func.json_extract(Record.payload, '$.deleted_at').is_(None),
+            func.json_extract(Record.payload, '$.status') == 'completed',
+        )
+        .order_by(Record.updated_at.desc())
+        .limit(40)
+    ).all()
+    job_added = 0
+    for j_id, j_ip, j_owner, j_created, j_updated, j_topic, j_deriv, j_analysis, j_draft_id in job_rows:
+        if not _can_live_row_meta(db, user, 'jobs', j_ip, j_owner):
             continue
-        p = row.payload or {}
-        if p.get('status') != 'completed':
-            continue
-        ctx = p.get('context') or {}
-        topic = (ctx.get('topic') or 'AI 写作任务')[:24]
-        is_deriv = bool(ctx.get('publish_derivative'))
-        is_analysis = bool(p.get('analysis_id'))
+        topic = str(j_topic or 'AI 写作任务')[:24]
+        is_deriv = bool(j_deriv)
+        is_analysis = bool(j_analysis)
         page = 'assets' if is_deriv else ('writers' if is_analysis else 'drafts')
-        target_id = p.get('draft_id') if page in ('drafts', 'assets') else None
+        target_id = j_draft_id if page in ('drafts', 'assets') else None
         items.append({
-            'id': f'job:{row.id}:completed',
+            'id': f'job:{j_id}:completed',
             'category': 'writing',
             'level': 'success',
             'title': f'{"待发布内容" if is_deriv else ("写手分析" if is_analysis else "待审稿件")}已生成：{topic}',
             'message': '点击前往查看结果并继续下一步流程',
-            'created_at': row.updated_at or row.created_at,
+            'created_at': j_updated or j_created,
             'page': page,
             'target_id': target_id,
         })
+        job_added += 1
+        if job_added >= 25:
+            break
 
-    # 3. Draft review reminders for approvers (admin / leader)
+    # 3. Draft review reminders for approvers (admin / leader) — lightweight SQL projection avoids loading full draft bodies/history
     if user.role in ('admin', 'leader') and has_feature(db, user, 'drafts'):
-        drafts = list(db.scalars(
-            select(Record).where(Record.kind == 'drafts').order_by(Record.updated_at.desc()).limit(20)
-        ))
-        for row in drafts:
-            if not live_record(row, 'drafts') or not can_record(db, user, row):
+        draft_rows = db.execute(
+            select(
+                Record.id,
+                Record.ip_id,
+                Record.owner_id,
+                Record.created_at,
+                Record.updated_at,
+                func.json_extract(Record.payload, '$.title'),
+                func.json_extract(Record.payload, '$.version'),
+                func.json_extract(Record.payload, '$.approved_version'),
+            )
+            .where(
+                Record.kind == 'drafts',
+                func.json_extract(Record.payload, '$.deleted_at').is_(None),
+                func.json_extract(Record.payload, '$.status') == 'pending',
+            )
+            .order_by(Record.updated_at.desc())
+            .limit(40)
+        ).all()
+        draft_added = 0
+        for d_id, d_ip, d_owner, d_created, d_updated, d_title, d_version, d_approved_ver in draft_rows:
+            if not _can_live_row_meta(db, user, 'drafts', d_ip, d_owner):
                 continue
-            p = row.payload or {}
-            if p.get('status') == 'pending' and not approved(row):
-                title_text = (p.get('title') or '未命名稿件')[:24]
+            is_approved = bool(d_version) and d_approved_ver == d_version
+            if not is_approved:
+                title_text = str(d_title or '未命名稿件')[:24]
                 items.append({
-                    'id': f'draft-review:{row.id}:v{p.get("version", 1)}',
+                    'id': f'draft-review:{d_id}:v{d_version or 1}',
                     'category': 'review',
                     'level': 'info',
                     'title': f'待审核稿件：{title_text}',
                     'message': '稿件等待审阅批准，通过后将流转至待发布任务',
-                    'created_at': row.updated_at or row.created_at,
+                    'created_at': d_updated or d_created,
                     'page': 'drafts',
-                    'target_id': row.id,
+                    'target_id': d_id,
                 })
+                draft_added += 1
+                if draft_added >= 20:
+                    break
 
     # 4. Completed video generation jobs (pixel_media_jobs)
     if has_feature(db, user, 'assets'):
@@ -476,8 +548,14 @@ def register(app, get_db, current):
             result.append({**item, 'read': is_read})
         pending_mat_count = 0
         if has_feature(db, user, 'materials'):
-            for mrow in db.scalars(select(Record).where(Record.kind == 'materials')):
-                if live_record(mrow, 'materials') and can_record(db, user, mrow) and (mrow.payload or {}).get('status') == 'pending_rewrite':
+            for _mid, m_ip, m_owner in db.execute(
+                select(Record.id, Record.ip_id, Record.owner_id).where(
+                    Record.kind == 'materials',
+                    func.json_extract(Record.payload, '$.deleted_at').is_(None),
+                    func.json_extract(Record.payload, '$.status') == 'pending_rewrite',
+                )
+            ).all():
+                if _can_live_row_meta(db, user, 'materials', m_ip, m_owner):
                     pending_mat_count += 1
         return {
             'unread_count': unread,

@@ -180,6 +180,7 @@ export default function Topics(
 
   const [budgetPulse, setBudgetPulse] = useState(0);
   const [budgetError, setBudgetError] = useState(false);
+  const [budgetAutoRetries, setBudgetAutoRetries] = useState(0);
   const [syncingFeishu, setSyncingFeishu] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
   const [usageDate, setUsageDate] = useState('');
@@ -210,29 +211,11 @@ export default function Topics(
   }
 
   const feishuReady = service.feishu_ready ?? Boolean(service.feishu_enabled);
+  const serviceLoaded = typeof service.configured === 'boolean';
   const version = c.version + pulse;
   const { rows: materials, loading: materialsLoading, error: materialsError, reload: reloadMaterials } = useRowsState('/records/materials', version);
   const allRuns = useRows('/collection/runs', version);
   const authors = useRows(c.can('authors') ? '/records/authors' : '', version);
-  const allLeads = useRows((c.can('materials') || c.can('drafts')) ? '/records/leads' : '', version);
-
-  const leadsByMaterial = new Map<string, Row[]>();
-  for (const lead of allLeads) {
-    const mid = String(lead.material_id || '');
-    if (!mid) continue;
-    const list = leadsByMaterial.get(mid) || [];
-    list.push(lead);
-    leadsByMaterial.set(mid, list);
-  }
-  for (const list of leadsByMaterial.values()) {
-    list.sort(
-      (a, b) =>
-        (Number(b.lead_score || 0) - Number(a.lead_score || 0))
-        || (Number(b.effective_demand ? 1 : 0) - Number(a.effective_demand ? 1 : 0))
-        || (Number(b.likes || 0) - Number(a.likes || 0))
-        || (Number(b.published_at || 0) - Number(a.published_at || 0)),
-    );
-  }
 
   const rows = materials;
   const activeRows = rows.filter((r) => r.status !== 'excluded' && r.status !== 'pending_rewrite');
@@ -247,6 +230,7 @@ export default function Topics(
       if (current) {
         setService(result);
         setBudgetError(false);
+        setBudgetAutoRetries(0);
       }
     }).catch((err) => {
       if (current && !(err instanceof DOMException && err.name === 'AbortError')) {
@@ -258,6 +242,16 @@ export default function Topics(
       controller.abort();
     };
   }, [version, budgetPulse]);
+
+  // Self-heal quickly if initial /collection/status hit a brief deploy restart (502/503/504)
+  useEffect(() => {
+    if (!budgetError || serviceLoaded || budgetAutoRetries >= 3) return;
+    const timer = window.setTimeout(() => {
+      setBudgetAutoRetries((n) => n + 1);
+      setBudgetPulse((v) => v + 1);
+    }, 4000);
+    return () => window.clearTimeout(timer);
+  }, [budgetError, serviceLoaded, budgetAutoRetries]);
 
   const active = runs.some((r) => r.task === 'collection' && ['queued', 'running'].includes(r.status));
   const transcriptPending = (r: Row) =>
@@ -380,6 +374,10 @@ export default function Topics(
       c.notify('已将选题关键词填入搜索框，可调整平台或时间后点击「搜索并自动入库」');
       return;
     }
+    if (!serviceLoaded) {
+      c.notify('已填入选题关键词；采集服务状态正在读取，请稍后点击搜索');
+      return;
+    }
     if (!service.enabled || !service.configured) {
       c.notify('已填入选题关键词；采集服务尚未启用，请管理员检查系统设置');
       return;
@@ -427,7 +425,18 @@ export default function Topics(
 
   return <>
     <div ref={searchCardRef}>
-      <Card className="topic-search-card" title="按关键词找对标内容" subtitle="多平台关键词搜索，作品与评论一次入库" action={<span className={'badge ' + (service.enabled && service.configured ? 'good' : '')}>{service.enabled && service.configured ? '已配置服务' : '等待管理员配置'}</span>}>
+      <Card
+        className="topic-search-card"
+        title="按关键词找对标内容"
+        subtitle="多平台关键词搜索，作品与评论一次入库"
+        action={
+          <span className={'badge ' + (serviceLoaded && service.enabled && service.configured ? 'good' : '')}>
+            {!serviceLoaded
+              ? (budgetError ? '状态读取失败' : '状态读取中…')
+              : (service.enabled && service.configured ? '已配置服务' : '等待管理员配置')}
+          </span>
+        }
+      >
         <form className="topic-search" onSubmit={collect}>
           <p className="muted">关键词建议：业务词（你提供什么）、客户问题词（客户会问什么）、场景词（何时何地使用）。每次1至5词，以逗号、顿号或换行分隔；英文短语中的空格保留。</p>
           <fieldset className="topic-platforms"><legend>搜索平台（可多选）</legend>{PLATFORMS.map(([id, name]) => <label className="check-row" key={id}><input type="checkbox" checked={platforms.includes(id)} onChange={(e) => setPlatforms((p) => e.target.checked ? [...p, id] : p.filter((x) => x !== id))} />{name}</label>)}</fieldset>
@@ -522,8 +531,10 @@ export default function Topics(
               <div className="topic-help" aria-live="polite">
                 {service.today_calls != null
                   ? <><strong>采集服务今日已用 {count(service.today_calls)} / {count(service.daily_budget)} 次</strong> <button type="button" className="text-button" onClick={() => openUsageLog(service.budget_date)}>查看调用明细</button></>
-                  : <span className="muted">{budgetError ? '调用统计暂时无法读取。' : '正在读取采集调用统计…'}</span>}
-                {budgetError && service.today_calls != null && <p className="error-text">调用统计暂时无法刷新，显示上次结果。</p>}
+                  : budgetError
+                    ? <span className="error-text">采集服务状态暂时无法读取（可能正在服务更新或网络波动）。<button type="button" className="text-button" onClick={() => { setBudgetError(false); setBudgetAutoRetries(0); setBudgetPulse((v) => v + 1); }}>立即重试</button></span>
+                    : <span className="muted">正在读取采集调用统计…</span>}
+                {budgetError && service.today_calls != null && <p className="error-text">调用统计暂时无法刷新，显示上次结果。<button type="button" className="text-button" onClick={() => setBudgetPulse((v) => v + 1)}>重试</button></p>}
                 {budgetExhausted && (
                   <p className="error-text" role="alert">
                     今日采集服务调用次数已用满（{count(service.today_calls)} / {count(service.daily_budget)} 次），明日 00:00（北京时间）自动重置或联系管理员调高每日配额。关键词搜索、补采评论与链接导入共享该配额；已入库视频的逐字稿提取与重试不受此限制。
@@ -543,10 +554,10 @@ export default function Topics(
                     : <>本次采集最多调用 <strong>{count(estimate)}</strong> 次，包括搜索、评论、视频号作品详情及抖音/小红书作者详情（24 小时内已补齐粉丝数的博主不重复计次）。已入库视频的逐字稿提取与重试优先复用本地缓存与视频直链，不占用搜索配额。</>}
               </p>
               <p className="muted topic-help">作品入库后，按系统设置中的作品推荐规则统一计算。</p>
-              {(!service.configured || !service.enabled) && <p className="muted topic-help">请管理员在系统设置中配置并启用采集服务。{c.me.role === 'admin' && <button type="button" className="text-button" onClick={() => c.go('settings')}>打开系统设置 <ArrowUpRight size={13} /></button>}</p>}
+              {serviceLoaded && (!service.configured || !service.enabled) && <p className="muted topic-help">请管理员在系统设置中配置并启用采集服务。{c.me.role === 'admin' && <button type="button" className="text-button" onClick={() => c.go('settings')}>打开系统设置 <ArrowUpRight size={13} /></button>}</p>}
             </div>
             <div className="topic-search-submit">
-              <button className="primary" disabled={busy || budgetExhausted || !service.enabled || !service.configured || !platforms.length}><Search size={16} />{budgetExhausted ? '今日配额已用满' : busy ? '正在提交…' : '搜索并自动入库'}</button>
+              <button className="primary" disabled={busy || !serviceLoaded || budgetExhausted || !service.enabled || !service.configured || !platforms.length}><Search size={16} />{!serviceLoaded ? (budgetError ? '状态读取失败' : '读取状态中…') : budgetExhausted ? '今日配额已用满' : busy ? '正在提交…' : '搜索并自动入库'}</button>
             </div>
           </div>
         </form>
@@ -627,8 +638,7 @@ export default function Topics(
         const syncStateError = r.transcript_feishu_status === 'failed' || r.transcript_feishu_status === 'conflict';
         const canRetryTranscriptFeishu = !r.read_only && feishuReady && r.transcript_status === 'completed'
           && r.transcript_feishu_status && !['synced', 'pending'].includes(r.transcript_feishu_status);
-        const materialLeads = leadsByMaterial.get(r.id) || [];
-        const leadCount = materialLeads.length || Number(r.collected_comments || 0);
+        const leadCount = Number(r.lead_count ?? r.collected_comments ?? 0);
         const isRowBusy = rowActionBusy?.id === r.id;
         const platName = sourcePlatform(r);
         const followersDisplay =
@@ -672,7 +682,12 @@ export default function Topics(
                     <button
                       type="button"
                       className="text-button"
-                      disabled={Boolean(rowActionBusy)}
+                      disabled={Boolean(rowActionBusy) || budgetExhausted}
+                      title={
+                        budgetExhausted
+                          ? `今日采集配额已用满（${count(service.today_calls)}/${count(service.daily_budget)} 次），明日 00:00（北京时间）自动重置`
+                          : '消耗 1 次采集配额补采该作品评论'
+                      }
                       onClick={() =>
                         void runRowAction(
                           r.id,
@@ -683,7 +698,7 @@ export default function Topics(
                         )
                       }
                     >
-                      重试采评
+                      {budgetExhausted ? '重试采评（今日配额已满）' : '重试采评'}
                     </button>
                   )}
                 </div>
@@ -967,7 +982,12 @@ export default function Topics(
       <MaterialLeadsModal
         c={c}
         material={leadsMaterial}
-        initialLeads={leadsByMaterial.get(leadsMaterial.id) || []}
+        budgetExhausted={serviceLoaded ? budgetExhausted : undefined}
+        budgetNotice={
+          budgetExhausted
+            ? `当前账号今日采集服务调用次数已用满（${count(service.today_calls)}/${count(service.daily_budget)} 次），明日 00:00（北京时间）自动重置或联系管理员调高配额，暂不可补采评论。`
+            : undefined
+        }
         onClose={() => setLeadsMaterial(null)}
         onSearchKeywords={(kws, autoRun) => {
           setLeadsMaterial(null);

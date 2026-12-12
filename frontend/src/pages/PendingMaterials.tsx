@@ -48,25 +48,6 @@ export default function PendingMaterials(
   const version = c.version + pulse;
   const { rows: materials, loading: materialsLoading, error: materialsError, reload: reloadMaterials } = useRowsState('/records/materials', version);
   const authors = useRows(c.can('authors') ? '/records/authors' : '', version);
-  const allLeads = useRows((c.can('materials') || c.can('drafts')) ? '/records/leads' : '', version);
-
-  const leadsByMaterial = new Map<string, Row[]>();
-  for (const lead of allLeads) {
-    const mid = String(lead.material_id || '');
-    if (!mid) continue;
-    const list = leadsByMaterial.get(mid) || [];
-    list.push(lead);
-    leadsByMaterial.set(mid, list);
-  }
-  for (const list of leadsByMaterial.values()) {
-    list.sort(
-      (a, b) =>
-        (Number(b.lead_score || 0) - Number(a.lead_score || 0))
-        || (Number(b.effective_demand ? 1 : 0) - Number(a.effective_demand ? 1 : 0))
-        || (Number(b.likes || 0) - Number(a.likes || 0))
-        || (Number(b.published_at || 0) - Number(a.published_at || 0)),
-    );
-  }
 
   const pendingRows = materials.filter((r) => r.status === 'pending_rewrite');
   const transcriptPending = (r: Row) =>
@@ -190,8 +171,7 @@ export default function PendingMaterials(
                   const viral = describeViral(r, d);
                   const sourceKeyword = r.keywords?.join('、') || r.keyword;
                   const transcript = transcriptLabel(r);
-                  const materialLeads = leadsByMaterial.get(r.id) || [];
-                  const leadCount = materialLeads.length || Number(r.collected_comments || 0);
+                  const leadCount = Number(r.lead_count ?? r.collected_comments ?? 0);
                   const isRowBusy = rowActionBusy?.id === r.id;
                   const platName = sourcePlatform(r);
                   const followersDisplay =
@@ -411,7 +391,6 @@ export default function PendingMaterials(
         <MaterialLeadsModal
           c={c}
           material={leadsMaterial}
-          initialLeads={leadsByMaterial.get(leadsMaterial.id) || []}
           onClose={() => setLeadsMaterial(null)}
           onSearchKeywords={(kws, autoRun) => {
             setLeadsMaterial(null);

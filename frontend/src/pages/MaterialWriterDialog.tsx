@@ -134,9 +134,12 @@ export default function MaterialWriterDialog({
     .filter(w=>w.status==='active'&&w.kind==='assistant')
     .sort((a,b)=>Number(Boolean(b.is_default))-Number(Boolean(a.is_default))
       || String(b.updated_at||'').localeCompare(String(a.updated_at||'')));
-  const leads=useRows((c.can('materials') || c.can('drafts')) ? '/records/leads' : '',c.version);
+  const leadsPath = (c.can('materials') || c.can('drafts'))
+    ? (isMaterial ? `/materials/${material.id}/leads` : '/records/leads')
+    : '';
+  const leads=useRows(leadsPath,c.version);
   const baseDemands = isMaterial
-    ? leads.filter(lead => lead.material_id === material.id && lead.effective_demand === true)
+    ? leads.filter(lead => lead.effective_demand === true)
     : effectiveLeads(leads);
   const demands = initialTopicLead && !baseDemands.some(lead => lead.id === initialTopicLead.id)
     ? [initialTopicLead, ...baseDemands]

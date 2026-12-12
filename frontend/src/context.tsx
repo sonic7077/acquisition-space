@@ -58,7 +58,7 @@ export function useRowsState(path: string, version: number) {
       controller?.abort();
       controller = new AbortController();
       try {
-        const rows = await api<Row[]>(path, { signal: controller.signal });
+        const rows = await api<Row[]>(path, { signal: controller.signal, retries: 0 });
         if (!active) return;
         const list = Array.isArray(rows) ? rows : [];
         rowsCache.set(path, list);

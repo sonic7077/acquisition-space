@@ -1456,8 +1456,45 @@ def create_app(data_dir=None):
                 {u.id: (u.name or u.username) for u in db.scalars(select(User))}
                 if user.role == 'admin' else {}
             )
+            # Lightweight per-material lead counts (avoids forcing Topics / PendingMaterials to load entire /records/leads)
+            visible_mat_ids = {m['id'] for m in materials}
+            source_to_mat_ids: dict[str, list[str]] = {}
+            for m in materials:
+                src = str(m.get('source') or '').strip()
+                if src:
+                    source_to_mat_ids.setdefault(src, []).append(m['id'])
+            lead_counts: dict[str, int] = {}
+            if visible_mat_ids:
+                lead_meta_rows = db.execute(
+                    select(
+                        Record.ip_id,
+                        Record.owner_id,
+                        func.json_extract(Record.payload, '$.material_id'),
+                        func.json_extract(Record.payload, '$.source'),
+                        func.json_extract(Record.payload, '$.source_type'),
+                    ).where(
+                        Record.kind == 'leads',
+                        func.json_extract(Record.payload, '$.deleted_at').is_(None),
+                    )
+                ).all()
+                for l_ip, l_owner, l_mid, l_src, l_src_type in lead_meta_rows:
+                    if l_mid and l_mid in visible_mat_ids:
+                        if (
+                            (not l_ip or can_ip(db, user, l_ip))
+                            and (can_access_owner(db, user, l_owner) or (l_owner is None and l_src_type == 'platform_comment'))
+                        ):
+                            lead_counts[l_mid] = lead_counts.get(l_mid, 0) + 1
+                    elif not l_mid and l_src:
+                        matched_mids = source_to_mat_ids.get(str(l_src).strip())
+                        if matched_mids and (
+                            (not l_ip or can_ip(db, user, l_ip))
+                            and (can_access_owner(db, user, l_owner) or (l_owner is None and l_src_type == 'platform_comment'))
+                        ):
+                            for mid in matched_mids:
+                                lead_counts[mid] = lead_counts.get(mid, 0) + 1
             for material in materials:
                 material['read_only'] = material['id'] not in writable
+                material['lead_count'] = lead_counts.get(material['id'], 0)
                 if user.role == 'admin':
                     owner_id = material_owners.get(material['id']) or material.get('owner_id')
                     material['collector_name'] = (

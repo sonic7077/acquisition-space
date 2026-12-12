@@ -149,23 +149,81 @@ export async function probeLocalAgentHealth(
   return runProbe;
 }
 
+export type ApiRequestInit = RequestInit & {
+  /** Override automatic retry count for transient 502/503/504/network errors on idempotent GET requests. */
+  retries?: number;
+};
+
+const RETRYABLE_GATEWAY_STATUSES = new Set([502, 503, 504]);
+
+function waitWithSignal(ms: number, signal?: AbortSignal | null): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function api<T = any>(
   path: string,
-  options: RequestInit = {},
+  options: ApiRequestInit = {},
 ): Promise<T> {
+  const { retries, ...fetchOptions } = options;
+  const method = String(fetchOptions.method || "GET").toUpperCase();
+  const isIdempotentGet = method === "GET" || method === "HEAD";
+  const maxRetries = isIdempotentGet ? Math.max(0, retries ?? 2) : 0;
+
   const headers: Record<string, string> =
-    options.body instanceof FormData
+    fetchOptions.body instanceof FormData
       ? {}
       : { "Content-Type": "application/json" };
   const localNodeId = getCachedLocalNodeId();
   if (localNodeId) {
     headers["X-Local-Node-Id"] = localNodeId;
   }
-  const response = await fetch("/api" + path, {
-    ...options,
-    headers: { ...headers, ...options.headers },
-    credentials: "same-origin",
-  });
+
+  let response: Response | null = null;
+  let lastNetError: unknown = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      response = await fetch("/api" + path, {
+        ...fetchOptions,
+        headers: { ...headers, ...fetchOptions.headers },
+        credentials: "same-origin",
+      });
+      if (RETRYABLE_GATEWAY_STATUSES.has(response.status) && attempt < maxRetries) {
+        await waitWithSignal(attempt === 0 ? 700 : 1600, fetchOptions.signal);
+        continue;
+      }
+      lastNetError = null;
+      break;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw err;
+      }
+      lastNetError = err;
+      if (attempt < maxRetries) {
+        await waitWithSignal(attempt === 0 ? 700 : 1600, fetchOptions.signal);
+        continue;
+      }
+      throw new Error("网络连接异常或服务正在重启，请稍后重试");
+    }
+  }
+  if (!response) {
+    throw lastNetError instanceof Error
+      ? lastNetError
+      : new Error("网络连接异常或服务正在重启，请稍后重试");
+  }
   const data = await response.json().catch(() => ({}));
   if (!response.ok)
     throw new Error(

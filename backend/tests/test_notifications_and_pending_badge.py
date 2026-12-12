@@ -604,3 +604,79 @@ def test_legacy_sync_notification_reconstructs_detailed_category_breakdown(tmp_p
         assert metrics['其他/已清理'] == '1 条'
 
 
+def test_materials_lead_count_and_sql_filtered_material_leads_and_indexes(tmp_path):
+    import sqlite3
+
+    app = create_app(tmp_path)
+    # Verify composite indexes were created on records
+    with sqlite3.connect(tmp_path / 'system.db') as conn:
+        idx_names = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='records'")
+        }
+    assert 'ix_records_kind_updated_at' in idx_names
+    assert 'ix_records_kind_created_at' in idx_names
+
+    with TestClient(app) as admin, TestClient(app) as leader_client:
+        _login(admin, 'admin', 'admin')
+        team = admin.post('/api/teams', json={'name': '线索计数组'}).json()
+        leader = admin.post('/api/users', json={
+            'username': 'lead_cnt_leader',
+            'name': '李敏',
+            'password': 'LeaderPassword123!',
+            'role': 'leader',
+            'team_id': team['id'],
+            'ip_ids': [],
+        }).json()
+        _login(leader_client, 'lead_cnt_leader', 'LeaderPassword123!')
+        admin_id = admin.get('/api/auth/me').json()['id']
+
+        with app.state.Session() as db:
+            db.add(Record(
+                id='mat-leader-1',
+                kind='materials',
+                owner_id=leader['id'],
+                payload={'title': '组长素材1', 'platform': '抖音', 'source': 'https://www.douyin.com/video/111', 'status': 'pending_rewrite'},
+            ))
+            db.add(Record(
+                id='mat-admin-1',
+                kind='materials',
+                owner_id=admin_id,
+                payload={'title': '管理员素材1', 'platform': '抖音', 'source': 'https://www.douyin.com/video/222', 'status': 'pending_rewrite'},
+            ))
+            # Direct material_id match (visible)
+            db.add(Record(
+                id='lead-1', kind='leads', owner_id=leader['id'],
+                payload={'title': '用户A', 'body': '怎么买保险？', 'material_id': 'mat-leader-1', 'source_type': 'platform_comment'},
+            ))
+            # Unowned platform comment matched by legacy source URL (visible)
+            db.add(Record(
+                id='lead-2', kind='leads', owner_id=None,
+                payload={'title': '用户B', 'body': '求方案', 'source': 'https://www.douyin.com/video/111', 'source_type': 'platform_comment'},
+            ))
+            # Soft-deleted lead (must NOT be counted or returned)
+            db.add(Record(
+                id='lead-deleted', kind='leads', owner_id=leader['id'],
+                payload={'title': '用户C', 'body': '已删除', 'material_id': 'mat-leader-1', 'deleted_at': now()},
+            ))
+            # Lead belonging to another material (must NOT be counted on mat-leader-1)
+            db.add(Record(
+                id='lead-other', kind='leads', owner_id=admin_id,
+                payload={'title': '用户D', 'body': '其他作品', 'material_id': 'mat-admin-1', 'source_type': 'platform_comment'},
+            ))
+            db.commit()
+
+        leader_mats = leader_client.get('/api/records/materials').raise_for_status().json()
+        assert len(leader_mats) == 1
+        assert leader_mats[0]['id'] == 'mat-leader-1'
+        assert leader_mats[0]['lead_count'] == 2
+
+        mat_leads = leader_client.get('/api/materials/mat-leader-1/leads').raise_for_status().json()
+        assert {item['id'] for item in mat_leads} == {'lead-1', 'lead-2'}
+
+        # Notifications lightweight SQL projection counts only leader's pending_rewrite materials (1, not admin's)
+        feed = leader_client.get('/api/notifications?limit=40').raise_for_status().json()
+        assert feed['pending_materials']['count'] == 1
+
+
+

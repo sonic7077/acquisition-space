@@ -598,6 +598,9 @@ def database(path):
             ).fetchone()
             if pick:
                 conn.exec_driver_sql('UPDATE executor_nodes SET is_default = 1 WHERE id = ?', (pick[0],))
+        # Composite indexes for frequent kind + chronological notification / feed queries.
+        conn.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_records_kind_updated_at ON records (kind, updated_at)')
+        conn.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_records_kind_created_at ON records (kind, created_at)')
     if not is_memory:
         # Keep one idle WAL anchor handle open (with zero active transaction/locks) so SQLite
         # retains -wal/-shm while NullPool closes request connections immediately. This prevents

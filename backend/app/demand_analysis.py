@@ -1405,14 +1405,33 @@ def register(app, get_db, current, audit):
 
     @app.get('/api/materials/{key}/leads')
     def list_material_leads(key: str, user=Depends(current), db=Depends(get_db)):
+        from sqlalchemy import and_, func, or_
+
         material = db.get(Record, key)
         if not live_record(material, 'materials'):
             raise HTTPException(404, '素材不存在')
         require_record(db, user, material)
         rubric = get_user_eval_rubric(db, user)
         mat_source = str((material.payload or {}).get('source') or '').strip()
+        match_cond = func.json_extract(Record.payload, '$.material_id') == key
+        if mat_source:
+            match_cond = or_(
+                match_cond,
+                and_(
+                    func.json_extract(Record.payload, '$.material_id').is_(None),
+                    func.json_extract(Record.payload, '$.source') == mat_source,
+                ),
+            )
         rows = []
-        for r in db.scalars(select(Record).where(Record.kind == 'leads').order_by(Record.created_at.desc(), Record.id)):
+        for r in db.scalars(
+            select(Record)
+            .where(
+                Record.kind == 'leads',
+                func.json_extract(Record.payload, '$.deleted_at').is_(None),
+                match_cond,
+            )
+            .order_by(Record.created_at.desc(), Record.id)
+        ):
             if not live_record(r, 'leads'):
                 continue
             lead_mid = (r.payload or {}).get('material_id')
