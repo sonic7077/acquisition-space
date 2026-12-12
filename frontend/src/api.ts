@@ -171,9 +171,11 @@ export async function api<T = any>(
     throw new Error(
       typeof data.detail === "string"
         ? data.detail
-        : response.status >= 500
-          ? `服务端异常（HTTP ${response.status}），请稍后重试或查看后端日志`
-          : "请检查输入字段或重新登录",
+        : [502, 503, 504].includes(response.status)
+          ? `服务正在重启或暂时繁忙（HTTP ${response.status}），请等待 5–10 秒后重试`
+          : response.status >= 500
+            ? `服务端异常（HTTP ${response.status}），请稍后重试或查看后端日志`
+            : "请检查输入字段或重新登录",
     );
   return data;
 }

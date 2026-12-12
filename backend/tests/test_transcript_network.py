@@ -149,3 +149,107 @@ def test_local_whisper_reaps_process_when_progress_is_interrupted(tmp_path):
         os.kill(int(fake_whisper.with_suffix('.pid').read_text()), 0)
     assert transcript.LOCAL_ASR.acquire(blocking=False)
     transcript.LOCAL_ASR.release()
+
+
+def _make_fake_model_dir(root):
+    model_dir = root / 'faster-whisper-base'
+    model_dir.mkdir(parents=True, exist_ok=True)
+    for name, min_bytes in transcript.FASTER_WHISPER_FILES:
+        (model_dir / name).write_bytes(b'x' * min(min_bytes, 64))
+    return model_dir
+
+
+def test_faster_whisper_runs_in_isolated_subprocess_and_streams_progress(tmp_path, monkeypatch):
+    fake_worker = tmp_path / 'fake_fw_worker.py'
+    pid_file = tmp_path / 'child.pid'
+    fake_worker.write_text(dedent(f'''
+        import argparse, os, sys
+        from pathlib import Path
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--model-dir', required=True)
+        parser.add_argument('--audio', required=True)
+        parser.add_argument('--output', required=True)
+        parser.add_argument('--threads', type=int, default=1)
+        parser.add_argument('--beam-size', type=int, default=2)
+        parser.add_argument('--language', default='')
+        args = parser.parse_args()
+        Path({str(pid_file)!r}).write_text(str(os.getpid()))
+        sys.stderr.write('STAGE:0:加载本机 Whisper 模型\\nPROGRESS:30\\nPROGRESS:100\\n')
+        sys.stderr.flush()
+        Path(args.output).write_text('子进程隔离转写成功。', encoding='utf-8')
+    '''), encoding='utf-8')
+
+    model_dir = tmp_path / 'model-root'
+    monkeypatch.setattr(transcript, 'FASTER_WHISPER_WORKER', fake_worker)
+    monkeypatch.setattr(transcript, 'ensure_faster_whisper_model', lambda *a, **kw: model_dir)
+    audio = tmp_path / 'sample.wav'
+    audio.write_bytes(b'RIFF')
+
+    pcts: list[int] = []
+    stages: list[tuple[int, str]] = []
+    out = transcript.transcribe_locally(
+        ('faster-whisper', 'base'),
+        audio,
+        tmp_path,
+        pcts.append,
+        model_dir=model_dir,
+        stage_progress=lambda p, s: stages.append((p, s)),
+    )
+    assert out == '子进程隔离转写成功。'
+    assert int(pid_file.read_text()) != os.getpid()
+    assert 30 in pcts and 100 in pcts
+    assert any('加载本机 Whisper 模型' in s for _, s in stages)
+
+
+def test_faster_whisper_subprocess_sigkill_does_not_crash_parent_and_is_retryable(tmp_path, monkeypatch):
+    fake_worker = tmp_path / 'oom_worker.py'
+    fake_worker.write_text(dedent('''
+        import os, signal
+        os.kill(os.getpid(), signal.SIGKILL)
+    '''), encoding='utf-8')
+    monkeypatch.setattr(transcript, 'FASTER_WHISPER_WORKER', fake_worker)
+    monkeypatch.setattr(transcript, 'ensure_faster_whisper_model', lambda *a, **kw: tmp_path)
+    audio = tmp_path / 'sample.wav'
+    audio.write_bytes(b'RIFF')
+
+    with pytest.raises(transcript.RetryableTranscriptError, match='信号 9'):
+        transcript.transcribe_locally(('faster-whisper', 'base'), audio, tmp_path, lambda _: None)
+    assert transcript.LOCAL_ASR.acquire(blocking=False)
+    transcript.LOCAL_ASR.release()
+
+
+def test_faster_whisper_subprocess_timeout_kills_child_and_retries(tmp_path, monkeypatch):
+    fake_worker = tmp_path / 'hang_worker.py'
+    pid_file = tmp_path / 'hang.pid'
+    fake_worker.write_text(dedent(f'''
+        import os, time
+        from pathlib import Path
+        Path({str(pid_file)!r}).write_text(str(os.getpid()))
+        time.sleep(30)
+    '''), encoding='utf-8')
+    monkeypatch.setattr(transcript, 'FASTER_WHISPER_WORKER', fake_worker)
+    monkeypatch.setattr(transcript, 'ensure_faster_whisper_model', lambda *a, **kw: tmp_path)
+    monkeypatch.setattr(transcript, 'local_asr_timeout', lambda _audio: 0.3)
+    audio = tmp_path / 'sample.wav'
+    audio.write_bytes(b'RIFF')
+
+    with pytest.raises(transcript.RetryableTranscriptError, match='超时'):
+        transcript.transcribe_locally(('faster-whisper', 'base'), audio, tmp_path, lambda _: None)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+    assert transcript.LOCAL_ASR.acquire(blocking=False)
+    transcript.LOCAL_ASR.release()
+
+
+def test_long_video_timeout_covers_5_to_10_minute_videos(tmp_path):
+    import wave
+    wav_path = tmp_path / 'long.wav'
+    with wave.open(str(wav_path), 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(100)  # lightweight synthetic header representing 338s audio
+        w.writeframes(b'\x00\x00' * 33800)
+    timeout = transcript.local_asr_timeout(wav_path)
+    assert timeout >= 400
+    assert timeout <= transcript.MAX_LOCAL_ASR_TIMEOUT
+    assert transcript.TRANSCRIPT_LEASE_SECONDS > transcript.MAX_LOCAL_ASR_TIMEOUT

@@ -1,0 +1,117 @@
+"""Isolated subprocess worker for faster-whisper transcription.
+
+Running CTranslate2 / ONNX Runtime / WhisperModel in a short-lived child process ensures:
+1. Any native crash or Linux OOM-kill never terminates the main uvicorn HTTP server (preventing Nginx 502).
+2. 100% of model & runtime memory is immediately reclaimed by the OS on process exit.
+3. CPU scheduling priority (nice +10) and bounded thread counts keep web API responses snappy.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import sys
+import wave
+
+
+def _lower_priority() -> None:
+    try:
+        if hasattr(os, 'nice'):
+            os.nice(10)
+    except OSError:
+        pass
+
+
+def _emit_progress(percent: int, stage: str = '') -> None:
+    clamped = max(0, min(100, int(percent)))
+    if stage:
+        sys.stderr.write(f'STAGE:{clamped}:{stage}\n')
+    else:
+        sys.stderr.write(f'PROGRESS:{clamped}\n')
+    sys.stderr.flush()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Isolated faster-whisper transcription worker')
+    parser.add_argument('--model-dir', required=True)
+    parser.add_argument('--audio', required=True)
+    parser.add_argument('--output', required=True)
+    parser.add_argument('--threads', type=int, default=1)
+    parser.add_argument('--beam-size', type=int, default=2)
+    parser.add_argument('--language', default='')
+    args = parser.parse_args(argv)
+
+    _lower_priority()
+
+    import numpy as np
+    from faster_whisper import WhisperModel
+
+    _emit_progress(0, '加载本机 Whisper 模型')
+    threads = max(1, min(4, int(args.threads or 1)))
+    beam_size = max(1, min(5, int(args.beam_size or 2)))
+    model = WhisperModel(
+        args.model_dir,
+        device='cpu',
+        compute_type='int8',
+        cpu_threads=threads,
+        local_files_only=True,
+    )
+
+    audio_path = Path(args.audio)
+    duration = 0.0
+    audio_input: object = str(audio_path)
+    try:
+        with wave.open(str(audio_path), 'rb') as wav:
+            rate = wav.getframerate()
+            channels = wav.getnchannels()
+            width = wav.getsampwidth()
+            frames = wav.getnframes()
+            if rate:
+                duration = frames / rate
+            if rate == 16_000 and channels == 1 and width == 2 and frames > 0:
+                pcm = wav.readframes(frames)
+                audio_input = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    except (wave.Error, EOFError):
+        duration = 0.0
+
+    kwargs: dict[str, object] = {
+        'task': 'transcribe',
+        'beam_size': beam_size,
+        'temperature': 0.0,
+        'condition_on_previous_text': False if args.language else True,
+    }
+    if args.language:
+        kwargs['language'] = args.language
+    else:
+        kwargs['initial_prompt'] = '如果是中文口播，请按原话使用简体中文逐字记录。'
+
+    _emit_progress(1, '识别语音')
+    try:
+        segments, _info = model.transcribe(audio_input, vad_filter=True, **kwargs)
+    except Exception as exc:
+        sys.stderr.write(f'WARN:vad_filter_failed:{type(exc).__name__}\n')
+        sys.stderr.flush()
+        segments, _info = model.transcribe(audio_input, vad_filter=False, **kwargs)
+
+    parts: list[str] = []
+    last_reported = 0
+    for seg in segments:
+        piece = (seg.text or '').strip()
+        if piece:
+            parts.append(piece)
+        if duration > 0:
+            pct = min(99, max(1, int(seg.end * 100 / duration)))
+            if pct >= last_reported + 5:
+                last_reported = pct
+                _emit_progress(pct)
+
+    out_path = Path(args.output)
+    tmp_path = out_path.with_suffix(out_path.suffix + '.tmp')
+    tmp_path.write_text('\n'.join(parts), encoding='utf-8')
+    os.replace(tmp_path, out_path)
+    _emit_progress(100)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

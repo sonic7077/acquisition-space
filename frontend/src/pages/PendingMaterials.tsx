@@ -366,15 +366,20 @@ export default function PendingMaterials(
                             <button
                               type="button"
                               className="text-button"
-                              onClick={async () => {
-                                await c.run(
+                              disabled={Boolean(rowActionBusy)}
+                              onClick={() =>
+                                void runRowAction(
+                                  r.id,
+                                  'retry_transcript',
+                                  '正在重新加入逐字稿提取队列，请稍等…',
                                   () => post(`/materials/${r.id}/transcript?background=true`, {}),
                                   '已重新加入逐字稿提取队列',
-                                );
-                                setPulse((v) => v + 1);
-                              }}
+                                )
+                              }
                             >
-                              重试提取
+                              {isRowBusy && rowActionBusy?.action === 'retry_transcript'
+                                ? <><Loader2 size={12} className="inline-spin" /> 提交中…</>
+                                : '重试提取'}
                             </button>
                           )}
                           {r.transcript_status === 'completed' && c.can('reports') && (

@@ -10,6 +10,7 @@ from random import uniform
 import re
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore
 import time
@@ -38,8 +39,9 @@ MAX_MEDIA_BYTES = 120_000_000
 MEDIA_TRANSFER_SECONDS = 180
 MAX_AUDIO_SECONDS = 20 * 60
 MAX_CLOUD_AUDIO_SECONDS = 10 * 60
-MIN_LOCAL_ASR_TIMEOUT = 160
-TRANSCRIPT_LEASE_SECONDS = 450
+MIN_LOCAL_ASR_TIMEOUT = 240
+MAX_LOCAL_ASR_TIMEOUT = 600
+TRANSCRIPT_LEASE_SECONDS = 660
 MAX_RETRIES = 3
 SUPPORTED_AUDIO_ERROR = f'视频超过 {MAX_AUDIO_SECONDS // 60} 分钟转写上限，请手工补充逐字稿'
 MAX_TEXT_CHARS = 20_000
@@ -56,7 +58,7 @@ FASTER_WHISPER_MIRRORS = (
     'https://hf-mirror.com/Systran/faster-whisper-{model}/resolve/main/{filename}',
     'https://huggingface.co/Systran/faster-whisper-{model}/resolve/main/{filename}',
 )
-_FASTER_WHISPER_MODELS: dict[str, object] = {}
+FASTER_WHISPER_WORKER = Path(__file__).with_name('faster_whisper_worker.py')
 MEDIA_DOMAINS = {
     '抖音': ('douyinvod.com', 'douyinpic.com', 'bytecdn.cn', 'bytecdn.com',
            'v5-dy-ov-experiment.zjcdn.com', 'v3-dy-o.zjcdn.com'),
@@ -378,71 +380,132 @@ def ensure_faster_whisper_model(model_name: str, model_dir: Path | None = None, 
     return target_dir
 
 
-def _transcribe_faster_whisper(model_name, audio, progress, *, language=None, model_dir=None, stage_progress=None):
-    import numpy as np
-    from faster_whisper import WhisperModel
+def _faster_whisper_threads() -> int:
+    raw = os.environ.get('FASTER_WHISPER_THREADS', '').strip()
+    if raw.isdigit():
+        return max(1, min(4, int(raw)))
+    # Leave CPU headroom for uvicorn HTTP requests so transcription never starves the web server.
+    return max(1, min(2, (os.cpu_count() or 2) - 1))
 
+
+def _faster_whisper_beam_size() -> int:
+    raw = os.environ.get('FASTER_WHISPER_BEAM_SIZE', '').strip()
+    if raw.isdigit():
+        return max(1, min(5, int(raw)))
+    return 2
+
+
+def _transcribe_faster_whisper(
+    model_name,
+    audio,
+    folder,
+    progress,
+    *,
+    language=None,
+    model_dir=None,
+    stage_progress=None,
+):
     resolved_dir = ensure_faster_whisper_model(model_name, model_dir=model_dir, stage_progress=stage_progress)
-    cache_key = str(resolved_dir)
-    model = _FASTER_WHISPER_MODELS.get(cache_key)
-    if model is None:
-        if stage_progress:
-            stage_progress(73, '加载本机 Whisper 模型')
-        threads = max(1, min(4, os.cpu_count() or 2))
-        model = WhisperModel(cache_key, device='cpu', compute_type='int8', cpu_threads=threads, local_files_only=True)
-        _FASTER_WHISPER_MODELS[cache_key] = model
-
-    duration = 0.0
-    audio_input: object = str(audio)
-    try:
-        with wave.open(str(audio), 'rb') as wav:
-            rate = wav.getframerate()
-            channels = wav.getnchannels()
-            width = wav.getsampwidth()
-            frames = wav.getnframes()
-            if rate:
-                duration = frames / rate
-            if rate == 16_000 and channels == 1 and width == 2 and frames > 0:
-                pcm = wav.readframes(frames)
-                audio_input = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-    except (wave.Error, EOFError):
-        duration = 0.0
-
     timeout = local_asr_timeout(audio)
-    deadline = time.monotonic() + timeout
-    kwargs = {
-        'task': 'transcribe',
-        'beam_size': 5,
-        'temperature': 0.0,
-        'condition_on_previous_text': False if language else True,
-    }
+    threads = _faster_whisper_threads()
+    beam_size = _faster_whisper_beam_size()
+    out_txt = Path(folder) / (Path(audio).stem + '.faster.txt')
+    stderr_path = Path(folder) / 'faster-whisper-progress.log'
+    command = [
+        sys.executable,
+        str(FASTER_WHISPER_WORKER),
+        '--model-dir', str(resolved_dir),
+        '--audio', str(audio),
+        '--output', str(out_txt),
+        '--threads', str(threads),
+        '--beam-size', str(beam_size),
+    ]
     if language:
-        kwargs['language'] = language
-    else:
-        kwargs['initial_prompt'] = '如果是中文口播，请按原话使用简体中文逐字记录。'
+        command.extend(['--language', str(language)])
 
-    try:
-        segments, _info = model.transcribe(audio_input, vad_filter=True, **kwargs)
-    except Exception as exc:
-        LOGGER.warning('faster-whisper vad_filter failed (%s), retrying without VAD', type(exc).__name__)
-        segments, _info = model.transcribe(audio_input, vad_filter=False, **kwargs)
+    env = dict(os.environ)
+    t_str = str(threads)
+    env.update({
+        'OMP_NUM_THREADS': t_str,
+        'OPENBLAS_NUM_THREADS': t_str,
+        'MKL_NUM_THREADS': t_str,
+        'NUMEXPR_NUM_THREADS': t_str,
+        'VECLIB_MAXIMUM_THREADS': t_str,
+        'CT2_VERBOSE': '0',
+    })
 
-    parts: list[str] = []
-    last_percent = -1
-    for seg in segments:
-        if time.monotonic() > deadline:
-            raise subprocess.TimeoutExpired(['faster-whisper'], timeout)
-        piece = (seg.text or '').strip()
-        if piece:
-            parts.append(piece)
-        if duration > 0:
-            percent = min(99, max(0, int(seg.end * 100 / duration)))
-            if percent > last_percent:
-                last_percent = percent
-                progress(percent)
-    if last_percent < 100:
-        progress(100)
-    return transcript_text('\n'.join(parts))
+    if stage_progress:
+        stage_progress(62, '启动隔离语音转写进程')
+
+    with stderr_path.open('wb') as writer, stderr_path.open('rb') as reader:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=writer,
+            env=env,
+        )
+        try:
+            deadline = time.monotonic() + timeout
+            unfinished = b''
+            last_percent = -1
+            while True:
+                return_code = process.poll()
+                raw_chunk = reader.read()
+                if raw_chunk or (return_code is not None and unfinished):
+                    combined = unfinished + (raw_chunk or b'')
+                    lines = re.split(rb'[\r\n]', combined)
+                    if return_code is not None:
+                        pending_lines = lines
+                        unfinished = b''
+                    else:
+                        pending_lines = lines[:-1]
+                        unfinished = lines[-1]
+                    for line in pending_lines:
+                        text_line = line.decode('utf-8', errors='replace').strip()
+                        if text_line.startswith('STAGE:'):
+                            parts = text_line.split(':', 2)
+                            if len(parts) == 3 and parts[1].isdigit() and stage_progress:
+                                stage_progress(62 + min(11, int(parts[1]) * 11 // 100), parts[2])
+                        elif text_line.startswith('PROGRESS:'):
+                            pct_str = text_line.partition(':')[2].strip()
+                            if pct_str.isdigit():
+                                pct = max(0, min(100, int(pct_str)))
+                                if pct > last_percent:
+                                    last_percent = pct
+                                    progress(pct)
+                if return_code is not None:
+                    if return_code < 0:
+                        sig_num = -return_code
+                        LOGGER.warning('faster-whisper subprocess killed by signal %s (likely OOM or native crash)', sig_num)
+                        raise RetryableTranscriptError(f'本机语音转写进程因资源不足中止（信号 {sig_num}），将自动重试提取')
+                    if return_code > 0:
+                        tail = ''
+                        try:
+                            tail = stderr_path.read_text(encoding='utf-8', errors='replace').strip().splitlines()[-1][:200]
+                        except Exception:
+                            tail = ''
+                        LOGGER.warning('faster-whisper subprocess exited with %s: %s', return_code, tail)
+                        raise IntegrationError('本机 Whisper 转写失败，请手工补充逐字稿')
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    process.wait(timeout=min(remaining, 0.2))
+                except subprocess.TimeoutExpired:
+                    pass
+        except subprocess.TimeoutExpired:
+            LOGGER.warning('faster-whisper subprocess timed out after %ss for %s', timeout, audio)
+            raise RetryableTranscriptError('视频较长，本机语音转写超时，将自动重试提取') from None
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+    if not out_txt.is_file():
+        raise IntegrationError('本机 Whisper 转写未生成结果，请手工补充逐字稿')
+    return transcript_text(out_txt.read_text(encoding='utf-8'))
 
 
 def transcript_text(value):
@@ -460,7 +523,7 @@ def local_asr_timeout(audio):
             seconds = min(MAX_AUDIO_SECONDS, wav.getnframes() / wav.getframerate())
     except (wave.Error, EOFError):
         return MIN_LOCAL_ASR_TIMEOUT
-    return max(MIN_LOCAL_ASR_TIMEOUT, ceil(seconds / 3))
+    return min(MAX_LOCAL_ASR_TIMEOUT, max(MIN_LOCAL_ASR_TIMEOUT, ceil(seconds * 1.2)))
 
 
 def transcribe_locally(spec, audio, folder, progress, *, language=None, model_dir=None, stage_progress=None):
@@ -471,7 +534,7 @@ def transcribe_locally(spec, audio, folder, progress, *, language=None, model_di
         if binary == 'faster-whisper':
             try:
                 return _transcribe_faster_whisper(
-                    model, audio, progress, language=language, model_dir=model_dir, stage_progress=stage_progress,
+                    model, audio, folder, progress, language=language, model_dir=model_dir, stage_progress=stage_progress,
                 )
             except (HTTPException, IntegrationError):
                 raise
@@ -821,10 +884,21 @@ def sync_transcript(app, key, user_id, material_id, *, automatic=False):
 def execute_transcript(app, key, prepared, audit):
     collection, settings, whisper, token = prepared
     stage = '读取视频来源'
+    last_db_percent = -1
+    last_db_stage = ''
+    last_db_at = 0.0
 
     def progress(percent, label):
-        nonlocal stage
+        nonlocal stage, last_db_percent, last_db_stage, last_db_at
         stage = label
+        now_mono = time.monotonic()
+        if (
+            label == last_db_stage
+            and percent < 100
+            and (percent - last_db_percent) < 5
+            and (now_mono - last_db_at) < 2.5
+        ):
+            return
         with app.state.Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             row = db.get(Record, key)
@@ -833,6 +907,9 @@ def execute_transcript(app, key, prepared, audit):
             row.payload = {**row.payload, 'progress': max(row.payload['progress'], percent), 'stage': stage,
                            'lease_until': time.time() + TRANSCRIPT_LEASE_SECONDS}
             db.commit()
+        last_db_percent = percent
+        last_db_stage = label
+        last_db_at = now_mono
 
     try:
         with app.state.Session() as db:

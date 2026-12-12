@@ -723,7 +723,24 @@ export default function Topics(
                 </>
               )}
               {transcript && <small className={r.transcript_status === 'failed' ? 'error-text' : 'muted'} title={r.transcript_status === 'failed' ? (r.transcript_error || '逐字稿提取失败') : (r.transcript_stage || '')}>{transcript}</small>}
-              {r.transcript_status === 'failed' && !r.read_only && <button type="button" className="text-button" onClick={async () => { await c.run(() => post(`/materials/${r.id}/transcript?background=true`, {}), '已重新加入逐字稿提取队列'); setPulse((v) => v + 1); }}>重试提取</button>}
+              {r.transcript_status === 'failed' && !r.read_only && (
+                <button
+                  type="button"
+                  className="text-button"
+                  disabled={Boolean(rowActionBusy)}
+                  onClick={() =>
+                    void runRowAction(
+                      r.id,
+                      'retry_transcript',
+                      '正在重新加入逐字稿提取队列，请稍等…',
+                      () => post(`/materials/${r.id}/transcript?background=true`, {}),
+                      '已重新加入逐字稿提取队列',
+                    )
+                  }
+                >
+                  {isRowBusy && rowActionBusy?.action === 'retry_transcript' ? <><Loader2 size={12} className="inline-spin" /> 提交中…</> : '重试提取'}
+                </button>
+              )}
               <small className={syncStateError ? 'error-text' : (transcriptIncomplete && r.feishu_synced_at ? 'muted' : undefined)} title={r.transcript_feishu_message || ''}>{syncStateLabel}</small>
               {canRetryTranscriptFeishu && <button type="button" className="text-button" onClick={async () => { await c.run(() => post(`/materials/${r.id}/transcript/feishu`, {}), '已提交逐字稿同步'); setPulse((v) => v + 1); }}>重新同步</button>}
               {r.transcript_status === 'completed' && c.can('reports') && <button className="text-button" onClick={() => c.go('reports', r.id)}>数据复盘</button>}
