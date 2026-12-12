@@ -325,6 +325,11 @@ test('素材调用写手默认选中初始化写手且无需提前自建老板�
   await modal.getByLabel('对标逐字稿').fill('先理清需求再看产品，避免盲目跟风踩坑。');
   await modal.getByRole('button', { name: '预览上下文' }).click();
   await expect(modal.getByLabel('素材写手提示包')).toContainText('使用初始化写手生成口播稿提示包');
+  // Clicking backdrop outside dialog must NOT close 素材调用写手; only top-right 关闭 closes it
+  await page.locator('.modal-backdrop').click({ position: { x: 10, y: 10 } });
+  await expect(modal).toBeVisible();
+  await modal.getByRole('button', { name: '关闭', exact: true }).click();
+  await expect(modal).toHaveCount(0);
 });
 
 test('可用素材按作品规则判断历史记录', async ({ page }) => {

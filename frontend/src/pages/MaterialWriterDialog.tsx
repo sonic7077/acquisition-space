@@ -184,7 +184,7 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
     }
   }
   const canSubmit = !!chosen && (!isMaterial || !!reference.trim());
-  return <Modal title={sourceKind==='drafts'?'稿件辅助分析':'素材调用写手'} onClose={onClose}>
+  return <Modal title={sourceKind==='drafts'?'稿件辅助分析':'素材调用写手'} onClose={onClose} closeOnBackdrop={false}>
     <p>{material.title}{sourceKind==='materials'&&material.source?.startsWith('https://')&&(
       <> · <a href={material.source} target="_blank" rel="noreferrer">查看原作品</a></>
     )}</p>

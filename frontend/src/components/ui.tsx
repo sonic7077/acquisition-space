@@ -200,13 +200,15 @@ export function Modal({
   title,
   children,
   onClose,
+  closeOnBackdrop = true,
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
+  closeOnBackdrop?: boolean;
 }) {
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={closeOnBackdrop ? onClose : undefined}>
       <section
         role="dialog"
         aria-modal="true"
