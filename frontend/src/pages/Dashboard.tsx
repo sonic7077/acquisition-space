@@ -3,7 +3,6 @@ import { useEffect, useState } from "react";
 import {
   FileCheck,
   Clapperboard,
-  MessageSquare,
   BookOpen,
   BrainCircuit,
   ArrowRight,
@@ -65,7 +64,6 @@ export default function Dashboard(c: Ctx) {
           ["待审核稿件", stats.pending || 0, FileCheck, "drafts"],
           ["待发布内容", stats.shooting || 0, Clapperboard, "assets"],
           ["知识资产", stats.knowledge || 0, BookOpen, "knowledge"],
-          ["客户线索", stats.leads || 0, MessageSquare, "leads"],
         ].filter(([, , , feature]) => c.can(feature as string)).map(([label, n, Icon, p]: any) => (
           <button key={p} className="stat card" onClick={() => c.go(p)}>
             <div>

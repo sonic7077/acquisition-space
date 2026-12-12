@@ -45,8 +45,8 @@ def register(app,get_db,current,audit):
         mat=db.get(Record,key)
         if not live_record(mat, source_kind):raise HTTPException(404,'源记录不存在')
         require_record(db,user,mat)
-        if generic and data.writer_id.startswith(PREFIX):
-            raise HTTPException(422, '请选择已启用的自建写手')
+        if generic and data.writer_id.startswith(PREFIX) and data.writer_id != PREFIX + 'ip-writer-skill-builder':
+            raise HTTPException(422, '请选择初始化写手或已启用的自建写手')
         w=builtin(data.writer_id) if data.writer_id.startswith(PREFIX) else get_writer(db,user,data.writer_id).payload
         skill='viral-rewrite-writer' if generic else (w.get('skill') or 'viral-rewrite-writer')
         if source_kind=='drafts':

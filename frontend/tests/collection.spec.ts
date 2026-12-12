@@ -60,10 +60,14 @@ test('选题库提交有界采集、展示视频作者和研究评论、管理�
   await page.getByRole('button',{name:'对标博主',exact:true}).click();
   await expect(page.getByText('样例博主',{exact:true})).toBeVisible();
   await expect(page.getByText('平台ID：u1')).toHaveCount(0);
-  await page.getByRole('button',{name:'客户线索',exact:true}).click();
-  await page.getByRole('button',{name:'展开全部',exact:true}).click();
-  await expect(page.locator('.lead-entry').getByText('研究评论',{exact:true})).toBeVisible();
-  await expect(page.getByText('来自作品：先问清楚服务范围')).toBeVisible();
+  await expect(page.getByRole('button',{name:'客户线索',exact:true})).toHaveCount(0);
+  await page.getByRole('button',{name:'选题库',exact:true}).click();
+  const testWorkRow = page.getByRole('row', { name: /先问清楚服务范围/ });
+  await testWorkRow.getByRole('button', { name: /查看客户线索/ }).click();
+  const commentDrawer = page.getByRole('region', { name: '先问清楚服务范围 客户评论' });
+  await expect(commentDrawer).toBeVisible();
+  await expect(commentDrawer.getByText('研究评论', { exact: true })).toBeVisible();
+  await expect(commentDrawer.getByText('请问多少钱？', { exact: true })).toBeVisible();
   await page.getByRole('button',{name:'系统设置',exact:true}).click();
   await page.getByRole('button',{name:'TikHub采集',exact:true}).click();
   await page.getByLabel('API Key · 未配置').fill('e2e-fake-key');
@@ -224,6 +228,17 @@ test('采集表单使用爆款系统的默认设置', async ({ page }) => {
   await expect(page.getByLabel('我的搜索方案')).toHaveCount(0);
   await expect(page.getByLabel('搜索方案名称')).toHaveCount(0);
   await expect(page.getByRole('button', { name: /保存搜索方案|删除方案/ })).toHaveCount(0);
+  await expect(page.getByLabel('搜索排序')).toHaveCount(0);
+  await expect(page.getByLabel('补充抖音作者详情')).toHaveCount(0);
+  await expect(page.getByText('小红书支持图文和视频笔记。')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '采集范围 · 收起', exact: true })).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('.topic-search-footer .topic-search-submit button.primary')).toContainText('搜索并自动入库');
+  await page.locator('[data-tip-for="pages"]').hover();
+  await expect(page.getByRole('tooltip')).toHaveText('每页约 10–20 条');
+  await page.locator('[data-tip-for="comment_pages"]').hover();
+  await expect(page.getByRole('tooltip')).toHaveText('每页约 10–20 条');
+  await page.locator('[data-tip-for="max_videos"]').hover();
+  await expect(page.getByRole('tooltip')).toContainText('控制本次在每个平台总共最多入库的作品数量');
   await page.getByLabel('搜索关键词').fill('咨询服务');
   const request = page.waitForRequest('**/api/collection/search');
   await page.getByRole('button', { name: '搜索并自动入库' }).click();
@@ -231,22 +246,21 @@ test('采集表单使用爆款系统的默认设置', async ({ page }) => {
     keywords: '咨询服务',
     platforms: ['douyin', 'xiaohongshu'],
     pages: 1,
-    per_word_limit: 10,
+    per_word_limit: 20,
     max_videos: 20,
     comment_pages: 1,
-    enrich_authors: false,
+    enrich_authors: true,
     sort_type: '1',
-    publish_time: 'platform_default',
+    publish_time: '30',
   });
   await expect(page.getByLabel('视频号', { exact: true })).not.toBeChecked();
-  await expect(page.getByLabel('发布时间')).toHaveAttribute('data-value', 'platform_default');
-  await expect(page.getByLabel('发布时间')).toContainText('按平台默认');
-  await page.getByRole('button', { name: '采集范围 · 展开', exact: true }).click();
+  await expect(page.getByLabel('发布时间')).toHaveAttribute('data-value', '30');
+  await expect(page.getByLabel('发布时间')).toContainText('最近一个月');
   await expect(page.getByRole('textbox', { name: /最低点赞|最低时长/ })).toHaveCount(0);
   await expect(page.getByText('作品入库后，按系统设置中的作品推荐规则统一计算。')).toBeVisible();
 });
 
-test('发布时间支持最近一个月及下拉底部自定义天数', async ({ page }) => {
+test('发布时间默认最近一个月、移除平台默认与不限并支持底部自定义天数', async ({ page }) => {
   const submitted: Array<Record<string, unknown>> = [];
   await page.route('**/api/collection/search', route => {
     submitted.push(route.request().postDataJSON());
@@ -256,15 +270,18 @@ test('发布时间支持最近一个月及下拉底部自定义天数', async ({
   await page.getByLabel('搜索关键词').fill('获客方法');
 
   const trigger = page.getByLabel('发布时间');
-  await trigger.click();
-  await page.getByRole('option', { name: '最近一个月' }).click();
   await expect(trigger).toContainText('最近一个月');
   await expect(trigger).toHaveAttribute('data-value', '30');
   await expect(page.getByText('自动精准筛选最近 30 天内发布的作品')).toBeVisible();
 
+  await trigger.click();
+  await expect(page.getByRole('option', { name: '按平台默认' })).toHaveCount(0);
+  await expect(page.getByRole('option', { name: '时间不限' })).toHaveCount(0);
+  await page.getByRole('option', { name: '最近一个月' }).click();
+
   await page.getByRole('button', { name: '搜索并自动入库' }).click();
   await expect.poll(() => submitted.length).toBe(1);
-  expect(submitted[0]).toMatchObject({ publish_time: '30' });
+  expect(submitted[0]).toMatchObject({ publish_time: '30', enrich_authors: true });
 
   await trigger.click();
   const customInput = page.getByLabel('自定义发布天数');
@@ -281,6 +298,33 @@ test('发布时间支持最近一个月及下拉底部自定义天数', async ({
   await page.getByRole('button', { name: '搜索并自动入库' }).click();
   await expect.poll(() => submitted.length).toBe(2);
   expect(submitted[1]).toMatchObject({ publish_time: '45' });
+});
+
+test('素材调用写手默认选中初始化写手且无需提前自建老板档案', async ({ page }) => {
+  await page.route('**/api/writers', route => route.fulfill({ json: [] }));
+  await page.route('**/api/records/materials', route => route.fulfill({ json: [
+    { id: 'mat-init-1', title: '默认初始化写手验证素材', body: '原作品正文内容', platform: '小红书', status: 'new' },
+  ] }));
+  await page.route('**/api/materials/mat-init-1/writing/context', async route => {
+    const body = route.request().postDataJSON();
+    expect(body.writer_id).toBe('default:ip-writer-skill-builder');
+    await route.fulfill({
+      json: {
+        writer_snapshot: { id: 'default:ip-writer-skill-builder', name: '初始化写手' },
+        sources: [],
+        prompt: '使用初始化写手生成口播稿提示包',
+      },
+    });
+  });
+  await openTopicCollection(page);
+  await page.getByRole('row', { name: /默认初始化写手验证素材/ }).getByRole('button', { name: '调用写手' }).click();
+  const modal = page.getByRole('dialog', { name: '素材调用写手' });
+  const select = modal.getByLabel('选择写手');
+  await expect(select).toHaveValue('default:ip-writer-skill-builder');
+  await expect(select.locator('option[value="default:ip-writer-skill-builder"]')).toHaveText('初始化写手');
+  await modal.getByLabel('对标逐字稿').fill('先理清需求再看产品，避免盲目跟风踩坑。');
+  await modal.getByRole('button', { name: '预览上下文' }).click();
+  await expect(modal.getByLabel('素材写手提示包')).toContainText('使用初始化写手生成口播稿提示包');
 });
 
 test('可用素材按作品规则判断历史记录', async ({ page }) => {
@@ -311,16 +355,15 @@ test('采集表单的数字可清空、逐字输入和粘贴', async ({ page, co
   await page.route('**/api/collection/search', route => route.fulfill({ json: { id: 'preview-run' } }));
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await openTopicCollection(page);
-  await page.getByLabel('搜索关键词').fill('保障范围');
-  await page.getByRole('button', { name: '采集范围 · 展开', exact: true }).click();
+  await page.getByLabel('搜索关键词').fill('保障范围，理赔咨询');
 
-  const perWord = page.getByLabel('每词每平台最多作品数');
-  await perWord.fill('');
-  await expect(perWord).toHaveValue('');
-  await perWord.pressSequentially('015');
-  await expect(perWord).toHaveValue('015');
-  await perWord.press('Tab');
-  await expect(perWord).toHaveValue('15');
+  const maxWorks = page.getByLabel('每平台最多采集作品数');
+  await maxWorks.fill('');
+  await expect(maxWorks).toHaveValue('');
+  await maxWorks.pressSequentially('015');
+  await expect(maxWorks).toHaveValue('015');
+  await maxWorks.press('Tab');
+  await expect(maxWorks).toHaveValue('15');
 
   const pages = page.getByLabel('每词每平台搜索页数');
   await page.evaluate(() => navigator.clipboard.writeText('3'));
@@ -330,7 +373,7 @@ test('采集表单的数字可清空、逐字输入和粘贴', async ({ page, co
 
   const request = page.waitForRequest('**/api/collection/search');
   await page.getByRole('button', { name: '搜索并自动入库' }).click();
-  expect((await request).postDataJSON()).toMatchObject({ per_word_limit: 15, pages: 3 });
+  expect((await request).postDataJSON()).toMatchObject({ max_videos: 15, per_word_limit: 8, pages: 3 });
 });
 
 for (const { label, value } of [{ label: '空值', value: '' }, { label: '越界值', value: '21' }]) {
@@ -343,9 +386,9 @@ for (const { label, value } of [{ label: '空值', value: '' }, { label: '越界
     await openTopicCollection(page);
     await page.getByLabel('搜索关键词').fill('保障范围');
     const advanced = page.getByRole('button', { name: /^采集范围 · / });
-    await advanced.click();
-    const perWord = page.getByLabel('每词每平台最多作品数');
-    await perWord.fill(value);
+    await expect(advanced).toHaveAttribute('aria-expanded', 'true');
+    const maxWorks = page.getByLabel('每平台最多采集作品数');
+    await maxWorks.fill(value);
     await advanced.click();
     await expect(advanced).toHaveAttribute('aria-expanded', 'false');
 
@@ -353,8 +396,8 @@ for (const { label, value } of [{ label: '空值', value: '' }, { label: '越界
 
     await expect(advanced).toHaveAttribute('aria-expanded', 'true');
     await expect(page.getByRole('alert')).toHaveText('请检查采集范围中的数字。');
-    await expect(perWord).toHaveAttribute('aria-invalid', 'true');
-    await expect(perWord).toBeFocused();
+    await expect(maxWorks).toHaveAttribute('aria-invalid', 'true');
+    await expect(maxWorks).toBeFocused();
     expect(submitted).toBe(false);
   });
 }

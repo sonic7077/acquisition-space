@@ -59,7 +59,7 @@ def writer_context(db,user,ctx,writer_id,writer_version,*,knowledge_query='', ge
     if writer_id.startswith('default:'):
         from .default_writers import apply_context
         attach_knowledge(ctx, shared_documents(db, user), knowledge_query=knowledge_query)
-        return apply_context(db,user,ctx,writer_id,writer_version)
+        return apply_context(db,user,ctx,writer_id,writer_version,generic=generic)
     row=get_writer(db,user,writer_id);revision(row,writer_version)
     if row.payload['status']!='active':raise HTTPException(409,'请先生成并启用可用写手')
     p=row.payload

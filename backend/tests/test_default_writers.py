@@ -261,3 +261,47 @@ def test_material_adoption_occurs_only_after_successful_content_generation(env, 
     assert generate('original-video-writer','content')['status']=='completed'
     saved=next(x for x in c.get('/api/records/materials').json() if x['id']==m['id'])
     assert saved['status']=='adopted' and not saved['discovery']['candidate']
+
+
+def test_init_writer_renamed_and_works_as_default_generic_material_writer(env, monkeypatch):
+    import httpx
+    import backend.app.worker as worker
+    app, c, ip, users = env
+    init_w = next(w for w in defaults(c) if w['skill'] == 'ip-writer-skill-builder')
+    assert init_w['name'] == '初始化写手'
+    m = material(c, ip['id'])
+    ctx_resp = c.post(f"/api/materials/{m['id']}/writing/context", json={
+        'writer_id': 'default:ip-writer-skill-builder',
+        'writer_version': 1,
+        'reference': '买保险之前，先把保障目标和预算说清楚，再逐项核对免责条款。',
+    })
+    assert ctx_resp.status_code == 200, ctx_resp.text
+    ctx = ctx_resp.json()
+    assert ctx['structured_output'] is True
+    assert ctx['writer_snapshot']['name'] == '初始化写手'
+    assert ctx['skill'] == 'viral-rewrite-writer'
+
+    c.put('/api/settings', json={'model': {'base_url': 'https://example.org/v1', 'model': 'controlled', 'api_key': 'test', 'enabled': True}})
+    class Client:
+        def __init__(self, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def post(self, url, **kwargs):
+            raw = json.dumps({'title': '先看需求再选品', 'body': '买之前先把家庭风险和预算理顺，再核对条款细节。', 'fact_check': '具体产品待核实'})
+            return httpx.Response(200, json={'choices': [{'message': {'content': raw}}]}, request=httpx.Request('POST', url))
+    monkeypatch.setattr(worker.httpx, 'Client', Client)
+
+    job_resp = c.post(f"/api/materials/{m['id']}/writing", json={
+        'writer_id': 'default:ip-writer-skill-builder',
+        'writer_version': 1,
+        'reference': '买保险之前，先把保障目标和预算说清楚，再逐项核对免责条款。',
+        'request_id': 'init-writer-generic',
+    })
+    assert job_resp.status_code == 200, job_resp.text
+    assert worker.run_once(app)
+    job = next(j for j in c.get('/api/jobs').json() if j['id'] == job_resp.json()['id'])
+    assert job['status'] == 'completed' and job.get('draft_id')
+
+    # Member with materials permission (standalone leads page removed) can still read & update inline comments
+    assert c.put('/api/users/role-permissions/member', json={'enabled': ['materials']}).status_code == 200
+    assert users['member'].get('/api/records/leads').status_code == 200

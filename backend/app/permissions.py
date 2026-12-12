@@ -17,7 +17,6 @@ FEATURES = {
     'ops-interactions': ('评论与私信', '运营'),
     'ops-monitors': ('监控与告警', '运营'),
     'reports': ('数据复盘', '结果'),
-    'leads': ('客户线索', '结果'),
     'knowledge': ('知识库', '内容基础'),
     'writers': ('规则管理', '内容基础'),
     'help': ('使用说明', '内容基础'),
@@ -26,15 +25,15 @@ ROLE_PERMISSIONS_ID = 'role-permissions'
 BUSINESS_ROLES = ('leader', 'member')
 
 _RECORD_FEATURES = {
-    'authors': 'authors', 'materials': 'materials', 'needs': 'leads',
-    'leads': 'leads', 'rules': 'writers', 'metrics': 'reports',
+    'authors': 'authors', 'materials': 'materials', 'needs': 'materials',
+    'leads': 'materials', 'rules': 'writers', 'metrics': 'reports',
 }
 _FEATURE_BY_RESOURCE = {
     'collection': 'materials', 'discovery': 'materials', 'materials': 'materials',
     'authors': 'authors', 'drafts': 'drafts', 'assets': 'assets', 'schedules': 'ops-tasks',
     'knowledge': 'knowledge', 'writers': 'writers', 'default-writers': 'writers',
-    'writing': 'writers', 'rules': 'writers', 'demand-topics': 'leads',
-    'demands': 'leads', 'comments': 'leads', 'leads': 'leads', 'metrics': 'reports', 'reports': 'reports',
+    'writing': 'writers', 'rules': 'writers', 'demand-topics': 'materials',
+    'demands': 'materials', 'comments': 'materials', 'leads': 'materials', 'metrics': 'reports', 'reports': 'reports',
     'dashboard': 'dashboard', 'jobs': 'dashboard',
 }
 _FEATURE_BY_OPS_RESOURCE = {
@@ -69,9 +68,9 @@ _SHARED_ROUTES = {
     '/api/ops/auth-challenges/{challenge_id}/cancel': ('ops-accounts', 'ops-challenges'),
     '/api/integrations/feishu/preview': ('materials',),
     '/api/integrations/feishu/sync': ('materials',),
-    '/api/leads/evaluation-rules': ('leads', 'writers'),
-    '/api/leads/evaluation-rules/preview': ('leads', 'writers'),
-    '/api/leads/ai-review': ('leads',),
+    '/api/leads/evaluation-rules': ('materials', 'writers'),
+    '/api/leads/evaluation-rules/preview': ('materials', 'writers'),
+    '/api/leads/ai-review': ('materials', 'writers'),
 }
 
 
@@ -117,7 +116,11 @@ def check_feature_request(db, user, request):
     elif path in _SHARED_ROUTES:
         required = _SHARED_ROUTES[path]
     elif resource == 'records':
-        required = (_RECORD_FEATURES.get(request.path_params.get('kind')),)
+        kind = request.path_params.get('kind')
+        if kind == 'leads':
+            required = ('materials', 'drafts') if request.method == 'GET' else ('materials',)
+        else:
+            required = (_RECORD_FEATURES.get(kind),)
     elif resource == 'ops' and parts:
         feature = _FEATURE_BY_OPS_RESOURCE.get(parts[0])
         if parts[0] == 'accounts' and parts[-2:] in (['stats', 'refresh'], ['posts', 'sync']):

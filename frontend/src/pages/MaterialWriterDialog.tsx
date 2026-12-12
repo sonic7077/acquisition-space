@@ -106,7 +106,10 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
       setFeishuBusy(false);
     }
   }
-  const defaults=useRows(isMaterial ? '' : (c.can('writers') ? '/default-writers' : '/default-writers/options'),c.version);
+  const { rows: defaults, loading: defaultsLoading } = useRowsState(
+    c.can('writers') ? '/default-writers' : '/default-writers/options',
+    c.version,
+  );
   const { rows: rawPersonal, loading: writersLoading, error: writersError, reload: reloadWriters } = useRowsState(
     c.can('writers') ? '/writers' : '/writers/options',
     c.version,
@@ -115,17 +118,20 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
     .filter(w=>w.status==='active'&&(isMaterial ? w.kind==='content' && !w.is_system : w.kind==='assistant'))
     .sort((a,b)=>Number(Boolean(b.is_default))-Number(Boolean(a.is_default))
       || String(b.updated_at||'').localeCompare(String(a.updated_at||'')));
-  const leads=useRows(c.can('leads') ? '/records/leads' : '',c.version);
+  const leads=useRows((c.can('materials') || c.can('drafts')) ? '/records/leads' : '',c.version);
   const demands = isMaterial
     ? leads.filter(lead => lead.material_id === material.id && lead.effective_demand === true)
     : effectiveLeads(leads);
   const selectedNeedId=demands.some(lead=>lead.id===needId)?needId:'';
   const drafts=useRows(c.can('drafts') ? '/drafts' : '',c.version).filter(d=>d.history?.some((h:Row)=>h.body&&h.body!==d.body));
+  const initWriter = defaults.find(w => w.id === 'default:ip-writer-skill-builder');
+  const materialDefaults = initWriter ? [initWriter] : [];
   const builtins=defaults.filter(w=>w.kind==='assistant');
-  const options=[...personal,...builtins];
+  const options=isMaterial ? [...materialDefaults,...personal] : [...personal,...builtins];
   const preferred=personal.find(w=>w.id===preferredWriter?.writerId);
-  const chosen=options.find(w=>w.id===manualWriterId)||preferred||personal[0]||builtins.find(w=>w.id==='default:writer-self-evolve');
-  const aux=chosen?.kind==='assistant';
+  const chosen=options.find(w=>w.id===manualWriterId)||preferred||(isMaterial ? (initWriter || personal[0]) : (personal[0]||builtins.find(w=>w.id==='default:writer-self-evolve')));
+  const aux=!isMaterial && chosen?.kind==='assistant';
+  const anyWritersLoading = writersLoading || (isMaterial && defaultsLoading);
   function invalidate(){setContext(null);setRequestId(crypto.randomUUID())}
   const jobId = job?.id;
   const generating = job?.status === 'queued' || job?.status === 'running';
@@ -183,15 +189,16 @@ export default function MaterialWriterDialog({c,material,onClose,preferredWriter
       <> · <a href={material.source} target="_blank" rel="noreferrer">查看原作品</a></>
     )}</p>
     <Field label="选择写手">
-      <select aria-label="选择写手" disabled={!!job || (writersLoading && !chosen)} value={chosen?.id||''} onChange={e=>{setManualWriterId(e.target.value);invalidate()}}>
-        {!chosen&&<option value="" disabled>{writersLoading ? "正在读取写手…" : isMaterial ? "暂无可用写手" : "正在读取写手…"}</option>}
+      <select aria-label="选择写手" disabled={!!job || (anyWritersLoading && !chosen)} value={chosen?.id||''} onChange={e=>{setManualWriterId(e.target.value);invalidate()}}>
+        {!chosen&&<option value="" disabled>{anyWritersLoading ? "正在读取写手…" : isMaterial ? "暂无可用写手" : "正在读取写手…"}</option>}
+        {isMaterial && !!materialDefaults.length && <optgroup label="默认写手">{materialDefaults.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</optgroup>}
         {!!personal.length&&<optgroup label={isMaterial ? "已启用的自建写手" : "自建辅助写手"}>{personal.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</optgroup>}
-        {!!builtins.length && <optgroup label="辅助分析写手">{builtins.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</optgroup>}
+        {!isMaterial && !!builtins.length && <optgroup label="辅助分析写手">{builtins.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</optgroup>}
       </select>
     </Field>
-    {writersLoading && !chosen && <CartoonLoading compact text="正在加载可用写手，请稍等…" />}
+    {anyWritersLoading && !chosen && <CartoonLoading compact text="正在加载可用写手，请稍等…" />}
     {writersError && !chosen && <div className="button-row"><p className="error-text" role="alert">写手列表读取失败：{writersError}</p><button type="button" onClick={reloadWriters}>重新加载写手</button></div>}
-    {isMaterial && !writersLoading && !writersError && !chosen && <Notice>先在「规则管理」生成并启用一个老板档案。</Notice>}
+    {isMaterial && !anyWritersLoading && !writersError && !chosen && <Notice>先在「规则管理」生成并启用一个老板档案。</Notice>}
     <Notice>{isMaterial ? '生成可供审稿的通用口播稿。写手提供表达风格，所选需求提供改写方向。' : aux?'此能力输出辅助分析报告，不生成可发表稿件；建议须单独审核后才能成为规则。':'此能力生成独立待审稿，并匹配共享库里与文体和任务相关的已核验资料。'}{chosen?.knowledge?` 当前有效知识 ${chosen.knowledge.count} 条。`:''}</Notice>
     {extract && <div className="transcript-status">
       {(transcriptPending || transcript.text) && <>

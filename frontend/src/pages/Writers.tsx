@@ -56,9 +56,9 @@ export default function Writers({
               <button type="button" className="primary" onClick={() => setEvalOpen(true)}>
                 <SlidersHorizontal size={15} /> 配置评价体系
               </button>
-              {c.can("leads") && (
-                <button type="button" onClick={() => c.go("leads")}>
-                  前往客户线索 <ArrowRight size={14} />
+              {c.can("materials") && (
+                <button type="button" onClick={() => c.go("materials")}>
+                  前往选题库查看评论 <ArrowRight size={14} />
                 </button>
               )}
             </div>

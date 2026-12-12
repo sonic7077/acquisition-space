@@ -1,40 +1,61 @@
 import { Pagination, usePagination } from "../components/Pagination";
 import DiscoveryRules from './DiscoveryRules';
 import MaterialWriterDialog, { type WriterPreference } from './MaterialWriterDialog';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Search, Plus, ExternalLink, RefreshCw, ArrowUpRight, SlidersHorizontal, Link2, ChevronDown, Check } from 'lucide-react';
+import { Fragment, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Search, Plus, ExternalLink, RefreshCw, ArrowUpRight, SlidersHorizontal, Link2, ChevronDown, Check, HelpCircle, Sparkles } from 'lucide-react';
 import { api, post, patch, type Row } from '../api';
-import { Card, Field, Notice, Badge, Empty, Modal, fmt } from '../components/ui';
+import { Card, Field, Notice, Badge, Empty, Modal, STATE, fmt } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
 import { type Ctx, useRows, useRowsState } from '../context';
 const PLATFORMS=[['douyin','抖音'],['xiaohongshu','小红书'],['wechat_channels','视频号']];
 const DEFAULT_PLATFORMS=['douyin','xiaohongshu'];
-const DEFAULT_PUBLISH_TIME='platform_default';
+const DEFAULT_PUBLISH_TIME='30';
 const PUBLISH_TIME_PRESETS=[
-  {value:DEFAULT_PUBLISH_TIME,label:'按平台默认'},
-  {value:'0',label:'时间不限'},
   {value:'1',label:'最近一天'},
   {value:'7',label:'最近一周'},
   {value:'30',label:'最近一个月'},
   {value:'180',label:'最近半年'},
 ] as const;
-const NATIVE_PUBLISH_TIMES=new Set([DEFAULT_PUBLISH_TIME,'0','1','7','180']);
+const NATIVE_PUBLISH_TIMES=new Set(['1','7','180']);
 function publishTimeLabel(value:string) {
   const preset=PUBLISH_TIME_PRESETS.find(item=>item.value===value);
   return preset?preset.label:`最近 ${value} 天`;
 }
 function publishTimeHelp(value:string) {
-  if(value===DEFAULT_PUBLISH_TIME)return '抖音和视频号默认搜索最近半年，小红书不限时间。';
   if(value==='30')return '平台按最近半年拉取后，自动精准筛选最近 30 天内发布的作品。';
   if(!NATIVE_PUBLISH_TIMES.has(value))return `已自定义最近 ${value} 天：平台按最接近时间范围拉取后，自动精准筛选最近 ${value} 天内发布的作品。`;
   return '';
 }
 const LIMIT_FIELDS=[
-  {key:'pages',label:'每词每平台搜索页数',min:1,max:5,initial:1},
-  {key:'per_word_limit',label:'每词每平台最多作品数',min:1,max:20,initial:10},
-  {key:'max_videos',label:'每平台最多入库作品数',min:1,max:20,initial:20},
-  {key:'comment_pages',label:'每作品自动评论页数',min:1,max:5,initial:1},
+  {
+    key:'pages',
+    label:'每词每平台搜索页数',
+    min:1,
+    max:5,
+    initial:1,
+    tip:'每页约 10–20 条',
+  },
+  {
+    key:'max_videos',
+    label:'每平台最多采集作品数',
+    min:1,
+    max:20,
+    initial:20,
+    tip:'控制本次在每个平台总共最多入库的作品数量（1–20 条）。输入多个关键词时，系统会自动将名额尽量均分给各个关键词，避免首个词占满名额；跨词重复作品会自动去重不占名额。',
+  },
+  {
+    key:'comment_pages',
+    label:'每作品自动评论页数',
+    min:1,
+    max:5,
+    initial:1,
+    tip:'每页约 10–20 条',
+  },
 ] as const;
+const LEAD_TYPES = ['需求', '反对', '追问', '共鸣', '待核实'];
+const LEAD_INTENTS = ['问价格', '要资料', '问方案', '无关', '待核实', '有意向'];
+const LEAD_GRADES = ['S', 'A', 'B', 'C'];
+const LEAD_FOLLOWUP = ['new', '待回复', '已回复', '咨询中', '已成交', '已流失'];
 type LimitKey=(typeof LIMIT_FIELDS)[number]['key'];
 type LimitDrafts=Record<LimitKey,string>;
 const DEFAULT_LIMITS=Object.fromEntries(LIMIT_FIELDS.map(({key,initial})=>[key,String(initial)])) as LimitDrafts;
@@ -164,14 +185,20 @@ function describeViral(r: Row, d: Row) {
 }
 export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | null}) {
   const [pulse,setPulse]=useState(0),[service,setService]=useState<Row>({}),
-    [keywords,setKeywords]=useState(''),[advanced,setAdvanced]=useState(false),[busy,setBusy]=useState(false),
+    [keywords,setKeywords]=useState(''),[advanced,setAdvanced]=useState(true),[busy,setBusy]=useState(false),
     [platforms,setPlatforms]=useState(DEFAULT_PLATFORMS),[limitDrafts,setLimitDrafts]=useState(DEFAULT_LIMITS),
     [showLimitErrors,setShowLimitErrors]=useState(false),
-    [publishTime,setPublishTime]=useState(DEFAULT_PUBLISH_TIME),[searchSort,setSearchSort]=useState('1'),[enrich,setEnrich]=useState(false),
+    [publishTime,setPublishTime]=useState(DEFAULT_PUBLISH_TIME),
     [publishMenuOpen,setPublishMenuOpen]=useState(false),[customDaysDraft,setCustomDaysDraft]=useState(''),[customDaysError,setCustomDaysError]=useState(''),
     [q,setQ]=useState(''),[tab,setTab]=useState('all'),[sort,setSort]=useState('collected'),[source,setSource]=useState('all'),
     [modal,setModal]=useState(false),[writing,setWriting]=useState<Row|null>(null),
     [linkInput,setLinkInput]=useState(''),[importingLink,setImportingLink]=useState(false);
+  const [expandedLeads, setExpandedLeads] = useState<Record<string, boolean>>({});
+  const [leadFilterByMaterial, setLeadFilterByMaterial] = useState<Record<string, 'all' | 'effective' | 'high'>>({});
+  const [aiReviewBusyId, setAiReviewBusyId] = useState('');
+  const [editingLead, setEditingLead] = useState<Row | null>(null);
+  const [topicLead, setTopicLead] = useState<Row | null>(null);
+  const [leadSaving, setLeadSaving] = useState(false);
   const publishMenuRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!publishMenuOpen) return;
@@ -240,6 +267,71 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
   const { rows: materials, loading: materialsLoading, error: materialsError, reload: reloadMaterials } = useRowsState('/records/materials', version);
   const allRuns = useRows('/collection/runs', version);
   const authors = useRows(c.can('authors') ? '/records/authors' : '', version);
+  const allLeads = useRows((c.can('materials') || c.can('drafts')) ? '/records/leads' : '', version);
+  const leadsByMaterial = new Map<string, Row[]>();
+  for (const lead of allLeads) {
+    const mid = String(lead.material_id || '');
+    if (!mid) continue;
+    const list = leadsByMaterial.get(mid) || [];
+    list.push(lead);
+    leadsByMaterial.set(mid, list);
+  }
+  for (const list of leadsByMaterial.values()) {
+    list.sort((a, b) => (Number(b.lead_score || 0) - Number(a.lead_score || 0))
+      || (Number(b.effective_demand ? 1 : 0) - Number(a.effective_demand ? 1 : 0))
+      || (Number(b.likes || 0) - Number(a.likes || 0))
+      || (Number(b.published_at || 0) - Number(a.published_at || 0)));
+  }
+  async function runSingleAiReview(lead: Row) {
+    if (!lead?.id || aiReviewBusyId) return;
+    setAiReviewBusyId(lead.id);
+    try {
+      const res = await c.run(
+        () => post('/leads/ai-review', { lead_ids: [lead.id], scope: 'selected', limit: 1 }),
+        '单条评论 AI 语义复判已完成',
+      );
+      if (res) setPulse(v => v + 1);
+    } finally {
+      setAiReviewBusyId('');
+    }
+  }
+  async function saveLeadEdit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editingLead) return;
+    const data = Object.fromEntries(new FormData(event.currentTarget));
+    for (const field of ['content_type', 'intent', 'lead_grade']) {
+      if (!data[field] || data[field] === editingLead[field]) delete data[field];
+    }
+    setLeadSaving(true);
+    try {
+      await c.run(async () => {
+        await patch('/records/leads/' + editingLead.id, data);
+        setEditingLead(null);
+      }, '评论标签已保存');
+      setPulse(v => v + 1);
+    } finally {
+      setLeadSaving(false);
+    }
+  }
+  async function createTopicFromLead(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!topicLead) return;
+    const title = String(new FormData(event.currentTarget).get('title') ?? '').trim();
+    if (!title) return;
+    setLeadSaving(true);
+    try {
+      const draft = await c.run(
+        () => post('/drafts', { need_id: topicLead.id, title, body: '', skill: 'original-video-writer' }),
+        '已创建选题稿并关联来源评论',
+      );
+      if (draft) {
+        setTopicLead(null);
+        c.go('drafts', draft.id);
+      }
+    } finally {
+      setLeadSaving(false);
+    }
+  }
   const rows = materials;
   const runs = allRuns;
   useEffect(() => {
@@ -277,12 +369,13 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
     searchTerms.every(term => Array.from(term).length <= 100);
   const limits=Object.fromEntries(LIMIT_FIELDS.map(({key})=>[key,Number(limitDrafts[key])])) as Record<LimitKey,number>;
   const invalidLimits=LIMIT_FIELDS.filter(({key,min,max})=>!/^\d+$/.test(limitDrafts[key].trim())||limits[key]<min||limits[key]>max);
-  const {pages,max_videos:maxVideos,per_word_limit:perWord,comment_pages:commentPages}=limits;
-  const maxWorksPerPlatform = Math.min(maxVideos, perWord * searchTerms.length);
+  const {pages,max_videos:maxVideos,comment_pages:commentPages}=limits;
+  const effectivePerWord = Math.max(1, Math.min(maxVideos, Math.ceil(maxVideos / Math.max(1, searchTerms.length))));
+  const maxWorksPerPlatform = Math.min(maxVideos, effectivePerWord * Math.max(1, searchTerms.length));
   const estimate = invalidLimits.length || !validKeywords || !platforms.length ? null :
     searchTerms.length * pages * platforms.length + maxWorksPerPlatform * (
       commentPages * platforms.length + Number(platforms.includes('wechat_channels')) +
-      Number(enrich && platforms.includes('douyin'))
+      Number(platforms.includes('douyin'))
     );
   async function collect(e:FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -312,10 +405,20 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
       return null;
     }
     setShowLimitErrors(false);
-    return {platforms,keywords,...limits,enrich_authors:enrich,sort_type:searchSort,publish_time:publishTime};
+    return {
+      platforms,
+      keywords,
+      pages,
+      per_word_limit: effectivePerWord,
+      max_videos: maxVideos,
+      comment_pages: commentPages,
+      enrich_authors: true,
+      sort_type: '1',
+      publish_time: publishTime,
+    };
   }
   return <>
-    <Card title="按关键词找对标内容" subtitle="多平台关键词搜索，作品与评论一次入库" action={<span className={'badge '+(service.enabled&&service.configured?'good':'')}>{service.enabled&&service.configured?'已配置服务':'等待管理员配置'}</span>}>
+    <Card className="topic-search-card" title="按关键词找对标内容" subtitle="多平台关键词搜索，作品与评论一次入库" action={<span className={'badge '+(service.enabled&&service.configured?'good':'')}>{service.enabled&&service.configured?'已配置服务':'等待管理员配置'}</span>}>
       <form className="topic-search" onSubmit={collect}>
         <p className="muted">关键词建议：业务词（你提供什么）、客户问题词（客户会问什么）、场景词（何时何地使用）。每次1至5词，以逗号、顿号或换行分隔；英文短语中的空格保留。</p>
         <fieldset className="topic-platforms"><legend>搜索平台（可多选）</legend>{PLATFORMS.map(([id,name])=><label className="check-row" key={id}><input type="checkbox" checked={platforms.includes(id)} onChange={e=>setPlatforms(p=>e.target.checked?[...p,id]:p.filter(x=>x!==id))}/>{name}</label>)}</fieldset>
@@ -375,18 +478,23 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
               </div>
             )}
           </div>
-          <Field label="搜索排序"><select name="sort_type" value={searchSort} onChange={e=>setSearchSort(e.target.value)}><option value="1">按热度排序</option><option value="0">综合排序</option><option value="2">最新发布</option></select></Field>
-          <button className="primary" disabled={busy||!service.enabled||!service.configured||!platforms.length}><Search size={16}/>{busy?'正在提交…':'搜索并自动入库'}</button>
         </div>
         {publishTimeHelp(publishTime)&&<p className="muted topic-help">{publishTimeHelp(publishTime)}</p>}
         <button type="button" className="text-button topic-advanced-button" onClick={()=>setAdvanced(!advanced)} aria-expanded={advanced} aria-controls="topic-options"><SlidersHorizontal size={14}/>采集范围{advanced?' · 收起':' · 展开'}</button>
         {showLimitErrors&&invalidLimits.length>0&&<p className="error-text" role="alert">请检查采集范围中的数字。</p>}
         <div id="topic-options" className={'topic-options '+(!advanced?'is-collapsed':'')}>
           {LIMIT_FIELDS.map(field=>{
-            const {key,label,min,max}=field;
+            const {key,label,min,max,tip}=field;
             const id='topic-limit-'+key;
             const invalid=invalidLimits.includes(field);
-            return <Field key={key} label={label}>
+            return <div key={key} className="field topic-limit-field">
+              <div className="topic-field-label-row">
+                <label htmlFor={id}>{label}</label>
+                <span className="topic-field-tip-wrap" tabIndex={0} data-tip-for={key} aria-label="查看说明">
+                  <HelpCircle size={14} className="topic-field-tip-icon"/>
+                  <span className="topic-field-tip-pop" role="tooltip">{tip}</span>
+                </span>
+              </div>
               <input id={id} name={key} type="text" inputMode="numeric" aria-label={label} aria-describedby={id+'-range'}
                 aria-invalid={showLimitErrors&&invalid||undefined}
                 value={limitDrafts[key]}
@@ -397,26 +505,31 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
                 }}
               />
               <small id={id+'-range'} className={showLimitErrors&&invalid?'error-text':'muted'}>整数 {count(min)}–{count(max)}</small>
-            </Field>;
+            </div>;
           })}
-          <label className="check-row"><input type="checkbox" checked={enrich} onChange={e=>setEnrich(e.target.checked)}/>补充抖音作者详情</label>
         </div>
-        <div className="topic-help" aria-live="polite">
-          {service.today_calls != null
-            ? <><strong>采集服务今日已用 {count(service.today_calls)} / {count(service.daily_budget)} 次</strong> <button type="button" className="text-button" onClick={() => openUsageLog(service.budget_date)}>查看调用明细</button></>
-            : <span className="muted">{budgetError ? '调用统计暂时无法读取。' : '正在读取采集调用统计…'}</span>}
-          {budgetError && service.today_calls != null && <p className="error-text">调用统计暂时无法刷新，显示上次结果。</p>}
+        <div className="topic-search-footer">
+          <div className="topic-search-meta">
+            <div className="topic-help" aria-live="polite">
+              {service.today_calls != null
+                ? <><strong>采集服务今日已用 {count(service.today_calls)} / {count(service.daily_budget)} 次</strong> <button type="button" className="text-button" onClick={() => openUsageLog(service.budget_date)}>查看调用明细</button></>
+                : <span className="muted">{budgetError ? '调用统计暂时无法读取。' : '正在读取采集调用统计…'}</span>}
+              {budgetError && service.today_calls != null && <p className="error-text">调用统计暂时无法刷新，显示上次结果。</p>}
+            </div>
+            <p className="muted topic-help">
+              {invalidLimits.length > 0
+                ? <span className="error-text">调整采集范围后估算调用次数。{invalidLimits.map(({label,min,max}) => `${label}需为 ${min}–${max} 的整数`).join('，')}。</span>
+                : estimate == null
+                  ? '填写 1 至 5 个有效关键词并选择平台后，可查看本次调用上界。'
+                  : <>本次采集最多调用 <strong>{count(estimate)}</strong> 次，包括搜索、评论、视频号作品详情及抖音作者详情。逐字稿提取及其重试各用 1 次，计入同一日预算。</>}
+            </p>
+            <p className="muted topic-help">作品入库后，按系统设置中的作品推荐规则统一计算。</p>
+            {(!service.configured||!service.enabled)&&<p className="muted topic-help">请管理员在系统设置中配置并启用采集服务。{c.me.role==='admin'&&<button type="button" className="text-button" onClick={()=>c.go('settings')}>打开系统设置 <ArrowUpRight size={13}/></button>}</p>}
+          </div>
+          <div className="topic-search-submit">
+            <button className="primary" disabled={busy||!service.enabled||!service.configured||!platforms.length}><Search size={16}/>{busy?'正在提交…':'搜索并自动入库'}</button>
+          </div>
         </div>
-        <p className="muted topic-help">
-          {invalidLimits.length > 0
-            ? <span className="error-text">调整采集范围后估算调用次数。{invalidLimits.map(({label,min,max}) => `${label}需为 ${min}–${max} 的整数`).join('，')}。</span>
-            : estimate == null
-              ? '填写 1 至 5 个有效关键词并选择平台后，可查看本次调用上界。'
-              : <>本次采集最多调用 <strong>{count(estimate)}</strong> 次，包括搜索、评论、视频号作品详情及所选的作者详情。逐字稿提取及其重试各用 1 次，计入同一日预算。</>}
-        </p>
-        <p className="muted">作品入库后，按系统设置中的作品推荐规则统一计算。</p>
-        <p className="muted">小红书支持图文和视频笔记。</p>
-        {(!service.configured||!service.enabled)&&<p className="muted">请管理员在系统设置中配置并启用采集服务。{c.me.role==='admin'&&<button type="button" className="text-button" onClick={()=>c.go('settings')}>打开系统设置 <ArrowUpRight size={13}/></button>}</p>}
       </form>
     </Card>
     <Card title="爆款素材" subtitle={`当前范围 ${rows.length} 条内容 · 默认全部展示 · 筛选后 ${shown.length} 条`} action={<div className="button-row"><button type="button" disabled={syncingFeishu||!feishuReady} title={feishuReady?'将当前权限范围内的博主、作品、评论及已提取逐字稿同步到外部多维表':'请管理员先在系统设置配置并启用同步服务'} onClick={async()=>{setSyncingFeishu(true);try{const payload=c.me.role==='admin'?{all_scopes:true}:{writable_scopes:true};await c.run(()=>post('/integrations/feishu/sync',payload),'已提交数据同步任务，可在下方采集与同步记录查看进度');setPulse(value=>value+1);}finally{setSyncingFeishu(false);}}}><RefreshCw size={15}/>{syncingFeishu?'正在提交…':'同步数据'}</button><button onClick={()=>{setLinkInput('');setModal(true)}}><Plus size={15}/>手工新增素材</button></div>}>
@@ -446,7 +559,19 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
         const syncStateError = r.transcript_feishu_status === 'failed' || r.transcript_feishu_status === 'conflict';
         const canRetryTranscriptFeishu = !r.read_only && feishuReady && r.transcript_status === 'completed'
           && r.transcript_feishu_status && !['synced', 'pending'].includes(r.transcript_feishu_status);
-        return <tr key={r.id}>
+        const materialLeads = leadsByMaterial.get(r.id) || [];
+        const effectiveLeadCount = materialLeads.filter(l => l.effective_demand).length;
+        const highLeadCount = materialLeads.filter(l => ['S', 'A'].includes(String(l.lead_grade || ''))).length;
+        const leadsOpen = !!expandedLeads[r.id];
+        const activeLeadFilter = leadFilterByMaterial[r.id] || 'all';
+        const shownMaterialLeads = materialLeads.filter(l =>
+          activeLeadFilter === 'all'
+            ? true
+            : activeLeadFilter === 'effective'
+              ? Boolean(l.effective_demand)
+              : ['S', 'A'].includes(String(l.lead_grade || '')),
+        );
+        return <Fragment key={r.id}><tr>
         <td><div className="topic-material"><div className="topic-cover">{r.cover?<img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={e=>{e.currentTarget.style.display='none'}}/>:<span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{sourcePlatform(r)}</span> <button className="text-button" onClick={()=>c.go('authors')}>{a?.title||r.author||'未记录作者'}</button> · 粉丝 {count(a?.followers)} · {r.duration!=null?`${r.duration}秒`:'时长未知'}</small><small>
           来源词：{sourceKeyword ? <mark className="topic-source-keyword">{sourceKeyword}</mark> : (r.legacy_source ? '保险行业历史存档' : '手工录入')}
         </small><div className="button-row">{r.source?.startsWith('https://')&&<a href={r.source} target="_blank" rel="noreferrer">看原内容 <ExternalLink size={12}/></a>}<Badge value={r.status}/></div></div></div></td>
@@ -460,7 +585,16 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
               <small className={r.comments_status==='failed'?'error-text':'muted'} title={r.comments_error||''}>
                 已入库评论 {r.collected_comments||0} 条 · {commentLabel(r)}
               </small>
-              <button className="text-button" onClick={()=>c.go('leads')}>查看客户线索</button>
+              <button
+                type="button"
+                className={'text-button topic-leads-toggle' + (leadsOpen ? ' is-open' : '')}
+                aria-expanded={leadsOpen}
+                onClick={() => setExpandedLeads(prev => ({ ...prev, [r.id]: !prev[r.id] }))}
+              >
+                <span>{leadsOpen ? '收起客户线索' : '查看客户线索'}</span>
+                {materialLeads.length > 0 && <span className="topic-leads-count">{materialLeads.length}</span>}
+                <ChevronDown size={13} className="topic-leads-chevron" />
+              </button>
             </div>
           </div>
         </td>
@@ -492,7 +626,101 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
           </div>
         </td>
         <td><div className="topic-actions"><button className="text-button" onClick={()=>setWriting(r)}>调用写手</button>{r.read_only?<small>共享 · 只读</small>:<button className="text-button" onClick={()=>c.run(()=>patch(`/records/materials/${r.id}`,{status:r.status==='excluded'?'new':'excluded'}),'素材状态已更新')}>{r.status==='excluded'?'恢复':'不要'}</button>}{transcript&&<small className={r.transcript_status==='failed'?'error-text':'muted'} title={r.transcript_status==='failed'?(r.transcript_error||'逐字稿提取失败'):(r.transcript_stage||'')}>{transcript}</small>}{r.transcript_status==='failed'&&!r.read_only&&<button type="button" className="text-button" onClick={async()=>{await c.run(()=>post(`/materials/${r.id}/transcript?background=true`,{}),'已重新加入逐字稿提取队列');setPulse(v=>v+1)}}>重试提取</button>}<small className={syncStateError?'error-text':(transcriptIncomplete&&r.feishu_synced_at?'muted':undefined)} title={r.transcript_feishu_message||''}>{syncStateLabel}</small>{canRetryTranscriptFeishu&&<button type="button" className="text-button" onClick={async()=>{await c.run(()=>post(`/materials/${r.id}/transcript/feishu`,{}),'已提交逐字稿同步');setPulse(v=>v+1)}}>重新同步</button>}{r.transcript_status==='completed'&&c.can('reports')&&<button className="text-button" onClick={()=>c.go('reports',r.id)}>数据复盘</button>}</div></td>
-      </tr>})}</tbody></table></div>:<Empty title="暂无符合条件的素材" body="在上方选择平台并搜索关键词，内容和评论会自动入库。"/>}
+      </tr>
+      {leadsOpen && (
+        <tr className="topic-leads-drawer-row">
+          <td colSpan={isAdmin ? 6 : 5}>
+            <div className="topic-leads-drawer" role="region" aria-label={`${r.title} 客户评论`}>
+              <div className="topic-leads-drawer-head">
+                <div className="topic-leads-drawer-title">
+                  <strong>客户评论</strong>
+                  <span className="muted">共 {materialLeads.length} 条 · 有效需求 {effectiveLeadCount} 条</span>
+                </div>
+                <div className="topic-leads-drawer-filters">
+                  <button
+                    type="button"
+                    className={'topic-leads-pill' + (activeLeadFilter === 'all' ? ' active' : '')}
+                    onClick={() => setLeadFilterByMaterial(prev => ({ ...prev, [r.id]: 'all' }))}
+                  >全部 {materialLeads.length}</button>
+                  <button
+                    type="button"
+                    className={'topic-leads-pill' + (activeLeadFilter === 'effective' ? ' active' : '')}
+                    onClick={() => setLeadFilterByMaterial(prev => ({ ...prev, [r.id]: 'effective' }))}
+                  >有效需求 {effectiveLeadCount}</button>
+                  <button
+                    type="button"
+                    className={'topic-leads-pill' + (activeLeadFilter === 'high' ? ' active' : '')}
+                    onClick={() => setLeadFilterByMaterial(prev => ({ ...prev, [r.id]: 'high' }))}
+                  >S/A级 {highLeadCount}</button>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => setExpandedLeads(prev => ({ ...prev, [r.id]: false }))}
+                  >收起</button>
+                </div>
+              </div>
+              {shownMaterialLeads.length > 0 ? (
+                <div className="topic-leads-drawer-list">
+                  {shownMaterialLeads.map(lead => {
+                    const gVal = String(lead.lead_grade || 'C');
+                    return (
+                      <article className="topic-lead-item" data-lead-id={lead.id} key={lead.id}>
+                        <div className="topic-lead-head">
+                          <div className="topic-lead-badges">
+                            <strong>{lead.title || '平台评论用户'}</strong>
+                            <span className={`lead-grade-chip lead-grade-${gVal}`}>{gVal}级 · {Number(lead.lead_score || 0)}分</span>
+                            <span className="badge">{lead.contactable === false ? '研究评论' : '人工登记/已标记'}</span>
+                            <Badge value={lead.content_type || '待核实'} />
+                            <Badge value={lead.intent || '待核实'} />
+                            {lead.effective_demand && <span className="badge good">有效需求</span>}
+                            {lead.ai_reviewed && <span className="lead-ai-badge">AI已复判</span>}
+                            {lead.manual_labels?.length > 0 && <span className="badge">人工修正</span>}
+                          </div>
+                          <div className="topic-lead-actions">
+                            {!lead.read_only && (
+                              <button
+                                type="button"
+                                className="text-button"
+                                disabled={Boolean(aiReviewBusyId)}
+                                onClick={() => void runSingleAiReview(lead)}
+                              >
+                                <Sparkles size={12} /> {aiReviewBusyId === lead.id ? '复判中…' : 'AI复判'}
+                              </button>
+                            )}
+                            <button type="button" className="text-button" onClick={() => setEditingLead(lead)}>
+                              {lead.read_only ? '查看' : '编辑'}
+                            </button>
+                            {lead.effective_demand && c.can('drafts') && (
+                              <button type="button" className="text-button" onClick={() => setTopicLead(lead)}>
+                                转为选题
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <p className="topic-lead-body">{lead.body || '未记录原话'}</p>
+                        <div className="topic-lead-meta">
+                          <span>{lead.analysis_basis || lead.intent_basis || '标签待核实'}</span>
+                          {lead.ai_suggested_action && <span className="lead-ai-tip">AI建议：{lead.ai_suggested_action}</span>}
+                          <span>
+                            赞 {lead.likes ?? '—'}
+                            {lead.reply_count != null ? ` · 回复 ${lead.reply_count}` : ''}
+                            {lead.published_at ? ` · ${new Date(Number(lead.published_at) * 1000).toLocaleString('zh-CN')}` : ''}
+                          </span>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="muted topic-leads-empty">
+                  {materialLeads.length === 0 ? '该素材暂无已入库的客户评论。' : '当前筛选条件下暂无匹配评论。'}
+                </p>
+              )}
+            </div>
+          </td>
+        </tr>
+      )}
+      </Fragment>})}</tbody></table></div>:<Empty title="暂无符合条件的素材" body="在上方选择平台并搜索关键词，内容和评论会自动入库。"/>}
       <Pagination label="爆款素材" state={materialPage} />
       <details className="topic-criteria"><summary>爆款指标怎么算？</summary><DiscoveryRules version={c.version}/></details>
     </Card>
@@ -518,8 +746,58 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
       </table></div> : <Empty title="暂无采集记录" body="提交后显示搜索和评论入库进度、调用次数与错误。"/>}
       <Pagination label="采集与同步记录" state={runPage} />
     </Card>
-    <Notice>评论自动按平台ID去重进入客户线索，标为研究评论；意向需人工核实。作品描述不等于语音逐字稿。飞书仅在管理员配置启用后同步。</Notice>
+    <Notice>评论自动按平台ID去重入库，可在每条素材的「查看客户线索」中直接下拉展开查看与复判；意向需人工核实。作品描述不等于语音逐字稿。</Notice>
     {writing&&<MaterialWriterDialog c={c} material={writing} preferredWriter={c.preferredWriter} onClose={()=>{setWriting(null);setPulse(value=>value+1)}}/>}
+    {editingLead && (
+      <Modal title={editingLead.read_only ? '查看评论线索' : '编辑评论线索'} onClose={() => { if (!leadSaving) setEditingLead(null); }}>
+        <form onSubmit={saveLeadEdit}>
+          <Field label="评论用户"><input name="title" defaultValue={editingLead.title || ''} disabled={editingLead.read_only || leadSaving} required /></Field>
+          <Field label="评论原话"><textarea name="body" rows={3} defaultValue={editingLead.body || ''} disabled={editingLead.read_only || leadSaving} /></Field>
+          <div className="two-columns">
+            <Field label="评论类型">
+              <select name="content_type" defaultValue={editingLead.content_type || '待核实'} disabled={editingLead.read_only || leadSaving}>
+                {LEAD_TYPES.map(v => <option key={v} value={v}>{v}</option>)}
+              </select>
+            </Field>
+            <Field label="咨询意向">
+              <select name="intent" defaultValue={editingLead.intent || '待核实'} disabled={editingLead.read_only || leadSaving}>
+                {LEAD_INTENTS.map(v => <option key={v} value={v}>{v}</option>)}
+              </select>
+            </Field>
+            <Field label="线索等级">
+              <select name="lead_grade" defaultValue={editingLead.lead_grade || 'C'} disabled={editingLead.read_only || leadSaving}>
+                {LEAD_GRADES.map(v => <option key={v} value={v}>{v}级</option>)}
+              </select>
+            </Field>
+            <Field label="跟进阶段">
+              <select name="status" defaultValue={editingLead.status || 'new'} disabled={editingLead.read_only || leadSaving}>
+                {LEAD_FOLLOWUP.map(v => <option key={v} value={v}>{STATE[v] || v}</option>)}
+              </select>
+            </Field>
+          </div>
+          {!editingLead.read_only && (
+            <div className="modal-actions">
+              <button type="button" disabled={leadSaving} onClick={() => setEditingLead(null)}>取消</button>
+              <button className="primary" type="submit" disabled={leadSaving}>{leadSaving ? '保存中…' : '保存'}</button>
+            </div>
+          )}
+        </form>
+      </Modal>
+    )}
+    {topicLead && (
+      <Modal title="由评论转为选题" onClose={() => { if (!leadSaving) setTopicLead(null); }}>
+        <form onSubmit={createTopicFromLead}>
+          <p className="muted">来源评论：{topicLead.body}</p>
+          <Field label="选题稿标题">
+            <input name="title" required maxLength={80} defaultValue={String(topicLead.body || '').slice(0, 16)} disabled={leadSaving} />
+          </Field>
+          <div className="modal-actions">
+            <button type="button" disabled={leadSaving} onClick={() => setTopicLead(null)}>取消</button>
+            <button className="primary" type="submit" disabled={leadSaving}>{leadSaving ? '创建中…' : '创建选题稿'}</button>
+          </div>
+        </form>
+      </Modal>
+    )}
     {usageOpen&&<Modal title={isAdmin ? "采集服务调用明细（全员）" : "采集服务调用明细（当前账号）"} onClose={()=>setUsageOpen(false)}>
       <div className="button-row" style={{marginBottom: 12, justifyContent: 'space-between', flexWrap: 'wrap'}}>
         <label style={{display: 'flex', alignItems: 'center', gap: 8, fontSize: 13}}>

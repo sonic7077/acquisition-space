@@ -11,7 +11,7 @@ export default function RewriteDialog({c,draft,onClose,onCandidate}:{c:Ctx;draft
   const personal=useRows(c.can('writers') ? '/writers' : '/writers/options',c.version).filter(w=>w.status==='active'&&w.kind!=='assistant');
   const defaults=useRows(c.can('writers') ? '/default-writers' : '/default-writers/options',c.version).filter(w=>w.kind==='content');
   const writers=[...personal,...defaults];
-  const leads=useRows(c.can('leads') ? '/records/leads' : '',c.version);
+  const leads=useRows((c.can('materials') || c.can('drafts')) ? '/records/leads' : '',c.version);
   const demands=effectiveLeads(leads);
   const snapshot=draft.demand_snapshot;
   const previous=!generic && draft.need_id ? {

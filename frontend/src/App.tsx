@@ -7,7 +7,6 @@ import {
   Clapperboard,
   CalendarDays,
   ChartNoAxesCombined,
-  MessageSquare,
   BookOpen,
   BrainCircuit,
   Settings,
@@ -44,7 +43,6 @@ import { type WriterPreference } from "./pages/MaterialWriterDialog";
 import SettingsPage from "./pages/SettingsPage";
 import PersonalSettingsPage from "./pages/PersonalSettingsPage";
 import UsersPage from "./pages/UsersPage";
-import Leads from "./pages/Leads";
 import Topics from "./pages/Topics";
 import Drafts from "./pages/Drafts";
 import Assets from "./pages/Assets";
@@ -85,7 +83,6 @@ const GROUPS = [
     name: "结果",
     items: [
       ["reports", "数据复盘", ChartNoAxesCombined],
-      ["leads", "客户线索", MessageSquare],
     ],
   },
   {
@@ -109,7 +106,7 @@ const ALL = GROUPS.flatMap((g) => g.items);
 const getError = (e: unknown) => (e instanceof Error ? e.message : "操作失败");
 function currentPage() {
   const hash = location.hash.slice(1).split("?")[0];
-  if (hash === "needs") return "leads";
+  if (hash === "needs" || hash === "leads") return "materials";
   if (hash === "schedules") return "ops-tasks";
   return ALL.some(([id]) => id === hash) ? hash : "dashboard";
 }
@@ -640,8 +637,6 @@ export default function App() {
             <Authors {...ctx} />
           ) : page === "help" ? (
             <Help {...ctx} />
-          ) : page === "leads" ? (
-            <Leads {...ctx} />
           ) : page === "knowledge" ? (
             <Knowledge {...ctx} />
           ) : page === "writers" ? (
