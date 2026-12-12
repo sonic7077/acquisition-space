@@ -1,8 +1,8 @@
 import { Pagination, usePagination } from "../components/Pagination";
 import DiscoveryRules from './DiscoveryRules';
 import MaterialWriterDialog, { type WriterPreference } from './MaterialWriterDialog';
-import { useEffect, useState, type FormEvent } from 'react';
-import { Search, Plus, ExternalLink, RefreshCw, ArrowUpRight, SlidersHorizontal, Link2 } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Search, Plus, ExternalLink, RefreshCw, ArrowUpRight, SlidersHorizontal, Link2, ChevronDown, Check } from 'lucide-react';
 import { api, post, patch, type Row } from '../api';
 import { Card, Field, Notice, Badge, Empty, Modal, fmt } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
@@ -10,6 +10,25 @@ import { type Ctx, useRows, useRowsState } from '../context';
 const PLATFORMS=[['douyin','抖音'],['xiaohongshu','小红书'],['wechat_channels','视频号']];
 const DEFAULT_PLATFORMS=['douyin','xiaohongshu'];
 const DEFAULT_PUBLISH_TIME='platform_default';
+const PUBLISH_TIME_PRESETS=[
+  {value:DEFAULT_PUBLISH_TIME,label:'按平台默认'},
+  {value:'0',label:'时间不限'},
+  {value:'1',label:'最近一天'},
+  {value:'7',label:'最近一周'},
+  {value:'30',label:'最近一个月'},
+  {value:'180',label:'最近半年'},
+] as const;
+const NATIVE_PUBLISH_TIMES=new Set([DEFAULT_PUBLISH_TIME,'0','1','7','180']);
+function publishTimeLabel(value:string) {
+  const preset=PUBLISH_TIME_PRESETS.find(item=>item.value===value);
+  return preset?preset.label:`最近 ${value} 天`;
+}
+function publishTimeHelp(value:string) {
+  if(value===DEFAULT_PUBLISH_TIME)return '抖音和视频号默认搜索最近半年，小红书不限时间。';
+  if(value==='30')return '平台按最近半年拉取后，自动精准筛选最近 30 天内发布的作品。';
+  if(!NATIVE_PUBLISH_TIMES.has(value))return `已自定义最近 ${value} 天：平台按最接近时间范围拉取后，自动精准筛选最近 ${value} 天内发布的作品。`;
+  return '';
+}
 const LIMIT_FIELDS=[
   {key:'pages',label:'每词每平台搜索页数',min:1,max:5,initial:1},
   {key:'per_word_limit',label:'每词每平台最多作品数',min:1,max:20,initial:10},
@@ -149,9 +168,44 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
     [platforms,setPlatforms]=useState(DEFAULT_PLATFORMS),[limitDrafts,setLimitDrafts]=useState(DEFAULT_LIMITS),
     [showLimitErrors,setShowLimitErrors]=useState(false),
     [publishTime,setPublishTime]=useState(DEFAULT_PUBLISH_TIME),[searchSort,setSearchSort]=useState('1'),[enrich,setEnrich]=useState(false),
+    [publishMenuOpen,setPublishMenuOpen]=useState(false),[customDaysDraft,setCustomDaysDraft]=useState(''),[customDaysError,setCustomDaysError]=useState(''),
     [q,setQ]=useState(''),[tab,setTab]=useState('all'),[sort,setSort]=useState('collected'),[source,setSource]=useState('all'),
     [modal,setModal]=useState(false),[writing,setWriting]=useState<Row|null>(null),
     [linkInput,setLinkInput]=useState(''),[importingLink,setImportingLink]=useState(false);
+  const publishMenuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!publishMenuOpen) return;
+    function onPointerDown(event: MouseEvent) {
+      if (publishMenuRef.current && !publishMenuRef.current.contains(event.target as Node)) {
+        setPublishMenuOpen(false);
+      }
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') setPublishMenuOpen(false);
+    }
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [publishMenuOpen]);
+  function applyCustomPublishDays() {
+    const trimmed = customDaysDraft.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      setCustomDaysError('请输入 1–365 的整数');
+      return;
+    }
+    const days = Number(trimmed);
+    if (days < 1 || days > 365) {
+      setCustomDaysError('请输入 1–365 的整数');
+      return;
+    }
+    setPublishTime(String(days));
+    setCustomDaysDraft(String(days));
+    setCustomDaysError('');
+    setPublishMenuOpen(false);
+  }
   const [budgetPulse, setBudgetPulse] = useState(0);
   const [budgetError, setBudgetError] = useState(false);
   const [syncingFeishu, setSyncingFeishu] = useState(false);
@@ -265,8 +319,66 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
       <form className="topic-search" onSubmit={collect}>
         <p className="muted">关键词建议：业务词（你提供什么）、客户问题词（客户会问什么）、场景词（何时何地使用）。每次1至5词，以逗号、顿号或换行分隔；英文短语中的空格保留。</p>
         <fieldset className="topic-platforms"><legend>搜索平台（可多选）</legend>{PLATFORMS.map(([id,name])=><label className="check-row" key={id}><input type="checkbox" checked={platforms.includes(id)} onChange={e=>setPlatforms(p=>e.target.checked?[...p,id]:p.filter(x=>x!==id))}/>{name}</label>)}</fieldset>
-        <div className="topic-search-row"><Field label="搜索关键词"><input placeholder="多个词用逗号分隔，如：职场沟通，咨询服务" value={keywords} onChange={e=>setKeywords(e.target.value)} required maxLength={300}/></Field><Field label="发布时间"><select name="publish_time" value={publishTime} onChange={e=>setPublishTime(e.target.value)}><option value={DEFAULT_PUBLISH_TIME}>按平台默认</option><option value="0">时间不限</option><option value="1">最近一天</option><option value="7">最近一周</option><option value="180">最近半年</option></select></Field><Field label="搜索排序"><select name="sort_type" value={searchSort} onChange={e=>setSearchSort(e.target.value)}><option value="1">按热度排序</option><option value="0">综合排序</option><option value="2">最新发布</option></select></Field><button className="primary" disabled={busy||!service.enabled||!service.configured||!platforms.length}><Search size={16}/>{busy?'正在提交…':'搜索并自动入库'}</button></div>
-        {publishTime===DEFAULT_PUBLISH_TIME&&<p className="muted topic-help">抖音和视频号默认搜索最近半年，小红书不限时间。</p>}
+        <div className="topic-search-row">
+          <Field label="搜索关键词"><input placeholder="多个词用逗号分隔，如：职场沟通，咨询服务" value={keywords} onChange={e=>setKeywords(e.target.value)} required maxLength={300}/></Field>
+          <div className="field publish-time-field" ref={publishMenuRef}>
+            <label htmlFor="topic-publish-time-trigger">发布时间</label>
+            <button
+              id="topic-publish-time-trigger"
+              type="button"
+              className={'publish-time-trigger'+(publishMenuOpen?' is-open':'')}
+              aria-haspopup="listbox"
+              aria-expanded={publishMenuOpen}
+              data-value={publishTime}
+              onClick={()=>{setCustomDaysError('');setPublishMenuOpen(open=>!open);}}
+            >
+              <span>{publishTimeLabel(publishTime)}</span>
+              <ChevronDown size={15} className="publish-time-chevron"/>
+            </button>
+            {publishMenuOpen&&(
+              <div className="publish-time-menu" role="dialog" aria-label="发布时间选项">
+                <div className="publish-time-options" role="listbox" aria-label="预设发布时间">
+                  {PUBLISH_TIME_PRESETS.map(opt=>{
+                    const selected=publishTime===opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        className={'publish-time-option'+(selected?' is-selected':'')}
+                        onClick={()=>{setPublishTime(opt.value);setCustomDaysError('');setPublishMenuOpen(false);}}
+                      >
+                        <span>{opt.label}</span>
+                        {selected&&<Check size={14}/>}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="publish-time-custom">
+                  <span className="publish-time-custom-label">自定义天数</span>
+                  <div className="publish-time-custom-row">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="自定义发布天数"
+                      placeholder="1–365"
+                      value={customDaysDraft}
+                      onChange={e=>{setCustomDaysDraft(e.target.value);if(customDaysError)setCustomDaysError('');}}
+                      onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();e.stopPropagation();applyCustomPublishDays();}}}
+                    />
+                    <span className="publish-time-custom-unit">天内</span>
+                    <button type="button" className="publish-time-apply" onClick={applyCustomPublishDays}>确定</button>
+                  </div>
+                  {customDaysError&&<small className="error-text" role="alert">{customDaysError}</small>}
+                </div>
+              </div>
+            )}
+          </div>
+          <Field label="搜索排序"><select name="sort_type" value={searchSort} onChange={e=>setSearchSort(e.target.value)}><option value="1">按热度排序</option><option value="0">综合排序</option><option value="2">最新发布</option></select></Field>
+          <button className="primary" disabled={busy||!service.enabled||!service.configured||!platforms.length}><Search size={16}/>{busy?'正在提交…':'搜索并自动入库'}</button>
+        </div>
+        {publishTimeHelp(publishTime)&&<p className="muted topic-help">{publishTimeHelp(publishTime)}</p>}
         <button type="button" className="text-button topic-advanced-button" onClick={()=>setAdvanced(!advanced)} aria-expanded={advanced} aria-controls="topic-options"><SlidersHorizontal size={14}/>采集范围{advanced?' · 收起':' · 展开'}</button>
         {showLimitErrors&&invalidLimits.length>0&&<p className="error-text" role="alert">请检查采集范围中的数字。</p>}
         <div id="topic-options" className={'topic-options '+(!advanced?'is-collapsed':'')}>
@@ -291,7 +403,7 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
         </div>
         <div className="topic-help" aria-live="polite">
           {service.today_calls != null
-            ? <><strong>采集服务今日已用 {count(service.today_calls)} / {count(service.daily_budget)} 次</strong> {service.budget_date && <span className="muted">{service.budget_date}（北京时间）</span>} <span className="muted">· 当前账号独立配额，各用户互不占用</span> <button type="button" className="text-button" onClick={() => openUsageLog(service.budget_date)}>查看调用明细</button></>
+            ? <><strong>采集服务今日已用 {count(service.today_calls)} / {count(service.daily_budget)} 次</strong> <button type="button" className="text-button" onClick={() => openUsageLog(service.budget_date)}>查看调用明细</button></>
             : <span className="muted">{budgetError ? '调用统计暂时无法读取。' : '正在读取采集调用统计…'}</span>}
           {budgetError && service.today_calls != null && <p className="error-text">调用统计暂时无法刷新，显示上次结果。</p>}
         </div>

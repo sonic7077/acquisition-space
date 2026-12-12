@@ -24,7 +24,21 @@ class SearchInput(BaseModel):
     comment_pages: int = Field(default=1, ge=1, le=5)
     enrich_authors: bool = False
     sort_type: Literal['0', '1', '2'] = '1'
-    publish_time: Literal['platform_default', '0', '1', '7', '180'] = 'platform_default'
+    publish_time: str = 'platform_default'
+
+    @field_validator('publish_time', mode='before')
+    @classmethod
+    def valid_publish_time(cls, value):
+        if isinstance(value, bool) or value is None:
+            raise ValueError('发布时间需为默认、不限或 1–365 的整数天数')
+        text = str(value).strip()
+        if text in ('platform_default', '0'):
+            return text
+        if re.fullmatch(r'\d+', text):
+            days = int(text)
+            if 1 <= days <= 365:
+                return str(days)
+        raise ValueError('发布时间需为默认、不限或 1–365 的整数天数')
 
     @field_validator('ip_id')
     @classmethod

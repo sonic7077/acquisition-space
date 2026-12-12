@@ -1901,9 +1901,95 @@ footer {
 
 /* TikHub discovery follows the topic library's search → material table flow. */
 .topic-search { padding: 20px 24px; }
-.topic-search-row { display: grid; grid-template-columns: minmax(220px, 1fr) 170px 150px 155px auto; gap: 12px; align-items: end; }
+.topic-search-row { display: grid; grid-template-columns: minmax(220px, 1fr) 170px 150px auto; gap: 12px; align-items: end; }
 .topic-search-row .field { margin: 0; }
 .topic-search-row > button { height: 40px; }
+.publish-time-field { position: relative; display: flex; flex-direction: column; gap: 6px; }
+.publish-time-field > label { font-size: 13px; color: var(--muted, #64748b); font-weight: 500; }
+.publish-time-trigger {
+  height: 40px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px;
+  background: #fff;
+  color: var(--ink, #1e293b);
+  border: 1px solid var(--border, #dbe3ee);
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 400;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.publish-time-trigger:hover { border-color: #9bb4dc; }
+.publish-time-trigger.is-open,
+.publish-time-trigger:focus-visible { border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12); outline: none; }
+.publish-time-chevron { color: #64748b; flex-shrink: 0; transition: transform 0.15s ease; }
+.publish-time-trigger.is-open .publish-time-chevron { transform: rotate(180deg); }
+.publish-time-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 240px;
+  background: #fff;
+  border: 1px solid #dbe3ee;
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+  z-index: 40;
+  overflow: hidden;
+}
+.publish-time-options { display: flex; flex-direction: column; padding: 6px; }
+.publish-time-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: #1e293b;
+  font-size: 13.5px;
+  font-weight: 400;
+  text-align: left;
+  cursor: pointer;
+}
+.publish-time-option:hover { background: #f1f5f9; }
+.publish-time-option.is-selected { background: #eff6ff; color: #1d4ed8; font-weight: 600; }
+.publish-time-custom {
+  border-top: 1px solid #e2e8f0;
+  padding: 10px 12px 12px;
+  background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.publish-time-custom-label { font-size: 12px; color: #64748b; font-weight: 600; }
+.publish-time-custom-row { display: flex; align-items: center; gap: 6px; }
+.publish-time-custom-row input {
+  width: 82px;
+  height: 32px;
+  padding: 0 8px;
+  font-size: 13px;
+  border-radius: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.publish-time-custom-unit { font-size: 13px; color: #475569; white-space: nowrap; }
+.publish-time-apply {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid #2563eb;
+  background: #2563eb;
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.publish-time-apply:hover { background: #1d4ed8; }
 .topic-advanced-button { margin: 16px 0 8px; }
 .topic-options { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 14px; margin-top: 8px; }
 .topic-options .field { margin: 0; min-width: 0; }

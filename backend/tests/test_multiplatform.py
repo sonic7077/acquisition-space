@@ -76,8 +76,11 @@ def test_default_collection_options_match_new_saved_search_options(env):
     ('platform_default', ('180', '不限', 'half_year')),
     ('0', ('0', '不限', 'all')),
     ('1', ('1', '一天内', 'day')),
+    ('3', ('7', '一周内', 'week')),
     ('7', ('7', '一周内', 'week')),
+    ('30', ('180', '半年内', 'half_year')),
     ('180', ('180', '半年内', 'half_year')),
+    ('240', ('0', '不限', 'all')),
 ])
 def test_collection_search_date_filters_match_each_provider(env, time_mode, expected_dates):
     app, client, _, _ = env
@@ -257,3 +260,65 @@ def test_revoked_unassigned_submitter_never_calls_provider(env):
     run_collection_job(app,key)
     assert calls==[]
     assert next(r for r in c.get('/api/collection/runs').json() if r['id']==key)['status']=='failed'
+
+
+def test_custom_publish_time_validation_and_exact_cutoff(env):
+    import time
+    app, client, _, _ = env
+    for bad in ('abc', '-1', '366', '', True):
+        r = client.post('/api/collection/search', json={'keywords': '咨询服务', 'publish_time': bad})
+        assert r.status_code == 422, (bad, r.status_code, r.text)
+
+    r_ok = client.post('/api/collection/search', json={'keywords': '咨询服务', 'publish_time': 45})
+    assert r_ok.status_code == 200 and r_ok.json()['options']['publish_time'] == '45'
+
+    now_ts = int(time.time())
+    recent_ts = now_ts - 10 * 86400
+    old_ts = now_ts - 60 * 86400
+    comment_targets = []
+
+    def handler(req):
+        path = req.url.path
+        if 'douyin/search' in path:
+            data = {'data': [
+                {'aweme_info': {'aweme_id': 'dy-old', 'desc': '旧抖音', 'create_time': old_ts, 'author': {'uid': 'a1', 'nickname': '旧博主'}, 'statistics': {'digg_count': 10}, 'video': {'duration': 1000}}},
+                {'aweme_info': {'aweme_id': 'dy-new', 'desc': '近一月抖音', 'create_time': recent_ts, 'author': {'uid': 'a2', 'nickname': '新博主'}, 'statistics': {'digg_count': 20}, 'video': {'duration': 1000}}},
+            ], 'has_more': 0}
+        elif 'douyin/web/fetch_video_comments' in path:
+            comment_targets.append(req.url.params['aweme_id'])
+            data = {'comments': [{'cid': 'dy-c1', 'text': '求资料', 'user': {'uid': 'u1', 'nickname': '读者'}}], 'has_more': 0}
+        elif path.endswith('search_notes'):
+            data = {'data': {'items': [
+                {'id': 'xhs-old', 'model_type': 'note', 'note_card': {'note_id': 'xhs-old', 'display_title': '旧笔记', 'time': old_ts * 1000, 'type': 'normal', 'user': {'user_id': 'u-old', 'nickname': '旧小红书'}, 'interact_info': {'liked_count': '100'}}},
+                {'id': 'xhs-new', 'model_type': 'note', 'note_card': {'note_id': 'xhs-new', 'display_title': '近一月笔记', 'time': recent_ts * 1000, 'type': 'normal', 'user': {'user_id': 'u-new', 'nickname': '新小红书'}, 'interact_info': {'liked_count': '200'}}},
+            ], 'has_more': False, 'search_id': 's1', 'search_session_id': 'ss1'}}
+        elif path.endswith('get_note_comments'):
+            comment_targets.append(req.url.params['note_id'])
+            data = {'data': {'comments': [{'id': 'xhs-c1', 'content': '怎么买', 'user_info': {'user_id': 'r1', 'nickname': '粉丝'}, 'like_count': 1}], 'has_more': False, 'cursor': 'end', 'index': 1, 'pageArea': 'UNFOLDED'}}
+        elif path.endswith('fetch_search_videos'):
+            data = {'items': [
+                {'title': '旧视频号', 'exportId': 'exp-old', 'jumpInfo': {'extInfo': {'feedNonceId': 1}}},
+                {'title': '近一月视频号', 'exportId': 'exp-new', 'jumpInfo': {'extInfo': {'feedNonceId': 2}}},
+            ], 'continue_flag': False}
+        elif path.endswith('fetch_video_detail'):
+            body = json.loads(req.content)
+            if body.get('export_id') == 'exp-old':
+                data = {'id': 1001, 'username': 'wx-old', 'nickname': '旧视频号主', 'title': '旧视频号', 'like_count': 10, 'comment_count': 1, 'create_time': old_ts}
+            else:
+                data = {'id': 1002, 'username': 'wx-new', 'nickname': '新视频号主', 'title': '近一月视频号', 'like_count': 30, 'comment_count': 1, 'create_time': recent_ts}
+        elif path.endswith('fetch_video_comments'):
+            body = json.loads(req.content)
+            comment_targets.append(str(body['object_id']))
+            data = {'comments': [{'comment_id': 9001, 'content': '想咨询', 'nickname': '视频号粉丝', 'username': 'wr1', 'like_count': 2}], 'down_continue': False}
+        else:
+            raise AssertionError(path)
+        return httpx.Response(200, json={'code': 200, 'data': data})
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    key = start(client, platforms=['douyin', 'xiaohongshu', 'wechat_channels'], publish_time='30', per_word_limit=2)
+    run_collection_job(app, key)
+    run = next(r for r in client.get('/api/collection/runs').json() if r['id'] == key)
+    assert run['status'] == 'completed', run
+    mats = client.get('/api/records/materials').json()
+    assert {m['platform_id'] for m in mats} == {'dy-new', 'xhs-new', '1002'}
+    assert set(comment_targets) == {'dy-new', 'xhs-new', '1002'}

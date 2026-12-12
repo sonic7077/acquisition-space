@@ -239,10 +239,48 @@ test('采集表单使用爆款系统的默认设置', async ({ page }) => {
     publish_time: 'platform_default',
   });
   await expect(page.getByLabel('视频号', { exact: true })).not.toBeChecked();
-  await expect(page.getByLabel('发布时间')).toHaveValue('platform_default');
+  await expect(page.getByLabel('发布时间')).toHaveAttribute('data-value', 'platform_default');
+  await expect(page.getByLabel('发布时间')).toContainText('按平台默认');
   await page.getByRole('button', { name: '采集范围 · 展开', exact: true }).click();
   await expect(page.getByRole('textbox', { name: /最低点赞|最低时长/ })).toHaveCount(0);
   await expect(page.getByText('作品入库后，按系统设置中的作品推荐规则统一计算。')).toBeVisible();
+});
+
+test('发布时间支持最近一个月及下拉底部自定义天数', async ({ page }) => {
+  const submitted: Array<Record<string, unknown>> = [];
+  await page.route('**/api/collection/search', route => {
+    submitted.push(route.request().postDataJSON());
+    return route.fulfill({ json: { id: 'custom-time-run' } });
+  });
+  await openTopicCollection(page);
+  await page.getByLabel('搜索关键词').fill('获客方法');
+
+  const trigger = page.getByLabel('发布时间');
+  await trigger.click();
+  await page.getByRole('option', { name: '最近一个月' }).click();
+  await expect(trigger).toContainText('最近一个月');
+  await expect(trigger).toHaveAttribute('data-value', '30');
+  await expect(page.getByText('自动精准筛选最近 30 天内发布的作品')).toBeVisible();
+
+  await page.getByRole('button', { name: '搜索并自动入库' }).click();
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0]).toMatchObject({ publish_time: '30' });
+
+  await trigger.click();
+  const customInput = page.getByLabel('自定义发布天数');
+  await customInput.fill('400');
+  await page.getByRole('button', { name: '确定', exact: true }).click();
+  await expect(page.getByRole('alert')).toHaveText('请输入 1–365 的整数');
+
+  await customInput.fill('45');
+  await customInput.press('Enter');
+  await expect(trigger).toContainText('最近 45 天');
+  await expect(trigger).toHaveAttribute('data-value', '45');
+  expect(submitted.length).toBe(1);
+
+  await page.getByRole('button', { name: '搜索并自动入库' }).click();
+  await expect.poll(() => submitted.length).toBe(2);
+  expect(submitted[1]).toMatchObject({ publish_time: '45' });
 });
 
 test('可用素材按作品规则判断历史记录', async ({ page }) => {
@@ -343,7 +381,8 @@ test('区分 TikHub 每日预算、任务实际调用和飞书调用，刷新失
   await page.getByRole('button', { name: '进入工作台' }).click();
   await page.getByRole('button', { name: '选题库', exact: true }).click();
   await expect(page.getByText('采集服务今日已用 0 / 100 次', { exact: true })).toBeVisible();
-  await expect(page.getByText('2026-11-28（北京时间）')).toBeVisible();
+  await expect(page.getByText('2026-11-28（北京时间）')).toHaveCount(0);
+  await expect(page.getByText('当前账号独立配额')).toHaveCount(0);
   await expect(page.getByText('TikHub 已调用 59 次', { exact: true })).toBeVisible();
   await expect(page.getByText('飞书 API 已调用 470 次', { exact: true })).toBeVisible();
   await expect(page.getByRole('row', { name: /飞书三表同步/ })).not.toContainText('抖音');

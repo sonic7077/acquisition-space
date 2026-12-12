@@ -6,6 +6,7 @@ from .common import IntegrationError
 
 PLATFORMS = {'douyin': '抖音', 'xiaohongshu': '小红书', 'wechat_channels': '视频号'}
 DEFAULT_PUBLISH_TIMES = {'douyin': '180', 'xiaohongshu': '0', 'wechat_channels': '180'}
+NATIVE_PUBLISH_TIMES = {'0', '1', '7', '180'}
 XHS_SEARCH = '/api/v1/xiaohongshu/app_v2/search_notes'
 XHS_COMMENTS = '/api/v1/xiaohongshu/app_v2/get_note_comments'
 WX_SEARCH = '/api/v1/wechat_search/v2/fetch_search_videos'
@@ -49,10 +50,40 @@ def listing(data, key):
     return [x for x in items if isinstance(x,dict)]
 
 
+def resolve_publish_time(platform, publish_time):
+    raw = DEFAULT_PUBLISH_TIMES[platform] if publish_time == 'platform_default' else str(publish_time or '0').strip()
+    if raw == '0':
+        return '0', None
+    days = int(raw)
+    if days <= 1:
+        bucket = '1'
+    elif days <= 7:
+        bucket = '7'
+    elif days <= 180:
+        bucket = '180'
+    else:
+        bucket = '0'
+    # Native platform buckets (0/1/7/180) are filtered directly by upstream; custom ranges
+    # like 30 days (最近一个月) or user-entered days fetch the enclosing bucket and apply exact local cutoff.
+    cutoff_days = None if raw in NATIVE_PUBLISH_TIMES else days
+    return bucket, cutoff_days
+
+
+def raw_published_at(platform, raw):
+    if not isinstance(raw, dict):
+        return None
+    if platform == 'douyin':
+        return timestamp(raw.get('create_time'))
+    if platform == 'xiaohongshu':
+        note = raw.get('note_card') or raw.get('note') or raw
+        if not isinstance(note, dict):
+            return None
+        return timestamp(note.get('time') or note.get('create_time'))
+    return timestamp(raw.get('create_time') or raw.get('publish_time'))
+
+
 def search(request, platform, keyword, opts, page, state):
-    publish_time = opts['publish_time']
-    if publish_time == 'platform_default':
-        publish_time = DEFAULT_PUBLISH_TIMES[platform]
+    publish_time, _ = resolve_publish_time(platform, opts['publish_time'])
     if platform=='douyin':
         if page > 1 and not state.get('search_id'):
             raise IntegrationError('抖音未返回翻页所需的搜索 ID，已保留已采集数据')

@@ -198,6 +198,8 @@ class Collector:
             platform_materials={}
             seen_results={}
             attempts=0
+            _, cutoff_days = platforms.resolve_publish_time(platform, opts.get('publish_time', 'platform_default'))
+            cutoff_ts = int(time.time()) - cutoff_days * 86400 if cutoff_days else None
             for keyword in opts['keywords_list']:
                 word_attempts = 0
                 state, seen={},set()
@@ -218,6 +220,12 @@ class Collector:
                                                 upsert(db, 'authors', self.run['ip_id'], self.run['owner_id'], author.payload['platform_id'], {'platform': cached['platform'], 'keyword': keyword})
                                         db.commit()
                                 continue
+                            if cutoff_ts is not None:
+                                early_pub_ts = platforms.raw_published_at(platform, raw)
+                                if early_pub_ts and early_pub_ts < cutoff_ts:
+                                    if raw_id:
+                                        seen_results[raw_id] = None
+                                    continue
                             if attempts>=opts['max_videos'] or word_attempts>=opts.get('per_word_limit', 20):
                                 break
                             attempts+=1
@@ -226,6 +234,8 @@ class Collector:
                             try:
                                 m,a=platforms.normalize(self.request,platform,raw)
                                 if not m or not m.get('platform_id'):continue
+                                if cutoff_ts is not None and m.get('published_at') and m['published_at'] < cutoff_ts:
+                                    continue
                                 with self.app.state.Session() as db:
                                     db.connection().exec_driver_sql('BEGIN IMMEDIATE')
                                     author_row=None
