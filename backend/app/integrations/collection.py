@@ -297,18 +297,25 @@ class Collector:
             raise IntegrationError('；'.join(dict.fromkeys(errors))[:2000])
 
 
-def refresh_baselines(app, ip_id):
-    with app.state.Session() as db:
-        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-        mats = list(db.scalars(select(Record).where(Record.kind == 'materials', Record.ip_id == ip_id)))
-        for a in db.scalars(select(Record).where(Record.kind == 'authors', Record.ip_id == ip_id)):
+def refresh_baselines(app, ip_id, db=None):
+    def _run(session):
+        mats = list(session.scalars(select(Record).where(Record.kind == 'materials', Record.ip_id == ip_id)))
+        for a in session.scalars(select(Record).where(Record.kind == 'authors', Record.ip_id == ip_id)):
             sample = [m for m in mats if m.payload.get('author_id') == a.id and m.payload.get('platform') == a.payload.get('platform') and m.owner_id == a.owner_id]
             valid = [m.payload['likes'] for m in sample if number(m.payload.get('likes')) is not None]
             median = statistics.median(valid) if len(valid) >= 3 else None
             a.payload = {**a.payload, 'sample_count': len(valid), 'sample_median_likes': median}
             for m in sample:
                 m.payload = {**m.payload, 'author_sample_count': len(valid), 'author_sample_median_likes': median}
-        db.commit()
+
+    if db is not None:
+        _run(db)
+        db.flush()
+        return
+    with app.state.Session() as session:
+        session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        _run(session)
+        session.commit()
 
 
 def run_collection_job(app, key):

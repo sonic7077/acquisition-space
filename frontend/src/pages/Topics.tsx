@@ -2,7 +2,7 @@ import { Pagination, usePagination } from "../components/Pagination";
 import DiscoveryRules from './DiscoveryRules';
 import MaterialWriterDialog, { type WriterPreference } from './MaterialWriterDialog';
 import { useEffect, useState, type FormEvent } from 'react';
-import { Search, Plus, ExternalLink, RefreshCw, ArrowUpRight, SlidersHorizontal } from 'lucide-react';
+import { Search, Plus, ExternalLink, RefreshCw, ArrowUpRight, SlidersHorizontal, Link2 } from 'lucide-react';
 import { api, post, patch, type Row } from '../api';
 import { Card, Field, Notice, Badge, Empty, Modal, fmt } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
@@ -31,7 +31,18 @@ function sourcePlatform(r:Row) {
   if(/douyin\.com/.test(url))return '抖音';
   if(/xiaohongshu\.com|xhslink\./.test(url))return '小红书';
   if(/weixin\.qq\.com\/sph|channels\.weixin/.test(url))return '视频号';
+  if(/mp\.weixin\.qq\.com/.test(url))return '公众号';
   return '其他';
+}
+function detectLinkPlatform(raw: string): string {
+  const m = raw.match(/https?:\/\/[^\s<>"'，。！？、；：）】》]+/i);
+  if (!m) return '';
+  const u = m[0].toLowerCase();
+  if (u.includes('douyin.com') || u.includes('iesdouyin.com')) return '抖音';
+  if (u.includes('xiaohongshu.com') || u.includes('xhslink.com') || u.includes('xhslink.cn')) return '小红书';
+  if (u.includes('weixin.qq.com/sph') || u.includes('channels.weixin.qq.com')) return '视频号';
+  if (u.includes('mp.weixin.qq.com')) return '公众号';
+  return '公开网页';
 }
 const commentLabel=(r:Row)=>r.comments_status==='legacy_partial'?'历史存档评论，非全量':r.comments_status==='failed'?'评论入库失败':r.comments_status==='pending'?'评论自动入库中':r.comments_has_more?'已采本次页数，仍有更多评论':r.comments_fetched_at?'本次评论已入库':'尚未采集';
 function transcriptLabel(row: Row) {
@@ -139,7 +150,8 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
     [showLimitErrors,setShowLimitErrors]=useState(false),
     [publishTime,setPublishTime]=useState(DEFAULT_PUBLISH_TIME),[searchSort,setSearchSort]=useState('1'),[enrich,setEnrich]=useState(false),
     [q,setQ]=useState(''),[tab,setTab]=useState('all'),[sort,setSort]=useState('collected'),[source,setSource]=useState('all'),
-    [modal,setModal]=useState(false),[writing,setWriting]=useState<Row|null>(null);
+    [modal,setModal]=useState(false),[writing,setWriting]=useState<Row|null>(null),
+    [linkInput,setLinkInput]=useState(''),[importingLink,setImportingLink]=useState(false);
   const [budgetPulse, setBudgetPulse] = useState(0);
   const [budgetError, setBudgetError] = useState(false);
   const [syncingFeishu, setSyncingFeishu] = useState(false);
@@ -295,7 +307,7 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
         {(!service.configured||!service.enabled)&&<p className="muted">请管理员在系统设置中配置并启用采集服务。{c.me.role==='admin'&&<button type="button" className="text-button" onClick={()=>c.go('settings')}>打开系统设置 <ArrowUpRight size={13}/></button>}</p>}
       </form>
     </Card>
-    <Card title="爆款素材" subtitle={`当前范围 ${rows.length} 条内容 · 默认全部展示 · 筛选后 ${shown.length} 条`} action={<div className="button-row"><button type="button" disabled={syncingFeishu||!feishuReady} title={feishuReady?'将当前权限范围内的博主、作品、评论及已提取逐字稿同步到外部多维表':'请管理员先在系统设置配置并启用同步服务'} onClick={async()=>{setSyncingFeishu(true);try{const payload=c.me.role==='admin'?{all_scopes:true}:{writable_scopes:true};await c.run(()=>post('/integrations/feishu/sync',payload),'已提交数据同步任务，可在下方采集与同步记录查看进度');setPulse(value=>value+1);}finally{setSyncingFeishu(false);}}}><RefreshCw size={15}/>{syncingFeishu?'正在提交…':'同步数据'}</button><button onClick={()=>setModal(true)}><Plus size={15}/>手工新增素材</button></div>}>
+    <Card title="爆款素材" subtitle={`当前范围 ${rows.length} 条内容 · 默认全部展示 · 筛选后 ${shown.length} 条`} action={<div className="button-row"><button type="button" disabled={syncingFeishu||!feishuReady} title={feishuReady?'将当前权限范围内的博主、作品、评论及已提取逐字稿同步到外部多维表':'请管理员先在系统设置配置并启用同步服务'} onClick={async()=>{setSyncingFeishu(true);try{const payload=c.me.role==='admin'?{all_scopes:true}:{writable_scopes:true};await c.run(()=>post('/integrations/feishu/sync',payload),'已提交数据同步任务，可在下方采集与同步记录查看进度');setPulse(value=>value+1);}finally{setSyncingFeishu(false);}}}><RefreshCw size={15}/>{syncingFeishu?'正在提交…':'同步数据'}</button><button onClick={()=>{setLinkInput('');setModal(true)}}><Plus size={15}/>手工新增素材</button></div>}>
       <div className="toolbar topic-toolbar"><div className="tabs">{[['all','全部'],['recommended','推荐'],['candidate','候选池'],['rising','起量'],['low_fan','低粉高赞'],['unknown_time','时间待核实'],['available','可用素材'],['adopted','已写稿'],['excluded','已排除']].map(([k,t])=><button key={k} className={tab===k?'active':''} onClick={()=>setTab(k)}>{t}</button>)}</div><div className="button-row"><select aria-label="素材来源" value={source} onChange={e=>setSource(e.target.value)}><option value="all">全部平台来源</option>{['抖音','小红书','视频号',...Array.from(new Set(rows.map(sourcePlatform))).filter(p=>!['抖音','小红书','视频号'].includes(p))].map(p=><option key={p} value={p}>{p}</option>)}</select><select aria-label="列表排序" value={sort} onChange={e=>setSort(e.target.value)}><option value="collected">按采集时间倒序</option><option value="transcript_sync">是否同步逐字稿按时间倒序</option><option value="likes">按点赞排序</option><option value="multiplier">按爆款指标</option><option value="reference">按综合参考分</option><option value="date">按发布时间</option><option value="comments">按评论排序</option></select><div className="search-box"><Search size={15}/><input aria-label="搜索素材" placeholder={isAdmin ? "搜标题、文案、博主或获取人" : "搜标题、文案或博主"} value={q} onChange={e=>setQ(e.target.value)}/></div></div></div>
       {(active || processingTranscripts) && <CartoonLoading compact text={active ? '搜索任务正在后台执行，内容与评论将自动刷新，请稍等…' : '逐字稿正在后台提取与同步，点击「调用写手」可看详情，请稍等…'} />}
       {materialsError && !rows.length && <div className="button-row"><p className="error-text" role="alert">素材列表读取失败：{materialsError}</p><button type="button" onClick={reloadMaterials}>重新加载</button></div>}
@@ -428,6 +440,57 @@ export default function Topics(c:Ctx & {preferredWriter?: WriterPreference | nul
         </table></div>}
       </> : null}
     </Modal>}
-    {modal&&<Modal title="新增素材" onClose={()=>setModal(false)}><form onSubmit={e=>{e.preventDefault();const data=Object.fromEntries(new FormData(e.currentTarget));c.run(async()=>{await post('/records/materials',data);setModal(false)},'素材已保存')}}><Field label="标题"><input name="title" required/></Field><Field label="正文 / 原话"><textarea name="body" rows={5}/></Field><Field label="作者"><input name="author"/></Field><Field label="来源平台"><select name="platform"><option>抖音</option><option>小红书</option><option>视频号</option><option>其他</option></select></Field><Field label="来源链接"><input name="source"/></Field><div className="modal-actions"><button className="primary">保存素材</button></div></form></Modal>}
+    {modal&&<Modal title="新增素材" onClose={()=>{if(!importingLink)setModal(false)}}>
+      <form onSubmit={async e=>{
+        e.preventDefault();
+        if(!linkInput.trim()||importingLink)return;
+        setImportingLink(true);
+        try{
+          const res=await c.run(()=>post('/materials/import-link',{source:linkInput.trim()}));
+          if(res){
+            c.notify(res.notice||'素材已通过来源链接匹配加入');
+            setLinkInput('');
+            setModal(false);
+            setBudgetPulse(v=>v+1);
+          }
+        }finally{
+          setImportingLink(false);
+        }
+      }}>
+        <p className="muted link-import-hint">粘贴抖音、小红书、视频号或公众号的作品链接或分享口令，点击「加入」后系统将自动搜索匹配并加载标题、正文、作者及互动数据入库（视频作品自动排队提取逐字稿）。</p>
+        <Field label="来源链接">
+          <textarea
+            name="source"
+            required
+            rows={3}
+            disabled={importingLink}
+            value={linkInput}
+            onChange={e=>setLinkInput(e.target.value)}
+            placeholder="粘贴作品链接或完整分享口令，例如：https://v.douyin.com/... 或 https://www.xiaohongshu.com/explore/..."
+          />
+        </Field>
+        {detectLinkPlatform(linkInput) && (
+          <div className="link-detect-row">
+            <span className="link-detect-badge"><Link2 size={12} /> 已识别来源：{detectLinkPlatform(linkInput)}</span>
+          </div>
+        )}
+        {importingLink && <CartoonLoading compact text="正在识别来源链接并加载匹配素材内容，请稍等…" />}
+        <div className="modal-actions">
+          <button type="button" disabled={importingLink} onClick={()=>setModal(false)}>取消</button>
+          <button className="primary" type="submit" disabled={importingLink||!linkInput.trim()}>{importingLink?'正在匹配加入…':'加入'}</button>
+        </div>
+      </form>
+      <details className="manual-fallback-details">
+        <summary>没有来源链接？展开手工填写</summary>
+        <form onSubmit={e=>{e.preventDefault();const data=Object.fromEntries(new FormData(e.currentTarget));c.run(async()=>{await post('/records/materials',data);setModal(false)},'素材已保存')}}>
+          <Field label="标题"><input name="title" required disabled={importingLink}/></Field>
+          <Field label="正文 / 原话"><textarea name="body" rows={4} disabled={importingLink}/></Field>
+          <Field label="作者"><input name="author" disabled={importingLink}/></Field>
+          <Field label="来源平台"><select name="platform" disabled={importingLink}><option>抖音</option><option>小红书</option><option>视频号</option><option>公众号</option><option>其他</option></select></Field>
+          <Field label="来源链接（可选）"><input name="source" disabled={importingLink}/></Field>
+          <div className="modal-actions"><button type="submit" disabled={importingLink}>手工保存素材</button></div>
+        </form>
+      </details>
+    </Modal>}
   </>;
 }

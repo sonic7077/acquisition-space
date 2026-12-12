@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from ..db import Record, User, as_record, business_today
 from ..discovery import rules_for
+from ..permissions import has_feature
 from ..security import require_ip, admin_only, can_record, require_record, can_ip
 from .common import queue, IntegrationError, tikhub_budget_calls
 from .feishu import Feishu
@@ -57,6 +58,30 @@ class SyncInput(BaseModel):
     all_scopes: bool = False
     writable_scopes: bool = False
     include_library: bool = False
+
+
+class AuthorLinkImportInput(BaseModel):
+    source: str = Field(min_length=1, max_length=2000)
+    ip_id: str | None = None
+    tier: str = Field(default='未分层', max_length=40)
+    note: str = Field(default='', max_length=2000)
+    enabled: bool = True
+    is_own: bool = False
+
+    @field_validator('ip_id')
+    @classmethod
+    def empty_author_ip(cls, value):
+        return value or None
+
+
+class MaterialLinkImportInput(BaseModel):
+    source: str = Field(min_length=1, max_length=2000)
+    ip_id: str | None = None
+
+    @field_validator('ip_id')
+    @classmethod
+    def empty_material_ip(cls, value):
+        return value or None
 
 
 def register(app, get_db, current, audit):
@@ -310,6 +335,44 @@ def register(app, get_db, current, audit):
         ready(db)
         opts = search_options(data)
         return enqueue(db, user, data.ip_id, 'collection', opts)
+
+    @app.post('/api/authors/import-link')
+    def import_author_link(data: AuthorLinkImportInput, user=Depends(current), db=Depends(get_db)):
+        from .link_import import import_author_by_link
+        if not has_feature(db, user, 'authors'):
+            raise HTTPException(403, '当前账号无权新增对标博主')
+        if data.ip_id:
+            require_ip(db, user, data.ip_id)
+        result = import_author_by_link(
+            app,
+            db,
+            user,
+            data.source,
+            ip_id=data.ip_id,
+            tier=data.tier,
+            note=data.note,
+            enabled=data.enabled,
+            is_own=data.is_own,
+        )
+        audit(db, user, '链接导入对标博主', result['author']['id'])
+        return result
+
+    @app.post('/api/materials/import-link')
+    def import_material_link(data: MaterialLinkImportInput, user=Depends(current), db=Depends(get_db)):
+        from .link_import import import_material_by_link
+        if not has_feature(db, user, 'materials'):
+            raise HTTPException(403, '当前账号无权新增素材')
+        if data.ip_id:
+            require_ip(db, user, data.ip_id)
+        result = import_material_by_link(
+            app,
+            db,
+            user,
+            data.source,
+            ip_id=data.ip_id,
+        )
+        audit(db, user, '链接导入素材', result['material']['id'])
+        return result
 
     @app.get('/api/discovery/rules')
     def discovery_rules(user=Depends(current), db=Depends(get_db)):

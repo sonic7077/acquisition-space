@@ -613,3 +613,88 @@ test('爆款指标小白可读、互动融入评论、获取人仅管理员可�
   await page.getByRole('button', { name: '选题库', exact: true }).click();
   await expect(page.locator('.topics-table thead')).not.toContainText('获取人');
 });
+
+test('新增博主与手工新增素材支持粘贴来源链接点击加入自动匹配加载入库', async ({ page }) => {
+  const importedAuthors: any[] = [];
+  const importedMaterials: any[] = [];
+  let postedAuthorBody: any = null;
+  let postedMaterialBody: any = null;
+
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({ json: { id: 'admin-1', name: '管理员', role: 'admin', features: ['authors', 'materials', 'leads', 'drafts'] } }),
+  );
+  await page.route('**/api/ops/nodes', (route) => route.fulfill({ json: { nodes: [], my_node: null } }));
+  await page.route(/\/api\/notifications(?:\?|$)/, (route) =>
+    route.fulfill({ json: { unread_count: 0, items: [], pending_publish: { count: 0 }, unread_dm: { count: 0 } } }),
+  );
+  await page.route('**/api/collection/status', (route) =>
+    route.fulfill({ json: { configured: true, enabled: true, daily_budget: 100, today_calls: 2, budget_date: '2026-12-12', platforms: ['抖音', '小红书', '视频号'], platform_ids: ['douyin', 'xiaohongshu', 'wechat_channels'] } }),
+  );
+  await page.route('**/api/discovery/rules', (route) => route.fulfill({ json: {} }));
+  await page.route('**/api/discovery/searches', (route) => route.fulfill({ json: [] }));
+  await page.route('**/api/collection/runs', (route) => route.fulfill({ json: [] }));
+  await page.route('**/api/records/authors', (route) => route.fulfill({ json: importedAuthors }));
+  await page.route('**/api/records/materials', (route) => route.fulfill({ json: importedMaterials }));
+
+  await page.route('**/api/authors/import-link', async (route) => {
+    postedAuthorBody = route.request().postDataJSON();
+    const author = {
+      id: 'auth-link-1',
+      title: '养宠张大夫',
+      platform: '抖音',
+      platform_id: '9988776655',
+      followers: 48500,
+      tier: postedAuthorBody.tier || '未分层',
+      note: postedAuthorBody.note || '',
+      enabled: postedAuthorBody.enabled,
+      is_own: postedAuthorBody.is_own,
+      source: 'https://www.douyin.com/user/MS4wLjABAAAA_PET_EXPERT_01',
+      collected_at: '2026-12-12T09:50:00Z',
+    };
+    importedAuthors.push(author);
+    await route.fulfill({ json: { author, platform: '抖音', resolve_mode: 'tikhub_profile', notice: '已通过链接匹配并加入抖音博主「养宠张大夫」' } });
+  });
+
+  await page.route('**/api/materials/import-link', async (route) => {
+    postedMaterialBody = route.request().postDataJSON();
+    const material = {
+      id: 'mat-link-1',
+      title: '幼猫疫苗和驱虫全周期避坑表',
+      body: '新手养猫必存时间表',
+      author: '小刺猬宠物课',
+      platform: '小红书',
+      likes: 2300,
+      comments_count: 185,
+      source: 'https://www.xiaohongshu.com/explore/67a1b2c30000000012345678',
+      collected_at: '2026-12-12T09:51:00Z',
+    };
+    importedMaterials.push(material);
+    await route.fulfill({ json: { material, platform: '小红书', resolve_mode: 'tikhub_detail', transcript_queued: false, notice: '已通过链接匹配并加入小红书素材「幼猫疫苗和驱虫全周期避坑表」' } });
+  });
+
+  // 1. 新增对标博主 via source link
+  await page.goto('/#authors');
+  await page.getByRole('button', { name: '新增对标博主', exact: true }).click();
+  const authDlg = page.getByRole('dialog', { name: '新增博主' });
+  await authDlg.getByLabel('来源链接').fill('https://www.douyin.com/user/MS4wLjABAAAA_PET_EXPERT_01');
+  await expect(authDlg.getByText('已识别来源：抖音')).toBeVisible();
+  await authDlg.getByLabel('博主分层').first().selectOption('头部同行');
+  await authDlg.getByRole('button', { name: '加入', exact: true }).click();
+  await expect(page.getByText('养宠张大夫', { exact: true })).toBeVisible();
+  expect(postedAuthorBody).toMatchObject({
+    source: 'https://www.douyin.com/user/MS4wLjABAAAA_PET_EXPERT_01',
+    tier: '头部同行',
+    enabled: true,
+  });
+
+  // 2. 手工新增素材 via source link
+  await page.goto('/#materials');
+  await page.getByRole('button', { name: '手工新增素材', exact: true }).click();
+  const matDlg = page.getByRole('dialog', { name: '新增素材' });
+  await matDlg.getByLabel('来源链接', { exact: true }).fill('https://www.xiaohongshu.com/explore/67a1b2c30000000012345678');
+  await expect(matDlg.getByText('已识别来源：小红书')).toBeVisible();
+  await matDlg.getByRole('button', { name: '加入', exact: true }).click();
+  await expect(page.getByText('幼猫疫苗和驱虫全周期避坑表', { exact: true })).toBeVisible();
+  expect(postedMaterialBody).toEqual({ source: 'https://www.xiaohongshu.com/explore/67a1b2c30000000012345678' });
+});
+
