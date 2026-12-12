@@ -293,3 +293,64 @@ def test_long_video_segmented_checkpoint_resumes_without_extra_tikhub_budget(tmp
     # Cache directory cleaned up after completion
     cache_root = app.state.data_dir / 'transcript-cache'
     assert not list(cache_root.iterdir())
+
+
+def test_download_media_follows_allowlisted_cdn_redirect_and_blocks_unsafe_redirect(tmp_path):
+    import pytest
+    from backend.app.integrations import transcript
+    import time as _time
+
+    payload = b'RIFF' + b'\x00' * 100
+    seen_hosts = []
+
+    def handler(req: httpx.Request):
+        seen_hosts.append(req.url.host)
+        if req.url.host == 'v26-web.douyinvod.com':
+            return httpx.Response(302, headers={'Location': 'https://v9-cold.zjcdn.com/edge.mp4'})
+        if req.url.host == 'v9-cold.zjcdn.com':
+            return httpx.Response(200, headers={'Content-Type': 'video/mp4', 'Content-Length': str(len(payload))}, content=payload)
+        if req.url.host == 'v1-bad.douyinvod.com':
+            return httpx.Response(302, headers={'Location': 'http://127.0.0.1/secret'})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False) as http:
+        out_ok = tmp_path / 'ok.media'
+        transcript.download_media(
+            http, 'https://v26-web.douyinvod.com/origin.mp4', out_ok, _time.monotonic(), lambda *_: None, platform='抖音',
+        )
+        assert out_ok.read_bytes() == payload
+        assert seen_hosts == ['v26-web.douyinvod.com', 'v9-cold.zjcdn.com']
+
+        out_bad = tmp_path / 'bad.media'
+        with pytest.raises(transcript.IntegrationError):
+            transcript.download_media(
+                http, 'https://v1-bad.douyinvod.com/origin.mp4', out_bad, _time.monotonic(), lambda *_: None, platform='抖音',
+            )
+        assert '127.0.0.1' not in seen_hosts
+
+
+def test_audio_file_overwrites_stale_target_with_ffmpeg_y(tmp_path, monkeypatch):
+    from backend.app.integrations import transcript
+
+    src = tmp_path / 'original.media'
+    src.write_bytes(b'\x00\x00\x00\x18ftypmp42')
+    stale_target = tmp_path / 'audio.wav'
+    # Simulate leftover corrupted partial wav from an interrupted prior run
+    stale_target.write_bytes(b'corrupted-partial-bytes')
+
+    recorded_cmd = []
+
+    def fake_run(cmd, **kwargs):
+        recorded_cmd.extend(cmd)
+        assert '-y' in cmd
+        assert not stale_target.exists()  # Must be pre-unlinked before ffmpeg runs
+        stale_target.write_bytes(_make_wav_bytes(1))
+
+    monkeypatch.setattr(transcript, 'ffmpeg_executable', lambda: '/usr/bin/ffmpeg')
+    monkeypatch.setattr(transcript.subprocess, 'run', fake_run)
+
+    result = transcript.audio_file(src, stale_target)
+    assert result == stale_target
+    assert '-y' in recorded_cmd
+    assert 'flv,mpegts' in ' '.join(recorded_cmd)
+

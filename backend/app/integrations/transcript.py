@@ -65,8 +65,7 @@ FASTER_WHISPER_MIRRORS = (
 )
 FASTER_WHISPER_WORKER = Path(__file__).with_name('faster_whisper_worker.py')
 MEDIA_DOMAINS = {
-    '抖音': ('douyinvod.com', 'douyinpic.com', 'bytecdn.cn', 'bytecdn.com',
-           'v5-dy-ov-experiment.zjcdn.com', 'v3-dy-o.zjcdn.com'),
+    '抖音': ('douyinvod.com', 'douyinpic.com', 'bytecdn.cn', 'bytecdn.com', 'zjcdn.com'),
     '小红书': ('xhscdn.com', 'xiaohongshu.com', 'xhsimg.com'),
     '视频号': ('video.qq.com', 'weixin.qq.com'),
 }
@@ -284,8 +283,8 @@ def _parse_content_range_total(header_value: str, expected_start: int) -> int | 
     return int(match.group(3)) if match.group(3).isdigit() else 0
 
 
-def download_media(http, url, path, started, progress):
-    # CDN requests carry no API credentials and cannot follow a redirect.
+def download_media(http, url, path, started, progress, *, platform: str | None = None):
+    # CDN requests carry no API credentials; only allowlisted HTTPS same-platform CDN redirects may be followed.
     # Supports HTTP Range checkpoint resume across transient mid-stream drops.
     path = Path(path)
     if path.is_file() and path.stat().st_size > 0:
@@ -300,7 +299,10 @@ def download_media(http, url, path, started, progress):
     sig_path.write_text(url_sig, encoding='utf-8')
 
     reported = 15
-    for attempt in range(DOWNLOAD_RESUME_ATTEMPTS):
+    current_url = url
+    redirects_used = 0
+    attempt = 0
+    while attempt < DOWNLOAD_RESUME_ATTEMPTS:
         offset = part_path.stat().st_size if part_path.is_file() else 0
         if offset > MAX_MEDIA_BYTES:
             part_path.unlink(missing_ok=True)
@@ -309,9 +311,18 @@ def download_media(http, url, path, started, progress):
         if offset > 0:
             headers['Range'] = f'bytes={offset}-'
         try:
-            with http.stream('GET', url, headers=headers, timeout=20) as response:
+            with http.stream('GET', current_url, headers=headers, timeout=20) as response:
+                if response.status_code in (301, 302, 303, 307, 308):
+                    loc = (response.headers.get('location') or response.headers.get('Location') or '').strip()
+                    safe_next = media_url(loc, platform, allow_http_upgrade=False) if (platform and loc) else None
+                    if safe_next and redirects_used < 2:
+                        current_url = safe_next
+                        redirects_used += 1
+                        continue
+                    raise IntegrationError('平台视频暂时无法读取，请核对原视频或手工补充逐字稿')
                 if response.status_code == 416 and offset > 0:
                     part_path.unlink(missing_ok=True)
+                    attempt += 1
                     continue
                 resumed = response.status_code == 206 and offset > 0
                 if response.status_code not in (200, 206):
@@ -326,6 +337,7 @@ def download_media(http, url, path, started, progress):
                     range_total = _parse_content_range_total(response.headers.get('content-range', ''), offset)
                     if range_total is None:
                         part_path.unlink(missing_ok=True)
+                        attempt += 1
                         continue
                     expected = range_total
                     if expected > MAX_MEDIA_BYTES:
@@ -366,6 +378,7 @@ def download_media(http, url, path, started, progress):
                     raise IntegrationError('平台返回的视频为空，请手工补充逐字稿')
                 if expected and total < expected:
                     if attempt < DOWNLOAD_RESUME_ATTEMPTS - 1 and (time.monotonic() - started) < MEDIA_TRANSFER_SECONDS:
+                        attempt += 1
                         continue
                     raise RetryableTranscriptError('视频下载不完整，已保留断点，将自动续传提取')
                 os.replace(part_path, path)
@@ -375,21 +388,24 @@ def download_media(http, url, path, started, progress):
             partial_bytes = part_path.stat().st_size if part_path.is_file() else 0
             if partial_bytes > 0 and attempt < DOWNLOAD_RESUME_ATTEMPTS - 1 and (time.monotonic() - started) < MEDIA_TRANSFER_SECONDS:
                 progress(reported, '网络波动，正在断点续传视频')
+                attempt += 1
                 continue
             if partial_bytes > 0:
                 raise RetryableTranscriptError('视频下载中断，已保留断点，将自动续传提取') from None
             raise
 
 
-def read_platform_audio(http, urls, media, target, progress):
+def read_platform_audio(http, urls, media, target, progress, *, platform: str | None = None):
     started = time.monotonic()
     size_failure = audio_failure = retryable_failure = None
+    total_urls = len(urls)
     for index, url in enumerate(urls):
         if time.monotonic() - started > MEDIA_TRANSFER_SECONDS:
             break
-        progress(15, '尝试备用媒体' if index else '下载视频')
+        stage_label = f'切换备用线路下载（{index + 1}/{total_urls}）' if index else '下载视频'
+        progress(15, stage_label)
         try:
-            download_media(http, url, media, started, progress)
+            download_media(http, url, media, started, progress, platform=platform)
         except MediaTooLarge as error:
             size_failure = error
             continue
@@ -403,7 +419,7 @@ def read_platform_audio(http, urls, media, target, progress):
             return audio_file(media, target)
         except IntegrationError as error:
             audio_failure = error
-            target.unlink(missing_ok=True)
+            Path(target).unlink(missing_ok=True)
             Path(media).unlink(missing_ok=True)
     if audio_failure:
         raise audio_failure
@@ -449,14 +465,16 @@ def audio_file(source, target):
     if not ffmpeg and not pyav_available():
         raise HTTPException(409, '音轨提取需要本机安装 FFmpeg 或 PyAV，请联系管理员或手工补充逐字稿')
     try:
+        # Remove any stale incomplete output file from an interrupted prior run and force overwrite (-y).
+        Path(target).unlink(missing_ok=True)
         if ffmpeg:
             subprocess.run(
-                [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-protocol_whitelist', 'file',
-                 '-format_whitelist', 'mov,matroska,webm,mp3,wav,ogg,aac,flac,m4v',
+                [ffmpeg, '-y', '-hide_banner', '-loglevel', 'error', '-nostdin', '-protocol_whitelist', 'file',
+                 '-format_whitelist', 'mov,matroska,webm,mp3,wav,ogg,aac,flac,m4v,flv,mpegts',
                  '-threads', '1', '-i', str(source), '-map', '0:a:0', '-ac', '1', '-ar', '16000',
                  '-c:a', 'pcm_s16le', '-t', str(MAX_AUDIO_SECONDS + 1), str(target)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=90, check=True,
+                timeout=150, check=True,
             )
         else:
             from scripts.pyav_media import convert_audio_to_wav
@@ -1195,10 +1213,11 @@ def execute_transcript(app, key, prepared, audit):
                 audio = None
                 if saved_urls:
                     try:
-                        audio = read_platform_audio(http, saved_urls, media_path, audio_target, progress)
+                        audio = read_platform_audio(http, saved_urls, media_path, audio_target, progress, platform=identity.platform)
                     except (IntegrationError, RetryableTranscriptError, MediaTooLarge, httpx.HTTPError):
                         # Saved CDN link may have expired; fall back to refreshing fresh media URLs below.
                         audio = None
+                        progress(15, '缓存直链已过期，正在刷新原视频下载线路')
                 if audio is None:
                     if not collection.get('enabled') or not collection.get('api_key_encrypted'):
                         raise HTTPException(409, '视频直链已过期且未启用采集服务，请管理员配置后再试或手工补充逐字稿')
@@ -1223,7 +1242,7 @@ def execute_transcript(app, key, prepared, audit):
                                 fresh_mat.payload = {**fresh_mat.payload, 'media_urls': urls[:3]}
                                 fresh_mat.updated_at = now()
                                 db.commit()
-                    audio = read_platform_audio(http, urls, media_path, audio_target, progress)
+                    audio = read_platform_audio(http, urls, media_path, audio_target, progress, platform=identity.platform)
                 duration = wav_duration_seconds(audio)
                 if duration > seg_threshold:
                     # Persist normalized audio.wav & checkpoint for long videos; remove raw video immediately to save disk.
