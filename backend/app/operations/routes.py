@@ -693,8 +693,22 @@ def register_operations(app, authenticated_user):
         return service.get_dm_heartbeat_status(actor, trigger=True)
 
     @app.get("/api/ops/messages/sessions/{session_id}/messages")
-    def session_messages(session_id: str, account_id: str, refresh: bool = False, actor=Depends(actor_dep)):
-        return service.get_session_messages(actor, session_id, account_id, refresh=refresh)
+    def session_messages(
+        session_id: str,
+        account_id: str,
+        refresh: bool = False,
+        peer_uid: str = "",
+        peer_nickname: str = "",
+        actor=Depends(actor_dep),
+    ):
+        return service.get_session_messages(
+            actor,
+            session_id,
+            account_id,
+            refresh=refresh,
+            peer_uid=peer_uid,
+            peer_nickname=peer_nickname,
+        )
 
     @app.post("/api/ops/messages/sessions/{session_id}/send")
     def send_message(session_id: str, data: SendMessageInput, actor=Depends(actor_dep)):

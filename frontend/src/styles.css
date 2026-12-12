@@ -3758,6 +3758,27 @@ footer {
   color: #334155;
   font-weight: 600;
 }
+.dm-dir-badge,
+.ops-dir-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+.dm-dir-badge.is-self,
+.ops-dir-tag.is-self {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+.dm-dir-badge.is-peer,
+.ops-dir-tag.is-peer {
+  background: #f1f5f9;
+  color: #475569;
+}
 .dm-msg-bubble {
   display: inline-flex;
   align-items: baseline;

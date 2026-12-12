@@ -29,7 +29,19 @@ const MSG_TYPE_LABEL: Record<string, string> = {
   audio: "语音",
   card: "卡片",
   emoji: "表情",
+  system: "系统",
 };
+
+function buildSessionMessagesUrl(target: Row, refresh: boolean): string {
+  const params = new URLSearchParams();
+  params.set("account_id", String(target.account_id || ""));
+  params.set("refresh", refresh ? "true" : "false");
+  const peerUid = String(target.peerUid || target.toUserId || target.peer_uid || "").trim();
+  const peerNick = String(target.peerNickname || target.nickname || "").trim();
+  if (peerUid) params.set("peer_uid", peerUid);
+  if (peerNick) params.set("peer_nickname", peerNick);
+  return `/ops/messages/sessions/${encodeURIComponent(String(target.sessionId || ""))}/messages?${params.toString()}`;
+}
 
 function loadInitialHeartbeat(): string {
   try {
@@ -310,10 +322,7 @@ export default function OpsInteractions({
       beatCount += 1;
       const shouldRefreshLive = beatCount % 3 === 0;
       try {
-        const d = await api<Row>(
-          `/ops/messages/sessions/${msgTarget.sessionId}/messages?account_id=${encodeURIComponent(msgTarget.account_id)}&refresh=${shouldRefreshLive ? "true" : "false"}`,
-          { cache: "no-store" },
-        );
+        const d = await api<Row>(buildSessionMessagesUrl(msgTarget, shouldRefreshLive), { cache: "no-store" });
         if (!cancelled) {
           setMessages(d.list || []);
           if (d.fetched_at) setMsgFetchedAt(String(d.fetched_at));
@@ -374,9 +383,7 @@ export default function OpsInteractions({
     setMessages([]);
     setMsgLoading(true);
     try {
-      const d = await api<Row>(
-        `/ops/messages/sessions/${s.sessionId}/messages?account_id=${encodeURIComponent(s.account_id)}&refresh=true`,
-      );
+      const d = await api<Row>(buildSessionMessagesUrl(s, true));
       setMessages(d.list || []);
       setMsgFetchedAt(String(d.fetched_at || ""));
       if (opts?.withAiDraft) {
@@ -398,9 +405,7 @@ export default function OpsInteractions({
     if (!msgTarget?.account_id) return;
     setMsgLoading(true);
     try {
-      const d = await api<Row>(
-        `/ops/messages/sessions/${msgTarget.sessionId}/messages?account_id=${encodeURIComponent(msgTarget.account_id)}&refresh=true`,
-      );
+      const d = await api<Row>(buildSessionMessagesUrl(msgTarget, true));
       setMessages(d.list || []);
       setMsgFetchedAt(String(d.fetched_at || ""));
     } catch (err) {
@@ -433,9 +438,7 @@ export default function OpsInteractions({
         text: msgDraft,
       });
       setMsgDraft("");
-      const d = await api<Row>(
-        `/ops/messages/sessions/${msgTarget.sessionId}/messages?account_id=${encodeURIComponent(msgTarget.account_id)}&refresh=true`,
-      );
+      const d = await api<Row>(buildSessionMessagesUrl(msgTarget, true));
       setMessages(d.list || []);
       setMsgFetchedAt(String(d.fetched_at || ""));
       onUnreadChangeRef.current?.();
@@ -761,6 +764,11 @@ export default function OpsInteractions({
                       </td>
                       <td>
                         <div className="ops-content-main">
+                          {s.lastSelfSend === true || s.lastDirection === "out" ? (
+                            <span className="ops-dir-tag is-self">我方</span>
+                          ) : s.lastSelfSend === false || s.lastDirection === "in" ? (
+                            <span className="ops-dir-tag is-peer">对方</span>
+                          ) : null}
                           {typeTag && <span className="ops-msg-type-tag">{typeTag}</span>}
                           <span>{s.lastMessage || "—"}</span>
                         </div>
@@ -873,15 +881,25 @@ export default function OpsInteractions({
               <CartoonLoading compact text="正在加载私信对话记录…" />
             ) : messages.length ? (
               messagePage.items.map((m, idx) => {
-                const isSelf = Boolean(m.isSelf || m.direction === "out");
+                const isSelf = Boolean(m.isSelf || m.fromSelf || m.direction === "out");
                 const typeTag = MSG_TYPE_LABEL[String(m.messageType || "")];
+                const defaultName = isSelf
+                  ? String(msgTarget.account_nickname || "我")
+                  : String(msgTarget.peerNickname || msgTarget.nickname || "对方");
+                const rawName = String(m.senderName || "").trim();
+                const displayName =
+                  rawName && rawName !== "对方" && rawName !== "我" ? rawName : defaultName;
+                const showNameText = displayName && displayName !== (isSelf ? "我" : "对方");
                 return (
                   <div
                     key={m.id || messagePage.offset + idx}
                     className={`dm-msg ${isSelf ? "is-self" : "is-peer"}`}
                   >
                     <div className="dm-msg-meta">
-                      <strong>{m.senderName || (isSelf ? "我" : "对方")}</strong>
+                      <span className={`dm-dir-badge ${isSelf ? "is-self" : "is-peer"}`}>
+                        {isSelf ? "我方" : "对方"}
+                      </span>
+                      {showNameText && <strong>{displayName}</strong>}
                       {m.createTime && <span>{m.createTime}</span>}
                     </div>
                     <div className="dm-msg-bubble">

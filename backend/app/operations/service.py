@@ -7545,6 +7545,161 @@ class VcatOperationsService:
         return time_ts >= int(cutoff.timestamp())
 
     @staticmethod
+    def _parse_bool_flag(val: Any) -> bool | None:
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            if val == 1:
+                return True
+            if val == 0:
+                return False
+            return None
+        s = str(val).strip().lower()
+        if s in ("true", "1", "yes", "y", "on"):
+            return True
+        if s in ("false", "0", "no", "n", "off"):
+            return False
+        return None
+
+    @staticmethod
+    def _extract_session_meta(payload: Any) -> dict[str, Any]:
+        """Extract top-level session metadata returned alongside vcat_get_session_messages."""
+        if not isinstance(payload, dict):
+            return {}
+        if isinstance(payload.get("session"), dict):
+            return payload["session"]
+        for wrap in ("data", "result", "payload"):
+            inner = payload.get(wrap)
+            if isinstance(inner, dict) and isinstance(inner.get("session"), dict):
+                return inner["session"]
+        return {}
+
+    @staticmethod
+    def _infer_message_direction(
+        raw: dict[str, Any],
+        *,
+        account_uid: str = "",
+        account_nickname: str = "",
+        peer_uid: str = "",
+        peer_nickname: str = "",
+        sender_name: str = "",
+    ) -> bool:
+        """Infer whether a DM message was sent by our own account (True) or by the peer (False)."""
+        parse_bool = VcatOperationsService._parse_bool_flag
+        # 1. Explicit self-send boolean flags (Xiaovmao uses `fromSelf`)
+        for flag_key in (
+            "fromSelf", "from_self", "isSelf", "is_self", "fromMe", "from_me",
+            "isFromMe", "is_from_me", "isMe", "is_me", "isMine", "is_mine",
+            "selfSend", "self_send", "isSend", "is_send", "isSender", "is_sender",
+            "sentByMe", "sendBySelf", "isOwner", "is_owner", "isAuthor", "is_author",
+            "self", "mine",
+        ):
+            parsed = parse_bool(raw.get(flag_key))
+            if parsed is not None:
+                return parsed
+
+        # 2. Explicit inverse peer flags
+        for inv_key in (
+            "fromPeer", "from_peer", "isPeer", "is_peer", "isOther", "is_other",
+            "fromOther", "from_other", "isReceive", "is_receive",
+        ):
+            parsed = parse_bool(raw.get(inv_key))
+            if parsed is not None:
+                return not parsed
+
+        # 3. Explicit direction / role / side / senderType tokens
+        out_tokens = {
+            "out", "outbound", "outgoing", "send", "sent", "self", "me", "mine",
+            "owner", "author", "host", "right", "seller", "kf", "assistant",
+            "我", "自己", "我方", "发送",
+        }
+        in_tokens = {
+            "in", "inbound", "incoming", "recv", "receive", "received", "peer",
+            "other", "user", "fan", "fans", "customer", "buyer", "left",
+            "对方", "粉丝", "接收",
+        }
+        for dir_key in (
+            "direction", "dir", "msgDirection", "msg_direction", "side", "align",
+            "role", "senderRole", "sender_role", "senderType", "sender_type",
+            "fromType", "from_type", "flow",
+        ):
+            raw_val = raw.get(dir_key)
+            if raw_val not in (None, "") and not isinstance(raw_val, (dict, list)):
+                tok = str(raw_val).strip().lower()
+                if tok in out_tokens:
+                    return True
+                if tok in in_tokens:
+                    return False
+
+        # 4. Sender UID vs account/peer UID
+        sender_obj = raw.get("sender") if isinstance(raw.get("sender"), dict) else {}
+        from_obj = raw.get("from") if isinstance(raw.get("from"), dict) else {}
+        sender_uid = str(
+            raw.get("senderUid")
+            or raw.get("sender_uid")
+            or raw.get("senderId")
+            or raw.get("sender_id")
+            or raw.get("fromUid")
+            or raw.get("from_uid")
+            or raw.get("fromId")
+            or raw.get("from_id")
+            or raw.get("fromUserId")
+            or raw.get("from_user_id")
+            or sender_obj.get("uid")
+            or sender_obj.get("id")
+            or sender_obj.get("userId")
+            or from_obj.get("uid")
+            or from_obj.get("id")
+            or from_obj.get("userId")
+            or ""
+        ).strip()
+        acc_uid_clean = (account_uid or "").strip()
+        peer_uid_clean = (peer_uid or "").strip()
+        if sender_uid:
+            if acc_uid_clean and sender_uid == acc_uid_clean:
+                return True
+            if peer_uid_clean and sender_uid == peer_uid_clean:
+                return False
+
+        # 5. Receiver UID vs account/peer UID
+        to_obj = raw.get("to") if isinstance(raw.get("to"), dict) else {}
+        receiver_uid = str(
+            raw.get("toUid")
+            or raw.get("to_uid")
+            or raw.get("toId")
+            or raw.get("to_id")
+            or raw.get("toUserId")
+            or raw.get("to_user_id")
+            or raw.get("receiverUid")
+            or raw.get("receiver_uid")
+            or raw.get("receiverId")
+            or raw.get("receiver_id")
+            or to_obj.get("uid")
+            or to_obj.get("id")
+            or to_obj.get("userId")
+            or ""
+        ).strip()
+        if receiver_uid:
+            if acc_uid_clean and receiver_uid == acc_uid_clean:
+                return False
+            if peer_uid_clean and receiver_uid == peer_uid_clean:
+                return True
+
+        # 6. Sender nickname fallback
+        s_name = (sender_name or "").strip()
+        acc_nick = (account_nickname or "").strip()
+        peer_nick = (peer_nickname or "").strip()
+        if s_name:
+            if acc_nick and s_name == acc_nick and s_name != peer_nick:
+                return True
+            if peer_nick and s_name == peer_nick:
+                return False
+
+        return False
+
+    @staticmethod
     def _format_interaction_content(raw_val: Any, raw_row: dict[str, Any] | None = None) -> tuple[str, str]:
         """Normalize message/comment body whitespace and classify messageType."""
         raw_txt = VcatOperationsService._unwrap_text_field(raw_val)
@@ -7563,29 +7718,61 @@ class VcatOperationsService:
             ).strip().lower()
             if raw_type in ("image", "img", "pic", "picture", "photo", "2"):
                 msg_type = "image"
-            elif raw_type in ("video", "4"):
+            elif raw_type in ("video", "sharevideo", "share_video", "4"):
                 msg_type = "video"
             elif raw_type in ("audio", "voice", "3"):
                 msg_type = "audio"
-            elif raw_type in ("note", "post", "share_note", "feed", "article"):
+            elif raw_type in ("note", "post", "sharenote", "share_note", "feed", "article", "sharefeed", "share_feed"):
                 msg_type = "note"
-            elif raw_type in ("card", "share", "link", "product", "goods"):
+            elif raw_type in ("card", "share", "sharecard", "share_card", "shareuser", "share_user", "link", "product", "goods", "sharegoods", "share_goods", "businesscard"):
                 msg_type = "card"
-            elif raw_type in ("emoji", "sticker", "emotion"):
+            elif raw_type in ("emoji", "sticker", "emotion", "emoticon"):
                 msg_type = "emoji"
+            elif raw_type in ("system", "recall", "revoke", "notice", "tips", "tip"):
+                msg_type = "system"
+
+        placeholder_map: dict[str, tuple[str, str]] = {
+            "[sharevideo消息]": ("[分享视频]", "video"),
+            "[video消息]": ("[视频]", "video"),
+            "[sharenote消息]": ("[分享笔记]", "note"),
+            "[sharefeed消息]": ("[分享笔记]", "note"),
+            "[note消息]": ("[笔记]", "note"),
+            "[image消息]": ("[图片]", "image"),
+            "[img消息]": ("[图片]", "image"),
+            "[picture消息]": ("[图片]", "image"),
+            "[audio消息]": ("[语音]", "audio"),
+            "[voice消息]": ("[语音]", "audio"),
+            "[sharecard消息]": ("[分享卡片]", "card"),
+            "[sharegoods消息]": ("[分享商品]", "card"),
+            "[shareproduct消息]": ("[分享商品]", "card"),
+            "[shareuser消息]": ("[分享名片]", "card"),
+            "[card消息]": ("[卡片]", "card"),
+            "[emoji消息]": ("[表情]", "emoji"),
+            "[sticker消息]": ("[表情]", "emoji"),
+            "[recall消息]": ("[消息已撤回]", "system"),
+            "[revoke消息]": ("[消息已撤回]", "system"),
+        }
+        lower_clean = clean_txt.lower()
+        if lower_clean in placeholder_map:
+            human_label, inferred_type = placeholder_map[lower_clean]
+            clean_txt = human_label
+            if msg_type == "text":
+                msg_type = inferred_type
 
         if msg_type == "text" and clean_txt:
-            if clean_txt.startswith("[笔记]"):
+            if clean_txt.startswith(("[笔记]", "[分享笔记]")):
                 msg_type = "note"
             elif clean_txt.startswith(("[图片]", "[图像]", "[照片]")):
                 msg_type = "image"
-            elif clean_txt.startswith("[视频]"):
+            elif clean_txt.startswith(("[视频]", "[分享视频]")):
                 msg_type = "video"
             elif clean_txt.startswith("[语音]"):
                 msg_type = "audio"
-            elif clean_txt.startswith(("[卡片]", "[链接]", "[分享]", "[商品]")):
+            elif clean_txt.startswith(("[卡片]", "[链接]", "[分享]", "[商品]", "[分享卡片]", "[分享名片]", "[分享商品]")):
                 msg_type = "card"
-            elif re.match(r"^(?:\[[^\[\]\n]{1,12}\]\s*)+$", clean_txt):
+            elif clean_txt.startswith("[消息已撤回]"):
+                msg_type = "system"
+            elif not clean_txt.endswith("消息]") and re.match(r"^(?:\[[^\[\]\n]{1,12}\]\s*)+$", clean_txt):
                 msg_type = "emoji"
 
         if not clean_txt and msg_type != "text":
@@ -7596,6 +7783,7 @@ class VcatOperationsService:
                 "note": "[笔记]",
                 "card": "[卡片]",
                 "emoji": "[表情]",
+                "system": "[系统消息]",
             }
             clean_txt = fallback_labels.get(msg_type, "")
         return clean_txt, msg_type
@@ -7743,16 +7931,25 @@ class VcatOperationsService:
         platform_code: str | None = None,
         action_type: str,
         tool_name: str,
+        days: int = 0,
+        now_bj: datetime | None = None,
     ) -> tuple[list[dict[str, Any]], str | None, bool, dict[str, Any]]:
         """Resiliently call vcat_list_comments / vcat_list_message_sessions with automatic fallback if a stale UID poisons the batch."""
         last_err: str | None = None
+        ref_bj = now_bj or datetime.now(timezone(timedelta(hours=8)))
+        end_d = ref_bj.date()
+        span_days = 0 if days == 1 else (min(int(days), 89) if days and days > 1 else 89)
+        start_d = end_d - timedelta(days=span_days)
+        date_args = {"startDate": start_d.isoformat(), "endDate": end_d.isoformat()}
         attempts: list[tuple[dict[str, Any], bool]] = []
         if uids:
-            attempts.append(({"uids": uids[:20], "page": 1, "pageSize": 50}, len(uids) == 1))
+            attempts.append(({"uids": uids[:20], **date_args, "page": 1, "pageSize": 50}, len(uids) == 1))
             if len(uids) == 1:
+                attempts.append(({"uids": uids[:20], "page": 1, "pageSize": 50}, True))
                 attempts.append(({"uid": uids[0], "page": 1, "pageSize": 50}, True))
                 if platform_code:
                     attempts.append(({"uid": uids[0], "platform": platform_code, "page": 1, "pageSize": 50}, True))
+        attempts.append(({**date_args, "page": 1, "pageSize": 50}, False))
         attempts.append(({"page": 1, "pageSize": 50}, False))
 
         last_meta: dict[str, Any] = {}
@@ -7829,6 +8026,8 @@ class VcatOperationsService:
                 platform_code=single_plat,
                 action_type="list_comments",
                 tool_name="vcat_list_comments",
+                days=days_clamped,
+                now_bj=now_bj,
             )
             diag.append(meta)
             if err:
@@ -8005,6 +8204,8 @@ class VcatOperationsService:
                 platform_code=single_plat,
                 action_type="list_message_sessions",
                 tool_name="vcat_list_message_sessions",
+                days=days_clamped,
+                now_bj=now_bj,
             )
             diag.append(meta)
             if err:
@@ -8048,6 +8249,22 @@ class VcatOperationsService:
                     ("peerNickname", "peer_nickname", "peerName", "peer_name", "targetNickname", "fromNickname", "userNickname", "nickname", "userName", "fromName", "name"),
                     ("peer", "target", "user", "from", "fromUser", "contact"),
                 )
+                peer_uid = str(
+                    raw.get("peerUid")
+                    or raw.get("peer_uid")
+                    or raw.get("toUserId")
+                    or raw.get("to_user_id")
+                    or raw.get("targetUid")
+                    or (raw.get("peer") if isinstance(raw.get("peer"), dict) else {}).get("uid")
+                    or (raw.get("peer") if isinstance(raw.get("peer"), dict) else {}).get("id")
+                    or ""
+                ).strip()
+                last_self_send = None
+                for ls_key in ("lastSelfSend", "last_self_send", "lastFromSelf", "last_from_self", "isSelfLast"):
+                    parsed_ls = self._parse_bool_flag(raw.get(ls_key))
+                    if parsed_ls is not None:
+                        last_self_send = parsed_ls
+                        break
                 last_msg, msg_type = self._format_interaction_content(
                     raw.get("lastMessage") or raw.get("last_message") or raw.get("lastMsg") or raw.get("lastMsgContent") or raw.get("lastContent") or raw.get("latestMessage") or raw.get("content") or raw.get("text") or raw.get("snippet") or raw.get("preview"),
                     raw,
@@ -8066,17 +8283,21 @@ class VcatOperationsService:
                     raw.get("lastTime") or raw.get("last_time") or raw.get("lastMsgTime") or raw.get("updateTime") or raw.get("update_time") or raw.get("updatedAt") or raw.get("createTime") or raw.get("time") or raw.get("timestamp"),
                     now_bj=now_bj,
                 )
+                raw_acc_str = raw.get("account") if isinstance(raw.get("account"), str) else ""
                 entry = {
                     **raw,
                     "sessionId": sid or raw.get("sessionId"),
+                    "peerUid": peer_uid,
                     "peerNickname": peer_nick,
                     "lastMessage": last_msg,
+                    "lastSelfSend": last_self_send,
+                    "lastDirection": ("out" if last_self_send is True else ("in" if last_self_send is False else "")),
                     "messageType": msg_type,
                     "unreadCount": unread_cnt,
                     "lastTime": last_time,
                     "timeTs": last_ts,
                     "account_id": acc_info["id"] if acc_info else None,
-                    "account_nickname": (acc_info.get("nickname") if acc_info else None) or raw.get("accountNickname") or raw.get("accountName") or "",
+                    "account_nickname": (acc_info.get("nickname") if acc_info else None) or raw.get("accountNickname") or raw.get("accountName") or raw_acc_str or "",
                     "platform": (acc_info.get("platform") if acc_info else None) or raw.get("platform") or "",
                     "platform_name": (acc_info.get("platform_name") if acc_info else None) or PLATFORM_CN_MAP.get(str(raw.get("platform") or ""), str(raw.get("platform") or "")),
                 }
@@ -8278,7 +8499,16 @@ class VcatOperationsService:
             "inflight": actor.id in self._dm_hb_inflight,
         }
 
-    def get_session_messages(self, actor: User, session_id: str, account_id: str, refresh: bool = False) -> dict[str, Any]:
+    def get_session_messages(
+        self,
+        actor: User,
+        session_id: str,
+        account_id: str,
+        refresh: bool = False,
+        *,
+        peer_uid: str = "",
+        peer_nickname: str = "",
+    ) -> dict[str, Any]:
         tz_bj = timezone(timedelta(hours=8))
         now_bj = datetime.now(tz_bj)
         acc, _ = self._resolve_accessible_account(actor, account_id, write=refresh)
@@ -8293,43 +8523,47 @@ class VcatOperationsService:
         )
         if not res.ok:
             raise HTTPException(502, res.error_message or "获取私信聊天记录失败")
+        session_meta = self._extract_session_meta(res.payload)
+        resolved_peer_uid = str(
+            session_meta.get("toUserId")
+            or session_meta.get("peerUid")
+            or session_meta.get("peer_uid")
+            or peer_uid
+            or ""
+        ).strip()
+        resolved_peer_nick = (
+            self._extract_nested_name(
+                session_meta,
+                ("peerNickname", "peer_nickname", "peerName", "nickname", "userName", "name"),
+                ("peer", "target", "user"),
+            )
+            or (peer_nickname or "").strip()
+        )
+        session_acc_nick = (
+            str(session_meta.get("account")).strip()
+            if isinstance(session_meta.get("account"), str) and str(session_meta.get("account")).strip()
+            else ""
+        )
+        resolved_acc_nick = (acc.nickname or session_acc_nick or "").strip()
         raw_rows = self._extract_interaction_rows(res.payload)
         formatted: list[tuple[int, dict[str, Any]]] = []
         for idx, raw in enumerate(raw_rows):
             msg_id = str(raw.get("id") or raw.get("msgId") or raw.get("messageId") or raw.get("message_id") or f"msg_{idx}")
-            sender_uid = str(
-                raw.get("senderUid")
-                or raw.get("sender_uid")
-                or raw.get("fromUid")
-                or raw.get("from_uid")
-                or (raw.get("sender") if isinstance(raw.get("sender"), dict) else {}).get("uid")
-                or ""
-            ).strip()
             sender_name = self._extract_nested_name(
                 raw,
                 ("senderName", "sender_name", "fromNickname", "fromName", "nickname", "userName"),
                 ("sender", "from", "fromUser", "user"),
             )
-            raw_dir = str(raw.get("direction") or raw.get("dir") or "").strip().lower()
-            is_self_explicit = None
-            for flag_key in ("isSelf", "is_self", "fromMe", "from_me", "isMe"):
-                if raw.get(flag_key) is not None:
-                    is_self_explicit = bool(raw.get(flag_key))
-                    break
-            if is_self_explicit is not None:
-                is_self = is_self_explicit
-            elif raw_dir in ("out", "outbound", "send", "sent", "self", "me"):
-                is_self = True
-            elif raw_dir in ("in", "inbound", "recv", "received", "peer", "other"):
-                is_self = False
-            elif sender_uid and acc.vendor_uid and sender_uid == acc.vendor_uid:
-                is_self = True
-            elif sender_name and acc.nickname and sender_name == acc.nickname:
-                is_self = True
-            else:
-                is_self = False
+            is_self = self._infer_message_direction(
+                raw,
+                account_uid=str(acc.vendor_uid or ""),
+                account_nickname=resolved_acc_nick,
+                peer_uid=resolved_peer_uid,
+                peer_nickname=resolved_peer_nick,
+                sender_name=sender_name,
+            )
             if not sender_name:
-                sender_name = (acc.nickname or "我") if is_self else "对方"
+                sender_name = (resolved_acc_nick or "我") if is_self else (resolved_peer_nick or "对方")
             text_val, msg_type = self._format_interaction_content(
                 raw.get("text") or raw.get("content") or raw.get("message") or raw.get("msg") or raw.get("body"),
                 raw,
@@ -8357,7 +8591,9 @@ class VcatOperationsService:
             "total": len(out_list),
             "sessionId": session_id,
             "account_id": acc.id,
-            "account_nickname": acc.nickname,
+            "account_nickname": resolved_acc_nick or acc.nickname,
+            "peerUid": resolved_peer_uid,
+            "peerNickname": resolved_peer_nick,
             "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
         }
 

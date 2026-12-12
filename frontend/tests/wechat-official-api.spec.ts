@@ -487,6 +487,8 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
             sessionId: "sess-1",
             peerNickname: "私信意向客户",
             lastMessage: "[笔记] 招聘信息",
+            lastSelfSend: false,
+            lastDirection: "in",
             messageType: "note",
             unreadCount: 2,
             lastTime: "2026-12-11 20:10",
@@ -499,6 +501,8 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
             sessionId: "sess-2",
             peerNickname: "已读联系人",
             lastMessage: "好的收到",
+            lastSelfSend: true,
+            lastDirection: "out",
             messageType: "text",
             unreadCount: 0,
             lastTime: "2026-12-09",
@@ -514,11 +518,12 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
   await page.route("**/api/ops/messages/sessions/sess-1/messages**", (route) =>
     route.fulfill({
       json: {
-        total: 2,
+        total: 3,
         fetched_at: "2026-12-11 23:30:05",
         list: [
-          { id: "m1", senderName: "私信意向客户", direction: "in", isSelf: false, text: "[笔记] 招聘信息", messageType: "note", createTime: "2026-12-11 20:08" },
-          { id: "m2", senderName: "小刺猬先生", direction: "out", isSelf: true, text: "您好，发您报名链接", messageType: "text", createTime: "2026-12-11 20:10" },
+          { id: "m0", senderName: "私信意向客户", direction: "in", isSelf: false, fromSelf: false, text: "[分享视频]", messageType: "video", createTime: "2026-12-11 20:07" },
+          { id: "m1", senderName: "私信意向客户", direction: "in", isSelf: false, fromSelf: false, text: "[笔记] 招聘信息", messageType: "note", createTime: "2026-12-11 20:08" },
+          { id: "m2", senderName: "小刺猬先生", direction: "out", isSelf: true, fromSelf: true, text: "您好，发您报名链接", messageType: "text", createTime: "2026-12-11 20:10" },
         ],
       },
     }),
@@ -550,6 +555,10 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
   await expect(page.getByText("小红书怎么联系？")).toBeVisible();
   await expect(page.getByText("已收到感谢")).toHaveCount(0);
 
+  // Session list displays 我方 / 对方 direction tags
+  await expect(page.locator(".ops-dir-tag.is-peer")).toHaveCount(1);
+  await expect(page.locator(".ops-dir-tag.is-self")).toHaveCount(1);
+
   // Test unread-only DM filter & structured chat bubble modal
   await page.getByRole("button", { name: /^仅看未读/ }).click();
   await expect(page.getByText("私信意向客户")).toBeVisible();
@@ -558,8 +567,12 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
   await page.getByRole("button", { name: "查看消息" }).first().click();
   const dlg = page.getByRole("dialog");
   await expect(dlg).toContainText("您好，发您报名链接");
-  await expect(dlg.locator(".dm-msg.is-peer")).toHaveCount(1);
+  await expect(dlg.locator(".dm-msg.is-peer")).toHaveCount(2);
   await expect(dlg.locator(".dm-msg.is-self")).toHaveCount(1);
+  await expect(dlg.locator(".dm-msg.is-peer").first()).toContainText("对方");
+  await expect(dlg.locator(".dm-msg.is-peer").first()).toContainText("视频");
+  await expect(dlg.locator(".dm-msg.is-self").first()).toContainText("我方");
+  await expect(dlg.locator(".dm-msg.is-self").first()).toContainText("小刺猬先生");
   await expect(dlg.getByRole("button", { name: "刷新对话" })).toBeVisible();
 });
 

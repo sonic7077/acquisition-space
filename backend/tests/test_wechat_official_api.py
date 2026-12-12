@@ -1066,6 +1066,143 @@ def test_ops_interactions_period_filter_and_structured_formatting(tmp_path, monk
         assert msgs['list'][1]['createTime']
 
 
+def test_dm_session_messages_from_self_direction_and_share_video_type(tmp_path, monkeypatch):
+    """Real Xiaovmao `fromSelf` + `session` payload distinguishes both directions and formats `[shareVideo消息]` as video."""
+    app = create_app(tmp_path)
+
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from backend.app.db import ExecutorNode, PlatformAccount
+    from backend.app.operations.transport import VcatActionResult
+
+    dummy_node = SimpleNamespace(id='node-dir-1')
+    captured_args = []
+
+    def _res(ok: bool, payload=None, error_message: str | None = None):
+        return dummy_node, VcatActionResult(
+            action_id='dir-act',
+            status='ok' if ok else 'failed',
+            ok=ok,
+            payload=payload or {},
+            error_message=error_message,
+        )
+
+    def fake_mcp(self, *, actor, node_id, account_id, action_type, tool_name, arguments, requires_rate_limit=False):
+        captured_args.append((tool_name, dict(arguments)))
+        if tool_name == 'vcat_list_message_sessions':
+            return _res(True, payload={
+                'total': 2,
+                'list': [
+                    {
+                        'sessionId': '5e1325c500000000010035e9|5ba467ff3f7cb8000142dc28',
+                        'uid': '5e1325c500000000010035e9',
+                        'platform': 'XiaoHongShu',
+                        'account': '小刺猬先生',
+                        'nickname': '猫猫小力士',
+                        'toUserId': '5ba467ff3f7cb8000142dc28',
+                        'lastMsgTime': datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),
+                        'lastMsgContent': '测试',
+                        'lastSelfSend': True,
+                        'unread': 0,
+                    },
+                    {
+                        'sessionId': '5e1325c500000000010035e9|peer_2',
+                        'uid': '5e1325c500000000010035e9',
+                        'platform': 'XiaoHongShu',
+                        'account': '小刺猬先生',
+                        'nickname': '元宝团子',
+                        'toUserId': 'peer_2',
+                        'lastMsgTime': datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),
+                        'lastMsgContent': '怎么报名',
+                        'lastSelfSend': False,
+                        'unread': 1,
+                    },
+                ],
+            })
+        if tool_name == 'vcat_get_session_messages':
+            if arguments.get('sessionId') == 'edge_cases':
+                return _res(True, payload={
+                    'messages': [
+                        {'msgId': 'e1', 'fromSelf': 'false', 'content': '[customType消息]', 'time': '2026-12-10 10:00:00'},
+                        {'msgId': 'e2', 'fromSelf': 'true', 'content': '字符串true我方', 'time': '2026-12-10 10:01:00'},
+                        {'msgId': 'e3', 'direction': 'outgoing', 'content': 'outgoing方向我方', 'time': '2026-12-10 10:02:00'},
+                        {'msgId': 'e4', 'toUserId': '5e1325c500000000010035e9', 'content': '发给我的消息', 'time': '2026-12-10 10:03:00'},
+                        {'msgId': 'e5', 'senderId': '5e1325c500000000010035e9', 'content': 'senderId匹配我方', 'time': '2026-12-10 10:04:00'},
+                    ],
+                })
+            return _res(True, payload={
+                'session': {
+                    'sessionId': '5e1325c500000000010035e9|5ba467ff3f7cb8000142dc28',
+                    'uid': '5e1325c500000000010035e9',
+                    'platform': 'XiaoHongShu',
+                    'account': '小刺猬先生',
+                    'nickname': '猫猫小力士',
+                    'toUserId': '5ba467ff3f7cb8000142dc28',
+                    'lastSelfSend': True,
+                },
+                'messages': [
+                    {'msgId': 'm1', 'time': '2026-12-10 19:34:55', 'fromSelf': False, 'type': 'shareVideo', 'content': '[shareVideo消息]'},
+                    {'msgId': 'm2', 'time': '2026-12-10 19:34:57', 'fromSelf': False, 'type': 'text', 'content': '怎么报名'},
+                    {'msgId': 'm3', 'time': '2026-12-10 20:23:48', 'fromSelf': True, 'type': 'text', 'content': '这个没了'},
+                    {'msgId': 'm4', 'time': '2026-12-10 20:23:52', 'fromSelf': True, 'type': 'text', 'content': '再等等其他的吧'},
+                    {'msgId': 'm5', 'time': '2026-12-11 22:53:50', 'fromSelf': True, 'type': 'text', 'content': '测试'},
+                ],
+            })
+        return _res(True, payload={})
+
+    monkeypatch.setattr(app.state.ops_service.__class__, '_execute_mcp', fake_mcp)
+
+    with TestClient(app) as admin:
+        _login(admin, 'admin', 'admin')
+        me = admin.get('/api/auth/me').json()
+        with app.state.Session.begin() as db:
+            db.add(ExecutorNode(
+                id='node-dir-1', name='MacBook Air', node_scope='user_local',
+                owner_user_id=me['id'], transport_mode='agent_relay', status='online',
+                last_heartbeat_at=datetime.now(timezone.utc).isoformat(),
+            ))
+            db.add(PlatformAccount(
+                id='acc-dir-xhs', node_id='node-dir-1', owner_user_id=me['id'],
+                vendor_uid='5e1325c500000000010035e9', platform='XiaoHongShu', platform_name='小红书',
+                nickname='小刺猬先生', source='agent_sync', login_status='登录有效',
+                account_status='active', active=True,
+            ))
+
+        # 1. Sessions carry lastSelfSend + lastDirection + peerUid and pass startDate/endDate
+        sess = admin.get('/api/ops/messages/sessions', params={'account_id': 'acc-dir-xhs', 'days': 30}).json()
+        assert sess['total'] == 2
+        by_nick = {s['peerNickname']: s for s in sess['list']}
+        assert by_nick['猫猫小力士']['lastSelfSend'] is True
+        assert by_nick['猫猫小力士']['lastDirection'] == 'out'
+        assert by_nick['猫猫小力士']['peerUid'] == '5ba467ff3f7cb8000142dc28'
+        assert by_nick['元宝团子']['lastSelfSend'] is False
+        assert by_nick['元宝团子']['lastDirection'] == 'in'
+        first_sess_args = next(a for n, a in captured_args if n == 'vcat_list_message_sessions')
+        assert 'startDate' in first_sess_args and 'endDate' in first_sess_args
+
+        # 2. Real Xiaovmao session messages: fromSelf splits peer (left) vs self (right) + shareVideo -> video
+        sid = '5e1325c500000000010035e9|5ba467ff3f7cb8000142dc28'
+        msgs = admin.get(f'/api/ops/messages/sessions/{sid}/messages', params={'account_id': 'acc-dir-xhs'}).json()
+        assert msgs['total'] == 5
+        assert msgs['peerNickname'] == '猫猫小力士'
+        assert [m['isSelf'] for m in msgs['list']] == [False, False, True, True, True]
+        assert [m['direction'] for m in msgs['list']] == ['in', 'in', 'out', 'out', 'out']
+        assert [m['senderName'] for m in msgs['list']] == ['猫猫小力士', '猫猫小力士', '小刺猬先生', '小刺猬先生', '小刺猬先生']
+        assert msgs['list'][0]['messageType'] == 'video'
+        assert msgs['list'][0]['text'] == '[分享视频]'
+
+        # 3. Edge cases: string false/true, outgoing token, receiver/sender UID, peer_nickname query hint, unknown placeholder not emoji
+        edge = admin.get(
+            '/api/ops/messages/sessions/edge_cases/messages',
+            params={'account_id': 'acc-dir-xhs', 'peer_nickname': '线索访客'},
+        ).json()
+        assert [m['isSelf'] for m in edge['list']] == [False, True, True, False, True]
+        assert edge['list'][0]['senderName'] == '线索访客'
+        assert edge['list'][0]['messageType'] == 'text'
+        assert edge['list'][1]['senderName'] == '小刺猬先生'
+
+
+
 
 
 
