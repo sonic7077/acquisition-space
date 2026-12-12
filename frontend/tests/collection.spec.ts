@@ -611,11 +611,11 @@ test('消息铃铛过滤异常类信息、结构化展示同步数据并与待�
   await expect.poll(() => readAllCalled).toBe(true);
   await expect(bell.locator('.notif-badge')).toHaveCount(0);
 
-  // Topics row shows 作品信息已同步（缺逐字稿） rather than contradictory 已同步
+  // Topics row shows 作品信息已同步 rather than contradictory 已同步
   await page.getByRole('button', { name: '选题库', exact: true }).click();
   const row = page.getByRole('row', { name: /作品已入表但逐字稿失败/ });
   await expect(row).toContainText('逐字稿提取失败');
-  await expect(row).toContainText('作品信息已同步（缺逐字稿）');
+  await expect(row).toContainText('作品信息已同步');
   await expect(row.getByText('已同步', { exact: true })).toHaveCount(0);
 
   // When pending publish tasks all finish, red badge disappears

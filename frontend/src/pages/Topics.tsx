@@ -557,7 +557,7 @@ export default function Topics(
               : r.transcript_feishu_status === 'conflict'
                 ? '同步冲突'
                 : transcriptIncomplete && r.feishu_synced_at
-                  ? '作品信息已同步（缺逐字稿）'
+                  ? '作品信息已同步'
                   : '未同步';
         const syncStateError = r.transcript_feishu_status === 'failed' || r.transcript_feishu_status === 'conflict';
         const canRetryTranscriptFeishu = !r.read_only && feishuReady && r.transcript_status === 'completed'
