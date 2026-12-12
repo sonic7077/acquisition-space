@@ -1,6 +1,11 @@
-"""Knowledge filing taxonomy and legacy archive migration."""
+"""Knowledge filing taxonomy, custom per-scope directory management, and legacy migration."""
+import copy
 from pathlib import PurePosixPath
+from uuid import uuid4
 from fastapi import HTTPException
+from sqlalchemy import select
+from .db import Record, live_record, now
+from .security import can_record
 
 
 def node(key,name,children=None):
@@ -56,12 +61,35 @@ TREE = [
 ]
 
 
-def flatten(nodes=TREE,parent=''):
-    result=[]
+PROTECTED_IDS = frozenset({'owner', 'owner-manual'})
+MAX_TREE_DEPTH = 4
+MAX_TREE_NODES = 120
+ROOT_GROUP_PREFIX = {
+    'recordings': 'recordings',
+    'owner': 'owner',
+    'products': 'product',
+    'customer-needs': 'needs',
+    'cases': 'cases',
+    'methods': 'methods',
+    'production': 'production',
+}
+
+
+def flatten(nodes=TREE, parent='', parent_id=None, depth=1):
+    result = []
     for n in nodes:
-        path=parent+'/'+n['name'] if parent else n['name']
-        result.append({**n,'path':path,'leaf':not n['children']})
-        result.extend(flatten(n['children'],path))
+        path = parent + '/' + n['name'] if parent else n['name']
+        children = n.get('children') or []
+        result.append({
+            **n,
+            'children': children,
+            'path': path,
+            'parent_id': parent_id,
+            'depth': depth,
+            'leaf': not children,
+            'protected': n['id'] in PROTECTED_IDS,
+        })
+        result.extend(flatten(children, path, n['id'], depth + 1))
     return result
 
 
@@ -90,11 +118,262 @@ MEDICAL_REFERENCE_FILINGS = {
 UNCLASSIFIED = {'category_id': None, 'category_path': None}
 
 
-def leaf(key):
-    category=CATEGORIES.get(key) if isinstance(key,str) else None
+def leaf(key, tree=None):
+    cats = {n['id']: n for n in flatten(tree)} if tree is not None else CATEGORIES
+    category = cats.get(key) if isinstance(key, str) else None
     if not category or not category['leaf']:
-        raise HTTPException(422,'请指定有效的末级知识目录，主目录不可作为导入位置')
-    return {'category_id':category['id'],'category_path':category['path']}
+        raise HTTPException(422, '请指定有效的末级知识目录，主目录不可作为导入位置')
+    return {'category_id': category['id'], 'category_path': category['path']}
+
+
+def tree_scope_key(user) -> str:
+    team_id = getattr(user, 'team_id', None)
+    if team_id:
+        return f'kb-tree-team-{team_id}'
+    return f'kb-tree-user-{user.id}'
+
+
+def get_user_tree(db, user) -> list[dict]:
+    row = db.get(Record, tree_scope_key(user))
+    if row and isinstance(row.payload, dict) and isinstance(row.payload.get('tree'), list) and row.payload['tree']:
+        return copy.deepcopy(row.payload['tree'])
+    return copy.deepcopy(TREE)
+
+
+def save_user_tree(db, user, tree: list[dict]) -> None:
+    key = tree_scope_key(user)
+    ts = now()
+    row = db.get(Record, key)
+    payload = {'tree': tree, 'team_id': getattr(user, 'team_id', None)}
+    if row is None:
+        db.add(Record(id=key, kind='knowledge_tree', ip_id=None, owner_id=user.id, payload=payload))
+    else:
+        row.payload = payload
+        row.updated_at = ts
+    db.flush()
+
+
+def serialize_tree(tree: list[dict]) -> dict:
+    flat = flatten(tree)
+    return {
+        'tree': tree,
+        'categories': [{k: v for k, v in n.items() if k != 'children'} for n in flat],
+    }
+
+
+def leaf_for(db, user, key: str) -> dict:
+    return leaf(key, tree=get_user_tree(db, user))
+
+
+def _validate_dir_name(raw_name: str) -> str:
+    name = str(raw_name or '').strip()
+    if not name or len(name) > 40:
+        raise HTTPException(422, '目录名称长度须为 1 至 40 个字符')
+    if any(ch in name for ch in ('/', '\\', '\x00', '\r', '\n')) or '..' in name:
+        raise HTTPException(422, '目录名称不能包含斜杠或非法字符')
+    return name
+
+
+def _find_node_with_ancestors(nodes: list[dict], target_id: str, ancestors=None):
+    ancestors = ancestors or []
+    for idx, n in enumerate(nodes):
+        if n['id'] == target_id:
+            return nodes, idx, n, ancestors
+        found = _find_node_with_ancestors(n.get('children') or [], target_id, [*ancestors, n])
+        if found:
+            return found
+    return None
+
+
+def _subtree_ids(n: dict) -> set[str]:
+    ids = {n['id']}
+    for child in n.get('children') or []:
+        ids.update(_subtree_ids(child))
+    return ids
+
+
+def _scope_knowledge_docs(db, user, category_ids: set[str]) -> list[Record]:
+    docs = []
+    for row in db.scalars(select(Record).where(Record.kind == 'knowledge', Record.ip_id.is_(None))):
+        if not live_record(row, 'knowledge'):
+            continue
+        if (row.payload or {}).get('category_id') not in category_ids:
+            continue
+        if can_record(db, user, row):
+            docs.append(row)
+    return docs
+
+
+def create_category(db, user, *, parent_id: str | None, name: str) -> dict:
+    clean_name = _validate_dir_name(name)
+    tree = get_user_tree(db, user)
+    flat = flatten(tree)
+    if len(flat) >= MAX_TREE_NODES:
+        raise HTTPException(422, f'知识库目录总数已达上限（{MAX_TREE_NODES} 个）')
+
+    parent_node = None
+    parent_was_leaf = False
+    prefix = 'custom'
+    if parent_id:
+        found = _find_node_with_ancestors(tree, parent_id)
+        if not found:
+            raise HTTPException(404, '上级目录不存在')
+        _, _, parent_node, ancestors = found
+        if parent_node['id'] in PROTECTED_IDS:
+            raise HTTPException(422, '系统自动同步目录「1-老板说明书 / 老板说明书」不支持新增子目录')
+        if len(ancestors) + 1 >= MAX_TREE_DEPTH:
+            raise HTTPException(422, f'目录层级最多支持 {MAX_TREE_DEPTH} 级')
+        root_node = ancestors[0] if ancestors else parent_node
+        prefix = ROOT_GROUP_PREFIX.get(root_node['id'], 'custom')
+        siblings = parent_node.setdefault('children', [])
+        parent_was_leaf = len(siblings) == 0
+    else:
+        siblings = tree
+
+    if any(str(s.get('name') or '').strip().lower() == clean_name.lower() for s in siblings):
+        raise HTTPException(409, f'同级目录中已存在「{clean_name}」')
+
+    existing_ids = {n['id'] for n in flat}
+    new_id = f'{prefix}-custom-{uuid4().hex[:8]}'
+    while new_id in existing_ids:
+        new_id = f'{prefix}-custom-{uuid4().hex[:8]}'
+
+    migrated_docs: list[Record] = []
+    if parent_was_leaf and parent_node is not None:
+        migrated_docs = _scope_knowledge_docs(db, user, {parent_node['id']})
+        if any(not can_record(db, user, doc, write=True) for doc in migrated_docs):
+            raise HTTPException(403, '该目录下存在其他成员的资料，仅管理员或团队长可拆分新建子目录')
+
+    new_node = node(new_id, clean_name, [])
+    siblings.append(new_node)
+    new_flat = {n['id']: n for n in flatten(tree)}
+    created_info = new_flat[new_id]
+
+    ts = now()
+    for doc in migrated_docs:
+        doc.payload = {
+            **doc.payload,
+            'category_id': created_info['id'],
+            'category_path': created_info['path'],
+        }
+        doc.updated_at = ts
+
+    save_user_tree(db, user, tree)
+    return {
+        'created': {k: v for k, v in created_info.items() if k != 'children'},
+        'migrated_docs_count': len(migrated_docs),
+        **serialize_tree(tree),
+    }
+
+
+def rename_category(db, user, cat_id: str, new_name: str) -> dict:
+    clean_name = _validate_dir_name(new_name)
+    if cat_id in PROTECTED_IDS:
+        raise HTTPException(422, '系统自动同步目录不支持重命名')
+    tree = get_user_tree(db, user)
+    found = _find_node_with_ancestors(tree, cat_id)
+    if not found:
+        raise HTTPException(404, '目录不存在')
+    siblings, _, target, _ = found
+    if any(s['id'] != cat_id and str(s.get('name') or '').strip().lower() == clean_name.lower() for s in siblings):
+        raise HTTPException(409, f'同级目录中已存在「{clean_name}」')
+    target['name'] = clean_name
+    sub_ids = _subtree_ids(target)
+    new_flat = {n['id']: n for n in flatten(tree)}
+    ts = now()
+    for doc in _scope_knowledge_docs(db, user, sub_ids):
+        if can_record(db, user, doc, write=True):
+            cid = doc.payload.get('category_id')
+            if cid in new_flat:
+                doc.payload = {**doc.payload, 'category_path': new_flat[cid]['path']}
+                doc.updated_at = ts
+    save_user_tree(db, user, tree)
+    return {
+        'renamed': {k: v for k, v in new_flat[cat_id].items() if k != 'children'},
+        **serialize_tree(tree),
+    }
+
+
+def delete_category(db, user, cat_id: str, *, move_to_category_id: str | None = None) -> dict:
+    tree = get_user_tree(db, user)
+    found = _find_node_with_ancestors(tree, cat_id)
+    if not found:
+        raise HTTPException(404, '目录不存在')
+    siblings, idx, target, _ = found
+    sub_ids = _subtree_ids(target)
+    if sub_ids & PROTECTED_IDS:
+        raise HTTPException(422, '「1-老板说明书 / 老板说明书」为系统自动同步目录，不支持删除')
+
+    new_tree = copy.deepcopy(tree)
+    found_new = _find_node_with_ancestors(new_tree, cat_id)
+    assert found_new is not None
+    new_siblings, new_idx, _, _ = found_new
+    new_siblings.pop(new_idx)
+    remaining_flat = flatten(new_tree)
+    remaining_leaves = {n['id']: n for n in remaining_flat if n['leaf']}
+    if not remaining_leaves:
+        raise HTTPException(422, '至少保留一个可用的末级知识目录')
+
+    docs = _scope_knowledge_docs(db, user, sub_ids)
+    moved_count = 0
+    if docs:
+        if any(not can_record(db, user, doc, write=True) for doc in docs):
+            raise HTTPException(403, '该目录包含其他成员的资料，仅管理员或团队长可迁移并删除')
+        target_id = str(move_to_category_id or '').strip()
+        if not target_id:
+            raise HTTPException(
+                409,
+                f'该目录及子目录下共有 {len(docs)} 份资料，请先选择转移目标目录后再删除',
+            )
+        if target_id in sub_ids or target_id not in remaining_leaves:
+            raise HTTPException(422, '转移目标必须是保留目录树中的有效末级目录')
+        dest = remaining_leaves[target_id]
+        ts = now()
+        for doc in docs:
+            doc.payload = {
+                **doc.payload,
+                'category_id': dest['id'],
+                'category_path': dest['path'],
+            }
+            doc.updated_at = ts
+        moved_count = len(docs)
+
+    save_user_tree(db, user, new_tree)
+    return {
+        'deleted_id': cat_id,
+        'moved_docs_count': moved_count,
+        **serialize_tree(new_tree),
+    }
+
+
+def move_documents(db, user, doc_ids: list[str], target_category_id: str) -> dict:
+    unique_ids = list(dict.fromkeys(str(k or '').strip() for k in doc_ids if str(k or '').strip()))
+    if not unique_ids or len(unique_ids) > 200:
+        raise HTTPException(422, '请选择 1 至 200 份要转移的知识资料')
+    dest = leaf_for(db, user, target_category_id)
+    rows: list[Record] = []
+    for key in unique_ids:
+        row = db.get(Record, key)
+        if not live_record(row, 'knowledge'):
+            raise HTTPException(404, '知识资料不存在或已删除')
+        if not can_record(db, user, row, write=True):
+            raise HTTPException(403, f'没有权限转移资料「{(row.payload or {}).get("title") or key}」')
+        rows.append(row)
+    ts = now()
+    for row in rows:
+        row.payload = {
+            **row.payload,
+            'category_id': dest['category_id'],
+            'category_path': dest['category_path'],
+        }
+        row.updated_at = ts
+    db.flush()
+    return {
+        'moved_count': len(rows),
+        'category_id': dest['category_id'],
+        'category_path': dest['category_path'],
+        'ids': [r.id for r in rows],
+    }
 
 
 def path_matches(path):
@@ -154,6 +433,12 @@ def migrate(db, Record):
     db.execute(update(Record).where(
         Record.kind.in_(('knowledge', 'import_batch')), Record.ip_id.is_not(None),
     ).values(ip_id=None))
+    custom_ids: set[str] = set()
+    for tree_row in db.scalars(select(Record).where(Record.kind == 'knowledge_tree')):
+        if isinstance(tree_row.payload, dict) and isinstance(tree_row.payload.get('tree'), list):
+            for n in flatten(tree_row.payload['tree']):
+                if n['leaf']:
+                    custom_ids.add(n['id'])
     for row in db.scalars(select(Record).where(Record.kind == 'knowledge')):
         payload = row.payload
         key = payload.get('category_id')
@@ -162,6 +447,9 @@ def migrate(db, Record):
         previous = payload.get('category_path')
         original = payload.get('previous_product_category')
         restored = GENERAL_LEAVES_BY_PATH.get(original) if isinstance(original, str) else None
+        # Preserve files filed under user-defined custom categories across restarts.
+        if key and key in custom_ids and key not in LEGACY_PRODUCTS and previous:
+            continue
         # The product-only release unfiled general documents and moved five known
         # reference files to standard medical insurance. Restore only those moves.
         if restored and (not key or (

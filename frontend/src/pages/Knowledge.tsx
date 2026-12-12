@@ -1,7 +1,7 @@
 import { Pagination, usePagination, PaginatedList } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useState, useRef, useEffect } from "react";
-import { Search, Upload, FolderOpen } from "lucide-react";
+import { Search, Upload, FolderOpen, FolderInput } from "lucide-react";
 import { api, post, patch, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
@@ -17,13 +17,133 @@ export default function Knowledge(c: Ctx) {
     [status, setStatus] = useState("all"),
     [batch, setBatch] = useState<Row | null>(null),
     [doc, setDoc] = useState<Row | null>(null),
-    [busy, setBusy] = useState(false);
+    [busy, setBusy] = useState(false),
+    [addDirModal, setAddDirModal] = useState<{ parentId: string; name: string } | null>(null),
+    [delDirModal, setDelDirModal] = useState<{ info: CategoryInfo; moveTo: string } | null>(null),
+    [moveModal, setMoveModal] = useState<{ ids: string[]; label: string; currentPath?: string; targetId: string } | null>(null),
+    [selectedDocIds, setSelectedDocIds] = useState<string[]>([]),
+    [dirBusy, setDirBusy] = useState(false);
   const normal = useRef<HTMLInputElement>(null),
     directory = useRef<HTMLInputElement>(null);
-  useEffect(()=>{api<Row>('/knowledge/categories').then(d=>{setTree(d.tree);setCategories(d.categories)}).catch(()=>c.notify('知识库目录加载失败，请刷新重试'));},[]);
+  function loadCategories() {
+    return api<Row>('/knowledge/categories')
+      .then((d) => {
+        setTree(d.tree);
+        setCategories(d.categories);
+      })
+      .catch(() => c.notify('知识库目录加载失败，请刷新重试'));
+  }
+  useEffect(() => {
+    void loadCategories();
+  }, [c.version]);
+  useEffect(() => {
+    setSelectedDocIds((prev) => prev.filter((id) => rows.some((r) => r.id === id && !r.read_only)));
+  }, [rows]);
   function selectDirectory(id:string) {
     setSelected(id);
     setCategory(categories.find(c=>c.id===id)?.leaf?id:'');
+  }
+  function docsUnderPath(path?: string) {
+    if (!path) return [];
+    return rows.filter((r) => r.category_path === path || r.category_path?.startsWith(path + '/'));
+  }
+  function subtreeIdsOf(targetId: string): Set<string> {
+    const targetPath = categories.find((x) => x.id === targetId)?.path;
+    const out = new Set<string>([targetId]);
+    if (!targetPath) return out;
+    for (const item of categories) {
+      if (item.path === targetPath || item.path.startsWith(targetPath + '/')) {
+        out.add(item.id);
+      }
+    }
+    return out;
+  }
+  async function submitCreateDir() {
+    if (!addDirModal || !addDirModal.name.trim() || dirBusy) return;
+    setDirBusy(true);
+    try {
+      const res = await c.run(() =>
+        post('/knowledge/categories', {
+          parent_id: addDirModal.parentId || null,
+          name: addDirModal.name.trim(),
+        }),
+      );
+      if (res) {
+        setTree(res.tree);
+        setCategories(res.categories);
+        if (res.created?.id) {
+          setSelected(res.created.id);
+          setCategory(res.created.id);
+        }
+        const migrated = Number(res.migrated_docs_count || 0);
+        c.notify(
+          migrated > 0
+            ? `已新建目录「${res.created?.path || addDirModal.name.trim()}」，原目录内 ${migrated} 份资料已自动移入`
+            : `已新建目录「${res.created?.path || addDirModal.name.trim()}」`,
+        );
+        setAddDirModal(null);
+      }
+    } finally {
+      setDirBusy(false);
+    }
+  }
+  async function submitDeleteDir() {
+    if (!delDirModal || dirBusy) return;
+    const affected = docsUnderPath(delDirModal.info.path);
+    if (affected.length > 0 && !delDirModal.moveTo) {
+      c.notify('请先选择目录内现有资料的转移目标目录');
+      return;
+    }
+    setDirBusy(true);
+    try {
+      const qs = delDirModal.moveTo
+        ? `?move_to_category_id=${encodeURIComponent(delDirModal.moveTo)}`
+        : '';
+      const res = await c.run(() =>
+        api<Row>(`/knowledge/categories/${encodeURIComponent(delDirModal.info.id)}${qs}`, {
+          method: 'DELETE',
+        }),
+      );
+      if (res) {
+        setTree(res.tree);
+        setCategories(res.categories);
+        const removedIds = subtreeIdsOf(delDirModal.info.id);
+        if (removedIds.has(selected)) {
+          setSelected(delDirModal.moveTo || 'all');
+          setCategory(delDirModal.moveTo || '');
+        } else if (removedIds.has(category)) {
+          setCategory('');
+        }
+        const moved = Number(res.moved_docs_count || 0);
+        c.notify(
+          moved > 0
+            ? `已删除目录「${delDirModal.info.name}」，并将 ${moved} 份资料转移至目标目录`
+            : `已删除目录「${delDirModal.info.name}」`,
+        );
+        setDelDirModal(null);
+      }
+    } finally {
+      setDirBusy(false);
+    }
+  }
+  async function submitMoveDocs() {
+    if (!moveModal || !moveModal.targetId || dirBusy) return;
+    setDirBusy(true);
+    try {
+      const res = await c.run(() =>
+        post('/knowledge/move', {
+          ids: moveModal.ids,
+          category_id: moveModal.targetId,
+        }),
+      );
+      if (res) {
+        c.notify(`已将 ${res.moved_count} 份资料转移至「${res.category_path}」，内容与核验状态保留`);
+        setSelectedDocIds((prev) => prev.filter((id) => !moveModal.ids.includes(id)));
+        setMoveModal(null);
+      }
+    } finally {
+      setDirBusy(false);
+    }
   }
   const selectedPath=categories.find(c=>c.id===selected)?.path;
   async function preview(files: FileList | null) {
@@ -69,7 +189,7 @@ export default function Knowledge(c: Ctx) {
           模板资料
         </span>
       </div>
-      <div className="kb-layout"><KnowledgeDirectories tree={tree} categories={categories} rows={rows} selected={selected} onSelect={selectDirectory}/><div className="kb-content">
+      <div className="kb-layout"><KnowledgeDirectories tree={tree} categories={categories} rows={rows} selected={selected} onSelect={selectDirectory} onAddDir={(parentId) => setAddDirModal({ parentId: parentId || '', name: '' })} onDeleteDir={(info) => setDelDirModal({ info, moveTo: '' })}/><div className="kb-content">
       <Card
         title="接入已有知识库"
         subtitle="选择共享知识库的末级目录，再上传文件、文件夹或ZIP。"
@@ -159,6 +279,30 @@ export default function Knowledge(c: Ctx) {
             </button>
           ))}
         </div>
+        {selectedDocIds.length > 0 && (
+          <div className="kb-batch-bar">
+            <span>已选中 <strong>{selectedDocIds.length}</strong> 份资料</span>
+            <div className="button-row">
+              <button
+                type="button"
+                className="primary"
+                onClick={() =>
+                  setMoveModal({
+                    ids: [...selectedDocIds],
+                    label: `已选中的 ${selectedDocIds.length} 份资料`,
+                    targetId: '',
+                  })
+                }
+              >
+                <FolderInput size={14} />
+                批量转移目录
+              </button>
+              <button type="button" onClick={() => setSelectedDocIds([])}>
+                取消选择
+              </button>
+            </div>
+          </div>
+        )}
         {knowledgeLoading && !rows.length ? (
           <CartoonLoading text="正在加载知识资产，请稍等…" />
         ) : shown.length ? (
@@ -166,6 +310,27 @@ export default function Knowledge(c: Ctx) {
             <table>
               <thead>
                 <tr>
+                  <th className="kb-check-col">
+                    {(() => {
+                      const pageWritable = knowledgePage.items.filter((item) => !item.read_only).map((item) => item.id);
+                      const allChecked = pageWritable.length > 0 && pageWritable.every((id) => selectedDocIds.includes(id));
+                      return (
+                        <input
+                          type="checkbox"
+                          aria-label="全选当前页可转移资料"
+                          disabled={pageWritable.length === 0}
+                          checked={allChecked}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setSelectedDocIds((prev) => Array.from(new Set([...prev, ...pageWritable])));
+                            } else {
+                              setSelectedDocIds((prev) => prev.filter((id) => !pageWritable.includes(id)));
+                            }
+                          }}
+                        />
+                      );
+                    })()}
+                  </th>
                   <th>知识条目 / 原始路径</th>
                   <th>状态</th>
                   <th>字符数</th>
@@ -176,6 +341,21 @@ export default function Knowledge(c: Ctx) {
               <tbody>
                 {knowledgePage.items.map((r) => (
                   <tr key={r.id}>
+                    <td className="kb-check-col">
+                      <input
+                        type="checkbox"
+                        aria-label={`选择 ${r.title}`}
+                        disabled={Boolean(r.read_only)}
+                        checked={selectedDocIds.includes(r.id)}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setSelectedDocIds((prev) => (prev.includes(r.id) ? prev : [...prev, r.id]));
+                          } else {
+                            setSelectedDocIds((prev) => prev.filter((id) => id !== r.id));
+                          }
+                        }}
+                      />
+                    </td>
                     <td>
                       <strong className="table-title">{r.title}</strong>
                       <small className="kb-category-path">归档：{r.category_path||"待归类"}</small>
@@ -203,6 +383,22 @@ export default function Knowledge(c: Ctx) {
                         >
                           查看内容
                         </button>
+                        {!r.read_only && (
+                          <button
+                            type="button"
+                            className="text-button"
+                            onClick={() =>
+                              setMoveModal({
+                                ids: [r.id],
+                                label: r.title,
+                                currentPath: r.category_path || "待归类",
+                                targetId: r.category_id || "",
+                              })
+                            }
+                          >
+                            转移目录
+                          </button>
+                        )}
                         {c.me.role !== "member" && <DeleteRecordButton run={c.run} url={`/knowledge/${r.id}`}
                           label="知识" name={r.title} textButton description="引用此知识的稿件需要重新核验。" />}
                       </div>
@@ -345,6 +541,152 @@ export default function Knowledge(c: Ctx) {
           <Notice>
             核验前请确认内容真实、适用范围和有效期。模板资料不能直接核验为业务事实。
           </Notice>
+        </Modal>
+      )}
+      {addDirModal && (
+        <Modal title="新建知识库目录" onClose={() => { if (!dirBusy) setAddDirModal(null); }}>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitCreateDir();
+            }}
+          >
+            <Field label="上级目录">
+              <select
+                aria-label="上级目录"
+                disabled={dirBusy}
+                value={addDirModal.parentId}
+                onChange={(e) => setAddDirModal({ ...addDirModal, parentId: e.target.value })}
+              >
+                <option value="">顶级目录（与 0-录音处理、2-产品库 同级）</option>
+                {categories
+                  .filter((item) => !item.protected && (item.depth ?? 1) < 4)
+                  .map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.path}
+                    </option>
+                  ))}
+              </select>
+            </Field>
+            <Field label="目录名称">
+              <input
+                aria-label="目录名称"
+                required
+                autoFocus
+                maxLength={40}
+                disabled={dirBusy}
+                value={addDirModal.name}
+                placeholder="例如：宠物主粮、门店SOP、常见问题"
+                onChange={(e) => setAddDirModal({ ...addDirModal, name: e.target.value })}
+              />
+            </Field>
+            {(() => {
+              const parentInfo = categories.find((x) => x.id === addDirModal.parentId);
+              const existingCount = parentInfo?.leaf ? docsUnderPath(parentInfo.path).length : 0;
+              if (!existingCount) return null;
+              return (
+                <Notice>
+                  当前所选上级目录为末级目录，内含 {existingCount} 份资料；新建子目录后，原资料将自动归入该新子目录，不会丢失。
+                </Notice>
+              );
+            })()}
+            <div className="modal-actions">
+              <button type="button" disabled={dirBusy} onClick={() => setAddDirModal(null)}>取消</button>
+              <button type="submit" className="primary" disabled={dirBusy || !addDirModal.name.trim()}>
+                {dirBusy ? "正在新建…" : "确认新建"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+      {delDirModal && (
+        <Modal title="删除知识库目录" onClose={() => { if (!dirBusy) setDelDirModal(null); }}>
+          {(() => {
+            const affectedDocs = docsUnderPath(delDirModal.info.path);
+            const excluded = subtreeIdsOf(delDirModal.info.id);
+            return (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitDeleteDir();
+                }}
+              >
+                <p>
+                  确认删除目录 <strong>{delDirModal.info.path}</strong>？
+                </p>
+                {affectedDocs.length > 0 ? (
+                  <>
+                    <Notice>
+                      该目录及子目录下共有 {affectedDocs.length} 份已导入资料，请先选择转移目标末级目录，删除时将自动转移并保留全部内容与核验状态。
+                    </Notice>
+                    <Field label="资料转移目标目录">
+                      <select
+                        aria-label="资料转移目标目录"
+                        required
+                        disabled={dirBusy}
+                        value={delDirModal.moveTo}
+                        onChange={(e) => setDelDirModal({ ...delDirModal, moveTo: e.target.value })}
+                      >
+                        <CategoryOptions categories={categories} excludeIds={excluded} />
+                      </select>
+                    </Field>
+                  </>
+                ) : (
+                  <p className="muted">该目录下暂无资料，删除后可随时按需重新新建。</p>
+                )}
+                <div className="modal-actions">
+                  <button type="button" disabled={dirBusy} onClick={() => setDelDirModal(null)}>取消</button>
+                  <button
+                    type="submit"
+                    className="danger"
+                    disabled={dirBusy || (affectedDocs.length > 0 && !delDirModal.moveTo)}
+                  >
+                    {dirBusy ? "正在删除…" : affectedDocs.length > 0 ? "转移资料并删除目录" : "确认删除"}
+                  </button>
+                </div>
+              </form>
+            );
+          })()}
+        </Modal>
+      )}
+      {moveModal && (
+        <Modal title="转移知识目录" onClose={() => { if (!dirBusy) setMoveModal(null); }}>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitMoveDocs();
+            }}
+          >
+            <p className="muted">
+              待转移资料：<strong>{moveModal.label}</strong>
+              {moveModal.currentPath && (
+                <>
+                  <br />
+                  当前归档目录：{moveModal.currentPath}
+                </>
+              )}
+            </p>
+            <Field label="目标末级目录">
+              <select
+                aria-label="目标末级目录"
+                required
+                disabled={dirBusy}
+                value={moveModal.targetId}
+                onChange={(e) => setMoveModal({ ...moveModal, targetId: e.target.value })}
+              >
+                <CategoryOptions categories={categories} />
+              </select>
+            </Field>
+            <Notice>
+              目录转移仅变更归档位置，原文件内容、有效期及已核验状态均完整保留。
+            </Notice>
+            <div className="modal-actions">
+              <button type="button" disabled={dirBusy} onClick={() => setMoveModal(null)}>取消</button>
+              <button type="submit" className="primary" disabled={dirBusy || !moveModal.targetId}>
+                {dirBusy ? "正在转移…" : "确认转移"}
+              </button>
+            </div>
+          </form>
         </Modal>
       )}
     </>

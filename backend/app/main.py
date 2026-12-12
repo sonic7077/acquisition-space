@@ -31,7 +31,19 @@ from .writing import (
 from .demand_analysis import labels, patch_labels, demand_view, demand_snapshot, attach_demand, public_record, get_user_eval_rubric
 from .discovery import DEFAULT_RULES, rules_for, validate_rules, author_patch, discovery_records
 from .validation import record_input, text_fields
-from .knowledge_categories import TREE, flatten, leaf, migrate as migrate_knowledge
+from .knowledge_categories import (
+    TREE,
+    create_category as create_kb_category,
+    delete_category as delete_kb_category,
+    flatten,
+    get_user_tree as get_kb_tree,
+    leaf,
+    leaf_for as kb_leaf_for,
+    migrate as migrate_knowledge,
+    move_documents as move_kb_documents,
+    rename_category as rename_kb_category,
+    serialize_tree as serialize_kb_tree,
+)
 
 from .permissions import (
     FEATURES, ROLE_PERMISSIONS_ID, check_feature_request, has_feature, role_permissions, user_features, writing_feature,
@@ -1043,8 +1055,39 @@ def create_app(data_dir=None):
         return [as_record(r) for r in db.scalars(select(Record).where(Record.kind == 'audit').order_by(Record.created_at.desc()).limit(200))]
 
     @app.get('/api/knowledge/categories')
-    def knowledge_categories(user=Depends(current)):
-        return {'tree': TREE, 'categories': [{k: v for k, v in n.items() if k != 'children'} for n in flatten()]}
+    def knowledge_categories(user=Depends(current), db=Depends(get_db)):
+        return serialize_kb_tree(get_kb_tree(db, user))
+
+    @app.post('/api/knowledge/categories')
+    def add_knowledge_category(data: dict, user=Depends(current), db=Depends(get_db)):
+        parent_id = (str(data.get('parent_id') or '').strip() or None)
+        name = str(data.get('name') or '')
+        res = create_kb_category(db, user, parent_id=parent_id, name=name)
+        audit(db, user, '新增知识库目录', res['created']['id'])
+        return res
+
+    @app.patch('/api/knowledge/categories/{cat_id}')
+    def edit_knowledge_category(cat_id: str, data: dict, user=Depends(current), db=Depends(get_db)):
+        res = rename_kb_category(db, user, cat_id, str(data.get('name') or ''))
+        audit(db, user, '重命名知识库目录', cat_id)
+        return res
+
+    @app.delete('/api/knowledge/categories/{cat_id}')
+    def remove_knowledge_category(cat_id: str, move_to_category_id: str = '', user=Depends(current), db=Depends(get_db)):
+        res = delete_kb_category(db, user, cat_id, move_to_category_id=move_to_category_id or None)
+        audit(db, user, '删除知识库目录', cat_id)
+        return res
+
+    @app.post('/api/knowledge/move')
+    def move_knowledge_documents(data: dict, user=Depends(current), db=Depends(get_db)):
+        raw_ids = data.get('ids')
+        if not isinstance(raw_ids, list):
+            single_id = data.get('id')
+            raw_ids = [single_id] if single_id else []
+        target_cat = str(data.get('category_id') or '').strip()
+        res = move_kb_documents(db, user, raw_ids, target_cat)
+        audit(db, user, f'转移知识资料目录（{res["moved_count"]} 份）', res['category_id'])
+        return res
 
     def knowledge_fingerprint(payload):
         return payload.get('category_id'), payload.get('path'), payload.get('hash')
@@ -1052,8 +1095,8 @@ def create_app(data_dir=None):
     @app.post('/api/knowledge/preview')
     def preview(request: Request, category_id: str = Form(...), files: list[UploadFile] = File(...)):
         with Session() as db:
-            authenticated_user(request, db)
-        destination = leaf(category_id)
+            auth_user = authenticated_user(request, db)
+            destination = kb_leaf_for(db, auth_user, category_id)
         if len(files) > 200:
             raise HTTPException(422, '每批最多200个文件')
         uploads = []
@@ -1095,7 +1138,7 @@ def create_app(data_dir=None):
         if batch.payload.get('confirmed_ids') is not None:
             rows = (db.get(Record, key) for key in batch.payload['confirmed_ids'])
             return {'items': [as_record(row) for row in rows if live_record(row, 'knowledge') and can_record(db, user, row)]}
-        destination = leaf(batch.payload.get('category_id'))
+        destination = kb_leaf_for(db, user, batch.payload.get('category_id'))
         if any(item.get('category_id') != destination['category_id'] for item in batch.payload['items']):
             raise HTTPException(422, '导入目录信息不完整，请重新选择末级目录并上传')
         existing = {}
@@ -1119,7 +1162,12 @@ def create_app(data_dir=None):
 
     @app.get('/api/knowledge')
     def knowledge(q: str = '', user=Depends(current), db=Depends(get_db)):
-        return [{k: v for k, v in public_record(db, user, r).items() if k != 'text'} | {'characters': len(r.payload['text'])} for r in visible(db, user, 'knowledge') if q.lower() in (r.payload['title'] + r.payload['text']).lower()]
+        return [
+            {k: v for k, v in public_record(db, user, r).items() if k != 'text'}
+            | {'characters': len(r.payload['text']), 'read_only': not can_record(db, user, r, write=True)}
+            for r in visible(db, user, 'knowledge')
+            if q.lower() in (r.payload['title'] + r.payload['text']).lower()
+        ]
 
     @app.get('/api/knowledge/{key}')
     def document(key: str, user=Depends(current), db=Depends(get_db)):
@@ -1161,7 +1209,7 @@ def create_app(data_dir=None):
         approver(user)
         patch = {k: v for k, v in data.items() if k in ('text', 'title', 'status', 'valid_until', 'category_id')}
         if 'category_id' in patch:
-            patch.update(leaf(patch['category_id']))
+            patch.update(kb_leaf_for(db, user, patch['category_id']))
         if patch.get('status', row.payload['status']) not in ('pending', 'verified', 'template', 'archived'):
             raise HTTPException(422, '知识状态无效')
         merged = {**row.payload, **patch}
