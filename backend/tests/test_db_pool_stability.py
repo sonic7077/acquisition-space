@@ -274,3 +274,29 @@ def test_wechat_publish_attempt_releases_session_before_external_upload(tmp_path
     assert observed_open_during_verify == [0], f'Expected 0 open sessions during verify, got {observed_open_during_verify}'
     assert observed_open_during_upload == [0], f'Expected 0 open sessions during upload, got {observed_open_during_upload}'
     assert concurrent_writes_ok == [True, True]
+
+
+def test_nullpool_keeps_wal_shm_alive_for_readonly_snapshot(tmp_path):
+    """External read-only SQLite backups (?mode=ro in a read-only dir) must succeed even when NullPool is idle."""
+    import os
+    import sqlite3
+
+    app = create_app(tmp_path)
+    db_path = tmp_path / 'system.db'
+    shm_path = tmp_path / 'system.db-shm'
+    with app.state.Session() as db:
+        assert db.query(User).count() >= 1
+    # All request sessions are now closed under NullPool, yet WAL -shm must remain initialized.
+    assert shm_path.exists()
+
+    os.chmod(tmp_path, 0o555)
+    try:
+        ro = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+        try:
+            cnt = ro.execute('SELECT count(*) FROM users').fetchone()[0]
+            assert cnt >= 1
+        finally:
+            ro.close()
+    finally:
+        os.chmod(tmp_path, 0o755)
+        app.state.Session.kw['bind'].dispose()

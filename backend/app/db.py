@@ -1,6 +1,8 @@
 """Persistent storage. JSON documents retain explicit version fields for optimistic writes."""
 from datetime import datetime, timezone
+import sqlite3
 from uuid import uuid4
+import weakref
 from zoneinfo import ZoneInfo
 from sqlalchemy import create_engine, event, String, Text, JSON, Integer, Boolean, Float, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -404,6 +406,13 @@ class VcatActionLog(Base):
     created_at: Mapped[str] = mapped_column(String, default=now)
 
 
+def _close_quietly(conn) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 def database(path):
     is_memory = str(path) == ':memory:'
     engine_kwargs = {'connect_args': {'check_same_thread': False, 'timeout': 30}}
@@ -589,6 +598,22 @@ def database(path):
             ).fetchone()
             if pick:
                 conn.exec_driver_sql('UPDATE executor_nodes SET is_default = 1 WHERE id = ?', (pick[0],))
+    if not is_memory:
+        # Keep one idle WAL anchor handle open (with zero active transaction/locks) so SQLite
+        # retains -wal/-shm while NullPool closes request connections immediately. This prevents
+        # external read-only backup tools (?mode=ro) from failing when -shm is unlinked during idle gaps.
+        anchor = sqlite3.connect(str(path), check_same_thread=False, timeout=30)
+        anchor.execute('SELECT count(*) FROM sqlite_master').fetchone()
+        anchor.commit()
+        engine._wal_anchor = anchor  # type: ignore[attr-defined]
+        weakref.finalize(engine, _close_quietly, anchor)
+        orig_dispose = engine.dispose
+
+        def _dispose_with_anchor(close: bool = True) -> None:
+            _close_quietly(anchor)
+            orig_dispose(close=close)
+
+        engine.dispose = _dispose_with_anchor  # type: ignore[method-assign]
     return engine, sessionmaker(engine, expire_on_commit=False)
 
 
