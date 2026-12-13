@@ -54,6 +54,7 @@ from .integrations import commons_images
 from .integrations.feishu_target import default_url as default_feishu_url
 from .pixel_media import SHORT_SKILLS, cleanup_obsolete_local_tts_files, framevideo_settings, unified_chanjing_config
 from . import writer_learning
+from .system_metrics import MetricsTracker
 
 KINDS = {'materials', 'authors', 'needs', 'leads', 'metrics', 'rules'}
 
@@ -158,6 +159,8 @@ def create_app(data_dir=None):
     engine, Session = database(folder / 'system.db')
     app.state.Session = Session
     app.state.secrets = SecretStore(folder)
+    metrics_tracker = MetricsTracker()
+    app.state.metrics_tracker = metrics_tracker
     with Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         if not db.scalar(select(func.count()).select_from(User)):
@@ -229,6 +232,37 @@ def create_app(data_dir=None):
         if request.url.path.startswith('/api'):
             response.headers['Cache-Control'] = 'no-store'
         return response
+
+    @app.middleware('http')
+    async def track_metrics(request, call_next):
+        path = request.url.path
+        token = metrics_tracker.begin_request(path)
+        completed = False
+        try:
+            response = await call_next(request)
+            completed = True
+            metrics_tracker.end_request(
+                token,
+                request.method,
+                path,
+                response.status_code,
+            )
+            return response
+        except Exception as exc:
+            completed = True
+            metrics_tracker.end_request(
+                token,
+                request.method,
+                path,
+                500,
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+                unhandled=True,
+            )
+            raise
+        finally:
+            if not completed:
+                metrics_tracker.cancel_request(token)
 
     _READONLY_POST_SUFFIXES = ('/context', '/preview', '/topic-keywords', '/examples', '/derive-palette')
 
@@ -337,6 +371,15 @@ def create_app(data_dir=None):
     @app.get('/api/health')
     def health():
         return {'status': 'ok', 'version': '0.1.0', 'db_pool': type(engine.pool).__name__}
+
+    @app.get('/api/system/metrics')
+    def system_metrics(reset_window: bool = False, user=Depends(current)):
+        admin_only(user)
+        return metrics_tracker.snapshot(
+            folder,
+            db_pool_name=type(engine.pool).__name__,
+            reset_window=reset_window,
+        )
 
     def session_profile(db, user):
         scope = []
