@@ -1,6 +1,7 @@
 """Unified Xiaovmao operations service across server-connected and client-local modes."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -68,6 +69,7 @@ from .transport import (
     clean_metric_number,
     compute_media_lease_seconds,
     get_current_local_node_id,
+    reap_stale_agent_commands,
     sanitize_summary,
     sign_local_ticket,
 )
@@ -831,6 +833,9 @@ def _apply_remote_publish_task(
     att.verification_detail = "任务已进入渠道推广器发布队列，等待执行上传与平台确认..."
 
 
+_MCP_EXEC_HINTS: ContextVar[dict[str, Any] | None] = ContextVar("vcat_mcp_exec_hints", default=None)
+
+
 class VcatOperationsService:
     """Single business service shared by API routes and independent publish worker."""
 
@@ -853,6 +858,10 @@ class VcatOperationsService:
         self._dm_dir_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._dm_dir_calib_inflight: set[str] = set()
         self._dm_dir_calib_tried: dict[tuple[str, str, str], float] = {}
+        self._inflight_mcp_lock = threading.Lock()
+        self._inflight_mcp: dict[str, tuple[threading.Event, list[Any]]] = {}
+        self._view_cache_lock = threading.Lock()
+        self._view_cache_mem: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
 
     def _settings(self, db) -> dict[str, Any]:
         row = db.get(Record, "system-settings")
@@ -893,6 +902,28 @@ class VcatOperationsService:
             )
         )
 
+    def _call_mcp_routed(
+        self,
+        *,
+        lane: str | None = None,
+        priority: int | None = None,
+        ttl_sec: float | None = None,
+        single_flight: bool = False,
+        **kwargs: Any,
+    ) -> tuple[ExecutorNode, VcatActionResult]:
+        token = _MCP_EXEC_HINTS.set(
+            {
+                "lane": lane,
+                "priority": priority,
+                "ttl_sec": ttl_sec,
+                "single_flight": single_flight,
+            }
+        )
+        try:
+            return self._execute_mcp(**kwargs)
+        finally:
+            _MCP_EXEC_HINTS.reset(token)
+
     def _execute_mcp(
         self,
         *,
@@ -909,7 +940,20 @@ class VcatOperationsService:
         action_id: str | None = None,
         owner_user_id: str | None = None,
         preferred_node_id: str | None = None,
+        lane: str | None = None,
+        priority: int | None = None,
+        ttl_sec: float | None = None,
+        single_flight: bool = False,
     ) -> tuple[ExecutorNode, VcatActionResult]:
+        hints = _MCP_EXEC_HINTS.get() or {}
+        if lane is None and hints.get("lane") is not None:
+            lane = hints["lane"]
+        if priority is None and hints.get("priority") is not None:
+            priority = hints["priority"]
+        if ttl_sec is None and hints.get("ttl_sec") is not None:
+            ttl_sec = hints["ttl_sec"]
+        if not single_flight and hints.get("single_flight"):
+            single_flight = True
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             resolved_owner_id = owner_user_id
@@ -941,6 +985,33 @@ class VcatOperationsService:
             resolved_node_id = node.id
             db.commit()
 
+        sf_key: str | None = None
+        sf_event: threading.Event | None = None
+        sf_holder: list[Any] | None = None
+        if single_flight and not media_refs and not action_id:
+            try:
+                canon_args = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
+            except Exception:
+                canon_args = str(arguments)
+            sf_key = f"{resolved_node_id}:{tool_name}:{canon_args}"
+            with self._inflight_mcp_lock:
+                existing_sf = self._inflight_mcp.get(sf_key)
+                if existing_sf is not None:
+                    wait_ev, holder = existing_sf
+                else:
+                    wait_ev = None
+                    holder = None
+                    sf_event = threading.Event()
+                    sf_holder = []
+                    self._inflight_mcp[sf_key] = (sf_event, sf_holder)
+            if wait_ev is not None and holder is not None:
+                wait_ev.wait(timeout=max(float(sync_wait_sec) + 2.0, 25.0))
+                if holder:
+                    tag, val = holder[0]
+                    if tag == "err":
+                        raise val
+                    return val
+
         cmd = VcatActionCommand(
             action_id=action_id or uid(),
             node_id=resolved_node_id,
@@ -949,27 +1020,45 @@ class VcatOperationsService:
             media_refs=media_refs or [],
             timeout_sec=timeout_sec,
             requires_rate_limit=requires_rate_limit,
+            lane=lane,
+            priority=priority,
+            ttl_sec=ttl_sec,
         )
-        t0 = time.monotonic()
-        res = transport.execute(cmd)
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        try:
+            t0 = time.monotonic()
+            res = transport.execute(cmd)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
 
-        with self.Session() as db:
-            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-            node_row = db.get(ExecutorNode, resolved_node_id)
-            self._log_action(
-                db,
-                actor_id=actor.id if actor else None,
-                node_id=resolved_node_id,
-                account_id=account_id,
-                action_type=action_type,
-                tool_name=tool_name,
-                arguments=arguments,
-                res=res,
-                duration_ms=elapsed_ms,
-            )
-            db.commit()
-            return node_row or node, res
+            with self.Session() as db:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                node_row = db.get(ExecutorNode, resolved_node_id)
+                self._log_action(
+                    db,
+                    actor_id=actor.id if actor else None,
+                    node_id=resolved_node_id,
+                    account_id=account_id,
+                    action_type=action_type,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    res=res,
+                    duration_ms=elapsed_ms,
+                )
+                db.commit()
+                out_pair = (node_row or node, res)
+            if sf_holder is not None:
+                sf_holder.append(("ok", out_pair))
+            return out_pair
+        except Exception as exc:
+            if sf_holder is not None:
+                sf_holder.append(("err", exc))
+            raise
+        finally:
+            if sf_key is not None and sf_event is not None:
+                with self._inflight_mcp_lock:
+                    cur = self._inflight_mcp.get(sf_key)
+                    if cur is not None and cur[0] is sf_event:
+                        self._inflight_mcp.pop(sf_key, None)
+                sf_event.set()
 
     # ---------- Local Companion Agent Nodes & Pairing ----------
 
@@ -1117,9 +1206,63 @@ class VcatOperationsService:
             active_poll = bool(relay_bus and relay_bus.is_long_polling(node.id))
             return _node_dict(node, active_poll=active_poll)
 
+    COMMAND_TOOL_LABELS: dict[str, str] = {
+        "vcat_list_accounts": "同步账号列表",
+        "vcat_get_overview": "查询账号总览",
+        "vcat_get_account_stats": "查询账号统计",
+        "vcat_refresh_account_stats": "刷新账号统计",
+        "vcat_get_publish_options": "查询发布表单选项",
+        "vcat_list_publish_tasks": "查询发布任务",
+        "vcat_get_publish_task_stat": "查询发布统计",
+        "vcat_list_drafts": "查询草稿箱",
+        "vcat_create_draft": "推送草稿箱",
+        "vcat_create_publish_task": "提交发布任务",
+        "vcat_publish_draft": "草稿转发布",
+        "vcat_cancel_publish_task": "取消发布任务",
+        "vcat_list_posts": "查询作品列表",
+        "vcat_get_post": "查询作品详情",
+        "vcat_get_post_daily": "查询作品分日数据",
+        "vcat_get_post_trend": "查询作品趋势",
+        "vcat_start_post_sync": "同步作品数据",
+        "vcat_get_post_sync": "查询同步进度",
+        "vcat_get_comment_summary": "查询评论概况",
+        "vcat_list_comments": "拉取评论列表",
+        "vcat_draft_reply": "生成回复草稿",
+        "vcat_reply_comment": "回复评论",
+        "vcat_like_comment": "点赞评论",
+        "vcat_set_top_comment": "置顶评论",
+        "vcat_get_unread_messages": "探测未读私信",
+        "vcat_list_message_sessions": "拉取私信会话",
+        "vcat_get_session_messages": "拉取私信记录",
+        "vcat_send_message": "发送私信",
+        "vcat_list_monitor_tasks": "查询监控任务",
+        "vcat_set_monitor_status": "启停监控任务",
+        "vcat_run_monitor_task": "执行监控任务",
+        "vcat_get_flow_report": "查询流速报告",
+        "vcat_list_verify_results": "查询账号诊断",
+        "vcat_verify_account": "执行账号诊断",
+        "vcat_get_verify_links": "获取扫脸验证链接",
+        "vcat_list_punish_feeds": "查询异常作品",
+        "vcat_hide_punish_post": "隐藏异常作品",
+        "vcat_create_login_link": "生成上号链接",
+        "vcat_list_login_links": "查询上号链接",
+        "vcat_set_account_remark": "更新账号备注",
+        "internal_self_upgrade": "执行端热升级",
+        "internal_self_uninstall": "执行端卸载",
+    }
+
+    LANE_LABELS: dict[str, str] = {
+        "instant_read": "秒返并发读",
+        "throttled": "3秒交互通道",
+        "heavy_publish": "重资产发布",
+    }
+
     def list_nodes(self, actor: User) -> dict[str, Any]:
         relay_bus = getattr(self.app.state, "relay_bus", None)
         with self.Session() as db:
+            expired_q, reaped_l = reap_stale_agent_commands(db)
+            if expired_q or reaped_l:
+                db.commit()
             settings = self._settings(db)
             ex = settings.get("executor", {})
             rows = list(
@@ -1185,6 +1328,147 @@ class VcatOperationsService:
                 "prepublish_lead_minutes": int(ex.get("prepublish_lead_minutes", 120)),
                 "catchup_minutes": int(ex.get("catchup_minutes", 30)),
                 "nodes": visible_nodes,
+            }
+
+    @classmethod
+    def _serialize_agent_command(cls, cmd: AgentCommand, *, now_dt: datetime) -> dict[str, Any]:
+        def _parse_iso(val: str | None) -> datetime | None:
+            if not val:
+                return None
+            try:
+                dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+                return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                return None
+
+        created_dt = _parse_iso(cmd.created_at)
+        finished_dt = _parse_iso(cmd.finished_at)
+        age_sec = max(0, int((now_dt - created_dt).total_seconds())) if created_dt else None
+        duration_ms = (
+            max(0, int((finished_dt - created_dt).total_seconds() * 1000))
+            if (created_dt and finished_dt)
+            else None
+        )
+        res = cmd.result_json if isinstance(cmd.result_json, dict) else {}
+        err_msg = sanitize_summary(res.get("error_message")) if res.get("error_message") else None
+        lane = (cmd.lane or "throttled").strip() or "throttled"
+        progress = cmd.progress_json if isinstance(cmd.progress_json, dict) else None
+        return {
+            "id": cmd.id,
+            "action_id": cmd.action_id,
+            "tool_name": cmd.tool_name,
+            "tool_label": cls.COMMAND_TOOL_LABELS.get(cmd.tool_name, cmd.tool_name),
+            "lane": lane,
+            "lane_label": cls.LANE_LABELS.get(lane, lane),
+            "priority": int(cmd.priority if cmd.priority is not None else 50),
+            "status": cmd.status,
+            "created_at": cmd.created_at,
+            "updated_at": cmd.updated_at,
+            "finished_at": cmd.finished_at,
+            "expires_at": cmd.expires_at,
+            "lease_until": cmd.lease_until,
+            "age_sec": age_sec,
+            "duration_ms": duration_ms,
+            "progress": sanitize_summary(progress) if progress else None,
+            "error_message": str(err_msg)[:200] if err_msg else None,
+        }
+
+    def list_node_commands(self, actor: User, node_id: str, *, limit: int = 20) -> dict[str, Any]:
+        clamped = max(1, min(int(limit or 20), 60))
+        with self.Session() as db:
+            node = db.get(ExecutorNode, node_id)
+            if not node or node.transport_mode != "agent_relay":
+                raise HTTPException(404, "执行节点不存在")
+            if not self._can_access_node(db, actor, node):
+                raise HTTPException(403, "无权查看该执行节点的任务队列")
+            expired_q, reaped_l = reap_stale_agent_commands(db, node_id=node.id)
+            if expired_q or reaped_l:
+                db.commit()
+            now_dt = datetime.now(timezone.utc)
+            active_rows = list(
+                db.scalars(
+                    select(AgentCommand)
+                    .where(
+                        AgentCommand.node_id == node.id,
+                        AgentCommand.status.in_(("queued", "leased")),
+                    )
+                    .order_by(AgentCommand.priority.asc(), AgentCommand.created_at.asc())
+                    .limit(100)
+                )
+            )
+            recent_rows = list(
+                db.scalars(
+                    select(AgentCommand)
+                    .where(
+                        AgentCommand.node_id == node.id,
+                        AgentCommand.status.notin_(("queued", "leased")),
+                    )
+                    .order_by(AgentCommand.created_at.desc())
+                    .limit(clamped)
+                )
+            )
+            active = [self._serialize_agent_command(r, now_dt=now_dt) for r in active_rows]
+            recent = [self._serialize_agent_command(r, now_dt=now_dt) for r in recent_rows]
+            queued_count = sum(1 for r in active if r["status"] == "queued")
+            running_count = sum(1 for r in active if r["status"] == "leased")
+            return {
+                "node_id": node.id,
+                "node_name": node.name,
+                "can_manage": self._can_manage_node(actor, node),
+                "queued_count": queued_count,
+                "running_count": running_count,
+                "active": active,
+                "recent": recent,
+            }
+
+    def purge_stale_node_commands(self, actor: User, node_id: str) -> dict[str, Any]:
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            node = db.get(ExecutorNode, node_id)
+            if not node or node.transport_mode != "agent_relay":
+                db.commit()
+                raise HTTPException(404, "执行节点不存在")
+            if not self._can_manage_node(actor, node):
+                db.commit()
+                raise HTTPException(403, "无权清理该执行节点的队列积压")
+            expired_q, reaped_l = reap_stale_agent_commands(db, node_id=node.id)
+            ts = now()
+            purged_queued = 0
+            for cmd in db.scalars(
+                select(AgentCommand).where(
+                    AgentCommand.node_id == node.id,
+                    AgentCommand.status == "queued",
+                )
+            ):
+                eff_lane = (cmd.lane or "throttled").strip() or "throttled"
+                if eff_lane == "heavy_publish":
+                    continue
+                cmd.status = "expired"
+                cmd.finished_at = ts
+                cmd.updated_at = ts
+                cmd.result_json = {
+                    "ok": False,
+                    "status": "EXPIRED",
+                    "error_message": "管理员手动清理排队积压",
+                }
+                purged_queued += 1
+            remaining_active = len(
+                list(
+                    db.scalars(
+                        select(AgentCommand.id).where(
+                            AgentCommand.node_id == node.id,
+                            AgentCommand.status.in_(("queued", "leased")),
+                        )
+                    )
+                )
+            )
+            db.commit()
+            return {
+                "ok": True,
+                "node_id": node.id,
+                "expired_queued": expired_q + purged_queued,
+                "reaped_leased": reaped_l,
+                "remaining_active": remaining_active,
             }
 
     def issue_local_ticket(self, actor: User, node_id: str | None = None) -> dict[str, Any]:
@@ -8192,8 +8476,11 @@ class VcatOperationsService:
         tool_name: str,
         days: int = 0,
         now_bj: datetime | None = None,
+        priority: int | None = None,
+        ttl_sec: float | None = None,
+        single_flight: bool = True,
     ) -> tuple[list[dict[str, Any]], str | None, bool, dict[str, Any]]:
-        """Resiliently call vcat_list_comments / vcat_list_message_sessions with automatic fallback if a stale UID poisons the batch."""
+        """Call vcat_list_comments / vcat_list_message_sessions; only fall back on actual MCP errors, never amplify empty lists."""
         last_err: str | None = None
         ref_bj = now_bj or datetime.now(timezone(timedelta(hours=8)))
         end_d = ref_bj.date()
@@ -8204,23 +8491,22 @@ class VcatOperationsService:
         if uids:
             attempts.append(({"uids": uids[:20], **date_args, "page": 1, "pageSize": 50}, len(uids) == 1))
             if len(uids) == 1:
-                attempts.append(({"uids": uids[:20], "page": 1, "pageSize": 50}, True))
                 attempts.append(({"uid": uids[0], "page": 1, "pageSize": 50}, True))
-                if platform_code:
-                    attempts.append(({"uid": uids[0], "platform": platform_code, "page": 1, "pageSize": 50}, True))
         attempts.append(({**date_args, "page": 1, "pageSize": 50}, False))
-        attempts.append(({"page": 1, "pageSize": 50}, False))
 
         last_meta: dict[str, Any] = {}
         for idx, (args, is_single_scoped) in enumerate(attempts):
-            _, res = self._execute_mcp(
+            _, res = self._call_mcp_routed(
                 actor=actor,
                 node_id=node_id,
                 account_id=account_id,
                 action_type=action_type,
                 tool_name=tool_name,
                 arguments=args,
-                requires_rate_limit=False,
+                requires_rate_limit=True,
+                priority=priority,
+                ttl_sec=ttl_sec,
+                single_flight=single_flight,
             )
             if res.ok:
                 rows = self._extract_interaction_rows(res.payload)
@@ -8233,11 +8519,12 @@ class VcatOperationsService:
                     "payload_keys": payload_keys,
                     "sample_keys": sample_keys,
                 }
-                if rows or idx == len(attempts) - 1:
-                    return rows, None, is_single_scoped, last_meta
-                continue
+                # Return immediately on valid MCP response (including legitimate empty list []) to avoid wasting 3s quota
+                return rows, None, is_single_scoped, last_meta
             last_err = self._clean_vcat_sync_error(res.error_message, f"{tool_name} 调用失败")
             last_meta = {"attempt": idx, "args_keys": list(args.keys()), "error": last_err}
+            if res.status in ("TIMEOUT", "NODE_OFFLINE"):
+                break
         return [], last_err, False, last_meta
 
     @staticmethod
@@ -8620,6 +8907,149 @@ class VcatOperationsService:
             hit = self._dm_session_post_cache.get((actor_id, account_id, session_id))
             return dict(hit) if hit else None
 
+    # ---------- Demand-Driven View-Scoped Interaction Cache (LRU <= 20 views/user) ----------
+
+    _VIEW_CACHE_MAX_ENTRIES = 20
+    _VIEW_CACHE_FRESH_SEC = 30.0
+    _VIEW_CACHE_MAX_REUSE_SEC = 600.0
+
+    @staticmethod
+    def _interaction_view_key(by_node: dict[str, list[str]], account_id: str | None, days: int) -> str:
+        nodes_sig = ",".join(sorted(by_node.keys()))
+        return f"{nodes_sig}|{account_id or 'all'}|{int(days)}"
+
+    @staticmethod
+    def _unread_signature_from_sessions(sessions: list[dict[str, Any]]) -> str:
+        pairs = sorted(
+            (str(s.get("sessionId") or ""), int(s.get("unreadCount") or 0))
+            for s in sessions
+            if isinstance(s, dict) and int(s.get("unreadCount") or 0) > 0 and s.get("sessionId")
+        )
+        return json.dumps(pairs, ensure_ascii=False)
+
+    @staticmethod
+    def _unread_signature_from_raw_rows(rows: list[dict[str, Any]]) -> str:
+        pairs: list[tuple[str, int]] = []
+        for raw in rows:
+            if not isinstance(raw, dict):
+                continue
+            sid = str(
+                raw.get("sessionId")
+                or raw.get("session_id")
+                or raw.get("conversationId")
+                or raw.get("dialogId")
+                or raw.get("chatId")
+                or raw.get("id")
+                or ""
+            )
+            val = raw.get("unreadCount")
+            if val is None:
+                for uk in ("unread_count", "unread", "unreadNum", "unReadCount"):
+                    if raw.get(uk) is not None:
+                        val = raw[uk]
+                        break
+            try:
+                cnt = max(0, int(val or 0))
+            except (TypeError, ValueError):
+                cnt = 0
+            if sid and cnt > 0:
+                pairs.append((sid, cnt))
+        pairs.sort()
+        return json.dumps(pairs, ensure_ascii=False)
+
+    def _load_view_cache_bucket(self, owner_id: str, kind: str) -> dict[str, dict[str, Any]]:
+        mem_k = (owner_id, kind)
+        with self._view_cache_lock:
+            cached = self._view_cache_mem.get(mem_k)
+            if cached is not None:
+                return copy.deepcopy(cached)
+        rec_id = f"ops-view-cache-{kind}-{owner_id}"
+        views: dict[str, dict[str, Any]] = {}
+        try:
+            with self.Session() as db:
+                row = db.get(Record, rec_id)
+                if row and isinstance(row.payload, dict) and isinstance(row.payload.get("views"), dict):
+                    views = copy.deepcopy(row.payload["views"])
+        except Exception:
+            views = {}
+        with self._view_cache_lock:
+            self._view_cache_mem[mem_k] = copy.deepcopy(views)
+        return views
+
+    def _get_interaction_view_cache(self, owner_id: str, kind: str, view_key: str) -> dict[str, Any] | None:
+        views = self._load_view_cache_bucket(owner_id, kind)
+        hit = views.get(view_key)
+        return copy.deepcopy(hit) if isinstance(hit, dict) else None
+
+    def _save_interaction_view_cache(
+        self,
+        owner_id: str,
+        kind: str,
+        view_key: str,
+        entry: dict[str, Any],
+    ) -> None:
+        views = self._load_view_cache_bucket(owner_id, kind)
+        entry_copy = copy.deepcopy(entry)
+        entry_copy["cached_ts"] = float(entry_copy.get("cached_ts") or time.time())
+        views[view_key] = entry_copy
+        if len(views) > self._VIEW_CACHE_MAX_ENTRIES:
+            ordered = sorted(
+                views.items(),
+                key=lambda kv: float((kv[1] or {}).get("cached_ts") or 0.0),
+                reverse=True,
+            )[: self._VIEW_CACHE_MAX_ENTRIES]
+            views = dict(ordered)
+        mem_k = (owner_id, kind)
+        with self._view_cache_lock:
+            self._view_cache_mem[mem_k] = copy.deepcopy(views)
+        rec_id = f"ops-view-cache-{kind}-{owner_id}"
+        ts = now()
+        try:
+            with self.Session() as db:
+                row = db.get(Record, rec_id)
+                payload = {"views": views, "updated_at": ts}
+                if row is None:
+                    db.add(Record(id=rec_id, kind=f"ops_view_cache_{kind}", owner_id=owner_id, payload=payload))
+                else:
+                    row.payload = payload
+                    row.updated_at = ts
+                db.commit()
+        except Exception:
+            pass
+
+    def _mutate_interaction_view_caches(
+        self,
+        owner_id: str,
+        kind: str,
+        mutator: Callable[[dict[str, Any]], bool],
+    ) -> None:
+        views = self._load_view_cache_bucket(owner_id, kind)
+        if not views:
+            return
+        changed = False
+        for entry in views.values():
+            if isinstance(entry, dict) and mutator(entry):
+                changed = True
+        if not changed:
+            return
+        mem_k = (owner_id, kind)
+        with self._view_cache_lock:
+            self._view_cache_mem[mem_k] = copy.deepcopy(views)
+        rec_id = f"ops-view-cache-{kind}-{owner_id}"
+        ts = now()
+        try:
+            with self.Session() as db:
+                row = db.get(Record, rec_id)
+                payload = {"views": views, "updated_at": ts}
+                if row is None:
+                    db.add(Record(id=rec_id, kind=f"ops_view_cache_{kind}", owner_id=owner_id, payload=payload))
+                else:
+                    row.payload = payload
+                    row.updated_at = ts
+                db.commit()
+        except Exception:
+            pass
+
     def list_comments(
         self,
         actor: User,
@@ -8627,11 +9057,15 @@ class VcatOperationsService:
         *,
         days: int = 0,
         status: str = "all",
+        mode: str = "live",
     ) -> dict[str, Any]:
         days_clamped = max(0, min(int(days or 0), 365))
         status_norm = (status or "all").strip().lower()
         if status_norm not in ("all", "unreplied", "replied"):
             status_norm = "all"
+        mode_norm = (mode or "live").strip().lower()
+        if mode_norm not in ("cache_first", "live", "incremental"):
+            mode_norm = "live"
         tz_bj = timezone(timedelta(hours=8))
         now_bj = datetime.now(tz_bj)
         with self.Session() as db:
@@ -8646,10 +9080,77 @@ class VcatOperationsService:
                 "summary_counts": {"total": 0, "unreplied": 0, "replied": 0},
                 "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
                 "allow_interaction_write": allow_write,
+                "from_cache": False,
+                "stale": False,
             }
             if wx_notice:
                 out["notice"] = wx_notice
             return out
+
+        def _build_comment_response(
+            all_rows: list[dict[str, Any]],
+            *,
+            fetched_at: str,
+            from_cache: bool,
+            stale: bool = False,
+            cache_age_sec: float | None = None,
+            diag_list: list[dict[str, Any]] | None = None,
+            notice_text: str = "",
+        ) -> dict[str, Any]:
+            summary_counts = {
+                "total": len(all_rows),
+                "unreplied": sum(1 for x in all_rows if not x.get("replied")),
+                "replied": sum(1 for x in all_rows if x.get("replied")),
+            }
+            if status_norm == "unreplied":
+                filtered = [x for x in all_rows if not x.get("replied")]
+            elif status_norm == "replied":
+                filtered = [x for x in all_rows if x.get("replied")]
+            else:
+                filtered = list(all_rows)
+            filtered.sort(key=lambda x: (x.get("timeTs") is None, -(x.get("timeTs") or 0)))
+            res_obj: dict[str, Any] = {
+                "list": filtered,
+                "total": len(filtered),
+                "period_days": days_clamped,
+                "status": status_norm,
+                "summary_counts": summary_counts,
+                "fetched_at": fetched_at,
+                "allow_interaction_write": allow_write,
+                "from_cache": from_cache,
+                "stale": stale,
+                "meta": diag_list or [],
+            }
+            if cache_age_sec is not None:
+                res_obj["cache_age_sec"] = round(max(0.0, cache_age_sec), 1)
+            if notice_text:
+                res_obj["notice"] = notice_text
+            return res_obj
+
+        view_key = self._interaction_view_key(by_node, account_id, days_clamped)
+        cached_entry = self._get_interaction_view_cache(actor.id, "comments", view_key)
+        now_ts = time.time()
+        cache_age = (now_ts - float(cached_entry.get("cached_ts") or 0.0)) if cached_entry else None
+
+        if mode_norm == "cache_first" and cached_entry is not None and cache_age is not None and cache_age <= self._VIEW_CACHE_MAX_REUSE_SEC:
+            return _build_comment_response(
+                list(cached_entry.get("items") or []),
+                fetched_at=str(cached_entry.get("fetched_at") or now_bj.strftime("%Y-%m-%d %H:%M:%S")),
+                from_cache=True,
+                stale=False,
+                cache_age_sec=cache_age,
+            )
+
+        # Incremental comment heartbeat only fetches last 3 days and merges into cached view
+        is_incremental_merge = bool(
+            mode_norm == "incremental"
+            and cached_entry is not None
+            and (days_clamped == 0 or days_clamped > 3)
+        )
+        fetch_days = 3 if is_incremental_merge else days_clamped
+        call_priority = 80 if mode_norm == "incremental" else 30
+        call_ttl = 15.0 if mode_norm == "incremental" else 25.0
+
         in_period: list[dict[str, Any]] = []
         pending_enrich: list[tuple[dict[str, Any], str, str, dict[str, str], list[str]]] = []
         needed_post_ids: set[str] = set()
@@ -8666,8 +9167,11 @@ class VcatOperationsService:
                 platform_code=single_plat,
                 action_type="list_comments",
                 tool_name="vcat_list_comments",
-                days=days_clamped,
+                days=fetch_days,
                 now_bj=now_bj,
+                priority=call_priority,
+                ttl_sec=call_ttl,
+                single_flight=True,
             )
             diag.append(meta)
             if err:
@@ -8788,31 +9292,54 @@ class VcatOperationsService:
                     if eff_vuid and peer_keys:
                         self._remember_comment_peer_post(actor.id, eff_vuid, peer_keys, resolved)
 
-        summary_counts = {
-            "total": len(in_period),
-            "unreplied": sum(1 for x in in_period if not x["replied"]),
-            "replied": sum(1 for x in in_period if x["replied"]),
-        }
-        if status_norm == "unreplied":
-            items = [x for x in in_period if not x["replied"]]
-        elif status_norm == "replied":
-            items = [x for x in in_period if x["replied"]]
-        else:
-            items = list(in_period)
-        items.sort(key=lambda x: (x["timeTs"] is None, -(x["timeTs"] or 0)))
-        result: dict[str, Any] = {
-            "list": items,
-            "total": len(items),
-            "period_days": days_clamped,
-            "status": status_norm,
-            "summary_counts": summary_counts,
-            "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
-            "allow_interaction_write": allow_write,
-            "meta": diag,
-        }
-        if not items and errors:
-            result["notice"] = errors[0]
-        return result
+        # Merge incremental fetch into cached items, or fall back to stale cache if live fetch errored
+        if errors and not in_period and cached_entry is not None:
+            return _build_comment_response(
+                list(cached_entry.get("items") or []),
+                fetched_at=str(cached_entry.get("fetched_at") or now_bj.strftime("%Y-%m-%d %H:%M:%S")),
+                from_cache=True,
+                stale=True,
+                cache_age_sec=cache_age,
+                diag_list=diag,
+                notice_text=errors[0],
+            )
+
+        merged_rows = list(in_period)
+        if is_incremental_merge and cached_entry is not None:
+            fresh_keys = {
+                f"{x.get('account_id') or ''}:{x.get('commentId') or ''}"
+                for x in in_period
+                if x.get("commentId")
+            }
+            for old in (cached_entry.get("items") or []):
+                if not isinstance(old, dict):
+                    continue
+                ok = f"{old.get('account_id') or ''}:{old.get('commentId') or ''}"
+                if ok in fresh_keys:
+                    continue
+                if self._within_interaction_period(old.get("timeTs"), days_clamped, now_bj=now_bj):
+                    merged_rows.append(old)
+
+        fetched_str = now_bj.strftime("%Y-%m-%d %H:%M:%S")
+        if not errors or merged_rows:
+            self._save_interaction_view_cache(
+                actor.id,
+                "comments",
+                view_key,
+                {
+                    "items": merged_rows,
+                    "fetched_at": fetched_str,
+                    "cached_ts": time.time(),
+                },
+            )
+        return _build_comment_response(
+            merged_rows,
+            fetched_at=fetched_str,
+            from_cache=False,
+            stale=False,
+            diag_list=diag,
+            notice_text=(errors[0] if (not merged_rows and errors) else ""),
+        )
 
     def get_comment_summary(self, actor: User, node_id: str | None = None) -> dict[str, Any]:
         if actor.role != "admin":
@@ -8862,8 +9389,12 @@ class VcatOperationsService:
         *,
         days: int = 0,
         unread_only: bool = False,
+        mode: str = "live",
     ) -> dict[str, Any]:
         days_clamped = max(0, min(int(days or 0), 365))
+        mode_norm = (mode or "live").strip().lower()
+        if mode_norm not in ("cache_first", "live", "incremental"):
+            mode_norm = "live"
         tz_bj = timezone(timedelta(hours=8))
         now_bj = datetime.now(tz_bj)
         with self.Session() as db:
@@ -8879,10 +9410,121 @@ class VcatOperationsService:
                 "summary_counts": {"total": 0, "unread_sessions": 0, "unread_messages": 0},
                 "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
                 "allow_interaction_write": allow_write,
+                "from_cache": False,
+                "stale": False,
             }
             if wx_notice:
                 out["notice"] = wx_notice
             return out
+
+        def _build_session_response(
+            all_rows: list[dict[str, Any]],
+            *,
+            fetched_at: str,
+            from_cache: bool,
+            stale: bool = False,
+            unchanged: bool = False,
+            cache_age_sec: float | None = None,
+            diag_list: list[dict[str, Any]] | None = None,
+            notice_text: str = "",
+        ) -> dict[str, Any]:
+            summary_counts = {
+                "total": len(all_rows),
+                "unread_sessions": sum(1 for x in all_rows if int(x.get("unreadCount") or 0) > 0),
+                "unread_messages": sum(int(x.get("unreadCount") or 0) for x in all_rows),
+            }
+            unverified_dir_cnt = sum(1 for x in all_rows if not x.get("lastDirectionVerified"))
+            filtered = [x for x in all_rows if int(x.get("unreadCount") or 0) > 0] if unread_only else list(all_rows)
+            filtered.sort(
+                key=lambda x: (
+                    0 if int(x.get("unreadCount") or 0) > 0 else 1,
+                    x.get("timeTs") is None,
+                    -(x.get("timeTs") or 0),
+                )
+            )
+            res_obj: dict[str, Any] = {
+                "list": filtered,
+                "total": len(filtered),
+                "period_days": days_clamped,
+                "unread_only": bool(unread_only),
+                "unread_total": summary_counts["unread_messages"],
+                "unverified_direction_count": unverified_dir_cnt,
+                "summary_counts": summary_counts,
+                "fetched_at": fetched_at,
+                "allow_interaction_write": allow_write,
+                "from_cache": from_cache,
+                "stale": stale,
+                "unchanged": unchanged,
+                "meta": diag_list or [],
+            }
+            if cache_age_sec is not None:
+                res_obj["cache_age_sec"] = round(max(0.0, cache_age_sec), 1)
+            if notice_text:
+                res_obj["notice"] = notice_text
+            return res_obj
+
+        view_key = self._interaction_view_key(by_node, account_id, days_clamped)
+        cached_entry = self._get_interaction_view_cache(actor.id, "dm_sessions", view_key)
+        now_ts = time.time()
+        cache_age = (now_ts - float(cached_entry.get("cached_ts") or 0.0)) if cached_entry else None
+
+        if mode_norm == "cache_first" and cached_entry is not None and cache_age is not None and cache_age <= self._VIEW_CACHE_MAX_REUSE_SEC:
+            return _build_session_response(
+                list(cached_entry.get("items") or []),
+                fetched_at=str(cached_entry.get("fetched_at") or now_bj.strftime("%Y-%m-%d %H:%M:%S")),
+                from_cache=True,
+                stale=False,
+                cache_age_sec=cache_age,
+            )
+
+        # Two-stage change-driven DM heartbeat: probe unread signature first; skip heavy list call if unchanged!
+        probed_unread_sig: str | None = None
+        if mode_norm == "incremental" and cached_entry is not None and cache_age is not None and cache_age <= self._VIEW_CACHE_MAX_REUSE_SEC:
+            probe_rows_all: list[dict[str, Any]] = []
+            probe_ok = True
+            for nid in by_node.keys():
+                try:
+                    _, ures = self._call_mcp_routed(
+                        actor=actor,
+                        node_id=nid,
+                        account_id=account_id,
+                        action_type="get_unread_messages",
+                        tool_name="vcat_get_unread_messages",
+                        arguments={},
+                        requires_rate_limit=True,
+                        priority=80,
+                        ttl_sec=15.0,
+                        single_flight=True,
+                    )
+                    if ures.ok:
+                        probe_rows_all.extend(self._extract_interaction_rows(ures.payload))
+                    else:
+                        probe_ok = False
+                except HTTPException:
+                    probe_ok = False
+            if probe_ok:
+                probed_unread_sig = self._unread_signature_from_raw_rows(probe_rows_all)
+                prev_sig = str(cached_entry.get("unread_sig") or "")
+                if prev_sig and probed_unread_sig == prev_sig:
+                    return _build_session_response(
+                        list(cached_entry.get("items") or []),
+                        fetched_at=str(cached_entry.get("fetched_at") or now_bj.strftime("%Y-%m-%d %H:%M:%S")),
+                        from_cache=True,
+                        stale=False,
+                        unchanged=True,
+                        cache_age_sec=cache_age,
+                        diag_list=[{"probe": "unread_unchanged"}],
+                    )
+
+        is_incremental_merge = bool(
+            mode_norm == "incremental"
+            and cached_entry is not None
+            and (days_clamped == 0 or days_clamped > 7)
+        )
+        fetch_days = 7 if is_incremental_merge else days_clamped
+        call_priority = 80 if mode_norm == "incremental" else 30
+        call_ttl = 15.0 if mode_norm == "incremental" else 25.0
+
         in_period: list[dict[str, Any]] = []
         all_fetched: list[dict[str, Any]] = []
         pending_enrich: list[tuple[dict[str, Any], str, str, str, dict[str, str], list[str], str]] = []
@@ -8901,22 +9543,28 @@ class VcatOperationsService:
                 platform_code=single_plat,
                 action_type="list_message_sessions",
                 tool_name="vcat_list_message_sessions",
-                days=days_clamped,
+                days=fetch_days,
                 now_bj=now_bj,
+                priority=call_priority,
+                ttl_sec=call_ttl,
+                single_flight=True,
             )
             diag.append(meta)
             if err:
                 errors.append(err)
-            if not rows:
+            if not rows and (err or int(meta.get("attempt") or 0) > 0):
                 try:
-                    _, unread_res = self._execute_mcp(
+                    _, unread_res = self._call_mcp_routed(
                         actor=actor,
                         node_id=nid,
                         account_id=account_id,
                         action_type="get_unread_messages",
                         tool_name="vcat_get_unread_messages",
                         arguments={},
-                        requires_rate_limit=False,
+                        requires_rate_limit=True,
+                        priority=call_priority,
+                        ttl_sec=call_ttl,
+                        single_flight=True,
                     )
                     if unread_res.ok:
                         rows = self._extract_interaction_rows(unread_res.payload)
@@ -9018,10 +9666,11 @@ class VcatOperationsService:
                 peer_keys = [k for k in (peer_uid, peer_nick) if k]
                 pending_enrich.append((entry, nid, eff_vuid, plat_val, direct_post, peer_keys, last_msg))
         if pending_enrich:
-            # Calibrate lastSelfSend for read sessions where Xiaovmao session list often returns stale lastSelfSend=False
+            # Apply persisted SQLite direction cache first; cap synchronous refresh=False probes (0 on incremental, <=3 on live)
+            # and NEVER flood background with 25 historical read sessions (only unread sessions <=3, rest lazy on modal open).
             dir_updates: dict[tuple[str, str], dict[str, Any]] = {}
             bg_calib_targets: list[dict[str, Any]] = []
-            cache_probe_budget = 15
+            cache_probe_budget = 0 if mode_norm == "incremental" else 3
             for entry, nid, eff_vuid, plat_val, _, _, last_msg in pending_enrich:
                 if entry.get("lastDirectionVerified"):
                     continue
@@ -9042,14 +9691,17 @@ class VcatOperationsService:
                 if cache_probe_budget > 0 and eff_vuid:
                     cache_probe_budget -= 1
                     try:
-                        _, mres = self._execute_mcp(
+                        _, mres = self._call_mcp_routed(
                             actor=actor,
                             node_id=nid,
                             account_id=acc_id_s,
                             action_type="get_session_messages",
                             tool_name="vcat_get_session_messages",
                             arguments={"sessionId": sid_s, "uid": eff_vuid, "limit": 10, "refresh": False},
-                            requires_rate_limit=False,
+                            requires_rate_limit=True,
+                            priority=call_priority,
+                            ttl_sec=call_ttl,
+                            single_flight=True,
                         )
                         if mres.ok:
                             info = self._extract_latest_msg_direction(
@@ -9070,7 +9722,7 @@ class VcatOperationsService:
                                 probed = True
                     except Exception:
                         pass
-                if not probed and eff_vuid:
+                if not probed and eff_vuid and int(entry.get("unreadCount") or 0) > 0:
                     bg_calib_targets.append({
                         "node_id": nid,
                         "account_id": acc_id_s,
@@ -9121,31 +9773,58 @@ class VcatOperationsService:
                     entry["postMatchSource"] = source
                     if source in ("direct", "message") and entry.get("account_id") and entry.get("sessionId"):
                         self._remember_dm_session_post(actor.id, str(entry["account_id"]), str(entry["sessionId"]), resolved)
+
+        if errors and not in_period and cached_entry is not None:
+            return _build_session_response(
+                list(cached_entry.get("items") or []),
+                fetched_at=str(cached_entry.get("fetched_at") or now_bj.strftime("%Y-%m-%d %H:%M:%S")),
+                from_cache=True,
+                stale=True,
+                cache_age_sec=cache_age,
+                diag_list=diag,
+                notice_text=errors[0],
+            )
+
+        merged_rows = list(in_period)
+        if is_incremental_merge and cached_entry is not None:
+            fresh_keys = {
+                f"{x.get('account_id') or ''}:{x.get('sessionId') or ''}"
+                for x in in_period
+                if x.get("sessionId")
+            }
+            for old in (cached_entry.get("items") or []):
+                if not isinstance(old, dict):
+                    continue
+                ok = f"{old.get('account_id') or ''}:{old.get('sessionId') or ''}"
+                if ok in fresh_keys:
+                    continue
+                if self._within_interaction_period(old.get("timeTs"), days_clamped, now_bj=now_bj):
+                    merged_rows.append(old)
+
         if not errors or all_fetched:
-            self._save_dm_unread_snapshot(actor.id, all_fetched, account_id=account_id)
-        summary_counts = {
-            "total": len(in_period),
-            "unread_sessions": sum(1 for x in in_period if x["unreadCount"] > 0),
-            "unread_messages": sum(x["unreadCount"] for x in in_period),
-        }
-        unverified_dir_cnt = sum(1 for x in in_period if not x.get("lastDirectionVerified"))
-        items = [x for x in in_period if x["unreadCount"] > 0] if unread_only else list(in_period)
-        items.sort(key=lambda x: (0 if x["unreadCount"] > 0 else 1, x["timeTs"] is None, -(x["timeTs"] or 0)))
-        result: dict[str, Any] = {
-            "list": items,
-            "total": len(items),
-            "period_days": days_clamped,
-            "unread_only": bool(unread_only),
-            "unread_total": summary_counts["unread_messages"],
-            "unverified_direction_count": unverified_dir_cnt,
-            "summary_counts": summary_counts,
-            "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
-            "allow_interaction_write": allow_write,
-            "meta": diag,
-        }
-        if not items and errors:
-            result["notice"] = errors[0]
-        return result
+            self._save_dm_unread_snapshot(actor.id, all_fetched or merged_rows, account_id=account_id)
+        fetched_str = now_bj.strftime("%Y-%m-%d %H:%M:%S")
+        eff_unread_sig = probed_unread_sig if probed_unread_sig is not None else self._unread_signature_from_sessions(merged_rows)
+        if not errors or merged_rows:
+            self._save_interaction_view_cache(
+                actor.id,
+                "dm_sessions",
+                view_key,
+                {
+                    "items": merged_rows,
+                    "fetched_at": fetched_str,
+                    "cached_ts": time.time(),
+                    "unread_sig": eff_unread_sig,
+                },
+            )
+        return _build_session_response(
+            merged_rows,
+            fetched_at=fetched_str,
+            from_cache=False,
+            stale=False,
+            diag_list=diag,
+            notice_text=(errors[0] if (not merged_rows and errors) else ""),
+        )
 
     def _load_dm_direction_cache(self, owner_id: str) -> dict[str, dict[str, Any]]:
         key = f"ops-dm-dir-cache-{owner_id}"
@@ -9293,7 +9972,7 @@ class VcatOperationsService:
                 if not force and now_mono - self._dm_dir_calib_tried.get(tk, 0.0) < 300.0:
                     continue
                 due.append(t)
-                if len(due) >= 25:
+                if len(due) >= 3:
                     break
             if not due:
                 return 0
@@ -9314,10 +9993,26 @@ class VcatOperationsService:
             tz_bj = timezone(timedelta(hours=8))
             try:
                 for item in due:
+                    # Yield immediately if any higher-priority foreground command is pending on this node
+                    target_nid = item.get("node_id")
+                    if target_nid:
+                        try:
+                            with self.Session() as chk_db:
+                                hi_busy = chk_db.scalar(
+                                    select(AgentCommand.id).where(
+                                        AgentCommand.node_id == target_nid,
+                                        AgentCommand.status.in_(("queued", "leased")),
+                                        AgentCommand.priority < 80,
+                                    ).limit(1)
+                                )
+                                if hi_busy is not None:
+                                    break
+                        except Exception:
+                            pass
                     try:
-                        _, mres = self._execute_mcp(
+                        _, mres = self._call_mcp_routed(
                             actor=actor_snap,
-                            node_id=item.get("node_id"),
+                            node_id=target_nid,
                             account_id=item["account_id"],
                             action_type="get_session_messages",
                             tool_name="vcat_get_session_messages",
@@ -9327,7 +10022,10 @@ class VcatOperationsService:
                                 "limit": 10,
                                 "refresh": True,
                             },
-                            requires_rate_limit=False,
+                            requires_rate_limit=True,
+                            priority=90,
+                            ttl_sec=15.0,
+                            single_flight=True,
                         )
                         if mres.ok:
                             info = self._extract_latest_msg_direction(
@@ -9446,10 +10144,14 @@ class VcatOperationsService:
             if not nodes:
                 return False
             node_ids = [n.id for n in nodes]
+            ts_now = now()
             busy_cmd = session.scalar(
                 select(AgentCommand.id).where(
                     AgentCommand.node_id.in_(node_ids),
-                    AgentCommand.status.in_(("queued", "running")),
+                    (
+                        ((AgentCommand.status == "queued") & ((AgentCommand.expires_at.is_(None)) | (AgentCommand.expires_at >= ts_now)))
+                        | ((AgentCommand.status == "leased") & ((AgentCommand.lease_until.is_(None)) | (AgentCommand.lease_until >= ts_now)))
+                    ),
                 ).limit(1)
             )
             return busy_cmd is None
@@ -9502,7 +10204,13 @@ class VcatOperationsService:
         def _run() -> None:
             ok = False
             try:
-                res = self.list_message_sessions(actor_snapshot, account_id=None, days=0, unread_only=False)
+                res = self.list_message_sessions(
+                    actor_snapshot,
+                    account_id=None,
+                    days=0,
+                    unread_only=False,
+                    mode="incremental",
+                )
                 ok = not bool(res.get("notice")) or bool(res.get("list"))
             except Exception:
                 ok = False
@@ -9685,6 +10393,23 @@ class VcatOperationsService:
                     }
                 },
             )
+
+            def _patch_dir(view_entry: dict[str, Any]) -> bool:
+                hit = False
+                for item in (view_entry.get("items") or []):
+                    if (
+                        isinstance(item, dict)
+                        and str(item.get("account_id") or "") == str(acc.id)
+                        and str(item.get("sessionId") or "") == str(session_id)
+                    ):
+                        item["lastSelfSend"] = latest_self_send
+                        item["lastDirection"] = "out" if latest_self_send else "in"
+                        item["lastDirectionVerified"] = True
+                        item["directionSource"] = "verified_thread"
+                        hit = True
+                return hit
+
+            self._mutate_interaction_view_caches(actor.id, "dm_sessions", _patch_dir)
         return {
             "list": out_list,
             "total": len(out_list),
@@ -9736,7 +10461,7 @@ class VcatOperationsService:
         with self.Session() as db:
             self._require_interaction_write(db)
         acc, _ = self._resolve_accessible_account(actor, account_id, write=True)
-        _, res = self._execute_mcp(
+        _, res = self._call_mcp_routed(
             actor=actor,
             node_id=None,
             account_id=acc.id,
@@ -9744,16 +10469,32 @@ class VcatOperationsService:
             tool_name="vcat_reply_comment",
             arguments={"commentId": comment_id, "content": content.strip(), "uid": acc.vendor_uid},
             requires_rate_limit=True,
+            priority=15,
+            ttl_sec=45.0,
         )
         if not res.ok:
             raise HTTPException(502, res.error_message or "回复评论失败")
+
+        def _mark_replied(view_entry: dict[str, Any]) -> bool:
+            hit = False
+            for item in (view_entry.get("items") or []):
+                if (
+                    isinstance(item, dict)
+                    and str(item.get("commentId") or "") == str(comment_id)
+                    and (not item.get("account_id") or str(item.get("account_id")) == str(acc.id))
+                ):
+                    item["replied"] = True
+                    hit = True
+            return hit
+
+        self._mutate_interaction_view_caches(actor.id, "comments", _mark_replied)
         return res.payload if isinstance(res.payload, dict) else {"ok": True}
 
     def like_comment(self, actor: User, comment_id: str, account_id: str, cancel: bool = False) -> dict[str, Any]:
         with self.Session() as db:
             self._require_interaction_write(db)
         acc, _ = self._resolve_accessible_account(actor, account_id, write=True)
-        _, res = self._execute_mcp(
+        _, res = self._call_mcp_routed(
             actor=actor,
             node_id=None,
             account_id=acc.id,
@@ -9761,16 +10502,33 @@ class VcatOperationsService:
             tool_name="vcat_like_comment",
             arguments={"commentId": comment_id, "uid": acc.vendor_uid, "cancel": cancel},
             requires_rate_limit=True,
+            priority=15,
+            ttl_sec=45.0,
         )
         if not res.ok:
             raise HTTPException(502, res.error_message or "评论点赞失败")
+
+        def _patch_like(view_entry: dict[str, Any]) -> bool:
+            hit = False
+            for item in (view_entry.get("items") or []):
+                if (
+                    isinstance(item, dict)
+                    and str(item.get("commentId") or "") == str(comment_id)
+                    and (not item.get("account_id") or str(item.get("account_id")) == str(acc.id))
+                ):
+                    cur = int(item.get("likeCount") or 0)
+                    item["likeCount"] = max(0, cur - 1) if cancel else (cur + 1)
+                    hit = True
+            return hit
+
+        self._mutate_interaction_view_caches(actor.id, "comments", _patch_like)
         return res.payload if isinstance(res.payload, dict) else {"ok": True}
 
     def top_comment(self, actor: User, comment_id: str, account_id: str) -> dict[str, Any]:
         with self.Session() as db:
             self._require_interaction_write(db)
         acc, _ = self._resolve_accessible_account(actor, account_id, write=True)
-        _, res = self._execute_mcp(
+        _, res = self._call_mcp_routed(
             actor=actor,
             node_id=None,
             account_id=acc.id,
@@ -9778,6 +10536,8 @@ class VcatOperationsService:
             tool_name="vcat_set_top_comment",
             arguments={"commentId": comment_id, "uid": acc.vendor_uid},
             requires_rate_limit=True,
+            priority=15,
+            ttl_sec=45.0,
         )
         if not res.ok:
             raise HTTPException(502, res.error_message or "评论置顶失败")
@@ -9787,7 +10547,7 @@ class VcatOperationsService:
         with self.Session() as db:
             self._require_interaction_write(db)
         acc, _ = self._resolve_accessible_account(actor, account_id, write=True)
-        _, res = self._execute_mcp(
+        _, res = self._call_mcp_routed(
             actor=actor,
             node_id=None,
             account_id=acc.id,
@@ -9795,22 +10555,49 @@ class VcatOperationsService:
             tool_name="vcat_send_message",
             arguments={"sessionId": session_id, "text": text.strip(), "uid": acc.vendor_uid},
             requires_rate_limit=True,
+            priority=15,
+            ttl_sec=45.0,
         )
         if not res.ok:
             raise HTTPException(502, res.error_message or "发送私信失败")
         self._clear_dm_session_unread(actor.id, acc.id, session_id)
         now_bj = datetime.now(timezone(timedelta(hours=8)))
+        sent_time = now_bj.strftime("%Y-%m-%d %H:%M")
+        sent_ts = int(now_bj.timestamp())
         self._save_dm_direction_cache(
             actor.id,
             {
                 (acc.id, session_id): {
                     "last_self_send": True,
                     "last_msg": text.strip(),
-                    "last_time": now_bj.strftime("%Y-%m-%d %H:%M"),
-                    "last_ts": int(now_bj.timestamp()),
+                    "last_time": sent_time,
+                    "last_ts": sent_ts,
                 }
             },
         )
+
+        def _patch_sent(view_entry: dict[str, Any]) -> bool:
+            hit = False
+            for item in (view_entry.get("items") or []):
+                if (
+                    isinstance(item, dict)
+                    and str(item.get("account_id") or "") == str(acc.id)
+                    and str(item.get("sessionId") or "") == str(session_id)
+                ):
+                    item["lastMessage"] = text.strip()
+                    item["lastSelfSend"] = True
+                    item["lastDirection"] = "out"
+                    item["lastDirectionVerified"] = True
+                    item["directionSource"] = "verified_thread"
+                    item["unreadCount"] = 0
+                    item["lastTime"] = sent_time
+                    item["timeTs"] = sent_ts
+                    hit = True
+            if hit:
+                view_entry["unread_sig"] = self._unread_signature_from_sessions(view_entry.get("items") or [])
+            return hit
+
+        self._mutate_interaction_view_caches(actor.id, "dm_sessions", _patch_sent)
         return res.payload if isinstance(res.payload, dict) else {"ok": True}
 
     def list_monitors(self, actor: User, node_id: str | None = None) -> dict[str, Any]:

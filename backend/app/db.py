@@ -318,6 +318,10 @@ class AgentCommand(Base):
     tool_name: Mapped[str] = mapped_column(String)
     arguments_json: Mapped[dict] = mapped_column(JSON, default=dict)
     media_refs_json: Mapped[list] = mapped_column(JSON, default=list)
+    lane: Mapped[str] = mapped_column(String, default='throttled', index=True)
+    priority: Mapped[int] = mapped_column(Integer, default=50, index=True)
+    expires_at: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    requires_rate_limit: Mapped[bool] = mapped_column(Boolean, default=True)
     status: Mapped[str] = mapped_column(String, default='queued', index=True)
     lease_until: Mapped[str | None] = mapped_column(String, nullable=True)
     progress_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
@@ -492,6 +496,10 @@ def database(path):
             ('publish_attempts', 'verify_attempts', 'INTEGER DEFAULT 0'),
             ('publish_attempts', 'node_name_snapshot', 'TEXT'),
             ('agent_commands', 'progress_json', 'JSON'),
+            ('agent_commands', 'lane', "TEXT DEFAULT 'throttled'"),
+            ('agent_commands', 'priority', 'INTEGER DEFAULT 50'),
+            ('agent_commands', 'expires_at', 'TEXT'),
+            ('agent_commands', 'requires_rate_limit', 'INTEGER DEFAULT 1'),
         ):
             cols = {row[1] for row in conn.exec_driver_sql(f'PRAGMA table_info({table})').fetchall()}
             if column not in cols:

@@ -2052,7 +2052,7 @@ def test_agent_version_reporting_remote_self_upgrade_and_offline_script(tmp_path
     from backend.app.operations.agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
     from executor.vcat_agent import AGENT_VERSION
 
-    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.2.3"
+    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.3.0"
     expected_bytes, expected_sha = read_current_agent_script()
 
     mcp_srv, mcp_url, _ = start_mock_mcp_server()
@@ -2874,7 +2874,7 @@ def test_vcat_launch_repair_action_and_deploy_config_download_url(tmp_path, monk
     app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
     cfg = admin.get("/api/ops/agent/deploy-config").json()
     assert cfg["vcat_download_url"] == "https://baoteyun.com/vcat"
-    assert cfg["latest_agent_version"] == "3.2.3"
+    assert cfg["latest_agent_version"] == "3.3.0"
 
     monkeypatch.setenv("VCAT_DOWNLOAD_URL", "https://custom.example.com/vcat-download")
     cfg_custom = admin.get("/api/ops/agent/deploy-config").json()

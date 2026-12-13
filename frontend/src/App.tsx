@@ -33,6 +33,7 @@ import {
   formatHeartbeatAge,
 } from "./components/ExecutorNodesPanel";
 import AgentDeployModal from "./components/AgentDeployModal";
+import NodeCommandsModal from "./components/NodeCommandsModal";
 import { useLocalNodeStatus } from "./components/LocalNodeDeployBanner";
 import { probeLocalAgentHealth } from "./api";
 import Login from "./pages/Login";
@@ -135,6 +136,7 @@ export default function App() {
     [execInfo, setExecInfo] = useState<Row | null>(null),
     [execOpen, setExecOpen] = useState(false),
     [deployOpen, setDeployOpen] = useState(false),
+    [commandsModalNode, setCommandsModalNode] = useState<{ id: string; name: string } | null>(null),
     [notifItems, setNotifItems] = useState<Row[]>([]),
     [notifUnread, setNotifUnread] = useState(0),
     [pendingPublishCount, setPendingPublishCount] = useState(0),
@@ -611,7 +613,18 @@ export default function App() {
                                   </small>
                                 </div>
                               </div>
-                              <div className="exec-popover-node-actions">
+                              <div className="exec-popover-node-actions" style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  style={{ fontSize: 12, padding: "2px 6px" }}
+                                  onClick={() => {
+                                    setExecOpen(false);
+                                    setCommandsModalNode({ id: String(n.id), name: String(n.name || "本机执行端") });
+                                  }}
+                                >
+                                  队列明细
+                                </button>
                                 <Badge value={n.status} />
                               </div>
                             </div>
@@ -815,6 +828,17 @@ export default function App() {
             void probeLocalAgentHealth(true);
             api<Row>("/ops/nodes").then(setExecInfo).catch(() => {});
             refresh();
+          }}
+        />
+      )}
+      {commandsModalNode && (
+        <NodeCommandsModal
+          nodeId={commandsModalNode.id}
+          nodeName={commandsModalNode.name}
+          notify={notify}
+          onClose={() => setCommandsModalNode(null)}
+          onChanged={() => {
+            api<Row>("/ops/nodes").then(setExecInfo).catch(() => {});
           }}
         />
       )}

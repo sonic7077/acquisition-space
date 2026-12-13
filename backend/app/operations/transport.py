@@ -92,6 +92,140 @@ ALLOWED_TOOLS = {
     "vcat_create_update_visible_single_task",
 }
 
+VALID_COMMAND_LANES: tuple[str, ...] = ("instant_read", "throttled", "heavy_publish")
+
+# Empirical vcat 3.1.0 classification:
+# Class A (instant_read): 3-16ms true concurrent local queries on 127.0.0.1:3199/mcp, zero 3s server throttle.
+INSTANT_READ_TOOLS = frozenset({
+    "internal_self_upgrade",
+    "internal_self_uninstall",
+    "vcat_list_accounts",
+    "vcat_list_publish_tasks",
+    "vcat_get_publish_task_stat",
+    "vcat_list_drafts",
+    "vcat_list_posts",
+    "vcat_get_post",
+    "vcat_get_post_daily",
+    "vcat_get_post_stat",
+    "vcat_get_post_trend",
+    "vcat_get_post_sync",
+    "vcat_list_post_sync_records",
+    "vcat_list_verify_results",
+    "vcat_get_verify_result",
+    "vcat_list_punish_feeds",
+    "vcat_get_verify_auto_setting",
+    "vcat_list_verify_logs",
+    "vcat_list_groups",
+    "vcat_list_tags",
+    "vcat_list_duplicate_accounts",
+    "vcat_get_publish_options",
+})
+
+# Heavy media/long-running tasks: isolated into heavy_publish lane so asset downloads never block reads/writes.
+HEAVY_PUBLISH_TOOLS = frozenset({
+    "vcat_create_publish_task",
+    "vcat_create_draft",
+    "vcat_publish_draft",
+    "vcat_start_post_sync",
+    "vcat_verify_account",
+    "vcat_verify_accounts",
+})
+
+# High-priority interactive writes that preempt queued background syncs and scheduled publishes.
+INTERACTIVE_WRITE_TOOLS = frozenset({
+    "vcat_reply_comment",
+    "vcat_like_comment",
+    "vcat_set_top_comment",
+    "vcat_send_message",
+    "vcat_create_login_link",
+    "vcat_delete_login_link",
+    "vcat_get_verify_links",
+})
+
+
+def classify_command_routing(
+    tool_name: str,
+    *,
+    media_refs: list[Any] | None = None,
+    lane: str | None = None,
+    priority: int | None = None,
+    ttl_sec: float | None = None,
+    requires_rate_limit: bool | None = None,
+) -> tuple[str, int, float | None, bool]:
+    """Return (lane, priority, ttl_sec, requires_rate_limit) for a command."""
+    has_media = bool(media_refs)
+    if has_media or tool_name in HEAVY_PUBLISH_TOOLS:
+        def_lane, def_prio, def_ttl, def_rl = "heavy_publish", 50, None, True
+    elif tool_name in INSTANT_READ_TOOLS:
+        def_lane, def_prio, def_ttl, def_rl = "instant_read", 10, 25.0, False
+    elif tool_name in INTERACTIVE_WRITE_TOOLS:
+        def_lane, def_prio, def_ttl, def_rl = "throttled", 15, 45.0, True
+    else:
+        def_lane, def_prio, def_ttl, def_rl = "throttled", 30, 25.0, True
+
+    eff_lane = lane if lane in VALID_COMMAND_LANES else def_lane
+    eff_prio = int(priority) if priority is not None else def_prio
+    if ttl_sec is not None:
+        eff_ttl = float(ttl_sec) if float(ttl_sec) > 0 else None
+    else:
+        eff_ttl = def_ttl
+    if requires_rate_limit is not None:
+        eff_rl = bool(requires_rate_limit)
+    else:
+        eff_rl = def_rl
+    if eff_lane == "instant_read":
+        eff_rl = False
+    return eff_lane, eff_prio, eff_ttl, eff_rl
+
+
+def reap_stale_agent_commands(db, *, node_id: str | None = None) -> tuple[int, int]:
+    """Expire queued commands past expires_at and settle leased commands past lease_until.
+
+    Returns (expired_queued_count, reaped_leased_count). Caller commits transaction.
+    """
+    ts = now()
+    q_queued = select(AgentCommand).where(
+        AgentCommand.status == "queued",
+        AgentCommand.expires_at.is_not(None),
+        AgentCommand.expires_at < ts,
+    )
+    q_leased = select(AgentCommand).where(
+        AgentCommand.status == "leased",
+        AgentCommand.lease_until.is_not(None),
+        AgentCommand.lease_until < ts,
+    )
+    if node_id:
+        q_queued = q_queued.where(AgentCommand.node_id == node_id)
+        q_leased = q_leased.where(AgentCommand.node_id == node_id)
+
+    expired_cnt = 0
+    for row in db.scalars(q_queued):
+        row.status = "expired"
+        row.finished_at = ts
+        row.updated_at = ts
+        if not row.result_json:
+            row.result_json = {
+                "ok": False,
+                "status": "EXPIRED",
+                "error_message": "指令超过有效等待时间，已自动过期清理",
+            }
+        expired_cnt += 1
+
+    reaped_cnt = 0
+    for row in db.scalars(q_leased):
+        row.status = "unknown"
+        row.finished_at = ts
+        row.updated_at = ts
+        if not row.result_json:
+            row.result_json = {
+                "ok": False,
+                "status": "UNKNOWN",
+                "error_message": "执行租约已超时未收到回执，已自动收口",
+            }
+        reaped_cnt += 1
+
+    return expired_cnt, reaped_cnt
+
 SENSITIVE_KEY_RE = re.compile(r"(token|cookie|secret|password|auth|sharecode|encrypted_url)", re.I)
 
 
@@ -188,6 +322,9 @@ class VcatActionCommand:
     timeout_sec: int = 60
     requires_rate_limit: bool = True
     async_only: bool = False
+    lane: str | None = None
+    priority: int | None = None
+    ttl_sec: float | None = None
 
 
 @dataclass(frozen=True)
@@ -214,7 +351,7 @@ class RelayEventBus:
         self._lock = threading.Lock()
         self._cmd_conds: dict[str, threading.Condition] = {}
         self._cmd_versions: dict[str, int] = {}
-        self._async_cmd_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
+        self._async_cmd_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event, tuple[str, ...] | None]]] = {}
         self._active_pollers: dict[str, int] = {}
         self._res_conds: dict[str, threading.Condition] = {}
         self._ready_results: dict[str, float] = {}
@@ -239,28 +376,42 @@ class RelayEventBus:
         with self._lock:
             return self._cmd_versions.get(node_id, 0)
 
-    def notify_command(self, node_id: str) -> None:
+    def notify_command(self, node_id: str, lane: str | None = None) -> None:
         with self._lock:
             self._cmd_versions[node_id] = self._cmd_versions.get(node_id, 0) + 1
             cond = self._cmd_conds.get(node_id)
             if cond is not None:
                 cond.notify_all()
-            waiters = list(self._async_cmd_waiters.get(node_id) or ())
-        for loop, event in waiters:
+            raw_waiters = list(self._async_cmd_waiters.get(node_id) or ())
+        for loop, event, waiter_lanes in raw_waiters:
+            if lane and waiter_lanes is not None and lane not in waiter_lanes:
+                continue
             try:
                 loop.call_soon_threadsafe(event.set)
             except RuntimeError:
                 pass
 
-    def subscribe_command(self, node_id: str, loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> None:
+    def subscribe_command(
+        self,
+        node_id: str,
+        loop: asyncio.AbstractEventLoop,
+        event: asyncio.Event,
+        lanes: tuple[str, ...] | None = None,
+    ) -> None:
         with self._lock:
-            self._async_cmd_waiters.setdefault(node_id, set()).add((loop, event))
+            self._async_cmd_waiters.setdefault(node_id, set()).add((loop, event, lanes))
 
-    def unsubscribe_command(self, node_id: str, loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> None:
+    def unsubscribe_command(
+        self,
+        node_id: str,
+        loop: asyncio.AbstractEventLoop,
+        event: asyncio.Event,
+        lanes: tuple[str, ...] | None = None,
+    ) -> None:
         with self._lock:
             waiters = self._async_cmd_waiters.get(node_id)
             if waiters is not None:
-                waiters.discard((loop, event))
+                waiters.discard((loop, event, lanes))
                 if not waiters:
                     self._async_cmd_waiters.pop(node_id, None)
 
@@ -390,6 +541,19 @@ class AgentRelayMcpTransport:
                     status="NODE_OFFLINE",
                     error_message=err_msg,
                 )
+            eff_lane, eff_priority, eff_ttl, eff_rl = classify_command_routing(
+                cmd.tool_name,
+                media_refs=cmd.media_refs,
+                lane=cmd.lane,
+                priority=cmd.priority,
+                ttl_sec=cmd.ttl_sec,
+                requires_rate_limit=cmd.requires_rate_limit,
+            )
+            expires_at_iso = (
+                (datetime.now(timezone.utc) + timedelta(seconds=eff_ttl)).isoformat()
+                if (eff_ttl is not None and not cmd.async_only)
+                else None
+            )
             existing = db.scalar(select(AgentCommand).where(AgentCommand.action_id == cmd.action_id))
             if not existing:
                 existing = AgentCommand(
@@ -399,13 +563,17 @@ class AgentRelayMcpTransport:
                     tool_name=cmd.tool_name,
                     arguments_json=cmd.arguments,
                     media_refs_json=[m.to_dict() for m in cmd.media_refs],
+                    lane=eff_lane,
+                    priority=eff_priority,
+                    expires_at=expires_at_iso,
+                    requires_rate_limit=eff_rl,
                     status="queued",
                 )
                 db.add(existing)
             db.commit()
 
         if self.relay_bus:
-            self.relay_bus.notify_command(self.node_id)
+            self.relay_bus.notify_command(self.node_id, lane=eff_lane)
 
         if cmd.async_only:
             return VcatActionResult(action_id=cmd.action_id, ok=True, status="QUEUED")
@@ -415,8 +583,16 @@ class AgentRelayMcpTransport:
             while time.monotonic() < deadline:
                 with self.Session() as db:
                     row = db.scalar(select(AgentCommand).where(AgentCommand.action_id == cmd.action_id))
-                    if row and row.status in ("succeeded", "failed", "unknown"):
+                    if row and row.status in ("succeeded", "failed", "unknown", "expired"):
                         res = row.result_json or {}
+                        if row.status == "expired":
+                            return VcatActionResult(
+                                action_id=cmd.action_id,
+                                ok=False,
+                                status="TIMEOUT",
+                                error_message=res.get("error_message") or "等待本机执行端超时，指令已自动过期",
+                                executed_at=row.finished_at or now(),
+                            )
                         status_map = {"succeeded": "SUCCEEDED", "failed": "FAILED", "unknown": "UNKNOWN"}
                         return VcatActionResult(
                             action_id=cmd.action_id,
@@ -440,10 +616,12 @@ class AgentRelayMcpTransport:
 
         # Check whether the agent has actively leased the command with a live lease (e.g. downloading large video)
         with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             row = db.scalar(select(AgentCommand).where(AgentCommand.action_id == cmd.action_id))
             if row and row.status in ("succeeded", "failed", "unknown"):
                 res = row.result_json or {}
                 status_map = {"succeeded": "SUCCEEDED", "failed": "FAILED", "unknown": "UNKNOWN"}
+                db.commit()
                 return VcatActionResult(
                     action_id=cmd.action_id,
                     ok=bool(res.get("ok", row.status == "succeeded")),
@@ -456,6 +634,7 @@ class AgentRelayMcpTransport:
             if row and row.status == "leased" and row.lease_until and row.lease_until > now():
                 progress = row.progress_json if isinstance(row.progress_json, dict) else {}
                 detail = str(progress.get("detail") or "执行端正在准备媒体并提交至本机发布端，请耐心等待...")
+                db.commit()
                 return VcatActionResult(
                     action_id=cmd.action_id,
                     ok=False,
@@ -463,6 +642,17 @@ class AgentRelayMcpTransport:
                     payload=progress,
                     error_message=detail,
                 )
+            if row and row.status == "queued" and eff_lane != "heavy_publish":
+                ts_exp = now()
+                row.status = "expired"
+                row.finished_at = ts_exp
+                row.updated_at = ts_exp
+                row.result_json = {
+                    "ok": False,
+                    "status": "EXPIRED",
+                    "error_message": "同步等待超时，未领用指令已自动过期取消",
+                }
+            db.commit()
 
         return VcatActionResult(
             action_id=cmd.action_id,

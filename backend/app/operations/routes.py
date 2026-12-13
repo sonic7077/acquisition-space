@@ -232,6 +232,14 @@ def register_operations(app, authenticated_user):
     def list_nodes(actor=Depends(actor_dep)):
         return service.list_nodes(actor)
 
+    @app.get("/api/ops/nodes/{node_id}/commands")
+    def list_node_commands(node_id: str, limit: int = 20, actor=Depends(actor_dep)):
+        return service.list_node_commands(actor, node_id, limit=limit)
+
+    @app.post("/api/ops/nodes/{node_id}/commands/purge-stale")
+    def purge_stale_node_commands(node_id: str, actor=Depends(actor_dep)):
+        return service.purge_stale_node_commands(actor, node_id)
+
     @app.post("/api/ops/my-agent/local-ticket")
     def issue_local_ticket(data: LocalTicketInput | None = None, actor=Depends(actor_dep)):
         return service.issue_local_ticket(actor, node_id=data.node_id if data else None)
@@ -642,10 +650,11 @@ def register_operations(app, authenticated_user):
         account_id: str | None = None,
         days: int = 0,
         status: str = "all",
+        mode: str = "live",
         actor=Depends(actor_dep),
     ):
         try:
-            return service.list_comments(actor, account_id=account_id, days=days, status=status)
+            return service.list_comments(actor, account_id=account_id, days=days, status=status, mode=mode)
         except HTTPException as exc:
             if exc.status_code in (409, 502):
                 return {
@@ -695,10 +704,17 @@ def register_operations(app, authenticated_user):
         account_id: str | None = None,
         days: int = 0,
         unread_only: bool = False,
+        mode: str = "live",
         actor=Depends(actor_dep),
     ):
         try:
-            return service.list_message_sessions(actor, account_id=account_id, days=days, unread_only=unread_only)
+            return service.list_message_sessions(
+                actor,
+                account_id=account_id,
+                days=days,
+                unread_only=unread_only,
+                mode=mode,
+            )
         except HTTPException as exc:
             if exc.status_code in (409, 502):
                 return {

@@ -263,7 +263,7 @@ def main() -> int:
         node_name=(os.environ.get("VCAT_NODE_NAME") or "").strip(),
         local_port=local_port,
         poll_wait=float(os.environ.get("VCAT_POLL_WAIT", "25")),
-        min_interval_sec=float(os.environ.get("VCAT_MIN_INTERVAL", "3.2")),
+        min_interval_sec=float(os.environ.get("VCAT_MIN_INTERVAL", "0")),
     )
 
     stop_event = threading.Event()

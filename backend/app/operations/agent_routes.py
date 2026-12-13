@@ -21,7 +21,13 @@ from sqlalchemy import select
 
 from ..db import AgentCommand, AgentPairCode, ExecutorNode, PublishAttempt, Record, now, uid
 from .agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
-from .transport import RelayEventBus, compute_media_lease_seconds, sanitize_summary
+from .transport import (
+    VALID_COMMAND_LANES,
+    RelayEventBus,
+    compute_media_lease_seconds,
+    reap_stale_agent_commands,
+    sanitize_summary,
+)
 
 
 class AgentRegisterInput(BaseModel):
@@ -102,16 +108,31 @@ def register_agent_routes(app):
                 raise HTTPException(401, "执行节点凭据无效或已吊销")
             return node
 
-    def _try_lease_command(node_id: str) -> dict[str, Any] | None:
+    def _parse_lanes_param(lanes: str | None) -> tuple[str, ...] | None:
+        if not lanes:
+            return None
+        parsed = tuple(
+            item.strip()
+            for item in lanes.split(",")
+            if item.strip() in VALID_COMMAND_LANES
+        )
+        return parsed or None
+
+    def _try_lease_command(node_id: str, lanes: tuple[str, ...] | None = None) -> dict[str, Any] | None:
         with app.state.Session() as db:
             current_node = db.get(ExecutorNode, node_id)
             if not current_node or current_node.status == "revoked" or not current_node.secret_hash:
                 raise HTTPException(401, "执行节点凭据无效或已吊销")
-            has_queued = db.scalar(
-                select(AgentCommand.id)
-                .where(AgentCommand.node_id == node_id, AgentCommand.status == "queued")
-                .limit(1)
+            q_check = select(AgentCommand.id).where(
+                AgentCommand.node_id == node_id,
+                AgentCommand.status == "queued",
             )
+            if lanes is not None:
+                if "throttled" in lanes:
+                    q_check = q_check.where((AgentCommand.lane.in_(lanes)) | (AgentCommand.lane.is_(None)))
+                else:
+                    q_check = q_check.where(AgentCommand.lane.in_(lanes))
+            has_queued = db.scalar(q_check.limit(1))
             if not has_queued:
                 return None
 
@@ -121,15 +142,29 @@ def register_agent_routes(app):
             if not current_node or current_node.status == "revoked" or not current_node.secret_hash:
                 db.commit()
                 raise HTTPException(401, "执行节点凭据无效或已吊销")
+            reap_stale_agent_commands(db, node_id=node_id)
+            q_next = select(AgentCommand).where(
+                AgentCommand.node_id == node_id,
+                AgentCommand.status == "queued",
+            )
+            if lanes is not None:
+                if "throttled" in lanes:
+                    q_next = q_next.where((AgentCommand.lane.in_(lanes)) | (AgentCommand.lane.is_(None)))
+                else:
+                    q_next = q_next.where(AgentCommand.lane.in_(lanes))
             row = db.scalar(
-                select(AgentCommand)
-                .where(AgentCommand.node_id == node_id, AgentCommand.status == "queued")
-                .order_by(AgentCommand.created_at.asc())
+                q_next.order_by(AgentCommand.priority.asc(), AgentCommand.created_at.asc())
             )
             if not row:
                 db.commit()
                 return None
-            lease_sec = compute_media_lease_seconds(row.media_refs_json or [])
+            eff_lane = (row.lane or "throttled").strip() or "throttled"
+            if eff_lane == "instant_read":
+                lease_sec = 90
+            elif eff_lane == "throttled" and not (row.media_refs_json or []):
+                lease_sec = 120
+            else:
+                lease_sec = compute_media_lease_seconds(row.media_refs_json or [])
             row.status = "leased"
             row.lease_until = (datetime.now(timezone.utc) + timedelta(seconds=lease_sec)).isoformat()
             row.updated_at = now()
@@ -138,6 +173,10 @@ def register_agent_routes(app):
                 "tool_name": row.tool_name,
                 "arguments": row.arguments_json,
                 "media_refs": row.media_refs_json,
+                "lane": eff_lane,
+                "priority": int(row.priority if row.priority is not None else 50),
+                "expires_at": row.expires_at,
+                "requires_rate_limit": bool(row.requires_rate_limit if row.requires_rate_limit is not None else True),
             }
             db.commit()
             return cmd_payload
@@ -261,9 +300,10 @@ def register_agent_routes(app):
             db.commit()
 
     @app.post("/internal/agents/poll")
-    async def poll_command(wait: float = 0.0, node: ExecutorNode = Depends(agent_auth)):
+    async def poll_command(wait: float = 0.0, lanes: str | None = None, node: ExecutorNode = Depends(agent_auth)):
         wait_sec = max(0.0, min(float(wait), 30.0))
-        cmd_payload = await asyncio.to_thread(_try_lease_command, node.id)
+        parsed_lanes = _parse_lanes_param(lanes)
+        cmd_payload = await asyncio.to_thread(_try_lease_command, node.id, parsed_lanes)
         if cmd_payload is not None or wait_sec <= 0.0:
             return {"command": cmd_payload}
 
@@ -273,11 +313,11 @@ def register_agent_routes(app):
         loop = asyncio.get_running_loop()
         wake_event = asyncio.Event()
         with relay_bus.track_poller(node.id):
-            relay_bus.subscribe_command(node.id, loop, wake_event)
+            relay_bus.subscribe_command(node.id, loop, wake_event, lanes=parsed_lanes)
             try:
                 while True:
                     wake_event.clear()
-                    cmd_payload = await asyncio.to_thread(_try_lease_command, node.id)
+                    cmd_payload = await asyncio.to_thread(_try_lease_command, node.id, parsed_lanes)
                     if cmd_payload is not None:
                         return {"command": cmd_payload}
                     remaining = deadline - time.monotonic()
@@ -288,7 +328,7 @@ def register_agent_routes(app):
                     except asyncio.TimeoutError:
                         pass
             finally:
-                relay_bus.unsubscribe_command(node.id, loop, wake_event)
+                relay_bus.unsubscribe_command(node.id, loop, wake_event, lanes=parsed_lanes)
 
     @app.post("/internal/agents/commands/{action_id}/progress")
     def report_progress(action_id: str, data: AgentProgressInput, node: ExecutorNode = Depends(agent_auth)):
@@ -387,11 +427,14 @@ def register_agent_routes(app):
             row = db.scalar(select(AgentCommand).where(AgentCommand.action_id == action_id, AgentCommand.node_id == node.id))
             if not row:
                 raise HTTPException(404, "指令不存在")
-            if row.status in ("succeeded", "failed", "unknown"):
+            if row.status in ("succeeded", "failed", "unknown", "expired"):
                 db.commit()
                 relay_bus.notify_result(action_id)
                 return {"ok": True, "idempotent": True, "status": row.status}
-            normalized = "succeeded" if data.ok else ("unknown" if data.status == "UNKNOWN" else "failed")
+            if data.status == "EXPIRED":
+                normalized = "expired"
+            else:
+                normalized = "succeeded" if data.ok else ("unknown" if data.status == "UNKNOWN" else "failed")
             row.status = normalized
             row.result_json = {
                 "ok": data.ok,

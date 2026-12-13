@@ -17,6 +17,7 @@ import {
 import { api, post, probeLocalAgentHealth, rememberLocalAgentPort, type Row } from "../api";
 import { Card, Field, Modal, Notice } from "./ui";
 import AgentDeployModal from "./AgentDeployModal";
+import NodeCommandsModal from "./NodeCommandsModal";
 import VcatOnboardingCard from "./VcatOnboardingCard";
 import { useLocalNodeStatus } from "./LocalNodeDeployBanner";
 import { type Ctx } from "../context";
@@ -103,6 +104,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [deployOpen, setDeployOpen] = useState(false);
+  const [commandsModalNode, setCommandsModalNode] = useState<{ id: string; name: string } | null>(null);
   const [upgradingId, setUpgradingId] = useState<string | null>(null);
   const [upgradeModal, setUpgradeModal] = useState<{ node: Row; plan: Row } | null>(null);
   const [viewScope, setViewScope] = useState<"mine" | "all">("mine");
@@ -689,9 +691,21 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                     <td>
                       <div className="exec-status-cell">
                         <span>{channelLabel(n.channel)}</span>
-                        <small className="muted">
-                          排队 {n.queued_commands ?? 0} · 执行中 {n.running_commands ?? 0}
-                        </small>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <small className="muted">
+                            排队 {n.queued_commands ?? 0} · 执行中 {n.running_commands ?? 0}
+                          </small>
+                          {!isRevoked && (
+                            <button
+                              type="button"
+                              className="text-button"
+                              style={{ fontSize: 12, padding: "0 4px" }}
+                              onClick={() => setCommandsModalNode({ id: String(n.id), name: String(n.name || "本机执行端") })}
+                            >
+                              队列明细
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </td>
                     <td>
@@ -1221,6 +1235,22 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
           </Modal>
         );
       })()}
+      {commandsModalNode && (
+        <NodeCommandsModal
+          nodeId={commandsModalNode.id}
+          nodeName={commandsModalNode.name}
+          notify={ctx.notify}
+          onClose={() => setCommandsModalNode(null)}
+          onChanged={() => {
+            void api<Row>("/ops/nodes")
+              .then((res) => {
+                setData(res);
+                onChanged?.(res);
+              })
+              .catch(() => {});
+          }}
+        />
+      )}
     </div>
   );
 

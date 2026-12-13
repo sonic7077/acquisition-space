@@ -166,6 +166,8 @@ export default function OpsInteractions({
     [summary, setSummary] = useState<Row | null>(null),
     [commentFetchedAt, setCommentFetchedAt] = useState(""),
     [sessionFetchedAt, setSessionFetchedAt] = useState(""),
+    [commentFromCache, setCommentFromCache] = useState(false),
+    [sessionFromCache, setSessionFromCache] = useState(false),
     [allowWrite, setAllowWrite] = useState(false),
     [notice, setNotice] = useState(""),
     [loading, setLoading] = useState(false),
@@ -331,31 +333,31 @@ export default function OpsInteractions({
       .catch(() => {});
   };
 
-  const load = (accId = selectedAcc, days = periodDays) => {
+  const load = (accId = selectedAcc, days = periodDays, mode: "cache_first" | "live" = "cache_first") => {
     const params = new URLSearchParams();
     if (accId) params.set("account_id", accId);
     if (days && days !== "0") params.set("days", days);
-    const qs = params.toString() ? `?${params.toString()}` : "";
+    params.set("mode", mode);
+    const qs = `?${params.toString()}`;
     setLoading(true);
     setNotice("");
     const notices: string[] = [];
     Promise.allSettled([
-      api<Row>(`/ops/comments${qs}`).then((d) => {
+      api<Row>(`/ops/comments${qs}`, { cache: "no-store" }).then((d) => {
         const rows = d.list || [];
         setComments(rows);
         syncCommentTracking(rows, { notifyNew: false });
+        setSummary(d.summary_counts || null);
         setAllowWrite(Boolean(d.allow_interaction_write));
+        setCommentFromCache(Boolean(d.from_cache));
         if (d.fetched_at) setCommentFetchedAt(String(d.fetched_at));
         if (d.notice) notices.push(String(d.notice));
       }),
-      api<Row>("/ops/comments/summary").then((d) => {
-        setSummary(d);
-        if (d.notice && !notices.includes(String(d.notice))) notices.push(String(d.notice));
-      }),
-      api<Row>(`/ops/messages/sessions${qs}`).then((d) => {
+      api<Row>(`/ops/messages/sessions${qs}`, { cache: "no-store" }).then((d) => {
         const rows = d.list || [];
         setSessions(rows);
         syncUnreadTracking(rows, { notifyNew: false });
+        setSessionFromCache(Boolean(d.from_cache));
         if (d.allow_interaction_write !== undefined) setAllowWrite(Boolean(d.allow_interaction_write));
         if (d.fetched_at) setSessionFetchedAt(String(d.fetched_at));
         if (d.notice && !notices.includes(String(d.notice))) notices.push(String(d.notice));
@@ -379,7 +381,7 @@ export default function OpsInteractions({
   }, [c.version]);
 
   useEffect(() => {
-    load(selectedAcc, periodDays);
+    load(selectedAcc, periodDays, "cache_first");
   }, [c.version, selectedAcc, periodDays]);
 
   // Scheme A: Page-level adaptive DM sessions heartbeat (local cache only, visibility-aware, single-flight, exponential backoff)
@@ -415,11 +417,13 @@ export default function OpsInteractions({
         const params = new URLSearchParams();
         if (selectedAcc) params.set("account_id", selectedAcc);
         if (periodDays && periodDays !== "0") params.set("days", periodDays);
-        const qs = params.toString() ? `?${params.toString()}` : "";
+        params.set("mode", "incremental");
+        const qs = `?${params.toString()}`;
         const d = await api<Row>(`/ops/messages/sessions${qs}`, { cache: "no-store" });
         if (cancelled) return;
         const rows = d.list || [];
         setSessions(rows);
+        setSessionFromCache(Boolean(d.from_cache));
         if (d.fetched_at) setSessionFetchedAt(String(d.fetched_at));
         if (d.allow_interaction_write !== undefined) setAllowWrite(Boolean(d.allow_interaction_write));
         syncUnreadTracking(rows, { notifyNew: true });
@@ -491,16 +495,15 @@ export default function OpsInteractions({
         const params = new URLSearchParams();
         if (selectedAcc) params.set("account_id", selectedAcc);
         if (periodDays && periodDays !== "0") params.set("days", periodDays);
-        const qs = params.toString() ? `?${params.toString()}` : "";
-        const [d, sum] = await Promise.all([
-          api<Row>(`/ops/comments${qs}`, { cache: "no-store" }),
-          api<Row>("/ops/comments/summary", { cache: "no-store" }).catch(() => null),
-        ]);
+        params.set("mode", "incremental");
+        const qs = `?${params.toString()}`;
+        const d = await api<Row>(`/ops/comments${qs}`, { cache: "no-store" });
         if (cancelled) return;
         const rows = d.list || [];
         setComments(rows);
         syncCommentTracking(rows, { notifyNew: true });
-        if (sum) setSummary(sum);
+        if (d.summary_counts) setSummary(d.summary_counts);
+        setCommentFromCache(Boolean(d.from_cache));
         if (d.fetched_at) setCommentFetchedAt(String(d.fetched_at));
         if (d.allow_interaction_write !== undefined) setAllowWrite(Boolean(d.allow_interaction_write));
         commentFailStreakRef.current = 0;
@@ -640,9 +643,9 @@ export default function OpsInteractions({
     return { total: enrichedSessions.length, unreadSessions, unreadMessages, unverifiedDirection };
   }, [enrichedSessions]);
 
-  // While backend background calibration is verifying historical DM directions, poll every 10s (up to 6 ticks)
+  // While unread DM direction calibration is running in background, refresh view cache (0 MCP calls!) up to 3 ticks
   useEffect(() => {
-    if (sessionCounts.unverifiedDirection <= 0) return;
+    if (sessionCounts.unreadSessions <= 0 || sessionCounts.unverifiedDirection <= 0) return;
     let cancelled = false;
     let attempts = 0;
     const tick = async () => {
@@ -653,7 +656,8 @@ export default function OpsInteractions({
         const params = new URLSearchParams();
         if (selectedAcc) params.set("account_id", selectedAcc);
         if (periodDays && periodDays !== "0") params.set("days", periodDays);
-        const qs = params.toString() ? `?${params.toString()}` : "";
+        params.set("mode", "cache_first");
+        const qs = `?${params.toString()}`;
         const d = await api<Row>(`/ops/messages/sessions${qs}`, { cache: "no-store" });
         if (!cancelled) {
           setSessions(d.list || []);
@@ -666,7 +670,7 @@ export default function OpsInteractions({
       }
     };
     const timer = window.setInterval(() => {
-      if (attempts >= 6) {
+      if (attempts >= 3) {
         window.clearInterval(timer);
         return;
       }
@@ -676,7 +680,7 @@ export default function OpsInteractions({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [sessionCounts.unverifiedDirection > 0, selectedAcc, periodDays]);
+  }, [sessionCounts.unreadSessions > 0 && sessionCounts.unverifiedDirection > 0, selectedAcc, periodDays]);
 
   const filteredSessions = useMemo(
     () => (unreadOnly ? enrichedSessions.filter((s) => Number(s.unreadCount || 0) > 0) : enrichedSessions),
@@ -737,7 +741,7 @@ export default function OpsInteractions({
       });
       setReplyTarget(null);
       setReplyDraft("");
-      load(selectedAcc, periodDays);
+      load(selectedAcc, periodDays, "cache_first");
     }, "已发送评论回复");
   }
 
@@ -767,7 +771,7 @@ export default function OpsInteractions({
     `周期：${periodLabel}`,
     `当前周期 ${commentCounts.total} 条（待回复 ${commentCounts.unreplied} / 已回复 ${commentCounts.replied}）`,
     summary && summary.todayNew !== undefined ? `今日新增 ${summary.todayNew}` : "",
-    commentFetchedAt ? `同步于 ${shortClock(commentFetchedAt)}` : "",
+    commentFetchedAt ? `同步于 ${shortClock(commentFetchedAt)}${commentFromCache ? "（视图缓存）" : ""}` : "",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -777,10 +781,7 @@ export default function OpsInteractions({
     sessionCounts.unreadMessages > 0
       ? `未读会话 ${sessionCounts.unreadSessions} 个（共 ${sessionCounts.unreadMessages} 条未读）`
       : "当前周期无未读私信",
-    sessionCounts.unverifiedDirection > 0
-      ? `正在校准 ${sessionCounts.unverifiedDirection} 条历史发言方…`
-      : "",
-    sessionFetchedAt ? `同步于 ${shortClock(sessionFetchedAt)}` : "",
+    sessionFetchedAt ? `同步于 ${shortClock(sessionFetchedAt)}${sessionFromCache ? "（视图缓存）" : ""}` : "",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -876,7 +877,7 @@ export default function OpsInteractions({
                 );
               })}
             </select>
-            <button disabled={loading} onClick={() => { loadAccounts(); load(selectedAcc, periodDays); }}>
+            <button disabled={loading} onClick={() => { loadAccounts(); load(selectedAcc, periodDays, "live"); }}>
               <RefreshCw size={15} />
               {loading ? "拉取中…" : "刷新互动"}
             </button>

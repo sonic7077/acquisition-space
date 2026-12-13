@@ -37,7 +37,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.2.3"
+AGENT_VERSION = "3.3.0"
 
 
 def _raise_for_status(resp: Any) -> Any:
@@ -125,6 +125,63 @@ LONG_RUNNING_MCP_TOOLS = {
     "vcat_create_draft",
     "vcat_publish_draft",
 }
+
+INSTANT_READ_AGENT_TOOLS = {
+    "vcat_list_accounts",
+    "vcat_list_publish_tasks",
+    "vcat_get_publish_task_stat",
+    "vcat_list_drafts",
+    "vcat_list_posts",
+    "vcat_get_post",
+    "vcat_get_post_daily",
+    "vcat_get_post_stat",
+    "vcat_get_post_trend",
+    "vcat_get_post_sync",
+    "vcat_list_post_sync_records",
+    "vcat_list_verify_results",
+    "vcat_get_verify_result",
+    "vcat_list_punish_feeds",
+    "vcat_get_verify_auto_setting",
+    "vcat_list_verify_logs",
+    "vcat_list_groups",
+    "vcat_list_tags",
+    "vcat_list_duplicate_accounts",
+    "vcat_get_publish_options",
+}
+
+
+class _PriorityMcpGate:
+    """Thread-safe priority gate for B-class (3s throttled) MCP calls.
+
+    Allows high-priority interactive writes (e.g. priority=15 reply/DM) to preempt
+    queued heavy publish submissions (priority=50) or background syncs (priority=80).
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._busy = False
+        self._seq = 0
+        self._waiters: list[tuple[int, int]] = []
+
+    def acquire(self, priority: int = 50) -> None:
+        with self._cond:
+            self._seq += 1
+            ticket = (int(priority), self._seq)
+            self._waiters.append(ticket)
+            try:
+                while self._busy or min(self._waiters) != ticket:
+                    self._cond.wait()
+                self._busy = True
+            finally:
+                try:
+                    self._waiters.remove(ticket)
+                except ValueError:
+                    pass
+
+    def release(self) -> None:
+        with self._cond:
+            self._busy = False
+            self._cond.notify_all()
 
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".flv", ".webm"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -1462,8 +1519,9 @@ class VcatAgentRunner:
         node_name: str = "",
         explicit_node_name: bool = False,
         local_port: int = 18899,
-        min_interval_sec: float = 3.2,
+        min_interval_sec: float = 0.0,
         poll_wait: float | None = None,
+        fast_workers: int | None = None,
         server_http_client: httpx.Client | None = None,
         mcp_http_client: httpx.Client | None = None,
         on_tick: Any = None,
@@ -1485,11 +1543,19 @@ class VcatAgentRunner:
         self.local_port = int(local_port)
         self.node_secret = node_secret
         self.node_id = node_id
-        self.min_interval_sec = min_interval_sec
+        self.min_interval_sec = max(0.0, float(min_interval_sec))
         self.poll_wait = (0.0 if server_http_client is not None else 25.0) if poll_wait is None else max(0.0, float(poll_wait))
+        raw_fw = fast_workers if fast_workers is not None else int(os.environ.get("VCAT_FAST_WORKERS", "4") or "4")
+        self.fast_workers = max(1, min(int(raw_fw), 8))
         self._last_mcp_ts = 0.0
         self._mcp_session_id: str | None = None
         self._req_id = 0
+        self._req_id_lock = threading.Lock()
+        self._mcp_session_lock = threading.Lock()
+        self._receipts_lock = threading.Lock()
+        self._throttled_gate = _PriorityMcpGate()
+        self._mcp_pool: httpx.Client | None = None
+        self._mcp_pool_lock = threading.Lock()
         self._server_client = server_http_client
         self._mcp_client = mcp_http_client
         self._vcat_home = vcat_home
@@ -1699,19 +1765,47 @@ class VcatAgentRunner:
             "health": self.health_snapshot(),
         }
 
+    def _next_req_id(self) -> int:
+        with self._req_id_lock:
+            self._req_id += 1
+            return self._req_id
+
+    def _get_mcp_pool(self) -> httpx.Client:
+        if self._mcp_pool is not None:
+            return self._mcp_pool
+        with self._mcp_pool_lock:
+            if self._mcp_pool is None:
+                self._mcp_pool = httpx.Client(
+                    timeout=30.0,
+                    follow_redirects=False,
+                    trust_env=False,
+                    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                )
+            return self._mcp_pool
+
+    def close(self) -> None:
+        with self._mcp_pool_lock:
+            if self._mcp_pool is not None:
+                try:
+                    self._mcp_pool.close()
+                except Exception:
+                    pass
+                self._mcp_pool = None
+
     def _mcp_post(self, payload: dict[str, Any], notification: bool = False, timeout: float = 30.0) -> dict[str, Any]:
         headers = {
             "Authorization": f"Bearer {self.mcp_token}",
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
-        if self._mcp_session_id and payload.get("method") != "initialize":
-            headers["Mcp-Session-Id"] = self._mcp_session_id
+        cur_sid = self._mcp_session_id
+        if cur_sid and payload.get("method") != "initialize":
+            headers["Mcp-Session-Id"] = cur_sid
         if self._mcp_client is not None:
             resp = self._mcp_client.post(self.mcp_url, headers=headers, json=payload)
         else:
-            with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as c:
-                resp = c.post(self.mcp_url, headers=headers, json=payload)
+            pool = self._get_mcp_pool()
+            resp = pool.post(self.mcp_url, headers=headers, json=payload, timeout=timeout)
         sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
         if sid:
             self._mcp_session_id = sid
@@ -1720,7 +1814,60 @@ class VcatAgentRunner:
             return {}
         return _parse_mcp_response(resp.headers.get("Content-Type", ""), resp.text)
 
-    def probe_local_mcp(self) -> tuple[bool, dict[str, Any]]:
+    def _ensure_mcp_session(self, *, force_reinit: bool = False) -> str | None:
+        if not force_reinit and self._mcp_session_id:
+            return self._mcp_session_id
+        with self._mcp_session_lock:
+            if not force_reinit and self._mcp_session_id:
+                return self._mcp_session_id
+            self._mcp_session_id = None
+            req_id = self._next_req_id()
+            self._mcp_post(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "vcat-agent", "version": AGENT_VERSION},
+                    },
+                },
+                timeout=8.0,
+            )
+            self._mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, notification=True, timeout=8.0)
+            self.last_mcp_ready = True
+            self.last_mcp_port_open = True
+            self.last_mcp_error = None
+            return self._mcp_session_id
+
+    def _call_mcp_tool(self, tool_name: str, args: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+        self._ensure_mcp_session(force_reinit=False)
+        for attempt in range(2):
+            req_id = self._next_req_id()
+            try:
+                return self._mcp_post(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": args},
+                    },
+                    timeout=timeout,
+                )
+            except httpx.HTTPStatusError as exc:
+                if attempt == 0 and exc.response.status_code in (400, 404):
+                    self._ensure_mcp_session(force_reinit=True)
+                    continue
+                raise
+            except (httpx.ConnectError, httpx.RemoteProtocolError):
+                if attempt == 0:
+                    self._ensure_mcp_session(force_reinit=True)
+                    continue
+                raise
+        raise RuntimeError("MCP 工具调用重试失败")
+
+    def probe_local_mcp(self, *, reuse_session: bool = False) -> tuple[bool, dict[str, Any]]:
         host, port = _parse_mcp_host_port(self.mcp_url)
         token_configured = bool((self.mcp_token or "").strip())
         port_open = True if self._mcp_client is not None else _probe_tcp_port(host, port, timeout=0.6)
@@ -1755,24 +1902,47 @@ class VcatAgentRunner:
             }
 
         try:
-            self._mcp_session_id = None
-            self._req_id += 1
-            init = self._mcp_post(
-                {
-                    "jsonrpc": "2.0",
-                    "id": self._req_id,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": {},
-                        "clientInfo": {"name": "vcat-agent", "version": AGENT_VERSION},
+            # Fast path: reuse live Mcp-Session-Id during periodic heartbeats without tearing down concurrent callers
+            if reuse_session and self._mcp_session_id:
+                try:
+                    tl = self._mcp_post(
+                        {"jsonrpc": "2.0", "id": self._next_req_id(), "method": "tools/list", "params": {}},
+                        timeout=8.0,
+                    )
+                    tools = (tl.get("result") or {}).get("tools") or []
+                    self.last_mcp_ready = True
+                    self.last_mcp_port_open = True
+                    self.last_mcp_error = None
+                    self.last_mcp_tool_count = len(tools)
+                    return True, {
+                        "tool_count": len(tools),
+                        "server_version": "3.1.0",
+                        "mcp_port": port,
+                        "mcp_port_open": True,
+                        "mcp_token_configured": True,
+                        "mcp_ready": True,
+                        "mcp_error": None,
+                    }
+                except Exception:
+                    pass
+
+            with self._mcp_session_lock:
+                self._mcp_session_id = None
+                init = self._mcp_post(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": self._next_req_id(),
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {},
+                            "clientInfo": {"name": "vcat-agent", "version": AGENT_VERSION},
+                        },
                     },
-                },
-                timeout=8.0,
-            )
-            self._mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, notification=True, timeout=8.0)
-            self._req_id += 1
-            tl = self._mcp_post({"jsonrpc": "2.0", "id": self._req_id, "method": "tools/list", "params": {}}, timeout=8.0)
+                    timeout=8.0,
+                )
+                self._mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, notification=True, timeout=8.0)
+                tl = self._mcp_post({"jsonrpc": "2.0", "id": self._next_req_id(), "method": "tools/list", "params": {}}, timeout=8.0)
             tools = (tl.get("result") or {}).get("tools") or []
             self.last_mcp_ready = True
             self.last_mcp_port_open = True
@@ -1822,7 +1992,7 @@ class VcatAgentRunner:
     def heartbeat_once(self) -> dict[str, Any]:
         if not self.node_secret or (not self.server_url and self._server_client is None):
             raise RuntimeError("本机执行端尚未完成配对")
-        ready, caps = self.probe_local_mcp()
+        ready, caps = self.probe_local_mcp(reuse_session=True)
         daemon_ok = detect_daemon_installed(self.state_dir)
         gui_hot_upgrade = (
             self.install_kind != "gui_app"
@@ -2372,17 +2542,33 @@ class VcatAgentRunner:
         }
 
     def _load_receipts(self) -> dict[str, Any]:
-        if not self.receipts_path.is_file():
-            return {}
-        try:
-            return json.loads(self.receipts_path.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
+        with self._receipts_lock:
+            if not self.receipts_path.is_file():
+                return {}
+            try:
+                return json.loads(self.receipts_path.read_text(encoding="utf-8"))
+            except Exception:
+                return {}
 
     def _save_receipt(self, action_id: str, result: dict[str, Any]) -> None:
-        receipts = self._load_receipts()
-        receipts[action_id] = {**result, "saved_at": datetime.now(timezone.utc).isoformat()}
-        self.receipts_path.write_text(json.dumps(receipts, ensure_ascii=False, indent=2), encoding="utf-8")
+        with self._receipts_lock:
+            receipts: dict[str, Any] = {}
+            if self.receipts_path.is_file():
+                try:
+                    receipts = json.loads(self.receipts_path.read_text(encoding="utf-8"))
+                except Exception:
+                    receipts = {}
+            receipts[action_id] = {**result, "saved_at": datetime.now(timezone.utc).isoformat()}
+            if len(receipts) > 400:
+                ordered = sorted(
+                    receipts.items(),
+                    key=lambda kv: str((kv[1] or {}).get("saved_at") or ""),
+                    reverse=True,
+                )[:300]
+                receipts = dict(ordered)
+            tmp_path = self.receipts_path.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(receipts, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self.receipts_path)
 
     def _stream_download_asset(self, action_id: str, ref: dict[str, Any]) -> str:
         asset_id = str(ref["asset_id"])
@@ -2692,16 +2878,29 @@ class VcatAgentRunner:
             "restarting": should_restart,
         }
 
-    def poll_once(self) -> bool:
+    @staticmethod
+    def _is_command_expired(cmd: dict[str, Any]) -> bool:
+        raw_exp = str(cmd.get("expires_at") or "").strip()
+        if not raw_exp:
+            return False
+        now_iso = datetime.now(timezone.utc).isoformat()
+        return raw_exp < now_iso
+
+    def poll_once(self, *, lanes: str | None = None) -> bool:
         if not self.is_paired:
             return False
         try:
+            params: dict[str, Any] = {}
             if self.poll_wait > 0:
+                params["wait"] = self.poll_wait
+            if lanes:
+                params["lanes"] = lanes
+            if params:
                 resp = self._post_server(
                     "/internal/agents/poll",
                     {},
-                    params={"wait": self.poll_wait},
-                    timeout=max(30.0, self.poll_wait + 15.0),
+                    params=params,
+                    timeout=max(30.0, self.poll_wait + 15.0) if self.poll_wait > 0 else 30.0,
                 )
             else:
                 resp = self._post_server("/internal/agents/poll", {})
@@ -2727,12 +2926,33 @@ class VcatAgentRunner:
             return False
 
         action_id = str(cmd["action_id"])
-        receipts = self._load_receipts()
+        tool_name = str(cmd["tool_name"])
+        cmd_lane = str(cmd.get("lane") or "").strip() or (
+            "instant_read" if tool_name in INSTANT_READ_AGENT_TOOLS else "throttled"
+        )
+        cmd_priority = int(cmd.get("priority") if cmd.get("priority") is not None else 50)
+        requires_rate_limit = bool(
+            cmd.get("requires_rate_limit")
+            if cmd.get("requires_rate_limit") is not None
+            else (cmd_lane != "instant_read")
+        )
+
+        # Skip expired non-heavy commands immediately without wasting local MCP quota
+        if cmd_lane != "heavy_publish" and self._is_command_expired(cmd):
+            exp_res = {
+                "ok": False,
+                "status": "EXPIRED",
+                "payload": None,
+                "error_message": "指令在执行端开始前已超时过期，已自动跳过",
+            }
+            _raise_for_status(self._post_server(f"/internal/agents/commands/{action_id}/result", exp_res))
+            return True
+
+        receipts = self._load_receipts() if cmd_lane != "instant_read" else {}
         if action_id in receipts:
             _raise_for_status(self._post_server(f"/internal/agents/commands/{action_id}/result", receipts[action_id]))
             return True
 
-        tool_name = str(cmd["tool_name"])
         if tool_name not in ALLOWED_AGENT_TOOLS:
             res = {"ok": False, "status": "FAILED", "payload": None, "error_message": f"拒绝执行未授权工具: {tool_name}"}
             self._save_receipt(action_id, res)
@@ -2761,16 +2981,32 @@ class VcatAgentRunner:
 
         stop_renew = threading.Event()
         renew_thread: threading.Thread | None = None
+        is_instant = cmd_lane == "instant_read" and not requires_rate_limit
+        gate_acquired = False
         try:
+            # Stage A: Media download runs OUTSIDE the B-class MCP gate so large video downloads never block reads/replies
             args = self._resolve_media_for_mcp(action_id, cmd.get("arguments") or {}, cmd.get("media_refs") or [])
-            elapsed = time.monotonic() - self._last_mcp_ts
-            if self._last_mcp_ts > 0 and elapsed < self.min_interval_sec:
-                time.sleep(self.min_interval_sec - elapsed)
-            self._last_mcp_ts = time.monotonic()
-            self.probe_local_mcp()
-            self._req_id += 1
+
             is_long = tool_name in LONG_RUNNING_MCP_TOOLS
-            call_timeout = 300.0 if is_long else 30.0
+            call_timeout = 300.0 if is_long else (15.0 if is_instant else 30.0)
+
+            if not is_instant:
+                self._throttled_gate.acquire(priority=cmd_priority)
+                gate_acquired = True
+                if cmd_lane != "heavy_publish" and self._is_command_expired(cmd):
+                    res = {
+                        "ok": False,
+                        "status": "EXPIRED",
+                        "payload": None,
+                        "error_message": "指令在等待本机执行通道期间已超时过期",
+                    }
+                    _raise_for_status(self._post_server(f"/internal/agents/commands/{action_id}/result", res))
+                    return True
+                if requires_rate_limit and self.min_interval_sec > 0:
+                    elapsed = time.monotonic() - self._last_mcp_ts
+                    if self._last_mcp_ts > 0 and elapsed < self.min_interval_sec:
+                        time.sleep(self.min_interval_sec - elapsed)
+                    self._last_mcp_ts = time.monotonic()
 
             if is_long:
                 self._report_progress(
@@ -2794,15 +3030,7 @@ class VcatAgentRunner:
                 renew_thread = threading.Thread(target=_keep_lease_alive, daemon=True)
                 renew_thread.start()
 
-            mcp_res = self._mcp_post(
-                {
-                    "jsonrpc": "2.0",
-                    "id": self._req_id,
-                    "method": "tools/call",
-                    "params": {"name": tool_name, "arguments": args},
-                },
-                timeout=call_timeout,
-            )
+            mcp_res = self._call_mcp_tool(tool_name, args, timeout=call_timeout)
             if "error" in mcp_res:
                 res = {"ok": False, "status": "FAILED", "payload": mcp_res["error"], "error_message": str(mcp_res["error"])}
             else:
@@ -2828,11 +3056,14 @@ class VcatAgentRunner:
         except Exception as exc:
             res = {"ok": False, "status": "FAILED", "payload": None, "error_message": str(exc)}
         finally:
+            if gate_acquired:
+                self._throttled_gate.release()
             stop_renew.set()
             if renew_thread is not None:
                 renew_thread.join(timeout=1.0)
 
-        self._save_receipt(action_id, res)
+        if cmd_lane != "instant_read":
+            self._save_receipt(action_id, res)
         _raise_for_status(self._post_server(f"/internal/agents/commands/{action_id}/result", res))
         return True
 
@@ -3669,35 +3900,64 @@ def run_agent_forever(
     last_tick = [time.monotonic()]
     runner._on_tick = lambda: last_tick.__setitem__(0, time.monotonic())
     _start_watchdog(last_tick, max(360.0, float(poll_wait) * 3.0), logger)
-    fail_streak = 0
+
+    def _lane_worker(worker_name: str, lanes_param: str) -> None:
+        fail_streak = 0
+        while not stop_ev.is_set():
+            last_tick[0] = time.monotonic()
+            if not runner.is_paired:
+                stop_ev.wait(timeout=1.0)
+                continue
+            try:
+                worked = runner.poll_once(lanes=lanes_param)
+                fail_streak = 0
+            except Exception as exc:
+                logger.warning("[%s] 指令轮询异常: %s", worker_name, exc)
+                worked = False
+                fail_streak += 1
+            if fail_streak > 0:
+                stop_ev.wait(timeout=min(10.0, float(2 ** min(fail_streak - 1, 3))))
+            elif runner.poll_wait > 0:
+                stop_ev.wait(timeout=0.02 if worked else 0.05)
+            else:
+                stop_ev.wait(timeout=0.2 if worked else 1.5)
+
+    worker_threads: list[threading.Thread] = []
+    for idx in range(runner.fast_workers):
+        t = threading.Thread(
+            target=_lane_worker,
+            args=(f"fast-{idx + 1}", "instant_read"),
+            daemon=True,
+            name=f"vcat-fast-{idx + 1}",
+        )
+        t.start()
+        worker_threads.append(t)
+    for w_name, l_param in (("throttled", "throttled"), ("heavy-publish", "heavy_publish")):
+        t = threading.Thread(
+            target=_lane_worker,
+            args=(w_name, l_param),
+            daemon=True,
+            name=f"vcat-{w_name}",
+        )
+        t.start()
+        worker_threads.append(t)
+
     try:
         while not stop_ev.is_set():
             last_tick[0] = time.monotonic()
             if time.monotonic() - last_cache_gc >= 21600:
                 cleanup_media_cache(runner.cache_dir, ttl_days=ttl_days)
                 last_cache_gc = time.monotonic()
-            if not runner.is_paired:
-                stop_ev.wait(timeout=1.0)
-                continue
-            try:
-                worked = runner.poll_once()
-                fail_streak = 0
-            except Exception as exc:
-                logger.warning("指令轮询异常: %s", exc)
-                worked = False
-                fail_streak += 1
-            if fail_streak > 0:
-                stop_ev.wait(timeout=min(10.0, float(2 ** min(fail_streak - 1, 3))))
-            elif runner.poll_wait > 0:
-                stop_ev.wait(timeout=0.05)
-            else:
-                stop_ev.wait(timeout=0.5 if worked else 2.0)
+            stop_ev.wait(timeout=2.0)
     except KeyboardInterrupt:
         pass
     finally:
         stop_ev.set()
         runner.wake_heartbeat()
         hb_thread.join(timeout=2.0)
+        for t in worker_threads:
+            t.join(timeout=1.0)
+        runner.close()
         active_srv = runner._helper_server or helper_srv
         if active_srv:
             try:
@@ -3737,7 +3997,8 @@ def main() -> int:
     parser.add_argument("--node-name", default=os.environ.get("VCAT_NODE_NAME", ""))
     parser.add_argument("--local-port", type=int, default=int(os.environ.get("VCAT_LOCAL_PORT", "18899")))
     parser.add_argument("--poll-wait", type=float, default=float(os.environ.get("VCAT_POLL_WAIT", "25")))
-    parser.add_argument("--min-interval", type=float, default=float(os.environ.get("VCAT_MIN_INTERVAL", "3.2")))
+    parser.add_argument("--min-interval", type=float, default=float(os.environ.get("VCAT_MIN_INTERVAL", "0")))
+    parser.add_argument("--fast-workers", type=int, default=int(os.environ.get("VCAT_FAST_WORKERS", "4")))
     parser.add_argument(
         "--state-dir",
         default=str(default_state_dir),
@@ -3763,6 +4024,7 @@ def main() -> int:
         local_port=args.local_port,
         min_interval_sec=max(0.0, float(args.min_interval)),
         poll_wait=args.poll_wait,
+        fast_workers=args.fast_workers,
     )
     if args.pair_token:
         runner.register(args.pair_token, (args.node_name or "").strip() or platform.node() or "local-agent")
