@@ -1,8 +1,9 @@
 import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useState } from "react";
-import { RefreshCw, BarChart2, EyeOff, ExternalLink, FileText } from "lucide-react";
+import { RefreshCw, BarChart2, EyeOff, ExternalLink, FileText, Loader2 } from "lucide-react";
 import { api, post, type Row } from "../../api";
 import { Card, Empty, Modal, Notice, safeHttpUrl } from "../../components/ui";
+import CartoonLoading from "../../components/CartoonLoading";
 import { type Ctx } from "../../context";
 import OpsPostDetail from "./OpsPostDetail";
 
@@ -20,19 +21,36 @@ export default function OpsPosts(c: Ctx) {
     [selectedPostId, setSelectedPostId] = useState<string>(() => readPostIdFromHash()),
     [initialDetailSection, setInitialDetailSection] = useState<"daily" | "comments" | null>(null),
     [visibleTarget, setVisibleTarget] = useState<Row | null>(null),
-    [selectedAcc, setSelectedAcc] = useState("");
+    [selectedAcc, setSelectedAcc] = useState(""),
+    [loading, setLoading] = useState(true),
+    [refreshingStats, setRefreshingStats] = useState(false),
+    [syncingPosts, setSyncingPosts] = useState(false),
+    [updatingVisible, setUpdatingVisible] = useState(false);
 
-  const load = () => {
-    api<Row[]>(`/ops/posts`).then(setPosts).catch(() => {});
-    api<Row[]>(`/ops/stats/accounts`).then(setStats).catch(() => {});
-    api<Row>(`/ops/posts/trend${selectedAcc ? `?account_id=${encodeURIComponent(selectedAcc)}` : ""}`)
-      .then(setTrend)
-      .catch(() => {});
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
+    try {
+      await Promise.allSettled([
+        api<Row[]>(`/ops/posts`).then(setPosts).catch(() => {}),
+        api<Row[]>(`/ops/stats/accounts`).then(setStats).catch(() => {}),
+        api<Row>(`/ops/posts/trend${selectedAcc ? `?account_id=${encodeURIComponent(selectedAcc)}` : ""}`)
+          .then(setTrend)
+          .catch(() => {}),
+      ]);
+    } finally {
+      if (!silent) setLoading(false);
+    }
   };
 
   useEffect(() => {
-    load();
+    void load();
   }, [c.version]);
+
+  useEffect(() => {
+    api<Row>(`/ops/posts/trend${selectedAcc ? `?account_id=${encodeURIComponent(selectedAcc)}` : ""}`)
+      .then(setTrend)
+      .catch(() => {});
+  }, [selectedAcc]);
 
   useEffect(() => {
     const syncFromHash = () => {
@@ -64,9 +82,43 @@ export default function OpsPosts(c: Ctx) {
   const statPage = usePagination(stats);
   const postPage = usePagination(posts);
   const selectedAccount = stats.find((a) => a.id === selectedAcc);
+  const selectedAccountLabel = selectedAccount
+    ? `${selectedAccount.platform_name || ""} · ${selectedAccount.nickname || "该账号"}`.replace(/^ · /, "")
+    : "所选账号";
   const canSyncSelected = Boolean(selectedAccount && selectedAccount.can_operate_node !== false);
+  const actionBusy = refreshingStats || syncingPosts;
   const syncBlockedTitle =
-    selectedAccount && !canSyncSelected ? "仅账号所属本机执行端可触发实时同步" : undefined;
+    selectedAccount && !canSyncSelected
+      ? "仅账号所属本机执行端可触发实时同步"
+      : actionBusy
+        ? "正在同步中，请稍候完成"
+        : undefined;
+
+  const handleRefreshStats = async () => {
+    if (!canSyncSelected || actionBusy) return;
+    setRefreshingStats(true);
+    try {
+      await c.run(async () => {
+        await post(`/ops/accounts/${selectedAcc}/stats/refresh`, {});
+        await load(true);
+      }, "已刷新账号统计");
+    } finally {
+      setRefreshingStats(false);
+    }
+  };
+
+  const handleSyncPosts = async () => {
+    if (!canSyncSelected || actionBusy) return;
+    setSyncingPosts(true);
+    try {
+      await c.run(async () => {
+        await post(`/ops/accounts/${selectedAcc}/posts/sync`, {});
+        await load(true);
+      }, "已同步平台作品列表");
+    } finally {
+      setSyncingPosts(false);
+    }
+  };
 
   if (selectedPostId) {
     const initialPost = posts.find((p) => String(p.id) === selectedPostId) || null;
@@ -77,7 +129,9 @@ export default function OpsPosts(c: Ctx) {
         initialPost={initialPost}
         initialSection={initialDetailSection}
         onBack={closePostDetail}
-        onChanged={load}
+        onChanged={() => {
+          void load(true);
+        }}
       />
     );
   }
@@ -96,7 +150,12 @@ export default function OpsPosts(c: Ctx) {
         }
         action={
           <div className="button-row">
-            <select aria-label="选择账号" value={selectedAcc} onChange={(e) => setSelectedAcc(e.target.value)}>
+            <select
+              aria-label="选择账号"
+              value={selectedAcc}
+              disabled={actionBusy}
+              onChange={(e) => setSelectedAcc(e.target.value)}
+            >
               <option value="">请选择账号操作同步</option>
               {stats.map((a) => (
                 <option key={a.id} value={a.id}>
@@ -106,35 +165,42 @@ export default function OpsPosts(c: Ctx) {
               ))}
             </select>
             <button
-              disabled={!canSyncSelected}
+              type="button"
+              disabled={!canSyncSelected || actionBusy}
               title={syncBlockedTitle}
-              onClick={() =>
-                c.run(async () => {
-                  await post(`/ops/accounts/${selectedAcc}/stats/refresh`, {});
-                  load();
-                }, "已刷新账号统计")
-              }
+              onClick={() => void handleRefreshStats()}
             >
-              <RefreshCw size={15} />
-              刷新账号统计
+              <RefreshCw size={15} className={refreshingStats ? "inline-spin" : undefined} />
+              {refreshingStats ? "刷新中…" : "刷新账号统计"}
             </button>
             <button
+              type="button"
               className="primary"
-              disabled={!canSyncSelected}
+              disabled={!canSyncSelected || actionBusy}
               title={syncBlockedTitle}
-              onClick={() =>
-                c.run(async () => {
-                  await post(`/ops/accounts/${selectedAcc}/posts/sync`, {});
-                  load();
-                }, "已同步平台作品列表")
-              }
+              onClick={() => void handleSyncPosts()}
             >
-              同步账号作品
+              {syncingPosts && <Loader2 size={15} className="inline-spin" />}
+              {syncingPosts ? "同步中…" : "同步账号作品"}
             </button>
           </div>
         }
       >
-        {stats.length ? (
+        {refreshingStats && (
+          <CartoonLoading
+            compact
+            text={`正在刷新「${selectedAccountLabel}」的账号统计，请稍等…`}
+          />
+        )}
+        {syncingPosts && (
+          <CartoonLoading
+            compact
+            text={`正在同步「${selectedAccountLabel}」的平台作品与数据，请稍等…`}
+          />
+        )}
+        {loading && !stats.length ? (
+          <CartoonLoading compact text="正在加载账号运营快照，请稍等…" />
+        ) : stats.length ? (
           <div className="table-scroll">
             <table>
               <thead>
@@ -166,7 +232,15 @@ export default function OpsPosts(c: Ctx) {
       </Card>
 
       <Card title={`已同步作品 · ${posts.length}`}>
-        {posts.length ? (
+        {syncingPosts && (
+          <CartoonLoading
+            compact
+            text={`正在同步「${selectedAccountLabel}」的作品列表，完成后将自动刷新，请稍等…`}
+          />
+        )}
+        {loading && !posts.length ? (
+          <CartoonLoading text="正在加载已同步作品，请稍等…" />
+        ) : posts.length ? (
           <div className="table-scroll">
             <table>
               <thead>
@@ -274,16 +348,25 @@ export default function OpsPosts(c: Ctx) {
           <Notice>将向渠道推广器下发单条可见性调整任务，把该作品设为「仅自己可见」。</Notice>
           <div className="modal-actions">
             <button
+              type="button"
               className="primary"
-              onClick={() =>
-                c.run(async () => {
-                  await post(`/ops/posts/${visibleTarget.id}/visibility`, { visible: 1, confirm: true });
-                  setVisibleTarget(null);
-                  load();
-                }, "已提交修改作品可见性任务")
-              }
+              disabled={updatingVisible}
+              onClick={async () => {
+                if (updatingVisible) return;
+                setUpdatingVisible(true);
+                try {
+                  await c.run(async () => {
+                    await post(`/ops/posts/${visibleTarget.id}/visibility`, { visible: 1, confirm: true });
+                    setVisibleTarget(null);
+                    await load(true);
+                  }, "已提交修改作品可见性任务");
+                } finally {
+                  setUpdatingVisible(false);
+                }
+              }}
             >
-              确认设为仅自己可见
+              {updatingVisible && <Loader2 size={15} className="inline-spin" />}
+              {updatingVisible ? "提交中…" : "确认设为仅自己可见"}
             </button>
           </div>
         </Modal>
