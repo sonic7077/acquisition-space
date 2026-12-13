@@ -149,6 +149,7 @@ export default function App() {
     [pendingMaterialsCount, setPendingMaterialsCount] = useState(0),
     [unreadDmCount, setUnreadDmCount] = useState(0),
     [accountHealth, setAccountHealth] = useState<AccountHealthSummary>(EMPTY_ACCOUNT_HEALTH),
+    [unreadCommentCount, setUnreadCommentCount] = useState(0),
     [transcriptQueue, setTranscriptQueue] = useState<TranscriptQueue>({
       active_count: 0,
       running_count: 0,
@@ -161,6 +162,13 @@ export default function App() {
   const can = (feature: string) =>
     canUseFeature(me, feature) || (feature === "ops-calendar" && canUseFeature(me, "ops-tasks"));
   const canManageAccounts = can("ops-accounts");
+  const unreadInteractionsCount = unreadDmCount + unreadCommentCount;
+  const unreadInteractionsTitle = (() => {
+    const parts: string[] = [];
+    if (unreadCommentCount > 0) parts.push(`${unreadCommentCount} 条未读评论`);
+    if (unreadDmCount > 0) parts.push(`${unreadDmCount} 条未读私信`);
+    return parts.length ? `评论与私信（${parts.join(" · ")}）` : "评论与私信";
+  })();
   const sessionId = me?.id;
   const refresh = () => setVersion((v) => v + 1);
   const notify = (s: string) => {
@@ -267,7 +275,13 @@ export default function App() {
           setNotifUnread(Number(res.unread_count || 0));
           setPendingPublishCount(Number(res.pending_publish?.count || 0));
           setPendingMaterialsCount(Number(res.pending_materials?.count || 0));
-          setUnreadDmCount(Number(res.unread_dm?.count || 0));
+          if (res.unread_interactions && typeof res.unread_interactions === "object") {
+            setUnreadDmCount(Number(res.unread_interactions.dm_count || 0));
+            setUnreadCommentCount(Number(res.unread_interactions.comment_count || 0));
+          } else {
+            setUnreadDmCount(Number(res.unread_dm?.count || 0));
+            setUnreadCommentCount(Number(res.unread_comments?.count || 0));
+          }
           const ah = res.account_health;
           if (ah && typeof ah === "object") {
             setAccountHealth({
@@ -454,8 +468,8 @@ export default function App() {
                         ? `待发布任务（${pendingPublishCount} 条已审核稿件待上传或生成媒体）`
                         : id === "pending-materials" && pendingMaterialsCount > 0
                           ? `待处理素材（${pendingMaterialsCount} 条待复写素材）`
-                          : id === "ops-interactions" && unreadDmCount > 0
-                            ? `评论与私信（${unreadDmCount} 条未读私信）`
+                          : id === "ops-interactions" && unreadInteractionsCount > 0
+                            ? unreadInteractionsTitle
                             : id === "ops-accounts" && expiredAccountsCount > 0
                               ? `账号与授权（${expiredAccountsCount} 个业务账号未登录）`
                               : id === "users" && me.role === "leader"
@@ -493,13 +507,13 @@ export default function App() {
                         {expiredAccountsCount > 99 ? "99+" : expiredAccountsCount}
                       </span>
                     )}
-                    {id === "ops-interactions" && unreadDmCount > 0 && (
+                    {id === "ops-interactions" && unreadInteractionsCount > 0 && (
                       <span
                         className="nav-alert-badge"
                         data-testid="unread-dm-badge"
                         aria-hidden="true"
                       >
-                        {unreadDmCount > 99 ? "99+" : unreadDmCount}
+                        {unreadInteractionsCount > 99 ? "99+" : unreadInteractionsCount}
                       </span>
                     )}
                     {page === id && <ChevronRight size={14} />}
@@ -855,7 +869,13 @@ export default function App() {
             <OpsInteractions
               {...ctx}
               initialAccountId={selectedInteractionAccountId}
-              onUnreadChange={() => setNotifPulse((n) => n + 1)}
+              onUnreadChange={(counts) => {
+                if (counts) {
+                  if (typeof counts.dm === "number") setUnreadDmCount(Math.max(0, counts.dm));
+                  if (typeof counts.comments === "number") setUnreadCommentCount(Math.max(0, counts.comments));
+                }
+                setNotifPulse((n) => n + 1);
+              }}
             />
           ) : page === "ops-monitors" ? (
             <OpsMonitors {...ctx} />

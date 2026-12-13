@@ -967,8 +967,10 @@ class VcatOperationsService:
         self._dm_hb_lock = threading.Lock()
         self._dm_hb_inflight: set[str] = set()
         self._dm_hb_last_run: dict[str, float] = {}
+        self._comment_hb_last_run: dict[str, float] = {}
         self._dm_hb_backoff_until: dict[str, float] = {}
         self._dm_hb_fail_streak: dict[str, int] = {}
+        self._read_state_lock = threading.Lock()
         self._post_lookup_lock = threading.Lock()
         self._post_lookup_cache: dict[tuple[str, tuple[str, ...]], tuple[float, list[dict[str, str]]]] = {}
         self._comment_peer_post_cache: dict[tuple[str, str, str], dict[str, str]] = {}
@@ -9576,23 +9578,32 @@ class VcatOperationsService:
             diag_list: list[dict[str, Any]] | None = None,
             notice_text: str = "",
         ) -> dict[str, Any]:
-            sorted_all = sorted(all_rows, key=lambda x: (x.get("timeTs") is None, -(x.get("timeTs") or 0)))
+            annotated_all = self._apply_comment_read_state(actor.id, all_rows)
+            if not account_id:
+                self._save_comment_unread_snapshot(actor.id, annotated_all, account_id=None)
+            elif not from_cache:
+                self._save_comment_unread_snapshot(actor.id, annotated_all, account_id=account_id)
+            sorted_all = sorted(annotated_all, key=lambda x: (x.get("timeTs") is None, -(x.get("timeTs") or 0)))
             if effective_limit is not None:
                 sorted_all = sorted_all[:effective_limit]
             summary_counts = {
                 "total": len(sorted_all),
                 "unreplied": sum(1 for x in sorted_all if not x.get("replied")),
                 "replied": sum(1 for x in sorted_all if x.get("replied")),
+                "unread": sum(1 for x in sorted_all if x.get("isUnread")),
             }
             if status_norm == "unreplied":
                 filtered = [x for x in sorted_all if not x.get("replied")]
             elif status_norm == "replied":
                 filtered = [x for x in sorted_all if x.get("replied")]
+            elif status_norm == "unread":
+                filtered = [x for x in sorted_all if x.get("isUnread")]
             else:
                 filtered = list(sorted_all)
             res_obj: dict[str, Any] = {
                 "list": filtered,
                 "total": len(filtered),
+                "unread_total": summary_counts["unread"],
                 "period_days": days_clamped,
                 "status": status_norm,
                 "summary_counts": summary_counts,
@@ -9821,12 +9832,13 @@ class VcatOperationsService:
 
         fetched_str = now_bj.strftime("%Y-%m-%d %H:%M:%S")
         if not errors or merged_rows:
+            annotated_comments = self._apply_comment_read_state(actor.id, merged_rows)
             self._save_interaction_view_cache(
                 actor.id,
                 "comments",
                 view_key,
                 {
-                    "items": merged_rows,
+                    "items": annotated_comments,
                     "fetched_at": fetched_str,
                     "cached_ts": time.time(),
                 },
@@ -9932,8 +9944,9 @@ class VcatOperationsService:
             diag_list: list[dict[str, Any]] | None = None,
             notice_text: str = "",
         ) -> dict[str, Any]:
+            annotated_all = self._apply_dm_read_state(actor.id, all_rows)
             sorted_all = sorted(
-                all_rows,
+                annotated_all,
                 key=lambda x: (
                     0 if int(x.get("unreadCount") or 0) > 0 else 1,
                     x.get("timeTs") is None,
@@ -10313,7 +10326,8 @@ class VcatOperationsService:
                     merged_rows.append(old)
 
         if not errors or all_fetched:
-            self._save_dm_unread_snapshot(actor.id, all_fetched or merged_rows, account_id=account_id)
+            annotated_for_snap = self._apply_dm_read_state(actor.id, all_fetched or merged_rows)
+            self._save_dm_unread_snapshot(actor.id, annotated_for_snap, account_id=account_id)
         fetched_str = now_bj.strftime("%Y-%m-%d %H:%M:%S")
         eff_unread_sig = probed_unread_sig if probed_unread_sig is not None else self._unread_signature_from_sessions(merged_rows)
         if not errors or merged_rows:
@@ -10702,6 +10716,503 @@ class VcatOperationsService:
         threading.Thread(target=_worker, daemon=True, name=f"dm-dir-{actor.id[:8]}").start()
         return len(due)
 
+    def _load_interaction_read_state(self, owner_id: str) -> dict[str, Any]:
+        key = f"ops-interaction-read-{owner_id}"
+        try:
+            with self.Session() as db:
+                row = db.get(Record, key)
+                if row and isinstance(row.payload, dict):
+                    return {
+                        "read_comments": dict(row.payload.get("read_comments") or {}),
+                        "comments_read_all_before_ts": row.payload.get("comments_read_all_before_ts"),
+                        "read_sessions": dict(row.payload.get("read_sessions") or {}),
+                        "seen_sessions": dict(row.payload.get("seen_sessions") or {}),
+                    }
+        except Exception:
+            pass
+        return {
+            "read_comments": {},
+            "comments_read_all_before_ts": None,
+            "read_sessions": {},
+            "seen_sessions": {},
+        }
+
+    def _save_interaction_read_state(self, owner_id: str, state: dict[str, Any]) -> None:
+        key = f"ops-interaction-read-{owner_id}"
+        ts = now()
+        read_comments = dict(state.get("read_comments") or {})
+        if len(read_comments) > 800:
+            trimmed_c = sorted(read_comments.items(), key=lambda kv: str(kv[1]), reverse=True)[:800]
+            read_comments = dict(trimmed_c)
+        read_sessions = dict(state.get("read_sessions") or {})
+        if len(read_sessions) > 500:
+            trimmed_rs = sorted(
+                read_sessions.items(),
+                key=lambda kv: str((kv[1] or {}).get("read_at") or ""),
+                reverse=True,
+            )[:500]
+            read_sessions = dict(trimmed_rs)
+        seen_sessions = dict(state.get("seen_sessions") or {})
+        if len(seen_sessions) > 600:
+            trimmed_ss = sorted(
+                seen_sessions.items(),
+                key=lambda kv: int((kv[1] or {}).get("time_ts") or 0),
+                reverse=True,
+            )[:600]
+            seen_sessions = dict(trimmed_ss)
+        payload = {
+            "read_comments": read_comments,
+            "comments_read_all_before_ts": state.get("comments_read_all_before_ts"),
+            "read_sessions": read_sessions,
+            "seen_sessions": seen_sessions,
+            "updated_at": ts,
+        }
+        try:
+            with self.Session() as db:
+                row = db.get(Record, key)
+                if row is None:
+                    db.add(Record(id=key, kind="ops_interaction_read_state", owner_id=owner_id, payload=payload))
+                else:
+                    row.payload = payload
+                    row.updated_at = ts
+                db.commit()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _session_fingerprint(session: dict[str, Any]) -> tuple[str, int | None, str]:
+        t_ts = session.get("timeTs")
+        try:
+            ts_int = int(t_ts) if t_ts is not None and str(t_ts).strip() != "" else None
+        except (TypeError, ValueError):
+            ts_int = None
+        last_time = str(session.get("lastTime") or session.get("createTime") or "").strip()
+        last_msg = str(session.get("lastMessage") or session.get("text") or session.get("content") or "").strip()[:120]
+        fp = f"{ts_int if ts_int is not None else last_time}|{last_msg}"
+        return fp, ts_int, last_msg
+
+    def _apply_comment_read_state(self, owner_id: str, comments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        state = self._load_interaction_read_state(owner_id)
+        read_comments = state["read_comments"]
+        read_all_before = state.get("comments_read_all_before_ts")
+        try:
+            read_all_ts = int(read_all_before) if read_all_before is not None else None
+        except (TypeError, ValueError):
+            read_all_ts = None
+
+        out: list[dict[str, Any]] = []
+        for raw in comments:
+            if not isinstance(raw, dict):
+                continue
+            cm = dict(raw)
+            acc_id = str(cm.get("account_id") or "")
+            cid = str(cm.get("commentId") or "")
+            ck = f"{acc_id}:{cid}" if cid else ""
+            replied = bool(cm.get("replied"))
+            cm_ts_raw = cm.get("timeTs")
+            try:
+                cm_ts = int(cm_ts_raw) if cm_ts_raw is not None else None
+            except (TypeError, ValueError):
+                cm_ts = None
+            is_read = (
+                replied
+                or (bool(ck) and ck in read_comments)
+                or (read_all_ts is not None and cm_ts is not None and cm_ts <= read_all_ts)
+            )
+            cm["isRead"] = is_read
+            cm["isUnread"] = not is_read
+            out.append(cm)
+        return out
+
+    def _apply_dm_read_state(self, owner_id: str, sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        with self._read_state_lock:
+            state = self._load_interaction_read_state(owner_id)
+            read_sessions = state["read_sessions"]
+            seen_sessions = state["seen_sessions"]
+            seen_dirty = False
+            out: list[dict[str, Any]] = []
+            for raw in sessions:
+                if not isinstance(raw, dict):
+                    continue
+                s = dict(raw)
+                acc_id = str(s.get("account_id") or "")
+                sid = str(s.get("sessionId") or "")
+                sk = f"{acc_id}:{sid}" if sid else ""
+                plat_unread = max(0, int(s.get("platformUnreadCount") if s.get("platformUnreadCount") is not None else (s.get("unreadCount") or 0)))
+                s["platformUnreadCount"] = plat_unread
+                fp, s_ts, last_msg = self._session_fingerprint(s)
+                is_self_last = bool(s.get("lastSelfSend") is True or s.get("lastDirection") == "out")
+                read_rec = read_sessions.get(sk) if sk else None
+                already_read = False
+                if isinstance(read_rec, dict):
+                    read_fp = str(read_rec.get("fp") or "")
+                    read_msg_fp = str(read_rec.get("msg_fp") or "")
+                    read_msg = str(read_rec.get("last_msg") or "").strip()
+                    read_ts_raw = read_rec.get("time_ts")
+                    try:
+                        read_ts = int(read_ts_raw) if read_ts_raw is not None else None
+                    except (TypeError, ValueError):
+                        read_ts = None
+                    if fp and (fp == read_fp or (read_msg_fp and fp == read_msg_fp)):
+                        already_read = True
+                    elif (
+                        s_ts is not None
+                        and read_ts is not None
+                        and s_ts <= read_ts
+                        and (not last_msg or not read_msg or last_msg == read_msg)
+                    ):
+                        already_read = True
+                    elif is_self_last and (s_ts is None or read_ts is None or s_ts <= read_ts + 120):
+                        already_read = True
+
+                eff_unread = 0
+                if already_read:
+                    eff_unread = 0
+                elif plat_unread > 0:
+                    eff_unread = plat_unread
+                elif sk:
+                    prev_seen = seen_sessions.get(sk)
+                    if isinstance(prev_seen, dict):
+                        prev_fp = str(prev_seen.get("fp") or "")
+                        prev_ts_raw = prev_seen.get("time_ts")
+                        try:
+                            prev_ts = int(prev_ts_raw) if prev_ts_raw is not None else None
+                        except (TypeError, ValueError):
+                            prev_ts = None
+                        if (
+                            fp
+                            and prev_fp
+                            and fp != prev_fp
+                            and not is_self_last
+                            and (s_ts is None or prev_ts is None or s_ts >= prev_ts)
+                        ):
+                            eff_unread = 1
+                        elif fp and fp != prev_fp and is_self_last:
+                            seen_sessions[sk] = {"fp": fp, "time_ts": s_ts}
+                            seen_dirty = True
+                    else:
+                        seen_sessions[sk] = {"fp": fp, "time_ts": s_ts}
+                        seen_dirty = True
+
+                s["unreadCount"] = eff_unread
+                s["isUnread"] = eff_unread > 0
+                s["isRead"] = eff_unread == 0
+                out.append(s)
+            if seen_dirty:
+                state["seen_sessions"] = seen_sessions
+                self._save_interaction_read_state(owner_id, state)
+            return out
+
+    def _save_comment_unread_snapshot(
+        self,
+        owner_id: str,
+        comments: list[dict[str, Any]],
+        *,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist current unread comment summary so left nav badge stays synced with new/read comments."""
+        key = f"ops-comment-snapshot-{owner_id}"
+        ts = now()
+        fresh_unread = [
+            {
+                "account_id": str(cm.get("account_id") or ""),
+                "account_nickname": str(cm.get("account_nickname") or ""),
+                "platform": str(cm.get("platform") or ""),
+                "platform_name": str(cm.get("platform_name") or ""),
+                "commentId": str(cm.get("commentId") or ""),
+                "nickname": str(cm.get("nickname") or cm.get("userName") or "用户"),
+                "content": str(cm.get("content") or "")[:160],
+                "createTime": str(cm.get("createTime") or ""),
+                "timeTs": cm.get("timeTs"),
+                "updated_at": ts,
+            }
+            for cm in comments
+            if isinstance(cm, dict) and cm.get("commentId") and cm.get("isUnread") is True and not cm.get("replied")
+        ]
+        try:
+            with self.Session() as db:
+                row = db.get(Record, key)
+                existing_items = list((row.payload or {}).get("items") or []) if row and isinstance(row.payload, dict) else []
+                if account_id:
+                    kept = [it for it in existing_items if isinstance(it, dict) and str(it.get("account_id") or "") != account_id]
+                    merged = fresh_unread + kept
+                else:
+                    merged = fresh_unread
+                dedup: dict[str, dict[str, Any]] = {}
+                for it in merged:
+                    ck = f"{it.get('account_id') or ''}:{it.get('commentId') or ''}"
+                    if ck and ck not in dedup:
+                        dedup[ck] = it
+                ordered = sorted(dedup.values(), key=lambda x: (x.get("timeTs") is None, -(int(x.get("timeTs") or 0))))[:50]
+                payload = {
+                    "items": ordered,
+                    "unread_total": len(ordered),
+                    "updated_at": ts,
+                }
+                if row is None:
+                    db.add(Record(id=key, kind="ops_comment_unread_snapshot", owner_id=owner_id, payload=payload))
+                else:
+                    row.payload = payload
+                    row.updated_at = ts
+                db.commit()
+                return payload
+        except Exception:
+            return {"items": [], "unread_total": 0, "updated_at": ts}
+
+    def _mark_comment_read(self, owner_id: str, account_id: str, comment_id: str) -> None:
+        if not comment_id:
+            return
+        ck = f"{account_id}:{comment_id}"
+        ts = now()
+        with self._read_state_lock:
+            state = self._load_interaction_read_state(owner_id)
+            state["read_comments"][ck] = ts
+            self._save_interaction_read_state(owner_id, state)
+
+        def _patch_comment(view_entry: dict[str, Any]) -> bool:
+            hit = False
+            for item in (view_entry.get("items") or []):
+                if (
+                    isinstance(item, dict)
+                    and str(item.get("commentId") or "") == str(comment_id)
+                    and (not account_id or not item.get("account_id") or str(item.get("account_id")) == str(account_id))
+                ):
+                    if not item.get("isRead") or item.get("isUnread"):
+                        item["isRead"] = True
+                        item["isUnread"] = False
+                        hit = True
+            return hit
+
+        self._mutate_interaction_view_caches(owner_id, "comments", _patch_comment)
+        snap_key = f"ops-comment-snapshot-{owner_id}"
+        try:
+            with self.Session() as db:
+                row = db.get(Record, snap_key)
+                if row and isinstance(row.payload, dict):
+                    items = [
+                        it for it in (row.payload.get("items") or [])
+                        if isinstance(it, dict) and not (
+                            str(it.get("commentId") or "") == str(comment_id)
+                            and (not account_id or str(it.get("account_id") or "") == str(account_id))
+                        )
+                    ]
+                    row.payload = {"items": items, "unread_total": len(items), "updated_at": ts}
+                    row.updated_at = ts
+                    db.commit()
+        except Exception:
+            pass
+
+    def _mark_dm_session_read(
+        self,
+        owner_id: str,
+        account_id: str,
+        session_id: str,
+        *,
+        latest_msg: dict[str, Any] | None = None,
+        session_hint: dict[str, Any] | None = None,
+    ) -> None:
+        if not session_id:
+            return
+        sk = f"{account_id}:{session_id}"
+        ts = now()
+        matched_session: dict[str, Any] | None = dict(session_hint) if isinstance(session_hint, dict) else None
+        if matched_session is None:
+            views = self._load_view_cache_bucket(owner_id, "dm_sessions")
+            for entry in views.values():
+                if not isinstance(entry, dict):
+                    continue
+                for item in (entry.get("items") or []):
+                    if (
+                        isinstance(item, dict)
+                        and str(item.get("account_id") or "") == str(account_id)
+                        and str(item.get("sessionId") or "") == str(session_id)
+                    ):
+                        matched_session = item
+                        break
+                if matched_session is not None:
+                    break
+        if matched_session is None:
+            try:
+                with self.Session() as db:
+                    snap_row = db.get(Record, f"ops-dm-snapshot-{owner_id}")
+                    if snap_row and isinstance(snap_row.payload, dict):
+                        for item in (snap_row.payload.get("items") or []):
+                            if (
+                                isinstance(item, dict)
+                                and str(item.get("account_id") or "") == str(account_id)
+                                and str(item.get("sessionId") or "") == str(session_id)
+                            ):
+                                matched_session = item
+                                break
+            except Exception:
+                pass
+
+        sess_fp, sess_ts, sess_msg = self._session_fingerprint(matched_session or {})
+        msg_fp, msg_ts, msg_txt = self._session_fingerprint(latest_msg or {})
+        best_ts = max(
+            [v for v in (sess_ts, msg_ts) if v is not None],
+            default=int(time.time()),
+        )
+        best_fp = sess_fp if sess_fp and sess_fp != "|" else msg_fp
+        best_msg = sess_msg or msg_txt
+        with self._read_state_lock:
+            state = self._load_interaction_read_state(owner_id)
+            state["read_sessions"][sk] = {
+                "fp": best_fp,
+                "msg_fp": msg_fp if msg_fp != "|" else "",
+                "last_msg": best_msg,
+                "time_ts": best_ts,
+                "read_at": ts,
+            }
+            state["seen_sessions"][sk] = {"fp": best_fp, "time_ts": best_ts}
+            self._save_interaction_read_state(owner_id, state)
+
+        def _patch_read(view_entry: dict[str, Any]) -> bool:
+            hit = False
+            for item in (view_entry.get("items") or []):
+                if (
+                    isinstance(item, dict)
+                    and str(item.get("account_id") or "") == str(account_id)
+                    and str(item.get("sessionId") or "") == str(session_id)
+                ):
+                    if int(item.get("unreadCount") or 0) > 0 or item.get("isUnread") or not item.get("isRead"):
+                        item["unreadCount"] = 0
+                        item["isUnread"] = False
+                        item["isRead"] = True
+                        hit = True
+            return hit
+
+        self._mutate_interaction_view_caches(owner_id, "dm_sessions", _patch_read)
+        self._clear_dm_session_unread(owner_id, account_id, session_id)
+
+    def mark_interactions_read(
+        self,
+        actor: User,
+        *,
+        kind: str = "all",
+        items: list[dict[str, Any]] | None = None,
+        mark_all: bool = False,
+    ) -> dict[str, Any]:
+        kind_norm = str(kind or "all").strip().lower()
+        if kind_norm not in ("comment", "dm", "all"):
+            raise HTTPException(422, "不支持的互动已读类型")
+        owner_id = actor.id
+        ts = now()
+
+        if mark_all:
+            if kind_norm in ("comment", "all"):
+                max_ts = int(time.time())
+                comment_views = self._load_view_cache_bucket(owner_id, "comments")
+                c_keys: list[str] = []
+                for entry in comment_views.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    for cm in (entry.get("items") or []):
+                        if not isinstance(cm, dict) or not cm.get("commentId"):
+                            continue
+                        c_keys.append(f"{cm.get('account_id') or ''}:{cm.get('commentId')}")
+                        if cm.get("timeTs") is not None:
+                            try:
+                                max_ts = max(max_ts, int(cm["timeTs"]))
+                            except (TypeError, ValueError):
+                                pass
+                with self._read_state_lock:
+                    state = self._load_interaction_read_state(owner_id)
+                    for ck in c_keys:
+                        state["read_comments"][ck] = ts
+                    prev_wm = state.get("comments_read_all_before_ts")
+                    state["comments_read_all_before_ts"] = max(int(prev_wm or 0), max_ts)
+                    self._save_interaction_read_state(owner_id, state)
+
+                def _patch_all_comments(view_entry: dict[str, Any]) -> bool:
+                    hit = False
+                    for item in (view_entry.get("items") or []):
+                        if isinstance(item, dict) and (not item.get("isRead") or item.get("isUnread")):
+                            item["isRead"] = True
+                            item["isUnread"] = False
+                            hit = True
+                    return hit
+
+                self._mutate_interaction_view_caches(owner_id, "comments", _patch_all_comments)
+                try:
+                    with self.Session() as db:
+                        row = db.get(Record, f"ops-comment-snapshot-{owner_id}")
+                        if row is not None:
+                            row.payload = {"items": [], "unread_total": 0, "updated_at": ts}
+                            row.updated_at = ts
+                            db.commit()
+                except Exception:
+                    pass
+
+            if kind_norm in ("dm", "all"):
+                dm_views = self._load_view_cache_bucket(owner_id, "dm_sessions")
+                seen_sessions_to_mark: dict[tuple[str, str], dict[str, Any]] = {}
+                for entry in dm_views.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    for s in (entry.get("items") or []):
+                        if isinstance(s, dict) and s.get("sessionId"):
+                            seen_sessions_to_mark[(str(s.get("account_id") or ""), str(s.get("sessionId")))] = s
+                try:
+                    with self.Session() as db:
+                        snap_row = db.get(Record, f"ops-dm-snapshot-{owner_id}")
+                        if snap_row and isinstance(snap_row.payload, dict):
+                            for s in (snap_row.payload.get("items") or []):
+                                if isinstance(s, dict) and s.get("sessionId"):
+                                    seen_sessions_to_mark.setdefault(
+                                        (str(s.get("account_id") or ""), str(s.get("sessionId"))),
+                                        s,
+                                    )
+                except Exception:
+                    pass
+                for (aid, sid), sess_obj in seen_sessions_to_mark.items():
+                    self._mark_dm_session_read(owner_id, aid, sid, session_hint=sess_obj)
+                try:
+                    with self.Session() as db:
+                        row = db.get(Record, f"ops-dm-snapshot-{owner_id}")
+                        if row is not None:
+                            row.payload = {"items": [], "unread_total": 0, "unread_sessions": 0, "updated_at": ts}
+                            row.updated_at = ts
+                            db.commit()
+                except Exception:
+                    pass
+        else:
+            for item in (items or []):
+                if not isinstance(item, dict):
+                    continue
+                aid = str(item.get("account_id") or "")
+                if kind_norm in ("comment", "all") and item.get("comment_id"):
+                    self._mark_comment_read(owner_id, aid, str(item.get("comment_id")))
+                if kind_norm in ("dm", "all") and item.get("session_id"):
+                    self._mark_dm_session_read(
+                        owner_id,
+                        aid,
+                        str(item.get("session_id")),
+                        session_hint={
+                            "account_id": aid,
+                            "sessionId": str(item.get("session_id")),
+                            "lastMessage": item.get("last_message") or "",
+                            "lastTime": item.get("last_time") or "",
+                            "timeTs": item.get("time_ts"),
+                        }
+                        if (item.get("last_message") or item.get("last_time") or item.get("time_ts") is not None)
+                        else None,
+                    )
+
+        with self.Session() as db:
+            dm_row = db.get(Record, f"ops-dm-snapshot-{owner_id}")
+            cm_row = db.get(Record, f"ops-comment-snapshot-{owner_id}")
+            dm_cnt = max(0, int((dm_row.payload or {}).get("unread_total") or 0)) if dm_row and isinstance(dm_row.payload, dict) else 0
+            dm_sess = max(0, int((dm_row.payload or {}).get("unread_sessions") or 0)) if dm_row and isinstance(dm_row.payload, dict) else 0
+            cm_cnt = max(0, int((cm_row.payload or {}).get("unread_total") or 0)) if cm_row and isinstance(cm_row.payload, dict) else 0
+        return {
+            "ok": True,
+            "unread_dm": dm_cnt,
+            "unread_dm_sessions": dm_sess,
+            "unread_comments": cm_cnt,
+            "unread_total": dm_cnt + cm_cnt,
+        }
+
     def _save_dm_unread_snapshot(
         self,
         owner_id: str,
@@ -10863,6 +11374,20 @@ class VcatOperationsService:
                     mode="incremental",
                 )
                 ok = not bool(res.get("notice")) or bool(res.get("list"))
+                # Also refresh comments incrementally on a slower 5-minute cadence so new comments update the sidebar badge
+                now_m = time.monotonic()
+                if now_m - self._comment_hb_last_run.get(actor_snapshot.id, 0.0) >= 300.0:
+                    self._comment_hb_last_run[actor_snapshot.id] = now_m
+                    try:
+                        self.list_comments(
+                            actor_snapshot,
+                            account_id=None,
+                            days=30,
+                            status="all",
+                            mode="incremental",
+                        )
+                    except Exception:
+                        pass
             except Exception:
                 ok = False
             finally:
@@ -11061,6 +11586,12 @@ class VcatOperationsService:
                 return hit
 
             self._mutate_interaction_view_caches(actor.id, "dm_sessions", _patch_dir)
+        self._mark_dm_session_read(
+            actor.id,
+            acc.id,
+            session_id,
+            latest_msg=(out_list[-1] if out_list else None),
+        )
         return {
             "list": out_list,
             "total": len(out_list),
@@ -11139,6 +11670,7 @@ class VcatOperationsService:
             return hit
 
         self._mutate_interaction_view_caches(actor.id, "comments", _mark_replied)
+        self._mark_comment_read(actor.id, acc.id, comment_id)
         return res.payload if isinstance(res.payload, dict) else {"ok": True}
 
     def like_comment(self, actor: User, comment_id: str, account_id: str, cancel: bool = False) -> dict[str, Any]:
@@ -11211,10 +11743,21 @@ class VcatOperationsService:
         )
         if not res.ok:
             raise HTTPException(502, res.error_message or "发送私信失败")
-        self._clear_dm_session_unread(actor.id, acc.id, session_id)
         now_bj = datetime.now(timezone(timedelta(hours=8)))
         sent_time = now_bj.strftime("%Y-%m-%d %H:%M")
         sent_ts = int(now_bj.timestamp())
+        self._mark_dm_session_read(
+            actor.id,
+            acc.id,
+            session_id,
+            session_hint={
+                "account_id": acc.id,
+                "sessionId": session_id,
+                "lastMessage": text.strip(),
+                "lastTime": sent_time,
+                "timeTs": sent_ts,
+            },
+        )
         self._save_dm_direction_cache(
             actor.id,
             {

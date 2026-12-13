@@ -1,6 +1,6 @@
 import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { RefreshCw, MessageSquare, Sparkles, Clock, Radio, ExternalLink, History } from "lucide-react";
+import { RefreshCw, MessageSquare, Sparkles, Clock, Radio, ExternalLink, History, CheckCheck } from "lucide-react";
 import { api, post, type Row } from "../../api";
 import { Card, Empty, Field, Modal, Notice, getError, safeHttpUrl } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
@@ -147,9 +147,16 @@ function shortClock(fetchedAt?: string): string {
   return parts.length > 1 ? parts[1] : fetchedAt;
 }
 
+function isCommentUnread(cm: Row): boolean {
+  if (cm.replied) return false;
+  if (cm.isUnread !== undefined) return Boolean(cm.isUnread);
+  if (cm.isRead !== undefined) return !cm.isRead;
+  return true;
+}
+
 type OpsInteractionsProps = Ctx & {
   initialAccountId?: string;
-  onUnreadChange?: () => void;
+  onUnreadChange?: (counts?: { dm?: number; comments?: number }) => void;
 };
 
 export default function OpsInteractions({
@@ -168,7 +175,8 @@ export default function OpsInteractions({
     [commentHbState, setCommentHbState] = useState<"active" | "paused" | "backoff">(() =>
       loadInitialCommentHeartbeat() === "0" ? "paused" : "active",
     ),
-    [commentStatus, setCommentStatus] = useState<"all" | "unreplied" | "replied">("all"),
+    [commentStatus, setCommentStatus] = useState<"all" | "unread" | "unreplied" | "replied">("all"),
+    [markingReadKind, setMarkingReadKind] = useState<"comment" | "dm" | null>(null),
     [unreadOnly, setUnreadOnly] = useState(false),
     [comments, setComments] = useState<Row[]>([]),
     [sessions, setSessions] = useState<Row[]>([]),
@@ -372,6 +380,7 @@ export default function OpsInteractions({
         setCommentFromCache(Boolean(d.from_cache));
         if (d.fetched_at) setCommentFetchedAt(String(d.fetched_at));
         if (d.notice) notices.push(String(d.notice));
+        onUnreadChangeRef.current?.();
       }),
       api<Row>(`/ops/messages/sessions${qs}`, { cache: "no-store" }).then((d) => {
         const rows = d.list || [];
@@ -455,6 +464,7 @@ export default function OpsInteractions({
         setAllowWrite(Boolean(res.comments.allow_interaction_write));
         setCommentFromCache(false);
         if (res.comments.fetched_at) setCommentFetchedAt(String(res.comments.fetched_at));
+        onUnreadChangeRef.current?.();
       }
       if (res.sessions) {
         const sRows = res.sessions.list || [];
@@ -610,6 +620,7 @@ export default function OpsInteractions({
         setCommentFromCache(Boolean(d.from_cache));
         if (d.fetched_at) setCommentFetchedAt(String(d.fetched_at));
         if (d.allow_interaction_write !== undefined) setAllowWrite(Boolean(d.allow_interaction_write));
+        onUnreadChangeRef.current?.();
         commentFailStreakRef.current = 0;
         setCommentHbState("active");
         scheduleNext(baseSec);
@@ -687,16 +698,19 @@ export default function OpsInteractions({
   }, [msgTarget?.sessionId, msgTarget?.account_id, heartbeatSec]);
 
   const commentCounts = useMemo(() => {
+    let unread = 0;
     let unreplied = 0;
     let replied = 0;
     for (const cm of comments) {
       if (cm.replied) replied += 1;
       else unreplied += 1;
+      if (isCommentUnread(cm)) unread += 1;
     }
-    return { total: comments.length, unreplied, replied };
+    return { total: comments.length, unread, unreplied, replied };
   }, [comments]);
 
   const filteredComments = useMemo(() => {
+    if (commentStatus === "unread") return comments.filter((cm) => isCommentUnread(cm));
     if (commentStatus === "unreplied") return comments.filter((cm) => !cm.replied);
     if (commentStatus === "replied") return comments.filter((cm) => Boolean(cm.replied));
     return comments;
@@ -799,8 +813,69 @@ export default function OpsInteractions({
     [enrichedSessions, unreadOnly],
   );
 
+  async function markCommentRead(cm: Row) {
+    if (!cm.commentId || !isCommentUnread(cm)) return;
+    const accId = String(cm.account_id || "");
+    const cid = String(cm.commentId);
+    const optimisticUnread = Math.max(0, commentCounts.unread - 1);
+    setComments((prev) =>
+      prev.map((item) =>
+        String(item.commentId || "") === cid && (!accId || String(item.account_id || "") === accId)
+          ? { ...item, isRead: true, isUnread: false }
+          : item,
+      ),
+    );
+    onUnreadChangeRef.current?.({ comments: optimisticUnread });
+    try {
+      const res = await post("/ops/interactions/mark-read", {
+        kind: "comment",
+        items: [{ account_id: accId, comment_id: cid }],
+      });
+      onUnreadChangeRef.current?.({
+        dm: typeof res?.unread_dm === "number" ? res.unread_dm : undefined,
+        comments: typeof res?.unread_comments === "number" ? res.unread_comments : optimisticUnread,
+      });
+    } catch {
+      // ignore transient error; next poll reconciles
+    }
+  }
+
+  async function markAllInteractionsRead(kind: "comment" | "dm") {
+    if (markingReadKind) return;
+    setMarkingReadKind(kind);
+    try {
+      const res = await post("/ops/interactions/mark-read", { kind, mark_all: true });
+      if (kind === "comment") {
+        setComments((prev) => prev.map((item) => ({ ...item, isRead: true, isUnread: false })));
+      } else {
+        setSessions((prev) => prev.map((item) => ({ ...item, unreadCount: 0, isUnread: false, isRead: true })));
+      }
+      onUnreadChangeRef.current?.({
+        dm: typeof res?.unread_dm === "number" ? res.unread_dm : (kind === "dm" ? 0 : undefined),
+        comments: typeof res?.unread_comments === "number" ? res.unread_comments : (kind === "comment" ? 0 : undefined),
+      });
+      c.notify(kind === "comment" ? "已将全部未读评论标为已读" : "已将全部未读私信标为已读");
+    } catch (err) {
+      setNotice(getError(err));
+    } finally {
+      setMarkingReadKind(null);
+    }
+  }
+
   async function openSessionModal(s: Row) {
     if (!s.account_id) return;
+    const sessionUnread = Number(s.unreadCount || 0);
+    if (sessionUnread > 0) {
+      const nextDmUnread = Math.max(0, sessionCounts.unreadMessages - sessionUnread);
+      setSessions((prev) =>
+        prev.map((item) =>
+          item.sessionId === s.sessionId && item.account_id === s.account_id
+            ? { ...item, unreadCount: 0, isUnread: false, isRead: true }
+            : item,
+        ),
+      );
+      onUnreadChangeRef.current?.({ dm: nextDmUnread });
+    }
     pendingScrollToBottomRef.current = true;
     setMsgTarget(s);
     setMsgRelatedPost(s.postTitle || s.postUrl ? s : null);
@@ -814,6 +889,7 @@ export default function OpsInteractions({
       setMsgFetchedAt(String(d.fetched_at || ""));
       if (d.relatedPost) mergeSessionRelatedPost(s, d.relatedPost);
       mergeSessionDirection(s, d);
+      onUnreadChangeRef.current?.();
     } catch (err) {
       setNotice(getError(err));
     } finally {
@@ -939,7 +1015,21 @@ export default function OpsInteractions({
       </Notice>
 
       <Card
-        title={`评论聚合 · ${filteredComments.length}`}
+        title={
+          <span className="ops-card-title-with-alert">
+            <span>评论聚合 · {filteredComments.length}</span>
+            {commentCounts.unread > 0 && (
+              <span
+                className="ops-unread-alert-pill"
+                data-testid="comment-unread-alert-pill"
+                title={`当前有 ${commentCounts.unread} 条未读评论，阅读或回复后自动减少`}
+              >
+                <span className="ops-unread-pulse" aria-hidden="true" />
+                未读 {commentCounts.unread > 99 ? "99+" : commentCounts.unread}
+              </span>
+            )}
+          </span>
+        }
         subtitle={commentSubtitle}
         action={
           <div className="button-row ops-interactions-controls">
@@ -1038,28 +1128,54 @@ export default function OpsInteractions({
           </div>
         }
       >
-        <div className="ops-filter-tabs" role="tablist" aria-label="评论状态筛选">
-          <button
-            type="button"
-            className={`ops-filter-pill ${commentStatus === "all" ? "active" : ""}`}
-            onClick={() => setCommentStatus("all")}
-          >
-            全部 <span>{commentCounts.total}</span>
-          </button>
-          <button
-            type="button"
-            className={`ops-filter-pill ${commentStatus === "unreplied" ? "active" : ""}`}
-            onClick={() => setCommentStatus("unreplied")}
-          >
-            待回复 <span>{commentCounts.unreplied}</span>
-          </button>
-          <button
-            type="button"
-            className={`ops-filter-pill ${commentStatus === "replied" ? "active" : ""}`}
-            onClick={() => setCommentStatus("replied")}
-          >
-            已回复 <span>{commentCounts.replied}</span>
-          </button>
+        <div className="ops-filter-bar-row">
+          <div className="ops-filter-tabs" role="tablist" aria-label="评论状态筛选">
+            <button
+              type="button"
+              className={`ops-filter-pill ${commentStatus === "all" ? "active" : ""}`}
+              onClick={() => setCommentStatus("all")}
+            >
+              全部 <span>{commentCounts.total}</span>
+            </button>
+            <button
+              type="button"
+              className={`ops-filter-pill ${commentStatus === "unread" ? "active" : ""} ${commentCounts.unread > 0 ? "has-unread-alert" : ""}`}
+              onClick={() => setCommentStatus("unread")}
+            >
+              仅看未读{" "}
+              <span
+                className={commentCounts.unread > 0 ? "ops-unread-pill-count" : undefined}
+                data-testid="comment-unread-tab-count"
+              >
+                {commentCounts.unread > 99 ? "99+" : commentCounts.unread}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`ops-filter-pill ${commentStatus === "unreplied" ? "active" : ""}`}
+              onClick={() => setCommentStatus("unreplied")}
+            >
+              待回复 <span>{commentCounts.unreplied}</span>
+            </button>
+            <button
+              type="button"
+              className={`ops-filter-pill ${commentStatus === "replied" ? "active" : ""}`}
+              onClick={() => setCommentStatus("replied")}
+            >
+              已回复 <span>{commentCounts.replied}</span>
+            </button>
+          </div>
+          {commentCounts.unread > 0 && (
+            <button
+              type="button"
+              className="text-button"
+              disabled={markingReadKind !== null}
+              onClick={() => void markAllInteractionsRead("comment")}
+            >
+              <CheckCheck size={14} />
+              {markingReadKind === "comment" ? "标记中…" : "评论全部已读"}
+            </button>
+          )}
         </div>
 
         {loading && !comments.length ? (
@@ -1081,8 +1197,9 @@ export default function OpsInteractions({
               <tbody>
                 {commentPage.items.map((cm, idx) => {
                   const typeTag = MSG_TYPE_LABEL[String(cm.messageType || "")];
+                  const unread = isCommentUnread(cm);
                   return (
-                    <tr key={cm.commentId || idx}>
+                    <tr key={cm.commentId || idx} className={unread ? "ops-row-unread" : undefined}>
                       <td>
                         <div className="ops-account-cell">
                           {cm.platform_name && (
@@ -1107,8 +1224,18 @@ export default function OpsInteractions({
                       </td>
                       <td>{renderOriginalPostCell(cm)}</td>
                       <td>
-                        <div className="ops-content-cell">
+                        <div
+                          className={`ops-content-cell${unread ? " is-unread" : ""}`}
+                          title={unread ? "点击标为已读" : undefined}
+                          onClick={unread ? () => void markCommentRead(cm) : undefined}
+                        >
                           <div className="ops-content-main">
+                            {unread && (
+                              <span className="ops-comment-unread-badge" data-testid="comment-row-unread-badge">
+                                <span className="ops-unread-dot" aria-hidden="true" />
+                                未读
+                              </span>
+                            )}
                             {typeTag && <span className="ops-msg-type-tag">{typeTag}</span>}
                             <span>{cm.content || "—"}</span>
                           </div>
@@ -1130,11 +1257,21 @@ export default function OpsInteractions({
                       <td className="ops-time-cell">{cm.createTime || "—"}</td>
                       <td>
                         <div className="button-row">
+                          {unread && (
+                            <button
+                              type="button"
+                              className="text-button"
+                              onClick={() => void markCommentRead(cm)}
+                            >
+                              标为已读
+                            </button>
+                          )}
                           <button
                             className="text-button"
                             disabled={!allowWrite || !cm.account_id}
                             title={!allowWrite ? "只读模式下禁用外发，请先在系统设置启用" : undefined}
                             onClick={() => {
+                              if (unread) void markCommentRead(cm);
                               setReplyDraft("");
                               setReplyTarget(cm);
                             }}
@@ -1228,6 +1365,17 @@ export default function OpsInteractions({
                 </span>
               </button>
             </div>
+            {sessionCounts.unreadMessages > 0 && (
+              <button
+                type="button"
+                className="text-button"
+                disabled={markingReadKind !== null}
+                onClick={() => void markAllInteractionsRead("dm")}
+              >
+                <CheckCheck size={14} />
+                {markingReadKind === "dm" ? "标记中…" : "私信全部已读"}
+              </button>
+            )}
           </div>
         }
       >

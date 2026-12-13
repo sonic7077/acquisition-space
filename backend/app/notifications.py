@@ -137,6 +137,34 @@ def unread_dm_summary(db, user) -> dict[str, int | str]:
     }
 
 
+def unread_comment_summary(db, user) -> dict[str, int | str]:
+    """Return latest unread comment count from interaction snapshot."""
+    if not has_feature(db, user, 'ops-interactions'):
+        return {'count': 0, 'updated_at': ''}
+    row = db.get(Record, f'ops-comment-snapshot-{user.id}')
+    if not row or not isinstance(row.payload, dict):
+        return {'count': 0, 'updated_at': ''}
+    return {
+        'count': max(0, int(row.payload.get('unread_total') or 0)),
+        'updated_at': str(row.payload.get('updated_at') or ''),
+    }
+
+
+def unread_interactions_summary(db, user) -> dict[str, int | str]:
+    """Combined unread interactions (comments + DMs) driving the left sidebar badge."""
+    dm = unread_dm_summary(db, user)
+    cm = unread_comment_summary(db, user)
+    dm_cnt = int(dm.get('count') or 0)
+    cm_cnt = int(cm.get('count') or 0)
+    return {
+        'count': dm_cnt + cm_cnt,
+        'dm_count': dm_cnt,
+        'dm_sessions': int(dm.get('sessions') or 0),
+        'comment_count': cm_cnt,
+        'updated_at': max(str(dm.get('updated_at') or ''), str(cm.get('updated_at') or '')),
+    }
+
+
 def transcript_queue_summary(db, user) -> dict:
     """Return active/queued/syncing transcript extraction progress visible to current user."""
     empty = {'active_count': 0, 'running_count': 0, 'queued_count': 0, 'syncing_count': 0, 'items': []}
@@ -756,12 +784,23 @@ def register(app, get_db, current):
                 account_health = ops_service.account_health_summary(user)
             except Exception:
                 pass
+        dm_summary = unread_dm_summary(db, user)
+        comment_summary = unread_comment_summary(db, user)
+        interactions_summary = {
+            'count': int(dm_summary['count']) + int(comment_summary['count']),
+            'dm_count': int(dm_summary['count']),
+            'dm_sessions': int(dm_summary['sessions']),
+            'comment_count': int(comment_summary['count']),
+            'updated_at': max(str(dm_summary['updated_at']), str(comment_summary['updated_at'])),
+        }
         return {
             'unread_count': unread,
             'items': result,
             'pending_publish': pending_publish_summary(db, app, user),
             'pending_materials': {'count': pending_mat_count},
-            'unread_dm': unread_dm_summary(db, user),
+            'unread_dm': dm_summary,
+            'unread_comments': comment_summary,
+            'unread_interactions': interactions_summary,
             'transcript_queue': transcript_queue_summary(db, user),
             'account_health': account_health,
         }

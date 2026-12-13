@@ -234,3 +234,160 @@ def test_dm_unread_heartbeat_snapshot_notifications_and_clear_on_reply(tmp_path,
         notifs_after = admin.get('/api/notifications').json()
         assert notifs_after['unread_dm']['count'] == 0
         assert not any(it['category'] == 'dm' for it in notifs_after['items'])
+
+
+def test_interactions_unread_badge_increments_and_decrements_on_read(tmp_path, monkeypatch):
+    """Reading comments or opening DM threads decrements sidebar unread badge; new arrivals increment it again."""
+    app = create_app(tmp_path)
+    dummy_node = SimpleNamespace(id='node-int-1', name='MacBook Air')
+
+    def _res(payload):
+        return dummy_node, VcatActionResult(
+            action_id='int-act',
+            status='ok',
+            ok=True,
+            payload=payload,
+        )
+
+    now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+    dm_state = {
+        'last_msg': '请问 29 岁能去吗',
+        'last_time': now_iso,
+        'unread': 2,
+    }
+    comment_list = [
+        {
+            'commentId': 'cm_new_1',
+            'uid': 'xhs_u_int',
+            'nickname': '求职者A',
+            'content': '你好，怎么报名',
+            'createTime': now_iso,
+            'replied': False,
+        },
+        {
+            'commentId': 'cm_new_2',
+            'uid': 'xhs_u_int',
+            'nickname': '求职者B',
+            'content': '需要考试吗',
+            'createTime': now_iso,
+            'replied': False,
+        },
+        {
+            'commentId': 'cm_replied_3',
+            'uid': 'xhs_u_int',
+            'nickname': '求职者C',
+            'content': '谢谢解答',
+            'createTime': now_iso,
+            'replied': True,
+        },
+    ]
+
+    def fake_mcp(self, *, actor, node_id, account_id, action_type, tool_name, arguments, requires_rate_limit=False, **kwargs):
+        if tool_name == 'vcat_list_comments':
+            return _res({'list': list(comment_list)})
+        if tool_name == 'vcat_list_message_sessions':
+            return _res({
+                'list': [{
+                    'sessionId': 'sess_read_1',
+                    'uid': 'xhs_u_int',
+                    'peerNickname': '哔哔是个贪吃鬼',
+                    'lastMessage': dm_state['last_msg'],
+                    'unreadCount': dm_state['unread'],
+                    'lastTime': dm_state['last_time'],
+                    'lastDirection': 'in',
+                }],
+            })
+        if tool_name == 'vcat_get_session_messages':
+            return _res({
+                'list': [{
+                    'id': 'm_1',
+                    'senderName': '哔哔是个贪吃鬼',
+                    'text': dm_state['last_msg'],
+                    'createTime': dm_state['last_time'],
+                    'isSelf': False,
+                }],
+            })
+        return _res({})
+
+    monkeypatch.setattr(app.state.ops_service.__class__, '_execute_mcp', fake_mcp)
+
+    with TestClient(app) as admin:
+        _login(admin)
+        me = admin.get('/api/auth/me').json()
+        with app.state.Session.begin() as db:
+            db.add(ExecutorNode(
+                id='node-int-1', name='MacBook Air', node_scope='user_local',
+                owner_user_id=me['id'], transport_mode='agent_relay', status='online',
+                last_heartbeat_at=datetime.now(timezone.utc).isoformat(),
+            ))
+            db.add(PlatformAccount(
+                id='acc-xhs-int', node_id='node-int-1', owner_user_id=me['id'],
+                vendor_uid='xhs_u_int', platform='XiaoHongShu', platform_name='小红书',
+                nickname='小刺猬先生', source='agent_sync', login_status='登录有效',
+                account_status='active', active=True,
+            ))
+
+        # 1. Fetch comments (2 unreplied unread + 1 replied) & DMs (2 unread) -> combined badge = 4
+        c_res = admin.get('/api/ops/comments', params={'days': 30, 'mode': 'live'}).raise_for_status().json()
+        assert c_res['unread_total'] == 2
+        s_res = admin.get('/api/ops/messages/sessions', params={'days': 30, 'mode': 'live'}).raise_for_status().json()
+        assert s_res['unread_total'] == 2
+
+        n1 = admin.get('/api/notifications').raise_for_status().json()
+        assert n1['unread_comments']['count'] == 2
+        assert n1['unread_dm']['count'] == 2
+        assert n1['unread_interactions']['count'] == 4
+
+        # 2. Reading one comment decrements badge from 4 -> 3
+        mr = admin.post('/api/ops/interactions/mark-read', json={
+            'kind': 'comment',
+            'items': [{'account_id': 'acc-xhs-int', 'comment_id': 'cm_new_1'}],
+        }).raise_for_status().json()
+        assert mr['unread_comments'] == 1
+        assert mr['unread_total'] == 3
+        n2 = admin.get('/api/notifications').raise_for_status().json()
+        assert n2['unread_interactions']['count'] == 3
+
+        # 3. Opening & reading the DM session automatically marks it read -> badge 3 -> 1
+        admin.get('/api/ops/messages/sessions/sess_read_1/messages', params={
+            'account_id': 'acc-xhs-int',
+            'refresh': 'true',
+        }).raise_for_status()
+        n3 = admin.get('/api/notifications').raise_for_status().json()
+        assert n3['unread_dm']['count'] == 0
+        assert n3['unread_comments']['count'] == 1
+        assert n3['unread_interactions']['count'] == 1
+
+        # 4. Subsequent live poll with stale platform unread=2 for the SAME message stays 0!
+        s_res2 = admin.get('/api/ops/messages/sessions', params={'days': 30, 'mode': 'live'}).raise_for_status().json()
+        assert s_res2['unread_total'] == 0
+        assert admin.get('/api/notifications').json()['unread_interactions']['count'] == 1
+
+        # 5. A NEW incoming DM message arrives (even if platform returns unread=0!) + a NEW comment arrives -> increments!
+        dm_state['last_msg'] = '我刚发了简历请查收'
+        dm_state['unread'] = 0
+        comment_list.append({
+            'commentId': 'cm_new_4',
+            'uid': 'xhs_u_int',
+            'nickname': '求职者D',
+            'content': '还有名额吗',
+            'createTime': now_iso,
+            'replied': False,
+        })
+        s_res3 = admin.get('/api/ops/messages/sessions', params={'days': 30, 'mode': 'live'}).raise_for_status().json()
+        assert s_res3['unread_total'] == 1
+        c_res3 = admin.get('/api/ops/comments', params={'days': 30, 'mode': 'live'}).raise_for_status().json()
+        assert c_res3['unread_total'] == 2
+        n4 = admin.get('/api/notifications').raise_for_status().json()
+        assert n4['unread_dm']['count'] == 1
+        assert n4['unread_comments']['count'] == 2
+        assert n4['unread_interactions']['count'] == 3
+
+        # 6. Mark all read clears everything to 0
+        mr_all = admin.post('/api/ops/interactions/mark-read', json={
+            'kind': 'all',
+            'mark_all': True,
+        }).raise_for_status().json()
+        assert mr_all['unread_total'] == 0
+        n5 = admin.get('/api/notifications').raise_for_status().json()
+        assert n5['unread_interactions']['count'] == 0

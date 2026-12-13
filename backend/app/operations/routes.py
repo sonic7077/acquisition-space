@@ -177,6 +177,21 @@ class FetchRecentInteractionsInput(BaseModel):
     include_author: bool = False
 
 
+class MarkInteractionReadItem(BaseModel):
+    account_id: str = ""
+    comment_id: str | None = None
+    session_id: str | None = None
+    last_message: str | None = None
+    last_time: str | None = None
+    time_ts: int | None = None
+
+
+class MarkInteractionsReadInput(BaseModel):
+    kind: Literal["comment", "dm", "all"] = "all"
+    items: list[MarkInteractionReadItem] = Field(default_factory=list, max_length=200)
+    mark_all: bool = False
+
+
 class ConfirmIdInput(BaseModel):
     confirm: bool = False
     node_id: str | None = None
@@ -788,6 +803,15 @@ def register_operations(app, authenticated_user):
             comment_id=data.comment_id,
             session_id=data.session_id,
             requirement=data.requirement,
+        )
+
+    @app.post("/api/ops/interactions/mark-read")
+    def mark_interactions_read(data: MarkInteractionsReadInput, actor=Depends(actor_dep)):
+        return service.mark_interactions_read(
+            actor,
+            kind=data.kind,
+            items=[it.model_dump() for it in data.items],
+            mark_all=data.mark_all,
         )
 
     @app.post("/api/ops/comments/{comment_id}/reply")
