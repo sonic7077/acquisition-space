@@ -64,6 +64,11 @@ class Credentials(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
+class ChangePasswordInput(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=1, max_length=256)
+
+
 class UserCreate(Credentials):
     name: str = Field(min_length=1, max_length=60)
     role: Literal['admin', 'leader', 'member']
@@ -191,6 +196,7 @@ def create_app(data_dir=None):
 
     login_ip_lock = Lock()
     login_ip_failures: dict[str, list[float]] = {}
+    pw_change_failures: dict[str, list[float]] = {}
     dummy_password_hash = password_hash('Dummy-Timing-Guard-999!')
 
     def _is_forbidden_upstream_ip(hostname: str) -> bool:
@@ -456,6 +462,48 @@ def create_app(data_dir=None):
             db.delete(sess)
         response = JSONResponse({'ok': True})
         response.delete_cookie('session', httponly=True, samesite='strict', secure=_cookie_secure(request))
+        return response
+
+    @app.post('/api/auth/change-password')
+    def change_password(data: ChangePasswordInput, request: Request, user=Depends(current), db=Depends(get_db)):
+        now_mono = time.monotonic()
+        with login_ip_lock:
+            recent = [t for t in pw_change_failures.get(user.id, []) if now_mono - t < 600]
+            if recent:
+                pw_change_failures[user.id] = recent
+            else:
+                pw_change_failures.pop(user.id, None)
+            if len(recent) >= 10:
+                raise HTTPException(429, '当前密码校验失败次数过多，请10分钟后重试')
+        target = db.get(User, user.id)
+        if not target or not target.active:
+            raise HTTPException(401, '账号不存在或已停用')
+        if not password_ok(data.current_password, target.password_hash):
+            with login_ip_lock:
+                pw_change_failures.setdefault(user.id, []).append(now_mono)
+                if len(pw_change_failures) > 2000:
+                    pw_change_failures.clear()
+            raise HTTPException(400, '当前密码不正确')
+        if data.new_password == data.current_password:
+            raise HTTPException(422, '新密码不能与当前密码相同')
+        target.password_hash = password_hash(data.new_password)
+        target.failures = 0
+        target.locked_until = None
+        with login_ip_lock:
+            pw_change_failures.pop(user.id, None)
+        db.execute(delete(LoginSession).where(LoginSession.user_id == target.id))
+        raw = secrets.token_urlsafe(40)
+        db.add(LoginSession(
+            id=hashlib.sha256(raw.encode()).hexdigest(),
+            user_id=target.id,
+            expires_at=(datetime.now(timezone.utc) + timedelta(hours=12)).isoformat(),
+        ))
+        audit(db, target, '修改本人登录密码', target.id)
+        response = JSONResponse({'ok': True, 'message': '登录密码已修改，其他设备登录会话已自动下线'})
+        response.set_cookie(
+            'session', raw, httponly=True, samesite='strict',
+            secure=_cookie_secure(request), max_age=43200,
+        )
         return response
 
     @app.get('/api/users/role-permissions')
