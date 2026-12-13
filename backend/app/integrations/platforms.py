@@ -178,26 +178,81 @@ def _normalize_match_text(value):
     return re.sub(r'[\s#＃【】\[\]()（）「」『』《》“”"\'、，,。！？!?：:；;·\-—_]+', '', str(value or '')).lower()
 
 
+_QUERY_FILLER_RE = re.compile(
+    r'(?:'
+    r'怎么买|如何买|怎么选|如何选|怎么配|如何配|怎么挑|如何挑|怎么交|如何交|'
+    r'怎么领|如何领|怎么算|如何算|怎么查|如何查|怎么办|如何办|怎么做|如何做|'
+    r'怎么样|好不好|值不值得买|值不值得|值得买吗|值得买|靠谱吗|划算吗|最划算|'
+    r'要不要买|要不要|需不需要|需要吗|有什么用|是什么|为什么|有哪些|哪家好|哪个好|哪款好|'
+    r'怎么|如何|怎样|什么|哪些|哪里|哪个|哪家|哪款|'
+    r'给|帮|替|吗|呢|啊|吧'
+    r'|买(?=保险|医疗险|重疾险|意外险|寿险|年金险|养老险|社保|学平险|惠民保)'
+    r'|的(?=[\u4e00-\u9fff])'
+    r')'
+)
+
+
+def _split_cjk_chunk(chunk):
+    if not chunk:
+        return []
+    age_match = re.match(r'^(\d+岁)(.+)$', chunk)
+    if age_match:
+        return [age_match.group(1)] + _split_cjk_chunk(age_match.group(2))
+    cjk_only = bool(re.fullmatch(r'[\u4e00-\u9fff]+', chunk))
+    if cjk_only and len(chunk) >= 4:
+        # Compound Chinese business terms (e.g. 个人养老金 -> 个人 + 养老金, 税优健康险 -> 税优 + 健康险)
+        if len(chunk) <= 5:
+            return [chunk[:2], chunk[2:]]
+        parts = [chunk[i:i + 2] for i in range(0, len(chunk) - 1, 2)]
+        if len(chunk) % 2 == 1:
+            parts[-1] = chunk[-3:]
+        return parts
+    return [chunk]
+
+
+def _dedup_synonym_parts(parts):
+    """Avoid requiring multiple tokens from the same synonym group (e.g. 50岁 + 父母)."""
+    out = []
+    seen_groups = set()
+    for p in parts:
+        if not p:
+            continue
+        group_idx = None
+        for idx, group in enumerate(_SYNONYM_GROUPS):
+            if p in group:
+                group_idx = idx
+                break
+        if group_idx is not None:
+            if group_idx in seen_groups:
+                continue
+            seen_groups.add(group_idx)
+        if p not in out:
+            out.append(p)
+    return out
+
+
 def _keyword_parts(keyword):
     raw = str(keyword or '').strip()
     if not raw:
         return [], False
     tokens = [t for t in re.split(r'[\s、，,/+|]+', raw) if t]
-    if len(tokens) > 1:
-        return [_normalize_match_text(t) for t in tokens if _normalize_match_text(t)], True
-    compact = _normalize_match_text(raw)
-    if not compact:
-        return [], False
-    cjk_only = bool(re.fullmatch(r'[\u4e00-\u9fff]+', compact))
-    if cjk_only and len(compact) >= 4:
-        # Compound Chinese business terms (e.g. 个人养老金 -> 个人 + 养老金, 税优健康险 -> 税优 + 健康险)
-        if len(compact) <= 5:
-            return [compact[:2], compact[2:]], False
-        parts = [compact[i:i + 2] for i in range(0, len(compact) - 1, 2)]
-        if len(compact) % 2 == 1:
-            parts[-1] = compact[-3:]
-        return parts, False
-    return [compact], False
+    is_multi_token = len(tokens) > 1
+    parts = []
+    for token in tokens:
+        compact = _normalize_match_text(token)
+        if not compact:
+            continue
+        stripped = [seg for seg in _QUERY_FILLER_RE.split(compact) if seg]
+        if not stripped:
+            parts.append(compact)
+            continue
+        for seg in stripped:
+            parts.extend(_split_cjk_chunk(seg))
+    parts = _dedup_synonym_parts(parts)
+    if not parts:
+        compact = _normalize_match_text(raw)
+        return ([compact] if compact else []), is_multi_token
+    return parts, is_multi_token
 
 
 def keyword_matches_text(keyword, candidate_text):
@@ -209,31 +264,32 @@ def keyword_matches_text(keyword, candidate_text):
         return True
     parts, is_multi_token = _keyword_parts(keyword)
     if len(parts) <= 1:
-        return _part_in_text(compact_kw, compact_text)
+        return _part_in_text(parts[0] if parts else compact_kw, compact_text)
     if is_multi_token:
         hits = sum(1 for p in parts if _part_in_text(p, compact_text))
         required = len(parts) if len(parts) <= 2 else max(2, (len(parts) * 3 + 3) // 4)
         return hits >= required
-    # Continuous Chinese compound term: require ALL constituent modifier + head parts (with colloquial synonyms)
+    # Continuous Chinese compound term: require ALL core semantic parts (with colloquial synonyms)
     return all(_part_in_text(p, compact_text) for p in parts)
 
 
 def keyword_is_partial_drift(keyword, candidate_text):
-    """Detect split-word drift on specific compound terms (e.g. 个人养老金 -> only 养老金 without 个人)."""
+    """Detect split-word drift on narrow compound terms (e.g. 个人养老金 -> only 养老金 without 个人)."""
     if keyword_matches_text(keyword, candidate_text):
         return False
-    compact_kw = _normalize_match_text(keyword)
     compact_text = _normalize_match_text(candidate_text)
-    if not compact_kw or not compact_text:
+    if not compact_text:
         return False
     parts, is_multi_token = _keyword_parts(keyword)
     if len(parts) < 2:
         return False
-    # Only enforce strict all-page drift drop for multi-token phrases or 5+ char CJK compound terms
-    # (e.g. 个人养老金, 税优健康险, 百万医疗险, 增额终身寿), so short 4-char natural phrases are not over-pruned.
-    if not is_multi_token and len(compact_kw) < 5:
+    # Measure cleaned core length (after stripping question fillers like 怎么买/如何/给),
+    # so conversational queries like 老人怎么买保险 (core: 老人+保险, len=4) are never over-pruned,
+    # while narrow 5+ char compounds (个人养老金, 税优健康险, 百万医疗险, 增额终身寿) stay protected.
+    core_len = sum(len(p) for p in parts)
+    if not is_multi_token and core_len < 5:
         return False
-    hits = [p for p in parts if p in compact_text]
+    hits = [p for p in parts if _part_in_text(p, compact_text)]
     return 0 < len(hits) < len(parts)
 
 

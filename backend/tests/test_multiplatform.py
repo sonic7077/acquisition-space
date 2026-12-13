@@ -404,6 +404,21 @@ def test_synonym_matching_preserves_high_like_insurance_hits():
     assert platforms.keyword_matches_text('老人保险', '3813块钱解决55岁爸妈的大额医疗费用 #医疗险')
     assert platforms.keyword_matches_text('孩子保险', '第33集｜宝宝保险怎么买？一口气讲清楚')
     assert platforms.keyword_matches_text('孩子保险', '好医保少儿长期医疗2026版值不值得买')
+    # Conversational Chinese question queries must strip filler words (怎么买/如何/给/买) and NOT drop valid hits as drift
+    for q in ('老人怎么买保险', '老人保险怎么买', '给父母买保险', '50岁父母保险怎么买'):
+        for title in (
+            '50岁父母保险配置逻辑解析，学会如何买保险',
+            '给父母买保险的正确思路，一定看好长期医疗',
+            '55岁父母如何买保险',
+            '教你用3700元，配齐父母的保险 #老人保险',
+            '60岁以上老人买保险，记住这3点不踩坑',
+            '老人保险怎么买最划算？爸妈60岁后只买这2种',
+            '50岁左右及以上父母的保障配置',
+        ):
+            assert platforms.keyword_matches_text(q, title), f'{q} should match {title}'
+            assert not platforms.keyword_is_partial_drift(q, title), f'{q} must not drift-drop {title}'
+    # Narrow 5-char compound drift protection stays strictly active
+    assert platforms.keyword_is_partial_drift('个人养老金', '定调2027年养老金上调，两类人都受益 #养老金')
 
     items = [
         {'aweme_id': 'low-lit', 'desc': '老人的保险，别买', 'statistics': {'digg_count': 7, 'comment_count': 1}},

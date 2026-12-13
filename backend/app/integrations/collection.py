@@ -402,6 +402,9 @@ class Collector:
                 errors.append(f'{plat_cn}作者详情：' + (str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'))
 
         selected = list(dict.fromkeys(opts.get('platforms') or ['douyin']))
+        raw_fetched = 0
+        skipped_by_relevance = 0
+        skipped_by_time = 0
         skipped_by_filter = 0
         raw_comment_limit = opts.get('comment_limit')
         if raw_comment_limit is not None:
@@ -427,7 +430,10 @@ class Collector:
                 for page in range(1, max_pages + 1):
                     try:
                         items, more, nxt = platforms.search(self.request, platform, keyword, opts, page, state)
-                        items = platforms.filter_relevant_items(platform, keyword, items)
+                        raw_fetched += len(items)
+                        filtered_items = platforms.filter_relevant_items(platform, keyword, items)
+                        skipped_by_relevance += max(0, len(items) - len(filtered_items))
+                        items = filtered_items
                         for raw in items:
                             # Dedupe repeated search hits before the paid Channels detail request.
                             raw_id = str(raw.get('aweme_id') or raw.get('itemId') or raw.get('id') or raw.get('note_id') or raw.get('exportId') or '')
@@ -445,6 +451,7 @@ class Collector:
                             if cutoff_ts is not None:
                                 early_pub_ts = platforms.raw_published_at(platform, raw)
                                 if early_pub_ts and early_pub_ts < cutoff_ts:
+                                    skipped_by_time += 1
                                     if raw_id:
                                         seen_results[raw_id] = None
                                     continue
@@ -478,6 +485,7 @@ class Collector:
                                     word_attempts = max(0, word_attempts - 1)
                                     continue
                                 if cutoff_ts is not None and m.get('published_at') and m['published_at'] < cutoff_ts:
+                                    skipped_by_time += 1
                                     continue
                                 init_comment_status = 'skipped' if eff_comment_pages == 0 else (
                                     'completed' if (m.get('comments_count') == 0 and comment_limit_val is not None) else 'pending'
@@ -544,8 +552,13 @@ class Collector:
         if opts.get('enrich_authors'):
             for a in [a for a in authors.values() if a.get('platform') in ('抖音', '小红书')]:
                 enrich_author_now(a)
-        if skipped_by_filter:
-            self.progress(skipped_by_filter=skipped_by_filter)
+        if raw_fetched or skipped_by_filter or skipped_by_time or skipped_by_relevance:
+            self.progress(
+                raw_fetched=raw_fetched,
+                skipped_by_relevance=skipped_by_relevance,
+                skipped_by_time=skipped_by_time,
+                skipped_by_filter=skipped_by_filter,
+            )
         if errors:
             raise IntegrationError('；'.join(dict.fromkeys(errors))[:2000])
 

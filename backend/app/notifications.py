@@ -428,7 +428,10 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
                 authors_n = int(p.get('authors') or 0)
                 comments_n = int(p.get('comments') or 0)
                 calls_n = int(p.get('calls') or 0)
+                raw_fetched_n = int(p.get('raw_fetched') or 0)
                 skipped_n = int(p.get('skipped_by_filter') or 0)
+                skipped_time_n = int(p.get('skipped_by_time') or 0)
+                skipped_rel_n = int(p.get('skipped_by_relevance') or 0)
                 cb = p.get('call_breakdown') if isinstance(p.get('call_breakdown'), dict) else {}
                 plats = [PLATFORM_LABELS.get(str(x), str(x)) for x in (opts.get('platforms') or []) if x]
                 metrics = [
@@ -449,7 +452,18 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
                         parts.append(f'详情{int(cb["detail"])}')
                     if parts:
                         metrics.append({'label': '调用拆解', 'value': ' · '.join(parts)})
-                if skipped_n > 0:
+                if raw_fetched_n > 0 and (skipped_n or skipped_time_n or skipped_rel_n):
+                    metrics.append({'label': '平台返回', 'value': f'{raw_fetched_n} 条'})
+                    filter_parts = []
+                    if skipped_n > 0:
+                        filter_parts.append(f'门槛{skipped_n}')
+                    if skipped_time_n > 0:
+                        filter_parts.append(f'时间{skipped_time_n}')
+                    if skipped_rel_n > 0:
+                        filter_parts.append(f'相关{skipped_rel_n}')
+                    if filter_parts:
+                        metrics.append({'label': '筛选过滤', 'value': ' · '.join(filter_parts)})
+                elif skipped_n > 0:
                     metrics.append({'label': '门槛过滤', 'value': f'屏蔽 {skipped_n} 条'})
                 if plats:
                     metrics.append({'label': '采集平台', 'value': ' · '.join(plats)})
