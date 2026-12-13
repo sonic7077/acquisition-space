@@ -6,6 +6,7 @@ export type LocalAgentHealthProbe = {
   node_id: string | null;
   node_name: string | null;
   hostname?: string | null;
+  server_url?: string | null;
   mcp_ready: boolean;
   mcp_error: string | null;
   agent_version: string | null;
@@ -13,7 +14,115 @@ export type LocalAgentHealthProbe = {
   probed_at: number;
 };
 
+export type RememberedLocalAgentHint = {
+  installed: boolean;
+  last_port: number;
+  last_node_id?: string | null;
+  last_node_name?: string | null;
+  last_server_url?: string | null;
+  last_seen_at: number;
+};
+
 const LOCAL_PROBE_STORAGE_KEY = "acq_last_local_probe_v1";
+const LOCAL_HINT_STORAGE_KEY = "acq_local_agent_hint_v1";
+
+export function normalizeOriginUrl(raw?: string | null): string {
+  const s = String(raw || "").trim().replace(/\/+$/, "");
+  if (!s) return "";
+  try {
+    return new URL(s).origin.toLowerCase();
+  } catch {
+    return s.toLowerCase();
+  }
+}
+
+export function isDifferentServerOrigin(serverUrl?: string | null): boolean {
+  if (typeof window === "undefined") return false;
+  const target = normalizeOriginUrl(serverUrl);
+  const current = normalizeOriginUrl(window.location.origin);
+  return Boolean(target && current && target !== current);
+}
+
+export function getRememberedLocalAgentHint(): RememberedLocalAgentHint | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(LOCAL_HINT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as RememberedLocalAgentHint;
+    if (parsed && parsed.installed) {
+      const port = Number(parsed.last_port);
+      return {
+        installed: true,
+        last_port: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 18899,
+        last_node_id: parsed.last_node_id || null,
+        last_node_name: parsed.last_node_name || null,
+        last_server_url: parsed.last_server_url || null,
+        last_seen_at: Number(parsed.last_seen_at || 0),
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+export function rememberLocalAgentPort(
+  port: number,
+  extra?: {
+    node_id?: string | null;
+    node_name?: string | null;
+    server_url?: string | null;
+  },
+): void {
+  const validPort = Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 18899;
+  try {
+    if (typeof localStorage === "undefined") return;
+    const prev = getRememberedLocalAgentHint();
+    const next: RememberedLocalAgentHint = {
+      installed: true,
+      last_port: validPort,
+      last_node_id: extra?.node_id !== undefined ? extra.node_id : (prev?.last_node_id ?? null),
+      last_node_name: extra?.node_name !== undefined ? extra.node_name : (prev?.last_node_name ?? null),
+      last_server_url:
+        extra?.server_url !== undefined
+          ? extra.server_url
+          : (prev?.last_server_url ?? (typeof window !== "undefined" ? window.location.origin : null)),
+      last_seen_at: Date.now(),
+    };
+    localStorage.setItem(LOCAL_HINT_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getCandidateLocalPorts(
+  nodesInfo?: Row | null,
+  currentUserId?: string,
+  extraPort?: number | null,
+): number[] {
+  const result: number[] = [];
+  const pushPort = (raw: unknown) => {
+    const n = Number(raw);
+    if (Number.isInteger(n) && n >= 1024 && n <= 65535 && !result.includes(n)) {
+      result.push(n);
+    }
+  };
+  if (extraPort) pushPort(extraPort);
+  const hint = getRememberedLocalAgentHint();
+  if (hint?.last_port) pushPort(hint.last_port);
+  const allNodes: Row[] = Array.isArray(nodesInfo?.nodes) ? nodesInfo!.nodes : [];
+  const activeNodes = allNodes.filter((n) => n.status !== "revoked");
+  if (currentUserId) {
+    for (const n of activeNodes) {
+      if (n.owner_user_id === currentUserId) pushPort(n.local_port);
+    }
+  }
+  for (const n of activeNodes) {
+    pushPort(n.local_port);
+  }
+  pushPort(18899);
+  return result.slice(0, 4);
+}
 
 function loadPersistedLocalProbe(): LocalAgentHealthProbe | null {
   try {
@@ -53,7 +162,12 @@ export function getCachedLocalAgentProbe(): LocalAgentHealthProbe | null {
 }
 
 export function getCachedLocalNodeId(): string | null {
-  if (cachedLocalProbe?.reachable && cachedLocalProbe.paired && cachedLocalProbe.node_id) {
+  if (
+    cachedLocalProbe?.reachable &&
+    cachedLocalProbe.paired &&
+    cachedLocalProbe.node_id &&
+    !isDifferentServerOrigin(cachedLocalProbe.server_url)
+  ) {
     return cachedLocalProbe.node_id;
   }
   return null;
@@ -80,50 +194,103 @@ function notifyLocalProbe(probe: LocalAgentHealthProbe) {
   });
 }
 
+async function probeSingleLocalPort(port: number): Promise<LocalAgentHealthProbe | null> {
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), 2400);
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/health`, {
+      signal: ctrl.signal,
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json().catch(() => null)) as Row | null;
+    if (!data || typeof data !== "object" || data.agent_online !== true) {
+      return null;
+    }
+    const nodeId = typeof data.node_id === "string" && data.node_id.trim() ? data.node_id.trim() : null;
+    const paired = Boolean(data.paired ?? Boolean(nodeId));
+    const resolvedPort = Number(data.local_port || port);
+    const serverUrl = typeof data.server_url === "string" && data.server_url.trim() ? data.server_url.trim() : null;
+    return {
+      reachable: true,
+      paired,
+      node_id: paired ? nodeId : null,
+      node_name: typeof data.node_name === "string" && data.node_name.trim() ? data.node_name.trim() : null,
+      hostname: typeof data.hostname === "string" && data.hostname.trim() ? data.hostname.trim() : null,
+      server_url: serverUrl,
+      mcp_ready: Boolean(data.mcp_ready ?? data.mcp_online ?? true),
+      mcp_error: typeof data.mcp_error === "string" && data.mcp_error.trim() ? data.mcp_error.trim() : null,
+      agent_version:
+        typeof data.agent_version === "string" && data.agent_version.trim()
+          ? data.agent_version.trim()
+          : null,
+      local_port: resolvedPort,
+      probed_at: Date.now(),
+    };
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function probeLocalAgentHealth(
   force = false,
-  port = 18899,
+  port?: number,
+  candidatePorts?: number[],
 ): Promise<LocalAgentHealthProbe> {
   const nowMs = Date.now();
+  const ports: number[] = [];
+  const addPort = (p?: number) => {
+    if (p && Number.isInteger(p) && p >= 1024 && p <= 65535 && !ports.includes(p)) {
+      ports.push(p);
+    }
+  };
+  if (port) addPort(port);
+  if (Array.isArray(candidatePorts)) {
+    for (const p of candidatePorts) addPort(p);
+  }
+  const hint = getRememberedLocalAgentHint();
+  if (hint?.last_port) addPort(hint.last_port);
+  if (cachedLocalProbe?.local_port) addPort(cachedLocalProbe.local_port);
+  addPort(18899);
+
   if (!force && cachedLocalProbe && cachedLocalProbe.probed_at > 0 && nowMs - cachedLocalProbe.probed_at < 5000) {
-    return cachedLocalProbe;
+    if (!port || cachedLocalProbe.local_port === port) {
+      return cachedLocalProbe;
+    }
   }
   if (!force && inflightLocalProbe) {
     return inflightLocalProbe;
   }
   const runProbe = (async (): Promise<LocalAgentHealthProbe> => {
-    const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 3000);
+    let fallbackForeign: LocalAgentHealthProbe | null = null;
     try {
-      const resp = await fetch(`http://127.0.0.1:${port}/health`, {
-        signal: ctrl.signal,
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = (await resp.json().catch(() => ({}))) as Row;
-      const nodeId = typeof data.node_id === "string" && data.node_id.trim() ? data.node_id.trim() : null;
-      const paired = Boolean(data.paired ?? Boolean(nodeId));
-      consecutiveProbeFailures = 0;
-      const probe: LocalAgentHealthProbe = {
-        reachable: true,
-        paired,
-        node_id: paired ? nodeId : null,
-        node_name: typeof data.node_name === "string" && data.node_name.trim() ? data.node_name.trim() : null,
-        hostname: typeof data.hostname === "string" && data.hostname.trim() ? data.hostname.trim() : null,
-        mcp_ready: Boolean(data.mcp_ready ?? data.mcp_online ?? true),
-        mcp_error: typeof data.mcp_error === "string" && data.mcp_error.trim() ? data.mcp_error.trim() : null,
-        agent_version:
-          typeof data.agent_version === "string" && data.agent_version.trim()
-            ? data.agent_version.trim()
-            : null,
-        local_port: Number(data.local_port || port),
-        probed_at: Date.now(),
-      };
-      notifyLocalProbe(probe);
-      return probe;
-    } catch {
+      for (const p of ports) {
+        const hit = await probeSingleLocalPort(p);
+        if (!hit) continue;
+        const foreign = hit.paired && isDifferentServerOrigin(hit.server_url);
+        if (!foreign) {
+          consecutiveProbeFailures = 0;
+          rememberLocalAgentPort(hit.local_port, {
+            node_id: hit.node_id,
+            node_name: hit.node_name,
+            server_url: hit.server_url,
+          });
+          notifyLocalProbe(hit);
+          return hit;
+        }
+        if (!fallbackForeign) {
+          fallbackForeign = hit;
+        }
+      }
+      if (fallbackForeign) {
+        consecutiveProbeFailures = 0;
+        notifyLocalProbe(fallbackForeign);
+        return fallbackForeign;
+      }
       consecutiveProbeFailures += 1;
       // Debounce single transient timeout/jitter when we already have a confirmed reachable local agent
-      if (cachedLocalProbe?.reachable && consecutiveProbeFailures < 2) {
+      if (cachedLocalProbe?.reachable && !force && consecutiveProbeFailures < 2) {
         return cachedLocalProbe;
       }
       const probe: LocalAgentHealthProbe = {
@@ -132,16 +299,16 @@ export async function probeLocalAgentHealth(
         node_id: null,
         node_name: null,
         hostname: null,
+        server_url: null,
         mcp_ready: false,
         mcp_error: null,
         agent_version: null,
-        local_port: port,
+        local_port: ports[0] || 18899,
         probed_at: Date.now(),
       };
       notifyLocalProbe(probe);
       return probe;
     } finally {
-      window.clearTimeout(timer);
       inflightLocalProbe = null;
     }
   })();

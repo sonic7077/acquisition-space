@@ -489,26 +489,40 @@ export default function App() {
               const isLocalReady = localNodeState.status === "local_ready";
               const isLocalMcpErr = localNodeState.status === "local_mcp_error";
               const isLocalUnpaired = localNodeState.status === "local_unpaired";
+              const isInstalledStopped = localNodeState.status === "local_installed_stopped";
+              const isPortConflict = localNodeState.status === "local_port_conflict";
               const isNoLocal = localNodeState.status === "no_local_node";
               const pillName = localMatched
                 ? localMatched.name
-                : isNoLocal
-                  ? "本机未部署节点"
-                  : isLocalUnpaired
-                    ? "本机待配对"
-                    : "本机执行端";
+                : isPortConflict
+                  ? `端口 ${localNodeState.localProbe?.local_port || 18899} 被占用`
+                  : isInstalledStopped
+                    ? "本机服务未启动"
+                    : isNoLocal
+                      ? "本机未部署节点"
+                      : isLocalUnpaired
+                        ? "本机待配对"
+                        : "本机执行端";
               const pillSub = isLocalReady
                 ? "本机在线"
-                : isLocalMcpErr
-                  ? "发布端异常"
-                  : isLocalUnpaired
-                    ? "点击配对"
-                    : isNoLocal
-                      ? localNodeState.otherOnlineNodesCount > 0
-                        ? `其他电脑 ${localNodeState.otherOnlineNodesCount} 台在线`
-                        : "立即部署"
-                      : "检测中";
-              const dotTone = isLocalReady ? "online" : isLocalMcpErr || isLocalUnpaired ? "offline" : "idle";
+                : isPortConflict
+                  ? "点击启动 / 改端口"
+                  : isInstalledStopped
+                    ? "点击启动服务"
+                    : isLocalMcpErr
+                      ? "发布端异常"
+                      : isLocalUnpaired
+                        ? "点击配对"
+                        : isNoLocal
+                          ? localNodeState.otherOnlineNodesCount > 0
+                            ? `其他电脑 ${localNodeState.otherOnlineNodesCount} 台在线`
+                            : "立即部署"
+                          : "检测中";
+              const dotTone = isLocalReady
+                ? "online"
+                : isLocalMcpErr || isLocalUnpaired || isPortConflict || isInstalledStopped
+                  ? "offline"
+                  : "idle";
               return (
                 <div className="exec-status-wrap">
                   <button
@@ -529,7 +543,7 @@ export default function App() {
                         <div>
                           <strong>本机发布执行端状态</strong>
                           <small className="muted">
-                            用户多节点 · {isLocalReady ? "当前本机已就绪" : isNoLocal ? "当前电脑未部署" : isLocalUnpaired ? "当前电脑待配对" : "本机发布端异常"} · 在线 {onlineCount}/{execNodes.length}
+                            用户多节点 · {isLocalReady ? "当前本机已就绪" : isPortConflict ? "本机端口被占用" : isInstalledStopped ? "已安装但服务未启动" : isNoLocal ? "当前电脑未部署" : isLocalUnpaired ? "当前电脑待配对" : "本机发布端异常"} · 在线 {onlineCount}/{execNodes.length}
                           </small>
                         </div>
                         <button
@@ -553,11 +567,15 @@ export default function App() {
                             lineHeight: 1.45,
                           }}
                         >
-                          {isNoLocal
-                            ? "当前电脑未检测到本机执行端。自有视频上传、发布、定时发布与草稿箱需通过本机执行端完成，原有账号与历史数据可正常查看。"
-                            : isLocalUnpaired
-                              ? "当前电脑已启动执行端但尚未配对到您的账号，点击下方按钮即可一键配对。"
-                              : "当前本机执行端在线，但发布端服务异常，请前往「账号与授权」检查并修复。"}
+                          {isPortConflict
+                            ? `本机端口 ${localNodeState.localProbe?.local_port || 18899} 正被其他环境（${localNodeState.localProbe?.server_url || "其他服务"}）占用，请前往「账号与授权」尝试启动或修改服务端口。`
+                            : isInstalledStopped
+                              ? `检测到本机已安装执行端，但服务（端口 ${localNodeState.preferredPort}）尚未启动，请前往「账号与授权」一键启动或修改端口。`
+                              : isNoLocal
+                                ? "当前电脑未检测到本机执行端。自有视频上传、发布、定时发布与草稿箱需通过本机执行端完成，原有账号与历史数据可正常查看。"
+                                : isLocalUnpaired
+                                  ? "当前电脑已启动执行端但尚未配对到您的账号，点击下方按钮即可一键配对。"
+                                  : "当前本机执行端在线，但发布端服务异常，请前往「账号与授权」检查并修复。"}
                         </div>
                       )}
                       <div className="exec-popover-list">

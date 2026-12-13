@@ -7,7 +7,14 @@ import {
   ShieldAlert,
   Sparkles,
 } from "lucide-react";
-import { api, post, probeLocalAgentHealth, type Row } from "../api";
+import {
+  api,
+  getCandidateLocalPorts,
+  post,
+  probeLocalAgentHealth,
+  rememberLocalAgentPort,
+  type Row,
+} from "../api";
 import { Modal, Notice } from "./ui";
 import VcatOnboardingCard from "./VcatOnboardingCard";
 import { type Ctx } from "../context";
@@ -65,6 +72,11 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
   // Live local detection & one-click web pairing state
   const [localHealth, setLocalHealth] = useState<Row | null>(null);
   const [localOnline, setLocalOnline] = useState<boolean>(false);
+  const [activeLocalPort, setActiveLocalPort] = useState<number>(() => getCandidateLocalPorts()[0] || 18899);
+  const [customPortInput, setCustomPortInput] = useState<string>(() => {
+    const p = getCandidateLocalPorts()[0] || 18899;
+    return String(p === 18899 ? 18900 : p + 1);
+  });
   const [pairingBusy, setPairingBusy] = useState<boolean>(false);
   const [pairMessage, setPairMessage] = useState<string>("");
   const [pairSucceeded, setPairSucceeded] = useState<boolean>(false);
@@ -110,21 +122,57 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
       return inflightProbeRef.current;
     }
     const run = (async (): Promise<Row | null> => {
-      const ctrl = new AbortController();
-      const timer = window.setTimeout(() => ctrl.abort(), 3000);
+      const candidates = getCandidateLocalPorts(undefined, undefined, activeLocalPort);
+      let foreignFallback: { data: Row; port: number } | null = null;
+      const curOrigin = typeof window !== "undefined" ? normalizeServerOrigin(window.location.origin) : "";
       try {
-        const resp = await fetch("http://127.0.0.1:18899/health", { signal: ctrl.signal });
-        if (!resp.ok) throw new Error("not ok");
-        const data = (await resp.json()) as Row;
-        consecutiveProbeFailuresRef.current = 0;
-        localHealthRef.current = data;
-        localOnlineRef.current = true;
-        if (mountedRef.current) {
-          setLocalHealth(data);
-          setLocalOnline(true);
+        for (const p of candidates) {
+          const ctrl = new AbortController();
+          const timer = window.setTimeout(() => ctrl.abort(), 2200);
+          try {
+            const resp = await fetch(`http://127.0.0.1:${p}/health`, { signal: ctrl.signal });
+            if (!resp.ok) continue;
+            const data = (await resp.json()) as Row;
+            if (!data || data.agent_online !== true) continue;
+            const resolvedPort = Number(data.local_port || p);
+            const srvOrigin = normalizeServerOrigin(data.server_url);
+            const isForeign = Boolean(data.paired && srvOrigin && curOrigin && srvOrigin !== curOrigin);
+            if (!isForeign) {
+              consecutiveProbeFailuresRef.current = 0;
+              localHealthRef.current = data;
+              localOnlineRef.current = true;
+              rememberLocalAgentPort(resolvedPort, {
+                node_id: data.node_id || null,
+                node_name: data.node_name || null,
+                server_url: data.server_url || null,
+              });
+              if (mountedRef.current) {
+                setActiveLocalPort(resolvedPort);
+                setLocalHealth(data);
+                setLocalOnline(true);
+              }
+              return data;
+            }
+            if (!foreignFallback) {
+              foreignFallback = { data, port: resolvedPort };
+            }
+          } catch {
+            // try next candidate port
+          } finally {
+            window.clearTimeout(timer);
+          }
         }
-        return data;
-      } catch {
+        if (foreignFallback) {
+          consecutiveProbeFailuresRef.current = 0;
+          localHealthRef.current = foreignFallback.data;
+          localOnlineRef.current = true;
+          if (mountedRef.current) {
+            setActiveLocalPort(foreignFallback.port);
+            setLocalHealth(foreignFallback.data);
+            setLocalOnline(true);
+          }
+          return foreignFallback.data;
+        }
         consecutiveProbeFailuresRef.current += 1;
         // Debounce single transient timeout/jitter when the local agent is already confirmed online
         if (localOnlineRef.current && consecutiveProbeFailuresRef.current < 2) {
@@ -138,7 +186,6 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
         }
         return null;
       } finally {
-        window.clearTimeout(timer);
         inflightProbeRef.current = null;
       }
     })();
@@ -200,7 +247,8 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
       }
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (ticket) headers["X-Local-Ticket"] = ticket;
-      const resp = await fetch("http://127.0.0.1:18899/local/pair", {
+      const targetPort = Number(localHealth?.local_port || activeLocalPort || 18899);
+      const resp = await fetch(`http://127.0.0.1:${targetPort}/local/pair`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -286,7 +334,8 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
       }
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (ticket) headers["X-Local-Ticket"] = ticket;
-      const resp = await fetch("http://127.0.0.1:18899/local/repair", {
+      const targetPort = Number(localHealth?.local_port || activeLocalPort || 18899);
+      const resp = await fetch(`http://127.0.0.1:${targetPort}/local/repair`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -335,7 +384,8 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
       }
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (ticket) headers["X-Local-Ticket"] = ticket;
-      const resp = await fetch("http://127.0.0.1:18899/local/repair", {
+      const targetPort = Number(localHealth?.local_port || activeLocalPort || 18899);
+      const resp = await fetch(`http://127.0.0.1:${targetPort}/local/repair`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -569,17 +619,63 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
                       </strong>
                     </span>
                     <span style={{ fontSize: 12 }}>
-                      如需切换到当前环境，请先在系统托盘中解除原配对，再点击下方按钮完成本环境配对。
+                      当前端口 {activeLocalPort} 已被另一套环境占用；如需保留原环境同时启动当前环境，或避免端口冲突，请修改服务端口并启动：
                     </span>
-                    <div className="button-row" style={{ flexWrap: "wrap" }}>
+                    <div className="button-row" style={{ flexWrap: "wrap", alignItems: "center" }}>
+                      <input
+                        type="number"
+                        min={1024}
+                        max={65535}
+                        value={customPortInput}
+                        onChange={(e) => setCustomPortInput(e.target.value)}
+                        aria-label="新服务端口"
+                        style={{ width: 110 }}
+                      />
                       <button
                         type="button"
                         className="primary"
                         disabled={pairingBusy}
-                        onClick={triggerProtocolPair}
+                        onClick={async () => {
+                          const nextPort = Number(customPortInput);
+                          if (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535) {
+                            setPairMessage("请输入有效的服务端口（1024-65535）");
+                            return;
+                          }
+                          setPairingBusy(true);
+                          setPairMessage("");
+                          try {
+                            const sess = (await post("/ops/agent/launch-session", {
+                              port: nextPort,
+                              server_url: window.location.origin,
+                              action: "change_port",
+                            })) as Row;
+                            rememberLocalAgentPort(nextPort, { server_url: window.location.origin });
+                            setActiveLocalPort(nextPort);
+                            window.location.href = String(sess.protocol_url || "");
+                            setPairMessage(
+                              `已尝试以新端口 ${nextPort} 唤起本机执行端，请在浏览器弹窗中点击「允许打开」，约 3~5 秒后自动检测连通。`,
+                            );
+                            window.setTimeout(() => {
+                              void probeLocalSilent();
+                              void probeLocalAgentHealth(true, nextPort);
+                              onDone?.();
+                            }, 3500);
+                          } catch (err: any) {
+                            setPairMessage(`切换端口唤起失败：${String(err?.message || err)}`);
+                          } finally {
+                            setPairingBusy(false);
+                          }
+                        }}
                       >
                         <ExternalLink size={13} />
-                        唤起本机执行端切换到当前环境
+                        改用端口 {customPortInput || "18900"} 启动当前环境
+                      </button>
+                      <button
+                        type="button"
+                        disabled={pairingBusy}
+                        onClick={triggerProtocolPair}
+                      >
+                        唤起并重新配对
                       </button>
                     </div>
                   </div>

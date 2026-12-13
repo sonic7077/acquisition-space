@@ -54,6 +54,8 @@ _SHARED_ROUTES = {
     '/api/schedules/content-options': ('ops-calendar', 'ops-tasks'),
     '/api/ops/schedule-accounts': ('ops-calendar', 'ops-tasks'),
     '/api/ops/my-agent/local-ticket': ('assets', 'ops-accounts', 'ops-tasks', 'ops-calendar'),
+    '/api/ops/agent/launch-session': ('assets', 'ops-accounts', 'ops-tasks', 'ops-calendar'),
+    '/api/ops/agent/launch-session/{launch_id}': ('assets', 'ops-accounts', 'ops-tasks', 'ops-calendar'),
     '/api/ops/publish-options/{platform}': ('ops-tasks', 'ops-calendar'),
     '/api/ops/calendar': ('ops-calendar', 'ops-tasks'),
     '/api/ops/calendar/filters': ('ops-calendar', 'ops-tasks'),

@@ -1114,6 +1114,338 @@ def verify_local_ticket(node_secret: str, expected_node_id: str, ticket: str) ->
     return True, user_id
 
 
+class PortOccupiedError(RuntimeError):
+    """Raised when the requested local loopback port is occupied by another service."""
+
+    def __init__(
+        self,
+        port: int,
+        message: str,
+        *,
+        occupier: dict[str, Any] | None = None,
+        suggested_port: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.port = int(port)
+        self.occupier = occupier or {"kind": "unknown", "port": int(port), "summary": "其他本地服务"}
+        self.suggested_port = suggested_port
+
+
+def _state_dir_hash(state_dir: Path) -> str:
+    try:
+        resolved = str(Path(state_dir).expanduser().resolve())
+    except OSError:
+        resolved = str(state_dir)
+    return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
+
+
+def _parse_port_value(raw: Any, default: int | None = None) -> int | None:
+    if raw is None or raw == "":
+        return default
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if 1024 <= val <= 65535:
+        return val
+    return default
+
+
+def _normalize_origin_compare(raw: str | None) -> str:
+    val = (raw or "").strip().rstrip("/")
+    if not val:
+        return ""
+    try:
+        parsed = urlparse(val)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    except Exception:
+        pass
+    return val.lower()
+
+
+def _inspect_os_port_listener(port: int) -> tuple[int | None, str]:
+    """Best-effort read-only inspection of the local PID and process name listening on TCP port."""
+    sys_name = platform.system().lower()
+    try:
+        if sys_name in ("darwin", "linux"):
+            proc = subprocess.run(
+                ["lsof", "-nP", f"-iTCP:{int(port)}", "-sTCP:LISTEN", "-F", "pc"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            pid: int | None = None
+            cmd = ""
+            for line in (proc.stdout or "").splitlines():
+                if line.startswith("p") and pid is None:
+                    try:
+                        pid = int(line[1:].strip())
+                    except ValueError:
+                        pass
+                elif line.startswith("c") and not cmd:
+                    cmd = line[1:].strip()
+            if pid is not None or cmd:
+                return pid, cmd
+        elif sys_name.startswith("win"):
+            proc = subprocess.run(
+                ["netstat", "-ano", "-p", "TCP"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            target_suffix = f":{int(port)}"
+            pid = None
+            for line in (proc.stdout or "").splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[1].endswith(target_suffix) and parts[3].upper() == "LISTENING":
+                    try:
+                        pid = int(parts[4])
+                        break
+                    except ValueError:
+                        pass
+            if pid is not None:
+                tproc = subprocess.run(
+                    ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                first = (tproc.stdout or "").strip().splitlines()
+                cmd = first[0].split(",")[0].strip('"') if first else ""
+                return pid, cmd
+    except Exception:
+        pass
+    return None, ""
+
+
+def _probe_loopback_health_json(port: int, timeout: float = 0.8) -> dict[str, Any] | None:
+    try:
+        with httpx.Client(timeout=timeout, trust_env=False) as c:
+            resp = c.get(f"http://127.0.0.1:{int(port)}/health")
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def inspect_port_occupier(
+    port: int,
+    *,
+    expected_state_dir: Path | None = None,
+    expected_server_url: str = "",
+    health_probe: Any = None,
+    listener_inspector: Any = None,
+) -> dict[str, Any]:
+    """Identify whether a loopback port is occupied by same agent, another environment's agent, or another process."""
+    p = int(port)
+    probe_fn = health_probe if callable(health_probe) else _probe_loopback_health_json
+    inspect_fn = listener_inspector if callable(listener_inspector) else _inspect_os_port_listener
+    health = probe_fn(p)
+    pid, proc_name = inspect_fn(p)
+
+    if isinstance(health, dict) and health.get("agent_online") is True:
+        h_pid = health.get("pid") if isinstance(health.get("pid"), int) else pid
+        h_srv = str(health.get("server_url") or "").strip()
+        h_node_id = str(health.get("node_id") or "").strip()
+        h_node_name = str(health.get("node_name") or "").strip()
+        h_state_hash = str(health.get("state_dir_hash") or "").strip()
+
+        same_instance = False
+        if expected_state_dir is not None and h_state_hash:
+            same_instance = h_state_hash == _state_dir_hash(expected_state_dir)
+        elif expected_server_url and h_srv:
+            same_instance = _normalize_origin_compare(expected_server_url) == _normalize_origin_compare(h_srv)
+
+        if same_instance:
+            return {
+                "kind": "same_agent",
+                "port": p,
+                "pid": h_pid,
+                "process_name": proc_name or "获客空间执行端",
+                "server_url": h_srv or None,
+                "node_id": h_node_id or None,
+                "node_name": h_node_name or None,
+                "summary": f"当前环境的执行端实例已在运行（PID {h_pid or '-'}）",
+            }
+
+        parts = []
+        if h_srv:
+            parts.append(f"连向 {h_srv}")
+        if h_node_name:
+            parts.append(f"节点 {h_node_name}")
+        if h_pid:
+            parts.append(f"PID {h_pid}")
+        detail_txt = "，".join(parts) if parts else "其他环境实例"
+        return {
+            "kind": "other_agent",
+            "port": p,
+            "pid": h_pid,
+            "process_name": proc_name or "vcat_agent",
+            "server_url": h_srv or None,
+            "node_id": h_node_id or None,
+            "node_name": h_node_name or None,
+            "summary": f"另一套环境的执行端（{detail_txt}）",
+        }
+
+    if pid is not None or proc_name:
+        label = proc_name or "本地进程"
+        summary = f"本地进程 {label}" + (f"（PID {pid}）" if pid is not None else "")
+        return {
+            "kind": "other_process",
+            "port": p,
+            "pid": pid,
+            "process_name": proc_name or None,
+            "server_url": None,
+            "node_id": None,
+            "node_name": None,
+            "summary": summary,
+        }
+
+    return {
+        "kind": "unknown",
+        "port": p,
+        "pid": None,
+        "process_name": None,
+        "server_url": None,
+        "node_id": None,
+        "node_name": None,
+        "summary": "其他本地服务",
+    }
+
+
+def is_same_agent_running_on_port(
+    state_dir: Path,
+    port: int,
+    *,
+    expected_server_url: str = "",
+    health_probe: Any = None,
+) -> bool:
+    """Return True only when the process listening on 127.0.0.1:<port> is this same state_dir's agent."""
+    if not _probe_tcp_port("127.0.0.1", int(port), timeout=0.35):
+        return False
+    info = inspect_port_occupier(
+        port,
+        expected_state_dir=state_dir,
+        expected_server_url=expected_server_url,
+        health_probe=health_probe,
+        listener_inspector=lambda _p: (None, ""),
+    )
+    return info.get("kind") == "same_agent"
+
+
+def find_available_local_port(
+    preferred_start: int = 18900,
+    *,
+    exclude: int | None = None,
+    max_attempts: int = 40,
+) -> int | None:
+    """Find a free loopback TCP port starting near preferred_start."""
+    start = max(1024, min(65000, int(preferred_start)))
+    for offset in range(max_attempts):
+        cand = start + offset
+        if cand > 65535 or (exclude is not None and cand == int(exclude)):
+            continue
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind(("127.0.0.1", cand))
+            return cand
+        except OSError:
+            continue
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return None
+
+
+def sign_local_self_ticket(state_dir: Path) -> str:
+    """Sign a short-lived local ticket using this state_dir's own node_credentials.json."""
+    creds_path = Path(state_dir).expanduser() / "node_credentials.json"
+    if not creds_path.is_file():
+        return ""
+    try:
+        data = json.loads(creds_path.read_text(encoding="utf-8"))
+        node_id = str(data.get("node_id") or "").strip()
+        node_secret = str(data.get("node_secret") or "").strip()
+    except Exception:
+        return ""
+    if not node_id or not node_secret:
+        return ""
+    exp_ts = int(time.time()) + 60
+    secret_hash = hashlib.sha256(node_secret.encode("utf-8")).hexdigest()
+    msg = f"local-protocol.{node_id}.{exp_ts}"
+    sig = hmac.new(secret_hash.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{msg}.{sig}"
+
+
+def report_launch_status(
+    server_url: str,
+    *,
+    launch_id: str,
+    launch_token: str,
+    status: str,
+    error_code: str | None = None,
+    message: str | None = None,
+    requested_port: int | None = None,
+    active_port: int | None = None,
+    suggested_port: int | None = None,
+    node_id: str | None = None,
+    node_name: str | None = None,
+    occupier: dict[str, Any] | None = None,
+    http_client: httpx.Client | None = None,
+) -> bool:
+    """Report cold-start / protocol-launch result back to the server launch session."""
+    clean_srv = (server_url or "").strip().rstrip("/")
+    if not clean_srv or not launch_id or not launch_token:
+        return False
+    body: dict[str, Any] = {
+        "launch_id": launch_id,
+        "launch_token": launch_token,
+        "status": status,
+    }
+    if error_code is not None:
+        body["error_code"] = error_code
+    if message is not None:
+        body["message"] = message
+    if requested_port is not None:
+        body["requested_port"] = int(requested_port)
+    if active_port is not None:
+        body["active_port"] = int(active_port)
+    if suggested_port is not None:
+        body["suggested_port"] = int(suggested_port)
+    if node_id is not None:
+        body["node_id"] = node_id
+    if node_name is not None:
+        body["node_name"] = node_name
+    if occupier is not None:
+        body["occupier"] = occupier
+    try:
+        if http_client is not None:
+            resp = http_client.post("/internal/agents/launch-report", json=body)
+            return resp.status_code < 400
+        with httpx.Client(base_url=clean_srv, timeout=6.0, follow_redirects=False, trust_env=False) as c:
+            resp = c.post("/internal/agents/launch-report", json=body)
+            return resp.status_code < 400
+    except Exception:
+        return False
+
+
+def _format_port_occupied_message(port: int, occupier: dict[str, Any], suggested_port: int | None) -> str:
+    summary = str((occupier or {}).get("summary") or "其他本地服务")
+    kind = str((occupier or {}).get("kind") or "")
+    hint = f"，可关闭冲突服务或将服务端口修改为 {suggested_port} 后重试" if suggested_port else "，请关闭冲突服务或修改服务端口后重试"
+    if kind == "other_agent":
+        return f"启动失败：服务端口 {port} 已被{summary}占用{hint}"
+    return f"启动失败：服务端口 {port} 已被其他服务占用（{summary}）{hint}"
+
+
 class VcatAgentRunner:
     """1:1 local companion runner usable from CLI or automated integration tests."""
 
@@ -1163,6 +1495,7 @@ class VcatAgentRunner:
         self._vcat_home = vcat_home
         self._vcat_inspector = vcat_inspector
         self._vcat_launcher = vcat_launcher
+        self._helper_server: ThreadingHTTPServer | None = None
         self._vcat_cache: dict[str, Any] | None = None
         self._vcat_cache_ts = 0.0
         self._vcat_status_lock = threading.Lock()
@@ -1636,6 +1969,8 @@ class VcatAgentRunner:
                 or os.environ.get("ACQ_VCAT_HOT_UPGRADE_ENABLED") == "1"
             ),
             "supports_self_uninstall": True,
+            "supports_port_change": True,
+            "state_dir_hash": _state_dir_hash(self.state_dir),
             "node_id": self.node_id or None,
             "node_name": self.node_name or None,
             "server_url": self.server_url or None,
@@ -1744,6 +2079,100 @@ class VcatAgentRunner:
             "log_tail": _read_tail_log_lines(self.state_dir, max_lines=20),
         }
 
+    def rebind_local_port(
+        self,
+        new_port: int,
+        *,
+        sync_user_env: bool = True,
+        server_url: str = "",
+    ) -> dict[str, Any]:
+        target_port = _parse_port_value(new_port)
+        if target_port is None:
+            raise ValueError("服务端口范围须在 1024 至 65535 之间")
+        target_srv = (server_url or self.server_url or "").strip().rstrip("/")
+        if target_srv and not self.server_url:
+            self.server_url = target_srv
+
+        current_srv = self._helper_server
+        current_bound_port: int | None = None
+        if current_srv is not None:
+            try:
+                current_bound_port = int(current_srv.server_address[1])
+            except Exception:
+                current_bound_port = self.local_port
+
+        if current_srv is not None and current_bound_port == target_port:
+            self.local_port = target_port
+            persist_agent_env(
+                self.state_dir,
+                self.server_url,
+                local_port=target_port,
+                sync_user_env=sync_user_env,
+            )
+            if self.is_paired:
+                try:
+                    self.heartbeat_once()
+                except Exception:
+                    pass
+                self.wake_heartbeat()
+            return {
+                "ok": True,
+                "previous_port": target_port,
+                "local_port": target_port,
+                "changed": False,
+                "message": f"本机执行端已在端口 {target_port} 运行",
+            }
+
+        new_srv = start_local_helper_server(self, target_srv or self.server_url, port=target_port)
+        if new_srv is None:
+            occupier = inspect_port_occupier(
+                target_port,
+                expected_state_dir=self.state_dir,
+                expected_server_url=target_srv or self.server_url,
+            )
+            suggested = find_available_local_port(
+                18900 if target_port == 18899 else target_port + 1,
+                exclude=target_port,
+            )
+            msg = _format_port_occupied_message(target_port, occupier, suggested)
+            raise PortOccupiedError(target_port, msg, occupier=occupier, suggested_port=suggested)
+
+        prev_port = self.local_port
+        self.local_port = target_port
+        self._helper_server = new_srv
+        persist_agent_env(
+            self.state_dir,
+            self.server_url,
+            local_port=target_port,
+            sync_user_env=sync_user_env,
+        )
+
+        if current_srv is not None and current_srv is not new_srv:
+            def _stop_old_server(srv_to_stop: ThreadingHTTPServer) -> None:
+                time.sleep(0.35)
+                try:
+                    srv_to_stop.shutdown()
+                    srv_to_stop.server_close()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_stop_old_server, args=(current_srv,), daemon=True, name="old-helper-stop").start()
+
+        if self.is_paired:
+            try:
+                self.heartbeat_once()
+            except Exception:
+                pass
+            self.wake_heartbeat()
+
+        return {
+            "ok": True,
+            "previous_port": prev_port,
+            "local_port": target_port,
+            "changed": prev_port != target_port,
+            "message": f"本机服务端口已切换为 {target_port} 并立即生效",
+        }
+
     def repair_local(
         self,
         action: str = "reconnect_heartbeat",
@@ -1752,10 +2181,73 @@ class VcatAgentRunner:
         server_url: str = "",
         pair_code: str = "",
         node_name: str = "",
+        local_port: int | None = None,
+        launch_id: str = "",
+        launch_token: str = "",
         sync_user_env: bool = True,
     ) -> dict[str, Any]:
         act = (action or "reconnect_heartbeat").strip().lower()
         actions_done: list[str] = []
+
+        if act in ("change_port", "start"):
+            target_srv = (server_url or self.server_url or "").strip().rstrip("/")
+            req_port = _parse_port_value(local_port)
+            if act == "change_port" and req_port is None:
+                raise ValueError("请填写有效的服务端口（1024-65535）")
+            try:
+                target_port = req_port if req_port is not None else self.local_port
+                if act == "change_port" or target_port != self.local_port or self._helper_server is None:
+                    port_res = self.rebind_local_port(
+                        target_port,
+                        sync_user_env=sync_user_env,
+                        server_url=target_srv,
+                    )
+                    actions_done.append(port_res["message"])
+                else:
+                    if self.is_paired:
+                        try:
+                            self.heartbeat_once()
+                        except Exception:
+                            pass
+                    self.wake_heartbeat()
+                    actions_done.append(f"本机执行端已在端口 {self.local_port} 运行并刷新心跳")
+            except PortOccupiedError as exc:
+                if launch_id and launch_token and target_srv:
+                    report_launch_status(
+                        target_srv,
+                        launch_id=launch_id,
+                        launch_token=launch_token,
+                        status="port_occupied",
+                        error_code="PORT_OCCUPIED",
+                        message=str(exc),
+                        requested_port=exc.port,
+                        suggested_port=exc.suggested_port,
+                        node_id=self.node_id or None,
+                        node_name=self.node_name or None,
+                        occupier=exc.occupier,
+                        http_client=self._server_client,
+                    )
+                raise
+            if launch_id and launch_token and target_srv:
+                report_launch_status(
+                    target_srv,
+                    launch_id=launch_id,
+                    launch_token=launch_token,
+                    status="started",
+                    message=actions_done[-1],
+                    requested_port=req_port or self.local_port,
+                    active_port=self.local_port,
+                    node_id=self.node_id or None,
+                    node_name=self.node_name or None,
+                    http_client=self._server_client,
+                )
+            return {
+                "ok": True,
+                "action": act,
+                "local_port": self.local_port,
+                "actions_done": actions_done,
+                "diagnose": self.diagnose_snapshot(),
+            }
 
         if act == "launch_vcat":
             vcat_info = self.get_vcat_status(refresh=True)
@@ -2579,8 +3071,23 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                             server_url=str(payload.get("server_url") or raw_origin or runner.server_url or ""),
                             pair_code=str(payload.get("pair_code") or ""),
                             node_name=str(payload.get("node_name") or ""),
+                            local_port=_parse_port_value(payload.get("local_port") or payload.get("port")),
+                            launch_id=str(payload.get("launch_id") or ""),
+                            launch_token=str(payload.get("launch_token") or ""),
                         )
                         self._send_json(200, res, origin=origin)
+                    except PortOccupiedError as exc:
+                        self._send_json(
+                            409,
+                            {
+                                "detail": str(exc),
+                                "code": "PORT_OCCUPIED",
+                                "port": exc.port,
+                                "occupier": exc.occupier,
+                                "suggested_port": exc.suggested_port,
+                            },
+                            origin=origin,
+                        )
                     except Exception as exc:
                         self._send_json(422, {"detail": str(exc)}, origin=origin)
                     return
@@ -2875,6 +3382,20 @@ def handle_protocol_url_on_runner(runner: VcatAgentRunner, raw_url: str) -> dict
             pair_code=params.get("code") or params.get("pair_code") or "",
             node_name=params.get("name") or params.get("node_name") or "",
             mcp_token=params.get("mcp_token") or "",
+            local_port=_parse_port_value(params.get("port") or params.get("local_port")),
+            launch_id=params.get("launch_id") or "",
+            launch_token=params.get("launch_token") or "",
+        )
+    if action in ("start", "change-port", "change_port"):
+        req_port = _parse_port_value(params.get("port") or params.get("local_port"))
+        change_flag = str(params.get("change_port") or "").strip().lower() in ("1", "true", "yes") or action in ("change-port", "change_port")
+        sub = "change_port" if (change_flag and req_port is not None) else "start"
+        return runner.repair_local(
+            action=sub,
+            server_url=params.get("server") or params.get("server_url") or runner.server_url,
+            local_port=req_port,
+            launch_id=params.get("launch_id") or "",
+            launch_token=params.get("launch_token") or "",
         )
     if action == "uninstall":
         return runner._handle_internal_self_uninstall({})
@@ -2882,20 +3403,37 @@ def handle_protocol_url_on_runner(runner: VcatAgentRunner, raw_url: str) -> dict
     return {"ok": True, "action": action, "health": runner.health_snapshot()}
 
 
-def forward_protocol_url_to_running_instance(raw_url: str, local_port: int = 18899) -> bool:
-    """When another instance already owns the lock, forward acq-vcat-agent:// action over loopback."""
+def forward_protocol_url_to_running_instance(
+    raw_url: str,
+    local_port: int = 18899,
+    *,
+    state_dir: Path | None = None,
+) -> bool:
+    """When another instance of THIS same state_dir already owns the lock, forward acq-vcat-agent:// action over loopback."""
     try:
         parsed = parse_protocol_url(raw_url)
     except ValueError:
         return False
     action = parsed["action"]
     params = parsed["params"]
+    if state_dir is not None and not is_same_agent_running_on_port(
+        state_dir,
+        local_port,
+        expected_server_url=params.get("server") or params.get("server_url") or "",
+    ):
+        return False
     base = f"http://127.0.0.1:{int(local_port)}"
+    headers: dict[str, str] = {}
+    if state_dir is not None:
+        ticket = sign_local_self_ticket(state_dir)
+        if ticket:
+            headers["X-Local-Ticket"] = ticket
     try:
         with httpx.Client(timeout=8.0, trust_env=False) as c:
             if action == "pair":
                 r = c.post(
                     f"{base}/local/pair",
+                    headers=headers,
                     json={
                         "server_url": params.get("server") or params.get("server_url") or "",
                         "pair_code": params.get("code") or params.get("pair_code") or "",
@@ -2909,17 +3447,36 @@ def forward_protocol_url_to_running_instance(raw_url: str, local_port: int = 188
                 sub = params.get("action") or ("rebind_pair" if params.get("code") else "reconnect_heartbeat")
                 r = c.post(
                     f"{base}/local/repair",
+                    headers=headers,
                     json={
                         "action": sub,
                         "server_url": params.get("server") or params.get("server_url") or "",
                         "pair_code": params.get("code") or params.get("pair_code") or "",
                         "node_name": params.get("name") or params.get("node_name") or "",
                         "mcp_token": params.get("mcp_token") or "",
+                        "local_port": _parse_port_value(params.get("port") or params.get("local_port")),
+                        "launch_id": params.get("launch_id") or "",
+                        "launch_token": params.get("launch_token") or "",
                     },
                 )
                 return r.status_code < 400
+            if action in ("start", "change-port", "change_port"):
+                req_port = _parse_port_value(params.get("port") or params.get("local_port"))
+                change_flag = str(params.get("change_port") or "").strip().lower() in ("1", "true", "yes") or action in ("change-port", "change_port")
+                r = c.post(
+                    f"{base}/local/repair",
+                    headers=headers,
+                    json={
+                        "action": "change_port" if (change_flag and req_port is not None) else "start",
+                        "server_url": params.get("server") or params.get("server_url") or "",
+                        "local_port": req_port,
+                        "launch_id": params.get("launch_id") or "",
+                        "launch_token": params.get("launch_token") or "",
+                    },
+                )
+                return r.status_code < 500
             if action == "uninstall":
-                r = c.post(f"{base}/local/uninstall", json={})
+                r = c.post(f"{base}/local/uninstall", headers=headers, json={})
                 return r.status_code < 400
             r = c.get(f"{base}/health")
             return r.status_code == 200
@@ -2963,17 +3520,54 @@ def run_agent_forever(
     poll_wait: float = 25.0,
     stop_event: threading.Event | None = None,
     handle_url: str = "",
+    port_conflict_grace_sec: float = 0.0,
 ) -> int:
     """Shared runtime loop usable from CLI main() and desktop_app.py GUI wrapper."""
-    if handle_url and _probe_tcp_port("127.0.0.1", runner.local_port, timeout=0.35):
-        if forward_protocol_url_to_running_instance(handle_url, local_port=runner.local_port):
+    parsed_handle: dict[str, Any] | None = None
+    if handle_url:
+        try:
+            parsed_handle = parse_protocol_url(handle_url)
+        except ValueError:
+            parsed_handle = None
+
+    handle_params = (parsed_handle or {}).get("params") or {}
+    launch_id = str(handle_params.get("launch_id") or "").strip()
+    launch_token = str(handle_params.get("launch_token") or "").strip()
+    target_server = str(handle_params.get("server") or handle_params.get("server_url") or runner.server_url or "").strip().rstrip("/")
+    requested_port = _parse_port_value(handle_params.get("port") or handle_params.get("local_port"))
+    change_port_flag = (
+        str(handle_params.get("change_port") or "").strip().lower() in ("1", "true", "yes")
+        or (parsed_handle or {}).get("action") in ("change-port", "change_port")
+    )
+
+    if handle_url and is_same_agent_running_on_port(
+        state_dir,
+        runner.local_port,
+        expected_server_url=target_server,
+    ):
+        if forward_protocol_url_to_running_instance(handle_url, local_port=runner.local_port, state_dir=state_dir):
             return 0
 
     try:
         lock_fh = acquire_instance_lock(state_dir)
     except RuntimeError as exc:
         if handle_url:
-            forward_protocol_url_to_running_instance(handle_url, local_port=runner.local_port)
+            forwarded = forward_protocol_url_to_running_instance(
+                handle_url,
+                local_port=runner.local_port,
+                state_dir=state_dir,
+            )
+            if not forwarded and launch_id and launch_token and target_server:
+                report_launch_status(
+                    target_server,
+                    launch_id=launch_id,
+                    launch_token=launch_token,
+                    status="failed",
+                    error_code="ALREADY_LOCKED",
+                    message=f"检测到同目录已有运行中的执行端实例，但未能连通本机端口 {runner.local_port}",
+                    requested_port=requested_port or runner.local_port,
+                    http_client=runner._server_client,
+                )
             return 0
         print(str(exc), file=sys.stderr)
         return 1
@@ -2982,12 +3576,82 @@ def run_agent_forever(
     ttl_days = float(os.environ.get("VCAT_MEDIA_CACHE_TTL_DAYS", "7"))
     cleanup_media_cache(runner.cache_dir, ttl_days=ttl_days)
 
-    helper_srv = start_local_helper_server(runner, runner.server_url, port=runner.local_port)
+    original_port = runner.local_port
+    bind_port = requested_port if requested_port is not None else original_port
+    helper_srv = start_local_helper_server(runner, target_server or runner.server_url, port=bind_port)
+    if helper_srv is None and port_conflict_grace_sec > 0:
+        # On macOS, a cold launch via acq-vcat-agent:// delivers the URL via AppleEvent
+        # right after startup. Wait briefly so the URL handler can either report the port
+        # conflict with launch_id or rebind to the user-chosen port.
+        deadline = time.monotonic() + float(port_conflict_grace_sec)
+        wait_ev = stop_event or threading.Event()
+        while time.monotonic() < deadline and not wait_ev.is_set():
+            if runner._helper_server is not None:
+                helper_srv = runner._helper_server
+                bind_port = runner.local_port
+                break
+            wait_ev.wait(timeout=0.1)
+    if helper_srv is None:
+        occupier = inspect_port_occupier(
+            bind_port,
+            expected_state_dir=state_dir,
+            expected_server_url=target_server or runner.server_url,
+        )
+        suggested_port = find_available_local_port(
+            18900 if bind_port == 18899 else bind_port + 1,
+            exclude=bind_port,
+        )
+        conflict_msg = _format_port_occupied_message(bind_port, occupier, suggested_port)
+        logger.error("本机服务端口冲突，无法启动助手端口 %d: %s", bind_port, conflict_msg)
+        if launch_id and launch_token and target_server:
+            report_launch_status(
+                target_server,
+                launch_id=launch_id,
+                launch_token=launch_token,
+                status="port_occupied",
+                error_code="PORT_OCCUPIED",
+                message=conflict_msg,
+                requested_port=bind_port,
+                suggested_port=suggested_port,
+                node_id=runner.node_id or None,
+                node_name=runner.node_name or None,
+                occupier=occupier,
+                http_client=runner._server_client,
+            )
+        try:
+            lock_fh.close()
+        except Exception:
+            pass
+        print(conflict_msg, file=sys.stderr)
+        return 2
+
+    runner._helper_server = helper_srv
+    runner.local_port = bind_port
+    if bind_port != original_port or change_port_flag:
+        persist_agent_env(
+            state_dir,
+            target_server or runner.server_url,
+            local_port=bind_port,
+            sync_user_env=True,
+        )
+
     if handle_url:
         try:
             handle_protocol_url_on_runner(runner, handle_url)
         except Exception as exc:
             logger.warning("处理协议唤起参数异常: %s", exc)
+            if launch_id and launch_token and target_server:
+                report_launch_status(
+                    target_server,
+                    launch_id=launch_id,
+                    launch_token=launch_token,
+                    status="failed",
+                    error_code="HANDLE_URL_ERROR",
+                    message=f"执行端已在端口 {bind_port} 启动，但处理唤起指令失败：{exc}",
+                    requested_port=bind_port,
+                    active_port=bind_port,
+                    http_client=runner._server_client,
+                )
 
     logger.info(
         "vcat_agent 已启动 | version=%s | paired=%s | node_name=%s | node_id=%s | local_port=%d | server=%s",
@@ -3034,8 +3698,14 @@ def run_agent_forever(
         stop_ev.set()
         runner.wake_heartbeat()
         hb_thread.join(timeout=2.0)
-        if helper_srv:
-            helper_srv.shutdown()
+        active_srv = runner._helper_server or helper_srv
+        if active_srv:
+            try:
+                active_srv.shutdown()
+                active_srv.server_close()
+            except Exception:
+                pass
+            runner._helper_server = None
         try:
             lock_fh.close()
         except Exception:

@@ -76,6 +76,12 @@ class AgentUninstallPlanInput(BaseModel):
     os_key: str = Field(default="macos_arm64", max_length=32)
 
 
+class AgentLaunchSessionInput(BaseModel):
+    port: int | None = Field(default=None, ge=1024, le=65535)
+    server_url: str | None = Field(default=None, max_length=500)
+    action: str = Field(default="start", max_length=32)
+
+
 class BindAccountInput(BaseModel):
     ip_id: str = Field(min_length=1)
 
@@ -297,6 +303,25 @@ def register_operations(app, authenticated_user):
     def create_agent_uninstall_plan(data: AgentUninstallPlanInput | None = None, actor=Depends(actor_dep)):
         body = data or AgentUninstallPlanInput()
         return service.create_agent_uninstall_plan(actor, os_key=body.os_key)
+
+    @app.post("/api/ops/agent/launch-session")
+    def create_agent_launch_session(
+        request: Request,
+        data: AgentLaunchSessionInput | None = None,
+        actor=Depends(actor_dep),
+    ):
+        body = data or AgentLaunchSessionInput()
+        base_url = _resolve_public_base_url(request, body.server_url)
+        return service.create_agent_launch_session(
+            actor,
+            base_url,
+            port=body.port,
+            action=body.action,
+        )
+
+    @app.get("/api/ops/agent/launch-session/{launch_id}")
+    def get_agent_launch_session(launch_id: str, actor=Depends(actor_dep)):
+        return service.get_agent_launch_session(actor, launch_id)
 
     @app.get("/api/ops/agent/installer")
     def download_agent_gui_installer(request: Request, os: str = "macos_arm64"):
