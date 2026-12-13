@@ -60,13 +60,15 @@ export const commentLabel = (r: Row) =>
     ? '历史存档评论，非全量'
     : r.comments_status === 'failed'
       ? '评论入库失败'
-      : r.comments_status === 'pending'
-        ? '评论自动入库中'
-        : r.comments_has_more
-          ? '已采本次页数，仍有更多评论'
-          : r.comments_fetched_at
-            ? '本次评论已入库'
-            : '尚未采集';
+      : r.comments_status === 'skipped'
+        ? '未自动采评，可按需补采'
+        : r.comments_status === 'pending'
+          ? '评论自动入库中'
+          : r.comments_has_more
+            ? '已采本次条数，仍有更多评论'
+            : r.comments_fetched_at
+              ? '本次评论已入库'
+              : '尚未采集';
 
 export function transcriptLabel(row: Row) {
   switch (row.transcript_status) {

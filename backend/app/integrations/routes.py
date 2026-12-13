@@ -21,10 +21,19 @@ class SearchInput(BaseModel):
     pages: int = Field(default=1, ge=1, le=5)
     max_videos: int = Field(default=20, ge=1, le=20)
     per_word_limit: int = Field(default=10, ge=1, le=20)
-    comment_pages: int = Field(default=1, ge=1, le=5)
+    comment_pages: int = Field(default=1, ge=0, le=5)
+    comment_limit: int | None = Field(default=None, ge=0, le=100)
     enrich_authors: bool = False
-    sort_type: Literal['0', '1', '2'] = '0'
+    sort_type: Literal['0', '1', '2', 'comment', 'collect'] = '0'
     publish_time: str = 'platform_default'
+    douyin_search_mode: Literal['general', 'video', 'low_fan_v3'] = 'general'
+    douyin_label_type: Literal['0', '1', '2', '3', '4'] = '1'
+    duration_filter: Literal['all', 'short', 'medium', 'long'] = 'all'
+    xhs_note_type: Literal['不限', '视频笔记', '普通笔记'] = '不限'
+    filter_min_likes: int = Field(default=0, ge=0, le=10_000_000)
+    filter_min_comments: int = Field(default=0, ge=0, le=1_000_000)
+    filter_max_followers: int = Field(default=0, ge=0, le=100_000_000)
+    low_fan_only: bool = False
 
     @field_validator('publish_time', mode='before')
     @classmethod
@@ -59,20 +68,42 @@ def search_options(data):
     opts['platforms'] = list(dict.fromkeys(data.platforms))
     opts['keywords_list'] = keywords
     maximum = min(data.max_videos, data.per_word_limit * len(keywords))
-    opts['estimated_calls'] = (
-        len(keywords) * data.pages * len(opts['platforms'])
-        + maximum * (
-            data.comment_pages * len(opts['platforms'])
-            + int('wechat_channels' in opts['platforms'])
-            + int(data.enrich_authors and 'douyin' in opts['platforms'])
-            + int(data.enrich_authors and 'xiaohongshu' in opts['platforms'])
-        )
+    if data.comment_limit is not None:
+        eff_comment_pages = 0 if data.comment_limit == 0 else min(5, max(1, (data.comment_limit + 19) // 20))
+    else:
+        eff_comment_pages = data.comment_pages
+    opts['effective_comment_pages'] = eff_comment_pages
+    fixed_search = sum(
+        len(keywords) * (1 if (p == 'douyin' and data.douyin_search_mode == 'low_fan_v3') else data.pages)
+        for p in opts['platforms']
     )
+    douyin_needs_profile = (
+        data.enrich_authors
+        and 'douyin' in opts['platforms']
+        and data.douyin_search_mode == 'general'
+    )
+    dynamic_max = maximum * (
+        eff_comment_pages * len(opts['platforms'])
+        + int('wechat_channels' in opts['platforms'])
+        + int(douyin_needs_profile)
+        + int(data.enrich_authors and 'xiaohongshu' in opts['platforms'])
+    )
+    opts['fixed_search_calls'] = fixed_search
+    opts['dynamic_max_calls'] = dynamic_max
+    opts['estimated_calls'] = fixed_search + dynamic_max
     return opts
 
 
 class CommentInput(BaseModel):
     pages: int = Field(default=1, ge=1, le=5)
+    comment_limit: int | None = Field(default=None, ge=1, le=100)
+
+
+class BatchCommentInput(BaseModel):
+    material_ids: list[str] | None = Field(default=None, max_length=20)
+    limit: int = Field(default=10, ge=1, le=20)
+    comment_limit: int = Field(default=20, ge=1, le=100)
+    include_skipped: bool = True
 
 
 class SyncInput(BaseModel):
@@ -499,7 +530,72 @@ def register(app, get_db, current, audit):
         require_budget(db, user)
         if row.payload.get('source_type') != 'tikhub' or not row.payload.get('platform_id'):
             raise HTTPException(422, '仅支持TikHub获取的作品')
-        return enqueue(db, user, row.ip_id, 'collection', {'material_id': key, 'pages': data.pages, 'estimated_calls': data.pages})
+        eff_pages = min(5, max(1, (data.comment_limit + 19) // 20)) if data.comment_limit is not None else data.pages
+        opts = {'material_id': key, 'pages': eff_pages, 'estimated_calls': eff_pages}
+        if data.comment_limit is not None:
+            opts['comment_limit'] = data.comment_limit
+        return enqueue(db, user, row.ip_id, 'collection', opts)
+
+    @app.post('/api/collection/materials/batch-comments')
+    def batch_comments(data: BatchCommentInput, user=Depends(current), db=Depends(get_db)):
+        if not has_feature(db, user, 'materials'):
+            raise HTTPException(403, '当前账号无权批量补采评论')
+        ready(db)
+        require_budget(db, user)
+        cfg = settings(db, 'collection')
+        daily_budget = int(cfg.get('daily_budget') or 100)
+        remaining = max(0, daily_budget - tikhub_budget_calls(db, user.id))
+        pages_per_work = min(5, max(1, (data.comment_limit + 19) // 20))
+        max_works_by_budget = max(1, remaining // pages_per_work)
+
+        allowed_statuses = {'failed', 'skipped'} if data.include_skipped else {'failed'}
+        candidates: list[Record] = []
+        if data.material_ids:
+            for mid in dict.fromkeys(data.material_ids):
+                row = db.get(Record, mid)
+                if not row or row.kind != 'materials' or row.payload.get('deleted_at'):
+                    continue
+                if not can_record(db, user, row, write=True):
+                    continue
+                if row.payload.get('source_type') != 'tikhub' or not row.payload.get('platform_id'):
+                    continue
+                candidates.append(row)
+        else:
+            for row in db.scalars(select(Record).where(Record.kind == 'materials').order_by(Record.created_at.desc())):
+                if row.payload.get('deleted_at') or not can_record(db, user, row, write=True):
+                    continue
+                p = row.payload or {}
+                if p.get('status') == 'excluded':
+                    continue
+                if p.get('source_type') != 'tikhub' or not p.get('platform_id'):
+                    continue
+                if p.get('comments_status') not in allowed_statuses:
+                    continue
+                if p.get('comments_count') == 0:
+                    continue
+                candidates.append(row)
+        if not candidates:
+            raise HTTPException(409, '当前没有需要补采评论的素材')
+
+        selected = candidates[:min(data.limit, max_works_by_budget)]
+        est_calls = len(selected) * pages_per_work
+        target_ip = selected[0].ip_id if len({r.ip_id for r in selected}) == 1 else None
+        opts = {
+            'batch_material_ids': [r.id for r in selected],
+            'pages': pages_per_work,
+            'comment_limit': data.comment_limit,
+            'estimated_calls': est_calls,
+            'fixed_search_calls': 0,
+            'dynamic_max_calls': est_calls,
+        }
+        job = enqueue(db, user, target_ip, 'collection', opts)
+        return {
+            **job,
+            'selected_count': len(selected),
+            'total_candidates': len(candidates),
+            'estimated_calls': est_calls,
+            'notice': f'已提交批量补采评论任务：本次处理 {len(selected)} 条素材（每条最多 {data.comment_limit} 条评论，预计消耗约 {est_calls} 次当日额度）',
+        }
 
     def schema_action(db, prepare=False):
         connection = None

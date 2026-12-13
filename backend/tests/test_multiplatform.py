@@ -61,10 +61,22 @@ def test_default_collection_options_match_new_saved_search_options(env):
         'max_videos': 20,
         'per_word_limit': 10,
         'comment_pages': 1,
+        'comment_limit': None,
+        'effective_comment_pages': 1,
         'enrich_authors': False,
         'sort_type': '0',
         'publish_time': 'platform_default',
+        'douyin_search_mode': 'general',
+        'douyin_label_type': '1',
+        'duration_filter': 'all',
+        'xhs_note_type': '不限',
+        'filter_min_likes': 0,
+        'filter_min_comments': 0,
+        'filter_max_followers': 0,
+        'low_fan_only': False,
         'keywords_list': ['咨询服务'],
+        'fixed_search_calls': 2,
+        'dynamic_max_calls': 20,
         'estimated_calls': 22,
     }
     assert run.json()['options'] == expected
@@ -164,7 +176,7 @@ def test_platform_dedup_and_partial_failure_do_not_lose_other_platforms(env):
 
 def test_invalid_platform_and_comment_range_rejected(env):
     app,c,team,ip=env
-    for extra in [{'platforms':[]},{'platforms':['unknown']},{'comment_pages':0},{'max_videos':0}]:
+    for extra in [{'platforms':[]},{'platforms':['unknown']},{'comment_pages':-1},{'comment_limit':-1},{'comment_limit':101},{'max_videos':0}]:
         assert c.post('/api/collection/search',json={'keywords':'测试',**extra}).status_code==422
 
 
@@ -382,3 +394,178 @@ def test_douyin_general_search_relevance_sort_and_compound_keyword_drift_filter(
     mats = client.get('/api/records/materials').json()
     assert {m['platform_id'] for m in mats} == {'hit-1', 'hit-2', 'xhs-hit'}
     assert set(comment_targets) == {'hit-1', 'hit-2', 'xhs-hit'}
+
+
+def test_synonym_matching_preserves_high_like_insurance_hits():
+    from backend.app.integrations import platforms
+
+    # Colloquial parent/child insurance titles must match 老人保险 / 孩子保险
+    assert platforms.keyword_matches_text('老人保险', '50岁父母保险配置逻辑解析 #父母保险 #百万医疗险')
+    assert platforms.keyword_matches_text('老人保险', '3813块钱解决55岁爸妈的大额医疗费用 #医疗险')
+    assert platforms.keyword_matches_text('孩子保险', '第33集｜宝宝保险怎么买？一口气讲清楚')
+    assert platforms.keyword_matches_text('孩子保险', '好医保少儿长期医疗2026版值不值得买')
+
+    items = [
+        {'aweme_id': 'low-lit', 'desc': '老人的保险，别买', 'statistics': {'digg_count': 7, 'comment_count': 1}},
+        {'aweme_id': 'high-syn', 'desc': '50岁父母保险配置逻辑解析 #父母医疗险', 'statistics': {'digg_count': 24545, 'comment_count': 498}},
+    ]
+    kept = platforms.filter_relevant_items('douyin', '老人保险', items)
+    assert [x['aweme_id'] for x in kept] == ['high-syn', 'low-lit']
+
+
+def test_douyin_video_v1_prefilter_zero_comments_and_batch_comments(env):
+    from backend.app.integrations.collection import run_collection_job
+
+    app, client, _, _ = env
+    seen_paths = []
+    comment_counts = []
+
+    def handler(req):
+        path = req.url.path
+        seen_paths.append(path)
+        if path.endswith('/douyin/search/fetch_video_search_v1'):
+            body = json.loads(req.content)
+            assert body['sort_type'] == '1'
+            assert body['filter_duration'] == '1-5'
+            return httpx.Response(200, json={'code': 200, 'data': {
+                'data': [
+                    # Low engagement post -> blocked by filter_min_likes=100
+                    {'aweme_info': {
+                        'aweme_id': 'low-1', 'desc': '老人的保险别买',
+                        'author': {'uid': 'u-low', 'nickname': '小透明', 'follower_count': 80},
+                        'statistics': {'digg_count': 7, 'comment_count': 1},
+                        'video': {'duration': 90000},
+                    }},
+                    # Mega influencer -> blocked by low_fan_only / filter_max_followers=50000
+                    {'aweme_info': {
+                        'aweme_id': 'big-1', 'desc': '50岁父母保险攻略',
+                        'author': {'uid': 'u-big', 'nickname': '大V', 'follower_count': 800000},
+                        'statistics': {'digg_count': 2000, 'comment_count': 80},
+                        'video': {'duration': 120000},
+                    }},
+                    # Genuine low-fan high-like viral hit -> admitted! Native fans=3643 skips profile call!
+                    {'aweme_info': {
+                        'aweme_id': 'hit-lowfan', 'desc': '50岁父母医疗险配置逻辑解析',
+                        'author': {'uid': 'u-hit', 'nickname': '玉莹拆解医疗险', 'follower_count': 3643},
+                        'statistics': {'digg_count': 14245, 'comment_count': 1139},
+                        'video': {'duration': 180000},
+                    }},
+                ],
+                'has_more': 0,
+            }})
+        if path.endswith('/douyin/web/fetch_video_comments'):
+            comment_counts.append(int(req.url.params.get('count', 20)))
+            return httpx.Response(200, json={'code': 200, 'data': {
+                'comments': [
+                    {'cid': f'c-{i}', 'text': f'父母60岁怎么买{i}', 'digg_count': 10, 'user': {'uid': f'cu-{i}', 'nickname': f'观众{i}'}}
+                    for i in range(10)
+                ],
+                'cursor': 10,
+                'has_more': 1,
+            }})
+        raise AssertionError(path)
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    # 1. Search with comment_limit=0 + low_fan_only + video mode -> EXACTLY 1 API call (zero author/comment calls!)
+    res = client.post('/api/collection/search', json={
+        'keywords': '老人保险',
+        'platforms': ['douyin'],
+        'douyin_search_mode': 'video',
+        'sort_type': '1',
+        'duration_filter': 'medium',
+        'publish_time': '180',
+        'pages': 1,
+        'max_videos': 20,
+        'comment_limit': 0,
+        'enrich_authors': True,
+        'filter_min_likes': 100,
+        'filter_max_followers': 50000,
+        'low_fan_only': True,
+    }).raise_for_status().json()
+    assert res['options']['fixed_search_calls'] == 1
+    assert res['options']['dynamic_max_calls'] == 0
+    assert res['estimated_calls'] == 1
+
+    run_collection_job(app, res['id'])
+    run = client.get('/api/collection/runs').json()[0]
+    assert run['status'] == 'completed'
+    assert run['calls'] == 1
+    assert run['skipped_by_filter'] == 2
+    assert run['call_breakdown'] == {'search': 1}
+    assert seen_paths == ['/api/v1/douyin/search/fetch_video_search_v1']
+
+    mats = client.get('/api/records/materials').json()
+    assert len(mats) == 1
+    assert mats[0]['platform_id'] == 'hit-lowfan'
+    assert mats[0]['comments_status'] == 'skipped'
+    authors = client.get('/api/records/authors').json()
+    assert authors[0]['followers'] == 3643
+
+    # 2. Batch comment backfill with comment_limit=5 -> calls count=5 and truncates cleanly at 5 comments
+    batch = client.post('/api/collection/materials/batch-comments', json={
+        'limit': 10,
+        'comment_limit': 5,
+        'include_skipped': True,
+    }).raise_for_status().json()
+    assert batch['selected_count'] == 1
+    run_collection_job(app, batch['id'])
+    assert comment_counts == [5]
+    leads = client.get(f"/api/materials/{mats[0]['id']}/leads").json()
+    assert len(leads) == 5
+    mat_after = client.get('/api/records/materials').json()[0]
+    assert mat_after['comments_status'] == 'range_complete'
+    assert mat_after['collected_comments'] == 5
+
+
+def test_douyin_v3_low_fan_viral_mode(env):
+    from backend.app.integrations.collection import run_collection_job
+
+    app, client, _, _ = env
+    seen_bodies = []
+
+    def handler(req):
+        assert req.url.path.endswith('/douyin/search/fetch_video_search_v3')
+        seen_bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={'code': 200, 'data': {'data': [
+            {
+                'itemId': '7714950392198661369',
+                'title': '教你用3700元，配齐父母的保险 #老人保险',
+                'url': 'https://www.douyin.com/video/7714950392198661369',
+                'thumbnail': 'https://example.org/t.jpg',
+                'likes': '6366',
+                'duration': 187,
+                'nickname': '大伟保知道',
+                'avatarUrl': 'https://example.org/a.jpg',
+                'createTime': '2026-12-03 13:47:45',
+                'fans': 3060,
+                'isLowFansButHot': 1,
+                'isHighLikeRate': 0,
+                'isHighPlayOverRate': 1,
+                'isHighFansRiseRate': 0,
+            },
+        ]}})
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    res = client.post('/api/collection/search', json={
+        'keywords': '老人保险',
+        'platforms': ['douyin'],
+        'douyin_search_mode': 'low_fan_v3',
+        'douyin_label_type': '1',
+        'publish_time': '30',
+        'pages': 3,
+        'max_videos': 10,
+        'comment_limit': 0,
+        'enrich_authors': True,
+    }).raise_for_status().json()
+    assert res['options']['fixed_search_calls'] == 1
+    assert res['estimated_calls'] == 1
+    run_collection_job(app, res['id'])
+    assert seen_bodies == [{'query': '老人保险', 'date_type': 30, 'label_type': 1, 'duration_type': 0}]
+    mats = client.get('/api/records/materials').json()
+    assert len(mats) == 1
+    assert mats[0]['likes'] == 6366
+    assert mats[0]['duration'] == 187
+    assert '抖音官方低粉爆款' in (mats[0].get('v3_tags') or [])
+    authors = client.get('/api/records/authors').json()
+    assert authors[0]['followers'] == 3060
+

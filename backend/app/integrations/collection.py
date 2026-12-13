@@ -76,8 +76,20 @@ class Collector:
         self.key = app.state.secrets.decrypt(self.settings['api_key_encrypted'])
         self.http = client(app)
 
+    @staticmethod
+    def _call_bucket(path: str) -> str:
+        low = (path or '').lower()
+        if 'comment' in low:
+            return 'comments'
+        if 'search' in low:
+            return 'search'
+        if 'profile' in low or 'user' in low or 'author' in low:
+            return 'author'
+        return 'detail'
+
     def request(self, path, body=None, **params):
         # Reserve one call atomically before every paid request, including errors.
+        bucket = self._call_bucket(path)
         with self.app.state.Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             job = db.get(Record, self.run['id'])
@@ -95,7 +107,7 @@ class Collector:
                 raise IntegrationError('当前账号今日采集调用预算已耗尽；已取得的数据保留')
             feature = classify_tikhub_path(path)
             opts = job.payload.get('options') or {}
-            target_label = opts.get('keywords') or opts.get('material_id') or ''
+            target_label = opts.get('keywords') or opts.get('material_id') or (f"批量补采评论（{len(opts.get('batch_material_ids') or [])}条）" if opts.get('batch_material_ids') else '')
             events = append_tikhub_event(
                 ledger.payload if ledger else None,
                 user_id=owner_id,
@@ -111,7 +123,9 @@ class Collector:
             else:
                 db.add(Record(id=key, kind='integration_budget', owner_id=owner_id,
                               payload={'calls': 1, 'user_id': owner_id, 'events': events}))
-            job.payload = {**job.payload, 'calls': job.payload.get('calls', 0) + 1, 'lease_until': lease()}
+            breakdown = dict(job.payload.get('call_breakdown') or {})
+            breakdown[bucket] = int(breakdown.get(bucket) or 0) + 1
+            job.payload = {**job.payload, 'calls': job.payload.get('calls', 0) + 1, 'call_breakdown': breakdown, 'lease_until': lease()}
             db.commit()
         mocked = getattr(self.app.state, 'integration_transport', None) is not None
         response = None
@@ -139,6 +153,16 @@ class Collector:
                 )
                 ledger.payload = {**ledger.payload, 'calls': ledger.payload['calls'] - 1, 'events': refund_events}
                 ledger.updated_at = now()
+            job = db.get(Record, self.run['id'])
+            if job:
+                breakdown = dict(job.payload.get('call_breakdown') or {})
+                if int(breakdown.get(bucket) or 0) > 0:
+                    breakdown[bucket] = int(breakdown.get(bucket) or 0) - 1
+                job.payload = {
+                    **job.payload,
+                    'calls': max(0, int(job.payload.get('calls') or 0) - 1),
+                    'call_breakdown': breakdown,
+                }
             db.commit()
         raise IntegrationError('TikHub 返回 HTTP 400（上游平台接口临时异常，本次未扣费，已自动重试 3 次仍失败，请稍后手动重试或反馈 TikHub 支持）')
 
@@ -152,23 +176,36 @@ class Collector:
             raise IntegrationError('素材权限已变更，停止补采评论')
         return row
 
-    def comments(self, material, pages):
+    def comments(self, material, pages, *, max_comments: int | None = None):
+        if pages <= 0 or (max_comments is not None and max_comments <= 0):
+            return
         state, seen = {}, set()
-        platform=next((k for k,v in platforms.PLATFORMS.items() if v==material.get('platform')), 'douyin')
+        platform = next((k for k, v in platforms.PLATFORMS.items() if v == material.get('platform')), 'douyin')
+        fetched_total = 0
         for page in range(pages):
             with self.app.state.Session() as db:
                 self.comment_material(db, material['id'])
-            entries, more, nxt=platforms.comments(self.request,platform,material,state)
+            remaining_need = (max_comments - fetched_total) if max_comments is not None else 20
+            if remaining_need <= 0:
+                break
+            entries, more, nxt = platforms.comments(
+                self.request, platform, material, state, count=min(20, max(1, remaining_need))
+            )
+            truncated = False
+            if max_comments is not None and len(entries) > remaining_need:
+                entries = entries[:remaining_need]
+                truncated = True
+                more = True
             with self.app.state.Session() as db:
                 db.connection().exec_driver_sql('BEGIN IMMEDIATE')
                 row = self.comment_material(db, material['id'])
                 if not row.owner_id:
                     raise IntegrationError('旧素材没有数据归属，无法补采评论')
                 for c in entries:
-                    cid=c['id']
+                    cid = c['id']
                     if not cid:
                         continue
-                    text=c['text']
+                    text = c['text']
                     upsert(db, 'leads', row.ip_id, row.owner_id, cid, {
                         'title': c['name'] or '平台评论用户', 'body': text,
                         'platform': platforms.PLATFORMS[platform], 'platform_comment_id': cid, 'commenter_id': c['user_id'],
@@ -178,18 +215,44 @@ class Collector:
                         'published_at': c['time'], 'collected_at': now(), 'comment_scope': 'first_level',
                         **{k: c[k] for k in ('parent_comment_id', 'reply_count') if c.get(k) is not None}})
                 count = sum(r.payload.get('material_id') == material['id'] for r in db.scalars(select(Record).where(Record.kind == 'leads', Record.ip_id == row.ip_id, Record.owner_id == row.owner_id)))
+                fetched_total += len(entries)
+                reached_limit = (max_comments is not None and fetched_total >= max_comments) or (page + 1 == pages)
                 row.payload = {**row.payload, 'collected_comments': count, 'comments_fetched_at': now(),
-                               'comments_status': 'range_complete' if more and page+1==pages else 'completed',
+                               'comments_status': 'range_complete' if (more and (reached_limit or truncated)) else 'completed',
                                'comments_error': None, 'comments_has_more': more}
                 db.commit()
             self.tick('comments', len(entries))
-            if not more:
+            if not more or (max_comments is not None and fetched_total >= max_comments):
                 break
-            token=str(nxt.get('cursor'))
-            if nxt.get('cursor') is None or token in seen or nxt.get('cursor')==state.get('cursor',0):
+            token = str(nxt.get('cursor'))
+            if nxt.get('cursor') is None or token in seen or nxt.get('cursor') == state.get('cursor', 0):
                 raise IntegrationError('评论分页游标重复或缺失，已停止以避免重复付费')
             seen.add(token)
-            state=nxt
+            state = nxt
+
+    def batch_comments(self, material_ids: list[str], pages: int, *, max_comments: int | None = None):
+        errors: list[str] = []
+        done = 0
+        total = len(material_ids)
+        for idx, mid in enumerate(material_ids, start=1):
+            self.progress(progress=f'批量补采评论：正在处理第 {idx}/{total} 条素材')
+            try:
+                with self.app.state.Session() as db:
+                    material = as_record(self.comment_material(db, mid))
+                self.comments(material, pages, max_comments=max_comments)
+                done += 1
+            except (IntegrationError, httpx.HTTPError) as exc:
+                msg = str(exc) if isinstance(exc, IntegrationError) else '评论请求连接失败或超时'
+                with self.app.state.Session() as db:
+                    row = db.get(Record, mid)
+                    if row and row.kind == 'materials':
+                        row.payload = {**row.payload, 'comments_status': 'failed', 'comments_error': msg}
+                        db.commit()
+                errors.append(msg)
+                if '预算已耗尽' in msg or '权限已变更' in msg or '已停用' in msg:
+                    break
+        if errors:
+            raise IntegrationError(f'批量补采完成 {done}/{total} 条；' + '；'.join(dict.fromkeys(errors))[:1800])
 
     def tick(self, section, count=1):
         with self.app.state.Session() as db:
@@ -236,6 +299,8 @@ class Collector:
         if not isinstance(raw, dict):
             return '', '', ''
         if platform == 'douyin':
+            if raw.get('_v3_item'):
+                return '', '', str(raw.get('nickname') or '').strip()
             a = raw.get('author') if isinstance(raw.get('author'), dict) else {}
             uid = str(a.get('uid') or a.get('id_str') or a.get('id') or '').strip()
             sec_uid = str(a.get('sec_uid') or '').strip()
@@ -301,6 +366,14 @@ class Collector:
             pid = str(author_dict.get('platform_id') or '').strip()
             if not pid:
                 return
+            if plat_cn == '抖音':
+                # Douyin V3 returns synthetic dyv3_ author key + real fans directly; video_search_v1 also returns real follower_count.
+                if pid.startswith('dyv3_'):
+                    return
+                if opts.get('douyin_search_mode') in ('video', 'low_fan_v3'):
+                    existing_fans = number(author_dict.get('followers'))
+                    if existing_fans is not None and existing_fans > 0:
+                        return
             if plat_cn == '小红书' and not is_valid_xhs_user_id(pid, mocked=mocked):
                 return
             if recently_refreshed_with_followers(author_dict):
@@ -328,28 +401,37 @@ class Collector:
             except (IntegrationError, httpx.HTTPError) as exc:
                 errors.append(f'{plat_cn}作者详情：' + (str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'))
 
-        selected=list(dict.fromkeys(opts.get('platforms') or ['douyin']))
+        selected = list(dict.fromkeys(opts.get('platforms') or ['douyin']))
+        skipped_by_filter = 0
+        raw_comment_limit = opts.get('comment_limit')
+        if raw_comment_limit is not None:
+            comment_limit_val: int | None = max(0, min(int(raw_comment_limit), 100))
+            eff_comment_pages = 0 if comment_limit_val == 0 else min(5, max(1, (comment_limit_val + 19) // 20))
+        else:
+            comment_limit_val = None
+            eff_comment_pages = max(0, int(opts.get('comment_pages', 1)))
         for platform in selected:
-            platform_materials={}
-            seen_results={}
-            attempts=0
+            platform_materials = {}
+            seen_results = {}
+            attempts = 0
             _, cutoff_days = platforms.resolve_publish_time(platform, opts.get('publish_time', 'platform_default'))
             cutoff_ts = int(time.time()) - cutoff_days * 86400 if cutoff_days else None
+            max_pages = 1 if (platform == 'douyin' and opts.get('douyin_search_mode') == 'low_fan_v3') else opts['pages']
             for keyword in opts['keywords_list']:
                 word_attempts = 0
-                state, seen={},set()
-                for page in range(1,opts['pages']+1):
+                state, seen = {}, set()
+                for page in range(1, max_pages + 1):
                     try:
-                        items, more, nxt=platforms.search(self.request,platform,keyword,opts,page,state)
+                        items, more, nxt = platforms.search(self.request, platform, keyword, opts, page, state)
                         items = platforms.filter_relevant_items(platform, keyword, items)
                         for raw in items:
                             # Dedupe repeated search hits before the paid Channels detail request.
-                            raw_id=str(raw.get('aweme_id') or raw.get('id') or raw.get('note_id') or raw.get('exportId') or '')
+                            raw_id = str(raw.get('aweme_id') or raw.get('itemId') or raw.get('id') or raw.get('note_id') or raw.get('exportId') or '')
                             if raw_id and raw_id in seen_results:
-                                cached=seen_results[raw_id]
+                                cached = seen_results[raw_id]
                                 if cached:
                                     with self.app.state.Session() as db:
-                                        upsert(db,'materials',self.run['ip_id'],self.run['owner_id'],cached['platform_id'],{'platform':cached['platform'],'keyword':keyword})
+                                        upsert(db, 'materials', self.run['ip_id'], self.run['owner_id'], cached['platform_id'], {'platform': cached['platform'], 'keyword': keyword})
                                         if cached.get('author_id'):
                                             author = db.get(Record, cached['author_id'])
                                             if author:
@@ -367,14 +449,21 @@ class Collector:
                                 if raw_id:
                                     seen_results[raw_id] = None
                                 continue
-                            if attempts>=opts['max_videos'] or word_attempts>=opts.get('per_word_limit', 20):
+                            if not platforms.raw_passes_prefilter(platform, raw, opts):
+                                skipped_by_filter += 1
+                                if raw_id:
+                                    seen_results[raw_id] = None
+                                continue
+                            if attempts >= opts['max_videos'] or word_attempts >= opts.get('per_word_limit', 20):
                                 break
-                            attempts+=1
-                            word_attempts+=1
-                            if raw_id:seen_results[raw_id]=None
+                            attempts += 1
+                            word_attempts += 1
+                            if raw_id:
+                                seen_results[raw_id] = None
                             try:
-                                m,a=platforms.normalize(self.request,platform,raw)
-                                if not m or not m.get('platform_id'):continue
+                                m, a = platforms.normalize(self.request, platform, raw)
+                                if not m or not m.get('platform_id'):
+                                    continue
                                 if a and is_disabled_author(
                                     platform,
                                     uid=str(a.get('platform_id') or ''),
@@ -386,50 +475,73 @@ class Collector:
                                     continue
                                 if cutoff_ts is not None and m.get('published_at') and m['published_at'] < cutoff_ts:
                                     continue
+                                init_comment_status = 'skipped' if eff_comment_pages == 0 else (
+                                    'completed' if (m.get('comments_count') == 0 and comment_limit_val is not None) else 'pending'
+                                )
                                 with self.app.state.Session() as db:
                                     db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-                                    author_row=None
+                                    author_row = None
                                     if a and a['platform_id']:
                                         a.update({'collected_at': now(), 'keyword': keyword})
-                                        author_row=upsert(db,'authors',self.run['ip_id'],self.run['owner_id'],a['platform_id'],a)
-                                        authors[author_row.id]=as_record(author_row)
-                                    m.update({'author_id':author_row.id if author_row else None,'keyword':keyword,'collected_at':now(),
-                                              'comments_status':'pending'})
-                                    row=upsert(db,'materials',self.run['ip_id'],self.run['owner_id'],m['platform_id'],m)
+                                        author_row = upsert(db, 'authors', self.run['ip_id'], self.run['owner_id'], a['platform_id'], a)
+                                        authors[author_row.id] = as_record(author_row)
+                                    m.update({
+                                        'author_id': author_row.id if author_row else None,
+                                        'keyword': keyword,
+                                        'collected_at': now(),
+                                        'comments_status': init_comment_status,
+                                    })
+                                    if init_comment_status == 'completed':
+                                        m.setdefault('collected_comments', 0)
+                                        m['comments_has_more'] = False
+                                        m['comments_fetched_at'] = now()
+                                    row = upsert(db, 'materials', self.run['ip_id'], self.run['owner_id'], m['platform_id'], m)
                                     enqueue_transcript(db, row, self.run['owner_id'])
-                                    material=as_record(row)
-                                    candidates[row.id]=material;platform_materials[row.id]=material
-                                    if raw_id:seen_results[raw_id]=material
+                                    material = as_record(row)
+                                    candidates[row.id] = material
+                                    platform_materials[row.id] = material
+                                    if raw_id:
+                                        seen_results[raw_id] = material
                                     db.commit()
-                                self.progress(materials=len(candidates),authors=len(authors),processed=len(candidates),progress=f"{platforms.PLATFORMS[platform]} · {keyword}：第 {page} 页，自动采集评论")
-                                # Enrich Douyin / Xiaohongshu author profiles right away so real followers display immediately.
+                                self.progress(
+                                    materials=len(candidates),
+                                    authors=len(authors),
+                                    processed=len(candidates),
+                                    skipped_by_filter=skipped_by_filter,
+                                    progress=f"{platforms.PLATFORMS[platform]} · {keyword}：第 {page} 页，{'仅入库作品' if eff_comment_pages == 0 else '自动采集评论'}",
+                                )
+                                # Enrich Douyin / Xiaohongshu author profiles right away when real followers aren't already present.
                                 if platform in ('douyin', 'xiaohongshu') and author_row is not None:
                                     enrich_author_now(authors.get(author_row.id))
-                                # Every admitted work gets comments, including low-like/short works.
-                                try:
-                                    self.comments(material,opts['comment_pages'])
-                                except (IntegrationError,httpx.HTTPError) as exc:
-                                    error=str(exc) if isinstance(exc,IntegrationError) else '评论请求连接失败或超时，未自动重试'
-                                    with self.app.state.Session() as db:
-                                        row=db.get(Record,material['id'])
-                                        row.payload={**row.payload,'comments_status':'failed','comments_error':error}
-                                        db.commit()
-                                    errors.append(f"{platforms.PLATFORMS[platform]}作品评论：{error}")
-                            except (IntegrationError,httpx.HTTPError) as exc:
-                                errors.append(platforms.PLATFORMS[platform]+'作品：'+(str(exc) if isinstance(exc,IntegrationError) else '连接失败或超时'))
-                        if not more or page == opts['pages'] or attempts>=opts['max_videos'] or word_attempts>=opts.get('per_word_limit', 20):
+                                if eff_comment_pages > 0 and init_comment_status == 'pending':
+                                    try:
+                                        self.comments(material, eff_comment_pages, max_comments=comment_limit_val)
+                                    except (IntegrationError, httpx.HTTPError) as exc:
+                                        error = str(exc) if isinstance(exc, IntegrationError) else '评论请求连接失败或超时，未自动重试'
+                                        with self.app.state.Session() as db:
+                                            row = db.get(Record, material['id'])
+                                            row.payload = {**row.payload, 'comments_status': 'failed', 'comments_error': error}
+                                            db.commit()
+                                        errors.append(f"{platforms.PLATFORMS[platform]}作品评论：{error}")
+                            except (IntegrationError, httpx.HTTPError) as exc:
+                                errors.append(platforms.PLATFORMS[platform] + '作品：' + (str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'))
+                        if not more or page == max_pages or attempts >= opts['max_videos'] or word_attempts >= opts.get('per_word_limit', 20):
                             break
-                        token=str(nxt.get('cursor'))
-                        if nxt.get('cursor') is None or token in seen or nxt.get('cursor')==state.get('cursor',0):
+                        token = str(nxt.get('cursor'))
+                        if nxt.get('cursor') is None or token in seen or nxt.get('cursor') == state.get('cursor', 0):
                             raise IntegrationError('搜索分页游标重复或缺失，已停止以避免重复付费')
-                        seen.add(token);state=nxt
-                    except (IntegrationError,httpx.HTTPError) as exc:
-                        errors.append(platforms.PLATFORMS[platform]+'搜索：'+(str(exc) if isinstance(exc,IntegrationError) else '连接失败或超时，未自动重试'))
+                        seen.add(token)
+                        state = nxt
+                    except (IntegrationError, httpx.HTTPError) as exc:
+                        errors.append(platforms.PLATFORMS[platform] + '搜索：' + (str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'))
                         break
-                if attempts>=opts['max_videos']:break
+                if attempts >= opts['max_videos']:
+                    break
         if opts.get('enrich_authors'):
             for a in [a for a in authors.values() if a.get('platform') in ('抖音', '小红书')]:
                 enrich_author_now(a)
+        if skipped_by_filter:
+            self.progress(skipped_by_filter=skipped_by_filter)
         if errors:
             raise IntegrationError('；'.join(dict.fromkeys(errors))[:2000])
 
@@ -463,10 +575,18 @@ def run_collection_job(app, key):
     try:
         collector = Collector(app, run)
         opts = run['options']
-        if opts.get('material_id'):
+        if opts.get('batch_material_ids'):
+            raw_cl = opts.get('comment_limit')
+            cl_val = max(1, min(int(raw_cl), 100)) if raw_cl is not None else None
+            pages_val = min(5, max(1, (cl_val + 19) // 20)) if cl_val is not None else max(1, int(opts.get('pages') or 1))
+            collector.batch_comments(list(opts['batch_material_ids']), pages_val, max_comments=cl_val)
+        elif opts.get('material_id'):
             with app.state.Session() as db:
                 material = as_record(collector.comment_material(db, opts['material_id']))
-            collector.comments(material, opts['pages'])
+            raw_cl = opts.get('comment_limit')
+            cl_val = max(1, min(int(raw_cl), 100)) if raw_cl is not None else None
+            pages_val = min(5, max(1, (cl_val + 19) // 20)) if cl_val is not None else max(1, int(opts.get('pages') or 1))
+            collector.comments(material, pages_val, max_comments=cl_val)
         else:
             collector.search(opts)
         refresh_baselines(app, run['ip_id'])

@@ -1,8 +1,35 @@
 """TikHub platform protocols, verified from official OpenAPI 2026-11-17."""
+from datetime import datetime, timezone
 import html
 import re
+from zoneinfo import ZoneInfo
 from . import tikhub
 from .common import IntegrationError
+
+SHANGHAI_TZ = ZoneInfo('Asia/Shanghai')
+
+# Bidirectional domain synonym groups so colloquial high-engagement titles
+# (e.g. "50岁父母保险" for "老人保险", "宝宝保险/少儿医疗险" for "孩子保险") are matched rather than dropped.
+_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ('老人', '老年人', '老年', '父母', '爸妈', '长辈', '妈妈', '爸爸', '银发', '中老年', '50岁', '55岁', '60岁', '65岁', '70岁', '养老'),
+    ('孩子', '小孩', '宝宝', '少儿', '儿童', '新生儿', '幼儿', '小朋友', '娃', '宝妈', '儿子', '女儿', '学生'),
+    ('保险', '医疗险', '重疾险', '意外险', '寿险', '年金险', '养老险', '惠民保', '长护险', '学平险', '失能险', '百万医疗', '长期医疗', '好医保', '投保', '保单', '理赔', '保障'),
+    ('退休', '养老金', '退休金', '社保'),
+    ('获客', '引流', '拓客', '成交', '客源', '找客户'),
+    ('创业', '副业', '生意', '变现', '摆摊', '实体'),
+)
+
+
+def _part_variants(part: str) -> tuple[str, ...]:
+    variants = [part]
+    for group in _SYNONYM_GROUPS:
+        if part in group:
+            variants.extend(group)
+    return tuple(dict.fromkeys(variants))
+
+
+def _part_in_text(part: str, compact_text: str) -> bool:
+    return any(v in compact_text for v in _part_variants(part))
 
 PLATFORMS = {'douyin': '抖音', 'xiaohongshu': '小红书', 'wechat_channels': '视频号'}
 DEFAULT_PUBLISH_TIMES = {'douyin': '180', 'xiaohongshu': '0', 'wechat_channels': '180'}
@@ -84,6 +111,8 @@ def raw_published_at(platform, raw):
     if not isinstance(raw, dict):
         return None
     if platform == 'douyin':
+        if raw.get('_v3_item'):
+            return _parse_v3_time(raw.get('createTime'))
         return timestamp(raw.get('create_time'))
     if platform == 'xiaohongshu':
         note = raw.get('note_card') or raw.get('note') or raw
@@ -99,11 +128,31 @@ def raw_published_at(platform, raw):
     return timestamp(raw.get('create_time') or raw.get('publish_time'))
 
 
+def _parse_v3_time(raw_ts):
+    if raw_ts is None or raw_ts == '':
+        return None
+    if isinstance(raw_ts, (int, float)):
+        return timestamp(raw_ts)
+    s = str(raw_ts).strip()
+    if s.isdigit():
+        return timestamp(s)
+    for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%d'):
+        try:
+            dt = datetime.strptime(s, fmt).replace(tzinfo=SHANGHAI_TZ)
+            return int(dt.astimezone(timezone.utc).timestamp())
+        except ValueError:
+            continue
+    return None
+
+
 def raw_searchable_text(platform, raw):
     if not isinstance(raw, dict):
         return ''
     parts = []
     if platform == 'douyin':
+        if raw.get('_v3_item'):
+            parts.append(text(raw.get('title')))
+            return ' '.join(p for p in parts if p).strip()
         parts.append(text(raw.get('desc')))
         for extra in raw.get('text_extra') or []:
             if isinstance(extra, dict) and extra.get('hashtag_name'):
@@ -160,13 +209,13 @@ def keyword_matches_text(keyword, candidate_text):
         return True
     parts, is_multi_token = _keyword_parts(keyword)
     if len(parts) <= 1:
-        return False
+        return _part_in_text(compact_kw, compact_text)
     if is_multi_token:
-        hits = sum(1 for p in parts if p in compact_text)
+        hits = sum(1 for p in parts if _part_in_text(p, compact_text))
         required = len(parts) if len(parts) <= 2 else max(2, (len(parts) * 3 + 3) // 4)
         return hits >= required
-    # Continuous Chinese compound term: require ALL constituent modifier + head parts
-    return all(p in compact_text for p in parts)
+    # Continuous Chinese compound term: require ALL constituent modifier + head parts (with colloquial synonyms)
+    return all(_part_in_text(p, compact_text) for p in parts)
 
 
 def keyword_is_partial_drift(keyword, candidate_text):
@@ -189,10 +238,15 @@ def keyword_is_partial_drift(keyword, candidate_text):
 
 
 def _raw_engagement(platform, raw):
-    """Return (has_known_stats, score, likes, comments, collects) for ranking and dropping 0-like/0-comment hits."""
+    """Return (has_known_stats, score, likes, comments, collects) for ranking and filtering."""
     if not isinstance(raw, dict):
         return False, 0, 0, 0, 0
     if platform == 'douyin':
+        if raw.get('_v3_item'):
+            likes = num(raw.get('likes'))
+            if likes is None:
+                return False, 0, 0, 0, 0
+            return True, likes, likes, 0, 0
         stats = raw.get('statistics') or {}
         if not isinstance(stats, dict) or not stats:
             return False, 0, 0, 0, 0
@@ -221,8 +275,67 @@ def _raw_engagement(platform, raw):
     return True, score, l_val, c_val, col_val
 
 
+def raw_author_followers(platform, raw) -> int | None:
+    """Return known positive author follower count straight from the search item, or None if unavailable."""
+    if not isinstance(raw, dict):
+        return None
+    if platform == 'douyin':
+        if raw.get('_v3_item'):
+            val = num(raw.get('fans'))
+            return val if val and val > 0 else None
+        author = raw.get('author') if isinstance(raw.get('author'), dict) else {}
+        for cand in (author.get('follower_count'), author.get('mplatform_followers_count')):
+            val = num(cand)
+            if val and val > 0:
+                return val
+        return None
+    if platform == 'xiaohongshu':
+        note = raw.get('note_card') or raw.get('note') or raw
+        user = (note.get('user') or note.get('user_info') or {}) if isinstance(note, dict) else {}
+        if isinstance(user, dict):
+            val = num(user.get('fans') or user.get('follower_count'))
+            return val if val and val > 0 else None
+    return None
+
+
+def raw_passes_prefilter(platform, raw, opts) -> bool:
+    """Apply pre-admission engagement & low-fan viral filters BEFORE spending author/comment/transcript calls."""
+    min_likes = int(opts.get('filter_min_likes') or 0)
+    min_comments = int(opts.get('filter_min_comments') or 0)
+    max_followers = int(opts.get('filter_max_followers') or 0)
+    low_fan_only = bool(opts.get('low_fan_only'))
+    if not (min_likes or min_comments or max_followers or low_fan_only):
+        return True
+
+    known, _score, likes, cmts, _collects = _raw_engagement(platform, raw)
+    is_v3_item = platform == 'douyin' and isinstance(raw, dict) and bool(raw.get('_v3_item'))
+
+    if known:
+        effective_min_likes = max(min_likes, 300 if low_fan_only else 0)
+        if effective_min_likes > 0 and likes < effective_min_likes:
+            return False
+        # V3 items omit comment count on search card (only carry likes/fans/viral badges)
+        if min_comments > 0 and not is_v3_item and cmts < min_comments:
+            return False
+
+    fans = raw_author_followers(platform, raw)
+    if max_followers > 0 and fans is not None and fans > max_followers:
+        return False
+
+    if low_fan_only:
+        if is_v3_item and raw.get('isLowFansButHot'):
+            return True
+        fan_cap = max_followers if max_followers > 0 else 50_000
+        if fans is not None:
+            if fans > fan_cap:
+                return False
+            if known and (likes / max(fans, 1)) < 0.05:
+                return False
+    return True
+
+
 def filter_relevant_items(platform, keyword, items):
-    """Prefer keyword-matched items on a search page, drop split-word drift, and drop 0-like or 0-comment hits when interactive works exist."""
+    """Prefer keyword/synonym-matched items, drop split-word drift, and never starve high-like non-drift hits."""
     if not items or not str(keyword or '').strip():
         return items
     matched = []
@@ -233,19 +346,30 @@ def filter_relevant_items(platform, keyword, items):
             matched.append(raw)
         elif not keyword_is_partial_drift(keyword, searchable):
             neutral.append(raw)
-    pool = matched if matched else neutral
+    if matched:
+        # Keep synonym/literal matches, and if very sparse (<3), top up with high-engagement non-drift works
+        # so 1 tiny literal-match video never starves a page full of strong relevant works.
+        if len(matched) < 3 and neutral:
+            extra_good = [r for r in neutral if (_raw_engagement(platform, r)[2] >= 50)]
+            pool = matched + extra_good
+        else:
+            pool = matched
+    else:
+        pool = neutral
     if len(pool) <= 1:
         return pool
     analyzed = [(idx, raw, *_raw_engagement(platform, raw)) for idx, raw in enumerate(pool)]
+    is_v3 = any(platform == 'douyin' and isinstance(row[1], dict) and row[1].get('_v3_item') for row in analyzed)
+    if is_v3:
+        analyzed.sort(key=lambda row: (1 if row[1].get('isLowFansButHot') else 0, row[3], -row[0]), reverse=True)
+        return [row[1] for row in analyzed]
     # Tier 1 (strictest): works with BOTH likes > 0 AND comments > 0 so 0-comment/0-like posts don't crowd the list.
     both_positive = [row for row in analyzed if row[2] and row[4] > 0 and row[5] > 0]
     if both_positive:
-        # Keep items whose stats are unknown (e.g. WeChat before detail fetch) alongside confirmed interactive items.
         unknown_stats = [row for row in analyzed if not row[2]]
         analyzed = both_positive + unknown_stats
         analyzed.sort(key=lambda row: (1 if row[2] else 0, row[3], -row[0]), reverse=True)
     else:
-        # Fallback Tier 2: any positive engagement (likes > 0 or comments > 0 or collects > 0) beats 0-0-0 dead posts.
         any_positive = [row for row in analyzed if row[2] and row[3] > 0]
         if any_positive:
             unknown_stats = [row for row in analyzed if not row[2]]
@@ -282,33 +406,166 @@ def _extract_douyin_awemes(data):
     return items
 
 
+def _douyin_v3_date_type(publish_time_opt: str) -> int:
+    raw = str(publish_time_opt or '0').strip()
+    if raw in ('0', 'platform_default', '180'):
+        return 0
+    if raw.isdigit():
+        days = int(raw)
+        if days <= 3:
+            return 3
+        if days <= 7:
+            return 7
+        if days <= 30:
+            return 30
+    return 0
+
+
 def search(request, platform, keyword, opts, page, state):
     publish_time, _ = resolve_publish_time(platform, opts['publish_time'])
-    if platform=='douyin':
+    sort_raw = str(opts.get('sort_type') or '0')
+    dur_raw = str(opts.get('duration_filter') or 'all')
+    if platform == 'douyin':
+        dy_mode = str(opts.get('douyin_search_mode') or 'general')
+        if dy_mode == 'low_fan_v3':
+            date_type = _douyin_v3_date_type(opts.get('publish_time', '30'))
+            label_type = int(opts.get('douyin_label_type') if opts.get('douyin_label_type') is not None else 1)
+            dur_type = {'all': 0, 'short': 6, 'medium': 7, 'long': 9}.get(dur_raw, 0)
+            data = request(
+                tikhub.VIDEO_SEARCH_V3,
+                body={
+                    'query': keyword,
+                    'date_type': date_type,
+                    'label_type': label_type,
+                    'duration_type': dur_type,
+                },
+            )
+            raw_list = data.get('data') if isinstance(data, dict) else []
+            if not isinstance(raw_list, list):
+                raw_list = []
+            items = [{**item, '_v3_item': True} for item in raw_list if isinstance(item, dict) and item.get('itemId')]
+            return items, False, {}
+
         if page > 1 and not state.get('search_id'):
             raise IntegrationError('抖音未返回翻页所需的搜索 ID，已保留已采集数据')
-        data=request(tikhub.SEARCH,body={'keyword':keyword,'cursor':state.get('cursor',0),'search_id':state.get('search_id',''),'backtrace':state.get('backtrace',''),'sort_type':opts['sort_type'],'publish_time':publish_time,'filter_duration':'0','content_type':'1'})
-        items=_extract_douyin_awemes(data)
+        dy_sort = sort_raw if sort_raw in ('0', '1', '2') else '1'
+        dy_dur = {'all': '0', 'short': '0-1', 'medium': '1-5', 'long': '5-10000'}.get(dur_raw, '0')
+        endpoint = tikhub.VIDEO_SEARCH if dy_mode == 'video' else tikhub.SEARCH
+        content_type = '0' if dy_mode == 'video' else '1'
+        data = request(
+            endpoint,
+            body={
+                'keyword': keyword,
+                'cursor': state.get('cursor', 0),
+                'search_id': state.get('search_id', ''),
+                'backtrace': state.get('backtrace', ''),
+                'sort_type': dy_sort,
+                'publish_time': publish_time,
+                'filter_duration': dy_dur,
+                'content_type': content_type,
+            },
+        )
+        items = _extract_douyin_awemes(data)
         log = data.get('log_pb')
         log = log if isinstance(log, dict) else {}
         search_id = data.get('search_id') or log.get('search_id') or log.get('impr_id') or state.get('search_id', '')
         nxt = {'cursor': data.get('cursor'), 'search_id': search_id,
                'backtrace': data.get('backtrace') or state.get('backtrace', '')}
-        return items,bool(data.get('has_more')),nxt
-    if platform=='xiaohongshu':
-        data=request(XHS_SEARCH,keyword=keyword,page=page,sort_type={'0':'general','1':'popularity_descending','2':'time_descending'}[opts['sort_type']],time_filter={'0':'不限','1':'一天内','7':'一周内','180':'半年内'}[publish_time],note_type='不限',**{k:v for k,v in state.items() if k in ('search_id','search_session_id') and v})
-        data=envelope(data,('items','notes'))
-        items=listing(data,'items' if 'items' in data else 'notes')
-        return items,bool(data.get('has_more',data.get('hasMore',False))),{'search_id':data.get('search_id',state.get('search_id','')),'search_session_id':data.get('search_session_id',state.get('search_session_id','')),'cursor':page+1}
-    body={'keyword':keyword,'raw':False,'duration':'all','sort':{'0':'default','1':'hot','2':'latest'}[opts['sort_type']],'publish_time':{'0':'all','1':'day','7':'week','180':'half_year'}[publish_time]}
-    if state.get('cursor'):body['cursor']=state['cursor']
-    data=request(WX_SEARCH,body=body)
-    return listing(data,'items'),bool(data.get('continue_flag')),{'cursor':data.get('cursor')}
+        return items, bool(data.get('has_more')), nxt
+    if platform == 'xiaohongshu':
+        xhs_sort = {
+            '0': 'general',
+            '1': 'popularity_descending',
+            '2': 'time_descending',
+            'comment': 'comment_descending',
+            'collect': 'collect_descending',
+        }.get(sort_raw, 'general')
+        note_type = str(opts.get('xhs_note_type') or '不限')
+        if note_type not in ('不限', '视频笔记', '普通笔记'):
+            note_type = '不限'
+        data = request(
+            XHS_SEARCH,
+            keyword=keyword,
+            page=page,
+            sort_type=xhs_sort,
+            time_filter={'0': '不限', '1': '一天内', '7': '一周内', '180': '半年内'}[publish_time],
+            note_type=note_type,
+            **{k: v for k, v in state.items() if k in ('search_id', 'search_session_id') and v},
+        )
+        data = envelope(data, ('items', 'notes'))
+        items = listing(data, 'items' if 'items' in data else 'notes')
+        return items, bool(data.get('has_more', data.get('hasMore', False))), {
+            'search_id': data.get('search_id', state.get('search_id', '')),
+            'search_session_id': data.get('search_session_id', state.get('search_session_id', '')),
+            'cursor': page + 1,
+        }
+    wx_sort = {'0': 'default', '1': 'hot', '2': 'latest', 'comment': 'hot', 'collect': 'hot'}.get(sort_raw, 'default')
+    wx_dur = dur_raw if dur_raw in ('all', 'short', 'medium', 'long') else 'all'
+    body = {
+        'keyword': keyword,
+        'raw': False,
+        'duration': wx_dur,
+        'sort': wx_sort,
+        'publish_time': {'0': 'all', '1': 'day', '7': 'week', '180': 'half_year'}[publish_time],
+    }
+    if state.get('cursor'):
+        body['cursor'] = state['cursor']
+    data = request(WX_SEARCH, body=body)
+    return listing(data, 'items'), bool(data.get('continue_flag')), {'cursor': data.get('cursor')}
 
 
 def normalize(request, platform, raw):
-    if platform=='douyin':
-        return tikhub.material(raw),tikhub.author(raw.get('author') or {}, from_search=True)
+    if platform == 'douyin':
+        if isinstance(raw, dict) and raw.get('_v3_item'):
+            key = str(raw.get('itemId') or '').strip()
+            if not key:
+                return None, None
+            nick = text(raw.get('nickname') or '未知作者') or '未知作者'
+            fans_val = num(raw.get('fans'))
+            author_key = f'dyv3_{nick}'
+            a = {
+                'platform': '抖音',
+                'platform_id': author_key,
+                'sec_uid': '',
+                'title': nick,
+                'body': '',
+                'followers': fans_val if (fans_val is not None and fans_val > 0) else None,
+                'avatar': str(raw.get('avatarUrl') or ''),
+                'source': '',
+                'source_type': 'tikhub',
+                'collected_at': None,
+            }
+            v3_tags = []
+            if raw.get('isLowFansButHot'):
+                v3_tags.append('抖音官方低粉爆款')
+            if raw.get('isHighLikeRate'):
+                v3_tags.append('高点赞率')
+            if raw.get('isHighPlayOverRate'):
+                v3_tags.append('高完播率')
+            if raw.get('isHighFansRiseRate'):
+                v3_tags.append('高涨粉率')
+            title_val = text(raw.get('title') or '无标题作品') or '无标题作品'
+            m = {
+                'platform': '抖音',
+                'platform_id': key,
+                'title': title_val,
+                'body': title_val,
+                'source': str(raw.get('url') or f'https://www.douyin.com/video/{key}'),
+                'author': nick,
+                'duration': num(raw.get('duration')),
+                'cover': str(raw.get('thumbnail') or ''),
+                'published_at': _parse_v3_time(raw.get('createTime')),
+                'likes': num(raw.get('likes')),
+                'comments_count': None,
+                'collects': None,
+                'shares': None,
+                'plays': None,
+                'source_type': 'tikhub',
+                'unavailable': False,
+                'v3_tags': v3_tags,
+            }
+            return m, a
+        return tikhub.material(raw), tikhub.author(raw.get('author') or {}, from_search=True)
     if platform=='xiaohongshu':
         note=raw.get('note_card') or raw.get('note') or raw
         if not isinstance(note,dict):return None,None
@@ -373,10 +630,11 @@ def normalize(request, platform, raw):
     return m,a
 
 
-def comments(request, platform, material, state):
-    key=material['platform_id']
-    if platform=='douyin':
-        data=request(tikhub.COMMENTS,aweme_id=key,cursor=state.get('cursor',0),count=20)
+def comments(request, platform, material, state, *, count: int = 20):
+    key = material['platform_id']
+    if platform == 'douyin':
+        req_count = max(1, min(int(count or 20), 20))
+        data = request(tikhub.COMMENTS, aweme_id=key, cursor=state.get('cursor', 0), count=req_count)
         # Douyin reports an empty final page as null rather than an empty list.
         if 'comments' in data and data['comments'] is None and data.get('total') == 0 and data.get('has_more') == 0:
             return [], False, {'cursor': data.get('cursor')}

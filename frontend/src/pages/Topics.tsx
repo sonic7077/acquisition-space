@@ -29,20 +29,25 @@ import {
 } from './materialHelpers';
 
 const DEFAULT_PLATFORMS = ['douyin', 'xiaohongshu'];
-const DEFAULT_PUBLISH_TIME = '30';
+const DEFAULT_PUBLISH_TIME = '180';
 const PUBLISH_TIME_PRESETS = [
+  { value: '0', label: '时间不限' },
   { value: '1', label: '最近一天' },
   { value: '7', label: '最近一周' },
   { value: '30', label: '最近一个月' },
   { value: '180', label: '最近半年' },
 ] as const;
-const NATIVE_PUBLISH_TIMES = new Set(['1', '7', '180']);
+const NATIVE_PUBLISH_TIMES = new Set(['0', '1', '7', '180']);
 function publishTimeLabel(value: string) {
   const preset = PUBLISH_TIME_PRESETS.find((item) => item.value === value);
   return preset ? preset.label : `最近 ${value} 天`;
 }
-function publishTimeHelp(value: string) {
-  if (value === '30') return '平台按最近半年拉取后，自动精准筛选最近 30 天内发布的作品。';
+function publishTimeHelp(value: string, douyinMode: string) {
+  if (value === '30') {
+    return douyinMode === 'low_fan_v3'
+      ? '抖音「官方低粉爆款」原生支持近 30 天筛选；其他平台按最近半年拉取后自动精准截断近 30 天。'
+      : '平台按最近半年拉取后，自动精准筛选最近 30 天内发布的作品（常青爆款建议选「最近半年」或「时间不限」）。';
+  }
   if (!NATIVE_PUBLISH_TIMES.has(value)) return `已自定义最近 ${value} 天：平台按最接近时间范围拉取后，自动精准筛选最近 ${value} 天内发布的作品。`;
   return '';
 }
@@ -53,7 +58,7 @@ const LIMIT_FIELDS = [
     min: 1,
     max: 5,
     initial: 1,
-    tip: '每页约 10–20 条',
+    tip: '每页约 10–20 条；抖音「官方低粉爆款直搜」固定消耗 1 次不翻页',
   },
   {
     key: 'max_videos',
@@ -61,15 +66,15 @@ const LIMIT_FIELDS = [
     min: 1,
     max: 20,
     initial: 20,
-    tip: '控制本次在每个平台总共最多入库的作品数量（1–20 条）。输入多个关键词时，系统会自动将名额尽量均分给各个关键词，避免首个词占满名额；跨词重复作品会自动去重不占名额。',
+    tip: '控制本次在每个平台总共最多入库的作品数量（1–20 条）。输入多个关键词时，系统自动均分名额并跨词去重。',
   },
   {
-    key: 'comment_pages',
-    label: '每作品自动评论页数',
-    min: 1,
-    max: 5,
-    initial: 1,
-    tip: '每页约 10–20 条',
+    key: 'comment_limit',
+    label: '每作品最多采评条数',
+    min: 0,
+    max: 100,
+    initial: 20,
+    tip: '填 0 表示搜索时暂不采评（最省额度，可先筛爆款再一键批量补采）；大于 0 时按分页拉取，约每 15–20 条评论消耗 1 次调用，采满目标条数即停。',
   },
 ] as const;
 type LimitKey = (typeof LIMIT_FIELDS)[number]['key'];
@@ -109,6 +114,15 @@ export default function Topics(
     [limitDrafts, setLimitDrafts] = useState(DEFAULT_LIMITS),
     [showLimitErrors, setShowLimitErrors] = useState(false),
     [publishTime, setPublishTime] = useState(DEFAULT_PUBLISH_TIME),
+    [sortType, setSortType] = useState<'0' | '1' | '2' | 'comment' | 'collect'>('1'),
+    [douyinSearchMode, setDouyinSearchMode] = useState<'video' | 'low_fan_v3' | 'general'>('video'),
+    [douyinLabelType, setDouyinLabelType] = useState<'0' | '1' | '2' | '3' | '4'>('1'),
+    [durationFilter, setDurationFilter] = useState<'all' | 'short' | 'medium' | 'long'>('all'),
+    [xhsNoteType, setXhsNoteType] = useState<'不限' | '视频笔记' | '普通笔记'>('不限'),
+    [filterMinLikes, setFilterMinLikes] = useState('0'),
+    [filterMinComments, setFilterMinComments] = useState('0'),
+    [filterMaxFollowers, setFilterMaxFollowers] = useState('0'),
+    [lowFanOnly, setLowFanOnly] = useState(false),
     [publishMenuOpen, setPublishMenuOpen] = useState(false),
     [customDaysDraft, setCustomDaysDraft] = useState(''),
     [customDaysError, setCustomDaysError] = useState(''),
@@ -186,6 +200,7 @@ export default function Topics(
   const [budgetAutoRetries, setBudgetAutoRetries] = useState(0);
   const [quotaAlert, setQuotaAlert] = useState<{ title: string; detail: string } | null>(null);
   const [backfillingFollowers, setBackfillingFollowers] = useState(false);
+  const [batchCommenting, setBatchCommenting] = useState(false);
   const [syncingFeishu, setSyncingFeishu] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
   const [usageDate, setUsageDate] = useState('');
@@ -320,7 +335,11 @@ export default function Topics(
     searchTerms.every((term) => Array.from(term).length <= 100);
   const limits = Object.fromEntries(LIMIT_FIELDS.map(({ key }) => [key, Number(limitDrafts[key])])) as Record<LimitKey, number>;
   const invalidLimits = LIMIT_FIELDS.filter(({ key, min, max }) => !/^\d+$/.test(limitDrafts[key].trim()) || limits[key] < min || limits[key] > max);
-  const { pages, max_videos: maxVideos, comment_pages: commentPages } = limits;
+  const { pages, max_videos: maxVideos, comment_limit: commentLimit } = limits;
+  const effectiveCommentPages = commentLimit === 0 ? 0 : Math.min(5, Math.max(1, Math.ceil(commentLimit / 20)));
+  const parsedMinLikes = Math.max(0, Number(filterMinLikes) || 0);
+  const parsedMinComments = Math.max(0, Number(filterMinComments) || 0);
+  const parsedMaxFollowers = Math.max(0, Number(filterMaxFollowers) || 0);
   const effectivePerWord = Math.max(1, Math.min(maxVideos, Math.ceil(maxVideos / Math.max(1, searchTerms.length))));
   const maxWorksPerPlatform = Math.min(maxVideos, effectivePerWord * Math.max(1, searchTerms.length));
   const budgetExhausted =
@@ -331,11 +350,18 @@ export default function Topics(
     service.today_calls != null && service.daily_budget != null
       ? Math.max(0, Number(service.daily_budget) - Number(service.today_calls))
       : null;
-  const estimate = invalidLimits.length || !validKeywords || !platforms.length ? null :
-    searchTerms.length * pages * platforms.length + maxWorksPerPlatform * (
-      commentPages * platforms.length + Number(platforms.includes('wechat_channels')) +
-      Number(platforms.includes('douyin')) + Number(platforms.includes('xiaohongshu'))
-    );
+  const fixedSearchCalls = invalidLimits.length || !validKeywords || !platforms.length
+    ? null
+    : platforms.reduce(
+        (sum, p) => sum + searchTerms.length * (p === 'douyin' && douyinSearchMode === 'low_fan_v3' ? 1 : pages),
+        0,
+      );
+  const douyinNeedsProfileCalls = platforms.includes('douyin') && douyinSearchMode === 'general';
+  const dynamicCommentMax = maxWorksPerPlatform * effectiveCommentPages * platforms.length;
+  const dynamicProfileMax = maxWorksPerPlatform * (Number(douyinNeedsProfileCalls) + Number(platforms.includes('xiaohongshu')));
+  const dynamicDetailMax = maxWorksPerPlatform * Number(platforms.includes('wechat_channels'));
+  const dynamicMaxCalls = fixedSearchCalls == null ? null : (dynamicCommentMax + dynamicProfileMax + dynamicDetailMax);
+  const estimate = fixedSearchCalls == null || dynamicMaxCalls == null ? null : (fixedSearchCalls + dynamicMaxCalls);
 
   function buildSearchOptionsFor(kwString: string) {
     const terms = [...new Set(kwString.split(/[,，、\n]/).map((s) => s.trim()).filter(Boolean))];
@@ -362,10 +388,19 @@ export default function Topics(
       pages,
       per_word_limit: perWord,
       max_videos: maxVideos,
-      comment_pages: commentPages,
+      comment_pages: effectiveCommentPages,
+      comment_limit: commentLimit,
       enrich_authors: true,
-      sort_type: '0',
+      sort_type: sortType,
       publish_time: publishTime,
+      douyin_search_mode: douyinSearchMode,
+      douyin_label_type: douyinLabelType,
+      duration_filter: durationFilter,
+      xhs_note_type: xhsNoteType,
+      filter_min_likes: parsedMinLikes,
+      filter_min_comments: parsedMinComments,
+      filter_max_followers: parsedMaxFollowers,
+      low_fan_only: lowFanOnly,
     };
   }
 
@@ -512,15 +547,57 @@ export default function Topics(
     }
   }
 
+  const pendingCommentMaterials = activeRows.filter(
+    (r) =>
+      !r.read_only
+      && r.source_type === 'tikhub'
+      && Boolean(r.platform_id)
+      && (r.comments_status === 'failed' || r.comments_status === 'skipped')
+      && r.comments_count !== 0,
+  );
+
+  async function handleBatchComments() {
+    if (rowActionBusy || backfillingFollowers || batchCommenting || !pendingCommentMaterials.length) return;
+    if (budgetExhausted) {
+      showQuotaAlert('批量补采评论');
+      return;
+    }
+    const targetLimit = Math.min(10, pendingCommentMaterials.length);
+    const perWorkComments = commentLimit > 0 ? commentLimit : 20;
+    setBatchCommenting(true);
+    try {
+      const res = await post('/collection/materials/batch-comments', {
+        material_ids: pendingCommentMaterials.slice(0, targetLimit).map((m) => m.id),
+        limit: targetLimit,
+        comment_limit: perWorkComments,
+        include_skipped: true,
+      });
+      c.notify(res?.notice || `已提交批量补采评论任务（${targetLimit} 条素材）`);
+      setPulse((v) => v + 1);
+      setBudgetPulse((v) => v + 1);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '提交批量补采评论失败，请稍后重试';
+      if (msg.includes('已用满') || msg.includes('额度')) {
+        setBudgetPulse((v) => v + 1);
+        showQuotaAlert('批量补采评论');
+      } else {
+        c.notify(msg);
+      }
+    } finally {
+      setBatchCommenting(false);
+    }
+  }
+
   async function handleRecollectComments(r: Row) {
     if (rowActionBusy) return;
     if (budgetExhausted) {
       showQuotaAlert('重试采评');
       return;
     }
-    setRowActionBusy({ id: r.id, action: 'recollect-comments', label: '正在提交重新采集评论任务，请稍等…' });
+    const perWorkComments = commentLimit > 0 ? commentLimit : 20;
+    setRowActionBusy({ id: r.id, action: 'recollect-comments', label: '正在提交补采评论任务，请稍等…' });
     try {
-      await post(`/collection/materials/${r.id}/comments`, { pages: 1 });
+      await post(`/collection/materials/${r.id}/comments`, { comment_limit: perWorkComments });
       c.notify('已提交评论补采任务，入库后将自动刷新');
       setPulse((v) => v + 1);
       setBudgetPulse((v) => v + 1);
@@ -555,7 +632,7 @@ export default function Topics(
           <p className="muted">关键词建议：业务词（你提供什么）、客户问题词（客户会问什么）、场景词（何时何地使用）。每次1至5词，以逗号、顿号或换行分隔；英文短语中的空格保留。</p>
           <fieldset className="topic-platforms"><legend>搜索平台（可多选）</legend>{PLATFORMS.map(([id, name]) => <label className="check-row" key={id}><input type="checkbox" checked={platforms.includes(id)} onChange={(e) => setPlatforms((p) => e.target.checked ? [...p, id] : p.filter((x) => x !== id))} />{name}</label>)}</fieldset>
           <div className="topic-search-row">
-            <Field label="搜索关键词"><input ref={keywordInputRef} placeholder="多个词用逗号分隔，如：职场沟通，咨询服务" value={keywords} onChange={(e) => setKeywords(e.target.value)} required maxLength={300} /></Field>
+            <Field label="搜索关键词"><input ref={keywordInputRef} placeholder="多个词用逗号分隔，如：老人保险怎么买，孩子保险配置" value={keywords} onChange={(e) => setKeywords(e.target.value)} required maxLength={300} /></Field>
             <div className="field publish-time-field" ref={publishMenuRef}>
               <label htmlFor="topic-publish-time-trigger">发布时间</label>
               <button
@@ -611,8 +688,67 @@ export default function Topics(
               )}
             </div>
           </div>
-          {publishTimeHelp(publishTime) && <p className="muted topic-help">{publishTimeHelp(publishTime)}</p>}
-          <button type="button" className="text-button topic-advanced-button" onClick={() => setAdvanced(!advanced)} aria-expanded={advanced} aria-controls="topic-options"><SlidersHorizontal size={14} />采集范围{advanced ? ' · 收起' : ' · 展开'}</button>
+          {publishTimeHelp(publishTime, douyinSearchMode) && <p className="muted topic-help">{publishTimeHelp(publishTime, douyinSearchMode)}</p>}
+
+          <div className="topic-api-params-row">
+            <Field label="搜索排序">
+              <select value={sortType} onChange={(e) => setSortType(e.target.value as any)}>
+                <option value="1">最多点赞（推荐找爆款）</option>
+                <option value="0">综合排序</option>
+                <option value="2">最新发布</option>
+                <option value="comment">最多评论（小红书优先）</option>
+                <option value="collect">最多收藏（小红书优先）</option>
+              </select>
+            </Field>
+            {platforms.includes('douyin') && (
+              <Field label="抖音搜索模式">
+                <select
+                  value={douyinSearchMode}
+                  onChange={(e) => {
+                    const next = e.target.value as 'video' | 'low_fan_v3' | 'general';
+                    setDouyinSearchMode(next);
+                    if (next === 'low_fan_v3' && publishTime === '180') setPublishTime('30');
+                  }}
+                >
+                  <option value="video">视频爆款搜（自带粉丝，省额度）</option>
+                  <option value="low_fan_v3">官方低粉爆款直搜（抖音精选）</option>
+                  <option value="general">综合搜索（通用兜底）</option>
+                </select>
+              </Field>
+            )}
+            {platforms.includes('douyin') && douyinSearchMode === 'low_fan_v3' && (
+              <Field label="抖音精选标签">
+                <select value={douyinLabelType} onChange={(e) => setDouyinLabelType(e.target.value as any)}>
+                  <option value="1">低粉爆款（官方认证）</option>
+                  <option value="4">高点赞率</option>
+                  <option value="2">高完播率</option>
+                  <option value="3">高涨粉率</option>
+                  <option value="0">不限标签</option>
+                </select>
+              </Field>
+            )}
+            {(platforms.includes('douyin') || platforms.includes('wechat_channels')) && (
+              <Field label="视频时长">
+                <select value={durationFilter} onChange={(e) => setDurationFilter(e.target.value as any)}>
+                  <option value="all">不限时长</option>
+                  <option value="short">短视频（1分钟以内）</option>
+                  <option value="medium">中长干货（1–5分钟）</option>
+                  <option value="long">深度长视频（5分钟以上）</option>
+                </select>
+              </Field>
+            )}
+            {platforms.includes('xiaohongshu') && (
+              <Field label="小红书笔记类型">
+                <select value={xhsNoteType} onChange={(e) => setXhsNoteType(e.target.value as any)}>
+                  <option value="不限">全部类型（图文+视频）</option>
+                  <option value="视频笔记">仅视频笔记</option>
+                  <option value="普通笔记">仅图文笔记</option>
+                </select>
+              </Field>
+            )}
+          </div>
+
+          <button type="button" className="text-button topic-advanced-button" onClick={() => setAdvanced(!advanced)} aria-expanded={advanced} aria-controls="topic-options"><SlidersHorizontal size={14} />采集范围与入库前爆款过滤{advanced ? ' · 收起' : ' · 展开'}</button>
           {showLimitErrors && invalidLimits.length > 0 && <p className="error-text" role="alert">请检查采集范围中的数字。</p>}
           <div id="topic-options" className={'topic-options ' + (!advanced ? 'is-collapsed' : '')}>
             {LIMIT_FIELDS.map((field) => {
@@ -636,9 +772,61 @@ export default function Topics(
                     if (!invalid && normalized !== limitDrafts[key]) setLimitDrafts((drafts) => ({ ...drafts, [key]: normalized }));
                   }}
                 />
-                <small id={id + '-range'} className={showLimitErrors && invalid ? 'error-text' : 'muted'}>整数 {count(min)}–{count(max)}</small>
+                <small id={id + '-range'} className={showLimitErrors && invalid ? 'error-text' : 'muted'}>
+                  {key === 'comment_limit' ? '整数 0–100（填 0 暂不采评）' : `整数 ${count(min)}–${count(max)}`}
+                </small>
               </div>;
             })}
+
+            <div className="topic-prefilter-panel">
+              <div className="topic-prefilter-head">
+                <span className="topic-prefilter-title">入库前互动门槛（达标才入库和采评，直接屏蔽低赞低评普通文案，不浪费评论额度）</span>
+                <div className="topic-prefilter-presets">
+                  <button
+                    type="button"
+                    className={'topic-preset-chip' + (!lowFanOnly && parsedMinLikes === 0 && parsedMinComments === 0 && parsedMaxFollowers === 0 ? ' active' : '')}
+                    onClick={() => { setFilterMinLikes('0'); setFilterMinComments('0'); setFilterMaxFollowers('0'); setLowFanOnly(false); }}
+                  >
+                    不限门槛
+                  </button>
+                  <button
+                    type="button"
+                    className={'topic-preset-chip' + (!lowFanOnly && parsedMinLikes === 100 && parsedMinComments === 10 && parsedMaxFollowers === 0 ? ' active' : '')}
+                    onClick={() => { setFilterMinLikes('100'); setFilterMinComments('10'); setFilterMaxFollowers('0'); setLowFanOnly(false); }}
+                  >
+                    屏蔽低互动（≥100赞 · ≥10评）
+                  </button>
+                  <button
+                    type="button"
+                    className={'topic-preset-chip' + (lowFanOnly ? ' active' : '')}
+                    onClick={() => { setFilterMinLikes('300'); setFilterMinComments('10'); setFilterMaxFollowers('50000'); setLowFanOnly(true); }}
+                  >
+                    低粉高赞爆款（≤5万粉 · ≥300赞）
+                  </button>
+                </div>
+              </div>
+              <div className="topic-prefilter-grid">
+                <div className="field">
+                  <label htmlFor="topic-min-likes">最低点赞数</label>
+                  <input id="topic-min-likes" type="number" min={0} max={10000000} value={filterMinLikes} onChange={(e) => setFilterMinLikes(e.target.value)} />
+                  <small className="muted">0 表示不限（如填 100 屏蔽几赞文案）</small>
+                </div>
+                <div className="field">
+                  <label htmlFor="topic-min-comments">最低评论数</label>
+                  <input id="topic-min-comments" type="number" min={0} max={1000000} value={filterMinComments} onChange={(e) => setFilterMinComments(e.target.value)} />
+                  <small className="muted">0 表示不限（如填 10 筛有咨询讨论）</small>
+                </div>
+                <div className="field">
+                  <label htmlFor="topic-max-followers">博主粉丝上限</label>
+                  <input id="topic-max-followers" type="number" min={0} max={100000000} value={filterMaxFollowers} onChange={(e) => setFilterMaxFollowers(e.target.value)} />
+                  <small className="muted">0 表示不限（如填 50000 仅看中小号）</small>
+                </div>
+              </div>
+              <label className="check-row" style={{ marginTop: 8 }}>
+                <input type="checkbox" checked={lowFanOnly} onChange={(e) => setLowFanOnly(e.target.checked)} />
+                <span>仅保留低粉高赞爆款（自动要求点赞 ≥ 300 且赞粉比达标；抖音视频搜与官方低粉直搜均原生识别粉丝数，淘汰项 0 额外调用）</span>
+              </label>
+            </div>
           </div>
           <div className="topic-search-footer">
             <div className="topic-search-meta">
@@ -656,18 +844,20 @@ export default function Topics(
                 )}
                 {!budgetExhausted && remainingBudget != null && estimate != null && estimate > remainingBudget && (
                   <p className="muted" style={{ color: '#b45309' }}>
-                    提示：今日剩余配额 <strong>{count(remainingBudget)}</strong> 次，低于本次预估上限 {count(estimate)} 次；达到配额上限后将自动停止并保留已获取的数据。
+                    提示：今日剩余配额 <strong>{count(remainingBudget)}</strong> 次，低于本次动态上界 {count(estimate)} 次；达到配额上限后将自动停止并保留已获取的数据。
                   </p>
                 )}
               </div>
               <p className="muted topic-help">
                 {invalidLimits.length > 0
                   ? <span className="error-text">调整采集范围后估算调用次数。{invalidLimits.map(({ label, min, max }) => `${label}需为 ${min}–${max} 的整数`).join('，')}。</span>
-                  : estimate == null
-                    ? '填写 1 至 5 个有效关键词并选择平台后，可查看本次调用上界。'
-                    : <>本次采集最多调用 <strong>{count(estimate)}</strong> 次，包括搜索、评论、视频号作品详情及抖音/小红书作者详情（24 小时内已补齐粉丝数的博主不重复计次）。已入库视频的逐字稿提取与重试优先复用本地缓存与视频直链，不占用搜索配额。</>}
+                  : fixedSearchCalls == null || estimate == null
+                    ? '填写 1 至 5 个有效关键词并选择平台后，可查看精确拆项调用预估。'
+                    : dynamicMaxCalls === 0
+                      ? <>本次固定消耗精确 <strong>{count(fixedSearchCalls)}</strong> 次（抖音原生自带粉丝、且暂不采评，<strong>0</strong> 额外动态调用；完成后通知会展示精确账单）。</>
+                      : <>本次固定搜索消耗 <strong>{count(fixedSearchCalls)}</strong> 次 + 达标作品动态调用上界 <strong>{count(dynamicMaxCalls)}</strong> 次（共最多 <strong>{count(estimate)}</strong> 次{dynamicCommentMax > 0 ? `：评论 ≤ ${count(dynamicCommentMax)} 次` : ''}{dynamicProfileMax > 0 ? ` · 博主详情 ≤ ${count(dynamicProfileMax)} 次` : ''}{dynamicDetailMax > 0 ? ` · 视频号详情 ≤ ${count(dynamicDetailMax)} 次` : ''}；被门槛屏蔽或 0 评论作品均不扣评论次数）。</>}
               </p>
-              <p className="muted topic-help">作品入库后，按系统设置中的作品推荐规则统一计算。</p>
+              <p className="muted topic-help">作品入库后，按系统设置中的作品推荐规则统一计算；已入库视频的逐字稿提取与重试不占用搜索配额。</p>
               {serviceLoaded && (!service.configured || !service.enabled) && <p className="muted topic-help">请管理员在系统设置中配置并启用采集服务。{c.me.role === 'admin' && <button type="button" className="text-button" onClick={() => c.go('settings')}>打开系统设置 <ArrowUpRight size={13} /></button>}</p>}
             </div>
             <div className="topic-search-submit">
@@ -683,6 +873,17 @@ export default function Topics(
       subtitle={`当前池内 ${activeRows.length} 条内容 · 筛选后 ${shown.length} 条${pendingCount > 0 ? ` · 另有 ${pendingCount} 条在「待处理素材」` : ''}${excludedRows.length > 0 ? ` · ${excludedRows.length} 条已移至底部不要池` : ''}`}
       action={
         <div className="button-row">
+          {pendingCommentMaterials.length > 0 && (
+            <button
+              type="button"
+              disabled={Boolean(rowActionBusy) || backfillingFollowers || batchCommenting}
+              title="按剩余额度批量补采失败或未采评素材的评论（每条约消耗 1 次当日采集额度）"
+              onClick={() => void handleBatchComments()}
+            >
+              <MessageSquareText size={15} />
+              {batchCommenting ? '正在提交补采…' : `批量补采评论（${pendingCommentMaterials.length}）`}
+            </button>
+          )}
           {missingFollowerAuthors.length > 0 && c.can('authors') && (
             <button
               type="button"
@@ -805,7 +1006,7 @@ export default function Topics(
                     <span>查看客户线索</span>
                     {leadCount > 0 && <span className="topic-leads-count">{leadCount}</span>}
                   </button>
-                  {r.comments_status === 'failed' && !r.read_only && r.platform_id && (
+                  {(r.comments_status === 'failed' || r.comments_status === 'skipped') && !r.read_only && r.platform_id && r.comments_count !== 0 && (
                     <button
                       type="button"
                       className="text-button"
@@ -817,7 +1018,7 @@ export default function Topics(
                       }
                       onClick={() => void handleRecollectComments(r)}
                     >
-                      重试采评
+                      {r.comments_status === 'skipped' ? '补采评论' : '重试采评'}
                     </button>
                   )}
                 </div>
@@ -828,6 +1029,9 @@ export default function Topics(
             <div className="viral-cell">
               <div className="viral-head">
                 <span className={`viral-verdict tone-${viral.tone}`}>{viral.verdict}</span>
+                {Array.isArray(r.v3_tags) && r.v3_tags.map((tag: string) => (
+                  <span key={tag} className="badge good">{tag}</span>
+                ))}
                 {d.excluded_reason && <span className="badge">{d.excluded_reason}</span>}
               </div>
               <div className="viral-reasons">

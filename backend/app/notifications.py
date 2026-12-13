@@ -412,22 +412,48 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
                 continue
             is_sync = p.get('task') == 'feishu_sync'
             opts = p.get('options') if isinstance(p.get('options'), dict) else {}
-            label = '数据同步' if is_sync else opts.get('keywords') or '内容采集'
+            label = (
+                '数据同步'
+                if is_sync
+                else (
+                    '批量补采评论'
+                    if opts.get('batch_material_ids')
+                    else (opts.get('keywords') or ('作品补采评论' if opts.get('material_id') else '内容采集'))
+                )
+            )
             if is_sync:
                 msg, metrics = _sync_notification_details(db, row, app=app)
             else:
                 mats_n = int(p.get('materials') or 0)
                 authors_n = int(p.get('authors') or 0)
                 comments_n = int(p.get('comments') or 0)
+                calls_n = int(p.get('calls') or 0)
+                skipped_n = int(p.get('skipped_by_filter') or 0)
+                cb = p.get('call_breakdown') if isinstance(p.get('call_breakdown'), dict) else {}
                 plats = [PLATFORM_LABELS.get(str(x), str(x)) for x in (opts.get('platforms') or []) if x]
                 metrics = [
                     {'label': '入库作品', 'value': f'{mats_n} 条'},
                     {'label': '入库评论', 'value': f'{comments_n} 条'},
                     {'label': '关联博主', 'value': f'{authors_n} 位'},
+                    {'label': '实际调用', 'value': f'{calls_n} 次'},
                 ]
+                if cb:
+                    parts = []
+                    if cb.get('search'):
+                        parts.append(f'搜索{int(cb["search"])}')
+                    if cb.get('author'):
+                        parts.append(f'博主{int(cb["author"])}')
+                    if cb.get('comments'):
+                        parts.append(f'评论{int(cb["comments"])}')
+                    if cb.get('detail'):
+                        parts.append(f'详情{int(cb["detail"])}')
+                    if parts:
+                        metrics.append({'label': '调用拆解', 'value': ' · '.join(parts)})
+                if skipped_n > 0:
+                    metrics.append({'label': '门槛过滤', 'value': f'屏蔽 {skipped_n} 条'})
                 if plats:
                     metrics.append({'label': '采集平台', 'value': ' · '.join(plats)})
-                msg = f'入库 {mats_n} 条作品 / {comments_n} 条评论'
+                msg = f'入库 {mats_n} 条作品 / {comments_n} 条评论（实际调用 {calls_n} 次）'
             items.append({
                 'id': f'run:{row.id}:{status}',
                 'category': 'sync' if is_sync else 'collection',
