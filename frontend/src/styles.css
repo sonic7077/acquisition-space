@@ -2680,6 +2680,10 @@ footer {
 .ops-filter-bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:12px; padding:10px 12px; border-radius:9px; background:#f8fafd; border:1px solid #e6ecf5; }
 .ops-filter-bar select { min-width:170px; }
 .ops-row-dimmed { opacity:0.62; background:#fafbfd; }
+.ops-accounts-table { table-layout:fixed; min-width:1060px; }
+.ops-accounts-table td { vertical-align:top; overflow-wrap:anywhere; }
+.ops-accounts-table td:nth-child(2),
+.ops-accounts-table td:nth-child(4) { white-space:nowrap; }
 .ops-chip { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:999px; font-size:11px; background:#edf2fa; color:#3d5170; border:1px solid #dbe4f2; }
 
 .list-pagination {

@@ -3197,6 +3197,69 @@ def test_get_vcat_status_serializes_concurrent_probes_with_lock(tmp_path):
     assert all(r["vcat"]["status"] == "installed_not_running" and r["vcat"]["running"] is False for r in results)
 
 
+def test_get_vcat_status_wakes_heartbeat_on_mcp_ready_transition(tmp_path, monkeypatch):
+    """When /health detects MCP recovery or drop, it must wake the background heartbeat immediately."""
+    import executor.vcat_agent as agent_mod
+    from executor.vcat_agent import VcatAgentRunner
+
+    port_state = {"open": True}
+    monkeypatch.setattr(agent_mod, "_probe_tcp_port", lambda host, port, timeout=0.4: port_state["open"])
+
+    def dummy_inspector(mcp_url, *, mcp_ready, mcp_port_open, mcp_token_configured, mcp_error=None):
+        return {
+            "status": "ready" if mcp_ready else "running_mcp_disabled",
+            "status_message": "ok" if mcp_ready else "down",
+            "installed": True,
+            "install_path": "/Applications/小V猫.app",
+            "running": True,
+            "can_launch": False,
+            "config_found": True,
+            "mcp_enabled": mcp_port_open,
+            "mcp_port": 3199,
+            "agent_mcp_port": 3199,
+            "port_mismatch": False,
+            "mcp_port_open": mcp_port_open,
+            "missing_write_modules": [],
+            "missing_write_module_labels": [],
+        }
+
+    runner = VcatAgentRunner(
+        server_url="http://127.0.0.1:8787",
+        mcp_url="http://127.0.0.1:3199/mcp",
+        mcp_token="vcat_mcp_test_token",
+        state_dir=tmp_path / "agent_wake_state",
+        vcat_inspector=dummy_inspector,
+    )
+    runner.last_mcp_ready = False
+    runner._hb_wake.clear()
+
+    def fake_probe_mcp():
+        runner.last_mcp_ready = True
+        runner.last_mcp_error = None
+        return True, {"mcp_ready": True}
+
+    monkeypatch.setattr(runner, "probe_local_mcp", fake_probe_mcp)
+    monkeypatch.setattr(runner, "_maybe_sync_mcp_port", lambda: None)
+
+    # 1. False -> True transition wakes heartbeat
+    info = runner.get_vcat_status(refresh=True)
+    assert info["status"] == "ready"
+    assert runner.last_mcp_ready is True
+    assert runner._hb_wake.is_set() is True
+
+    # 2. Steady True does not redundantly wake heartbeat
+    runner._hb_wake.clear()
+    runner.get_vcat_status(refresh=True)
+    assert runner._hb_wake.is_set() is False
+
+    # 3. True -> False transition (port closes) wakes heartbeat
+    port_state["open"] = False
+    info_down = runner.get_vcat_status(refresh=True)
+    assert info_down["status"] == "running_mcp_disabled"
+    assert runner.last_mcp_ready is False
+    assert runner._hb_wake.is_set() is True
+
+
 def test_login_challenge_poll_imports_only_newly_scanned_account_not_existing(tmp_path):
     """Polling a new_account_iframe challenge must import ONLY the newly added account, never pre-existing Vcat accounts."""
     mcp_srv, mcp_url, mcp_state = start_mock_mcp_server()

@@ -1,5 +1,5 @@
 import { Pagination, usePagination } from "../../components/Pagination";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   RefreshCw,
   ShieldCheck,
@@ -71,24 +71,39 @@ export default function OpsAccounts(c: Ctx) {
     [busy, setBusy] = useState(false);
   const pollInflightRef = useRef(false);
   const loginReqSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
 
-  const load = (
-    showRemoved = includeRemoved,
-    avail = filterAvailability,
-  ) => {
-    const params = new URLSearchParams();
-    if (showRemoved) params.set("include_removed", "true");
-    if (avail) params.set("availability_status", avail);
-    const q = params.toString() ? `?${params.toString()}` : "";
-    api<Row[]>(`/ops/accounts${q}`)
-      .then(setAccounts)
-      .catch(() => {});
-    api<Row>("/ops/nodes").then(setNodesInfo).catch(() => {});
-  };
+  const load = useCallback(
+    (
+      showRemoved = includeRemoved,
+      avail = filterAvailability,
+    ) => {
+      const seq = ++loadSeqRef.current;
+      const params = new URLSearchParams();
+      if (showRemoved) params.set("include_removed", "true");
+      if (avail) params.set("availability_status", avail);
+      const q = params.toString() ? `?${params.toString()}` : "";
+      api<Row[]>(`/ops/accounts${q}`)
+        .then((rows) => {
+          if (loadSeqRef.current === seq) setAccounts(rows);
+        })
+        .catch(() => {});
+      api<Row>("/ops/nodes")
+        .then((info) => {
+          if (loadSeqRef.current === seq) setNodesInfo(info);
+        })
+        .catch(() => {});
+    },
+    [includeRemoved, filterAvailability],
+  );
+
+  const handleDeployed = useCallback(() => {
+    load();
+  }, [load]);
 
   useEffect(() => {
     load(includeRemoved, filterAvailability);
-  }, [c.version, includeRemoved, filterAvailability]);
+  }, [c.version, includeRemoved, filterAvailability, load]);
 
   const localState = useLocalNodeStatus(nodesInfo, c.me?.id);
   const myNode: Row | null = localState.localNode || nodesInfo?.my_node || null;
@@ -347,7 +362,7 @@ export default function OpsAccounts(c: Ctx) {
         ctx={c}
         scene="同步业务账号、扫码新增账号与账号诊断"
         nodesInfo={nodesInfo}
-        onDeployed={() => load()}
+        onDeployed={handleDeployed}
       />
       <Notice>
         业务账号归属于当前登录用户而非单个执行节点：移除或卸载节点不会删除任何业务账号与发布历史；您可在多台电脑部署本机执行端，实时操作将自动通过当前电脑的本机节点完成。
@@ -476,7 +491,16 @@ export default function OpsAccounts(c: Ctx) {
 
         {accounts.length ? (
           <div className="table-scroll">
-            <table>
+            <table className="ops-accounts-table">
+              <colgroup>
+                <col style={{ width: "17%" }} />
+                <col style={{ width: "7%" }} />
+                <col style={{ width: "14%" }} />
+                <col style={{ width: "9%" }} />
+                <col style={{ width: "20%" }} />
+                <col style={{ width: "11%" }} />
+                <col style={{ width: "22%" }} />
+              </colgroup>
               <thead>
                 <tr>
                   <th>账号昵称 / UID</th>
@@ -727,7 +751,7 @@ export default function OpsAccounts(c: Ctx) {
       <ExecutorNodesPanel ctx={c} nodesInfo={nodesInfo} onChanged={setNodesInfo} />
 
       {deployOpen && (
-        <AgentDeployModal ctx={c} onClose={() => setDeployOpen(false)} onDone={() => load()} />
+        <AgentDeployModal ctx={c} onClose={() => setDeployOpen(false)} onDone={handleDeployed} />
       )}
 
       {loginModal && (

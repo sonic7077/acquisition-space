@@ -2093,10 +2093,13 @@ class VcatAgentRunner:
                         self.probe_local_mcp()
                     except Exception:
                         pass
+                    if self.last_mcp_ready:
+                        self.wake_heartbeat()
                 elif not port_open and self.last_mcp_ready:
                     self.last_mcp_ready = False
                     self._mcp_session_id = None
                     self.last_mcp_error = f"本机发布端 ({host}:{port}) 未启动或未开启 MCP 服务"
+                    self.wake_heartbeat()
             else:
                 port_open = self.last_mcp_port_open
 

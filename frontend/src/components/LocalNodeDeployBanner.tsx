@@ -112,7 +112,7 @@ export function useLocalNodeStatus(
     if (shouldPollLocalHealth) {
       timer = window.setInterval(() => {
         if (document.visibilityState === "visible") {
-          void probeLocalAgentHealth(true, undefined, candidatePorts);
+          void probeLocalAgentHealth(false, undefined, candidatePorts);
         }
       }, pollIntervalMs);
     }
@@ -221,24 +221,31 @@ export default function LocalNodeDeployBanner({
   const [repairFeedback, setRepairFeedback] = useState<string>("");
 
   const effectiveNodesInfo = nodesInfo !== undefined ? nodesInfo : selfNodesInfo;
+  const hasExternalNodes = nodesInfo !== undefined;
+  const onDeployedRef = useRef(onDeployed);
+  onDeployedRef.current = onDeployed;
+  const repairPollInflightRef = useRef(false);
+  const repairSyncedReadyRef = useRef(false);
+  const repairFollowupTimerRef = useRef<number | null>(null);
 
   const refreshNodes = useCallback(() => {
-    if (nodesInfo !== undefined) {
-      onDeployed?.();
+    if (hasExternalNodes) {
+      onDeployedRef.current?.();
       return;
     }
     api<Row>("/ops/nodes")
       .then(setSelfNodesInfo)
       .catch(() => {});
-  }, [nodesInfo, onDeployed]);
+    onDeployedRef.current?.();
+  }, [hasExternalNodes]);
 
   useEffect(() => {
-    if (nodesInfo === undefined) {
+    if (!hasExternalNodes) {
       api<Row>("/ops/nodes")
         .then(setSelfNodesInfo)
         .catch(() => {});
     }
-  }, [nodesInfo, ctx.version]);
+  }, [hasExternalNodes, ctx.version]);
 
   const {
     status,
@@ -251,6 +258,10 @@ export default function LocalNodeDeployBanner({
   } = useLocalNodeStatus(effectiveNodesInfo, ctx.me?.id);
 
   const localPort = Number(localProbe?.local_port || localNode?.local_port || preferredPort || 18899);
+  const localPortRef = useRef(localPort);
+  localPortRef.current = localPort;
+  const refreshNodesRef = useRef(refreshNodes);
+  refreshNodesRef.current = refreshNodes;
 
   const stopLaunchPolling = useCallback(() => {
     if (launchPollTimerRef.current !== null) {
@@ -317,7 +328,6 @@ export default function LocalNodeDeployBanner({
               });
               await recheck();
               refreshNodes();
-              onDeployed?.();
               ctx.notify(`本机执行端已在端口 ${activePort} 启动`);
               return;
             }
@@ -391,31 +401,55 @@ export default function LocalNodeDeployBanner({
         setLaunchMessage(`发起启动失败：${String(err?.message || err)}`);
       }
     },
-    [ctx, localPort, onDeployed, recheck, refreshNodes, stopLaunchPolling],
+    [ctx, localPort, recheck, refreshNodes, stopLaunchPolling],
   );
 
   const pollLocalHealthForRepair = useCallback(async () => {
+    if (repairPollInflightRef.current) return null;
+    repairPollInflightRef.current = true;
+    const port = localPortRef.current;
     const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 1400);
+    const timer = window.setTimeout(() => ctrl.abort(), 3000);
     try {
-      const resp = await fetch(`http://127.0.0.1:${localPort}/health`, { signal: ctrl.signal });
+      const resp = await fetch(`http://127.0.0.1:${port}/health`, { signal: ctrl.signal });
       if (!resp.ok) return null;
       const data = (await resp.json()) as Row;
       setLiveHealth(data);
       if (data.mcp_ready) {
-        void probeLocalAgentHealth(true);
-        refreshNodes();
+        if (!repairSyncedReadyRef.current) {
+          repairSyncedReadyRef.current = true;
+          void probeLocalAgentHealth(true, port);
+          refreshNodesRef.current();
+          if (repairFollowupTimerRef.current !== null) {
+            window.clearTimeout(repairFollowupTimerRef.current);
+          }
+          repairFollowupTimerRef.current = window.setTimeout(() => {
+            repairFollowupTimerRef.current = null;
+            refreshNodesRef.current();
+          }, 2000);
+        }
+      } else {
+        repairSyncedReadyRef.current = false;
       }
       return data;
     } catch {
       return null;
     } finally {
       window.clearTimeout(timer);
+      repairPollInflightRef.current = false;
     }
-  }, [localPort, refreshNodes]);
+  }, []);
 
   useEffect(() => {
-    if (!repairOpen) return;
+    if (!repairOpen) {
+      repairSyncedReadyRef.current = false;
+      if (repairFollowupTimerRef.current !== null) {
+        window.clearTimeout(repairFollowupTimerRef.current);
+        repairFollowupTimerRef.current = null;
+      }
+      return;
+    }
+    repairSyncedReadyRef.current = false;
     setRepairFeedback("");
     void pollLocalHealthForRepair();
     api<Row>("/ops/agent/deploy-config")
@@ -430,7 +464,13 @@ export default function LocalNodeDeployBanner({
         void pollLocalHealthForRepair();
       }
     }, 2500);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      if (repairFollowupTimerRef.current !== null) {
+        window.clearTimeout(repairFollowupTimerRef.current);
+        repairFollowupTimerRef.current = null;
+      }
+    };
   }, [repairOpen, pollLocalHealthForRepair]);
 
   const fetchOptionalLocalTicket = async (): Promise<string> => {
@@ -506,7 +546,6 @@ export default function LocalNodeDeployBanner({
       if (body.diagnose) setLiveHealth(body.diagnose);
       await recheck();
       refreshNodes();
-      onDeployed?.();
       setRepairFeedback(
         body.diagnose?.mcp_ready
           ? "访问令牌已写入并验证通过，本机执行端与渠道推广器已全部就绪！"
@@ -842,7 +881,6 @@ export default function LocalNodeDeployBanner({
           onDone={async () => {
             await recheck();
             refreshNodes();
-            onDeployed?.();
           }}
         />
       )}
