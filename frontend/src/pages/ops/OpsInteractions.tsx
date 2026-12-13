@@ -195,6 +195,8 @@ export default function OpsInteractions({
     [recentIncludeAuthor, setRecentIncludeAuthor] = useState(false),
     [recentLoading, setRecentLoading] = useState(false);
 
+  const dmThreadRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollToBottomRef = useRef(false);
   const skipNextAutoLoadRef = useRef(false);
 
   const dmHbInFlightRef = useRef(false);
@@ -655,7 +657,15 @@ export default function OpsInteractions({
       try {
         const d = await api<Row>(buildSessionMessagesUrl(msgTarget, shouldRefreshLive), { cache: "no-store" });
         if (!cancelled) {
-          setMessages(d.list || []);
+          const nextList = d.list || [];
+          const el = dmThreadRef.current;
+          const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
+          setMessages((prev) => {
+            if (nearBottom && nextList.length > prev.length) {
+              pendingScrollToBottomRef.current = true;
+            }
+            return nextList;
+          });
           if (d.fetched_at) setMsgFetchedAt(String(d.fetched_at));
           if (d.relatedPost) mergeSessionRelatedPost(msgTarget, d.relatedPost);
           mergeSessionDirection(msgTarget, d);
@@ -790,6 +800,7 @@ export default function OpsInteractions({
 
   async function openSessionModal(s: Row) {
     if (!s.account_id) return;
+    pendingScrollToBottomRef.current = true;
     setMsgTarget(s);
     setMsgRelatedPost(s.postTitle || s.postUrl ? s : null);
     setMsgDraft("");
@@ -797,6 +808,7 @@ export default function OpsInteractions({
     setMsgLoading(true);
     try {
       const d = await api<Row>(buildSessionMessagesUrl(s, true));
+      pendingScrollToBottomRef.current = true;
       setMessages(d.list || []);
       setMsgFetchedAt(String(d.fetched_at || ""));
       if (d.relatedPost) mergeSessionRelatedPost(s, d.relatedPost);
@@ -813,6 +825,7 @@ export default function OpsInteractions({
     setMsgLoading(true);
     try {
       const d = await api<Row>(buildSessionMessagesUrl(msgTarget, true));
+      pendingScrollToBottomRef.current = true;
       setMessages(d.list || []);
       setMsgFetchedAt(String(d.fetched_at || ""));
       if (d.relatedPost) mergeSessionRelatedPost(msgTarget, d.relatedPost);
@@ -848,6 +861,7 @@ export default function OpsInteractions({
       });
       setMsgDraft("");
       const d = await api<Row>(buildSessionMessagesUrl(msgTarget, true));
+      pendingScrollToBottomRef.current = true;
       setMessages(d.list || []);
       setMsgFetchedAt(String(d.fetched_at || ""));
       mergeSessionDirection(msgTarget, d);
@@ -859,6 +873,22 @@ export default function OpsInteractions({
   const commentPage = usePagination(filteredComments, `${selectedAcc}:${periodDays}:${commentStatus}`);
   const sessionPage = usePagination(filteredSessions, `${selectedAcc}:${periodDays}:${unreadOnly ? "u" : "a"}`);
   const messagePage = usePagination(messages, msgTarget?.sessionId);
+
+  useEffect(() => {
+    if (!msgTarget || !messages.length || !pendingScrollToBottomRef.current) return;
+    if (messagePage.page < messagePage.pageCount) {
+      messagePage.goTo(messagePage.pageCount);
+      return;
+    }
+    pendingScrollToBottomRef.current = false;
+    const scrollToEnd = () => {
+      const el = dmThreadRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    };
+    scrollToEnd();
+    const raf = window.requestAnimationFrame(scrollToEnd);
+    return () => window.cancelAnimationFrame(raf);
+  }, [msgTarget?.sessionId, messages, messagePage.page, messagePage.pageCount]);
 
   const commentSubtitle = [
     `周期：${periodLabel}`,
@@ -1469,7 +1499,7 @@ export default function OpsInteractions({
               {msgLoading ? "刷新中…" : "刷新对话"}
             </button>
           </div>
-          <div className="dm-thread">
+          <div className="dm-thread" ref={dmThreadRef}>
             {msgLoading && !messages.length ? (
               <CartoonLoading compact text="正在加载私信对话记录…" />
             ) : messages.length ? (
