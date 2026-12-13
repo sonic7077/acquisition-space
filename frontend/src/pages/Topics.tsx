@@ -122,8 +122,8 @@ export default function Topics(
     [douyinLabelType, setDouyinLabelType] = useState<'0' | '1' | '2' | '3' | '4'>('1'),
     [durationFilter, setDurationFilter] = useState<'all' | 'short' | 'medium' | 'long'>('all'),
     [xhsNoteType, setXhsNoteType] = useState<'不限' | '视频笔记' | '普通笔记'>('不限'),
-    [filterMinLikes, setFilterMinLikes] = useState('0'),
-    [filterMinComments, setFilterMinComments] = useState('0'),
+    [filterMinLikes, setFilterMinLikes] = useState('100'),
+    [filterMinComments, setFilterMinComments] = useState('10'),
     [filterMaxFollowers, setFilterMaxFollowers] = useState('0'),
     [lowFanOnly, setLowFanOnly] = useState(false),
     [publishMenuOpen, setPublishMenuOpen] = useState(false),
@@ -782,26 +782,25 @@ export default function Topics(
 
             <div className="topic-prefilter-panel">
               <div className="topic-prefilter-head">
-                <span className="topic-prefilter-title">入库前互动门槛（达标才入库和采评，直接屏蔽低赞低评普通文案，不浪费评论额度）</span>
+                <span className="topic-prefilter-title">入库前互动门槛（默认屏蔽低互动 ≥100赞 · ≥10评，达标才入库和采评，不浪费评论额度）</span>
                 <div className="topic-prefilter-presets">
                   <button
                     type="button"
-                    className={'topic-preset-chip' + (!lowFanOnly && parsedMinLikes === 0 && parsedMinComments === 0 && parsedMaxFollowers === 0 ? ' active' : '')}
-                    onClick={() => { setFilterMinLikes('0'); setFilterMinComments('0'); setFilterMaxFollowers('0'); setLowFanOnly(false); }}
-                  >
-                    不限门槛
-                  </button>
-                  <button
-                    type="button"
-                    className={'topic-preset-chip' + (!lowFanOnly && parsedMinLikes === 100 && parsedMinComments === 10 && parsedMaxFollowers === 0 ? ' active' : '')}
-                    onClick={() => { setFilterMinLikes('100'); setFilterMinComments('10'); setFilterMaxFollowers('0'); setLowFanOnly(false); }}
-                  >
-                    屏蔽低互动（≥100赞 · ≥10评）
-                  </button>
-                  <button
-                    type="button"
                     className={'topic-preset-chip' + (lowFanOnly ? ' active' : '')}
-                    onClick={() => { setFilterMinLikes('300'); setFilterMinComments('10'); setFilterMaxFollowers('50000'); setLowFanOnly(true); }}
+                    title={lowFanOnly ? '点击恢复默认屏蔽低互动标准（≥100赞 · ≥10评）' : '一键叠加低粉高赞爆款标准（≤5万粉 · ≥300赞 · ≥10评）'}
+                    onClick={() => {
+                      if (lowFanOnly) {
+                        setFilterMinLikes('100');
+                        setFilterMinComments('10');
+                        setFilterMaxFollowers('0');
+                        setLowFanOnly(false);
+                      } else {
+                        setFilterMinLikes('300');
+                        setFilterMinComments('10');
+                        setFilterMaxFollowers('50000');
+                        setLowFanOnly(true);
+                      }
+                    }}
                   >
                     低粉高赞爆款（≤5万粉 · ≥300赞）
                   </button>
