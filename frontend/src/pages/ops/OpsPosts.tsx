@@ -1,6 +1,6 @@
 import { Pagination, usePagination } from "../../components/Pagination";
-import { useEffect, useState } from "react";
-import { RefreshCw, BarChart2, EyeOff, ExternalLink, FileText, Loader2 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { RefreshCw, BarChart2, EyeOff, ExternalLink, FileText, Download, Loader2 } from "lucide-react";
 import { api, post, type Row } from "../../api";
 import { Card, Empty, Modal, Notice, safeHttpUrl } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
@@ -14,6 +14,35 @@ function readPostIdFromHash(): string {
   return new URLSearchParams(qs).get("post_id") || "";
 }
 
+function normalizePlatformKey(raw?: string | null): string {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s) return "";
+  if (s === "douyin" || s === "抖音" || s === "dy") return "douyin";
+  if (s === "xiaohongshu" || s === "小红书" || s === "xhs") return "xiaohongshu";
+  if (s === "channels" || s === "视频号" || s === "微信视频号") return "channels";
+  if (s === "gongzhonghao" || s === "公众号" || s === "微信公众号" || s === "wechat") return "gongzhonghao";
+  if (s === "kuaishou" || s === "快手") return "kuaishou";
+  if (s === "bilibili" || s === "哔哩哔哩" || s === "b站") return "bilibili";
+  if (s === "toutiao" || s === "头条号" || s === "今日头条") return "toutiao";
+  if (s === "weibo" || s === "微博") return "weibo";
+  if (s === "zhihu" || s === "知乎") return "zhihu";
+  return s;
+}
+
+function isLoginInvalid(acc: Row): boolean {
+  const st = String(acc.login_status || "").trim().toLowerCase();
+  return st.includes("失效") || st.includes("过期") || st.includes("未登录") || st.includes("expired") || st.includes("invalid");
+}
+
+function accountPriorityScore(acc: Row): number {
+  let score = 0;
+  if (acc.can_operate_node !== false) score += 100;
+  if (acc.availability_status === "ready") score += 40;
+  if (!isLoginInvalid(acc)) score += 20;
+  if (acc.stats && (acc.stats.fans_total != null || acc.stats.likes != null)) score += 5;
+  return score;
+}
+
 export default function OpsPosts(c: Ctx) {
   const [posts, setPosts] = useState<Row[]>([]),
     [stats, setStats] = useState<Row[]>([]),
@@ -21,19 +50,20 @@ export default function OpsPosts(c: Ctx) {
     [selectedPostId, setSelectedPostId] = useState<string>(() => readPostIdFromHash()),
     [initialDetailSection, setInitialDetailSection] = useState<"daily" | "comments" | null>(null),
     [visibleTarget, setVisibleTarget] = useState<Row | null>(null),
+    [selectedPlatform, setSelectedPlatform] = useState(""),
     [selectedAcc, setSelectedAcc] = useState(""),
     [loading, setLoading] = useState(true),
-    [refreshingStats, setRefreshingStats] = useState(false),
-    [syncingPosts, setSyncingPosts] = useState(false),
-    [updatingVisible, setUpdatingVisible] = useState(false);
+    [busyKey, setBusyKey] = useState(""),
+    [updatingVisible, setUpdatingVisible] = useState(false),
+    [syncNotice, setSyncNotice] = useState("");
 
-  const load = async (silent = false) => {
+  const load = async (accId = selectedAcc, silent = false) => {
     if (!silent) setLoading(true);
     try {
       await Promise.allSettled([
         api<Row[]>(`/ops/posts`).then(setPosts).catch(() => {}),
         api<Row[]>(`/ops/stats/accounts`).then(setStats).catch(() => {}),
-        api<Row>(`/ops/posts/trend${selectedAcc ? `?account_id=${encodeURIComponent(selectedAcc)}` : ""}`)
+        api<Row>(`/ops/posts/trend${accId ? `?account_id=${encodeURIComponent(accId)}` : ""}`)
           .then(setTrend)
           .catch(() => {}),
       ]);
@@ -43,7 +73,7 @@ export default function OpsPosts(c: Ctx) {
   };
 
   useEffect(() => {
-    void load();
+    void load(selectedAcc);
   }, [c.version]);
 
   useEffect(() => {
@@ -59,6 +89,79 @@ export default function OpsPosts(c: Ctx) {
     window.addEventListener("hashchange", syncFromHash);
     return () => window.removeEventListener("hashchange", syncFromHash);
   }, []);
+
+  // Idempotent frontend dedup by (normalized_platform, vendor_uid) so multi-node admin views never show duplicate accounts
+  const dedupedStats = useMemo(() => {
+    const bestByKey = new Map<string, Row>();
+    for (const a of stats) {
+      const pKey = normalizePlatformKey(a.platform || a.platform_name);
+      const uidKey = String(a.vendor_uid || a.id || "").trim();
+      const key = `${pKey}:${uidKey}`;
+      const prev = bestByKey.get(key);
+      if (!prev || accountPriorityScore(a) > accountPriorityScore(prev)) {
+        bestByKey.set(key, a);
+      }
+    }
+    return Array.from(bestByKey.values());
+  }, [stats]);
+
+  const platformOptions = useMemo(() => {
+    const map = new Map<string, { key: string; label: string; count: number; operableCount: number }>();
+    for (const a of dedupedStats) {
+      const key = normalizePlatformKey(a.platform || a.platform_name);
+      if (!key) continue;
+      const label = String(a.platform_name || a.platform || key);
+      const cur = map.get(key) || { key, label, count: 0, operableCount: 0 };
+      cur.count += 1;
+      if (a.can_operate_node !== false) cur.operableCount += 1;
+      map.set(key, cur);
+    }
+    return Array.from(map.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  }, [dedupedStats]);
+
+  const accountsInPlatform = useMemo(() => {
+    if (!selectedPlatform) return dedupedStats;
+    return dedupedStats.filter((a) => normalizePlatformKey(a.platform || a.platform_name) === selectedPlatform);
+  }, [dedupedStats, selectedPlatform]);
+
+  const filteredStats = useMemo(() => {
+    let rows = accountsInPlatform;
+    if (selectedAcc) {
+      rows = rows.filter((a) => String(a.id) === selectedAcc);
+    }
+    return rows;
+  }, [accountsInPlatform, selectedAcc]);
+
+  const selectedAccount = useMemo(
+    () => dedupedStats.find((a) => String(a.id) === selectedAcc) || null,
+    [dedupedStats, selectedAcc],
+  );
+  const selectedPlatformInfo = useMemo(
+    () => platformOptions.find((p) => p.key === selectedPlatform) || null,
+    [platformOptions, selectedPlatform],
+  );
+
+  const filteredPosts = useMemo(() => {
+    return posts.filter((p) => {
+      if (selectedPlatform && normalizePlatformKey(p.platform || p.platform_name) !== selectedPlatform) {
+        return false;
+      }
+      if (selectedAcc) {
+        if (String(p.account_id || "") === selectedAcc) return true;
+        if (
+          selectedAccount &&
+          selectedAccount.vendor_uid &&
+          String(p.account_nickname || "") === String(selectedAccount.nickname || "") &&
+          normalizePlatformKey(p.platform || p.platform_name) ===
+            normalizePlatformKey(selectedAccount.platform || selectedAccount.platform_name)
+        ) {
+          return true;
+        }
+        return false;
+      }
+      return true;
+    });
+  }, [posts, selectedPlatform, selectedAcc, selectedAccount]);
 
   const openPostDetail = (p: Row, section: "daily" | "comments" | null = null) => {
     const pid = String(p.id || "");
@@ -79,46 +182,133 @@ export default function OpsPosts(c: Ctx) {
     }
   };
 
-  const statPage = usePagination(stats);
-  const postPage = usePagination(posts);
-  const selectedAccount = stats.find((a) => a.id === selectedAcc);
-  const selectedAccountLabel = selectedAccount
-    ? `${selectedAccount.platform_name || ""} · ${selectedAccount.nickname || "该账号"}`.replace(/^ · /, "")
-    : "所选账号";
-  const canSyncSelected = Boolean(selectedAccount && selectedAccount.can_operate_node !== false);
-  const actionBusy = refreshingStats || syncingPosts;
-  const syncBlockedTitle =
-    selectedAccount && !canSyncSelected
+  const handlePlatformChange = (nextPlatform: string) => {
+    setSelectedPlatform(nextPlatform);
+    if (selectedAcc && nextPlatform) {
+      const curAcc = dedupedStats.find((a) => String(a.id) === selectedAcc);
+      if (!curAcc || normalizePlatformKey(curAcc.platform || curAcc.platform_name) !== nextPlatform) {
+        setSelectedAcc("");
+      }
+    }
+  };
+
+  const runSingleRefreshStats = async (acc: Row) => {
+    if (busyKey) return;
+    const key = `stats:${acc.id}`;
+    setBusyKey(key);
+    setSyncNotice("");
+    try {
+      await c.run(async () => {
+        await post(`/ops/accounts/${acc.id}/stats/refresh`, {});
+        await load(selectedAcc, true);
+      }, `已刷新「${acc.platform_name || acc.platform} · ${acc.nickname}」账号统计`);
+    } finally {
+      setBusyKey("");
+    }
+  };
+
+  const runSingleSyncPosts = async (acc: Row) => {
+    if (busyKey) return;
+    const key = `posts:${acc.id}`;
+    setBusyKey(key);
+    setSyncNotice("");
+    try {
+      await c.run(async () => {
+        const res = (await post(`/ops/accounts/${acc.id}/posts/sync`, {})) as Row;
+        const cnt = Number(res?.synced ?? 0);
+        setSyncNotice(`已同步「${acc.platform_name || acc.platform} · ${acc.nickname}」平台作品（本次更新 ${cnt} 条，已自动按作品 ID 幂等去重）。`);
+        await load(selectedAcc, true);
+      }, `已同步「${acc.nickname}」平台作品列表`);
+    } finally {
+      setBusyKey("");
+    }
+  };
+
+  const runPlatformBatch = async (kind: "stats" | "posts") => {
+    if (!selectedPlatformInfo || busyKey) return;
+    const key = `batch:${kind}:${selectedPlatformInfo.key}`;
+    setBusyKey(key);
+    setSyncNotice("");
+    try {
+      await c.run(async () => {
+        const endpoint =
+          kind === "stats" ? "/ops/stats/accounts/refresh-by-platform" : "/ops/posts/sync-by-platform";
+        const res = (await post(endpoint, { platform: selectedPlatformInfo.key })) as Row;
+        const msg = String(
+          res?.message ||
+            `${selectedPlatformInfo.label}${kind === "stats" ? "账号统计刷新" : "作品同步"}完成`,
+        );
+        setSyncNotice(msg);
+        c.notify(msg);
+        await load(selectedAcc, true);
+      });
+    } finally {
+      setBusyKey("");
+    }
+  };
+
+  const statPage = usePagination(filteredStats, `${selectedPlatform}:${selectedAcc}`);
+  const postPage = usePagination(filteredPosts, `${selectedPlatform}:${selectedAcc}`);
+
+  const isRefreshingStats = busyKey.startsWith("stats:") || busyKey.startsWith("batch:stats:");
+  const isSyncingPosts = busyKey.startsWith("posts:") || busyKey.startsWith("batch:posts:");
+  const isTopStatsBusy =
+    busyKey.startsWith("batch:stats:") || Boolean(selectedAccount && busyKey === `stats:${selectedAccount.id}`);
+  const isTopPostsBusy =
+    busyKey.startsWith("batch:posts:") || Boolean(selectedAccount && busyKey === `posts:${selectedAccount.id}`);
+
+  const busyTargetLabel = useMemo(() => {
+    if (!busyKey) return "所选账号";
+    if (busyKey.startsWith("stats:") || busyKey.startsWith("posts:")) {
+      const targetId = busyKey.slice(busyKey.indexOf(":") + 1);
+      const targetAcc = dedupedStats.find((a) => String(a.id) === targetId);
+      if (targetAcc) {
+        return `${targetAcc.platform_name || targetAcc.platform || ""} · ${targetAcc.nickname || "该账号"}`.replace(/^ · /, "");
+      }
+    } else if (busyKey.startsWith("batch:stats:") || busyKey.startsWith("batch:posts:")) {
+      const pKey = busyKey.split(":")[2] || "";
+      const opt = platformOptions.find((p) => p.key === pKey);
+      if (opt) return `${opt.label}全部账号`;
+    }
+    return selectedAccount
+      ? `${selectedAccount.platform_name || ""} · ${selectedAccount.nickname || "该账号"}`.replace(/^ · /, "")
+      : selectedPlatformInfo
+        ? `${selectedPlatformInfo.label}全部账号`
+        : "所选账号";
+  }, [busyKey, dedupedStats, platformOptions, selectedAccount, selectedPlatformInfo]);
+
+  const canTopSync = selectedAccount
+    ? selectedAccount.can_operate_node !== false
+    : Boolean(selectedPlatformInfo && selectedPlatformInfo.operableCount > 0);
+  const topBlockedTitle = selectedAccount
+    ? selectedAccount.can_operate_node === false
       ? "仅账号所属本机执行端可触发实时同步"
-      : actionBusy
+      : busyKey
         ? "正在同步中，请稍候完成"
-        : undefined;
+        : undefined
+    : selectedPlatformInfo
+      ? selectedPlatformInfo.operableCount <= 0
+        ? `${selectedPlatformInfo.label}下暂无可操作的本机执行端账号`
+        : busyKey
+          ? "正在同步中，请稍候完成"
+          : undefined
+      : "请先选择平台或具体账号，或直接点击下方表格行内的快捷按钮";
 
-  const handleRefreshStats = async () => {
-    if (!canSyncSelected || actionBusy) return;
-    setRefreshingStats(true);
-    try {
-      await c.run(async () => {
-        await post(`/ops/accounts/${selectedAcc}/stats/refresh`, {});
-        await load(true);
-      }, "已刷新账号统计");
-    } finally {
-      setRefreshingStats(false);
-    }
-  };
+  const topStatsLabel = isTopStatsBusy
+    ? "刷新中…"
+    : selectedAccount
+      ? "刷新账号统计"
+      : selectedPlatformInfo
+        ? `刷新${selectedPlatformInfo.label}统计`
+        : "刷新账号统计";
 
-  const handleSyncPosts = async () => {
-    if (!canSyncSelected || actionBusy) return;
-    setSyncingPosts(true);
-    try {
-      await c.run(async () => {
-        await post(`/ops/accounts/${selectedAcc}/posts/sync`, {});
-        await load(true);
-      }, "已同步平台作品列表");
-    } finally {
-      setSyncingPosts(false);
-    }
-  };
+  const topPostsLabel = isTopPostsBusy
+    ? "同步中…"
+    : selectedAccount
+      ? "同步账号作品"
+      : selectedPlatformInfo
+        ? `同步${selectedPlatformInfo.label}作品`
+        : "同步账号作品";
 
   if (selectedPostId) {
     const initialPost = posts.find((p) => String(p.id) === selectedPostId) || null;
@@ -130,77 +320,104 @@ export default function OpsPosts(c: Ctx) {
         initialSection={initialDetailSection}
         onBack={closePostDetail}
         onChanged={() => {
-          void load(true);
+          void load(selectedAcc, true);
         }}
       />
     );
   }
+
   return (
     <>
       <Notice>
-        作品与数据指标对小红书等平台的缺失哨兵值（-1）已自动清洗为空值（显示为 “—”），绝不补零混淆真实数据；线上删除作品入口本期保持「暂不开放」。
+        {syncNotice ||
+          "作品与数据指标对小红书等平台的缺失哨兵值（-1）已自动清洗为空值（显示为 “—”），绝不补零混淆真实数据；线上删除作品入口本期保持「暂不开放」。"}
       </Notice>
 
       <Card
-        title={`账号运营快照 · ${stats.length}`}
+        title={`账号运营快照 · ${filteredStats.length}${filteredStats.length !== dedupedStats.length ? ` / ${dedupedStats.length}` : ""}`}
         subtitle={
           trend?.daily?.length
-            ? `近周期趋势序列：${trend.daily.length} 条分日记录`
-            : "可选择上方账号查看近周期作品趋势"
+            ? `近周期趋势序列：${trend.daily.length} 条分日记录 · 支持按平台一键同步或点击表格行内快捷操作`
+            : "支持先选平台批量同步（可不选具体账号），或直接点击下方任意账号行内的快捷按钮"
         }
-        action={
-          <div className="button-row">
+      >
+        <div className="ops-posts-toolbar">
+          <div className="ops-posts-toolbar-filters">
             <select
-              aria-label="选择账号"
-              value={selectedAcc}
-              disabled={actionBusy}
-              onChange={(e) => setSelectedAcc(e.target.value)}
+              aria-label="选择平台"
+              value={selectedPlatform}
+              disabled={Boolean(busyKey)}
+              onChange={(e) => handlePlatformChange(e.target.value)}
             >
-              <option value="">请选择账号操作同步</option>
-              {stats.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.platform_name} · {a.nickname}
-                  {a.can_operate_node === false ? "（只读）" : ""}
+              <option value="">全部平台（{dedupedStats.length}）</option>
+              {platformOptions.map((opt) => (
+                <option key={opt.key} value={opt.key}>
+                  {opt.label}（{opt.count}）
                 </option>
               ))}
             </select>
+            <select
+              aria-label="选择账号"
+              value={selectedAcc}
+              disabled={Boolean(busyKey)}
+              onChange={(e) => setSelectedAcc(e.target.value)}
+            >
+              <option value="">
+                {selectedPlatformInfo
+                  ? `全部${selectedPlatformInfo.label}账号（${accountsInPlatform.length}，不选则按平台同步）`
+                  : "全部账号（可先选平台或选单个账号）"}
+              </option>
+              {accountsInPlatform.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {selectedPlatformInfo ? a.nickname : `${a.platform_name} · ${a.nickname}`}
+                  {a.can_operate_node === false ? "（只读）" : isLoginInvalid(a) ? "（登录失效）" : ""}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="button-row ops-posts-toolbar-actions">
             <button
               type="button"
-              disabled={!canSyncSelected || actionBusy}
-              title={syncBlockedTitle}
-              onClick={() => void handleRefreshStats()}
+              disabled={!canTopSync || Boolean(busyKey)}
+              title={topBlockedTitle}
+              onClick={() => {
+                if (selectedAccount) void runSingleRefreshStats(selectedAccount);
+                else if (selectedPlatformInfo) void runPlatformBatch("stats");
+              }}
             >
-              <RefreshCw size={15} className={refreshingStats ? "inline-spin" : undefined} />
-              {refreshingStats ? "刷新中…" : "刷新账号统计"}
+              <RefreshCw size={15} className={isTopStatsBusy ? "inline-spin" : undefined} />
+              {topStatsLabel}
             </button>
             <button
               type="button"
               className="primary"
-              disabled={!canSyncSelected || actionBusy}
-              title={syncBlockedTitle}
-              onClick={() => void handleSyncPosts()}
+              disabled={!canTopSync || Boolean(busyKey)}
+              title={topBlockedTitle}
+              onClick={() => {
+                if (selectedAccount) void runSingleSyncPosts(selectedAccount);
+                else if (selectedPlatformInfo) void runPlatformBatch("posts");
+              }}
             >
-              {syncingPosts && <Loader2 size={15} className="inline-spin" />}
-              {syncingPosts ? "同步中…" : "同步账号作品"}
+              {isTopPostsBusy ? <Loader2 size={15} className="inline-spin" /> : <Download size={15} />}
+              {topPostsLabel}
             </button>
           </div>
-        }
-      >
-        {refreshingStats && (
+        </div>
+        {isRefreshingStats && (
           <CartoonLoading
             compact
-            text={`正在刷新「${selectedAccountLabel}」的账号统计，请稍等…`}
+            text={`正在刷新「${busyTargetLabel}」的账号统计，请稍等…`}
           />
         )}
-        {syncingPosts && (
+        {isSyncingPosts && (
           <CartoonLoading
             compact
-            text={`正在同步「${selectedAccountLabel}」的平台作品与数据，请稍等…`}
+            text={`正在同步「${busyTargetLabel}」的平台作品与数据，请稍等…`}
           />
         )}
         {loading && !stats.length ? (
           <CartoonLoading compact text="正在加载账号运营快照，请稍等…" />
-        ) : stats.length ? (
+        ) : filteredStats.length ? (
           <div className="table-scroll">
             <table>
               <thead>
@@ -210,37 +427,88 @@ export default function OpsPosts(c: Ctx) {
                   <th>粉丝总数</th>
                   <th>累计赞</th>
                   <th>更新日期</th>
+                  <th>操作</th>
                 </tr>
               </thead>
               <tbody>
-                {statPage.items.map((a) => (
-                  <tr key={a.id}>
-                    <td>{a.nickname}</td>
-                    <td>{a.platform_name}</td>
-                    <td>{cell(a.stats?.fans_total)}</td>
-                    <td>{cell(a.stats?.likes)}</td>
-                    <td>{cell(a.stats?.observed_date)}</td>
-                  </tr>
-                ))}
+                {statPage.items.map((a) => {
+                  const canOp = a.can_operate_node !== false;
+                  const rowStatsBusy = busyKey === `stats:${a.id}`;
+                  const rowPostsBusy = busyKey === `posts:${a.id}`;
+                  const rowBlockedTip = !canOp ? "仅账号所属本机执行端可触发实时同步" : undefined;
+                  return (
+                    <tr key={a.id}>
+                      <td>
+                        <span>{a.nickname}</span>
+                        {isLoginInvalid(a) && (
+                          <span className="badge warn" style={{ marginLeft: 8 }}>
+                            登录失效
+                          </span>
+                        )}
+                      </td>
+                      <td>{a.platform_name}</td>
+                      <td>{cell(a.stats?.fans_total)}</td>
+                      <td>{cell(a.stats?.likes)}</td>
+                      <td>{cell(a.stats?.observed_date)}</td>
+                      <td>
+                        {canOp ? (
+                          <div className="button-row">
+                            <button
+                              type="button"
+                              className="text-button"
+                              disabled={Boolean(busyKey)}
+                              onClick={() => void runSingleRefreshStats(a)}
+                            >
+                              <RefreshCw size={14} className={rowStatsBusy ? "inline-spin" : undefined} />
+                              {rowStatsBusy ? "刷新中…" : "刷新统计"}
+                            </button>
+                            <button
+                              type="button"
+                              className="text-button"
+                              disabled={Boolean(busyKey)}
+                              onClick={() => void runSingleSyncPosts(a)}
+                            >
+                              {rowPostsBusy ? <Loader2 size={14} className="inline-spin" /> : <Download size={14} />}
+                              {rowPostsBusy ? "同步中…" : "同步作品"}
+                            </button>
+                          </div>
+                        ) : (
+                          <small className="muted" title={rowBlockedTip}>
+                            只读
+                          </small>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         ) : (
-          <Empty title="暂无账号统计" body="请先在「账号与授权」同步账号后刷新指标。" />
+          <Empty title="暂无账号统计" body="请先在「账号与授权」同步账号，或切换上方平台筛选条件。" />
         )}
         <Pagination label="账号运营快照" state={statPage} />
       </Card>
 
-      <Card title={`已同步作品 · ${posts.length}`}>
-        {syncingPosts && (
+      <Card
+        title={`已同步作品 · ${filteredPosts.length}${filteredPosts.length !== posts.length ? ` / ${posts.length}` : ""}`}
+        subtitle={
+          selectedAccount
+            ? `当前筛选：${selectedAccount.platform_name} · ${selectedAccount.nickname}`
+            : selectedPlatformInfo
+              ? `当前筛选：${selectedPlatformInfo.label}全部账号`
+              : undefined
+        }
+      >
+        {isSyncingPosts && (
           <CartoonLoading
             compact
-            text={`正在同步「${selectedAccountLabel}」的作品列表，完成后将自动刷新，请稍等…`}
+            text={`正在同步「${busyTargetLabel}」的作品列表，完成后将自动刷新，请稍等…`}
           />
         )}
         {loading && !posts.length ? (
           <CartoonLoading text="正在加载已同步作品，请稍等…" />
-        ) : posts.length ? (
+        ) : filteredPosts.length ? (
           <div className="table-scroll">
             <table>
               <thead>
@@ -338,7 +606,14 @@ export default function OpsPosts(c: Ctx) {
             </table>
           </div>
         ) : (
-          <Empty title="暂无已同步作品" body="选择上方账号并点击「同步账号作品」即可拉取平台作品与指标。" />
+          <Empty
+            title="暂无已同步作品"
+            body={
+              selectedPlatformInfo
+                ? `当前「${selectedPlatformInfo.label}」暂无已同步作品，可点击上方「同步${selectedPlatformInfo.label}作品」或表格行内的「同步作品」拉取。`
+                : "可点击上方「同步账号作品」或直接点击表格某账号行内的「同步作品」拉取平台作品与指标。"
+            }
+          />
         )}
         <Pagination label="平台作品" state={postPage} />
       </Card>
@@ -358,7 +633,7 @@ export default function OpsPosts(c: Ctx) {
                   await c.run(async () => {
                     await post(`/ops/posts/${visibleTarget.id}/visibility`, { visible: 1, confirm: true });
                     setVisibleTarget(null);
-                    await load(true);
+                    await load(selectedAcc, true);
                   }, "已提交修改作品可见性任务");
                 } finally {
                   setUpdatingVisible(false);

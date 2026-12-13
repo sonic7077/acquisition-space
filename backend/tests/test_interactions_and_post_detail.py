@@ -453,3 +453,194 @@ def test_post_detail_synced_external_and_empty_comments_diagnostic(tmp_path, mon
         assert cm["list"] == []
         assert "7 条评论" in cm["diagnostic_notice"]
         assert "本机发布端客户端" in cm["diagnostic_notice"]
+
+
+def test_account_import_idempotent_dedup_batch_and_case(tmp_path, monkeypatch):
+    from sqlalchemy import select
+
+    app = create_app(data_dir=tmp_path)
+    with TestClient(app) as client:
+        me = _login(client, "admin", "admin")
+        node_id, _acc_id = _seed_env(app, me["id"])
+
+        batches = [
+            [
+                {"uid": "uid_dy_dup_1", "platform": "Douyin", "platformName": "抖音", "nickname": "抖音号A", "loginStatus": "登录有效"},
+                {"uid": " uid_dy_dup_1 ", "platform": "DouYin", "platformName": "抖音", "nickname": "抖音号A重复", "loginStatus": "登录有效"},
+            ],
+            [
+                {"uid": "uid_dy_dup_1", "platform": "DouYin", "platformName": "抖音", "nickname": "抖音号A更新", "loginStatus": "登录有效"},
+            ],
+        ]
+        call_idx = {"n": 0}
+
+        def fake_fetch(self, actor, *, node_id=None):
+            with self.Session() as db:
+                node = db.get(ExecutorNode, node_id)
+            items = batches[min(call_idx["n"], len(batches) - 1)]
+            call_idx["n"] += 1
+            return node, items, False
+
+        monkeypatch.setattr(app.state.ops_service.__class__, "_fetch_all_remote_accounts", fake_fetch)
+
+        r1 = client.post("/api/ops/accounts/sync", json={"node_id": node_id})
+        assert r1.status_code == 200, r1.text
+        r2 = client.post("/api/ops/accounts/sync", json={"node_id": node_id})
+        assert r2.status_code == 200, r2.text
+
+        with app.state.Session() as db:
+            rows = db.scalars(
+                select(PlatformAccount).where(PlatformAccount.vendor_uid == "uid_dy_dup_1")
+            ).all()
+        assert len(rows) == 1
+        assert rows[0].nickname == "抖音号A更新"
+
+
+def test_platform_batch_sync_dedup_skip_and_post_idempotency(tmp_path, monkeypatch):
+    from sqlalchemy import select
+
+    app = create_app(data_dir=tmp_path)
+    with TestClient(app) as client:
+        me = _login(client, "admin", "admin")
+        node_id, _xhs_acc_id = _seed_env(app, me["id"])
+
+        with app.state.Session.begin() as db:
+            db.add(
+                ExecutorNode(
+                    id="node-other-2",
+                    name="其他节点",
+                    node_scope="client_local",
+                    owner_user_id="other-user",
+                    transport_mode="agent_relay",
+                    secret_hash=hashlib.sha256(b"secret2").hexdigest(),
+                    status="offline",
+                    vcat_version="3.1.0",
+                    last_heartbeat_at=now(),
+                    capabilities_json={"agent_version": "3.3.0", "mcp_ready": True},
+                )
+            )
+            # Active valid Douyin account on online node
+            db.add(
+                PlatformAccount(
+                    id="acc-dy-main",
+                    node_id=node_id,
+                    owner_user_id=me["id"],
+                    vendor_uid="uid_dy_shared",
+                    platform="Douyin",
+                    platform_name="抖音",
+                    nickname="佰年永慕",
+                    source="local_agent",
+                    login_status="登录有效",
+                    account_status="active",
+                    active=True,
+                )
+            )
+            # Duplicate PlatformAccount row for same business uid on another offline node (must be deduped!)
+            db.add(
+                PlatformAccount(
+                    id="acc-dy-dup",
+                    node_id="node-other-2",
+                    owner_user_id="other-user",
+                    vendor_uid="uid_dy_shared",
+                    platform="DouYin",
+                    platform_name="抖音",
+                    nickname="佰年永慕",
+                    source="local_agent",
+                    login_status="登录有效",
+                    account_status="active",
+                    active=True,
+                )
+            )
+            # Expired Douyin account (must be skipped cleanly!)
+            db.add(
+                PlatformAccount(
+                    id="acc-dy-expired",
+                    node_id=node_id,
+                    owner_user_id=me["id"],
+                    vendor_uid="uid_dy_exp",
+                    platform="Douyin",
+                    platform_name="抖音",
+                    nickname="失效抖音号",
+                    source="local_agent",
+                    login_status="登录失效",
+                    account_status="active",
+                    active=True,
+                )
+            )
+
+        with app.state.Session() as db:
+            initial_acc_count = len(db.scalars(select(PlatformAccount)).all())
+
+        sync_calls: list[tuple[str, str | None]] = []
+        post_sync_round = {"n": 0}
+
+        def fake_mcp(self, *, actor, node_id, account_id, action_type, tool_name, arguments, requires_rate_limit=True):
+            sync_calls.append((tool_name, account_id))
+            with self.Session() as db:
+                node_obj = db.get(ExecutorNode, node_id or "node-pd-1")
+            if tool_name == "vcat_refresh_account_stats":
+                return node_obj, VcatActionResult(action_id="act-test", ok=True, status="SUCCEEDED", payload={"ok": True})
+            if tool_name == "vcat_get_account_stats":
+                return node_obj, VcatActionResult(
+                    action_id="act-test",
+                    ok=True,
+                    status="SUCCEEDED",
+                    payload={"total": {"fans": 88, "like": 120}, "daily": []},
+                )
+            if tool_name == "vcat_start_post_sync":
+                post_sync_round["n"] += 1
+                return node_obj, VcatActionResult(action_id="act-test", ok=True, status="SUCCEEDED", payload={"started": True})
+            if tool_name == "vcat_get_post_sync":
+                return node_obj, VcatActionResult(action_id="act-test", ok=True, status="SUCCEEDED", payload={"looping": 0})
+            if tool_name == "vcat_list_posts":
+                # Alternate platform casing and include duplicate postId in batch to verify strict idempotency!
+                plat_val = "Douyin" if post_sync_round["n"] == 1 else "DouYin"
+                return node_obj, VcatActionResult(
+                    action_id="act-test",
+                    ok=True,
+                    status="SUCCEEDED",
+                    payload={
+                        "list": [
+                            {"postId": "dy_post_100", "platform": plat_val, "title": f"抖音测试视频v{post_sync_round['n']}", "view": 500, "like": 12, "comment": 3},
+                            {"postId": " dy_post_100 ", "platform": plat_val, "title": "重复条应跳过", "view": 500, "like": 12, "comment": 3},
+                        ]
+                    },
+                )
+            return node_obj, VcatActionResult(action_id="act-test", ok=True, status="SUCCEEDED", payload={"list": []})
+
+        monkeypatch.setattr(app.state.ops_service.__class__, "_execute_mcp", fake_mcp)
+
+        # 1) Refresh stats by Chinese platform name "抖音"
+        r_stats = client.post("/api/ops/stats/accounts/refresh-by-platform", json={"platform": "抖音"})
+        assert r_stats.status_code == 200, r_stats.text
+        sdata = r_stats.json()
+        assert sdata["platform_name"] == "抖音"
+        assert sdata["succeeded_count"] == 1
+        assert sdata["skipped_count"] == 1
+        assert sdata["deduped_accounts"] == 1
+        assert sdata["failed_count"] == 0
+        # Verify XHS and duplicate/expired Douyin accounts were NOT called
+        refreshed_ids = [aid for name, aid in sync_calls if name == "vcat_refresh_account_stats"]
+        assert refreshed_ids == ["acc-dy-main"]
+
+        # 2) Sync posts by English platform code "DouYin" TWICE -> strictly idempotent (1 post, 0 new accounts)
+        r_posts_1 = client.post("/api/ops/posts/sync-by-platform", json={"platform": "DouYin"})
+        assert r_posts_1.status_code == 200, r_posts_1.text
+        pdata1 = r_posts_1.json()
+        assert pdata1["succeeded_count"] == 1
+        assert pdata1["skipped_count"] == 1
+        assert pdata1["deduped_accounts"] == 1
+        assert pdata1["synced_posts"] == 1
+
+        r_posts_2 = client.post("/api/ops/posts/sync-by-platform", json={"platform": "douyin"})
+        assert r_posts_2.status_code == 200, r_posts_2.text
+        assert r_posts_2.json()["synced_posts"] == 1
+
+        with app.state.Session() as db:
+            final_acc_count = len(db.scalars(select(PlatformAccount)).all())
+            all_dy_posts = db.scalars(
+                select(PublishedPost).where(PublishedPost.vendor_post_id == "dy_post_100")
+            ).all()
+        assert final_acc_count == initial_acc_count
+        assert len(all_dy_posts) == 1
+        assert all_dy_posts[0].title == "抖音测试视频v2"

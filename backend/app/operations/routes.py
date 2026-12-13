@@ -192,6 +192,10 @@ class PostVisibilityInput(BaseModel):
     confirm: bool = False
 
 
+class PlatformBatchSyncInput(BaseModel):
+    platform: str = Field(min_length=1, max_length=64)
+
+
 class AccountRemarkInput(BaseModel):
     remark: str = Field(default="", max_length=200)
 
@@ -625,6 +629,10 @@ def register_operations(app, authenticated_user):
     def refresh_stats(account_id: str, actor=Depends(actor_dep)):
         return service.refresh_account_stats(actor, account_id)
 
+    @app.post("/api/ops/stats/accounts/refresh-by-platform")
+    def refresh_stats_by_platform(data: PlatformBatchSyncInput, actor=Depends(actor_dep)):
+        return service.refresh_platform_account_stats(actor, data.platform)
+
     @app.get("/api/ops/stats/accounts")
     def account_stats(ip_id: str = "", actor=Depends(actor_dep)):
         return service.list_account_stats(actor, ip_id=ip_id)
@@ -632,6 +640,10 @@ def register_operations(app, authenticated_user):
     @app.post("/api/ops/accounts/{account_id}/posts/sync")
     def sync_posts(account_id: str, actor=Depends(actor_dep)):
         return service.sync_posts(actor, account_id)
+
+    @app.post("/api/ops/posts/sync-by-platform")
+    def sync_posts_by_platform(data: PlatformBatchSyncInput, actor=Depends(actor_dep)):
+        return service.sync_platform_posts(actor, data.platform)
 
     @app.get("/api/ops/posts")
     def list_posts(ip_id: str = "", actor=Depends(actor_dep)):

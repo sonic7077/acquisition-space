@@ -2399,39 +2399,55 @@ class VcatOperationsService:
         allow_revive_deleted: bool = False,
     ) -> tuple[int, int]:
         returned_uids: set[str] = set()
+        seen_batch_keys: set[tuple[str, str]] = set()
         synced = 0
         owner_id = node.owner_user_id or actor.id
         for raw in items:
             if not isinstance(raw, dict) or not raw.get("uid"):
                 continue
-            v_uid = str(raw["uid"])
+            v_uid = str(raw["uid"]).strip()
+            if not v_uid:
+                continue
+            plat_code = str(raw.get("platform") or "").strip()
+            plat_norm = self._normalize_platform_key(plat_code)
+            batch_key = (plat_norm, v_uid)
+            if batch_key in seen_batch_keys:
+                continue
+            seen_batch_keys.add(batch_key)
             returned_uids.add(v_uid)
-            plat_code = str(raw.get("platform") or "")
-            # Deduplicate by (owner_user_id, platform, vendor_uid) across all user devices,
+            # Deduplicate by (owner_user_id, normalized_platform, vendor_uid) across all user devices,
             # falling back to legacy (node_id, vendor_uid) so existing accounts merge cleanly without duplicates.
             existing = None
             if owner_id:
-                owner_stmt = select(PlatformAccount).where(
-                    PlatformAccount.owner_user_id == owner_id,
-                    PlatformAccount.vendor_uid == v_uid,
-                )
-                if plat_code:
-                    owner_stmt = owner_stmt.where(PlatformAccount.platform == plat_code)
-                existing = db.scalar(owner_stmt)
-                if not existing and plat_code:
-                    existing = db.scalar(
-                        select(PlatformAccount).where(
-                            PlatformAccount.owner_user_id == owner_id,
-                            PlatformAccount.vendor_uid == v_uid,
-                        )
+                owner_candidates = db.scalars(
+                    select(PlatformAccount).where(
+                        PlatformAccount.owner_user_id == owner_id,
+                        PlatformAccount.vendor_uid == v_uid,
+                    )
+                ).all()
+                if owner_candidates:
+                    existing = next(
+                        (
+                            c for c in owner_candidates
+                            if not plat_norm or self._normalize_platform_key(c.platform) == plat_norm
+                        ),
+                        owner_candidates[0],
                     )
             if not existing:
-                existing = db.scalar(
+                node_candidates = db.scalars(
                     select(PlatformAccount).where(
                         PlatformAccount.node_id == node.id,
                         PlatformAccount.vendor_uid == v_uid,
                     )
-                )
+                ).all()
+                if node_candidates:
+                    existing = next(
+                        (
+                            c for c in node_candidates
+                            if not plat_norm or self._normalize_platform_key(c.platform) == plat_norm
+                        ),
+                        node_candidates[0],
+                    )
             if not existing:
                 soft_deleted_stmt = select(PlatformAccount).where(
                     PlatformAccount.vendor_uid == v_uid,
@@ -2524,6 +2540,7 @@ class VcatOperationsService:
                         bound_by=actor.id,
                     )
                 )
+                db.flush()
             synced += 1
 
         removed_count = 0
@@ -7728,20 +7745,31 @@ class VcatOperationsService:
             raise HTTPException(502, list_res.error_message or "读取作品列表失败")
         items = list_res.payload.get("list") or []
         upserted = 0
+        seen_pids: set[str] = set()
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             today = business_today()
             for p in items:
                 if not isinstance(p, dict) or not p.get("postId"):
                     continue
-                plat = str(p.get("platform") or acc.platform)
-                pid = str(p["postId"])
-                row = db.scalar(
+                plat = str(p.get("platform") or acc.platform).strip()
+                plat_norm = self._normalize_platform_key(plat)
+                pid = str(p["postId"]).strip()
+                if not pid or pid in seen_pids:
+                    continue
+                seen_pids.add(pid)
+                existing_candidates = db.scalars(
                     select(PublishedPost).where(
-                        PublishedPost.platform == plat,
                         PublishedPost.vendor_uid == vendor_uid,
                         PublishedPost.vendor_post_id == pid,
                     )
+                ).all()
+                row = next(
+                    (
+                        cand for cand in existing_candidates
+                        if not plat_norm or self._normalize_platform_key(cand.platform) == plat_norm
+                    ),
+                    existing_candidates[0] if existing_candidates else None,
                 )
                 if not row:
                     row = PublishedPost(
@@ -7799,6 +7827,198 @@ class VcatOperationsService:
                 upserted += 1
             db.commit()
         return {"synced": upserted, "posts": self.list_posts(actor, ip_id=ip_id or "")}
+
+    @staticmethod
+    def _normalize_platform_key(raw: str | None) -> str:
+        s = str(raw or "").strip().lower()
+        if not s:
+            return ""
+        aliases = {
+            "douyin": "douyin",
+            "抖音": "douyin",
+            "dy": "douyin",
+            "xiaohongshu": "xiaohongshu",
+            "小红书": "xiaohongshu",
+            "xhs": "xiaohongshu",
+            "channels": "channels",
+            "视频号": "channels",
+            "微信视频号": "channels",
+            "gongzhonghao": "gongzhonghao",
+            "公众号": "gongzhonghao",
+            "微信公众号": "gongzhonghao",
+            "wechat": "gongzhonghao",
+            "kuaishou": "kuaishou",
+            "快手": "kuaishou",
+            "bilibili": "bilibili",
+            "哔哩哔哩": "bilibili",
+            "b站": "bilibili",
+            "toutiao": "toutiao",
+            "头条号": "toutiao",
+            "今日头条": "toutiao",
+            "weibo": "weibo",
+            "微博": "weibo",
+            "zhihu": "zhihu",
+            "知乎": "zhihu",
+            "baijiahao": "baijiahao",
+            "百家号": "baijiahao",
+        }
+        return aliases.get(s, s)
+
+    def _select_platform_batch_accounts(
+        self,
+        actor: User,
+        platform: str,
+    ) -> tuple[str, str, list[dict[str, Any]], list[dict[str, Any]], int]:
+        """Select deduplicated runnable & skipped accounts for a platform without creating any new account rows."""
+        target_key = self._normalize_platform_key(platform)
+        if not target_key:
+            raise HTTPException(422, "请指定要同步的平台")
+        all_accs = self.list_accounts(actor)
+        matched = [
+            a for a in all_accs
+            if (a.get("account_status") or "active") != "disabled"
+            and (
+                self._normalize_platform_key(a.get("platform")) == target_key
+                or self._normalize_platform_key(a.get("platform_name")) == target_key
+            )
+        ]
+        if not matched:
+            raise HTTPException(404, f"未找到平台「{platform}」下的可用账号")
+
+        def _is_login_invalid(acc_item: dict[str, Any]) -> bool:
+            st = str(acc_item.get("login_status") or "").strip().lower()
+            return any(tok in st for tok in ("失效", "过期", "未登录", "expired", "invalid"))
+
+        def _is_wx_api(acc_item: dict[str, Any]) -> bool:
+            return (
+                self._normalize_platform_key(acc_item.get("platform")) == "gongzhonghao"
+                and str(acc_item.get("source") or "") in ("user_wechat_settings", "wechat_api")
+            )
+
+        def _rank_candidate(acc_item: dict[str, Any]) -> tuple[int, int, int, int]:
+            can_op = 0 if acc_item.get("can_operate_node") is not False else 1
+            ready = 0 if (acc_item.get("availability_status") == "ready" or _is_wx_api(acc_item)) else 1
+            valid_login = 0 if not _is_login_invalid(acc_item) else 1
+            owned = 0 if acc_item.get("owner_user_id") == actor.id else 1
+            return (can_op, ready, valid_login, owned)
+
+        # Idempotent deduplication by (normalized_platform, vendor_uid) so the same business account is synced at most once
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for a in matched:
+            v_uid = str(a.get("vendor_uid") or a.get("id") or "").strip()
+            grouped.setdefault(v_uid, []).append(a)
+
+        deduped_count = 0
+        unique_accounts: list[dict[str, Any]] = []
+        for _vuid, cands in grouped.items():
+            cands_sorted = sorted(cands, key=_rank_candidate)
+            unique_accounts.append(cands_sorted[0])
+            if len(cands_sorted) > 1:
+                deduped_count += len(cands_sorted) - 1
+
+        plat_code = str(unique_accounts[0].get("platform") or platform)
+        plat_name = str(unique_accounts[0].get("platform_name") or PLATFORM_CN_MAP.get(plat_code, platform))
+
+        runnable: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        for a in unique_accounts:
+            nick = str(a.get("nickname") or a.get("vendor_uid") or a.get("id"))
+            if a.get("can_operate_node") is False:
+                skipped.append({"account_id": a["id"], "nickname": nick, "status": "skipped", "reason": "仅账号所属执行节点可触发同步"})
+                continue
+            if not _is_wx_api(a):
+                if _is_login_invalid(a):
+                    skipped.append({"account_id": a["id"], "nickname": nick, "status": "skipped", "reason": "账号登录已失效，请先重新登录"})
+                    continue
+                if a.get("availability_status") and a.get("availability_status") != "ready":
+                    skipped.append({"account_id": a["id"], "nickname": nick, "status": "skipped", "reason": "所属本机执行端离线或未就绪"})
+                    continue
+            runnable.append(a)
+        return plat_code, plat_name, runnable, skipped, deduped_count
+
+    def refresh_platform_account_stats(self, actor: User, platform: str) -> dict[str, Any]:
+        plat_code, plat_name, runnable, skipped, deduped_count = self._select_platform_batch_accounts(actor, platform)
+        if not runnable:
+            first_reason = skipped[0]["reason"] if skipped else "无可用在线账号"
+            raise HTTPException(409, f"{plat_name}当前没有可刷新统计的在线有效账号（已跳过 {len(skipped)} 个：{first_reason}）")
+        results: list[dict[str, Any]] = []
+        succeeded = 0
+        failed = 0
+        for a in runnable:
+            nick = str(a.get("nickname") or a.get("vendor_uid") or a["id"])
+            try:
+                r = self.refresh_account_stats(actor, a["id"])
+                succeeded += 1
+                results.append({"account_id": a["id"], "nickname": nick, "status": "succeeded", "daily_count": r.get("daily_count", 0)})
+            except HTTPException as exc:
+                failed += 1
+                results.append({"account_id": a["id"], "nickname": nick, "status": "failed", "reason": str(exc.detail or "刷新失败")})
+            except Exception as exc:
+                failed += 1
+                results.append({"account_id": a["id"], "nickname": nick, "status": "failed", "reason": str(exc) or "刷新失败"})
+        results.extend(skipped)
+        parts = [f"成功 {succeeded} 个账号"]
+        if skipped:
+            parts.append(f"跳过 {len(skipped)} 个（离线/失效/只读）")
+        if failed:
+            parts.append(f"失败 {failed} 个")
+        if deduped_count:
+            parts.append(f"已自动去重 {deduped_count} 个重复账号记录")
+        return {
+            "platform": plat_code,
+            "platform_name": plat_name,
+            "total_accounts": len(runnable) + len(skipped),
+            "deduped_accounts": deduped_count,
+            "succeeded_count": succeeded,
+            "skipped_count": len(skipped),
+            "failed_count": failed,
+            "results": results,
+            "message": f"{plat_name}账号统计刷新完成：{'，'.join(parts)}",
+        }
+
+    def sync_platform_posts(self, actor: User, platform: str) -> dict[str, Any]:
+        plat_code, plat_name, runnable, skipped, deduped_count = self._select_platform_batch_accounts(actor, platform)
+        if not runnable:
+            first_reason = skipped[0]["reason"] if skipped else "无可用在线账号"
+            raise HTTPException(409, f"{plat_name}当前没有可同步作品的在线有效账号（已跳过 {len(skipped)} 个：{first_reason}）")
+        results: list[dict[str, Any]] = []
+        succeeded = 0
+        failed = 0
+        synced_posts = 0
+        for a in runnable:
+            nick = str(a.get("nickname") or a.get("vendor_uid") or a["id"])
+            try:
+                r = self.sync_posts(actor, a["id"])
+                cnt = int(r.get("synced") or 0)
+                succeeded += 1
+                synced_posts += cnt
+                results.append({"account_id": a["id"], "nickname": nick, "status": "succeeded", "synced": cnt})
+            except HTTPException as exc:
+                failed += 1
+                results.append({"account_id": a["id"], "nickname": nick, "status": "failed", "reason": str(exc.detail or "同步失败")})
+            except Exception as exc:
+                failed += 1
+                results.append({"account_id": a["id"], "nickname": nick, "status": "failed", "reason": str(exc) or "同步失败"})
+        results.extend(skipped)
+        parts = [f"成功 {succeeded} 个账号（共同步 {synced_posts} 条作品）"]
+        if skipped:
+            parts.append(f"跳过 {len(skipped)} 个（离线/失效/只读）")
+        if failed:
+            parts.append(f"失败 {failed} 个")
+        if deduped_count:
+            parts.append(f"已自动去重 {deduped_count} 个重复账号记录")
+        return {
+            "platform": plat_code,
+            "platform_name": plat_name,
+            "total_accounts": len(runnable) + len(skipped),
+            "deduped_accounts": deduped_count,
+            "succeeded_count": succeeded,
+            "skipped_count": len(skipped),
+            "failed_count": failed,
+            "synced_posts": synced_posts,
+            "results": results,
+            "message": f"{plat_name}作品同步完成：{'，'.join(parts)}",
+        }
 
     def list_posts(self, actor: User, ip_id: str = "") -> list[dict[str, Any]]:
         with self.Session() as db:

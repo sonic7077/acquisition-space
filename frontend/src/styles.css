@@ -406,13 +406,19 @@ main {
 }
 .card-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
-  margin-bottom: 20px;
+  gap: 12px 14px;
+  margin-bottom: 18px;
+}
+.card-head > :first-child {
+  min-width: 180px;
+  flex: 1 1 220px;
 }
 .card-head > :last-child:not(:first-child) {
-  flex-shrink: 0;
+  flex-shrink: 1;
+  max-width: 100%;
 }
 .card-head .button-row {
   justify-content: flex-end;
@@ -5869,4 +5875,32 @@ tr.is-row-busy {
 .ops-totals-row td {
   background: #f8fafc;
   border-top: 2px solid #cbd5e1;
+}
+.ops-posts-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+.ops-posts-toolbar-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 320px;
+  min-width: 0;
+}
+.ops-posts-toolbar-filters select {
+  width: auto;
+  max-width: 100%;
+  min-width: 150px;
+}
+.ops-posts-toolbar-actions {
+  flex: 0 0 auto;
 }
