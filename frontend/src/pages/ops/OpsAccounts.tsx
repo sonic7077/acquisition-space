@@ -358,9 +358,13 @@ export default function OpsAccounts(c: Ctx) {
         subtitle={
           localState.localNode
             ? `当前本机：${localState.localNode.name} · 127.0.0.1:${localState.localNode.local_port || 18899} · 状态：${localState.localNode.status === "online" ? "在线就绪" : "当前异常/离线"}`
-            : myNode
-              ? `当前电脑未部署本机节点（其他设备节点：${myNode.name}）`
-              : "尚未部署本机执行端，请先安装并配对以启用同步账号、零上传选片与自动发布"
+            : localState.status === "local_port_conflict"
+              ? `本机服务端口 ${localState.localProbe?.local_port || 18899} 正被其他服务占用（${localState.localProbe?.server_url || "其他环境"}），请在上方点击「确定，尝试启动」或修改端口`
+              : localState.status === "local_installed_stopped"
+                ? `检测到本机已安装执行端，但服务（端口 ${localState.preferredPort}）未启动，请在上方点击「确定，启动服务」`
+                : myNode
+                  ? `当前电脑未部署本机节点（其他设备节点：${myNode.name}）`
+                  : "尚未部署本机执行端，请先安装并配对以启用同步账号、零上传选片与自动发布"
         }
         action={
           <div className="button-row">

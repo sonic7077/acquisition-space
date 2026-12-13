@@ -248,9 +248,10 @@ def main() -> int:
     handle_url = _extract_protocol_arg(sys.argv)
     local_port = int(os.environ.get("VCAT_LOCAL_PORT", "18899"))
 
-    # If another instance is already running, forward deep-link URL and exit cleanly
-    if handle_url and vcat_agent._probe_tcp_port("127.0.0.1", local_port, timeout=0.35):
-        if vcat_agent.forward_protocol_url_to_running_instance(handle_url, local_port=local_port):
+    # If THIS same state_dir instance is already running, forward deep-link URL and exit cleanly.
+    # Never blindly forward to a foreign process or another environment's agent occupying local_port.
+    if handle_url and vcat_agent.is_same_agent_running_on_port(state_dir, local_port):
+        if vcat_agent.forward_protocol_url_to_running_instance(handle_url, local_port=local_port, state_dir=state_dir):
             return 0
 
     runner = vcat_agent.VcatAgentRunner(
@@ -282,12 +283,14 @@ def main() -> int:
     worker_exit: list[int] = [0]
 
     def _run_worker() -> None:
+        grace = 3.5 if (platform.system().lower() == "darwin" and not handle_url) else 0.0
         worker_exit[0] = vcat_agent.run_agent_forever(
             runner,
             state_dir=state_dir,
             poll_wait=runner.poll_wait,
             stop_event=stop_event,
             handle_url=handle_url,
+            port_conflict_grace_sec=grace,
         )
 
     worker_thread = threading.Thread(target=_run_worker, daemon=True, name="agent-core-worker")
@@ -306,6 +309,22 @@ def main() -> int:
             if val:
                 try:
                     runner.repair_local("update_mcp_token", mcp_token=val)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_ask, daemon=True).start()
+
+    def _on_set_port(icon, _item):
+        def _ask():
+            val = _prompt_native_input(
+                "修改本机执行端服务端口",
+                f"当前服务端口：{runner.local_port}\n请输入新的本地端口（1024-65535，如 18900）：",
+                str(runner.local_port),
+            )
+            if val:
+                try:
+                    port_num = int(val.strip())
+                    runner.rebind_local_port(port_num)
                 except Exception:
                     pass
 
@@ -355,10 +374,14 @@ def main() -> int:
         text, _ = _status_summary_and_color(runner)
         return f"状态：{text} (v{vcat_agent.AGENT_VERSION})"
 
+    def _open_status_label(_item) -> str:
+        return f"打开本机状态页 ({runner.local_port})"
+
     menu = pystray.Menu(
         pystray.MenuItem(_status_text, None, enabled=False),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("打开本机状态页 (18899)", _on_open_status),
+        pystray.MenuItem(_open_status_label, _on_open_status),
+        pystray.MenuItem("修改本机服务端口…", _on_set_port),
         pystray.MenuItem("配置发布端服务令牌 (VCAT_MCP_TOKEN)…", _on_set_token),
         pystray.MenuItem("立即重连并上报心跳", _on_reconnect),
         pystray.MenuItem("打开日志目录", _on_open_logs),

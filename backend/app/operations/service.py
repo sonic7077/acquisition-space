@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -11,7 +12,7 @@ import secrets
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
@@ -1288,6 +1289,181 @@ class VcatOperationsService:
                 "第 3 层 · 断网自愈与一键修复：支持网页本机检查、自动重绑配对、令牌热写入与大视频流式下载每 20s 续租",
             ],
         }
+
+    def create_agent_launch_session(
+        self,
+        actor: User,
+        base_url: str,
+        *,
+        port: int | None = None,
+        action: str = "start",
+    ) -> dict[str, Any]:
+        target_port = int(port) if port is not None else 18899
+        if target_port < 1024 or target_port > 65535:
+            raise HTTPException(422, "服务端口范围须在 1024 至 65535 之间")
+        clean_action = (action or "start").strip().lower()
+        if clean_action not in ("start", "change_port"):
+            clean_action = "start"
+        clean_base = (base_url or "").strip().rstrip("/")
+        launch_id = "launch_" + secrets.token_urlsafe(12)
+        launch_token = "ltok_" + secrets.token_urlsafe(18)
+        token_hash = hashlib.sha256(launch_token.encode("utf-8")).hexdigest()
+        now_dt = datetime.now(timezone.utc)
+        created_at = now_dt.isoformat()
+        expires_at = (now_dt + timedelta(minutes=5)).isoformat()
+        purge_cutoff = (now_dt - timedelta(hours=1)).isoformat()
+
+        payload = {
+            "token_hash": token_hash,
+            "status": "pending",
+            "action": clean_action,
+            "requested_port": target_port,
+            "active_port": None,
+            "suggested_port": None,
+            "server_url": clean_base,
+            "node_id": None,
+            "node_name": None,
+            "error_code": None,
+            "message": None,
+            "occupier": None,
+            "created_at": created_at,
+            "expires_at": expires_at,
+            "updated_at": created_at,
+        }
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            stale_rows = list(
+                db.scalars(
+                    select(Record).where(
+                        Record.kind == "agent_launch_session",
+                        Record.created_at < purge_cutoff,
+                    )
+                )
+            )
+            for stale in stale_rows:
+                db.delete(stale)
+            db.add(
+                Record(
+                    id=launch_id,
+                    kind="agent_launch_session",
+                    owner_id=actor.id,
+                    payload=payload,
+                    created_at=created_at,
+                    updated_at=created_at,
+                )
+            )
+            db.commit()
+
+        query_params = {
+            "server": clean_base,
+            "launch_id": launch_id,
+            "launch_token": launch_token,
+            "port": str(target_port),
+        }
+        if clean_action == "change_port":
+            query_params["change_port"] = "1"
+        protocol_url = f"{DEFAULT_PROTOCOL_SCHEME}://start?{urlencode(query_params)}"
+        return {
+            "launch_id": launch_id,
+            "status": "pending",
+            "action": clean_action,
+            "requested_port": target_port,
+            "protocol_url": protocol_url,
+            "expires_at": expires_at,
+        }
+
+    def get_agent_launch_session(self, actor: User, launch_id: str) -> dict[str, Any]:
+        with self.Session() as db:
+            row = db.get(Record, launch_id)
+            if not row or row.kind != "agent_launch_session":
+                raise HTTPException(404, "启动会话不存在或已过期")
+            if actor.role != "admin" and row.owner_id != actor.id:
+                raise HTTPException(403, "无权查看该启动会话")
+            p = dict(row.payload or {})
+            status = str(p.get("status") or "pending")
+            expires_at = str(p.get("expires_at") or "")
+            if status == "pending" and expires_at and expires_at < now():
+                status = "expired"
+            return {
+                "launch_id": row.id,
+                "status": status,
+                "action": p.get("action") or "start",
+                "requested_port": p.get("requested_port"),
+                "active_port": p.get("active_port"),
+                "suggested_port": p.get("suggested_port"),
+                "node_id": p.get("node_id"),
+                "node_name": p.get("node_name"),
+                "error_code": p.get("error_code"),
+                "message": p.get("message"),
+                "occupier": p.get("occupier"),
+                "expires_at": expires_at,
+                "updated_at": p.get("updated_at") or row.updated_at,
+            }
+
+    def record_agent_launch_report(
+        self,
+        *,
+        launch_id: str,
+        launch_token: str,
+        status: str,
+        error_code: str | None = None,
+        message: str | None = None,
+        requested_port: int | None = None,
+        active_port: int | None = None,
+        suggested_port: int | None = None,
+        node_id: str | None = None,
+        node_name: str | None = None,
+        occupier: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        clean_status = (status or "").strip().lower()
+        if clean_status not in ("started", "port_occupied", "failed"):
+            raise HTTPException(422, "无效的启动回执状态")
+        provided_hash = hashlib.sha256((launch_token or "").strip().encode("utf-8")).hexdigest()
+        ts = now()
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            row = db.get(Record, launch_id)
+            if not row or row.kind != "agent_launch_session":
+                raise HTTPException(404, "启动会话不存在或已过期")
+            p = dict(row.payload or {})
+            expected_hash = str(p.get("token_hash") or "")
+            if not expected_hash or not hmac.compare_digest(expected_hash, provided_hash):
+                raise HTTPException(401, "启动回执令牌无效")
+            expires_at = str(p.get("expires_at") or "")
+            if expires_at and expires_at < ts:
+                raise HTTPException(410, "启动会话已过期")
+
+            safe_occupier: dict[str, Any] | None = None
+            if isinstance(occupier, dict):
+                safe_occupier = {}
+                for key in ("kind", "port", "pid", "process_name", "server_url", "node_id", "node_name", "summary"):
+                    val = occupier.get(key)
+                    if val is None:
+                        continue
+                    if isinstance(val, (int, bool)):
+                        safe_occupier[key] = val
+                    else:
+                        safe_occupier[key] = str(sanitize_summary(str(val), key_hint=key))[:240]
+
+            p["status"] = clean_status
+            if requested_port is not None:
+                p["requested_port"] = int(requested_port)
+            if active_port is not None:
+                p["active_port"] = int(active_port)
+            if suggested_port is not None:
+                p["suggested_port"] = int(suggested_port)
+            if node_id is not None:
+                p["node_id"] = str(node_id).strip()[:120] or None
+            if node_name is not None:
+                p["node_name"] = str(sanitize_summary(str(node_name)))[:120] or None
+            p["error_code"] = (str(error_code).strip()[:64] if error_code else None)
+            p["message"] = str(sanitize_summary(str(message)))[:500] if message else None
+            p["occupier"] = safe_occupier
+            p["updated_at"] = ts
+            row.payload = p
+            row.updated_at = ts
+            db.commit()
+        return {"ok": True, "launch_id": launch_id, "status": clean_status}
 
     def resolve_gui_installer_download(self, os_key: str, base_url: str) -> dict[str, Any]:
         if os_key not in SUPPORTED_AGENT_OS:

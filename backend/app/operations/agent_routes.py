@@ -62,6 +62,20 @@ class AgentResultInput(BaseModel):
     error_class: str | None = None
 
 
+class AgentLaunchReportInput(BaseModel):
+    launch_id: str = Field(min_length=1, max_length=120)
+    launch_token: str = Field(min_length=1, max_length=200)
+    status: str = Field(min_length=1, max_length=32)
+    error_code: str | None = Field(default=None, max_length=64)
+    message: str | None = Field(default=None, max_length=600)
+    requested_port: int | None = Field(default=None, ge=1024, le=65535)
+    active_port: int | None = Field(default=None, ge=1024, le=65535)
+    suggested_port: int | None = Field(default=None, ge=1024, le=65535)
+    node_id: str | None = Field(default=None, max_length=120)
+    node_name: str | None = Field(default=None, max_length=120)
+    occupier: dict[str, Any] | None = None
+
+
 def _parse_attempt_id_from_action(action_id: str) -> str | None:
     if not action_id.startswith("attempt-"):
         return None
@@ -410,3 +424,22 @@ def register_agent_routes(app):
             _FINALIZE_EXECUTOR.submit(_bg_finalize)
 
         return {"ok": True, "status": normalized}
+
+    @app.post("/internal/agents/launch-report")
+    def submit_launch_report(data: AgentLaunchReportInput):
+        ops_service = getattr(app.state, "ops_service", None)
+        if ops_service is None:
+            raise HTTPException(503, "运营服务尚未初始化")
+        return ops_service.record_agent_launch_report(
+            launch_id=data.launch_id,
+            launch_token=data.launch_token,
+            status=data.status,
+            error_code=data.error_code,
+            message=data.message,
+            requested_port=data.requested_port,
+            active_port=data.active_port,
+            suggested_port=data.suggested_port,
+            node_id=data.node_id,
+            node_name=data.node_name,
+            occupier=data.occupier,
+        )

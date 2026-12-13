@@ -14,7 +14,7 @@ import {
   CheckCircle2,
   ExternalLink,
 } from "lucide-react";
-import { api, post, probeLocalAgentHealth, type Row } from "../api";
+import { api, post, probeLocalAgentHealth, rememberLocalAgentPort, type Row } from "../api";
 import { Card, Field, Modal, Notice } from "./ui";
 import AgentDeployModal from "./AgentDeployModal";
 import VcatOnboardingCard from "./VcatOnboardingCard";
@@ -111,6 +111,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   // Local check & one-click repair modal state
   const [repairNode, setRepairNode] = useState<Row | null>(null);
   const [repairMcpToken, setRepairMcpToken] = useState("");
+  const [repairPortInput, setRepairPortInput] = useState("18899");
   const [localCheck, setLocalCheck] = useState<LocalCheckState>({
     checking: false,
     checkedAt: null,
@@ -295,6 +296,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   const openRepairModal = (n: Row) => {
     setRepairNode(n);
     setRepairMcpToken("");
+    setRepairPortInput(String(Number(n.local_port || 18899)));
     void runLocalCheck(n);
   };
 
@@ -312,12 +314,55 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
     });
 
   const executeLocalRepair = async (
-    action: "reconnect_heartbeat" | "rebind_pair" | "update_mcp_token" | "ensure_daemon" | "launch_vcat" | "protocol_repair",
+    action: "reconnect_heartbeat" | "rebind_pair" | "update_mcp_token" | "ensure_daemon" | "launch_vcat" | "protocol_repair" | "change_port",
   ) => {
     if (!repairNode) return;
-    const port = Number(repairNode.local_port || 18899);
+    const port = Number(localCheck.health?.local_port || repairNode.local_port || 18899);
     setLocalCheck((prev) => ({ ...prev, repairing: true, repairMessage: null, repairOk: null }));
     try {
+      if (action === "change_port") {
+        const nextPort = Number(repairPortInput);
+        if (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535) {
+          throw new Error("请输入有效的服务端口（1024 至 65535 之间）");
+        }
+        const ticket = await getOptionalLocalTicket(repairNode.id);
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (ticket) headers["X-Local-Ticket"] = ticket;
+        const resp = await fetch(`http://127.0.0.1:${port}/local/repair`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            action: "change_port",
+            local_port: nextPort,
+            server_url: window.location.origin,
+          }),
+        });
+        const body = (await resp.json().catch(() => ({}))) as Row;
+        if (!resp.ok) {
+          if (body.suggested_port) {
+            setRepairPortInput(String(body.suggested_port));
+          }
+          throw new Error(String(body.detail || `修改服务端口失败 (HTTP ${resp.status})`));
+        }
+        rememberLocalAgentPort(nextPort, {
+          node_id: repairNode.id,
+          node_name: repairNode.name,
+          server_url: window.location.origin,
+        });
+        const updatedNode = { ...repairNode, local_port: nextPort };
+        setRepairNode(updatedNode);
+        await probeLocalAgentHealth(true, nextPort);
+        fetchLatest();
+        await runLocalCheck(updatedNode);
+        setLocalCheck((prev) => ({
+          ...prev,
+          repairing: false,
+          repairOk: true,
+          repairMessage: `本机服务端口已成功修改为 ${nextPort} 并同步至服务端！`,
+        }));
+        ctx.notify(`本机执行端服务端口已切换为 ${nextPort}`);
+        return;
+      }
       if (action === "protocol_repair") {
         const pair = (await post("/ops/nodes/pair-code", { label: repairNode.name || "本机执行端" })) as Row;
         const url =
@@ -923,6 +968,38 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                         一键补齐开机自启
                       </button>
                     )}
+                  </div>
+
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 8,
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      border: "1px solid #e2e8f0",
+                      background: "#f8fafc",
+                      fontSize: 12,
+                    }}
+                  >
+                    <span>修改本机服务端口：</span>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={repairPortInput}
+                      onChange={(e) => setRepairPortInput(e.target.value)}
+                      aria-label="本机服务端口"
+                      style={{ width: 100 }}
+                    />
+                    <button
+                      type="button"
+                      disabled={localCheck.repairing}
+                      onClick={() => executeLocalRepair("change_port")}
+                    >
+                      保存并切换端口
+                    </button>
                   </div>
 
                   {Array.isArray(localCheck.diagnose?.log_tail) && localCheck.diagnose.log_tail.length > 0 && (
