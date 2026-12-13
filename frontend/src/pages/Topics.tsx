@@ -202,8 +202,6 @@ export default function Topics(
   const [budgetError, setBudgetError] = useState(false);
   const [budgetAutoRetries, setBudgetAutoRetries] = useState(0);
   const [quotaAlert, setQuotaAlert] = useState<{ title: string; detail: string } | null>(null);
-  const [backfillingFollowers, setBackfillingFollowers] = useState(false);
-  const [batchCommenting, setBatchCommenting] = useState(false);
   const [syncingFeishu, setSyncingFeishu] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
   const [usageDate, setUsageDate] = useState('');
@@ -466,22 +464,6 @@ export default function Topics(
     }
   }
 
-  const missingFollowerAuthors = (() => {
-    const seen = new Set<string>();
-    const list: Row[] = [];
-    for (const r of activeRows) {
-      if (!r.author_id || seen.has(r.author_id)) continue;
-      const a = authors.find((item) => item.id === r.author_id);
-      if (!a) continue;
-      const plat = String(a.platform || sourcePlatform(r));
-      if ((plat === '抖音' || plat === '小红书') && authorMissingFollowers(a, plat) && canRefreshAuthorProfile(a)) {
-        seen.add(a.id);
-        list.push(a);
-      }
-    }
-    return list;
-  })();
-
   function showQuotaAlert(actionName: string) {
     const usage = service.today_calls != null && service.daily_budget != null
       ? `（今日已用 ${count(service.today_calls)} / ${count(service.daily_budget)} 次）`
@@ -493,7 +475,7 @@ export default function Topics(
   }
 
   async function handleRefreshAuthorFollowers(materialId: string, authorRow: Row) {
-    if (rowActionBusy || backfillingFollowers) return;
+    if (rowActionBusy) return;
     if (budgetExhausted) {
       showQuotaAlert('刷新博主粉丝数');
       return;
@@ -518,76 +500,6 @@ export default function Topics(
       }
     } finally {
       setRowActionBusy(null);
-    }
-  }
-
-  async function handleBackfillFollowers() {
-    if (rowActionBusy || backfillingFollowers || !missingFollowerAuthors.length) return;
-    if (budgetExhausted) {
-      showQuotaAlert('补全缺失粉丝数');
-      return;
-    }
-    setBackfillingFollowers(true);
-    try {
-      const res = await post('/authors/backfill-followers', {
-        limit: Math.min(20, missingFollowerAuthors.length),
-        platform: source === 'all' ? null : source,
-        include_channels: source === '视频号',
-      });
-      c.notify(res?.notice || '已完成博主粉丝数补全');
-      setPulse((v) => v + 1);
-      setBudgetPulse((v) => v + 1);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '批量补全粉丝数失败，请稍后重试';
-      if (msg.includes('已用满') || msg.includes('额度')) {
-        setBudgetPulse((v) => v + 1);
-        showQuotaAlert('补全缺失粉丝数');
-      } else {
-        c.notify(msg);
-      }
-    } finally {
-      setBackfillingFollowers(false);
-    }
-  }
-
-  const pendingCommentMaterials = activeRows.filter(
-    (r) =>
-      !r.read_only
-      && r.source_type === 'tikhub'
-      && Boolean(r.platform_id)
-      && (r.comments_status === 'failed' || r.comments_status === 'skipped')
-      && r.comments_count !== 0,
-  );
-
-  async function handleBatchComments() {
-    if (rowActionBusy || backfillingFollowers || batchCommenting || !pendingCommentMaterials.length) return;
-    if (budgetExhausted) {
-      showQuotaAlert('批量补采评论');
-      return;
-    }
-    const targetLimit = Math.min(10, pendingCommentMaterials.length);
-    const perWorkComments = commentLimit > 0 ? commentLimit : 20;
-    setBatchCommenting(true);
-    try {
-      const res = await post('/collection/materials/batch-comments', {
-        material_ids: pendingCommentMaterials.slice(0, targetLimit).map((m) => m.id),
-        limit: targetLimit,
-        comment_limit: perWorkComments,
-        include_skipped: true,
-      });
-      c.notify(res?.notice || `已提交批量补采评论任务（${targetLimit} 条素材）`);
-      setPulse((v) => v + 1);
-      setBudgetPulse((v) => v + 1);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '提交批量补采评论失败，请稍后重试';
-      if (msg.includes('已用满') || msg.includes('额度')) {
-        setBudgetPulse((v) => v + 1);
-        showQuotaAlert('批量补采评论');
-      } else {
-        c.notify(msg);
-      }
-    } finally {
-      setBatchCommenting(false);
     }
   }
 
@@ -874,28 +786,6 @@ export default function Topics(
       subtitle={`当前池内 ${activeRows.length} 条内容 · 筛选后 ${shown.length} 条${pendingCount > 0 ? ` · 另有 ${pendingCount} 条在「待处理素材」` : ''}${excludedRows.length > 0 ? ` · ${excludedRows.length} 条已移至底部不要池` : ''}`}
       action={
         <div className="button-row">
-          {pendingCommentMaterials.length > 0 && (
-            <button
-              type="button"
-              disabled={Boolean(rowActionBusy) || backfillingFollowers || batchCommenting}
-              title="按剩余额度批量补采失败或未采评素材的评论（每条约消耗 1 次当日采集额度）"
-              onClick={() => void handleBatchComments()}
-            >
-              <MessageSquareText size={15} />
-              {batchCommenting ? '正在提交补采…' : `批量补采评论（${pendingCommentMaterials.length}）`}
-            </button>
-          )}
-          {missingFollowerAuthors.length > 0 && c.can('authors') && (
-            <button
-              type="button"
-              disabled={Boolean(rowActionBusy) || backfillingFollowers}
-              title="批量拉取当前列表中缺失粉丝数的历史博主资料（抖音 / 小红书），按实际调用计入当日采集配额"
-              onClick={() => void handleBackfillFollowers()}
-            >
-              <RefreshCw size={15} className={backfillingFollowers ? 'inline-spin' : undefined} />
-              {backfillingFollowers ? '正在补全粉丝数…' : `补全缺失粉丝数（${missingFollowerAuthors.length}）`}
-            </button>
-          )}
           {pendingCount > 0 && (
             <button type="button" onClick={() => c.go('pending-materials')}>
               前往待处理素材（{pendingCount}）
@@ -940,9 +830,6 @@ export default function Topics(
       {rowActionBusy && (
         <CartoonLoading compact floating text={rowActionBusy.label} />
       )}
-      {backfillingFollowers && (
-        <CartoonLoading compact floating text={`正在批量补全历史博主粉丝数（本批最多 ${Math.min(20, missingFollowerAuthors.length)} 位），请稍等…`} />
-      )}
       {(active || processingTranscripts) && <CartoonLoading compact text={active ? '搜索任务正在后台执行，内容与评论将自动刷新，请稍等…' : '逐字稿正在后台提取与同步，选为对标素材后可在「待处理素材」查看详情，请稍等…'} />}
       {materialsError && !rows.length && <div className="button-row"><p className="error-text" role="alert">素材列表读取失败：{materialsError}</p><button type="button" onClick={reloadMaterials}>重新加载</button></div>}
       {materialsLoading && !rows.length ? <CartoonLoading text="正在加载爆款素材，请稍等…" /> : shown.length ? <div className="table-scroll"><table className="topics-table"><thead><tr><th>素材 / 来源博主</th>{isAdmin && <th>获取人</th>}<th>发布时间</th><th>互动数据</th><th>爆款指标</th><th>操作</th></tr></thead><tbody>{materialPage.items.map((r) => {
@@ -978,13 +865,13 @@ export default function Topics(
           missingFans
             ? (a?.followers_unavailable_reason
               || (platName === '小红书'
-                ? '历史采集未拉取小红书博主详情，点击右侧「刷新」或顶部「补全缺失粉丝数」可立即补全'
+                ? '历史采集未拉取小红书博主详情，点击右侧「刷新」可立即补全'
                 : platName === '视频号'
                   ? '微信视频号默认搜索不返回粉丝数，可点击右侧「刷新」尝试获取（部分账号未公开）'
-                  : '历史采集或当日配额耗尽时未补齐抖音作者详情，点击右侧「刷新」或顶部「补全缺失粉丝数」可立即补全'))
+                  : '历史采集或当日配额耗尽时未补齐抖音作者详情，点击右侧「刷新」可立即补全'))
             : '';
         return <tr key={r.id} className={isRowBusy ? 'is-row-busy' : undefined}>
-          <td><div className="topic-material"><div className="topic-cover">{r.cover ? <img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{platName}</span> <button className="text-button" onClick={() => c.go('authors')}>{a?.title || r.author || '未记录作者'}</button> · <span title={followersHint}>粉丝 {followersDisplay}</span>{canRefreshFans && a && <> <button type="button" className="text-button" style={{ fontSize: 11, padding: '0 2px' }} disabled={Boolean(rowActionBusy) || backfillingFollowers} title="立即获取该博主实时粉丝数（消耗 1 次当日采集配额）" onClick={() => void handleRefreshAuthorFollowers(r.id, a)}>{isRowBusy && rowActionBusy?.action === 'refresh-author' ? '刷新中…' : '刷新'}</button></>} · <span title={r.duration != null && Number(r.duration) > 0 ? `原视频时长约 ${Math.round(Number(r.duration))} 秒` : '暂无视频时长信息'}>{formatDuration(r.duration)}</span></small><small>
+          <td><div className="topic-material"><div className="topic-cover">{r.cover ? <img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{platName}</span> <button className="text-button" onClick={() => c.go('authors')}>{a?.title || r.author || '未记录作者'}</button> · <span title={followersHint}>粉丝 {followersDisplay}</span>{canRefreshFans && a && <> <button type="button" className="text-button" style={{ fontSize: 11, padding: '0 2px' }} disabled={Boolean(rowActionBusy)} title="立即获取该博主实时粉丝数（消耗 1 次当日采集配额）" onClick={() => void handleRefreshAuthorFollowers(r.id, a)}>{isRowBusy && rowActionBusy?.action === 'refresh-author' ? '刷新中…' : '刷新'}</button></>} · <span title={r.duration != null && Number(r.duration) > 0 ? `原视频时长约 ${Math.round(Number(r.duration))} 秒` : '暂无视频时长信息'}>{formatDuration(r.duration)}</span></small><small>
             来源词：{sourceKeyword ? <mark className="topic-source-keyword">{sourceKeyword}</mark> : (r.legacy_source ? '保险行业历史存档' : '手工录入')}
           </small><div className="button-row">{r.source?.startsWith('https://') && <a href={r.source} target="_blank" rel="noreferrer">看原内容 <ExternalLink size={12} /></a>}<Badge value={r.status} /></div></div></div></td>
           {isAdmin && <td className="topic-collector"><strong>{r.collector_name || '—'}</strong></td>}
