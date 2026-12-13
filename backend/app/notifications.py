@@ -647,6 +647,62 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
                     'target_id': acc_id or None,
                 })
 
+    # 7. Active expired-account login reminders & precheck alerts (auto-cleared once account recovers)
+    ops_service = getattr(app.state, 'ops_service', None)
+    if ops_service is not None:
+        try:
+            health = ops_service.account_health_summary(user)
+            expired_map = {
+                str(a['id']): a
+                for a in (health.get('accounts') or [])
+                if a.get('availability_status') == 'platform_expired' and a.get('can_operate_node')
+            }
+            if expired_map:
+                # Prefer precheck upcoming publish alert if exists for that account
+                alerted_acc_ids: set[str] = set()
+                for row in db.scalars(select(Record).where(Record.kind == 'account_login_alert')):
+                    p = row.payload if isinstance(row.payload, dict) else {}
+                    acc_id = str(p.get('account_id') or '')
+                    if acc_id not in expired_map:
+                        continue
+                    acc_info = expired_map[acc_id]
+                    alerted_acc_ids.add(acc_id)
+                    exp_marker = str(p.get('expired_marker') or acc_info.get('login_expired_at') or '')
+                    items.append({
+                        'id': f'account-login-precheck:{row.id}:{exp_marker}',
+                        'category': 'account_login',
+                        'level': 'warn',
+                        'title': f'排期前预警：{acc_info.get("nickname") or "业务账号"} 未登录',
+                        'message': str(p.get('message') or f'{acc_info.get("platform_name")} 账号登录已失效，请尽快扫码重登'),
+                        'created_at': row.updated_at or row.created_at,
+                        'page': 'ops-accounts',
+                        'target_id': acc_id,
+                        'account_id': acc_id,
+                        'account_nickname': acc_info.get('nickname') or '',
+                        'platform_name': acc_info.get('platform_name') or '',
+                        'can_operate_node': True,
+                    })
+                for acc_id, acc_info in expired_map.items():
+                    if acc_id in alerted_acc_ids:
+                        continue
+                    exp_ts = str(acc_info.get('login_expired_at') or acc_info.get('login_checked_at') or now())
+                    items.append({
+                        'id': f'account-login-expired:{acc_id}:{exp_ts[:19]}',
+                        'category': 'account_login',
+                        'level': 'warn',
+                        'title': f'业务账号未登录：{acc_info.get("nickname") or "未命名账号"}',
+                        'message': f'{acc_info.get("platform_name") or "平台"} · {acc_info.get("login_status") or "登录失效"}，请点击「立即登录」扫码恢复',
+                        'created_at': exp_ts,
+                        'page': 'ops-accounts',
+                        'target_id': acc_id,
+                        'account_id': acc_id,
+                        'account_nickname': acc_info.get('nickname') or '',
+                        'platform_name': acc_info.get('platform_name') or '',
+                        'can_operate_node': True,
+                    })
+        except Exception:
+            pass
+
     items.sort(key=lambda item: str(item.get('created_at') or ''), reverse=True)
     return items[:limit]
 
@@ -687,6 +743,19 @@ def register(app, get_db, current):
             ).all():
                 if _can_live_row_meta(db, user, 'materials', m_ip, m_owner):
                     pending_mat_count += 1
+        account_health = {
+            'revision': now(),
+            'expired_operable_count': 0,
+            'expired_readonly_count': 0,
+            'node_offline_count': 0,
+            'accounts': [],
+        }
+        ops_service = getattr(app.state, 'ops_service', None)
+        if ops_service is not None:
+            try:
+                account_health = ops_service.account_health_summary(user)
+            except Exception:
+                pass
         return {
             'unread_count': unread,
             'items': result,
@@ -694,6 +763,7 @@ def register(app, get_db, current):
             'pending_materials': {'count': pending_mat_count},
             'unread_dm': unread_dm_summary(db, user),
             'transcript_queue': transcript_queue_summary(db, user),
+            'account_health': account_health,
         }
 
     @app.post('/api/notifications/read')

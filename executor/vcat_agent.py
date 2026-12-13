@@ -1582,6 +1582,14 @@ class VcatAgentRunner:
         self.uninstall_dry_run = False
         self._hb_wake = threading.Event()
         self._state_lock = threading.RLock()
+        self._account_snapshot_interval_sec = max(
+            15.0, float(os.environ.get("VCAT_ACCOUNT_SNAPSHOT_INTERVAL", "60") or "60")
+        )
+        self._account_snapshot_full_sec = 300.0
+        self._last_account_snapshot_ts: float = 0.0
+        self._last_account_snapshot_sent_ts: float = 0.0
+        self._last_account_snapshot_hash: str = ""
+        self._account_snapshot_dirty: bool = True
 
         saved: dict[str, Any] = {}
         if self.creds_path.is_file():
@@ -1990,6 +1998,73 @@ class VcatAgentRunner:
                 "tool_count": 0,
             }
 
+    def _collect_account_snapshot_for_heartbeat(self) -> tuple[list[dict[str, Any]] | None, str | None]:
+        """Collect lightweight local account login status snapshot for heartbeat delta sync."""
+        now_mono = time.monotonic()
+        if not self._account_snapshot_dirty and (now_mono - self._last_account_snapshot_ts) < self._account_snapshot_interval_sec:
+            return None, None
+        self._last_account_snapshot_ts = now_mono
+        items: list[dict[str, Any]] = []
+        seen_uids: set[str] = set()
+        page = 1
+        page_size = 100
+        try:
+            while page <= 10:
+                mcp_res = self._call_mcp_tool(
+                    "vcat_list_accounts",
+                    {"page": page, "pageSize": page_size},
+                    timeout=8.0,
+                )
+                if "error" in mcp_res:
+                    return None, None
+                r = mcp_res.get("result") or {}
+                if r.get("isError"):
+                    return None, None
+                payload = _extract_mcp_payload(r)
+                if not isinstance(payload, dict):
+                    return None, None
+                batch = payload.get("list") or payload.get("accounts") or []
+                if not isinstance(batch, list):
+                    break
+                for raw in batch:
+                    if not isinstance(raw, dict):
+                        continue
+                    v_uid = str(raw.get("uid") or "").strip()
+                    if not v_uid or v_uid in seen_uids:
+                        continue
+                    seen_uids.add(v_uid)
+                    items.append(
+                        {
+                            "uid": v_uid,
+                            "platform": str(raw.get("platform") or "").strip(),
+                            "nickname": str(raw.get("nickname") or "").strip(),
+                            "login_status": str(raw.get("loginStatus") or raw.get("login_status") or "").strip(),
+                        }
+                    )
+                total_remote = payload.get("total")
+                if len(batch) < page_size:
+                    break
+                if total_remote is not None and len(items) >= int(total_remote):
+                    break
+                page += 1
+        except Exception:
+            return None, None
+
+        if not items:
+            return None, None
+        items.sort(key=lambda x: (x["uid"], x["platform"]))
+        digest = hashlib.sha256(
+            json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        should_send = (
+            self._account_snapshot_dirty
+            or digest != self._last_account_snapshot_hash
+            or (now_mono - self._last_account_snapshot_sent_ts) >= self._account_snapshot_full_sec
+        )
+        if not should_send:
+            return None, None
+        return items, digest
+
     def heartbeat_once(self) -> dict[str, Any]:
         if not self.node_secret or (not self.server_url and self._server_client is None):
             raise RuntimeError("本机执行端尚未完成配对")
@@ -2021,6 +2096,11 @@ class VcatAgentRunner:
             "local_port": self.local_port,
             "capabilities": caps,
         }
+        snapshot_digest: str | None = None
+        if ready:
+            snap_items, snapshot_digest = self._collect_account_snapshot_for_heartbeat()
+            if snap_items:
+                payload["accounts_snapshot"] = snap_items
         if self._pending_name_sync and self.node_name:
             payload["node_name"] = self.node_name
         try:
@@ -2047,6 +2127,10 @@ class VcatAgentRunner:
         self.last_heartbeat_error = None
         self.consecutive_heartbeat_failures = 0
         self.credentials_invalid = False
+        if snapshot_digest:
+            self._last_account_snapshot_hash = snapshot_digest
+            self._last_account_snapshot_sent_ts = time.monotonic()
+            self._account_snapshot_dirty = False
         srv_name = str(data.get("node_name") or "").strip()
         changed = False
         with self._state_lock:
@@ -3068,6 +3152,21 @@ class VcatAgentRunner:
 
         if cmd_lane != "instant_read":
             self._save_receipt(action_id, res)
+        if tool_name in {
+            "vcat_create_publish_task",
+            "vcat_create_draft",
+            "vcat_publish_draft",
+            "vcat_refresh_account_stats",
+            "vcat_start_post_sync",
+            "vcat_verify_account",
+            "vcat_verify_accounts",
+            "vcat_create_login_link",
+            "vcat_delete_login_link",
+            "vcat_remove_account",
+            "vcat_reply_comment",
+            "vcat_send_message",
+        } or not res.get("ok"):
+            self._account_snapshot_dirty = True
         _raise_for_status(self._post_server(f"/internal/agents/commands/{action_id}/result", res))
         return True
 

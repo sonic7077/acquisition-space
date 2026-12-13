@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Bell, CheckCheck, Clock, Loader2 } from "lucide-react";
+import { Bell, CheckCheck, Clock, Loader2, QrCode } from "lucide-react";
 import { post, type Row } from "../api";
 import { fmt } from "./ui";
+import { useAccountHealth } from "./AccountHealthContext";
 
 type FilterTab = "all" | "unread";
 
@@ -45,6 +46,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   media: "视频生成",
   publish: "发布",
   dm: "私信",
+  account_login: "账号登录",
 };
 
 export default function NotificationBell({
@@ -64,6 +66,7 @@ export default function NotificationBell({
   const [filter, setFilter] = useState<FilterTab>("all");
   const [busy, setBusy] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const { openRelogin } = useAccountHealth();
 
   useEffect(() => {
     if (!open) return;
@@ -76,7 +79,11 @@ export default function NotificationBell({
     return () => document.removeEventListener("mousedown", onDown);
   }, [open]);
 
-  const normalItems = items.filter((item) => item.level !== "error" && item.level !== "warn");
+  const normalItems = items.filter(
+    (item) =>
+      item.category === "account_login" ||
+      (item.level !== "error" && item.level !== "warn"),
+  );
   const visibleUnread = normalItems.filter((item) => !item.read).length;
   const effectiveUnread = normalItems.length === items.length ? unreadCount : visibleUnread;
   const filtered = normalItems.filter((item) => {
@@ -321,7 +328,33 @@ export default function NotificationBell({
                     ) : (
                       <p>{item.message}</p>
                     )}
-                    <small className="muted">{item.created_at ? fmt(item.created_at) : ""}</small>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <small className="muted">{item.created_at ? fmt(item.created_at) : ""}</small>
+                      {item.category === "account_login" && item.account_id && item.can_operate_node !== false && (
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          className="acc-login-badge"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            e.preventDefault();
+                            setOpen(false);
+                            openRelogin(String(item.account_id));
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.stopPropagation();
+                              e.preventDefault();
+                              setOpen(false);
+                              openRelogin(String(item.account_id));
+                            }
+                          }}
+                        >
+                          <QrCode size={11} />
+                          <span>立即登录</span>
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </button>
               ))

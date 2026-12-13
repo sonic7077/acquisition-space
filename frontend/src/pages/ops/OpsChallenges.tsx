@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { RefreshCw, QrCode, CheckCircle2, XCircle, ExternalLink } from "lucide-react";
 import { api, post, type Row } from "../../api";
 import { Badge, Card, Empty, Modal, Notice, fmt, safeHttpUrl } from "../../components/ui";
+import AccountNameWithLogin from "../../components/AccountNameWithLogin";
 import { type Ctx } from "../../context";
 
 const challengeTypeLabel = (type?: string) =>
@@ -115,7 +116,14 @@ export default function OpsChallenges(c: Ctx) {
                   <tr key={t.id}>
                     <td>{t.title || "未命名稿件"}</td>
                     <td>
-                      {t.platform} · {t.account_nickname}
+                      <AccountNameWithLogin
+                        accountId={t.account_id}
+                        nickname={t.account_nickname}
+                        platform={t.platform}
+                        showPlatform
+                        variant="table"
+                        onReloginSuccess={() => load()}
+                      />
                     </td>
                     <td>{fmt(t.planned_at_utc)}</td>
                     <td>
@@ -170,7 +178,21 @@ export default function OpsChallenges(c: Ctx) {
                   <tr key={ch.id}>
                     <td>{challengeTypeLabel(ch.challenge_type)}</td>
                     <td>{ch.platform_name}</td>
-                    <td>{ch.account_nickname || "新账号"}</td>
+                    <td>
+                      {ch.account_id || ch.account_nickname ? (
+                        <AccountNameWithLogin
+                          accountId={ch.account_id}
+                          nickname={ch.account_nickname}
+                          platform={ch.platform}
+                          platformName={ch.platform_name}
+                          variant="table"
+                          emptyText="新账号"
+                          onReloginSuccess={() => load()}
+                        />
+                      ) : (
+                        "新账号"
+                      )}
+                    </td>
                     <td>
                       <Badge value={ch.status} />
                     </td>

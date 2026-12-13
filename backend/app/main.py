@@ -654,6 +654,7 @@ def create_app(data_dir=None):
                 'prepublish_lead_minutes', 'catchup_minutes', 'preflight_minutes',
                 'draft_retry_max', 'draft_retry_interval_minutes',
                 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete',
+                'account_active_probe_enabled', 'account_active_probe_interval_minutes',
                 'agent_download_urls',
             },
             'rules': {'overlap_min', 'overlap_max'},
@@ -693,17 +694,19 @@ def create_app(data_dir=None):
                         prev_urls.update(cleaned_urls)
                         merged['agent_download_urls'] = {k: v for k, v in prev_urls.items() if v}
                     continue
-                if key in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'enable_freepublish', 'need_open_comment') and not isinstance(val, bool):
+                if key in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment') and not isinstance(val, bool):
                     raise HTTPException(422, '启用开关必须是布尔值')
                 if key == 'daily_budget' and (not isinstance(val, (int, float)) or isinstance(val, bool) or not 1 <= val <= 100000):
                     raise HTTPException(422, '每日调用预算须为1至100000')
                 if key in ('catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes') and (not isinstance(val, int) or isinstance(val, bool) or not 0 <= val <= 1440):
                     raise HTTPException(422, '时间窗口须为0至1440分钟')
+                if key == 'account_active_probe_interval_minutes' and (not isinstance(val, int) or isinstance(val, bool) or not 30 <= val <= 1440):
+                    raise HTTPException(422, '账号主动探活间隔须为30至1440分钟')
                 if key == 'draft_retry_max' and (not isinstance(val, int) or isinstance(val, bool) or not 0 <= val <= 20):
                     raise HTTPException(422, '草稿重试次数须为0至20')
                 if key == 'draft_retry_interval_minutes' and (not isinstance(val, int) or isinstance(val, bool) or not 1 <= val <= 120):
                     raise HTTPException(422, '草稿重试间隔须为1至120分钟')
-                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'enable_freepublish', 'need_open_comment', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'draft_retry_max', 'draft_retry_interval_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
+                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'account_active_probe_interval_minutes', 'draft_retry_max', 'draft_retry_interval_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
                     raise HTTPException(422, '配置字段必须为文本且不超过10000字符')
                 if section in ('framevideo', 'chanjing_agent', 'minimax_tts', 'wechat') and isinstance(val, str):
                     val = val.strip()

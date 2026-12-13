@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 import copy
+from dataclasses import replace as dc_replace
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -141,6 +142,120 @@ def _is_login_expired(login_status: str | None) -> bool:
     if not st:
         return False
     return any(k in st for k in ("失效", "过期", "未登录", "离线", "移除", "invalid", "expired"))
+
+
+_AUTH_SENSITIVE_MCP_TOOLS = frozenset(
+    {
+        "vcat_create_publish_task",
+        "vcat_create_draft",
+        "vcat_publish_draft",
+        "vcat_refresh_account_stats",
+        "vcat_start_post_sync",
+        "vcat_list_comments",
+        "vcat_list_message_sessions",
+        "vcat_get_session_messages",
+        "vcat_reply_comment",
+        "vcat_send_message",
+        "vcat_verify_account",
+    }
+)
+
+
+def _is_login_expired_error(
+    error_message: str | None,
+    payload: Any = None,
+    *,
+    status: str | None = None,
+) -> bool:
+    """Detect explicit platform account login/cookie expiration errors without false positives on node offline."""
+    if status in ("NODE_OFFLINE", "TIMEOUT", "UNKNOWN", "IN_PROGRESS"):
+        return False
+    chunks: list[str] = []
+    if error_message:
+        chunks.append(str(error_message))
+    if isinstance(payload, dict):
+        for k in ("message", "msg", "error", "detail", "reason", "loginStatus", "login_status", "code"):
+            v = payload.get(k)
+            if v is not None:
+                chunks.append(str(v))
+    elif isinstance(payload, str):
+        chunks.append(payload)
+    text = " ".join(chunks).strip().lower()
+    if not text:
+        return False
+    # Exclude local executor / MCP token errors which belong to node_offline, not platform account login
+    if any(
+        noise in text
+        for noise in (
+            "本机发布端服务令牌",
+            "vcat_mcp_token",
+            "执行节点离线",
+            "本机执行端",
+            "本机媒体文件不存在",
+            "local_file_missing",
+            "connection refused",
+            "timed out",
+        )
+    ):
+        return False
+    return any(
+        kw in text
+        for kw in (
+            "登录失效",
+            "登录已失效",
+            "登录过期",
+            "登录已过期",
+            "账号已掉线",
+            "账号离线",
+            "账号未登录",
+            "未登录",
+            "请重新登录",
+            "重新扫码登录",
+            "cookie失效",
+            "cookie已失效",
+            "cookie过期",
+            "cookie已过期",
+            "cookie invalid",
+            "cookie expired",
+            "session expired",
+            "login expired",
+            "login invalid",
+            "not logged in",
+            "auth expired",
+            "need relogin",
+            "需要重新登录",
+        )
+    )
+
+
+def _apply_account_login_status(
+    acc: PlatformAccount,
+    new_status: str,
+    *,
+    source: str,
+    checked_at: str | None = None,
+) -> bool:
+    """Update PlatformAccount login_status & freshness metadata consistently. Returns True on valid<->expired flip."""
+    ts = checked_at or now()
+    clean_new = str(new_status or "").strip()
+    if not clean_new:
+        acc.login_checked_at = ts
+        return False
+    old_status = str(acc.login_status or "").strip()
+    was_expired = _is_login_expired(old_status)
+    now_expired = _is_login_expired(clean_new)
+    flipped = (old_status != clean_new) and (was_expired != now_expired)
+    acc.login_status = clean_new
+    acc.login_checked_at = ts
+    acc.login_status_source = source
+    if now_expired:
+        if not acc.login_expired_at:
+            acc.login_expired_at = ts
+    else:
+        acc.login_expired_at = None
+    if old_status != clean_new:
+        acc.updated_at = ts
+    return flipped
 
 
 def _to_shanghai_schedule(utc_iso: str) -> str:
@@ -401,6 +516,10 @@ def _account_dict(
         "team_id": a.team_id,
         "ip_id": a.ip_id,
         "login_status": _clean_legacy_login_status(a.login_status),
+        "login_checked_at": a.login_checked_at,
+        "login_status_source": a.login_status_source or "",
+        "login_expired_at": a.login_expired_at,
+        "last_login_sub_type": a.last_login_sub_type,
         "availability_status": avail_status,
         "availability_reason": avail_reason,
         "account_status": a.account_status or ("removed" if not a.active else "active"),
@@ -1032,6 +1151,20 @@ class VcatOperationsService:
             with self.Session() as db:
                 db.connection().exec_driver_sql("BEGIN IMMEDIATE")
                 node_row = db.get(ExecutorNode, resolved_node_id)
+                if account_id:
+                    acc_row = db.get(PlatformAccount, account_id)
+                    if acc_row and acc_row.active and acc_row.platform != "GongZhongHao":
+                        if not res.ok and _is_login_expired_error(
+                            res.error_message, res.payload, status=res.status
+                        ):
+                            _apply_account_login_status(acc_row, "登录失效", source="action_error")
+                            if not res.error_class:
+                                res = dc_replace(res, error_class="ACCOUNT_LOGIN_EXPIRED")
+                        elif res.ok and tool_name in _AUTH_SENSITIVE_MCP_TOOLS:
+                            if _is_login_expired(acc_row.login_status):
+                                _apply_account_login_status(acc_row, "登录有效", source="action_error")
+                            else:
+                                acc_row.login_checked_at = now()
                 self._log_action(
                     db,
                     actor_id=actor.id if actor else None,
@@ -2397,6 +2530,7 @@ class VcatOperationsService:
         default_source: str = "agent_sync",
         mark_missing: bool = True,
         allow_revive_deleted: bool = False,
+        status_source: str = "manual_sync",
     ) -> tuple[int, int]:
         returned_uids: set[str] = set()
         seen_batch_keys: set[tuple[str, str]] = set()
@@ -2510,15 +2644,24 @@ class VcatOperationsService:
                     existing.remark = remark
                 if fans_total is not None:
                     existing.fans_total = fans_total
-                existing.login_status = str(raw.get("loginStatus") or existing.login_status)
+                ts_sync = now()
+                raw_login_status = str(raw.get("loginStatus") or existing.login_status or "").strip()
+                if raw_login_status:
+                    _apply_account_login_status(
+                        existing, raw_login_status, source=status_source, checked_at=ts_sync
+                    )
+                else:
+                    existing.login_checked_at = ts_sync
                 existing.active = True
                 if (existing.account_status or "active") != "disabled":
                     existing.account_status = "active"
                 if allow_revive_deleted:
                     existing.deleted_at = None
                 existing.removed_at = None
-                existing.updated_at = now()
+                existing.updated_at = ts_sync
             else:
+                ts_sync = now()
+                init_login_status = str(raw.get("loginStatus") or "未知")
                 db.add(
                     PlatformAccount(
                         id=uid(),
@@ -2535,7 +2678,10 @@ class VcatOperationsService:
                         tags_json=tags_clean,
                         remark=remark,
                         fans_total=fans_total,
-                        login_status=str(raw.get("loginStatus") or "未知"),
+                        login_status=init_login_status,
+                        login_checked_at=ts_sync,
+                        login_status_source=status_source,
+                        login_expired_at=ts_sync if _is_login_expired(init_login_status) else None,
                         account_status="active",
                         bound_by=actor.id,
                     )
@@ -3113,7 +3259,15 @@ class VcatOperationsService:
             return 409, reason
         return None
 
-    def list_schedule_accounts(self, actor: User, ip_id: str | None, platform: str) -> list[dict[str, Any]]:
+    def list_schedule_accounts(
+        self,
+        actor: User,
+        ip_id: str | None,
+        platform: str,
+        *,
+        include_expired: bool = False,
+    ) -> list[dict[str, Any]]:
+        relay_bus = getattr(self.app.state, "relay_bus", None)
         with self.Session() as db:
             if ip_id:
                 require_ip(db, actor, ip_id)
@@ -3129,6 +3283,7 @@ class VcatOperationsService:
                 )
             )
             out = []
+            expired_out = []
             wx_candidates: list[tuple[PlatformAccount, dict[str, Any]]] = []
             for account in accounts:
                 is_wx = platform_code == "GongZhongHao"
@@ -3138,7 +3293,8 @@ class VcatOperationsService:
                     if (is_wx and not account.owner_user_id)
                     else node
                 )
-                if not self._schedule_account_error(db, actor, account, access_node, ip_id, platform_code):
+                err = self._schedule_account_error(db, actor, account, access_node, ip_id, platform_code)
+                if not err:
                     if is_wx:
                         wx_candidates.append((account, self._wechat_creds_for_account(db, account)))
                     else:
@@ -3146,9 +3302,32 @@ class VcatOperationsService:
                             "id": account.id,
                             "nickname": account.nickname,
                             "vendor_uid": account.vendor_uid,
+                            "platform": account.platform,
+                            "platform_name": account.platform_name or PLATFORM_CN_MAP.get(account.platform, account.platform),
                             "node_id": node.id if node else account.node_id,
                             "node_name": node.name if node else None,
+                            "login_status": _clean_legacy_login_status(account.login_status),
+                            "availability_status": "ready",
+                            "can_operate_node": True,
                         })
+                elif include_expired and not is_wx and err[0] == 409:
+                    active_poll = bool(relay_bus and access_node and relay_bus.is_long_polling(access_node.id))
+                    avail, reason = _account_availability(account, access_node, active_poll=active_poll)
+                    if avail == "platform_expired":
+                        expired_out.append({
+                            "id": account.id,
+                            "nickname": account.nickname,
+                            "vendor_uid": account.vendor_uid,
+                            "platform": account.platform,
+                            "platform_name": account.platform_name or PLATFORM_CN_MAP.get(account.platform, account.platform),
+                            "node_id": node.id if node else account.node_id,
+                            "node_name": node.name if node else None,
+                            "login_status": _clean_legacy_login_status(account.login_status),
+                            "availability_status": "platform_expired",
+                            "availability_reason": reason,
+                            "can_operate_node": True,
+                        })
+            out.extend(expired_out)
             if platform_code == "GongZhongHao":
                 wx_candidates.sort(
                     key=lambda pair: (
@@ -3713,6 +3892,11 @@ class VcatOperationsService:
         with self.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             acc = db.get(PlatformAccount, account_id) if account_id else None
+            if acc and plat_code == "Channels" and resolved_sub_type in (1, 2):
+                acc.last_login_sub_type = resolved_sub_type
+            baseline_payload = dict(baseline_snapshot)
+            if resolved_sub_type is not None:
+                baseline_payload["sub_type"] = resolved_sub_type
             ch = AuthChallenge(
                 id=uid(),
                 node_id=node.id,
@@ -3722,7 +3906,7 @@ class VcatOperationsService:
                 status="WAITING_SCAN",
                 vendor_link_id=str(chosen.get("id") or ""),
                 encrypted_url=self.app.state.secrets.encrypt(str(chosen["url"])),
-                baseline_accounts_json=baseline_snapshot,
+                baseline_accounts_json=baseline_payload,
                 expires_at=expires,
                 created_by=actor.id,
             )
@@ -3736,6 +3920,7 @@ class VcatOperationsService:
         account_id: str,
         *,
         sub_type: int | None = None,
+        force_new: bool = False,
     ) -> dict[str, Any]:
         with self.Session() as db:
             acc = db.get(PlatformAccount, account_id)
@@ -3749,11 +3934,42 @@ class VcatOperationsService:
                 raise HTTPException(422, "公众号暂不支持渠道推广器上号链接，请使用公众号草稿流程")
             plat_cn = PLATFORM_CN_MAP.get(acc.platform, acc.platform_name or acc.platform)
             acc_id = acc.id
+            effective_sub_type = sub_type
+            if acc.platform == "Channels" and effective_sub_type is None:
+                effective_sub_type = acc.last_login_sub_type if acc.last_login_sub_type in (1, 2) else 1
+
+            # Reuse a recent active WAITING_SCAN challenge (<5 min) for the same account & sub_type
+            if not force_new:
+                reuse_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+                now_iso = now()
+                recent = db.scalar(
+                    select(AuthChallenge)
+                    .where(
+                        AuthChallenge.account_id == acc_id,
+                        AuthChallenge.created_by == actor.id,
+                        AuthChallenge.challenge_type == "account_relogin",
+                        AuthChallenge.status == "WAITING_SCAN",
+                        AuthChallenge.created_at >= reuse_cutoff,
+                        AuthChallenge.expires_at > now_iso,
+                    )
+                    .order_by(AuthChallenge.created_at.desc())
+                )
+                if recent and recent.encrypted_url:
+                    base_json = recent.baseline_accounts_json if isinstance(recent.baseline_accounts_json, dict) else {}
+                    recent_sub = base_json.get("sub_type")
+                    same_sub = (acc.platform != "Channels") or (recent_sub in (None, effective_sub_type))
+                    ref_node = nodes.get(recent.node_id) if recent.node_id else None
+                    node_ok = bool(ref_node and ref_node.status != "revoked" and _effective_node_status(ref_node) == "online")
+                    if same_sub and node_ok:
+                        d = self._challenge_dict(recent, include_url=True, account=acc)
+                        d["reused"] = True
+                        return d
+
         return self.create_login_link_challenge(
             actor,
             plat_cn,
             node_id=None,
-            sub_type=sub_type,
+            sub_type=effective_sub_type,
             account_id=acc_id,
             challenge_type="account_relogin",
         )
@@ -4022,6 +4238,7 @@ class VcatOperationsService:
                 default_source="web_iframe",
                 mark_missing=False,
                 allow_revive_deleted=True,
+                status_source="relogin_poll",
             )
             ch = db.get(AuthChallenge, challenge_id)
             if ch:
@@ -5225,6 +5442,30 @@ class VcatOperationsService:
                 att.verification_detail = "提交超时，系统将自动按批次核对本机发布端任务列表确认结果"
                 target.status = "UNKNOWN"
                 target.last_error_stage = "draft" if tool_name == "vcat_create_draft" else "publish"
+            elif res.error_class == "ACCOUNT_LOGIN_EXPIRED" or _is_login_expired_error(
+                res.error_message, res.payload, status=res.status
+            ):
+                if acc and acc.active and acc.platform != "GongZhongHao":
+                    _apply_account_login_status(acc, "登录失效", source="action_error", checked_at=current_utc)
+                att.state = "REJECTED"
+                target.status = "REJECTED"
+                target.next_draft_retry_at_utc = None
+                target.last_error_stage = "draft" if tool_name == "vcat_create_draft" else "publish"
+                att.error_class = "ACCOUNT_LOGIN_EXPIRED"
+                att.error_message = res.error_message or "业务账号登录已失效，请点击账号旁「登录」角标扫码重登录后重试"
+                att.verification_status = "confirmed_failed"
+                att.last_verified_at = current_utc
+                att.verification_detail = att.error_message
+                _record_publish_event(
+                    db,
+                    target=target,
+                    attempt_id=att.id,
+                    event_type="DRAFT_FAILED" if tool_name == "vcat_create_draft" else "PUBLISH_FAILED",
+                    status_after="failed",
+                    actor=actor_label,
+                    created_at=current_utc,
+                    detail={"error_class": "ACCOUNT_LOGIN_EXPIRED", "error_message": att.error_message},
+                )
             elif res.error_class == "LOCAL_FILE_MISSING":
                 # Local file was moved/deleted — fail fast without futile auto-retries
                 att.state = "REJECTED"
@@ -12601,4 +12842,237 @@ class VcatOperationsService:
                 },
                 "events": events,
             }
+
+    # ---------- Global Account Health, Pre-flight Precheck & Optional Idle Probe ----------
+
+    def account_health_summary(self, actor: User) -> dict[str, Any]:
+        """Return compact account login/availability health map for global frontend polling."""
+        accounts = self.list_accounts(actor, include_removed=False)
+        compact: list[dict[str, Any]] = []
+        expired_operable = 0
+        expired_readonly = 0
+        node_offline_count = 0
+        latest_ts = ""
+        for a in accounts:
+            avail = str(a.get("availability_status") or "ready")
+            is_wx = a.get("platform") == "GongZhongHao"
+            wx_api_err = bool(
+                is_wx and (not a.get("wechat_configured") or str(a.get("login_status") or "") == "API异常")
+            )
+            can_op = bool(a.get("can_operate_node"))
+            if avail == "platform_expired":
+                if can_op:
+                    expired_operable += 1
+                else:
+                    expired_readonly += 1
+            elif avail == "node_offline" and can_op:
+                node_offline_count += 1
+            ts_cand = str(a.get("login_checked_at") or a.get("updated_at") or "")
+            if ts_cand > latest_ts:
+                latest_ts = ts_cand
+            compact.append(
+                {
+                    "id": a["id"],
+                    "nickname": a.get("nickname") or "",
+                    "platform": a.get("platform") or "",
+                    "platform_name": a.get("platform_name") or a.get("platform") or "",
+                    "login_status": a.get("login_status") or "",
+                    "availability_status": avail,
+                    "availability_reason": a.get("availability_reason") or "",
+                    "can_operate_node": can_op,
+                    "can_manage": bool(a.get("can_manage")),
+                    "owner_name": a.get("owner_name") or "",
+                    "node_name": a.get("node_name") or "",
+                    "node_status": a.get("node_status") or "offline",
+                    "wechat_api_error": wx_api_err,
+                    "wechat_configured": bool(a.get("wechat_configured")) if is_wx else None,
+                    "last_login_sub_type": a.get("last_login_sub_type"),
+                    "login_checked_at": a.get("login_checked_at"),
+                    "login_expired_at": a.get("login_expired_at"),
+                    "login_status_source": a.get("login_status_source") or "",
+                }
+            )
+        return {
+            "revision": latest_ts or now(),
+            "expired_operable_count": expired_operable,
+            "expired_readonly_count": expired_readonly,
+            "node_offline_count": node_offline_count,
+            "accounts": compact,
+        }
+
+    def precheck_upcoming_targets(self, *, now_dt: datetime | None = None) -> int:
+        """Check upcoming scheduled targets within lead window and record deduped login-expired alerts."""
+        current_dt = now_dt or datetime.now(timezone.utc)
+        current_utc = current_dt.isoformat()
+        created_alerts = 0
+        webhook_messages: list[tuple[str, str]] = []
+        with self.Session() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            settings = db.get(Record, "system-settings")
+            ex = (settings.payload.get("executor") or {}) if settings and isinstance(settings.payload, dict) else {}
+            wecom = (settings.payload.get("wecom") or {}) if settings and isinstance(settings.payload, dict) else {}
+            wecom_enabled = bool(wecom.get("enabled") and wecom.get("webhook_url_encrypted"))
+            default_lead = max(15, int(ex.get("prepublish_lead_minutes") or 120))
+            horizon = (current_dt + timedelta(minutes=max(default_lead, 180))).isoformat()
+            targets = list(
+                db.scalars(
+                    select(PublishTarget).where(
+                        PublishTarget.status.in_(("QUEUED", "DRAFT_PUSHED")),
+                        PublishTarget.platform != "GongZhongHao",
+                        PublishTarget.planned_at_utc >= current_utc,
+                        PublishTarget.planned_at_utc <= horizon,
+                    )
+                )
+            )
+            if not targets:
+                db.commit()
+                return 0
+            nodes = {n.id: n for n in db.scalars(select(ExecutorNode))}
+            relay_bus = getattr(self.app.state, "relay_bus", None)
+            for t in targets:
+                lead_mins = max(15, int(t.prepublish_lead_minutes or default_lead))
+                lead_horizon = (current_dt + timedelta(minutes=lead_mins)).isoformat()
+                if t.planned_at_utc > lead_horizon:
+                    continue
+                acc = db.get(PlatformAccount, t.account_id)
+                if not acc or not acc.active or (acc.account_status or "active") != "active":
+                    continue
+                node = self._resolve_display_node(acc, nodes)
+                active_poll = bool(relay_bus and node and relay_bus.is_long_polling(node.id))
+                avail, _ = _account_availability(acc, node, active_poll=active_poll)
+                if avail != "platform_expired":
+                    continue
+                exp_marker = str(acc.login_expired_at or acc.updated_at or "")[:19]
+                alert_id = f"account-login-precheck-{t.id}"
+                existing = db.get(Record, alert_id)
+                if existing and isinstance(existing.payload, dict) and existing.payload.get("expired_marker") == exp_marker:
+                    continue
+                snap = t.approved_snapshot_json if isinstance(t.approved_snapshot_json, dict) else {}
+                title = str(snap.get("title") or "待发布稿件")[:40]
+                planned_bj = _to_shanghai_schedule(t.planned_at_utc)
+                plat_cn = acc.platform_name or PLATFORM_CN_MAP.get(acc.platform, acc.platform)
+                msg = (
+                    f"账号「{acc.nickname}」（{plat_cn}）当前未登录，但存在计划于 {planned_bj} 发布的排期「{title}」，"
+                    "请尽快点击名称旁「登录」角标扫码重登。"
+                )
+                payload = {
+                    "account_id": acc.id,
+                    "account_nickname": acc.nickname,
+                    "platform": acc.platform,
+                    "platform_name": plat_cn,
+                    "target_id": t.id,
+                    "schedule_id": t.schedule_id,
+                    "planned_at_utc": t.planned_at_utc,
+                    "planned_at_bj": planned_bj,
+                    "title": title,
+                    "message": msg,
+                    "expired_marker": exp_marker,
+                }
+                owner_id = acc.owner_user_id or t.created_by
+                if existing:
+                    existing.payload = payload
+                    existing.owner_id = owner_id
+                    existing.ip_id = t.ip_id
+                    existing.updated_at = current_utc
+                else:
+                    db.add(
+                        Record(
+                            id=alert_id,
+                            kind="account_login_alert",
+                            ip_id=t.ip_id,
+                            owner_id=owner_id,
+                            payload=payload,
+                            created_at=current_utc,
+                            updated_at=current_utc,
+                        )
+                    )
+                created_alerts += 1
+                if wecom_enabled:
+                    webhook_messages.append((str(wecom.get("webhook_url_encrypted") or ""), msg))
+            db.commit()
+
+        if webhook_messages:
+            for enc_url, msg in webhook_messages[:3]:
+                try:
+                    url = self.app.state.secrets.decrypt(enc_url)
+                    if url:
+                        httpx.post(url, json={"msgtype": "text", "text": {"content": f"[获客空间] {msg}"}}, timeout=5.0)
+                except Exception:
+                    pass
+        return created_alerts
+
+    def probe_idle_accounts(self, *, now_dt: datetime | None = None) -> int:
+        """Optionally run low-frequency idle stats refresh to detect silent platform cookie expiry."""
+        current_dt = now_dt or datetime.now(timezone.utc)
+        current_utc = current_dt.isoformat()
+        with self.Session() as db:
+            settings = db.get(Record, "system-settings")
+            ex = (settings.payload.get("executor") or {}) if settings and isinstance(settings.payload, dict) else {}
+            if not ex.get("account_active_probe_enabled"):
+                return 0
+            interval_min = max(30, min(1440, int(ex.get("account_active_probe_interval_minutes") or 60)))
+            cutoff = (current_dt - timedelta(minutes=interval_min)).isoformat()
+            nodes = {n.id: n for n in db.scalars(select(ExecutorNode))}
+            relay_bus = getattr(self.app.state, "relay_bus", None)
+            busy_nodes = set(
+                db.scalars(
+                    select(AgentCommand.node_id).where(AgentCommand.status.in_(("queued", "leased")))
+                )
+            )
+            candidates_by_node: dict[str, list[tuple[str, str]]] = {}
+            for acc in db.scalars(
+                select(PlatformAccount).where(
+                    PlatformAccount.active.is_(True),
+                    PlatformAccount.account_status == "active",
+                    PlatformAccount.platform != "GongZhongHao",
+                )
+            ):
+                if acc.login_checked_at and acc.login_checked_at >= cutoff:
+                    continue
+                if _is_login_expired(acc.login_status):
+                    continue
+                node = self._resolve_display_node(acc, nodes)
+                if not node or node.id in busy_nodes:
+                    continue
+                active_poll = bool(relay_bus and relay_bus.is_long_polling(node.id))
+                if _effective_node_status(node, active_poll=active_poll) != "online":
+                    continue
+                bucket = candidates_by_node.setdefault(node.id, [])
+                if len(bucket) < 5:
+                    bucket.append((acc.id, acc.vendor_uid))
+
+        probed = 0
+        for nid, pairs in list(candidates_by_node.items())[:2]:
+            uids = [vuid for _, vuid in pairs]
+            if not uids:
+                continue
+            try:
+                _, res = self._execute_mcp(
+                    actor=None,
+                    node_id=nid,
+                    account_id=pairs[0][0] if len(pairs) == 1 else None,
+                    action_type="idle_account_probe",
+                    tool_name="vcat_refresh_account_stats",
+                    arguments={"uids": uids},
+                    requires_rate_limit=True,
+                    sync_wait_sec=15.0,
+                    timeout_sec=30,
+                    lane="background",
+                    priority=10,
+                )
+                with self.Session() as db:
+                    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                    for acc_id, _ in pairs:
+                        row = db.get(PlatformAccount, acc_id)
+                        if not row or not row.active:
+                            continue
+                        if not res.ok and _is_login_expired_error(res.error_message, res.payload, status=res.status):
+                            _apply_account_login_status(row, "登录失效", source="active_probe", checked_at=current_utc)
+                        else:
+                            row.login_checked_at = current_utc
+                    db.commit()
+                probed += len(pairs)
+            except Exception:
+                continue
+        return probed
 

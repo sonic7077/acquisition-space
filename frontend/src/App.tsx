@@ -29,6 +29,12 @@ import { ROLE, Empty, Card, Badge } from "./components/ui";
 import CartoonLoading from "./components/CartoonLoading";
 import NotificationBell, { type TranscriptQueue } from "./components/NotificationBell";
 import {
+  AccountHealthProvider,
+  EMPTY_ACCOUNT_HEALTH,
+  type AccountHealthSummary,
+} from "./components/AccountHealthContext";
+import ExpiredAccountsHeaderPill from "./components/ExpiredAccountsHeaderPill";
+import {
   channelLabel,
   formatHeartbeatAge,
 } from "./components/ExecutorNodesPanel";
@@ -142,6 +148,7 @@ export default function App() {
     [pendingPublishCount, setPendingPublishCount] = useState(0),
     [pendingMaterialsCount, setPendingMaterialsCount] = useState(0),
     [unreadDmCount, setUnreadDmCount] = useState(0),
+    [accountHealth, setAccountHealth] = useState<AccountHealthSummary>(EMPTY_ACCOUNT_HEALTH),
     [transcriptQueue, setTranscriptQueue] = useState<TranscriptQueue>({
       active_count: 0,
       running_count: 0,
@@ -227,6 +234,7 @@ export default function App() {
       setPendingPublishCount(0);
       setPendingMaterialsCount(0);
       setUnreadDmCount(0);
+      setAccountHealth(EMPTY_ACCOUNT_HEALTH);
       setTranscriptQueue({ active_count: 0, running_count: 0, queued_count: 0, syncing_count: 0, items: [] });
       return;
     }
@@ -260,6 +268,18 @@ export default function App() {
           setPendingPublishCount(Number(res.pending_publish?.count || 0));
           setPendingMaterialsCount(Number(res.pending_materials?.count || 0));
           setUnreadDmCount(Number(res.unread_dm?.count || 0));
+          const ah = res.account_health;
+          if (ah && typeof ah === "object") {
+            setAccountHealth({
+              revision: String(ah.revision || ""),
+              expired_operable_count: Number(ah.expired_operable_count || 0),
+              expired_readonly_count: Number(ah.expired_readonly_count || 0),
+              node_offline_count: Number(ah.node_offline_count || 0),
+              accounts: Array.isArray(ah.accounts) ? ah.accounts : [],
+            });
+          } else {
+            setAccountHealth(EMPTY_ACCOUNT_HEALTH);
+          }
           const tq = res.transcript_queue;
           const nextQueue: TranscriptQueue = tq && typeof tq === "object"
             ? {
@@ -388,7 +408,25 @@ export default function App() {
   const pageHeading = page === "assets" ? "待发布内容" : title;
   const group = GROUPS.find((g) => g.items.some((i) => i[0] === page))?.name;
   const ctx = { me, version, run, go, notify, can };
+  const expiredAccountsCount = Number(accountHealth.expired_operable_count || 0);
+  const localNodeReadyForScan =
+    localNodeState.status === "local_ready" ||
+    Boolean(localNodeState.localNode && localNodeState.localNode.status === "online") ||
+    Boolean(execInfo?.my_node && execInfo.my_node.status === "online");
   return (
+    <AccountHealthProvider
+      summary={accountHealth}
+      localNodeId={localNodeState.localNode?.id || execInfo?.my_node?.id || null}
+      localNodeReady={localNodeReadyForScan}
+      meRole={me.role}
+      onNotify={notify}
+      onRefresh={() => {
+        setNotifPulse((n) => n + 1);
+        refresh();
+      }}
+      onNavigate={go}
+      onOpenDeploy={() => setDeployOpen(true)}
+    >
     <div className={"shell " + (collapsed ? "collapsed" : "")}>
       <aside>
         <a className="brand" href="#dashboard">
@@ -418,7 +456,9 @@ export default function App() {
                           ? `待处理素材（${pendingMaterialsCount} 条待复写素材）`
                           : id === "ops-interactions" && unreadDmCount > 0
                             ? `评论与私信（${unreadDmCount} 条未读私信）`
-                            : id === "users" && me.role === "leader"
+                            : id === "ops-accounts" && expiredAccountsCount > 0
+                              ? `账号与授权（${expiredAccountsCount} 个业务账号未登录）`
+                              : id === "users" && me.role === "leader"
                               ? "数据分享"
                               : label as string
                     }
@@ -442,6 +482,15 @@ export default function App() {
                         aria-hidden="true"
                       >
                         {pendingPublishCount > 99 ? "99+" : pendingPublishCount}
+                      </span>
+                    )}
+                    {id === "ops-accounts" && expiredAccountsCount > 0 && (
+                      <span
+                        className="nav-alert-badge"
+                        data-testid="expired-accounts-nav-badge"
+                        aria-hidden="true"
+                      >
+                        {expiredAccountsCount > 99 ? "99+" : expiredAccountsCount}
                       </span>
                     )}
                     {id === "ops-interactions" && unreadDmCount > 0 && (
@@ -479,6 +528,7 @@ export default function App() {
             <strong>{title}</strong>
           </div>
           <div className="header-right">
+            <ExpiredAccountsHeaderPill onGoAccounts={() => go("ops-accounts")} />
             {canManageAccounts && (() => {
               const execNodes: Row[] = execInfo?.nodes || [];
               const localMatched = localNodeState.localNode;
@@ -849,5 +899,6 @@ export default function App() {
         </div>
       )}
     </div>
+    </AccountHealthProvider>
   );
 }

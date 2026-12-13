@@ -4,6 +4,7 @@ import { RefreshCw, BarChart2, EyeOff, ExternalLink, FileText, Download, Loader2
 import { api, post, type Row } from "../../api";
 import { Card, Empty, Modal, Notice, safeHttpUrl } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
+import AccountNameWithLogin from "../../components/AccountNameWithLogin";
 import { type Ctx } from "../../context";
 import OpsPostDetail from "./OpsPostDetail";
 
@@ -374,6 +375,18 @@ export default function OpsPosts(c: Ctx) {
                 </option>
               ))}
             </select>
+            {selectedAccount && (
+              <AccountNameWithLogin
+                accountId={selectedAccount.id}
+                nickname={selectedAccount.nickname}
+                platform={selectedAccount.platform}
+                platformName={selectedAccount.platform_name}
+                variant="pill"
+                onReloginSuccess={() => {
+                  void load();
+                }}
+              />
+            )}
           </div>
           <div className="button-row ops-posts-toolbar-actions">
             <button
@@ -439,12 +452,17 @@ export default function OpsPosts(c: Ctx) {
                   return (
                     <tr key={a.id}>
                       <td>
-                        <span>{a.nickname}</span>
-                        {isLoginInvalid(a) && (
-                          <span className="badge warn" style={{ marginLeft: 8 }}>
-                            登录失效
-                          </span>
-                        )}
+                        <AccountNameWithLogin
+                          accountId={a.id}
+                          nickname={a.nickname}
+                          platform={a.platform}
+                          platformName={a.platform_name}
+                          variant="table"
+                          strong
+                          onReloginSuccess={() => {
+                            void load();
+                          }}
+                        />
                       </td>
                       <td>{a.platform_name}</td>
                       <td>{cell(a.stats?.fans_total)}</td>
@@ -539,7 +557,18 @@ export default function OpsPosts(c: Ctx) {
                         </button>
                       </td>
                       <td>
-                        {p.platform_name} · {p.account_id ? p.account_nickname || "账号未命名" : "账号未记录"}
+                        <AccountNameWithLogin
+                          accountId={p.account_id}
+                          nickname={p.account_nickname}
+                          platform={p.platform}
+                          platformName={p.platform_name}
+                          showPlatform
+                          variant="table"
+                          emptyText={p.account_id ? "账号未命名" : "账号未记录"}
+                          onReloginSuccess={() => {
+                            void load();
+                          }}
+                        />
                       </td>
                       <td>{cell(p.views)}</td>
                       <td>{cell(p.likes)}</td>

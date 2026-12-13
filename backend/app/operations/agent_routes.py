@@ -19,8 +19,9 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from ..db import AgentCommand, AgentPairCode, ExecutorNode, PublishAttempt, Record, now, uid
+from ..db import AgentCommand, AgentPairCode, ExecutorNode, PlatformAccount, PublishAttempt, Record, now, uid
 from .agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
+from .service import _apply_account_login_status
 from .transport import (
     VALID_COMMAND_LANES,
     RelayEventBus,
@@ -47,6 +48,7 @@ class AgentHeartbeatInput(BaseModel):
     capabilities: dict[str, Any] = Field(default_factory=dict)
     node_name: str | None = Field(default=None, max_length=80)
     local_port: int | None = Field(default=None, ge=1024, le=65535)
+    accounts_snapshot: list[dict[str, Any]] | None = None
 
 
 class AgentProgressInput(BaseModel):
@@ -279,9 +281,62 @@ def register_agent_routes(app):
             if data.local_port:
                 merged_caps["local_port"] = int(data.local_port)
             row.capabilities_json = merged_caps
-            row.updated_at = now()
+            ts = now()
+            row.updated_at = ts
+            synced_accounts = 0
+            status_changed = 0
+            if data.mcp_ready and isinstance(data.accounts_snapshot, list) and data.accounts_snapshot:
+                snap_by_uid_plat: dict[tuple[str, str], dict[str, Any]] = {}
+                snap_by_uid: dict[str, dict[str, Any]] = {}
+                for item in data.accounts_snapshot[:500]:
+                    if not isinstance(item, dict):
+                        continue
+                    v_uid = str(item.get("uid") or "").strip()
+                    if not v_uid:
+                        continue
+                    plat = str(item.get("platform") or "").strip()
+                    if plat:
+                        snap_by_uid_plat[(v_uid, plat)] = item
+                    snap_by_uid.setdefault(v_uid, item)
+                if snap_by_uid:
+                    owner_id = row.owner_user_id
+                    if owner_id:
+                        stmt = select(PlatformAccount).where(
+                            PlatformAccount.active.is_(True),
+                            PlatformAccount.platform != "GongZhongHao",
+                            PlatformAccount.vendor_uid.in_(list(snap_by_uid.keys())),
+                            (PlatformAccount.owner_user_id == owner_id) | (PlatformAccount.node_id == row.id),
+                        )
+                    else:
+                        stmt = select(PlatformAccount).where(
+                            PlatformAccount.active.is_(True),
+                            PlatformAccount.platform != "GongZhongHao",
+                            PlatformAccount.vendor_uid.in_(list(snap_by_uid.keys())),
+                            PlatformAccount.node_id == row.id,
+                        )
+                    for acc in db.scalars(stmt):
+                        snap = snap_by_uid_plat.get((acc.vendor_uid, acc.platform or "")) or snap_by_uid.get(acc.vendor_uid)
+                        if not snap:
+                            continue
+                        new_nick = str(snap.get("nickname") or "").strip()
+                        if new_nick and new_nick != acc.nickname:
+                            acc.nickname = new_nick
+                        raw_status = str(snap.get("login_status") or snap.get("loginStatus") or "").strip()
+                        if raw_status:
+                            if _apply_account_login_status(acc, raw_status, source="agent_heartbeat", checked_at=ts):
+                                status_changed += 1
+                        else:
+                            acc.login_checked_at = ts
+                        synced_accounts += 1
             db.commit()
-            return {"ok": True, "node_id": row.id, "node_name": row.name, "status": row.status}
+            return {
+                "ok": True,
+                "node_id": row.id,
+                "node_name": row.name,
+                "status": row.status,
+                "accounts_synced": synced_accounts,
+                "accounts_changed": status_changed,
+            }
 
     def _mark_long_poll(node_id: str) -> None:
         with app.state.Session() as db:

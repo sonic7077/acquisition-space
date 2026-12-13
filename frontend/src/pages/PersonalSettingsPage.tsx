@@ -3,6 +3,7 @@ import { ChevronRight, ShieldCheck, Send } from "lucide-react";
 import { api, post, type Row } from "../api";
 import { Badge, Card, Field, Notice, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
+import AccountNameWithLogin from "../components/AccountNameWithLogin";
 import type { Ctx } from "../context";
 
 export default function PersonalSettingsPage(c: Ctx) {
@@ -133,10 +134,17 @@ export default function PersonalSettingsPage(c: Ctx) {
                   <strong>当前专属公众号状态：</strong>
                   <Badge value={cfg.login_status || "待配置密钥"} />
                   {cfg.account_id && (
-                    <small className="muted" style={{ marginLeft: 8 }}>
-                      已绑定专属发布账号「{cfg.account_nickname || cfg.nickname}」
+                    <span className="muted" style={{ marginLeft: 8, fontSize: 12, display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      已绑定专属发布账号
+                      <AccountNameWithLogin
+                        accountId={cfg.account_id}
+                        nickname={cfg.account_nickname || cfg.nickname}
+                        platform="GongZhongHao"
+                        platformName="公众号"
+                        variant="inline"
+                      />
                       {cfg.enable_freepublish ? " · 已认证可正式发表" : " · 推草稿箱模式"}
-                    </small>
+                    </span>
                   )}
                 </div>
                 {cfg.account_id && c.can("ops-tasks") && (

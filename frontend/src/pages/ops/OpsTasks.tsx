@@ -14,6 +14,8 @@ import {
 import { api, patch, post, type Row } from "../../api";
 import DeleteRecordButton from "../../components/DeleteRecordButton";
 import LocalNodeDeployBanner from "../../components/LocalNodeDeployBanner";
+import AccountNameWithLogin from "../../components/AccountNameWithLogin";
+import { useAccountHealth } from "../../components/AccountHealthContext";
 import { Badge, Card, Empty, Field, Modal, Notice, STATE, fmt, getError, safeHttpUrl } from "../../components/ui";
 import { type Ctx, useRows } from "../../context";
 import PublishTaskForm from "./PublishTaskForm";
@@ -86,6 +88,7 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
 
   const prevStatesRef = useRef<Record<string, string>>({});
   const reconcilingRef = useRef(false);
+  const { openRelogin } = useAccountHealth();
 
   const reportAttemptResult = (res: Row | null) => {
     if (!res) return;
@@ -417,7 +420,15 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                         </small>
                       </td>
                       <td>
-                        {t.platform} · {t.account_nickname || "账号未记录"}
+                        <AccountNameWithLogin
+                          accountId={t.account_id}
+                          nickname={t.account_nickname}
+                          platform={t.platform}
+                          showPlatform
+                          variant="table"
+                          emptyText="账号未记录"
+                          onReloginSuccess={() => load()}
+                        />
                       </td>
                       <td>
                         <div>{publishMode(t)}</div>
@@ -452,6 +463,23 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                             <div className="ops-task-error">
                               {t.error_message || t.verification_detail || "发布失败"}
                             </div>
+                            {t.error_class === "ACCOUNT_LOGIN_EXPIRED" && t.account_id && t.can_operate_node !== false && (
+                              <button
+                                type="button"
+                                className="acc-login-badge"
+                                style={{ marginTop: 4 }}
+                                onClick={() =>
+                                  openRelogin(String(t.account_id), {
+                                    onSuccess: () => {
+                                      load();
+                                      c.notify("账号已重新登录，现在可以点击「重试」续发该任务");
+                                    },
+                                  })
+                                }
+                              >
+                                立即扫码重登
+                              </button>
+                            )}
                           </div>
                         ) : safeHttpUrl(t.evidence_url) ? (
                           <div>
@@ -681,7 +709,18 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
         close={() => setCreateDraftId(null)} onCreated={load} />}
 
       {detail && <Modal title={`发布任务详情 · ${detail.title || "未命名稿件"}`} onClose={() => setDetailKey("")}>
-        <p>{detail.platform === "GongZhongHao" ? "公众号" : detail.platform} · {detail.account_nickname} · {publishMode(detail)}</p>
+        <p style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+          <AccountNameWithLogin
+            accountId={detail.account_id}
+            nickname={detail.account_nickname}
+            platform={detail.platform}
+            platformName={detail.platform === "GongZhongHao" ? "公众号" : detail.platform}
+            showPlatform
+            variant="inline"
+            onReloginSuccess={() => load()}
+          />
+          <span>· {publishMode(detail)}</span>
+        </p>
         <Badge value={detail.state} />
         <p>计划时间 {fmt(detail.planned_at_utc)}</p>
         {detail.prepublish_at_utc && <p>计划推送草稿 {fmt(detail.prepublish_at_utc)}</p>}
@@ -744,18 +783,49 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
             </Field>
             <Field label="目标平台账号">
               {selectedSchedule?.account_id ? (
-                <input value={selectedSchedule.account} disabled />
+                <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 0" }}>
+                  <AccountNameWithLogin
+                    accountId={selectedSchedule.account_id}
+                    nickname={selectedSchedule.account}
+                    platformName={selectedSchedule.platform}
+                    variant="inline"
+                    onReloginSuccess={() => load()}
+                  />
+                </div>
               ) : (
-                <select key={selectedScheduleId} name="account_id" required disabled={!platformAccounts.length}>
-                  <option value="">{selectedSchedule && !platformAccounts.length
-                    ? `暂无可用的${selectedSchedule.platform}账号`
-                    : "请选择平台账号"}</option>
-                  {platformAccounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.platform_name} · {a.nickname} ({a.login_status})
-                    </option>
-                  ))}
-                </select>
+                <>
+                  <select key={selectedScheduleId} name="account_id" required disabled={!platformAccounts.length}>
+                    <option value="">{selectedSchedule && !platformAccounts.length
+                      ? `暂无可用的${selectedSchedule.platform}账号`
+                      : "请选择平台账号"}</option>
+                    {platformAccounts.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.availability_status === "platform_expired" ? "⚠ " : ""}{a.platform_name} · {a.nickname} ({a.login_status})
+                      </option>
+                    ))}
+                  </select>
+                  {platformAccounts.some((a) => a.availability_status === "platform_expired") && (
+                    <div className="acc-select-relogin-strip">
+                      <span>存在未登录账号：</span>
+                      {platformAccounts
+                        .filter((a) => a.availability_status === "platform_expired")
+                        .map((a) => (
+                          <AccountNameWithLogin
+                            key={a.id}
+                            accountId={a.id}
+                            nickname={a.nickname}
+                            platform={a.platform}
+                            platformName={a.platform_name}
+                            loginStatus={a.login_status}
+                            availabilityStatus={a.availability_status}
+                            canOperateNode={a.can_operate_node}
+                            variant="pill"
+                            onReloginSuccess={() => load()}
+                          />
+                        ))}
+                    </div>
+                  )}
+                </>
               )}
             </Field>
             {selectedSchedule?.platform !== "公众号" && typeof selectedSchedule?.snapshot?.publish_copy === "string" && (
@@ -786,7 +856,15 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
       {promoteTarget && (
         <Modal title={`草稿转正式发布 · ${promoteTarget.title || "未命名稿件"}`} onClose={() => setPromoteTarget(null)}>
           <Notice>
-            将调用渠道推广器把该草稿转为正式发布任务（账号：{promoteTarget.account_nickname}）。提交后会自动查询确认平台结果。
+            将调用渠道推广器把该草稿转为正式发布任务（账号：
+            <AccountNameWithLogin
+              accountId={promoteTarget.account_id}
+              nickname={promoteTarget.account_nickname}
+              platform={promoteTarget.platform}
+              variant="inline"
+              onReloginSuccess={() => load()}
+            />
+            ）。提交后会自动查询确认平台结果。
           </Notice>
           <form onSubmit={promoteDraft}>
             <Field label="定时调度归属">

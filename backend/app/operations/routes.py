@@ -107,6 +107,7 @@ class LoginLinkInput(BaseModel):
 
 class AccountLoginLinkInput(BaseModel):
     sub_type: int | None = Field(default=None, ge=1, le=2)
+    force_new: bool = False
 
 
 class DispatchScheduleInput(BaseModel):
@@ -397,12 +398,30 @@ def register_operations(app, authenticated_user):
 
     @app.get("/api/ops/account-health")
     def account_health(actor=Depends(actor_dep)):
-        fields = ("id", "platform", "platform_name", "nickname", "login_status", "is_verified", "verify_summary")
+        fields = (
+            "id",
+            "platform",
+            "platform_name",
+            "nickname",
+            "login_status",
+            "availability_status",
+            "availability_reason",
+            "can_operate_node",
+            "login_checked_at",
+            "login_expired_at",
+            "is_verified",
+            "verify_summary",
+        )
         return [{field: account.get(field) for field in fields} for account in service.list_accounts(actor)]
 
     @app.get("/api/ops/schedule-accounts")
-    def list_schedule_accounts(platform: str, ip_id: str | None = None, actor=Depends(actor_dep)):
-        return service.list_schedule_accounts(actor, ip_id, platform)
+    def list_schedule_accounts(
+        platform: str,
+        ip_id: str | None = None,
+        include_expired: bool = False,
+        actor=Depends(actor_dep),
+    ):
+        return service.list_schedule_accounts(actor, ip_id, platform, include_expired=include_expired)
 
     @app.post("/api/ops/accounts/sync")
     def sync_accounts(data: dict | None = None, actor=Depends(actor_dep)):
@@ -522,6 +541,7 @@ def register_operations(app, authenticated_user):
             actor,
             account_id,
             sub_type=data.sub_type if data else None,
+            force_new=bool(data.force_new) if data else False,
         )
 
     @app.post("/api/ops/login-links")

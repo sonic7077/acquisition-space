@@ -5904,3 +5904,301 @@ tr.is-row-busy {
 .ops-posts-toolbar-actions {
   flex: 0 0 auto;
 }
+
+/* ---------- Business Account Login Status Highlight & Quick Relogin Badge ---------- */
+@keyframes accExpiredPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(220, 38, 38, 0);
+  }
+}
+
+.acc-name-plain {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: middle;
+}
+.acc-name-plain.strong,
+.acc-name-text.strong {
+  font-weight: 600;
+}
+
+.acc-name-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  vertical-align: middle;
+  line-height: 1.3;
+}
+
+.acc-name-wrap.is-expired {
+  padding: 2px 5px 2px 7px;
+  border-radius: 7px;
+  background: #fff7ed;
+  border: 1px solid #fdba74;
+  color: #9a3412;
+  font-weight: 600;
+}
+
+.acc-name-wrap.is-expired.variant-compact {
+  padding: 1px 4px 1px 5px;
+  gap: 4px;
+  border-radius: 5px;
+  font-size: 11px;
+}
+
+.acc-name-wrap.is-expired.variant-pill {
+  padding: 4px 8px 4px 10px;
+  border-radius: 999px;
+}
+
+.acc-name-wrap.is-node-offline {
+  color: #64748b;
+}
+
+.acc-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.acc-expired-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #dc2626;
+  flex-shrink: 0;
+  animation: accExpiredPulse 1.8s ease-in-out infinite;
+}
+
+.acc-login-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid #dc2626;
+  background: #dc2626;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
+}
+
+.acc-login-badge:hover {
+  background: #b91c1c;
+  border-color: #b91c1c;
+  transform: translateY(-0.5px);
+  box-shadow: 0 2px 6px rgba(220, 38, 38, 0.28);
+}
+
+.acc-name-wrap.variant-compact .acc-login-badge {
+  height: 17px;
+  padding: 0 5px;
+  font-size: 10px;
+  gap: 2px;
+}
+
+.acc-login-badge.readonly {
+  background: #fee2e2;
+  border-color: #fca5a5;
+  color: #991b1b;
+  cursor: default;
+}
+.acc-login-badge.readonly:hover {
+  background: #fee2e2;
+  border-color: #fca5a5;
+  transform: none;
+  box-shadow: none;
+}
+
+.acc-login-badge.offline {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #475569;
+  font-weight: 500;
+}
+.acc-login-badge.offline:hover {
+  background: #e2e8f0;
+  border-color: #94a3b8;
+  color: #1e293b;
+  box-shadow: none;
+}
+
+.acc-login-badge.wechat {
+  background: #d97706;
+  border-color: #d97706;
+}
+.acc-login-badge.wechat:hover {
+  background: #b45309;
+  border-color: #b45309;
+}
+
+/* Header global expired accounts alert pill + popover */
+.acc-expired-pill-wrap {
+  position: relative;
+}
+
+.acc-expired-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid #f87171;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.acc-expired-pill:hover {
+  background: #fee2e2;
+  box-shadow: 0 2px 8px rgba(220, 38, 38, 0.16);
+}
+
+.acc-expired-pill.readonly {
+  border-color: #fcd34d;
+  background: #fffbeb;
+  color: #92400e;
+}
+
+.acc-expired-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  width: 360px;
+  max-width: calc(100vw - 24px);
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+  z-index: 60;
+  overflow: hidden;
+}
+
+.acc-expired-popover-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  background: #fff7ed;
+  border-bottom: 1px solid #fed7aa;
+}
+
+.acc-expired-popover-head strong {
+  display: block;
+  font-size: 13.5px;
+  color: #9a3412;
+}
+
+.acc-expired-popover-list {
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.acc-expired-popover-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #fffaf5;
+  border: 1px solid #fed7aa;
+}
+
+.acc-expired-popover-item.is-readonly {
+  background: #f8fafc;
+  border-color: #e2e8f0;
+}
+
+.acc-expired-popover-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.acc-expired-popover-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: #0f172a;
+}
+
+.acc-expired-popover-name strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.acc-expired-plat {
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  color: #475569;
+  flex-shrink: 0;
+}
+
+.acc-expired-popover-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid #f1f5f9;
+  background: #f8fafc;
+}
+
+.acc-inline-alert-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  background: #fff7ed;
+  border: 1px solid #fdba74;
+  color: #9a3412;
+  font-size: 12.5px;
+}
+
+.acc-select-relogin-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: #fff7ed;
+  border: 1px dashed #fb923c;
+  font-size: 12px;
+  color: #9a3412;
+}
+
+tr.ops-row-expired > td {
+  background: #fffaf5;
+}

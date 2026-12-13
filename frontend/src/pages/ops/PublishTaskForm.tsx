@@ -2,6 +2,8 @@ import { useEffect, useState, type FormEvent } from "react";
 import { api, post } from "../../api";
 import { Field, Modal, Notice, getError } from "../../components/ui";
 import LocalNodeDeployBanner from "../../components/LocalNodeDeployBanner";
+import AccountNameWithLogin from "../../components/AccountNameWithLogin";
+import { useAccountHealth } from "../../components/AccountHealthContext";
 import { type Ctx, useRows } from "../../context";
 import { publishDraftLabel } from "../publishDraftLabel";
 import PublishOptionsFields, {
@@ -14,7 +16,13 @@ type ScheduleAccount = {
   id: string;
   nickname: string;
   vendor_uid?: string;
+  platform?: string;
+  platform_name?: string;
   node_name: string;
+  login_status?: string;
+  availability_status?: string;
+  availability_reason?: string;
+  can_operate_node?: boolean;
   wechat_configured?: boolean;
   wechat_certified?: boolean;
   wechat_author?: string;
@@ -50,8 +58,10 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
   const [extraJsonText, setExtraJsonText] = useState("");
   const [contentResult, setContentResult] = useState<{ draftId: string; content?: ScheduleContentInfo; error?: string } | null>(null);
   const [accountResult, setAccountResult] = useState<{ query: string; accounts: ScheduleAccount[]; error?: string } | null>(null);
+  const [accountReloadNonce, setAccountReloadNonce] = useState(0);
   const [saveError, setSaveError] = useState("");
   const [saving, setSaving] = useState(false);
+  const { getAccountHealth } = useAccountHealth();
 
   const selectedDraft = drafts.find((d) => d.id === requestedDraftId);
   const draftId = selectedDraft?.id || "";
@@ -67,10 +77,18 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
     platform === "朋友圈" ||
     (canManual && !supportsAutoPics && platform !== "公众号" && content?.content != null && !hasVideo);
   const manual = forcedManual || (canManual && action === "manual");
-  const query = draftId && !manual ? new URLSearchParams({ platform }).toString() : "";
+  const query = draftId && !manual ? new URLSearchParams({ platform, include_expired: "true" }).toString() : "";
   const result = query && accountResult?.query === query ? accountResult : null;
   const accounts = result?.accounts ?? [];
+  const isAccountExpired = (a?: ScheduleAccount | null) => {
+    if (!a) return false;
+    const live = getAccountHealth(a.id, { platform: a.platform, platformName: a.platform_name || platform, nickname: a.nickname });
+    const avail = live?.availability_status || a.availability_status || "ready";
+    return avail === "platform_expired";
+  };
   const selectedAccount = accounts.find((a) => a.id === accountId);
+  const selectedAccountExpired = isAccountExpired(selectedAccount);
+  const expiredAccountsInPlatform = accounts.filter((a) => isAccountExpired(a));
   const wechat = !manual && platform === "公众号";
   const wechatCertified = Boolean(selectedAccount?.wechat_certified && selectedAccount?.wechat_configured);
   const effectiveContentType: "video" | "pics" | "wechat_draft" = wechat
@@ -100,7 +118,7 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
     ),
   );
   const canCreate = !saving && Boolean((immediate || plannedTime) && mediaReady && (
-    manual ? manualAccount.trim() : accounts.some((a) => a.id === accountId)
+    manual ? manualAccount.trim() : (accounts.some((a) => a.id === accountId) && !selectedAccountExpired)
   ));
 
   useEffect(() => {
@@ -162,7 +180,7 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
         if (!controller.signal.aborted) setAccountResult({ query, accounts: [], error: getError(error) });
       });
     return () => controller.abort();
-  }, [query, defaultAccountId]);
+  }, [query, defaultAccountId, accountReloadNonce, c.version]);
 
   async function create(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -302,18 +320,43 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
           }}>
             <option value="">{!query ? "请先选择稿件" : !result ? "正在加载业务账号…" : "请选择业务账号"}</option>
             {accounts.map((a) => {
+              const expired = isAccountExpired(a);
               const suffix = wechat
                 ? (a.wechat_configured
                     ? (a.wechat_certified ? "官方API · 已认证可发表" : "官方API · 推草稿箱")
                     : "未配置API密钥")
-                : a.node_name;
+                : expired
+                  ? "未登录 · 请点击下方登录角标"
+                  : a.node_name;
               return (
                 <option key={a.id} value={a.id}>
-                  {a.nickname || "未命名账号"}{suffix ? ` · ${suffix}` : ""}
+                  {expired ? "⚠ " : ""}{a.nickname || "未命名账号"}{suffix ? ` · ${suffix}` : ""}
                 </option>
               );
             })}
           </select>
+          {!wechat && expiredAccountsInPlatform.length > 0 && (
+            <div className="acc-select-relogin-strip">
+              <span>{selectedAccountExpired ? "所选账号未登录，请扫码后继续发布：" : "该平台有未登录账号，可原地登录："}</span>
+              {(selectedAccountExpired && selectedAccount ? [selectedAccount] : expiredAccountsInPlatform).map((acc) => (
+                <AccountNameWithLogin
+                  key={acc.id}
+                  accountId={acc.id}
+                  nickname={acc.nickname}
+                  platform={acc.platform}
+                  platformName={acc.platform_name || platform}
+                  loginStatus={acc.login_status}
+                  availabilityStatus="platform_expired"
+                  canOperateNode={acc.can_operate_node !== false}
+                  variant="pill"
+                  onReloginSuccess={() => {
+                    setAccountId(acc.id);
+                    setAccountReloadNonce((n) => n + 1);
+                  }}
+                />
+              ))}
+            </div>
+          )}
         </Field>}
         {wechat && selectedAccount && !selectedAccount.wechat_configured && (
           <Notice>

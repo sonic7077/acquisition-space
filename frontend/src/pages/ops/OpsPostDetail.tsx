@@ -15,6 +15,7 @@ import {
 import { api, post, type Row } from "../../api";
 import { Pagination, usePagination } from "../../components/Pagination";
 import CartoonLoading from "../../components/CartoonLoading";
+import AccountNameWithLogin from "../../components/AccountNameWithLogin";
 import { Card, Empty, Field, Modal, Notice, getError, safeHttpUrl } from "../../components/ui";
 import { type Ctx } from "../../context";
 
@@ -327,7 +328,14 @@ export default function OpsPostDetail({
                       {postInfo.platform_name}
                     </span>
                   )}
-                  <span className="badge">{postInfo.account_nickname || "账号未命名"}</span>
+                  <AccountNameWithLogin
+                    accountId={postInfo.account_id}
+                    nickname={postInfo.account_nickname}
+                    platform={postInfo.platform}
+                    platformName={postInfo.platform_name}
+                    variant="pill"
+                    emptyText="账号未命名"
+                  />
                   {postInfo.post_type && <span className="badge">{postInfo.post_type}</span>}
                   <span className={`badge ${stateBadgeTone(postInfo.publish_status)}`}>
                     {postInfo.status_text || postInfo.publish_status || "已发布"}

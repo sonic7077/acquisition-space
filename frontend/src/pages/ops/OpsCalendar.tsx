@@ -16,6 +16,7 @@ import { api, patch, post, type Row } from "../../api";
 import { Card, Empty, Field, Modal, Notice, getError, safeHttpUrl } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
 import LocalNodeDeployBanner from "../../components/LocalNodeDeployBanner";
+import AccountNameWithLogin from "../../components/AccountNameWithLogin";
 import { type Ctx } from "../../context";
 import PublishTaskForm from "./PublishTaskForm";
 
@@ -357,6 +358,20 @@ export default function OpsCalendar(c: Ctx) {
               ))}
             </select>
           </label>
+          {accountFilter && (() => {
+            const chosen = accountOptions.find((a) => a.id === accountFilter);
+            if (!chosen) return null;
+            return (
+              <AccountNameWithLogin
+                accountId={chosen.id}
+                nickname={chosen.nickname}
+                platform={chosen.platform}
+                platformName={chosen.platform_name}
+                variant="pill"
+                onReloginSuccess={() => loadCalendar()}
+              />
+            );
+          })()}
           <div className="ops-calendar-status-pills" role="group" aria-label="按发布任务状态筛选">
             <button
               type="button"
@@ -468,7 +483,15 @@ export default function OpsCalendar(c: Ctx) {
                           {item.title}
                         </button>
                         <div className="ops-calendar-item-sub">
-                          <span>{item.platform_name} · {item.account_nickname}</span>
+                          <AccountNameWithLogin
+                            accountId={item.account_id}
+                            nickname={item.account_nickname}
+                            platform={item.platform}
+                            platformName={item.platform_name}
+                            showPlatform
+                            variant="compact"
+                            onReloginSuccess={() => loadCalendar()}
+                          />
                         </div>
                       </div>
                     );
@@ -526,7 +549,17 @@ export default function OpsCalendar(c: Ctx) {
                 </div>
                 <div>
                   <span className="muted">平台 / 账号组 / 账号</span>
-                  <p>{detailData.item.platform_name} · {detailData.item.promoter_label} · {detailData.item.account_nickname}</p>
+                  <p style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                    <span>{detailData.item.platform_name} · {detailData.item.promoter_label} ·</span>
+                    <AccountNameWithLogin
+                      accountId={detailData.item.account_id}
+                      nickname={detailData.item.account_nickname}
+                      platform={detailData.item.platform}
+                      platformName={detailData.item.platform_name}
+                      variant="inline"
+                      onReloginSuccess={() => loadCalendar()}
+                    />
+                  </p>
                 </div>
                 <div>
                   <span className="muted">计划 / 发布时间（北京）</span>

@@ -406,4 +406,16 @@ def run_once(app, *, now_dt: datetime | None = None) -> bool:
     except Exception:
         logger.exception("Scheduled reconcile_active_attempts failed")
 
+    try:
+        if service.precheck_upcoming_targets(now_dt=current_dt) > 0:
+            worked = True
+    except Exception:
+        logger.exception("Scheduled precheck_upcoming_targets failed")
+
+    try:
+        if service.probe_idle_accounts(now_dt=current_dt) > 0:
+            worked = True
+    except Exception:
+        logger.exception("Scheduled probe_idle_accounts failed")
+
     return worked

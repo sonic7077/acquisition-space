@@ -102,6 +102,7 @@ const CONFIG: Record<
       ["preflight_minutes", "到期预检提前量（分钟）", "int"],
       ["draft_retry_max", "推草稿最大重试次数", "int"],
       ["draft_retry_interval_minutes", "推草稿重试间隔（分钟）", "int"],
+      ["account_active_probe_interval_minutes", "业务账号空闲主动探活间隔（分钟，30–1440）", "int"],
     ],
   },
   discovery: {
@@ -302,6 +303,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       data.allow_client_local = f.get("allow_client_local") === "on";
       data.allow_interaction_write = f.get("allow_interaction_write") === "on";
       data.allow_account_hard_delete = f.get("allow_account_hard_delete") === "on";
+      data.account_active_probe_enabled = f.get("account_active_probe_enabled") === "on";
     }
     const payload = isChanjing
       ? {
@@ -368,14 +370,14 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                     name={key}
                     type={type === "int" || type === "float" ? "number" : (type || "text")}
                     step={tab === "discovery" || key === "overlap_max" || type === "float" ? "any" : type === "int" ? "1" : undefined}
-                    min={key === "overlap_min" ? 2 : key === "overlap_max" ? 0 : key === "draft_retry_interval_minutes" ? 1 : type === "int" ? 0 : undefined}
+                    min={key === "overlap_min" ? 2 : key === "overlap_max" ? 0 : key === "draft_retry_interval_minutes" ? 1 : key === "account_active_probe_interval_minutes" ? 30 : type === "int" ? 0 : undefined}
                     max={tab === "rules" ? 100 : key === "draft_retry_max" ? 20 : key === "draft_retry_interval_minutes" ? 120 : type === "int" ? 1440 : undefined}
                     required={tab === "rules"}
                     autoComplete={type === "password" ? "new-password" : "off"}
                     defaultValue={
                       key === "overlap_max" ? Number(((settings.rules?.overlap_max ?? .08) * 100).toPrecision(15))
                       : key === "overlap_min" ? (settings.rules?.overlap_min ?? 8)
-                      : type === "password" ? "" : ((isChanjing && key === "app_id" ? (settings.framevideo?.app_id || settings.chanjing_agent?.app_id || "") : settings[tab]?.[key]) ?? (key === "base_url" && tab === "collection" ? "https://api.tikhub.io" : key === "base_url" && tab === "minimax_tts" ? "https://api.minimaxi.com/v1" : key === "daily_budget" ? 100 : key === "prepublish_lead_minutes" ? 120 : key === "catchup_minutes" || key === "preflight_minutes" ? 30 : key === "draft_retry_max" ? 3 : key === "draft_retry_interval_minutes" ? 10 : ""))
+                      : type === "password" ? "" : ((isChanjing && key === "app_id" ? (settings.framevideo?.app_id || settings.chanjing_agent?.app_id || "") : settings[tab]?.[key]) ?? (key === "base_url" && tab === "collection" ? "https://api.tikhub.io" : key === "base_url" && tab === "minimax_tts" ? "https://api.minimaxi.com/v1" : key === "daily_budget" ? 100 : key === "prepublish_lead_minutes" ? 120 : key === "catchup_minutes" || key === "preflight_minutes" ? 30 : key === "draft_retry_max" ? 3 : key === "draft_retry_interval_minutes" ? 10 : key === "account_active_probe_interval_minutes" ? 60 : ""))
                     }
                     readOnly={(tab === "collection" && key === "base_url")}
                     placeholder={
@@ -440,6 +442,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                 <label className="check-row"><input name="allow_client_local" type="checkbox" defaultChecked={settings.executor?.allow_client_local ?? true}/>允许操作者在个人电脑运行 1:1 本机执行端</label>
                 <label className="check-row"><input name="allow_interaction_write" type="checkbox" defaultChecked={Boolean(settings.executor?.allow_interaction_write)}/>允许在运营页外发评论回复与私信（默认关闭，仅受控人工确认触发）</label>
                 <label className="check-row"><input name="allow_account_hard_delete" type="checkbox" defaultChecked={Boolean(settings.executor?.allow_account_hard_delete)}/>测试期间允许物理删除业务账号（默认关闭，开启后仅管理员可用，将永久删除账号及关联测试记录）</label>
+                <label className="check-row"><input name="account_active_probe_enabled" type="checkbox" defaultChecked={Boolean(settings.executor?.account_active_probe_enabled)}/>启用业务账号空闲低频主动探活（节点在线空闲时按间隔检查平台真实登录态，防静默假在线）</label>
               </>}
               <div className="form-actions start">
                 <button className="primary" disabled={busy}>

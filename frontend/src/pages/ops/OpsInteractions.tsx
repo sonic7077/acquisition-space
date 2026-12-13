@@ -4,6 +4,7 @@ import { RefreshCw, MessageSquare, Sparkles, Clock, Radio, ExternalLink, History
 import { api, post, type Row } from "../../api";
 import { Card, Empty, Field, Modal, Notice, getError, safeHttpUrl } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
+import AccountNameWithLogin from "../../components/AccountNameWithLogin";
 import { type Ctx } from "../../context";
 
 const PERIOD_OPTIONS: Array<{ value: string; label: string }> = [
@@ -1000,6 +1001,26 @@ export default function OpsInteractions({
                 );
               })}
             </select>
+            {selectedAcc && (() => {
+              const sel = accounts.find((a) => a.id === selectedAcc);
+              if (!sel) return null;
+              return (
+                <AccountNameWithLogin
+                  accountId={sel.id}
+                  nickname={sel.nickname}
+                  platform={sel.platform}
+                  platformName={sel.platform_name}
+                  loginStatus={sel.login_status}
+                  availabilityStatus={sel.availability_status}
+                  canOperateNode={sel.can_operate_node}
+                  variant="pill"
+                  onReloginSuccess={() => {
+                    loadAccounts();
+                    load(selectedAcc, periodDays, "live");
+                  }}
+                />
+              );
+            })()}
             <button
               type="button"
               className="primary"
@@ -1069,7 +1090,19 @@ export default function OpsInteractions({
                               {cm.platform_name}
                             </span>
                           )}
-                          <span className="ops-account-name">{cm.account_nickname || "—"}</span>
+                          <AccountNameWithLogin
+                            accountId={cm.account_id}
+                            nickname={cm.account_nickname}
+                            platform={cm.platform}
+                            platformName={cm.platform_name}
+                            variant="table"
+                            emptyText="—"
+                            className="ops-account-name"
+                            onReloginSuccess={() => {
+                              loadAccounts();
+                              load(selectedAcc, periodDays, "live");
+                            }}
+                          />
                         </div>
                       </td>
                       <td>{renderOriginalPostCell(cm)}</td>
@@ -1227,7 +1260,19 @@ export default function OpsInteractions({
                               {s.platform_name}
                             </span>
                           )}
-                          <span className="ops-account-name">{s.account_nickname || "—"}</span>
+                          <AccountNameWithLogin
+                            accountId={s.account_id}
+                            nickname={s.account_nickname}
+                            platform={s.platform}
+                            platformName={s.platform_name}
+                            variant="table"
+                            emptyText="—"
+                            className="ops-account-name"
+                            onReloginSuccess={() => {
+                              loadAccounts();
+                              load(selectedAcc, periodDays, "live");
+                            }}
+                          />
                         </div>
                       </td>
                       <td>{renderOriginalPostCell(s, { showMatchHint: true })}</td>
@@ -1462,7 +1507,19 @@ export default function OpsInteractions({
                   {msgTarget.platform_name}
                 </span>
               )}
-              <span className="ops-account-name">{msgTarget.account_nickname || "当前账号"}</span>
+              <AccountNameWithLogin
+                accountId={msgTarget.account_id}
+                nickname={msgTarget.account_nickname}
+                platform={msgTarget.platform}
+                platformName={msgTarget.platform_name}
+                variant="inline"
+                emptyText="当前账号"
+                className="ops-account-name"
+                onReloginSuccess={() => {
+                  loadAccounts();
+                  load(selectedAcc, periodDays, "live");
+                }}
+              />
               <span className="muted">· 共 {messages.length} 条消息</span>
               {(() => {
                 const rp = msgRelatedPost || (msgTarget.postTitle || msgTarget.postUrl ? msgTarget : null);

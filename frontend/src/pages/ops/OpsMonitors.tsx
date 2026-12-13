@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { RefreshCw, Play, EyeOff } from "lucide-react";
 import { api, post, type Row } from "../../api";
 import { Badge, Card, Empty, Modal, Notice } from "../../components/ui";
+import AccountNameWithLogin from "../../components/AccountNameWithLogin";
 import { type Ctx } from "../../context";
 
 export default function OpsMonitors(c: Ctx) {
@@ -72,8 +73,21 @@ export default function OpsMonitors(c: Ctx) {
               </thead>
               <tbody>
                 {abnormalPage.items.map((a) => (
-                  <tr key={a.id}>
-                    <td>{a.nickname}</td>
+                  <tr key={a.id} className={a.availability_status === "platform_expired" ? "ops-row-expired" : undefined}>
+                    <td>
+                      <AccountNameWithLogin
+                        accountId={a.id}
+                        nickname={a.nickname}
+                        platform={a.platform}
+                        platformName={a.platform_name}
+                        loginStatus={a.login_status}
+                        availabilityStatus={a.availability_status}
+                        canOperateNode={a.can_operate_node}
+                        variant="table"
+                        strong
+                        onReloginSuccess={() => load()}
+                      />
+                    </td>
                     <td>{a.platform_name}</td>
                     <td>
                       <Badge value={a.login_status} />
@@ -81,7 +95,7 @@ export default function OpsMonitors(c: Ctx) {
                     <td>{a.verify_summary?.abnormalPostCount ?? 0}</td>
                     <td>
                       <button className="text-button" onClick={() => c.go("ops-accounts")}>
-                        前往账号与授权处理
+                        前往账号与授权
                       </button>
                     </td>
                   </tr>
@@ -193,7 +207,17 @@ export default function OpsMonitors(c: Ctx) {
                 {punishPage.items.map((p, i) => (
                   <tr key={p.exportId || i}>
                     <td>{p.title || "未命名作品"}</td>
-                    <td>{p.nickname || "账号未记录"}</td>
+                    <td>
+                      <AccountNameWithLogin
+                        accountId={p.account_id}
+                        nickname={p.nickname}
+                        platform="Channels"
+                        platformName="视频号"
+                        variant="table"
+                        emptyText="账号未记录"
+                        onReloginSuccess={() => load()}
+                      />
+                    </td>
                     <td>{p.reason || p.abnormalReason || "—"}</td>
                     <td>
                       <div className="button-row">

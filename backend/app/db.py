@@ -223,6 +223,10 @@ class PlatformAccount(Base):
     team_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     ip_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     login_status: Mapped[str] = mapped_column(String, default='未知')
+    login_checked_at: Mapped[str | None] = mapped_column(String, nullable=True)
+    login_status_source: Mapped[str] = mapped_column(String, default='')
+    login_expired_at: Mapped[str | None] = mapped_column(String, nullable=True)
+    last_login_sub_type: Mapped[int | None] = mapped_column(Integer, nullable=True)
     is_verified: Mapped[bool] = mapped_column(Boolean, default=False)
     last_verified_at: Mapped[str | None] = mapped_column(String, nullable=True)
     verify_summary_json: Mapped[dict] = mapped_column(JSON, default=dict)
@@ -476,6 +480,10 @@ def database(path):
             ('platform_accounts', 'tags_json', "JSON DEFAULT '[]'"),
             ('platform_accounts', 'remark', "TEXT DEFAULT ''"),
             ('platform_accounts', 'fans_total', 'INTEGER'),
+            ('platform_accounts', 'login_checked_at', 'TEXT'),
+            ('platform_accounts', 'login_status_source', "TEXT DEFAULT ''"),
+            ('platform_accounts', 'login_expired_at', 'TEXT'),
+            ('platform_accounts', 'last_login_sub_type', 'INTEGER'),
             ('auth_challenges', 'vendor_link_id', 'TEXT'),
             ('auth_challenges', 'baseline_accounts_json', 'JSON'),
             ('publish_targets', 'schedule_mode', "TEXT DEFAULT 'auto_publish'"),
@@ -526,6 +534,7 @@ def database(path):
                 'tags_json': "'[]'",
                 'remark': "''",
                 'login_status': "'未知'",
+                'login_status_source': "''",
                 'is_verified': '0',
                 'verify_summary_json': "'{}'",
                 'account_status': "'active'",
