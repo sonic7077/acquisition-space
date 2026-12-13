@@ -276,7 +276,7 @@ def test_worker_runs_collection_then_automatic_feishu_and_ip_isolation(setup):
     client.put('/api/settings',json={'feishu':{'app_id':'fake-app','app_secret':'fake-secret','enabled':True}})
     mock=FeishuMock()
     def handler(req):
-        if req.url.host=='api.tikhub.io':
+        if req.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             data={'comments':[],'has_more':0} if 'comments' in req.url.path else {'data':[{'aweme_info':video()}],'has_more':0}
             return httpx.Response(200,json={'code':200,'data':data})
         return mock(req)

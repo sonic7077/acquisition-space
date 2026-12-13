@@ -38,9 +38,9 @@ const CONFIG: Record<
   },
   collection: {
     name: "TikHub采集",
-    desc: "接入 api.tikhub.io 抖音、小红书、视频号关键词搜索与评论；每日调用预算按每个账号独立计算、互不占用，失败请求也计入本人当日配额。",
+    desc: "接入 TikHub（国内推荐 api.tikhub.dev / 国际 api.tikhub.io）抖音、小红书、视频号关键词搜索与评论；单次超时 50 秒，网络超时或上游未扣费异常自动退回本人当日配额。",
     fields: [
-      ["base_url", "TikHub服务地址"],
+      ["base_url", "TikHub服务地址", "tikhub_base_url"],
       ["api_key", "API Key", "password"],
       ["daily_budget", "每日调用预算（每账号独立）", "number"],
     ],
@@ -366,7 +366,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                       : "")
                   }
                 >
-                  {type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "minimax_model" ? <select name={key} defaultValue={settings[tab]?.model || "speech-2.8-hd"}><option value="speech-2.8-hd">高拟真标准版（推荐）</option><option value="speech-2.8-turbo">极速低延迟版</option><option value="speech-02-hd">经典高拟真版</option><option value="speech-02-turbo">经典极速版</option><option value="speech-2.6-hd">标准版 2.6</option><option value="speech-2.6-turbo">极速版 2.6</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
+                  {type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "tikhub_base_url" ? <select name={key} defaultValue={settings[tab]?.base_url || "https://api.tikhub.dev"}><option value="https://api.tikhub.dev">https://api.tikhub.dev（中国大陆加速线路，推荐）</option><option value="https://api.tikhub.io">https://api.tikhub.io（国际主线路）</option></select> : type === "minimax_model" ? <select name={key} defaultValue={settings[tab]?.model || "speech-2.8-hd"}><option value="speech-2.8-hd">高拟真标准版（推荐）</option><option value="speech-2.8-turbo">极速低延迟版</option><option value="speech-02-hd">经典高拟真版</option><option value="speech-02-turbo">经典极速版</option><option value="speech-2.6-hd">标准版 2.6</option><option value="speech-2.6-turbo">极速版 2.6</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
                     name={key}
                     type={type === "int" || type === "float" ? "number" : (type || "text")}
                     step={tab === "discovery" || key === "overlap_max" || type === "float" ? "any" : type === "int" ? "1" : undefined}
@@ -377,9 +377,8 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                     defaultValue={
                       key === "overlap_max" ? Number(((settings.rules?.overlap_max ?? .08) * 100).toPrecision(15))
                       : key === "overlap_min" ? (settings.rules?.overlap_min ?? 8)
-                      : type === "password" ? "" : ((isChanjing && key === "app_id" ? (settings.framevideo?.app_id || settings.chanjing_agent?.app_id || "") : settings[tab]?.[key]) ?? (key === "base_url" && tab === "collection" ? "https://api.tikhub.io" : key === "base_url" && tab === "minimax_tts" ? "https://api.minimaxi.com/v1" : key === "daily_budget" ? 100 : key === "prepublish_lead_minutes" ? 120 : key === "catchup_minutes" || key === "preflight_minutes" ? 30 : key === "draft_retry_max" ? 3 : key === "draft_retry_interval_minutes" ? 10 : key === "account_active_probe_interval_minutes" ? 60 : ""))
+                      : type === "password" ? "" : ((isChanjing && key === "app_id" ? (settings.framevideo?.app_id || settings.chanjing_agent?.app_id || "") : settings[tab]?.[key]) ?? (key === "base_url" && tab === "collection" ? "https://api.tikhub.dev" : key === "base_url" && tab === "minimax_tts" ? "https://api.minimaxi.com/v1" : key === "daily_budget" ? 100 : key === "prepublish_lead_minutes" ? 120 : key === "catchup_minutes" || key === "preflight_minutes" ? 30 : key === "draft_retry_max" ? 3 : key === "draft_retry_interval_minutes" ? 10 : key === "account_active_probe_interval_minutes" ? 60 : ""))
                     }
-                    readOnly={(tab === "collection" && key === "base_url")}
                     placeholder={
                       type === "password"
                         ? "留空保留原值，输入新值替换"

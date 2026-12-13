@@ -19,7 +19,7 @@ def platform_detail(platform, payload):
 
     def upstream(request):
         requests.append(request)
-        assert request.url.host == 'api.tikhub.io'
+        assert request.url.host in ('api.tikhub.dev', 'api.tikhub.io')
         return httpx.Response(200, json={'code': 200, 'data': payload})
 
     with httpx.Client(transport=httpx.MockTransport(upstream)) as http:

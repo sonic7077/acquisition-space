@@ -90,7 +90,7 @@ def test_long_video_uses_lower_bitrate_and_bounded_cloud_uploads(setup):
     media, uploads = [], []
 
     def handler(request):
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             return httpx.Response(200, json={'data': {'aweme_detail': {'video': {
                 'play_addr': {'url_list': ['https://v26-web.douyinvod.com/original.wav']},
                 'bit_rate': [
@@ -127,7 +127,7 @@ def test_oversize_platform_stream_tries_smaller_alternative(setup):
     attempted = []
 
     def handler(request):
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             return httpx.Response(200, json={'data': {'aweme_detail': {'video': {'play_addr': {'url_list': [
                 'https://v26-web.douyinvod.com/oversize.wav', 'https://v25-web.douyinvod.com/alternate.wav',
             ]}}}}})
@@ -150,7 +150,7 @@ def test_douyin_tries_original_stream_when_low_bitrate_has_no_decodable_audio(se
     seen = []
 
     def handler(request):
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             seen.append('detail')
             return httpx.Response(200, json={'data': {'aweme_detail': {'video': {
                 'play_addr': {'url_list': ['https://v26.douyinvod.com/original.wav']},
@@ -182,7 +182,7 @@ def test_uses_platform_media_and_asr_and_caches_without_rebilling(setup):
 
     def handler(request):
         calls.append(request.url.host)
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             assert request.url.path == '/api/v1/douyin/web/fetch_one_video'
             assert request.url.params['aweme_id'] in (material['platform_id'], '7348888888888888889')
             assert request.headers['Authorization'] == 'Bearer tikhub-test-key'
@@ -207,7 +207,7 @@ def test_uses_platform_media_and_asr_and_caches_without_rebilling(setup):
     assert (result['text'], result['source'], result['cached']) == ('这是真实的口播。', 'speech_recognition', False)
     assert result['feishu']['status'] == 'skipped'
     assert client.post(url, json={}).json()['cached'] is True
-    assert calls == ['api.tikhub.io', 'v26-web.douyinvod.com', 'asr.example']
+    assert calls == ['api.tikhub.dev', 'v26-web.douyinvod.com', 'asr.example']
     admin_id = client.get('/api/auth/me').json()['id']
     with app.state.Session() as db:
         # Transcript media-link fallback uses its own independent ledger and never consumes collection search quota.
@@ -224,7 +224,7 @@ def test_public_tikhub_path_rejects_private_and_redirected_media(setup):
 
     def handler(request):
         calls.append(request.url.host)
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             return detail()
         if request.url.host == 'v26-web.douyinvod.com':
             return httpx.Response(302, headers={'Location': 'http://127.0.0.1/private'})
@@ -233,7 +233,7 @@ def test_public_tikhub_path_rejects_private_and_redirected_media(setup):
     app.state.integration_transport = httpx.MockTransport(handler)
     r = client.post(f'/api/materials/{material["id"]}/transcript', json={})
     assert r.status_code == 502
-    assert calls == ['api.tikhub.io', 'v26-web.douyinvod.com']
+    assert calls == ['api.tikhub.dev', 'v26-web.douyinvod.com']
     assert '127.0.0.1' not in r.text
 
 
@@ -243,7 +243,7 @@ def test_xhs_video_uses_note_detail(setup):
                             source='https://www.xiaohongshu.com/explore/697c0eee000000000a03c308', content_type='video')
 
     def handler(request):
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             assert request.url.path == '/api/v1/xiaohongshu/app_v2/get_video_note_detail'
             assert request.url.params['note_id'] == material['platform_id']
             return httpx.Response(200, json={'code': 200, 'data': {'data': [{
@@ -285,7 +285,7 @@ def test_protected_wechat_and_unconfigured_and_image_notes_have_no_paid_media_ca
     assert calls == []
     result = client.post(url, json={})
     assert result.status_code == 422 and '加密' in result.json()['detail']
-    assert 'kept-private' not in result.text and calls == ['api.tikhub.io']
+    assert 'kept-private' not in result.text and calls == ['api.tikhub.dev']
 
 
 def test_member_cannot_transcribe_another_ip(setup):
@@ -318,7 +318,7 @@ def test_local_asr_runs_without_remote_credentials(setup, monkeypatch):
     monkeypatch.setattr(transcript, 'transcribe_locally', recognize)
 
     def handler(request):
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             return detail()
         if request.url.host.endswith('.douyinvod.com'):
             return httpx.Response(200, headers={'Content-Type': 'audio/wav'}, content=wav_body())
@@ -337,7 +337,7 @@ def test_falls_back_to_another_platform_cdn_from_same_provider_result(setup):
 
     def handler(request):
         seen.append(request.url.host)
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             return httpx.Response(200, json={'code': 200, 'data': {'aweme_detail': {'video': {
                 'play_addr_h264': {'url_list': ['https://v26-webf.douyinvod.com/stale.wav',
                                                'https://v26-web.douyinvod.com/fresh.wav']},
@@ -351,7 +351,7 @@ def test_falls_back_to_another_platform_cdn_from_same_provider_result(setup):
     app.state.integration_transport = httpx.MockTransport(handler)
     r = client.post(f'/api/materials/{material["id"]}/transcript', json={})
     assert r.status_code == 200, r.text
-    assert seen == ['api.tikhub.io', 'v26-webf.douyinvod.com', 'v26-web.douyinvod.com', 'asr.example']
+    assert seen == ['api.tikhub.dev', 'v26-webf.douyinvod.com', 'v26-web.douyinvod.com', 'asr.example']
 
 
 def test_same_video_concurrency_starts_only_one_tikhub_call(setup):
@@ -360,7 +360,7 @@ def test_same_video_concurrency_starts_only_one_tikhub_call(setup):
     provider_started, release_provider = Event(), Event()
 
     def handler(request):
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             provider_started.set()
             assert release_provider.wait(timeout=5)
             return detail()
@@ -475,7 +475,7 @@ def test_feishu_retry_uses_saved_text_and_does_not_repeat_provider_calls(setup, 
 
     def handler(request):
         calls.append(request.url.host)
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             return detail()
         if request.url.host.endswith('.douyinvod.com'):
             return httpx.Response(200, headers={'Content-Type': 'audio/wav'}, content=wav_body())
@@ -497,7 +497,7 @@ def test_feishu_retry_uses_saved_text_and_does_not_repeat_provider_calls(setup, 
     assert not transcript.run_next_transcript(app)
     assert client.post(url + '/feishu', json={}).json()['status'] == 'synced'
     assert client.get(url).json()['feishu']['status'] == 'synced'
-    assert calls == ['api.tikhub.io', 'v26-web.douyinvod.com', 'asr.example']
+    assert calls == ['api.tikhub.dev', 'v26-web.douyinvod.com', 'asr.example']
     assert submitted == [(material['id'], '已经保存的原文。')] * 5
 
 
@@ -529,7 +529,7 @@ def test_transcript_retries_on_schedule_and_stops_at_success_or_limit(setup, mon
     asr_calls = []
 
     def handler(request):
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             tikhub_calls.append(clock[0])
             return detail()
         if request.url.host.endswith('.douyinvod.com'):
@@ -615,7 +615,7 @@ def test_stale_running_transcript_waits_and_retries_instead_of_immediate_failure
     assert 'transcript_error' not in listed
 
     def handler(request):
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             return detail()
         if request.url.host.endswith('.douyinvod.com'):
             return httpx.Response(200, headers={'Content-Type': 'audio/wav'}, content=wav_body())
@@ -651,7 +651,7 @@ def test_local_asr_busy_lock_retries_automatically_without_immediate_failure(set
     monkeypatch.setattr(transcript, 'transcribe_locally', fake_local)
 
     def handler(request):
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             return detail()
         if request.url.host.endswith('.douyinvod.com'):
             return httpx.Response(200, headers={'Content-Type': 'audio/wav'}, content=wav_body())

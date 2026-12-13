@@ -145,13 +145,24 @@ def video_identity(payload):
     return None
 
 
-def response_media(http, identity, key):
+def response_media(http, identity, key, *, base_url=None):
+    base = (base_url or tikhub.BASE).rstrip('/')
     params = {identity.parameter: identity.value}
     auth = {'Authorization': 'Bearer ' + key}
-    if identity.platform == '视频号':
-        response = http.post(tikhub.BASE + identity.path, headers=auth, json={**params, 'raw': False})
-    else:
-        response = http.get(tikhub.BASE + identity.path, headers=auth, params=params)
+
+    def _call(target_base: str):
+        if identity.platform == '视频号':
+            return http.post(target_base + identity.path, headers=auth, json={**params, 'raw': False})
+        return http.get(target_base + identity.path, headers=auth, params=params)
+
+    try:
+        response = _call(base)
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        alt = tikhub.fallback_base(base)
+        if alt:
+            response = _call(alt)
+        else:
+            raise
     candidates = platform_media_candidates(response, identity.platform)
     urls = list(dict.fromkeys(
         url for value in candidates
@@ -1233,7 +1244,12 @@ def execute_transcript(app, key, prepared, audit):
                             target_label=material_title,
                         )
                         db.commit()
-                    urls = response_media(http, identity, app.state.secrets.decrypt(collection['api_key_encrypted']))
+                    urls = response_media(
+                        http,
+                        identity,
+                        app.state.secrets.decrypt(collection['api_key_encrypted']),
+                        base_url=tikhub.resolve_base(collection),
+                    )
                     if urls:
                         with app.state.Session() as db:
                             db.connection().exec_driver_sql('BEGIN IMMEDIATE')

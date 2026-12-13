@@ -1,12 +1,33 @@
 """Paths/parameters verified against docs.tikhub.io (see docs/references/TikHub)."""
 from .common import IntegrationError
 
-BASE = 'https://api.tikhub.io'
+BASE_CN = 'https://api.tikhub.dev'
+BASE_GLOBAL = 'https://api.tikhub.io'
+ALLOWED_BASES = (BASE_CN, BASE_GLOBAL)
+BASE = BASE_CN
 SEARCH = '/api/v1/douyin/search/fetch_general_search_v1'
 VIDEO_SEARCH = '/api/v1/douyin/search/fetch_video_search_v1'
 VIDEO_SEARCH_V3 = '/api/v1/douyin/search/fetch_video_search_v3'
 COMMENTS = '/api/v1/douyin/web/fetch_video_comments'
 PROFILE = '/api/v1/douyin/web/fetch_user_profile_by_uid'
+
+
+def resolve_base(cfg=None) -> str:
+    """Resolve configured TikHub base URL, defaulting to China-accelerated api.tikhub.dev."""
+    raw = str((cfg or {}).get('base_url') or '').strip().rstrip('/')
+    if raw in ALLOWED_BASES:
+        return raw
+    return BASE_CN
+
+
+def fallback_base(current_base: str) -> str | None:
+    """Return the alternate official TikHub host for connect-level failover."""
+    cur = (current_base or '').strip().rstrip('/')
+    if cur == BASE_CN:
+        return BASE_GLOBAL
+    if cur == BASE_GLOBAL:
+        return BASE_CN
+    return None
 
 
 def is_retryable_upstream_400(response):

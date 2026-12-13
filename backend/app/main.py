@@ -185,6 +185,13 @@ def create_app(data_dir=None):
                 payload['framevideo'] = unified_frame
                 payload['chanjing_agent'] = unified_agent
                 settings.payload = payload
+        if settings and isinstance(settings.payload.get('collection'), dict):
+            coll_cfg = dict(settings.payload['collection'])
+            if not coll_cfg.get('_dev_migrated'):
+                if coll_cfg.get('base_url') in (None, '', 'https://api.tikhub.io'):
+                    coll_cfg['base_url'] = 'https://api.tikhub.dev'
+                coll_cfg['_dev_migrated'] = True
+                settings.payload = {**settings.payload, 'collection': coll_cfg}
         # Retain historical records and assets, but retire all unfinished generation tasks.
         for job in db.scalars(select(Record).where(Record.kind == 'video_jobs')):
             if job.payload.get('status') in ('queued', 'submitting', 'processing', 'polling', 'poll_paused', 'unknown'):
@@ -372,7 +379,7 @@ def create_app(data_dir=None):
                 normalized['framevideo'] = frame_view
             if 'chanjing_agent' in normalized:
                 normalized['chanjing_agent'] = agent_view
-        return {section: {**{k: v for k, v in fields.items() if not k.endswith('_encrypted')}, **{k.removesuffix('_encrypted') + '_configured': bool(v) for k, v in fields.items() if k.endswith('_encrypted')}} for section, fields in normalized.items()}
+        return {section: {**{k: v for k, v in fields.items() if not k.endswith('_encrypted') and not k.startswith('_')}, **{k.removesuffix('_encrypted') + '_configured': bool(v) for k, v in fields.items() if k.endswith('_encrypted')}} for section, fields in normalized.items()}
 
     @app.get('/api/health')
     def health():
@@ -881,8 +888,10 @@ def create_app(data_dir=None):
         transcription_url = (value.get('transcription', {}).get('base_url') or '').strip()
         if transcription_url:
             _validate_http_service_url(transcription_url, '语音转写服务地址')
-        if value.get('collection', {}).get('base_url') not in (None, '', 'https://api.tikhub.io'):
-            raise HTTPException(422, 'TikHub服务地址须为 https://api.tikhub.io')
+        if value.get('collection', {}).get('base_url') not in (None, '', 'https://api.tikhub.dev', 'https://api.tikhub.io'):
+            raise HTTPException(422, 'TikHub服务地址须为 https://api.tikhub.dev（国内加速）或 https://api.tikhub.io（国际线路）')
+        if 'collection' in data and isinstance(value.get('collection'), dict):
+            value['collection'] = {**value['collection'], '_dev_migrated': True}
         try:
             mapping = json.loads(value.get('feishu', {}).get('field_mapping') or '{}')
             if not isinstance(mapping, dict) or any(k not in ('authors', 'works', 'comments') or not isinstance(v, dict) or any(not isinstance(a, str) or not isinstance(b, str) for a,b in v.items()) for k,v in mapping.items()):

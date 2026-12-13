@@ -139,7 +139,8 @@ export default function Topics(
     [leadsMaterial, setLeadsMaterial] = useState<Row | null>(null),
     [rowActionBusy, setRowActionBusy] = useState<{ id: string; action: string; label: string } | null>(null),
     [linkInput, setLinkInput] = useState(''),
-    [importingLink, setImportingLink] = useState(false);
+    [importingLink, setImportingLink] = useState(false),
+    [dismissedSearchRunId, setDismissedSearchRunId] = useState('');
 
   async function runRowAction(
     id: string,
@@ -291,6 +292,59 @@ export default function Topics(
   }, [backgroundActive]);
 
   const isAdmin = c.me.role === 'admin';
+  const latestSearchRun = runs.find(
+    (r) =>
+      r.task === 'collection' &&
+      r.options?.keywords &&
+      (!r.owner_id || r.owner_id === c.me.id),
+  );
+  const latestSearchFeedback = (() => {
+    if (!latestSearchRun || latestSearchRun.id === dismissedSearchRunId) return null;
+    const kw = String(latestSearchRun.options?.keywords || '').trim();
+    if (!kw) return null;
+    if (['queued', 'running'].includes(latestSearchRun.status)) {
+      return {
+        id: latestSearchRun.id,
+        tone: 'info' as const,
+        dismissible: false,
+        text: `正在检索「${kw}」… ${latestSearchRun.progress || '正在请求平台数据，预计 10–50 秒内完成'}`,
+      };
+    }
+    const ts = Date.parse(latestSearchRun.finished_at || latestSearchRun.created_at || '');
+    if (!Number.isFinite(ts) || Date.now() - ts > 15 * 60 * 1000) return null;
+    const added = Number(latestSearchRun.materials || 0);
+    if (added > 0) return null;
+    const errText = String(latestSearchRun.error || '');
+    if (latestSearchRun.status === 'failed' && /(超时|连接|网络|未扣费|400)/.test(errText)) {
+      return {
+        id: latestSearchRun.id,
+        tone: 'warn' as const,
+        dismissible: true,
+        text: `「${kw}」本次平台响应较慢，暂未获取到内容，已自动退回本次配额（未扣减今日次数）。建议稍后重试，或切换为「综合排序 + 视频爆款搜」提高获取成功率。`,
+      };
+    }
+    if (latestSearchRun.status === 'completed') {
+      const rawFetched = Number(latestSearchRun.raw_fetched || 0);
+      const byFilter = Number(latestSearchRun.skipped_by_filter || 0);
+      const byTime = Number(latestSearchRun.skipped_by_time || 0);
+      const byRel = Number(latestSearchRun.skipped_by_relevance || 0);
+      if (rawFetched > 0) {
+        return {
+          id: latestSearchRun.id,
+          tone: 'info' as const,
+          dismissible: true,
+          text: `「${kw}」共拉回 ${rawFetched} 条候选，但均未通过当前条件（互动门槛淘汰 ${byFilter} 条 · 时间范围淘汰 ${byTime} 条 · 弱相关过滤 ${byRel} 条）。可适当调低点赞/评论门槛或放宽发布时间后再搜。`,
+        };
+      }
+      return {
+        id: latestSearchRun.id,
+        tone: 'info' as const,
+        dismissible: true,
+        text: `「${kw}」在当前平台与筛选条件下暂未匹配到内容，建议更换更贴近业务的关键词或切换搜索模式（如综合搜索 / 视频爆款搜）后重试。`,
+      };
+    }
+    return null;
+  })();
   const shown = activeRows.filter((r) =>
     (tab === 'all'
       || (tab === 'recommended' && r.discovery?.recommended)
@@ -777,6 +831,37 @@ export default function Topics(
               <button className="primary" disabled={busy || !serviceLoaded || budgetExhausted || !service.enabled || !service.configured || !platforms.length}><Search size={16} />{!serviceLoaded ? (budgetError ? '状态读取失败' : '读取状态中…') : budgetExhausted ? '今日配额已用满' : busy ? '正在提交…' : '搜索并自动入库'}</button>
             </div>
           </div>
+          {latestSearchFeedback && (
+            <div
+              role="status"
+              style={{
+                marginTop: 12,
+                padding: '10px 14px',
+                borderRadius: 10,
+                fontSize: 13,
+                lineHeight: 1.55,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                background: latestSearchFeedback.tone === 'warn' ? '#fffbeb' : '#f1f5f9',
+                border: latestSearchFeedback.tone === 'warn' ? '1px solid #fde68a' : '1px solid #cbd5e1',
+                color: latestSearchFeedback.tone === 'warn' ? '#92400e' : '#334155',
+              }}
+            >
+              <span>{latestSearchFeedback.text}</span>
+              {latestSearchFeedback.dismissible && (
+                <button
+                  type="button"
+                  className="text-button"
+                  style={{ flexShrink: 0 }}
+                  onClick={() => setDismissedSearchRunId(latestSearchFeedback.id)}
+                >
+                  知道了
+                </button>
+              )}
+            </div>
+          )}
         </form>
       </Card>
     </div>

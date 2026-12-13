@@ -16,8 +16,13 @@ def config(app, section):
         return dict(row.payload.get(section, {})) if row else {}
 
 
-def client(app):
-    return httpx.Client(transport=getattr(app.state, 'integration_transport', None), timeout=30, follow_redirects=False, trust_env=False)
+def client(app, *, timeout=50):
+    return httpx.Client(
+        transport=getattr(app.state, 'integration_transport', None),
+        timeout=httpx.Timeout(float(timeout), connect=15.0),
+        follow_redirects=False,
+        trust_env=False,
+    )
 
 
 def queue(db, owner_id, ip_id, task, options):

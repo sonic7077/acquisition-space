@@ -87,8 +87,37 @@ class Collector:
             return 'author'
         return 'detail'
 
+    def _refund_reserved_call(self, *, budget_key: str, owner_id, bucket: str, feature: str,
+                              path: str, target_label: str, reason_label: str) -> None:
+        with self.app.state.Session() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            ledger = db.get(Record, budget_key)
+            if ledger and ledger.payload.get('calls', 0) > 0:
+                refund_events = append_tikhub_event(
+                    ledger.payload,
+                    user_id=owner_id,
+                    feature=f'{feature}（{reason_label}退回）',
+                    api_path=path,
+                    target_id=self.run['id'],
+                    target_label=target_label,
+                    delta=-1,
+                )
+                ledger.payload = {**ledger.payload, 'calls': ledger.payload['calls'] - 1, 'events': refund_events}
+                ledger.updated_at = now()
+            job = db.get(Record, self.run['id'])
+            if job:
+                breakdown = dict(job.payload.get('call_breakdown') or {})
+                if int(breakdown.get(bucket) or 0) > 0:
+                    breakdown[bucket] = int(breakdown.get(bucket) or 0) - 1
+                job.payload = {
+                    **job.payload,
+                    'calls': max(0, int(job.payload.get('calls') or 0) - 1),
+                    'call_breakdown': breakdown,
+                }
+            db.commit()
+
     def request(self, path, body=None, **params):
-        # Reserve one call atomically before every paid request, including errors.
+        # Reserve one call atomically before every paid request; refund on uncharged 400 or transport timeout/connect failure.
         bucket = self._call_bucket(path)
         with self.app.state.Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
@@ -98,6 +127,7 @@ class Collector:
             setting = db.get(Record, 'system-settings').payload.get('collection', {})
             if not setting.get('enabled') or setting.get('api_key_encrypted') != self.settings.get('api_key_encrypted'):
                 raise IntegrationError('管理员已停用 TikHub 或变更凭证，停止采集')
+            primary_base = tikhub.resolve_base(setting)
             budget = int(setting.get('daily_budget') or 100)
             owner_id = job.owner_id
             key = tikhub_budget_key(owner_id)
@@ -128,42 +158,63 @@ class Collector:
             job.payload = {**job.payload, 'calls': job.payload.get('calls', 0) + 1, 'call_breakdown': breakdown, 'lease_until': lease()}
             db.commit()
         mocked = getattr(self.app.state, 'integration_transport', None) is not None
+        active_base = primary_base
         response = None
         for attempt in range(4):
-            response = self.http.request('POST' if body is not None else 'GET', tikhub.BASE + path,
-                                         headers={'Authorization': 'Bearer ' + self.key}, json=body, params=params or None)
+            try:
+                response = self.http.request(
+                    'POST' if body is not None else 'GET',
+                    active_base + path,
+                    headers={'Authorization': 'Bearer ' + self.key},
+                    json=body,
+                    params=params or None,
+                )
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                alt_base = tikhub.fallback_base(active_base)
+                if alt_base and alt_base != primary_base:
+                    try:
+                        response = self.http.request(
+                            'POST' if body is not None else 'GET',
+                            alt_base + path,
+                            headers={'Authorization': 'Bearer ' + self.key},
+                            json=body,
+                            params=params or None,
+                        )
+                        active_base = alt_base
+                    except httpx.HTTPError:
+                        self._refund_reserved_call(
+                            budget_key=key, owner_id=owner_id, bucket=bucket, feature=feature,
+                            path=path, target_label=target_label, reason_label='连接超时未扣费',
+                        )
+                        raise IntegrationError('采集服务连接超时，未扣减今日配额，请稍后重试') from None
+                else:
+                    self._refund_reserved_call(
+                        budget_key=key, owner_id=owner_id, bucket=bucket, feature=feature,
+                        path=path, target_label=target_label, reason_label='连接超时未扣费',
+                    )
+                    raise IntegrationError('采集服务连接超时，未扣减今日配额，请稍后重试') from None
+            except httpx.TimeoutException:
+                self._refund_reserved_call(
+                    budget_key=key, owner_id=owner_id, bucket=bucket, feature=feature,
+                    path=path, target_label=target_label, reason_label='响应超时未扣费',
+                )
+                raise IntegrationError('采集服务响应超时，未扣减今日配额，请稍后重试') from None
+            except httpx.HTTPError:
+                self._refund_reserved_call(
+                    budget_key=key, owner_id=owner_id, bucket=bucket, feature=feature,
+                    path=path, target_label=target_label, reason_label='网络异常未扣费',
+                )
+                raise IntegrationError('采集服务连接异常，未扣减今日配额，请稍后重试') from None
             if not tikhub.is_retryable_upstream_400(response):
                 return tikhub.unwrap(response)
             if attempt < 3:
                 if not mocked:
                     time.sleep(1.5 * (attempt + 1))
         # TikHub explicitly confirmed this upstream 400 is not charged; refund the reserved local call.
-        with self.app.state.Session() as db:
-            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-            ledger = db.get(Record, key)
-            if ledger and ledger.payload.get('calls', 0) > 0:
-                refund_events = append_tikhub_event(
-                    ledger.payload,
-                    user_id=owner_id,
-                    feature=f'{feature}（上游400未扣费退回）',
-                    api_path=path,
-                    target_id=job.id,
-                    target_label=target_label,
-                    delta=-1,
-                )
-                ledger.payload = {**ledger.payload, 'calls': ledger.payload['calls'] - 1, 'events': refund_events}
-                ledger.updated_at = now()
-            job = db.get(Record, self.run['id'])
-            if job:
-                breakdown = dict(job.payload.get('call_breakdown') or {})
-                if int(breakdown.get(bucket) or 0) > 0:
-                    breakdown[bucket] = int(breakdown.get(bucket) or 0) - 1
-                job.payload = {
-                    **job.payload,
-                    'calls': max(0, int(job.payload.get('calls') or 0) - 1),
-                    'call_breakdown': breakdown,
-                }
-            db.commit()
+        self._refund_reserved_call(
+            budget_key=key, owner_id=owner_id, bucket=bucket, feature=feature,
+            path=path, target_label=target_label, reason_label='上游400未扣费',
+        )
         raise IntegrationError('TikHub 返回 HTTP 400（上游平台接口临时异常，本次未扣费，已自动重试 3 次仍失败，请稍后手动重试或反馈 TikHub 支持）')
 
     def progress(self, **patch):

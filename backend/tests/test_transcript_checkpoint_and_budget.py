@@ -115,7 +115,7 @@ def test_saved_media_urls_transcribe_with_zero_tikhub_calls_and_gzip_enabled(tmp
     cdn_calls = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             tikhub_calls.append(str(request.url))
             return httpx.Response(500)
         if request.url.host.endswith('.zjcdn.com'):
@@ -223,7 +223,7 @@ def test_long_video_segmented_checkpoint_resumes_without_extra_tikhub_budget(tmp
     cdn_calls = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == 'api.tikhub.io':
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
             tikhub_calls.append(str(request.url))
             return httpx.Response(200, json={
                 'code': 200,

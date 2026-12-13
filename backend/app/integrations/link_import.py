@@ -256,6 +256,7 @@ class _TikHubLinkClient:
         setting = (sys_row.payload or {}).get('collection', {}) if sys_row else {}
         if not setting.get('enabled') or not setting.get('api_key_encrypted'):
             raise IntegrationError('管理员尚未配置或启用采集服务')
+        primary_base = tikhub.resolve_base(setting)
         budget = int(setting.get('daily_budget') or 100)
         bkey = tikhub_budget_key(self.user_id)
         ledger = db.get(Record, bkey)
@@ -283,36 +284,68 @@ class _TikHubLinkClient:
             ))
         db.commit()
 
+        def _refund(reason_label: str) -> None:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            cur_ledger = db.get(Record, bkey)
+            if cur_ledger and cur_ledger.payload.get('calls', 0) > 0:
+                refund_events = append_tikhub_event(
+                    cur_ledger.payload,
+                    user_id=self.user_id,
+                    feature=f'{self.feature_prefix}（{reason_label}退回）',
+                    api_path=path,
+                    target_id=None,
+                    target_label=self.target_label,
+                    delta=-1,
+                )
+                cur_ledger.payload = {**cur_ledger.payload, 'calls': cur_ledger.payload['calls'] - 1, 'events': refund_events}
+                cur_ledger.updated_at = now()
+                db.commit()
+            else:
+                db.rollback()
+
+        active_base = primary_base
+        req_params = {k: v for k, v in params.items() if v not in (None, '')} or None
         response = None
         for attempt in range(4):
-            response = self.http.request(
-                'POST' if body is not None else 'GET',
-                tikhub.BASE + path,
-                headers={'Authorization': 'Bearer ' + self.key},
-                json=body,
-                params={k: v for k, v in params.items() if v not in (None, '')} or None,
-            )
+            try:
+                response = self.http.request(
+                    'POST' if body is not None else 'GET',
+                    active_base + path,
+                    headers={'Authorization': 'Bearer ' + self.key},
+                    json=body,
+                    params=req_params,
+                )
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                alt_base = tikhub.fallback_base(active_base)
+                if alt_base and alt_base != primary_base:
+                    try:
+                        response = self.http.request(
+                            'POST' if body is not None else 'GET',
+                            alt_base + path,
+                            headers={'Authorization': 'Bearer ' + self.key},
+                            json=body,
+                            params=req_params,
+                        )
+                        active_base = alt_base
+                    except httpx.HTTPError:
+                        _refund('连接超时未扣费')
+                        raise IntegrationError('采集服务连接超时，未扣减今日配额，请稍后重试') from None
+                else:
+                    _refund('连接超时未扣费')
+                    raise IntegrationError('采集服务连接超时，未扣减今日配额，请稍后重试') from None
+            except httpx.TimeoutException:
+                _refund('响应超时未扣费')
+                raise IntegrationError('采集服务响应超时，未扣减今日配额，请稍后重试') from None
+            except httpx.HTTPError:
+                _refund('网络异常未扣费')
+                raise IntegrationError('采集服务连接异常，未扣减今日配额，请稍后重试') from None
             if not tikhub.is_retryable_upstream_400(response):
                 return tikhub.unwrap(response)
             if attempt < 3 and not self.mocked:
                 time.sleep(1.2 * (attempt + 1))
 
         # Refund uncharged upstream 400
-        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-        ledger = db.get(Record, bkey)
-        if ledger and ledger.payload.get('calls', 0) > 0:
-            refund_events = append_tikhub_event(
-                ledger.payload,
-                user_id=self.user_id,
-                feature=f'{self.feature_prefix}（上游400未扣费退回）',
-                api_path=path,
-                target_id=None,
-                target_label=self.target_label,
-                delta=-1,
-            )
-            ledger.payload = {**ledger.payload, 'calls': ledger.payload['calls'] - 1, 'events': refund_events}
-            ledger.updated_at = now()
-            db.commit()
+        _refund('上游400未扣费')
         raise IntegrationError('平台接口临时异常（已自动重试 3 次，未扣费），请稍后重试')
 
 
