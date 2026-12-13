@@ -1,6 +1,6 @@
 import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { RefreshCw, MessageSquare, ThumbsUp, Pin, Sparkles, Clock, Radio, ExternalLink, History } from "lucide-react";
+import { RefreshCw, MessageSquare, Sparkles, Clock, Radio, ExternalLink, History } from "lucide-react";
 import { api, post, type Row } from "../../api";
 import { Card, Empty, Field, Modal, Notice, getError, safeHttpUrl } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
@@ -788,7 +788,7 @@ export default function OpsInteractions({
     [enrichedSessions, unreadOnly],
   );
 
-  async function openSessionModal(s: Row, opts?: { withAiDraft?: boolean }) {
+  async function openSessionModal(s: Row) {
     if (!s.account_id) return;
     setMsgTarget(s);
     setMsgRelatedPost(s.postTitle || s.postUrl ? s : null);
@@ -801,14 +801,6 @@ export default function OpsInteractions({
       setMsgFetchedAt(String(d.fetched_at || ""));
       if (d.relatedPost) mergeSessionRelatedPost(s, d.relatedPost);
       mergeSessionDirection(s, d);
-      if (opts?.withAiDraft) {
-        const res = await post("/ops/interactions/draft-reply", {
-          account_id: s.account_id,
-          session_id: String(s.sessionId),
-        });
-        setMsgDraft(String(res.draft || res.reply || res.content || ""));
-        c.notify("已生成 AI 私信回复建议");
-      }
     } catch (err) {
       setNotice(getError(err));
     } finally {
@@ -911,8 +903,8 @@ export default function OpsInteractions({
       <Notice>
         {notice ||
           (allowWrite
-            ? "当前已开启受控互动外发：回复评论、点赞、置顶与发送私信均须本人点击确认并记入审计日志；评论聚合默认每 5 分钟心跳同步、私信会话默认每 30 秒心跳同步（均可随时关闭）。"
-            : "当前处于只读模式（仅浏览评论、私信记录与生成 AI 建议草稿）；评论聚合默认每 5 分钟心跳同步、私信会话默认每 30 秒心跳同步（均可随时关闭）。")}
+            ? "当前已开启受控互动外发：回复评论与发送私信均须本人点击确认并记入审计日志；评论聚合默认每 5 分钟心跳同步、私信会话默认每 30 秒心跳同步（均可随时关闭）。"
+            : "当前处于只读模式（仅浏览评论与私信记录）；评论聚合默认每 5 分钟心跳同步、私信会话默认每 30 秒心跳同步（均可随时关闭）。")}
       </Notice>
 
       <Card
@@ -1077,23 +1069,6 @@ export default function OpsInteractions({
                         <div className="button-row">
                           <button
                             className="text-button"
-                            disabled={!cm.account_id}
-                            onClick={() =>
-                              c.run(async () => {
-                                const res = await post("/ops/interactions/draft-reply", {
-                                  account_id: cm.account_id,
-                                  comment_id: String(cm.commentId),
-                                });
-                                setReplyDraft(String(res.draft || res.reply || res.content || ""));
-                                setReplyTarget(cm);
-                              }, "已生成 AI 回复建议草稿")
-                            }
-                          >
-                            <Sparkles size={14} />
-                            AI 草稿
-                          </button>
-                          <button
-                            className="text-button"
                             disabled={!allowWrite || !cm.account_id}
                             title={!allowWrite ? "只读模式下禁用外发，请先在系统设置启用" : undefined}
                             onClick={() => {
@@ -1102,30 +1077,6 @@ export default function OpsInteractions({
                             }}
                           >
                             回复
-                          </button>
-                          <button
-                            className="text-button"
-                            disabled={!allowWrite || !cm.account_id}
-                            onClick={() =>
-                              c.run(async () => {
-                                await post(`/ops/comments/${cm.commentId}/like`, { account_id: cm.account_id });
-                              }, "已点赞评论")
-                            }
-                          >
-                            <ThumbsUp size={14} />
-                            点赞
-                          </button>
-                          <button
-                            className="text-button"
-                            disabled={!allowWrite || !cm.account_id}
-                            onClick={() =>
-                              c.run(async () => {
-                                await post(`/ops/comments/${cm.commentId}/top`, { account_id: cm.account_id });
-                              }, "已置顶评论")
-                            }
-                          >
-                            <Pin size={14} />
-                            置顶
                           </button>
                         </div>
                       </td>
@@ -1296,14 +1247,6 @@ export default function OpsInteractions({
                             <MessageSquare size={14} />
                             查看消息
                           </button>
-                          <button
-                            className="text-button"
-                            disabled={!s.account_id}
-                            onClick={() => openSessionModal(s, { withAiDraft: true })}
-                          >
-                            <Sparkles size={14} />
-                            AI 草稿
-                          </button>
                         </div>
                       </td>
                     </tr>
@@ -1462,7 +1405,7 @@ export default function OpsInteractions({
                 required
                 value={replyDraft}
                 onChange={(e) => setReplyDraft(e.target.value)}
-                placeholder="输入回复正文，或先点击 AI 草稿生成建议"
+                placeholder="输入回复正文"
               />
             </Field>
             <div className="modal-actions">
