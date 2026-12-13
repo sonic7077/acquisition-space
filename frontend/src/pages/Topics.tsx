@@ -13,12 +13,15 @@ import CartoonLoading from '../components/CartoonLoading';
 import { type Ctx, useRows, useRowsState } from '../context';
 import {
   PLATFORMS,
+  authorMissingFollowers,
+  canRefreshAuthorProfile,
   collectedTime,
   commentLabel,
   compareViral,
   count,
   date,
   describeViral,
+  formatDuration,
   sourcePlatform,
   transcriptLabel,
   transcriptSynced,
@@ -182,6 +185,7 @@ export default function Topics(
   const [budgetError, setBudgetError] = useState(false);
   const [budgetAutoRetries, setBudgetAutoRetries] = useState(0);
   const [quotaAlert, setQuotaAlert] = useState<{ title: string; detail: string } | null>(null);
+  const [backfillingFollowers, setBackfillingFollowers] = useState(false);
   const [syncingFeishu, setSyncingFeishu] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
   const [usageDate, setUsageDate] = useState('');
@@ -424,16 +428,94 @@ export default function Topics(
     }
   }
 
+  const missingFollowerAuthors = (() => {
+    const seen = new Set<string>();
+    const list: Row[] = [];
+    for (const r of activeRows) {
+      if (!r.author_id || seen.has(r.author_id)) continue;
+      const a = authors.find((item) => item.id === r.author_id);
+      if (!a) continue;
+      const plat = String(a.platform || sourcePlatform(r));
+      if ((plat === '抖音' || plat === '小红书') && authorMissingFollowers(a, plat) && canRefreshAuthorProfile(a)) {
+        seen.add(a.id);
+        list.push(a);
+      }
+    }
+    return list;
+  })();
+
+  function showQuotaAlert(actionName: string) {
+    const usage = service.today_calls != null && service.daily_budget != null
+      ? `（今日已用 ${count(service.today_calls)} / ${count(service.daily_budget)} 次）`
+      : '';
+    setQuotaAlert({
+      title: '当日请求额度已经用完',
+      detail: `当日请求额度已经用完，请明日再试${usage}。「${actionName}」与「关键词采集」共用同一套每日采集次数限制，明日 00:00（北京时间）自动重置。`,
+    });
+  }
+
+  async function handleRefreshAuthorFollowers(materialId: string, authorRow: Row) {
+    if (rowActionBusy || backfillingFollowers) return;
+    if (budgetExhausted) {
+      showQuotaAlert('刷新博主粉丝数');
+      return;
+    }
+    setRowActionBusy({
+      id: materialId,
+      action: 'refresh-author',
+      label: `正在获取博主「${authorRow.title}」最新粉丝数，请稍等…`,
+    });
+    try {
+      const res = await post(`/authors/${authorRow.id}/refresh-profile`, {});
+      c.notify(res?.notice || `已刷新博主「${authorRow.title}」粉丝数`);
+      setPulse((v) => v + 1);
+      setBudgetPulse((v) => v + 1);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '刷新粉丝数失败，请稍后重试';
+      if (msg.includes('已用满') || msg.includes('额度')) {
+        setBudgetPulse((v) => v + 1);
+        showQuotaAlert('刷新博主粉丝数');
+      } else {
+        c.notify(msg);
+      }
+    } finally {
+      setRowActionBusy(null);
+    }
+  }
+
+  async function handleBackfillFollowers() {
+    if (rowActionBusy || backfillingFollowers || !missingFollowerAuthors.length) return;
+    if (budgetExhausted) {
+      showQuotaAlert('补全缺失粉丝数');
+      return;
+    }
+    setBackfillingFollowers(true);
+    try {
+      const res = await post('/authors/backfill-followers', {
+        limit: Math.min(20, missingFollowerAuthors.length),
+        platform: source === 'all' ? null : source,
+        include_channels: source === '视频号',
+      });
+      c.notify(res?.notice || '已完成博主粉丝数补全');
+      setPulse((v) => v + 1);
+      setBudgetPulse((v) => v + 1);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '批量补全粉丝数失败，请稍后重试';
+      if (msg.includes('已用满') || msg.includes('额度')) {
+        setBudgetPulse((v) => v + 1);
+        showQuotaAlert('补全缺失粉丝数');
+      } else {
+        c.notify(msg);
+      }
+    } finally {
+      setBackfillingFollowers(false);
+    }
+  }
+
   async function handleRecollectComments(r: Row) {
     if (rowActionBusy) return;
     if (budgetExhausted) {
-      const usage = service.today_calls != null && service.daily_budget != null
-        ? `（今日已用 ${count(service.today_calls)} / ${count(service.daily_budget)} 次）`
-        : '';
-      setQuotaAlert({
-        title: '当日请求额度已经用完',
-        detail: `当日请求额度已经用完，请明日再试${usage}。「重试采评」与「关键词采集」共用同一套每日采集次数限制，明日 00:00（北京时间）自动重置。`,
-      });
+      showQuotaAlert('重试采评');
       return;
     }
     setRowActionBusy({ id: r.id, action: 'recollect-comments', label: '正在提交重新采集评论任务，请稍等…' });
@@ -446,10 +528,7 @@ export default function Topics(
       const msg = err instanceof Error ? err.message : '提交重新采集评论失败，请稍后重试';
       if (msg.includes('已用满') || msg.includes('额度')) {
         setBudgetPulse((v) => v + 1);
-        setQuotaAlert({
-          title: '当日请求额度已经用完',
-          detail: `当日请求额度已经用完，请明日再试。「重试采评」与「关键词采集」共用同一套每日采集次数限制，明日 00:00（北京时间）自动重置。`,
-        });
+        showQuotaAlert('重试采评');
       } else {
         c.notify(msg);
       }
@@ -604,6 +683,17 @@ export default function Topics(
       subtitle={`当前池内 ${activeRows.length} 条内容 · 筛选后 ${shown.length} 条${pendingCount > 0 ? ` · 另有 ${pendingCount} 条在「待处理素材」` : ''}${excludedRows.length > 0 ? ` · ${excludedRows.length} 条已移至底部不要池` : ''}`}
       action={
         <div className="button-row">
+          {missingFollowerAuthors.length > 0 && c.can('authors') && (
+            <button
+              type="button"
+              disabled={Boolean(rowActionBusy) || backfillingFollowers}
+              title="批量拉取当前列表中缺失粉丝数的历史博主资料（抖音 / 小红书），按实际调用计入当日采集配额"
+              onClick={() => void handleBackfillFollowers()}
+            >
+              <RefreshCw size={15} className={backfillingFollowers ? 'inline-spin' : undefined} />
+              {backfillingFollowers ? '正在补全粉丝数…' : `补全缺失粉丝数（${missingFollowerAuthors.length}）`}
+            </button>
+          )}
           {pendingCount > 0 && (
             <button type="button" onClick={() => c.go('pending-materials')}>
               前往待处理素材（{pendingCount}）
@@ -648,6 +738,9 @@ export default function Topics(
       {rowActionBusy && (
         <CartoonLoading compact floating text={rowActionBusy.label} />
       )}
+      {backfillingFollowers && (
+        <CartoonLoading compact floating text={`正在批量补全历史博主粉丝数（本批最多 ${Math.min(20, missingFollowerAuthors.length)} 位），请稍等…`} />
+      )}
       {(active || processingTranscripts) && <CartoonLoading compact text={active ? '搜索任务正在后台执行，内容与评论将自动刷新，请稍等…' : '逐字稿正在后台提取与同步，选为对标素材后可在「待处理素材」查看详情，请稍等…'} />}
       {materialsError && !rows.length && <div className="button-row"><p className="error-text" role="alert">素材列表读取失败：{materialsError}</p><button type="button" onClick={reloadMaterials}>重新加载</button></div>}
       {materialsLoading && !rows.length ? <CartoonLoading text="正在加载爆款素材，请稍等…" /> : shown.length ? <div className="table-scroll"><table className="topics-table"><thead><tr><th>素材 / 来源博主</th>{isAdmin && <th>获取人</th>}<th>发布时间</th><th>互动数据</th><th>爆款指标</th><th>操作</th></tr></thead><tbody>{materialPage.items.map((r) => {
@@ -676,21 +769,20 @@ export default function Topics(
         const leadCount = Number(r.lead_count ?? r.collected_comments ?? 0);
         const isRowBusy = rowActionBusy?.id === r.id;
         const platName = sourcePlatform(r);
-        const followersDisplay =
-          a?.followers == null || ((platName === '抖音' || platName === '视频号') && Number(a.followers) === 0)
-            ? '—'
-            : count(a.followers);
+        const missingFans = authorMissingFollowers(a, platName);
+        const followersDisplay = missingFans ? '—' : count(a?.followers);
+        const canRefreshFans = Boolean(a && missingFans && canRefreshAuthorProfile(a));
         const followersHint =
-          followersDisplay === '—'
+          missingFans
             ? (a?.followers_unavailable_reason
               || (platName === '小红书'
-                ? '历史采集未拉取小红书博主详情，可前往「对标博主」页一键补全粉丝数'
+                ? '历史采集未拉取小红书博主详情，点击右侧「刷新」或顶部「补全缺失粉丝数」可立即补全'
                 : platName === '视频号'
-                  ? '微信视频号默认搜索不返回粉丝数，可前往「对标博主」页尝试刷新（部分账号未公开）'
-                  : '历史采集或当日配额耗尽时未补齐抖音作者详情，可前往「对标博主」页一键补全粉丝数'))
+                  ? '微信视频号默认搜索不返回粉丝数，可点击右侧「刷新」尝试获取（部分账号未公开）'
+                  : '历史采集或当日配额耗尽时未补齐抖音作者详情，点击右侧「刷新」或顶部「补全缺失粉丝数」可立即补全'))
             : '';
         return <tr key={r.id} className={isRowBusy ? 'is-row-busy' : undefined}>
-          <td><div className="topic-material"><div className="topic-cover">{r.cover ? <img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{platName}</span> <button className="text-button" onClick={() => c.go('authors')}>{a?.title || r.author || '未记录作者'}</button> · <span title={followersHint}>粉丝 {followersDisplay}</span> · {r.duration != null ? `${r.duration}秒` : '时长未知'}</small><small>
+          <td><div className="topic-material"><div className="topic-cover">{r.cover ? <img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{platName}</span> <button className="text-button" onClick={() => c.go('authors')}>{a?.title || r.author || '未记录作者'}</button> · <span title={followersHint}>粉丝 {followersDisplay}</span>{canRefreshFans && a && <> <button type="button" className="text-button" style={{ fontSize: 11, padding: '0 2px' }} disabled={Boolean(rowActionBusy) || backfillingFollowers} title="立即获取该博主实时粉丝数（消耗 1 次当日采集配额）" onClick={() => void handleRefreshAuthorFollowers(r.id, a)}>{isRowBusy && rowActionBusy?.action === 'refresh-author' ? '刷新中…' : '刷新'}</button></>} · <span title={r.duration != null && Number(r.duration) > 0 ? `原视频时长约 ${Math.round(Number(r.duration))} 秒` : '暂无视频时长信息'}>{formatDuration(r.duration)}</span></small><small>
             来源词：{sourceKeyword ? <mark className="topic-source-keyword">{sourceKeyword}</mark> : (r.legacy_source ? '保险行业历史存档' : '手工录入')}
           </small><div className="button-row">{r.source?.startsWith('https://') && <a href={r.source} target="_blank" rel="noreferrer">看原内容 <ExternalLink size={12} /></a>}<Badge value={r.status} /></div></div></div></td>
           {isAdmin && <td className="topic-collector"><strong>{r.collector_name || '—'}</strong></td>}

@@ -119,7 +119,7 @@ def test_xhs_search_enriches_author_followers_and_skips_repeat_within_24h(env):
                 ],
                 'has_more': False,
             }}})
-        if path.endswith('xiaohongshu/app_v2/get_user_info'):
+        if path.endswith('xiaohongshu/web_v3/fetch_user_info'):
             uid = req.url.params.get('user_id')
             xhs_info_calls.append(uid)
             if uid == '62e4f0c5000000001e01c548':
@@ -128,11 +128,11 @@ def test_xhs_search_enriches_author_followers_and_skips_repeat_within_24h(env):
                     'user_id': uid,
                     'nickname': '南未',
                     'desc': '养老金融科普',
-                    'interact_info': {'fans': '1.8万', 'follows': '120'},
+                    'interact_info': {'fans': '1.8万+', 'follows': '120'},
                 }})
-            # Format 2: basic_info + sibling interactions list
+            # Format 2: basic_info + sibling interactions list (real web_v3 payload format)
             return httpx.Response(200, json={'code': 200, 'data': {
-                'basic_info': {'user_id': uid, 'nickname': '厚成保养老', 'desc': '社保规划'},
+                'basic_info': {'nickname': '厚成保养老', 'desc': '社保规划'},
                 'interactions': [
                     {'type': 'follows', 'count': '45'},
                     {'type': 'fans', 'count': '6,420'},
@@ -207,10 +207,10 @@ def test_single_author_refresh_and_batch_backfill_across_platforms_and_quota(env
             return httpx.Response(200, json={'code': 200, 'data': {
                 'user': {'uid': '2001001', 'nickname': '宝哥聊实体获客', 'follower_count': 31800},
             }})
-        if path.endswith('xiaohongshu/app_v2/get_user_info'):
-            # Simulate app_v2 failure -> fallback to web_v3
-            return httpx.Response(503, json={'code': 503})
         if path.endswith('xiaohongshu/web_v3/fetch_user_info'):
+            # Simulate web_v3 failure -> fallback to app_v2
+            return httpx.Response(503, json={'code': 503})
+        if path.endswith('xiaohongshu/app_v2/get_user_info'):
             return httpx.Response(200, json={'code': 200, 'data': {
                 'user_id': '68b1b4160000000019019d43', 'nickname': '咸鱼打滚', 'fans': '9520',
             }})
@@ -254,3 +254,39 @@ def test_single_author_refresh_and_batch_backfill_across_platforms_and_quota(env
     assert r_429.status_code == 429
     r_batch_429 = client.post('/api/authors/backfill-followers', json={'limit': 5})
     assert r_batch_429.status_code == 429
+
+
+def test_platforms_num_and_xhs_plus_sign_followers():
+    from backend.app.integrations import platforms
+    from backend.app.integrations.author_profile import author_needs_followers, parse_xhs_profile
+
+    assert platforms.num('1万+') == 10000
+    assert platforms.num('1.8万+') == 18000
+    assert platforms.num('10+') == 10
+    assert platforms.num('2.5k') == 2500
+    assert platforms.num('1.2亿+') == 120000000
+    assert platforms.num('3.2w') == 32000
+
+    parsed = parse_xhs_profile(
+        {
+            'code': 200,
+            'data': {
+                'code': 0,
+                'data': {
+                    'basic_info': {'nickname': '哦王小明', 'desc': '护肤分享'},
+                    'interactions': [
+                        {'type': 'follows', 'name': '关注', 'count': '10+'},
+                        {'type': 'fans', 'name': '粉丝', 'count': '1万+'},
+                    ],
+                },
+            },
+        },
+        fallback_user_id='5a0801544eacab71b904659e',
+    )
+    assert parsed is not None
+    assert parsed['followers'] == 10000
+    assert parsed['platform_id'] == '5a0801544eacab71b904659e'
+    assert parsed['source'] == 'https://www.xiaohongshu.com/user/profile/5a0801544eacab71b904659e'
+    assert author_needs_followers({'platform': '小红书', 'followers': 0}) is True
+    assert author_needs_followers({'platform': '小红书', 'followers': 10000}) is False
+

@@ -149,7 +149,7 @@ def parse_douyin_profile(
     return fields
 
 
-def parse_xhs_profile(data: dict[str, Any], *, fallback_url: str = '') -> dict[str, Any] | None:
+def parse_xhs_profile(data: dict[str, Any], *, fallback_url: str = '', fallback_user_id: str = '') -> dict[str, Any] | None:
     """Parse Xiaohongshu app_v2/get_user_info or web_v3/fetch_user_info responses."""
     if not isinstance(data, dict):
         return None
@@ -185,6 +185,8 @@ def parse_xhs_profile(data: dict[str, Any], *, fallback_url: str = '') -> dict[s
             if isinstance(av, str) and av:
                 avatar = av
 
+    if not user_id and fallback_user_id:
+        user_id = str(fallback_user_id).strip()
     if not user_id and not nick:
         return None
 
@@ -311,11 +313,12 @@ def fetch_author_profile(
             raise IntegrationError('该小红书博主缺少有效的 24 位平台用户 ID，请通过主页链接重新导入')
         last_exc = None
         best_fields = None
-        endpoints = (XHS_USER_INFO, XHS_USER_INFO_WEB) if allow_fallback else (XHS_USER_INFO,)
+        # Prefer web_v3/fetch_user_info first (verified HTTP 200 on TikHub; app_v2/get_user_info frequently returns 400).
+        endpoints = (XHS_USER_INFO_WEB, XHS_USER_INFO) if allow_fallback else (XHS_USER_INFO_WEB,)
         for endpoint in endpoints:
             try:
                 data = request_fn(endpoint, user_id=user_id)
-                parsed = parse_xhs_profile(data, fallback_url=str(author.get('source') or ''))
+                parsed = parse_xhs_profile(data, fallback_url=str(author.get('source') or ''), fallback_user_id=user_id)
                 if not parsed:
                     raise IntegrationError('小红书用户信息返回格式无效')
                 fields: dict[str, Any] = {'followers': parsed.get('followers')}
@@ -353,7 +356,7 @@ def author_needs_followers(payload: dict[str, Any]) -> bool:
     if fans is None:
         return True
     plat = str(payload.get('platform') or '')
-    return plat in ('抖音', '视频号') and fans == 0
+    return plat in ('抖音', '小红书', '视频号') and fans == 0
 
 
 def author_can_refresh(payload: dict[str, Any], *, mocked: bool = False) -> bool:
@@ -378,7 +381,7 @@ def _apply_profile_patch(row: Record, fields: dict[str, Any]) -> tuple[bool, int
         patch['followers_unavailable_reason'] = fields['followers_unavailable_reason']
         if prev_fans == 0:
             patch['followers'] = None
-    elif prev_fans == 0 and row.payload.get('platform') in ('抖音', '视频号'):
+    elif prev_fans == 0 and row.payload.get('platform') in ('抖音', '小红书', '视频号'):
         patch['followers'] = None
     for key in ('title', 'avatar', 'body', 'source', 'sec_uid'):
         val = fields.get(key)

@@ -22,9 +22,20 @@ def num(value):
     if value is None or value == '':
         return None
     try:
-        s=str(value).strip().replace(',', '')
-        return max(0, int(float(s[:-1])*10000)) if s.endswith('万') else max(0,int(float(s)))
-    except (ValueError,TypeError,OverflowError):
+        s = str(value).strip().replace(',', '').replace(' ', '')
+        # Strip trailing/leading approximation signs such as XHS "1万+" / "10+"
+        s = s.rstrip('+').strip()
+        if not s:
+            return None
+        lower = s.lower()
+        if lower.endswith('亿'):
+            return max(0, int(float(s[:-1]) * 100_000_000))
+        if lower.endswith('万') or lower.endswith('w'):
+            return max(0, int(float(s[:-1]) * 10_000))
+        if lower.endswith('千') or lower.endswith('k'):
+            return max(0, int(float(s[:-1]) * 1_000))
+        return max(0, int(float(s)))
+    except (ValueError, TypeError, OverflowError):
         return None
 
 

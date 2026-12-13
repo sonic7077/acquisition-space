@@ -8,12 +8,15 @@ import { type Ctx, useRows, useRowsState } from '../context';
 import MaterialLeadsModal from './MaterialLeadsModal';
 import MaterialWriterDialog, { type WriterPreference } from './MaterialWriterDialog';
 import {
+  authorMissingFollowers,
+  canRefreshAuthorProfile,
   collectedTime,
   commentLabel,
   compareViral,
   count,
   date,
   describeViral,
+  formatDuration,
   sourcePlatform,
   transcriptLabel,
   transcriptSynced,
@@ -174,18 +177,17 @@ export default function PendingMaterials(
                   const leadCount = Number(r.lead_count ?? r.collected_comments ?? 0);
                   const isRowBusy = rowActionBusy?.id === r.id;
                   const platName = sourcePlatform(r);
-                  const followersDisplay =
-                    a?.followers == null || ((platName === '抖音' || platName === '视频号') && Number(a.followers) === 0)
-                      ? '—'
-                      : count(a.followers);
+                  const missingFans = authorMissingFollowers(a, platName);
+                  const followersDisplay = missingFans ? '—' : count(a?.followers);
+                  const canRefreshFans = Boolean(a && missingFans && canRefreshAuthorProfile(a));
                   const followersHint =
-                    followersDisplay === '—'
+                    missingFans
                       ? (a?.followers_unavailable_reason
                         || (platName === '小红书'
-                          ? '历史采集未拉取小红书博主详情，可前往「对标博主」页一键补全粉丝数'
+                          ? '历史采集未拉取小红书博主详情，点击右侧「刷新」或前往「对标博主」页一键补全'
                           : platName === '视频号'
-                            ? '微信视频号默认搜索不返回粉丝数，可前往「对标博主」页尝试刷新（部分账号未公开）'
-                            : '历史采集或当日配额耗尽时未补齐抖音作者详情，可前往「对标博主」页一键补全粉丝数'))
+                            ? '微信视频号默认搜索不返回粉丝数，可点击右侧「刷新」尝试获取（部分账号未公开）'
+                            : '历史采集或当日配额耗尽时未补齐抖音作者详情，点击右侧「刷新」或前往「对标博主」页一键补全'))
                       : '';
                   return (
                     <tr key={r.id} className={isRowBusy ? 'is-row-busy' : undefined}>
@@ -213,7 +215,31 @@ export default function PendingMaterials(
                               <button className="text-button" onClick={() => c.go('authors')}>
                                 {a?.title || r.author || '未记录作者'}
                               </button>{' '}
-                              · <span title={followersHint}>粉丝 {followersDisplay}</span> · {r.duration != null ? `${r.duration}秒` : '时长未知'}
+                              · <span title={followersHint}>粉丝 {followersDisplay}</span>
+                              {canRefreshFans && a && (
+                                <>
+                                  {' '}
+                                  <button
+                                    type="button"
+                                    className="text-button"
+                                    style={{ fontSize: 11, padding: '0 2px' }}
+                                    disabled={Boolean(rowActionBusy)}
+                                    title="立即获取该博主实时粉丝数（消耗 1 次当日采集配额）"
+                                    onClick={() =>
+                                      void runRowAction(
+                                        r.id,
+                                        'refresh-author',
+                                        `正在获取博主「${a.title}」最新粉丝数，请稍等…`,
+                                        () => post(`/authors/${a.id}/refresh-profile`, {}),
+                                        `已刷新博主「${a.title}」粉丝数`,
+                                      )
+                                    }
+                                  >
+                                    {isRowBusy && rowActionBusy?.action === 'refresh-author' ? '刷新中…' : '刷新'}
+                                  </button>
+                                </>
+                              )}{' '}
+                              · <span title={r.duration != null && Number(r.duration) > 0 ? `原视频时长约 ${Math.round(Number(r.duration))} 秒` : '暂无视频时长信息'}>{formatDuration(r.duration)}</span>
                             </small>
                             <small>
                               来源词：

@@ -4,6 +4,40 @@ export const PLATFORMS = [['douyin', '抖音'], ['xiaohongshu', '小红书'], ['
 
 export const count = (n: any) => (n == null ? '—' : Number(n).toLocaleString('zh-CN'));
 
+const XHS_UID_RE = /^[a-fA-F0-9]{24}$/;
+
+export function formatDuration(seconds: any): string {
+  if (seconds == null || seconds === '') return '时长未知';
+  const raw = Number(seconds);
+  if (!Number.isFinite(raw) || raw <= 0) return '时长未知';
+  const total = Math.round(raw);
+  if (total < 60) return `时长 ${total}秒`;
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) {
+    return `时长 ${hours}小时${mins > 0 ? `${mins}分` : ''}${secs > 0 ? `${secs}秒` : ''}`;
+  }
+  return secs > 0 ? `时长 ${mins}分${secs}秒` : `时长 ${mins}分`;
+}
+
+export function authorMissingFollowers(a: Row | undefined, fallbackPlatform?: string): boolean {
+  if (!a || a.followers == null) return true;
+  const plat = String(a.platform || fallbackPlatform || '');
+  return (plat === '抖音' || plat === '小红书' || plat === '视频号') && Number(a.followers) === 0;
+}
+
+export function canRefreshAuthorProfile(a: Row | undefined): boolean {
+  if (!a || a.read_only) return false;
+  const plat = String(a.platform || '');
+  const pid = String(a.platform_id || '').trim();
+  const src = String(a.source || '').trim();
+  if (plat === '抖音') return Boolean(pid || a.sec_uid || /\/user\/[A-Za-z0-9_\-]+/.test(src));
+  if (plat === '小红书') return XHS_UID_RE.test(pid) || /\/user\/profile\/[a-fA-F0-9]{24}/.test(src);
+  if (plat === '视频号') return pid.endsWith('@finder');
+  return false;
+}
+
 export function collectedTime(row: Row) {
   if (typeof row.collected_at === 'number') return row.collected_at * 1000;
   return Date.parse(row.collected_at || (row.legacy_source ? '' : row.created_at)) || 0;

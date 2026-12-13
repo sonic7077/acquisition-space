@@ -5,22 +5,11 @@ import { post, patch, type Row } from '../api';
 import { Card, Empty, Field, Modal, Notice, fmt } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
 import { useRowsState, type Ctx } from '../context';
+import { authorMissingFollowers, canRefreshAuthorProfile } from './materialHelpers';
 const tiers=['未分层','头部同行','低粉黑马','跨界结构'];
 const count=(v:any)=>v==null?'未知':Number(v).toLocaleString('zh-CN');
-const XHS_UID_RE=/^[a-fA-F0-9]{24}$/;
-function hasMissingFollowers(r: Row): boolean {
-  if (r.followers == null) return true;
-  return (r.platform === '抖音' || r.platform === '视频号') && Number(r.followers) === 0;
-}
-function canRefreshAuthor(r: Row): boolean {
-  if (r.read_only) return false;
-  const pid = String(r.platform_id || '').trim();
-  const src = String(r.source || '').trim();
-  if (r.platform === '抖音') return Boolean(pid || r.sec_uid || /\/user\/[A-Za-z0-9_\-]+/.test(src));
-  if (r.platform === '小红书') return XHS_UID_RE.test(pid) || /\/user\/profile\/[a-fA-F0-9]{24}/.test(src);
-  if (r.platform === '视频号') return pid.endsWith('@finder');
-  return false;
-}
+const hasMissingFollowers=(r: Row)=>authorMissingFollowers(r);
+const canRefreshAuthor=(r: Row)=>canRefreshAuthorProfile(r);
 function detectLinkPlatform(raw: string): string {
   const m = raw.match(/https?:\/\/[^\s<>"'，。！？、；：）】》]+/i);
   if (!m) return '';
@@ -79,7 +68,7 @@ export default function Authors(c:Ctx) {
     setBackfilling(true);
     try {
       const res = await c.run(() => post('/authors/backfill-followers', {
-        limit: Math.min(15, refillableRows.length),
+        limit: Math.min(20, refillableRows.length),
         platform: platform === 'all' ? null : platform,
         include_channels: platform === '视频号',
       }));
@@ -134,7 +123,7 @@ export default function Authors(c:Ctx) {
       <div className="toolbar"><select aria-label="博主平台" value={platform} onChange={e=>setPlatform(e.target.value)}><option value="all">全部平台</option>{Array.from(new Set(['抖音','小红书','视频号',...rows.map(r=>r.platform).filter(Boolean)])).map(p=><option key={p}>{p}</option>)}</select><select aria-label="分层筛选" value={tier} onChange={e=>setTier(e.target.value)}><option value="all">全部分层</option>{tiers.map(t=><option key={t}>{t}</option>)}</select><select aria-label="博主状态" value={state} onChange={e=>setState(e.target.value)}><option value="all">全部账号</option><option value="enabled">启用的对标</option><option value="own">我的账号</option><option value="disabled">已停用</option></select><div className="search-box"><Search size={15}/><input aria-label="搜索博主" value={q} placeholder="名称、平台ID、命中词或备注" onChange={e=>setQ(e.target.value)}/></div></div>
       {togglingAuthor && <CartoonLoading compact floating text={togglingAuthor.label} />}
       {refreshingAuthor && <CartoonLoading compact floating text={refreshingAuthor.label} />}
-      {backfilling && <CartoonLoading compact floating text={`正在批量补全缺失的博主粉丝数（本批最多 ${Math.min(15, refillableRows.length)} 位），请稍等…`} />}
+      {backfilling && <CartoonLoading compact floating text={`正在批量补全缺失的博主粉丝数（本批最多 ${Math.min(20, refillableRows.length)} 位），请稍等…`} />}
       {loading && !rows.length ? <CartoonLoading text="正在加载对标博主，请稍等…" /> : error && !rows.length ? <div className="empty"><p className="error-text" role="alert">{error}</p><button type="button" onClick={reload}>重新加载</button></div> : shown.length?<div className="table-scroll"><table><thead><tr><th>博主 / 平台账号</th><th>管理标记</th><th>粉丝 / 作品样本</th><th>发现记录</th><th>操作</th></tr></thead><tbody>{authorPage.items.map(r=>{
         const isDisabled = r.enabled === false;
         const isToggleBusy = togglingAuthor?.id === r.id;
