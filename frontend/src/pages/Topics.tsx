@@ -28,7 +28,7 @@ import {
   transcriptSyncTime,
 } from './materialHelpers';
 
-const DEFAULT_PLATFORMS = ['douyin', 'xiaohongshu'];
+const DEFAULT_PLATFORMS = ['douyin'];
 const DEFAULT_PUBLISH_TIME = '180';
 const PUBLISH_TIME_PRESETS = [
   { value: '0', label: '时间不限' },
