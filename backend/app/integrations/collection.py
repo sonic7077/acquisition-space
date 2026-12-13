@@ -415,6 +415,10 @@ class Collector:
             seen_results = {}
             attempts = 0
             _, cutoff_days = platforms.resolve_publish_time(platform, opts.get('publish_time', 'platform_default'))
+            if platform == 'douyin' and opts.get('douyin_search_mode') == 'low_fan_v3' and cutoff_days is None:
+                raw_pt = str(opts.get('publish_time') or '').strip()
+                if raw_pt.isdigit() and int(raw_pt) > 0:
+                    cutoff_days = int(raw_pt)
             cutoff_ts = int(time.time()) - cutoff_days * 86400 if cutoff_days else None
             max_pages = 1 if (platform == 'douyin' and opts.get('douyin_search_mode') == 'low_fan_v3') else opts['pages']
             for keyword in opts['keywords_list']:

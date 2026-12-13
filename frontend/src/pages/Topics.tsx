@@ -43,6 +43,9 @@ function publishTimeLabel(value: string) {
   return preset ? preset.label : `最近 ${value} 天`;
 }
 function publishTimeHelp(value: string, douyinMode: string) {
+  if (value === '180' && douyinMode === 'low_fan_v3') {
+    return '抖音「官方低粉爆款直搜」接口原生仅支持 3/7/30 天或不限，选「最近半年」时按不限时间拉取后自动精准筛选最近 180 天内发布的作品。';
+  }
   if (value === '30') {
     return douyinMode === 'low_fan_v3'
       ? '抖音「官方低粉爆款」原生支持近 30 天筛选；其他平台按最近半年拉取后自动精准截断近 30 天。'
@@ -707,7 +710,6 @@ export default function Topics(
                   onChange={(e) => {
                     const next = e.target.value as 'video' | 'low_fan_v3' | 'general';
                     setDouyinSearchMode(next);
-                    if (next === 'low_fan_v3' && publishTime === '180') setPublishTime('30');
                   }}
                 >
                   <option value="video">视频爆款搜（自带粉丝，省额度）</option>

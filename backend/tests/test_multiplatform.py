@@ -543,6 +543,22 @@ def test_douyin_v3_low_fan_viral_mode(env):
                 'isHighPlayOverRate': 1,
                 'isHighFansRiseRate': 0,
             },
+            {
+                'itemId': '7714950392198661370',
+                'title': '两年前的老人保险旧攻略 #老人保险',
+                'url': 'https://www.douyin.com/video/7714950392198661370',
+                'thumbnail': 'https://example.org/t2.jpg',
+                'likes': '9999',
+                'duration': 120,
+                'nickname': '旧攻略账号',
+                'avatarUrl': 'https://example.org/a2.jpg',
+                'createTime': '2024-01-03 13:47:45',
+                'fans': 2000,
+                'isLowFansButHot': 1,
+                'isHighLikeRate': 0,
+                'isHighPlayOverRate': 0,
+                'isHighFansRiseRate': 0,
+            },
         ]}})
 
     app.state.integration_transport = httpx.MockTransport(handler)
@@ -551,7 +567,7 @@ def test_douyin_v3_low_fan_viral_mode(env):
         'platforms': ['douyin'],
         'douyin_search_mode': 'low_fan_v3',
         'douyin_label_type': '1',
-        'publish_time': '30',
+        'publish_time': '180',
         'pages': 3,
         'max_videos': 10,
         'comment_limit': 0,
@@ -560,9 +576,10 @@ def test_douyin_v3_low_fan_viral_mode(env):
     assert res['options']['fixed_search_calls'] == 1
     assert res['estimated_calls'] == 1
     run_collection_job(app, res['id'])
-    assert seen_bodies == [{'query': '老人保险', 'date_type': 30, 'label_type': 1, 'duration_type': 0}]
+    assert seen_bodies == [{'query': '老人保险', 'date_type': 0, 'label_type': 1, 'duration_type': 0}]
     mats = client.get('/api/records/materials').json()
     assert len(mats) == 1
+    assert mats[0]['platform_id'] == '7714950392198661369'
     assert mats[0]['likes'] == 6366
     assert mats[0]['duration'] == 187
     assert '抖音官方低粉爆款' in (mats[0].get('v3_tags') or [])
