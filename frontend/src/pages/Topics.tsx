@@ -699,8 +699,8 @@ export default function Topics(
                 <option value="1">最多点赞（推荐找爆款）</option>
                 <option value="0">综合排序</option>
                 <option value="2">最新发布</option>
-                <option value="comment">最多评论（小红书优先）</option>
-                <option value="collect">最多收藏（小红书优先）</option>
+                <option value="comment">最多评论</option>
+                <option value="collect">最多收藏</option>
               </select>
             </Field>
             {platforms.includes('douyin') && (
