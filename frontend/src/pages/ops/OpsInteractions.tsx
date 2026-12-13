@@ -1,6 +1,6 @@
 import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { RefreshCw, MessageSquare, ThumbsUp, Pin, Sparkles, Clock, Radio, ExternalLink } from "lucide-react";
+import { RefreshCw, MessageSquare, ThumbsUp, Pin, Sparkles, Clock, Radio, ExternalLink, History } from "lucide-react";
 import { api, post, type Row } from "../../api";
 import { Card, Empty, Field, Modal, Notice, getError, safeHttpUrl } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
@@ -24,6 +24,14 @@ const COMMENT_HEARTBEAT_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "300", label: "评论心跳：每 5 分钟" },
   { value: "600", label: "评论心跳：每 10 分钟" },
   { value: "0", label: "评论心跳：关闭" },
+];
+
+const RECENT_DAYS_OPTIONS = [7, 30, 90] as const;
+const RECENT_LIMIT_OPTIONS = [5, 10, 50, 100] as const;
+const RECENT_SCOPE_OPTIONS: Array<{ value: "both" | "comments" | "messages"; label: string }> = [
+  { value: "both", label: "评论和私信" },
+  { value: "comments", label: "仅评论" },
+  { value: "messages", label: "仅私信" },
 ];
 
 const HEARTBEAT_STORAGE_KEY = "acq_ops_dm_heartbeat_sec";
@@ -178,7 +186,16 @@ export default function OpsInteractions({
     [messages, setMessages] = useState<Row[]>([]),
     [msgFetchedAt, setMsgFetchedAt] = useState(""),
     [msgLoading, setMsgLoading] = useState(false),
-    [msgDraft, setMsgDraft] = useState("");
+    [msgDraft, setMsgDraft] = useState(""),
+    [recentOpen, setRecentOpen] = useState(false),
+    [recentAcc, setRecentAcc] = useState(""),
+    [recentScope, setRecentScope] = useState<"both" | "comments" | "messages">("both"),
+    [recentDays, setRecentDays] = useState<7 | 30 | 90>(90),
+    [recentLimit, setRecentLimit] = useState<5 | 10 | 50 | 100>(50),
+    [recentIncludeAuthor, setRecentIncludeAuthor] = useState(false),
+    [recentLoading, setRecentLoading] = useState(false);
+
+  const skipNextAutoLoadRef = useRef(false);
 
   const dmHbInFlightRef = useRef(false);
   const commentHbInFlightRef = useRef(false);
@@ -381,8 +398,92 @@ export default function OpsInteractions({
   }, [c.version]);
 
   useEffect(() => {
+    if (skipNextAutoLoadRef.current) {
+      skipNextAutoLoadRef.current = false;
+      return;
+    }
     load(selectedAcc, periodDays, "cache_first");
   }, [c.version, selectedAcc, periodDays]);
+
+  const openRecentModal = (scope: "both" | "comments" | "messages" = "both") => {
+    setRecentScope(scope);
+    const defaultAcc =
+      selectedAcc ||
+      String((accounts.find((a) => a.availability_status === "ready") || accounts[0] || {}).id || "");
+    setRecentAcc(defaultAcc);
+    if (periodDays === "7" || periodDays === "30" || periodDays === "90") {
+      setRecentDays(Number(periodDays) as 7 | 30 | 90);
+    } else {
+      setRecentDays(90);
+    }
+    setRecentOpen(true);
+  };
+
+  async function submitFetchRecent(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!recentAcc) {
+      setNotice("请先选择要拉取的账号");
+      return;
+    }
+    setRecentLoading(true);
+    setNotice("");
+    try {
+      const res = (await post("/ops/interactions/fetch-recent", {
+        account_id: recentAcc,
+        scope: recentScope,
+        days: recentDays,
+        limit: recentLimit,
+        include_author: recentIncludeAuthor,
+      })) as Row;
+      const nextPeriod = String(recentDays);
+      if (selectedAcc !== recentAcc || periodDays !== nextPeriod) {
+        skipNextAutoLoadRef.current = true;
+        setSelectedAcc(recentAcc);
+        setPeriodDays(nextPeriod);
+      }
+      let commentTotal = 0;
+      let sessionTotal = 0;
+      if (res.comments) {
+        const cRows = res.comments.list || [];
+        commentTotal = cRows.length;
+        setComments(cRows);
+        syncCommentTracking(cRows, { notifyNew: false });
+        setSummary(res.comments.summary_counts || null);
+        setAllowWrite(Boolean(res.comments.allow_interaction_write));
+        setCommentFromCache(false);
+        if (res.comments.fetched_at) setCommentFetchedAt(String(res.comments.fetched_at));
+      }
+      if (res.sessions) {
+        const sRows = res.sessions.list || [];
+        sessionTotal = sRows.length;
+        setSessions(sRows);
+        syncUnreadTracking(sRows, { notifyNew: false });
+        setSessionFromCache(false);
+        if (res.sessions.allow_interaction_write !== undefined) {
+          setAllowWrite(Boolean(res.sessions.allow_interaction_write));
+        }
+        if (res.sessions.fetched_at) setSessionFetchedAt(String(res.sessions.fetched_at));
+        onUnreadChangeRef.current?.();
+      }
+      const diagNotice =
+        String(res.diagnostic_notice || "") ||
+        String(res.comments?.notice || "") ||
+        String(res.sessions?.notice || "");
+      if (diagNotice) {
+        setNotice(diagNotice);
+      }
+      const accTitle = `${res.account?.platform_name || ""} · ${res.account?.nickname || "所选账号"}`.replace(/^ · /, "");
+      const summaryParts: string[] = [];
+      if (recentScope !== "messages") summaryParts.push(`评论 ${commentTotal} 条`);
+      if (recentScope !== "comments") summaryParts.push(`私信 ${sessionTotal} 条`);
+      c.notify(`已拉取「${accTitle}」近 ${recentDays} 天（最多 ${recentLimit} 条）：${summaryParts.join("，")}`);
+      setRecentOpen(false);
+    } catch (err) {
+      setNotice(getError(err));
+    } finally {
+      setRecentLoading(false);
+    }
+  }
 
   // Scheme A: Page-level adaptive DM sessions heartbeat (local cache only, visibility-aware, single-flight, exponential backoff)
   useEffect(() => {
@@ -877,6 +978,16 @@ export default function OpsInteractions({
                 );
               })}
             </select>
+            <button
+              type="button"
+              className="primary"
+              disabled={loading || recentLoading}
+              onClick={() => openRecentModal("both")}
+              title="指定单个账号，拉取近 7/30/90 天内最多 5/10/50/100 条最近评论或私信"
+            >
+              <History size={15} />
+              获取最近互动
+            </button>
             <button disabled={loading} onClick={() => { loadAccounts(); load(selectedAcc, periodDays, "live"); }}>
               <RefreshCw size={15} />
               {loading ? "拉取中…" : "刷新互动"}
@@ -1029,10 +1140,17 @@ export default function OpsInteractions({
             title="暂无作品评论"
             body={
               periodDays !== "0"
-                ? `当前筛选周期（${periodLabel}）暂无符合条件的评论记录，可切换获取周期查看更早记录。`
+                ? `当前筛选周期（${periodLabel}）暂无符合条件的评论记录，可切换获取周期或按指定账号拉取最近历史评论。`
                 : "当前授权账号暂无已同步的评论记录。"
             }
-          />
+          >
+            {accounts.length > 0 && (
+              <button type="button" className="primary" onClick={() => openRecentModal("comments")}>
+                <History size={15} />
+                获取指定账号最近评论
+              </button>
+            )}
+          </Empty>
         )}
         <Pagination label="运营评论" state={commentPage} />
       </Card>
@@ -1201,13 +1319,122 @@ export default function OpsInteractions({
               unreadOnly
                 ? `当前周期（${periodLabel}）内没有未读私信会话。`
                 : periodDays !== "0"
-                  ? `当前筛选周期（${periodLabel}）暂无私信会话，可切换获取周期查看更早对话。`
+                  ? `当前筛选周期（${periodLabel}）暂无私信会话，可切换获取周期或按指定账号拉取最近历史私信。`
                   : "当前授权账号暂无私信会话记录。"
             }
-          />
+          >
+            {accounts.length > 0 && (
+              <button type="button" className="primary" onClick={() => openRecentModal("messages")}>
+                <History size={15} />
+                获取指定账号最近私信
+              </button>
+            )}
+          </Empty>
         )}
         <Pagination label="私信会话" state={sessionPage} />
       </Card>
+
+      {recentOpen && (
+        <Modal
+          title="获取指定账号最近互动"
+          onClose={() => {
+            if (!recentLoading) setRecentOpen(false);
+          }}
+        >
+          <Notice>
+            针对指定账号按需拉取近 7 / 30 / 90 天内最近 5 / 10 / 50 / 100 条评论或私信（来自本机发布端已同步记录，拉取结果将自动回填至当前页面并写入缓存）。
+          </Notice>
+          <form onSubmit={submitFetchRecent} className="ops-recent-fetch-form">
+            <Field label="选择账号">
+              <select
+                aria-label="最近互动目标账号"
+                required
+                value={recentAcc}
+                disabled={recentLoading}
+                onChange={(e) => setRecentAcc(e.target.value)}
+              >
+                <option value="">请选择一个业务账号</option>
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.platform_name || a.platform} · {a.nickname || "未命名账号"}
+                    {a.availability_status && a.availability_status !== "ready" ? " · 离线/待登录" : ""}
+                  </option>
+                ))}
+              </select>
+            </Field>
+
+            <Field label="获取内容">
+              <div className="ops-filter-tabs" role="radiogroup" aria-label="获取内容类型">
+                {RECENT_SCOPE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={recentLoading}
+                    className={`ops-filter-pill ${recentScope === opt.value ? "active" : ""}`}
+                    onClick={() => setRecentScope(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </Field>
+
+            <Field label="时间范围（天）">
+              <div className="ops-filter-tabs" role="radiogroup" aria-label="拉取天数范围">
+                {RECENT_DAYS_OPTIONS.map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    disabled={recentLoading}
+                    className={`ops-filter-pill ${recentDays === d ? "active" : ""}`}
+                    onClick={() => setRecentDays(d)}
+                  >
+                    近 {d} 天
+                  </button>
+                ))}
+              </div>
+            </Field>
+
+            <Field label="拉取条数上限">
+              <div className="ops-filter-tabs" role="radiogroup" aria-label="拉取条数上限">
+                {RECENT_LIMIT_OPTIONS.map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    disabled={recentLoading}
+                    className={`ops-filter-pill ${recentLimit === n ? "active" : ""}`}
+                    onClick={() => setRecentLimit(n)}
+                  >
+                    最近 {n} 条
+                  </button>
+                ))}
+              </div>
+            </Field>
+
+            {recentScope !== "messages" && (
+              <label className="ops-checkbox-inline">
+                <input
+                  type="checkbox"
+                  checked={recentIncludeAuthor}
+                  disabled={recentLoading}
+                  onChange={(e) => setRecentIncludeAuthor(e.target.checked)}
+                />
+                <span>包含作者本人发出的评论</span>
+              </label>
+            )}
+
+            <div className="modal-actions">
+              <button type="button" disabled={recentLoading} onClick={() => setRecentOpen(false)}>
+                取消
+              </button>
+              <button type="submit" className="primary" disabled={recentLoading || !recentAcc}>
+                <History size={15} />
+                {recentLoading ? "拉取中…" : "立即获取"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
 
       {replyTarget && (
         <Modal title="回复评论" onClose={() => setReplyTarget(null)}>

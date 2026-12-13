@@ -1,23 +1,28 @@
 import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useState } from "react";
-import { RefreshCw, BarChart2, EyeOff } from "lucide-react";
+import { RefreshCw, BarChart2, EyeOff, ExternalLink, FileText } from "lucide-react";
 import { api, post, type Row } from "../../api";
 import { Card, Empty, Modal, Notice, safeHttpUrl } from "../../components/ui";
 import { type Ctx } from "../../context";
+import OpsPostDetail from "./OpsPostDetail";
 
 const cell = (v: any) => (v === null || v === undefined ? "—" : String(v));
+
+function readPostIdFromHash(): string {
+  const qs = location.hash.split("?")[1] || "";
+  return new URLSearchParams(qs).get("post_id") || "";
+}
 
 export default function OpsPosts(c: Ctx) {
   const [posts, setPosts] = useState<Row[]>([]),
     [stats, setStats] = useState<Row[]>([]),
     [trend, setTrend] = useState<Row | null>(null),
-    [dailyPost, setDailyPost] = useState<Row | null>(null),
-    [dailyRows, setDailyRows] = useState<Row[]>([]),
+    [selectedPostId, setSelectedPostId] = useState<string>(() => readPostIdFromHash()),
+    [initialDetailSection, setInitialDetailSection] = useState<"daily" | "comments" | null>(null),
     [visibleTarget, setVisibleTarget] = useState<Row | null>(null),
     [selectedAcc, setSelectedAcc] = useState("");
 
   const load = () => {
-
     api<Row[]>(`/ops/posts`).then(setPosts).catch(() => {});
     api<Row[]>(`/ops/stats/accounts`).then(setStats).catch(() => {});
     api<Row>(`/ops/posts/trend${selectedAcc ? `?account_id=${encodeURIComponent(selectedAcc)}` : ""}`)
@@ -29,13 +34,53 @@ export default function OpsPosts(c: Ctx) {
     load();
   }, [c.version]);
 
+  useEffect(() => {
+    const syncFromHash = () => {
+      setSelectedPostId(readPostIdFromHash());
+    };
+    window.addEventListener("hashchange", syncFromHash);
+    return () => window.removeEventListener("hashchange", syncFromHash);
+  }, []);
+
+  const openPostDetail = (p: Row, section: "daily" | "comments" | null = null) => {
+    const pid = String(p.id || "");
+    if (!pid) return;
+    setInitialDetailSection(section);
+    setSelectedPostId(pid);
+    const nextHash = `#ops-posts?post_id=${encodeURIComponent(pid)}`;
+    if (location.hash !== nextHash) {
+      location.hash = nextHash;
+    }
+  };
+
+  const closePostDetail = () => {
+    setInitialDetailSection(null);
+    setSelectedPostId("");
+    if (location.hash !== "#ops-posts") {
+      location.hash = "#ops-posts";
+    }
+  };
+
   const statPage = usePagination(stats);
   const postPage = usePagination(posts);
-  const dailyPage = usePagination(dailyRows, dailyPost?.id);
   const selectedAccount = stats.find((a) => a.id === selectedAcc);
   const canSyncSelected = Boolean(selectedAccount && selectedAccount.can_operate_node !== false);
   const syncBlockedTitle =
     selectedAccount && !canSyncSelected ? "仅账号所属本机执行端可触发实时同步" : undefined;
+
+  if (selectedPostId) {
+    const initialPost = posts.find((p) => String(p.id) === selectedPostId) || null;
+    return (
+      <OpsPostDetail
+        {...c}
+        postId={selectedPostId}
+        initialPost={initialPost}
+        initialSection={initialDetailSection}
+        onBack={closePostDetail}
+        onChanged={load}
+      />
+    );
+  }
   return (
     <>
       <Notice>
@@ -137,59 +182,84 @@ export default function OpsPosts(c: Ctx) {
                 </tr>
               </thead>
               <tbody>
-                {postPage.items.map((p) => (
-                  <tr key={p.id}>
-                    <td>
-                      {safeHttpUrl(p.url) ? (
-                        <a href={safeHttpUrl(p.url)} target="_blank" rel="noreferrer">
+                {postPage.items.map((p) => {
+                  const origUrl = safeHttpUrl(p.url);
+                  return (
+                    <tr key={p.id}>
+                      <td>
+                        <button
+                          type="button"
+                          className="ops-post-title-btn"
+                          onClick={() => openPostDetail(p)}
+                          title="查看该作品的发布任务情况、分日数据明细与具体评论内容"
+                        >
                           {p.title || "未命名作品"}
-                        </a>
-                      ) : (
-                        p.title || "未命名作品"
-                      )}
-                    </td>
-                    <td>
-                      {p.platform_name} · {p.account_id ? p.account_nickname || "账号未命名" : "账号未记录"}
-                    </td>
-                    <td>{cell(p.views)}</td>
-                    <td>{cell(p.likes)}</td>
-                    <td>{cell(p.comments)}</td>
-                    <td>{p.full_view_rate != null ? Number(p.full_view_rate).toFixed(1) : "—"}</td>
-                    <td>{p.post_time || "—"}</td>
-                    <td>
-                      <div className="button-row">
-                        <button
-                          className="text-button"
-                          onClick={() =>
-                            c.run(async () => {
-                              const d = await api<Row>(`/ops/posts/${p.id}/daily`);
-                              setDailyRows(d.list || []);
-                              setDailyPost(p);
-                            })
-                          }
-                        >
-                          <BarChart2 size={14} />
-                          分日明细
                         </button>
-                        {p.can_operate_node !== false ? (
-                          <button className="text-button" onClick={() => setVisibleTarget(p)}>
-                            <EyeOff size={14} />
-                            改仅自己可见
+                      </td>
+                      <td>
+                        {p.platform_name} · {p.account_id ? p.account_nickname || "账号未命名" : "账号未记录"}
+                      </td>
+                      <td>{cell(p.views)}</td>
+                      <td>{cell(p.likes)}</td>
+                      <td>{cell(p.comments)}</td>
+                      <td>{p.full_view_rate != null ? Number(p.full_view_rate).toFixed(1) : "—"}</td>
+                      <td>{p.post_time || "—"}</td>
+                      <td>
+                        <div className="button-row">
+                          <button
+                            type="button"
+                            className="text-button"
+                            onClick={() => openPostDetail(p)}
+                          >
+                            <FileText size={14} />
+                            作品详情
                           </button>
-                        ) : (
-                          <small className="muted" style={{ marginLeft: 8 }}>只读</small>
-                        )}
-                        <button
-                          className="text-button"
-                          disabled
-                          title="暂不开放，当前版本不支持线上删稿"
-                        >
-                          删除作品（暂不开放）
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                          {origUrl ? (
+                            <a
+                              href={origUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-button ops-inline-ext-btn"
+                              title={`在新标签页打开平台原地址：${origUrl}`}
+                            >
+                              <ExternalLink size={14} />
+                              查看原地址
+                            </a>
+                          ) : (
+                            <button type="button" className="text-button" disabled title="该作品暂无平台原地址">
+                              <ExternalLink size={14} />
+                              查看原地址
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="text-button"
+                            onClick={() => openPostDetail(p, "daily")}
+                          >
+                            <BarChart2 size={14} />
+                            分日明细
+                          </button>
+                          {p.can_operate_node !== false ? (
+                            <button type="button" className="text-button" onClick={() => setVisibleTarget(p)}>
+                              <EyeOff size={14} />
+                              改仅自己可见
+                            </button>
+                          ) : (
+                            <small className="muted" style={{ marginLeft: 8 }}>只读</small>
+                          )}
+                          <button
+                            type="button"
+                            className="text-button"
+                            disabled
+                            title="暂不开放，当前版本不支持线上删稿"
+                          >
+                            删除作品（暂不开放）
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -198,42 +268,6 @@ export default function OpsPosts(c: Ctx) {
         )}
         <Pagination label="平台作品" state={postPage} />
       </Card>
-
-      {dailyPost && (
-        <Modal title={`分日数据 · ${dailyPost.title || "未命名作品"}`} onClose={() => setDailyPost(null)}>
-          {dailyRows.length ? (
-            <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>日期</th>
-                    <th>播放</th>
-                    <th>点赞</th>
-                    <th>评论</th>
-                    <th>转发</th>
-                    <th>涨粉</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {dailyPage.items.map((d, i) => (
-                    <tr key={d.date || dailyPage.offset + i}>
-                      <td>{d.date || d.observedDate || "—"}</td>
-                      <td>{cell(d.view ?? d.views)}</td>
-                      <td>{cell(d.like ?? d.likes)}</td>
-                      <td>{cell(d.comment ?? d.comments)}</td>
-                      <td>{cell(d.forward ?? d.forwards)}</td>
-                      <td>{cell(d.fansAdd)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <Empty title="暂无分日数据" body="渠道推广器尚未返回该作品的分日增量明细。" />
-          )}
-          <Pagination label="作品分日数据" state={dailyPage} compact />
-        </Modal>
-      )}
 
       {visibleTarget && (
         <Modal title={`修改作品可见性 · ${visibleTarget.title || "未命名作品"}`} onClose={() => setVisibleTarget(null)}>

@@ -82,6 +82,7 @@ ALLOWED_AGENT_TOOLS = {
     "vcat_get_publish_task_stat",
     "vcat_list_drafts",
     "vcat_list_posts",
+    "vcat_get_post",
     "vcat_get_post_trend",
     "vcat_get_post_daily",
     "vcat_list_comments",

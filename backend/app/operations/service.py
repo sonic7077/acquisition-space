@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 import copy
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -8479,20 +8479,31 @@ class VcatOperationsService:
         priority: int | None = None,
         ttl_sec: float | None = None,
         single_flight: bool = True,
+        page_size: int = 50,
+        include_author: bool = False,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> tuple[list[dict[str, Any]], str | None, bool, dict[str, Any]]:
         """Call vcat_list_comments / vcat_list_message_sessions; only fall back on actual MCP errors, never amplify empty lists."""
         last_err: str | None = None
         ref_bj = now_bj or datetime.now(timezone(timedelta(hours=8)))
-        end_d = ref_bj.date()
-        span_days = 0 if days == 1 else (min(int(days), 89) if days and days > 1 else 89)
-        start_d = end_d - timedelta(days=span_days)
-        date_args = {"startDate": start_d.isoformat(), "endDate": end_d.isoformat()}
+        if start_date and end_date:
+            date_args = {"startDate": start_date, "endDate": end_date}
+        else:
+            end_d = ref_bj.date()
+            span_days = 0 if days == 1 else (min(int(days), 89) if days and days > 1 else 89)
+            start_d = end_d - timedelta(days=span_days)
+            date_args = {"startDate": start_d.isoformat(), "endDate": end_d.isoformat()}
+        clamped_page_size = max(1, min(int(page_size or 50), 100))
+        extra_args: dict[str, Any] = {}
+        if include_author and tool_name == "vcat_list_comments":
+            extra_args["includeAuthor"] = True
         attempts: list[tuple[dict[str, Any], bool]] = []
         if uids:
-            attempts.append(({"uids": uids[:20], **date_args, "page": 1, "pageSize": 50}, len(uids) == 1))
+            attempts.append(({"uids": uids[:20], **date_args, **extra_args, "page": 1, "pageSize": clamped_page_size}, len(uids) == 1))
             if len(uids) == 1:
-                attempts.append(({"uid": uids[0], "page": 1, "pageSize": 50}, True))
-        attempts.append(({**date_args, "page": 1, "pageSize": 50}, False))
+                attempts.append(({"uid": uids[0], **extra_args, "page": 1, "pageSize": clamped_page_size}, True))
+        attempts.append(({**date_args, **extra_args, "page": 1, "pageSize": clamped_page_size}, False))
 
         last_meta: dict[str, Any] = {}
         for idx, (args, is_single_scoped) in enumerate(attempts):
@@ -8518,6 +8529,7 @@ class VcatOperationsService:
                     "raw_count": len(rows),
                     "payload_keys": payload_keys,
                     "sample_keys": sample_keys,
+                    "date_range": [date_args["startDate"], date_args["endDate"]],
                 }
                 # Return immediately on valid MCP response (including legitimate empty list []) to avoid wasting 3s quota
                 return rows, None, is_single_scoped, last_meta
@@ -9058,8 +9070,12 @@ class VcatOperationsService:
         days: int = 0,
         status: str = "all",
         mode: str = "live",
+        limit: int | None = None,
+        include_author: bool = False,
+        priority_override: int | None = None,
     ) -> dict[str, Any]:
         days_clamped = max(0, min(int(days or 0), 365))
+        effective_limit = max(1, min(int(limit), 100)) if limit is not None else None
         status_norm = (status or "all").strip().lower()
         if status_norm not in ("all", "unreplied", "replied"):
             status_norm = "all"
@@ -9083,6 +9099,8 @@ class VcatOperationsService:
                 "from_cache": False,
                 "stale": False,
             }
+            if effective_limit is not None:
+                out["limit"] = effective_limit
             if wx_notice:
                 out["notice"] = wx_notice
             return out
@@ -9097,18 +9115,20 @@ class VcatOperationsService:
             diag_list: list[dict[str, Any]] | None = None,
             notice_text: str = "",
         ) -> dict[str, Any]:
+            sorted_all = sorted(all_rows, key=lambda x: (x.get("timeTs") is None, -(x.get("timeTs") or 0)))
+            if effective_limit is not None:
+                sorted_all = sorted_all[:effective_limit]
             summary_counts = {
-                "total": len(all_rows),
-                "unreplied": sum(1 for x in all_rows if not x.get("replied")),
-                "replied": sum(1 for x in all_rows if x.get("replied")),
+                "total": len(sorted_all),
+                "unreplied": sum(1 for x in sorted_all if not x.get("replied")),
+                "replied": sum(1 for x in sorted_all if x.get("replied")),
             }
             if status_norm == "unreplied":
-                filtered = [x for x in all_rows if not x.get("replied")]
+                filtered = [x for x in sorted_all if not x.get("replied")]
             elif status_norm == "replied":
-                filtered = [x for x in all_rows if x.get("replied")]
+                filtered = [x for x in sorted_all if x.get("replied")]
             else:
-                filtered = list(all_rows)
-            filtered.sort(key=lambda x: (x.get("timeTs") is None, -(x.get("timeTs") or 0)))
+                filtered = list(sorted_all)
             res_obj: dict[str, Any] = {
                 "list": filtered,
                 "total": len(filtered),
@@ -9121,6 +9141,8 @@ class VcatOperationsService:
                 "stale": stale,
                 "meta": diag_list or [],
             }
+            if effective_limit is not None:
+                res_obj["limit"] = effective_limit
             if cache_age_sec is not None:
                 res_obj["cache_age_sec"] = round(max(0.0, cache_age_sec), 1)
             if notice_text:
@@ -9132,7 +9154,13 @@ class VcatOperationsService:
         now_ts = time.time()
         cache_age = (now_ts - float(cached_entry.get("cached_ts") or 0.0)) if cached_entry else None
 
-        if mode_norm == "cache_first" and cached_entry is not None and cache_age is not None and cache_age <= self._VIEW_CACHE_MAX_REUSE_SEC:
+        if (
+            mode_norm == "cache_first"
+            and not include_author
+            and cached_entry is not None
+            and cache_age is not None
+            and cache_age <= self._VIEW_CACHE_MAX_REUSE_SEC
+        ):
             return _build_comment_response(
                 list(cached_entry.get("items") or []),
                 fetched_at=str(cached_entry.get("fetched_at") or now_bj.strftime("%Y-%m-%d %H:%M:%S")),
@@ -9148,8 +9176,9 @@ class VcatOperationsService:
             and (days_clamped == 0 or days_clamped > 3)
         )
         fetch_days = 3 if is_incremental_merge else days_clamped
-        call_priority = 80 if mode_norm == "incremental" else 30
+        call_priority = priority_override if priority_override is not None else (80 if mode_norm == "incremental" else 30)
         call_ttl = 15.0 if mode_norm == "incremental" else 25.0
+        query_page_size = effective_limit if effective_limit is not None else 50
 
         in_period: list[dict[str, Any]] = []
         pending_enrich: list[tuple[dict[str, Any], str, str, dict[str, str], list[str]]] = []
@@ -9172,6 +9201,8 @@ class VcatOperationsService:
                 priority=call_priority,
                 ttl_sec=call_ttl,
                 single_flight=True,
+                page_size=query_page_size,
+                include_author=include_author,
             )
             diag.append(meta)
             if err:
@@ -9241,6 +9272,12 @@ class VcatOperationsService:
                     like_count = 0
                 raw_acc_str = raw.get("account") if isinstance(raw.get("account"), str) else ""
                 eff_vuid = str((acc_info.get("vendor_uid") if acc_info else None) or v_uid or "")
+                is_author_flag = bool(
+                    self._parse_bool_flag(raw.get("isAuthor"))
+                    or self._parse_bool_flag(raw.get("is_author"))
+                    or self._parse_bool_flag(raw.get("fromAuthor"))
+                    or self._parse_bool_flag(raw.get("selfComment"))
+                )
                 entry = {
                     **raw,
                     "commentId": cid or raw.get("commentId"),
@@ -9248,6 +9285,7 @@ class VcatOperationsService:
                     "messageType": msg_type,
                     "nickname": commenter_nick,
                     "replied": bool(replied_flag),
+                    "isAuthor": is_author_flag,
                     "likeCount": like_count,
                     "createTime": c_time,
                     "timeTs": c_ts,
@@ -9390,8 +9428,11 @@ class VcatOperationsService:
         days: int = 0,
         unread_only: bool = False,
         mode: str = "live",
+        limit: int | None = None,
+        priority_override: int | None = None,
     ) -> dict[str, Any]:
         days_clamped = max(0, min(int(days or 0), 365))
+        effective_limit = max(1, min(int(limit), 100)) if limit is not None else None
         mode_norm = (mode or "live").strip().lower()
         if mode_norm not in ("cache_first", "live", "incremental"):
             mode_norm = "live"
@@ -9413,6 +9454,8 @@ class VcatOperationsService:
                 "from_cache": False,
                 "stale": False,
             }
+            if effective_limit is not None:
+                out["limit"] = effective_limit
             if wx_notice:
                 out["notice"] = wx_notice
             return out
@@ -9428,20 +9471,23 @@ class VcatOperationsService:
             diag_list: list[dict[str, Any]] | None = None,
             notice_text: str = "",
         ) -> dict[str, Any]:
-            summary_counts = {
-                "total": len(all_rows),
-                "unread_sessions": sum(1 for x in all_rows if int(x.get("unreadCount") or 0) > 0),
-                "unread_messages": sum(int(x.get("unreadCount") or 0) for x in all_rows),
-            }
-            unverified_dir_cnt = sum(1 for x in all_rows if not x.get("lastDirectionVerified"))
-            filtered = [x for x in all_rows if int(x.get("unreadCount") or 0) > 0] if unread_only else list(all_rows)
-            filtered.sort(
+            sorted_all = sorted(
+                all_rows,
                 key=lambda x: (
                     0 if int(x.get("unreadCount") or 0) > 0 else 1,
                     x.get("timeTs") is None,
                     -(x.get("timeTs") or 0),
-                )
+                ),
             )
+            if effective_limit is not None:
+                sorted_all = sorted_all[:effective_limit]
+            summary_counts = {
+                "total": len(sorted_all),
+                "unread_sessions": sum(1 for x in sorted_all if int(x.get("unreadCount") or 0) > 0),
+                "unread_messages": sum(int(x.get("unreadCount") or 0) for x in sorted_all),
+            }
+            unverified_dir_cnt = sum(1 for x in sorted_all if not x.get("lastDirectionVerified"))
+            filtered = [x for x in sorted_all if int(x.get("unreadCount") or 0) > 0] if unread_only else list(sorted_all)
             res_obj: dict[str, Any] = {
                 "list": filtered,
                 "total": len(filtered),
@@ -9457,6 +9503,8 @@ class VcatOperationsService:
                 "unchanged": unchanged,
                 "meta": diag_list or [],
             }
+            if effective_limit is not None:
+                res_obj["limit"] = effective_limit
             if cache_age_sec is not None:
                 res_obj["cache_age_sec"] = round(max(0.0, cache_age_sec), 1)
             if notice_text:
@@ -9522,8 +9570,9 @@ class VcatOperationsService:
             and (days_clamped == 0 or days_clamped > 7)
         )
         fetch_days = 7 if is_incremental_merge else days_clamped
-        call_priority = 80 if mode_norm == "incremental" else 30
+        call_priority = priority_override if priority_override is not None else (80 if mode_norm == "incremental" else 30)
         call_ttl = 15.0 if mode_norm == "incremental" else 25.0
+        query_page_size = effective_limit if effective_limit is not None else 50
 
         in_period: list[dict[str, Any]] = []
         all_fetched: list[dict[str, Any]] = []
@@ -9548,6 +9597,7 @@ class VcatOperationsService:
                 priority=call_priority,
                 ttl_sec=call_ttl,
                 single_flight=True,
+                page_size=query_page_size,
             )
             diag.append(meta)
             if err:
@@ -9825,6 +9875,146 @@ class VcatOperationsService:
             diag_list=diag,
             notice_text=(errors[0] if (not merged_rows and errors) else ""),
         )
+
+    def _probe_account_post_comment_totals(
+        self,
+        actor: User,
+        *,
+        node_id: str | None,
+        account_id: str,
+        vendor_uid: str,
+    ) -> tuple[int, int]:
+        """Fast A-class (zero 3s throttle) check of whether the account's synced posts report comments > 0."""
+        if not vendor_uid:
+            return 0, 0
+        try:
+            _, res = self._call_mcp_routed(
+                actor=actor,
+                node_id=node_id,
+                account_id=account_id,
+                action_type="list_posts",
+                tool_name="vcat_list_posts",
+                arguments={"uids": [vendor_uid], "page": 1, "pageSize": 20},
+                requires_rate_limit=False,
+                priority=10,
+                ttl_sec=10.0,
+                single_flight=True,
+            )
+            if not res.ok or not isinstance(res.payload, dict):
+                return 0, 0
+            items = res.payload.get("list") or res.payload.get("items") or []
+            total_comments = 0
+            posts_with_comments = 0
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                cnt = clean_metric_number(item.get("comment") if item.get("comment") is not None else item.get("comments"))
+                if cnt and cnt > 0:
+                    total_comments += int(cnt)
+                    posts_with_comments += 1
+            return total_comments, posts_with_comments
+        except Exception:
+            return 0, 0
+
+    def fetch_recent_interactions(
+        self,
+        actor: User,
+        *,
+        account_id: str,
+        scope: str = "both",
+        days: int = 90,
+        limit: int = 50,
+        include_author: bool = False,
+    ) -> dict[str, Any]:
+        scope_norm = (scope or "both").strip().lower()
+        if scope_norm not in ("both", "comments", "messages"):
+            raise HTTPException(422, "scope 仅支持 both / comments / messages")
+        days_val = int(days or 90)
+        if days_val not in (7, 30, 90):
+            raise HTTPException(422, "days 仅支持 7 / 30 / 90")
+        limit_val = int(limit or 50)
+        if limit_val not in (5, 10, 50, 100):
+            raise HTTPException(422, "limit 仅支持 5 / 10 / 50 / 100")
+
+        acc, node = self._resolve_accessible_account(actor, account_id, write=False)
+        tz_bj = timezone(timedelta(hours=8))
+        now_bj = datetime.now(tz_bj)
+        end_d = now_bj.date()
+        start_d = end_d - timedelta(days=min(days_val, 89))
+        date_range = [start_d.isoformat(), end_d.isoformat()]
+
+        comments_res: dict[str, Any] | None = None
+        sessions_res: dict[str, Any] | None = None
+        if scope_norm in ("both", "comments"):
+            comments_res = self.list_comments(
+                actor,
+                account_id=account_id,
+                days=days_val,
+                status="all",
+                mode="live",
+                limit=limit_val,
+                include_author=bool(include_author),
+                priority_override=20,
+            )
+        if scope_norm in ("both", "messages"):
+            sessions_res = self.list_message_sessions(
+                actor,
+                account_id=account_id,
+                days=days_val,
+                unread_only=False,
+                mode="live",
+                limit=limit_val,
+                priority_override=20,
+            )
+
+        c_rows = (comments_res or {}).get("list") or []
+        s_rows = (sessions_res or {}).get("list") or []
+        c_notice = str((comments_res or {}).get("notice") or "").strip()
+        s_notice = str((sessions_res or {}).get("notice") or "").strip()
+        diagnostic_notice = ""
+
+        want_comments = scope_norm in ("both", "comments")
+        want_messages = scope_norm in ("both", "messages")
+        comments_empty = want_comments and not c_rows and not c_notice
+        messages_empty = want_messages and not s_rows and not s_notice
+        if comments_empty or (scope_norm == "messages" and messages_empty):
+            post_comment_total, posts_with_comments = self._probe_account_post_comment_totals(
+                actor,
+                node_id=node.id if node else None,
+                account_id=acc.id,
+                vendor_uid=acc.vendor_uid or "",
+            )
+            acc_label = f"{PLATFORM_CN_MAP.get(acc.platform, acc.platform)} · {acc.nickname or acc.vendor_uid}"
+            if comments_empty and post_comment_total > 0:
+                diagnostic_notice = (
+                    f"「{acc_label}」近 {days_val} 天内在本机发布端暂无已同步评论，"
+                    f"但检测到近期 {posts_with_comments} 条作品累计有 {post_comment_total} 条评论。"
+                    f"因发布端接口仅查询本机已同步数据，请先在本机发布端客户端进入该账号的评论/私信页同步一次后再点击获取。"
+                )
+            elif (not want_comments or comments_empty) and (not want_messages or messages_empty):
+                target_desc = "评论与私信" if scope_norm == "both" else ("评论" if scope_norm == "comments" else "私信")
+                diagnostic_notice = (
+                    f"「{acc_label}」近 {days_val} 天内在本机发布端暂无已同步的{target_desc}记录；"
+                    f"如平台实际有新互动，请先在本机发布端客户端打开该账号的互动页完成一次同步后再试。"
+                )
+
+        return {
+            "account": {
+                "id": acc.id,
+                "nickname": acc.nickname or acc.vendor_uid,
+                "platform": acc.platform,
+                "platform_name": PLATFORM_CN_MAP.get(acc.platform, acc.platform),
+            },
+            "scope": scope_norm,
+            "days": days_val,
+            "limit": limit_val,
+            "include_author": bool(include_author),
+            "date_range": date_range,
+            "comments": comments_res,
+            "sessions": sessions_res,
+            "diagnostic_notice": diagnostic_notice,
+            "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
+        }
 
     def _load_dm_direction_cache(self, owner_id: str) -> dict[str, dict[str, Any]]:
         key = f"ops-dm-dir-cache-{owner_id}"
@@ -10846,6 +11036,7 @@ class VcatOperationsService:
         post_id: str,
         start_date: str | None = None,
         end_date: str | None = None,
+        days: int | None = None,
     ) -> dict[str, Any]:
         with self.Session() as db:
             p = db.get(PublishedPost, post_id)
@@ -10856,33 +11047,545 @@ class VcatOperationsService:
             node = self._resolve_display_node(acc, nodes, actor=actor) if acc else None
             if not self._can_access_post(db, actor, p, acc, node):
                 raise HTTPException(403, "无权查看该作品分日数据")
+            tz_bj = timezone(timedelta(hours=8))
+            today_bj = datetime.now(tz_bj).date()
+            pub_dt = _parse_post_time_utc(p.post_time_utc, p.created_at)
+            pub_date = pub_dt.astimezone(tz_bj).date() if pub_dt else None
+            eff_start = (start_date or "").strip() or None
+            eff_end = (end_date or "").strip() or None
+            if not eff_start and not eff_end:
+                if days is not None:
+                    d_val = int(days)
+                    if d_val <= 0 and pub_date:
+                        if (today_bj - pub_date).days <= 89:
+                            eff_start = pub_date.isoformat()
+                            eff_end = today_bj.isoformat()
+                        else:
+                            eff_start = pub_date.isoformat()
+                            eff_end = (pub_date + timedelta(days=89)).isoformat()
+                    else:
+                        span = max(0, min(d_val if d_val > 0 else 89, 89))
+                        eff_end = today_bj.isoformat()
+                        eff_start = (today_bj - timedelta(days=span)).isoformat()
+                elif pub_date:
+                    if (today_bj - pub_date).days <= 89:
+                        eff_start = min(pub_date, today_bj - timedelta(days=29)).isoformat()
+                        if (today_bj - date.fromisoformat(eff_start)).days > 89:
+                            eff_start = (today_bj - timedelta(days=89)).isoformat()
+                        eff_end = today_bj.isoformat()
+                    else:
+                        eff_start = pub_date.isoformat()
+                        eff_end = (pub_date + timedelta(days=89)).isoformat()
             args: dict[str, Any] = {"postId": p.vendor_post_id, "uid": p.vendor_uid}
-            if start_date:
-                args["startDate"] = start_date
-            if end_date:
-                args["endDate"] = end_date
+            if eff_start:
+                args["startDate"] = eff_start
+            if eff_end:
+                args["endDate"] = eff_end
             account_id = p.account_id
-        _, res = self._execute_mcp(
+            node_id = node.id if node else None
+        _, res = self._call_mcp_routed(
             actor=actor,
-            node_id=None,
+            node_id=node_id,
             account_id=account_id,
             action_type="post_daily",
             tool_name="vcat_get_post_daily",
             arguments=args,
             requires_rate_limit=False,
+            priority=10,
+            ttl_sec=15.0,
+            single_flight=True,
         )
         if not res.ok:
             raise HTTPException(502, res.error_message or "读取作品分日数据失败")
         payload = res.payload if isinstance(res.payload, dict) else {"list": []}
         rows = []
+        totals = {"view": 0, "like": 0, "comment": 0, "forward": 0, "favorite": 0, "fansAdd": 0}
         for item in payload.get("list") or payload.get("daily") or []:
             if isinstance(item, dict):
                 r = dict(item)
                 for k in ("view", "views", "like", "likes", "comment", "comments", "forward", "forwards", "favorite", "favorites", "fansAdd"):
                     if k in r:
                         r[k] = clean_metric_number(r[k])
+                totals["view"] += int(r.get("view") or r.get("views") or 0)
+                totals["like"] += int(r.get("like") or r.get("likes") or 0)
+                totals["comment"] += int(r.get("comment") or r.get("comments") or 0)
+                totals["forward"] += int(r.get("forward") or r.get("forwards") or 0)
+                totals["favorite"] += int(r.get("favorite") or r.get("favorites") or 0)
+                totals["fansAdd"] += int(r.get("fansAdd") or 0)
                 rows.append(r)
-        return {**payload, "list": rows}
+        return {
+            **payload,
+            "list": rows,
+            "totals": totals,
+            "dateRange": payload.get("dateRange") or ([eff_start, eff_end] if eff_start and eff_end else None),
+        }
+
+    @staticmethod
+    def _normalize_post_url_key(url_val: str | None) -> str:
+        raw = str(url_val or "").strip()
+        if not raw:
+            return ""
+        try:
+            parsed = urlparse(raw)
+            host = (parsed.netloc or "").lower()
+            path = (parsed.path or "").rstrip("/")
+            if host and path:
+                return f"{host}{path}"
+        except Exception:
+            pass
+        return raw.split("?", 1)[0].rstrip("/").lower()
+
+    def get_post_detail(
+        self,
+        actor: User,
+        post_id: str,
+        *,
+        refresh: bool = True,
+    ) -> dict[str, Any]:
+        with self.Session() as db:
+            p = db.get(PublishedPost, post_id)
+            if not p:
+                raise HTTPException(404, "作品不存在")
+            acc = db.get(PlatformAccount, p.account_id) if p.account_id else None
+            nodes = {n.id: n for n in db.scalars(select(ExecutorNode))}
+            node = self._resolve_display_node(acc, nodes, actor=actor) if acc else None
+            if not self._can_access_post(db, actor, p, acc, node):
+                raise HTTPException(403, "无权查看该作品详情")
+            snap = db.scalar(
+                select(MetricSnapshot)
+                .where(MetricSnapshot.subject_type == "post", MetricSnapshot.subject_id == p.id)
+                .order_by(MetricSnapshot.observed_date.desc())
+            )
+            acc_owner = (acc.owner_user_id or acc.bound_by) if acc else None
+            can_operate_node = bool(
+                actor.role == "admin"
+                or (acc_owner and acc_owner == actor.id)
+                or (node and node.owner_user_id == actor.id)
+            )
+            allow_write = bool(self._settings(db).get("executor", {}).get("allow_interaction_write", False))
+            matched_target_id = p.target_id
+            if not matched_target_id and p.vendor_post_id:
+                attempt_q = select(PublishAttempt).where(PublishAttempt.platform_post_id == str(p.vendor_post_id)).order_by(PublishAttempt.created_at.desc())
+                for cand_att in db.scalars(attempt_q):
+                    cand_target = db.get(PublishTarget, cand_att.target_id)
+                    if cand_target and (not p.account_id or cand_target.account_id == p.account_id):
+                        matched_target_id = cand_target.id
+                        break
+            target_obj = db.get(PublishTarget, matched_target_id) if matched_target_id else None
+            target_attempts = (
+                list(
+                    db.scalars(
+                        select(PublishAttempt)
+                        .where(PublishAttempt.target_id == target_obj.id)
+                        .order_by(PublishAttempt.attempt_no.desc(), PublishAttempt.created_at.desc())
+                    )
+                )
+                if target_obj
+                else []
+            )
+            post_info: dict[str, Any] = {
+                "id": p.id,
+                "platform": p.platform,
+                "platform_name": PLATFORM_CN_MAP.get(p.platform, p.platform),
+                "account_id": p.account_id,
+                "account_nickname": (acc.nickname if acc else None) or p.vendor_uid,
+                "vendor_uid": p.vendor_uid,
+                "vendor_post_id": p.vendor_post_id,
+                "ip_id": p.ip_id,
+                "draft_id": p.draft_id,
+                "target_id": matched_target_id,
+                "title": p.title or "",
+                "desc": p.desc or "",
+                "cover_url": p.cover_url or "",
+                "url": p.url or "",
+                "visibility": p.visibility,
+                "publish_status": p.publish_status,
+                "status_text": "已发布" if p.publish_status == "published" else str(p.publish_status or ""),
+                "post_type": "",
+                "post_time": p.post_time_utc,
+                "last_synced_at": p.last_synced_at,
+                "updated_at": p.updated_at,
+                "show": None,
+                "views": snap.views if snap else None,
+                "likes": snap.likes if snap else None,
+                "comments": snap.comments if snap else None,
+                "forwards": snap.forwards if snap else None,
+                "favorites": snap.favorites if snap else None,
+                "fans_add": snap.fans_add if snap else None,
+                "full_view_rate": snap.full_view_rate if snap else None,
+                "avg_view_sec": snap.avg_view_sec if snap else None,
+                "punish_reason": None,
+                "can_operate_node": can_operate_node,
+            }
+            node_id = node.id if node else None
+            account_id = p.account_id
+            vendor_post_id = p.vendor_post_id
+            vendor_uid = p.vendor_uid
+
+        remote_notice = ""
+        if refresh and vendor_post_id and vendor_uid:
+            try:
+                _, res = self._call_mcp_routed(
+                    actor=actor,
+                    node_id=node_id,
+                    account_id=account_id,
+                    action_type="get_post",
+                    tool_name="vcat_get_post",
+                    arguments={"postId": vendor_post_id, "uid": vendor_uid},
+                    requires_rate_limit=False,
+                    priority=10,
+                    ttl_sec=15.0,
+                    single_flight=True,
+                )
+                if res.ok and isinstance(res.payload, dict):
+                    rp = res.payload
+                    if rp.get("title"):
+                        post_info["title"] = str(rp["title"])
+                    if rp.get("desc") is not None:
+                        post_info["desc"] = str(rp.get("desc") or "")
+                    if rp.get("cover"):
+                        post_info["cover_url"] = str(rp["cover"])
+                    if rp.get("url"):
+                        post_info["url"] = str(rp["url"])
+                    if rp.get("postType"):
+                        post_info["post_type"] = str(rp["postType"])
+                    if rp.get("statusText"):
+                        post_info["status_text"] = str(rp["statusText"])
+                    if rp.get("publishStatus"):
+                        post_info["publish_status"] = str(rp["publishStatus"])
+                    if rp.get("postTime"):
+                        post_info["post_time"] = str(rp["postTime"])
+                    if rp.get("updatedAt"):
+                        post_info["updated_at"] = str(rp["updatedAt"])
+                    if rp.get("punishReason") or rp.get("punish_reason"):
+                        post_info["punish_reason"] = str(rp.get("punishReason") or rp.get("punish_reason"))
+                    for r_key, target_key in (
+                        ("show", "show"),
+                        ("view", "views"),
+                        ("like", "likes"),
+                        ("comment", "comments"),
+                        ("forward", "forwards"),
+                        ("favorite", "favorites"),
+                        ("fansAdd", "fans_add"),
+                        ("fullView", "full_view_rate"),
+                        ("viewTime", "avg_view_sec"),
+                    ):
+                        if r_key in rp and rp.get(r_key) is not None:
+                            cleaned = clean_metric_number(rp.get(r_key))
+                            if cleaned is not None:
+                                post_info[target_key] = cleaned
+                    # Opportunistically backfill missing metadata on PublishedPost
+                    try:
+                        with self.Session() as db:
+                            db_post = db.get(PublishedPost, post_id)
+                            if db_post:
+                                changed = False
+                                if post_info["cover_url"] and not db_post.cover_url:
+                                    db_post.cover_url = post_info["cover_url"]
+                                    changed = True
+                                if post_info["desc"] and not db_post.desc:
+                                    db_post.desc = post_info["desc"]
+                                    changed = True
+                                if post_info["url"] and not db_post.url:
+                                    db_post.url = post_info["url"]
+                                    changed = True
+                                if changed:
+                                    db_post.updated_at = now()
+                                    db.commit()
+                    except Exception:
+                        pass
+                elif not res.ok:
+                    remote_notice = self._clean_vcat_sync_error(res.error_message, "实时刷新作品详情失败，已展示本地同步快照")
+            except HTTPException as exc:
+                remote_notice = str(exc.detail or "实时刷新作品详情失败，已展示本地同步快照")
+            except Exception:
+                remote_notice = "实时刷新作品详情失败，已展示本地同步快照"
+
+        if target_obj:
+            timeline = self.get_target_timeline(actor, target_obj.id)
+            attempts_out = [
+                {
+                    "id": a.id,
+                    "attempt_no": a.attempt_no,
+                    "state": a.state,
+                    "node_id": a.node_id,
+                    "node_name": a.node_name_snapshot or "",
+                    "vendor_local_id": a.vendor_local_id,
+                    "vendor_draft_id": a.vendor_draft_id,
+                    "vendor_batch_name": a.vendor_batch_name,
+                    "platform_post_id": a.platform_post_id,
+                    "evidence_url": a.evidence_url,
+                    "remote_status": a.remote_status,
+                    "verification_status": a.verification_status,
+                    "verification_detail": a.verification_detail,
+                    "error_class": a.error_class,
+                    "error_message": a.error_message,
+                    "created_at": a.created_at,
+                    "updated_at": a.updated_at,
+                    "last_verified_at": a.last_verified_at,
+                }
+                for a in target_attempts
+            ]
+            publish_task: dict[str, Any] = {
+                "source": "managed_task",
+                "target_id": target_obj.id,
+                "schedule_id": target_obj.schedule_id,
+                "draft_id": target_obj.draft_id,
+                "content_type": target_obj.content_type,
+                "execution_mode": target_obj.execution_mode,
+                "schedule_mode": target_obj.schedule_mode,
+                "status": target_obj.status,
+                "planned_at_utc": target_obj.planned_at_utc,
+                "draft_pushed_at_utc": target_obj.draft_pushed_at_utc,
+                "published_at_utc": target_obj.published_at_utc,
+                "item": timeline.get("item"),
+                "content": timeline.get("content"),
+                "attempts": attempts_out,
+                "events": timeline.get("events") or [],
+            }
+        else:
+            timeline = self.get_post_timeline(actor, post_id)
+            publish_task = {
+                "source": "synced_external",
+                "target_id": None,
+                "schedule_id": None,
+                "draft_id": post_info.get("draft_id"),
+                "content_type": post_info.get("post_type") or "",
+                "execution_mode": None,
+                "schedule_mode": None,
+                "status": post_info.get("publish_status"),
+                "planned_at_utc": None,
+                "draft_pushed_at_utc": None,
+                "published_at_utc": post_info.get("post_time"),
+                "item": timeline.get("item"),
+                "content": timeline.get("content"),
+                "attempts": [],
+                "events": timeline.get("events") or [],
+            }
+
+        return {
+            "post": post_info,
+            "publish_task": publish_task,
+            "allow_interaction_write": allow_write,
+            "notice": remote_notice,
+        }
+
+    def list_post_comments(
+        self,
+        actor: User,
+        post_id: str,
+        *,
+        days: int = 90,
+        limit: int = 50,
+        include_author: bool = True,
+    ) -> dict[str, Any]:
+        days_clamped = max(0, min(int(days or 0), 365))
+        limit_clamped = max(1, min(int(limit or 50), 100))
+        tz_bj = timezone(timedelta(hours=8))
+        now_bj = datetime.now(tz_bj)
+        with self.Session() as db:
+            p = db.get(PublishedPost, post_id)
+            if not p:
+                raise HTTPException(404, "作品不存在")
+            acc = db.get(PlatformAccount, p.account_id) if p.account_id else None
+            nodes = {n.id: n for n in db.scalars(select(ExecutorNode))}
+            node = self._resolve_display_node(acc, nodes, actor=actor) if acc else None
+            if not self._can_access_post(db, actor, p, acc, node):
+                raise HTTPException(403, "无权查看该作品评论")
+            snap = db.scalar(
+                select(MetricSnapshot)
+                .where(MetricSnapshot.subject_type == "post", MetricSnapshot.subject_id == p.id)
+                .order_by(MetricSnapshot.observed_date.desc())
+            )
+            allow_write = bool(self._settings(db).get("executor", {}).get("allow_interaction_write", False))
+            post_comment_count = snap.comments if snap else None
+            vendor_uid = str(p.vendor_uid or (acc.vendor_uid if acc else "") or "").strip()
+            vendor_post_id = str(p.vendor_post_id or "").strip()
+            post_title = str(p.title or "").strip()
+            post_url_key = self._normalize_post_url_key(p.url)
+            pub_dt = _parse_post_time_utc(p.post_time_utc, p.created_at)
+            pub_date = pub_dt.astimezone(tz_bj).date() if pub_dt else None
+            node_id = node.id if node else None
+            account_id = p.account_id
+            platform_code = p.platform
+            acc_nickname = (acc.nickname if acc else None) or vendor_uid
+
+        if not node_id or not vendor_uid:
+            return {
+                "post_id": post_id,
+                "list": [],
+                "total": 0,
+                "post_comment_count": post_comment_count,
+                "days": days_clamped,
+                "limit": limit_clamped,
+                "include_author": bool(include_author),
+                "date_range": None,
+                "allow_interaction_write": allow_write,
+                "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
+                "notice": "该作品未绑定可用的本机执行节点或平台账号，暂无法拉取评论内容。",
+                "diagnostic_notice": "",
+            }
+
+        # Build 1 window for 7/30/90 days, or up to 4 rolling 89-day windows back to pub_date for days=0
+        today_bj = now_bj.date()
+        windows: list[tuple[str, str]] = []
+        if days_clamped == 0:
+            cursor_end = today_bj
+            min_floor = pub_date if pub_date else (today_bj - timedelta(days=359))
+            for _ in range(4):
+                w_start = max(min_floor, cursor_end - timedelta(days=89))
+                windows.append((w_start.isoformat(), cursor_end.isoformat()))
+                if w_start <= min_floor:
+                    break
+                cursor_end = w_start - timedelta(days=1)
+        else:
+            span = 0 if days_clamped == 1 else min(days_clamped, 89)
+            w_start = today_bj - timedelta(days=span)
+            windows.append((w_start.isoformat(), today_bj.isoformat()))
+
+        matched: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        total_account_comments = 0
+        errors: list[str] = []
+        queried_start = windows[-1][0]
+        queried_end = windows[0][1]
+
+        def _matches_this_post(raw_item: dict[str, Any], direct_post: dict[str, str]) -> bool:
+            raw_pid = str(direct_post.get("postId") or "").strip()
+            if vendor_post_id and raw_pid:
+                return raw_pid == vendor_post_id
+            raw_url_key = self._normalize_post_url_key(direct_post.get("postUrl"))
+            if post_url_key and raw_url_key:
+                return raw_url_key == post_url_key
+            raw_title = str(direct_post.get("postTitle") or "").strip()
+            if post_title and raw_title:
+                return raw_title == post_title
+            return False
+
+        for w_start, w_end in windows:
+            queried_start = w_start
+            rows, err, _scoped, _meta = self._query_vcat_interaction_list(
+                actor=actor,
+                node_id=node_id,
+                account_id=account_id,
+                uids=[vendor_uid],
+                platform_code=platform_code,
+                action_type="list_comments",
+                tool_name="vcat_list_comments",
+                days=days_clamped,
+                now_bj=now_bj,
+                priority=25,
+                ttl_sec=25.0,
+                single_flight=True,
+                page_size=min(100, max(limit_clamped, 50)),
+                include_author=bool(include_author),
+                start_date=w_start,
+                end_date=w_end,
+            )
+            if err:
+                errors.append(err)
+                break
+            total_account_comments += len(rows)
+            for raw in rows:
+                if not isinstance(raw, dict):
+                    continue
+                direct_post = self._extract_direct_post_info(raw, platform=platform_code)
+                if not _matches_this_post(raw, direct_post):
+                    continue
+                cid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("cid") or raw.get("id") or "")
+                dedup_k = f"{account_id or ''}:{cid}" if cid else ""
+                if dedup_k and dedup_k in seen_ids:
+                    continue
+                if dedup_k:
+                    seen_ids.add(dedup_k)
+                content_txt, msg_type = self._format_interaction_content(
+                    raw.get("content") or raw.get("text") or raw.get("comment") or raw.get("commentText") or raw.get("comment_content") or raw.get("body"),
+                    raw,
+                )
+                commenter_nick = self._extract_nested_name(
+                    raw,
+                    ("nickname", "nickName", "userName", "user_name", "commenterName", "fromNickname", "fromUserName", "authorName"),
+                    ("user", "commenter", "from", "fromUser", "author"),
+                )
+                replied_flag = None
+                for rk in ("replied", "isReplied", "is_replied", "hasAuthorReply", "has_author_reply"):
+                    if raw.get(rk) is not None:
+                        replied_flag = raw.get(rk)
+                        break
+                if replied_flag is None:
+                    r_stat = str(raw.get("replyStatus") or raw.get("status") or "").strip().lower()
+                    replied_flag = r_stat in ("1", "replied", "done", "true") or int(raw.get("replyCount") or raw.get("reply_count") or 0) > 0
+                c_time, c_ts = self._parse_interaction_timestamp(
+                    raw.get("createTime") or raw.get("create_time") or raw.get("commentTime") or raw.get("comment_time") or raw.get("time") or raw.get("createdAt") or raw.get("timestamp"),
+                    now_bj=now_bj,
+                )
+                try:
+                    like_raw = raw.get("likeCount")
+                    if like_raw is None:
+                        for lk in ("like_count", "likes", "like", "diggCount"):
+                            if raw.get(lk) is not None:
+                                like_raw = raw[lk]
+                                break
+                    like_count = int(like_raw or 0)
+                except (TypeError, ValueError):
+                    like_count = 0
+                is_author_flag = bool(
+                    self._parse_bool_flag(raw.get("isAuthor"))
+                    or self._parse_bool_flag(raw.get("is_author"))
+                    or self._parse_bool_flag(raw.get("fromAuthor"))
+                    or self._parse_bool_flag(raw.get("selfComment"))
+                )
+                matched.append(
+                    {
+                        **raw,
+                        "commentId": cid or raw.get("commentId"),
+                        "content": content_txt,
+                        "messageType": msg_type,
+                        "nickname": commenter_nick,
+                        "replied": bool(replied_flag),
+                        "isAuthor": is_author_flag,
+                        "likeCount": like_count,
+                        "createTime": c_time,
+                        "timeTs": c_ts,
+                        "postId": vendor_post_id,
+                        "postTitle": post_title,
+                        "account_id": account_id,
+                        "account_nickname": acc_nickname,
+                        "platform": platform_code,
+                        "platform_name": PLATFORM_CN_MAP.get(platform_code, platform_code),
+                    }
+                )
+            if len(matched) >= limit_clamped:
+                break
+
+        matched.sort(key=lambda x: (x.get("timeTs") is None, -(x.get("timeTs") or 0)))
+        matched = matched[:limit_clamped]
+        diagnostic_notice = ""
+        if not matched and not errors:
+            if post_comment_count and int(post_comment_count) > 0:
+                diagnostic_notice = (
+                    f"平台指标显示该作品共有 {int(post_comment_count)} 条评论，但本机发布端评论库在 {queried_start} ~ {queried_end} 暂未同步到具体评论内容。"
+                    f"因发布端接口仅查询本机已同步的评论，请先在本机发布端客户端进入该账号的评论页完成一次同步后，再点击「重新拉取评论」。"
+                )
+            elif total_account_comments > 0:
+                diagnostic_notice = f"在 {queried_start} ~ {queried_end} 内未找到归属本作品的评论（同账号其他作品有评论）。"
+            else:
+                diagnostic_notice = f"在 {queried_start} ~ {queried_end} 内该作品暂无评论记录。"
+
+        return {
+            "post_id": post_id,
+            "list": matched,
+            "total": len(matched),
+            "post_comment_count": post_comment_count,
+            "days": days_clamped,
+            "limit": limit_clamped,
+            "include_author": bool(include_author),
+            "date_range": [queried_start, queried_end],
+            "allow_interaction_write": allow_write,
+            "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
+            "notice": errors[0] if errors else "",
+            "diagnostic_notice": diagnostic_notice,
+        }
 
     def update_post_visibility(
         self,

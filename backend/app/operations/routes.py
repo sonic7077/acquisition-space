@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from typing import Literal
 from urllib.parse import urlparse
 
 from fastapi import Depends, HTTPException, Request
@@ -165,6 +166,14 @@ class CommentActionInput(BaseModel):
 class SendMessageInput(BaseModel):
     account_id: str = Field(min_length=1)
     text: str = Field(min_length=1, max_length=2000)
+
+
+class FetchRecentInteractionsInput(BaseModel):
+    account_id: str = Field(min_length=1)
+    scope: Literal["both", "comments", "messages"] = "both"
+    days: Literal[7, 30, 90] = 90
+    limit: Literal[5, 10, 50, 100] = 50
+    include_author: bool = False
 
 
 class ConfirmIdInput(BaseModel):
@@ -637,9 +646,50 @@ def register_operations(app, authenticated_user):
                 return {"daily": [], "notice": exc.detail}
             raise
 
+    @app.get("/api/ops/posts/{post_id}/detail")
+    def post_detail(post_id: str, refresh: bool = True, actor=Depends(actor_dep)):
+        return service.get_post_detail(actor, post_id, refresh=refresh)
+
     @app.get("/api/ops/posts/{post_id}/daily")
-    def post_daily(post_id: str, start_date: str | None = None, end_date: str | None = None, actor=Depends(actor_dep)):
-        return service.get_post_daily(actor, post_id, start_date=start_date, end_date=end_date)
+    def post_daily(
+        post_id: str,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        days: int | None = None,
+        actor=Depends(actor_dep),
+    ):
+        return service.get_post_daily(actor, post_id, start_date=start_date, end_date=end_date, days=days)
+
+    @app.get("/api/ops/posts/{post_id}/comments")
+    def post_comments(
+        post_id: str,
+        days: int = 90,
+        limit: int = 50,
+        include_author: bool = True,
+        actor=Depends(actor_dep),
+    ):
+        try:
+            return service.list_post_comments(
+                actor,
+                post_id,
+                days=days,
+                limit=limit,
+                include_author=include_author,
+            )
+        except HTTPException as exc:
+            if exc.status_code in (409, 502):
+                return {
+                    "post_id": post_id,
+                    "list": [],
+                    "total": 0,
+                    "days": max(0, min(int(days or 0), 365)),
+                    "limit": max(1, min(int(limit or 50), 100)),
+                    "include_author": bool(include_author),
+                    "allow_interaction_write": False,
+                    "notice": exc.detail,
+                    "diagnostic_notice": "",
+                }
+            raise
 
     @app.post("/api/ops/posts/{post_id}/visibility")
     def update_post_visibility(post_id: str, data: PostVisibilityInput, actor=Depends(actor_dep)):
@@ -651,10 +701,20 @@ def register_operations(app, authenticated_user):
         days: int = 0,
         status: str = "all",
         mode: str = "live",
+        limit: int | None = None,
+        include_author: bool = False,
         actor=Depends(actor_dep),
     ):
         try:
-            return service.list_comments(actor, account_id=account_id, days=days, status=status, mode=mode)
+            return service.list_comments(
+                actor,
+                account_id=account_id,
+                days=days,
+                status=status,
+                mode=mode,
+                limit=limit,
+                include_author=include_author,
+            )
         except HTTPException as exc:
             if exc.status_code in (409, 502):
                 return {
@@ -667,6 +727,17 @@ def register_operations(app, authenticated_user):
                     "notice": exc.detail,
                 }
             raise
+
+    @app.post("/api/ops/interactions/fetch-recent")
+    def fetch_recent_interactions(data: FetchRecentInteractionsInput, actor=Depends(actor_dep)):
+        return service.fetch_recent_interactions(
+            actor,
+            account_id=data.account_id,
+            scope=data.scope,
+            days=data.days,
+            limit=data.limit,
+            include_author=data.include_author,
+        )
 
     @app.get("/api/ops/comments/summary")
     def comment_summary(node_id: str | None = None, actor=Depends(actor_dep)):
@@ -705,6 +776,7 @@ def register_operations(app, authenticated_user):
         days: int = 0,
         unread_only: bool = False,
         mode: str = "live",
+        limit: int | None = None,
         actor=Depends(actor_dep),
     ):
         try:
@@ -714,6 +786,7 @@ def register_operations(app, authenticated_user):
                 days=days,
                 unread_only=unread_only,
                 mode=mode,
+                limit=limit,
             )
         except HTTPException as exc:
             if exc.status_code in (409, 502):
