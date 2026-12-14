@@ -1,3 +1,5 @@
+import { trackButtonApiRequest } from "./utils/buttonFeedback";
+
 export type Row = Record<string, any>;
 
 export type LocalAgentHealthProbe = {
@@ -359,50 +361,55 @@ export async function api<T = any>(
     headers["X-Local-Node-Id"] = localNodeId;
   }
 
+  const releaseButtonBusy = trackButtonApiRequest(path, method);
   let response: Response | null = null;
   let lastNetError: unknown = null;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      response = await fetch("/api" + path, {
-        ...fetchOptions,
-        headers: { ...headers, ...fetchOptions.headers },
-        credentials: "same-origin",
-      });
-      if (RETRYABLE_GATEWAY_STATUSES.has(response.status) && attempt < maxRetries) {
-        await waitWithSignal(attempt === 0 ? 700 : 1600, fetchOptions.signal);
-        continue;
+  try {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        response = await fetch("/api" + path, {
+          ...fetchOptions,
+          headers: { ...headers, ...fetchOptions.headers },
+          credentials: "same-origin",
+        });
+        if (RETRYABLE_GATEWAY_STATUSES.has(response.status) && attempt < maxRetries) {
+          await waitWithSignal(attempt === 0 ? 700 : 1600, fetchOptions.signal);
+          continue;
+        }
+        lastNetError = null;
+        break;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          throw err;
+        }
+        lastNetError = err;
+        if (attempt < maxRetries) {
+          await waitWithSignal(attempt === 0 ? 700 : 1600, fetchOptions.signal);
+          continue;
+        }
+        throw new Error("网络连接异常或服务正在重启，请稍后重试");
       }
-      lastNetError = null;
-      break;
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        throw err;
-      }
-      lastNetError = err;
-      if (attempt < maxRetries) {
-        await waitWithSignal(attempt === 0 ? 700 : 1600, fetchOptions.signal);
-        continue;
-      }
-      throw new Error("网络连接异常或服务正在重启，请稍后重试");
     }
+    if (!response) {
+      throw lastNetError instanceof Error
+        ? lastNetError
+        : new Error("网络连接异常或服务正在重启，请稍后重试");
+    }
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok)
+      throw new Error(
+        typeof data.detail === "string"
+          ? data.detail
+          : [502, 503, 504].includes(response.status)
+            ? `服务正在重启或暂时繁忙（HTTP ${response.status}），请等待 5–10 秒后重试`
+            : response.status >= 500
+              ? `服务端异常（HTTP ${response.status}），请稍后重试或查看后端日志`
+              : "请检查输入字段或重新登录",
+      );
+    return data;
+  } finally {
+    releaseButtonBusy?.();
   }
-  if (!response) {
-    throw lastNetError instanceof Error
-      ? lastNetError
-      : new Error("网络连接异常或服务正在重启，请稍后重试");
-  }
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok)
-    throw new Error(
-      typeof data.detail === "string"
-        ? data.detail
-        : [502, 503, 504].includes(response.status)
-          ? `服务正在重启或暂时繁忙（HTTP ${response.status}），请等待 5–10 秒后重试`
-          : response.status >= 500
-            ? `服务端异常（HTTP ${response.status}），请稍后重试或查看后端日志`
-            : "请检查输入字段或重新登录",
-    );
-  return data;
 }
 export const post = (path: string, data: any) =>
   api(path, { method: "POST", body: JSON.stringify(data) });

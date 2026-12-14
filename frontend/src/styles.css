@@ -49,13 +49,94 @@ button {
   background: white;
   color: #34435a;
   transition:
-    background 0.15s,
-    border-color 0.15s,
-    box-shadow 0.15s;
+    transform 0.14s cubic-bezier(0.22, 1, 0.36, 1),
+    background 0.15s ease,
+    border-color 0.15s ease,
+    box-shadow 0.18s ease,
+    color 0.15s ease,
+    opacity 0.15s ease;
 }
-button:hover {
+button:hover:not(:disabled) {
   background: #f2f6fe;
   border-color: #bfcfe9;
+}
+button:active:not(:disabled) {
+  transform: scale(0.96);
+}
+button.btn-clicked:not(:disabled) {
+  animation: global-btn-click-ring 0.38s cubic-bezier(0.22, 1, 0.36, 1);
+}
+button.primary.btn-clicked:not(:disabled) {
+  animation: global-btn-click-ring-primary 0.38s cubic-bezier(0.22, 1, 0.36, 1);
+}
+button[data-btn-busy="true"],
+button.primary[data-btn-busy="true"],
+button.danger[data-btn-busy="true"] {
+  pointer-events: none;
+  cursor: progress;
+  opacity: 0.88;
+  background-image: linear-gradient(
+    110deg,
+    transparent 25%,
+    rgba(255, 255, 255, 0.3) 50%,
+    transparent 75%
+  );
+  background-size: 220% 100%;
+  animation: global-btn-shimmer 1.15s linear infinite;
+}
+button[data-btn-busy="true"]:not(.primary):not(.text-button):not(.icon-button) {
+  border-color: #93b6f4;
+  background-color: #f0f6ff;
+}
+button[data-btn-busy="true"]:not(:has(.spin, .ops-spin))::before {
+  content: "";
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  animation: ops-spin 0.72s linear infinite;
+}
+@keyframes global-btn-click-ring {
+  0% {
+    box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.34);
+  }
+  70% {
+    box-shadow: 0 0 0 6px rgba(59, 130, 246, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(59, 130, 246, 0);
+  }
+}
+@keyframes global-btn-click-ring-primary {
+  0% {
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(37, 99, 235, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0);
+  }
+}
+@keyframes global-btn-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  button:active:not(:disabled),
+  button.btn-clicked:not(:disabled),
+  button.primary.btn-clicked:not(:disabled),
+  button[data-btn-busy="true"] {
+    transform: none;
+    animation: none;
+  }
 }
 button:disabled {
   opacity: 0.55;

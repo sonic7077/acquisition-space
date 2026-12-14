@@ -1,6 +1,6 @@
 import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { RefreshCw, MessageSquare, Sparkles, Clock, Radio, ExternalLink, History, CheckCheck } from "lucide-react";
+import { RefreshCw, MessageSquare, Sparkles, Clock, Radio, ExternalLink, History, CheckCheck, Loader2 } from "lucide-react";
 import { api, post, type Row } from "../../api";
 import { Card, Empty, Field, Modal, Notice, getError, safeHttpUrl } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
@@ -202,7 +202,12 @@ export default function OpsInteractions({
     [recentDays, setRecentDays] = useState<7 | 30 | 90>(90),
     [recentLimit, setRecentLimit] = useState<5 | 10 | 50 | 100>(50),
     [recentIncludeAuthor, setRecentIncludeAuthor] = useState(false),
-    [recentLoading, setRecentLoading] = useState(false);
+    [recentLoading, setRecentLoading] = useState(false),
+    [sendingReply, setSendingReply] = useState(false),
+    [replyActionError, setReplyActionError] = useState(""),
+    [sendingMsg, setSendingMsg] = useState(false),
+    [aiSuggestingMsg, setAiSuggestingMsg] = useState(false),
+    [msgActionError, setMsgActionError] = useState("");
 
   const dmThreadRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollToBottomRef = useRef(false);
@@ -916,34 +921,78 @@ export default function OpsInteractions({
 
   async function submitCommentReply(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!replyTarget) return;
-    await c.run(async () => {
-      await post(`/ops/comments/${replyTarget.commentId}/reply`, {
-        account_id: replyTarget.account_id,
-        content: replyDraft,
-      });
-      setReplyTarget(null);
-      setReplyDraft("");
-      load(selectedAcc, periodDays, "cache_first");
-    }, "已发送评论回复");
+    if (!replyTarget || sendingReply) return;
+    setSendingReply(true);
+    setReplyActionError("");
+    try {
+      await c.run(async () => {
+        try {
+          await post(`/ops/comments/${replyTarget.commentId}/reply`, {
+            account_id: replyTarget.account_id,
+            content: replyDraft,
+          });
+          setReplyTarget(null);
+          setReplyDraft("");
+          load(selectedAcc, periodDays, "cache_first");
+        } catch (err) {
+          setReplyActionError(getError(err));
+          throw err;
+        }
+      }, "已发送评论回复");
+    } finally {
+      setSendingReply(false);
+    }
   }
 
   async function submitSessionMessage(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!msgTarget) return;
-    await c.run(async () => {
-      await post(`/ops/messages/sessions/${msgTarget.sessionId}/send`, {
-        account_id: msgTarget.account_id,
-        text: msgDraft,
-      });
-      setMsgDraft("");
-      const d = await api<Row>(buildSessionMessagesUrl(msgTarget, true));
-      pendingScrollToBottomRef.current = true;
-      setMessages(d.list || []);
-      setMsgFetchedAt(String(d.fetched_at || ""));
-      mergeSessionDirection(msgTarget, d);
-      onUnreadChangeRef.current?.();
-    }, "私信已发送");
+    if (!msgTarget || sendingMsg) return;
+    setSendingMsg(true);
+    setMsgActionError("");
+    try {
+      await c.run(async () => {
+        try {
+          await post(`/ops/messages/sessions/${msgTarget.sessionId}/send`, {
+            account_id: msgTarget.account_id,
+            text: msgDraft,
+          });
+          setMsgDraft("");
+          const d = await api<Row>(buildSessionMessagesUrl(msgTarget, true));
+          pendingScrollToBottomRef.current = true;
+          setMessages(d.list || []);
+          setMsgFetchedAt(String(d.fetched_at || ""));
+          mergeSessionDirection(msgTarget, d);
+          onUnreadChangeRef.current?.();
+        } catch (err) {
+          setMsgActionError(getError(err));
+          throw err;
+        }
+      }, "私信已发送");
+    } finally {
+      setSendingMsg(false);
+    }
+  }
+
+  async function handleGenerateAiMessageSuggestion() {
+    if (!msgTarget || aiSuggestingMsg) return;
+    setAiSuggestingMsg(true);
+    setMsgActionError("");
+    try {
+      await c.run(async () => {
+        try {
+          const res = await post("/ops/interactions/draft-reply", {
+            account_id: msgTarget.account_id,
+            session_id: String(msgTarget.sessionId),
+          });
+          setMsgDraft(String(res.draft || res.reply || res.content || ""));
+        } catch (err) {
+          setMsgActionError(getError(err));
+          throw err;
+        }
+      }, "已生成 AI 私信回复建议");
+    } finally {
+      setAiSuggestingMsg(false);
+    }
   }
 
   const periodLabel = periodLabelOf(periodDays);
@@ -1594,7 +1643,7 @@ export default function OpsInteractions({
                 取消
               </button>
               <button type="submit" className="primary" disabled={recentLoading || !recentAcc}>
-                <History size={15} />
+                {recentLoading ? <Loader2 size={15} className="spin" /> : <History size={15} />}
                 {recentLoading ? "拉取中…" : "立即获取"}
               </button>
             </div>
@@ -1603,7 +1652,7 @@ export default function OpsInteractions({
       )}
 
       {replyTarget && (
-        <Modal title="回复评论" onClose={() => setReplyTarget(null)}>
+        <Modal title="回复评论" onClose={() => { setReplyTarget(null); setReplyActionError(""); }}>
           <Notice>
             原评论（{replyTarget.nickname || "用户"} · {replyTarget.createTime || "未知时间"}）：{replyTarget.content}
             {safeHttpUrl(replyTarget.postUrl) && (
@@ -1631,9 +1680,11 @@ export default function OpsInteractions({
                 placeholder="输入回复正文"
               />
             </Field>
+            {replyActionError && <p className="error-text" role="alert">{replyActionError}</p>}
             <div className="modal-actions">
-              <button className="primary" disabled={!allowWrite}>
-                {allowWrite ? "确认发送到平台" : "只读模式下禁止发送"}
+              <button className="primary" disabled={!allowWrite || sendingReply}>
+                {sendingReply && <Loader2 size={14} className="spin" />}
+                {!allowWrite ? "只读模式下禁止发送" : sendingReply ? "发送中…" : "确认发送到平台"}
               </button>
             </div>
           </form>
@@ -1646,6 +1697,7 @@ export default function OpsInteractions({
           onClose={() => {
             setMsgTarget(null);
             setMsgRelatedPost(null);
+            setMsgActionError("");
           }}
         >
           <div className="dm-thread-toolbar">
@@ -1700,7 +1752,7 @@ export default function OpsInteractions({
               )}
             </div>
             <button type="button" className="text-button" disabled={msgLoading} onClick={refreshSessionMessages}>
-              <RefreshCw size={14} />
+              <RefreshCw size={14} className={msgLoading ? "spin" : undefined} />
               {msgLoading ? "刷新中…" : "刷新对话"}
             </button>
           </div>
@@ -1747,29 +1799,25 @@ export default function OpsInteractions({
               <textarea
                 rows={3}
                 required
+                disabled={sendingMsg}
                 value={msgDraft}
                 onChange={(e) => setMsgDraft(e.target.value)}
-                placeholder="输入私信内容"
+                placeholder={aiSuggestingMsg ? "AI 正在结合对话上下文生成回复建议，请稍候…" : "输入私信内容"}
               />
             </Field>
+            {msgActionError && <p className="error-text" role="alert">{msgActionError}</p>}
             <div className="modal-actions">
               <button
                 type="button"
-                onClick={() =>
-                  c.run(async () => {
-                    const res = await post("/ops/interactions/draft-reply", {
-                      account_id: msgTarget.account_id,
-                      session_id: String(msgTarget.sessionId),
-                    });
-                    setMsgDraft(String(res.draft || res.reply || res.content || ""));
-                  }, "已生成 AI 私信回复建议")
-                }
+                disabled={aiSuggestingMsg || sendingMsg}
+                onClick={() => void handleGenerateAiMessageSuggestion()}
               >
-                <Sparkles size={14} />
-                生成 AI 建议
+                {aiSuggestingMsg ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+                {aiSuggestingMsg ? "AI 生成中…" : "生成 AI 建议"}
               </button>
-              <button className="primary" disabled={!allowWrite}>
-                {allowWrite ? "确认发送私信" : "只读模式下禁止发送"}
+              <button className="primary" disabled={!allowWrite || sendingMsg || aiSuggestingMsg}>
+                {sendingMsg && <Loader2 size={14} className="spin" />}
+                {!allowWrite ? "只读模式下禁止发送" : sendingMsg ? "发送中…" : "确认发送私信"}
               </button>
             </div>
           </form>
