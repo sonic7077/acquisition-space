@@ -1,7 +1,7 @@
 import { Pagination, usePagination } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { Fragment, useEffect, useMemo, useState, useRef } from "react";
-import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, FolderOpen, HardDrive, Upload, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronRight, FolderOpen, HardDrive, Upload, X } from "lucide-react";
 import {
   api,
   callLocalAgent,
@@ -409,9 +409,21 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                   <tr>
                     <td>
                       <div className="pending-title">
-                        <button className="pending-expand" type="button" disabled={!hasChildren}
-                          aria-label={`${open ? "收起" : "展开"}${parent.title}的子项`} aria-expanded={open} onClick={() => toggle(parent.id)}>
-                          {open ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                        <button
+                          className={`pending-expand${hasChildren ? " has-children" : ""}${open ? " is-open" : ""}`}
+                          type="button"
+                          disabled={!hasChildren}
+                          title={hasChildren ? (open ? `点击收起 ${parent.children.length} 条衍生子稿` : `点击展开查看 ${parent.children.length} 条衍生子稿`) : "暂无衍生子稿"}
+                          aria-label={`${open ? "收起" : "展开"}${parent.title}的子项`}
+                          aria-expanded={open}
+                          onClick={() => toggle(parent.id)}
+                        >
+                          <ChevronRight size={15} strokeWidth={2.5} className="pending-expand-icon" />
+                          {hasChildren && (
+                            <span className="pending-expand-label">
+                              {open ? "收起" : `展开(${parent.children.length})`}
+                            </span>
+                          )}
                         </button>
                         <button className="text-button" type="button" aria-haspopup="dialog" onClick={event => openPreview(parent.id, event.currentTarget)}>{parent.title}</button>
                       </div>

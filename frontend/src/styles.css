@@ -2982,18 +2982,71 @@ footer {
 .pending-review-heading { display: flex; align-items: center; gap: 10px; }
 .pending-review-heading h3 { margin: 0; }
 .pending-content-table time { white-space: nowrap; }
-.pending-title { display: flex; align-items: center; gap: 6px; }
+.pending-title { display: flex; align-items: center; gap: 10px; }
 .pending-title .text-button, .pending-child .text-button { text-align: left; overflow-wrap: anywhere; }
-.pending-expand { display: inline-flex; padding: 3px; border-color: transparent; flex: none; }
-.pending-expand:disabled {
-  color: #9ca7b8;
-  opacity: 1;
+.pending-expand {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 28px;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 7px;
+  border: 1px solid transparent;
   background: transparent;
-  border-color: transparent;
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease, transform 0.12s ease;
+}
+.pending-expand.has-children {
+  padding: 0 9px 0 6px;
+  color: #1d4ed8;
+  background: #eff6ff;
+  border-color: #93c5fd;
+  box-shadow: 0 1px 2px rgba(37, 99, 235, 0.12);
+  cursor: pointer;
+}
+.pending-expand.has-children:hover {
+  background: #dbeafe;
+  border-color: #3b82f6;
+  color: #1e40af;
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.2);
+}
+.pending-expand.has-children.is-open {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.26);
+}
+.pending-expand.has-children.is-open:hover {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  color: #ffffff;
+}
+.pending-expand-icon {
+  flex: none;
+  transition: transform 0.18s ease;
+}
+.pending-expand.is-open .pending-expand-icon {
+  transform: rotate(90deg);
+}
+.pending-expand-label {
+  letter-spacing: 0.01em;
+}
+.pending-expand:disabled {
+  color: #cbd5e1;
+  opacity: 0.85;
+  background: #f8fafc;
+  border-color: #e2e8f0;
+  box-shadow: none;
   cursor: not-allowed;
 }
 .pending-content-table tr.pending-child td { background: #f6f8fc; }
-.pending-child td:first-child { padding-left: 38px; }
+.pending-child td:first-child { padding-left: 44px; border-left: 3px solid #93c5fd; }
 .pending-child small { display: block; margin-bottom: 3px; color: #52617a; }
 .pending-detail-meta {
   display: flex;
