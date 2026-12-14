@@ -12,6 +12,7 @@ from ..security import require_ip, admin_only, can_record, require_record, can_i
 from .common import queue, IntegrationError, tikhub_budget_calls
 from .feishu import Feishu
 from .platforms import PLATFORMS
+from . import backup_providers, persona_search
 
 
 class SearchInput(BaseModel):
@@ -34,6 +35,9 @@ class SearchInput(BaseModel):
     filter_min_comments: int = Field(default=0, ge=0, le=1_000_000)
     filter_max_followers: int = Field(default=0, ge=0, le=100_000_000)
     low_fan_only: bool = False
+    persona_filter_enabled: bool = True
+    persona_ai_filter: bool = False
+    persona_exclude_terms: list[str] = Field(default_factory=list, max_length=30)
 
     @field_validator('publish_time', mode='before')
     @classmethod
@@ -143,6 +147,16 @@ class BackfillFollowersInput(BaseModel):
     include_channels: bool = False
 
 
+class PersonaCalibrateInput(BaseModel):
+    keywords: str = Field(min_length=1, max_length=300)
+    ip_id: str | None = None
+
+    @field_validator('ip_id')
+    @classmethod
+    def empty_calibrate_ip(cls, value):
+        return value or None
+
+
 def register(app, get_db, current, audit):
     def settings(db, section):
         row = db.get(Record, 'system-settings')
@@ -150,7 +164,8 @@ def register(app, get_db, current, audit):
 
     def ready(db):
         cfg = settings(db, 'collection')
-        if not cfg.get('enabled') or not cfg.get('api_key_encrypted'):
+        backup_ok, _, _ = backup_providers.backup_provider_ready(cfg)
+        if not cfg.get('enabled') or (not cfg.get('api_key_encrypted') and not backup_ok):
             raise HTTPException(409, '请管理员在系统设置中配置并启用采集服务')
 
     def require_budget(db, user):
@@ -189,9 +204,12 @@ def register(app, get_db, current, audit):
             'faster-whisper' if whisper_spec and whisper_spec[0] == 'faster-whisper'
             else ('cli' if whisper_spec else None)
         )
-        return {'configured': bool(cfg.get('api_key_encrypted')), 'enabled': bool(cfg.get('enabled')),
+        backup_ok, backup_id, backup_label = backup_providers.backup_provider_ready(cfg)
+        return {'configured': bool(cfg.get('api_key_encrypted') or backup_ok), 'enabled': bool(cfg.get('enabled')),
                 'daily_budget': int(cfg.get('daily_budget') or 100), 'today_calls': tikhub_budget_calls(db, user.id, budget_date),
                 'budget_date': budget_date, 'budget_scope': 'user',
+                'backup_provider': backup_id, 'backup_enabled': bool(cfg.get('backup_enabled')),
+                'backup_configured': bool(backup_ok), 'backup_label': backup_label,
                 'feishu_enabled': bool(fs.get('enabled')), 'feishu_ready': feishu_ready,
                 'local_whisper_ready': bool(whisper_spec), 'whisper_engine': whisper_engine,
                 'ffmpeg_ready': bool(transcript_mod.ffmpeg_executable() or transcript_mod.pyav_available()),
@@ -397,6 +415,31 @@ def register(app, get_db, current, audit):
             'items': items,
         }
 
+    @app.get('/api/collection/persona-context')
+    def collection_persona_context(ip_id: str | None = None, user=Depends(current), db=Depends(get_db)):
+        if ip_id:
+            require_ip(db, user, ip_id)
+        persona = persona_search.resolve_user_persona(db, user, ip_id=ip_id)
+        model_cfg = settings(db, 'model')
+        ai_available = bool(
+            model_cfg.get('enabled')
+            and model_cfg.get('api_key_encrypted')
+            and model_cfg.get('base_url')
+            and model_cfg.get('model')
+        )
+        return {
+            **{k: v for k, v in persona.items() if k != 'owner_manual_excerpt'},
+            'ai_available': ai_available,
+        }
+
+    @app.post('/api/collection/persona-calibrate')
+    def collection_persona_calibrate(data: PersonaCalibrateInput, user=Depends(current), db=Depends(get_db)):
+        if data.ip_id:
+            require_ip(db, user, data.ip_id)
+        return persona_search.calibrate_keywords_with_persona(
+            app, db, user, data.keywords, ip_id=data.ip_id
+        )
+
     @app.post('/api/collection/search')
     def search(data: SearchInput, user=Depends(current), db=Depends(get_db)):
         if data.ip_id:
@@ -404,6 +447,13 @@ def register(app, get_db, current, audit):
         ready(db)
         require_budget(db, user)
         opts = search_options(data)
+        if opts.get('persona_filter_enabled'):
+            persona = persona_search.resolve_user_persona(db, user, ip_id=data.ip_id)
+            custom_excludes = [str(x).strip() for x in (opts.get('persona_exclude_terms') or []) if str(x).strip()]
+            opts['persona_exclude_terms'] = custom_excludes if custom_excludes else list(persona.get('default_exclude_terms') or [])
+            opts['persona_positive_terms'] = list(persona.get('positive_terms') or [])
+            opts['persona_summary'] = persona.get('summary') or ''
+            opts['persona_source_label'] = persona.get('source_label') or ''
         return enqueue(db, user, data.ip_id, 'collection', opts)
 
     @app.post('/api/authors/import-link')

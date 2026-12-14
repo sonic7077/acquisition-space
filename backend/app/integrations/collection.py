@@ -12,7 +12,7 @@ from .common import (
     config, client, claim, update, finish, queue, authorized, lease,
     IntegrationError, tikhub_budget_key, classify_tikhub_path, append_tikhub_event,
 )
-from . import tikhub, platforms
+from . import tikhub, platforms, persona_search, backup_providers
 from .author_profile import fetch_author_profile, is_valid_xhs_user_id
 from .transcript import enqueue_transcript
 
@@ -71,10 +71,12 @@ class Collector:
     def __init__(self, app, run):
         self.app, self.run = app, run
         self.settings = config(app, 'collection')
-        if not self.settings.get('enabled') or not self.settings.get('api_key_encrypted'):
-            raise IntegrationError('管理员尚未配置或启用 TikHub')
-        self.key = app.state.secrets.decrypt(self.settings['api_key_encrypted'])
+        backup_ok, _, _ = backup_providers.backup_provider_ready(self.settings)
+        if not self.settings.get('enabled') or (not self.settings.get('api_key_encrypted') and not backup_ok):
+            raise IntegrationError('管理员尚未配置或启用采集服务')
+        self.key = app.state.secrets.decrypt(self.settings['api_key_encrypted']) if self.settings.get('api_key_encrypted') else ''
         self.http = client(app)
+        self.used_backup_providers: list[str] = []
 
     @staticmethod
     def _call_bucket(path: str) -> str:
@@ -216,6 +218,86 @@ class Collector:
             path=path, target_label=target_label, reason_label='上游400未扣费',
         )
         raise IntegrationError('TikHub 返回 HTTP 400（上游平台接口临时异常，本次未扣费，已自动重试 3 次仍失败，请稍后手动重试或反馈 TikHub 支持）')
+
+    def _search_page_with_failover(self, platform: str, keyword: str, opts: dict, page: int, state: dict):
+        primary_err = None
+        if self.key:
+            try:
+                return platforms.search(self.request, platform, keyword, opts, page, state)
+            except (IntegrationError, httpx.HTTPError) as exc:
+                msg = str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'
+                if any(stop_hint in msg for stop_hint in ('预算已耗尽', '权限已变更', '已停用', '变更凭证')):
+                    raise
+                primary_err = exc
+
+        # Primary unavailable or failed transiently -> try configured backup provider if supported for this platform.
+        with self.app.state.Session() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            job = db.get(Record, self.run['id'])
+            if not authorized(db, job):
+                raise IntegrationError('提交者权限已变更，停止采集')
+            setting = (db.get(Record, 'system-settings').payload or {}).get('collection', {})
+            b_ready, b_provider, b_label = backup_providers.backup_provider_ready(setting, platform)
+            if not b_ready:
+                if primary_err is not None:
+                    raise primary_err
+                raise IntegrationError('管理员尚未配置或启用 TikHub')
+            budget = int(setting.get('daily_budget') or 100)
+            owner_id = job.owner_id
+            bkey = tikhub_budget_key(owner_id)
+            ledger = db.get(Record, bkey)
+            used = ledger.payload.get('calls', 0) if ledger else 0
+            if used >= budget:
+                raise IntegrationError('当前账号今日采集调用预算已耗尽；已取得的数据保留')
+            feature = f'关键词搜索采集（备源：{b_label}）'
+            api_path = f'backup:{b_provider}/{platform}/search'
+            target_label = opts.get('keywords') or keyword
+            events = append_tikhub_event(
+                ledger.payload if ledger else None,
+                user_id=owner_id,
+                feature=feature,
+                api_path=api_path,
+                target_id=job.id,
+                target_label=target_label,
+                delta=1,
+            )
+            if ledger:
+                ledger.payload = {'calls': used + 1, 'user_id': owner_id, 'events': events}
+                ledger.updated_at = now()
+            else:
+                db.add(Record(id=bkey, kind='integration_budget', owner_id=owner_id,
+                              payload={'calls': 1, 'user_id': owner_id, 'events': events}))
+            breakdown = dict(job.payload.get('call_breakdown') or {})
+            breakdown['search'] = int(breakdown.get('search') or 0) + 1
+            job.payload = {**job.payload, 'calls': job.payload.get('calls', 0) + 1, 'call_breakdown': breakdown, 'lease_until': lease()}
+            backup_key = self.app.state.secrets.decrypt(setting['backup_api_key_encrypted'])
+            backup_base = backup_providers.resolve_backup_base(setting, b_provider)
+            db.commit()
+
+        try:
+            items, more = backup_providers.search_backup_provider(
+                self.http, b_provider, backup_base, backup_key, platform, keyword, opts, page
+            )
+        except httpx.HTTPError:
+            self._refund_reserved_call(
+                budget_key=bkey, owner_id=owner_id, bucket='search', feature=feature,
+                path=api_path, target_label=target_label, reason_label='备源超时未扣费',
+            )
+            if primary_err is not None:
+                raise primary_err
+            raise IntegrationError(f'备用采集源 {b_label} 响应超时，未扣减今日配额，请稍后重试') from None
+        except IntegrationError:
+            self._refund_reserved_call(
+                budget_key=bkey, owner_id=owner_id, bucket='search', feature=feature,
+                path=api_path, target_label=target_label, reason_label='备源异常退回',
+            )
+            if primary_err is not None:
+                raise primary_err
+            raise
+
+        if b_label not in self.used_backup_providers:
+            self.used_backup_providers.append(b_label)
+        return items, more, {'cursor': page + 1, 'search_id': f'backup-{b_provider}'}
 
     def progress(self, **patch):
         update(self.app, self.run['id'], **patch)
@@ -455,6 +537,7 @@ class Collector:
         selected = list(dict.fromkeys(opts.get('platforms') or ['douyin']))
         raw_fetched = 0
         skipped_by_relevance = 0
+        skipped_by_persona = 0
         skipped_by_time = 0
         skipped_by_filter = 0
         raw_comment_limit = opts.get('comment_limit')
@@ -480,11 +563,15 @@ class Collector:
                 state, seen = {}, set()
                 for page in range(1, max_pages + 1):
                     try:
-                        items, more, nxt = platforms.search(self.request, platform, keyword, opts, page, state)
+                        items, more, nxt = self._search_page_with_failover(platform, keyword, opts, page, state)
                         raw_fetched += len(items)
                         filtered_items = platforms.filter_relevant_items(platform, keyword, items)
                         skipped_by_relevance += max(0, len(items) - len(filtered_items))
-                        items = filtered_items
+                        persona_items, persona_dropped = persona_search.filter_items_by_persona(
+                            self.app, filtered_items, platform, keyword, opts
+                        )
+                        skipped_by_persona += persona_dropped
+                        items = persona_items
                         for raw in items:
                             # Dedupe repeated search hits before the paid Channels detail request.
                             raw_id = str(raw.get('aweme_id') or raw.get('itemId') or raw.get('id') or raw.get('note_id') or raw.get('exportId') or '')
@@ -603,12 +690,14 @@ class Collector:
         if opts.get('enrich_authors'):
             for a in [a for a in authors.values() if a.get('platform') in ('抖音', '小红书')]:
                 enrich_author_now(a)
-        if raw_fetched or skipped_by_filter or skipped_by_time or skipped_by_relevance:
+        if raw_fetched or skipped_by_filter or skipped_by_time or skipped_by_relevance or skipped_by_persona or self.used_backup_providers:
             self.progress(
                 raw_fetched=raw_fetched,
                 skipped_by_relevance=skipped_by_relevance,
+                skipped_by_persona=skipped_by_persona,
                 skipped_by_time=skipped_by_time,
                 skipped_by_filter=skipped_by_filter,
+                used_backup_provider=' / '.join(self.used_backup_providers) if self.used_backup_providers else None,
             )
         if errors:
             raise IntegrationError('；'.join(dict.fromkeys(errors))[:2000])

@@ -5,7 +5,7 @@ import MaterialWriterDialog, { type WriterPreference } from './MaterialWriterDia
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Search, Plus, ExternalLink, RefreshCw, ArrowUpRight, SlidersHorizontal,
-  Link2, ChevronDown, Check, HelpCircle, MessageSquareText, RotateCcw, Trash2, Loader2,
+  Link2, ChevronDown, Check, HelpCircle, MessageSquareText, RotateCcw, Trash2, Loader2, Sparkles, ShieldCheck,
 } from 'lucide-react';
 import { api, post, patch, type Row } from '../api';
 import { Card, Field, Notice, Badge, Empty, Modal, fmt } from '../components/ui';
@@ -140,7 +140,14 @@ export default function Topics(
     [rowActionBusy, setRowActionBusy] = useState<{ id: string; action: string; label: string } | null>(null),
     [linkInput, setLinkInput] = useState(''),
     [importingLink, setImportingLink] = useState(false),
-    [dismissedSearchRunId, setDismissedSearchRunId] = useState('');
+    [dismissedSearchRunId, setDismissedSearchRunId] = useState(''),
+    [personaCtx, setPersonaCtx] = useState<Row | null>(null),
+    [personaFilterEnabled, setPersonaFilterEnabled] = useState(true),
+    [personaAiFilter, setPersonaAiFilter] = useState(false),
+    [personaExcludeText, setPersonaExcludeText] = useState(''),
+    [personaExcludeTouched, setPersonaExcludeTouched] = useState(false),
+    [calibratingPersona, setCalibratingPersona] = useState(false),
+    [calibrationResult, setCalibrationResult] = useState<Row | null>(null);
 
   async function runRowAction(
     id: string,
@@ -265,6 +272,58 @@ export default function Topics(
     };
   }, [version, budgetPulse]);
 
+  useEffect(() => {
+    let activeReq = true;
+    api<Row>('/collection/persona-context', { cache: 'no-store' })
+      .then((res) => {
+        if (!activeReq) return;
+        setPersonaCtx(res);
+        if (!personaExcludeTouched && Array.isArray(res?.default_exclude_terms)) {
+          setPersonaExcludeText(res.default_exclude_terms.join('，'));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      activeReq = false;
+    };
+  }, [c.version]);
+
+  async function handleCalibrateWithPersona() {
+    const trimmed = keywords.trim();
+    if (!trimmed) {
+      c.notify('请先输入一个想搜索的关键词，再点击按人设校准');
+      keywordInputRef.current?.focus();
+      return;
+    }
+    setCalibratingPersona(true);
+    try {
+      const res = await post('/collection/persona-calibrate', { keywords: trimmed });
+      setCalibrationResult(res);
+    } catch (err) {
+      c.notify(err instanceof Error ? err.message : '人设校准失败，请稍后重试');
+    } finally {
+      setCalibratingPersona(false);
+    }
+  }
+
+  function applyCalibrationResult() {
+    if (!calibrationResult) return;
+    const sug: string[] = Array.isArray(calibrationResult.suggested_keywords)
+      ? calibrationResult.suggested_keywords.filter(Boolean)
+      : [];
+    const exc: string[] = Array.isArray(calibrationResult.exclude_terms)
+      ? calibrationResult.exclude_terms.filter(Boolean)
+      : [];
+    if (sug.length) setKeywords(sug.join('，'));
+    if (exc.length) {
+      setPersonaExcludeText(exc.join('，'));
+      setPersonaExcludeTouched(true);
+    }
+    setPersonaFilterEnabled(true);
+    setCalibrationResult(null);
+    c.notify('已采纳人设校准后的精准搜索词与排除词');
+  }
+
   // Self-heal quickly if initial /collection/status hit a brief deploy restart (502/503/504)
   useEffect(() => {
     if (!budgetError || serviceLoaded || budgetAutoRetries >= 3) return;
@@ -325,15 +384,21 @@ export default function Topics(
     }
     if (latestSearchRun.status === 'completed') {
       const rawFetched = Number(latestSearchRun.raw_fetched || 0);
+      const byPersona = Number(latestSearchRun.skipped_by_persona || 0);
       const byFilter = Number(latestSearchRun.skipped_by_filter || 0);
       const byTime = Number(latestSearchRun.skipped_by_time || 0);
       const byRel = Number(latestSearchRun.skipped_by_relevance || 0);
       if (rawFetched > 0) {
+        const parts: string[] = [];
+        if (byPersona > 0) parts.push(`人设精筛过滤 ${byPersona} 条`);
+        if (byFilter > 0) parts.push(`互动门槛淘汰 ${byFilter} 条`);
+        if (byTime > 0) parts.push(`时间范围淘汰 ${byTime} 条`);
+        if (byRel > 0) parts.push(`弱相关过滤 ${byRel} 条`);
         return {
           id: latestSearchRun.id,
           tone: 'info' as const,
           dismissible: true,
-          text: `「${kw}」共拉回 ${rawFetched} 条候选，但均未通过当前条件（互动门槛淘汰 ${byFilter} 条 · 时间范围淘汰 ${byTime} 条 · 弱相关过滤 ${byRel} 条）。可适当调低点赞/评论门槛或放宽发布时间后再搜。`,
+          text: `「${kw}」共拉回 ${rawFetched} 条候选，但均未通过当前条件（${parts.join(' · ') || '已全部过滤'}）。可适当调整排除词、调低点赞/评论门槛或放宽发布时间后再搜。`,
         };
       }
       return {
@@ -456,6 +521,11 @@ export default function Topics(
       filter_min_comments: parsedMinComments,
       filter_max_followers: parsedMaxFollowers,
       low_fan_only: lowFanOnly,
+      persona_filter_enabled: personaFilterEnabled,
+      persona_ai_filter: Boolean(personaFilterEnabled && personaAiFilter && personaCtx?.ai_available),
+      persona_exclude_terms: personaFilterEnabled
+        ? personaExcludeText.split(/[,，、\n;；]+/).map((s) => s.trim()).filter(Boolean).slice(0, 30)
+        : [],
     };
   }
 
@@ -658,6 +728,138 @@ export default function Topics(
             </div>
           </div>
           {publishTimeHelp(publishTime, douyinSearchMode) && <p className="muted topic-help">{publishTimeHelp(publishTime, douyinSearchMode)}</p>}
+
+          <div
+            style={{
+              margin: '10px 0 12px',
+              padding: '12px 14px',
+              borderRadius: 10,
+              background: '#f8fafc',
+              border: '1px solid #e2e8f0',
+              display: 'grid',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 13 }}>
+                <Sparkles size={15} style={{ color: '#2563eb', flexShrink: 0 }} />
+                <strong>当前角色人设预判：</strong>
+                <span className="badge good">{personaCtx?.source_label || '正在读取人设…'}</span>
+                {service.backup_configured && (
+                  <span
+                    className="badge"
+                    title="主源 TikHub 出现超时或异常时将自动切换至备源继续采集"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                  >
+                    <ShieldCheck size={12} />
+                    备源容灾：{service.backup_label}
+                  </span>
+                )}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  disabled={calibratingPersona || !keywords.trim()}
+                  onClick={handleCalibrateWithPersona}
+                  title="先根据你的老板说明书/老板档案判断业务边界，给出精准搜索词与非目标排除词"
+                >
+                  {calibratingPersona ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+                  {calibratingPersona ? '人设分析中…' : '按人设校准搜索词'}
+                </button>
+                {personaCtx && !personaCtx.has_owner_manual && c.can('writers') && (
+                  <button type="button" className="text-button" onClick={() => c.go('writers')}>
+                    去完善老板档案 <ArrowUpRight size={13} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {personaCtx?.summary && (
+              <p className="muted" style={{ margin: 0, fontSize: 12, lineHeight: 1.55 }}>
+                {personaCtx.summary}
+              </p>
+            )}
+
+            {calibrationResult && (
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  background: '#eff6ff',
+                  border: '1px solid #bfdbfe',
+                  display: 'grid',
+                  gap: 8,
+                  fontSize: 12,
+                }}
+              >
+                <div style={{ color: '#1e3a8a', fontWeight: 500 }}>
+                  人设校准建议（{calibrationResult.mode === 'ai' ? 'AI 语义分析' : '行业规则引擎'}）：{calibrationResult.rationale}
+                </div>
+                {Array.isArray(calibrationResult.suggested_keywords) && calibrationResult.suggested_keywords.length > 0 && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span className="muted">推荐精准词：</span>
+                    {calibrationResult.suggested_keywords.map((kw: string) => (
+                      <span key={kw} className="badge good" style={{ cursor: 'pointer' }} onClick={() => setKeywords(kw)} title="点击仅采用此词">
+                        {kw}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {Array.isArray(calibrationResult.exclude_terms) && calibrationResult.exclude_terms.length > 0 && (
+                  <div className="muted">
+                    建议排除词：{calibrationResult.exclude_terms.join('、')}
+                  </div>
+                )}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <button type="button" className="primary" onClick={applyCalibrationResult}>
+                    一键采纳精准词与排除词
+                  </button>
+                  <button type="button" className="text-button" onClick={() => setCalibrationResult(null)}>
+                    暂不使用
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+              <label className="check-row" style={{ margin: 0 }}>
+                <input
+                  type="checkbox"
+                  checked={personaFilterEnabled}
+                  onChange={(e) => setPersonaFilterEnabled(e.target.checked)}
+                />
+                <span>入库前按当前人设自动过滤非目标业务（不浪费评论与逐字稿额度）</span>
+              </label>
+              {personaFilterEnabled && personaCtx?.ai_available && (
+                <label className="check-row" style={{ margin: 0 }}>
+                  <input
+                    type="checkbox"
+                    checked={personaAiFilter}
+                    onChange={(e) => setPersonaAiFilter(e.target.checked)}
+                  />
+                  <span>叠加 AI 语义精筛（批量核验每条标题与人设契合度）</span>
+                </label>
+              )}
+            </div>
+
+            {personaFilterEnabled && (
+              <div className="field" style={{ margin: 0 }}>
+                <label htmlFor="topic-persona-excludes" style={{ fontSize: 12 }}>
+                  排除非目标词（逗号分隔，命中即在入库前自动过滤，可自由增删）
+                </label>
+                <input
+                  id="topic-persona-excludes"
+                  type="text"
+                  value={personaExcludeText}
+                  onChange={(e) => {
+                    setPersonaExcludeText(e.target.value);
+                    setPersonaExcludeTouched(true);
+                  }}
+                  placeholder="例如：城乡居民养老保险，农保缴费，社保开户，政务服务中心"
+                />
+              </div>
+            )}
+          </div>
 
           <div className="topic-api-params-row">
             <Field label="搜索排序">

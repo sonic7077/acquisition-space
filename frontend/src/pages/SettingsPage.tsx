@@ -37,12 +37,15 @@ const CONFIG: Record<
     ],
   },
   collection: {
-    name: "TikHub采集",
-    desc: "接入 TikHub（国内推荐 api.tikhub.dev / 国际 api.tikhub.io）抖音、小红书、视频号关键词搜索与评论；单次超时 50 秒，网络超时或上游未扣费异常自动退回本人当日配额。",
+    name: "TikHub / 多源采集",
+    desc: "主源接入 TikHub（国内推荐 api.tikhub.dev / 国际 api.tikhub.io），单次超时 50 秒、超时自动退回当日配额；可选配置 JustOneAPI 或 302.ai 作为容灾备源，平时零消耗，仅在主源抖动时自动切换。",
     fields: [
-      ["base_url", "TikHub服务地址", "tikhub_base_url"],
-      ["api_key", "API Key", "password"],
+      ["base_url", "主源 TikHub 服务地址", "tikhub_base_url"],
+      ["api_key", "主源 TikHub API Key", "password"],
       ["daily_budget", "每日调用预算（每账号独立）", "number"],
+      ["backup_provider", "备用采集源（主源异常时自动容灾）", "backup_provider"],
+      ["backup_base_url", "备用源服务地址（留空使用官方默认）"],
+      ["backup_api_key", "备用源 API Key", "password"],
     ],
   },
   transcription: {
@@ -292,6 +295,9 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       } else data[key] = key === "overlap_max" ? Number(v) / 100 : type === "number" ? Number(v) : v;
     });
     if (isChanjing || ["model","collection","feishu","image_generation","minimax_tts","wechat"].includes(tab)) data.enabled = f.get("enabled") === "on";
+    if (tab === "collection") {
+      data.backup_enabled = f.get("backup_enabled") === "on";
+    }
     if (tab === "wechat") {
       data.enable_freepublish = f.get("enable_freepublish") === "on";
       data.need_open_comment = f.get("need_open_comment") === "on";
@@ -366,7 +372,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                       : "")
                   }
                 >
-                  {type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "tikhub_base_url" ? <select name={key} defaultValue={settings[tab]?.base_url || "https://api.tikhub.dev"}><option value="https://api.tikhub.dev">https://api.tikhub.dev（中国大陆加速线路，推荐）</option><option value="https://api.tikhub.io">https://api.tikhub.io（国际主线路）</option></select> : type === "minimax_model" ? <select name={key} defaultValue={settings[tab]?.model || "speech-2.8-hd"}><option value="speech-2.8-hd">高拟真标准版（推荐）</option><option value="speech-2.8-turbo">极速低延迟版</option><option value="speech-02-hd">经典高拟真版</option><option value="speech-02-turbo">经典极速版</option><option value="speech-2.6-hd">标准版 2.6</option><option value="speech-2.6-turbo">极速版 2.6</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
+                  {type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "tikhub_base_url" ? <select name={key} defaultValue={settings[tab]?.base_url || "https://api.tikhub.dev"}><option value="https://api.tikhub.dev">https://api.tikhub.dev（中国大陆加速线路，推荐）</option><option value="https://api.tikhub.io">https://api.tikhub.io（国际主线路）</option></select> : type === "backup_provider" ? <select name={key} defaultValue={settings[tab]?.backup_provider || "none"}><option value="none">不启用备源（仅使用 TikHub 双线路）</option><option value="justoneapi">JustOneAPI（极致数据 · 支持抖音/小红书）</option><option value="302ai">302.ai 工具 API（支持抖音/小红书）</option></select> : type === "minimax_model" ? <select name={key} defaultValue={settings[tab]?.model || "speech-2.8-hd"}><option value="speech-2.8-hd">高拟真标准版（推荐）</option><option value="speech-2.8-turbo">极速低延迟版</option><option value="speech-02-hd">经典高拟真版</option><option value="speech-02-turbo">经典极速版</option><option value="speech-2.6-hd">标准版 2.6</option><option value="speech-2.6-turbo">极速版 2.6</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
                     name={key}
                     type={type === "int" || type === "float" ? "number" : (type || "text")}
                     step={tab === "discovery" || key === "overlap_max" || type === "float" ? "any" : type === "int" ? "1" : undefined}
@@ -382,7 +388,9 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                     placeholder={
                       type === "password"
                         ? "留空保留原值，输入新值替换"
-                        : undefined
+                        : key === "backup_base_url"
+                          ? "例如 https://api.justoneapi.com 或 https://api.302.ai（留空自动填充）"
+                          : undefined
                     }
                   />}
                 </Field>
@@ -397,7 +405,13 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                   启用模型写作（提交任务后将调用此服务）
                 </label>
               )}
-              {['collection','feishu'].includes(tab) && <label className="check-row"><input name="enabled" type="checkbox" defaultChecked={settings[tab]?.enabled}/>{tab==='collection'?'启用TikHub采集':'启用飞书同步（采集完成后自动同步三表）'}</label>}
+              {['collection','feishu'].includes(tab) && <label className="check-row"><input name="enabled" type="checkbox" defaultChecked={settings[tab]?.enabled}/>{tab==='collection'?'启用采集服务（主源 TikHub）':'启用飞书同步（采集完成后自动同步三表）'}</label>}
+              {tab === "collection" && (
+                <label className="check-row">
+                  <input name="backup_enabled" type="checkbox" defaultChecked={Boolean(settings.collection?.backup_enabled)} />
+                  启用备用源自动容灾（仅在 TikHub 超时或异常时自动切备源，平时不产生额外调用）
+                </label>
+              )}
               {tab === "pixel_media" && <>
                 <label className="check-row"><input name="enabled" type="checkbox"
                   defaultChecked={settings.pixel_media?.enabled} />启用视频生成</label>

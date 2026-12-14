@@ -277,7 +277,7 @@ def create_app(data_dir=None):
             if not completed:
                 metrics_tracker.cancel_request(token)
 
-    _READONLY_POST_SUFFIXES = ('/context', '/preview', '/topic-keywords', '/examples', '/derive-palette')
+    _READONLY_POST_SUFFIXES = ('/context', '/preview', '/topic-keywords', '/examples', '/derive-palette', '/persona-calibrate')
 
     def get_db(request: Request):
         path = request.url.path
@@ -740,7 +740,10 @@ def create_app(data_dir=None):
         fields = {
             'model': {'base_url', 'model', 'api_key', 'enabled'},
             'feishu': {'url', 'app_id', 'app_secret', 'enabled', 'authors_table_id', 'works_table_id', 'comments_table_id', 'field_mapping', 'auth_mode'},
-            'collection': {'base_url', 'api_key', 'daily_budget', 'enabled'},
+            'collection': {
+                'base_url', 'api_key', 'daily_budget', 'enabled',
+                'backup_provider', 'backup_base_url', 'backup_api_key', 'backup_enabled',
+            },
             'transcription': {'base_url', 'model', 'api_key'},
             'image_generation': {'base_url', 'model', 'api_key', 'enabled'},
             'minimax_tts': {'base_url', 'api_key', 'group_id', 'model', 'voice_id', 'voice_name', 'enabled'},
@@ -792,7 +795,7 @@ def create_app(data_dir=None):
                         prev_urls.update(cleaned_urls)
                         merged['agent_download_urls'] = {k: v for k, v in prev_urls.items() if v}
                     continue
-                if key in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment') and not isinstance(val, bool):
+                if key in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled') and not isinstance(val, bool):
                     raise HTTPException(422, '启用开关必须是布尔值')
                 if key == 'daily_budget' and (not isinstance(val, (int, float)) or isinstance(val, bool) or not 1 <= val <= 100000):
                     raise HTTPException(422, '每日调用预算须为1至100000')
@@ -804,7 +807,7 @@ def create_app(data_dir=None):
                     raise HTTPException(422, '草稿重试次数须为0至20')
                 if key == 'draft_retry_interval_minutes' and (not isinstance(val, int) or isinstance(val, bool) or not 1 <= val <= 120):
                     raise HTTPException(422, '草稿重试间隔须为1至120分钟')
-                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'account_active_probe_interval_minutes', 'draft_retry_max', 'draft_retry_interval_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
+                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'account_active_probe_interval_minutes', 'draft_retry_max', 'draft_retry_interval_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
                     raise HTTPException(422, '配置字段必须为文本且不超过10000字符')
                 if section in ('framevideo', 'chanjing_agent', 'minimax_tts', 'wechat') and isinstance(val, str):
                     val = val.strip()
@@ -819,7 +822,7 @@ def create_app(data_dir=None):
                         shared['app_id'] = val
                     value['framevideo'] = shared
                     continue
-                if key in ('api_key', 'app_secret', 'token', 'webhook', 'secret_key'):
+                if key in ('api_key', 'backup_api_key', 'app_secret', 'token', 'webhook', 'secret_key'):
                     if val is None:
                         merged.pop(key + '_encrypted', None)
                     elif isinstance(val, str) and val:
@@ -890,8 +893,19 @@ def create_app(data_dir=None):
             _validate_http_service_url(transcription_url, '语音转写服务地址')
         if value.get('collection', {}).get('base_url') not in (None, '', 'https://api.tikhub.dev', 'https://api.tikhub.io'):
             raise HTTPException(422, 'TikHub服务地址须为 https://api.tikhub.dev（国内加速）或 https://api.tikhub.io（国际线路）')
+        backup_prov = (value.get('collection', {}).get('backup_provider') or 'none').strip().lower()
+        if backup_prov not in ('none', 'justoneapi', '302ai'):
+            raise HTTPException(422, '备用采集源仅支持不启用（none）、JustOneAPI（justoneapi）或 302.ai（302ai）')
+        backup_url = (value.get('collection', {}).get('backup_base_url') or '').strip()
+        if backup_url:
+            _validate_http_service_url(backup_url, '备用采集源服务地址')
         if 'collection' in data and isinstance(value.get('collection'), dict):
-            value['collection'] = {**value['collection'], '_dev_migrated': True}
+            value['collection'] = {
+                **value['collection'],
+                'backup_provider': backup_prov,
+                'backup_base_url': backup_url,
+                '_dev_migrated': True,
+            }
         try:
             mapping = json.loads(value.get('feishu', {}).get('field_mapping') or '{}')
             if not isinstance(mapping, dict) or any(k not in ('authors', 'works', 'comments') or not isinstance(v, dict) or any(not isinstance(a, str) or not isinstance(b, str) for a,b in v.items()) for k,v in mapping.items()):

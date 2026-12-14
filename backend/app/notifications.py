@@ -460,6 +460,8 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
                 skipped_n = int(p.get('skipped_by_filter') or 0)
                 skipped_time_n = int(p.get('skipped_by_time') or 0)
                 skipped_rel_n = int(p.get('skipped_by_relevance') or 0)
+                skipped_persona_n = int(p.get('skipped_by_persona') or 0)
+                backup_used = str(p.get('used_backup_provider') or '').strip()
                 cb = p.get('call_breakdown') if isinstance(p.get('call_breakdown'), dict) else {}
                 plats = [PLATFORM_LABELS.get(str(x), str(x)) for x in (opts.get('platforms') or []) if x]
                 metrics = [
@@ -480,9 +482,11 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
                         parts.append(f'详情{int(cb["detail"])}')
                     if parts:
                         metrics.append({'label': '调用拆解', 'value': ' · '.join(parts)})
-                if raw_fetched_n > 0 and (skipped_n or skipped_time_n or skipped_rel_n):
+                if raw_fetched_n > 0 and (skipped_n or skipped_time_n or skipped_rel_n or skipped_persona_n):
                     metrics.append({'label': '平台返回', 'value': f'{raw_fetched_n} 条'})
                     filter_parts = []
+                    if skipped_persona_n > 0:
+                        filter_parts.append(f'人设{skipped_persona_n}')
                     if skipped_n > 0:
                         filter_parts.append(f'门槛{skipped_n}')
                     if skipped_time_n > 0:
@@ -493,6 +497,8 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
                         metrics.append({'label': '筛选过滤', 'value': ' · '.join(filter_parts)})
                 elif skipped_n > 0:
                     metrics.append({'label': '门槛过滤', 'value': f'屏蔽 {skipped_n} 条'})
+                if backup_used:
+                    metrics.append({'label': '备源容灾', 'value': backup_used})
                 if plats:
                     metrics.append({'label': '采集平台', 'value': ' · '.join(plats)})
                 msg = f'入库 {mats_n} 条作品 / {comments_n} 条评论（实际调用 {calls_n} 次）'
