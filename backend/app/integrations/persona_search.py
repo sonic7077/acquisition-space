@@ -34,21 +34,28 @@ _INDUSTRY_PACKS: tuple[dict[str, Any], ...] = (
             '城乡居民养老保险', '农保缴费', '新农合缴费', '社保缴费', '社保开户',
             '医保缴费', '支付宝缴费步骤', '政务服务中心', '人社局', '税务局缴费',
             '城乡养老保险怎么缴', '居民医保怎么交',
+            '车险', '交强险', '车损险', '三者险', '汽车保险', '车评', '说车', '用车知识',
+            '医保卡办理', '新生儿医保卡', '社保卡办理', '带娃小技巧', '育儿经验',
+        ),
+        'hard_excludes': (
+            '车险', '交强险', '车损险', '三者险', '汽车保险', '车评', '说车', '用车知识',
+            '医保卡办理', '新生儿医保卡', '社保卡办理',
         ),
         'rewrites': (
             (('老人', '父母', '爸妈', '长辈', '中老年'), ('保险',), [
-                '父母百万医疗险怎么买',
+                '父母百万医疗险',
                 '老人商业保险避坑',
-                '60岁父母意外险防癌险',
+                '60岁父母意外险',
             ]),
-            (('孩子', '儿童', '宝宝', '少儿', '小孩'), ('保险',), [
-                '少儿重疾险百万医疗配置',
-                '孩子商业保险避坑',
-                '宝宝保险方案怎么选',
+            (('孩子', '儿童', '宝宝', '少儿', '小孩', '婴儿', '婴幼儿', '新生儿'), ('保险',), [
+                '新生儿商业保险',
+                '少儿百万医疗险',
+                '宝宝重疾险避坑',
+                '儿童意外险医疗险',
             ]),
             (('家庭', '一家', '成人', '自己'), ('保险',), [
-                '家庭商业保险配置方案',
-                '成人重疾险百万医疗避坑',
+                '家庭商业保险配置',
+                '成人重疾险百万医疗',
                 '普通家庭买保险顺序',
             ]),
         ),
@@ -223,11 +230,15 @@ def resolve_user_persona(db, user: User, ip_id: str | None = None) -> dict[str, 
     summary = '｜'.join(summary_parts) if summary_parts else '尚未配置老板说明书或老板档案，将按通用行业规则筛选。'
 
     default_excludes: list[str] = []
+    hard_excludes: list[str] = []
     positive_terms: list[str] = []
     if pack:
         default_excludes.extend(pack['default_excludes'])
+        hard_excludes.extend(pack.get('hard_excludes') or ())
         positive_terms.extend(pack['positive_terms'])
-    default_excludes.extend(_extract_manual_exclusions(owner_text + '\n' + '\n'.join(answer_lines)))
+    manual_ex = _extract_manual_exclusions(owner_text + '\n' + '\n'.join(answer_lines))
+    default_excludes.extend(manual_ex)
+    hard_excludes.extend(manual_ex)
     if rubric.get('exclude_keywords'):
         # Keep only topic/business exclusion hints (skip short comment-only noise like @豆包)
         for kw in rubric['exclude_keywords']:
@@ -245,7 +256,8 @@ def resolve_user_persona(db, user: User, ip_id: str | None = None) -> dict[str, 
         'ip_name': ip_name,
         'summary': summary,
         'positive_terms': _clean_terms(positive_terms, limit=30),
-        'default_exclude_terms': _clean_terms(default_excludes, limit=18),
+        'default_exclude_terms': _clean_terms(default_excludes, limit=28),
+        'hard_exclude_terms': _clean_terms(hard_excludes, limit=24),
         'owner_manual_title': owner_title,
         'owner_manual_excerpt': owner_text[:1200] if owner_text else '',
     }
@@ -268,7 +280,7 @@ def _rule_calibrate_keywords(raw_keywords: str, persona: dict[str, Any]) -> dict
     else:
         suggested = list(terms)
     suggested = list(dict.fromkeys(suggested))[:4]
-    excludes = list(persona.get('default_exclude_terms') or [])[:12]
+    excludes = list(persona.get('default_exclude_terms') or [])[:24]
     rationale = (
         f"已结合当前人设（{persona['source_label']}）校准为更贴近主营业务的搜索词，并预设 {len(excludes)} 个非目标排除词。"
         if suggested != terms or excludes
@@ -309,12 +321,14 @@ def calibrate_keywords_with_persona(
 
     sys_prompt = (
         '你是短视频获客选题策略专家。请严格结合【当前创作者人设与老板说明书】，'
-        '把用户输入的宽泛搜索词校准为更精准的商业对标搜索词，并给出应排除的偏离业务关键词（负向词）。\n'
-        '例如：如果人设是商业保险经纪人，用户输入「老人保险怎么买」，平台常混入「城乡居民养老保险/农保缴费/政务服务中心」，'
-        '应校准为「父母百万医疗险怎么买、老人商业保险避坑、60岁意外险防癌险」并把社保/农保缴费加入排除词。\n'
+        '把用户输入的宽泛搜索词校准为更适合抖音/小红书检索的高精准短词，并给出应排除的偏离业务关键词（负向词）。\n'
+        '要求：\n'
+        '1. 每个推荐搜索词控制在 4–9 个汉字，直接包含「受众 + 核心险种/业务词」（避免过长口语长句触发平台宽泛漂移）。\n'
+        '2. 例如：人设是商业保险经纪人、用户输入「老人保险怎么买」或「婴儿保险」时，平台常混入车险、城乡居民养老保险/农保缴费、新生儿医保卡办理、纯育儿带娃等噪音，'
+        '应校准为「新生儿商业保险、少儿百万医疗险、宝宝重疾险避坑」等短词，并把车险、交强险、医保卡办理、社保缴费加入排除词。\n'
         '仅输出纯 JSON 对象（不要加 markdown 代码围栏），格式：\n'
-        '{"suggested_keywords":["2至4个精准搜索词，每个4-16字"],'
-        '"exclude_terms":["4至10个非目标业务/偏离受众排除词"],'
+        '{"suggested_keywords":["2至4个精准短搜索词，每个4-9字"],'
+        '"exclude_terms":["4至12个非目标业务/偏离受众排除词"],'
         '"rationale":"40字以内清晰中文说明"}'
     )
     user_payload = {
@@ -350,7 +364,7 @@ def calibrate_keywords_with_persona(
         sug = _clean_terms(parsed.get('suggested_keywords') or [], limit=4)
         exc = _clean_terms(
             list(parsed.get('exclude_terms') or []) + list(persona.get('default_exclude_terms') or []),
-            limit=14,
+            limit=24,
         )
         rationale = str(parsed.get('rationale') or '').strip()[:120] or fallback['rationale']
         if not sug:
@@ -387,10 +401,18 @@ def _rule_filter_by_persona(
     platform: str,
     exclude_terms: list[str],
     positive_terms: list[str],
+    *,
+    hard_exclude_terms: list[str] | tuple[str, ...] = (),
+    keyword: str = '',
 ) -> list[dict[str, Any]]:
     if not items or not exclude_terms:
         return items
-    ex_lower = [t.lower() for t in exclude_terms if len(t.strip()) >= 2]
+    kw_lower = str(keyword or '').strip().lower()
+    # Never self-block if the user explicitly searched for a term in their query.
+    ex_lower = [t.lower() for t in exclude_terms if len(t.strip()) >= 2 and t.lower() not in kw_lower]
+    if not ex_lower:
+        return items
+    hard_ex_set = {t.lower() for t in hard_exclude_terms if len(t.strip()) >= 2 and t.lower() not in kw_lower}
     pos_lower = [t.lower() for t in positive_terms if len(t.strip()) >= 2]
     kept: list[dict[str, Any]] = []
     for raw in items:
@@ -399,7 +421,10 @@ def _rule_filter_by_persona(
         if not hit_excludes:
             kept.append(raw)
             continue
-        # Allow override only when a distinct positive commercial term (not a substring of the excluded term) is present
+        # Hard cross-industry exclusions (e.g. 车险, 交强险, 车评, 新生儿医保卡) cannot be overridden by generic words like 理赔/保单.
+        if any(ex in hard_ex_set for ex in hit_excludes):
+            continue
+        # Soft exclusions (e.g. 城乡居民养老保险) allow override when a distinct commercial product term is compared alongside it.
         has_strong_positive = any(
             pos in text and not any(pos in ex for ex in hit_excludes)
             for pos in pos_lower
@@ -497,11 +522,19 @@ def filter_items_by_persona(
     """
     if not items or not opts.get('persona_filter_enabled'):
         return items, 0
-    exclude_terms = _clean_terms(opts.get('persona_exclude_terms') or [], limit=24)
+    exclude_terms = _clean_terms(opts.get('persona_exclude_terms') or [], limit=30)
+    hard_exclude_terms = _clean_terms(opts.get('persona_hard_excludes') or [], limit=24)
     positive_terms = _clean_terms(opts.get('persona_positive_terms') or [], limit=30)
     persona_summary = str(opts.get('persona_summary') or '').strip()
 
-    rule_kept = _rule_filter_by_persona(items, platform, exclude_terms, positive_terms)
+    rule_kept = _rule_filter_by_persona(
+        items,
+        platform,
+        exclude_terms,
+        positive_terms,
+        hard_exclude_terms=hard_exclude_terms,
+        keyword=keyword,
+    )
     final_kept = rule_kept
     if opts.get('persona_ai_filter') and rule_kept and persona_summary:
         final_kept = _ai_batch_filter_by_persona(

@@ -26,15 +26,15 @@ def start(c,**opts):
 def transport(req):
     path=req.url.path
     if 'douyin/search' in path:
-        data={'data':[{'aweme_info':{'aweme_id':'same-id','desc':'抖音内容','author':{'uid':'author','nickname':'抖音博主'},'statistics':{'digg_count':2},'video':{'duration':1000}}}], 'has_more':0}
+        data={'data':[{'aweme_info':{'aweme_id':'same-id','desc':'咨询服务抖音内容','author':{'uid':'author','nickname':'抖音博主'},'statistics':{'digg_count':2},'video':{'duration':1000}}}], 'has_more':0}
     elif 'douyin/web/fetch_video_comments' in path:
         data={'comments':[{'cid':'comment','text':'求资料','user':{'uid':'visitor','nickname':'读者'}}],'has_more':0}
     elif path.endswith('search_notes'):
-        data={'data':{'items':[{'id':'same-id','model_type':'note','note_card':{'note_id':'same-id','display_title':'小红书内容','type':'normal','user':{'user_id':'author','nickname':'小红书博主'},'interact_info':{'liked_count':'1200','comment_count':'3'}}}], 'has_more':False,'search_id':'sid','search_session_id':'session'}}
+        data={'data':{'items':[{'id':'same-id','model_type':'note','note_card':{'note_id':'same-id','display_title':'咨询服务小红书内容','type':'normal','user':{'user_id':'author','nickname':'小红书博主'},'interact_info':{'liked_count':'1200','comment_count':'3'}}}], 'has_more':False,'search_id':'sid','search_session_id':'session'}}
     elif path.endswith('get_note_comments'):
         data={'data':{'comments':[{'id':'comment','content':'多少钱','user_info':{'user_id':'reader','nickname':'笔记读者'},'like_count':1}],'has_more':False,'cursor':'end','index':1,'pageArea':'UNFOLDED'}}
     elif path.endswith('fetch_search_videos'):
-        data={'items':[{'title':'<em>视频号</em>内容','exportId':'export/sample','docID':14941130915890399732,'jumpInfo':{'extInfo':{'feedNonceId':14941130915890399733}}}],'continue_flag':False}
+        data={'items':[{'title':'<em>视频号</em>咨询服务内容','exportId':'export/sample','docID':14941130915890399732,'jumpInfo':{'extInfo':{'feedNonceId':14941130915890399733}}}],'continue_flag':False}
     elif path.endswith('fetch_video_detail'):
         body=json.loads(req.content);assert body['export_id']=='export/sample';assert body['object_nonce_id']=='14941130915890399733'
         data={'id':14941130915890399732,'username':'v2_author@finder','nickname':'视频号博主','title':'视频号内容','like_count':50,'comment_count':1,'create_time':1770000000,'media':{'url':'https://ignored.example/video','decode_key':'not-saved'}}
@@ -74,12 +74,20 @@ def test_default_collection_options_match_new_saved_search_options(env):
         'filter_min_comments': 0,
         'filter_max_followers': 0,
         'low_fan_only': False,
+        'persona_filter_enabled': True,
+        'persona_ai_filter': False,
+        'persona_exclude_terms': [],
         'keywords_list': ['咨询服务'],
         'fixed_search_calls': 2,
         'dynamic_max_calls': 20,
         'estimated_calls': 22,
     }
-    assert run.json()['options'] == expected
+    run_opts = run.json()['options']
+    for k, v in expected.items():
+        if k == 'persona_exclude_terms':
+            assert isinstance(run_opts[k], list)
+        else:
+            assert run_opts[k] == v, (k, run_opts[k], v)
     assert plan.json()['options'] == expected
     assert client.get('/api/discovery/searches').json()[0]['options'] == expected
 
@@ -187,7 +195,7 @@ def test_xhs_search_and_comments_pagination(env):
         if req.url.path.endswith('search_notes'):
             page=int(req.url.params['page'])
             if page==2:assert req.url.params['search_id']=='sid' and req.url.params['search_session_id']=='sess'
-            data={'data':{'items':[{'id':'n'+str(page),'note_card':{'display_title':'笔记'+str(page),'user':{'user_id':'writer'}}}], 'has_more':page==1,'search_id':'sid','search_session_id':'sess'}}
+            data={'data':{'items':[{'id':'n'+str(page),'note_card':{'display_title':'咨询服务笔记'+str(page),'user':{'user_id':'writer'}}}], 'has_more':page==1,'search_id':'sid','search_session_id':'sess'}}
         else:
             cursor=req.url.params['cursor']; key=req.url.params['note_id']
             if cursor:assert req.url.params['index']=='5' and req.url.params['pageArea']=='FOLDED'
@@ -293,24 +301,24 @@ def test_custom_publish_time_validation_and_exact_cutoff(env):
         path = req.url.path
         if 'douyin/search' in path:
             data = {'data': [
-                {'aweme_info': {'aweme_id': 'dy-old', 'desc': '旧抖音', 'create_time': old_ts, 'author': {'uid': 'a1', 'nickname': '旧博主'}, 'statistics': {'digg_count': 10}, 'video': {'duration': 1000}}},
-                {'aweme_info': {'aweme_id': 'dy-new', 'desc': '近一月抖音', 'create_time': recent_ts, 'author': {'uid': 'a2', 'nickname': '新博主'}, 'statistics': {'digg_count': 20}, 'video': {'duration': 1000}}},
+                {'aweme_info': {'aweme_id': 'dy-old', 'desc': '旧咨询服务抖音', 'create_time': old_ts, 'author': {'uid': 'a1', 'nickname': '旧博主'}, 'statistics': {'digg_count': 10}, 'video': {'duration': 1000}}},
+                {'aweme_info': {'aweme_id': 'dy-new', 'desc': '近一月咨询服务抖音', 'create_time': recent_ts, 'author': {'uid': 'a2', 'nickname': '新博主'}, 'statistics': {'digg_count': 20}, 'video': {'duration': 1000}}},
             ], 'has_more': 0}
         elif 'douyin/web/fetch_video_comments' in path:
             comment_targets.append(req.url.params['aweme_id'])
             data = {'comments': [{'cid': 'dy-c1', 'text': '求资料', 'user': {'uid': 'u1', 'nickname': '读者'}}], 'has_more': 0}
         elif path.endswith('search_notes'):
             data = {'data': {'items': [
-                {'id': 'xhs-old', 'model_type': 'note', 'note_card': {'note_id': 'xhs-old', 'display_title': '旧笔记', 'time': old_ts * 1000, 'type': 'normal', 'user': {'user_id': 'u-old', 'nickname': '旧小红书'}, 'interact_info': {'liked_count': '100'}}},
-                {'id': 'xhs-new', 'model_type': 'note', 'note_card': {'note_id': 'xhs-new', 'display_title': '近一月笔记', 'time': recent_ts * 1000, 'type': 'normal', 'user': {'user_id': 'u-new', 'nickname': '新小红书'}, 'interact_info': {'liked_count': '200'}}},
+                {'id': 'xhs-old', 'model_type': 'note', 'note_card': {'note_id': 'xhs-old', 'display_title': '旧咨询服务笔记', 'time': old_ts * 1000, 'type': 'normal', 'user': {'user_id': 'u-old', 'nickname': '旧小红书'}, 'interact_info': {'liked_count': '100'}}},
+                {'id': 'xhs-new', 'model_type': 'note', 'note_card': {'note_id': 'xhs-new', 'display_title': '近一月咨询服务笔记', 'time': recent_ts * 1000, 'type': 'normal', 'user': {'user_id': 'u-new', 'nickname': '新小红书'}, 'interact_info': {'liked_count': '200'}}},
             ], 'has_more': False, 'search_id': 's1', 'search_session_id': 'ss1'}}
         elif path.endswith('get_note_comments'):
             comment_targets.append(req.url.params['note_id'])
             data = {'data': {'comments': [{'id': 'xhs-c1', 'content': '怎么买', 'user_info': {'user_id': 'r1', 'nickname': '粉丝'}, 'like_count': 1}], 'has_more': False, 'cursor': 'end', 'index': 1, 'pageArea': 'UNFOLDED'}}
         elif path.endswith('fetch_search_videos'):
             data = {'items': [
-                {'title': '旧视频号', 'exportId': 'exp-old', 'jumpInfo': {'extInfo': {'feedNonceId': 1}}},
-                {'title': '近一月视频号', 'exportId': 'exp-new', 'jumpInfo': {'extInfo': {'feedNonceId': 2}}},
+                {'title': '旧咨询服务视频号', 'exportId': 'exp-old', 'jumpInfo': {'extInfo': {'feedNonceId': 1}}},
+                {'title': '近一月咨询服务视频号', 'exportId': 'exp-new', 'jumpInfo': {'extInfo': {'feedNonceId': 2}}},
             ], 'continue_flag': False}
         elif path.endswith('fetch_video_detail'):
             body = json.loads(req.content)

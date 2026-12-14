@@ -8,19 +8,103 @@ from .common import IntegrationError
 
 SHANGHAI_TZ = ZoneInfo('Asia/Shanghai')
 
-# Bidirectional domain synonym groups so colloquial high-engagement titles
-# (e.g. "50岁父母保险" for "老人保险", "宝宝保险/少儿医疗险" for "孩子保险") are matched rather than dropped.
+# Disjoint bidirectional domain synonym groups so colloquial high-engagement titles
+# (e.g. "50岁父母保险" for "老人保险", "宝宝保险/少儿医疗险" for "婴儿商业保险") are matched rather than dropped,
+# while specific product queries (e.g. "重疾险", "百万医疗险") stay focused on their own product family.
+_AUDIENCE_ELDERLY: tuple[str, ...] = (
+    '老人', '老年人', '老年', '父母', '爸妈', '长辈', '妈妈', '爸爸',
+    '银发', '中老年', '50岁', '55岁', '60岁', '65岁', '70岁', '养老',
+)
+_AUDIENCE_CHILD: tuple[str, ...] = (
+    '孩子', '小孩', '宝宝', '小宝宝', '少儿', '儿童', '新生儿', '婴儿', '婴幼儿',
+    '幼儿', '幼童', '小朋友', '娃', '小娃', '宝妈', '新手爸妈', '满月', '刚出生', '儿子', '女儿', '学生',
+)
+_AUDIENCE_GROUPS: tuple[tuple[str, ...], ...] = (_AUDIENCE_ELDERLY, _AUDIENCE_CHILD)
+
+_INSURANCE_MEDICAL: tuple[str, ...] = (
+    '百万医疗险', '百万医疗', '长期医疗险', '长期医疗', '商业医疗险',
+    '医疗险', '中端医疗', '高端医疗', '小额医疗', '好医保', '蓝医保', '金医保', '防癌医疗',
+)
+_INSURANCE_CRITICAL: tuple[str, ...] = (
+    '少儿重疾险', '成人重疾险', '重疾险', '少儿重疾', '重疾', '重大疾病险', '重大疾病', '大病险',
+)
+_INSURANCE_ACCIDENT: tuple[str, ...] = (
+    '少儿意外险', '成人意外险', '老人意外险', '综合意外险', '意外伤害险', '意外险', '意外保障', '意外医疗',
+)
+_INSURANCE_CANCER: tuple[str, ...] = ('防癌医疗险', '防癌医疗', '防癌险')
+_INSURANCE_SAVINGS: tuple[str, ...] = (
+    '增额终身寿险', '增额终身寿', '增额寿', '养老年金险', '养老年金',
+    '年金险', '储蓄险', '教育金', '分红险', '养老险',
+)
+_INSURANCE_LIFE: tuple[str, ...] = ('定期寿险', '终身寿险', '寿险')
+_INSURANCE_SUBTYPE_GROUPS: tuple[tuple[str, ...], ...] = (
+    _INSURANCE_MEDICAL,
+    _INSURANCE_CRITICAL,
+    _INSURANCE_ACCIDENT,
+    _INSURANCE_CANCER,
+    _INSURANCE_SAVINGS,
+    _INSURANCE_LIFE,
+)
+
 _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
-    ('老人', '老年人', '老年', '父母', '爸妈', '长辈', '妈妈', '爸爸', '银发', '中老年', '50岁', '55岁', '60岁', '65岁', '70岁', '养老'),
-    ('孩子', '小孩', '宝宝', '少儿', '儿童', '新生儿', '幼儿', '小朋友', '娃', '宝妈', '儿子', '女儿', '学生'),
-    ('保险', '医疗险', '重疾险', '意外险', '寿险', '年金险', '养老险', '惠民保', '长护险', '学平险', '失能险', '百万医疗', '长期医疗', '好医保', '投保', '保单', '理赔', '保障'),
+    _AUDIENCE_ELDERLY,
+    _AUDIENCE_CHILD,
+    *_INSURANCE_SUBTYPE_GROUPS,
     ('退休', '养老金', '退休金', '社保'),
     ('获客', '引流', '拓客', '成交', '客源', '找客户'),
     ('创业', '副业', '生意', '变现', '摆摊', '实体'),
 )
 
+# One-way umbrella expansion: broad terms ("保险", "商业保险", "商保") match specific life/health subtypes,
+# without diluting specific queries ("百万医疗险", "重疾险") and never matching car insurance ("车险").
+_BROAD_INSURANCE_TARGETS: tuple[str, ...] = (
+    '商业保险', '商保', '保险', '医疗险', '百万医疗险', '百万医疗', '长期医疗', '长期医疗险',
+    '重疾险', '重疾', '意外险', '寿险', '年金险', '养老险', '防癌险', '增额寿', '增额终身寿',
+    '惠民保', '长护险', '学平险', '失能险', '护理险', '好医保', '蓝医保', '金医保',
+    '投保', '保单', '理赔', '保障',
+)
+_BROAD_SYNONYMS: dict[str, tuple[str, ...]] = {
+    '保险': _BROAD_INSURANCE_TARGETS,
+    '商业保险': _BROAD_INSURANCE_TARGETS,
+    '商保': _BROAD_INSURANCE_TARGETS,
+}
+
+# Longest-match Chinese domain vocabulary so multi-char terms like "新生儿百万医疗险" or
+# "宝宝重疾险选购避坑" segment cleanly into semantic words instead of broken 2-char slices ("儿百", "万医", "险选").
+# Intentionally excludes narrow compound phrases like "个人养老金" / "税优健康险" so they split into
+# ["个人", "养老金"] / ["税优", "健康险"] and retain strict compound drift protection.
+_DOMAIN_TERMS: tuple[str, ...] = tuple(sorted({
+    '增额终身寿险', '增额终身寿',
+    '百万医疗险', '长期医疗险', '商业医疗险', '少儿重疾险', '成人重疾险',
+    '少儿意外险', '成人意外险', '老人意外险', '综合意外险', '意外伤害险',
+    '防癌医疗险', '养老年金险', '重大疾病险', '商业养老险',
+    '商业保险', '百万医疗', '长期医疗', '中端医疗', '高端医疗', '小额医疗', '防癌医疗',
+    '少儿重疾', '重大疾病', '定期寿险', '终身寿险', '养老年金',
+    '意外保障', '意外医疗', '新手爸妈', '全屋定制', '私域流量', '企业服务', '排行榜',
+    '新生儿', '婴幼儿', '小宝宝', '小朋友', '中老年', '老年人', '刚出生',
+    '医疗险', '重疾险', '意外险', '防癌险', '年金险', '养老险', '增额寿', '储蓄险', '分红险',
+    '教育金', '惠民保', '长护险', '学平险', '失能险', '护理险', '好医保', '蓝医保', '金医保',
+    '健康险', '大病险', '养老金', '退休金', '交强险', '车损险', '三者险', '医保卡', '社保卡',
+    '轻创业', '短视频', '汽车保险',
+    '婴儿', '宝宝', '少儿', '儿童', '孩子', '小孩', '幼儿', '幼童', '小娃', '宝妈', '满月',
+    '老人', '父母', '爸妈', '长辈', '银发', '家庭', '成人', '退休', '养老',
+    '保险', '商保', '重疾', '寿险', '车险', '核保', '理赔', '保单', '投保', '保障', '社保', '医保',
+    '获客', '引流', '拓客', '创业', '副业', '咨询', '服务', '财税', '装修', '家装', '私域', '直播',
+    '选购', '避坑', '防坑', '踩坑', '搭配', '配置', '方案', '攻略', '测评', '对比',
+    '推荐', '指南', '清单', '科普', '解析', '顺序', '排行', '必看', '技巧', '方法', '干货', '教程', '全套', '合集', '规划',
+}, key=len, reverse=True))
+
+# Non-mandatory search-intent modifiers: stripped from required core parts when substantive domain parts exist.
+_OPTIONAL_MODIFIERS: frozenset[str] = frozenset({
+    '选购', '避坑', '防坑', '踩坑', '搭配', '配置', '方案', '攻略', '测评', '对比',
+    '推荐', '指南', '清单', '科普', '解析', '顺序', '排行', '排行榜', '必看', '技巧',
+    '方法', '干货', '教程', '全套', '合集', '规划',
+})
+
 
 def _part_variants(part: str) -> tuple[str, ...]:
+    if part in _BROAD_SYNONYMS:
+        return _BROAD_SYNONYMS[part]
     variants = [part]
     for group in _SYNONYM_GROUPS:
         if part in group:
@@ -30,6 +114,14 @@ def _part_variants(part: str) -> tuple[str, ...]:
 
 def _part_in_text(part: str, compact_text: str) -> bool:
     return any(v in compact_text for v in _part_variants(part))
+
+
+def _is_audience_part(part: str) -> bool:
+    return any(part in group for group in _AUDIENCE_GROUPS)
+
+
+def _is_insurance_subtype_part(part: str) -> bool:
+    return any(part in group for group in _INSURANCE_SUBTYPE_GROUPS)
 
 PLATFORMS = {'douyin': '抖音', 'xiaohongshu': '小红书', 'wechat_channels': '视频号'}
 DEFAULT_PUBLISH_TIMES = {'douyin': '180', 'xiaohongshu': '0', 'wechat_channels': '180'}
@@ -192,30 +284,74 @@ _QUERY_FILLER_RE = re.compile(
 )
 
 
+def _fallback_split_cjk(span):
+    if not span:
+        return []
+    if len(span) <= 3:
+        return [span]
+    if len(span) <= 5:
+        return [span[:2], span[2:]]
+    parts = [span[i:i + 2] for i in range(0, len(span) - 1, 2)]
+    if len(span) % 2 == 1:
+        parts[-1] = span[-3:]
+    return parts
+
+
+def _split_cjk_run_with_dict(run):
+    if not run:
+        return []
+    out = []
+    buf = []
+    i = 0
+    n = len(run)
+    while i < n:
+        matched_term = None
+        for term in _DOMAIN_TERMS:
+            if run.startswith(term, i):
+                matched_term = term
+                break
+        if matched_term:
+            if buf:
+                out.extend(_fallback_split_cjk(''.join(buf)))
+                buf = []
+            out.append(matched_term)
+            i += len(matched_term)
+        else:
+            buf.append(run[i])
+            i += 1
+    if buf:
+        out.extend(_fallback_split_cjk(''.join(buf)))
+    return out
+
+
 def _split_cjk_chunk(chunk):
     if not chunk:
         return []
-    age_match = re.match(r'^(\d+岁)(.+)$', chunk)
-    if age_match:
-        return [age_match.group(1)] + _split_cjk_chunk(age_match.group(2))
-    cjk_only = bool(re.fullmatch(r'[\u4e00-\u9fff]+', chunk))
-    if cjk_only and len(chunk) >= 4:
-        # Compound Chinese business terms (e.g. 个人养老金 -> 个人 + 养老金, 税优健康险 -> 税优 + 健康险)
-        if len(chunk) <= 5:
-            return [chunk[:2], chunk[2:]]
-        parts = [chunk[i:i + 2] for i in range(0, len(chunk) - 1, 2)]
-        if len(chunk) % 2 == 1:
-            parts[-1] = chunk[-3:]
-        return parts
-    return [chunk]
+    segments = re.findall(r'\d+岁|[a-z0-9]+|[\u4e00-\u9fff]+', chunk)
+    if not segments:
+        return [chunk]
+    out = []
+    for seg in segments:
+        if re.fullmatch(r'[\u4e00-\u9fff]+', seg):
+            out.extend(_split_cjk_run_with_dict(seg))
+        else:
+            out.append(seg)
+    return out
 
 
 def _dedup_synonym_parts(parts):
     """Avoid requiring multiple tokens from the same synonym group (e.g. 50岁 + 父母)."""
     out = []
     seen_groups = set()
+    has_broad_ins = False
     for p in parts:
         if not p:
+            continue
+        if p in _BROAD_SYNONYMS:
+            if has_broad_ins:
+                continue
+            has_broad_ins = True
+            out.append(p)
             continue
         group_idx = None
         for idx, group in enumerate(_SYNONYM_GROUPS):
@@ -249,10 +385,27 @@ def _keyword_parts(keyword):
         for seg in stripped:
             parts.extend(_split_cjk_chunk(seg))
     parts = _dedup_synonym_parts(parts)
+    substantive = [p for p in parts if p not in _OPTIONAL_MODIFIERS]
+    if substantive:
+        parts = substantive
     if not parts:
         compact = _normalize_match_text(raw)
         return ([compact] if compact else []), is_multi_token
     return parts, is_multi_token
+
+
+def _keyword_hit_ratio(keyword, candidate_text) -> float:
+    compact_kw = _normalize_match_text(keyword)
+    compact_text = _normalize_match_text(candidate_text)
+    if not compact_kw or not compact_text:
+        return 0.0
+    if compact_kw in compact_text:
+        return 1.0
+    parts, _ = _keyword_parts(keyword)
+    if not parts:
+        return 0.0
+    hits = sum(1 for p in parts if _part_in_text(p, compact_text))
+    return hits / len(parts)
 
 
 def keyword_matches_text(keyword, candidate_text):
@@ -265,12 +418,24 @@ def keyword_matches_text(keyword, candidate_text):
     parts, is_multi_token = _keyword_parts(keyword)
     if len(parts) <= 1:
         return _part_in_text(parts[0] if parts else compact_kw, compact_text)
+    if len(parts) == 2:
+        return all(_part_in_text(p, compact_text) for p in parts)
+    # 3+ substantive parts:
+    # 1) Any audience part (老人/父母 or 孩子/宝宝/婴儿/儿童) is mandatory so child queries never match elderly videos.
+    audience_parts = [p for p in parts if _is_audience_part(p)]
+    if audience_parts and not all(_part_in_text(p, compact_text) for p in audience_parts):
+        return False
+    other_parts = [p for p in parts if p not in audience_parts]
+    # 2) When multiple specific insurance subtypes are listed together (e.g. "儿童意外险医疗险搭配" -> 意外险 + 医疗险),
+    #    matching the audience plus at least one of the listed insurance subtypes counts as a valid hit.
+    if audience_parts and len(other_parts) >= 2 and all(_is_insurance_subtype_part(p) for p in other_parts):
+        return any(_part_in_text(p, compact_text) for p in other_parts)
+    hits = sum(1 for p in parts if _part_in_text(p, compact_text))
     if is_multi_token:
-        hits = sum(1 for p in parts if _part_in_text(p, compact_text))
-        required = len(parts) if len(parts) <= 2 else max(2, (len(parts) * 3 + 3) // 4)
+        required = max(2, (len(parts) * 3 + 3) // 4)
         return hits >= required
-    # Continuous Chinese compound term: require ALL core semantic parts (with colloquial synonyms)
-    return all(_part_in_text(p, compact_text) for p in parts)
+    required = max(2, (len(parts) * 2 + 2) // 3)
+    return hits >= required
 
 
 def keyword_is_partial_drift(keyword, candidate_text):
@@ -391,46 +556,42 @@ def raw_passes_prefilter(platform, raw, opts) -> bool:
 
 
 def filter_relevant_items(platform, keyword, items):
-    """Prefer keyword/synonym-matched items, drop split-word drift, and never starve high-like non-drift hits."""
+    """Keep ONLY keyword/synonym-matched items, dropping partial-drift and 0-hit off-topic noise
+    (such as car insurance or parenting tips mixed in by upstream fuzzy search)."""
     if not items or not str(keyword or '').strip():
         return items
-    matched = []
-    neutral = []
+    matched: list[tuple[dict, float]] = []
     for raw in items:
         searchable = raw_searchable_text(platform, raw)
         if keyword_matches_text(keyword, searchable):
-            matched.append(raw)
-        elif not keyword_is_partial_drift(keyword, searchable):
-            neutral.append(raw)
-    if matched:
-        # Keep synonym/literal matches, and if very sparse (<3), top up with high-engagement non-drift works
-        # so 1 tiny literal-match video never starves a page full of strong relevant works.
-        if len(matched) < 3 and neutral:
-            extra_good = [r for r in neutral if (_raw_engagement(platform, r)[2] >= 50)]
-            pool = matched + extra_good
-        else:
-            pool = matched
-    else:
-        pool = neutral
-    if len(pool) <= 1:
-        return pool
-    analyzed = [(idx, raw, *_raw_engagement(platform, raw)) for idx, raw in enumerate(pool)]
+            matched.append((raw, _keyword_hit_ratio(keyword, searchable)))
+        elif platform == 'wechat_channels' and not searchable:
+            # WeChat Channels search cards can omit title/desc until WX_DETAIL resolves the item.
+            matched.append((raw, 0.1))
+    if not matched:
+        return []
+    if len(matched) == 1:
+        return [matched[0][0]]
+    analyzed = [
+        (idx, raw, *_raw_engagement(platform, raw), ratio)
+        for idx, (raw, ratio) in enumerate(matched)
+    ]
     is_v3 = any(platform == 'douyin' and isinstance(row[1], dict) and row[1].get('_v3_item') for row in analyzed)
     if is_v3:
-        analyzed.sort(key=lambda row: (1 if row[1].get('isLowFansButHot') else 0, row[3], -row[0]), reverse=True)
+        analyzed.sort(key=lambda row: (1 if row[1].get('isLowFansButHot') else 0, row[3], row[7], -row[0]), reverse=True)
         return [row[1] for row in analyzed]
     # Tier 1 (strictest): works with BOTH likes > 0 AND comments > 0 so 0-comment/0-like posts don't crowd the list.
     both_positive = [row for row in analyzed if row[2] and row[4] > 0 and row[5] > 0]
     if both_positive:
         unknown_stats = [row for row in analyzed if not row[2]]
         analyzed = both_positive + unknown_stats
-        analyzed.sort(key=lambda row: (1 if row[2] else 0, row[3], -row[0]), reverse=True)
+        analyzed.sort(key=lambda row: (1 if row[2] else 0, row[3], row[7], -row[0]), reverse=True)
     else:
         any_positive = [row for row in analyzed if row[2] and row[3] > 0]
         if any_positive:
             unknown_stats = [row for row in analyzed if not row[2]]
             analyzed = any_positive + unknown_stats
-            analyzed.sort(key=lambda row: (1 if row[2] else 0, row[3], -row[0]), reverse=True)
+            analyzed.sort(key=lambda row: (1 if row[2] else 0, row[3], row[7], -row[0]), reverse=True)
     return [row[1] for row in analyzed]
 
 

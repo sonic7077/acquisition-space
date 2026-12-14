@@ -20,7 +20,7 @@ def setup(tmp_path):
 
 
 def video(key='v1', likes=500):
-    return {'aweme_id': key, 'desc': '选择服务之前先问清楚', 'create_time': 1770000000,
+    return {'aweme_id': key, 'desc': '选择咨询服务之前先问清楚', 'create_time': 1770000000,
             'author': {'uid': 'u1', 'sec_uid': 'sec-u1', 'nickname': '真实作者', 'follower_count': 6000, 'signature': '专业服务'},
             'video': {'duration': 45000, 'cover': {'url_list': ['https://example.org/cover.jpg']}},
             'statistics': {'digg_count': likes, 'comment_count': 2, 'collect_count': 80, 'share_count': 30}}

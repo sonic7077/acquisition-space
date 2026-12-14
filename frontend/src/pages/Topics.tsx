@@ -372,7 +372,35 @@ export default function Topics(
     const ts = Date.parse(latestSearchRun.finished_at || latestSearchRun.created_at || '');
     if (!Number.isFinite(ts) || Date.now() - ts > 15 * 60 * 1000) return null;
     const added = Number(latestSearchRun.materials || 0);
-    if (added > 0) return null;
+    const kwStats: Row[] = Array.isArray(latestSearchRun.keyword_stats) ? latestSearchRun.keyword_stats : [];
+    const formatKwSummary = () =>
+      kwStats
+        .map((st) => {
+          const term = String(st.keyword || '');
+          const adm = Number(st.admitted || 0);
+          const rawN = Number(st.raw_fetched || 0);
+          const dedupN = Number(st.deduped || 0);
+          return `${term}（入库 ${adm}${dedupN > 0 ? `+复用 ${dedupN}` : ''} / 候选 ${rawN}）`;
+        })
+        .join(' · ');
+    if (added > 0) {
+      if (latestSearchRun.status === 'completed' && kwStats.length > 1) {
+        const rawFetched = Number(latestSearchRun.raw_fetched || 0);
+        const byPersona = Number(latestSearchRun.skipped_by_persona || 0);
+        const byRel = Number(latestSearchRun.skipped_by_relevance || 0);
+        const filteredHint =
+          byRel + byPersona > 0
+            ? `（已拦截弱相关 ${byRel} 条${byPersona > 0 ? `、人设排除 ${byPersona} 条` : ''}）`
+            : '';
+        return {
+          id: latestSearchRun.id,
+          tone: 'info' as const,
+          dismissible: true,
+          text: `多词逐一检索完成，共拉回 ${rawFetched} 条候选、入库 ${added} 条${filteredHint}：${formatKwSummary()}`,
+        };
+      }
+      return null;
+    }
     const errText = String(latestSearchRun.error || '');
     if (latestSearchRun.status === 'failed' && /(超时|连接|网络|未扣费|400)/.test(errText)) {
       return {
@@ -394,11 +422,12 @@ export default function Topics(
         if (byFilter > 0) parts.push(`互动门槛淘汰 ${byFilter} 条`);
         if (byTime > 0) parts.push(`时间范围淘汰 ${byTime} 条`);
         if (byRel > 0) parts.push(`弱相关过滤 ${byRel} 条`);
+        const kwDetail = kwStats.length > 1 ? `｜逐词明细：${formatKwSummary()}` : '';
         return {
           id: latestSearchRun.id,
           tone: 'info' as const,
           dismissible: true,
-          text: `「${kw}」共拉回 ${rawFetched} 条候选，但均未通过当前条件（${parts.join(' · ') || '已全部过滤'}）。可适当调整排除词、调低点赞/评论门槛或放宽发布时间后再搜。`,
+          text: `「${kw}」共拉回 ${rawFetched} 条候选，但均未通过当前条件（${parts.join(' · ') || '已全部过滤'}）${kwDetail}。可适当调整关键词/排除词、调低点赞/评论门槛或放宽发布时间后再搜。`,
         };
       }
       return {

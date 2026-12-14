@@ -540,6 +540,19 @@ class Collector:
         skipped_by_persona = 0
         skipped_by_time = 0
         skipped_by_filter = 0
+        keyword_stats_map: dict[str, dict] = {
+            kw: {
+                'keyword': kw,
+                'raw_fetched': 0,
+                'admitted': 0,
+                'deduped': 0,
+                'skipped_by_relevance': 0,
+                'skipped_by_persona': 0,
+                'skipped_by_time': 0,
+                'skipped_by_filter': 0,
+            }
+            for kw in opts['keywords_list']
+        }
         raw_comment_limit = opts.get('comment_limit')
         if raw_comment_limit is not None:
             comment_limit_val: int | None = max(0, min(int(raw_comment_limit), 100))
@@ -559,18 +572,23 @@ class Collector:
             cutoff_ts = int(time.time()) - cutoff_days * 86400 if cutoff_days else None
             max_pages = 1 if (platform == 'douyin' and opts.get('douyin_search_mode') == 'low_fan_v3') else opts['pages']
             for keyword in opts['keywords_list']:
+                kw_stat = keyword_stats_map[keyword]
                 word_attempts = 0
                 state, seen = {}, set()
                 for page in range(1, max_pages + 1):
                     try:
                         items, more, nxt = self._search_page_with_failover(platform, keyword, opts, page, state)
                         raw_fetched += len(items)
+                        kw_stat['raw_fetched'] += len(items)
                         filtered_items = platforms.filter_relevant_items(platform, keyword, items)
-                        skipped_by_relevance += max(0, len(items) - len(filtered_items))
+                        rel_dropped = max(0, len(items) - len(filtered_items))
+                        skipped_by_relevance += rel_dropped
+                        kw_stat['skipped_by_relevance'] += rel_dropped
                         persona_items, persona_dropped = persona_search.filter_items_by_persona(
                             self.app, filtered_items, platform, keyword, opts
                         )
                         skipped_by_persona += persona_dropped
+                        kw_stat['skipped_by_persona'] += persona_dropped
                         items = persona_items
                         for raw in items:
                             # Dedupe repeated search hits before the paid Channels detail request.
@@ -578,6 +596,7 @@ class Collector:
                             if raw_id and raw_id in seen_results:
                                 cached = seen_results[raw_id]
                                 if cached:
+                                    kw_stat['deduped'] += 1
                                     with self.app.state.Session() as db:
                                         upsert(db, 'materials', self.run['ip_id'], self.run['owner_id'], cached['platform_id'], {'platform': cached['platform'], 'keyword': keyword})
                                         if cached.get('author_id'):
@@ -590,6 +609,7 @@ class Collector:
                                 early_pub_ts = platforms.raw_published_at(platform, raw)
                                 if early_pub_ts and early_pub_ts < cutoff_ts:
                                     skipped_by_time += 1
+                                    kw_stat['skipped_by_time'] += 1
                                     if raw_id:
                                         seen_results[raw_id] = None
                                     continue
@@ -600,6 +620,7 @@ class Collector:
                                 continue
                             if not platforms.raw_passes_prefilter(platform, raw, opts):
                                 skipped_by_filter += 1
+                                kw_stat['skipped_by_filter'] += 1
                                 if raw_id:
                                     seen_results[raw_id] = None
                                 continue
@@ -624,6 +645,7 @@ class Collector:
                                     continue
                                 if cutoff_ts is not None and m.get('published_at') and m['published_at'] < cutoff_ts:
                                     skipped_by_time += 1
+                                    kw_stat['skipped_by_time'] += 1
                                     continue
                                 init_comment_status = 'skipped' if eff_comment_pages == 0 else (
                                     'completed' if (m.get('comments_count') == 0 and comment_limit_val is not None) else 'pending'
@@ -650,6 +672,7 @@ class Collector:
                                     material = as_record(row)
                                     candidates[row.id] = material
                                     platform_materials[row.id] = material
+                                    kw_stat['admitted'] += 1
                                     if raw_id:
                                         seen_results[raw_id] = material
                                     db.commit()
@@ -690,13 +713,14 @@ class Collector:
         if opts.get('enrich_authors'):
             for a in [a for a in authors.values() if a.get('platform') in ('抖音', '小红书')]:
                 enrich_author_now(a)
-        if raw_fetched or skipped_by_filter or skipped_by_time or skipped_by_relevance or skipped_by_persona or self.used_backup_providers:
+        if raw_fetched or skipped_by_filter or skipped_by_time or skipped_by_relevance or skipped_by_persona or self.used_backup_providers or keyword_stats_map:
             self.progress(
                 raw_fetched=raw_fetched,
                 skipped_by_relevance=skipped_by_relevance,
                 skipped_by_persona=skipped_by_persona,
                 skipped_by_time=skipped_by_time,
                 skipped_by_filter=skipped_by_filter,
+                keyword_stats=list(keyword_stats_map.values()),
                 used_backup_provider=' / '.join(self.used_backup_providers) if self.used_backup_providers else None,
             )
         if errors:

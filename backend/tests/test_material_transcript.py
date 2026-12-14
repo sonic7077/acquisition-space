@@ -405,7 +405,7 @@ def test_search_queues_transcript_and_worker_reports_progress_and_syncs(setup, m
     def handler(request):
         if request.url.path.endswith('/fetch_general_search_v1'):
             return httpx.Response(200, json={'data': {'data': [{'aweme_info': {
-                'aweme_id': work_id, 'desc': '异步转写素材', 'video': {'duration': 5000},
+                'aweme_id': work_id, 'desc': '测试搜索异步转写素材', 'video': {'duration': 5000},
             }}], 'has_more': 0}})
         if request.url.path.endswith('/fetch_video_comments'):
             return httpx.Response(200, json={'data': {'comments': [], 'has_more': 0}})

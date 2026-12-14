@@ -451,6 +451,7 @@ def register(app, get_db, current, audit):
             persona = persona_search.resolve_user_persona(db, user, ip_id=data.ip_id)
             custom_excludes = [str(x).strip() for x in (opts.get('persona_exclude_terms') or []) if str(x).strip()]
             opts['persona_exclude_terms'] = custom_excludes if custom_excludes else list(persona.get('default_exclude_terms') or [])
+            opts['persona_hard_excludes'] = list(persona.get('hard_exclude_terms') or [])
             opts['persona_positive_terms'] = list(persona.get('positive_terms') or [])
             opts['persona_summary'] = persona.get('summary') or ''
             opts['persona_source_label'] = persona.get('source_label') or ''
