@@ -1,4 +1,4 @@
-import { X } from "lucide-react";
+import { Loader2, Volume2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, post } from "../api";
 import { Field, getError } from "../components/ui";
@@ -169,6 +169,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [voice, setVoice] = useState<Voice>("male");
   const [cloneSource, setCloneSource] = useState<CloneSource>("saved");
   const [selectedVoiceRecordId, setSelectedVoiceRecordId] = useState("");
+  const [cloneAuditionBusy, setCloneAuditionBusy] = useState(false);
+  const [cloneAuditionError, setCloneAuditionError] = useState("");
+  const [cloneAuditionCache, setCloneAuditionCache] = useState<Record<string, string>>({});
+  const cloneAuditionCacheRef = useRef<Record<string, string>>({});
+  const [uploadAudioUrl, setUploadAudioUrl] = useState("");
   const [transitionGender, setTransitionGender] = useState<Gender>("male");
   const [publicAvatar, setPublicAvatar] = useState("");
   const [avatars, setAvatars] = useState<PublicAvatar[]>();
@@ -201,6 +206,10 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const effectiveCloneSource: CloneSource = hasSavedSource ? cloneSource : "upload";
   const usingSavedVoice = usingMinimax && effectiveCloneSource === "saved";
   const usingUploadedClone = usingMinimax && effectiveCloneSource === "upload";
+  const activeSavedVoice = (config?.minimax_voices ?? []).find((v) => v.id === selectedVoiceRecordId) ?? config?.minimax_voices?.[0];
+  const activeSavedVoiceId = activeSavedVoice?.id || config?.minimax_voice_record_id || "";
+  const activeSavedVoiceName = activeSavedVoice?.voice_name || config?.minimax_voice_name || "个人克隆声音";
+  const cachedClonePreviewUrl = activeSavedVoiceId ? (cloneAuditionCache[activeSavedVoiceId] || "") : "";
   const sample = standardVoice ? voiceSamples[selectedVoice] : undefined;
   const chooseFramevideoPerson = isFramevideo && variant.id !== "agent";
   const showsPerson = chooseFramevideoPerson || (supportsTransition && transition);
@@ -280,6 +289,62 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       });
     return () => controller.abort();
   }, [showPublicAvatars]);
+
+  useEffect(() => {
+    cloneAuditionCacheRef.current = cloneAuditionCache;
+  }, [cloneAuditionCache]);
+
+  useEffect(() => {
+    return () => {
+      for (const url of Object.values(cloneAuditionCacheRef.current)) {
+        if (url) URL.revokeObjectURL(url);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!audio) {
+      setUploadAudioUrl("");
+      return;
+    }
+    const url = URL.createObjectURL(audio);
+    setUploadAudioUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [audio]);
+
+  async function auditionSavedCloneVoice() {
+    if (!activeSavedVoiceId || cloneAuditionBusy) return;
+    setCloneAuditionBusy(true);
+    setCloneAuditionError("");
+    try {
+      const resp = await fetch(`/api/my/voice-clone/${encodeURIComponent(activeSavedVoiceId)}/preview`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (!resp.ok) {
+        let msg = `试听生成失败（HTTP ${resp.status}）`;
+        try {
+          const errJson = await resp.json();
+          if (errJson?.detail) msg = String(errJson.detail);
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      setCloneAuditionCache((prev) => {
+        if (prev[activeSavedVoiceId]) URL.revokeObjectURL(prev[activeSavedVoiceId]);
+        return { ...prev, [activeSavedVoiceId]: url };
+      });
+    } catch (failure) {
+      setCloneAuditionError(getError(failure));
+    } finally {
+      setCloneAuditionBusy(false);
+    }
+  }
 
   const active = Boolean(progressStage);
   useEffect(() => {
@@ -585,23 +650,59 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           </fieldset>
         )}
         {usingSavedVoice && config.minimax_voice_configured && (
-          (config.minimax_voices?.length ?? 0) > 1 ? (
-            <Field label="选择我的克隆声音">
-              <select
-                value={selectedVoiceRecordId}
-                disabled={busy}
-                onChange={(event) => setSelectedVoiceRecordId(event.target.value)}
-              >
-                {config.minimax_voices!.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.voice_name}{item.is_default ? "（默认）" : ""}
-                  </option>
-                ))}
-              </select>
-            </Field>
-          ) : (
-            <p className="muted">将直接使用你的个人专属克隆声音「{config.minimax_voice_name || "已配置"}」合成配音。</p>
-          )
+          <>
+            {(config.minimax_voices?.length ?? 0) > 1 ? (
+              <Field label="选择我的克隆声音">
+                <select
+                  value={selectedVoiceRecordId}
+                  disabled={busy}
+                  onChange={(event) => {
+                    setSelectedVoiceRecordId(event.target.value);
+                    setCloneAuditionError("");
+                  }}
+                >
+                  {config.minimax_voices!.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.voice_name}{item.is_default ? "（默认）" : ""}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            ) : (
+              <p className="muted">将直接使用你的个人专属克隆声音「{activeSavedVoiceName}」合成配音。</p>
+            )}
+            <div className="pixel-voice-sample">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", width: "100%" }}>
+                <span className="muted">试听克隆声音</span>
+                <button
+                  type="button"
+                  className={cachedClonePreviewUrl ? "text-button" : ""}
+                  disabled={busy || cloneAuditionBusy || !activeSavedVoiceId}
+                  onClick={() => void auditionSavedCloneVoice()}
+                >
+                  {cloneAuditionBusy ? <Loader2 size={14} className="spin" /> : <Volume2 size={14} />}
+                  {cloneAuditionBusy
+                    ? "正在生成试听…"
+                    : cachedClonePreviewUrl
+                      ? "重新生成试听"
+                      : "试听克隆声音"}
+                </button>
+              </div>
+              {cachedClonePreviewUrl && (
+                <audio
+                  key={cachedClonePreviewUrl}
+                  aria-label={`试听克隆声音：${activeSavedVoiceName}`}
+                  controls
+                  autoPlay
+                  preload="auto"
+                  src={cachedClonePreviewUrl}
+                />
+              )}
+              {cloneAuditionError && (
+                <p role="alert" className="error-text" style={{ margin: 0 }}>{cloneAuditionError}</p>
+              )}
+            </div>
+          </>
         )}
         {!config.minimax_voice_configured && onOpenVoiceSettings && (
           <p className="muted">
@@ -615,6 +716,12 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         {usingUploadedClone && <>
           <Field label="参考音频"><input type="file" accept=".mp3,.m4a,.wav" required aria-describedby="minimax-reference-hint"
             onChange={event => setAudio(event.target.files?.[0])} disabled={busy} /></Field>
+          {uploadAudioUrl && (
+            <div className="pixel-voice-sample">
+              <span className="muted">试听已选参考音频</span>
+              <audio key={uploadAudioUrl} aria-label="试听已选参考音频" controls preload="metadata" src={uploadAudioUrl} />
+            </div>
+          )}
           <p id="minimax-reference-hint" className="muted">
             MP3、M4A 或 WAV，建议 10 秒–5 分钟清晰人声，最多 20 MB。也可在{config.using_system_media ? "「个人配置 → 声音克隆」" : "「系统设置 → 音频配置」"}保存个人专属音色以便复用。
           </p>
