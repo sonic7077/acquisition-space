@@ -423,7 +423,9 @@ def main():
     from .integrations.transcript import run_next_transcript
     from .main import create_app
     from .pixel_media import run_once as run_pixel_media
+    from .video_runtime_setup import ensure_full_video_runtime_async
     app = create_app()
+    ensure_full_video_runtime_async(app.state.data_dir)
 
     def consume(action, label, idle_seconds):
         while True:

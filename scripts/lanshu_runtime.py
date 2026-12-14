@@ -82,17 +82,67 @@ OUTRO_GAP_SECONDS = 0.15
 OUTRO_TAIL_SECONDS = 2.95
 
 
+def managed_runtime_base():
+    raw = os.environ.get("ACQUISITION_VIDEO_RUNTIME_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    data_dir = os.environ.get("ACQUISITION_DATA_DIR", "").strip()
+    if data_dir:
+        return (Path(data_dir).expanduser().resolve() / "video-runtime")
+    return None
+
+
+def managed_bin_dirs():
+    base = managed_runtime_base()
+    if not base:
+        return []
+    dirs = [base / "node" / "bin", base / "bin"]
+    return [str(d) for d in dirs if d.is_dir()]
+
+
+def augmented_path(base_path=None):
+    current = os.environ.get("PATH", "") if base_path is None else base_path
+    managed = managed_bin_dirs()
+    if not managed:
+        return current
+    parts = [p for p in current.split(os.pathsep) if p]
+    merged = []
+    for entry in [*managed, *parts]:
+        if entry not in merged:
+            merged.append(entry)
+    return os.pathsep.join(merged)
+
+
+def find_tool(name):
+    return shutil.which(name, path=augmented_path())
+
+
 def runtime_root():
     path = os.environ.get("ACQUISITION_LANSHU_RUNTIME")
-    return Path(path).expanduser().resolve() if path else Path.home() / ".local/share/acquisition-space/lanshu"
+    if path:
+        return Path(path).expanduser().resolve()
+    base = managed_runtime_base()
+    if base and (base / "lanshu" / "runtime.json").is_file():
+        return (base / "lanshu").resolve()
+    return Path.home() / ".local/share/acquisition-space/lanshu"
 
 
 def safe_environment():
     env = {
         key: os.environ[key]
-        for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME")
+        for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
+                    "ACQUISITION_VIDEO_RUNTIME_DIR", "ACQUISITION_DATA_DIR")
         if key in os.environ
     }
+    path_val = augmented_path(env.get("PATH", ""))
+    if path_val:
+        env["PATH"] = path_val
+    ffmpeg_path = find_tool("ffmpeg")
+    ffprobe_path = find_tool("ffprobe")
+    if ffmpeg_path:
+        env["HYPERFRAMES_FFMPEG_PATH"] = ffmpeg_path
+    if ffprobe_path:
+        env["HYPERFRAMES_FFPROBE_PATH"] = ffprobe_path
     return {**env, "HYPERFRAMES_NO_TELEMETRY": "1", "DO_NOT_TRACK": "1"}
 
 
@@ -118,7 +168,7 @@ def runtime_settings():
             or mac_arch not in valid_arches
             or not executable(node) or not executable(browser)
             or not all((root / "node_modules" / name).is_file() for name in DEPENDENCY_PATHS)
-            or not all(shutil.which(name) for name in ("ffmpeg", "ffprobe"))
+            or not all(find_tool(name) for name in ("ffmpeg", "ffprobe"))
             or not CLAY_BEATS.is_file() or not (SOURCES / "performed_beats.js").is_file()):
         return None
     return root, node_command(node, mac_arch), browser
@@ -276,9 +326,17 @@ def offline_lanshu_words(work, narration, duration):
     transcribe = Path(__file__).resolve().parent / "transcribe.py"
     if not transcribe.is_file():
         return None
-    cache = Path(os.environ.get("HF_HOME") or Path.home() / ".cache/huggingface") / "hub"
+    cache_dirs = []
+    if os.environ.get("HF_HOME"):
+        cache_dirs.append(Path(os.environ["HF_HOME"]).expanduser() / "hub")
+    base = managed_runtime_base()
+    if base:
+        cache_dirs.append(base / "hf-cache" / "hub")
+    cache_dirs.append(Path.home() / ".cache/huggingface/hub")
     model = next(
-        (p for size in ("small", "base", "medium")
+        (p for cache in cache_dirs
+         if cache.is_dir()
+         for size in ("small", "base", "medium")
          for p in sorted(cache.glob(f"models--Systran--faster-whisper-{size}/snapshots/*"))
          if (p / "model.bin").is_file() and (p / "config.json").is_file()),
         None,

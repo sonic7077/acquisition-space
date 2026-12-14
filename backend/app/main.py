@@ -53,6 +53,11 @@ from .writer_profiles import CONTENT_SKILLS, detach_writer_templates
 from .integrations import commons_images
 from .integrations.feishu_target import default_url as default_feishu_url
 from .pixel_media import SHORT_SKILLS, cleanup_obsolete_local_tts_files, framevideo_settings, unified_chanjing_config
+from .video_runtime_setup import (
+    configure_runtime_env,
+    ensure_full_video_runtime_async,
+    runtime_status as video_runtime_status,
+)
 from . import writer_learning
 from .system_metrics import MetricsTracker
 
@@ -160,6 +165,7 @@ def create_app(data_dir=None):
     os.chmod(folder, 0o700)
     (folder / 'assets').mkdir(exist_ok=True)
     app.state.data_dir = folder
+    configure_runtime_env(folder)
     cleanup_obsolete_local_tts_files(folder)
     engine, Session = database(folder / 'system.db')
     app.state.Session = Session
@@ -383,7 +389,21 @@ def create_app(data_dir=None):
 
     @app.get('/api/health')
     def health():
-        return {'status': 'ok', 'version': '0.1.0', 'db_pool': type(engine.pool).__name__}
+        vr = video_runtime_status(folder, include_logs=False)
+        return {
+            'status': 'ok',
+            'version': '0.1.0',
+            'db_pool': type(engine.pool).__name__,
+            'video_runtime': {
+                'lanshu_engine': vr['lanshu_engine'],
+                'word_align': vr['word_align'],
+                'full_ready': vr['full_ready'],
+                'setup_state': vr['state'],
+                'setup_stage': vr['stage'],
+                'setup_progress': vr['progress'],
+                'setup_error': vr['error'],
+            },
+        }
 
     @app.get('/api/system/metrics')
     def system_metrics(reset_window: bool = False, user=Depends(current)):
@@ -2943,4 +2963,5 @@ def create_app(data_dir=None):
         @app.get('/')
         def index():
             return FileResponse(dist / 'index.html')
+    ensure_full_video_runtime_async(folder)
     return app

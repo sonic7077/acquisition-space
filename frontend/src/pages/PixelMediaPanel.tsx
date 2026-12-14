@@ -54,6 +54,16 @@ type Scheme = {
   default_aspect?: "16:9" | "9:16";
   variants: Variant[];
 };
+type RuntimeSetup = {
+  state: "ready" | "installing" | "failed" | "idle";
+  stage: string;
+  progress: number;
+  error?: string | null;
+  lanshu_engine?: "hyperframes" | "builtin" | "none";
+  word_align?: boolean;
+  full_ready?: boolean;
+  log_tail?: string[];
+};
 type JobState = { job: PixelJob | null; previous?: PixelJob };
 type PixelConfig = {
   schemes?: Scheme[];
@@ -63,6 +73,7 @@ type PixelConfig = {
   lanshu_engine?: "hyperframes" | "builtin" | "none";
   llm_director_ready?: boolean;
   pixel_word_align_ready?: boolean;
+  runtime_setup?: RuntimeSetup;
   transition_available?: boolean;
   image_cover_enabled?: boolean;
   narration_speed?: number;
@@ -206,6 +217,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState("");
   const [reload, setReload] = useState(0);
+  const [runtimeSetup, setRuntimeSetup] = useState<RuntimeSetup | null>(null);
+  const [runtimeInstallBusy, setRuntimeInstallBusy] = useState(false);
   const query = "/assets/pixel?" + new URLSearchParams({ draft_id: draftId, version: String(version) });
   const progressStage = job && job.status in stage ? stage[job.status as keyof typeof stage] : undefined;
 
@@ -251,6 +264,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     ]).then(([settings, result]) => {
       if (controller.signal.aborted) return;
       setConfig(settings);
+      setRuntimeSetup(settings.runtime_setup ?? null);
       setJob(result.job);
       setPrevious(result.previous);
       const firstScheme = settings.schemes?.find(item => item.variants.some(style => style.available !== false));
@@ -296,6 +310,45 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     });
     return () => controller.abort();
   }, [query, reload]);
+
+  useEffect(() => {
+    if (runtimeSetup?.state !== "installing") return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      api<RuntimeSetup>("/assets/pixel/runtime-status")
+        .then((next) => {
+          if (cancelled) return;
+          setRuntimeSetup(next);
+          if (next.state === "ready" || next.full_ready) {
+            setReload((c) => c + 1);
+          }
+        })
+        .catch(() => {
+          // ignore transient polling error
+        });
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [runtimeSetup?.state]);
+
+  async function triggerRuntimeInstall() {
+    if (runtimeInstallBusy) return;
+    setRuntimeInstallBusy(true);
+    setError("");
+    try {
+      const next = (await post("/assets/pixel/runtime-install", {})) as RuntimeSetup;
+      setRuntimeSetup(next);
+      if (next.state === "ready" || next.full_ready) {
+        setReload((c) => c + 1);
+      }
+    } catch (failure) {
+      setError(getError(failure));
+    } finally {
+      setRuntimeInstallBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (!showPublicAvatars) return;
@@ -623,7 +676,14 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             </div>
           </fieldset>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
-            <span className="pill" style={{ fontSize: 11 }}>
+            <span
+              className="pill"
+              style={{
+                fontSize: 11,
+                background: config.llm_director_ready ? "rgba(22,163,74,0.12)" : "rgba(217,119,6,0.14)",
+                color: config.llm_director_ready ? "#15803d" : "#b45309",
+              }}
+            >
               AI 导演：{config.llm_director_ready ? "已就绪" : "未配置模型（走增强规则）"}
             </span>
             {scheme.id === "lanshu" && (
@@ -637,13 +697,58 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
               >
                 {config.lanshu_engine === "hyperframes"
                   ? "蓝书引擎：HyperFrames 官方完全体"
-                  : "蓝书引擎：内置兜底（服务器未装 HyperFrames，建议补装获得完整动效）"}
+                  : runtimeSetup?.state === "installing"
+                    ? `蓝书引擎：正在自动补齐 HyperFrames（${runtimeSetup.progress}%）`
+                    : "蓝书引擎：内置兜底（服务器待补齐 HyperFrames 完全体）"}
               </span>
             )}
-            <span className="pill" style={{ fontSize: 11 }}>
-              逐字对齐：{config.pixel_word_align_ready ? "Whisper 精准词级对齐" : "句级配音对齐"}
+            <span
+              className="pill"
+              style={{
+                fontSize: 11,
+                background: config.pixel_word_align_ready ? "rgba(22,163,74,0.12)" : "rgba(217,119,6,0.14)",
+                color: config.pixel_word_align_ready ? "#15803d" : "#b45309",
+              }}
+            >
+              逐字对齐：{config.pixel_word_align_ready ? "Whisper 精准词级对齐" : (runtimeSetup?.state === "installing" ? "正在自动下载词级模型" : "句级配音对齐")}
             </span>
           </div>
+          {runtimeSetup?.state === "installing" && (
+            <div style={{ marginBottom: 10, padding: "8px 10px", borderRadius: 8, background: "rgba(37,99,235,0.06)", border: "1px solid rgba(37,99,235,0.18)" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#1d4ed8", fontWeight: 500 }}>
+                <Loader2 size={14} className="spin" />
+                <span>正在同步补齐线上完全体（{runtimeSetup.progress}%）：{runtimeSetup.stage}</span>
+              </div>
+              <div style={{ marginTop: 6, height: 4, borderRadius: 99, background: "rgba(37,99,235,0.15)", overflow: "hidden" }}>
+                <div style={{ width: `${Math.max(4, Math.min(100, runtimeSetup.progress))}%`, height: "100%", background: "#2563eb", transition: "width 0.3s ease" }} />
+              </div>
+            </div>
+          )}
+          {!config.using_system_media
+            && runtimeSetup?.state !== "installing"
+            && (config.lanshu_engine !== "hyperframes" || !config.pixel_word_align_ready) && (
+            <div style={{ marginBottom: 10, padding: "8px 10px", borderRadius: 8, background: "rgba(217,119,6,0.08)", border: "1px solid rgba(217,119,6,0.22)", display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 12, color: "#92400e" }}>
+                  当前服务器尚未补齐全部完全体组件，点击后将在后台自动安装并与本地保持一致。
+                </span>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  style={{ fontSize: 12, padding: "4px 10px" }}
+                  disabled={runtimeInstallBusy}
+                  onClick={triggerRuntimeInstall}
+                >
+                  {runtimeInstallBusy ? "启动中..." : "一键补齐线上完全体"}
+                </button>
+              </div>
+              {runtimeSetup?.state === "failed" && runtimeSetup.error && (
+                <p className="error-text" style={{ margin: 0, fontSize: 11 }}>
+                  上次补齐失败：{runtimeSetup.error}
+                </p>
+              )}
+            </div>
+          )}
         </>
       )}
       {supportsTransition && <>

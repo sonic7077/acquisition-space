@@ -36,8 +36,9 @@ from . import pixel_voice
 from .integrations import minimax_tts, video_covers
 from .integrations.common import IntegrationError
 from .integrations.transcript import ffmpeg_executable, pyav_available
-from .security import can_record, require_record
+from .security import admin_only, can_record, require_record
 from .video_director import author_lanshu_beats_js, direct_storyboard, llm_director_ready
+from .video_runtime_setup import ensure_full_video_runtime_async, runtime_status as video_runtime_status
 from scripts.video_schemes import (
     NARRATION_SPEED,
     STYLES,
@@ -494,6 +495,9 @@ def register(app, get_db, current, audit):
         lanshu_mode = lanshu_engine_mode()
         word_align_ok = pixel_word_align_ready()
         director_ok = llm_director_ready(app)
+        rt_setup = video_runtime_status(app.state.data_dir, include_logs=(user.role == 'admin'))
+        if user.role != 'admin':
+            rt_setup = {**rt_setup, 'error': None}
         return {
             'enabled': enabled,
             'unavailable_reasons': unavailable_reasons,
@@ -501,6 +505,7 @@ def register(app, get_db, current, audit):
             'lanshu_engine': lanshu_mode,
             'llm_director_ready': director_ok,
             'pixel_word_align_ready': word_align_ok,
+            'runtime_setup': rt_setup,
             'diagnostics': {
                 'minimax_ready': minimax_enabled,
                 'pixel_enabled': bool(saved.get('enabled')),
@@ -545,6 +550,21 @@ def register(app, get_db, current, audit):
             'clone_unavailable_reason': None,
             'reference_configured': False,
         }
+
+    @app.get('/api/assets/pixel/runtime-status')
+    def get_runtime_status(user=Depends(current)):
+        status_data = video_runtime_status(app.state.data_dir, include_logs=(user.role == 'admin'))
+        if user.role != 'admin':
+            status_data = {**status_data, 'error': None}
+        return {**status_data, 'llm_director_ready': llm_director_ready(app)}
+
+    @app.post('/api/assets/pixel/runtime-install', status_code=202)
+    def trigger_runtime_install(user=Depends(current), db=Depends(get_db)):
+        admin_only(user)
+        started = ensure_full_video_runtime_async(app.state.data_dir, force=True)
+        audit(db, user, '触发补齐视频完全体运行环境', 'video-runtime')
+        db.commit()
+        return {**video_runtime_status(app.state.data_dir, include_logs=True), 'started': started}
 
     @app.get('/api/assets/pixel/public-avatars')
     def public_avatars(user=Depends(current), db=Depends(get_db)):
@@ -935,10 +955,18 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
     env = {key: os.environ[key] for key in (
         'PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME',
         'HF_HOME', 'HF_HUB_OFFLINE', 'PIXKIT_FONT', 'PIXKIT_FFMPEG', 'IMAGEIO_FFMPEG_EXE',
+        'ACQUISITION_DATA_DIR', 'ACQUISITION_VIDEO_RUNTIME_DIR',
+        'HYPERFRAMES_FFMPEG_PATH', 'HYPERFRAMES_FFPROBE_PATH',
         'ACQUISITION_PRESENTER_FONT', 'ACQUISITION_LANSHU_RUNTIME', 'ACQUISITION_LANSHU_FONT',
         'ACQUISITION_PIXEL_TTS_DIR', 'ACQUISITION_PIXEL_SKILL',
         'FRAMEVIDEO_RUNTIME_DIR', 'FRAMEVIDEO_BROWSER_PATH', 'PYTHONPATH',
     ) if key in os.environ}
+    runtime_dir = env.get('ACQUISITION_VIDEO_RUNTIME_DIR', '').strip()
+    if runtime_dir:
+        extra_bins = [str(p) for p in (Path(runtime_dir) / 'node' / 'bin', Path(runtime_dir) / 'bin') if p.is_dir()]
+        if extra_bins:
+            existing_path = env.get('PATH', '')
+            env['PATH'] = os.pathsep.join([*extra_bins, *(p for p in existing_path.split(os.pathsep) if p and p not in extra_bins)])
     existing_pp = env.get('PYTHONPATH', '')
     env['PYTHONPATH'] = f'{ROOT}{os.pathsep}{existing_pp}' if existing_pp else str(ROOT)
     log_path = work / 'output.log'

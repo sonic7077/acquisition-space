@@ -307,9 +307,19 @@ def find_transcribe_script(skill_dir: Path) -> Path | None:
 
 
 def cached_whisper_model() -> Path | None:
-    cache = Path(os.environ.get('HF_HOME') or Path.home() / '.cache/huggingface') / 'hub'
+    cache_dirs: list[Path] = []
+    if os.environ.get('HF_HOME'):
+        cache_dirs.append(Path(os.environ['HF_HOME']).expanduser() / 'hub')
+    runtime_dir = os.environ.get('ACQUISITION_VIDEO_RUNTIME_DIR', '').strip()
+    if not runtime_dir and os.environ.get('ACQUISITION_DATA_DIR', '').strip():
+        runtime_dir = str(Path(os.environ['ACQUISITION_DATA_DIR']).expanduser().resolve() / 'video-runtime')
+    if runtime_dir:
+        cache_dirs.append(Path(runtime_dir).expanduser() / 'hf-cache' / 'hub')
+    cache_dirs.append(Path.home() / '.cache/huggingface/hub')
     return next(
-        (path for size in ('small', 'base', 'medium')
+        (path for cache in cache_dirs
+         if cache.is_dir()
+         for size in ('small', 'base', 'medium')
          for path in sorted(cache.glob(f'models--Systran--faster-whisper-{size}/snapshots/*'))
          if (path / 'model.bin').is_file() and (path / 'config.json').is_file()),
         None,

@@ -62,8 +62,19 @@ def _is_executable_file(path: str | Path | None) -> bool:
     return p.is_file() and os.access(p, os.X_OK)
 
 
+def _managed_bin(name: str) -> str | None:
+    runtime_dir = os.environ.get('ACQUISITION_VIDEO_RUNTIME_DIR', '').strip()
+    if not runtime_dir and os.environ.get('ACQUISITION_DATA_DIR', '').strip():
+        runtime_dir = str(Path(os.environ['ACQUISITION_DATA_DIR']).expanduser().resolve() / 'video-runtime')
+    if runtime_dir:
+        cand = Path(runtime_dir).expanduser() / 'bin' / name
+        if _is_executable_file(cand):
+            return str(cand)
+    return None
+
+
 def ffmpeg_bin() -> str | None:
-    for cand in (os.environ.get('PIXKIT_FFMPEG', '').strip(), shutil.which('ffmpeg')):
+    for cand in (os.environ.get('PIXKIT_FFMPEG', '').strip(), shutil.which('ffmpeg'), _managed_bin('ffmpeg')):
         if _is_executable_file(cand):
             return str(Path(cand).expanduser())
     try:
@@ -77,9 +88,9 @@ def ffmpeg_bin() -> str | None:
 
 
 def ffprobe_bin() -> str | None:
-    found = shutil.which('ffprobe')
-    if _is_executable_file(found):
-        return found
+    for cand in (shutil.which('ffprobe'), _managed_bin('ffprobe')):
+        if _is_executable_file(cand):
+            return str(Path(cand).expanduser())
     return None
 
 

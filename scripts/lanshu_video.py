@@ -38,6 +38,17 @@ def cover_font():
     found = next((Path(path) for path in candidates if path and Path(path).is_file()), None)
     if found:
         return found
+    if not configured:
+        runtime_dir = os.environ.get('ACQUISITION_VIDEO_RUNTIME_DIR', '').strip()
+        if not runtime_dir and os.environ.get('ACQUISITION_DATA_DIR', '').strip():
+            runtime_dir = str(Path(os.environ['ACQUISITION_DATA_DIR']).expanduser().resolve() / 'video-runtime')
+        if runtime_dir:
+            fonts_dir = Path(runtime_dir).expanduser() / 'fonts'
+            if fonts_dir.is_dir():
+                for ext in ('*.otf', '*.ttf', '*.ttc'):
+                    managed_font = next(iter(sorted(fonts_dir.glob(ext))), None)
+                    if managed_font and managed_font.is_file():
+                        return managed_font
     any_font = find_any_font(allow_download=False)
     return Path(any_font) if any_font else None
 
