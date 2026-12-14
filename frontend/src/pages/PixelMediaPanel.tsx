@@ -12,6 +12,7 @@ type DigitalPerson = "public" | "self";
 type Cover = "portrait" | "landscape";
 type Status = "queued" | "narrating" | "presenting" | "rendering" | "covering" | "ready" | "attached" | "failed";
 type PublicAvatar = { id: string; name: string; gender: Gender; thumbnail: string };
+type PersonalVoiceOption = { id: string; voice_id: string; voice_name: string; is_default: boolean };
 type PixelJob = {
   id: string;
   draft_id: string;
@@ -33,6 +34,8 @@ type PixelJob = {
   cover_error?: string;
   framevideo_self?: boolean;
   personal_voice_name?: string;
+  minimax_voice_name?: string;
+  minimax_voice_record_id?: string;
   recoverable?: boolean;
   video_task_id?: string;
 };
@@ -52,6 +55,8 @@ type PixelConfig = {
   minimax_available?: boolean;
   minimax_voice_configured?: boolean;
   minimax_voice_name?: string;
+  minimax_voice_record_id?: string;
+  minimax_voices?: PersonalVoiceOption[];
   minimax_model?: string;
   clone_available: boolean;
   reference_configured?: boolean;
@@ -144,11 +149,12 @@ function StyleDemo({ title, src, onClose }: { title: string; src: string; onClos
   </dialog>;
 }
 
-export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
+export default function PixelMediaPanel({ draftId, version, run, onAttached, onOpenVoiceSettings }: {
   draftId: string;
   version: number;
   run: Ctx["run"];
   onAttached: () => void;
+  onOpenVoiceSettings?: () => void;
 }) {
   const [config, setConfig] = useState<PixelConfig>();
   const [job, setJob] = useState<PixelJob | null>();
@@ -162,6 +168,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
   const [prompt, setPrompt] = useState("");
   const [voice, setVoice] = useState<Voice>("male");
   const [cloneSource, setCloneSource] = useState<CloneSource>("saved");
+  const [selectedVoiceRecordId, setSelectedVoiceRecordId] = useState("");
   const [transitionGender, setTransitionGender] = useState<Gender>("male");
   const [publicAvatar, setPublicAvatar] = useState("");
   const [avatars, setAvatars] = useState<PublicAvatar[]>();
@@ -228,8 +235,17 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
       setVoice(result.job?.voice === "female" || result.job?.voice === "minimax" ? result.job.voice : "male");
       setCloneSource(
         result.job?.voice === "minimax"
-          ? (result.job.saved_voice ? "saved" : "upload")
+          ? (result.job.saved_voice && settings.minimax_voice_configured ? "saved" : "upload")
           : (settings.minimax_voice_configured ? "saved" : "upload"),
+      );
+      const myVoices = Array.isArray(settings.minimax_voices) ? settings.minimax_voices : [];
+      const jobRecordId = result.job?.minimax_voice_record_id;
+      const matchedJobVoice = jobRecordId ? myVoices.find((v) => v.id === jobRecordId) : undefined;
+      setSelectedVoiceRecordId(
+        matchedJobVoice?.id
+          || settings.minimax_voice_record_id
+          || myVoices[0]?.id
+          || "",
       );
       setTransitionGender(result.job?.transition_gender ?? (result.job?.voice === "female" ? "female" : "male"));
       setPublicAvatar(result.job?.public_avatar_id ?? "");
@@ -311,7 +327,10 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
     if (prompt.trim()) payload.append("prompt", prompt.trim());
     if (job) payload.append("replace_job_id", job.id);
     payload.append("voice", selectedVoice);
-    if (usingSavedVoice) payload.append("use_saved_reference", "true");
+    if (usingSavedVoice) {
+      payload.append("use_saved_reference", "true");
+      if (selectedVoiceRecordId) payload.append("voice_record_id", selectedVoiceRecordId);
+    }
     if (usingUploadedClone && audio) {
       payload.append("reference_audio", audio);
       payload.append("authorized", "true");
@@ -515,9 +534,9 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
         <option value="minimax" disabled={!config.minimax_available}>
           {config.minimax_available
             ? (config.minimax_voice_configured
-              ? `声音克隆 · ${config.minimax_voice_name || "默认音色"}`
-              : "声音克隆（上传参考音频）")
-            : "声音克隆（请在「系统设置 → 音频配置」启用）"}
+              ? `我的克隆声音 · ${config.minimax_voice_name || "个人音色"}`
+              : "声音克隆（去个人配置设置或临时上传）")
+            : "声音克隆（需管理员在「系统设置 → 音频配置」启用）"}
         </option>
       </select></Field>
       {sample && <div className="pixel-voice-sample">
@@ -545,7 +564,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
       </fieldset>}
       {usingMinimax && config.minimax_available && <>
         <p className="muted">
-          音频模式：声音克隆
+          音频模式：个人声音克隆（仅本人声音可用，与其他成员数据隔离）
           {isFramevideo ? " · 先由音频服务合成配音，再由数字人完成口型同步" : ""}
         </p>
         {config.minimax_voice_configured && (
@@ -555,7 +574,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
               <label>
                 <input type="radio" name="minimax-source" checked={effectiveCloneSource === "saved"}
                   onChange={() => setCloneSource("saved")} />
-                使用默认音色（{config.minimax_voice_name || "已配置"}）
+                使用我的克隆声音（{config.minimax_voice_name || "已配置"}）
               </label>
               <label>
                 <input type="radio" name="minimax-source" checked={effectiveCloneSource === "upload"}
@@ -566,13 +585,38 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached }: {
           </fieldset>
         )}
         {usingSavedVoice && config.minimax_voice_configured && (
-          <p className="muted">将直接使用系统设置中已绑定的默认音频音色合成配音。</p>
+          (config.minimax_voices?.length ?? 0) > 1 ? (
+            <Field label="选择我的克隆声音">
+              <select
+                value={selectedVoiceRecordId}
+                disabled={busy}
+                onChange={(event) => setSelectedVoiceRecordId(event.target.value)}
+              >
+                {config.minimax_voices!.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.voice_name}{item.is_default ? "（默认）" : ""}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          ) : (
+            <p className="muted">将直接使用你的个人专属克隆声音「{config.minimax_voice_name || "已配置"}」合成配音。</p>
+          )
+        )}
+        {!config.minimax_voice_configured && onOpenVoiceSettings && (
+          <p className="muted">
+            你尚未保存个人专属克隆声音，可直接临时上传，或{" "}
+            <button type="button" className="text-button" onClick={onOpenVoiceSettings}>
+              {config.using_system_media ? "前往「个人配置 → 声音克隆」保存我的声音" : "前往「系统设置 → 音频配置」保存声音"}
+            </button>
+            （配置后可反复复用，仅本人可见）。
+          </p>
         )}
         {usingUploadedClone && <>
           <Field label="参考音频"><input type="file" accept=".mp3,.m4a,.wav" required aria-describedby="minimax-reference-hint"
             onChange={event => setAudio(event.target.files?.[0])} disabled={busy} /></Field>
           <p id="minimax-reference-hint" className="muted">
-            MP3、M4A 或 WAV，建议 10 秒–5 分钟清晰人声，最多 20 MB。管理员也可在「系统设置 → 音频配置」保存默认音色。
+            MP3、M4A 或 WAV，建议 10 秒–5 分钟清晰人声，最多 20 MB。也可在{config.using_system_media ? "「个人配置 → 声音克隆」" : "「系统设置 → 音频配置」"}保存个人专属音色以便复用。
           </p>
           <label className="check-row"><input type="checkbox" checked={authorized}
             onChange={event => setAuthorized(event.target.checked)} disabled={busy} />

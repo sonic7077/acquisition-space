@@ -18,6 +18,7 @@ import { type Ctx, useRows } from "../context";
 import Teleprompter from "./Teleprompter";
 import PendingContentDialog from "./PendingContentDialog";
 import PixelMediaPanel from "./PixelMediaPanel";
+import { PERSONAL_SETTINGS_TAB_KEY } from "./PersonalSettingsPage";
 import WechatImagePanel from "./WechatImagePanel";
 import WebImageMatchPanel from "./WebImageMatchPanel";
 import AiCoverPanel from "./AiCoverPanel";
@@ -501,7 +502,16 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
             </div>
             {showGeneration ? <PixelMediaPanel key={selectedDraft.id + ":" + selectedDraft.version}
               draftId={selectedDraft.id} version={selectedDraft.version} run={c.run}
-              onAttached={() => markGenerated(selectedDraft.id, selectedDraft.version)} /> : <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10, minWidth: 0 }}>
+              onAttached={() => markGenerated(selectedDraft.id, selectedDraft.version)}
+              onOpenVoiceSettings={() => {
+                closeUpload();
+                if (c.me.role === "admin") {
+                  c.go("settings");
+                } else {
+                  try { window.sessionStorage.setItem(PERSONAL_SETTINGS_TAB_KEY, "voice"); } catch { /* ignore */ }
+                  c.go("my-settings");
+                }
+              }} /> : <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10, minWidth: 0 }}>
               {isWechatDerivative && (
                 <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8, minWidth: 0 }}>
                   <div className="media-subtabs" role="tablist" aria-label="公众号配图方式">

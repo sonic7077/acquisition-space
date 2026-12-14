@@ -917,6 +917,19 @@ def create_app(data_dir=None):
             row.payload = value
         else:
             db.add(Record(id='system-settings', kind='settings', payload=value))
+        if 'minimax_tts' in data and isinstance(data.get('minimax_tts'), dict) and (data['minimax_tts'].get('voice_id') or '').strip():
+            from .minimax_voice import upsert_user_voice
+            mm_saved = value.get('minimax_tts') or {}
+            mm_vid = (mm_saved.get('voice_id') or '').strip()
+            if mm_vid:
+                upsert_user_voice(
+                    db,
+                    user,
+                    mm_vid,
+                    (mm_saved.get('voice_name') or '').strip() or mm_vid,
+                    set_default=True,
+                    source='bound',
+                )
         audit(db, user, '更新系统设置（不记录配置值）')
         return mask_settings(value)
 

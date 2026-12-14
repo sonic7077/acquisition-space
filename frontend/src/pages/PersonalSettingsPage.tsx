@@ -1,19 +1,66 @@
-import { useEffect, useState, type CSSProperties, type FormEvent } from "react";
-import { ChevronRight, ShieldCheck, Send, Eye, EyeOff, KeyRound } from "lucide-react";
-import { api, post, type Row } from "../api";
-import { Badge, Card, Field, Notice, getError } from "../components/ui";
+import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
+import { ChevronRight, ShieldCheck, Send, Eye, EyeOff, KeyRound, Mic, Volume2, Trash2, Check, Pencil, Loader2 } from "lucide-react";
+import { api, post, patch, type Row } from "../api";
+import { Badge, Card, Field, Notice, fmt, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import AccountNameWithLogin from "../components/AccountNameWithLogin";
 import type { Ctx } from "../context";
 
-type PersonalTab = "wechat" | "password";
+type PersonalTab = "wechat" | "voice" | "password";
+type PersonalVoice = {
+  id: string;
+  voice_id: string;
+  voice_name: string;
+  is_default: boolean;
+  source?: string;
+  created_at?: string | null;
+  updated_at?: string | null;
+};
+type PersonalVoiceState = {
+  service_ready: boolean;
+  enabled: boolean;
+  model: string;
+  max_voices: number;
+  voices: PersonalVoice[];
+  default_voice: PersonalVoice | null;
+};
+
+const MAX_CLONE_BYTES = 20 * 1024 * 1024;
+export const PERSONAL_SETTINGS_TAB_KEY = "acq.personal_settings_tab";
+
+function consumeInitialPersonalTab(): PersonalTab {
+  try {
+    const wanted = window.sessionStorage.getItem(PERSONAL_SETTINGS_TAB_KEY);
+    if (wanted) window.sessionStorage.removeItem(PERSONAL_SETTINGS_TAB_KEY);
+    if (wanted === "voice" || wanted === "password" || wanted === "wechat") return wanted;
+  } catch {
+    // ignore storage errors
+  }
+  return "wechat";
+}
 
 export default function PersonalSettingsPage(c: Ctx) {
-  const [tab, setTab] = useState<PersonalTab>("wechat");
+  const [tab, setTab] = useState<PersonalTab>(consumeInitialPersonalTab);
   const [cfg, setCfg] = useState<Row | null>(null);
   const [busy, setBusy] = useState(false);
   const [checkMsg, setCheckMsg] = useState<{ text: string; error?: boolean } | null>(null);
   const [loadError, setLoadError] = useState("");
+
+  // Personal voice clone state
+  const [voiceState, setVoiceState] = useState<PersonalVoiceState | null>(null);
+  const [voiceLoadError, setVoiceLoadError] = useState("");
+  const [voiceSample, setVoiceSample] = useState<File | undefined>(undefined);
+  const [voiceLocalPreview, setVoiceLocalPreview] = useState("");
+  const [voiceName, setVoiceName] = useState("");
+  const [voiceAuthorized, setVoiceAuthorized] = useState(false);
+  const [voiceCloning, setVoiceCloning] = useState(false);
+  const [voiceActionBusyId, setVoiceActionBusyId] = useState("");
+  const [voiceMsg, setVoiceMsg] = useState<{ text: string; error?: boolean } | null>(null);
+  const [renamingId, setRenamingId] = useState("");
+  const [renameDraft, setRenameDraft] = useState("");
+  const [auditioningId, setAuditioningId] = useState("");
+  const [auditionAudio, setAuditionAudio] = useState<{ id: string; name: string; url: string } | null>(null);
+  const voiceFileInputRef = useRef<HTMLInputElement>(null);
 
   // Password form state
   const [currentPassword, setCurrentPassword] = useState("");
@@ -34,9 +81,150 @@ export default function PersonalSettingsPage(c: Ctx) {
       .catch((err) => setLoadError(getError(err)));
   }
 
+  function loadVoiceState() {
+    api<PersonalVoiceState>("/my/voice-clone", { cache: "no-store" })
+      .then((res) => {
+        setVoiceState(res);
+        setVoiceLoadError("");
+      })
+      .catch((err) => setVoiceLoadError(getError(err)));
+  }
+
   useEffect(() => {
     load();
+    loadVoiceState();
   }, [c.version]);
+
+  useEffect(() => {
+    if (!voiceSample) {
+      setVoiceLocalPreview("");
+      return;
+    }
+    const url = URL.createObjectURL(voiceSample);
+    setVoiceLocalPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [voiceSample]);
+
+  useEffect(() => {
+    return () => {
+      if (auditionAudio?.url) URL.revokeObjectURL(auditionAudio.url);
+    };
+  }, [auditionAudio]);
+
+  async function submitVoiceClone(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!voiceSample || !voiceAuthorized || voiceCloning) return;
+    setVoiceCloning(true);
+    setVoiceMsg(null);
+    try {
+      const form = new FormData();
+      form.append("reference_audio", voiceSample);
+      form.append("authorized", "true");
+      if (voiceName.trim()) form.append("voice_name", voiceName.trim());
+      const created = await api<PersonalVoice>("/my/voice-clone", { method: "POST", body: form });
+      setVoiceSample(undefined);
+      setVoiceName("");
+      setVoiceAuthorized(false);
+      if (voiceFileInputRef.current) voiceFileInputRef.current.value = "";
+      const okText = `个人声音「${created.voice_name}」已克隆成功并设为你的默认配音，仅本人可见与使用`;
+      setVoiceMsg({ text: okText });
+      c.notify(okText);
+      loadVoiceState();
+    } catch (err) {
+      setVoiceMsg({ text: getError(err), error: true });
+    } finally {
+      setVoiceCloning(false);
+    }
+  }
+
+  async function setDefaultVoice(item: PersonalVoice) {
+    setVoiceActionBusyId(item.id);
+    setVoiceMsg(null);
+    try {
+      await patch(`/my/voice-clone/${item.id}`, { is_default: true });
+      setVoiceMsg({ text: `已将「${item.voice_name}」设为默认个人声音` });
+      c.notify(`已设为默认声音：${item.voice_name}`);
+      loadVoiceState();
+    } catch (err) {
+      setVoiceMsg({ text: getError(err), error: true });
+    } finally {
+      setVoiceActionBusyId("");
+    }
+  }
+
+  async function saveRenameVoice(item: PersonalVoice) {
+    const cleaned = renameDraft.trim();
+    if (!cleaned) {
+      setVoiceMsg({ text: "音色名称不能为空", error: true });
+      return;
+    }
+    setVoiceActionBusyId(item.id);
+    setVoiceMsg(null);
+    try {
+      await patch(`/my/voice-clone/${item.id}`, { voice_name: cleaned });
+      setRenamingId("");
+      setRenameDraft("");
+      setVoiceMsg({ text: `音色名称已更新为「${cleaned}」` });
+      loadVoiceState();
+    } catch (err) {
+      setVoiceMsg({ text: getError(err), error: true });
+    } finally {
+      setVoiceActionBusyId("");
+    }
+  }
+
+  async function deleteVoice(item: PersonalVoice) {
+    if (!window.confirm(`确定删除你的个人克隆音色「${item.voice_name}」吗？删除后需重新上传音频克隆。`)) return;
+    setVoiceActionBusyId(item.id);
+    setVoiceMsg(null);
+    try {
+      await api(`/my/voice-clone/${item.id}`, { method: "DELETE" });
+      if (auditionAudio?.id === item.id) {
+        URL.revokeObjectURL(auditionAudio.url);
+        setAuditionAudio(null);
+      }
+      setVoiceMsg({ text: `已删除个人克隆音色「${item.voice_name}」` });
+      c.notify(`已删除个人声音：${item.voice_name}`);
+      loadVoiceState();
+    } catch (err) {
+      setVoiceMsg({ text: getError(err), error: true });
+    } finally {
+      setVoiceActionBusyId("");
+    }
+  }
+
+  async function auditionVoice(item: PersonalVoice) {
+    setAuditioningId(item.id);
+    setVoiceMsg(null);
+    try {
+      const resp = await fetch(`/api/my/voice-clone/${encodeURIComponent(item.id)}/preview`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (!resp.ok) {
+        let msg = `试听生成失败（HTTP ${resp.status}）`;
+        try {
+          const errJson = await resp.json();
+          if (errJson?.detail) msg = String(errJson.detail);
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      setAuditionAudio((prev) => {
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        return { id: item.id, name: item.voice_name, url };
+      });
+    } catch (err) {
+      setVoiceMsg({ text: getError(err), error: true });
+    } finally {
+      setAuditioningId("");
+    }
+  }
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -164,6 +352,10 @@ export default function PersonalSettingsPage(c: Ctx) {
         <Notice>
           当前配置仅对你的登录账号（<strong>{c.me.name}</strong>）有效，与管理员及其他成员完全隔离；AppSecret 加密存储，页面仅展示是否已配置，留空保留原密钥。
         </Notice>
+      ) : tab === "voice" ? (
+        <Notice>
+          个人声音克隆数据严格按账号隔离：你在此配置的克隆声音仅绑定当前账号（<strong>{c.me.name}</strong>），与其他成员完全不共享，仅本人可用于视频配音生成（管理员可在后台查看全员音色清单）。
+        </Notice>
       ) : (
         <Notice>
           正在为当前登录账号（<strong>{c.me.name}</strong> · 登录名 <code>{c.me.username}</code>）修改密码；修改成功后本机自动保持登录状态，其他设备已登录会话将自动下线。
@@ -177,6 +369,17 @@ export default function PersonalSettingsPage(c: Ctx) {
             onClick={() => setTab("wechat")}
           >
             微信公众号
+            <ChevronRight size={14} />
+          </button>
+          <button
+            type="button"
+            className={tab === "voice" ? "active" : ""}
+            onClick={() => {
+              setTab("voice");
+              setVoiceMsg(null);
+            }}
+          >
+            声音克隆
             <ChevronRight size={14} />
           </button>
           <button
@@ -333,6 +536,227 @@ export default function PersonalSettingsPage(c: Ctx) {
               </form>
             ) : (
               <CartoonLoading compact text="正在读取个人微信公众号配置，请稍等…" />
+            )}
+          </Card>
+        ) : tab === "voice" ? (
+          <Card
+            title="个人声音克隆"
+            subtitle="上传本人清晰录音一键复刻专属配音音色，保存后自动用于你的短视频与数字人配音；声音数据仅归属本人，不与其他用户共享。"
+          >
+            {voiceLoadError && <p className="error-text" role="alert">{voiceLoadError}</p>}
+            {!voiceState ? (
+              <CartoonLoading compact text="正在读取个人声音克隆配置，请稍等…" />
+            ) : (
+              <div style={{ display: "grid", gap: 16 }}>
+                <div
+                  className="schema-preview"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div>
+                    <strong>音频服务状态：</strong>
+                    <Badge value={voiceState.service_ready ? "已就绪" : "待管理员开启"} />
+                    <span className="muted" style={{ marginLeft: 10, fontSize: 12 }}>
+                      {voiceState.default_voice
+                        ? `当前默认声音：${voiceState.default_voice.voice_name}（已配置 ${voiceState.voices.length}/${voiceState.max_voices} 个）`
+                        : `暂未配置个人克隆声音（最多可保存 ${voiceState.max_voices} 个）`}
+                    </span>
+                  </div>
+                  {voiceState.voices.length > 0 && c.can("assets") && (
+                    <button type="button" className="text-button" onClick={() => c.go("assets")}>
+                      <Mic size={13} />
+                      前往待发布任务使用
+                    </button>
+                  )}
+                </div>
+
+                {!voiceState.service_ready && (
+                  <p className="error-text" role="status">
+                    平台统一音频服务尚未启用或未完成密钥配置，请联系管理员在「系统设置 → 音频配置」开启后再上传克隆。
+                  </p>
+                )}
+
+                {voiceState.voices.length > 0 && (
+                  <div className="schema-preview">
+                    <h3 style={{ marginTop: 0, marginBottom: 10 }}>我的专属克隆声音（仅本人可用）</h3>
+                    <div style={{ display: "grid", gap: 10 }}>
+                      {voiceState.voices.map((item) => {
+                        const rowBusy = voiceActionBusyId === item.id;
+                        const isAuditioning = auditioningId === item.id;
+                        const isEditingName = renamingId === item.id;
+                        return (
+                          <div
+                            key={item.id}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 12,
+                              flexWrap: "wrap",
+                              padding: "10px 12px",
+                              borderRadius: 10,
+                              border: item.is_default ? "1px solid #bfdbfe" : "1px solid #e2e8f0",
+                              background: item.is_default ? "#f8fbff" : "#ffffff",
+                            }}
+                          >
+                            <div style={{ display: "grid", gap: 4, minWidth: 200 }}>
+                              {isEditingName ? (
+                                <div className="button-row" style={{ gap: 6 }}>
+                                  <input
+                                    aria-label="修改音色名称"
+                                    value={renameDraft}
+                                    maxLength={80}
+                                    disabled={rowBusy}
+                                    onChange={(e) => setRenameDraft(e.target.value)}
+                                    style={{ maxWidth: 220 }}
+                                  />
+                                  <button type="button" className="primary" disabled={rowBusy} onClick={() => void saveRenameVoice(item)}>
+                                    保存
+                                  </button>
+                                  <button type="button" disabled={rowBusy} onClick={() => { setRenamingId(""); setRenameDraft(""); }}>
+                                    取消
+                                  </button>
+                                </div>
+                              ) : (
+                                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                  <strong>{item.voice_name}</strong>
+                                  {item.is_default && <span className="badge good">默认声音</span>}
+                                </div>
+                              )}
+                              <small className="muted">
+                                音色 ID：<code>{item.voice_id}</code>
+                                {item.created_at ? ` · 创建于 ${fmt(item.created_at)}` : ""}
+                              </small>
+                            </div>
+                            <div className="button-row" style={{ gap: 6 }}>
+                              <button
+                                type="button"
+                                disabled={!voiceState.service_ready || Boolean(auditioningId) || rowBusy}
+                                onClick={() => void auditionVoice(item)}
+                              >
+                                {isAuditioning ? <Loader2 size={13} className="spin" /> : <Volume2 size={13} />}
+                                {isAuditioning ? "生成试听…" : "试听"}
+                              </button>
+                              {!item.is_default && (
+                                <button
+                                  type="button"
+                                  disabled={rowBusy}
+                                  onClick={() => void setDefaultVoice(item)}
+                                >
+                                  <Check size={13} />
+                                  设为默认
+                                </button>
+                              )}
+                              {!isEditingName && (
+                                <button
+                                  type="button"
+                                  disabled={rowBusy}
+                                  onClick={() => {
+                                    setRenamingId(item.id);
+                                    setRenameDraft(item.voice_name);
+                                  }}
+                                >
+                                  <Pencil size={13} />
+                                  重命名
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="danger"
+                                disabled={rowBusy}
+                                onClick={() => void deleteVoice(item)}
+                              >
+                                <Trash2 size={13} />
+                                删除
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    {auditionAudio && (
+                      <div style={{ marginTop: 12, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                        <small className="muted">试听「{auditionAudio.name}」：</small>
+                        <audio key={auditionAudio.url} controls autoPlay preload="auto" src={auditionAudio.url} />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <form onSubmit={submitVoiceClone} className="settings-form">
+                  <h3 style={{ margin: "4px 0 0" }}>上传录音克隆新音色</h3>
+                  <p className="muted" style={{ fontSize: 12, lineHeight: 1.6, margin: 0 }}>
+                    支持 MP3、M4A、WAV 格式，建议录制 10 秒–5 分钟安静环境下的清晰人声（不超过 20 MB）。克隆完成后会自动设为你的默认个人配音；复刻音色需在 7 天内至少使用一次配音以长期保留。
+                  </p>
+                  <Field label="选择参考音频文件（MP3 / M4A / WAV，≤ 20 MB）">
+                    <input
+                      ref={voiceFileInputRef}
+                      type="file"
+                      accept=".mp3,.m4a,.wav"
+                      disabled={voiceCloning || !voiceState.service_ready}
+                      onChange={(event) => {
+                        setVoiceMsg(null);
+                        const file = event.target.files?.[0];
+                        if (file && (!file.size || file.size > MAX_CLONE_BYTES)) {
+                          setVoiceMsg({ text: "参考音频须大于 0 且不超过 20 MB", error: true });
+                          setVoiceSample(undefined);
+                          if (voiceFileInputRef.current) voiceFileInputRef.current.value = "";
+                          return;
+                        }
+                        setVoiceSample(file);
+                      }}
+                    />
+                  </Field>
+                  {voiceLocalPreview && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                      <small className="muted">待上传录音试听：</small>
+                      <audio key={voiceLocalPreview} controls preload="metadata" src={voiceLocalPreview} />
+                    </div>
+                  )}
+                  <Field label="声音名称（可选，便于区分）">
+                    <input
+                      value={voiceName}
+                      maxLength={80}
+                      disabled={voiceCloning || !voiceState.service_ready}
+                      placeholder={`例如：${c.me.name}口播声音`}
+                      onChange={(e) => setVoiceName(e.target.value)}
+                    />
+                  </Field>
+                  <label className="check-row">
+                    <input
+                      type="checkbox"
+                      checked={voiceAuthorized}
+                      disabled={voiceCloning || !voiceState.service_ready}
+                      onChange={(e) => setVoiceAuthorized(e.target.checked)}
+                    />
+                    我确认这是本人录音或已获得声音权利人授权，同意上传用于个人专属声音复刻。
+                  </label>
+                  <div className="form-actions start">
+                    <button
+                      type="submit"
+                      className="primary"
+                      disabled={voiceCloning || !voiceSample || !voiceAuthorized || !voiceState.service_ready}
+                    >
+                      {voiceCloning ? <Loader2 size={14} className="spin" /> : <Mic size={14} />}
+                      {voiceCloning ? "正在克隆个人声音…" : "上传并克隆为我的声音"}
+                    </button>
+                  </div>
+                  {voiceMsg && (
+                    <p
+                      role={voiceMsg.error ? "alert" : "status"}
+                      className={voiceMsg.error ? "error-text" : "muted"}
+                      style={!voiceMsg.error ? { color: "#15803d", fontWeight: 500 } : undefined}
+                    >
+                      {voiceMsg.text}
+                    </p>
+                  )}
+                </form>
+              </div>
             )}
           </Card>
         ) : (

@@ -55,25 +55,34 @@ def test_non_admin_inherits_admin_system_audio_and_digital_human(tmp_path, monke
         bind = admin.put('/api/settings/framevideo/person', json={'person_id': 'C-sys-admin', 'confirmed': True})
         assert bind.status_code == 200, bind.text
 
-        # Non-admin (leader) CANNOT modify admin bindings, but DOES inherit them in pixel/config and enqueue
+        # Non-admin (leader) CANNOT modify admin bindings and does NOT inherit admin's personal cloned voice
+        # (cloned voices are strictly isolated per user), while still inheriting system audio service & avatar
         assert leader.get('/api/settings/framevideo/person').status_code == 403
         cfg = leader.get('/api/assets/pixel/config').json()
         assert cfg['enabled'] is True
         assert cfg['using_system_media'] is True
         assert cfg['minimax_available'] is True
-        assert cfg['minimax_voice_name'] == '系统克隆音色'
+        assert cfg['minimax_voice_configured'] is False
+        assert cfg['minimax_voice_name'] == ''
         assert cfg['personal_avatar'] == {'id': 'C-sys-admin', 'name': '管理员系统形象'}
 
-        # Leader creates, approves, and enqueues digital human video using admin's bound avatar & audio
+        # Leader creates, approves, and enqueues digital human video using system default voice & bound avatar
         draft = leader.post('/api/drafts', json={
             'ip_id': ip['id'], 'skill': 'original-video-writer',
             'title': '非管理员用系统音视频', 'body': '这是一条测试短视频文案，验证非管理员使用系统级音视频。',
         }).json()
         approved = leader.post(f"/api/drafts/{draft['id']}/approve", json={'version': draft['version']}).json()
-        queued = leader.post('/api/assets/pixel', data={
+        # Using saved cloned voice before configuring own voice is blocked (no sharing of admin's voice)
+        blocked = leader.post('/api/assets/pixel', data={
             'draft_id': approved['id'], 'version': str(approved['version']),
             'scheme': 'framevideo', 'variant': 'presenter', 'voice': 'minimax',
             'use_saved_reference': 'true', 'framevideo_self': 'true',
+        })
+        assert blocked.status_code == 409
+        queued = leader.post('/api/assets/pixel', data={
+            'draft_id': approved['id'], 'version': str(approved['version']),
+            'scheme': 'framevideo', 'variant': 'presenter', 'voice': 'male',
+            'framevideo_self': 'true',
         })
         assert queued.status_code == 202, queued.text
         assert queued.json()['framevideo_self'] is True

@@ -24,7 +24,7 @@ from sqlalchemy import select
 from .chanjing_person import official_person, person_binding
 from .chanjing_voice import official_voice, voice_binding
 from .db import Record, User, live_record, now, uid
-from .minimax_voice import minimax_settings
+from .minimax_voice import list_user_voices, minimax_settings, resolve_voice_for_user
 from .permissions import has_feature
 from . import pixel_voice
 from .integrations import minimax_tts, video_covers
@@ -302,7 +302,7 @@ def job_view(row):
     fields = ('draft_id', 'version', 'status', 'progress', 'error', 'cover', 'covers', 'cover_ratios',
               'scheme', 'variant', 'voice', 'replace_job_id',
               'transition_person', 'transition_gender', 'public_avatar_id', 'framevideo_self',
-              'personal_voice_name', 'cover_source', 'cover_error')
+              'personal_voice_name', 'minimax_voice_name', 'minimax_voice_record_id', 'cover_source', 'cover_error')
     payload = row.payload
     view = {'id': row.id, 'saved_voice': bool(payload.get('saved_voice')), **{field: payload[field] for field in fields if field in payload}}
     if payload['status'] == 'failed' and completed_cloud_video(payload):
@@ -435,8 +435,11 @@ def register(app, get_db, current, audit):
                     and variant.get('available') is not False
                 ):
                     variant['demo_url'] = str(app.url_path_for('style_demo', scheme=scheme['id'], variant=variant['id']))
-        minimax_voice_id = (minimax_cfg.get('voice_id') or '').strip() if minimax_enabled else ''
-        minimax_voice_name = ((minimax_cfg.get('voice_name') or '').strip() or minimax_voice_id) if minimax_voice_id else ''
+        user_voices = list_user_voices(db, user) if minimax_enabled else []
+        default_voice = next((v for v in user_voices if v.get('is_default')), user_voices[0] if user_voices else None)
+        minimax_voice_id = (default_voice['voice_id'] if default_voice else '')
+        minimax_voice_name = (default_voice['voice_name'] if default_voice else '')
+        minimax_voice_record_id = (default_voice['id'] if default_voice else '')
         audio_ok = audio_ready()
         pixkit_ok = (skill_dir() / 'scripts/pixkit.py').is_file()
         py_ok = Path(render_python()).is_file()
@@ -489,6 +492,16 @@ def register(app, get_db, current, audit):
             'minimax_available': minimax_enabled,
             'minimax_voice_configured': bool(minimax_voice_id),
             'minimax_voice_name': minimax_voice_name,
+            'minimax_voice_record_id': minimax_voice_record_id,
+            'minimax_voices': [
+                {
+                    'id': v['id'],
+                    'voice_id': v['voice_id'],
+                    'voice_name': v['voice_name'],
+                    'is_default': bool(v.get('is_default')),
+                }
+                for v in user_voices
+            ],
             'minimax_model': (minimax_cfg.get('model') or minimax_tts.DEFAULT_MODEL) if minimax_enabled else '',
             'clone_available': False,
             'clone_unavailable_reason': None,
@@ -569,6 +582,7 @@ def register(app, get_db, current, audit):
                 voice: Literal['male', 'female', 'clone', 'minimax', 'chanjing_self'] = Form(...),
                 reference_audio: UploadFile | None = File(None), reference_text: str = Form(''),
                 authorized: bool = Form(False), use_saved_reference: bool = Form(False),
+                voice_record_id: str = Form('', max_length=120),
                 scheme: Literal['pixel', 'lanshu', 'framevideo'] = Form('pixel'), variant: str = Form('', max_length=50),
                 prompt: str = Form('', max_length=600), replace_job_id: str = Form('', max_length=100),
                 transition_person: Literal['none', 'public', 'self'] = Form('none'),
@@ -624,7 +638,7 @@ def register(app, get_db, current, audit):
                 if not binding:
                     raise HTTPException(409, '请管理员先在系统设置中绑定审核通过的数字人形象')
                 person_id = binding['id']
-        if voice != 'minimax' and (reference_audio or reference_text or authorized or use_saved_reference):
+        if voice != 'minimax' and (reference_audio or reference_text or authorized or use_saved_reference or voice_record_id):
             raise HTTPException(422, '默认男女声不需要上传参考音频')
         allow_transition_gender = (
             (transition_person == 'public' and voice == 'minimax')
@@ -703,13 +717,17 @@ def register(app, get_db, current, audit):
         clip = b''
         if voice == 'minimax':
             if use_saved_reference:
-                saved_voice_id = (minimax_cfg.get('voice_id') or '').strip()
-                if not saved_voice_id:
-                    raise HTTPException(409, '系统设置尚未配置默认克隆音色 ID，请上传参考音频或先在「系统设置 → 音频配置」绑定')
-                payload['minimax_voice_id'] = saved_voice_id
+                chosen_voice = resolve_voice_for_user(db, user, voice_record_id)
+                if not chosen_voice:
+                    if user.role == 'admin':
+                        raise HTTPException(409, '尚未配置克隆音色，请先在「系统设置 → 音频配置」克隆并保存音色，或选择临时上传参考音频')
+                    raise HTTPException(409, '你尚未配置个人克隆声音，请先在「个人配置 → 声音克隆」完成声音克隆，或选择临时上传参考音频')
+                payload['minimax_voice_id'] = chosen_voice['voice_id']
+                payload['minimax_voice_name'] = chosen_voice['voice_name']
+                payload['minimax_voice_record_id'] = chosen_voice['id']
             else:
                 if not reference_audio or not authorized:
-                    raise HTTPException(422, '请上传有权使用的参考音频并确认授权，或选择已配置的默认克隆音色')
+                    raise HTTPException(422, '请上传有权使用的参考音频并确认授权，或选择已配置的个人克隆声音')
                 extension = Path(reference_audio.filename or '').suffix.lower()
                 if extension not in minimax_tts.CLONE_MIME_TYPES:
                     raise HTTPException(422, '参考音频支持 MP3、M4A、WAV')
