@@ -271,3 +271,171 @@ def test_personal_voice_clone_strict_isolation_and_admin_overview(tmp_path, monk
     # Admin deletes Member B's voice -> Member B now has 0 voices
     assert admin.delete(f"/api/my/voice-clone/{v_b1['id']}").status_code == 200
     assert member_b.get('/api/my/voice-clone').raise_for_status().json()['voices'] == []
+
+
+def test_personal_minimax_api_key_config_parity_and_strict_isolation(tmp_path, monkeypatch):
+    from backend.app.minimax_voice import resolve_job_minimax_config
+
+    app = create_app(tmp_path)
+    admin = _login(TestClient(app), 'admin', 'admin')
+
+    team = admin.post('/api/teams', json={'name': '华东团队'}).raise_for_status().json()
+    ip = admin.post('/api/ips', json={'name': '少儿保单IP', 'team_id': team['id']}).raise_for_status().json()
+    admin.put('/api/settings', json={'pixel_media': {'enabled': True}}).raise_for_status()
+
+    admin.post('/api/users', json={
+        'username': 'boss_a', 'name': '张总', 'password': 'BossAPassword123!',
+        'role': 'leader', 'team_id': team['id'], 'ip_ids': [ip['id']],
+    }).raise_for_status()
+    admin.post('/api/users', json={
+        'username': 'boss_b', 'name': '陈总', 'password': 'BossBPassword123!',
+        'role': 'member', 'team_id': team['id'], 'ip_ids': [ip['id']],
+    }).raise_for_status()
+
+    boss_a = _login(TestClient(app), 'boss_a', 'BossAPassword123!')
+    boss_b = _login(TestClient(app), 'boss_b', 'BossBPassword123!')
+
+    auth_seen: list[tuple[str, str]] = []
+    fake_mp3_hex = b'ID3\x03\x00personal-mp3'.hex()
+
+    def handler(request: httpx.Request):
+        auth = request.headers.get('Authorization', '')
+        auth_seen.append((request.url.path, auth))
+        if request.url.path.endswith('/get_voice'):
+            if auth == 'Bearer sk-boss-a-key':
+                return httpx.Response(200, json={
+                    'base_resp': {'status_code': 0, 'status_msg': 'success'},
+                    'voice_cloning': [{'voice_id': 'shared_name_voice_01', 'voice_name': '张总云端主声'}],
+                })
+            if auth == 'Bearer sk-boss-b-key':
+                return httpx.Response(200, json={
+                    'base_resp': {'status_code': 0, 'status_msg': 'success'},
+                    'voice_cloning': [{'voice_id': 'shared_name_voice_01', 'voice_name': '陈总云端主声'}],
+                })
+            return httpx.Response(401)
+        if request.url.path.endswith('/files/upload'):
+            return httpx.Response(200, json={
+                'base_resp': {'status_code': 0, 'status_msg': 'success'},
+                'file': {'file_id': 20002},
+            })
+        if request.url.path.endswith('/voice_clone'):
+            return httpx.Response(200, json={
+                'base_resp': {'status_code': 0, 'status_msg': 'success'},
+                'input_sensitive': False,
+            })
+        if request.url.path.endswith('/t2a_v2'):
+            return httpx.Response(200, json={
+                'base_resp': {'status_code': 0, 'status_msg': 'success'},
+                'data': {'audio': fake_mp3_hex, 'status': 2},
+            })
+        return httpx.Response(404)
+
+    orig_init = minimax_tts.MiniMaxTTSClient.__init__
+
+    def patched_init(self, *args, **kwargs):
+        kwargs['transport'] = httpx.MockTransport(handler)
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(minimax_tts.MiniMaxTTSClient, '__init__', patched_init)
+    monkeypatch.setattr('backend.app.pixel_media.render_ready', lambda: True)
+
+    # Validation parity with admin: rejects SSRF base_url & unsupported model
+    assert boss_a.put('/api/my/voice-clone/settings', json={
+        'base_url': 'http://169.254.169.254/v1',
+        'enabled': True,
+    }).status_code == 422
+    assert boss_a.put('/api/my/voice-clone/settings', json={
+        'model': 'unknown-model',
+    }).status_code == 422
+
+    # Without own API key, /my/voice-clone/check is strictly blocked (never queries admin or other users)
+    assert boss_a.post('/api/my/voice-clone/check', json={}).status_code == 409
+
+    # Boss A saves personal MiniMax config (admin platform audio is completely disabled/unconfigured!)
+    saved_a = boss_a.put('/api/my/voice-clone/settings', json={
+        'base_url': 'https://api.minimaxi.com/v1',
+        'api_key': 'sk-boss-a-key',
+        'group_id': 'grp_a',
+        'model': 'speech-2.8-turbo',
+        'voice_id': 'shared_name_voice_01',
+        'voice_name': '张总个人声音',
+        'enabled': True,
+    })
+    assert saved_a.status_code == 200, saved_a.text
+    assert 'sk-boss-a-key' not in saved_a.text
+    body_a = saved_a.json()
+    assert body_a['service_ready'] is True
+    assert body_a['credential_source'] == 'personal'
+    assert body_a['personal_config']['api_key_configured'] is True
+    assert body_a['personal_config']['model'] == 'speech-2.8-turbo'
+    assert body_a['personal_config']['group_id'] == 'grp_a'
+    assert len(body_a['voices']) == 1
+    assert body_a['voices'][0]['credential_scope'] == 'personal'
+    voice_a_id = body_a['voices'][0]['id']
+
+    # Boss A tests connection -> calls /get_voice with Boss A's OWN key
+    chk_a = boss_a.post('/api/my/voice-clone/check', json={}).raise_for_status().json()
+    assert chk_a['ok'] is True
+    assert chk_a['cloned_voices'][0]['voice_name'] == '张总云端主声'
+    assert auth_seen[-1] == ('/v1/get_voice', 'Bearer sk-boss-a-key')
+
+    # Boss B has NO access to Boss A's API key or voice
+    state_b = boss_b.get('/api/my/voice-clone').raise_for_status().json()
+    assert state_b['service_ready'] is False
+    assert state_b['credential_source'] == 'none'
+    assert state_b['personal_config']['api_key_configured'] is False
+    assert state_b['voices'] == []
+    assert boss_b.post('/api/my/voice-clone/check', json={}).status_code == 409
+    assert boss_b.get('/api/assets/pixel/config').raise_for_status().json()['minimax_available'] is False
+
+    # Boss B saves Boss B's OWN separate API key & uses the same voice_id string in their own MiniMax account
+    saved_b = boss_b.put('/api/my/voice-clone/settings', json={
+        'base_url': 'https://api.minimaxi.com/v1',
+        'api_key': 'sk-boss-b-key',
+        'model': 'speech-2.8-hd',
+        'voice_id': 'shared_name_voice_01',
+        'voice_name': '陈总个人声音',
+        'enabled': True,
+    }).raise_for_status().json()
+    assert saved_b['service_ready'] is True
+    assert saved_b['credential_source'] == 'personal'
+    voice_b_id = saved_b['voices'][0]['id']
+
+    # Preview uses each owner's own API key (including when Admin previews Boss A's voice!)
+    assert boss_a.post(f'/api/my/voice-clone/{voice_a_id}/preview', json={}).status_code == 200
+    assert auth_seen[-1] == ('/v1/t2a_v2', 'Bearer sk-boss-a-key')
+    assert boss_b.post(f'/api/my/voice-clone/{voice_b_id}/preview', json={}).status_code == 200
+    assert auth_seen[-1] == ('/v1/t2a_v2', 'Bearer sk-boss-b-key')
+    assert admin.post(f'/api/my/voice-clone/{voice_a_id}/preview', json={}).status_code == 200
+    assert auth_seen[-1] == ('/v1/t2a_v2', 'Bearer sk-boss-a-key')
+
+    # Enqueue video for Boss A works without platform MiniMax key & resolves Boss A's exact key in worker
+    px_a = boss_a.get('/api/assets/pixel/config').raise_for_status().json()
+    assert px_a['minimax_available'] is True
+    assert px_a['minimax_credential_source'] == 'personal'
+    assert px_a['minimax_voice_name'] == '张总个人声音'
+
+    draft_a = _make_approved_draft(boss_a, ip['id'], '张总独立密钥口播')
+    job_a = boss_a.post('/api/assets/pixel', data={
+        'draft_id': draft_a['id'], 'version': str(draft_a['version']),
+        'scheme': 'pixel', 'variant': 'arcade', 'voice': 'minimax',
+        'use_saved_reference': 'true', 'voice_record_id': voice_a_id,
+    }).raise_for_status().json()
+    with app.state.Session() as db:
+        row_a = db.get(Record, job_a['id'])
+        assert row_a.payload['minimax_credential_scope'] == 'personal'
+        resolved = resolve_job_minimax_config(db, row_a.payload['requested_by'], 'personal', app.state.secrets)
+        assert minimax_tts.configured_api_key(resolved, app.state.secrets) == 'sk-boss-a-key'
+
+    # Admin sees BOTH Boss A and Boss B personal voices tagged credential_scope='personal'
+    admin_all = admin.get('/api/settings/minimax-tts/voices').raise_for_status().json()['voices']
+    assert {v['voice_name'] for v in admin_all} == {'张总个人声音', '陈总个人声音'}
+    assert all(v['credential_scope'] == 'personal' for v in admin_all)
+
+    # Clearing Boss A's personal API key does NOT affect Boss B's personal API key
+    cleared_a = boss_a.delete('/api/my/voice-clone/secret').raise_for_status().json()
+    assert cleared_a['personal_config']['api_key_configured'] is False
+    assert cleared_a['service_ready'] is False
+    still_b = boss_b.get('/api/my/voice-clone').raise_for_status().json()
+    assert still_b['personal_config']['api_key_configured'] is True
+    assert still_b['service_ready'] is True

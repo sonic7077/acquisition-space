@@ -11,6 +11,7 @@ type AdminUserVoice = {
   voice_name: string;
   is_default: boolean;
   source?: string;
+  credential_scope?: "personal" | "system";
   owner_id: string;
   owner_name: string;
   owner_username: string;
@@ -368,6 +369,9 @@ export default function MiniMaxVoiceSettings({
                     <td>
                       <span>{item.voice_name}</span>
                       {item.is_default && <span className="badge" style={{ marginLeft: 6 }}>默认</span>}
+                      <span className="badge" style={{ marginLeft: 6 }}>
+                        {item.credential_scope === "personal" ? "个人密钥" : "平台服务"}
+                      </span>
                     </td>
                     <td><code>{item.voice_id}</code></td>
                     <td><small className="muted">{item.created_at ? fmt(item.created_at) : "历史配置"}</small></td>
@@ -375,7 +379,7 @@ export default function MiniMaxVoiceSettings({
                       <div className="button-row" style={{ gap: 6 }}>
                         <button
                           type="button"
-                          disabled={!hasKey || Boolean(auditioningId) || isDeleting}
+                          disabled={(!hasKey && item.credential_scope !== "personal") || Boolean(auditioningId) || isDeleting}
                           onClick={() => void auditionUserVoice(item)}
                         >
                           {isAuditioning ? <Loader2 size={12} className="spin" /> : <Volume2 size={12} />}

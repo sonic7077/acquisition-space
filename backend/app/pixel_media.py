@@ -24,7 +24,13 @@ from sqlalchemy import select
 from .chanjing_person import official_person, person_binding
 from .chanjing_voice import official_voice, voice_binding
 from .db import Record, User, live_record, now, uid
-from .minimax_voice import list_user_voices, minimax_settings, resolve_voice_for_user
+from .minimax_voice import (
+    effective_minimax_settings,
+    list_user_voices,
+    minimax_settings,
+    resolve_job_minimax_config,
+    resolve_voice_for_user,
+)
 from .permissions import has_feature
 from . import pixel_voice
 from .integrations import minimax_tts, video_covers
@@ -394,8 +400,8 @@ def register(app, get_db, current, audit):
     @app.get('/api/assets/pixel/config')
     def config(user=Depends(current), db=Depends(get_db)):
         saved = settings(db)
-        minimax_cfg = minimax_settings(db)
-        minimax_enabled = minimax_tts.minimax_ready(minimax_cfg, app.state.secrets)
+        minimax_cfg, minimax_cred_source = effective_minimax_settings(db, user, app.state.secrets)
+        minimax_enabled = minimax_cred_source != 'none'
         pixel_env_ok = render_ready()
         lanshu_env_ok = lanshu_runtime_ready()
         pixel = bool(saved.get('enabled') and pixel_env_ok and minimax_enabled)
@@ -490,6 +496,7 @@ def register(app, get_db, current, audit):
             'personal_avatar': person_binding(db, user, frame_credentials, allow_system_fallback=True) if frame_on else None,
             'personal_voice': None,
             'minimax_available': minimax_enabled,
+            'minimax_credential_source': minimax_cred_source,
             'minimax_voice_configured': bool(minimax_voice_id),
             'minimax_voice_name': minimax_voice_name,
             'minimax_voice_record_id': minimax_voice_record_id,
@@ -599,13 +606,15 @@ def register(app, get_db, current, audit):
             if existing.payload['status'] == 'failed':
                 raise HTTPException(409, '数字人已生成视频，请先恢复现有任务')
         saved = settings(db)
-        minimax_cfg = minimax_settings(db)
+        minimax_cfg, minimax_cred_source = effective_minimax_settings(db, user, app.state.secrets)
         variant = variant or next(iter(STYLES[scheme]))
         framevideo = scheme == 'framevideo'
         if variant not in STYLES[scheme]:
             raise HTTPException(422, '请选择当前方案支持的风格')
-        if not minimax_tts.minimax_ready(minimax_cfg, app.state.secrets):
-            raise HTTPException(409, '请管理员先在「系统设置 → 音频配置」启用并配置音频服务')
+        if minimax_cred_source == 'none':
+            if user.role == 'admin':
+                raise HTTPException(409, '请管理员先在「系统设置 → 音频配置」启用并配置音频服务')
+            raise HTTPException(409, '请先在「个人配置 → 声音克隆」配置你的个人音频 API Key，或联系管理员启用平台音频服务')
         if framevideo:
             agent = variant == 'agent'
             direct_config = framevideo_settings(db)
@@ -714,6 +723,7 @@ def register(app, get_db, current, audit):
             payload['replace_job_id'] = replace_job_id
         if use_saved_reference and (voice not in ('clone', 'minimax') or reference_audio or reference_text):
             raise HTTPException(422, '请选择一种参考音频来源')
+        payload['minimax_credential_scope'] = minimax_cred_source
         clip = b''
         if voice == 'minimax':
             if use_saved_reference:
@@ -722,9 +732,16 @@ def register(app, get_db, current, audit):
                     if user.role == 'admin':
                         raise HTTPException(409, '尚未配置克隆音色，请先在「系统设置 → 音频配置」克隆并保存音色，或选择临时上传参考音频')
                     raise HTTPException(409, '你尚未配置个人克隆声音，请先在「个人配置 → 声音克隆」完成声音克隆，或选择临时上传参考音频')
+                voice_scope = chosen_voice.get('credential_scope') or minimax_cred_source
+                voice_cfg = resolve_job_minimax_config(db, user.id, voice_scope, app.state.secrets)
+                if not minimax_tts.minimax_ready(voice_cfg, app.state.secrets):
+                    if voice_scope == 'personal':
+                        raise HTTPException(409, '该音色绑定了你的个人音频 API Key，请先在「个人配置 → 声音克隆」确认个人音频已启用且密钥有效')
+                    raise HTTPException(409, '该音色绑定的平台音频服务已停用，请在「个人配置 → 声音克隆」重新克隆或联系管理员开启')
                 payload['minimax_voice_id'] = chosen_voice['voice_id']
                 payload['minimax_voice_name'] = chosen_voice['voice_name']
                 payload['minimax_voice_record_id'] = chosen_voice['id']
+                payload['minimax_credential_scope'] = voice_scope
             else:
                 if not reference_audio or not authorized:
                     raise HTTPException(422, '请上传有权使用的参考音频并确认授权，或选择已配置的个人克隆声音')
@@ -1286,7 +1303,9 @@ def run_locked(app):
         work = job_root(app, key)
         draft = still_writable(db, row)
         saved = settings(db)
-        minimax_config = minimax_settings(db)
+        minimax_job_owner = row.payload.get('requested_by')
+        minimax_job_scope = row.payload.get('minimax_credential_scope')
+        minimax_config = resolve_job_minimax_config(db, minimax_job_owner, minimax_job_scope, app.state.secrets)
         image_settings = cover_settings(db)
         cover_only = row.payload.get('cover_only', False)
         api_covers = bool(image_settings.get('enabled'))
@@ -1478,7 +1497,10 @@ def run_locked(app):
                               else settings(db).get('enabled'))
         if (not still_writable(db, row) or (not cover_only and not local_recovery and not generation_enabled)
                 or ((framevideo or transition) and not (cover_only or local_recovery) and framevideo_settings(db, agent=agent) != frame_config)
-                or (using_minimax and not minimax_tts.minimax_ready(minimax_settings(db), app.state.secrets))
+                or (using_minimax and not minimax_tts.minimax_ready(
+                    resolve_job_minimax_config(db, minimax_job_owner, minimax_job_scope, app.state.secrets),
+                    app.state.secrets,
+                ))
                 or (cloning and clone_engine(settings(db)) != engine)):
             error = '生成期间稿件版本、权限或配置已变化，请重新提交'
         elif row.payload.get('reference_digest') and not matching_reference(app, db, row):

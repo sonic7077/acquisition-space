@@ -1,4 +1,4 @@
-"""Per-user MiniMax voice cloning (strictly isolated) and admin overview/check endpoints."""
+"""Per-user MiniMax audio settings, voice cloning (strictly isolated), and admin overview endpoints."""
 from pathlib import Path
 import re
 from uuid import uuid4
@@ -14,6 +14,7 @@ from .integrations.minimax_tts import (
     CLONE_MIME_TYPES,
     DEFAULT_BASE_URL,
     DEFAULT_MODEL,
+    SUPPORTED_MODELS,
     MiniMaxTTSClient,
     configured_api_key,
     minimax_ready,
@@ -23,6 +24,7 @@ from .integrations.minimax_tts import (
 from .security import admin_only
 
 VOICE_KIND = 'user_minimax_voice'
+SETTINGS_KIND = 'user_minimax_settings'
 MAX_VOICES_PER_USER = 20
 PREVIEW_SAMPLE_TEXT = '你好，这是我的专属克隆音色试听效果。'
 
@@ -30,6 +32,62 @@ PREVIEW_SAMPLE_TEXT = '你好，这是我的专属克隆音色试听效果。'
 def minimax_settings(db) -> dict:
     row = db.get(Record, 'system-settings')
     return dict((row.payload or {}).get('minimax_tts') or {}) if row else {}
+
+
+def personal_settings_key(user_id: str) -> str:
+    return f'user-minimax-settings:{user_id}'
+
+
+def personal_minimax_settings(db, user_id: str | None) -> dict:
+    if not user_id:
+        return {}
+    row = db.get(Record, personal_settings_key(user_id))
+    if not row or row.kind != SETTINGS_KIND or row.owner_id != user_id:
+        return {}
+    return dict(row.payload or {})
+
+
+def mask_personal_minimax_settings(cfg: dict) -> dict:
+    return {
+        'base_url': (cfg.get('base_url') or DEFAULT_BASE_URL).strip() or DEFAULT_BASE_URL,
+        'api_key_configured': bool(cfg.get('api_key_encrypted')),
+        'group_id': (cfg.get('group_id') or '').strip(),
+        'model': (cfg.get('model') or DEFAULT_MODEL).strip() or DEFAULT_MODEL,
+        'voice_id': (cfg.get('voice_id') or '').strip(),
+        'voice_name': (cfg.get('voice_name') or '').strip(),
+        'enabled': bool(cfg.get('enabled', True)) if cfg else False,
+    }
+
+
+def effective_minimax_settings(db, user_or_id: User | str | None, secrets) -> tuple[dict, str]:
+    """Return `(config_dict, credential_source)` where `credential_source` is 'personal' | 'system' | 'none'.
+
+    If the user has enabled and configured their own personal MiniMax API key, prefer it strictly.
+    Otherwise fall back to the admin-configured platform audio service (if enabled).
+    """
+    uid = user_or_id.id if isinstance(user_or_id, User) else (user_or_id or '')
+    personal_cfg = personal_minimax_settings(db, uid)
+    if personal_cfg and minimax_ready(personal_cfg, secrets):
+        return personal_cfg, 'personal'
+    sys_cfg = minimax_settings(db)
+    if minimax_ready(sys_cfg, secrets):
+        return sys_cfg, 'system'
+    return {}, 'none'
+
+
+def resolve_job_minimax_config(
+    db,
+    owner_id: str | None,
+    credential_scope: str | None,
+    secrets,
+) -> dict:
+    """Resolve the exact MiniMax config for a background video job or voice preview."""
+    if credential_scope == 'personal':
+        return personal_minimax_settings(db, owner_id)
+    if credential_scope == 'system':
+        return minimax_settings(db)
+    cfg, _ = effective_minimax_settings(db, owner_id, secrets)
+    return cfg
 
 
 def _voice_view(row: Record) -> dict:
@@ -41,6 +99,7 @@ def _voice_view(row: Record) -> dict:
         'voice_name': (p.get('voice_name') or '').strip() or vid,
         'is_default': bool(p.get('is_default')),
         'source': p.get('source') or 'cloned',
+        'credential_scope': p.get('credential_scope') or 'system',
         'owner_id': row.owner_id,
         'created_at': row.created_at,
         'updated_at': row.updated_at,
@@ -52,14 +111,6 @@ def _user_voice_rows(db, owner_id: str) -> list[Record]:
         r for r in db.scalars(select(Record).where(Record.kind == VOICE_KIND, Record.owner_id == owner_id))
         if live_record(r, VOICE_KIND) and (r.payload or {}).get('voice_id')
     ]
-    rows.sort(
-        key=lambda r: (
-            0 if (r.payload or {}).get('is_default') else 1,
-            str(r.updated_at or ''),
-            str(r.created_at or ''),
-        ),
-    )
-    # Keep default first, others newest-first
     defaults = [r for r in rows if (r.payload or {}).get('is_default')]
     others = [r for r in rows if not (r.payload or {}).get('is_default')]
     defaults.sort(key=lambda r: (str(r.updated_at or ''), str(r.created_at or '')), reverse=True)
@@ -85,6 +136,7 @@ def list_user_voices(db, user: User, *, include_admin_legacy: bool = True) -> li
                 'voice_name': legacy_name,
                 'is_default': True,
                 'source': 'legacy_system',
+                'credential_scope': 'system',
                 'owner_id': user.id,
                 'created_at': None,
                 'updated_at': None,
@@ -122,11 +174,24 @@ def resolve_voice_for_user(db, user: User, record_id: str | None = None) -> dict
     return _voice_view(row)
 
 
-def _check_voice_id_available(db, voice_id: str, owner_id: str, *, allow_system_match: bool = False) -> None:
+def _check_voice_id_available(
+    db,
+    voice_id: str,
+    owner_id: str,
+    *,
+    allow_system_match: bool = False,
+    credential_scope: str = 'system',
+) -> None:
+    if credential_scope == 'personal':
+        # Personal API key uses the user's own isolated MiniMax account; no cross-user voice_id collision.
+        return
     for r in db.scalars(select(Record).where(Record.kind == VOICE_KIND)):
         if not live_record(r, VOICE_KIND):
             continue
-        if (r.payload or {}).get('voice_id') == voice_id and r.owner_id != owner_id:
+        p = r.payload or {}
+        if (p.get('credential_scope') or 'system') != 'system':
+            continue
+        if p.get('voice_id') == voice_id and r.owner_id != owner_id:
             raise HTTPException(409, '该音色 ID 已被其他用户占用，请更换其他 ID 或留空自动生成')
     if not allow_system_match:
         sys_vid = (minimax_settings(db).get('voice_id') or '').strip()
@@ -142,8 +207,15 @@ def upsert_user_voice(
     *,
     set_default: bool = True,
     source: str = 'cloned',
+    credential_scope: str = 'system',
 ) -> Record:
-    _check_voice_id_available(db, voice_id, owner.id, allow_system_match=(owner.role == 'admin'))
+    _check_voice_id_available(
+        db,
+        voice_id,
+        owner.id,
+        allow_system_match=(owner.role == 'admin'),
+        credential_scope=credential_scope,
+    )
     own_rows = _user_voice_rows(db, owner.id)
     existing = next((r for r in own_rows if (r.payload or {}).get('voice_id') == voice_id), None)
     if existing is None and len(own_rows) >= MAX_VOICES_PER_USER:
@@ -166,6 +238,7 @@ def upsert_user_voice(
             'voice_name': cleaned_name,
             'is_default': make_default or bool((existing.payload or {}).get('is_default')),
             'source': source or (existing.payload or {}).get('source') or 'cloned',
+            'credential_scope': credential_scope or (existing.payload or {}).get('credential_scope') or 'system',
         }
         existing.updated_at = now()
         return existing
@@ -179,6 +252,7 @@ def upsert_user_voice(
             'voice_name': cleaned_name,
             'is_default': make_default,
             'source': source,
+            'credential_scope': credential_scope,
         },
     )
     db.add(rec)
@@ -204,6 +278,21 @@ def _sync_admin_system_voice(db, voice_id: str | None, voice_name: str | None) -
         row.updated_at = now()
 
 
+def _sync_personal_default_voice(db, owner_id: str, voice_id: str | None, voice_name: str | None) -> None:
+    row = db.get(Record, personal_settings_key(owner_id))
+    if not row or row.kind != SETTINGS_KIND or row.owner_id != owner_id:
+        return
+    payload = dict(row.payload or {})
+    if voice_id:
+        payload['voice_id'] = voice_id
+        payload['voice_name'] = (voice_name or '').strip() or voice_id
+    else:
+        payload.pop('voice_id', None)
+        payload.pop('voice_name', None)
+    row.payload = payload
+    row.updated_at = now()
+
+
 def _generate_personal_voice_id(user_id: str) -> str:
     prefix = re.sub(r'[^A-Za-z0-9]', '', str(user_id or ''))[:8] or 'usr'
     return f'u{prefix}_{uuid4().hex[:12]}'
@@ -219,11 +308,12 @@ def list_all_voices_for_admin(db, admin_user: User) -> list[dict]:
         r for r in db.scalars(select(Record).where(Record.kind == VOICE_KIND))
         if live_record(r, VOICE_KIND) and (r.payload or {}).get('voice_id')
     ]
-    seen_vids: set[str] = set()
+    seen_system_vids: set[str] = set()
     items: list[dict] = []
     for r in rows:
         base = _voice_view(r)
-        seen_vids.add(base['voice_id'])
+        if base['credential_scope'] == 'system':
+            seen_system_vids.add(base['voice_id'])
         owner = users_by_id.get(r.owner_id)
         items.append({
             **base,
@@ -234,10 +324,9 @@ def list_all_voices_for_admin(db, admin_user: User) -> list[dict]:
             'is_self': r.owner_id == admin_user.id,
         })
 
-    # Include legacy system-settings default voice (if any) attributed to admin when not yet stored as a record
     cfg = minimax_settings(db)
     legacy_vid = (cfg.get('voice_id') or '').strip()
-    if legacy_vid and legacy_vid not in seen_vids:
+    if legacy_vid and legacy_vid not in seen_system_vids:
         legacy_name = (cfg.get('voice_name') or '').strip() or legacy_vid
         items.append({
             'id': 'legacy-admin',
@@ -245,6 +334,7 @@ def list_all_voices_for_admin(db, admin_user: User) -> list[dict]:
             'voice_name': legacy_name,
             'is_default': True,
             'source': 'legacy_system',
+            'credential_scope': 'system',
             'owner_id': admin_user.id,
             'owner_name': admin_user.name or admin_user.username,
             'owner_username': admin_user.username,
@@ -266,6 +356,16 @@ def list_all_voices_for_admin(db, admin_user: User) -> list[dict]:
     return items
 
 
+class PersonalMiniMaxSettingsInput(BaseModel):
+    base_url: str | None = Field(default=None, max_length=500)
+    api_key: str | None = Field(default=None, max_length=2000)
+    group_id: str | None = Field(default=None, max_length=64)
+    model: str | None = Field(default=None, max_length=80)
+    voice_id: str | None = Field(default=None, max_length=256)
+    voice_name: str | None = Field(default=None, max_length=80)
+    enabled: bool | None = None
+
+
 class VoicePatchInput(BaseModel):
     voice_name: str | None = Field(default=None, max_length=80)
     is_default: bool | None = None
@@ -276,14 +376,13 @@ class VoicePreviewInput(BaseModel):
 
 
 def register(app, get_db, current, audit):
-    def build_client(db, *, require_enabled: bool = False):
-        cfg = minimax_settings(db)
+    def build_client_from_cfg(cfg: dict, *, require_enabled: bool = False, missing_msg: str | None = None):
         if require_enabled and not minimax_ready(cfg, app.state.secrets):
-            raise HTTPException(409, '音频服务尚未启用或未配置，请联系管理员在「系统设置 → 音频配置」开启')
+            raise HTTPException(409, missing_msg or '音频服务尚未启用或未配置 API Key')
         try:
             api_key = configured_api_key(cfg, app.state.secrets)
             if not api_key:
-                raise IntegrationError('请先保存音频服务 API Key')
+                raise IntegrationError(missing_msg or '请先保存音频服务 API Key')
             base_url = validate_base_url(cfg.get('base_url') or DEFAULT_BASE_URL)
         except (IntegrationError, ValueError) as exc:
             raise HTTPException(409, str(exc)) from None
@@ -293,6 +392,28 @@ def register(app, get_db, current, audit):
             group_id=cfg.get('group_id') or '',
             model=cfg.get('model') or DEFAULT_MODEL,
         )
+
+    def build_system_client(db):
+        return build_client_from_cfg(minimax_settings(db), require_enabled=False)
+
+    def _my_voice_clone_payload(db, user: User) -> dict:
+        eff_cfg, cred_source = effective_minimax_settings(db, user, app.state.secrets)
+        sys_ready = minimax_ready(minimax_settings(db), app.state.secrets)
+        p_cfg = personal_minimax_settings(db, user.id)
+        ready = cred_source != 'none'
+        voices = list_user_voices(db, user)
+        default_v = next((v for v in voices if v.get('is_default')), voices[0] if voices else None)
+        return {
+            'service_ready': ready,
+            'credential_source': cred_source,
+            'system_service_ready': sys_ready,
+            'enabled': bool(eff_cfg.get('enabled')) if eff_cfg else False,
+            'model': (eff_cfg.get('model') or DEFAULT_MODEL) if ready else '',
+            'max_voices': MAX_VOICES_PER_USER,
+            'personal_config': mask_personal_minimax_settings(p_cfg),
+            'voices': voices,
+            'default_voice': default_v,
+        }
 
     def _read_clone_upload(reference_audio: UploadFile, authorized: bool) -> tuple[str, bytes]:
         if not authorized:
@@ -306,22 +427,123 @@ def register(app, get_db, current, audit):
             raise HTTPException(422, '参考音频须大于 0 且不超过 20 MB')
         return filename, content
 
-    # ---------- Personal per-user voice clone endpoints (strictly isolated) ----------
+    # ---------- Personal per-user MiniMax config & voice clone endpoints (strictly isolated) ----------
 
     @app.get('/api/my/voice-clone')
     def get_my_voice_clone(user=Depends(current), db=Depends(get_db)):
-        cfg = minimax_settings(db)
-        ready = minimax_ready(cfg, app.state.secrets)
-        voices = list_user_voices(db, user)
-        default_v = next((v for v in voices if v.get('is_default')), voices[0] if voices else None)
-        return {
-            'service_ready': ready,
-            'enabled': bool(cfg.get('enabled')),
-            'model': (cfg.get('model') or DEFAULT_MODEL) if ready else '',
-            'max_voices': MAX_VOICES_PER_USER,
-            'voices': voices,
-            'default_voice': default_v,
-        }
+        return _my_voice_clone_payload(db, user)
+
+    @app.put('/api/my/voice-clone/settings')
+    def save_my_voice_clone_settings(
+        data: PersonalMiniMaxSettingsInput,
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        key = personal_settings_key(user.id)
+        row = db.get(Record, key)
+        merged = dict(row.payload or {}) if (row and row.kind == SETTINGS_KIND and row.owner_id == user.id) else {}
+        patch = data.model_dump(exclude_unset=True)
+
+        if 'base_url' in patch:
+            raw_url = (patch['base_url'] or '').strip()
+            merged['base_url'] = raw_url or DEFAULT_BASE_URL
+        if 'group_id' in patch:
+            gid = (patch['group_id'] or '').strip()
+            if len(gid) > 64:
+                raise HTTPException(422, '分组 ID 不能超过 64 字符')
+            merged['group_id'] = gid
+        if 'model' in patch:
+            raw_model = (patch['model'] or '').strip() or DEFAULT_MODEL
+            if raw_model not in SUPPORTED_MODELS:
+                raise HTTPException(422, '请选择支持的音频合成模型')
+            merged['model'] = raw_model
+        else:
+            merged.setdefault('model', DEFAULT_MODEL)
+        if 'enabled' in patch and patch['enabled'] is not None:
+            merged['enabled'] = bool(patch['enabled'])
+        elif 'enabled' not in merged:
+            merged['enabled'] = True
+        if 'api_key' in patch:
+            raw_key = patch['api_key']
+            if raw_key is None:
+                merged.pop('api_key_encrypted', None)
+            elif isinstance(raw_key, str) and raw_key.strip():
+                merged['api_key_encrypted'] = app.state.secrets.encrypt(raw_key.strip())
+
+        if merged.get('base_url') or merged.get('enabled') or merged.get('api_key_encrypted'):
+            try:
+                merged['base_url'] = validate_base_url(merged.get('base_url') or DEFAULT_BASE_URL)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+
+        if 'voice_id' in patch:
+            raw_vid = (patch['voice_id'] or '').strip()
+            if raw_vid:
+                try:
+                    merged['voice_id'] = validate_voice_id(raw_vid, for_clone=False)
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from None
+            else:
+                merged.pop('voice_id', None)
+        if 'voice_name' in patch:
+            raw_vname = (patch['voice_name'] or '').strip()
+            if raw_vname:
+                merged['voice_name'] = raw_vname[:80]
+            else:
+                merged.pop('voice_name', None)
+
+        if row is None:
+            db.add(Record(id=key, kind=SETTINGS_KIND, owner_id=user.id, payload=merged))
+        else:
+            row.payload = merged
+            row.updated_at = now()
+        db.flush()
+
+        # If the user entered/bound a voice_id, sync it into their personal voice list with proper scope
+        bound_vid = (merged.get('voice_id') or '').strip()
+        if 'voice_id' in patch and bound_vid:
+            scope = 'personal' if merged.get('api_key_encrypted') else 'system'
+            bound_name = (merged.get('voice_name') or '').strip() or bound_vid
+            upsert_user_voice(
+                db,
+                user,
+                bound_vid,
+                bound_name,
+                set_default=True,
+                source='bound',
+                credential_scope=scope,
+            )
+
+        audit(db, user, '更新个人音频服务配置（不记录密钥）')
+        return _my_voice_clone_payload(db, user)
+
+    @app.delete('/api/my/voice-clone/secret')
+    def clear_my_voice_clone_secret(user=Depends(current), db=Depends(get_db)):
+        row = db.get(Record, personal_settings_key(user.id))
+        if row and row.kind == SETTINGS_KIND and row.owner_id == user.id:
+            payload = dict(row.payload or {})
+            payload.pop('api_key_encrypted', None)
+            row.payload = payload
+            row.updated_at = now()
+            audit(db, user, '清除个人音频服务 API Key')
+        return _my_voice_clone_payload(db, user)
+
+    @app.post('/api/my/voice-clone/check')
+    def check_my_voice_clone_connection(user=Depends(current), db=Depends(get_db)):
+        # Strictly uses ONLY the user's OWN saved personal MiniMax API key — never queries admin's shared account.
+        p_cfg = personal_minimax_settings(db, user.id)
+        client = build_client_from_cfg(
+            p_cfg,
+            require_enabled=False,
+            missing_msg='请先保存你的个人音频 API Key 后再测试连接并读取你的云端音色',
+        )
+        db.commit()
+        try:
+            with client:
+                result = client.check_connection()
+        except IntegrationError as exc:
+            raise HTTPException(502, str(exc)) from None
+        return result
 
     @app.post('/api/my/voice-clone')
     def create_my_voice_clone(
@@ -339,14 +561,26 @@ def register(app, get_db, current, audit):
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
 
-        # Pre-check availability and per-user cap before calling remote MiniMax API
-        _check_voice_id_available(db, target_voice_id, user.id, allow_system_match=(user.role == 'admin'))
+        eff_cfg, cred_source = effective_minimax_settings(db, user, app.state.secrets)
+        if cred_source == 'none':
+            raise HTTPException(
+                409,
+                '音频服务尚未配置：请在上方保存你的个人音频 API Key 并启用，或联系管理员开启平台音频服务',
+            )
+
+        _check_voice_id_available(
+            db,
+            target_voice_id,
+            user.id,
+            allow_system_match=(user.role == 'admin'),
+            credential_scope=cred_source,
+        )
         own_rows = _user_voice_rows(db, user.id)
         is_existing = any((r.payload or {}).get('voice_id') == target_voice_id for r in own_rows)
         if not is_existing and len(own_rows) >= MAX_VOICES_PER_USER:
             raise HTTPException(409, f'每个账号最多保存 {MAX_VOICES_PER_USER} 个克隆声音，请先删除不再使用的音色')
 
-        client = build_client(db, require_enabled=(user.role != 'admin'))
+        client = build_client_from_cfg(eff_cfg, require_enabled=False)
         db.commit()
         try:
             with client:
@@ -360,8 +594,18 @@ def register(app, get_db, current, audit):
         db.refresh(user)
         if not user.active:
             raise HTTPException(403, '账号已停用')
-        rec = upsert_user_voice(db, user, target_voice_id, cleaned_name, set_default=True, source='cloned')
-        if user.role == 'admin':
+        rec = upsert_user_voice(
+            db,
+            user,
+            target_voice_id,
+            cleaned_name,
+            set_default=True,
+            source='cloned',
+            credential_scope=cred_source,
+        )
+        if cred_source == 'personal':
+            _sync_personal_default_voice(db, user.id, target_voice_id, cleaned_name)
+        if user.role == 'admin' and cred_source == 'system':
             _sync_admin_system_voice(db, target_voice_id, cleaned_name)
         audit(db, user, '克隆并保存个人音频音色', target_voice_id)
         return _voice_view(rec)
@@ -390,8 +634,11 @@ def register(app, get_db, current, audit):
             payload['is_default'] = True
         row.payload = payload
         row.updated_at = now()
-        if user.role == 'admin' and payload.get('is_default'):
-            _sync_admin_system_voice(db, payload.get('voice_id'), payload.get('voice_name'))
+        if payload.get('is_default'):
+            if (payload.get('credential_scope') or 'system') == 'personal':
+                _sync_personal_default_voice(db, user.id, payload.get('voice_id'), payload.get('voice_name'))
+            elif user.role == 'admin':
+                _sync_admin_system_voice(db, payload.get('voice_id'), payload.get('voice_name'))
         audit(db, user, '更新个人克隆音色', payload.get('voice_id') or record_id)
         return _voice_view(row)
 
@@ -414,6 +661,7 @@ def register(app, get_db, current, audit):
         owner_id = row.owner_id
         was_default = bool((row.payload or {}).get('is_default'))
         deleted_vid = (row.payload or {}).get('voice_id') or record_id
+        deleted_scope = (row.payload or {}).get('credential_scope') or 'system'
         db.delete(row)
         db.flush()
 
@@ -424,6 +672,23 @@ def register(app, get_db, current, audit):
             first.payload = {**(first.payload or {}), 'is_default': True}
             first.updated_at = now()
             new_default = first
+
+        if deleted_scope == 'personal':
+            p_cfg = personal_minimax_settings(db, owner_id)
+            if (p_cfg.get('voice_id') or '').strip() == deleted_vid:
+                next_personal = next(
+                    (r for r in remaining if (r.payload or {}).get('credential_scope') == 'personal'),
+                    None,
+                )
+                if next_personal:
+                    _sync_personal_default_voice(
+                        db,
+                        owner_id,
+                        (next_personal.payload or {}).get('voice_id'),
+                        (next_personal.payload or {}).get('voice_name'),
+                    )
+                else:
+                    _sync_personal_default_voice(db, owner_id, None, None)
 
         if owner_id == user.id and user.role == 'admin':
             sys_vid = (minimax_settings(db).get('voice_id') or '').strip()
@@ -452,18 +717,32 @@ def register(app, get_db, current, audit):
             target_vid = (minimax_settings(db).get('voice_id') or '').strip()
             if not target_vid:
                 raise HTTPException(404, '音色记录不存在')
+            cred_cfg = minimax_settings(db)
+            cred_scope = 'system'
         else:
             row = db.get(Record, record_id)
             if not live_record(row, VOICE_KIND):
                 raise HTTPException(404, '音色记录不存在')
             if row.owner_id != user.id and user.role != 'admin':
                 raise HTTPException(404, '音色记录不存在')
-            target_vid = ((row.payload or {}).get('voice_id') or '').strip()
+            p = row.payload or {}
+            target_vid = (p.get('voice_id') or '').strip()
             if not target_vid:
                 raise HTTPException(404, '音色记录不存在')
+            cred_scope = p.get('credential_scope') or 'system'
+            cred_cfg = resolve_job_minimax_config(db, row.owner_id, cred_scope, app.state.secrets)
 
         sample_text = ((data.text if data else None) or '').strip() or PREVIEW_SAMPLE_TEXT
-        client = build_client(db, require_enabled=(user.role != 'admin'))
+        missing_hint = (
+            '该音色绑定了个人音频 API Key，请先确认个人音频配置已启用且密钥有效'
+            if cred_scope == 'personal'
+            else '平台音频服务尚未启用或未配置 API Key'
+        )
+        client = build_client_from_cfg(
+            cred_cfg,
+            require_enabled=(cred_scope == 'personal' or user.role != 'admin'),
+            missing_msg=missing_hint,
+        )
         db.commit()
         try:
             with client:
@@ -482,7 +761,7 @@ def register(app, get_db, current, audit):
     @app.post('/api/settings/minimax-tts/check')
     def check_minimax_connection(user=Depends(current), db=Depends(get_db)):
         admin_only(user)
-        client = build_client(db)
+        client = build_system_client(db)
         db.commit()
         try:
             with client:
@@ -507,8 +786,8 @@ def register(app, get_db, current, audit):
             target_voice_id = validate_voice_id(target_voice_id, for_clone=True)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
-        _check_voice_id_available(db, target_voice_id, user.id, allow_system_match=True)
-        client = build_client(db)
+        _check_voice_id_available(db, target_voice_id, user.id, allow_system_match=True, credential_scope='system')
+        client = build_system_client(db)
         db.commit()
         try:
             with client:
@@ -521,7 +800,15 @@ def register(app, get_db, current, audit):
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         db.refresh(user)
         admin_only(user)
-        upsert_user_voice(db, user, target_voice_id, cleaned_name, set_default=True, source='cloned')
+        upsert_user_voice(
+            db,
+            user,
+            target_voice_id,
+            cleaned_name,
+            set_default=True,
+            source='cloned',
+            credential_scope='system',
+        )
         _sync_admin_system_voice(db, target_voice_id, cleaned_name)
         audit(db, user, '克隆并保存音频音色', target_voice_id)
         return {'voice_id': target_voice_id, 'voice_name': cleaned_name}
