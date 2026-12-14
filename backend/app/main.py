@@ -113,7 +113,7 @@ class ReviewCheckInput(BaseModel):
     reference: str = Field(default='', max_length=20000)
     cover: str = Field(default='', max_length=2000)
     publish_copy: str = Field(default='', max_length=5000)
-    fact_status: Literal['none', 'pending', 'verified'] = 'pending'
+    fact_status: Literal['none', 'pending', 'verified'] = 'none'
 
 
 def ip_fields(data):
@@ -1715,7 +1715,7 @@ def create_app(data_dir=None):
             existing = [r for r in visible(db, user, 'authors') if r.ip_id == mat.ip_id and r.payload.get('source') == mat.payload['source']]
             if not existing:
                 db.add(Record(kind='authors', ip_id=mat.ip_id, owner_id=user.id, payload={'title': mat.payload.get('author', '素材来源作者'), 'source': mat.payload['source'], 'status': 'confirmed', 'body': '由明确采用操作加入对标池'}))
-        row = Record(kind='drafts', ip_id=target_ip, owner_id=user.id, payload={'title': mat.payload['title'][:16], 'body': '', 'reference': mat.payload.get('body', ''), 'transcript_confirmed': False, 'skill': skill, 'material_id': key, 'version': 1, 'approved_version': None, 'status': 'pending', 'fact_status': 'pending', 'history': []})
+        row = Record(kind='drafts', ip_id=target_ip, owner_id=user.id, payload={'title': mat.payload['title'][:16], 'body': '', 'reference': mat.payload.get('body', ''), 'transcript_confirmed': False, 'skill': skill, 'material_id': key, 'version': 1, 'approved_version': None, 'status': 'pending', 'fact_status': 'none', 'history': []})
         db.add(row)
         db.flush()
         mat.payload = {**mat.payload, 'status': 'adopted'}
@@ -2073,15 +2073,45 @@ def create_app(data_dir=None):
         row = row_for(db, user, key, 'drafts', write=True)
         if data.get('version') != row.payload['version']:
             raise HTTPException(409, '批准版本已过时')
+        confirm_warnings = bool(data.get('confirm_warnings'))
+        unverified_sources = []
         for source_id in set(row.payload.get('source_ids', [])) | {x['id'] for x in row.payload.get('sources', [])}:
             source = row_for(db, user, source_id, 'knowledge')
             if not verified_document(source):
-                raise HTTPException(409, '引用知识未核验或已过期，请复核')
+                unverified_sources.append(source)
         results = draft_checks(db, row.payload, setting_data(db).get('rules', {}))
-        if any(not c['passed'] and c['blocking'] for c in results):
-            raise HTTPException(409, '稿件存在阻塞检查项，请查看规则体检并处理')
-        row.payload = {**row.payload, 'approved_version': row.payload['version'], 'status': 'approved', 'approved_by': user.id, 'approved_at': now()}
-        audit(db, user, '批准稿件', key)
+        if any(c['id'] == 'analysis' and not c['passed'] for c in results):
+            raise HTTPException(409, '辅助分析结果不能作为发表稿件批准')
+        blocking_failed = [c for c in results if not c['passed'] and c['blocking']]
+        if not confirm_warnings:
+            if unverified_sources:
+                raise HTTPException(409, '引用知识未核验或已过期，请复核')
+            if blocking_failed:
+                raise HTTPException(409, '稿件存在阻塞检查项，请查看规则体检并处理')
+        acknowledged = [
+            {'id': c['id'], 'name': c['name'], 'level': 'required' if c['blocking'] else 'warning'}
+            for c in results if not c['passed']
+        ]
+        for src in unverified_sources:
+            acknowledged.append({
+                'id': f'source:{src.id}',
+                'name': f'引用知识「{(src.payload or {}).get("title") or src.id}」未核验或已过期',
+                'level': 'required',
+            })
+        row.payload = {
+            **row.payload,
+            'approved_version': row.payload['version'],
+            'status': 'approved',
+            'approved_by': user.id,
+            'approved_at': now(),
+            'approved_with_warnings': acknowledged,
+        }
+        audit(
+            db,
+            user,
+            f'确认提示后批准稿件（忽略{len(acknowledged)}项）' if (confirm_warnings and acknowledged) else '批准稿件',
+            key,
+        )
         return draft_review(db, user, row, setting_data(db).get('rules', {}), include_images=True)
 
     @app.post('/api/drafts/{key}/return')

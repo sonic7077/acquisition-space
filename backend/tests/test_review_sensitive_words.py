@@ -60,4 +60,6 @@ def test_generic_review_checks_feishu_words_and_keeps_formal_fact_rule(setup):
 
     formal = client.post('/api/drafts', json={'ip_id': ip['id'], 'title': '正式口播', 'body': '先看合同。',
         'fact_status': 'pending'}).json()
-    assert client.post('/api/drafts/' + formal['id'] + '/approve', json={'version': 1}).status_code == 409
+    formal_review = client.get('/api/drafts/' + formal['id']).json()
+    assert 'facts' not in {c['id']: c for c in formal_review['checks']}
+    assert client.post('/api/drafts/' + formal['id'] + '/approve', json={'version': 1}).is_success

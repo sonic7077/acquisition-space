@@ -285,9 +285,6 @@ def checks(payload, settings=None, *, reference_title='', dictionary=None):
         body_length_check(payload, text),
         format_markers_check(payload),
     ]
-    if not is_generic_draft(payload):
-        result.append(check('facts', '具体事实已经核实或无具体事实声明',
-                            payload.get('fact_status') in ('verified', 'none')))
     if dictionary is not None:
         from .integrations.feishu_sensitive_words import matches_in
         matches = matches_in(payload, dictionary.get('words', []))

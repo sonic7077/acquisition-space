@@ -4,6 +4,7 @@ import { Badge, Field, getError } from "../components/ui";
 import type { Ctx } from "../context";
 import { IllustratedBody, ReviewImagePicker } from "./ReviewImages";
 import { LiveReviewChecks, ReviewChecks, type ReviewCheck } from "./ReviewChecks";
+import RuleWarningConfirmModal, { collectDraftRuleWarnings, type UnifiedWarningItem } from "../components/RuleWarningConfirmModal";
 
 const textFields = [
   ["title", "标题", 1],
@@ -26,6 +27,7 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
   const [wordSync, setWordSync] = useState("");
   const [loading, setLoading] = useState(true);
   const [reload, setReload] = useState(0);
+  const [approveWarnings, setApproveWarnings] = useState<UnifiedWarningItem[] | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -71,18 +73,36 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!edit || busy || copyTooLong) return;
-    const { version, title, cover = "", body, publish_copy = "", fact_status } = edit;
+    const { version, title, cover = "", body, publish_copy = "" } = edit;
     const saved = await reviewAction(
-      () => patch(path, { version, title, cover: cover ?? "", body, publish_copy: publish_copy ?? "", fact_status }),
+      () => patch(path, { version, title, cover: cover ?? "", body, publish_copy: publish_copy ?? "" }),
       "稿件已保存，请审核当前内容",
     );
     if (saved) setEdit(undefined);
   }
 
   const approved = !!draft && draft.approved_version === draft.version;
-  const blocked = !draft?.checks?.length ||
-    draft.checks.some((check: ReviewCheck) => !check.passed && check.blocking);
+  const isAnalysisOnly = !!draft?.checks?.some((check: ReviewCheck) => check.id === "analysis" && !check.passed);
   const copyTooLong = Array.from(edit?.publish_copy ?? "").length > 500;
+
+  function handleApproveClick() {
+    if (!draft) return;
+    const extra: UnifiedWarningItem[] = [];
+    if (draft.knowledge_change_reason) {
+      extra.push({
+        id: "knowledge_changed",
+        title: "引用知识库资料已变更",
+        detail: String(draft.knowledge_change_reason),
+        level: "required",
+      });
+    }
+    const warnings = collectDraftRuleWarnings(draft.checks as ReviewCheck[] | undefined, extra);
+    if (warnings.length > 0) {
+      setApproveWarnings(warnings);
+      return;
+    }
+    void reviewAction(() => post(`${path}/approve`, { version: draft.version }), "子稿已批准");
+  }
   const canPlaceImages = !!draft && draft.skill === "tietu-writer" &&
     !draft.read_only && !approved && !edit;
   const removeImage = canPlaceImages ? (image: { id: string }) => reviewAction(
@@ -111,22 +131,15 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
     {draft && (edit ? <form onSubmit={save}>
       {textFields.map(([key, label, rows]) => <Field key={key} label={label}>
         {rows === 1 ? <input required={key === "title"} maxLength={2000} value={edit[key] ?? ""}
-          onChange={event => setEdit({ ...edit, [key]: event.target.value,
-            fact_status: key === "title" ? "pending" : edit.fact_status })} /> :
+          onChange={event => setEdit({ ...edit, [key]: event.target.value })} /> :
           <textarea aria-label={label} rows={rows} required={key === "body"} maxLength={key === "body" ? 20000 : undefined}
-            value={edit[key] ?? ""} onChange={event => setEdit({ ...edit, [key]: event.target.value, fact_status: "pending" })} />}
+            value={edit[key] ?? ""} onChange={event => setEdit({ ...edit, [key]: event.target.value })} />}
       </Field>)}
       {copyTooLong && <p className="error-text">简述最多 500 字。</p>}
-      {!draft.is_generic_draft && <Field label="事实核验状态"><select value={edit.fact_status || "pending"}
-        onChange={event => setEdit({ ...edit, fact_status: event.target.value })}>
-        <option value="pending">包含待核实的具体事实</option>
-        <option value="none">人工确认无具体事实声明</option>
-        <option value="verified">已核实具体事实（审核人确认）</option>
-      </select></Field>}
       <LiveReviewChecks onCleanFormat={busy ? undefined : fields => setEdit({ ...edit, ...fields })} data={{
         draft_id: draft.id, version: edit.version, skill: draft.skill,
         title: edit.title, body: edit.body, cover: edit.cover ?? "",
-        publish_copy: edit.publish_copy ?? "", fact_status: edit.fact_status || "pending",
+        publish_copy: edit.publish_copy ?? "",
       }} />
       <div className="modal-actions">
         <button type="button" disabled={busy} onClick={() => setEdit(undefined)}>取消编辑</button>
@@ -136,13 +149,30 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
       {!!draft.sources?.length && <p className="muted">引用资料：{draft.sources.map((source: Row) => source.title).join("、")}</p>}
       {draft.fact_check && <details className="draft-output-details"><summary>事实核查提示</summary><p>{draft.fact_check}</p></details>}
       <ReviewChecks checks={draft.checks} wordSync={wordSync} syncingWords={busy} onRefreshWords={refreshWords}
-        onCleanFormat={!draft.read_only && !busy && !loading ? fields => setEdit({ ...draft, ...fields }) : undefined}
-        onReviewFacts={!approved && !draft.read_only && !busy && !loading ? () => setEdit(draft) : undefined} />
+        onCleanFormat={!draft.read_only && !busy && !loading ? fields => setEdit({ ...draft, ...fields }) : undefined} />
       {!approved && !draft.read_only && <div className="modal-actions">
         <button type="button" disabled={busy || loading} onClick={() => setEdit(draft)}>编辑稿件</button>
-        <button type="button" className="primary" disabled={busy || loading || blocked}
-          onClick={() => reviewAction(() => post(`${path}/approve`, { version: draft.version }), "子稿已批准")}>批准通过</button>
+        <button type="button" className="primary" disabled={busy || loading || isAnalysisOnly}
+          onClick={handleApproveClick}>批准通过</button>
       </div>}
+      {approveWarnings && (
+        <RuleWarningConfirmModal
+          warnings={approveWarnings}
+          busy={busy}
+          onEdit={() => {
+            setApproveWarnings(null);
+            setEdit(draft);
+          }}
+          onConfirm={async () => {
+            const res = await reviewAction(
+              () => post(`${path}/approve`, { version: draft.version, confirm_warnings: true }),
+              "已确认提示并批准子稿，进入下一流程",
+            );
+            if (res) setApproveWarnings(null);
+          }}
+          onClose={() => setApproveWarnings(null)}
+        />
+      )}
     </>)}
     </section>
   </>;

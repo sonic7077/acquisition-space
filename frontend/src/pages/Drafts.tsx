@@ -8,6 +8,7 @@ import CartoonLoading from "../components/CartoonLoading";
 import { type Ctx, useRows, useRowsState, verifiedKnowledge } from "../context";
 import RewriteDialog from "./RewriteDialog";
 import { LiveReviewChecks, ReviewChecks, type CleanedFields, type ReviewCheck } from "./ReviewChecks";
+import RuleWarningConfirmModal, { collectDraftRuleWarnings, type UnifiedWarningItem } from "../components/RuleWarningConfirmModal";
 
 const PUBLISH_COPY_LIMIT = 500;
 
@@ -20,7 +21,8 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     [edit, setEdit] = useState<Row | null>(null),
     [saving, setSaving] = useState(false),
     [saveError, setSaveError] = useState(""),
-    [focusFacts, setFocusFacts] = useState(false),
+    [approving, setApproving] = useState(false),
+    [approveWarnings, setApproveWarnings] = useState<UnifiedWarningItem[] | null>(null),
     [rewrite, setRewrite] = useState<Row | null>(null);
   const [wordSync, setWordSync] = useState("");
   const [syncingWords, setSyncingWords] = useState(false);
@@ -57,25 +59,57 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
   }, [c.initialDraftId, filteredDrafts, draftPage]);
   const current = rows.find((d) => d.id === selected) || rows[0];
   const demand = current?.demand_snapshot;
-  const blocked = (current?.checks as ReviewCheck[] | undefined)?.some(check => !check.passed && check.blocking);
+  const isAnalysisOnly = (current?.checks as ReviewCheck[] | undefined)?.some(check => check.id === "analysis" && !check.passed);
   const skillName = skills.find(skill => skill.id === current?.skill)?.name;
   const editBaseline = useRef<Row | null>(null);
-  const canVerifyFacts = c.me.role !== "member";
   const availableKnowledge = verifiedKnowledge(knowledge);
   const publishCopyLength = Array.from(edit?.publish_copy ?? "").length;
   const publishCopyTooLong = publishCopyLength > PUBLISH_COPY_LIMIT;
 
   function cleanedDraft(draft: Row, fields: CleanedFields) {
-    return { ...draft, ...fields,
-      fact_status: !canVerifyFacts && draft.fact_status === "verified" &&
-        (fields.body != null || fields.title != null || fields.publish_copy != null) ? "pending" : draft.fact_status };
+    return { ...draft, ...fields };
   }
 
-  function openEditor(draft: Row | null, focusFactStatus = false, clean?: CleanedFields) {
+  function openEditor(draft: Row | null, clean?: CleanedFields) {
     editBaseline.current = draft;
     setSaveError("");
-    setFocusFacts(focusFactStatus);
     setEdit(draft && clean ? cleanedDraft(draft, clean) : draft || {});
+  }
+
+  async function submitApprove(draft: Row, confirmWarnings: boolean) {
+    if (approving) return;
+    setApproving(true);
+    try {
+      const ok = await c.run(
+        () =>
+          post(`/drafts/${draft.id}/approve`, {
+            version: draft.version,
+            ...(confirmWarnings ? { confirm_warnings: true } : {}),
+          }),
+        confirmWarnings ? "已确认提示并批准通过，稿件进入下一流程" : "当前版本已批准",
+      );
+      if (ok) setApproveWarnings(null);
+    } finally {
+      setApproving(false);
+    }
+  }
+
+  function handleApproveClick(draft: Row) {
+    const extra: UnifiedWarningItem[] = [];
+    if (draft.knowledge_change_reason) {
+      extra.push({
+        id: "knowledge_changed",
+        title: "引用知识库资料已变更",
+        detail: String(draft.knowledge_change_reason),
+        level: "required",
+      });
+    }
+    const warnings = collectDraftRuleWarnings(draft.checks as ReviewCheck[] | undefined, extra);
+    if (warnings.length > 0) {
+      setApproveWarnings(warnings);
+      return;
+    }
+    void submitApprove(draft, false);
   }
 
   function hasSource(draft: Row, id: string) {
@@ -94,9 +128,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
       Boolean(hasSource(baseline, k.id)) !== sourceIds.includes(k.id),
     );
     if (baseline) {
-      const factsChanged = sourcesChanged || fields.title !== baseline.title || fields.body !== baseline.body
-        || fields.publish_copy !== (baseline.publish_copy ?? "");
-      if (!factsChanged && edit?.fact_status === baseline.fact_status) delete fields.fact_status;
       if (fields.reference === (baseline.reference ?? "")) delete fields.reference;
       if (fields.publish_copy === (baseline.publish_copy ?? "")) delete fields.publish_copy;
     }
@@ -190,18 +221,10 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                         onDeleted={() => setSelected("")} />
                       <button
                         className="primary"
-                        disabled={blocked}
-                        onClick={() =>
-                          c.run(
-                            () =>
-                              post(`/drafts/${current.id}/approve`, {
-                                version: current.version,
-                              }),
-                            "当前版本已批准",
-                          )
-                        }
+                        disabled={approving || isAnalysisOnly}
+                        onClick={() => handleApproveClick(current)}
                       >
-                        批准通过
+                        {approving ? "处理中…" : "批准通过"}
                       </button>
                     </>
                   )}
@@ -211,14 +234,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 <Badge value={current.status} />
                 <span>封面字：{current.cover || "未设置"}</span>
                 {current.read_only && <span className="badge">共享 · 只读</span>}
-                {!current.is_generic_draft && <span>
-                  事实：
-                  {current.fact_status === "none"
-                    ? "无具体事实声明"
-                    : current.fact_status === "verified"
-                      ? "已核实"
-                      : "待核实"}
-                </span>}
                 <div className="draft-meta-actions">
                   {!current.read_only && <button className="text-button" type="button" onClick={() => openEditor(current)}>编辑文案</button>}
                   <button className="text-button" type="button" onClick={() => setRewrite(current)}>适配改写</button>
@@ -249,7 +264,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 </details>
               )}
               {current.knowledge_snapshot&&<details className="draft-output-details"><summary>本次知识与规则快照 · {current.knowledge_snapshot.count} 条有效知识</summary><p>实际引用 {current.sources?.length||0} 条</p>{current.sources?.map((s:Row)=><p key={s.id}>{s.title}</p>)}{current.writer_snapshot?.rules?.map((r:Row)=><p key={r.id}>{r.title}：{r.after}</p>)}</details>}
-              {current.knowledge_change_reason && current.fact_status === "pending" && <Notice>{current.knowledge_change_reason}</Notice>}
+              {current.knowledge_change_reason && <Notice>{current.knowledge_change_reason}</Notice>}
               {current.source_evidence_restricted&&<Notice>部分来源素材或评论当前无访问权限，原始证据快照已隐藏。</Notice>}
               <article className="script-body">
                 {current.body || "稿件尚无正文，请编辑或在写手管理中生成内容。"}
@@ -262,8 +277,8 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               {current.return_reason && (
                 <p className="error-text">退回原因：{current.return_reason}</p>
               )}
-              <ReviewChecks checks={current.checks} onReviewFacts={canVerifyFacts && !current.read_only ? () => openEditor(current, true) : undefined}
-                onCleanFormat={!current.read_only ? fields => openEditor(current, false, fields) : undefined}
+              <ReviewChecks checks={current.checks}
+                onCleanFormat={!current.read_only ? fields => openEditor(current, fields) : undefined}
                 wordSync={wordSync} syncingWords={syncingWords} onRefreshWords={() => void refreshWords(true)} />
               <div className="draft-history">
                 <h3>历史版本 · {current.history?.length || 0}</h3>
@@ -314,7 +329,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
             </div>
             <Field label="标题">
               <input name="title" required maxLength={2000} value={edit.title ?? ""}
-                onChange={event => setEdit({ ...edit, title: event.target.value, fact_status: "pending" })} />
+                onChange={event => setEdit({ ...edit, title: event.target.value })} />
             </Field>
             <Field label="封面字">
               <input name="cover" value={edit.cover ?? ""} onChange={event => setEdit({ ...edit, cover: event.target.value })} />
@@ -327,7 +342,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 required
                 maxLength={20000}
                 value={edit.body ?? ""}
-                onChange={event => setEdit({ ...edit, body: event.target.value, fact_status: "pending" })}
+                onChange={event => setEdit({ ...edit, body: event.target.value })}
               />
             </Field>
             <Field label="简述">
@@ -339,7 +354,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 rows={3}
                 placeholder="概括稿件重点，可在末尾添加 #话题"
                 value={edit.publish_copy ?? ""}
-                onChange={event => setEdit({ ...edit, publish_copy: event.target.value, fact_status: "pending" })}
+                onChange={event => setEdit({ ...edit, publish_copy: event.target.value })}
               />
             </Field>
             <p id="publish-copy-length" className={publishCopyTooLong ? "error-text" : "muted"}>
@@ -364,8 +379,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                       type="checkbox"
                       name="source_ids"
                       value={k.id}
-                    defaultChecked={hasSource(edit, k.id)}
-                    onChange={() => setEdit({ ...edit, fact_status: "pending" })}
+                      defaultChecked={hasSource(edit, k.id)}
                     />
                     {k.title}
                   </label>
@@ -374,26 +388,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 模型稿自动保留来源。人工稿请明确登记引用，便于资料变更时复核。
               </span>
             </fieldset>
-            {!edit.is_generic_draft && <><Field label="事实核验状态">
-              <select
-                name="fact_status"
-                autoFocus={focusFacts}
-                aria-describedby="draft-fact-guidance"
-                value={edit.fact_status || "pending"}
-                onChange={event => setEdit({ ...edit, fact_status: event.target.value })}
-              >
-                <option value="pending">包含待核实的具体事实</option>
-                <option value="none">人工确认无具体事实声明</option>
-                {(canVerifyFacts || edit.fact_status === "verified") && (
-                  <option value="verified" disabled={!canVerifyFacts}>已核实具体事实（审核人确认）</option>
-                )}
-              </select>
-            </Field>
-            <p className="muted" id="draft-fact-guidance">
-              {canVerifyFacts
-                ? "对照有效资料核实稿件中的产品责任、数字和承诺，再选择相应状态。保存新版本后，返回审稿点击「批准通过」。"
-                : "新增或改动具体事实后，请由团队长或管理员核验并批准。"}
-            </p></>}
             <LiveReviewChecks onCleanFormat={fields => setEdit(cleanedDraft(edit, fields))} data={{
               draft_id: edit.id,
               version: edit.version,
@@ -403,7 +397,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               reference: edit.reference_restricted ? undefined : edit.reference,
               cover: edit.cover ?? "",
               publish_copy: edit.publish_copy ?? "",
-              fact_status: edit.fact_status || "pending",
             }} />
             {saveError && <p className="error-text" role="alert">保存失败：{saveError}</p>}
             <div className="modal-actions">
@@ -411,6 +404,18 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
             </div>
           </form>
         </Modal>
+      )}
+      {approveWarnings && current && (
+        <RuleWarningConfirmModal
+          warnings={approveWarnings}
+          busy={approving}
+          onEdit={() => {
+            setApproveWarnings(null);
+            openEditor(current);
+          }}
+          onConfirm={() => void submitApprove(current, true)}
+          onClose={() => setApproveWarnings(null)}
+        />
       )}
       {rewrite&&<RewriteDialog c={c} draft={rewrite} onClose={()=>setRewrite(null)} onCandidate={id=>{setSelected(id);setRewrite(null)}}/>}
     </>

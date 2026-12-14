@@ -28,7 +28,7 @@ def test_editing_verified_facts_requires_new_verification(env):
     result = member.patch('/api/drafts/'+d['id'], json={'version': d['version'], 'body': '替换了具体服务范围及承诺内容。'})
     assert result.status_code == 200
     assert result.json()['fact_status'] == 'pending'
-    assert admin.post('/api/drafts/'+d['id']+'/approve', json={'version': d['version'] + 1}).status_code == 409
+    assert result.json()['approved_version'] is None
     confirmed = admin.patch('/api/drafts/'+d['id'], json={'version': d['version'] + 1, 'body': '重新核实的服务内容。', 'fact_status': 'verified'})
     assert confirmed.status_code == 200 and confirmed.json()['fact_status'] == 'verified'
 

@@ -118,7 +118,8 @@ export function ReviewChecks({ checks, onReviewFacts, onCleanFormat, live, wordS
         <span aria-hidden="true">{check.passed ? "✓" : "!"}</span>
         <div>
           <strong>{check.name}</strong>
-          {check.count != null && <small>已填写 {check.count} 字，上限 {check.limit} 字</small>}
+          {check.count != null && check.limit != null && <small>已填写 {check.count} 字，上限 {check.limit} 字</small>}
+          {check.count != null && check.limit == null && <small>当前已填写 {check.count} 字</small>}
           {!!check.phrases?.length && <small>命中：{check.phrases.join("、")}</small>}
           {!!check.format_hits?.length && <>
             <small>发现 {check.hit_count ?? check.format_hits.length} 处。清理后可在编辑器核对，再保存新版本。</small>
@@ -149,10 +150,6 @@ export function ReviewChecks({ checks, onReviewFacts, onCleanFormat, live, wordS
               {match.fields.join("、")}命中：{match.word}{match.replacement && `，建议替换为「${match.replacement}」`}{match.note && `。 ${match.note}`}
             </small>
           ))}
-          {check.id === "facts" && !check.passed && <>
-            <small>待核实。核对正文中的数据、政策、产品条款或案例，确认事实状态并保存新版本后再批准。</small>
-            {onReviewFacts && <button type="button" className="review-fact-action" onClick={onReviewFacts}>去核验事实</button>}
-          </>}
           {check.id === "reference_title" && !check.passed && <small>可以借鉴标题公式，请改用自己的标题。</small>}
           {check.id === "reference_opening" && !check.passed && <small>可以借鉴开场结构，请重新写正文首句。</small>}
           {check.id === "resource_hook" && !check.passed && <small>如有可提供的真实资料，可在结尾说明资料用途。</small>}
@@ -199,7 +196,7 @@ interface EditableFields {
   reference?: string;
   cover?: string;
   publish_copy?: string;
-  fact_status: string;
+  fact_status?: string;
 }
 
 export function LiveReviewChecks({ data, onCleanFormat }: {
