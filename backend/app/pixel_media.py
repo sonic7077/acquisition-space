@@ -606,19 +606,6 @@ def register(app, get_db, current, audit):
         db.commit()
         return FileResponse(path, media_type='video/mp4')
 
-    if auto_demo_enabled() and not os.environ.get('PYTEST_CURRENT_TEST'):
-        import threading
-
-        def _warmup_demos():
-            try:
-                from scripts.style_demos import ensure_style_demo
-                for v in STYLES['pixel']:
-                    ensure_style_demo(app.state.data_dir, 'pixel', v, skill_dir=skill_dir())
-            except Exception as exc:
-                LOG.warning('Warmup pixel demos skipped: %s', exc)
-
-        threading.Thread(target=_warmup_demos, name='demo-warmup', daemon=True).start()
-
     @app.get('/api/assets/pixel')
     def status(draft_id: str, version: int, user=Depends(current), db=Depends(get_db)):
         draft = draft_for(db, user, draft_id, version)

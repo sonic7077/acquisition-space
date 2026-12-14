@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -158,9 +159,15 @@ def detach_ip_teams(db):
 
 
 def create_app(data_dir=None):
-    app = FastAPI(title='获客空间', version='0.1.0')
-    app.add_middleware(GZipMiddleware, minimum_size=1024)
     folder = Path(data_dir or os.environ.get('ACQUISITION_DATA_DIR', '.data')).resolve()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        ensure_full_video_runtime_async(folder)
+        yield
+
+    app = FastAPI(title='获客空间', version='0.1.0', lifespan=lifespan)
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     folder.mkdir(parents=True, exist_ok=True)
     os.chmod(folder, 0o700)
     (folder / 'assets').mkdir(exist_ok=True)
@@ -2963,5 +2970,4 @@ def create_app(data_dir=None):
         @app.get('/')
         def index():
             return FileResponse(dist / 'index.html')
-    ensure_full_video_runtime_async(folder)
     return app
