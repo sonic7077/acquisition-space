@@ -37,7 +37,15 @@ from .integrations import minimax_tts, video_covers
 from .integrations.common import IntegrationError
 from .integrations.transcript import ffmpeg_executable, pyav_available
 from .security import can_record, require_record
-from scripts.video_schemes import NARRATION_SPEED, STYLES, catalog, render_options
+from .video_director import author_lanshu_beats_js, direct_storyboard, llm_director_ready
+from scripts.video_schemes import (
+    NARRATION_SPEED,
+    STYLES,
+    catalog,
+    normalize_aspect_ratio,
+    normalize_quality,
+    render_options,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 KIND = 'pixel_media_jobs'
@@ -174,18 +182,30 @@ def render_ready():
     return audio_ready() and (skill_dir() / 'scripts/pixkit.py').is_file() and Path(render_python()).is_file()
 
 
-def lanshu_runtime_ready():
+def lanshu_engine_mode():
     from scripts.lanshu_runtime import runtime_ready
     from scripts.lanshu_video import cover_font
     from scripts.lanshu_builtin import builtin_ready
 
     if not audio_ready():
-        return False
+        return 'none'
     if runtime_ready() and cover_font():
-        return True
+        return 'hyperframes'
     if os.environ.get('ACQUISITION_LANSHU_RUNTIME', '').strip():
+        return 'none'
+    return 'builtin' if builtin_ready() else 'none'
+
+
+def lanshu_runtime_ready():
+    return lanshu_engine_mode() != 'none'
+
+
+def pixel_word_align_ready():
+    try:
+        from scripts.pixel_video import word_align_ready
+        return bool(word_align_ready(skill_dir()))
+    except Exception:
         return False
-    return builtin_ready()
 
 
 def auto_demo_enabled():
@@ -306,7 +326,8 @@ def completed_cloud_video(payload):
 
 def job_view(row):
     fields = ('draft_id', 'version', 'status', 'progress', 'error', 'cover', 'covers', 'cover_ratios',
-              'scheme', 'variant', 'voice', 'replace_job_id',
+              'scheme', 'variant', 'aspect_ratio', 'quality', 'director_mode', 'render_engine',
+              'beats_source', 'word_timing', 'voice', 'replace_job_id',
               'transition_person', 'transition_gender', 'public_avatar_id', 'framevideo_self',
               'personal_voice_name', 'minimax_voice_name', 'minimax_voice_record_id', 'cover_source', 'cover_error')
     payload = row.payload
@@ -470,10 +491,16 @@ def register(app, get_db, current, audit):
                 if not runtime_ready:
                     detail = (fv_status.get('reason') or '').strip()
                     unavailable_reasons.append(f'数字人服务端合成环境未就绪（{detail}）' if detail else '数字人服务端合成环境未就绪')
+        lanshu_mode = lanshu_engine_mode()
+        word_align_ok = pixel_word_align_ready()
+        director_ok = llm_director_ready(app)
         return {
             'enabled': enabled,
             'unavailable_reasons': unavailable_reasons,
             'using_system_media': user.role != 'admin',
+            'lanshu_engine': lanshu_mode,
+            'llm_director_ready': director_ok,
+            'pixel_word_align_ready': word_align_ok,
             'diagnostics': {
                 'minimax_ready': minimax_enabled,
                 'pixel_enabled': bool(saved.get('enabled')),
@@ -482,6 +509,10 @@ def register(app, get_db, current, audit):
                 'python_ready': py_ok,
                 'pixel_ready': pixel,
                 'lanshu_ready': lanshu,
+                'lanshu_engine': lanshu_mode,
+                'lanshu_hyperframes_ready': lanshu_mode == 'hyperframes',
+                'pixel_word_align_ready': word_align_ok,
+                'llm_director_ready': director_ok,
                 'frame_enabled': frame_on,
                 'frame_credentials_ready': bool(frame_credentials),
                 'frame_runtime_mode': fv_status.get('mode', 'none') if runtime_ready else 'none',
@@ -591,6 +622,8 @@ def register(app, get_db, current, audit):
                 authorized: bool = Form(False), use_saved_reference: bool = Form(False),
                 voice_record_id: str = Form('', max_length=120),
                 scheme: Literal['pixel', 'lanshu', 'framevideo'] = Form('pixel'), variant: str = Form('', max_length=50),
+                aspect_ratio: str = Form('', max_length=16),
+                quality: Literal['ai', 'refined'] = Form('ai'),
                 prompt: str = Form('', max_length=600), replace_job_id: str = Form('', max_length=100),
                 transition_person: Literal['none', 'public', 'self'] = Form('none'),
                 transition_gender: Literal['male', 'female'] | None = Form(None),
@@ -668,11 +701,11 @@ def register(app, get_db, current, audit):
             raise HTTPException(422, '请输入 1 至 1500 字的短视频正文')
         prompt = prompt.strip()
         options = render_options(prompt)
+        effective_aspect = normalize_aspect_ratio(scheme, aspect_ratio or options.get('aspect_ratio'))
+        effective_quality = normalize_quality(quality)
         if framevideo:
             if prompt and (not options or options.keys() - {'tone', 'cover', 'large_captions'}):
                 raise HTTPException(422, '数字人支持暖色、冷色、大字幕和自定义封面文案')
-        elif prompt and not options:
-            raise HTTPException(422, '请输入可应用的改动，例如关闭配乐、暖色、大字幕、封面文案：正文标题、重点：保障责任')
         if framevideo or transition:
             blocked = db.scalar(jobs().where(
                 Record.payload['draft_id'].as_string() == draft_id,
@@ -704,6 +737,7 @@ def register(app, get_db, current, audit):
         work = job_root(app, key)
         payload = {'draft_id': draft_id, 'version': version, 'voice': voice, 'requested_by': user.id,
                    'status': 'queued', 'progress': 0, 'scheme': scheme, 'variant': variant,
+                   'aspect_ratio': effective_aspect, 'quality': effective_quality,
                    'prompt': prompt, 'saved_voice': use_saved_reference, 'cover_ratios': requested_covers}
         if transition:
             payload['transition_person'] = transition_person
@@ -1208,8 +1242,41 @@ def compose_transition(work, payload, stage):
                 work, 900, '数字人转场合成失败，请检查视频环境')
 
 
-def generate(work, payload, stage, *, minimax_config=None, secrets=None):
+def generate(work, payload, stage, *, minimax_config=None, secrets=None, app=None):
     generate_minimax_narration(work, payload, minimax_config or {}, secrets, stage)
+    captions_path = work / 'captions.json'
+    if app is not None and captions_path.is_file():
+        try:
+            captions = json.loads(captions_path.read_text(encoding='utf-8'))
+            stage('rendering', 40)
+            directed = direct_storyboard(
+                app,
+                title=payload.get('title') or '',
+                body=payload.get('body') or '',
+                captions=captions,
+                scheme=payload.get('scheme', 'pixel'),
+                variant=payload.get('variant', 'arcade'),
+                aspect_ratio=payload.get('aspect_ratio') or ('16:9' if payload.get('scheme') == 'lanshu' else '9:16'),
+                prompt=payload.get('prompt', ''),
+                quality=payload.get('quality', 'ai'),
+            )
+            (work / 'storyboard.json').write_text(json.dumps(directed, ensure_ascii=False), encoding='utf-8')
+            if (payload.get('scheme') == 'lanshu'
+                    and payload.get('quality') == 'refined'
+                    and lanshu_engine_mode() == 'hyperframes'):
+                stage('rendering', 43)
+                custom_js = author_lanshu_beats_js(
+                    app,
+                    title=payload.get('title') or '',
+                    variant=payload.get('variant', 'editorial'),
+                    storyboard=directed,
+                    captions=captions,
+                    prompt=payload.get('prompt', ''),
+                )
+                if custom_js:
+                    (work / 'custom_beats.js').write_text(custom_js, encoding='utf-8')
+        except Exception as exc:
+            LOG.warning('AI video director skipped for %s (%s): %s', work.name, type(exc).__name__, str(exc)[:180])
     manifest = work / 'job.json'
     manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
     if payload.get('scheme') == 'lanshu':
@@ -1360,6 +1427,8 @@ def run_locked(app):
         payload = {'title': draft.payload['title'], 'body': draft.payload['body'],
                    'cover': draft.payload.get('cover') or '', 'voice': row.payload['voice'],
                    'scheme': row.payload.get('scheme', 'pixel'), 'variant': row.payload.get('variant', 'arcade'),
+                   'aspect_ratio': normalize_aspect_ratio(row.payload.get('scheme', 'pixel'), row.payload.get('aspect_ratio')),
+                   'quality': normalize_quality(row.payload.get('quality')),
                    'prompt': row.payload.get('prompt', ''),
                    'external_covers': (not requested_covers) or api_covers}
         for field in ('transition_gender', 'public_avatar_id', 'personal_voice_id', 'personal_voice_name',
@@ -1457,10 +1526,14 @@ def run_locked(app):
                     generate(
                         work, payload,
                         (lambda status, percent: stage(status, percent * 2 // 3)) if transition else stage,
-                        minimax_config=minimax_config, secrets=app.state.secrets,
+                        minimax_config=minimax_config, secrets=app.state.secrets, app=app,
                     )
                 else:
-                    generate(work, payload, (lambda status, percent: stage(status, percent * 2 // 3)) if transition else stage)
+                    generate(
+                        work, payload,
+                        (lambda status, percent: stage(status, percent * 2 // 3)) if transition else stage,
+                        app=app,
+                    )
                 if transition:
                     generate_transition(work, payload, stage, checkpoint, credentials)
         video = work / 'video.mp4'
@@ -1508,14 +1581,39 @@ def run_locked(app):
         if error:
             fail_job(row, work, error)
         else:
+            render_meta = {}
+            for meta_name in ('lanshu-render.json', 'pixel-render.json'):
+                meta_file = work / meta_name
+                if meta_file.is_file():
+                    try:
+                        parsed_meta = json.loads(meta_file.read_text(encoding='utf-8'))
+                        if isinstance(parsed_meta, dict):
+                            render_meta = parsed_meta
+                            break
+                    except (OSError, ValueError):
+                        pass
             keep = {filename for filename, _ in OUTPUTS.values()}
             if cover_error:
                 keep.add(video_covers.CACHE_DIR)
             clean_job_files(work, keep)
+            extra_meta = {}
+            if render_meta:
+                if render_meta.get('storyboard_source'):
+                    extra_meta['director_mode'] = render_meta['storyboard_source']
+                if render_meta.get('lanshu_engine'):
+                    extra_meta['render_engine'] = render_meta['lanshu_engine']
+                elif render_meta.get('resolution'):
+                    extra_meta['render_engine'] = f"pixkit_{render_meta.get('aspect_ratio', '9:16')}"
+                if render_meta.get('beats_source'):
+                    extra_meta['beats_source'] = render_meta['beats_source']
+                if render_meta.get('timing'):
+                    extra_meta['word_timing'] = render_meta['timing']
             if not requested_covers:
-                row.payload = {**row.payload, 'cover_only': False, 'cover_error': None, 'cover_source': 'none'}
+                row.payload = {**row.payload, **extra_meta, 'cover_only': False, 'cover_error': None, 'cover_source': 'none'}
             elif payload['external_covers']:
-                row.payload = {**row.payload, 'cover_only': False, 'cover_error': cover_error,
+                row.payload = {**row.payload, **extra_meta, 'cover_only': False, 'cover_error': cover_error,
                                'cover_source': None if cover_error else 'image_api'}
+            elif extra_meta:
+                row.payload = {**row.payload, **extra_meta}
             finish(row, 'ready')
     return True

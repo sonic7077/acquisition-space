@@ -1,4 +1,9 @@
-"""Render a narrated portrait short with the installed pixel-explainer-video skill."""
+"""Render an official-grade Pixel Explainer video (16:9 native 480x270 or 9:16 portrait)
+harnessing pixkit.py's full visual primitives: SideScroll levels, multi-card comparisons,
+animated pixel bar charts, blackboard chalk flows, formulas, itemized receipts,
+two-character dialogues, achievement cards, and Whisper word-level alignment.
+"""
+from __future__ import annotations
 
 import argparse
 from difflib import SequenceMatcher
@@ -17,12 +22,12 @@ import wave
 from PIL import Image, ImageDraw
 
 if __package__:
-    from .video_schemes import render_options
-    from .video_story import prepare_storyboard
+    from .video_schemes import normalize_aspect_ratio, render_options
+    from .video_story import _enrich_beat, prepare_storyboard
     from .video_validation import verify_render
 else:
-    from video_schemes import render_options
-    from video_story import prepare_storyboard
+    from video_schemes import normalize_aspect_ratio, render_options
+    from video_story import _enrich_beat, prepare_storyboard
     from video_validation import verify_render
 
 
@@ -30,20 +35,24 @@ PORTRAIT_COVER = (900, 1200)
 LANDSCAPE_COVER = (1200, 900)
 PALETTES = (
     ((12, 15, 41), (39, 35, 74), (30, 25, 48), (255, 174, 63)),
-    ((12, 28, 35), (38, 68, 67), (18, 44, 49), (140, 220, 157)),
-    ((35, 15, 27), (73, 45, 57), (46, 30, 47), (255, 163, 93)),
+    ((10, 28, 36), (34, 68, 68), (14, 42, 49), (112, 236, 198)),
+    ((38, 18, 22), (78, 46, 48), (48, 30, 38), (255, 172, 92)),
 )
 CONTROL_BREAKS = re.compile(r'[\n\r\t]+')
-NUMBER_TERM = re.compile(r'[+＋−-]?[0-9]+(?:[.,][0-9]+)*'
-                         r'(?:\s*(?:至|到|[-–~～])\s*[+＋−-]?[0-9]+(?:[.,][0-9]+)*)?'
-                         r'\s*(?:%|％|万元|万|元|年|天|步|项|件|个)?'
-                         r'|[零〇一二两三四五六七八九十百千万亿点]+(?:天|月|岁|年|人|元|倍|次|件|项|步|个)')
-STEP = re.compile(r'(?:首先|其次|之后|然后|最后|先|再|接着|第[一二三四五六七八九十]+[步项条])'
-                  r'[，：,:]?[^，。！？；、]{0,15}')
-PROP_NAMES = {'home': 'house', 'document': 'scroll', 'money': 'coin', 'health': 'check',
-              'shield': 'shield', 'clock': 'clock', 'people': 'house', 'map': 'pin', 'light': 'star'}
-SCENE_SOUNDS = {'opening': 'chord', 'compare': 'whoosh', 'steps': 'ding',
-                'warning': 'buzz', 'number': 'coin', 'close': 'achieve', 'scene': 'item'}
+PROP_NAMES = {
+    'home': 'house', 'document': 'scroll', 'money': 'coin', 'health': 'check',
+    'shield': 'shield', 'clock': 'clock', 'people': 'house', 'map': 'pin', 'light': 'star',
+}
+SCENE_SOUNDS = {
+    'opening': 'chord', 'compare': 'whoosh', 'steps': 'ding',
+    'warning': 'buzz', 'number': 'coin', 'close': 'achieve', 'scene': 'item',
+}
+LAYOUT_SOUNDS = {
+    'hero': 'chord', 'compare': 'whoosh', 'bars': 'coin', 'number': 'coin',
+    'formula': 'ding', 'steps': 'ding', 'receipt': 'item', 'warning': 'buzz',
+    'chalk': 'pop', 'journey': 'jump', 'dialogue': 'pop', 'summary': 'achieve',
+}
+LANDMARK_KINDS = ('house', 'shop', 'board', 'school', 'tower')
 COVER_THEMES = (
     ('gear', r'自动化|工作流|自动处理|触发器?|机械|齿轮|批处理'),
     ('scroll', r'合同|保单|条款|免责|责任范围|签字|协议|等待期'),
@@ -68,21 +77,26 @@ COVER_COLORS = (
 )
 
 
-def load_engine(skill_dir):
-    engine = skill_dir.resolve() / 'scripts' / 'pixkit.py'
+def load_engine(skill_dir, *, aspect_ratio='9:16'):
+    engine = Path(skill_dir).resolve() / 'scripts' / 'pixkit.py'
     if not engine.is_file():
         raise ValueError('找不到已安装的像素视频技能脚本')
     spec = importlib.util.spec_from_file_location('pixkit', engine)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    module.LW, module.LH = 180, 320
-    module.W, module.H, module.FPS = 720, 1280, 24
+    if aspect_ratio == '16:9':
+        module.LW, module.LH = 480, 270
+        module.S = 4
+        module.W, module.H, module.FPS = 1920, 1080, 30
+    else:
+        module.LW, module.LH = 180, 320
+        module.S = 4
+        module.W, module.H, module.FPS = 720, 1280, 24
     return module
 
 
 def display_text(text):
-    # The skill interprets ASCII braces as its internal highlight delimiters.
-    return CONTROL_BREAKS.sub(' ', text).strip().replace('{', '｛').replace('}', '｝')
+    return CONTROL_BREAKS.sub(' ', str(text or '')).strip().replace('{', '｛').replace('}', '｝')
 
 
 def wrap(lines, font, width):
@@ -98,25 +112,41 @@ def wrap(lines, font, width):
             yield content.rstrip()
 
 
-def title_block(px, canvas, text, cx, cy, width, size):
-    for font_size in range(size, 23, -2):
+def title_block(px, canvas, text, cx, cy, width, size, *, color=(255, 255, 255), stroke=4, max_rows=3):
+    font_size = size
+    rows = [text]
+    for font_size in range(size, 18, -2):
         rows = list(wrap((text,), px.font(font_size), width))
-        if len(rows) <= 3:
+        if len(rows) <= max_rows:
             break
-    if len(rows) > 3:
-        rows = rows[:3]
+    if len(rows) > max_rows:
+        rows = rows[:max_rows]
         tail = rows[-1]
         while tail and px.font(font_size).getlength(tail + '…') > width:
             tail = tail[:-1]
         rows[-1] = tail + '…'
-    step = font_size * 1.3
+    step = font_size * 1.28
     for index, line in enumerate(rows):
-        px.put(canvas, px.txt(line, font_size), cx, cy + (index - (len(rows) - 1) / 2) * step)
+        px.put(canvas, px.txt(line, font_size, color, stroke=stroke), cx, cy + (index - (len(rows) - 1) / 2) * step)
 
 
 def highlight(text, cues):
-    keyword = next((cue for cue in cues if 1 < len(cue) <= 14 and cue in text), '')
-    return text.replace(keyword, '{' + keyword + '}', 1) if keyword else text
+    """Highlight up to 2 distinct non-overlapping spoken keywords in gold braces."""
+    marked = text
+    applied = 0
+    for cue in cues:
+        clean = display_text(cue)
+        if not (1 < len(clean) <= 14) or clean not in marked:
+            continue
+        idx = marked.find(clean)
+        before = marked[:idx]
+        if before.count('{') > before.count('}'):
+            continue
+        marked = marked[:idx] + '{' + clean + '}' + marked[idx + len(clean):]
+        applied += 1
+        if applied >= 2:
+            break
+    return marked
 
 
 def read_caption_rows(path, duration):
@@ -135,7 +165,6 @@ def read_caption_rows(path, duration):
 
 
 def cover_motifs(body, title):
-    """Rank themes across the script, giving each passage and each distinct signal a vote."""
     passages = re.split(r'[。！？!?；;\n]+', body)
     scores = []
     for motif, pattern in COVER_THEMES:
@@ -203,6 +232,8 @@ def cover_sprite(px, motif):
 
 
 def cover_title(px, canvas, title, cx, cy, width, preferred_size):
+    size = preferred_size
+    rows = [title]
     for size in range(preferred_size, 33, -2):
         rows = list(wrap((title,), px.font(size), width))
         if len(rows) <= 3:
@@ -264,26 +295,56 @@ def render_covers(px, directory, title, body, *, palette=0):
     cover_image(px, directory / 'cover-landscape.png', LANDSCAPE_COVER, title, sprites, character, colors)
 
 
-def offline_timeline(px, skill_dir, voice, body, duration):
-    """Reuse the installed skill's local word aligner when its model is already cached."""
-    transcribe = skill_dir.resolve() / 'scripts' / 'transcribe.py'
-    if not transcribe.is_file() or importlib.util.find_spec('faster_whisper') is None:
-        return None
+def find_transcribe_script(skill_dir: Path) -> Path | None:
+    for cand in (
+        Path(skill_dir).resolve() / 'scripts' / 'transcribe.py',
+        Path(__file__).resolve().parent / 'transcribe.py',
+        Path.home() / '.codex' / 'skills' / 'pixel-explainer-video' / 'scripts' / 'transcribe.py',
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def cached_whisper_model() -> Path | None:
     cache = Path(os.environ.get('HF_HOME') or Path.home() / '.cache/huggingface') / 'hub'
-    model = next((path for size in ('small', 'base')
-                  for path in sorted(cache.glob(f'models--Systran--faster-whisper-{size}/snapshots/*'))
-                  if (path / 'model.bin').is_file() and (path / 'config.json').is_file()), None)
+    return next(
+        (path for size in ('small', 'base', 'medium')
+         for path in sorted(cache.glob(f'models--Systran--faster-whisper-{size}/snapshots/*'))
+         if (path / 'model.bin').is_file() and (path / 'config.json').is_file()),
+        None,
+    )
+
+
+def word_align_ready(skill_dir: Path) -> bool:
+    return bool(
+        find_transcribe_script(skill_dir)
+        and importlib.util.find_spec('faster_whisper') is not None
+        and cached_whisper_model() is not None
+    )
+
+
+def offline_timeline(px, skill_dir, voice, body, duration):
+    """Run local faster-whisper word alignment via scripts/transcribe.py when cached."""
+    transcribe = find_transcribe_script(skill_dir)
+    if not transcribe or importlib.util.find_spec('faster_whisper') is None:
+        return None
+    model = cached_whisper_model()
     if model is None:
         return None
     try:
         with TemporaryDirectory(prefix='pixel-word-timing-', dir=voice.parent) as temp:
-            subprocess.run([sys.executable, str(transcribe), str(voice), temp, '--model', str(model)],
-                           env={**os.environ, 'HF_HUB_OFFLINE': '1', 'HF_HUB_DISABLE_TELEMETRY': '1'},
-                           check=True, capture_output=True, timeout=max(120, min(300, duration * 3)))
+            subprocess.run(
+                [sys.executable, str(transcribe), str(voice), temp, '--model', str(model)],
+                env={**os.environ, 'HF_HUB_OFFLINE': '1', 'HF_HUB_DISABLE_TELEMETRY': '1'},
+                check=True,
+                capture_output=True,
+                timeout=max(120, min(300, duration * 3)),
+            )
             timeline = px.Timeline(Path(temp) / 'words.json')
         approved = ''.join(char for char in body if char.isalnum())
         heard = ''.join(char for char in timeline.text if char.isalnum())
-        if not heard or SequenceMatcher(None, approved, heard, autojunk=False).ratio() < .7:
+        if not heard or SequenceMatcher(None, approved, heard, autojunk=False).ratio() < .65:
             return None
         timeline.align_script(body)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -292,7 +353,7 @@ def offline_timeline(px, skill_dir, voice, body, duration):
 
 
 def aligned_time(timeline, phrase, start, end, fallback):
-    if timeline:
+    if timeline and phrase:
         try:
             position = timeline.cue(phrase, after=start)
         except ValueError:
@@ -303,352 +364,738 @@ def aligned_time(timeline, phrase, start, end, fallback):
 
 
 def cue_time(beat, captions, timeline=None):
-    """Approximate the word position within a measured synthesized caption."""
-    cue = display_text(beat['cue'])
+    cue = display_text(beat.get('cue') or '')
     for start, end, text in captions:
         if start >= beat['end'] or end <= beat['start']:
             continue
-        offset = text.find(cue) if cue else -1
-        if offset >= 0:
-            units = sum(char.isalnum() for char in text)
-            preceding = sum(char.isalnum() for char in text[:offset])
-            estimated = start + (end - start) * preceding / max(1, units)
-            position = aligned_time(timeline, cue, start, end, estimated)
-            return max(beat['start'], position)
-    return beat.get('cue_at', beat['start'])
+        if cue and cue in text:
+            fraction = min(.86, (text.index(cue) + len(cue) / 2) / max(1, len(text)))
+            fallback = start + (end - start) * fraction
+            return aligned_time(timeline, cue, start, end, fallback)
+    default = beat['start'] + min(.6, (beat['end'] - beat['start']) * .3)
+    return aligned_time(timeline, cue, beat['start'], beat['end'], default)
 
 
-def beat_backgrounds(px, variant, palette):
-    """Build genuinely distinct portrait stage backgrounds per variant using pixkit's full background library."""
-    width, height = px.LW, px.LH
+def _tint_and_fit_bg(px, raw_bg, variant: str, palette: int) -> Image.Image:
+    """Adapt an official pixkit background to current (LW, LH) without destructive sliver cropping."""
+    if isinstance(raw_bg, tuple):
+        raw_bg = raw_bg[0]
+    landscape = px.LW >= px.LH
+    bg = raw_bg.convert('RGBA')
+    if landscape:
+        if bg.size != (px.LW, px.LH):
+            bg = bg.resize((px.LW, px.LH), Image.Resampling.NEAREST)
+    else:
+        top_col = PALETTES[palette][0]
+        bot_col = PALETTES[palette][2]
+        composed = Image.new('RGBA', (px.LW, px.LH), top_col + (255,))
+        draw = ImageDraw.Draw(composed)
+        for y in range(px.LH):
+            k = y / max(1, px.LH - 1)
+            c = px.mix(top_col, bot_col, k)
+            draw.line((0, y, px.LW, y), fill=c + (255,))
+        crop_w = int(bg.width * 0.68)
+        left = (bg.width - crop_w) // 2
+        cropped = bg.crop((left, 0, left + crop_w, bg.height))
+        target_h = int(px.LW * cropped.height / max(1, cropped.width))
+        scaled = cropped.resize((px.LW, min(px.LH - 46, max(150, target_h))), Image.Resampling.NEAREST)
+        paste_y = px.LH - scaled.height - 34
+        composed.alpha_composite(scaled, (0, max(36, paste_y)))
+        floor_y = px.LH - 36
+        draw.rectangle((0, floor_y, px.LW, px.LH), fill=px.mix(bot_col, (8, 8, 16), 0.45) + (255,))
+        draw.line((0, floor_y, px.LW, floor_y), fill=PALETTES[palette][3] + (140,))
+        bg = composed
+
+    # Distinct atmospheric grading per variant
+    if variant == 'console':
+        tint_color, tint_alpha = (6, 68, 72), 0.56
+    elif variant == 'quest':
+        tint_color, tint_alpha = (96, 46, 18), 0.44
+    else:
+        tint_color, tint_alpha = (22, 12, 54), 0.24
+    overlay = Image.new('RGBA', bg.size, tint_color + (int(255 * tint_alpha),))
+    bg.alpha_composite(overlay)
+    if variant == 'console':
+        draw = ImageDraw.Draw(bg)
+        for y in range(0, bg.height, 3):
+            draw.line((0, y, bg.width, y), fill=(0, 26, 28, 72))
+    elif variant == 'quest':
+        draw = ImageDraw.Draw(bg)
+        draw.rectangle((2, 2, bg.width - 3, bg.height - 3), outline=(244, 182, 92, 140))
+    return bg
+
+
+def build_stage_backgrounds(px, variant: str, palette: int) -> dict[str, Image.Image]:
+    """Generate full library of official pixkit backgrounds tuned for variant & aspect ratio."""
+    orig = (px.LW, px.LH)
     px.LW, px.LH = 480, 270
     try:
-        if variant == 'console':
-            cal = px.bg_calendar()
-            px.fill_calendar(cal, 14)
-            designs = {
-                'opening': (px.bg_live_room(), 290),
-                'scene': (px.bg_classroom(), 240),
-                'compare': (px.bg_chalk_room(), 250),
-                'steps': (cal, 250),
-                'warning': (px.bg_live_room(), 180),
-                'number': (cal, 310),
-                'close': (px.bg_hall(), 240),
-            }
-            tint_color, tint_alpha = (8, 36, 42), .28
-        elif variant == 'quest':
-            street, _ = px.bg_street(width=480, seed=19)
-            study = px.bg_study()
-            px.desk(study)
-            designs = {
-                'opening': (px.bg_dusk_sky(), 300),
-                'scene': (px.bg_land(), 240),
-                'compare': (px.bg_chasm(), 240),
-                'steps': (px.bg_garage(), 240),
-                'warning': (study, 170),
-                'number': (px.bg_land(), 160),
-                'close': (street, 240),
-            }
-            tint_color, tint_alpha = (54, 24, 18), .24
-        else:  # arcade
-            street, _ = px.bg_street(width=480, seed=6)
-            designs = {
-                'opening': (px.bg_city_night(seed=5), 325),
-                'scene': (px.bg_stage(), 240),
-                'compare': (px.bg_chasm(), 240),
-                'steps': (street, 220),
-                'warning': (px.bg_chalk_room(), 310),
-                'number': (px.bg_hall(), 240),
-                'close': (px.bg_stage(), 240),
-            }
-            tint_color, tint_alpha = PALETTES[palette][0], .14
+        factories = {
+            'city': lambda: px.bg_city_night(),
+            'study': lambda: px.bg_study(),
+            'chalk': lambda: px.bg_chalk_room(),
+            'classroom': lambda: px.bg_classroom(),
+            'stage': lambda: px.bg_stage(),
+            'street': lambda: px.bg_street(),
+            'live': lambda: px.bg_live_room(),
+            'hall': lambda: px.bg_hall(),
+            'chasm': lambda: px.bg_chasm(),
+            'land': lambda: px.bg_land(),
+            'calendar': lambda: px.bg_calendar(),
+        }
+        raw = {name: fn() for name, fn in factories.items()}
     finally:
-        px.LW, px.LH = width, height
-    backgrounds = {}
-    for kind, (image, center) in designs.items():
-        crop_width = 250 if kind == 'compare' else round(image.height * width / height)
-        left = max(0, min(image.width - crop_width, center - crop_width // 2))
-        cropped = image.crop((left, 0, left + crop_width, image.height))
-        tint = Image.new('RGBA', cropped.size, tint_color + (255,))
-        cropped = Image.blend(cropped, tint, tint_alpha)
-        if variant == 'console':
-            d = ImageDraw.Draw(cropped)
-            for sy in range(0, cropped.height, 4):
-                d.line([(0, sy), (cropped.width, sy)], fill=(0, 18, 22, 42))
-        backgrounds[kind] = cropped.resize((width, height), Image.Resampling.NEAREST)
-    return backgrounds
+        px.LW, px.LH = orig
+    # Variant-distinct default hero backdrops so arcade/console/quest feel worlds apart
+    if variant == 'console':
+        raw['city'] = raw['classroom']
+    elif variant == 'quest':
+        raw['city'] = raw['land']
+    return {name: _tint_and_fit_bg(px, img, variant, palette) for name, img in raw.items()}
 
 
 def variant_characters(px, variant, accent):
-    """Distinct protagonist & supporting characters per style."""
     if variant == 'console':
-        host = px.make_character(hair='slick', glasses='square', top='suit', mouth='normal',
-                                 top_color=(36, 98, 114))
-        other = px.make_character(hair='bob', glasses='round', top='suit', mouth='normal',
-                                  top_color=(56, 148, 132))
+        host = px.make_character(hair='slick', top='tee', top_color=(28, 142, 134), bottom_color=(22, 34, 46))
+        other = px.make_character(hair='spiky', top='suit', top_color=(56, 178, 152), bottom_color=(32, 46, 58))
     elif variant == 'quest':
-        host = px.make_character(hair='bob', glasses='round', top='tee', mouth='smile',
-                                 top_color=(196, 92, 54))
-        other = px.make_character(hair='spiky', top='suit', mouth='smile',
-                                  top_color=(148, 112, 64))
+        host = px.make_character(hair='bob', top='suit', top_color=(204, 98, 44), bottom_color=(68, 44, 32))
+        other = px.make_character(hair='slick', top='tee', top_color=(228, 168, 64), bottom_color=(78, 52, 38))
     else:
-        host = px.make_character(hair='spiky', glasses=None, top='suit', mouth='smile',
-                                 top_color=px.mix(accent, (124, 42, 118), .52))
-        other = px.make_character(hair='bob', top='tee', mouth='smile',
-                                  top_color=(84, 174, 118))
+        host = px.make_character(hair='bob', glasses='round', mouth='smile',
+                                 top_color=px.mix(accent, (148, 54, 94), .55), bottom_color=(34, 30, 62))
+        other = px.make_character(hair='slick', top='suit', top_color=(72, 134, 214), bottom_color=(42, 44, 72))
     return host, other
 
 
-def stage_action(px, scene, variant, kind, t, elapsed, trigger, prop, host, other, accent, steps, npcs):
-    """Draw rich variant-specific pixel animations harnessing pixkit's full visual primitives."""
-    local = max(0.0, t - trigger)
-    travel = px.ease_out(px.clamp(local / .9))
-    floating_y = 148 + 3 * math.sin(elapsed * 3.0)
-    draw = ImageDraw.Draw(scene)
-
-    # Variant atmospheric low-res effects
-    if variant == 'arcade' and kind in ('opening', 'scene', 'close'):
-        px.stars(scene, elapsed)
-    elif variant == 'console':
-        px.cone(scene, (90, 0), (24, 245), (156, 245), (70, 235, 200), a=32, steps=3)
-    elif variant == 'quest':
-        if kind == 'opening':
-            px.draw_landmark(draw, 'school', 124, elapsed, g=222)
-        elif kind == 'scene':
-            px.draw_landmark(draw, 'house', 132, elapsed, g=222)
-            for idx, npc in enumerate(npcs[:2]):
-                px.draw_char(scene, npc, 118 + idx * 32, 224, elapsed, scale=2, flip=True, ph=idx * 1.4)
-        elif kind == 'steps':
-            car_x = int(52 + 78 * travel)
-            px.draw_car(draw, car_x, 226, body=(204, 108, 52))
-        elif kind == 'close':
-            px.draw_landmark(draw, 'tower', 134, elapsed, g=222)
-
-    if kind == 'compare':
-        deck_y = 178
-        character_x = max(36, 44 + 86 * travel)
-        if variant == 'quest':
-            for step in range(round(10 * travel)):
-                x = 20 + step * 15
-                draw.rectangle((x, deck_y, x + 12, deck_y + 8), fill=(138, 86, 46))
-                draw.rectangle((x, deck_y, x + 12, deck_y + 2), fill=(244, 198, 112))
-        elif variant == 'console':
-            draw.line((20, deck_y + 3, 20 + int(140 * travel), deck_y + 3), fill=(96, 240, 210), width=4)
-            for step in range(round(8 * travel)):
-                x = 24 + step * 18
-                draw.rectangle((x, deck_y, x + 6, deck_y + 6), fill=(180, 255, 236))
-        else:
-            for step in range(round(10 * travel)):
-                x = 22 + step * 15
-                draw.rectangle((x, deck_y, x + 11, deck_y + 7), fill=(117, 83, 56))
-                draw.rectangle((x, deck_y, x + 11, deck_y + 2), fill=(255, 204, 88))
-        px.draw_char(scene, other, 144, deck_y, elapsed, scale=2, flip=True)
-        px.draw_char(scene, host, character_x, deck_y, elapsed, scale=2, walking=0 < local < .9)
-    elif kind in ('steps', 'warning'):
-        mark = px.ICONS['cross' if kind == 'warning' else 'check']
-        mark = mark.resize((16, 16), Image.Resampling.NEAREST)
-        for index, step_at in enumerate(steps):
-            y = 117 + index * 32
-            box_fill = (16, 42, 46) if variant == 'console' else (52, 32, 24) if variant == 'quest' else (28, 22, 46)
-            draw.rectangle((13, y - 8, 31, y + 9), fill=box_fill, outline=accent)
-            if t >= step_at:
-                px.put(scene, mark, 22, y, alpha=px.clamp((t - step_at) / .15))
-        px.draw_char(scene, host, 138, 224, elapsed, scale=3)
-    elif kind == 'number':
-        if variant == 'quest':
-            for bar_i, bh in enumerate((42, 68, 96)):
-                px.gold_bar(scene, 78 + bar_i * 28, int(bh * travel), w=20)
-        elif variant == 'console':
-            for bar_i, bh in enumerate((38, 72, 102)):
-                bx = 78 + bar_i * 28
-                top_y = 212 - int(bh * travel)
-                draw.rectangle((bx, top_y, bx + 18, 212), fill=(48, 198, 178), outline=(170, 255, 240))
-        else:
-            px.pedestal(scene, 114, lit=travel)
-            for ci in range(3):
-                px.draw_coin(draw, 92 + ci * 22, int(152 - 14 * travel + 4 * math.sin(elapsed * 5 + ci)), elapsed * 4 + ci)
-        if t >= trigger:
-            px.put(scene, prop, 114, floating_y - 10 + (1 - travel) * 14, alpha=travel, scale=.65 + .35 * travel)
-        px.draw_char(scene, host, 44, 228, elapsed, scale=3)
-    else:
-        cx = 126 if kind == 'scene' else 100
-        if kind != 'scene':
-            if variant == 'arcade':
-                px.pedestal(scene, cx, lit=travel)
-            elif variant == 'console':
-                draw.rectangle((cx - 32, 168, cx + 32, 188), fill=(16, 46, 54), outline=(96, 240, 210))
-                draw.line((cx - 30, 172, cx + 30, 172), fill=(180, 255, 240), width=2)
-            else:
-                draw.ellipse((cx - 30, 181, cx + 30, 190), fill=(42, 24, 18))
-                draw.rectangle((cx - 28, 166, cx + 28, 185), fill=(116, 72, 42), outline=(238, 182, 94))
-        if t >= trigger:
-            px.glow(scene, cx, floating_y, 32, accent, int(68 * travel))
-            px.put(scene, prop, cx, floating_y + (1 - travel) * 16, alpha=travel, scale=.62 + .38 * travel)
-        host_x = 38 + 18 * travel if kind == 'scene' else 44
-        px.draw_char(scene, host, host_x, 231, elapsed, scale=3, walking=kind == 'scene' and 0 < local < .9)
-
-    if t >= trigger:
-        if variant == 'arcade':
-            px.level_up_beam(scene, 48, t, trigger, ground=232)
-            px.sparks(scene, t, trigger, 114, 140, n=18, seed=17)
-        elif variant == 'quest':
-            px.sparks(scene, t, trigger, 108, 146, n=12, seed=29)
-        else:
-            px.sparks(scene, t, trigger, 96, 138, n=10, seed=41)
+def _draw_pill_badge(px, canvas, cx, cy, text, bg, fg):
+    label = display_text(text)[:12]
+    bw = max(110, int(px.font(22).getlength(label)) + 34)
+    box = px.panel(bw, 44, fg, bg)
+    px.put(canvas, box, cx, cy)
+    px.put(canvas, px.txt(label, 22, fg, stroke=2), cx, cy)
 
 
-def draw_variant(px, canvas, variant, accent, part, parts, t, beat_start, trigger, focus, head_img):
-    """Render unmistakably distinct UI chrome, HUD, and framing per style."""
+def _draw_structured_card(px, canvas, cx, cy, w, h, heading, body_text, *, border, fill, title_color, alpha=1.0, scale=1.0):
+    box = px.panel(w, h, border, fill).copy()
+    draw = ImageDraw.Draw(box)
+    draw.rectangle((6, 6, w - 6, 62), fill=px.mix(border, fill, 0.58) + (255,))
+    px.put(box, px.txt(display_text(heading)[:12], 26, title_color, stroke=3), w // 2, 34)
+    title_block(px, box, display_text(body_text)[:34], w // 2, (h + 56) // 2, w - 56, 30 if w >= 480 else 25,
+                color=(246, 248, 255), stroke=3, max_rows=4)
+    px.put(canvas, box, cx, cy, alpha, scale)
+
+
+def _draw_pixel_bars(px, canvas, bars, t, trigger, rect, panel_fill, panel_border, accent):
+    """Draw animated crisp pixel-art data bar chart inside a framed pixel HUD."""
+    x0, y0, x1, y1 = rect
+    w, h = x1 - x0, y1 - y0
+    panel = px.panel(w, h, panel_border, panel_fill)
+    px.put(canvas, panel, (x0 + x1) // 2, (y0 + y1) // 2)
     draw = ImageDraw.Draw(canvas)
-    progress = (part + 1) / max(1, parts)
+    rows = bars[:4]
+    if not rows:
+        return
+    pad_x = int(w * 0.06)
+    pad_y = int(h * 0.14)
+    row_h = max(44, (h - 2 * pad_y) // len(rows))
+    label_w = int(w * 0.28)
+    val_w = int(w * 0.18)
+    bar_x0 = x0 + pad_x + label_w + 14
+    bar_max_w = max(80, w - 2 * pad_x - label_w - val_w - 28)
+    tone_colors = {
+        'accent': accent,
+        'warn': (236, 92, 82),
+        'ok': (92, 218, 146),
+        'default': (112, 186, 246),
+    }
+    for idx, item in enumerate(rows):
+        cy = y0 + pad_y + idx * row_h + row_h // 2
+        local_t = trigger + idx * 0.16
+        grow = px.ease_out(px.clamp((t - local_t) / 0.45))
+        lbl = display_text(item.get('label', ''))[:10]
+        px.put(canvas, px.txt(lbl, 26 if w >= 720 else 22, (238, 242, 250), stroke=3),
+               x0 + pad_x + label_w // 2, cy)
+        bh = min(32, max(20, row_h - 18))
+        by0 = cy - bh // 2
+        draw.rectangle((bar_x0, by0, bar_x0 + bar_max_w, by0 + bh),
+                       fill=(16, 20, 32, 220), outline=(92, 108, 134, 200), width=2)
+        ratio = max(0.06, min(1.0, float(item.get('value', 50)) / max(0.1, float(item.get('max', 100)))))
+        fw = max(6, int(bar_max_w * ratio * grow))
+        col = tone_colors.get(item.get('tone', 'default'), accent)
+        if grow > 0.02:
+            draw.rectangle((bar_x0 + 2, by0 + 2, bar_x0 + fw, by0 + bh - 2), fill=col + (255,))
+            hi_col = px.mix(col, (255, 255, 255), 0.35)
+            draw.rectangle((bar_x0 + 2, by0 + 2, bar_x0 + fw, by0 + 6), fill=hi_col + (255,))
+            vt = display_text(item.get('value_text', ''))[:10]
+            px.put(canvas, px.txt(vt, 26 if w >= 720 else 22, col, stroke=3),
+                   bar_x0 + bar_max_w + val_w // 2 + 10, cy)
 
-    if variant == 'console':
-        # Cyber-terminal top telemetry strip + CRT scanline bars + arrow pointer
-        top_bar = Image.new('RGBA', (px.W - 48, 76), (8, 28, 34, 224))
-        td = ImageDraw.Draw(top_bar)
-        td.rectangle([0, 0, top_bar.width - 1, top_bar.height - 1], outline=(84, 232, 206, 255), width=3)
-        td.rectangle([14, 16, 26, 28], fill=(110, 250, 210, 255) if int(t * 3) % 2 == 0 else (30, 90, 90, 255))
-        px.put(top_bar, px.txt(f'SYS://ANALYZE · NODE {part + 1:02d}/{parts:02d}', 26, (130, 245, 220)), 38, 23, anchor='l')
-        pbar = px.progress_bar(top_bar.width - 48, 14, progress, fg=(96, 240, 205), bg=(18, 52, 58))
-        px.put(top_bar, pbar, 24, 54, anchor='l')
-        px.put(canvas, top_bar, px.W // 2, 104)
-        # Animated left/right terminal scanlines
-        y = 372 + int(t * 145) % 520
-        for x in (20, px.W - 20):
-            draw.line((x, 340, x, 940), fill=(44, 140, 134, 220), width=3)
-            draw.rectangle((x - 8, y - 16, x + 8, y + 16), fill=(120, 255, 225, 255))
-        if t >= trigger:
-            px.arrow(canvas, t, trigger, px.W // 2, 332, px.W // 2, 468, color=(110, 245, 215), width=8)
-        # Bottom cyber readout footer
-        footer = px.progress_bar(px.W - 120, 12, progress, fg=(96, 240, 205), bg=(16, 44, 48))
-        px.put(canvas, footer, px.W // 2, 1118)
 
-    elif variant == 'quest':
-        # RPG Adventure Quest Header Banner + Dialogue Bubble + Milestone Route Trail
-        banner = px.panel(px.W - 72, 82, (238, 174, 86), (54, 28, 22)).copy()
-        px.put(banner, px.ICONS['scroll'].resize((44, 44), Image.Resampling.NEAREST), 42, 41)
-        px.put(banner, px.txt(f'冒险图鉴 · 第 {part + 1}/{parts} 站', 28, (255, 214, 128)), 82, 26, anchor='l')
-        px.put(banner, px.txt(focus[:16], 22, (242, 224, 198)), 82, 56, anchor='l')
-        px.put(canvas, banner, px.W // 2, 106)
-        if t >= trigger + 0.15:
-            px.bubble(canvas, t, trigger + 0.15, 268, 760, focus[:10], size=28, sfx=None)
-        # Adventure map trail with station nodes and bouncing pin
-        draw.line((68, 1104, px.W - 68, 1104), fill=(142, 94, 56, 255), width=6)
-        for st in range(parts):
-            sx = 68 + int((px.W - 136) * (0.5 if parts == 1 else st / (parts - 1)))
-            fill = (255, 196, 78, 255) if st <= part else (82, 54, 42, 255)
-            draw.ellipse((sx - 10, 1094, sx + 10, 1114), fill=fill, outline=(255, 236, 172, 255), width=2)
-        travel = 1.0 if parts == 1 else part / (parts - 1)
-        x = 68 + int((px.W - 136) * travel)
-        px.put(canvas, px.ICONS['pin'], x, 1076 + 5 * math.sin(t * 4.2))
-
-    else:
-        # Classic Arcade Game HUD (player_hud / badge / stage energy bar + pixel frame corners)
-        if part == 0:
-            px.badge(canvas, t, beat_start, '街机闯关', head_img=head_img, sub=f'STAGE 1/{parts}', color=accent)
+def _draw_formula_tiles(px, canvas, parts, t, trigger, cx, cy, max_w, panel_fill, accent):
+    items = parts[:5]
+    if not items:
+        return
+    n = len(items)
+    slot_w = min(260, max(108, max_w // max(1, n)))
+    total_w = slot_w * n
+    start_x = cx - total_w // 2 + slot_w // 2
+    for idx, part in enumerate(items):
+        at = trigger + idx * 0.18
+        if t < at:
+            continue
+        alpha, scale = px.pop_k(t, at)
+        role = part.get('role', 'term')
+        text = display_text(part.get('text', ''))[:9]
+        sub = display_text(part.get('sub', ''))[:8]
+        tx = start_x + idx * slot_w
+        if role == 'op':
+            px.put(canvas, px.txt(text, 52 if max_w >= 1100 else 38, px.GOLD, stroke=5), tx, cy, alpha, scale)
         else:
-            px.player_hud(canvas, t, beat_start, head_img, '主讲玩家', part + 1, focus[:7] or '闯关解析')
-        # Corner arcade cabinet brackets
-        for cx, cy, dx, dy in ((24, 68, 26, 26), (px.W - 24, 68, -26, 26),
-                               (24, 1140, 26, -26), (px.W - 24, 1140, -26, -26)):
-            draw.line((cx, cy, cx + dx, cy), fill=accent + (255,), width=5)
-            draw.line((cx, cy, cx, cy + dy), fill=accent + (255,), width=5)
-        # 12-cell arcade energy/stage meter
-        count = 12
-        done = max(1, math.ceil((part + 1) * count / parts))
-        for index in range(count):
-            x = 104 + 44 * index
-            draw.rectangle((x, 1112, x + 32, 1126),
-                           fill=(accent if index < done else (42, 36, 66)) + (255,),
-                           outline=(255, 232, 160, 180) if index < done else None)
+            border = px.GOLD if role == 'res' else accent
+            fill = px.mix(panel_fill, border, 0.22) if role == 'res' else panel_fill
+            box = px.panel(slot_w - 16, 114 if max_w >= 1100 else 92, border, fill)
+            px.put(canvas, box, tx, cy, alpha, scale)
+            title_block(px, canvas, text, tx, cy - (10 if sub else 0), slot_w - 36,
+                        32 if max_w >= 1100 else 24, color=px.GOLD if role == 'res' else (250, 250, 255), max_rows=2)
+            if sub:
+                px.put(canvas, px.txt(sub, 20 if max_w >= 1100 else 17, (196, 206, 224), stroke=2),
+                       tx, cy + (34 if max_w >= 1100 else 28), alpha)
+
+
+def _draw_receipt_card(px, canvas, receipt, t, trigger, cx, cy, width, height, panel_fill, panel_border, accent):
+    card = px.panel(width, height, panel_border, panel_fill)
+    px.put(canvas, card, cx, cy)
+    x0, y0 = cx - width // 2, cy - height // 2
+    draw = ImageDraw.Draw(canvas)
+    header = display_text(receipt.get('header', '核对清单'))[:14]
+    draw.rectangle((x0 + 6, y0 + 6, x0 + width - 6, y0 + 60), fill=px.mix(panel_border, panel_fill, 0.65) + (255,))
+    px.put(canvas, px.txt(header, 28, px.GOLD, stroke=3), cx, y0 + 34)
+    rows = receipt.get('rows') or []
+    row_y = y0 + 96
+    row_step = max(48, (height - 170) // max(1, len(rows)))
+    for idx, row in enumerate(rows[:4]):
+        at = trigger + idx * 0.18
+        if t < at:
+            continue
+        alpha, _ = px.pop_k(t, at)
+        ry = row_y + idx * row_step
+        k_txt = display_text(row.get('k', ''))[:13]
+        v_txt = display_text(row.get('v', ''))[:10]
+        px.put(canvas, px.txt('▪ ' + k_txt, 25 if width >= 620 else 21, (242, 246, 252), stroke=3),
+               x0 + 28, ry, alpha, anchor='l')
+        px.put(canvas, px.txt(v_txt, 25 if width >= 620 else 21, accent, stroke=3),
+               x0 + width - 28, ry, alpha, anchor='r')
+        draw.line((x0 + 24, ry + row_step // 2, x0 + width - 24, ry + row_step // 2),
+                  fill=(140, 152, 178, 80), width=1)
+    total_at = trigger + len(rows) * 0.18 + 0.12
+    if t >= total_at:
+        alpha, scale = px.pop_k(t, total_at)
+        tot = display_text(receipt.get('total', ''))[:16]
+        px.put(canvas, px.txt('结论 · ' + tot, 28 if width >= 620 else 23, px.GOLD, stroke=4),
+               cx, y0 + height - 42, alpha, scale)
+
+
+def _draw_stamp_badge(px, canvas, text, x, y, color, t, trigger):
+    if not text or t < trigger:
+        return
+    alpha, scale = px.pop_k(t, trigger)
+    badge_w = max(124, len(text) * 28 + 38)
+    box = px.panel(badge_w, 48, color, px.mix(color, (18, 14, 24), 0.72))
+    px.put(canvas, box, x, y, alpha, scale)
+    px.put(canvas, px.txt(display_text(text)[:8], 24, color, stroke=3), x, y, alpha, scale)
+
+
+def draw_variant_chrome(px, canvas, variant, accent, part, parts, t, beat_start, trigger, focus, head_img):
+    """Draw variant-distinct HUD chrome adapted cleanly to both 16:9 (1920x1080) and 9:16 (720x1280)."""
+    draw = ImageDraw.Draw(canvas)
+    landscape = px.W > px.H
+    if variant == 'console':
+        for y in range(0, px.H, 6):
+            draw.line((0, y, px.W, y), fill=(0, 28, 30, 34))
+        if landscape:
+            draw.rectangle((48, 82, px.W - 48, 126), fill=(8, 32, 36, 220), outline=(72, 236, 206, 220), width=2)
+            px.put(canvas, px.txt(f'SYS://STAGE {part + 1:02d}/{parts:02d}', 22, (112, 245, 214), stroke=2),
+                   72, 104, anchor='l')
+            px.put(canvas, px.txt(f'> {focus[:18]}', 22, (214, 255, 242), stroke=2),
+                   340, 104, anchor='l')
+            bar_img = px.progress_bar(240, 16, (part + 1) / max(1, parts), fg=(92, 246, 204), bg=(18, 56, 60))
+            px.put(canvas, bar_img, px.W - 190, 104)
+        else:
+            draw.rectangle((28, 74, px.W - 28, 114), fill=(8, 32, 36, 220), outline=(72, 236, 206, 220), width=2)
+            px.put(canvas, px.txt(f'SYS {part + 1:02d}/{parts:02d} > {focus[:12]}', 20, (132, 248, 218), stroke=2),
+                   44, 94, anchor='l')
+            bar_img = px.progress_bar(px.W - 76, 14, (part + 1) / max(1, parts), fg=(82, 244, 206), bg=(16, 46, 50))
+            px.put(canvas, bar_img, px.W // 2, 1104)
+    elif variant == 'quest':
+        if landscape:
+            px.player_hud(canvas, t, beat_start, head_img, '主讲顾问', part + 1, focus[:8])
+        else:
+            _draw_pill_badge(px, canvas, 134, 92, f'LV.{part + 1} 冒险图鉴', (112, 62, 28), (255, 238, 196))
+            _draw_pill_badge(px, canvas, px.W - 118, 92, f'第 {part + 1}/{parts} 站', (92, 50, 24), (255, 214, 130))
+            bar_img = px.progress_bar(px.W - 76, 14, (part + 1) / max(1, parts), fg=(244, 174, 84), bg=(66, 36, 24))
+            px.put(canvas, bar_img, px.W // 2, 1104)
+    else:
+        score = (part + 1) * 1000 + (250 if t >= trigger else 0)
+        if landscape:
+            _draw_pill_badge(px, canvas, 144, 104, f'STAGE {part + 1}/{parts}', (62, 28, 92), (255, 236, 146))
+            _draw_pill_badge(px, canvas, px.W - 148, 104, f'SCORE {score:05d}', (136, 46, 86), (255, 244, 198))
+            for bx, by, sx, sy in ((26, 70, 1, 1), (px.W - 26, 70, -1, 1), (26, px.H - 26, 1, -1), (px.W - 26, px.H - 26, -1, -1)):
+                draw.line(((bx, by), (bx + sx * 36, by)), fill=accent + (230,), width=4)
+                draw.line(((bx, by), (bx, by + sy * 36)), fill=accent + (230,), width=4)
+        else:
+            _draw_pill_badge(px, canvas, 128, 92, f'STAGE {part + 1}/{parts}', (62, 28, 92), (255, 236, 146))
+            _draw_pill_badge(px, canvas, px.W - 130, 92, f'SCORE {score:05d}', (136, 46, 86), (255, 244, 198))
+            done = max(1, round(12 * (part + 1) / max(1, parts)))
+            for idx in range(12):
+                x = 104 + 44 * idx
+                draw.rectangle((x, 1112, x + 32, 1126),
+                               fill=(accent if idx < done else (42, 36, 66)) + (255,),
+                               outline=(255, 232, 160, 180) if idx < done else None)
 
 
 def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis, timeline):
-    backgrounds = beat_backgrounds(px, variant, palette)
+    """Build official-grade pixel scenes supporting both 16:9 native and 9:16 portrait."""
+    landscape = px.W > px.H
+    backgrounds = build_stage_backgrounds(px, variant, palette)
     accent = PALETTES[palette][3]
     host, other = variant_characters(px, variant, accent)
-    npcs = px.random_npcs(3, seed=21)
     idle = host['idle']
     head_img = idle.crop((0, 0, idle.width, min(16, idle.height))).resize((64, 52), Image.Resampling.NEAREST)
     vig = px.vignette() if variant == 'console' else None
-    panel_fill = (10, 30, 36) if variant == 'console' else (48, 24, 18) if variant == 'quest' else (22, 15, 34)
+    panel_fill = (10, 32, 38) if variant == 'console' else (56, 28, 18) if variant == 'quest' else (22, 15, 34)
     panel_border = (96, 240, 210) if variant == 'console' else (244, 174, 84) if variant == 'quest' else accent
     progress = 20
 
-    def scene(index, beat):
-        start, end = beat['start'], min(beat['end'], duration)
-        kind = beat['kind']
-        background = backgrounds[kind]
-        focus = display_text(beat['label'])
-        spoken_text = display_text(beat['text'])
-        term = emphasis if emphasis and emphasis in spoken_text else beat['cue']
+    enriched_beats = []
+    prev_layout = ''
+    for idx, raw_beat in enumerate(beats):
+        if 'layout' in raw_beat and 'headline' in raw_beat:
+            enriched_beats.append(raw_beat)
+            prev_layout = raw_beat['layout']
+        else:
+            item = _enrich_beat(raw_beat, idx, len(beats), title, prev_layout)
+            enriched_beats.append(item)
+            prev_layout = item['layout']
+
+    def build_scene(index, beat):
+        start, end = float(beat['start']), min(float(beat['end']), duration)
+        kind = beat.get('kind', 'scene')
+        layout = beat.get('layout', 'chalk')
+        scene_bg = beat.get('scene_bg', 'city')
+        background = backgrounds.get(scene_bg) or backgrounds['city']
+        focus = display_text(beat.get('headline') or beat.get('label') or title)
+        subline = display_text(beat.get('subline') or '')
+        stamp_text = display_text(beat.get('stamp') or '')
+        spoken_text = display_text(beat.get('text') or '')
+        term = emphasis if emphasis and emphasis in spoken_text else (beat.get('cue') or '')
         spoken_at = cue_time({**beat, 'cue': term}, captions, timeline)
-        trigger = min(end - min(.08, (end - start) / 3), spoken_at)
-        sound = SCENE_SOUNDS[kind]
-        motif = PROP_NAMES[beat['motif']]
+        trigger = min(end - min(.10, (end - start) / 3), spoken_at)
+        reveal_t = start + min(.12, (end - start) * .12)
+        sound = LAYOUT_SOUNDS.get(layout) or SCENE_SOUNDS.get(kind, 'item')
+        motif = PROP_NAMES.get(beat.get('motif', 'light'), 'star')
         sprite = cover_sprite(px, motif)
-        prop = sprite.resize((37, 37), Image.Resampling.NEAREST)
-        icon = sprite.resize((68, 68), Image.Resampling.NEAREST)
-        panel = px.panel(px.W - 120, 152, panel_border, panel_fill).copy()
-        px.put(panel, icon, 57, panel.height // 2)
-        title_block(px, panel, focus, (panel.width + 100) // 2, panel.height // 2, panel.width - 146, 38)
-        step_texts = ([match.group() for match in STEP.finditer(spoken_text)][:3]
-                      if kind == 'steps' else [])
-        step_cues = [(cue_time({**beat, 'cue': step}, captions, timeline), step) for step in step_texts]
-        if kind in ('steps', 'warning') and not step_cues:
-            step_cues = [(trigger, focus)]
-        checks = [at for at, _ in step_cues]
-        recap = [display_text(item['cue'])[:12] for item in beats[max(0, index - 3):index]]
-        num_match = NUMBER_TERM.search(spoken_text) if kind == 'number' else None
-        num_digits = int(re.sub(r'[^0-9]', '', num_match.group())) if num_match and re.search(r'[0-9]', num_match.group()) else None
+        prop_lo = sprite.resize((36, 36), Image.Resampling.NEAREST)
+        icon_hi = sprite.resize((72, 72), Image.Resampling.NEAREST)
+
+        # Official pixkit.SideScroll for journey beats!
+        sidescroll = None
+        if layout == 'journey':
+            orig_dims = (px.LW, px.LH)
+            px.LW, px.LH = 480, 270
+            try:
+                lm_list = beat.get('landmarks') or ['起点', focus[:8], '达成']
+                span = max(0.8, end - start)
+                lm_tuples = [
+                    (start + span * (i + 0.5) / max(1, len(lm_list)),
+                     LANDMARK_KINDS[(index + i) % len(LANDMARK_KINDS)],
+                     display_text(text)[:8])
+                    for i, text in enumerate(lm_list[:4])
+                ]
+                sidescroll = px.SideScroll(start, lm_tuples, host, v=82, hero_x=130, ground=222)
+            finally:
+                px.LW, px.LH = orig_dims
 
         def low(t):
             nonlocal progress
-            next_progress = int((20 + 68 * t / duration) // 5) * 5
+            next_progress = int((20 + 68 * t / max(0.1, duration)) // 5) * 5
             if next_progress > progress:
                 progress = next_progress
                 print(f'PROGRESS {progress}', flush=True)
+
+            # Journey uses real official SideScroll scrolling world!
+            if sidescroll is not None:
+                orig_dims = (px.LW, px.LH)
+                px.LW, px.LH = 480, 270
+                try:
+                    raw_frame = sidescroll.lo(t, walking=True)
+                    if beat.get('level_up') and t >= trigger:
+                        px.level_up_beam(raw_frame, 130, t, trigger, ground=222)
+                finally:
+                    px.LW, px.LH = orig_dims
+                return _tint_and_fit_bg(px, raw_frame, variant, palette)
+
             image = background.copy()
-            stage_action(px, image, variant, kind, t, t - start, trigger, prop, host, other, accent, checks, npcs)
+            draw_lo = ImageDraw.Draw(image)
+            if landscape:
+                if layout == 'hero':
+                    px.stars(image, t)
+                    px.cone(image, (118, 46), (56, 236), (180, 236), accent, a=52)
+                    px.draw_char(image, host, 118, 234, t, scale=2, walking=(t < start + 0.6))
+                    px.put(image, prop_lo, 412, 188 - round(math.sin(t * 4) * 5))
+                elif layout == 'dialogue':
+                    px.draw_char(image, other, 112, 232, t, scale=2, walking=False, flip=False)
+                    px.draw_char(image, host, 368, 232, t, scale=2, walking=False, flip=True)
+                elif layout == 'warning':
+                    px.draw_bridge(image, px.clamp((t - start) / 0.7))
+                    px.cone(image, (240, 20), (150, 224), (330, 224), (240, 82, 72), a=60)
+                    px.draw_char(image, host, 88, 214, t, scale=2, walking=False)
+                elif layout == 'number':
+                    px.pedestal(image, 102, lit=px.clamp((t - trigger) / 0.4))
+                    bar_h = int(28 + 38 * px.ease_out(px.clamp((t - trigger) / 0.5)))
+                    px.gold_bar(image, 102, bar_h, w=32)
+                    px.draw_char(image, host, 404, 234, t, scale=2)
+                    px.sparks(image, t, trigger, 240, 120)
+                elif layout == 'summary':
+                    px.cone(image, (240, 16), (120, 240), (360, 240), accent, a=62)
+                    px.draw_char(image, host, 90, 234, t, scale=2, walking=(t >= trigger))
+                    px.draw_char(image, other, 390, 234, t, scale=2, flip=True)
+                    px.sparks(image, t, trigger, 240, 100)
+                elif layout in ('chalk', 'formula'):
+                    px.draw_char(image, host, 72, 236, t, scale=2)
+                else:
+                    px.draw_char(image, host, 72, 234, t, scale=2)
+                    if variant == 'quest':
+                        px.draw_landmark(draw_lo, 'house', 420, t, g=232)
+                    elif variant == 'arcade':
+                        px.draw_coin(draw_lo, 424, 182 - round(math.sin(t * 5) * 4), t * 6)
+            else:
+                floor_y = 266
+                if layout == 'dialogue':
+                    px.draw_char(image, other, 52, floor_y, t, scale=2)
+                    px.draw_char(image, host, 128, floor_y, t, scale=2, flip=True)
+                elif layout == 'warning':
+                    px.cone(image, (90, 44), (32, floor_y), (148, floor_y), (238, 82, 74), a=60)
+                    px.draw_char(image, host, 90, floor_y, t, scale=2)
+                elif layout == 'number':
+                    px.pedestal(image, 126, lit=px.clamp((t - trigger) / 0.4))
+                    px.gold_bar(image, 126, int(24 + 28 * px.ease_out(px.clamp((t - trigger) / 0.5))), w=24)
+                    px.draw_char(image, host, 56, floor_y, t, scale=2)
+                    px.sparks(image, t, trigger, 90, 110)
+                elif layout == 'summary':
+                    px.cone(image, (90, 36), (26, floor_y), (154, floor_y), accent, a=62)
+                    px.draw_char(image, host, 90, floor_y, t, scale=2, walking=(t >= trigger))
+                    px.sparks(image, t, trigger, 90, 96)
+                else:
+                    px.draw_char(image, host, 54, floor_y, t, scale=2)
+                    px.put(image, prop_lo, 134, floor_y - 34 - round(math.sin(t * 4) * 4))
             return image
 
         def high(canvas, t):
             if vig is not None:
                 canvas.alpha_composite(vig)
-            center = px.W // 2
-            if index == 0:
-                title_block(px, canvas, title, center, 266, px.W - 140, 46)
-            px.ring(canvas, t, trigger, center if kind != 'scene' else 500, 571, 86, color=panel_border, width=4)
+            cx = px.W // 2
             if t >= trigger:
                 px.sfx_at(trigger, sound)
-                alpha, scale = px.pop_k(t, trigger)
-                px.put(canvas, panel, center, 412 if index == 0 else 284, alpha, scale)
-            if kind == 'number' and num_match:
-                num_text = (
-                    px.counter(t, trigger, 0.55, num_digits, done=num_match.group().strip())
-                    if (num_digits and 0 < num_digits <= 10_000_000)
-                    else num_match.group().strip()
-                )
-                px.label(canvas, t, trigger, center, 446, num_text, 74, px.GOLD, stroke=6)
-            for step, (at, phrase) in enumerate(step_cues):
-                px.label(canvas, t, at, 158, (117 + step * 32) * px.S,
-                         phrase[:12], 26, px.CHALK, stroke=3, sfx='ding' if step else None, anchor='l')
-            if kind == 'close':
-                for item, phrase in enumerate(dict.fromkeys(recap)):
-                    px.label(canvas, t, trigger + item * .21, center, 810 + item * 59,
-                             phrase, 34, px.CHALK, stroke=4)
-            draw_variant(px, canvas, variant, accent, index, len(beats), t, start, trigger, focus, head_img)
+
+            if landscape:
+                if layout == 'hero':
+                    title_block(px, canvas, title, cx + 80, 268, 1240, 68, color=px.GOLD, stroke=7, max_rows=2)
+                    box = px.panel(1060, 186, panel_border, panel_fill)
+                    alpha, scale = px.pop_k(t, start + 0.12)
+                    px.put(canvas, box, cx + 80, 482, alpha, scale)
+                    px.put(canvas, icon_hi, cx - 380, 482, alpha, scale)
+                    title_block(px, canvas, focus, cx + 110, 456, 860, 44, max_rows=2)
+                    if subline:
+                        px.put(canvas, px.txt(subline[:26], 28, (206, 218, 236), stroke=3), cx + 110, 526, alpha)
+                    _draw_stamp_badge(px, canvas, stamp_text, cx + 480, 386, accent, t, trigger)
+
+                elif layout == 'compare':
+                    cmp = beat.get('compare') or {}
+                    title_block(px, canvas, focus, cx, 198, 1360, 48, color=px.GOLD, stroke=5, max_rows=1)
+                    a1, s1 = px.pop_k(t, start + 0.12)
+                    a2, s2 = px.pop_k(t, trigger)
+                    _draw_structured_card(
+                        px, canvas, cx - 356, 466, 580, 340,
+                        cmp.get('left_title', '常规做法'), cmp.get('left_body', ''),
+                        border=(236, 98, 86), fill=(46, 18, 24), title_color=(255, 224, 216), alpha=a1, scale=s1,
+                    )
+                    _draw_structured_card(
+                        px, canvas, cx + 356, 466, 580, 340,
+                        cmp.get('right_title', '关键做法'), cmp.get('right_body', ''),
+                        border=(88, 224, 152), fill=(14, 42, 34), title_color=(220, 255, 236), alpha=a2, scale=s2,
+                    )
+                    px.put(canvas, px.txt('VS', 62, px.GOLD, stroke=7), cx, 466, a2, s2)
+                    if cmp.get('verdict') and t >= trigger + 0.25:
+                        _draw_stamp_badge(px, canvas, cmp['verdict'][:10], cx, 706, accent, t, trigger + 0.25)
+
+                elif layout == 'bars':
+                    title_block(px, canvas, focus, cx + 60, 196, 1280, 48, color=px.GOLD, stroke=5, max_rows=1)
+                    _draw_pixel_bars(px, canvas, beat.get('bars') or [], t, reveal_t,
+                                     (320, 260, 1740, 720), panel_fill, panel_border, accent)
+                    _draw_stamp_badge(px, canvas, stamp_text, 1620, 244, accent, t, trigger)
+
+                elif layout == 'number':
+                    metric = beat.get('metric') or {}
+                    val = metric.get('value', 0)
+                    disp = display_text(metric.get('display') or str(val))
+                    cap = display_text(metric.get('caption') or focus)
+                    title_block(px, canvas, focus, cx, 210, 1340, 44, color=(234, 240, 250), stroke=4, max_rows=1)
+                    px.ring(canvas, t, trigger, cx, 440, 170, color=px.GOLD, width=6)
+                    if isinstance(val, (int, float)) and 0 < val <= 10_000_000 and float(val).is_integer():
+                        num_str = px.counter(t, trigger, 0.58, int(val), done=disp)
+                    else:
+                        num_str = disp
+                    px.label(canvas, t, trigger, cx, 438, num_str, 132, px.GOLD, stroke=10)
+                    if subline or cap:
+                        box = px.panel(940, 96, panel_border, panel_fill)
+                        a, s = px.pop_k(t, trigger + 0.2)
+                        px.put(canvas, box, cx, 628, a, s)
+                        title_block(px, canvas, cap or subline, cx, 628, 880, 34, max_rows=1)
+
+                elif layout == 'formula':
+                    title_block(px, canvas, focus, cx + 60, 206, 1320, 48, color=px.CHALK, stroke=4, max_rows=1)
+                    parts = (beat.get('formula') or {}).get('parts') or []
+                    _draw_formula_tiles(px, canvas, parts, t, reveal_t, cx + 60, 456, 1380, panel_fill, accent)
+                    if subline:
+                        px.label(canvas, t, reveal_t + 0.55, cx + 60, 646, subline[:26], 30, px.CHALK, stroke=3)
+
+                elif layout == 'receipt':
+                    _draw_receipt_card(px, canvas, beat.get('receipt') or {}, t, reveal_t,
+                                       cx + 80, 466, 980, 490, panel_fill, panel_border, accent)
+                    _draw_stamp_badge(px, canvas, stamp_text, cx + 520, 232, accent, t, trigger)
+
+                elif layout == 'steps':
+                    title_block(px, canvas, focus, cx + 60, 198, 1300, 46, color=px.GOLD, stroke=5, max_rows=1)
+                    steps = beat.get('steps') or []
+                    board = px.panel(1240, 470, panel_border, panel_fill)
+                    px.put(canvas, board, cx + 60, 478)
+                    step_h = max(84, 410 // max(1, len(steps)))
+                    step_gap = min(0.24, max(0.10, (end - start) * 0.22))
+                    for idx_s, st in enumerate(steps[:4]):
+                        at = reveal_t + idx_s * step_gap
+                        if t < at:
+                            continue
+                        a, _ = px.pop_k(t, at)
+                        sy = 304 + idx_s * step_h
+                        _draw_pill_badge(px, canvas, 512, sy, f'0{idx_s + 1} {display_text(st.get("title", f"第{idx_s + 1}步"))[:5]}',
+                                         accent, (22, 18, 28))
+                        px.put(canvas, px.txt(display_text(st.get('detail', ''))[:24], 34, (244, 248, 255), stroke=3),
+                               614, sy, a, anchor='l')
+
+                elif layout == 'warning':
+                    box = px.panel(1180, 340, (242, 86, 76), (52, 16, 22))
+                    a, s = px.pop_k(t, start + 0.08)
+                    px.put(canvas, box, cx, 434, a, s)
+                    _draw_stamp_badge(px, canvas, stamp_text or '避坑提醒', cx, 272, (246, 102, 92), t, trigger)
+                    title_block(px, canvas, focus, cx, 396, 1060, 52, color=(255, 224, 150), stroke=6, max_rows=2)
+                    callout = display_text(beat.get('callout') or subline)
+                    if callout:
+                        title_block(px, canvas, callout, cx, 524, 1060, 32, color=(255, 244, 240), stroke=3, max_rows=2)
+                    px.ring(canvas, t, trigger, cx, 434, 220, color=(246, 98, 86), width=5)
+
+                elif layout == 'chalk':
+                    title_block(px, canvas, focus, cx + 60, 206, 1320, 50, color=px.CHALK, stroke=4, max_rows=1)
+                    flow = beat.get('flow') or [focus, subline]
+                    n_f = len(flow[:3])
+                    slot_w = 390
+                    start_x = cx + 60 - ((n_f - 1) * (slot_w + 64)) // 2
+                    for idx_f, item in enumerate(flow[:3]):
+                        at = reveal_t + idx_f * 0.22
+                        if t < at:
+                            continue
+                        fx = start_x + idx_f * (slot_w + 64)
+                        a, s = px.pop_k(t, at)
+                        card = px.panel(slot_w, 220, px.GOLD if idx_f == n_f - 1 else px.CHALK, (24, 46, 38))
+                        px.put(canvas, card, fx, 466, a, s)
+                        px.put(canvas, px.txt(f'0{idx_f + 1}', 28, px.GOLD, stroke=3), fx, 390, a)
+                        title_block(px, canvas, display_text(item), fx, 484, slot_w - 48, 32, color=px.CHALK, stroke=3, max_rows=3)
+                        if idx_f < n_f - 1:
+                            px.arrow(canvas, t, at + 0.08, fx + slot_w // 2 + 8, 466, fx + slot_w // 2 + 56, 466, px.GOLD, width=6)
+
+                elif layout == 'journey':
+                    title_block(px, canvas, focus, cx, 198, 1340, 48, color=px.GOLD, stroke=5, max_rows=1)
+                    if sidescroll is not None:
+                        sidescroll.labels(canvas, t)
+                    if beat.get('level_up') and t >= trigger:
+                        px.label(canvas, t, trigger, cx, 356, 'LEVEL UP!', 66, px.GOLD, stroke=7)
+
+                elif layout == 'dialogue':
+                    title_block(px, canvas, focus, cx, 190, 1320, 44, color=px.GOLD, stroke=4, max_rows=1)
+                    dlg = beat.get('dialogue') or []
+                    if len(dlg) >= 1:
+                        px.bubble(canvas, t, start + 0.1, 610, 420, display_text(dlg[0].get('text', ''))[:16], size=34)
+                    if len(dlg) >= 2:
+                        px.card(canvas, t, trigger, 1300, 520, display_text(dlg[1].get('text', ''))[:16], size=34,
+                                border=px.GOLD, fill=(255, 228, 134), color=(28, 20, 16), sfx='pop')
+
+                else:  # summary
+                    trophy = px.ICONS.get('trophy') or icon_hi
+                    px.card(canvas, t, start + 0.1, cx, 324, f'成就解锁 · {focus[:12]}', size=40, w=960, h=180,
+                            border=px.GOLD, fill=panel_fill, color=px.GOLD, img=trophy, sfx='achieve')
+                    takeaways = beat.get('takeaways') or [subline or focus]
+                    for idx_t, tk in enumerate(takeaways[:3]):
+                        px.label(canvas, t, trigger + idx_t * 0.22, cx, 504 + idx_t * 76,
+                                 f'★ {display_text(tk)[:22]}', 34, px.CHALK, stroke=4)
+
+            else:
+                if layout == 'hero':
+                    title_block(px, canvas, title, cx, 244, px.W - 100, 48, color=px.GOLD, stroke=6, max_rows=2)
+                    box = px.panel(px.W - 92, 168, panel_border, panel_fill)
+                    a, s = px.pop_k(t, start + 0.1)
+                    px.put(canvas, box, cx, 424, a, s)
+                    px.put(canvas, icon_hi, 108, 424, a, s)
+                    title_block(px, canvas, focus, cx + 36, 404, px.W - 220, 34, max_rows=2)
+                    if subline:
+                        px.put(canvas, px.txt(subline[:18], 22, (206, 218, 236), stroke=2), cx + 36, 468, a)
+                    _draw_stamp_badge(px, canvas, stamp_text, cx, 558, accent, t, trigger)
+
+                elif layout == 'compare':
+                    cmp = beat.get('compare') or {}
+                    title_block(px, canvas, focus, cx, 186, px.W - 96, 36, color=px.GOLD, stroke=4, max_rows=1)
+                    a1, s1 = px.pop_k(t, start + 0.1)
+                    a2, s2 = px.pop_k(t, trigger)
+                    _draw_structured_card(
+                        px, canvas, cx, 356, px.W - 108, 214,
+                        cmp.get('left_title', '对比项 A'), cmp.get('left_body', ''),
+                        border=(236, 98, 86), fill=(46, 18, 24), title_color=(255, 224, 216), alpha=a1, scale=s1,
+                    )
+                    px.put(canvas, px.txt('VS', 42, px.GOLD, stroke=5), cx, 496, a2, s2)
+                    _draw_structured_card(
+                        px, canvas, cx, 636, px.W - 108, 214,
+                        cmp.get('right_title', '关键做法'), cmp.get('right_body', ''),
+                        border=(88, 224, 152), fill=(14, 42, 34), title_color=(220, 255, 236), alpha=a2, scale=s2,
+                    )
+
+                elif layout == 'bars':
+                    title_block(px, canvas, focus, cx, 192, px.W - 96, 36, color=px.GOLD, stroke=4, max_rows=2)
+                    _draw_pixel_bars(px, canvas, beat.get('bars') or [], t, reveal_t,
+                                     (44, 254, px.W - 44, 676), panel_fill, panel_border, accent)
+
+                elif layout == 'number':
+                    metric = beat.get('metric') or {}
+                    val = metric.get('value', 0)
+                    disp = display_text(metric.get('display') or str(val))
+                    title_block(px, canvas, focus, cx, 206, px.W - 96, 36, color=(234, 242, 252), stroke=4, max_rows=2)
+                    px.ring(canvas, t, trigger, cx, 420, 128, color=px.GOLD, width=5)
+                    num_str = (
+                        px.counter(t, trigger, 0.55, int(val), done=disp)
+                        if isinstance(val, (int, float)) and 0 < val <= 10_000_000 and float(val).is_integer()
+                        else disp
+                    )
+                    px.label(canvas, t, trigger, cx, 418, num_str, 88, px.GOLD, stroke=7)
+                    if subline:
+                        box = px.panel(px.W - 110, 96, panel_border, panel_fill)
+                        a, s = px.pop_k(t, trigger + 0.18)
+                        px.put(canvas, box, cx, 594, a, s)
+                        title_block(px, canvas, subline, cx, 594, px.W - 150, 26, max_rows=2)
+
+                elif layout == 'formula':
+                    title_block(px, canvas, focus, cx, 196, px.W - 96, 36, color=px.CHALK, stroke=4, max_rows=2)
+                    parts = (beat.get('formula') or {}).get('parts') or []
+                    _draw_formula_tiles(px, canvas, parts, t, reveal_t, cx, 416, px.W - 60, panel_fill, accent)
+                    if subline:
+                        px.label(canvas, t, reveal_t + 0.45, cx, 596, subline[:18], 26, px.CHALK, stroke=3)
+
+                elif layout == 'receipt':
+                    _draw_receipt_card(px, canvas, beat.get('receipt') or {}, t, reveal_t,
+                                       cx, 444, px.W - 84, 464, panel_fill, panel_border, accent)
+
+                elif layout == 'steps':
+                    title_block(px, canvas, focus, cx, 192, px.W - 96, 36, color=px.GOLD, stroke=4, max_rows=2)
+                    steps = beat.get('steps') or []
+                    board = px.panel(px.W - 84, 430, panel_border, panel_fill)
+                    px.put(canvas, board, cx, 466)
+                    step_h = max(84, 380 // max(1, len(steps)))
+                    step_gap = min(0.22, max(0.10, (end - start) * 0.22))
+                    for idx_s, st in enumerate(steps[:4]):
+                        at = reveal_t + idx_s * step_gap
+                        if t < at:
+                            continue
+                        a, _ = px.pop_k(t, at)
+                        sy = 312 + idx_s * step_h
+                        _draw_pill_badge(px, canvas, 128, sy, f'0{idx_s + 1}', accent, (22, 18, 28))
+                        px.put(canvas, px.txt(display_text(st.get('detail', ''))[:16], 25, (244, 248, 255), stroke=3),
+                               196, sy, a, anchor='l')
+
+                elif layout == 'warning':
+                    box = px.panel(px.W - 88, 326, (242, 86, 76), (52, 16, 22))
+                    a, s = px.pop_k(t, start + 0.08)
+                    px.put(canvas, box, cx, 434, a, s)
+                    _draw_stamp_badge(px, canvas, stamp_text or '避坑提醒', cx, 266, (246, 102, 92), t, trigger)
+                    title_block(px, canvas, focus, cx, 396, px.W - 140, 38, color=(255, 224, 150), stroke=5, max_rows=2)
+                    callout = display_text(beat.get('callout') or subline)
+                    if callout:
+                        title_block(px, canvas, callout, cx, 520, px.W - 140, 26, color=(255, 244, 240), stroke=3, max_rows=2)
+
+                elif layout == 'chalk':
+                    title_block(px, canvas, focus, cx, 190, px.W - 96, 36, color=px.CHALK, stroke=4, max_rows=2)
+                    flow = beat.get('flow') or [focus, subline]
+                    for idx_f, item in enumerate(flow[:3]):
+                        at = reveal_t + idx_f * 0.22
+                        if t < at:
+                            continue
+                        fy = 310 + idx_f * 154
+                        a, s = px.pop_k(t, at)
+                        box = px.panel(px.W - 110, 108, px.GOLD if idx_f == len(flow[:3]) - 1 else px.CHALK, (24, 46, 38))
+                        px.put(canvas, box, cx, fy, a, s)
+                        title_block(px, canvas, f'0{idx_f + 1} · {display_text(item)}', cx, fy, px.W - 160, 26,
+                                    color=px.CHALK, stroke=3, max_rows=2)
+                        if idx_f < len(flow[:3]) - 1:
+                            px.arrow(canvas, t, at + 0.08, cx, fy + 58, cx, fy + 94, px.GOLD, width=5)
+
+                elif layout == 'journey':
+                    title_block(px, canvas, focus, cx, 198, px.W - 96, 36, color=px.GOLD, stroke=4, max_rows=2)
+                    landmarks = beat.get('landmarks') or ['起点', focus[:8], '达成']
+                    draw = ImageDraw.Draw(canvas)
+                    y_bar = 342
+                    draw.line(((100, y_bar), (px.W - 100, y_bar)), fill=px.GOLD + (220,), width=5)
+                    for idx_l, lm in enumerate(landmarks[:3]):
+                        lx = 120 + int(idx_l * (px.W - 240) / max(1, len(landmarks[:3]) - 1))
+                        reached = t >= start + (end - start) * (idx_l / max(1, len(landmarks[:3])))
+                        col = px.GOLD if reached else (142, 154, 176)
+                        draw.ellipse((lx - 14, y_bar - 14, lx + 14, y_bar + 14), fill=col + (255,))
+                        px.put(canvas, px.txt(display_text(lm)[:8], 22, col, stroke=3), lx, y_bar + 42)
+                    if beat.get('level_up') and t >= trigger:
+                        px.label(canvas, t, trigger, cx, 476, 'LEVEL UP!', 52, px.GOLD, stroke=6)
+
+                elif layout == 'dialogue':
+                    title_block(px, canvas, focus, cx, 186, px.W - 96, 34, color=px.GOLD, stroke=4, max_rows=1)
+                    dlg = beat.get('dialogue') or []
+                    if len(dlg) >= 1:
+                        px.bubble(canvas, t, start + 0.1, cx - 26, 354, display_text(dlg[0].get('text', ''))[:14], size=28)
+                    if len(dlg) >= 2:
+                        px.card(canvas, t, trigger, cx + 26, 540, display_text(dlg[1].get('text', ''))[:14], size=28,
+                                border=px.GOLD, fill=(255, 228, 134), color=(28, 20, 16), sfx='pop')
+
+                else:  # summary
+                    trophy = px.ICONS.get('trophy') or icon_hi
+                    px.card(canvas, t, start + 0.1, cx, 326, f'成就解锁 · {focus[:10]}', size=30, w=px.W - 92, h=154,
+                            border=px.GOLD, fill=panel_fill, color=px.GOLD, img=trophy, sfx='achieve')
+                    takeaways = beat.get('takeaways') or [subline or focus]
+                    for idx_t, tk in enumerate(takeaways[:3]):
+                        px.label(canvas, t, trigger + idx_t * 0.2, cx, 502 + idx_t * 72,
+                                 f'★ {display_text(tk)[:16]}', 28, px.CHALK, stroke=4)
+
+            draw_variant_chrome(px, canvas, variant, accent, index, len(enriched_beats), t, start, trigger, focus, head_img)
 
         return start, end, low, high
 
-    return [scene(index, beat) for index, beat in enumerate(beats)]
+    return [build_scene(index, beat) for index, beat in enumerate(enriched_beats)]
 
 
-def pixel_chapters(beats):
-    # The original pixkit chapter navigator needs room for each short label on portrait.
+def pixel_chapters(beats, story_chapters=None, *, landscape=False):
+    max_len = 8 if landscape else 5
+    if story_chapters:
+        items = [(float(ch['start']), display_text(ch['title'])[:max_len])
+                 for ch in story_chapters[:5] if ch.get('title')]
+        if items:
+            return items
     count = min(5, len(beats))
-    return [(beats[index]['start'], display_text(beats[index]['label'])[:5])
-            for index in (round(position * (len(beats) - 1) / max(1, count - 1)) for position in range(count))]
+    return [
+        (beats[index]['start'], display_text(beats[index].get('headline') or beats[index]['label'])[:max_len])
+        for index in (round(position * (len(beats) - 1) / max(1, count - 1)) for position in range(count))
+    ]
 
 
 def subtitle_rows(text, font, width):
@@ -662,88 +1109,98 @@ def subtitle_rows(text, font, width):
             continue
         if current:
             rows.append(current)
-        pieces = list(wrap((clause,), font, width))
-        rows.extend(pieces[:-1])
-        current = pieces[-1]
+            current = ''
+        for char in clause:
+            if current and font.getlength(current + char) > width:
+                rows.append(current)
+                current = char
+            else:
+                current += char
     if current:
         rows.append(current)
-    if len(rows) > 1 and len(rows[-1]) <= 3 and len(rows[-2]) > 6:
-        trailing = rows[-2] + rows[-1]
-        pivot = len(trailing) // 2
-        if max(font.getlength(trailing[:pivot]), font.getlength(trailing[pivot:])) <= width:
-            rows[-2:] = [trailing[:pivot], trailing[pivot:]]
     return rows
 
 
-def subtitle_track(px, captions, cues, *, size=50, timeline=None):
-    tracks = []
+def timed_subtitles(px, captions, beats, emphasis, size):
+    sub_width = px.W - (260 if px.W > px.H else 88)
+    font = px.font(size)
+    timed = []
     for start, end, text in captions:
-        rows = subtitle_rows(text, px.font(size), px.W - 110)
-        seconds_per_char = (end - start) / sum(map(len, rows))
-        positions = [start]
-        estimated = start
-        for previous, row in zip(rows, rows[1:]):
-            estimated += len(previous) * seconds_per_char
-            position = aligned_time(timeline, row, positions[-1], end, estimated)
-            margin = min(.05, (end - positions[-1]) / 3)
-            positions.append(max(positions[-1] + margin, min(end - margin, position)))
-        tracks.extend((at, stop, highlight(row, cues))
-                      for at, stop, row in zip(positions, [*positions[1:], end], rows))
-    return tracks
+        beat = next((item for item in beats if item['start'] < end and item['end'] > start), None)
+        cues = []
+        if emphasis:
+            cues.extend(t.strip() for t in re.split(r'[、，,]', emphasis) if t.strip())
+        if beat:
+            cues.extend(beat.get('keywords') or [])
+            if beat.get('cue'):
+                cues.append(beat['cue'])
+        rows = subtitle_rows(text, font, sub_width)
+        total = sum(len(row) for row in rows) or 1
+        cursor = start
+        for row in rows:
+            span = (end - start) * len(row) / total
+            timed.append((cursor, cursor + span, highlight(row, cues)))
+            cursor += span
+    return timed
 
 
-def render(manifest, skill_dir):
-    directory = manifest.resolve().parent
-    spec = json.loads(manifest.read_text(encoding='utf-8'))
-    title = display_text(spec['title'])
-    body = spec['body']
+def render(manifest_path: Path, skill_dir: Path):
+    directory = manifest_path.parent
+    spec = json.loads(manifest_path.read_text(encoding='utf-8'))
     options = render_options(spec.get('prompt', ''))
-    cover = display_text(options.get('cover') or spec.get('cover') or title) or title
-    variant = spec.get('variant', 'arcade')
-    palette = {'console': 1, 'quest': 2}.get(variant, 0)
-    palette = {'warm': 2, 'cool': 1}.get(options.get('tone'), palette)
+    aspect_ratio = normalize_aspect_ratio('pixel', spec.get('aspect_ratio') or options.get('aspect_ratio'))
+    landscape = aspect_ratio == '16:9'
+
+    px = load_engine(skill_dir, aspect_ratio=aspect_ratio)
     voice = directory / 'narration.wav'
-    with wave.open(str(voice), 'rb') as wav:
-        duration = wav.getnframes() / wav.getframerate()
-    captions = read_caption_rows(directory / 'captions.json', duration)
+    with wave.open(str(voice), 'rb') as audio:
+        duration = audio.getnframes() / audio.getframerate()
+    title = display_text(options.get('cover') or spec.get('cover') or spec['title'])
+    body = spec['body']
+    variant = spec.get('variant', 'arcade')
+    palette = {'warm': 2, 'cool': 1}.get(options.get('tone'), {'arcade': 0, 'console': 1, 'quest': 2}.get(variant, 0))
     story = prepare_storyboard(directory, spec)
-    px = load_engine(skill_dir)
+    beats = story['beats']
+    captions = read_caption_rows(directory / 'captions.json', duration)
     timeline = offline_timeline(px, skill_dir, voice, body, duration)
-    timing = 'offline_word_alignment' if timeline else 'measured_narration_segments'
-    frames = math.ceil(duration * px.FPS)
-    render_duration = frames / px.FPS
-    beats = [*story['beats'][:-1], {**story['beats'][-1], 'end': render_duration}]
+    (directory / 'pixel-render.json').write_text(json.dumps({
+        'timing': 'offline_word_alignment' if timeline else 'measured_narration_segments',
+        'aspect_ratio': aspect_ratio,
+        'storyboard_source': story.get('source', 'rule_storyboard'),
+        'resolution': f'{px.W}x{px.H}',
+        'fps': px.FPS,
+    }, ensure_ascii=False), encoding='utf-8')
+    if not spec.get('external_covers'):
+        render_covers(px, directory, title, body, palette=palette)
     print('PROGRESS 20', flush=True)
-    external_covers = spec.get('external_covers', False)
-    if not external_covers:
-        render_covers(px, directory, cover, body, palette=palette)
-    emphasis = display_text(options.get('emphasis', ''))
-    scenes = game_scenes(px, beats, captions, render_duration, title, variant, palette, emphasis, timeline)
-    if options.get('large_captions'):
-        draw_caption = px.draw_caption
-
-        def draw_large_caption(frame, time, captions):
-            draw_caption(frame, time, captions, size=58)
-
-        px.draw_caption = draw_large_caption
-    cues = [emphasis, *(display_text(beat['cue']) for beat in beats)]
-    subtitles = subtitle_track(px, captions, cues, size=58 if options.get('large_captions') else 50,
-                               timeline=timeline)
-    cuts = [beat['start'] for previous, beat in zip(beats, beats[1:]) if previous['kind'] != beat['kind']]
+    scenes = game_scenes(px, beats, captions, duration, title, variant, palette, options.get('emphasis', ''), timeline)
+    cuts = [beat['start'] for beat in beats[1:]]
+    sub_size = (46 if options.get('large_captions') else 38) if landscape else (40 if options.get('large_captions') else 34)
+    sub_y = (px.H - 76) if landscape else 1188
+    sub_max_w = px.W - (220 if landscape else 72)
+    output = directory / 'video.mp4'
     video = px.Video(
-        scenes, render_duration, subtitles, str(voice), str(directory / 'video.mp4'),
-        chapters=pixel_chapters(beats), cuts=cuts, bgm=options.get('music', True), bgm_vol=.42,
+        scenes,
+        duration,
+        timed_subtitles(px, captions, beats, options.get('emphasis', ''), sub_size),
+        str(voice),
+        str(output),
+        chapters=pixel_chapters(beats, story.get('chapters'), landscape=landscape),
+        cuts=cuts,
+        bgm=options.get('music', True),
+        bgm_vol=.40,
     )
-    video.render(log_every=120)
-    verify_render(directory, 'pixel', render_duration, covers=not external_covers)
-    (directory / 'pixel-render.json').write_text(json.dumps({'timing': timing}), encoding='utf-8')
+    video.sub_y, video.sub_size, video.sub_max_w = sub_y, sub_size, sub_max_w
+    video.render()
+    print('PROGRESS 95', flush=True)
+    verify_render(directory, 'pixel', duration, covers=not spec.get('external_covers'), aspect_ratio=aspect_ratio)
     print('PROGRESS 100', flush=True)
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--manifest', type=Path, required=True)
-    parser.add_argument('--skill-dir', type=Path, required=True)
+    parser = argparse.ArgumentParser(description='Render official-grade pixel video and covers.')
+    parser.add_argument('--manifest', required=True, type=Path)
+    parser.add_argument('--skill-dir', required=True, type=Path)
     args = parser.parse_args()
     render(args.manifest, args.skill_dir)
 

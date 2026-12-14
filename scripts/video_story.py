@@ -1,4 +1,11 @@
-"""Use measured narration intervals to plan scenes for either video renderer."""
+"""Use measured narration intervals to plan & enrich rich visual storyboards for Pixel and Lanshu.
+
+Preserves 100% backwards compatibility with legacy `build_storyboard`, `prepare_storyboard`,
+and `write_subtitles`, while enriching every beat with official-grade visual layout payloads
+(compare, bars, number, formula, steps, receipt, warning, chalk, journey, dialogue, hero, summary).
+"""
+from __future__ import annotations
+
 import json
 import math
 from pathlib import Path
@@ -7,26 +14,56 @@ import wave
 
 
 MOTIFS = {
-    'health': r'医疗险|重疾险|住院|看病|医院|医生|治疗|健康|疾病|手术',
-    'document': r'合同|条款|保单|凭证|清单|文件|资料|规则|说明|证明|材料|记录',
-    'money': r'预算|保费|花费|收入|赔付|赔款|金额|基金|费用|钱|付费|投资|消费|价格',
-    'shield': r'保障|责任|风险|意外|防护|保护|安全|保险',
-    'clock': r'时间|等待期|到期|截止|期限|小时|分钟|年份|年内|个月|续期',
-    'people': r'同事|客户|用户|家人|孩子|父母|朋友|同学|学生|居民|观众',
-    'home': r'家庭生活|房贷|居住|搬家|工作台|回家|卫生间|小区|社区|街道',
-    'map': r'路线|路径|下一步|流程|顺序|方向|选择|入口|出口',
+    'health': r'医疗险|重疾险|住院|看病|医院|医生|治疗|健康|疾病|手术|体检|生病|病史|药品|门诊|特药|癌症',
+    'document': r'合同|条款|保单|凭证|清单|文件|资料|规则|说明|证明|材料|记录|告知|核保|免责',
+    'money': r'预算|保费|花费|收入|赔付|赔款|金额|基金|费用|钱|付费|投资|消费|价格|免赔额|报销|退休|养老|存款',
+    'shield': r'保障|责任|风险|意外|防护|保护|安全|保险|兜底|理赔',
+    'clock': r'时间|等待期|到期|截止|期限|小时|分钟|年份|年内|个月|续期|年龄|终身',
+    'people': r'同事|客户|用户|家人|孩子|父母|朋友|同学|学生|居民|观众|家长|老人|宝宝|老板',
+    'home': r'家庭生活|房贷|居住|搬家|工作台|回家|卫生间|小区|社区|街道|房子|家里|开销',
+    'map': r'路线|路径|下一步|流程|顺序|方向|选择|入口|出口|方案|策略|攻略|规划',
     'light': r'想法|发现|学习|理解|记住|注意|原理|解释|问题|重点',
 }
 QUANTITY_UNIT = r'(?:个百分点|[万亿千]元|小时|分钟|个月|[%％万亿千元岁年天倍人件条项步次])'
 KINDS = {
-    'compare': r'对比|比较|区别|差别|相比|两种|一个是|还是|不同|一边',
-    'steps': r'首先|第一|其次|再看|再对照|下一步|先.{1,12}[，、]?再|步骤|依次|流程',
-    'warning': r'别忘|别误|一定要|注意|陷阱|误区|避免|不能|并不|不要|千万|风险',
+    'compare': r'对比|比较|区别|差别|相比|两种|一个是|还是|不同|一边|而是|而非|不如',
+    'steps': r'首先|第一|其次|再看|再对照|下一步|先.{1,12}[，、]?再|步骤|依次|流程|第[一二三四五六七八九十\d]+[步点条项]',
+    'warning': r'别忘|别误|一定要|注意|陷阱|误区|避免|不能|并不|不要|千万|风险|避坑|限制|免责|拒赔|警惕',
     'number': rf'(?:\d+(?:\.\d+)?|[零一二两三四五六七八九十百千万亿]+)\s*{QUANTITY_UNIT}',
 }
+NUMBER_RE = re.compile(
+    r'(\d+(?:[.,]\d+)?)\s*(个百分点|万元|亿元|千元|万|亿|元|%|％|倍|个月|天|月|年|岁|次|项|条|步|件|小时|分钟)'
+)
+FORMULA_RE = re.compile(r'等于|减去|加上|除以|乘以|公式|计算|缺口|占比|换算|取决于|本质上就是')
+JOURNEY_RE = re.compile(r'从.+到|一步步|阶段|成长|过程|路径|规划|长远|未来|升级|闯关|突破|历程')
+DIALOGUE_RE = re.compile(r'有人问|很多人问|客户问|经常被问|你可能会想|不少朋友|大家常问|为什么.+呢|真的吗')
 PUNCTUATION = re.compile(r'[，。！？：；、,.!?:;\s]+')
+CLAUSE_RE = re.compile(r'[^，。！？；：、,!?;:\n]+')
 TARGET_SHOT_SECONDS = 5.5
 MAX_SHOT_SECONDS = 9
+
+VALID_MOTIFS = set(MOTIFS.keys())
+VALID_KINDS = {'opening', 'compare', 'steps', 'warning', 'number', 'close', 'scene'}
+VALID_LAYOUTS = {
+    'hero', 'compare', 'bars', 'number', 'formula', 'steps',
+    'receipt', 'warning', 'chalk', 'journey', 'dialogue', 'summary',
+}
+VALID_SCENE_BGS = {
+    'city', 'study', 'chalk', 'classroom', 'stage', 'street',
+    'live', 'hall', 'chasm', 'land', 'calendar',
+}
+STOPWORDS = {
+    '我们', '你们', '他们', '这个', '那个', '就是', '因为', '所以',
+    '如果', '其实', '非常', '可以', '已经', '一下', '一个', '什么',
+}
+
+
+def _clean_text(text: object) -> str:
+    return re.sub(r'\s+', ' ', str(text or '')).strip()
+
+
+def _extract_clauses(text: str) -> list[str]:
+    return [c.strip() for c in CLAUSE_RE.findall(text) if len(c.strip()) >= 2]
 
 
 def caption_intervals(captions, duration):
@@ -101,27 +138,502 @@ def cue_time(group, offset, cue):
     return group[-1][0]
 
 
+def _pick_keywords(text: str, cue: str, *, limit: int = 3) -> list[str]:
+    found: list[str] = []
+    if cue and cue in text and len(cue) >= 2:
+        found.append(cue)
+    for m in NUMBER_RE.finditer(text):
+        tok = m.group(0).strip()
+        if tok and tok not in found:
+            found.append(tok)
+    for pattern in MOTIFS.values():
+        for m in re.finditer(pattern, text):
+            tok = m.group(0).strip()
+            if len(tok) >= 2 and tok not in STOPWORDS and tok not in found:
+                found.append(tok)
+                if len(found) >= limit:
+                    return found[:limit]
+    return found[:limit]
+
+
+def _pick_layout(text: str, kind: str, index: int, total: int, prev_layout: str) -> str:
+    if kind == 'opening':
+        return 'hero'
+    if kind == 'close':
+        return 'summary'
+    nums = list(NUMBER_RE.finditer(text))
+    if len(nums) >= 2:
+        return 'bars'
+    if kind == 'number':
+        return 'number'
+    if kind == 'warning':
+        return 'warning'
+    if FORMULA_RE.search(text) and prev_layout != 'formula':
+        return 'formula'
+    if kind == 'compare':
+        return 'dialogue' if (DIALOGUE_RE.search(text) and prev_layout == 'compare') else 'compare'
+    if kind == 'steps':
+        if JOURNEY_RE.search(text) and prev_layout != 'journey':
+            return 'journey'
+        return 'receipt' if prev_layout == 'steps' else 'steps'
+    if DIALOGUE_RE.search(text) and prev_layout != 'dialogue':
+        return 'dialogue'
+    if JOURNEY_RE.search(text) and prev_layout != 'journey':
+        return 'journey'
+    rotation = ('chalk', 'compare', 'steps', 'receipt', 'bars', 'journey')
+    for offset in range(len(rotation)):
+        cand = rotation[(index + offset) % len(rotation)]
+        if cand != prev_layout:
+            return cand
+    return 'chalk'
+
+
+def _extract_compare(text: str, label: str) -> dict:
+    pivot = re.search(r'(?:对比|比较|相比|而是|而非|还是|不如|但是|不过|反过来|和(?=.{2,}))', text)
+    if pivot:
+        left_clauses = _extract_clauses(text[:pivot.start()])
+        right_clauses = _extract_clauses(text[pivot.end():])
+        left_body = (left_clauses[-1] if left_clauses else '常规认知')[:22]
+        right_body = (right_clauses[0] if right_clauses else label)[:22]
+    else:
+        clauses = _extract_clauses(text)
+        left_body = (clauses[0] if clauses else '常见做法')[:22]
+        right_body = (clauses[1] if len(clauses) > 1 else label)[:22]
+    return {
+        'left_title': '对比项 A',
+        'left_body': left_body,
+        'right_title': '关键重点 B',
+        'right_body': right_body,
+        'verdict': label[:14],
+    }
+
+
+def _extract_steps(text: str, label: str) -> list[dict]:
+    parts = [p.strip('，。！？；：、 ') for p in re.split(r'[，。！？；;\n]+', text) if len(p.strip()) >= 2]
+    out: list[dict] = []
+    for idx, part in enumerate(parts[:4], 1):
+        short = re.sub(r'^(?:第[一二三四五六七八九十\d]+[步点条项]?|首先|其次|先|再|然后|接着|最后)[：:、，\s]*', '', part) or part
+        out.append({'title': f'第{idx}步', 'detail': short[:24]})
+    if not out:
+        out.append({'title': '第1步', 'detail': label[:24]})
+    return out
+
+
+def _extract_metric(text: str, cue: str, label: str) -> dict:
+    m = NUMBER_RE.search(text)
+    if m:
+        raw_num = m.group(1).replace(',', '')
+        try:
+            val: int | float = float(raw_num)
+            if val.is_integer():
+                val = int(val)
+        except ValueError:
+            val = 100
+        return {
+            'value': val,
+            'prefix': '',
+            'unit': m.group(2),
+            'display': m.group(0).strip(),
+            'caption': label[:18],
+        }
+    return {'value': 3, 'prefix': '', 'unit': '', 'display': cue[:12] or label[:10], 'caption': label[:18]}
+
+
+def _extract_bars(text: str, label: str) -> list[dict]:
+    nums = list(NUMBER_RE.finditer(text))
+    rows: list[dict] = []
+    if len(nums) >= 2:
+        vals: list[float] = []
+        for m in nums[:4]:
+            try:
+                v = max(1.0, float(m.group(1).replace(',', '')))
+            except ValueError:
+                v = 50.0
+            vals.append(v)
+        mx = max(vals) or 100.0
+        for idx, (m, v) in enumerate(zip(nums[:4], vals)):
+            before = _extract_clauses(text[max(0, m.start() - 14):m.start()])
+            row_label = (before[-1][-8:] if before else f'指标 {idx + 1}')
+            rows.append({
+                'label': row_label,
+                'value': round(v, 2),
+                'max': round(mx * 1.15, 2),
+                'value_text': m.group(0).strip(),
+                'tone': 'accent' if v == mx else ('ok' if idx == 1 else 'default'),
+            })
+        return rows
+    clauses = _extract_clauses(text)
+    labels = [c[:9] for c in clauses[:3]] or [label[:9], '基础项', '核心项']
+    scores = [42, 74, 96]
+    for idx, lbl in enumerate(labels):
+        rows.append({
+            'label': lbl,
+            'value': scores[idx % len(scores)],
+            'max': 100,
+            'value_text': f'{scores[idx % len(scores)]}%',
+            'tone': 'accent' if idx == len(labels) - 1 else 'default',
+        })
+    return rows
+
+
+def _extract_formula(text: str, label: str) -> list[dict]:
+    clauses = _extract_clauses(text)
+    if len(clauses) >= 3:
+        return [
+            {'text': clauses[0][:9], 'role': 'term', 'sub': '前提'},
+            {'text': '+', 'role': 'op', 'sub': ''},
+            {'text': clauses[1][:9], 'role': 'term', 'sub': '条件'},
+            {'text': '=', 'role': 'op', 'sub': ''},
+            {'text': clauses[2][:10], 'role': 'res', 'sub': '结论'},
+        ]
+    if len(clauses) == 2:
+        return [
+            {'text': clauses[0][:10], 'role': 'term', 'sub': '原因'},
+            {'text': '→', 'role': 'op', 'sub': ''},
+            {'text': clauses[1][:10], 'role': 'res', 'sub': '结果'},
+        ]
+    return [
+        {'text': label[:9], 'role': 'term', 'sub': '核心'},
+        {'text': '→', 'role': 'op', 'sub': ''},
+        {'text': '精准判断', 'role': 'res', 'sub': '落地'},
+    ]
+
+
+def _default_scene_bg(layout: str, index: int) -> str:
+    return {
+        'hero': 'city',
+        'compare': 'stage',
+        'bars': 'classroom',
+        'number': 'hall',
+        'formula': 'chalk',
+        'steps': 'study',
+        'receipt': 'study',
+        'warning': 'chasm',
+        'chalk': 'chalk',
+        'journey': 'land',
+        'dialogue': 'street',
+        'summary': 'hall',
+    }.get(layout, ('city', 'study', 'chalk', 'street', 'classroom', 'hall')[index % 6])
+
+
+def _enrich_beat(beat: dict, index: int, total: int, title: str, prev_layout: str = '') -> dict:
+    """Attach rich official-grade visual metadata while preserving exact legacy fields."""
+    text = str(beat.get('text') or beat.get('summary') or title)
+    clean_text = _clean_text(text)
+    start = float(beat.get('start', 0.0))
+    end = max(start + 0.05, float(beat.get('end', start + 2.0)))
+
+    desc_kind, desc_motif, desc_label, desc_cue, _ = describe(clean_text or title)
+    kind = str(beat.get('kind') or '').strip().lower()
+    if kind not in VALID_KINDS:
+        kind = desc_kind
+    motif = str(beat.get('motif') or '').strip().lower()
+    if motif not in VALID_MOTIFS:
+        motif = desc_motif
+    layout = str(beat.get('layout') or '').strip().lower()
+    if layout not in VALID_LAYOUTS:
+        layout = _pick_layout(clean_text, kind, index, total, prev_layout)
+
+    label = _clean_text(beat.get('label') or beat.get('headline') or desc_label)[:18]
+    headline = _clean_text(beat.get('headline') or label)[:18]
+    cue = _clean_text(beat.get('cue') or desc_cue)
+    if not cue or (cue not in text and desc_cue in text):
+        cue = desc_cue
+    cue = cue[:16]
+
+    cue_at = beat.get('cue_at')
+    if not isinstance(cue_at, (int, float)) or not math.isfinite(cue_at) or not (start <= cue_at < end):
+        pos = text.find(cue) if cue else -1
+        frac = min(0.85, max(0.15, (pos + len(cue) / 2) / max(1, len(text)))) if pos >= 0 else 0.35
+        cue_at = round(start + (end - start) * frac, 4)
+
+    keywords: list[str] = []
+    if isinstance(beat.get('keywords'), list):
+        for kw in beat['keywords']:
+            c_kw = _clean_text(kw)[:12]
+            if c_kw and c_kw in text and c_kw not in keywords:
+                keywords.append(c_kw)
+    if not keywords:
+        keywords = _pick_keywords(clean_text, cue, limit=3)
+
+    clauses = _extract_clauses(clean_text)
+    subline = _clean_text(beat.get('subline') or (clauses[1] if len(clauses) > 1 else clauses[0] if clauses else title))[:28]
+    stamp = _clean_text(beat.get('stamp') or '')[:8] or {
+        'warning': '避坑提醒',
+        'compare': '核心对比',
+        'bars': '数据拆解',
+        'number': '关键数字',
+        'formula': '核心公式',
+        'receipt': '核对清单',
+        'summary': '重点结论',
+        'journey': '通关路径',
+    }.get(layout, '')
+    scene_bg = str(beat.get('scene_bg') or '').strip().lower()
+    if scene_bg not in VALID_SCENE_BGS:
+        scene_bg = _default_scene_bg(layout, index)
+
+    out = {
+        **beat,
+        'start': start,
+        'end': end,
+        'text': text,
+        'summary': _clean_text(beat.get('summary') or clean_text)[:60],
+        'label': label,
+        'headline': headline,
+        'subline': subline,
+        'cue': cue,
+        'cue_at': cue_at,
+        'keywords': keywords[:3],
+        'kind': kind,
+        'layout': layout,
+        'motif': motif,
+        'stamp': stamp,
+        'scene_bg': scene_bg,
+    }
+
+    if layout == 'compare':
+        raw_cmp = beat.get('compare') if isinstance(beat.get('compare'), dict) else {}
+        fb = _extract_compare(clean_text, label)
+        out['compare'] = {
+            'left_title': _clean_text(raw_cmp.get('left_title') or fb['left_title'])[:12],
+            'left_body': _clean_text(raw_cmp.get('left_body') or fb['left_body'])[:26],
+            'right_title': _clean_text(raw_cmp.get('right_title') or fb['right_title'])[:12],
+            'right_body': _clean_text(raw_cmp.get('right_body') or fb['right_body'])[:26],
+            'verdict': _clean_text(raw_cmp.get('verdict') or fb['verdict'])[:16],
+        }
+        out['points'] = [out['compare']['left_body'], out['compare']['right_body']]
+    elif layout == 'bars':
+        raw_bars = beat.get('bars') if isinstance(beat.get('bars'), list) else []
+        cleaned_bars: list[dict] = []
+        for item in raw_bars[:4]:
+            if not isinstance(item, dict) or not _clean_text(item.get('label')):
+                continue
+            try:
+                val = max(0.1, float(item.get('value', 50)))
+            except (TypeError, ValueError):
+                val = 50.0
+            try:
+                mx = max(val, float(item.get('max', max(100.0, val))))
+            except (TypeError, ValueError):
+                mx = max(100.0, val)
+            tone = str(item.get('tone') or 'default')
+            if tone not in ('default', 'accent', 'warn', 'ok'):
+                tone = 'default'
+            cleaned_bars.append({
+                'label': _clean_text(item.get('label'))[:12],
+                'value': round(val, 2),
+                'max': round(mx, 2),
+                'value_text': _clean_text(item.get('value_text') or str(int(val) if val.is_integer() else val))[:12],
+                'tone': tone,
+            })
+        out['bars'] = cleaned_bars if len(cleaned_bars) >= 2 else _extract_bars(clean_text, label)
+    elif layout == 'number':
+        raw_m = beat.get('metric') if isinstance(beat.get('metric'), dict) else {}
+        fb = _extract_metric(clean_text, cue, label)
+        try:
+            val = float(raw_m.get('value', fb['value']))
+            if val.is_integer():
+                val = int(val)
+        except (TypeError, ValueError):
+            val = fb['value']
+        unit = _clean_text(raw_m.get('unit') if 'unit' in raw_m else fb['unit'])[:8]
+        prefix = _clean_text(raw_m.get('prefix') or '')[:4]
+        out['metric'] = {
+            'value': val,
+            'prefix': prefix,
+            'unit': unit,
+            'display': _clean_text(raw_m.get('display') or fb['display'] or f'{prefix}{val}{unit}')[:14],
+            'caption': _clean_text(raw_m.get('caption') or fb['caption'])[:20],
+        }
+    elif layout == 'formula':
+        raw_parts = []
+        if isinstance(beat.get('formula'), dict) and isinstance(beat['formula'].get('parts'), list):
+            raw_parts = beat['formula']['parts']
+        elif isinstance(beat.get('formula'), list):
+            raw_parts = beat['formula']
+        parts_clean: list[dict] = []
+        for item in raw_parts[:7]:
+            if isinstance(item, dict) and _clean_text(item.get('text')):
+                role = str(item.get('role') or 'term')
+                if role not in ('term', 'op', 'res'):
+                    role = 'op' if _clean_text(item.get('text')) in ('+', '-', '×', '÷', '=', '≈', '→', '⇒') else 'term'
+                parts_clean.append({
+                    'text': _clean_text(item.get('text'))[:12],
+                    'role': role,
+                    'sub': _clean_text(item.get('sub') or '')[:10],
+                })
+        out['formula'] = {'parts': parts_clean if len(parts_clean) >= 2 else _extract_formula(clean_text, label)}
+    elif layout in ('steps', 'receipt'):
+        raw_steps = beat.get('steps') if isinstance(beat.get('steps'), list) else []
+        cleaned_steps: list[dict] = []
+        for idx_s, item in enumerate(raw_steps[:4], 1):
+            if isinstance(item, dict):
+                detail = _clean_text(item.get('detail') or item.get('text') or item.get('title'))[:24]
+                if detail:
+                    cleaned_steps.append({'title': _clean_text(item.get('title') or f'第{idx_s}步')[:10], 'detail': detail})
+            elif isinstance(item, str) and _clean_text(item):
+                cleaned_steps.append({'title': f'第{idx_s}步', 'detail': _clean_text(item)[:24]})
+        if not cleaned_steps:
+            cleaned_steps = _extract_steps(clean_text, label)
+        out['steps'] = cleaned_steps
+        out['points'] = [item['detail'] for item in cleaned_steps]
+        if layout == 'receipt':
+            raw_rc = beat.get('receipt') if isinstance(beat.get('receipt'), dict) else {}
+            rows_clean: list[dict] = []
+            for r in (raw_rc.get('rows') or [])[:4] if isinstance(raw_rc.get('rows'), list) else []:
+                if isinstance(r, dict) and _clean_text(r.get('k')):
+                    rows_clean.append({'k': _clean_text(r.get('k'))[:12], 'v': _clean_text(r.get('v') or '必看')[:12]})
+            if not rows_clean:
+                rows_clean = [{'k': item['detail'][:12], 'v': item['title'][:8]} for item in cleaned_steps[:3]]
+            out['receipt'] = {
+                'header': _clean_text(raw_rc.get('header') or headline or '核对清单')[:14],
+                'rows': rows_clean,
+                'total': _clean_text(raw_rc.get('total') or cue or '逐项核对')[:14],
+            }
+    elif layout == 'warning':
+        out['callout'] = _clean_text(beat.get('callout') or subline or clean_text)[:30]
+    elif layout == 'chalk':
+        raw_flow = beat.get('flow') if isinstance(beat.get('flow'), list) else []
+        flow = [_clean_text(x)[:14] for x in raw_flow[:4] if _clean_text(x)]
+        if len(flow) < 2:
+            flow = [c[:14] for c in clauses[:3]] or [headline[:14], cue[:14]]
+        out['flow'] = flow
+    elif layout == 'journey':
+        raw_lm = beat.get('landmarks') if isinstance(beat.get('landmarks'), list) else []
+        landmarks = [_clean_text(x)[:10] for x in raw_lm[:4] if _clean_text(x)]
+        if len(landmarks) < 2:
+            landmarks = [c[:10] for c in clauses[:3]] or ['起点', headline[:10], '达成']
+        out['landmarks'] = landmarks
+        out['level_up'] = bool(beat.get('level_up', True))
+    elif layout == 'dialogue':
+        raw_dlg = beat.get('dialogue') if isinstance(beat.get('dialogue'), list) else []
+        dlg: list[dict] = []
+        for item in raw_dlg[:2]:
+            if isinstance(item, dict) and _clean_text(item.get('text')):
+                sp = 'client' if str(item.get('speaker') or '').lower() in ('client', 'user', 'guest', 'left') else 'host'
+                dlg.append({'speaker': sp, 'text': _clean_text(item.get('text'))[:20]})
+        if len(dlg) < 2:
+            dlg = [
+                {'speaker': 'client', 'text': (clauses[0] if clauses else headline)[:18]},
+                {'speaker': 'host', 'text': (clauses[1] if len(clauses) > 1 else subline or label)[:18]},
+            ]
+        out['dialogue'] = dlg
+    elif layout == 'summary':
+        raw_tk = beat.get('takeaways') if isinstance(beat.get('takeaways'), list) else []
+        takeaways = [_clean_text(x)[:20] for x in raw_tk[:3] if _clean_text(x)]
+        if not takeaways:
+            takeaways = [c[:20] for c in clauses[:3]] or [headline[:20]]
+        out['takeaways'] = takeaways
+        out['points'] = takeaways
+
+    return out
+
+
 def build_storyboard(title, body, captions, duration):
     if not isinstance(body, str) or not body.strip():
         raise ValueError('稿件没有可用于分镜的内容')
     rows = caption_intervals(captions, duration)
     groups = group_captions(rows)
     beats = []
+    prev_layout = ''
+    total = len(groups)
     for index, group in enumerate(groups):
         start = group[0][0] if index else 0
         end = groups[index + 1][0][0] if index + 1 < len(groups) else duration
         text = ''.join(row[2] for row in group)
         kind, motif, label, cue, offset = describe(text)
-        if len(groups) > 1:
+        if total > 1:
             if index == 0:
                 kind = 'opening'
-            elif index == len(groups) - 1:
+            elif index == total - 1:
                 kind = 'close'
-        beats.append({
+        base = {
             'start': start, 'end': end, 'text': text, 'label': label, 'cue': cue,
             'cue_at': cue_time(group, offset, cue), 'kind': kind, 'motif': motif,
-        })
-    return {'title': title, 'duration': duration, 'beats': beats}
+        }
+        enriched = _enrich_beat(base, index, total, title, prev_layout)
+        beats.append(enriched)
+        prev_layout = enriched['layout']
+
+    chapter_count = min(5, max(1, math.ceil(len(beats) / 2)))
+    chapters = []
+    for c_idx in range(chapter_count):
+        b_idx = min(len(beats) - 1, round(c_idx * (len(beats) - 1) / max(1, chapter_count - 1))) if chapter_count > 1 else 0
+        chapters.append({'n': c_idx + 1, 'title': beats[b_idx]['headline'][:14], 'start': beats[b_idx]['start']})
+    recap_points = [
+        {'title': b['headline'][:12], 'text': (b['subline'] or b['text'])[:32]}
+        for b in beats[:4]
+    ]
+    return {
+        'title': title,
+        'duration': duration,
+        'source': 'rule_storyboard',
+        'beats': beats,
+        'chapters': chapters,
+        'recap_points': recap_points,
+    }
+
+
+def plan_storyboard(title: str, body: str, captions: list) -> dict:
+    duration = max((float(row[1]) for row in captions), default=3.0) if captions else 3.0
+    return build_storyboard(title, body or title or '讲解内容', captions or [[0.0, duration, title or '讲解内容']], duration)
+
+
+def enrich_storyboard(raw_storyboard: dict | None, title: str, body: str, captions: list) -> dict:
+    """Normalize LLM-directed storyboard into exact validated structure matching real caption timing."""
+    duration = max((float(row[1]) for row in captions), default=3.0) if captions else 3.0
+    raw_beats = list((raw_storyboard or {}).get('beats') or [])
+    if not raw_beats:
+        return plan_storyboard(title, body, captions)
+
+    enriched: list[dict] = []
+    prev_layout = ''
+    total = len(raw_beats)
+    for idx, beat in enumerate(raw_beats):
+        if not isinstance(beat, dict):
+            continue
+        item = _enrich_beat(beat, idx, total, title, prev_layout)
+        enriched.append(item)
+        prev_layout = item['layout']
+    if not enriched:
+        return plan_storyboard(title, body, captions)
+
+    enriched.sort(key=lambda b: b['start'])
+    enriched[0]['start'] = 0.0
+    for idx in range(len(enriched) - 1):
+        if enriched[idx]['end'] <= enriched[idx]['start'] + 0.12:
+            enriched[idx]['end'] = round(enriched[idx]['start'] + 0.4, 3)
+        enriched[idx]['end'] = enriched[idx + 1]['start']
+    enriched[-1]['end'] = round(max(enriched[-1]['end'], duration), 3)
+
+    chapters = []
+    for idx_c, ch in enumerate(((raw_storyboard or {}).get('chapters') or [])[:5], 1):
+        if isinstance(ch, dict) and _clean_text(ch.get('title')):
+            chapters.append({
+                'n': idx_c,
+                'title': _clean_text(ch.get('title'))[:16],
+                'start': round(max(0.0, float(ch.get('start', 0.0))), 3),
+            })
+    recap_points = []
+    for pt in ((raw_storyboard or {}).get('recap_points') or [])[:4]:
+        if isinstance(pt, dict) and _clean_text(pt.get('title') or pt.get('text')):
+            recap_points.append({
+                'title': _clean_text(pt.get('title') or pt.get('text'))[:12],
+                'text': _clean_text(pt.get('text') or pt.get('title'))[:32],
+            })
+        elif isinstance(pt, str) and _clean_text(pt):
+            recap_points.append({'title': _clean_text(pt)[:12], 'text': _clean_text(pt)[:32]})
+    if not recap_points:
+        recap_points = [{'title': b['headline'][:12], 'text': (b['subline'] or b['text'])[:32]} for b in enriched[:4]]
+
+    return {
+        'title': title,
+        'duration': round(duration, 3),
+        'source': str((raw_storyboard or {}).get('source') or 'ai_storyboard'),
+        'beats': enriched,
+        'chapters': chapters,
+        'recap_points': recap_points,
+    }
 
 
 def srt_time(seconds):
@@ -135,8 +647,18 @@ def prepare_storyboard(directory: Path, payload: dict):
     with wave.open(str(directory / 'narration.wav'), 'rb') as audio:
         duration = audio.getnframes() / audio.getframerate()
     rows = json.loads((directory / 'captions.json').read_text(encoding='utf-8'))
-    storyboard = build_storyboard(payload['title'], payload['body'], rows, duration)
-    (directory / 'storyboard.json').write_text(json.dumps(storyboard, ensure_ascii=False), encoding='utf-8')
+    existing_path = directory / 'storyboard.json'
+    storyboard = None
+    if existing_path.is_file():
+        try:
+            existing = json.loads(existing_path.read_text(encoding='utf-8'))
+            if isinstance(existing, dict) and str(existing.get('source', '')).startswith('ai_') and existing.get('beats'):
+                storyboard = enrich_storyboard(existing, payload['title'], payload['body'], rows)
+        except (OSError, ValueError):
+            storyboard = None
+    if storyboard is None:
+        storyboard = build_storyboard(payload['title'], payload['body'], rows, duration)
+    existing_path.write_text(json.dumps(storyboard, ensure_ascii=False), encoding='utf-8')
     write_subtitles(directory, duration, rows)
     return storyboard
 

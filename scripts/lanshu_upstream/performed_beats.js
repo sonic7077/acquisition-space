@@ -1,9 +1,13 @@
-/* Scene actions for the pinned Lanshu starter drivers. Story content enters only text nodes. */
+/* Rich kit-native scene choreographer for all Lanshu HyperFrames styles (v1-v8, v10-v12).
+ * Driven by structured AI/rule storyboard beats (layout: hero, compare, bars, number, formula,
+ * steps, receipt, warning, chalk, journey, dialogue, summary). Story content enters only via
+ * safe text nodes (never innerHTML). Every frame is a pure deterministic function of time t.
+ */
 (function () {
   "use strict";
 
   const NS = "http://www.w3.org/2000/svg";
-  const shapes = {
+  const SHAPES = {
     home: "M9 46 49 12 90 46 M19 41V88H80V41 M42 88V63H58V88",
     document: "M27 13H62L78 29V89H23V13Z M62 13V30H78 M34 45H67 M34 58H67 M34 71H59",
     money: "M18 32C18 11 81 11 81 32V68C81 88 18 88 18 68V32 M18 32C18 54 81 54 81 32 M18 51C18 72 81 72 81 51",
@@ -14,206 +18,711 @@
     map: "M12 24 37 15 61 25 87 16V76L61 85 37 75 12 85Z M37 15V75 M61 25V85 M21 62 50 38 75 55",
     light: "M35 70V60Q25 52 25 39A25 25 0 1 1 75 39Q75 52 65 60V70Z M38 81H62 M43 90H57",
   };
-  const palette = {
-    "v1-editorial": ["#6c2625", "#e0ba9b", "#f7efe2"],
-    "v2-signal": ["#c9f65a", "#628eac", "#182730"],
-    "v3-notebook": ["#275892", "#bd3d28", "#ece4ce"],
-    "v4-paper": ["#66723d", "#ac5337", "#f3daae"],
-    "v5-comic": ["#1b1c29", "#dc2166", "#ffd644"],
-    "v7-drafting": ["#ecf4fd", "#f2ad78", "#204565"],
-    "v8-chalkboard": ["#f7e9b6", "#e6a58f", "#2c534a"],
-    "v10-reasoning": ["#d6edff", "#abacff", "#1e4063"],
-    "v11-casefile": ["#754638", "#a63823", "#f6e6b9"],
-  };
-  const clamp = (value) => Math.min(1, Math.max(0, value));
-  const ease = (value) => 1 - (1 - clamp(value)) ** 3;
-  const quantity = /\d+(?:[.,]\d+)*\s*(?:万元|亿元|分钟|小时|[万亿元%％年月天岁次倍份])?|百分之[零一二两三四五六七八九十百千万点]+|[零一二两三四五六七八九十百千万点]+[亿万元天岁年次倍份]/g;
-  const packetPath = [{ x: 80, y: 115 }, { x: 150, y: 25 }, { x: 650, y: 25 }, { x: 720, y: 115 }];
-  const subjectMotifs = {
-    home: /房屋|家里|住房|房贷/,
-    document: /保单|条款|合同|材料|资料|清单/,
-    money: /预算|保费|金额|消费|投资|价格|支出/,
-    health: /医院|医疗|住院|手术|疾病|药品/,
-    shield: /保障|保险|理赔|风险|赔付|意外/,
-    clock: /等待期|时间|期限|多久|到期/,
-    people: /家人|同事|朋友|父母|孩子|用户/,
-    map: /路径|流程|步骤|地址|位置|顺序/,
+
+  // Authentic style tokens matching each upstream kit.css
+  const THEMES = {
+    "v1-editorial": {
+      ink: "#1c1713", muted: "#6b5f52", accent: "#c23b2b", accent2: "#2c5f78",
+      ok: "#2d6f4b", warn: "#b83c2a", surface: "rgba(255,252,245,0.92)",
+      cardBg: "rgba(250,244,234,0.96)", border: "rgba(28,23,19,0.22)",
+      dark: false, font: "'Noto Serif SC','Noto Sans SC',serif", mono: "'IBM Plex Mono',monospace",
+    },
+    "v2-signal": {
+      ink: "#ecf6fb", muted: "#8db4c8", accent: "#c9f65a", accent2: "#4bc8e8",
+      ok: "#7ef09b", warn: "#ff725c", surface: "rgba(17,31,40,0.88)",
+      cardBg: "rgba(20,38,49,0.94)", border: "rgba(104,196,220,0.34)",
+      dark: true, font: "'Noto Sans SC',sans-serif", mono: "'JetBrains Mono',monospace",
+    },
+    "v3-notebook": {
+      ink: "#1f3f6e", muted: "#586c86", accent: "#c73c28", accent2: "#2a6a52",
+      ok: "#2f7854", warn: "#c73c28", surface: "rgba(255,252,240,0.86)",
+      cardBg: "rgba(255,250,235,0.92)", border: "rgba(39,88,146,0.30)",
+      dark: false, font: "'Noto Serif SC','Long Cang',serif", mono: "'IBM Plex Mono',monospace",
+    },
+    "v4-paper": {
+      ink: "#2d281f", muted: "#6d6250", accent: "#b84e2e", accent2: "#5e743c",
+      ok: "#4e7c44", warn: "#b84e2e", surface: "rgba(252,243,225,0.94)",
+      cardBg: "rgba(248,236,212,0.96)", border: "rgba(92,76,52,0.28)",
+      dark: false, font: "'Noto Sans SC',sans-serif", mono: "'IBM Plex Mono',monospace",
+    },
+    "v5-comic": {
+      ink: "#151622", muted: "#44485c", accent: "#e01f66", accent2: "#1d74e8",
+      ok: "#179b5c", warn: "#e01f66", surface: "#fffdf3",
+      cardBg: "#fff6cc", border: "#151622",
+      dark: false, font: "'Smiley Sans','Noto Sans SC',sans-serif", mono: "'JetBrains Mono',monospace",
+      comic: true,
+    },
+    "v7-drafting": {
+      ink: "#edebe6", muted: "#b6b4ae", accent: "#ffd21e", accent2: "#7fc8f8",
+      ok: "#7be0a0", warn: "#ff6b4a", surface: "rgba(20,20,22,0.92)",
+      cardBg: "rgba(28,28,32,0.96)", border: "rgba(237,235,230,0.34)",
+      dark: true, font: "'Noto Sans SC',sans-serif", mono: "'IBM Plex Mono',monospace",
+    },
+    "v8-chalkboard": {
+      ink: "#f6f2e2", muted: "#c9d4c4", accent: "#f8df7c", accent2: "#9edbc4",
+      ok: "#9be0a8", warn: "#f2917a", surface: "rgba(28,58,49,0.72)",
+      cardBg: "rgba(33,66,56,0.82)", border: "rgba(244,238,214,0.42)",
+      dark: true, font: "'ZCOOL XiaoWei','Noto Serif SC',serif", mono: "'IBM Plex Mono',monospace",
+      chalk: true,
+    },
+    "v10-reasoning": {
+      ink: "#e8f3ff", muted: "#9ab6d6", accent: "#88c8ff", accent2: "#b6a4ff",
+      ok: "#7be6b4", warn: "#ff8c7a", surface: "rgba(22,44,72,0.84)",
+      cardBg: "rgba(28,55,88,0.90)", border: "rgba(136,200,255,0.34)",
+      dark: true, font: "'Noto Sans SC',sans-serif", mono: "'JetBrains Mono',monospace",
+    },
+    "v11-casefile": {
+      ink: "#2b211a", muted: "#685542", accent: "#c43228", accent2: "#2e5c8a",
+      ok: "#2f6b43", warn: "#c43228", surface: "rgba(251,246,232,0.94)",
+      cardBg: "rgba(255,251,240,0.96)", border: "rgba(75,54,36,0.28)",
+      dark: false, font: "'Noto Serif SC','Noto Sans SC',serif", mono: "'IBM Plex Mono',monospace",
+    },
   };
 
-  function model(line, story) {
-    const data = line.visual || {};
-    let cueTime = Number.isFinite(data.cue_at) ? data.cue_at : line.start + (line.end - line.start) * 0.37;
-    const emphasis = line.emphasis?.find(term => line.text.includes(term));
-    if (emphasis) {
-      try { cueTime = story.phrase(line.i, emphasis); } catch { /* keep the measured interval */ }
-    }
-    cueTime = Math.max(line.start, Math.min(line.end - 0.1, cueTime));
-    return {
-      label: emphasis || data.label || line.text.slice(0, 10),
-      cue: emphasis || (data.cue && line.text.includes(data.cue) ? data.cue : ""),
-      cueTime,
-      kind: data.kind || "scene",
-      motif: data.motif in shapes ? data.motif : "light",
-    };
-  }
+  const clamp = (v) => Math.min(1, Math.max(0, v));
+  const ease = (v) => 1 - (1 - clamp(v)) ** 3;
+  const back = (v) => {
+    const u = clamp(v);
+    const c1 = 1.45, c3 = c1 + 1;
+    return 1 + c3 * Math.pow(u - 1, 3) + c1 * Math.pow(u - 1, 2);
+  };
 
-  function svg(parent, tag, attributes) {
-    const node = document.createElementNS(NS, tag);
-    for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, String(value));
-    parent.appendChild(node);
+  function el(tag, parent, styles, text) {
+    const node = document.createElement(tag);
+    if (styles) Object.assign(node.style, styles);
+    if (text != null) node.textContent = String(text);
+    if (parent) parent.appendChild(node);
     return node;
   }
 
-  function icon(canvas, name, x, y, radius, color) {
-    return svg(canvas, "path", {
-      d: shapes[name], transform: "translate(" + (x - radius / 2) + " " + (y - radius / 2) + ") scale(" + radius / 100 + ")",
-      fill: "none", stroke: color, "stroke-width": 5.4, "stroke-linejoin": "round", "stroke-linecap": "round",
-    });
+  function svgEl(parent, tag, attrs) {
+    const node = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, String(v));
+    if (parent) parent.appendChild(node);
+    return node;
   }
 
-  function subjects(text, data) {
-    const clauses = data.kind === "compare"
-      ? text.split(/还是|而是|相比|与(?=.{2,}相比)|对比/, 2)
-      : text.split(/[，,；;、]\s*(?=接着|然后|再|最后|第[一二三四五六七八九十\d]+[步点])/, 3);
-    if (clauses.length < 2) return [data.motif, data.kind === "steps" ? "map" : "light"];
-    return clauses.map((clause, index) => {
-      const match = Object.entries(subjectMotifs).find(([, pattern]) => pattern.test(clause));
-      return match?.[0] || (index ? "light" : data.motif);
+  function makeSvgIcon(motif, size, color) {
+    const s = document.createElementNS(NS, "svg");
+    s.setAttribute("viewBox", "0 0 100 100");
+    s.setAttribute("width", String(size));
+    s.setAttribute("height", String(size));
+    s.style.flexShrink = "0";
+    svgEl(s, "path", {
+      d: SHAPES[motif] || SHAPES.light,
+      fill: "none", stroke: color, "stroke-width": 6,
+      "stroke-linecap": "round", "stroke-linejoin": "round",
     });
+    return s;
   }
 
-  function diagram(api, box, line, style, options) {
-    const data = model(line, api.story);
-    const [ink, alternate, fill] = palette[style];
-    const accent = ({ warm: "#c57549", cool: "#4297bc" })[options.tone] || alternate;
-    const container = document.createElement("div");
-    container.className = "acq-beat-art";
-    Object.assign(container.style, {
-      position: "absolute", left: box.x + "px", top: box.y + "px",
-      width: box.width + "px", height: box.height + "px", opacity: "0",
-    });
-    container.dataset.shot = data.kind;
-    box.parent.appendChild(container);
-    const canvas = svg(container, "svg", { width: "100%", height: "100%", viewBox: "0 0 800 370", color: ink });
-    const wire = style === "v2-signal" ? api.Kit.wire(canvas, { color: ink, base: accent, width: 4 }) : null;
-    const visual = svg(canvas, "g", {});
-    const amounts = (line.text.match(quantity) || []).map(value => value.trim());
-    const amount = amounts.find(value => line.visual?.cue && value.startsWith(line.visual.cue)) || amounts[0];
-    const comicNumber = style === "v5-comic" && data.kind === "number" && amount;
-    let signals = [];
-    if (data.kind === "compare" || data.kind === "steps") {
-      const compare = data.kind === "compare";
-      const props = subjects(line.text, data);
-      const centers = props.length === 2 ? [210, 590] : [145, 400, 655];
-      const track = svg(visual, "path", { d: "M" + centers[0] + " 155H" + centers.at(-1), fill: "none", stroke: accent,
-        "stroke-width": 5, "stroke-dasharray": compare ? "8 18" : "none" });
-      const markers = centers.map((x, i) => {
-        const g = svg(visual, "g", {});
-        svg(g, "circle", { cx: x, cy: 155, r: 78, fill, stroke: ink, "stroke-width": 3 });
-        icon(g, props[i], x, 155, 101, ink);
-        return (phase) => { g.style.opacity = String(0.27 + 0.73 * ease(phase * 2.6 - i * 0.48)); };
-      });
-      signals = [phase => { track.style.opacity = String(ease(phase * 2)); }, ...markers];
-    } else if (data.kind === "number" && amount) {
-      if (!comicNumber) {
-        const value = svg(visual, "text", { x: 463, y: 197, fill: accent, "font-size": 125,
-          "font-weight": 850, "text-anchor": "middle", "font-family": "Noto Sans SC,sans-serif" });
-        value.textContent = amount;
-        signals.push(phase => { value.style.opacity = String(ease(phase * 2.4)); });
+  function beatForLine(line, story) {
+    const beats = window.ACQUISITION_BEATS || [];
+    let best = line.visual || {};
+    if (!best.layout && beats.length) {
+      let maxOv = 0;
+      for (const b of beats) {
+        const ov = Math.max(0, Math.min(line.end, b.end) - Math.max(line.start, b.start));
+        if (ov > maxOv) { maxOv = ov; best = b; }
       }
-      icon(visual, data.motif, 154, 158, 150, ink);
-    } else {
-      const warning = data.kind === "warning";
-      if (warning) {
-        svg(visual, "path", { d: "M400 29 535 242H265Z", fill, stroke: accent, "stroke-width": 7, "stroke-linejoin": "round" });
-      } else {
-        svg(visual, "circle", { cx: 400, cy: 147, r: 108, fill, stroke: accent, "stroke-width": 4 });
-      }
-      const glyph = icon(visual, data.motif, 400, 150, 147, ink);
-      signals.push(phase => {
-        glyph.style.strokeDasharray = "610";
-        glyph.style.strokeDashoffset = String(610 * (1 - ease(phase * 2.4)));
-      });
     }
-    const excerpt = line.text.replace(/[。！？；;!?]+$/, "");
-    const phrase = data.kind === "number" && amount
-      ? (Array.from(excerpt).length <= 16 ? excerpt : amount)
-      : Array.from(data.label).slice(0, 16).join("");
-    let chalk = null;
-    if (style === "v3-notebook") {
-      const label = document.createElement("div");
-      label.textContent = phrase;
-      Object.assign(label.style, {
-        position: "absolute", left: "17%", top: "69%", width: "66%", textAlign: "center",
-        color: ink, fontSize: Math.min(58, Math.round(box.width * .045)) + "px",
-        fontFamily: "'Long Cang', 'Noto Serif SC', serif", whiteSpace: "nowrap",
-      });
-      container.appendChild(label);
-      api.write(label, data.cueTime, Math.min(.85, Math.max(.2, (line.end - data.cueTime) * .72)), "ink");
-    } else if (style === "v8-chalkboard") {
-      const text = Array.from(data.cue || phrase).slice(0, 12).join("");
-      const size = Math.min(62, Math.floor(box.width / Math.max(text.length + 2, 9)));
-      const x = Math.round(box.x + (box.width - api.wlen(text) * size) / 2);
-      const end = Math.min(line.end, data.cueTime + .9);
-      chalk = api.T(box.panel, x, Math.round(box.y + box.height * .72), size,
-        [[text, data.cueTime, end, "cy"]]);
-    } else {
-      const label = svg(canvas, "text", {
-        x: 400, y: 311, fill: ink, "font-size": data.label.length > 10 ? 43 : 51, "font-weight": 800,
-        "font-family": "Noto Sans SC,sans-serif", "text-anchor": "middle",
-      });
-      label.textContent = phrase;
+    let cueTime = Number.isFinite(best.cue_at) ? best.cue_at : line.start + (line.end - line.start) * 0.34;
+    const emphasis = (line.emphasis || []).find(t => line.text.includes(t))
+      || (best.keywords || []).find(t => line.text.includes(t));
+    if (emphasis) {
+      try { cueTime = story.phrase(line.i, emphasis); } catch { /* keep fallback */ }
     }
-    if (style === "v10-reasoning" && data.cue) api.keys(line.i, [data.cue]);
-    const impact = { warning: "注意！", compare: "对比", number: amount }[data.kind];
-    const comic = style === "v5-comic" && impact
-      ? api.sfx(impact, container,
-                Math.round(box.width * (comicNumber ? .46 : .12)),
-                Math.round(box.height * (comicNumber ? .29 : .14)),
-                { size: comicNumber ? Math.min(115, Math.floor(box.width / Math.max(impact.length * 3, 9))) : 60 }) : null;
-    if (comic) api.boom(data.cueTime, 8, .18);
+    cueTime = Math.max(line.start, Math.min(line.end - 0.08, cueTime));
+    const headline = String(best.headline || best.label || emphasis || line.text.slice(0, 14)).slice(0, 18);
+    const subline = String(best.subline || best.summary || line.text).slice(0, 30);
+    const layout = best.layout || (
+      best.kind === "compare" ? "compare" :
+      best.kind === "number" ? "number" :
+      best.kind === "warning" ? "warning" :
+      best.kind === "steps" ? "steps" :
+      best.kind === "close" ? "summary" :
+      best.kind === "opening" ? "hero" : "chalk"
+    );
     return {
-      element: container,
-      render(t) {
-        const total = Math.max(.15, line.end - line.start);
-        const age = t - line.start;
-        const reveal = ease((age + .12) / Math.min(.26, total * .22));
-        const tail = style === "v11-casefile" ? 1 : ease((line.end + .12 - t) / Math.min(.27, total * .30));
-        const visible = Math.min(reveal, tail);
-        container.style.opacity = String(visible);
-        if (chalk) chalk.el.style.opacity = String(visible);
-        if (comic) comic.render(t, data.cueTime,
-          comicNumber ? line.end : Math.min(line.end, data.cueTime + .65), { s0: 1.33 });
-        if (!visible) return;
-        const phase = clamp((t - data.cueTime + .14) / Math.max(.26, line.end - data.cueTime));
-        if (wire) {
-          wire.render(t, packetPath,
-            { draw: ease((t - data.cueTime) * 3.5), live: t >= data.cueTime, t0: data.cueTime, rate: 1.1 });
+      ...best,
+      layout,
+      kind: best.kind || "scene",
+      motif: best.motif in SHAPES ? best.motif : "light",
+      headline,
+      subline,
+      cue: emphasis || best.cue || headline.slice(0, 8),
+      keywords: (best.keywords || (emphasis ? [emphasis] : [])).slice(0, 3),
+      stamp: String(best.stamp || "").slice(0, 8),
+      cueTime,
+    };
+  }
+
+  function themeFor(style, options) {
+    const base = { ...(THEMES[style] || THEMES["v1-editorial"]) };
+    if (options.tone === "warm") base.accent = base.dark ? "#f59d63" : "#c6502c";
+    if (options.tone === "cool") base.accent = base.dark ? "#5fd0f2" : "#226c9a";
+    return base;
+  }
+
+  // Build rich, responsive, kit-native visual choreography inside `box` (DOM/SVG styles)
+  function buildRichScene(api, box, line, style, options) {
+    const data = beatForLine(line, api.story);
+    const th = themeFor(style, options);
+    const compact = box.width < 680 || box.height < 360;
+    const tiny = box.width < 480 || box.height < 280;
+    const pad = tiny ? 14 : compact ? 20 : 28;
+    const radius = th.comic ? "4px" : th.chalk ? "10px" : "16px";
+    const borderCss = th.comic
+      ? `4px solid ${th.ink}`
+      : th.chalk
+        ? `2.5px dashed ${th.border}`
+        : `1.5px solid ${th.border}`;
+    const shadowCss = th.comic
+      ? `6px 6px 0 ${th.ink}`
+      : th.dark
+        ? "0 14px 36px rgba(0,0,0,0.34)"
+        : "0 10px 28px rgba(32,24,18,0.10)";
+
+    const root = el("div", box.parent, {
+      position: "absolute",
+      left: box.x + "px",
+      top: box.y + "px",
+      width: box.width + "px",
+      height: box.height + "px",
+      boxSizing: "border-box",
+      padding: pad + "px",
+      display: "flex",
+      flexDirection: "column",
+      justifyContent: "center",
+      gap: (tiny ? 8 : compact ? 12 : 16) + "px",
+      overflow: "hidden",
+      opacity: "0",
+      fontFamily: th.font,
+      color: th.ink,
+      pointerEvents: "none",
+    });
+    root.className = "acq-beat-art";
+    root.dataset.shot = data.layout;
+
+    // Style-specific background card (skip heavy card on v11-casefile which is already inside an index card)
+    const isCaseCard = style === "v11-casefile";
+    if (!isCaseCard && style !== "v8-chalkboard") {
+      Object.assign(root.style, {
+        background: th.surface,
+        border: borderCss,
+        borderRadius: radius,
+        boxShadow: shadowCss,
+      });
+    }
+
+    const updaters = [];
+    const total = Math.max(0.25, line.end - line.start);
+
+    // Optional v2-signal animated telemetry wire across top
+    if (style === "v2-signal" && api.Kit && api.Kit.wire) {
+      const wsvg = svgEl(root, "svg", {
+        width: String(box.width), height: "42",
+        viewBox: `0 0 ${box.width} 42`,
+      });
+      Object.assign(wsvg.style, { position: "absolute", left: "0", top: "0", pointerEvents: "none" });
+      const wire = api.Kit.wire(wsvg, { color: th.accent, base: th.accent2, width: 3 });
+      const pts = [
+        { x: 24, y: 20 }, { x: box.width * 0.3, y: 10 },
+        { x: box.width * 0.7, y: 10 }, { x: box.width - 24, y: 20 },
+      ];
+      updaters.push((t) => {
+        wire.render(t, pts, { draw: ease((t - line.start) * 2.4), live: t >= data.cueTime, t0: data.cueTime, rate: 1.2 });
+      });
+    }
+
+    // Header strip: motif icon + headline + stamp pill
+    const headRow = el("div", root, {
+      display: "flex", alignItems: "center", justifyContent: "space-between",
+      gap: "12px", width: "100%", flexShrink: "0",
+    });
+    const headLeft = el("div", headRow, {
+      display: "flex", alignItems: "center", gap: (tiny ? 8 : 12) + "px", minWidth: "0", flex: "1",
+    });
+    const iconWrap = el("div", headLeft, {
+      width: (tiny ? 34 : compact ? 42 : 52) + "px",
+      height: (tiny ? 34 : compact ? 42 : 52) + "px",
+      borderRadius: th.comic ? "4px" : "12px",
+      background: th.dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.05)",
+      border: `1.5px solid ${th.accent}`,
+      display: "flex", alignItems: "center", justifyContent: "center", flexShrink: "0",
+    });
+    iconWrap.appendChild(makeSvgIcon(data.motif, tiny ? 22 : compact ? 28 : 34, th.accent));
+
+    const titleEl = el("div", headLeft, {
+      fontSize: (tiny ? 24 : compact ? 30 : 38) + "px",
+      fontWeight: "800",
+      lineHeight: "1.18",
+      letterSpacing: "-0.01em",
+      color: th.ink,
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap",
+    }, data.headline);
+
+    // v3-notebook: authentic pen-written headline
+    if (style === "v3-notebook" && api.write) {
+      api.write(titleEl, line.start + 0.05, Math.min(0.65, total * 0.4), "ink");
+    }
+
+    let stampEl = null;
+    if (data.stamp) {
+      stampEl = el("div", headRow, {
+        padding: tiny ? "3px 10px" : "5px 14px",
+        borderRadius: th.comic ? "4px" : "999px",
+        border: `2px solid ${data.layout === "warning" ? th.warn : th.accent}`,
+        color: data.layout === "warning" ? th.warn : th.accent,
+        fontSize: (tiny ? 15 : compact ? 18 : 21) + "px",
+        fontWeight: "800",
+        letterSpacing: "0.06em",
+        whiteSpace: "nowrap",
+        transform: "rotate(-3deg) scale(1.4)",
+        opacity: "0",
+        flexShrink: "0",
+      }, data.stamp);
+      updaters.push((t) => {
+        const p = clamp((t - data.cueTime) / 0.24);
+        stampEl.style.opacity = String(p > 0 ? Math.min(1, p * 2.5) : 0);
+        const s = 1.4 - 0.4 * ease(p);
+        stampEl.style.transform = `rotate(-3deg) scale(${s.toFixed(3)})`;
+      });
+    }
+
+    // Accent hairline rule under header
+    const rule = el("div", root, {
+      width: "100%", height: th.comic ? "3px" : "2px",
+      background: `linear-gradient(90deg, ${th.accent}, ${th.border})`,
+      transformOrigin: "left center", transform: "scaleX(0)", flexShrink: "0",
+    });
+    updaters.push((t) => {
+      rule.style.transform = `scaleX(${ease((t - line.start) / 0.35).toFixed(4)})`;
+    });
+
+    // Main stage body container
+    const body = el("div", root, {
+      flex: "1", display: "flex", flexDirection: "column",
+      justifyContent: "center", gap: (tiny ? 8 : 12) + "px", minHeight: "0", width: "100%",
+    });
+
+    // ---------------- LAYOUT-SPECIFIC RICH VISUALS ----------------
+    if (data.layout === "bars") {
+      const rows = (data.bars || []).slice(0, 4);
+      const toneMap = { accent: th.accent, warn: th.warn, ok: th.ok, default: th.accent2 };
+      const barUpdaters = rows.map((r, idx) => {
+        const row = el("div", body, {
+          display: "grid",
+          gridTemplateColumns: tiny ? "96px 1fr 68px" : compact ? "136px 1fr 90px" : "200px 1fr 118px",
+          alignItems: "center", gap: (tiny ? 8 : 14) + "px",
+        });
+        el("div", row, {
+          fontSize: (tiny ? 17 : compact ? 21 : 26) + "px", fontWeight: "700",
+          color: th.ink, textAlign: "right", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+        }, r.label || `项 ${idx + 1}`);
+        const track = el("div", row, {
+          height: (tiny ? 18 : compact ? 24 : 32) + "px",
+          borderRadius: th.comic ? "3px" : "999px",
+          background: th.dark ? "rgba(255,255,255,0.10)" : "rgba(0,0,0,0.08)",
+          border: th.comic ? `2.5px solid ${th.ink}` : `1px solid ${th.border}`,
+          overflow: "hidden", position: "relative",
+        });
+        const col = toneMap[r.tone] || th.accent;
+        const fill = el("div", track, {
+          height: "100%", width: "100%", background: col,
+          borderRadius: th.comic ? "0" : "999px",
+          transformOrigin: "left center", transform: "scaleX(0)",
+        });
+        const valEl = el("div", row, {
+          fontSize: (tiny ? 17 : compact ? 22 : 26) + "px", fontWeight: "800",
+          fontFamily: th.mono, color: col, opacity: "0", whiteSpace: "nowrap",
+        }, r.value_text || String(r.value));
+        const frac = clamp((Number(r.value) || 50) / Math.max(0.1, Number(r.max) || 100));
+        const t0 = line.start + 0.14 + idx * 0.14;
+        return (t) => {
+          const u = ease((t - t0) / 0.45);
+          fill.style.transform = `scaleX(${(frac * u).toFixed(4)})`;
+          valEl.style.opacity = String(clamp((u - 0.3) / 0.5));
+        };
+      });
+      updaters.push((t) => { for (const fn of barUpdaters) fn(t); });
+
+    } else if (data.layout === "compare") {
+      const cmp = data.compare || {};
+      const grid = el("div", body, {
+        display: "grid",
+        gridTemplateColumns: "1fr auto 1fr",
+        alignItems: "stretch",
+        gap: (tiny ? 8 : 16) + "px",
+        width: "100%",
+      });
+      const makeCol = (badgeText, text, colColor, tintBg) => {
+        const card = el("div", grid, {
+          background: tintBg,
+          border: th.comic ? `3px solid ${th.ink}` : `2px solid ${colColor}`,
+          borderRadius: th.comic ? "4px" : "12px",
+          padding: (tiny ? 10 : compact ? 14 : 20) + "px",
+          display: "flex", flexDirection: "column", gap: (tiny ? 6 : 10) + "px",
+          opacity: "0", transform: "translateY(16px)",
+        });
+        el("div", card, {
+          display: "inline-flex", alignSelf: "flex-start",
+          padding: "2px 10px", borderRadius: "6px",
+          background: colColor, color: th.dark ? "#101c26" : "#ffffff",
+          fontSize: (tiny ? 14 : compact ? 16 : 19) + "px", fontWeight: "800",
+        }, badgeText);
+        el("div", card, {
+          fontSize: (tiny ? 18 : compact ? 23 : 29) + "px", fontWeight: "700",
+          lineHeight: "1.35", color: th.ink,
+        }, text);
+        return card;
+      };
+      const leftCard = makeCol(
+        cmp.left_title || "常见做法", cmp.left_body || data.subline,
+        th.warn, th.dark ? "rgba(230,85,70,0.14)" : "rgba(198,60,44,0.08)"
+      );
+      const vs = el("div", grid, {
+        alignSelf: "center",
+        fontSize: (tiny ? 22 : compact ? 30 : 38) + "px",
+        fontWeight: "900", fontFamily: th.mono, color: th.accent,
+        padding: "0 4px", opacity: "0",
+      }, "VS");
+      const rightCard = makeCol(
+        cmp.right_title || "关键做法", cmp.right_body || data.headline,
+        th.ok, th.dark ? "rgba(92,218,146,0.14)" : "rgba(45,118,78,0.08)"
+      );
+      updaters.push((t) => {
+        const u1 = ease((t - line.start - 0.08) / 0.32);
+        leftCard.style.opacity = String(u1);
+        leftCard.style.transform = `translateY(${((1 - u1) * 16).toFixed(1)}px)`;
+        const u2 = ease((t - data.cueTime + 0.08) / 0.34);
+        vs.style.opacity = String(u2);
+        rightCard.style.opacity = String(u2);
+        rightCard.style.transform = `translateY(${((1 - u2) * 16).toFixed(1)}px) scale(${(0.95 + 0.05 * u2).toFixed(3)})`;
+      });
+
+    } else if (data.layout === "number") {
+      const m = data.metric || {};
+      const numVal = Number(m.value);
+      const hasNumeric = Number.isFinite(numVal) && numVal > 0 && numVal <= 1e8;
+      const decimals = String(m.value || "").includes(".") ? 1 : 0;
+      const prefix = m.prefix || "";
+      const unit = m.unit || "";
+      const displayFallback = m.display || data.cue;
+      const center = el("div", body, {
+        display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: "8px",
+      });
+      const numRow = el("div", center, {
+        display: "flex", alignItems: "baseline", gap: "8px",
+      });
+      const valNode = el("span", numRow, {
+        fontSize: (tiny ? 56 : compact ? 78 : 112) + "px",
+        fontWeight: "900", fontFamily: th.mono, lineHeight: "1.0", color: th.accent,
+      }, displayFallback);
+      if (hasNumeric && unit && !String(displayFallback).endsWith(unit)) {
+        el("span", numRow, {
+          fontSize: (tiny ? 24 : compact ? 32 : 42) + "px", fontWeight: "800", color: th.ink,
+        }, unit);
+      }
+      const cap = el("div", center, {
+        fontSize: (tiny ? 18 : compact ? 24 : 30) + "px", fontWeight: "700",
+        color: th.muted, textAlign: "center",
+      }, m.caption || data.subline);
+      updaters.push((t) => {
+        const p = clamp((t - data.cueTime + 0.12) / 0.55);
+        const u = ease(p);
+        if (hasNumeric) {
+          const cur = numVal * u;
+          valNode.textContent = p >= 0.98 && displayFallback ? displayFallback
+            : prefix + (decimals ? cur.toFixed(decimals) : String(Math.round(cur))) + (unit || "");
         }
-        for (const set of signals) set(phase);
-        visual.style.transform = "translateY(" + ((1 - ease(age / .6)) * 18) + "px)";
+        valNode.style.transform = `scale(${(0.86 + 0.14 * back(p)).toFixed(3)})`;
+        cap.style.opacity = String(ease((t - data.cueTime) / 0.35));
+      });
+
+    } else if (data.layout === "formula") {
+      const parts = (data.formula && data.formula.parts) || [];
+      const row = el("div", body, {
+        display: "flex", alignItems: "center", justifyContent: "center",
+        flexWrap: "wrap", gap: (tiny ? 8 : 14) + "px",
+      });
+      const nodes = parts.slice(0, 5).map((pt, idx) => {
+        const isOp = pt.role === "op" || /^[+\-×÷=≈→⇒]$/.test(pt.text);
+        const isRes = pt.role === "res";
+        const boxEl = el("div", row, isOp ? {
+          fontSize: (tiny ? 28 : compact ? 38 : 48) + "px",
+          fontWeight: "900", color: th.accent, opacity: "0",
+        } : {
+          padding: tiny ? "8px 12px" : compact ? "12px 18px" : "16px 24px",
+          borderRadius: th.comic ? "4px" : "12px",
+          border: `2px solid ${isRes ? th.accent : th.border}`,
+          background: isRes ? (th.dark ? "rgba(255,255,255,0.12)" : "rgba(194,59,43,0.09)") : th.cardBg,
+          display: "flex", flexDirection: "column", alignItems: "center", gap: "4px",
+          opacity: "0", transform: "translateY(14px)",
+        });
+        if (isOp) {
+          boxEl.textContent = pt.text;
+        } else {
+          el("div", boxEl, {
+            fontSize: (tiny ? 20 : compact ? 26 : 34) + "px",
+            fontWeight: "800", color: isRes ? th.accent : th.ink,
+          }, pt.text);
+          if (pt.sub) {
+            el("div", boxEl, {
+              fontSize: (tiny ? 13 : compact ? 15 : 18) + "px", color: th.muted,
+            }, pt.sub);
+          }
+        }
+        return { el: boxEl, at: line.start + 0.1 + idx * Math.min(0.24, total / Math.max(3, parts.length + 1)) };
+      });
+      updaters.push((t) => {
+        for (const item of nodes) {
+          const u = ease((t - item.at) / 0.28);
+          item.el.style.opacity = String(u);
+          item.el.style.transform = `translateY(${((1 - u) * 14).toFixed(1)}px)`;
+        }
+      });
+
+    } else if (data.layout === "receipt") {
+      const rc = data.receipt || {};
+      const rows = (rc.rows || []).slice(0, 4);
+      const slip = el("div", body, {
+        width: "100%", maxWidth: "780px", alignSelf: "center",
+        background: th.cardBg,
+        border: `2px dashed ${th.border}`,
+        borderRadius: "10px",
+        padding: (tiny ? 10 : compact ? 14 : 20) + "px",
+        display: "flex", flexDirection: "column", gap: (tiny ? 6 : 10) + "px",
+      });
+      const rNodes = rows.map((r, idx) => {
+        const ln = el("div", slip, {
+          display: "flex", justifyContent: "space-between", alignItems: "center",
+          borderBottom: `1px dotted ${th.border}`, paddingBottom: "6px",
+          opacity: "0", transform: "translateX(-12px)",
+        });
+        el("span", ln, { fontSize: (tiny ? 17 : compact ? 22 : 26) + "px", fontWeight: "700", color: th.ink }, r.k);
+        el("span", ln, {
+          fontSize: (tiny ? 17 : compact ? 22 : 26) + "px", fontWeight: "800",
+          fontFamily: th.mono, color: th.accent,
+        }, r.v);
+        return { el: ln, at: line.start + 0.12 + idx * 0.18 };
+      });
+      const tot = el("div", slip, {
+        display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: "4px",
+        fontSize: (tiny ? 19 : compact ? 24 : 28) + "px", fontWeight: "900", color: th.accent, opacity: "0",
+      });
+      el("span", tot, {}, "核心结论");
+      el("span", tot, {}, rc.total || data.cue);
+      const totAt = line.start + 0.14 + rows.length * 0.18;
+      updaters.push((t) => {
+        for (const item of rNodes) {
+          const u = ease((t - item.at) / 0.25);
+          item.el.style.opacity = String(u);
+          item.el.style.transform = `translateX(${((1 - u) * -12).toFixed(1)}px)`;
+        }
+        tot.style.opacity = String(ease((t - totAt) / 0.25));
+      });
+
+    } else if (data.layout === "steps" || data.layout === "summary") {
+      const rawItems = data.layout === "summary"
+        ? (data.takeaways || [data.subline]).map((txt, idx) => ({ title: `要点 ${idx + 1}`, detail: txt }))
+        : (data.steps || [{ title: "第1步", detail: data.subline }]);
+      const nodes = rawItems.slice(0, 4).map((st, idx) => {
+        const row = el("div", body, {
+          display: "flex", alignItems: "center", gap: (tiny ? 10 : 16) + "px",
+          padding: tiny ? "6px 10px" : compact ? "10px 14px" : "12px 18px",
+          borderRadius: th.comic ? "4px" : "10px",
+          background: th.cardBg,
+          border: `1.5px solid ${idx === 0 ? th.accent : th.border}`,
+          opacity: "0", transform: "translateX(20px)",
+        });
+        el("div", row, {
+          minWidth: (tiny ? 28 : 38) + "px", height: (tiny ? 28 : 38) + "px",
+          borderRadius: th.comic ? "4px" : "999px",
+          background: idx === 0 ? th.accent : th.accent2,
+          color: th.dark ? "#101c26" : "#ffffff",
+          display: "flex", alignItems: "center", justifyContent: "center",
+          fontWeight: "900", fontFamily: th.mono, fontSize: (tiny ? 15 : 20) + "px", flexShrink: "0",
+        }, data.layout === "summary" ? "★" : String(idx + 1));
+        el("div", row, {
+          fontSize: (tiny ? 18 : compact ? 23 : 28) + "px", fontWeight: "700", color: th.ink,
+          overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+        }, st.detail || st.title);
+        return { el: row, at: line.start + 0.1 + idx * 0.18 };
+      });
+      updaters.push((t) => {
+        for (const item of nodes) {
+          const u = ease((t - item.at) / 0.30);
+          item.el.style.opacity = String(u);
+          item.el.style.transform = `translateX(${((1 - u) * 20).toFixed(1)}px)`;
+        }
+      });
+
+    } else if (data.layout === "warning") {
+      const boxWarn = el("div", body, {
+        padding: (tiny ? 12 : compact ? 18 : 26) + "px",
+        borderRadius: th.comic ? "4px" : "14px",
+        background: th.dark ? "rgba(235,84,70,0.16)" : "rgba(196,52,40,0.09)",
+        border: `2.5px solid ${th.warn}`,
+        display: "flex", flexDirection: "column", gap: "10px",
+      });
+      el("div", boxWarn, {
+        fontSize: (tiny ? 21 : compact ? 28 : 36) + "px",
+        fontWeight: "900", color: th.warn, lineHeight: "1.3",
+      }, "⚠ " + (data.callout || data.subline));
+      el("div", boxWarn, {
+        fontSize: (tiny ? 16 : compact ? 20 : 24) + "px",
+        color: th.muted,
+      }, `关键词：${data.keywords.join(" · ") || data.cue}`);
+      updaters.push((t) => {
+        const p = clamp((t - data.cueTime + 0.08) / 0.32);
+        boxWarn.style.transform = `scale(${(0.94 + 0.06 * back(p)).toFixed(3)})`;
+      });
+
+    } else if (data.layout === "journey" || data.layout === "chalk") {
+      const items = (data.layout === "journey" ? data.landmarks : data.flow) || [data.headline, data.subline];
+      const list = items.slice(0, 3);
+      const track = el("div", body, {
+        display: "flex", alignItems: "center", justifyContent: "space-between",
+        gap: (tiny ? 6 : 12) + "px", width: "100%",
+      });
+      const nodes = [];
+      list.forEach((txt, idx) => {
+        const card = el("div", track, {
+          flex: "1",
+          padding: (tiny ? 10 : compact ? 14 : 20) + "px",
+          borderRadius: th.comic ? "4px" : "12px",
+          background: th.cardBg,
+          border: `2px solid ${idx === list.length - 1 ? th.accent : th.border}`,
+          textAlign: "center",
+          opacity: "0", transform: "translateY(14px)",
+        });
+        el("div", card, {
+          fontSize: (tiny ? 13 : 16) + "px", fontFamily: th.mono, fontWeight: "800",
+          color: idx === list.length - 1 ? th.accent : th.muted, marginBottom: "4px",
+        }, `0${idx + 1}`);
+        el("div", card, {
+          fontSize: (tiny ? 17 : compact ? 22 : 27) + "px", fontWeight: "800",
+          color: th.ink, lineHeight: "1.28",
+        }, txt);
+        nodes.push({ el: card, at: line.start + 0.1 + idx * 0.22 });
+        if (idx < list.length - 1) {
+          const arrow = el("div", track, {
+            fontSize: (tiny ? 20 : 30) + "px", fontWeight: "900", color: th.accent, opacity: "0",
+          }, "→");
+          nodes.push({ el: arrow, at: line.start + 0.2 + idx * 0.22 });
+        }
+      });
+      updaters.push((t) => {
+        for (const item of nodes) {
+          const u = ease((t - item.at) / 0.28);
+          item.el.style.opacity = String(u);
+          item.el.style.transform = `translateY(${((1 - u) * 14).toFixed(1)}px)`;
+        }
+      });
+
+    } else if (data.layout === "dialogue") {
+      const dlg = data.dialogue || [
+        { speaker: "client", text: data.headline },
+        { speaker: "host", text: data.subline },
+      ];
+      const q = el("div", body, {
+        alignSelf: "flex-start", maxWidth: "82%",
+        padding: tiny ? "8px 12px" : "12px 18px",
+        borderRadius: "14px 14px 14px 4px",
+        background: th.cardBg, border: `2px solid ${th.border}`,
+        fontSize: (tiny ? 18 : compact ? 23 : 28) + "px", fontWeight: "700", color: th.ink, opacity: "0",
+      }, "问：" + (dlg[0]?.text || data.headline));
+      const a = el("div", body, {
+        alignSelf: "flex-end", maxWidth: "82%",
+        padding: tiny ? "8px 12px" : "12px 18px",
+        borderRadius: "14px 14px 4px 14px",
+        background: th.dark ? "rgba(255,255,255,0.12)" : "rgba(194,59,43,0.10)",
+        border: `2px solid ${th.accent}`,
+        fontSize: (tiny ? 18 : compact ? 23 : 28) + "px", fontWeight: "800", color: th.accent, opacity: "0",
+      }, "答：" + (dlg[1]?.text || data.subline));
+      updaters.push((t) => {
+        const u1 = ease((t - line.start - 0.08) / 0.28);
+        const u2 = ease((t - data.cueTime) / 0.30);
+        q.style.opacity = String(u1);
+        a.style.opacity = String(u2);
+      });
+
+    } else {
+      // hero / editorial thesis card
+      const heroBox = el("div", body, {
+        display: "flex", flexDirection: "column", gap: (tiny ? 8 : 14) + "px",
+        padding: (tiny ? 8 : 14) + "px 4px",
+      });
+      const sub = el("div", heroBox, {
+        fontSize: (tiny ? 20 : compact ? 26 : 34) + "px", fontWeight: "700",
+        lineHeight: "1.4", color: th.ink, opacity: "0",
+      }, data.subline || data.headline);
+      const chips = el("div", heroBox, { display: "flex", flexWrap: "wrap", gap: "10px", opacity: "0" });
+      for (const kw of (data.keywords.length ? data.keywords : [data.cue]).slice(0, 3)) {
+        el("span", chips, {
+          padding: "4px 12px", borderRadius: "999px",
+          background: th.dark ? "rgba(255,255,255,0.10)" : "rgba(0,0,0,0.06)",
+          border: `1.5px solid ${th.accent}`,
+          fontSize: (tiny ? 15 : 20) + "px", fontWeight: "700", color: th.accent,
+        }, "# " + kw);
+      }
+      updaters.push((t) => {
+        sub.style.opacity = String(ease((t - line.start - 0.1) / 0.34));
+        chips.style.opacity = String(ease((t - data.cueTime) / 0.30));
+      });
+    }
+
+    // Style-specific extra flourishes
+    if (style === "v10-reasoning" && api.keys && data.keywords.length) {
+      api.keys(line.i, data.keywords);
+    }
+    let comicSfx = null;
+    if (style === "v5-comic" && api.sfx) {
+      const impact = data.layout === "warning" ? "避坑!" : data.layout === "compare" ? "VS!"
+        : data.layout === "number" ? (data.metric?.display || data.cue) : data.layout === "bars" ? "数据!" : null;
+      if (impact) {
+        comicSfx = api.sfx(impact, root, Math.round(box.width * 0.72), Math.round(box.height * 0.12), { size: 54 });
+        if (api.boom) api.boom(data.cueTime, 7, 0.18);
+      }
+    }
+
+    return {
+      element: root,
+      render(t) {
+        const age = t - line.start;
+        const reveal = ease((age + 0.12) / Math.min(0.28, total * 0.24));
+        const tail = style === "v11-casefile" ? 1 : ease((line.end + 0.12 - t) / Math.min(0.28, total * 0.30));
+        const visible = Math.min(reveal, tail);
+        root.style.opacity = visible.toFixed(3);
+        root.style.visibility = visible > 0.005 ? "visible" : "hidden";
+        if (comicSfx) comicSfx.render(t, data.cueTime, Math.min(line.end, data.cueTime + 0.7), { s0: 1.3 });
+        if (visible <= 0.005) return;
+        for (const fn of updaters) fn(t);
       },
     };
   }
 
-  function layout(api, line, style, caseCards) {
+  function layoutSlot(api, line, style, caseCards) {
     const i = line.i;
     switch (style) {
       case "v1-editorial":
-        return { parent: api.station(api.chapterOf(i)).el, x: 280, y: 324, width: 1360, height: 480 };
+        return { parent: api.station(api.chapterOf(i)).el, x: 220, y: 245, width: 1480, height: 560 };
       case "v2-signal":
-        return { parent: api.station(api.chapterOf(line)), x: 290, y: 295, width: 1340, height: 530 };
+        return { parent: api.station(api.chapterOf(line)), x: 220, y: 240, width: 1480, height: 575 };
       case "v3-notebook": {
         const p = api.cardPlan(i);
         return { parent: p.st.el, x: p.slot.x, y: p.slot.y, width: p.slot.w, height: p.slot.h };
       }
       case "v4-paper": {
         const spot = api.spot(i);
-        return { parent: api.world, x: spot.x - 580, y: api.FLOOR - 580, width: 1160, height: 545 };
+        return { parent: api.world, x: spot.x - 590, y: api.FLOOR - 590, width: 1180, height: 550 };
       }
       case "v5-comic": {
         const frame = api.frame(i);
-        return { parent: frame.el, x: 38, y: 34, width: frame.w - 76, height: frame.h - 70 };
+        return { parent: frame.el, x: 32, y: 28, width: frame.w - 64, height: frame.h - 56 };
       }
       case "v7-drafting": {
         const s = api.slot(i);
@@ -229,92 +738,219 @@
       }
       case "v11-casefile": {
         const p = api.cardPlan(i);
-        const card = api.card(p.st.k, { kind: "index", x: p.x, y: p.y, w: p.cw, h: p.ch,
-          at: line.start - 0.25, pin: "red", rot: i % 2 ? -1.3 : 1.3 });
+        const card = api.card(p.st.k, {
+          kind: "index", x: p.x, y: p.y, w: p.cw, h: p.ch,
+          at: line.start - 0.25, pin: "red", rot: i % 2 ? -1.1 : 1.1,
+        });
         const previous = caseCards.get(p.st.k);
         if (previous) {
           const [a, b] = api.Kit.ties(previous, card);
-          api.string(a, b, { at: line.start, dur: Math.min(.55, (line.end - line.start) * .4), sound: false });
+          api.string(a, b, { at: line.start, dur: Math.min(0.55, (line.end - line.start) * 0.4), sound: false });
         }
         caseCards.set(p.st.k, card);
-        return { parent: card.el, x: 12, y: 7, width: p.cw - 24, height: p.ch - 14 };
+        return { parent: card.el, x: 10, y: 8, width: p.cw - 20, height: p.ch - 16 };
       }
     }
     throw new Error("Unmapped Lanshu scene " + style);
   }
 
+  // ---------------- v6-cinematic (3D Three.js Stage — Fixed Bounds & Layout-Aware 3D) ----------------
   function cinematic(api, line) {
     const { THREE } = api;
-    const data = model(line, api.story);
+    const data = beatForLine(line, api.story);
     const station = api.stationOf(line.i);
     const holder = new THREE.Group();
     station.group.add(holder);
-    const tinted = { home: 0x82c0e7, document: 0xb8ceeb, money: 0xe4b354, health: 0x79d8c5, shield: 0x6c9bd6,
-      clock: 0x909fe0, people: 0xc79abe, map: 0x97bc8e, light: 0xf4ba6d };
-    const color = tinted[data.motif];
-    const material = new THREE.MeshStandardMaterial({ color, metalness: .32, roughness: .32 });
-    const shapes3d = {
-      home: () => new THREE.BoxGeometry(2.2, 1.7, 1.4),
-      document: () => new THREE.BoxGeometry(1.6, 2.1, .2),
-      money: () => new THREE.CylinderGeometry(.85, .85, .28, 32),
-      health: () => new THREE.BoxGeometry(1.2, 1.7, .65),
-      shield: () => new THREE.IcosahedronGeometry(1.15, 1),
-      clock: () => new THREE.TorusGeometry(.85, .23, 12, 32),
-      people: () => new THREE.CapsuleGeometry(.38, 1.05, 4, 12),
-      map: () => new THREE.BoxGeometry(2.1, 1.35, .18),
-      light: () => new THREE.SphereGeometry(.8, 22, 16),
+
+    const tinted = {
+      home: 0x7ec2eb, document: 0xb0cdf0, money: 0xf0be54, health: 0x6cdbc4,
+      shield: 0x65a0e8, clock: 0x90a2ea, people: 0xd09ac4, map: 0x8ec48a, light: 0xf6bc68,
     };
-    const count = data.kind === "compare" ? 2 : data.kind === "steps" ? 3 : 1;
-    const objects = Array.from({ length: count }, (_, i) => {
-      const object = new THREE.Mesh(shapes3d[data.motif](), material);
-      object.position.set((i - (count - 1) / 2) * 2.35, 2.8, 0);
-      holder.add(object);
-      return object;
-    });
-    const title = api.text(data.label.slice(0, 15), 8.0, 1.8, { font: '700 92px "Noto Sans SC"', tint: "#f4f8ff" });
-    title.mesh.position.set(0, 4.7, 0);
-    holder.add(title.mesh);
-    station.fit({ x0: -5.5, x1: 5.5, y0: 1.0, y1: 6.1 }, line.start, line.end);
+    const accentHex = data.layout === "warning" ? 0xe86452 : (tinted[data.motif] || 0x7ec2eb);
+    const mainMat = new THREE.MeshStandardMaterial({ color: accentHex, metalness: 0.38, roughness: 0.28 });
+    const slateMat = new THREE.MeshStandardMaterial({ color: 0x4b5c74, metalness: 0.28, roughness: 0.42 });
+    const goldMat = new THREE.MeshStandardMaterial({ color: 0xf2c15a, metalness: 0.48, roughness: 0.22 });
+
+    // Safe title plane scaled strictly inside x in [-4.8, 4.8] so text NEVER clips!
+    const titleStr = data.headline.slice(0, 14);
+    const titleFontPx = titleStr.length > 10 ? 64 : 78;
+    const titlePlane = api.text(titleStr, 8.6, 1.5, { font: `700 ${titleFontPx}px "Noto Sans SC"`, tint: "#f5f8ff" });
+    titlePlane.mesh.position.set(0, 5.05, 0);
+    holder.add(titlePlane.mesh);
+
+    const subStr = (data.layout === "number" && data.metric?.display)
+      ? `${data.metric.display} · ${data.metric.caption || ""}`.slice(0, 18)
+      : data.subline.slice(0, 20);
+    const subPlane = api.text(subStr, 8.4, 1.0, { font: '600 44px "Noto Sans SC"', tint: "#b7cce4" });
+    subPlane.mesh.position.set(0, 1.05, 0.2);
+    holder.add(subPlane.mesh);
+
+    const animMeshes = [];
+    if (data.layout === "bars") {
+      const rows = (data.bars || [{ value: 45, max: 100 }, { value: 78, max: 100 }, { value: 96, max: 100 }]).slice(0, 4);
+      const base = new THREE.Mesh(new THREE.BoxGeometry(rows.length * 1.6 + 1.2, 0.16, 1.4), slateMat);
+      base.position.set(0, 1.65, 0);
+      holder.add(base);
+      rows.forEach((r, idx) => {
+        const h = 0.7 + 2.3 * clamp((Number(r.value) || 50) / Math.max(0.1, Number(r.max) || 100));
+        const col = new THREE.Mesh(
+          new THREE.BoxGeometry(0.95, h, 0.95),
+          r.tone === "accent" || idx === rows.length - 1 ? goldMat : mainMat
+        );
+        const x = (idx - (rows.length - 1) / 2) * 1.55;
+        col.position.set(x, 1.73 + h / 2, 0);
+        holder.add(col);
+        animMeshes.push({ mesh: col, kind: "bar", baseH: h, baseY: 1.73, idx });
+      });
+    } else if (data.layout === "compare") {
+      const left = new THREE.Mesh(new THREE.BoxGeometry(1.9, 2.0, 0.8), slateMat);
+      left.position.set(-2.1, 2.85, 0);
+      const right = new THREE.Mesh(new THREE.BoxGeometry(2.1, 2.5, 0.9), goldMat);
+      right.position.set(2.1, 3.1, 0);
+      const bridge = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 3.2, 16), mainMat);
+      bridge.rotation.z = Math.PI / 2;
+      bridge.position.set(0, 2.95, 0);
+      holder.add(left, right, bridge);
+      animMeshes.push({ mesh: left, kind: "float", idx: 0 }, { mesh: right, kind: "float", idx: 1 });
+    } else if (data.layout === "number") {
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(1.45, 0.12, 16, 48), goldMat);
+      ring.position.set(0, 3.05, -0.35);
+      holder.add(ring);
+      const big = api.text(String(data.metric?.display || data.cue).slice(0, 10), 6.2, 1.9, {
+        font: '900 116px "Noto Sans SC"', tint: "#ffd66b",
+      });
+      big.mesh.position.set(0, 3.05, 0.25);
+      holder.add(big.mesh);
+      animMeshes.push({ mesh: ring, kind: "spin", idx: 0 });
+    } else if (data.layout === "steps" || data.layout === "journey") {
+      const count = 3;
+      for (let idx = 0; idx < count; idx++) {
+        const h = 0.9 + idx * 0.7;
+        const step = new THREE.Mesh(new THREE.BoxGeometry(1.65, h, 1.15), idx === count - 1 ? goldMat : mainMat);
+        step.position.set((idx - 1) * 2.1, 1.7 + h / 2, 0);
+        holder.add(step);
+        animMeshes.push({ mesh: step, kind: "bar", baseH: h, baseY: 1.7, idx });
+      }
+    } else {
+      const core = new THREE.Mesh(
+        data.layout === "warning" ? new THREE.OctahedronGeometry(1.25, 0) : new THREE.IcosahedronGeometry(1.2, 1),
+        mainMat
+      );
+      core.position.set(0, 3.05, 0);
+      const halo = new THREE.Mesh(new THREE.TorusGeometry(1.75, 0.06, 12, 48), goldMat);
+      halo.position.set(0, 3.05, 0);
+      holder.add(core, halo);
+      animMeshes.push({ mesh: core, kind: "spin", idx: 0 }, { mesh: halo, kind: "spin", idx: 1 });
+    }
+
+    station.fit({ x0: -5.4, x1: 5.4, y0: 0.6, y1: 6.2 }, line.start, line.end);
     return {
       render(t) {
-        holder.visible = t >= line.start - .18 && t <= line.end + .10;
+        holder.visible = t >= line.start - 0.18 && t <= line.end + 0.10;
         if (!holder.visible) return;
         const local = t - line.start;
-        const u = ease((t - data.cueTime + .18) / .55);
-        title.mesh.scale.setScalar(.89 + .11 * ease(local / .4));
-        objects.forEach((mesh, i) => {
-          const growth = .15 + .85 * ease(u * 1.65 - .26 * i);
-          mesh.scale.setScalar(growth);
-          mesh.rotation.y = .45 + local * .48 + .18 * i;
-          mesh.rotation.x = data.motif === "money" ? 1.38 + local * .14 : local * .13;
-          mesh.position.y = 2.6 + .35 * Math.sin(local * 1.7 + i);
-        });
-        api.hot(u * 1.8, station.at(1.4, 4.0, 2.3));
+        const u = ease((t - data.cueTime + 0.18) / 0.55);
+        titlePlane.mesh.scale.setScalar(0.92 + 0.08 * ease(local / 0.35));
+        subPlane.mesh.scale.setScalar(0.94 + 0.06 * ease((local - 0.12) / 0.35));
+        for (const item of animMeshes) {
+          if (item.kind === "bar") {
+            const g = Math.max(0.05, ease((local - item.idx * 0.15) / 0.45));
+            item.mesh.scale.y = g;
+            item.mesh.position.y = item.baseY + (item.baseH * g) / 2;
+          } else if (item.kind === "spin") {
+            item.mesh.rotation.y = 0.3 + local * (0.5 + item.idx * 0.35);
+            item.mesh.rotation.x = 0.2 + Math.sin(local * 1.4 + item.idx) * 0.25;
+          } else {
+            item.mesh.position.y = 2.95 + 0.22 * Math.sin(local * 1.8 + item.idx * 1.6);
+            item.mesh.rotation.y = 0.25 * Math.sin(local * 0.9 + item.idx);
+          }
+        }
+        api.hot(u * 1.8, station.at(1.2, 4.0, 2.4));
       },
     };
   }
 
+  // ---------------- v12-sitcom (Two-Character Stage + Live Evidence Board!) ----------------
   function sitcom(api, line) {
-    const data = model(line, api.story);
+    const data = beatForLine(line, api.story);
     const station = api.stationOf(line.i);
     const index = station.lines.indexOf(line.i);
     const pair = api.cast(station);
     const left = index % 2 === 0;
     const speaker = pair[left ? 0 : 1], listener = pair[left ? 1 : 0];
     const next = api.story.line(station.lines[index + 1]);
-    const dialog = data.label.slice(0, 16);
-    const bubble = api.bubble({ text: dialog, size: 48, maxW: 820, tail: "down",
-      along: left ? .18 : .82, tip: left ? [-30, 76] : [30, 76],
-      times: api.alignTimes(api.Kit.units(dialog), line) });
-    bubble.place(station.cx + (left ? -510 : 510), api.FEET - 455);
+    const dialog = data.headline.slice(0, 14);
+    const bubble = api.bubble({
+      text: dialog, size: 42, maxW: 560, tail: "down",
+      along: left ? 0.22 : 0.78, tip: left ? [-24, 64] : [24, 64],
+      times: api.alignTimes(api.Kit.units(dialog), line),
+    });
+    bubble.place(station.cx + (left ? -540 : 540), api.FEET - 430);
+
+    // Stage evidence board hung cleanly on upper center wall (well clear of both speech bubbles!)
+    const board = el("div", api.world, {
+      position: "absolute",
+      left: (station.cx - 270) + "px",
+      top: (api.FEET - 785) + "px",
+      width: "540px",
+      height: "215px",
+      padding: "14px 18px",
+      borderRadius: "12px",
+      background: "rgba(255,252,242,0.97)",
+      border: "3px solid #2b241d",
+      boxShadow: "0 8px 20px rgba(30,22,16,0.16)",
+      display: "flex", flexDirection: "column", gap: "6px",
+      fontFamily: "'Noto Sans SC',sans-serif", color: "#221c16",
+      overflow: "hidden", opacity: "0", pointerEvents: "none",
+    });
+    el("div", board, {
+      fontSize: "20px", fontWeight: "800", color: "#c23b2b",
+      borderBottom: "2px solid rgba(43,36,29,0.18)", paddingBottom: "4px",
+    }, (data.stamp ? `【${data.stamp}】` : "") + data.headline);
+
+    if (data.layout === "bars" && data.bars?.length) {
+      for (const r of data.bars.slice(0, 3)) {
+        const row = el("div", board, { display: "flex", alignItems: "center", gap: "10px", fontSize: "19px" });
+        el("span", row, { width: "120px", fontWeight: "700", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, r.label);
+        const trk = el("div", row, { flex: "1", height: "16px", background: "#e8dfd0", borderRadius: "999px", overflow: "hidden" });
+        el("div", trk, {
+          width: Math.round(clamp((Number(r.value) || 50) / Math.max(0.1, Number(r.max) || 100)) * 100) + "%",
+          height: "100%", background: r.tone === "accent" ? "#c23b2b" : "#2f6b8a",
+        });
+        el("span", row, { fontWeight: "800", color: "#c23b2b" }, r.value_text || String(r.value));
+      }
+    } else if (data.layout === "compare" && data.compare) {
+      el("div", board, { fontSize: "20px", color: "#9e3325" }, `✗ ${data.compare.left_body}`);
+      el("div", board, { fontSize: "21px", fontWeight: "800", color: "#216e47" }, `✓ ${data.compare.right_body}`);
+    } else if (data.layout === "number" && data.metric) {
+      el("div", board, { fontSize: "48px", fontWeight: "900", color: "#c23b2b", textAlign: "center" }, data.metric.display || data.cue);
+      el("div", board, { fontSize: "20px", color: "#5e5347", textAlign: "center" }, data.metric.caption || data.subline);
+    } else {
+      const bullets = (data.steps?.map(s => s.detail) || data.flow || [data.subline]).slice(0, 3);
+      for (const item of bullets) {
+        el("div", board, { fontSize: "20px", fontWeight: "600", lineHeight: "1.32" }, "• " + item);
+      }
+    }
+
     speaker.cue(line.start, { face: "happy", arms: left ? ["down", "point"] : ["point", "down"] });
     speaker.cue(line.end, { face: "smile", arms: ["down", "down"] });
-    listener.cue(data.cueTime, { face: data.kind === "warning" ? "worried" : "surprised" });
-    listener.hop(data.cueTime, data.kind === "warning" ? 12 : 28, .32);
-    listener.cue(Math.min(line.end, data.cueTime + .48), { face: "smile" });
-    if (data.cue && line.text.includes(data.cue)) api.mark(line.i, data.cue);
-    const end = next ? Math.min(line.end + .25, next.start) : Math.min(station.end, line.end + .25);
-    return { render(t) { bubble.render(t, line.start, end); } };
+    listener.cue(data.cueTime, { face: data.layout === "warning" ? "worried" : "surprised" });
+    listener.hop(data.cueTime, data.layout === "warning" ? 12 : 28, 0.32);
+    listener.cue(Math.min(line.end, data.cueTime + 0.48), { face: "smile" });
+    for (const kw of data.keywords) {
+      if (kw && line.text.includes(kw)) api.mark(line.i, kw);
+    }
+    const end = next ? Math.min(line.end + 0.25, next.start) : Math.min(station.end, line.end + 0.25);
+    return {
+      render(t) {
+        bubble.render(t, line.start, end);
+        const vis = t >= line.start - 0.1 && t <= end + 0.1
+          ? Math.min(ease((t - line.start + 0.1) / 0.25), ease((end + 0.1 - t) / 0.25))
+          : 0;
+        board.style.opacity = vis.toFixed(3);
+        board.style.visibility = vis > 0.01 ? "visible" : "hidden";
+      },
+    };
   }
 
   window.Beats = function (api) {
@@ -326,17 +962,23 @@
     const items = story.lines.filter(line => line.i !== closing).map(line => {
       if (style === "v6-cinematic") return cinematic(api, line);
       if (style === "v12-sitcom") return sitcom(api, line);
-      const box = layout(api, line, style, caseCards);
-      const art = diagram(api, box, line, style, options);
+      const box = layoutSlot(api, line, style, caseCards);
+      const art = buildRichScene(api, box, line, style, options);
       if (style === "v4-paper") {
         const shadow = api.shadowFor(box.x, box.width, 120);
-        return { render(t) {
-          api.standUp(art.element, shadow, t, line.start, .45, null, 0, 270, 1350);
-          art.render(t);
-        } };
+        return {
+          render(t) {
+            api.standUp(art.element, shadow, t, line.start, 0.45, null, 0, 270, 1350);
+            art.render(t);
+          },
+        };
       }
       return art;
     });
-    return { render(t) { for (const item of items) item.render(t); } };
+    return {
+      render(t) {
+        for (const item of items) item.render(t);
+      },
+    };
   };
 })();

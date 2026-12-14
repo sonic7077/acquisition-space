@@ -6,6 +6,7 @@ stylesheets under `scripts/lanshu_upstream/kits/`.
 """
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 import re
@@ -289,11 +290,12 @@ def _render_frame(
     stage_h = max(200, stage_bot - stage_top)
     slide_dy = int((1.0 - p) * 34 * s)
     kind = active_beat.get('kind', 'scene')
-    cue = display_text(active_beat.get('cue') or chap_label)[:28]
-    summary = display_text(active_beat.get('summary') or active_beat.get('text') or title)
+    layout = active_beat.get('layout') or kind
+    cue = display_text(active_beat.get('headline') or active_beat.get('cue') or chap_label)[:28]
+    summary = display_text(active_beat.get('subline') or active_beat.get('summary') or active_beat.get('text') or title)
     points = [display_text(pt) for pt in (active_beat.get('points') or []) if str(pt).strip()][:4]
 
-    if kind == 'opening':
+    if layout in ('opening', 'hero'):
         # Hero title card with accent stripe & decorative motion pulse
         card = (pad_x, stage_top + int(32 * s) + slide_dy, width - pad_x, stage_bot - int(24 * s) + slide_dy)
         _draw_card(draw, card, style=style, tokens=tokens, radius=int(24 * s), accent_border=True)
@@ -313,7 +315,67 @@ def _render_frame(
             by = card[3] - int((58 + idx * 18) * s)
             draw.rounded_rectangle((card[2] - int(56 * s) - bw, by, card[2] - int(56 * s), by + int(9 * s)),
                                    radius=4, fill=accent if idx == 0 else _mix(accent2, tokens['surface'], 0.35))
-    elif kind == 'compare':
+    elif layout == 'bars' and isinstance(active_beat.get('bars'), list) and active_beat['bars']:
+        card = (pad_x, stage_top + int(16 * s) + slide_dy, width - pad_x, stage_bot - int(16 * s) + slide_dy)
+        _draw_card(draw, card, style=style, tokens=tokens, radius=int(22 * s), accent_border=True)
+        draw.text((card[0] + int(48 * s), card[1] + int(40 * s)), cue, font=fonts['h2'], fill=accent, anchor='lt')
+        bars = active_beat['bars'][:4]
+        row_h = max(int(88 * s), (card[3] - card[1] - int(150 * s)) // max(1, len(bars)))
+        label_w = int(320 * s)
+        val_w = int(190 * s)
+        bx0 = card[0] + int(48 * s) + label_w
+        bx1 = card[2] - int(48 * s) - val_w
+        bw_max = max(int(120 * s), bx1 - bx0)
+        tone_map = {'accent': accent, 'warn': warn, 'ok': ok, 'default': accent2}
+        for idx_b, item in enumerate(bars):
+            cy = card[1] + int(146 * s) + idx_b * row_h
+            grow = _ease_out((t - active_beat['start'] - idx_b * 0.14) / 0.45)
+            lbl = display_text(item.get('label', ''))[:12]
+            draw.text((bx0 - int(22 * s), cy), lbl, font=fonts['body'], fill=ink, anchor='rm')
+            bh = int(42 * s)
+            draw.rounded_rectangle((bx0, cy - bh // 2, bx1, cy + bh // 2), radius=bh // 2, fill=_mix(ink, bg, 0.85))
+            ratio = max(0.05, min(1.0, float(item.get('value', 50)) / max(0.1, float(item.get('max', 100)))))
+            fw = max(bh, int(bw_max * ratio * grow))
+            col = tone_map.get(item.get('tone', 'default'), accent)
+            if grow > 0.02:
+                draw.rounded_rectangle((bx0, cy - bh // 2, bx0 + fw, cy + bh // 2), radius=bh // 2, fill=col)
+                vt = display_text(item.get('value_text', str(item.get('value', ''))))[:12]
+                draw.text((bx1 + int(22 * s), cy), vt, font=fonts['body'], fill=col, anchor='lm')
+    elif layout == 'formula' and isinstance(active_beat.get('formula'), dict):
+        card = (pad_x, stage_top + int(18 * s) + slide_dy, width - pad_x, stage_bot - int(18 * s) + slide_dy)
+        _draw_card(draw, card, style=style, tokens=tokens, radius=int(22 * s), accent_border=True)
+        draw.text((card[0] + int(48 * s), card[1] + int(40 * s)), cue, font=fonts['h2'], fill=accent, anchor='lt')
+        parts = (active_beat['formula'].get('parts') or [])[:5]
+        cy = (card[1] + card[3]) // 2 + int(22 * s)
+        slot_w = (card[2] - card[0] - int(96 * s)) // max(1, len(parts))
+        for idx_p, pt in enumerate(parts):
+            px_c = card[0] + int(48 * s) + idx_p * slot_w + slot_w // 2
+            role = pt.get('role', 'term')
+            txt = display_text(pt.get('text', ''))[:10]
+            if role == 'op':
+                draw.text((px_c, cy), txt, font=fonts['h1'], fill=accent, anchor='mm')
+            else:
+                bw = min(int(300 * s), slot_w - int(18 * s))
+                bh = int(146 * s)
+                b_box = (px_c - bw // 2, cy - bh // 2, px_c + bw // 2, cy + bh // 2)
+                _draw_card(draw, b_box, style=style, tokens=tokens, radius=int(16 * s), accent_border=(role == 'res'))
+                draw.text((px_c, cy - int(12 * s)), txt, font=fonts['h2'], fill=accent if role == 'res' else ink, anchor='mm')
+                if pt.get('sub'):
+                    draw.text((px_c, cy + int(40 * s)), display_text(pt['sub'])[:10], font=fonts['meta'], fill=muted, anchor='mm')
+    elif layout == 'receipt' and isinstance(active_beat.get('receipt'), dict):
+        rc = active_beat['receipt']
+        card = (pad_x + int(160 * s), stage_top + int(12 * s) + slide_dy, width - pad_x - int(160 * s), stage_bot - int(12 * s) + slide_dy)
+        _draw_card(draw, card, style=style, tokens=tokens, radius=int(20 * s), accent_border=True)
+        draw.text(((card[0] + card[2]) // 2, card[1] + int(46 * s)), display_text(rc.get('header') or cue)[:16], font=fonts['h2'], fill=accent, anchor='mm')
+        rows = (rc.get('rows') or [])[:4]
+        row_h = max(int(76 * s), (card[3] - card[1] - int(190 * s)) // max(1, len(rows)))
+        for idx_r, r in enumerate(rows):
+            ry = card[1] + int(128 * s) + idx_r * row_h
+            draw.text((card[0] + int(48 * s), ry), display_text(r.get('k', ''))[:14], font=fonts['body'], fill=ink, anchor='lm')
+            draw.text((card[2] - int(48 * s), ry), display_text(r.get('v', ''))[:12], font=fonts['body'], fill=accent, anchor='rm')
+            draw.line((card[0] + int(40 * s), ry + row_h // 2, card[2] - int(40 * s), ry + row_h // 2), fill=_mix(ink, bg, 0.8), width=2)
+        draw.text(((card[0] + card[2]) // 2, card[3] - int(48 * s)), '结论 · ' + display_text(rc.get('total') or cue)[:18], font=fonts['h2'], fill=accent, anchor='mm')
+    elif layout == 'compare':
         # Two-column comparison split cards
         mid = width // 2
         gap = int(34 * s)
@@ -321,39 +383,45 @@ def _render_frame(
         right_box = (mid + gap // 2, stage_top + int(18 * s) + slide_dy, width - pad_x, stage_bot - int(18 * s) + slide_dy)
         _draw_card(draw, left_box, style=style, tokens=tokens, radius=int(20 * s))
         _draw_card(draw, right_box, style=style, tokens=tokens, radius=int(20 * s), accent_border=True)
-        left_txt = points[0] if len(points) >= 1 else '常见误区 / 传统做法'
-        right_txt = points[1] if len(points) >= 2 else summary
+        cmp = active_beat.get('compare') if isinstance(active_beat.get('compare'), dict) else {}
+        l_title = display_text(cmp.get('left_title') or '对比 A')[:12]
+        r_title = display_text(cmp.get('right_title') or '关键做法')[:12]
+        left_txt = display_text(cmp.get('left_body') or (points[0] if len(points) >= 1 else '常见误区 / 传统做法'))
+        right_txt = display_text(cmp.get('right_body') or (points[1] if len(points) >= 2 else summary))
         w_fg = (20, 18, 16) if _luminance(warn) > 0.58 else (255, 255, 255)
         ok_fg = (20, 18, 16) if _luminance(ok) > 0.58 else (255, 255, 255)
-        l_bw = int(fonts['tag'].getlength('对比 A')) + int(36 * s)
-        r_bw = int(fonts['tag'].getlength('关键做法')) + int(36 * s)
+        l_bw = int(fonts['tag'].getlength(l_title)) + int(36 * s)
+        r_bw = int(fonts['tag'].getlength(r_title)) + int(36 * s)
         draw.rounded_rectangle((left_box[0] + int(32 * s), left_box[1] + int(32 * s), left_box[0] + int(32 * s) + l_bw, left_box[1] + int(78 * s)),
                                radius=int(10 * s), fill=warn)
-        draw.text((left_box[0] + int(32 * s) + l_bw // 2, left_box[1] + int(55 * s)), '对比 A', font=fonts['tag'], fill=w_fg, anchor='mm')
+        draw.text((left_box[0] + int(32 * s) + l_bw // 2, left_box[1] + int(55 * s)), l_title, font=fonts['tag'], fill=w_fg, anchor='mm')
         for i, line in enumerate(list(wrap((left_txt,), fonts['h2'], left_box[2] - left_box[0] - int(64 * s)))[:4]):
             draw.text((left_box[0] + int(32 * s), left_box[1] + int(118 * s) + i * int(64 * s)), line, font=fonts['h2'], fill=ink, anchor='lt')
         draw.rounded_rectangle((right_box[0] + int(32 * s), right_box[1] + int(32 * s), right_box[0] + int(32 * s) + r_bw, right_box[1] + int(78 * s)),
                                radius=int(10 * s), fill=ok)
-        draw.text((right_box[0] + int(32 * s) + r_bw // 2, right_box[1] + int(55 * s)), '关键做法', font=fonts['tag'], fill=ok_fg, anchor='mm')
+        draw.text((right_box[0] + int(32 * s) + r_bw // 2, right_box[1] + int(55 * s)), r_title, font=fonts['tag'], fill=ok_fg, anchor='mm')
         for i, line in enumerate(list(wrap((right_txt,), fonts['h2'], right_box[2] - right_box[0] - int(64 * s)))[:4]):
             draw.text((right_box[0] + int(32 * s), right_box[1] + int(118 * s) + i * int(64 * s)), line, font=fonts['h2'], fill=ink, anchor='lt')
-    elif kind == 'warning':
+    elif layout == 'warning':
         card = (pad_x, stage_top + int(24 * s) + slide_dy, width - pad_x, stage_bot - int(24 * s) + slide_dy)
         _draw_card(draw, card, style=style, tokens=tokens, radius=int(22 * s), accent_border=True)
         stripe_h = int(16 * s)
         draw.rectangle((card[0], card[1], card[2], card[1] + stripe_h), fill=warn)
         draw.text((card[0] + int(54 * s), card[1] + int(66 * s)), f'重点提醒 · {cue}', font=fonts['h2'], fill=warn, anchor='lt')
-        for i, line in enumerate(list(wrap((summary,), fonts['h1'], card[2] - card[0] - int(108 * s)))[:3]):
+        callout = display_text(active_beat.get('callout') or summary)
+        for i, line in enumerate(list(wrap((callout,), fonts['h1'], card[2] - card[0] - int(108 * s)))[:3]):
             draw.text((card[0] + int(54 * s), card[1] + int(154 * s) + i * int(88 * s)), line, font=fonts['h1'], fill=ink, anchor='lt')
-    elif kind == 'number':
+    elif layout == 'number':
         card = (pad_x, stage_top + int(20 * s) + slide_dy, width - pad_x, stage_bot - int(20 * s) + slide_dy)
         _draw_card(draw, card, style=style, tokens=tokens, radius=int(24 * s), accent_border=True)
+        metric = active_beat.get('metric') if isinstance(active_beat.get('metric'), dict) else {}
         num_match = re.search(r'[0-9]+(?:[.,][0-9]+)?[%％万元倍次天年个]?', cue + ' ' + summary)
-        big_num = num_match.group(0) if num_match else cue[:8]
+        big_num = display_text(metric.get('display') or (num_match.group(0) if num_match else cue[:8]))
         draw.text((width // 2, card[1] + int(stage_h * 0.34)), big_num, font=fonts['display'], fill=accent, anchor='mm')
-        for i, line in enumerate(list(wrap((summary,), fonts['h2'], card[2] - card[0] - int(140 * s)))[:2]):
+        cap_str = display_text(metric.get('caption') or summary)
+        for i, line in enumerate(list(wrap((cap_str,), fonts['h2'], card[2] - card[0] - int(140 * s)))[:2]):
             draw.text((width // 2, card[1] + int(stage_h * 0.64) + i * int(64 * s)), line, font=fonts['h2'], fill=ink, anchor='mm')
-    elif kind in ('steps', 'close'):
+    elif layout in ('steps', 'close', 'summary', 'journey'):
         # Structured step / recap cards revealed progressively
         card = (pad_x, stage_top + int(16 * s) + slide_dy, width - pad_x, stage_bot - int(16 * s) + slide_dy)
         _draw_card(draw, card, style=style, tokens=tokens, radius=int(22 * s), accent_border=(kind == 'close'))
@@ -473,7 +541,7 @@ def render_builtin_lanshu(
     fonts = _build_fonts(width)
     large_captions = bool(options.get('large_captions'))
 
-    # Read narration WAV into stereo 44.1kHz PCM16 padded cleanly to total_dur
+    # Read narration WAV + mix pleasant style-matched music/SFX bed
     wav_path = work / 'narration.wav'
     sr = 44100
     target_samples = max(1, int(round(total_dur * sr)))
@@ -482,7 +550,32 @@ def render_builtin_lanshu(
         voice = read_wav_stereo_float(wav_path, target_sr=sr)
         n = min(len(voice), target_samples)
         audio_f[:n] = voice[:n]
+    try:
+        try:
+            from .lanshu_runtime import sound_bed
+        except ImportError:
+            from lanshu_runtime import sound_bed  # type: ignore
+        sfx_wav = work / 'builtin-sfx.wav'
+        pseudo_story = {
+            'duration': total_dur,
+            'lines': [{'start': b['start'], 'end': b['end'], 'visual': b} for b in beats],
+            'chapters': [{'start': b['start']} for b in beats[::2]],
+        }
+        sound_bed(sfx_wav, pseudo_story, options, style=style)
+        bed = read_wav_stereo_float(sfx_wav, target_sr=sr)
+        m = min(len(bed), target_samples)
+        audio_f[:m] = np.clip(audio_f[:m] + bed[:m] * 0.85, -0.98, 0.98)
+    except Exception:
+        pass
     pcm = np.clip(audio_f * 32767.0, -32768, 32767).astype(np.int16)
+
+    (work / 'lanshu-render.json').write_text(json.dumps({
+        'lanshu_engine': 'builtin_pillow',
+        'beats_source': 'builtin_fallback',
+        'timing': 'measured_narration_segments',
+        'storyboard_source': storyboard.get('source', 'rule_storyboard'),
+        'style': style,
+    }, ensure_ascii=False), encoding='utf-8')
 
     def frame_iter():
         last_pct = 15

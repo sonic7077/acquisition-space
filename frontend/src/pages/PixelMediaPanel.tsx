@@ -25,6 +25,12 @@ type PixelJob = {
   cover_ratios?: Cover[];
   scheme?: string;
   variant?: string;
+  aspect_ratio?: "16:9" | "9:16";
+  quality?: "ai" | "refined";
+  director_mode?: string;
+  render_engine?: string;
+  beats_source?: string;
+  word_timing?: string;
   voice?: Voice;
   saved_voice?: boolean;
   transition_person?: DigitalPerson;
@@ -40,13 +46,23 @@ type PixelJob = {
   video_task_id?: string;
 };
 type Variant = { id: string; name: string; description: string; available?: boolean; demo_url?: string; aspect?: string };
-type Scheme = { id: string; name: string; aspect: string; variants: Variant[] };
+type Scheme = {
+  id: string;
+  name: string;
+  aspect: string;
+  supported_aspects?: ("16:9" | "9:16")[];
+  default_aspect?: "16:9" | "9:16";
+  variants: Variant[];
+};
 type JobState = { job: PixelJob | null; previous?: PixelJob };
 type PixelConfig = {
   schemes?: Scheme[];
   enabled: boolean;
   unavailable_reasons?: string[];
   using_system_media?: boolean;
+  lanshu_engine?: "hyperframes" | "builtin" | "none";
+  llm_director_ready?: boolean;
+  pixel_word_align_ready?: boolean;
   transition_available?: boolean;
   image_cover_enabled?: boolean;
   narration_speed?: number;
@@ -162,6 +178,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [editing, setEditing] = useState(false);
   const [schemeId, setSchemeId] = useState("pixel");
   const [variantId, setVariantId] = useState("arcade");
+  const [aspectRatio, setAspectRatio] = useState<"16:9" | "9:16">("16:9");
+  const [quality, setQuality] = useState<"ai" | "refined">("ai");
   const [transition, setTransition] = useState(false);
   const [digitalPerson, setDigitalPerson] = useState<DigitalPerson>("public");
   const [demoOpen, setDemoOpen] = useState(false);
@@ -237,8 +255,12 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setPrevious(result.previous);
       const firstScheme = settings.schemes?.find(item => item.variants.some(style => style.available !== false));
       const firstVariant = firstScheme?.variants.find(item => item.available !== false);
-      setSchemeId(result.job?.scheme ?? firstScheme?.id ?? "pixel");
+      const nextSchemeId = result.job?.scheme ?? firstScheme?.id ?? "pixel";
+      const nextSchemeObj = settings.schemes?.find(item => item.id === nextSchemeId) ?? firstScheme;
+      setSchemeId(nextSchemeId);
       setVariantId(result.job?.variant ?? firstVariant?.id ?? "arcade");
+      setAspectRatio(result.job?.aspect_ratio ?? nextSchemeObj?.default_aspect ?? (nextSchemeId === "framevideo" ? "9:16" : "16:9"));
+      setQuality(result.job?.quality === "refined" ? "refined" : "ai");
       setTransition(Boolean(result.job?.transition_person));
       setDigitalPerson(result.job?.framevideo_self ? "self" : result.job?.transition_person ?? "public");
       setVoice(result.job?.voice === "female" || result.job?.voice === "minimax" ? result.job.voice : "male");
@@ -384,6 +406,10 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     payload.append("version", String(version));
     payload.append("scheme", scheme.id);
     payload.append("variant", variant.id);
+    if (!isFramevideo) {
+      payload.append("aspect_ratio", scheme.id === "pixel" ? aspectRatio : "16:9");
+      payload.append("quality", quality);
+    }
     if (supportsTransition && transition) payload.append("transition_person", digitalPerson);
     if (pickTransitionGender) payload.append("transition_gender", transitionGender);
     if (showPublicAvatars && publicAvatar) payload.append("public_avatar_id", publicAvatar);
@@ -527,6 +553,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
           setSchemeId(next.id);
           setVariantId(nextVariant.id);
+          setAspectRatio(next.default_aspect ?? (next.id === "framevideo" ? "9:16" : "16:9"));
           if (next.id === "framevideo" && nextVariant.id === "agent") {
             setDigitalPerson("public");
           }
@@ -558,8 +585,67 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           </button>
         </div>
       ) : null}
-      <p className="muted">成片画幅：{variant.aspect ?? scheme.aspect}</p>
+      {scheme.id === "pixel" ? (
+        <fieldset className="field" disabled={busy}>
+          <legend>成片画幅</legend>
+          <div className="media-mode-options">
+            <label>
+              <input type="radio" name="pixel-aspect" checked={aspectRatio === "16:9"}
+                onChange={() => setAspectRatio("16:9")} />
+              16∶9 横屏（官方完整像素画幅 1920×1080）
+            </label>
+            <label>
+              <input type="radio" name="pixel-aspect" checked={aspectRatio === "9:16"}
+                onChange={() => setAspectRatio("9:16")} />
+              9∶16 竖屏（短视频 720×1280）
+            </label>
+          </div>
+        </fieldset>
+      ) : (
+        <p className="muted">成片画幅：{variant.aspect ?? scheme.aspect}</p>
+      )}
       <p className="muted">{variant.description}</p>
+      {!isFramevideo && (
+        <>
+          <fieldset className="field" disabled={busy}>
+            <legend>导演编排模式</legend>
+            <div className="media-mode-options">
+              <label>
+                <input type="radio" name="video-quality" checked={quality === "ai"}
+                  onChange={() => setQuality("ai")} />
+                AI 智能分镜（推荐 · 自动编排图表/对比/公式/节奏）
+              </label>
+              <label>
+                <input type="radio" name="video-quality" checked={quality === "refined"}
+                  onChange={() => setQuality("refined")} />
+                官方精制模式（深度编排{scheme.id === "lanshu" ? " + 逐集定制脚本" : ""}，耗时略长）
+              </label>
+            </div>
+          </fieldset>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+            <span className="pill" style={{ fontSize: 11 }}>
+              AI 导演：{config.llm_director_ready ? "已就绪" : "未配置模型（走增强规则）"}
+            </span>
+            {scheme.id === "lanshu" && (
+              <span
+                className="pill"
+                style={{
+                  fontSize: 11,
+                  background: config.lanshu_engine === "hyperframes" ? "rgba(22,163,74,0.12)" : "rgba(217,119,6,0.14)",
+                  color: config.lanshu_engine === "hyperframes" ? "#15803d" : "#b45309",
+                }}
+              >
+                {config.lanshu_engine === "hyperframes"
+                  ? "蓝书引擎：HyperFrames 官方完全体"
+                  : "蓝书引擎：内置兜底（服务器未装 HyperFrames，建议补装获得完整动效）"}
+              </span>
+            )}
+            <span className="pill" style={{ fontSize: 11 }}>
+              逐字对齐：{config.pixel_word_align_ready ? "Whisper 精准词级对齐" : "句级配音对齐"}
+            </span>
+          </div>
+        </>
+      )}
       {supportsTransition && <>
         <label className="check-row">
           <input type="checkbox" checked={transition} disabled={busy || (!transition && !config.transition_available)}
@@ -746,12 +832,15 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       {isFramevideo && <p id="pixel-framevideo-notice" className="muted">
         提交后，当前稿件将由统一音频服务合成配音并驱动数字人生成视频，可能消耗数字人时长额度。
       </p>}
-      {job && <>
-        <Field label="调整提示词（可选）"><textarea rows={3} maxLength={600} value={prompt}
+      {(!isFramevideo || job) && <>
+        <Field label={isFramevideo ? "调整提示词（可选）" : "导演与画面要求（可选）"}><textarea rows={3} maxLength={600} value={prompt}
+          placeholder={isFramevideo
+            ? "例：暖色、大字幕、封面文案：先查保障"
+            : "例：第二段用柱状图对比保费，节奏紧凑，重点突出等待期和免赔额，不要配乐"}
           aria-describedby="pixel-regeneration-hint" disabled={busy} onChange={event => setPrompt(event.target.value)} /></Field>
         <p id="pixel-regeneration-hint" className="muted">
           {isFramevideo ? "支持暖色、冷色和大字幕。可输入「封面文案：先查保障」修改封面文字。"
-            : "支持暖色、冷色、大字幕、关闭配乐、封面文案：先查保障、重点：保障责任。"}
+            : "可直接描述镜头、图表、对比、重点词、节奏或配色要求，也支持「关闭配乐、暖色、冷色、大字幕、封面文案：…」。"}
         </p>
       </>}
       <div className="pixel-media-actions">
@@ -779,6 +868,31 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     })()}
     {preview && <div className="pixel-media-result">
       {!previewReady && <p className="muted">上一版预览</p>}
+      {(preview.director_mode || preview.render_engine) && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+          {preview.director_mode && (
+            <span className="pill" style={{ fontSize: 11 }}>
+              分镜：{preview.director_mode === "ai_refined_storyboard" ? "AI 精制导演"
+                : preview.director_mode === "ai_storyboard" ? "AI 智能导演" : "增强规则分镜"}
+            </span>
+          )}
+          {preview.render_engine && (
+            <span className="pill" style={{ fontSize: 11 }}>
+              引擎：{preview.render_engine === "hyperframes" ? "HyperFrames 官方引擎"
+                : preview.render_engine === "builtin_pillow" ? "内置兜底引擎"
+                  : preview.render_engine === "pixkit_16:9" ? "官方像素 16:9" : "像素 9:16"}
+            </span>
+          )}
+          {preview.beats_source === "ai_custom_beats" && (
+            <span className="pill" style={{ fontSize: 11, background: "rgba(37,99,235,0.12)", color: "#1d4ed8" }}>
+              本集定制脚本生效
+            </span>
+          )}
+          {preview.word_timing === "offline_word_alignment" && (
+            <span className="pill" style={{ fontSize: 11 }}>Whisper 逐字对齐</span>
+          )}
+        </div>
+      )}
       <video key={preview.id} controls playsInline preload="metadata" aria-label="视频预览" src={`/api/assets/pixel/${preview.id}/video`} />
       {previewReady && job && <>
         {needsAutoCover ? (

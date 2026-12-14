@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import wave
 
 if __package__:
@@ -231,7 +232,72 @@ def best_beat(beats, start, end):
     return match if overlap(match) else {}
 
 
-def make_story(title, captions, storyboard, duration, emphasis=""):
+def _align_line_words(text, start, end, whisper_words):
+    """Map Whisper word timestamps onto text units inside [start, end], fallback to words_at."""
+    if not whisper_words:
+        return words_at(text, start, end)
+    in_win = [w for w in whisper_words if start - 0.18 <= float(w[0]) < end + 0.12]
+    if len(in_win) < 2:
+        return words_at(text, start, end)
+    units = UNIT.findall(text)
+    if not units:
+        return words_at(text, start, end)
+    # Build character-level timestamp table from in-window Whisper words
+    char_times = []
+    for w_start, w_end, w_text in in_win:
+        clean = re.sub(r"\s+", "", str(w_text or ""))
+        if not clean:
+            continue
+        ws = max(start, min(end - 0.01, float(w_start)))
+        we = max(ws, min(end, float(w_end)))
+        for idx, _ in enumerate(clean):
+            char_times.append(ws + (we - ws) * (idx / max(1, len(clean))))
+    if len(char_times) < max(2, len(units) // 3):
+        return words_at(text, start, end)
+    mapped = []
+    n_chars = len(char_times)
+    n_units = len(units)
+    for idx, unit in enumerate(units):
+        pos = min(n_chars - 1, int(idx * n_chars / max(1, n_units)))
+        t = max(start, min(end - 0.005, char_times[pos]))
+        if mapped and t < mapped[-1][1]:
+            t = mapped[-1][1]
+        mapped.append([unit, round(t, 4)])
+    return mapped
+
+
+def offline_lanshu_words(work, narration, duration):
+    """Run local faster-whisper word alignment for Lanshu when cached locally."""
+    import importlib.util
+    from tempfile import TemporaryDirectory
+
+    if importlib.util.find_spec("faster_whisper") is None:
+        return None
+    transcribe = Path(__file__).resolve().parent / "transcribe.py"
+    if not transcribe.is_file():
+        return None
+    cache = Path(os.environ.get("HF_HOME") or Path.home() / ".cache/huggingface") / "hub"
+    model = next(
+        (p for size in ("small", "base", "medium")
+         for p in sorted(cache.glob(f"models--Systran--faster-whisper-{size}/snapshots/*"))
+         if (p / "model.bin").is_file() and (p / "config.json").is_file()),
+        None,
+    )
+    if model is None:
+        return None
+    try:
+        with TemporaryDirectory(prefix="lanshu-word-timing-", dir=work) as temp:
+            subprocess.run(
+                [sys.executable, str(transcribe), str(narration), temp, "--model", str(model)],
+                env={**os.environ, "HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1"},
+                check=True, capture_output=True, timeout=max(90, min(240, duration * 3)),
+            )
+            return json.loads((Path(temp) / "words.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def make_story(title, captions, storyboard, duration, emphasis="", aligned_words=None):
     if not isinstance(captions, list) or not captions or not 0.25 <= duration <= 300:
         raise ValueError("蓝书配音或字幕格式无效")
     focus = tuple(dict.fromkeys(term.strip() for term in re.split(r"[、，,]", emphasis) if term.strip()))
@@ -243,14 +309,20 @@ def make_story(title, captions, storyboard, duration, emphasis=""):
             raise ValueError("蓝书字幕时序无效")
         end = min(end, duration)
         visual = best_beat(storyboard.get("beats", []), start, end)
-        words = words_at(text, start, end)
+        words = _align_line_words(text, start, end, aligned_words)
+        line_emph = [term for term in focus if term in text]
+        if not focus and isinstance(visual, dict):
+            for kw in (visual.get("keywords") or []):
+                if kw and kw in text and kw not in line_emph:
+                    line_emph.append(kw)
         lines.append({"i": i, "text": text, "start": start, "end": end, "words": words, "visual": visual,
-                      "emphasis": [term for term in focus if term in text]})
+                      "emphasis": line_emph[:3]})
         previous_end = end
     closing = lines[-1] if len(lines) > 2 else None
     main_lines = lines[:-1] if closing else lines
     size = max(3, math.ceil(len(main_lines) / 5))
     chapters, points, notes = [], [], {}
+    story_chapters = storyboard.get("chapters") if isinstance(storyboard, dict) else None
     for first in range(0, len(main_lines), size):
         group = main_lines[first:first + size]
         n = len(chapters) + 1
@@ -260,15 +332,33 @@ def make_story(title, captions, storyboard, duration, emphasis=""):
             if first + size < len(main_lines)
             else (closing["start"] if closing else duration)
         )
-        tag = group[0]["visual"].get("label") or group[0]["text"][:12].rstrip("，。；！？")
+        custom_title = (
+            story_chapters[n - 1].get("title")
+            if isinstance(story_chapters, list) and n - 1 < len(story_chapters) and isinstance(story_chapters[n - 1], dict)
+            else None
+        )
+        tag = custom_title or group[0]["visual"].get("headline") or group[0]["visual"].get("label") or group[0]["text"][:12].rstrip("，。；！？")
         key = f"part-{n}"
-        chapters.append({"n": n, "key": key, "title": tag[:16], "start": start, "end": tail})
-        points.append({"n": n, "title": tag[:12], "text": group[0]["text"][:32]})
+        chapters.append({"n": n, "key": key, "title": str(tag)[:16], "start": start, "end": tail})
+        points.append({"n": n, "title": str(tag)[:12], "text": group[0]["text"][:32]})
         chapter_notes = []
         for line in group:
             line["chapter"] = key
-            chapter_notes.append(line["visual"].get("label") or line["text"][:18])
+            chapter_notes.append(line["visual"].get("headline") or line["visual"].get("label") or line["text"][:18])
         notes[key] = chapter_notes
+
+    custom_recap = storyboard.get("recap_points") if isinstance(storyboard, dict) else None
+    if isinstance(custom_recap, list) and custom_recap and not focus:
+        recap_pts = [
+            {"n": idx + 1, "title": str(pt.get("title") or "")[:12], "text": str(pt.get("text") or "")[:32]}
+            for idx, pt in enumerate(custom_recap[:4])
+            if isinstance(pt, dict) and (pt.get("title") or pt.get("text"))
+        ]
+        if recap_pts and all(pt["text"] for pt in recap_pts):
+            # Only replace recap points when story came from AI director
+            if str(storyboard.get("source", "")).startswith("ai_"):
+                points = recap_pts
+
     total = round(duration + OUTRO_TAIL_SECONDS, 5)
     story = {
         "title": title, "subtitle": "", "duration": total, "lines": lines, "chapters": chapters,
@@ -316,8 +406,8 @@ def stage_web_dependencies(project, modules, style):
 def prepare_project(manifest, root):
     spec = json.loads(manifest.read_text(encoding="utf-8"))
     work = manifest.parent
-    name = spec["variant"]
-    kit = UPSTREAM_STYLES[name]
+    style = spec["variant"]
+    kit = UPSTREAM_STYLES[style]
     options = render_options(spec.get("prompt", ""))
     storyboard = json.loads((work / "storyboard.json").read_text(encoding="utf-8"))
     narration = work / "narration.wav"
@@ -325,63 +415,155 @@ def prepare_project(manifest, root):
         duration = audio.getnframes() / audio.getframerate()
     captions = json.loads((work / "captions.json").read_text(encoding="utf-8"))
     title = str(spec["title"]).strip()[:48]
-    story = make_story(title, captions, storyboard, duration, options.get("emphasis", ""))
+    aligned_words = offline_lanshu_words(work, narration, duration)
+    story = make_story(title, captions, storyboard, duration, options.get("emphasis", ""), aligned_words=aligned_words)
     project = work / "lanshu-project"
-    font_css = stage_web_dependencies(project, root / "node_modules", name)
+    if project.exists():
+        shutil.rmtree(project)
+    font_css = stage_web_dependencies(project, root / "node_modules", style)
     lib = project / "lib"
     shutil.copytree(SOURCES / "kits" / kit, lib / "kit", ignore=shutil.ignore_patterns("index.html"))
     shutil.copyfile(SOURCES / "core.js", lib / "core.js")
     with (lib / "story.js").open("w", encoding="utf-8") as stream:
-        for name, value in (("STORY", story), ("ACQUISITION_BEATS", storyboard.get("beats", [])),
-                            ("ACQUISITION_OPTIONS", options), ("ACQUISITION_STYLE", kit)):
-            stream.write(f"window.{name} = {json.dumps(value, allow_nan=False)};\n")
-    style = spec["variant"]
-    shutil.copyfile(CLAY_BEATS if style == "clay" else SOURCES / "performed_beats.js", project / "beats.js")
+        for var_name, value in (("STORY", story), ("ACQUISITION_BEATS", storyboard.get("beats", [])),
+                                ("ACQUISITION_OPTIONS", options), ("ACQUISITION_STYLE", kit)):
+            stream.write(f"window.{var_name} = {json.dumps(value, allow_nan=False)};\n")
+    custom_beats = work / "custom_beats.js"
+    if custom_beats.is_file() and style not in ("clay", "cinematic"):
+        shutil.copyfile(custom_beats, project / "beats.js")
+        beats_source = "ai_custom_beats"
+    else:
+        shutil.copyfile(CLAY_BEATS if style == "clay" else SOURCES / "performed_beats.js", project / "beats.js")
+        beats_source = "clay_beats" if style == "clay" else "performed_beats"
+    extra_css = (
+        '\n.kit-ghost > span { color: rgba(237, 235, 230, 0.56) !important; }'
+        if style == "drafting" else ''
+    )
     (project / "assets/acquisition.css").write_text(
         ':root { --acquisition-tone: ' + {"warm": "#b25932", "cool": "#24769c"}.get(options.get("tone"), "currentColor") + '; }'
         '\n.acq-beat-art { pointer-events: none; position: absolute; }'
         '\n.kit-cap > .acq-emphasis { font-weight: 900; text-decoration: underline; '
-        'text-underline-offset: .15em; text-decoration-color: var(--kit-accent, #f19953); }', encoding="utf-8")
+        'text-underline-offset: .15em; text-decoration-color: var(--kit-accent, #f19953); }' + extra_css, encoding="utf-8")
     html = (SOURCES / "kits" / kit / "index.html").read_text(encoding="utf-8")
     (project / "index.html").write_text(local_html(html, story["duration"], duration, style, font_css,
                                                    options.get("large_captions", False)), encoding="utf-8")
     audio = project / "assets/audio"
     audio.mkdir()
     shutil.copyfile(narration, audio / "narration.wav")
-    sound_bed(audio / "sfx.wav", story, options)
+    sound_bed(audio / "sfx.wav", story, options, style=style)
+    meta = {
+        "lanshu_engine": "hyperframes",
+        "beats_source": beats_source,
+        "timing": "offline_word_alignment" if aligned_words else "measured_narration_segments",
+        "storyboard_source": storyboard.get("source", "rule_storyboard"),
+        "style": style,
+    }
+    (work / "lanshu-render.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
     return project
 
 
-def sound_bed(path, story, options):
-    """Add small local cues below voice, without making an external media request."""
+def sound_bed(path, story, options, style="editorial"):
+    """Synthesize style-matched foley cues and warm musical bed cleanly below narration."""
     from array import array
+    import random
 
     rate = 22050
-    duration = story["duration"]
-    samples = array("h", [0]) * math.ceil(rate * duration)
+    duration = float(story["duration"])
+    total_samples = max(1, math.ceil(rate * duration))
+    buf = [0.0] * total_samples
+
+    # 1) Warm harmonic background bed tailored to style mood
     if options.get("music", True):
-        for index in range(len(samples)):
-            time = index / rate
-            phrase = int(time // 2.6)
-            hz = (130.81, 110, 146.83, 98)[phrase % 4]
-            phase = time % 2.6
-            envelope = min(1, phase / .3, (2.6 - phase) / .5, time / .15, (duration - time) / .4)
-            samples[index] = round(170 * envelope * (
-                math.sin(math.tau * hz * time) + 0.35 * math.sin(math.tau * (1.5 * hz) * time)
-            ))
-    tone = {"opening": 330, "compare": 440, "steps": 490, "number": 540, "warning": 230, "close": 392}
-    for line in story["lines"]:
-        visual = line["visual"]
+        chords = {
+            "signal": ((130.81, 196.0, 246.94), (110.0, 164.81, 220.0), (146.83, 220.0, 261.63), (98.0, 146.83, 196.0)),
+            "cinematic": ((110.0, 164.81, 220.0), (98.0, 146.83, 196.0), (87.31, 130.81, 174.61), (82.41, 123.47, 164.81)),
+            "comic": ((174.61, 220.0, 261.63), (196.0, 246.94, 293.66), (164.81, 196.0, 246.94), (146.83, 196.0, 220.0)),
+        }.get(style, ((130.81, 164.81, 196.0), (110.0, 130.81, 164.81), (146.83, 174.61, 220.0), (98.0, 123.47, 146.83)))
+        bar_sec = 2.8
+        for idx in range(total_samples):
+            t = idx / rate
+            chord = chords[int(t // bar_sec) % len(chords)]
+            phase = t % bar_sec
+            env = min(1.0, phase / 0.32, (bar_sec - phase) / 0.45, t / 0.2, (duration - t) / 0.5)
+            pad = (
+                0.55 * math.sin(math.tau * chord[0] * t)
+                + 0.30 * math.sin(math.tau * chord[1] * t)
+                + 0.22 * math.sin(math.tau * chord[2] * t)
+            )
+            # Soft marimba/pluck pulse on bar downbeat
+            pluck = math.exp(-7.5 * phase) * 0.45 * math.sin(math.tau * (chord[2] * 2.0) * t)
+            buf[idx] += 210.0 * env * (pad + pluck)
+
+    # 2) Style-matched foley SFX helper
+    rng = random.Random(42)
+
+    def add_tone(at_sec, freq, dur_sec, amp, *, sweep=1.0, noise=0.0):
+        start_i = max(0, min(total_samples - 1, round(rate * at_sec)))
+        n = min(round(rate * dur_sec), total_samples - start_i)
+        for off in range(n):
+            t = off / rate
+            env = min(1.0, t / 0.008) * math.exp(-t / max(0.02, dur_sec * 0.32))
+            f_now = freq * (1.0 + (sweep - 1.0) * (t / max(0.01, dur_sec)))
+            sig = math.sin(math.tau * f_now * t)
+            if noise > 0:
+                sig = (1.0 - noise) * sig + noise * (rng.random() * 2.0 - 1.0)
+            buf[start_i + off] += amp * env * sig
+
+    # Chapter transition chime / page turn
+    for ch in (story.get("chapters") or [])[1:]:
+        at = float(ch.get("start", 0.0))
+        if style in ("notebook", "paper", "drafting"):
+            add_tone(at, 920.0, 0.14, 520.0, sweep=0.65, noise=0.65)
+        elif style == "casefile":
+            add_tone(at, 130.0, 0.14, 1150.0, sweep=0.55, noise=0.25)
+        else:
+            add_tone(at, 523.25, 0.22, 680.0, sweep=1.12)
+
+    # Per-line visual cue foley
+    tone_map = {
+        "hero": 392.0, "compare": 466.0, "bars": 523.0, "number": 587.0,
+        "formula": 494.0, "steps": 523.0, "receipt": 440.0, "warning": 246.0,
+        "chalk": 620.0, "journey": 554.0, "dialogue": 440.0, "summary": 659.0,
+    }
+    for line in story.get("lines") or []:
+        visual = line.get("visual") or {}
+        layout = visual.get("layout") or visual.get("kind") or "chalk"
         cue_at = visual.get("cue_at", line["start"])
-        index = round(rate * max(line["start"], min(cue_at, line["end"])))
-        hz = tone.get(visual.get("kind"), 392)
-        for offset in range(min(round(rate * .14), len(samples) - index)):
-            time = offset / rate
-            decay = min(1, time / .018) * math.exp(-26 * time)
-            samples[index + offset] += round(850 * decay * math.sin(math.tau * hz * time))
+        at = max(line["start"], min(float(cue_at), line["end"]))
+        hz = tone_map.get(layout, 440.0)
+        if style == "chalkboard":
+            # Tactile chalk tap + quick scratch
+            add_tone(at, 1180.0, 0.08, 620.0, sweep=0.8, noise=0.55)
+            add_tone(at + 0.07, 940.0, 0.07, 460.0, sweep=0.9, noise=0.6)
+        elif style == "casefile":
+            # Typewriter clack + stamp thump on warning/compare
+            add_tone(at, 1450.0, 0.045, 720.0, noise=0.5)
+            if layout in ("warning", "compare", "summary"):
+                add_tone(at + 0.05, 115.0, 0.14, 1250.0, sweep=0.5, noise=0.2)
+        elif style == "notebook":
+            add_tone(at, 860.0, 0.11, 520.0, sweep=1.1, noise=0.45)
+        elif style == "comic":
+            add_tone(at, hz * 1.15, 0.15, 980.0, sweep=1.35 if layout != "warning" else 0.65)
+        elif style in ("signal", "reasoning", "cinematic"):
+            add_tone(at, hz * 1.25, 0.12, 740.0, sweep=1.08)
+        else:
+            add_tone(at, hz, 0.16, 780.0, sweep=1.04)
+
+    samples = array("h", (max(-32767, min(32767, round(v))) for v in buf))
     with wave.open(str(path), "wb") as wav:
         wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
         wav.writeframes(samples.tobytes())
+
+
+def _run_hf_check(cli, project, env):
+    checked = subprocess.run([*cli, "check", "--json", "--samples", "5", "--timeout", "12000"],
+                             cwd=project, env=env, capture_output=True, text=True, timeout=90)
+    (project / "hyperframes-check.json").write_text(checked.stdout, encoding="utf-8")
+    try:
+        verified = json.loads(checked.stdout).get("ok") is True
+    except (ValueError, AttributeError):
+        verified = False
+    return checked.returncode == 0 and verified
 
 
 def render_lanshu(manifest):
@@ -390,18 +572,28 @@ def render_lanshu(manifest):
         raise RuntimeError("蓝书 HyperFrames 运行环境未就绪")
     root, node_cli, browser = settings
     manifest = Path(manifest).resolve()
+    spec = json.loads(manifest.read_text(encoding="utf-8"))
     project = prepare_project(manifest, root)
     env = {**safe_environment(), "HYPERFRAMES_BROWSER_PATH": str(browser)}
     cli = [*node_cli, str(root / "node_modules/hyperframes/bin/hyperframes.mjs")]
-    checked = subprocess.run([*cli, "check", "--json", "--samples", "5", "--timeout", "12000"],
-                             cwd=project, env=env, capture_output=True, text=True, timeout=90)
-    (project / "hyperframes-check.json").write_text(checked.stdout, encoding="utf-8")
-    try:
-        verified = json.loads(checked.stdout).get("ok") is True
-    except (ValueError, AttributeError):
-        verified = False
-    if checked.returncode or not verified:
+
+    ok = _run_hf_check(cli, project, env)
+    if not ok and (manifest.parent / "custom_beats.js").is_file():
+        # Auto-fallback from LLM-authored custom_beats.js to upgraded rich performed_beats.js
+        style = spec.get("variant", "editorial")
+        shutil.copyfile(CLAY_BEATS if style == "clay" else SOURCES / "performed_beats.js", project / "beats.js")
+        meta_path = manifest.parent / "lanshu-render.json"
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                meta["beats_source"] = "performed_beats_fallback"
+                meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            except (OSError, ValueError):
+                pass
+        ok = _run_hf_check(cli, project, env)
+    if not ok:
         raise RuntimeError("蓝书工程未通过 HyperFrames 检查")
+
     print("PROGRESS 25", flush=True)
     command = [*cli, "render", "--quality", "looks", "--fps", "30", "--workers", "1",
                "--crf", "23", "--no-best-effort", "-o", str(manifest.parent / "video.mp4")]

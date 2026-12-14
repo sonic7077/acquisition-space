@@ -10,7 +10,13 @@ else:
     from pyav_media import ffmpeg_bin, probe_media, sample_gray_frames_pyav
 
 
-RENDER_FORMATS = {'pixel': (720, 1280, 24), 'lanshu': (1920, 1080, 30)}
+RENDER_FORMATS = {
+    'pixel': (720, 1280, 24),
+    ('pixel', '9:16'): (720, 1280, 24),
+    ('pixel', '16:9'): (1920, 1080, 30),
+    'lanshu': (1920, 1080, 30),
+    ('lanshu', '16:9'): (1920, 1080, 30),
+}
 SAMPLING_WIDTH = 64
 SAMPLING_HEIGHT = 36
 
@@ -29,14 +35,14 @@ def has_visible_movement(raw_frames):
                for previous, frame in zip(frames, frames[1:]))
 
 
-def verify_render(directory, scheme, expected_duration, *, covers=True):
+def verify_render(directory, scheme, expected_duration, *, covers=True, aspect_ratio=None):
     video = directory / 'video.mp4'
     info = probe_media(video)
     clips = [stream for stream in info.get('streams', []) if stream.get('codec_type') == 'video']
     audio = [stream for stream in info.get('streams', []) if stream.get('codec_type') == 'audio']
     if len(audio) != 1 or len(clips) != 1:
         raise ValueError('expected one video and one audio stream')
-    width, height, fps = RENDER_FORMATS[scheme]
+    width, height, fps = RENDER_FORMATS.get((scheme, aspect_ratio), RENDER_FORMATS[scheme])
     actual = clips[0]
     if (actual.get('width'), actual.get('height'), Fraction(actual.get('avg_frame_rate', '0'))) != (width, height, fps):
         raise ValueError('unexpected canvas or frame rate')
