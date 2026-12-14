@@ -158,7 +158,8 @@ export default function App() {
       items: [],
     }),
     [topicSearchReq, setTopicSearchReq] = useState<TopicSearchRequest | null>(null),
-    [notifPulse, setNotifPulse] = useState(0);
+    [notifPulse, setNotifPulse] = useState(0),
+    [refreshing, setRefreshing] = useState(false);
   const can = (feature: string) =>
     canUseFeature(me, feature) || (feature === "ops-calendar" && canUseFeature(me, "ops-tasks"));
   const canManageAccounts = can("ops-accounts");
@@ -361,6 +362,58 @@ export default function App() {
     };
   }, [canManageAccounts, version]);
   const localNodeState = useLocalNodeStatus(execInfo, me?.id, canManageAccounts ? 30000 : 0);
+  const handleManualRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    setError("");
+    clearRowsCache();
+    setVersion((v) => v + 1);
+    setNotifPulse((n) => n + 1);
+    try {
+      const checkNewBuild = (async () => {
+        try {
+          const loadedSrc = document
+            .querySelector('script[type="module"][src*="/assets/index-"]')
+            ?.getAttribute("src");
+          if (!loadedSrc) return false;
+          const res = await fetch("/?_r=" + Date.now(), { cache: "no-store" });
+          if (!res.ok) return false;
+          const html = await res.text();
+          const remoteSrc = html.match(/\/assets\/index-[^"']+\.js/)?.[0];
+          if (remoteSrc && !loadedSrc.endsWith(remoteSrc)) {
+            return true;
+          }
+        } catch {
+          // ignore version check failures
+        }
+        return false;
+      })();
+
+      const [meRes, hasNewBuild] = await Promise.all([
+        api<Row>("/auth/me", { cache: "no-store", retries: 0 }).then(
+          (user) => ({ ok: true as const, user }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        checkNewBuild,
+        canManageAccounts ? localNodeState.recheck().catch(() => {}) : Promise.resolve(),
+        new Promise((resolve) => window.setTimeout(resolve, 450)),
+      ]);
+
+      if (hasNewBuild) {
+        notify("检测到系统已更新，正在加载最新版本…");
+        window.setTimeout(() => window.location.reload(), 300);
+        return;
+      }
+      if (meRes.ok) {
+        setMe(meRes.user);
+        notify("已刷新当前页面与通知数据");
+      } else {
+        notify("刷新失败：" + getError(meRes.err));
+      }
+    } finally {
+      setRefreshing(false);
+    }
+  };
   useEffect(() => {
     const cb = () => {
       if (["#needs", "#schedules"].includes(location.hash)) history.replaceState(null, "", "#" + currentPage());
@@ -744,12 +797,14 @@ export default function App() {
               onRefresh={() => setNotifPulse((n) => n + 1)}
             />
             <button
+              type="button"
               className="icon-button"
-              onClick={refresh}
-              title="刷新本地数据"
+              onClick={() => void handleManualRefresh()}
+              disabled={refreshing}
+              title={refreshing ? "正在刷新…" : "刷新当前页面与通知数据"}
               aria-label="刷新"
             >
-              <RefreshCw size={17} />
+              <RefreshCw size={17} className={refreshing ? "spin" : undefined} />
             </button>
             <span className="header-divider" />
             <div className="avatar">{me.name.slice(0, 1)}</div>

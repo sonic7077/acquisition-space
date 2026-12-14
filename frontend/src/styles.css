@@ -2818,7 +2818,8 @@ footer {
 .ops-import-warnings { border:1px solid #f0cfa0; background:#fffaf0; color:#8a5508; border-radius:8px; padding:10px 12px; font-size:12px; }
 .ops-import-warnings ul { margin:6px 0 0; padding-left:18px; display:grid; gap:3px; }
 @keyframes ops-spin { from { transform:rotate(0deg); } to { transform:rotate(360deg); } }
-.ops-spin { animation:ops-spin 1s linear infinite; }
+.ops-spin,
+.spin { animation:ops-spin 1s linear infinite; }
 @media (max-width: 600px) {
   .ops-import-stats-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); }
 }
