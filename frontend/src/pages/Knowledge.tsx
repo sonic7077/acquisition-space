@@ -6,7 +6,7 @@ import { api, post, patch, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import { type Ctx, useRowsState, verifiedKnowledge } from "../context";
-import KnowledgeDirectories, { CategoryOptions, type KnowledgeCategory, type CategoryInfo } from "./KnowledgeDirectories";
+import KnowledgeDirectories, { CategoryCombobox, type KnowledgeCategory, type CategoryInfo } from "./KnowledgeDirectories";
 export default function Knowledge(c: Ctx) {
   const { rows, loading: knowledgeLoading } = useRowsState("/knowledge", c.version),
     [tree,setTree] = useState<KnowledgeCategory[]>([]),
@@ -19,6 +19,7 @@ export default function Knowledge(c: Ctx) {
     [doc, setDoc] = useState<Row | null>(null),
     [busy, setBusy] = useState(false),
     [addDirModal, setAddDirModal] = useState<{ parentId: string; name: string } | null>(null),
+    [renameDirModal, setRenameDirModal] = useState<{ info: CategoryInfo; name: string } | null>(null),
     [delDirModal, setDelDirModal] = useState<{ info: CategoryInfo; moveTo: string } | null>(null),
     [moveModal, setMoveModal] = useState<{ ids: string[]; label: string; currentPath?: string; targetId: string } | null>(null),
     [selectedDocIds, setSelectedDocIds] = useState<string[]>([]),
@@ -82,6 +83,25 @@ export default function Knowledge(c: Ctx) {
             : `已新建目录「${res.created?.path || addDirModal.name.trim()}」`,
         );
         setAddDirModal(null);
+      }
+    } finally {
+      setDirBusy(false);
+    }
+  }
+  async function submitRenameDir() {
+    if (!renameDirModal || !renameDirModal.name.trim() || dirBusy) return;
+    setDirBusy(true);
+    try {
+      const res = await c.run(() =>
+        patch(`/knowledge/categories/${encodeURIComponent(renameDirModal.info.id)}`, {
+          name: renameDirModal.name.trim(),
+        }),
+      );
+      if (res) {
+        setTree(res.tree);
+        setCategories(res.categories);
+        c.notify(`已将目录重命名为「${res.renamed?.name || renameDirModal.name.trim()}」`);
+        setRenameDirModal(null);
       }
     } finally {
       setDirBusy(false);
@@ -189,7 +209,7 @@ export default function Knowledge(c: Ctx) {
           模板资料
         </span>
       </div>
-      <div className="kb-layout"><KnowledgeDirectories tree={tree} categories={categories} rows={rows} selected={selected} onSelect={selectDirectory} onAddDir={(parentId) => setAddDirModal({ parentId: parentId || '', name: '' })} onDeleteDir={(info) => setDelDirModal({ info, moveTo: '' })}/><div className="kb-content">
+      <div className="kb-layout"><KnowledgeDirectories tree={tree} categories={categories} rows={rows} selected={selected} onSelect={selectDirectory} onAddDir={(parentId) => setAddDirModal({ parentId: parentId || '', name: '' })} onRenameDir={(info) => setRenameDirModal({ info, name: info.name })} onDeleteDir={(info) => setDelDirModal({ info, moveTo: '' })}/><div className="kb-content">
       <Card
         title="接入已有知识库"
         subtitle="选择共享知识库的末级目录，再上传文件、文件夹或ZIP。"
@@ -209,7 +229,19 @@ export default function Knowledge(c: Ctx) {
             </div>
           </div>
           <div className="upload-actions">
-            <Field label="导入末级目录"><select aria-label="导入末级目录" required value={category} onChange={e=>{setCategory(e.target.value);setSelected(e.target.value||'all')}}><CategoryOptions categories={categories}/></select></Field>
+            <Field label="导入末级目录">
+              <CategoryCombobox
+                categories={categories}
+                value={category}
+                disabled={busy}
+                ariaLabel="导入末级目录"
+                placeholder="输入名称模糊筛选或选择导入末级目录"
+                onChange={(nextId) => {
+                  setCategory(nextId);
+                  setSelected(nextId || 'all');
+                }}
+              />
+            </Field>
             <div className="button-row">
               <button disabled={busy||!category} onClick={() => normal.current?.click()}>
                 <Upload size={16} />
@@ -460,7 +492,7 @@ export default function Knowledge(c: Ctx) {
       {doc && (
         <Modal title={doc.title} onClose={() => setDoc(null)}>
           <p className="muted">归档目录：{doc.category_path||'待归类'}<br/>原始路径：{doc.path}</p>
-          {c.me.role !== 'member' && <div className="kb-reclassify"><Field label="调整归档末级目录"><select aria-label="调整归档末级目录" value={doc._categoryChoice??doc.category_id??''} onChange={e=>setDoc({...doc,_categoryChoice:e.target.value})}><CategoryOptions categories={categories}/></select></Field><button disabled={!doc._categoryChoice||doc._categoryChoice===doc.category_id} onClick={()=>c.run(async()=>{const d=await patch('/knowledge/'+doc.id,{category_id:doc._categoryChoice});setDoc({...doc,category_id:d.category_id,category_path:d.category_path,_categoryChoice:d.category_id});},'归档目录已更新；内容及核验状态保留')}>更新归档目录</button></div>}
+          {c.me.role !== 'member' && <div className="kb-reclassify"><Field label="调整归档末级目录"><CategoryCombobox categories={categories} ariaLabel="调整归档末级目录" placeholder="输入关键字模糊筛选归档目录" value={doc._categoryChoice??doc.category_id??''} onChange={nextId=>setDoc({...doc,_categoryChoice:nextId})}/></Field><button disabled={!doc._categoryChoice||doc._categoryChoice===doc.category_id} onClick={()=>c.run(async()=>{const d=await patch('/knowledge/'+doc.id,{category_id:doc._categoryChoice});setDoc({...doc,category_id:d.category_id,category_path:d.category_path,_categoryChoice:d.category_id});},'归档目录已更新；内容及核验状态保留')}>更新归档目录</button></div>}
           <textarea
             className="document-text"
             readOnly={c.me.role === "member"}
@@ -599,6 +631,37 @@ export default function Knowledge(c: Ctx) {
           </form>
         </Modal>
       )}
+      {renameDirModal && (
+        <Modal title="重命名自定义目录" onClose={() => { if (!dirBusy) setRenameDirModal(null); }}>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitRenameDir();
+            }}
+          >
+            <p className="muted">
+              当前目录路径：<strong>{renameDirModal.info.path}</strong>
+            </p>
+            <Field label="新目录名称">
+              <input
+                aria-label="新目录名称"
+                required
+                autoFocus
+                maxLength={40}
+                disabled={dirBusy}
+                value={renameDirModal.name}
+                onChange={(e) => setRenameDirModal({ ...renameDirModal, name: e.target.value })}
+              />
+            </Field>
+            <div className="modal-actions">
+              <button type="button" disabled={dirBusy} onClick={() => setRenameDirModal(null)}>取消</button>
+              <button type="submit" className="primary" disabled={dirBusy || !renameDirModal.name.trim()}>
+                {dirBusy ? "保存中…" : "确认保存"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
       {delDirModal && (
         <Modal title="删除知识库目录" onClose={() => { if (!dirBusy) setDelDirModal(null); }}>
           {(() => {
@@ -620,15 +683,15 @@ export default function Knowledge(c: Ctx) {
                       该目录及子目录下共有 {affectedDocs.length} 份已导入资料，请先选择转移目标末级目录，删除时将自动转移并保留全部内容与核验状态。
                     </Notice>
                     <Field label="资料转移目标目录">
-                      <select
-                        aria-label="资料转移目标目录"
-                        required
+                      <CategoryCombobox
+                        categories={categories}
+                        excludeIds={excluded}
                         disabled={dirBusy}
+                        ariaLabel="资料转移目标目录"
+                        placeholder="输入关键字模糊筛选转移目标目录"
                         value={delDirModal.moveTo}
-                        onChange={(e) => setDelDirModal({ ...delDirModal, moveTo: e.target.value })}
-                      >
-                        <CategoryOptions categories={categories} excludeIds={excluded} />
-                      </select>
+                        onChange={(nextId) => setDelDirModal({ ...delDirModal, moveTo: nextId })}
+                      />
                     </Field>
                   </>
                 ) : (
@@ -667,15 +730,14 @@ export default function Knowledge(c: Ctx) {
               )}
             </p>
             <Field label="目标末级目录">
-              <select
-                aria-label="目标末级目录"
-                required
+              <CategoryCombobox
+                categories={categories}
                 disabled={dirBusy}
+                ariaLabel="目标末级目录"
+                placeholder="输入关键字模糊筛选目标末级目录"
                 value={moveModal.targetId}
-                onChange={(e) => setMoveModal({ ...moveModal, targetId: e.target.value })}
-              >
-                <CategoryOptions categories={categories} />
-              </select>
+                onChange={(nextId) => setMoveModal({ ...moveModal, targetId: nextId })}
+              />
             </Field>
             <Notice>
               目录转移仅变更归档位置，原文件内容、有效期及已核验状态均完整保留。

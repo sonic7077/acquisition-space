@@ -979,6 +979,8 @@ class VcatOperationsService:
         self._dm_dir_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._dm_dir_calib_inflight: set[str] = set()
         self._dm_dir_calib_tried: dict[tuple[str, str, str], float] = {}
+        self._dm_thread_cache_lock = threading.Lock()
+        self._dm_thread_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
         self._inflight_mcp_lock = threading.Lock()
         self._inflight_mcp: dict[str, tuple[threading.Event, list[Any]]] = {}
         self._view_cache_lock = threading.Lock()
@@ -8946,8 +8948,9 @@ class VcatOperationsService:
         include_author: bool = False,
         start_date: str | None = None,
         end_date: str | None = None,
+        allow_unfiltered_empty_fallback: bool = False,
     ) -> tuple[list[dict[str, Any]], str | None, bool, dict[str, Any]]:
-        """Call vcat_list_comments / vcat_list_message_sessions; only fall back on actual MCP errors, never amplify empty lists."""
+        """Call vcat_list_comments / vcat_list_message_sessions; only fall back on actual MCP errors or cross-device UID mismatch."""
         last_err: str | None = None
         ref_bj = now_bj or datetime.now(timezone(timedelta(hours=8)))
         if start_date and end_date:
@@ -8994,6 +8997,24 @@ class VcatOperationsService:
                     "sample_keys": sample_keys,
                     "date_range": [date_args["startDate"], date_args["endDate"]],
                 }
+                # Cross-device UID mismatch fallback: when querying a different local node than where the account
+                # was originally synced, VCat may assign a different local UID; retry unfiltered once so nickname matching works.
+                if (
+                    not rows
+                    and allow_unfiltered_empty_fallback
+                    and ("uids" in args or "uid" in args)
+                    and idx < len(attempts) - 1
+                ):
+                    # Jump directly to the final unfiltered attempt (skip redundant uid= alias when uids=[] already returned empty)
+                    if "uids" in args and len(attempts) >= 3 and "uid" in attempts[idx + 1][0]:
+                        continue_to_unfiltered = True
+                    else:
+                        continue_to_unfiltered = False
+                    if continue_to_unfiltered:
+                        # Skip intermediate uid-only attempt
+                        attempts[idx + 1] = attempts[-1]
+                        del attempts[idx + 2:]
+                    continue
                 # Return immediately on valid MCP response (including legitimate empty list []) to avoid wasting 3s quota
                 return rows, None, is_single_scoped, last_meta
             last_err = self._clean_vcat_sync_error(res.error_message, f"{tool_name} 调用失败")
@@ -9387,6 +9408,101 @@ class VcatOperationsService:
     _VIEW_CACHE_MAX_ENTRIES = 20
     _VIEW_CACHE_FRESH_SEC = 30.0
     _VIEW_CACHE_MAX_REUSE_SEC = 600.0
+    _EMPTY_VIEW_CACHE_MAX_REUSE_SEC = 10.0
+    _DM_UNREAD_ZERO_SKIP_SEC = 45.0
+    _DM_THREAD_CACHE_TTL_SEC = 20.0
+
+    def _fallback_home_nodes_for_accounts(
+        self,
+        actor: User,
+        ordered_accs: list[dict[str, Any]],
+        primary_by_node: dict[str, list[str]],
+    ) -> tuple[dict[str, list[str]], set[str]]:
+        """Find online home nodes (acc.node_id) that differ from primary effective_node_id, and nodes with cross-device UIDs."""
+        alt_by_node: dict[str, list[str]] = {}
+        cross_device_nodes: set[str] = set()
+        candidate_home_ids: set[str] = set()
+        for a in ordered_accs:
+            home_nid = str(a.get("node_id") or "").strip()
+            eff_nid = str(a.get("effective_node_id") or "").strip()
+            if home_nid and eff_nid and home_nid != eff_nid:
+                cross_device_nodes.add(eff_nid)
+                candidate_home_ids.add(home_nid)
+        if not candidate_home_ids:
+            return alt_by_node, cross_device_nodes
+        ready_home_ids: set[str] = set()
+        try:
+            with self.Session() as db:
+                for nid in candidate_home_ids:
+                    node = db.get(ExecutorNode, nid)
+                    if (
+                        node
+                        and node.status != "revoked"
+                        and self.router.is_node_ready(node)
+                        and (actor.role == "admin" or node.owner_user_id == actor.id)
+                    ):
+                        ready_home_ids.add(nid)
+        except Exception:
+            ready_home_ids = set()
+        seen: set[tuple[str, str]] = set()
+        for a in ordered_accs:
+            home_nid = str(a.get("node_id") or "").strip()
+            vuid = str(a.get("vendor_uid") or "").strip()
+            if not (home_nid and vuid and home_nid in ready_home_ids):
+                continue
+            if vuid in primary_by_node.get(home_nid, []):
+                continue
+            if (home_nid, vuid) not in seen:
+                seen.add((home_nid, vuid))
+                alt_by_node.setdefault(home_nid, []).append(vuid)
+        return alt_by_node, cross_device_nodes
+
+    def _find_cross_node_view_cache(
+        self,
+        actor: User,
+        kind: str,
+        ordered_accs: list[dict[str, Any]],
+        *,
+        account_id: str | None,
+        days_clamped: int,
+        now_bj: datetime,
+    ) -> tuple[list[dict[str, Any]], str, float] | None:
+        """Fallback to non-empty cached interactions synced on another device for the exact same authorized accounts."""
+        allowed_acc_ids = {str(a.get("id") or "") for a in ordered_accs if a.get("id")}
+        if account_id:
+            allowed_acc_ids &= {str(account_id)}
+        if not allowed_acc_ids:
+            return None
+        owner_ids = [actor.id]
+        for a in ordered_accs:
+            oid = str(a.get("owner_user_id") or "").strip()
+            if oid and oid not in owner_ids:
+                owner_ids.append(oid)
+        best: tuple[float, list[dict[str, Any]], str] | None = None
+        for oid in owner_ids:
+            views = self._load_view_cache_bucket(oid, kind)
+            for entry in views.values():
+                if not isinstance(entry, dict):
+                    continue
+                raw_items = entry.get("items") or []
+                if not raw_items:
+                    continue
+                matched = [
+                    copy.deepcopy(it)
+                    for it in raw_items
+                    if isinstance(it, dict)
+                    and str(it.get("account_id") or "") in allowed_acc_ids
+                    and self._within_interaction_period(it.get("timeTs"), days_clamped, now_bj=now_bj)
+                ]
+                if not matched:
+                    continue
+                cts = float(entry.get("cached_ts") or 0.0)
+                if best is None or cts > best[0]:
+                    best = (cts, matched, str(entry.get("fetched_at") or now_bj.strftime("%Y-%m-%d %H:%M:%S")))
+        if best is None:
+            return None
+        age = max(0.0, time.time() - best[0]) if best[0] > 0 else 0.0
+        return best[1], best[2], age
 
     @staticmethod
     def _interaction_view_key(by_node: dict[str, list[str]], account_id: str | None, days: int) -> str:
@@ -9549,7 +9665,7 @@ class VcatOperationsService:
         now_bj = datetime.now(tz_bj)
         with self.Session() as db:
             allow_write = bool(self._settings(db).get("executor", {}).get("allow_interaction_write", False))
-        _, uid_to_acc, nick_to_acc, by_node, wx_notice = self._interaction_query_targets(actor, account_id=account_id)
+        ordered_accs, uid_to_acc, nick_to_acc, by_node, wx_notice = self._interaction_query_targets(actor, account_id=account_id)
         if not by_node:
             out: dict[str, Any] = {
                 "list": [],
@@ -9625,16 +9741,18 @@ class VcatOperationsService:
         cached_entry = self._get_interaction_view_cache(actor.id, "comments", view_key)
         now_ts = time.time()
         cache_age = (now_ts - float(cached_entry.get("cached_ts") or 0.0)) if cached_entry else None
+        cached_items = list(cached_entry.get("items") or []) if cached_entry else []
+        cache_ttl = self._VIEW_CACHE_MAX_REUSE_SEC if cached_items else self._EMPTY_VIEW_CACHE_MAX_REUSE_SEC
 
         if (
             mode_norm == "cache_first"
             and not include_author
             and cached_entry is not None
             and cache_age is not None
-            and cache_age <= self._VIEW_CACHE_MAX_REUSE_SEC
+            and cache_age <= cache_ttl
         ):
             return _build_comment_response(
-                list(cached_entry.get("items") or []),
+                cached_items,
                 fetched_at=str(cached_entry.get("fetched_at") or now_bj.strftime("%Y-%m-%d %H:%M:%S")),
                 from_cache=True,
                 stale=False,
@@ -9658,122 +9776,130 @@ class VcatOperationsService:
         errors: list[str] = []
         seen_ids: set[str] = set()
         diag: list[dict[str, Any]] = []
-        for nid, uids in by_node.items():
-            single_plat = str(uid_to_acc[uids[0]].get("platform") or "") if len(uids) == 1 and uids[0] in uid_to_acc else None
-            rows, err, scoped_single, meta = self._query_vcat_interaction_list(
-                actor=actor,
-                node_id=nid,
-                account_id=account_id,
-                uids=uids,
-                platform_code=single_plat,
-                action_type="list_comments",
-                tool_name="vcat_list_comments",
-                days=fetch_days,
-                now_bj=now_bj,
-                priority=call_priority,
-                ttl_sec=call_ttl,
-                single_flight=True,
-                page_size=query_page_size,
-                include_author=include_author,
-            )
-            diag.append(meta)
-            if err:
-                errors.append(err)
-            for raw in rows:
-                acc_info, v_uid = self._match_interaction_account(
-                    raw, uids, uid_to_acc, nick_to_acc, scoped_to_single_uid=scoped_single,
-                )
-                if account_id and (not acc_info or acc_info["id"] != account_id):
-                    continue
-                if not acc_info:
-                    if actor.role != "admin" or account_id:
-                        continue
-                elif not scoped_single and v_uid and v_uid not in uids and acc_info.get("vendor_uid") not in uids:
-                    continue
-                cid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("cid") or raw.get("id") or "")
-                dedup_k = f"{acc_info['id'] if acc_info else ''}:{cid}" if cid else ""
-                if dedup_k and dedup_k in seen_ids:
-                    continue
-                if dedup_k:
-                    seen_ids.add(dedup_k)
-                content_txt, msg_type = self._format_interaction_content(
-                    raw.get("content") or raw.get("text") or raw.get("comment") or raw.get("commentText") or raw.get("comment_content") or raw.get("body"),
-                    raw,
-                )
-                commenter_nick = self._extract_nested_name(
-                    raw,
-                    ("nickname", "nickName", "userName", "user_name", "commenterName", "fromNickname", "fromUserName", "authorName"),
-                    ("user", "commenter", "from", "fromUser", "author"),
-                )
-                commenter_uid = str(
-                    raw.get("userId")
-                    or raw.get("user_id")
-                    or raw.get("commenterUid")
-                    or raw.get("fromUserId")
-                    or (raw.get("user") if isinstance(raw.get("user"), dict) else {}).get("uid")
-                    or (raw.get("user") if isinstance(raw.get("user"), dict) else {}).get("id")
-                    or ""
-                ).strip()
-                replied_flag = None
-                for rk in ("replied", "isReplied", "is_replied", "hasAuthorReply", "has_author_reply"):
-                    if raw.get(rk) is not None:
-                        replied_flag = raw.get(rk)
-                        break
-                if replied_flag is None:
-                    r_stat = str(raw.get("replyStatus") or raw.get("status") or "").strip().lower()
-                    replied_flag = r_stat in ("1", "replied", "done", "true") or int(raw.get("replyCount") or raw.get("reply_count") or 0) > 0
-                c_time, c_ts = self._parse_interaction_timestamp(
-                    raw.get("createTime") or raw.get("create_time") or raw.get("commentTime") or raw.get("comment_time") or raw.get("time") or raw.get("createdAt") or raw.get("timestamp"),
+        alt_by_node, cross_device_nodes = self._fallback_home_nodes_for_accounts(actor, ordered_accs, by_node)
+
+        def _collect_comments_from_nodes(node_batches: dict[str, list[str]], *, allow_unfiltered: bool) -> None:
+            for nid, uids in node_batches.items():
+                single_plat = str(uid_to_acc[uids[0]].get("platform") or "") if len(uids) == 1 and uids[0] in uid_to_acc else None
+                rows, err, scoped_single, meta = self._query_vcat_interaction_list(
+                    actor=actor,
+                    node_id=nid,
+                    account_id=account_id,
+                    uids=uids,
+                    platform_code=single_plat,
+                    action_type="list_comments",
+                    tool_name="vcat_list_comments",
+                    days=fetch_days,
                     now_bj=now_bj,
+                    priority=call_priority,
+                    ttl_sec=call_ttl,
+                    single_flight=True,
+                    page_size=query_page_size,
+                    include_author=include_author,
+                    allow_unfiltered_empty_fallback=allow_unfiltered and (nid in cross_device_nodes),
                 )
-                if not self._within_interaction_period(c_ts, days_clamped, now_bj=now_bj):
-                    continue
-                plat_val = str((acc_info.get("platform") if acc_info else None) or raw.get("platform") or "")
-                direct_post = self._extract_direct_post_info(raw, platform=plat_val)
-                if direct_post.get("postId"):
-                    needed_post_ids.add(direct_post["postId"])
-                try:
-                    like_raw = raw.get("likeCount")
-                    if like_raw is None:
-                        for lk in ("like_count", "likes", "like", "diggCount"):
-                            if raw.get(lk) is not None:
-                                like_raw = raw[lk]
-                                break
-                    like_count = int(like_raw or 0)
-                except (TypeError, ValueError):
-                    like_count = 0
-                raw_acc_str = raw.get("account") if isinstance(raw.get("account"), str) else ""
-                eff_vuid = str((acc_info.get("vendor_uid") if acc_info else None) or v_uid or "")
-                is_author_flag = bool(
-                    self._parse_bool_flag(raw.get("isAuthor"))
-                    or self._parse_bool_flag(raw.get("is_author"))
-                    or self._parse_bool_flag(raw.get("fromAuthor"))
-                    or self._parse_bool_flag(raw.get("selfComment"))
-                )
-                entry = {
-                    **raw,
-                    "commentId": cid or raw.get("commentId"),
-                    "content": content_txt,
-                    "messageType": msg_type,
-                    "nickname": commenter_nick,
-                    "replied": bool(replied_flag),
-                    "isAuthor": is_author_flag,
-                    "likeCount": like_count,
-                    "createTime": c_time,
-                    "timeTs": c_ts,
-                    "postId": direct_post.get("postId", ""),
-                    "postTitle": direct_post.get("postTitle", ""),
-                    "postExcerpt": direct_post.get("postExcerpt", ""),
-                    "postUrl": direct_post.get("postUrl", ""),
-                    "postType": direct_post.get("postType", ""),
-                    "account_id": acc_info["id"] if acc_info else None,
-                    "account_nickname": (acc_info.get("nickname") if acc_info else None) or raw.get("accountNickname") or raw.get("accountName") or raw_acc_str or "",
-                    "platform": plat_val,
-                    "platform_name": (acc_info.get("platform_name") if acc_info else None) or PLATFORM_CN_MAP.get(plat_val, plat_val),
-                }
-                in_period.append(entry)
-                peer_keys = [k for k in (commenter_uid, commenter_nick) if k]
-                pending_enrich.append((entry, eff_vuid, plat_val, direct_post, peer_keys))
+                diag.append(meta)
+                if err:
+                    errors.append(err)
+                for raw in rows:
+                    acc_info, v_uid = self._match_interaction_account(
+                        raw, uids, uid_to_acc, nick_to_acc, scoped_to_single_uid=scoped_single,
+                    )
+                    if account_id and (not acc_info or acc_info["id"] != account_id):
+                        continue
+                    if not acc_info:
+                        if actor.role != "admin" or account_id:
+                            continue
+                    elif not scoped_single and v_uid and v_uid not in uids and acc_info.get("vendor_uid") not in uids:
+                        continue
+                    cid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("cid") or raw.get("id") or "")
+                    dedup_k = f"{acc_info['id'] if acc_info else ''}:{cid}" if cid else ""
+                    if dedup_k and dedup_k in seen_ids:
+                        continue
+                    if dedup_k:
+                        seen_ids.add(dedup_k)
+                    content_txt, msg_type = self._format_interaction_content(
+                        raw.get("content") or raw.get("text") or raw.get("comment") or raw.get("commentText") or raw.get("comment_content") or raw.get("body"),
+                        raw,
+                    )
+                    commenter_nick = self._extract_nested_name(
+                        raw,
+                        ("nickname", "nickName", "userName", "user_name", "commenterName", "fromNickname", "fromUserName", "authorName"),
+                        ("user", "commenter", "from", "fromUser", "author"),
+                    )
+                    commenter_uid = str(
+                        raw.get("userId")
+                        or raw.get("user_id")
+                        or raw.get("commenterUid")
+                        or raw.get("fromUserId")
+                        or (raw.get("user") if isinstance(raw.get("user"), dict) else {}).get("uid")
+                        or (raw.get("user") if isinstance(raw.get("user"), dict) else {}).get("id")
+                        or ""
+                    ).strip()
+                    replied_flag = None
+                    for rk in ("replied", "isReplied", "is_replied", "hasAuthorReply", "has_author_reply"):
+                        if raw.get(rk) is not None:
+                            replied_flag = raw.get(rk)
+                            break
+                    if replied_flag is None:
+                        r_stat = str(raw.get("replyStatus") or raw.get("status") or "").strip().lower()
+                        replied_flag = r_stat in ("1", "replied", "done", "true") or int(raw.get("replyCount") or raw.get("reply_count") or 0) > 0
+                    c_time, c_ts = self._parse_interaction_timestamp(
+                        raw.get("createTime") or raw.get("create_time") or raw.get("commentTime") or raw.get("comment_time") or raw.get("time") or raw.get("createdAt") or raw.get("timestamp"),
+                        now_bj=now_bj,
+                    )
+                    if not self._within_interaction_period(c_ts, days_clamped, now_bj=now_bj):
+                        continue
+                    plat_val = str((acc_info.get("platform") if acc_info else None) or raw.get("platform") or "")
+                    direct_post = self._extract_direct_post_info(raw, platform=plat_val)
+                    if direct_post.get("postId"):
+                        needed_post_ids.add(direct_post["postId"])
+                    try:
+                        like_raw = raw.get("likeCount")
+                        if like_raw is None:
+                            for lk in ("like_count", "likes", "like", "diggCount"):
+                                if raw.get(lk) is not None:
+                                    like_raw = raw[lk]
+                                    break
+                        like_count = int(like_raw or 0)
+                    except (TypeError, ValueError):
+                        like_count = 0
+                    raw_acc_str = raw.get("account") if isinstance(raw.get("account"), str) else ""
+                    eff_vuid = str((acc_info.get("vendor_uid") if acc_info else None) or v_uid or "")
+                    is_author_flag = bool(
+                        self._parse_bool_flag(raw.get("isAuthor"))
+                        or self._parse_bool_flag(raw.get("is_author"))
+                        or self._parse_bool_flag(raw.get("fromAuthor"))
+                        or self._parse_bool_flag(raw.get("selfComment"))
+                    )
+                    entry = {
+                        **raw,
+                        "commentId": cid or raw.get("commentId"),
+                        "content": content_txt,
+                        "messageType": msg_type,
+                        "nickname": commenter_nick,
+                        "replied": bool(replied_flag),
+                        "isAuthor": is_author_flag,
+                        "likeCount": like_count,
+                        "createTime": c_time,
+                        "timeTs": c_ts,
+                        "postId": direct_post.get("postId", ""),
+                        "postTitle": direct_post.get("postTitle", ""),
+                        "postExcerpt": direct_post.get("postExcerpt", ""),
+                        "postUrl": direct_post.get("postUrl", ""),
+                        "postType": direct_post.get("postType", ""),
+                        "account_id": acc_info["id"] if acc_info else None,
+                        "account_nickname": (acc_info.get("nickname") if acc_info else None) or raw.get("accountNickname") or raw.get("accountName") or raw_acc_str or "",
+                        "platform": plat_val,
+                        "platform_name": (acc_info.get("platform_name") if acc_info else None) or PLATFORM_CN_MAP.get(plat_val, plat_val),
+                    }
+                    in_period.append(entry)
+                    peer_keys = [k for k in (commenter_uid, commenter_nick) if k]
+                    pending_enrich.append((entry, eff_vuid, plat_val, direct_post, peer_keys))
+
+        _collect_comments_from_nodes(by_node, allow_unfiltered=True)
+        if not in_period and alt_by_node:
+            _collect_comments_from_nodes(alt_by_node, allow_unfiltered=False)
 
         if pending_enrich:
             post_lookup = self._build_interaction_post_lookup(
@@ -9830,8 +9956,29 @@ class VcatOperationsService:
                 if self._within_interaction_period(old.get("timeTs"), days_clamped, now_bj=now_bj):
                     merged_rows.append(old)
 
+        if not merged_rows:
+            cross_cached = self._find_cross_node_view_cache(
+                actor,
+                "comments",
+                ordered_accs,
+                account_id=account_id,
+                days_clamped=days_clamped,
+                now_bj=now_bj,
+            )
+            if cross_cached:
+                c_items, c_fetched, c_age = cross_cached
+                return _build_comment_response(
+                    c_items,
+                    fetched_at=c_fetched,
+                    from_cache=True,
+                    stale=True,
+                    cache_age_sec=c_age,
+                    diag_list=diag,
+                    notice_text="当前本机发布端暂未拉取到新评论，已为您展示在其他设备同步的缓存记录；如需本机实时更新，请在本机发布端打开账号互动页同步一次。",
+                )
+
         fetched_str = now_bj.strftime("%Y-%m-%d %H:%M:%S")
-        if not errors or merged_rows:
+        if merged_rows or (not errors and not cached_items):
             annotated_comments = self._apply_comment_read_state(actor.id, merged_rows)
             self._save_interaction_view_cache(
                 actor.id,
@@ -9913,7 +10060,7 @@ class VcatOperationsService:
         now_bj = datetime.now(tz_bj)
         with self.Session() as db:
             allow_write = bool(self._settings(db).get("executor", {}).get("allow_interaction_write", False))
-        _, uid_to_acc, nick_to_acc, by_node, wx_notice = self._interaction_query_targets(actor, account_id=account_id)
+        ordered_accs, uid_to_acc, nick_to_acc, by_node, wx_notice = self._interaction_query_targets(actor, account_id=account_id)
         if not by_node:
             out: dict[str, Any] = {
                 "list": [],
@@ -9989,19 +10136,22 @@ class VcatOperationsService:
         cached_entry = self._get_interaction_view_cache(actor.id, "dm_sessions", view_key)
         now_ts = time.time()
         cache_age = (now_ts - float(cached_entry.get("cached_ts") or 0.0)) if cached_entry else None
+        cached_items = list(cached_entry.get("items") or []) if cached_entry else []
+        cache_ttl = self._VIEW_CACHE_MAX_REUSE_SEC if cached_items else self._EMPTY_VIEW_CACHE_MAX_REUSE_SEC
 
-        if mode_norm == "cache_first" and cached_entry is not None and cache_age is not None and cache_age <= self._VIEW_CACHE_MAX_REUSE_SEC:
+        if mode_norm == "cache_first" and cached_entry is not None and cache_age is not None and cache_age <= cache_ttl:
             return _build_session_response(
-                list(cached_entry.get("items") or []),
+                cached_items,
                 fetched_at=str(cached_entry.get("fetched_at") or now_bj.strftime("%Y-%m-%d %H:%M:%S")),
                 from_cache=True,
                 stale=False,
                 cache_age_sec=cache_age,
             )
 
-        # Two-stage change-driven DM heartbeat: probe unread signature first; skip heavy list call if unchanged!
+        # Two-stage change-driven DM heartbeat: probe unread signature first; skip heavy list call if unchanged,
+        # but when unread == 0 ("[]") cap skip window to 45s so messages sent/read on mobile or VCat stay fresh!
         probed_unread_sig: str | None = None
-        if mode_norm == "incremental" and cached_entry is not None and cache_age is not None and cache_age <= self._VIEW_CACHE_MAX_REUSE_SEC:
+        if mode_norm == "incremental" and cached_entry is not None and cached_items and cache_age is not None and cache_age <= self._VIEW_CACHE_MAX_REUSE_SEC:
             probe_rows_all: list[dict[str, Any]] = []
             probe_ok = True
             for nid in by_node.keys():
@@ -10027,9 +10177,10 @@ class VcatOperationsService:
             if probe_ok:
                 probed_unread_sig = self._unread_signature_from_raw_rows(probe_rows_all)
                 prev_sig = str(cached_entry.get("unread_sig") or "")
-                if prev_sig and probed_unread_sig == prev_sig:
+                max_skip_age = self._DM_UNREAD_ZERO_SKIP_SEC if probed_unread_sig == "[]" else 120.0
+                if prev_sig and probed_unread_sig == prev_sig and cache_age <= max_skip_age:
                     return _build_session_response(
-                        list(cached_entry.get("items") or []),
+                        cached_items,
                         fetched_at=str(cached_entry.get("fetched_at") or now_bj.strftime("%Y-%m-%d %H:%M:%S")),
                         from_cache=True,
                         stale=False,
@@ -10056,160 +10207,192 @@ class VcatOperationsService:
         seen_ids: set[str] = set()
         diag: list[dict[str, Any]] = []
         dir_cache = self._load_dm_direction_cache(actor.id)
-        for nid, uids in by_node.items():
-            single_plat = str(uid_to_acc[uids[0]].get("platform") or "") if len(uids) == 1 and uids[0] in uid_to_acc else None
-            rows, err, scoped_single, meta = self._query_vcat_interaction_list(
-                actor=actor,
-                node_id=nid,
-                account_id=account_id,
-                uids=uids,
-                platform_code=single_plat,
-                action_type="list_message_sessions",
-                tool_name="vcat_list_message_sessions",
-                days=fetch_days,
-                now_bj=now_bj,
-                priority=call_priority,
-                ttl_sec=call_ttl,
-                single_flight=True,
-                page_size=query_page_size,
-            )
-            diag.append(meta)
-            if err:
-                errors.append(err)
-            if not rows and (err or int(meta.get("attempt") or 0) > 0):
-                try:
-                    _, unread_res = self._call_mcp_routed(
-                        actor=actor,
-                        node_id=nid,
-                        account_id=account_id,
-                        action_type="get_unread_messages",
-                        tool_name="vcat_get_unread_messages",
-                        arguments={},
-                        requires_rate_limit=True,
-                        priority=call_priority,
-                        ttl_sec=call_ttl,
-                        single_flight=True,
-                    )
-                    if unread_res.ok:
-                        rows = self._extract_interaction_rows(unread_res.payload)
-                        scoped_single = False
-                        diag.append({"fallback": "unread_messages", "raw_count": len(rows)})
-                except HTTPException:
-                    pass
-            for raw in rows:
-                acc_info, v_uid = self._match_interaction_account(
-                    raw, uids, uid_to_acc, nick_to_acc, scoped_to_single_uid=scoped_single,
-                )
-                if account_id and (not acc_info or acc_info["id"] != account_id):
-                    continue
-                if not acc_info:
-                    if actor.role != "admin" or account_id:
-                        continue
-                elif not scoped_single and v_uid and v_uid not in uids and acc_info.get("vendor_uid") not in uids:
-                    continue
-                sid = str(raw.get("sessionId") or raw.get("session_id") or raw.get("conversationId") or raw.get("dialogId") or raw.get("chatId") or raw.get("id") or "")
-                dedup_k = f"{acc_info['id'] if acc_info else ''}:{sid}" if sid else ""
-                if dedup_k and dedup_k in seen_ids:
-                    continue
-                if dedup_k:
-                    seen_ids.add(dedup_k)
-                peer_nick = self._extract_nested_name(
-                    raw,
-                    ("peerNickname", "peer_nickname", "peerName", "peer_name", "targetNickname", "fromNickname", "userNickname", "nickname", "userName", "fromName", "name"),
-                    ("peer", "target", "user", "from", "fromUser", "contact"),
-                )
-                peer_uid = str(
-                    raw.get("peerUid")
-                    or raw.get("peer_uid")
-                    or raw.get("toUserId")
-                    or raw.get("to_user_id")
-                    or raw.get("targetUid")
-                    or (raw.get("peer") if isinstance(raw.get("peer"), dict) else {}).get("uid")
-                    or (raw.get("peer") if isinstance(raw.get("peer"), dict) else {}).get("id")
-                    or ""
-                ).strip()
-                last_self_send = None
-                for ls_key in ("lastSelfSend", "last_self_send", "lastFromSelf", "last_from_self", "isSelfLast"):
-                    parsed_ls = self._parse_bool_flag(raw.get(ls_key))
-                    if parsed_ls is not None:
-                        last_self_send = parsed_ls
-                        break
-                last_msg, msg_type = self._format_interaction_content(
-                    raw.get("lastMessage") or raw.get("last_message") or raw.get("lastMsg") or raw.get("lastMsgContent") or raw.get("lastContent") or raw.get("latestMessage") or raw.get("content") or raw.get("text") or raw.get("snippet") or raw.get("preview"),
-                    raw,
-                )
-                unread_val = raw.get("unreadCount")
-                if unread_val is None:
-                    for uk in ("unread_count", "unread", "unreadNum", "unReadCount"):
-                        if raw.get(uk) is not None:
-                            unread_val = raw[uk]
-                            break
-                try:
-                    unread_cnt = max(0, int(unread_val or 0))
-                except (TypeError, ValueError):
-                    unread_cnt = 0
-                last_time, last_ts = self._parse_interaction_timestamp(
-                    raw.get("lastTime") or raw.get("last_time") or raw.get("lastMsgTime") or raw.get("updateTime") or raw.get("update_time") or raw.get("updatedAt") or raw.get("createTime") or raw.get("time") or raw.get("timestamp"),
+        alt_by_node, cross_device_nodes = self._fallback_home_nodes_for_accounts(actor, ordered_accs, by_node)
+
+        def _collect_sessions_from_nodes(node_batches: dict[str, list[str]], *, allow_unfiltered: bool) -> None:
+            for nid, uids in node_batches.items():
+                single_plat = str(uid_to_acc[uids[0]].get("platform") or "") if len(uids) == 1 and uids[0] in uid_to_acc else None
+                rows, err, scoped_single, meta = self._query_vcat_interaction_list(
+                    actor=actor,
+                    node_id=nid,
+                    account_id=account_id,
+                    uids=uids,
+                    platform_code=single_plat,
+                    action_type="list_message_sessions",
+                    tool_name="vcat_list_message_sessions",
+                    days=fetch_days,
                     now_bj=now_bj,
+                    priority=call_priority,
+                    ttl_sec=call_ttl,
+                    single_flight=True,
+                    page_size=query_page_size,
+                    allow_unfiltered_empty_fallback=allow_unfiltered and (nid in cross_device_nodes),
                 )
-                raw_acc_str = raw.get("account") if isinstance(raw.get("account"), str) else ""
-                plat_val = str((acc_info.get("platform") if acc_info else None) or raw.get("platform") or "")
-                eff_vuid = str((acc_info.get("vendor_uid") if acc_info else None) or v_uid or "")
-                direct_post = self._extract_direct_post_info(raw, platform=plat_val)
-                if direct_post.get("postId"):
-                    needed_post_ids.add(direct_post["postId"])
-                entry = {
-                    **raw,
-                    "sessionId": sid or raw.get("sessionId"),
-                    "peerUid": peer_uid,
-                    "peerNickname": peer_nick,
-                    "lastMessage": last_msg,
-                    "lastSelfSend": last_self_send,
-                    "lastDirection": ("out" if last_self_send is True else ("in" if last_self_send is False else "")),
-                    "lastDirectionVerified": bool(last_self_send is True or unread_cnt > 0),
-                    "directionSource": ("vcat_self" if last_self_send is True else ("unread" if unread_cnt > 0 else "unverified_vcat")),
-                    "messageType": msg_type,
-                    "unreadCount": unread_cnt,
-                    "lastTime": last_time,
-                    "timeTs": last_ts,
-                    "postId": direct_post.get("postId", ""),
-                    "postTitle": direct_post.get("postTitle", ""),
-                    "postExcerpt": direct_post.get("postExcerpt", ""),
-                    "postUrl": direct_post.get("postUrl", ""),
-                    "postType": direct_post.get("postType", ""),
-                    "postMatchSource": "direct" if (direct_post.get("postId") or direct_post.get("postTitle") or direct_post.get("postUrl")) else "",
-                    "account_id": acc_info["id"] if acc_info else None,
-                    "account_nickname": (acc_info.get("nickname") if acc_info else None) or raw.get("accountNickname") or raw.get("accountName") or raw_acc_str or "",
-                    "platform": plat_val,
-                    "platform_name": (acc_info.get("platform_name") if acc_info else None) or PLATFORM_CN_MAP.get(plat_val, plat_val),
-                }
-                all_fetched.append(entry)
-                if not self._within_interaction_period(last_ts, days_clamped, now_bj=now_bj):
-                    continue
-                in_period.append(entry)
-                peer_keys = [k for k in (peer_uid, peer_nick) if k]
-                pending_enrich.append((entry, nid, eff_vuid, plat_val, direct_post, peer_keys, last_msg))
+                diag.append(meta)
+                if err:
+                    errors.append(err)
+                if not rows and (err or int(meta.get("attempt") or 0) > 0):
+                    try:
+                        _, unread_res = self._call_mcp_routed(
+                            actor=actor,
+                            node_id=nid,
+                            account_id=account_id,
+                            action_type="get_unread_messages",
+                            tool_name="vcat_get_unread_messages",
+                            arguments={},
+                            requires_rate_limit=True,
+                            priority=call_priority,
+                            ttl_sec=call_ttl,
+                            single_flight=True,
+                        )
+                        if unread_res.ok:
+                            rows = self._extract_interaction_rows(unread_res.payload)
+                            scoped_single = False
+                            diag.append({"fallback": "unread_messages", "raw_count": len(rows)})
+                    except HTTPException:
+                        pass
+                for raw in rows:
+                    acc_info, v_uid = self._match_interaction_account(
+                        raw, uids, uid_to_acc, nick_to_acc, scoped_to_single_uid=scoped_single,
+                    )
+                    if account_id and (not acc_info or acc_info["id"] != account_id):
+                        continue
+                    if not acc_info:
+                        if actor.role != "admin" or account_id:
+                            continue
+                    elif not scoped_single and v_uid and v_uid not in uids and acc_info.get("vendor_uid") not in uids:
+                        continue
+                    sid = str(raw.get("sessionId") or raw.get("session_id") or raw.get("conversationId") or raw.get("dialogId") or raw.get("chatId") or raw.get("id") or "")
+                    dedup_k = f"{acc_info['id'] if acc_info else ''}:{sid}" if sid else ""
+                    if dedup_k and dedup_k in seen_ids:
+                        continue
+                    if dedup_k:
+                        seen_ids.add(dedup_k)
+                    peer_nick = self._extract_nested_name(
+                        raw,
+                        ("peerNickname", "peer_nickname", "peerName", "peer_name", "targetNickname", "fromNickname", "userNickname", "nickname", "userName", "fromName", "name"),
+                        ("peer", "target", "user", "from", "fromUser", "contact"),
+                    )
+                    peer_uid = str(
+                        raw.get("peerUid")
+                        or raw.get("peer_uid")
+                        or raw.get("toUserId")
+                        or raw.get("to_user_id")
+                        or raw.get("targetUid")
+                        or (raw.get("peer") if isinstance(raw.get("peer"), dict) else {}).get("uid")
+                        or (raw.get("peer") if isinstance(raw.get("peer"), dict) else {}).get("id")
+                        or ""
+                    ).strip()
+                    last_self_send = None
+                    for ls_key in ("lastSelfSend", "last_self_send", "lastFromSelf", "last_from_self", "isSelfLast"):
+                        parsed_ls = self._parse_bool_flag(raw.get(ls_key))
+                        if parsed_ls is not None:
+                            last_self_send = parsed_ls
+                            break
+                    last_msg, msg_type = self._format_interaction_content(
+                        raw.get("latestMessage") or raw.get("lastMessage") or raw.get("last_message") or raw.get("lastMsg") or raw.get("lastMsgContent") or raw.get("lastContent") or raw.get("content") or raw.get("text") or raw.get("snippet") or raw.get("preview"),
+                        raw,
+                    )
+                    unread_val = raw.get("unreadCount")
+                    if unread_val is None:
+                        for uk in ("unread_count", "unread", "unreadNum", "unReadCount"):
+                            if raw.get(uk) is not None:
+                                unread_val = raw[uk]
+                                break
+                    try:
+                        unread_cnt = max(0, int(unread_val or 0))
+                    except (TypeError, ValueError):
+                        unread_cnt = 0
+                    last_time, last_ts = self._parse_interaction_timestamp(
+                        raw.get("lastTime") or raw.get("last_time") or raw.get("lastMsgTime") or raw.get("updateTime") or raw.get("update_time") or raw.get("updatedAt") or raw.get("createTime") or raw.get("time") or raw.get("timestamp"),
+                        now_bj=now_bj,
+                    )
+                    raw_acc_str = raw.get("account") if isinstance(raw.get("account"), str) else ""
+                    plat_val = str((acc_info.get("platform") if acc_info else None) or raw.get("platform") or "")
+                    eff_vuid = str((acc_info.get("vendor_uid") if acc_info else None) or v_uid or "")
+                    direct_post = self._extract_direct_post_info(raw, platform=plat_val)
+                    if direct_post.get("postId"):
+                        needed_post_ids.add(direct_post["postId"])
+                    entry = {
+                        **raw,
+                        "sessionId": sid or raw.get("sessionId"),
+                        "peerUid": peer_uid,
+                        "peerNickname": peer_nick,
+                        "lastMessage": last_msg,
+                        "lastSelfSend": last_self_send,
+                        "lastDirection": ("out" if last_self_send is True else ("in" if last_self_send is False else "")),
+                        "lastDirectionVerified": bool(last_self_send is True or unread_cnt > 0),
+                        "directionSource": ("vcat_self" if last_self_send is True else ("unread" if unread_cnt > 0 else "unverified_vcat")),
+                        "messageType": msg_type,
+                        "unreadCount": unread_cnt,
+                        "lastTime": last_time,
+                        "timeTs": last_ts,
+                        "postId": direct_post.get("postId", ""),
+                        "postTitle": direct_post.get("postTitle", ""),
+                        "postExcerpt": direct_post.get("postExcerpt", ""),
+                        "postUrl": direct_post.get("postUrl", ""),
+                        "postType": direct_post.get("postType", ""),
+                        "postMatchSource": "direct" if (direct_post.get("postId") or direct_post.get("postTitle") or direct_post.get("postUrl")) else "",
+                        "account_id": acc_info["id"] if acc_info else None,
+                        "account_nickname": (acc_info.get("nickname") if acc_info else None) or raw.get("accountNickname") or raw.get("accountName") or raw_acc_str or "",
+                        "platform": plat_val,
+                        "platform_name": (acc_info.get("platform_name") if acc_info else None) or PLATFORM_CN_MAP.get(plat_val, plat_val),
+                    }
+                    all_fetched.append(entry)
+                    if not self._within_interaction_period(last_ts, days_clamped, now_bj=now_bj):
+                        continue
+                    in_period.append(entry)
+                    peer_keys = [k for k in (peer_uid, peer_nick) if k]
+                    pending_enrich.append((entry, nid, eff_vuid, plat_val, direct_post, peer_keys, last_msg))
+
+        _collect_sessions_from_nodes(by_node, allow_unfiltered=True)
+        if not in_period and alt_by_node:
+            _collect_sessions_from_nodes(alt_by_node, allow_unfiltered=False)
+
         if pending_enrich:
-            # Apply persisted SQLite direction cache first; cap synchronous refresh=False probes (0 on incremental, <=3 on live)
-            # and NEVER flood background with 25 historical read sessions (only unread sessions <=3, rest lazy on modal open).
+            # Apply persisted SQLite direction/latest-message cache instantaneously (0ms);
+            # for unverified sessions on live loads, allow <=3 fast local-only probes (refresh=False, requires_rate_limit=False, ~20ms each!)
+            # and push unread/uncached sessions to non-blocking background refresh.
             dir_updates: dict[tuple[str, str], dict[str, Any]] = {}
             bg_calib_targets: list[dict[str, Any]] = []
             cache_probe_budget = 0 if mode_norm == "incremental" else 3
-            for entry, nid, eff_vuid, plat_val, _, _, last_msg in pending_enrich:
-                if entry.get("lastDirectionVerified"):
-                    continue
+            sorted_pending = sorted(
+                pending_enrich,
+                key=lambda tup: (
+                    0 if int(tup[0].get("unreadCount") or 0) > 0 else 1,
+                    tup[0].get("timeTs") is None,
+                    -(tup[0].get("timeTs") or 0),
+                ),
+            )
+            for idx_p, (entry, nid, eff_vuid, plat_val, _, _, last_msg) in enumerate(sorted_pending):
                 acc_id_s = str(entry.get("account_id") or "")
                 sid_s = str(entry.get("sessionId") or "")
                 if not (acc_id_s and sid_s):
                     continue
                 ckey = f"{acc_id_s}:{sid_s}"
                 cached_dir = dir_cache.get(ckey)
-                if cached_dir and self._direction_cache_matches(cached_dir, last_msg, str(entry.get("lastTime") or ""), entry.get("timeTs")):
-                    real_self = bool(cached_dir["last_self_send"])
-                    entry["lastSelfSend"] = real_self
-                    entry["lastDirection"] = "out" if real_self else "in"
-                    entry["lastDirectionVerified"] = True
-                    entry["directionSource"] = "verified_thread"
+                if cached_dir:
+                    c_ts = cached_dir.get("last_ts")
+                    e_ts = entry.get("timeTs")
+                    c_msg = str(cached_dir.get("last_msg") or "").strip()
+                    c_time = str(cached_dir.get("last_time") or "").strip()
+                    c_type = str(cached_dir.get("last_msg_type") or "")
+                    if c_msg and c_ts is not None and (e_ts is None or int(c_ts) >= int(e_ts) - 5):
+                        if int(c_ts) > int(e_ts or 0) or not last_msg:
+                            entry["lastMessage"] = c_msg
+                            if c_type:
+                                entry["messageType"] = c_type
+                            if c_time:
+                                entry["lastTime"] = c_time
+                            entry["timeTs"] = int(c_ts)
+                    if self._direction_cache_matches(cached_dir, str(entry.get("lastMessage") or ""), str(entry.get("lastTime") or ""), entry.get("timeTs")):
+                        real_self = bool(cached_dir["last_self_send"])
+                        entry["lastSelfSend"] = real_self
+                        entry["lastDirection"] = "out" if real_self else "in"
+                        entry["lastDirectionVerified"] = True
+                        entry["directionSource"] = "verified_thread"
+                        continue
+                if entry.get("lastDirectionVerified"):
                     continue
                 probed = False
                 if cache_probe_budget > 0 and eff_vuid:
@@ -10222,7 +10405,7 @@ class VcatOperationsService:
                             action_type="get_session_messages",
                             tool_name="vcat_get_session_messages",
                             arguments={"sessionId": sid_s, "uid": eff_vuid, "limit": 10, "refresh": False},
-                            requires_rate_limit=True,
+                            requires_rate_limit=False,
                             priority=call_priority,
                             ttl_sec=call_ttl,
                             single_flight=True,
@@ -10242,11 +10425,22 @@ class VcatOperationsService:
                                 entry["lastDirection"] = "out" if real_self else "in"
                                 entry["lastDirectionVerified"] = True
                                 entry["directionSource"] = "verified_thread"
+                                i_msg = str(info.get("last_msg") or "").strip()
+                                i_ts = info.get("last_ts")
+                                e_ts = entry.get("timeTs")
+                                if i_msg and (i_ts is None or e_ts is None or int(i_ts) >= int(e_ts) - 5):
+                                    if i_ts is not None and int(i_ts) > int(e_ts or 0):
+                                        entry["lastMessage"] = i_msg
+                                        if info.get("last_msg_type"):
+                                            entry["messageType"] = info["last_msg_type"]
+                                        if info.get("last_time"):
+                                            entry["lastTime"] = info["last_time"]
+                                        entry["timeTs"] = int(i_ts)
                                 dir_updates[(acc_id_s, sid_s)] = info
                                 probed = True
                     except Exception:
                         pass
-                if not probed and eff_vuid and int(entry.get("unreadCount") or 0) > 0:
+                if not probed and eff_vuid and (int(entry.get("unreadCount") or 0) > 0 or idx_p < 3):
                     bg_calib_targets.append({
                         "node_id": nid,
                         "account_id": acc_id_s,
@@ -10270,7 +10464,7 @@ class VcatOperationsService:
                 by_node,
                 uid_to_acc,
                 needed_post_ids=needed_post_ids,
-                fetch_missing_accounts=has_post_hint,
+                fetch_missing_accounts=has_post_hint and mode_norm == "live",
             )
             for entry, _nid, eff_vuid, plat_val, direct_post, peer_keys, last_msg in pending_enrich:
                 resolved, source = self._resolve_interaction_post(
@@ -10325,12 +10519,33 @@ class VcatOperationsService:
                 if self._within_interaction_period(old.get("timeTs"), days_clamped, now_bj=now_bj):
                     merged_rows.append(old)
 
+        if not merged_rows:
+            cross_cached = self._find_cross_node_view_cache(
+                actor,
+                "dm_sessions",
+                ordered_accs,
+                account_id=account_id,
+                days_clamped=days_clamped,
+                now_bj=now_bj,
+            )
+            if cross_cached:
+                s_items, s_fetched, s_age = cross_cached
+                return _build_session_response(
+                    s_items,
+                    fetched_at=s_fetched,
+                    from_cache=True,
+                    stale=True,
+                    cache_age_sec=s_age,
+                    diag_list=diag,
+                    notice_text="当前本机发布端暂未拉取到新私信，已为您展示在其他设备同步的缓存记录；如需本机实时更新，请在本机发布端打开账号互动页同步一次。",
+                )
+
         if not errors or all_fetched:
             annotated_for_snap = self._apply_dm_read_state(actor.id, all_fetched or merged_rows)
             self._save_dm_unread_snapshot(actor.id, annotated_for_snap, account_id=account_id)
         fetched_str = now_bj.strftime("%Y-%m-%d %H:%M:%S")
         eff_unread_sig = probed_unread_sig if probed_unread_sig is not None else self._unread_signature_from_sessions(merged_rows)
-        if not errors or merged_rows:
+        if merged_rows or (not errors and not cached_items):
             self._save_interaction_view_cache(
                 actor.id,
                 "dm_sessions",
@@ -10527,6 +10742,7 @@ class VcatOperationsService:
                     items[f"{acc_id}:{sid}"] = {
                         "last_self_send": bool(val.get("last_self_send")),
                         "last_msg": str(val.get("last_msg") or "")[:160],
+                        "last_msg_type": str(val.get("last_msg_type") or ""),
                         "last_time": str(val.get("last_time") or ""),
                         "last_ts": val.get("last_ts"),
                         "updated_at": ts,
@@ -10574,7 +10790,7 @@ class VcatOperationsService:
         raw_rows = self._extract_interaction_rows(payload)
         if not raw_rows:
             return None
-        parsed: list[tuple[int, int | None, bool, str, str]] = []
+        parsed: list[tuple[int, int | None, bool, str, str, str]] = []
         for idx, raw in enumerate(raw_rows):
             if not isinstance(raw, dict):
                 continue
@@ -10591,7 +10807,7 @@ class VcatOperationsService:
                 peer_nickname=peer_nickname,
                 sender_name=sender_name,
             )
-            txt, _ = self._format_interaction_content(
+            txt, msg_type = self._format_interaction_content(
                 raw.get("text") or raw.get("content") or raw.get("message") or raw.get("msg") or raw.get("body"),
                 raw,
             )
@@ -10599,15 +10815,16 @@ class VcatOperationsService:
                 raw.get("createTime") or raw.get("create_time") or raw.get("sendTime") or raw.get("send_time") or raw.get("time") or raw.get("timestamp") or raw.get("createdAt"),
                 now_bj=now_bj,
             )
-            parsed.append((idx, c_ts, bool(is_self), txt, c_time))
+            parsed.append((idx, c_ts, bool(is_self), txt, msg_type, c_time))
         if not parsed:
             return None
         if sum(1 for item in parsed if item[1] is not None) >= 2:
             parsed.sort(key=lambda item: (item[1] is None, item[1] or 0, item[0]))
-        _, latest_ts, latest_self, latest_txt, latest_time = parsed[-1]
+        _, latest_ts, latest_self, latest_txt, latest_type, latest_time = parsed[-1]
         return {
             "last_self_send": latest_self,
             "last_msg": latest_txt,
+            "last_msg_type": latest_type,
             "last_time": latest_time,
             "last_ts": latest_ts,
         }
@@ -10706,6 +10923,34 @@ class VcatOperationsService:
                                     actor_snap.id,
                                     {(str(item["account_id"]), str(item["session_id"])): info},
                                 )
+
+                                def _patch_bg_latest(view_entry: dict[str, Any], _item=item, _info=info) -> bool:
+                                    hit = False
+                                    for row_item in (view_entry.get("items") or []):
+                                        if (
+                                            isinstance(row_item, dict)
+                                            and str(row_item.get("account_id") or "") == str(_item["account_id"])
+                                            and str(row_item.get("sessionId") or "") == str(_item["session_id"])
+                                        ):
+                                            row_item["lastSelfSend"] = bool(_info["last_self_send"])
+                                            row_item["lastDirection"] = "out" if _info["last_self_send"] else "in"
+                                            row_item["lastDirectionVerified"] = True
+                                            row_item["directionSource"] = "verified_thread"
+                                            if _info.get("last_msg"):
+                                                i_ts = _info.get("last_ts")
+                                                r_ts = row_item.get("timeTs")
+                                                if i_ts is None or r_ts is None or int(i_ts) >= int(r_ts) - 5:
+                                                    row_item["lastMessage"] = _info["last_msg"]
+                                                    if _info.get("last_msg_type"):
+                                                        row_item["messageType"] = _info["last_msg_type"]
+                                                    if _info.get("last_time"):
+                                                        row_item["lastTime"] = _info["last_time"]
+                                                    if i_ts is not None:
+                                                        row_item["timeTs"] = int(i_ts)
+                                            hit = True
+                                    return hit
+
+                                self._mutate_interaction_view_caches(actor_snap.id, "dm_sessions", _patch_bg_latest)
                     except Exception:
                         pass
                     time.sleep(0.35)
@@ -11432,6 +11677,12 @@ class VcatOperationsService:
         tz_bj = timezone(timedelta(hours=8))
         now_bj = datetime.now(tz_bj)
         acc, _ = self._resolve_accessible_account(actor, account_id, write=refresh)
+        tkey = (actor.id, acc.id, session_id)
+        if not refresh:
+            with self._dm_thread_cache_lock:
+                cached_thread = self._dm_thread_cache.get(tkey)
+            if cached_thread and (time.monotonic() - cached_thread[0]) <= self._DM_THREAD_CACHE_TTL_SEC:
+                return copy.deepcopy(cached_thread[1])
         _, res = self._execute_mcp(
             actor=actor,
             node_id=None,
@@ -11531,7 +11782,7 @@ class VcatOperationsService:
                 by_node_single,
                 uid_to_acc_single,
                 needed_post_ids=needed_pids,
-                fetch_missing_accounts=bool(eff_vuid),
+                fetch_missing_accounts=bool(eff_vuid and refresh),
             )
             if meta_direct.get("postId") or meta_direct.get("postTitle") or meta_direct.get("postUrl"):
                 rp, rs = self._resolve_interaction_post(post_lookup, v_uid=eff_vuid, platform=plat_val, direct=meta_direct)
@@ -11555,17 +11806,26 @@ class VcatOperationsService:
             self._remember_dm_session_post(actor.id, acc.id, session_id, related_post)
             related_post = {**related_post, "postMatchSource": related_source}
         latest_self_send: bool | None = None
+        latest_msg_text = ""
+        latest_msg_type = ""
+        latest_msg_time = ""
+        latest_msg_ts: int | None = None
         if out_list:
             latest = out_list[-1]
             latest_self_send = bool(latest.get("isSelf"))
+            latest_msg_text = str(latest.get("text") or "")
+            latest_msg_type = str(latest.get("messageType") or "")
+            latest_msg_time = str(latest.get("createTime") or "")
+            latest_msg_ts = latest.get("timeTs")
             self._save_dm_direction_cache(
                 actor.id,
                 {
                     (acc.id, session_id): {
                         "last_self_send": latest_self_send,
-                        "last_msg": str(latest.get("text") or ""),
-                        "last_time": str(latest.get("createTime") or ""),
-                        "last_ts": latest.get("timeTs"),
+                        "last_msg": latest_msg_text,
+                        "last_msg_type": latest_msg_type,
+                        "last_time": latest_msg_time,
+                        "last_ts": latest_msg_ts,
                     }
                 },
             )
@@ -11582,7 +11842,17 @@ class VcatOperationsService:
                         item["lastDirection"] = "out" if latest_self_send else "in"
                         item["lastDirectionVerified"] = True
                         item["directionSource"] = "verified_thread"
+                        if latest_msg_text:
+                            item["lastMessage"] = latest_msg_text
+                            item["messageType"] = latest_msg_type
+                        if latest_msg_time:
+                            item["lastTime"] = latest_msg_time
+                        if latest_msg_ts is not None:
+                            item["timeTs"] = latest_msg_ts
+                        item["unreadCount"] = 0
                         hit = True
+                if hit:
+                    view_entry["unread_sig"] = self._unread_signature_from_sessions(view_entry.get("items") or [])
                 return hit
 
             self._mutate_interaction_view_caches(actor.id, "dm_sessions", _patch_dir)
@@ -11592,7 +11862,7 @@ class VcatOperationsService:
             session_id,
             latest_msg=(out_list[-1] if out_list else None),
         )
-        return {
+        response_payload = {
             "list": out_list,
             "total": len(out_list),
             "sessionId": session_id,
@@ -11603,9 +11873,18 @@ class VcatOperationsService:
             "lastSelfSend": latest_self_send,
             "lastDirection": ("out" if latest_self_send is True else ("in" if latest_self_send is False else "")),
             "lastDirectionVerified": latest_self_send is not None,
+            "latestMessage": latest_msg_text,
+            "latestMessageType": latest_msg_type,
+            "latestTime": latest_msg_time,
+            "latestTimeTs": latest_msg_ts,
             "relatedPost": related_post,
             "fetched_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
         }
+        with self._dm_thread_cache_lock:
+            if len(self._dm_thread_cache) > 120:
+                self._dm_thread_cache.clear()
+            self._dm_thread_cache[tkey] = (time.monotonic(), copy.deepcopy(response_payload))
+        return response_payload
 
     def draft_interaction_reply(
         self,
@@ -11792,6 +12071,8 @@ class VcatOperationsService:
             return hit
 
         self._mutate_interaction_view_caches(actor.id, "dm_sessions", _patch_sent)
+        with self._dm_thread_cache_lock:
+            self._dm_thread_cache.pop((actor.id, acc.id, session_id), None)
         return res.payload if isinstance(res.payload, dict) else {"ok": True}
 
     def list_monitors(self, actor: User, node_id: str | None = None) -> dict[str, Any]:

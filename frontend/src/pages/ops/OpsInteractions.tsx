@@ -195,6 +195,7 @@ export default function OpsInteractions({
     [messages, setMessages] = useState<Row[]>([]),
     [msgFetchedAt, setMsgFetchedAt] = useState(""),
     [msgLoading, setMsgLoading] = useState(false),
+    [msgRefreshingLive, setMsgRefreshingLive] = useState(false),
     [msgDraft, setMsgDraft] = useState(""),
     [recentOpen, setRecentOpen] = useState(false),
     [recentAcc, setRecentAcc] = useState(""),
@@ -212,6 +213,8 @@ export default function OpsInteractions({
   const dmThreadRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollToBottomRef = useRef(false);
   const skipNextAutoLoadRef = useRef(false);
+  const activeSessionSeqRef = useRef(0);
+  const swrRunSeqRef = useRef(0);
 
   const dmHbInFlightRef = useRef(false);
   const commentHbInFlightRef = useRef(false);
@@ -296,20 +299,49 @@ export default function OpsInteractions({
   };
 
   const mergeSessionDirection = (target: Row, payload?: Row | null) => {
-    if (!payload || payload.lastDirectionVerified !== true) return;
+    if (!payload) return;
+    const hasDir = payload.lastDirectionVerified === true;
     const isSelf = Boolean(payload.lastSelfSend === true || payload.lastDirection === "out");
-    setSessions((prev) =>
-      prev.map((item) => {
+    const listArr = Array.isArray(payload.list) ? (payload.list as Row[]) : [];
+    const tail = listArr.length ? listArr[listArr.length - 1] : null;
+    const latestMsg = String(payload.latestMessage || tail?.text || tail?.content || "").trim();
+    const latestType = String(payload.latestMessageType || tail?.messageType || "");
+    const latestTime = String(payload.latestTime || tail?.createTime || "").trim();
+    const latestTs =
+      typeof payload.latestTimeTs === "number"
+        ? payload.latestTimeTs
+        : typeof tail?.timeTs === "number"
+          ? tail.timeTs
+          : undefined;
+    if (!hasDir && !latestMsg) return;
+    setSessions((prev) => {
+      let changed = false;
+      const next = prev.map((item) => {
         if (item.sessionId !== target.sessionId || item.account_id !== target.account_id) return item;
-        return {
-          ...item,
-          lastSelfSend: isSelf,
-          lastDirection: isSelf ? "out" : "in",
-          lastDirectionVerified: true,
-          directionSource: "verified_thread",
-        };
-      }),
-    );
+        changed = true;
+        const patchObj: Row = { ...item };
+        if (hasDir) {
+          patchObj.lastSelfSend = isSelf;
+          patchObj.lastDirection = isSelf ? "out" : "in";
+          patchObj.lastDirectionVerified = true;
+          patchObj.directionSource = "verified_thread";
+        }
+        if (latestMsg) {
+          patchObj.lastMessage = latestMsg;
+          patchObj.messageType = latestType;
+        }
+        if (latestTime) patchObj.lastTime = latestTime;
+        if (latestTs !== undefined) patchObj.timeTs = latestTs;
+        return patchObj;
+      });
+      if (!changed) return prev;
+      return [...next].sort((a, b) => {
+        const ua = Number(a.unreadCount || 0) > 0 ? 0 : 1;
+        const ub = Number(b.unreadCount || 0) > 0 ? 0 : 1;
+        if (ua !== ub) return ua - ub;
+        return Number(b.timeTs || 0) - Number(a.timeTs || 0);
+      });
+    });
   };
 
   const syncUnreadTracking = (rows: Row[], { notifyNew }: { notifyNew: boolean }) => {
@@ -367,16 +399,25 @@ export default function OpsInteractions({
   };
 
   const load = (accId = selectedAcc, days = periodDays, mode: "cache_first" | "live" = "cache_first") => {
+    const reqSeq = ++swrRunSeqRef.current;
     const params = new URLSearchParams();
     if (accId) params.set("account_id", accId);
     if (days && days !== "0") params.set("days", days);
     params.set("mode", mode);
     const qs = `?${params.toString()}`;
+    const liveParams = new URLSearchParams();
+    if (accId) liveParams.set("account_id", accId);
+    if (days && days !== "0") liveParams.set("days", days);
+    liveParams.set("mode", "live");
+    const liveQs = `?${liveParams.toString()}`;
     setLoading(true);
     setNotice("");
     const notices: string[] = [];
+    let needLiveComments = false;
+    let needLiveSessions = false;
     Promise.allSettled([
       api<Row>(`/ops/comments${qs}`, { cache: "no-store" }).then((d) => {
+        if (reqSeq !== swrRunSeqRef.current) return;
         const rows = d.list || [];
         setComments(rows);
         syncCommentTracking(rows, { notifyNew: false });
@@ -386,8 +427,12 @@ export default function OpsInteractions({
         if (d.fetched_at) setCommentFetchedAt(String(d.fetched_at));
         if (d.notice) notices.push(String(d.notice));
         onUnreadChangeRef.current?.();
+        if (mode === "cache_first" && d.from_cache && (Number(d.cache_age_sec || 0) > 25 || rows.length === 0)) {
+          needLiveComments = true;
+        }
       }),
       api<Row>(`/ops/messages/sessions${qs}`, { cache: "no-store" }).then((d) => {
+        if (reqSeq !== swrRunSeqRef.current) return;
         const rows = d.list || [];
         setSessions(rows);
         syncUnreadTracking(rows, { notifyNew: false });
@@ -396,9 +441,13 @@ export default function OpsInteractions({
         if (d.fetched_at) setSessionFetchedAt(String(d.fetched_at));
         if (d.notice && !notices.includes(String(d.notice))) notices.push(String(d.notice));
         onUnreadChangeRef.current?.();
+        if (mode === "cache_first" && d.from_cache && (Number(d.cache_age_sec || 0) > 15 || rows.length === 0)) {
+          needLiveSessions = true;
+        }
       }),
     ])
       .then((results) => {
+        if (reqSeq !== swrRunSeqRef.current) return;
         for (const r of results) {
           if (r.status === "rejected") {
             const msg = getError(r.reason);
@@ -406,8 +455,41 @@ export default function OpsInteractions({
           }
         }
         if (notices.length) setNotice(notices[0]);
+        // Stale-while-revalidate: UI already rendered cached rows instantly; silently fetch fresh live data in background.
+        if (needLiveSessions) {
+          void api<Row>(`/ops/messages/sessions${liveQs}`, { cache: "no-store" })
+            .then((d) => {
+              if (reqSeq !== swrRunSeqRef.current) return;
+              const rows = d.list || [];
+              setSessions(rows);
+              syncUnreadTracking(rows, { notifyNew: false });
+              setSessionFromCache(Boolean(d.from_cache));
+              if (d.fetched_at) setSessionFetchedAt(String(d.fetched_at));
+              if (d.allow_interaction_write !== undefined) setAllowWrite(Boolean(d.allow_interaction_write));
+              if (d.notice && !rows.length) setNotice(String(d.notice));
+              onUnreadChangeRef.current?.();
+            })
+            .catch(() => {});
+        }
+        if (needLiveComments) {
+          void api<Row>(`/ops/comments${liveQs}`, { cache: "no-store" })
+            .then((d) => {
+              if (reqSeq !== swrRunSeqRef.current) return;
+              const rows = d.list || [];
+              setComments(rows);
+              syncCommentTracking(rows, { notifyNew: false });
+              if (d.summary_counts) setSummary(d.summary_counts);
+              setCommentFromCache(Boolean(d.from_cache));
+              if (d.fetched_at) setCommentFetchedAt(String(d.fetched_at));
+              if (d.notice && !rows.length) setNotice(String(d.notice));
+              onUnreadChangeRef.current?.();
+            })
+            .catch(() => {});
+        }
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (reqSeq === swrRunSeqRef.current) setLoading(false);
+      });
   };
 
   useEffect(() => {
@@ -869,6 +951,7 @@ export default function OpsInteractions({
 
   async function openSessionModal(s: Row) {
     if (!s.account_id) return;
+    const seq = ++activeSessionSeqRef.current;
     const sessionUnread = Number(s.unreadCount || 0);
     if (sessionUnread > 0) {
       const nextDmUnread = Math.max(0, sessionCounts.unreadMessages - sessionUnread);
@@ -887,18 +970,54 @@ export default function OpsInteractions({
     setMsgDraft("");
     setMessages([]);
     setMsgLoading(true);
+    setMsgRefreshingLive(false);
+    let fastLoaded = false;
     try {
-      const d = await api<Row>(buildSessionMessagesUrl(s, true));
-      pendingScrollToBottomRef.current = true;
-      setMessages(d.list || []);
-      setMsgFetchedAt(String(d.fetched_at || ""));
-      if (d.relatedPost) mergeSessionRelatedPost(s, d.relatedPost);
-      mergeSessionDirection(s, d);
+      // Stage 1: Instant local cache open (~100-300ms) so users read the conversation immediately
+      const fast = await api<Row>(buildSessionMessagesUrl(s, false), { cache: "no-store" });
+      if (seq !== activeSessionSeqRef.current) return;
+      const fastList = fast.list || [];
+      if (fastList.length > 0) {
+        fastLoaded = true;
+        pendingScrollToBottomRef.current = true;
+        setMessages(fastList);
+        setMsgFetchedAt(String(fast.fetched_at || ""));
+        if (fast.relatedPost) mergeSessionRelatedPost(s, fast.relatedPost);
+        mergeSessionDirection(s, fast);
+        onUnreadChangeRef.current?.();
+        setMsgLoading(false);
+      }
+    } catch {
+      // Proceed to live fetch below
+    }
+    if (seq !== activeSessionSeqRef.current) return;
+    // Stage 2: Background live sync to pull any brand-new platform messages & update session latest preview
+    if (fastLoaded) {
+      setMsgRefreshingLive(true);
+    }
+    try {
+      const live = await api<Row>(buildSessionMessagesUrl(s, true), { cache: "no-store" });
+      if (seq !== activeSessionSeqRef.current) return;
+      const liveList = live.list || [];
+      const el = dmThreadRef.current;
+      const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight <= 100;
+      if (!fastLoaded || nearBottom) {
+        pendingScrollToBottomRef.current = true;
+      }
+      setMessages(liveList);
+      setMsgFetchedAt(String(live.fetched_at || ""));
+      if (live.relatedPost) mergeSessionRelatedPost(s, live.relatedPost);
+      mergeSessionDirection(s, live);
       onUnreadChangeRef.current?.();
     } catch (err) {
-      setNotice(getError(err));
+      if (seq === activeSessionSeqRef.current && !fastLoaded) {
+        setNotice(getError(err));
+      }
     } finally {
-      setMsgLoading(false);
+      if (seq === activeSessionSeqRef.current) {
+        setMsgLoading(false);
+        setMsgRefreshingLive(false);
+      }
     }
   }
 
@@ -1695,8 +1814,10 @@ export default function OpsInteractions({
         <Modal
           title={`私信对话 · ${msgTarget.peerNickname || msgTarget.nickname || "对方"}`}
           onClose={() => {
+            activeSessionSeqRef.current += 1;
             setMsgTarget(null);
             setMsgRelatedPost(null);
+            setMsgRefreshingLive(false);
             setMsgActionError("");
           }}
         >
@@ -1740,7 +1861,12 @@ export default function OpsInteractions({
                   <span className="muted">· 原帖：{rp.postTitle}</span>
                 );
               })()}
-              {heartbeatSec !== "0" && (
+              {msgRefreshingLive && (
+                <span className="muted dm-sync-clock" style={{ color: "#2563eb" }}>
+                  <Loader2 size={12} className="spin" /> 同步最新消息…
+                </span>
+              )}
+              {heartbeatSec !== "0" && !msgRefreshingLive && (
                 <span className="muted dm-sync-clock" title="窗口开启时每 15 秒静默同步">
                   <Radio size={12} /> 自动同步
                 </span>

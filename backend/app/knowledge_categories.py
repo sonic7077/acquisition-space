@@ -75,11 +75,25 @@ ROOT_GROUP_PREFIX = {
 }
 
 
+def _collect_tree_ids(nodes: list[dict]) -> set[str]:
+    ids: set[str] = set()
+    for n in nodes:
+        if isinstance(n, dict) and n.get('id'):
+            ids.add(n['id'])
+            ids.update(_collect_tree_ids(n.get('children') or []))
+    return ids
+
+
+FRAMEWORK_IDS = frozenset(_collect_tree_ids(TREE))
+
+
 def flatten(nodes=TREE, parent='', parent_id=None, depth=1):
     result = []
     for n in nodes:
         path = parent + '/' + n['name'] if parent else n['name']
         children = n.get('children') or []
+        is_protected = n['id'] in PROTECTED_IDS
+        is_builtin = n['id'] in FRAMEWORK_IDS
         result.append({
             **n,
             'children': children,
@@ -87,7 +101,9 @@ def flatten(nodes=TREE, parent='', parent_id=None, depth=1):
             'parent_id': parent_id,
             'depth': depth,
             'leaf': not children,
-            'protected': n['id'] in PROTECTED_IDS,
+            'protected': is_protected,
+            'builtin': is_builtin,
+            'deletable': not is_builtin and not is_protected,
         })
         result.extend(flatten(children, path, n['id'], depth + 1))
     return result
@@ -133,10 +149,56 @@ def tree_scope_key(user) -> str:
     return f'kb-tree-user-{user.id}'
 
 
+def _clone_missing_subtree(canon: dict, existing_ids: set[str]) -> dict:
+    cloned_children = []
+    for child in canon.get('children') or []:
+        if child['id'] not in existing_ids:
+            cloned_children.append(_clone_missing_subtree(child, existing_ids))
+    return {'id': canon['id'], 'name': canon['name'], 'children': cloned_children}
+
+
+def _merge_builtin_level(existing: list[dict], canonical: list[dict], all_existing_ids: set[str]) -> bool:
+    changed = False
+    by_id = {n['id']: n for n in existing if isinstance(n, dict) and n.get('id')}
+    last_seen_idx = -1
+    for canon in canonical:
+        cid = canon['id']
+        if cid in by_id:
+            cur_idx = next(i for i, n in enumerate(existing) if isinstance(n, dict) and n.get('id') == cid)
+            last_seen_idx = max(last_seen_idx, cur_idx)
+            target = by_id[cid]
+            if canon.get('children'):
+                children = target.setdefault('children', [])
+                if _merge_builtin_level(children, canon['children'], all_existing_ids):
+                    changed = True
+        elif cid not in all_existing_ids:
+            restored = _clone_missing_subtree(canon, all_existing_ids)
+            insert_at = min(len(existing), last_seen_idx + 1)
+            existing.insert(insert_at, restored)
+            by_id[cid] = restored
+            all_existing_ids.update(_collect_tree_ids([restored]))
+            last_seen_idx = insert_at
+            changed = True
+    return changed
+
+
+def ensure_framework_nodes(tree: list[dict]) -> tuple[list[dict], bool]:
+    """Restore any accidentally deleted built-in framework directories without altering custom nodes."""
+    working = copy.deepcopy(tree) if isinstance(tree, list) and tree else copy.deepcopy(TREE)
+    all_ids = _collect_tree_ids(working)
+    changed = _merge_builtin_level(working, TREE, all_ids)
+    return working, changed
+
+
 def get_user_tree(db, user) -> list[dict]:
     row = db.get(Record, tree_scope_key(user))
     if row and isinstance(row.payload, dict) and isinstance(row.payload.get('tree'), list) and row.payload['tree']:
-        return copy.deepcopy(row.payload['tree'])
+        repaired, changed = ensure_framework_nodes(row.payload['tree'])
+        if changed:
+            row.payload = {**row.payload, 'tree': repaired}
+            row.updated_at = now()
+            db.flush()
+        return repaired
     return copy.deepcopy(TREE)
 
 
@@ -303,6 +365,8 @@ def delete_category(db, user, cat_id: str, *, move_to_category_id: str | None = 
     sub_ids = _subtree_ids(target)
     if sub_ids & PROTECTED_IDS:
         raise HTTPException(422, '「1-老板说明书 / 老板说明书」为系统自动同步目录，不支持删除')
+    if sub_ids & FRAMEWORK_IDS:
+        raise HTTPException(422, '知识库默认主题框架目录不支持删除，仅支持在此基础上增删改自定义目录')
 
     new_tree = copy.deepcopy(tree)
     found_new = _find_node_with_ancestors(new_tree, cat_id)
@@ -434,9 +498,14 @@ def migrate(db, Record):
         Record.kind.in_(('knowledge', 'import_batch')), Record.ip_id.is_not(None),
     ).values(ip_id=None))
     custom_ids: set[str] = set()
+    ts = now()
     for tree_row in db.scalars(select(Record).where(Record.kind == 'knowledge_tree')):
         if isinstance(tree_row.payload, dict) and isinstance(tree_row.payload.get('tree'), list):
-            for n in flatten(tree_row.payload['tree']):
+            repaired, changed = ensure_framework_nodes(tree_row.payload['tree'])
+            if changed:
+                tree_row.payload = {**tree_row.payload, 'tree': repaired}
+                tree_row.updated_at = ts
+            for n in flatten(repaired):
                 if n['leaf']:
                     custom_ids.add(n['id'])
     for row in db.scalars(select(Record).where(Record.kind == 'knowledge')):

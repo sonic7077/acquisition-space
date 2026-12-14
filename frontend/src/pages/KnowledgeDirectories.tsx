@@ -1,4 +1,5 @@
-import { ChevronRight, FolderOpen, Folder, FolderPlus, Plus, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, FolderOpen, Folder, FolderPlus, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import type { Row } from '../api';
 
 export type KnowledgeCategory = {
@@ -15,6 +16,8 @@ export type CategoryInfo = {
   depth?: number;
   leaf: boolean;
   protected?: boolean;
+  builtin?: boolean;
+  deletable?: boolean;
 };
 
 interface Props {
@@ -24,6 +27,7 @@ interface Props {
   selected: string;
   onSelect: (id: string) => void;
   onAddDir?: (parentId: string | null) => void;
+  onRenameDir?: (info: CategoryInfo) => void;
   onDeleteDir?: (info: CategoryInfo) => void;
 }
 
@@ -34,6 +38,7 @@ export default function KnowledgeDirectories({
   selected,
   onSelect,
   onAddDir,
+  onRenameDir,
   onDeleteDir,
 }: Props) {
   const byId = new Map(categories.map((item) => [item.id, item]));
@@ -46,8 +51,12 @@ export default function KnowledgeDirectories({
   }
 
   function renderActions(info?: CategoryInfo) {
-    if (!info || info.protected || (!onAddDir && !onDeleteDir)) return null;
+    if (!info || info.protected || (!onAddDir && !onRenameDir && !onDeleteDir)) return null;
     const canAddChild = Boolean(onAddDir) && (info.depth ?? 1) < 4;
+    const canModifyCustom = info.deletable !== false && !info.builtin;
+    const canRename = Boolean(onRenameDir) && canModifyCustom;
+    const canDelete = Boolean(onDeleteDir) && canModifyCustom;
+    if (!canAddChild && !canRename && !canDelete) return null;
     return (
       <span className="kb-dir-actions">
         {canAddChild && (
@@ -65,16 +74,31 @@ export default function KnowledgeDirectories({
             <Plus size={12} />
           </button>
         )}
-        {onDeleteDir && (
+        {canRename && (
+          <button
+            type="button"
+            className="kb-dir-icon-btn"
+            aria-label={`重命名目录 ${info.name}`}
+            title="重命名自定义目录"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onRenameDir?.(info);
+            }}
+          >
+            <Pencil size={12} />
+          </button>
+        )}
+        {canDelete && (
           <button
             type="button"
             className="kb-dir-icon-btn danger"
             aria-label={`删除目录 ${info.name}`}
-            title="删除目录"
+            title="删除自定义目录"
             onClick={(e) => {
               e.preventDefault();
               e.stopPropagation();
-              onDeleteDir(info);
+              onDeleteDir?.(info);
             }}
           >
             <Trash2 size={12} />
@@ -143,7 +167,7 @@ export default function KnowledgeDirectories({
             type="button"
             className="kb-dir-add-top"
             aria-label="新建目录"
-            title="新建知识库目录"
+            title="新建自定义目录"
             onClick={() => onAddDir(null)}
           >
             <FolderPlus size={13} />
@@ -151,7 +175,7 @@ export default function KnowledgeDirectories({
           </button>
         )}
       </div>
-      <p>选择末级目录后导入资料，可按业务增减目录</p>
+      <p>默认框架目录不可删除，可在框架下自由增删改自定义目录</p>
       <button
         type="button"
         className={'kb-directory-leaf ' + (selected === 'all' ? 'active' : '')}
@@ -184,5 +208,189 @@ export function CategoryOptions({
           </option>
         ))}
     </>
+  );
+}
+
+function fuzzyMatchCategory(cat: CategoryInfo, rawQuery: string): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+  const hay = `${cat.name} ${cat.path}`.toLowerCase();
+  const tokens = q.split(/\s+/).filter(Boolean);
+  if (tokens.every((t) => hay.includes(t))) return true;
+  // Subsequence fallback so abbreviations like "案库" match "4-素材案例库"
+  let pos = 0;
+  for (const ch of q.replace(/\s+/g, '')) {
+    const idx = hay.indexOf(ch, pos);
+    if (idx < 0) return false;
+    pos = idx + 1;
+  }
+  return true;
+}
+
+export function CategoryCombobox({
+  categories,
+  value,
+  onChange,
+  excludeIds,
+  disabled,
+  ariaLabel = '导入末级目录',
+  placeholder = '输入目录名称模糊筛选，或点击选择末级目录',
+}: {
+  categories: CategoryInfo[];
+  value: string;
+  onChange: (id: string) => void;
+  excludeIds?: Set<string>;
+  disabled?: boolean;
+  ariaLabel?: string;
+  placeholder?: string;
+}) {
+  const leafOptions = useMemo(
+    () => categories.filter((c) => c.leaf && (!excludeIds || !excludeIds.has(c.id))),
+    [categories, excludeIds],
+  );
+  const selectedItem = useMemo(
+    () => leafOptions.find((c) => c.id === value) ?? null,
+    [leafOptions, value],
+  );
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [activeIdx, setActiveIdx] = useState(0);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  const filtered = useMemo(
+    () => leafOptions.filter((c) => fuzzyMatchCategory(c, query)),
+    [leafOptions, query],
+  );
+
+  useEffect(() => {
+    setActiveIdx(0);
+  }, [query, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    function onDocPointer(e: MouseEvent) {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+        setQuery('');
+      }
+    }
+    document.addEventListener('mousedown', onDocPointer);
+    return () => document.removeEventListener('mousedown', onDocPointer);
+  }, [open]);
+
+  function commit(id: string) {
+    onChange(id);
+    setOpen(false);
+    setQuery('');
+  }
+
+  return (
+    <div className="kb-cat-combo" ref={wrapRef}>
+      <div className={`kb-cat-combo-control${open ? ' is-open' : ''}${disabled ? ' is-disabled' : ''}`}>
+        <Search size={14} className="kb-cat-combo-icon" aria-hidden="true" />
+        <input
+          type="text"
+          role="combobox"
+          aria-label={ariaLabel}
+          aria-expanded={open}
+          aria-autocomplete="list"
+          disabled={disabled}
+          value={open ? query : (selectedItem?.path || '')}
+          placeholder={open ? '输入名称关键字模糊筛选（如：案例、医疗、金句）' : placeholder}
+          onFocus={() => {
+            if (!disabled) {
+              setOpen(true);
+              setQuery('');
+            }
+          }}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            if (!open) setOpen(true);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              setOpen(true);
+              setActiveIdx((i) => Math.min(Math.max(0, filtered.length - 1), i + 1));
+            } else if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              setActiveIdx((i) => Math.max(0, i - 1));
+            } else if (e.key === 'Enter' && open) {
+              e.preventDefault();
+              if (filtered[activeIdx]) commit(filtered[activeIdx].id);
+            } else if (e.key === 'Escape') {
+              setOpen(false);
+              setQuery('');
+            }
+          }}
+        />
+        {(value || query) && !disabled && (
+          <button
+            type="button"
+            className="kb-cat-combo-clear"
+            aria-label="清空所选目录"
+            title="清空"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              if (query) {
+                setQuery('');
+              } else {
+                onChange('');
+              }
+            }}
+          >
+            <X size={13} />
+          </button>
+        )}
+        <button
+          type="button"
+          className="kb-cat-combo-toggle"
+          aria-label={open ? '收起目录列表' : '展开目录列表'}
+          disabled={disabled}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            if (open) {
+              setOpen(false);
+              setQuery('');
+            } else {
+              setOpen(true);
+              setQuery('');
+            }
+          }}
+        >
+          <ChevronDown size={14} />
+        </button>
+      </div>
+      {open && !disabled && (
+        <div className="kb-cat-combo-menu" role="listbox" aria-label={`${ariaLabel}候选列表`}>
+          {filtered.length > 0 ? (
+            filtered.map((item, idx) => {
+              const isSelected = item.id === value;
+              const isActive = idx === activeIdx;
+              const parts = item.path.split('/');
+              const leafName = parts[parts.length - 1];
+              const parentPath = parts.slice(0, -1).join(' / ');
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  className={`kb-cat-combo-option${isSelected ? ' is-selected' : ''}${isActive ? ' is-active' : ''}`}
+                  onMouseEnter={() => setActiveIdx(idx)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => commit(item.id)}
+                >
+                  <span className="kb-cat-combo-name">{leafName}</span>
+                  {parentPath && <span className="kb-cat-combo-path">{parentPath}</span>}
+                </button>
+              );
+            })
+          ) : (
+            <div className="kb-cat-combo-empty">未找到包含「{query.trim()}」的末级目录</div>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

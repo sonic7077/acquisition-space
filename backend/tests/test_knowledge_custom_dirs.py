@@ -35,10 +35,17 @@ def test_knowledge_custom_directories_crud_and_file_transfer(tmp_path):
             '4-素材案例库', '5-方法论库', '6-内容生产',
         ]
 
-        # 2. Protected system directory cannot be deleted or have children added
+        # 2. Protected & built-in framework directories cannot be deleted
         assert admin.delete('/api/knowledge/categories/owner').status_code == 422
         assert admin.delete('/api/knowledge/categories/owner-manual').status_code == 422
+        assert admin.delete('/api/knowledge/categories/cases').status_code == 422
+        assert admin.delete('/api/knowledge/categories/cases-quotes').status_code == 422
+        assert admin.delete('/api/knowledge/categories/product-accident').status_code == 422
         assert admin.post('/api/knowledge/categories', json={'parent_id': 'owner-manual', 'name': '子目录'}).status_code == 422
+        init_by_id = {c['id']: c for c in init['categories']}
+        assert init_by_id['cases']['builtin'] is True
+        assert init_by_id['cases']['deletable'] is False
+        assert init_by_id['cases-quotes']['deletable'] is False
 
         # 3. Add custom sub-directory under 2-产品库 and a top-level custom directory
         created_pet = admin.post('/api/knowledge/categories', json={'parent_id': 'products', 'name': '宠物主粮'}).json()
@@ -88,10 +95,12 @@ def test_knowledge_custom_directories_crud_and_file_transfer(tmp_path):
         assert moved_batch.json()['moved_count'] == 2
         assert admin.get(f"/api/knowledge/{doc2['id']}").json()['category_path'] == '4-素材案例库/客户案例'
 
-        # 7. Delete empty default directory (意外险) and non-empty directory with file transfer
-        del_empty = admin.delete('/api/knowledge/categories/product-accident')
-        assert del_empty.status_code == 200, del_empty.text
-        assert all(c['id'] != 'product-accident' for c in del_empty.json()['categories'])
+        # 7. Built-in framework directories stay locked; custom directories can be renamed and deleted with transfer
+        assert admin.delete('/api/knowledge/categories/product-accident').status_code == 422
+        assert created_pet['created']['deletable'] is True
+        renamed_cat = admin.patch(f'/api/knowledge/categories/{cat_food_id}', json={'name': '高端猫粮专区'})
+        assert renamed_cat.status_code == 200, renamed_cat.text
+        assert renamed_cat.json()['renamed']['name'] == '高端猫粮专区'
 
         # Move doc2 back into sop_id, then require move_to_category_id when deleting sop_id
         assert admin.post('/api/knowledge/move', json={'ids': [doc2['id']], 'category_id': sop_id}).status_code == 200
@@ -100,6 +109,26 @@ def test_knowledge_custom_directories_crud_and_file_transfer(tmp_path):
         assert del_with_move.status_code == 200, del_with_move.text
         assert del_with_move.json()['moved_docs_count'] == 1
         assert admin.get(f"/api/knowledge/{doc2['id']}").json()['category_path'] == '5-方法论库/服务交付'
+
+        # 8. Simulate accidental deletion of 4-素材案例库 in stored DB record -> auto-restored in canonical order!
+        with app.state.Session.begin() as db:
+            tree_rows = list(db.query(Record).filter(Record.kind == 'knowledge_tree').all())
+            assert tree_rows
+            for tr in tree_rows:
+                stripped = [n for n in tr.payload['tree'] if n['id'] != 'cases']
+                tr.payload = {**tr.payload, 'tree': stripped}
+            migrate_knowledge(db, Record)
+
+        restored_resp = admin.get('/api/knowledge/categories').json()
+        restored_top = [n['name'] for n in restored_resp['tree']]
+        assert restored_top[:7] == [
+            '0-录音处理', '1-老板说明书', '2-产品库', '3-客户需求库',
+            '4-素材案例库', '5-方法论库', '6-内容生产',
+        ]
+        cases_node = next(n for n in restored_resp['tree'] if n['id'] == 'cases')
+        assert [c['name'] for c in cases_node['children']] == ['踩坑经验', '客户案例', '我的故事', '行业金句']
+        # Custom child under 2-产品库 is preserved!
+        assert any(c['id'] == cat_food_id for c in restored_resp['categories'])
 
 
 def test_knowledge_directory_tree_isolated_per_team_and_member_can_move_own_files(tmp_path):
@@ -117,7 +146,7 @@ def test_knowledge_directory_tree_isolated_per_team_and_member_can_move_own_file
         _login(c1, 'pet_leader', 'Password123!')
         add = c1.post('/api/knowledge/categories', json={'parent_id': 'products', 'name': '宠物洗护'}).json()
         wash_id = add['created']['id']
-        assert c1.delete('/api/knowledge/categories/product-medical').status_code == 200
+        assert c1.delete('/api/knowledge/categories/product-medical').status_code == 422
 
     # Team 2 still sees untouched default tree (strict tenant isolation)
     with TestClient(app) as c2:
