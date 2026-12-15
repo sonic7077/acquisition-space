@@ -38,7 +38,7 @@ TREE = [
             node('product-life-leveraged', '杠杆终身寿险'),
         ]),
         node('product-annuity', '年金险', [
-            node('product-annuity-fast', '快返养老年金险'),
+            node('product-annuity-fast', '快返年金险'),
             node('product-annuity-standard', '常规养老年金险'),
             node('product-annuity-personal', '个人养老年金险'),
         ]),
@@ -86,6 +86,9 @@ def _collect_tree_ids(nodes: list[dict]) -> set[str]:
 
 
 FRAMEWORK_IDS = frozenset(_collect_tree_ids(TREE))
+BUILTIN_RENAMES: dict[str, tuple[str, ...]] = {
+    'product-annuity-fast': ('快返养老年金险',),
+}
 
 
 def flatten(nodes=TREE, parent='', parent_id=None, depth=1):
@@ -168,6 +171,9 @@ def _merge_builtin_level(existing: list[dict], canonical: list[dict], all_existi
             cur_idx = next(i for i, n in enumerate(existing) if isinstance(n, dict) and n.get('id') == cid)
             last_seen_idx = max(last_seen_idx, cur_idx)
             target = by_id[cid]
+            if target.get('name') in BUILTIN_RENAMES.get(cid, ()) and target.get('name') != canon['name']:
+                target['name'] = canon['name']
+                changed = True
             if canon.get('children'):
                 children = target.setdefault('children', [])
                 if _merge_builtin_level(children, canon['children'], all_existing_ids):
@@ -476,6 +482,7 @@ def legacy_product_destination(key, title):
     aliases = {
         'product-critical-long-term': ('长期重疾险', '终身重疾险', '长期/终身重疾险'),
         'product-medical-tax': ('税优医疗', '税优防癌险', '税优医疗/防癌险'),
+        'product-annuity-fast': ('快返年金险', '快返年金', '快返养老年金险', '快返养老年金'),
     }
     matched = [candidate for candidate in candidates
                if any(label in title for label in aliases.get(candidate, (CATEGORIES[candidate]['name'],)))]
@@ -519,6 +526,8 @@ def migrate(db, Record):
         restored = GENERAL_LEAVES_BY_PATH.get(original) if isinstance(original, str) else None
         # Preserve files filed under user-defined custom categories across restarts.
         if key and key in custom_ids and key not in LEGACY_PRODUCTS and previous:
+            if key in BUILTIN_RENAMES and any(old in previous for old in BUILTIN_RENAMES[key]):
+                row.payload = {**payload, 'category_path': CATEGORIES[key]['path']}
             continue
         # The product-only release unfiled general documents and moved five known
         # reference files to standard medical insurance. Restore only those moves.

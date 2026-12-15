@@ -1,4 +1,5 @@
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from backend.app.db import Record
 from backend.app.knowledge_categories import migrate as migrate_knowledge
@@ -133,6 +134,22 @@ def test_knowledge_custom_directories_crud_and_file_transfer(tmp_path):
         med_node = next(n for n in next(x for x in restored_resp['tree'] if x['id'] == 'products')['children'] if n['id'] == 'product-medical')
         assert any(c['id'] == 'product-medical-high-end' and c['name'] == '高端医疗险' for c in med_node['children'])
         assert admin.delete('/api/knowledge/categories/product-medical-high-end').status_code == 422
+
+        # Old built-in name 快返养老年金险 in persisted custom tree is migrated to 快返年金险
+        with app.state.Session.begin() as db:
+            tree_row = db.scalar(select(Record).where(Record.kind == 'knowledge_tree'))
+            ann = next(
+                c for c in next(n for n in tree_row.payload['tree'] if n['id'] == 'products')['children']
+                if c['id'] == 'product-annuity'
+            )
+            fast = next(c for c in ann['children'] if c['id'] == 'product-annuity-fast')
+            fast['name'] = '快返养老年金险'
+            tree_row.payload = {**tree_row.payload, 'tree': tree_row.payload['tree']}
+            migrate_knowledge(db, Record)
+        after_rename = admin.get('/api/knowledge/categories').json()
+        fast_cat = next(c for c in after_rename['categories'] if c['id'] == 'product-annuity-fast')
+        assert fast_cat['name'] == '快返年金险'
+        assert fast_cat['path'] == '2-产品库/年金险/快返年金险'
 
 
 def test_knowledge_directory_tree_isolated_per_team_and_member_can_move_own_files(tmp_path):
