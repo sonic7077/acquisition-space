@@ -1,6 +1,6 @@
 import { Pagination, usePagination } from "../../components/Pagination";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { RefreshCw, MessageSquare, Sparkles, Clock, Radio, ExternalLink, History, CheckCheck, Loader2 } from "lucide-react";
+import { RefreshCw, MessageSquare, Sparkles, Clock, Radio, ExternalLink, History, CheckCheck, Loader2, FileText } from "lucide-react";
 import { api, post, type Row } from "../../api";
 import { Card, Empty, Field, Modal, Notice, getError, safeHttpUrl } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
@@ -39,9 +39,11 @@ const HEARTBEAT_STORAGE_KEY = "acq_ops_dm_heartbeat_sec";
 const COMMENT_HEARTBEAT_STORAGE_KEY = "acq_ops_comment_heartbeat_sec";
 
 const POST_MATCH_SOURCE_LABEL: Record<string, string> = {
+  direct: "原帖直连",
   comment: "关联同用户评论",
   message: "来自私信提及",
   session: "来自会话记录",
+  inferred: "按分享卡片/对话匹配",
 };
 
 const MSG_TYPE_LABEL: Record<string, string> = {
@@ -208,13 +210,16 @@ export default function OpsInteractions({
     [replyActionError, setReplyActionError] = useState(""),
     [sendingMsg, setSendingMsg] = useState(false),
     [aiSuggestingMsg, setAiSuggestingMsg] = useState(false),
-    [msgActionError, setMsgActionError] = useState("");
+    [msgActionError, setMsgActionError] = useState(""),
+    [resolvingPostKey, setResolvingPostKey] = useState(""),
+    [expandedPostCopy, setExpandedPostCopy] = useState(false);
 
   const dmThreadRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollToBottomRef = useRef(false);
   const skipNextAutoLoadRef = useRef(false);
   const activeSessionSeqRef = useRef(0);
   const swrRunSeqRef = useRef(0);
+  const autoResolvedPostsRef = useRef<Set<string>>(new Set());
 
   const dmHbInFlightRef = useRef(false);
   const commentHbInFlightRef = useRef(false);
@@ -279,24 +284,124 @@ export default function OpsInteractions({
   };
 
   const mergeSessionRelatedPost = (target: Row, relatedPost?: Row | null) => {
-    if (!relatedPost || (!relatedPost.postTitle && !relatedPost.postUrl)) return;
-    setMsgRelatedPost(relatedPost);
+    if (!relatedPost || (!relatedPost.postTitle && !relatedPost.postUrl && !relatedPost.postExcerpt)) return;
+    setMsgRelatedPost((prev) => ({
+      ...(prev || {}),
+      postId: String(relatedPost.postId || prev?.postId || ""),
+      postTitle: String(relatedPost.postTitle || prev?.postTitle || ""),
+      postExcerpt:
+        String(relatedPost.postExcerpt || "").length >= String(prev?.postExcerpt || "").length
+          ? String(relatedPost.postExcerpt || "")
+          : String(prev?.postExcerpt || ""),
+      postUrl: String(relatedPost.postUrl || prev?.postUrl || ""),
+      postType: String(relatedPost.postType || prev?.postType || ""),
+      postMatchSource: String(relatedPost.postMatchSource || prev?.postMatchSource || "session"),
+    }));
     setSessions((prev) =>
       prev.map((item) => {
         if (item.sessionId !== target.sessionId || item.account_id !== target.account_id) return item;
-        if (item.postUrl && item.postTitle) return item;
+        const nextTitle = String(item.postTitle || relatedPost.postTitle || "");
+        const nextExcerpt =
+          String(relatedPost.postExcerpt || "").length > String(item.postExcerpt || "").length
+            ? String(relatedPost.postExcerpt || "")
+            : String(item.postExcerpt || "");
+        const nextUrl = String(item.postUrl || relatedPost.postUrl || "");
+        if (
+          nextTitle === String(item.postTitle || "") &&
+          nextExcerpt === String(item.postExcerpt || "") &&
+          nextUrl === String(item.postUrl || "")
+        ) {
+          return item;
+        }
         return {
           ...item,
           postId: item.postId || relatedPost.postId || "",
-          postTitle: item.postTitle || relatedPost.postTitle || "",
-          postExcerpt: item.postExcerpt || relatedPost.postExcerpt || "",
-          postUrl: item.postUrl || relatedPost.postUrl || "",
+          postTitle: nextTitle,
+          postExcerpt: nextExcerpt,
+          postUrl: nextUrl,
           postType: item.postType || relatedPost.postType || "",
           postMatchSource: item.postMatchSource || relatedPost.postMatchSource || "session",
         };
       }),
     );
   };
+
+  const applyResolvedPostToLists = (
+    postInfo: Row,
+    ctx?: { accountId?: string; commentId?: string; sessionId?: string },
+  ) => {
+    const pid = String(postInfo.postId || "").trim();
+    const purl = String(postInfo.postUrl || "").trim();
+    const ptitle = String(postInfo.postTitle || "").trim();
+    const pexcerpt = String(postInfo.postExcerpt || "").trim();
+    const ptype = String(postInfo.postType || "").trim();
+    if (!ptitle && !pexcerpt) return;
+    const matchesRow = (r: Row) =>
+      (pid && String(r.postId || "").trim() === pid) ||
+      (purl && String(r.postUrl || "").trim() === purl) ||
+      (ctx?.commentId && String(r.commentId || "") === ctx.commentId) ||
+      (ctx?.sessionId && String(r.sessionId || "") === ctx.sessionId && (!ctx.accountId || String(r.account_id || "") === ctx.accountId));
+
+    const patchRow = (r: Row): Row => {
+      if (!matchesRow(r)) return r;
+      return {
+        ...r,
+        postId: pid || r.postId || "",
+        postTitle: ptitle || r.postTitle || "",
+        postExcerpt: pexcerpt.length >= String(r.postExcerpt || "").length ? pexcerpt : r.postExcerpt || "",
+        postUrl: purl || r.postUrl || "",
+        postType: ptype || r.postType || "",
+      };
+    };
+
+    setComments((prev) => prev.map(patchRow));
+    setSessions((prev) => prev.map(patchRow));
+    setReplyTarget((prev) => (prev ? patchRow(prev) : prev));
+    setMsgRelatedPost((prev) => (prev ? patchRow(prev) : prev));
+  };
+
+  async function resolvePostCopy(
+    target: Row,
+    opts: { accountId?: string; commentId?: string; sessionId?: string; forceRefresh?: boolean; silent?: boolean } = {},
+  ) {
+    const postId = String(target.postId || "").trim();
+    const postUrl = safeHttpUrl(target.postUrl) || "";
+    if (!postId && !postUrl) return;
+    const key = postId || postUrl;
+    if (resolvingPostKey === key) return;
+    setResolvingPostKey(key);
+    try {
+      const res = (await post("/ops/interactions/resolve-post", {
+        account_id: opts.accountId || target.account_id || undefined,
+        post_id: postId,
+        post_url: postUrl,
+        platform: String(target.platform || ""),
+        session_id: opts.sessionId || "",
+        comment_id: opts.commentId || "",
+        force_refresh: Boolean(opts.forceRefresh),
+      })) as Row;
+      if (res?.post) {
+        applyResolvedPostToLists(res.post, {
+          accountId: opts.accountId || String(target.account_id || ""),
+          commentId: opts.commentId,
+          sessionId: opts.sessionId,
+        });
+        if (!opts.silent) {
+          if (res.post.postExcerpt) {
+            c.notify("已解析并补全原始帖子标题与文案");
+          } else {
+            c.notify("该平台原帖暂不支持自动提取正文，已保留原帖链接供点击查看");
+          }
+        }
+      }
+    } catch (err) {
+      if (!opts.silent) {
+        c.notify(`解析原帖文案失败：${getError(err)}`);
+      }
+    } finally {
+      setResolvingPostKey((cur) => (cur === key ? "" : cur));
+    }
+  }
 
   const mergeSessionDirection = (target: Row, payload?: Row | null) => {
     if (!payload) return;
@@ -808,7 +913,8 @@ export default function OpsInteractions({
     for (const cm of comments) {
       if (!cm.postTitle && !cm.postUrl) continue;
       const nick = String(cm.nickname || cm.userName || "").trim().toLowerCase();
-      if (!nick) continue;
+      const uid = String(cm.userId || cm.commenterUid || cm.fromUserId || "").trim().toLowerCase();
+      if (!nick && !uid) continue;
       const info: Row = {
         postId: cm.postId || "",
         postTitle: cm.postTitle || "",
@@ -817,10 +923,13 @@ export default function OpsInteractions({
         postType: cm.postType || "",
         postMatchSource: "comment",
       };
-      const k1 = `${cm.account_id || ""}:${nick}`;
-      if (!map.has(k1)) map.set(k1, info);
-      const k2 = `${cm.platform || ""}:${cm.account_nickname || ""}:${nick}`;
-      if (!map.has(k2)) map.set(k2, info);
+      for (const peerKey of [uid, nick]) {
+        if (!peerKey) continue;
+        const k1 = `${cm.account_id || ""}:${peerKey}`;
+        if (!map.has(k1)) map.set(k1, info);
+        const k2 = `${cm.platform || ""}:${cm.account_nickname || ""}:${peerKey}`;
+        if (!map.has(k2)) map.set(k2, info);
+      }
     }
     return map;
   }, [comments]);
@@ -828,12 +937,27 @@ export default function OpsInteractions({
   const enrichedSessions = useMemo(
     () =>
       sessions.map((s) => {
-        if (s.postTitle || s.postUrl) return s;
         const nick = String(s.peerNickname || s.nickname || "").trim().toLowerCase();
-        if (!nick) return s;
+        const uid = String(s.peerUid || s.toUserId || "").trim().toLowerCase();
         const matched =
-          commentPostByPeer.get(`${s.account_id || ""}:${nick}`) ||
-          commentPostByPeer.get(`${s.platform || ""}:${s.account_nickname || ""}:${nick}`);
+          (uid &&
+            (commentPostByPeer.get(`${s.account_id || ""}:${uid}`) ||
+              commentPostByPeer.get(`${s.platform || ""}:${s.account_nickname || ""}:${uid}`))) ||
+          (nick &&
+            (commentPostByPeer.get(`${s.account_id || ""}:${nick}`) ||
+              commentPostByPeer.get(`${s.platform || ""}:${s.account_nickname || ""}:${nick}`))) ||
+          null;
+        if (s.postTitle || s.postUrl) {
+          if (
+            matched &&
+            !s.postExcerpt &&
+            matched.postExcerpt &&
+            ((s.postId && matched.postId === s.postId) || (s.postTitle && matched.postTitle === s.postTitle))
+          ) {
+            return { ...s, postExcerpt: matched.postExcerpt };
+          }
+          return s;
+        }
         return matched ? { ...s, ...matched } : s;
       }),
     [sessions, commentPostByPeer],
@@ -894,6 +1018,74 @@ export default function OpsInteractions({
       window.clearInterval(timer);
     };
   }, [sessionCounts.unreadSessions > 0 && sessionCounts.unverifiedDirection > 0, selectedAcc, periodDays]);
+
+  // Auto-resolve original post copy once when opening a comment/DM reply box that has a post URL but empty excerpt
+  useEffect(() => {
+    if (!replyTarget) return;
+    const pUrl = safeHttpUrl(replyTarget.postUrl);
+    const pKey = String(replyTarget.postId || pUrl || "").trim();
+    if (!pUrl || !pKey || String(replyTarget.postExcerpt || "").trim()) return;
+    if (autoResolvedPostsRef.current.has(pKey)) return;
+    autoResolvedPostsRef.current.add(pKey);
+    void resolvePostCopy(replyTarget, {
+      accountId: String(replyTarget.account_id || ""),
+      commentId: String(replyTarget.commentId || ""),
+      silent: true,
+    });
+  }, [replyTarget?.commentId, replyTarget?.postId, replyTarget?.postUrl]);
+
+  useEffect(() => {
+    if (!msgTarget) return;
+    const rp = msgRelatedPost || (msgTarget.postTitle || msgTarget.postUrl ? msgTarget : null);
+    if (!rp) return;
+    const pUrl = safeHttpUrl(rp.postUrl);
+    const pKey = String(rp.postId || pUrl || "").trim();
+    if (!pUrl || !pKey || String(rp.postExcerpt || "").trim()) return;
+    if (autoResolvedPostsRef.current.has(pKey)) return;
+    autoResolvedPostsRef.current.add(pKey);
+    void resolvePostCopy(rp, {
+      accountId: String(msgTarget.account_id || ""),
+      sessionId: String(msgTarget.sessionId || ""),
+      silent: true,
+    });
+  }, [msgTarget?.sessionId, msgRelatedPost?.postId, msgRelatedPost?.postUrl]);
+
+  // One-shot gentle cache-first refresh after live load so background DM thread post backfill & URL copy conversion surface automatically (0 MCP calls)
+  useEffect(() => {
+    const missingCount = enrichedSessions.filter((s) => !s.postTitle && !s.postUrl).length;
+    const missingCopyCount =
+      enrichedSessions.filter((s) => s.postUrl && !s.postExcerpt).length +
+      comments.filter((cm) => cm.postUrl && !cm.postExcerpt).length;
+    if ((missingCount === 0 && missingCopyCount === 0) || loading) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled || document.visibilityState === "hidden") return;
+      const params = new URLSearchParams();
+      if (selectedAcc) params.set("account_id", selectedAcc);
+      if (periodDays && periodDays !== "0") params.set("days", periodDays);
+      params.set("mode", "cache_first");
+      const qs = `?${params.toString()}`;
+      try {
+        const [sRes, cRes] = await Promise.allSettled([
+          api<Row>(`/ops/messages/sessions${qs}`, { cache: "no-store" }),
+          missingCopyCount > 0 ? api<Row>(`/ops/comments${qs}`, { cache: "no-store" }) : Promise.resolve(null),
+        ]);
+        if (cancelled) return;
+        if (sRes.status === "fulfilled" && Array.isArray(sRes.value?.list) && sRes.value.list.length) {
+          setSessions(sRes.value.list);
+        }
+        if (cRes.status === "fulfilled" && cRes.value && Array.isArray(cRes.value.list) && cRes.value.list.length) {
+          setComments(cRes.value.list);
+        }
+      } catch {
+        // silent cache hydration poll
+      }
+    }, 5_500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [sessionFetchedAt, commentFetchedAt, selectedAcc, periodDays]);
 
   const filteredSessions = useMemo(
     () => (unreadOnly ? enrichedSessions.filter((s) => Number(s.unreadCount || 0) > 0) : enrichedSessions),
@@ -965,6 +1157,7 @@ export default function OpsInteractions({
       onUnreadChangeRef.current?.({ dm: nextDmUnread });
     }
     pendingScrollToBottomRef.current = true;
+    setExpandedPostCopy(false);
     setMsgTarget(s);
     setMsgRelatedPost(s.postTitle || s.postUrl ? s : null);
     setMsgDraft("");
@@ -1172,6 +1365,93 @@ export default function OpsInteractions({
         : commentHbState === "paused"
           ? "评论后台暂停"
           : `评论心跳 · ${commentHbMinutes}分钟`;
+
+  const renderReplyPostContextCard = (
+    postObj: Row | null,
+    opts: { accountId?: string; commentId?: string; sessionId?: string; showMatchHint?: boolean },
+  ) => {
+    if (!postObj) return null;
+    const postUrl = safeHttpUrl(postObj.postUrl);
+    const postTitle = String(postObj.postTitle || "").trim();
+    const postExcerpt = String(postObj.postExcerpt || "").trim();
+    const postType = String(postObj.postType || "").trim();
+    const postId = String(postObj.postId || "").trim();
+    if (!postTitle && !postExcerpt && !postUrl) return null;
+    const matchHint = opts.showMatchHint
+      ? POST_MATCH_SOURCE_LABEL[String(postObj.postMatchSource || "")] || ""
+      : "";
+    const key = postId || postUrl;
+    const isResolving = Boolean(key && resolvingPostKey === key);
+    const isLongCopy = postExcerpt.length > 120 || postExcerpt.split("\n").length > 3;
+
+    return (
+      <div className="ops-reply-post-card" data-testid="reply-post-context">
+        <div className="ops-reply-post-head">
+          <div className="ops-reply-post-title-row">
+            <FileText size={14} className="ops-reply-post-icon" />
+            <span className="ops-reply-post-label">关联原帖</span>
+            {postType && <span className="ops-post-type-tag">{postType}</span>}
+            {postUrl ? (
+              <a
+                href={postUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="ops-post-link inline"
+                title={`在浏览器中打开原帖：${postTitle || postUrl}`}
+              >
+                <span>{postTitle || "打开原始帖子"}</span>
+                <ExternalLink size={12} className="ops-post-ext-icon" />
+              </a>
+            ) : (
+              <span className="ops-reply-post-title-text">{postTitle}</span>
+            )}
+            {matchHint && <span className="ops-reply-post-source-badge">{matchHint}</span>}
+          </div>
+          {postUrl && (
+            <button
+              type="button"
+              className="text-button ops-reply-post-resolve-btn"
+              disabled={isResolving}
+              onClick={() =>
+                void resolvePostCopy(postObj, {
+                  accountId: opts.accountId,
+                  commentId: opts.commentId,
+                  sessionId: opts.sessionId,
+                  forceRefresh: Boolean(postExcerpt),
+                })
+              }
+              title="从原帖链接转换获取原始标题与正文文案"
+            >
+              {isResolving ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+              {isResolving ? "解析文案中…" : postExcerpt ? "刷新文案" : "解析原帖文案"}
+            </button>
+          )}
+        </div>
+        {postExcerpt ? (
+          <div className={`ops-reply-post-body${!expandedPostCopy && isLongCopy ? " is-clamped" : ""}`}>
+            {postExcerpt}
+          </div>
+        ) : (
+          <div className="ops-reply-post-empty">
+            {isResolving
+              ? "正在转换提取原始帖子文案，请稍候…"
+              : postUrl
+                ? "暂未拉取到原帖正文文案，可点击右侧「解析原帖文案」尝试转换提取。"
+                : "暂无原帖正文文案（平台仅返回标题）。"}
+          </div>
+        )}
+        {postExcerpt && isLongCopy && (
+          <button
+            type="button"
+            className="text-button ops-reply-post-toggle"
+            onClick={() => setExpandedPostCopy((v) => !v)}
+          >
+            {expandedPostCopy ? "收起原帖文案" : "展开原帖全文"}
+          </button>
+        )}
+      </div>
+    );
+  };
 
   return (
     <>
@@ -1440,6 +1720,7 @@ export default function OpsInteractions({
                             title={!allowWrite ? "只读模式下禁用外发，请先在系统设置启用" : undefined}
                             onClick={() => {
                               if (unread) void markCommentRead(cm);
+                              setExpandedPostCopy(false);
                               setReplyDraft("");
                               setReplyTarget(cm);
                             }}
@@ -1771,23 +2052,14 @@ export default function OpsInteractions({
       )}
 
       {replyTarget && (
-        <Modal title="回复评论" onClose={() => { setReplyTarget(null); setReplyActionError(""); }}>
+        <Modal title="回复评论" onClose={() => { setReplyTarget(null); setReplyActionError(""); setExpandedPostCopy(false); }}>
+          {renderReplyPostContextCard(replyTarget, {
+            accountId: String(replyTarget.account_id || ""),
+            commentId: String(replyTarget.commentId || ""),
+            showMatchHint: false,
+          })}
           <Notice>
             原评论（{replyTarget.nickname || "用户"} · {replyTarget.createTime || "未知时间"}）：{replyTarget.content}
-            {safeHttpUrl(replyTarget.postUrl) && (
-              <>
-                {" · "}
-                <a
-                  href={safeHttpUrl(replyTarget.postUrl)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="ops-post-link inline"
-                >
-                  原帖：{replyTarget.postTitle || "打开查看"}
-                  <ExternalLink size={12} className="ops-post-ext-icon" />
-                </a>
-              </>
-            )}
           </Notice>
           <form onSubmit={submitCommentReply}>
             <Field label="回复正文">
@@ -1817,6 +2089,7 @@ export default function OpsInteractions({
             activeSessionSeqRef.current += 1;
             setMsgTarget(null);
             setMsgRelatedPost(null);
+            setExpandedPostCopy(false);
             setMsgRefreshingLive(false);
             setMsgActionError("");
           }}
@@ -1842,25 +2115,6 @@ export default function OpsInteractions({
                 }}
               />
               <span className="muted">· 共 {messages.length} 条消息</span>
-              {(() => {
-                const rp = msgRelatedPost || (msgTarget.postTitle || msgTarget.postUrl ? msgTarget : null);
-                const rpUrl = safeHttpUrl(rp?.postUrl);
-                if (!rp || (!rp.postTitle && !rpUrl)) return null;
-                return rpUrl ? (
-                  <a
-                    href={rpUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="ops-post-link inline"
-                    title={`在浏览器中打开原帖：${rp.postTitle || rpUrl}`}
-                  >
-                    原帖：{rp.postTitle || "打开查看"}
-                    <ExternalLink size={12} className="ops-post-ext-icon" />
-                  </a>
-                ) : (
-                  <span className="muted">· 原帖：{rp.postTitle}</span>
-                );
-              })()}
               {msgRefreshingLive && (
                 <span className="muted dm-sync-clock" style={{ color: "#2563eb" }}>
                   <Loader2 size={12} className="spin" /> 同步最新消息…
@@ -1920,6 +2174,14 @@ export default function OpsInteractions({
             )}
           </div>
           <Pagination label="会话消息" state={messagePage} compact />
+          {renderReplyPostContextCard(
+            msgRelatedPost || (msgTarget.postTitle || msgTarget.postUrl || msgTarget.postExcerpt ? msgTarget : null),
+            {
+              accountId: String(msgTarget.account_id || ""),
+              sessionId: String(msgTarget.sessionId || ""),
+              showMatchHint: true,
+            },
+          )}
           <form onSubmit={submitSessionMessage}>
             <Field label="发送私信回复">
               <textarea

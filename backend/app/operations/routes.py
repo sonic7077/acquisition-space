@@ -192,6 +192,16 @@ class MarkInteractionsReadInput(BaseModel):
     mark_all: bool = False
 
 
+class ResolveInteractionPostInput(BaseModel):
+    account_id: str | None = Field(default=None, max_length=64)
+    post_id: str = Field(default="", max_length=128)
+    post_url: str = Field(default="", max_length=1200)
+    platform: str = Field(default="", max_length=64)
+    session_id: str = Field(default="", max_length=160)
+    comment_id: str = Field(default="", max_length=160)
+    force_refresh: bool = False
+
+
 class ConfirmIdInput(BaseModel):
     confirm: bool = False
     node_id: str | None = None
@@ -812,6 +822,19 @@ def register_operations(app, authenticated_user):
             kind=data.kind,
             items=[it.model_dump() for it in data.items],
             mark_all=data.mark_all,
+        )
+
+    @app.post("/api/ops/interactions/resolve-post")
+    def resolve_interaction_post(data: ResolveInteractionPostInput, actor=Depends(actor_dep)):
+        return service.resolve_interaction_post_copy(
+            actor,
+            account_id=data.account_id,
+            post_id=data.post_id,
+            post_url=data.post_url,
+            platform=data.platform,
+            session_id=data.session_id,
+            comment_id=data.comment_id,
+            force_refresh=data.force_refresh,
         )
 
     @app.post("/api/ops/comments/{comment_id}/reply")

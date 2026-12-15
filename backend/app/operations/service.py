@@ -7,10 +7,13 @@ from dataclasses import replace as dc_replace
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import hmac
+import html as html_lib
+import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 import threading
 import time
 from typing import Any, Callable
@@ -18,6 +21,7 @@ from urllib.parse import urlencode, urlparse
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
+import httpx
 from sqlalchemy import select
 
 from ..db import (
@@ -974,7 +978,16 @@ class VcatOperationsService:
         self._post_lookup_lock = threading.Lock()
         self._post_lookup_cache: dict[tuple[str, tuple[str, ...]], tuple[float, list[dict[str, str]]]] = {}
         self._comment_peer_post_cache: dict[tuple[str, str, str], dict[str, str]] = {}
+        self._comment_peer_posts_loaded: set[str] = set()
         self._dm_session_post_cache: dict[tuple[str, str, str], dict[str, str]] = {}
+        self._dm_post_links_loaded: set[str] = set()
+        self._post_url_meta_lock = threading.Lock()
+        self._post_url_meta_mem: dict[str, dict[str, Any]] = {}
+        self._post_url_meta_loaded: bool = False
+        self._post_copy_enrich_inflight: set[str] = set()
+        self._dm_post_backfill_lock = threading.Lock()
+        self._dm_post_backfill_inflight: set[str] = set()
+        self._dm_post_backfill_tried: dict[tuple[str, str, str], float] = {}
         self._dm_dir_lock = threading.Lock()
         self._dm_dir_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._dm_dir_calib_inflight: set[str] = set()
@@ -9023,6 +9036,43 @@ class VcatOperationsService:
                 break
         return [], last_err, False, last_meta
 
+    _POST_META_ALLOWED_DOMAINS = (
+        "xiaohongshu.com",
+        "xhslink.com",
+        "rednote.com",
+        "douyin.com",
+        "iesdouyin.com",
+        "mp.weixin.qq.com",
+        "bilibili.com",
+        "b23.tv",
+        "kuaishou.com",
+        "weibo.com",
+        "zhihu.com",
+    )
+    _POST_MATCH_SOURCE_RANK = {
+        "direct": 5,
+        "message": 4,
+        "session": 3,
+        "comment": 2,
+        "inferred": 1,
+        "": 0,
+    }
+    _POST_URL_META_OK_TTL_SEC = 7 * 86400.0
+    _POST_URL_META_ERR_TTL_SEC = 1800.0
+    _GENERIC_POST_TITLES = frozenset({
+        "招聘信息", "招聘", "测试", "测试内容", "通知", "分享", "视频", "图文", "笔记",
+        "日记", "日常", "公告", "求职", "岗位", "工作", "小红书", "rednote", "抖音", "登录",
+    })
+    _DM_MATCH_STOPWORDS = frozenset({
+        "你好", "您好", "谢谢", "感谢", "好的", "可以", "没问题", "没有", "不是", "是的",
+        "什么", "怎么", "哪里", "多少", "这个", "那个", "一下", "我们", "你们", "他们",
+        "自己", "目前", "现在", "已经", "如果", "接受", "还有", "有没有", "需要", "付费",
+        "有偿", "推荐", "岗位", "招聘", "工作", "公司", "人员", "联系", "报名", "面试",
+        "合同", "签订", "安排", "三方", "人力", "资源", "人力资源", "咨询", "看看", "等等",
+        "其他", "另外", "打扰", "抱歉", "客气", "开始", "聊天", "关注", "相互", "信息",
+        "了解", "请问", "年龄", "学历", "经验", "要求", "条件", "薪资", "待遇", "地址",
+    })
+
     @staticmethod
     def _fallback_post_url(platform: str, post_id: str) -> str:
         pid = str(post_id or "").strip()
@@ -9051,6 +9101,334 @@ class VcatOperationsService:
         return ""
 
     @staticmethod
+    def _canonical_post_url_key(url: str) -> str:
+        s = str(url or "").strip()
+        if not s:
+            return ""
+        try:
+            p = urlparse(s)
+            host = (p.hostname or "").lower().removeprefix("www.")
+            path = (p.path or "").rstrip("/")
+            if not host:
+                return ""
+            return f"{host}{path}"
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _extract_post_id_from_url(url: str) -> str:
+        s = str(url or "").strip()
+        if not s:
+            return ""
+        for pat in (
+            r"xiaohongshu\.com/(?:explore|discovery/item)/([a-zA-Z0-9]{12,40})",
+            r"rednote\.com/(?:explore|discovery/item)/([a-zA-Z0-9]{12,40})",
+            r"douyin\.com/(?:video|note)/([0-9]{10,30})",
+            r"bilibili\.com/video/(BV[0-9A-Za-z]{8,16}|av[0-9]+)",
+            r"kuaishou\.com/short-video/([a-zA-Z0-9_-]{8,32})",
+            r"weibo\.com/(?:detail|\d+)/([a-zA-Z0-9]{8,24})",
+            r"zhihu\.com/p/([0-9]{6,20})",
+        ):
+            m = re.search(pat, s, flags=re.IGNORECASE)
+            if m:
+                return m.group(1)
+        return ""
+
+    @classmethod
+    def _is_placeholder_post_title(cls, title: str) -> bool:
+        t = str(title or "").strip()
+        if not t:
+            return True
+        if t in ("查看原帖链接", "打开原始帖子", "打开查看"):
+            return True
+        if re.match(r"^原帖\s+[a-zA-Z0-9_-]{4,}$", t):
+            return True
+        return False
+
+    @classmethod
+    def _is_safe_post_meta_url(cls, url: str) -> bool:
+        s = str(url or "").strip()
+        if not s or len(s) > 2000 or any(ch in s for ch in ("\r", "\n", "\x00", " ", "\t")):
+            return False
+        try:
+            parsed = urlparse(s)
+        except Exception:
+            return False
+        if parsed.scheme.lower() not in ("http", "https"):
+            return False
+        if parsed.username or parsed.password:
+            return False
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not host:
+            return False
+        if not any(host == d or host.endswith(f".{d}") for d in cls._POST_META_ALLOWED_DOMAINS):
+            return False
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
+        except OSError:
+            return False
+        if not infos:
+            return False
+        for info in infos:
+            addr = info[4][0]
+            try:
+                ip_obj = ipaddress.ip_address(addr)
+            except ValueError:
+                return False
+            if not ip_obj.is_global:
+                return False
+        return True
+
+    @classmethod
+    def _clean_scraped_post_title(cls, raw_title: str) -> str:
+        t = html_lib.unescape(str(raw_title or "")).strip()
+        t = re.sub(r"\s+", " ", t)
+        t = re.sub(
+            r"\s*[-–—_|·]\s*(?:小红书|rednote|抖音|抖音短视频|哔哩哔哩_bilibili|哔哩哔哩|bilibili|知乎|微博|快手|微信公众平台).*$",
+            "",
+            t,
+            flags=re.IGNORECASE,
+        ).strip()
+        low = t.lower()
+        if not t or low in ("小红书", "rednote", "抖音", "登录", "login", "安全验证", "验证码", "404", "页面不存在"):
+            return ""
+        if "你的生活兴趣社区" in t or "标记我的生活" in t or "小红书_沪icp" in low or "扫码登录" in t:
+            return ""
+        return t[:160]
+
+    @classmethod
+    def _clean_scraped_post_desc(cls, raw_desc: str) -> str:
+        d = html_lib.unescape(str(raw_desc or "")).strip()
+        d = re.sub(r"\r\n?", "\n", d)
+        d = re.sub(r"[ \t]+", " ", d)
+        d = re.sub(r"\n{3,}", "\n\n", d).strip()
+        if not d:
+            return ""
+        if any(bad in d for bad in ("小红书，标记我的生活", "你的生活兴趣社区", "扫码登录", "安全验证", "请完成验证")):
+            return ""
+        return d[:600]
+
+    @classmethod
+    def _parse_post_html_meta(cls, html_text: str, final_url: str = "") -> dict[str, str]:
+        if final_url:
+            fpath = (urlparse(final_url).path or "").lower()
+            if any(seg in fpath for seg in ("/login", "/captcha", "/verify", "/404")):
+                return {}
+        if not html_text:
+            return {}
+
+        def _meta_content(names: tuple[str, ...]) -> str:
+            for nm in names:
+                esc = re.escape(nm)
+                m = re.search(
+                    rf'<meta[^>]+(?:property|name)\s*=\s*["\']{esc}["\'][^>]+content\s*=\s*["\']([^"\']*)["\']',
+                    html_text,
+                    flags=re.IGNORECASE,
+                )
+                if not m:
+                    m = re.search(
+                        rf'<meta[^>]+content\s*=\s*["\']([^"\']*)["\'][^>]+(?:property|name)\s*=\s*["\']{esc}["\']',
+                        html_text,
+                        flags=re.IGNORECASE,
+                    )
+                if m and m.group(1).strip():
+                    return m.group(1).strip()
+            return ""
+
+        title = cls._clean_scraped_post_title(_meta_content(("og:title", "twitter:title")))
+        if not title:
+            tm = re.search(r"<title[^>]*>(.*?)</title>", html_text, flags=re.IGNORECASE | re.DOTALL)
+            if tm:
+                title = cls._clean_scraped_post_title(tm.group(1))
+
+        desc = cls._clean_scraped_post_desc(_meta_content(("og:description", "twitter:description", "description")))
+        # Xiaohongshu embeds full line-broken note desc inside window.__INITIAL_STATE__
+        if "__INITIAL_STATE__" in html_text:
+            m_desc = re.search(r'"desc"\s*:\s*"((?:[^"\\]|\\.)*)"', html_text)
+            if m_desc:
+                try:
+                    decoded = json.loads(f'"{m_desc.group(1)}"')
+                except Exception:
+                    decoded = m_desc.group(1)
+                state_desc = cls._clean_scraped_post_desc(decoded)
+                if len(state_desc) > len(desc):
+                    desc = state_desc
+            if not title:
+                m_nt = re.search(r'"note"\s*:\s*\{[^{}]{0,500}"title"\s*:\s*"((?:[^"\\]|\\.)*)"', html_text)
+                if m_nt:
+                    try:
+                        decoded_t = json.loads(f'"{m_nt.group(1)}"')
+                    except Exception:
+                        decoded_t = m_nt.group(1)
+                    title = cls._clean_scraped_post_title(decoded_t)
+
+        if not title and not desc:
+            return {}
+        out: dict[str, str] = {}
+        if title:
+            out["postTitle"] = title
+        if desc and desc != title:
+            out["postExcerpt"] = desc
+        if final_url:
+            out["postUrl"] = final_url
+        return out
+
+    def _fetch_post_url_meta_live(self, url: str) -> dict[str, str]:
+        target_url = self._clean_http_url(url)
+        if not target_url or not self._is_safe_post_meta_url(target_url):
+            return {}
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+        }
+        cur_url = target_url
+        try:
+            with httpx.Client(follow_redirects=False, timeout=httpx.Timeout(8.0, connect=4.0), headers=headers) as client:
+                for _hop in range(5):
+                    if not self._is_safe_post_meta_url(cur_url):
+                        return {}
+                    with client.stream("GET", cur_url) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            loc = str(resp.headers.get("location") or "").strip()
+                            if not loc:
+                                return {}
+                            if loc.startswith("/"):
+                                p = urlparse(cur_url)
+                                loc = f"{p.scheme}://{p.netloc}{loc}"
+                            cur_url = loc
+                            continue
+                        if resp.status_code != 200:
+                            return {}
+                        chunks: list[bytes] = []
+                        total = 0
+                        for ch in resp.iter_bytes(16384):
+                            chunks.append(ch)
+                            total += len(ch)
+                            if total >= 520_000:
+                                break
+                            if total >= 40_000 and b"</head>" in ch.lower():
+                                joined_so_far = b"".join(chunks)
+                                if b"og:description" in joined_so_far.lower():
+                                    break
+                        html_text = b"".join(chunks).decode("utf-8", "ignore")
+                        return self._parse_post_html_meta(html_text, final_url=str(resp.url))
+        except Exception:
+            return {}
+        return {}
+
+    def _load_post_url_meta_cache(self) -> dict[str, dict[str, Any]]:
+        with self._post_url_meta_lock:
+            if self._post_url_meta_loaded:
+                return dict(self._post_url_meta_mem)
+        items: dict[str, dict[str, Any]] = {}
+        try:
+            with self.Session() as db:
+                row = db.get(Record, "ops-post-url-meta-cache")
+                if row and isinstance(row.payload, dict) and isinstance(row.payload.get("items"), dict):
+                    for k, v in row.payload["items"].items():
+                        if isinstance(v, dict):
+                            items[str(k)] = dict(v)
+        except Exception:
+            items = {}
+        with self._post_url_meta_lock:
+            self._post_url_meta_mem.update(items)
+            self._post_url_meta_loaded = True
+            return dict(self._post_url_meta_mem)
+
+    def _get_cached_post_url_meta(self, *, post_id: str = "", post_url: str = "") -> dict[str, Any] | None:
+        cache = self._load_post_url_meta_cache()
+        keys: list[str] = []
+        if post_id:
+            keys.append(f"id:{post_id}")
+        canon = self._canonical_post_url_key(post_url)
+        if canon:
+            keys.append(f"url:{canon}")
+        url_pid = self._extract_post_id_from_url(post_url)
+        if url_pid and f"id:{url_pid}" not in keys:
+            keys.append(f"id:{url_pid}")
+        now_ts = time.time()
+        for k in keys:
+            entry = cache.get(k)
+            if not isinstance(entry, dict):
+                continue
+            ts = float(entry.get("fetched_ts") or 0.0)
+            ttl = self._POST_URL_META_OK_TTL_SEC if entry.get("ok") else self._POST_URL_META_ERR_TTL_SEC
+            if ts > 0 and (now_ts - ts) <= ttl:
+                return dict(entry)
+        return None
+
+    def _save_post_url_meta_cache(
+        self,
+        *,
+        post_id: str = "",
+        post_url: str = "",
+        meta: dict[str, str],
+        ok: bool,
+    ) -> None:
+        keys: list[str] = []
+        eff_pid = str(post_id or self._extract_post_id_from_url(post_url) or "").strip()
+        if eff_pid:
+            keys.append(f"id:{eff_pid}")
+        canon = self._canonical_post_url_key(post_url)
+        if canon:
+            keys.append(f"url:{canon}")
+        if not keys:
+            return
+        now_ts = time.time()
+        rec_val = {
+            "postTitle": str(meta.get("postTitle") or "")[:160],
+            "postExcerpt": str(meta.get("postExcerpt") or "")[:600],
+            "postUrl": self._clean_http_url(meta.get("postUrl") or post_url),
+            "ok": bool(ok and (meta.get("postTitle") or meta.get("postExcerpt"))),
+            "fetched_ts": now_ts,
+        }
+        with self._post_url_meta_lock:
+            for k in keys:
+                self._post_url_meta_mem[k] = dict(rec_val)
+            if len(self._post_url_meta_mem) > 600:
+                trimmed = sorted(
+                    self._post_url_meta_mem.items(),
+                    key=lambda kv: float((kv[1] or {}).get("fetched_ts") or 0.0),
+                    reverse=True,
+                )[:500]
+                self._post_url_meta_mem = dict(trimmed)
+            snapshot = dict(self._post_url_meta_mem)
+        ts_str = now()
+        try:
+            with self.Session() as db:
+                row = db.get(Record, "ops-post-url-meta-cache")
+                payload = {"items": snapshot, "updated_at": ts_str}
+                if row is None:
+                    db.add(Record(id="ops-post-url-meta-cache", kind="ops_post_url_meta_cache", owner_id="system", payload=payload))
+                else:
+                    row.payload = payload
+                    row.updated_at = ts_str
+                # Also backfill PublishedPost.desc / title when we found rich copy
+                if rec_val["ok"] and (rec_val["postExcerpt"] or rec_val["postTitle"]):
+                    q = select(PublishedPost)
+                    if eff_pid:
+                        q = q.where(PublishedPost.vendor_post_id == eff_pid)
+                    elif post_url:
+                        q = q.where(PublishedPost.url == post_url)
+                    else:
+                        q = None
+                    if q is not None:
+                        for pp in db.scalars(q.limit(5)):
+                            if rec_val["postExcerpt"] and not str(pp.desc or "").strip():
+                                pp.desc = rec_val["postExcerpt"]
+                                pp.updated_at = ts_str
+                            if rec_val["postTitle"] and not str(pp.title or "").strip():
+                                pp.title = rec_val["postTitle"]
+                                pp.updated_at = ts_str
+                db.commit()
+        except Exception:
+            pass
+
+    @staticmethod
     def _extract_first_http_url(text: str) -> str:
         m = re.search(r"https?://[^\s<>\"'）】\]，。；！？]+", str(text or ""), flags=re.IGNORECASE)
         if not m:
@@ -9071,6 +9449,21 @@ class VcatOperationsService:
         rest = s[m.end():].strip()
         return rest, True
 
+    @staticmethod
+    def _is_stripped_share_card(msg: dict[str, Any]) -> bool:
+        if not isinstance(msg, dict):
+            return False
+        mtype = str(msg.get("type") or msg.get("msgType") or msg.get("msg_type") or msg.get("messageType") or "").strip().lower()
+        if mtype in (
+            "sharevideo", "sharenote", "sharepost", "sharework", "sharecard", "share_video",
+            "share_note", "share_post", "note_card", "video_card", "post_card", "card",
+        ):
+            return True
+        txt = str(msg.get("text") or msg.get("content") or msg.get("message") or "").strip()
+        if re.match(r"^\[(?:sharevideo|sharenote|sharepost|sharecard|分享视频|分享笔记|分享作品|分享帖子|作品卡片|笔记卡片)[^\]]*\]$", txt, flags=re.IGNORECASE):
+            return True
+        return False
+
     @classmethod
     def _normalize_post_title_key(cls, text: str) -> str:
         rest, _ = cls._strip_shared_post_prefix(text)
@@ -9079,7 +9472,7 @@ class VcatOperationsService:
 
     def _extract_direct_post_info(self, raw: dict[str, Any], *, platform: str = "") -> dict[str, str]:
         nested_objs: list[dict[str, Any]] = []
-        for nk in ("post", "note", "work", "video", "article", "sourcePost", "source_post", "sourceNote", "source_note", "feed", "media", "card", "extra"):
+        for nk in ("post", "note", "work", "video", "article", "sourcePost", "source_post", "sourceNote", "source_note", "feed", "media", "card", "extra", "share"):
             nv = raw.get(nk)
             if isinstance(nv, dict):
                 nested_objs.append(nv)
@@ -9119,22 +9512,33 @@ class VcatOperationsService:
             ("url", "postUrl", "noteUrl", "shareUrl", "jumpUrl", "link"),
         )
         post_url = self._clean_http_url(raw_url)
+        if not post_id and post_url:
+            post_id = self._extract_post_id_from_url(post_url)
         if not post_url and post_id and platform:
             post_url = self._fallback_post_url(platform, post_id)
         return {
             "postId": post_id,
             "postTitle": post_title[:160],
-            "postExcerpt": post_excerpt[:240],
+            "postExcerpt": post_excerpt[:600],
             "postUrl": post_url,
             "postType": post_type[:32],
         }
 
-    def _merge_post_info(self, base: dict[str, str] | None, extra: dict[str, str] | None, *, platform: str = "") -> dict[str, str]:
+    def _merge_post_info(self, base: dict[str, Any] | None, extra: dict[str, Any] | None, *, platform: str = "") -> dict[str, str]:
         a = base or {}
         b = extra or {}
         post_id = str(a.get("postId") or b.get("postId") or "").strip()
-        post_title = str(a.get("postTitle") or b.get("postTitle") or "").strip()
-        post_excerpt = str(a.get("postExcerpt") or b.get("postExcerpt") or "").strip()
+        t_a = str(a.get("postTitle") or "").strip()
+        t_b = str(b.get("postTitle") or "").strip()
+        if t_a and not self._is_placeholder_post_title(t_a):
+            post_title = t_a
+        elif t_b and not self._is_placeholder_post_title(t_b):
+            post_title = t_b
+        else:
+            post_title = t_a or t_b
+        e_a = str(a.get("postExcerpt") or "").strip()
+        e_b = str(b.get("postExcerpt") or "").strip()
+        post_excerpt = e_a if len(e_a) >= len(e_b) else e_b
         post_type = str(a.get("postType") or b.get("postType") or "").strip()
         # Prefer URL containing richer query parameters (e.g. xsec_token) over plain synthesized fallback
         url_a = self._clean_http_url(a.get("postUrl"))
@@ -9143,6 +9547,8 @@ class VcatOperationsService:
             post_url = url_b if ("?" in url_b and "?" not in url_a) else url_a
         else:
             post_url = url_a or url_b
+        if not post_id and post_url:
+            post_id = self._extract_post_id_from_url(post_url)
         if not post_url and post_id and platform:
             post_url = self._fallback_post_url(platform, post_id)
         if not post_title and post_excerpt:
@@ -9152,7 +9558,7 @@ class VcatOperationsService:
         return {
             "postId": post_id,
             "postTitle": post_title[:160],
-            "postExcerpt": post_excerpt[:240],
+            "postExcerpt": post_excerpt[:600],
             "postUrl": post_url,
             "postType": post_type[:32],
         }
@@ -9170,34 +9576,105 @@ class VcatOperationsService:
         by_id: dict[str, dict[str, str]] = {}
         by_uid_title: dict[tuple[str, str], dict[str, str]] = {}
         by_title: dict[str, dict[str, str]] = {}
+        by_url: dict[str, dict[str, str]] = {}
+        by_uid_posts_map: dict[tuple[str, str], dict[str, Any]] = {}
         uids_with_posts: set[str] = set()
+        tz_bj = timezone(timedelta(hours=8))
+        now_bj = datetime.now(tz_bj)
 
-        def register_post(entry: dict[str, str], v_uid: str, plat: str) -> None:
-            pid = str(entry.get("postId") or "").strip()
+        # Preload local PublishTarget / Draft copy map so posts published via this system always have full body copy
+        draft_copy_by_id: dict[str, tuple[str, str]] = {}
+        target_copy_by_id: dict[str, tuple[str, str]] = {}
+        target_copy_by_acc_title: dict[tuple[str, str], str] = {}
+        all_uids = [u for u in uid_to_acc.keys() if u]
+        all_acc_ids = [str(a.get("id") or "") for a in uid_to_acc.values() if a.get("id")]
+        acc_id_to_vuid = {str(a.get("id") or ""): str(u) for u, a in uid_to_acc.items() if a.get("id") and u}
+
+        def _hydrate_with_url_meta(entry: dict[str, str], plat: str) -> dict[str, str]:
             merged = self._merge_post_info(entry, None, platform=plat)
+            if not merged["postExcerpt"] or self._is_placeholder_post_title(merged["postTitle"]):
+                cached_meta = self._get_cached_post_url_meta(
+                    post_id=merged["postId"],
+                    post_url=merged["postUrl"],
+                )
+                if cached_meta and cached_meta.get("ok"):
+                    merged = self._merge_post_info(merged, cached_meta, platform=plat)
+            return merged
+
+        def register_post(entry: dict[str, Any], v_uid: str, plat: str, *, post_time_ts: int | None = None) -> None:
+            pid = str(entry.get("postId") or "").strip()
+            merged = _hydrate_with_url_meta(entry, plat)
             if not (merged["postId"] or merged["postTitle"] or merged["postUrl"]):
                 return
+            eff_pid = merged["postId"] or pid
             if v_uid:
                 uids_with_posts.add(v_uid)
-            if pid:
+                p_uniq = eff_pid or self._canonical_post_url_key(merged["postUrl"]) or self._normalize_post_title_key(merged["postTitle"])
+                if p_uniq:
+                    prev_p = by_uid_posts_map.get((v_uid, p_uniq))
+                    if prev_p:
+                        comb = self._merge_post_info(prev_p, merged, platform=plat)
+                        prev_ts = prev_p.get("postTimeTs")
+                        eff_ts = post_time_ts if post_time_ts is not None else prev_ts
+                        by_uid_posts_map[(v_uid, p_uniq)] = {**comb, "postTimeTs": eff_ts, "platform": plat}
+                    else:
+                        by_uid_posts_map[(v_uid, p_uniq)] = {**merged, "postTimeTs": post_time_ts, "platform": plat}
+            if eff_pid:
                 if v_uid:
-                    by_uid_id[(v_uid, pid)] = self._merge_post_info(by_uid_id.get((v_uid, pid)), merged, platform=plat)
-                by_id[pid] = self._merge_post_info(by_id.get(pid), merged, platform=plat)
+                    by_uid_id[(v_uid, eff_pid)] = self._merge_post_info(by_uid_id.get((v_uid, eff_pid)), merged, platform=plat)
+                by_id[eff_pid] = self._merge_post_info(by_id.get(eff_pid), merged, platform=plat)
             tkey = self._normalize_post_title_key(merged["postTitle"])
             if len(tkey) >= 2:
                 if v_uid:
-                    by_uid_title.setdefault((v_uid, tkey), merged)
-                    if "?" in merged["postUrl"] and "?" not in by_uid_title[(v_uid, tkey)].get("postUrl", ""):
-                        by_uid_title[(v_uid, tkey)] = merged
-                by_title.setdefault(tkey, merged)
-                if "?" in merged["postUrl"] and "?" not in by_title[tkey].get("postUrl", ""):
-                    by_title[tkey] = merged
+                    prev_ut = by_uid_title.get((v_uid, tkey))
+                    by_uid_title[(v_uid, tkey)] = self._merge_post_info(prev_ut, merged, platform=plat)
+                prev_t = by_title.get(tkey)
+                by_title[tkey] = self._merge_post_info(prev_t, merged, platform=plat)
+            ukey = self._canonical_post_url_key(merged["postUrl"])
+            if ukey:
+                by_url[ukey] = self._merge_post_info(by_url.get(ukey), merged, platform=plat)
 
-        all_uids = [u for u in uid_to_acc.keys() if u]
-        all_acc_ids = [str(a.get("id") or "") for a in uid_to_acc.values() if a.get("id")]
         if all_uids or all_acc_ids:
             try:
                 with self.Session() as db:
+                    if all_acc_ids:
+                        pt_rows = list(
+                            db.scalars(
+                                select(PublishTarget)
+                                .where(PublishTarget.account_id.in_(all_acc_ids))
+                                .order_by(PublishTarget.updated_at.desc())
+                                .limit(200)
+                            )
+                        )
+                        draft_ids_needed: set[str] = set()
+                        for pt in pt_rows:
+                            snap = {}
+                            try:
+                                snap = json.loads(pt.approved_snapshot_json or "{}") if pt.approved_snapshot_json else {}
+                            except Exception:
+                                snap = {}
+                            st = str(snap.get("title") or "").strip()
+                            sd = str(snap.get("desc") or "").strip()
+                            if st or sd:
+                                target_copy_by_id[pt.id] = (st, sd)
+                                tk = self._normalize_post_title_key(st)
+                                if len(tk) >= 2 and sd:
+                                    target_copy_by_acc_title.setdefault((pt.account_id, tk), sd)
+                            if pt.draft_id:
+                                draft_ids_needed.add(pt.draft_id)
+                        if draft_ids_needed:
+                            for drow in db.scalars(select(Record).where(Record.id.in_(list(draft_ids_needed)))):
+                                if isinstance(drow.payload, dict):
+                                    dt = str(drow.payload.get("title") or "").strip()
+                                    dd = str(
+                                        drow.payload.get("content")
+                                        or drow.payload.get("body")
+                                        or drow.payload.get("script")
+                                        or ""
+                                    ).strip()
+                                    if dt or dd:
+                                        draft_copy_by_id[drow.id] = (dt, dd)
+
                     q = select(PublishedPost)
                     if all_uids and all_acc_ids:
                         q = q.where((PublishedPost.vendor_uid.in_(all_uids)) | (PublishedPost.account_id.in_(all_acc_ids)))
@@ -9205,18 +9682,34 @@ class VcatOperationsService:
                         q = q.where(PublishedPost.vendor_uid.in_(all_uids))
                     else:
                         q = q.where(PublishedPost.account_id.in_(all_acc_ids))
-                    rows = list(db.scalars(q.order_by(PublishedPost.post_time_utc.desc(), PublishedPost.last_synced_at.desc()).limit(400)))
+                    rows = list(db.scalars(q.order_by(PublishedPost.post_time_utc.desc(), PublishedPost.last_synced_at.desc()).limit(800)))
                     for p in rows:
+                        p_title = str(p.title or "").strip()
+                        p_desc = str(p.desc or "").strip()
+                        if not p_desc and p.target_id and p.target_id in target_copy_by_id:
+                            t_st, t_sd = target_copy_by_id[p.target_id]
+                            p_title = p_title or t_st
+                            p_desc = t_sd
+                        if not p_desc and p.draft_id and p.draft_id in draft_copy_by_id:
+                            d_st, d_sd = draft_copy_by_id[p.draft_id]
+                            p_title = p_title or d_st
+                            p_desc = d_sd
+                        if not p_desc and p.account_id and p_title:
+                            tk = self._normalize_post_title_key(p_title)
+                            p_desc = target_copy_by_acc_title.get((p.account_id, tk), "")
+                        _, p_ts = self._parse_interaction_timestamp(p.post_time_utc, now_bj=now_bj)
+                        eff_v = str(p.vendor_uid or acc_id_to_vuid.get(str(p.account_id or ""), "") or "")
                         register_post(
                             {
                                 "postId": str(p.vendor_post_id or ""),
-                                "postTitle": str(p.title or "").strip(),
-                                "postExcerpt": str(p.desc or "").strip(),
+                                "postTitle": p_title,
+                                "postExcerpt": p_desc,
                                 "postUrl": self._clean_http_url(p.url),
                                 "postType": "",
                             },
-                            str(p.vendor_uid or ""),
+                            eff_v,
                             str(p.platform or ""),
+                            post_time_ts=p_ts,
                         )
             except Exception:
                 pass
@@ -9227,14 +9720,14 @@ class VcatOperationsService:
             if not uids:
                 continue
             cache_key = (nid, tuple(sorted(uids[:20])))
-            cached_rows: list[dict[str, str]] | None = None
+            cached_rows: list[dict[str, Any]] | None = None
             with self._post_lookup_lock:
                 hit = self._post_lookup_cache.get(cache_key)
                 if hit and hit[0] > now_mono:
                     cached_rows = hit[1]
             if cached_rows is not None:
                 for item in cached_rows:
-                    register_post(item, item.get("uid") or "", item.get("platform") or "")
+                    register_post(item, item.get("uid") or "", item.get("platform") or "", post_time_ts=item.get("postTimeTs"))
                 continue
             has_unresolved_id = any(
                 (pid not in by_id) or not by_id[pid].get("postTitle") or ("?" not in by_id[pid].get("postUrl", "") and "xiaohongshu" in str(uid_to_acc.get(uids[0], {}).get("platform") or "").lower())
@@ -9243,7 +9736,7 @@ class VcatOperationsService:
             has_empty_uid = fetch_missing_accounts and (any(u not in uids_with_posts for u in uids) or bool(fetch_missing_accounts))
             if not (has_unresolved_id or has_empty_uid):
                 continue
-            fetched_rows: list[dict[str, str]] = []
+            fetched_rows: list[dict[str, Any]] = []
             ttl = 120.0
             try:
                 _, p_res = self._execute_mcp(
@@ -9265,14 +9758,16 @@ class VcatOperationsService:
                         if not v_u and len(uids) == 1:
                             v_u = uids[0]
                         plat = str(rp.get("platform") or (uid_to_acc.get(v_u) or {}).get("platform") or "").strip()
+                        _, rp_ts = self._parse_interaction_timestamp(rp.get("postTime") or rp.get("post_time") or rp.get("createTime"), now_bj=now_bj)
                         fetched_rows.append({
                             "uid": v_u,
                             "platform": plat,
                             "postId": pid,
                             "postTitle": str(rp.get("title") or rp.get("postTitle") or "").strip()[:160],
-                            "postExcerpt": str(rp.get("desc") or rp.get("description") or "").strip()[:240],
+                            "postExcerpt": str(rp.get("desc") or rp.get("description") or "").strip()[:600],
                             "postUrl": self._clean_http_url(rp.get("url") or rp.get("postUrl") or rp.get("shareUrl")),
                             "postType": str(rp.get("postType") or rp.get("type") or "").strip()[:32],
+                            "postTimeTs": rp_ts,
                         })
                     if fetched_rows:
                         ttl = 600.0
@@ -9283,13 +9778,21 @@ class VcatOperationsService:
                     self._post_lookup_cache.clear()
                 self._post_lookup_cache[cache_key] = (now_mono + ttl, fetched_rows)
             for item in fetched_rows:
-                register_post(item, item.get("uid") or "", item.get("platform") or "")
+                register_post(item, item.get("uid") or "", item.get("platform") or "", post_time_ts=item.get("postTimeTs"))
+
+        by_uid_posts: dict[str, list[dict[str, Any]]] = {}
+        for (v_u, _), pinfo in by_uid_posts_map.items():
+            by_uid_posts.setdefault(v_u, []).append(pinfo)
+        for v_u in by_uid_posts:
+            by_uid_posts[v_u].sort(key=lambda x: (x.get("postTimeTs") is None, -(x.get("postTimeTs") or 0)))
 
         return {
             "by_uid_id": by_uid_id,
             "by_id": by_id,
             "by_uid_title": by_uid_title,
             "by_title": by_title,
+            "by_url": by_url,
+            "by_uid_posts": by_uid_posts,
             "uids_with_posts": uids_with_posts,
         }
 
@@ -9306,6 +9809,7 @@ class VcatOperationsService:
         by_id = lookup.get("by_id") or {}
         by_uid_title = lookup.get("by_uid_title") or {}
         by_title = lookup.get("by_title") or {}
+        by_url = lookup.get("by_url") or {}
 
         d = direct or {}
         pid = str(d.get("postId") or "").strip()
@@ -9317,8 +9821,18 @@ class VcatOperationsService:
             return merged, "direct"
 
         if d.get("postTitle") or d.get("postUrl"):
-            tkey = self._normalize_post_title_key(d.get("postTitle") or "")
-            found = (by_uid_title.get((v_uid, tkey)) or by_title.get(tkey)) if len(tkey) >= 2 else None
+            found = None
+            ukey = self._canonical_post_url_key(d.get("postUrl") or "")
+            if ukey and ukey in by_url:
+                found = by_url[ukey]
+            if not found:
+                url_pid = self._extract_post_id_from_url(d.get("postUrl") or "")
+                if url_pid:
+                    found = by_uid_id.get((v_uid, url_pid)) or by_id.get(url_pid)
+            if not found:
+                tkey = self._normalize_post_title_key(d.get("postTitle") or "")
+                if len(tkey) >= 2:
+                    found = by_uid_title.get((v_uid, tkey)) or by_title.get(tkey)
             return self._merge_post_info(d, found, platform=platform), "direct"
 
         hint = str(text_hint or "").strip()
@@ -9326,14 +9840,25 @@ class VcatOperationsService:
             embedded_url = self._extract_first_http_url(hint)
             if embedded_url:
                 matched_by_url = None
-                for candidate_id, candidate_post in by_id.items():
-                    if candidate_id and candidate_id in embedded_url:
-                        matched_by_url = candidate_post
-                        break
+                ukey = self._canonical_post_url_key(embedded_url)
+                if ukey and ukey in by_url:
+                    matched_by_url = by_url[ukey]
+                if not matched_by_url:
+                    url_pid = self._extract_post_id_from_url(embedded_url)
+                    if url_pid:
+                        matched_by_url = by_uid_id.get((v_uid, url_pid)) or by_id.get(url_pid)
+                if not matched_by_url:
+                    for candidate_id, candidate_post in by_id.items():
+                        if candidate_id and candidate_id in embedded_url:
+                            matched_by_url = candidate_post
+                            break
                 if matched_by_url:
                     return self._merge_post_info({"postUrl": embedded_url}, matched_by_url, platform=platform), "message"
+                cached_meta = self._get_cached_post_url_meta(post_url=embedded_url)
+                if cached_meta and cached_meta.get("ok"):
+                    return self._merge_post_info({"postUrl": embedded_url}, cached_meta, platform=platform), "message"
                 return {
-                    "postId": "",
+                    "postId": self._extract_post_id_from_url(embedded_url),
                     "postTitle": "查看原帖链接",
                     "postExcerpt": "",
                     "postUrl": embedded_url,
@@ -9365,43 +9890,850 @@ class VcatOperationsService:
 
         return {}, ""
 
-    def _remember_comment_peer_post(self, actor_id: str, v_uid: str, peer_keys: list[str], post_info: dict[str, str]) -> None:
+    @classmethod
+    def _extract_distinctive_tokens(cls, text: str) -> set[str]:
+        s = re.sub(r"https?://\S+", " ", str(text or "").lower())
+        tokens: set[str] = set()
+        # Capture numeric+unit phrases like 32岁, 5000, 8k, 6k, 30万
+        for m in re.finditer(r"\d+(?:\.\d+)?(?:岁|万|千|元|k|w|年|月|天|险|%|％)", s):
+            tokens.add(m.group(0))
+        # Capture Chinese chunks and generate 2-3 char substrings (skipping stopwords)
+        for seg in re.findall(r"[\u4e00-\u9fff]{2,}", s):
+            if len(seg) <= 4 and seg not in cls._DM_MATCH_STOPWORDS:
+                tokens.add(seg)
+            max_n = min(4, len(seg))
+            for n in (2, 3):
+                if n > max_n:
+                    continue
+                for i in range(0, len(seg) - n + 1):
+                    gram = seg[i:i + n]
+                    if gram not in cls._DM_MATCH_STOPWORDS:
+                        tokens.add(gram)
+        return tokens
+
+    def _infer_post_from_dm_messages(
+        self,
+        lookup: dict[str, Any],
+        *,
+        v_uid: str,
+        platform: str,
+        raw_messages: list[dict[str, Any]],
+        now_bj: datetime,
+    ) -> dict[str, str] | None:
+        """Conservatively match a DM thread (especially one starting with Xiaovcat's stripped [shareVideo消息] card) to the account's own published posts."""
+        posts = list((lookup.get("by_uid_posts") or {}).get(v_uid) or [])
+        if not posts or not raw_messages:
+            return None
+
+        parsed_msgs: list[tuple[int | None, bool, str]] = []
+        for idx, m in enumerate(raw_messages):
+            if not isinstance(m, dict):
+                continue
+            is_card = self._is_stripped_share_card(m)
+            txt = str(m.get("text") or m.get("content") or m.get("message") or "").strip()
+            ts = m.get("timeTs")
+            if ts is None:
+                _, ts = self._parse_interaction_timestamp(
+                    m.get("createTime") or m.get("create_time") or m.get("time") or m.get("sendTime") or m.get("timestamp"),
+                    now_bj=now_bj,
+                )
+            parsed_msgs.append((int(ts) if ts is not None else None, is_card, "" if is_card else txt))
+
+        if not parsed_msgs:
+            return None
+        card_timestamps = [ts for ts, is_card, _ in parsed_msgs if is_card and ts is not None]
+        has_share_card = any(is_card for _, is_card, _ in parsed_msgs)
+        all_ts = [ts for ts, _, _ in parsed_msgs if ts is not None]
+        first_card_ts = min(card_timestamps) if card_timestamps else None
+        first_msg_ts = min(all_ts) if all_ts else None
+        latest_msg_ts = max(all_ts) if all_ts else None
+        ref_ts = first_card_ts if first_card_ts is not None else first_msg_ts
+
+        non_empty_texts = [t for _, _, t in parsed_msgs if t and not re.match(r"^\[[^\]]+\]$", t)][:12]
+        conv_text = " ".join(non_empty_texts).lower()
+        if not has_share_card and len(conv_text.strip()) < 4:
+            return None
+        # Pure follow/like greetings without a share card are never tied to a post
+        if not has_share_card and any(g in conv_text for g in ("相互关注", "开始聊天吧", "谢谢你的赞")):
+            return None
+
+        conv_tokens = self._extract_distinctive_tokens(conv_text)
+
+        # Build per-post distinctive token sets & document frequency within this account
+        post_token_sets: list[set[str]] = []
+        doc_freq: dict[str, int] = {}
+        for p in posts:
+            p_blob = f"{p.get('postTitle') or ''} {p.get('postExcerpt') or ''}"
+            toks = self._extract_distinctive_tokens(p_blob)
+            post_token_sets.append(toks)
+            for tk in toks:
+                doc_freq[tk] = doc_freq.get(tk, 0) + 1
+
+        # Determine if there is an unambiguous sole recent post before a stripped share card
+        unambiguous_recent_idx: int | None = None
+        if has_share_card and first_card_ts is not None:
+            before_card = [
+                (i, p) for i, p in enumerate(posts)
+                if p.get("postTimeTs") is not None and int(p["postTimeTs"]) <= first_card_ts + 3600
+            ]
+            if before_card:
+                before_card.sort(key=lambda pair: int(pair[1]["postTimeTs"]), reverse=True)
+                top_i, top_p = before_card[0]
+                delta_sec = first_card_ts - int(top_p["postTimeTs"])
+                if -3600 <= delta_sec <= 21 * 86400:
+                    # Unambiguous if either published within 24h before card, OR no second post within 14d before card
+                    other_recent = [
+                        p2 for _, p2 in before_card[1:]
+                        if (first_card_ts - int(p2["postTimeTs"])) <= 14 * 86400
+                        or (int(top_p["postTimeTs"]) - int(p2["postTimeTs"])) <= 7 * 86400
+                    ]
+                    if not other_recent:
+                        unambiguous_recent_idx = top_i
+
+        scored: list[tuple[float, float, int, dict[str, Any]]] = []
+        total_posts = max(1, len(posts))
+        for idx, p in enumerate(posts):
+            p_ts = p.get("postTimeTs")
+            # A post published strictly after the entire conversation cannot be the origin
+            if latest_msg_ts is not None and p_ts is not None and int(p_ts) > latest_msg_ts + 3600:
+                continue
+            p_title_raw = str(p.get("postTitle") or "").strip()
+            p_title_clean = re.sub(r"[^\u4e00-\u9fffa-zA-Z0-9]+", "", p_title_raw).lower()
+            kw_score = 0.0
+
+            # 1) Explicit distinctive title match in conversation
+            if len(p_title_clean) >= 3 and p_title_clean not in self._GENERIC_POST_TITLES and p_title_clean in re.sub(r"\s+", "", conv_text):
+                kw_score += 5.5
+            else:
+                # Distinctive 3+ char stem from short titles like "导诊员招聘" -> "导诊员"
+                title_chunks = [c for c in re.findall(r"[\u4e00-\u9fff]{3,8}", p_title_raw.lower()) if c not in self._GENERIC_POST_TITLES]
+                for tc in title_chunks:
+                    stem = re.sub(r"(?:招聘|招人|信息|公告|攻略|指南|分享|避坑)$", "", tc)
+                    if len(stem) >= 3 and stem not in self._DM_MATCH_STOPWORDS and doc_freq.get(stem, 0) <= 2 and stem in conv_text:
+                        kw_score += 5.0
+                        break
+
+            # 2) Distinctive token overlap against post title + body copy
+            overlap = conv_tokens & post_token_sets[idx]
+            if overlap:
+                # Filter out super-common terms appearing in >40% of account posts
+                rare_hits = [tk for tk in overlap if doc_freq.get(tk, 99) <= max(2, int(total_posts * 0.4))]
+                # Deduplicate overlapping substrings (prefer longer tokens)
+                rare_hits.sort(key=len, reverse=True)
+                kept_hits: list[str] = []
+                for tk in rare_hits:
+                    if any(tk in longer for longer in kept_hits):
+                        continue
+                    kept_hits.append(tk)
+                for tk in kept_hits:
+                    df = doc_freq.get(tk, 1)
+                    if df == 1:
+                        kw_score += 3.5 if len(tk) >= 3 else 2.6
+                    else:
+                        kw_score += 2.2 if len(tk) >= 3 else 1.5
+
+            # 3) Temporal alignment score (only when a stripped share card is present)
+            time_score = 0.0
+            if has_share_card and first_card_ts is not None and p_ts is not None:
+                if int(p_ts) <= first_card_ts + 3600:
+                    delta_days = max(0.0, (first_card_ts - int(p_ts)) / 86400.0)
+                    if idx == unambiguous_recent_idx:
+                        time_score += 3.5
+                    elif kw_score >= 2.5 and delta_days <= 30.0:
+                        time_score += 1.2
+                elif kw_score > 0:
+                    # Mentioned AFTER initial share card (e.g. owner recommends another newer post)
+                    kw_score *= 0.85
+
+            # Without a share card, require strong lexical evidence (explicit title or >=2 distinctive rare tokens)
+            total_score = kw_score + time_score
+            if not has_share_card and kw_score < 4.5:
+                continue
+            if total_score >= 3.2:
+                scored.append((total_score, kw_score, -(p_ts or 0), p))
+
+        if not scored:
+            return None
+        scored.sort(key=lambda x: (-x[0], -x[1], x[2]))
+        best_score, best_kw, _, winner = scored[0]
+        if len(scored) >= 2:
+            second_score = scored[1][0]
+            if best_score < second_score * 1.2:
+                return None
+        if not has_share_card and best_kw < 4.5:
+            return None
+        return self._merge_post_info(winner, None, platform=platform)
+
+    def _ensure_comment_peer_posts_loaded(self, owner_id: str) -> None:
+        if not owner_id:
+            return
+        with self._post_lookup_lock:
+            if owner_id in self._comment_peer_posts_loaded:
+                return
+            self._comment_peer_posts_loaded.add(owner_id)
+        try:
+            with self.Session() as db:
+                row = db.get(Record, f"ops-comment-peer-posts-{owner_id}")
+                if row and isinstance(row.payload, dict) and isinstance(row.payload.get("items"), dict):
+                    with self._post_lookup_lock:
+                        for ck, val in row.payload["items"].items():
+                            if isinstance(val, dict) and "|" in str(ck):
+                                v_u, norm = str(ck).split("|", 1)
+                                self._comment_peer_post_cache.setdefault((owner_id, v_u, norm), dict(val))
+        except Exception:
+            pass
+        # Also bootstrap from persisted comment view caches so restarts immediately keep commenter->post links
+        try:
+            views = self._load_view_cache_bucket(owner_id, "comments")
+            for entry in views.values():
+                if not isinstance(entry, dict):
+                    continue
+                for cm in (entry.get("items") or []):
+                    if not isinstance(cm, dict) or not (cm.get("postTitle") or cm.get("postUrl") or cm.get("postId")):
+                        continue
+                    v_u = str(cm.get("uid") or cm.get("accountUid") or "").strip()
+                    acc_id = str(cm.get("account_id") or "").strip()
+                    pinfo = {
+                        "postId": str(cm.get("postId") or ""),
+                        "postTitle": str(cm.get("postTitle") or ""),
+                        "postExcerpt": str(cm.get("postExcerpt") or ""),
+                        "postUrl": str(cm.get("postUrl") or ""),
+                        "postType": str(cm.get("postType") or ""),
+                    }
+                    pkeys = [
+                        str(cm.get("userId") or cm.get("commenterUid") or "").strip().lower(),
+                        str(cm.get("nickname") or cm.get("userName") or "").strip().lower(),
+                    ]
+                    with self._post_lookup_lock:
+                        for pk in pkeys:
+                            if not pk:
+                                continue
+                            if v_u:
+                                self._comment_peer_post_cache.setdefault((owner_id, v_u, pk), dict(pinfo))
+                            if acc_id:
+                                self._comment_peer_post_cache.setdefault((owner_id, f"acc:{acc_id}", pk), dict(pinfo))
+        except Exception:
+            pass
+
+    def _remember_comment_peer_post(
+        self,
+        actor_id: str,
+        v_uid: str,
+        peer_keys: list[str],
+        post_info: dict[str, str],
+        *,
+        account_id: str = "",
+        persist: bool = True,
+    ) -> None:
         if not (post_info.get("postTitle") or post_info.get("postUrl")):
             return
+        self._ensure_comment_peer_posts_loaded(actor_id)
+        clean_info = self._merge_post_info(post_info, None)
+        changed_keys: list[tuple[str, str]] = []
         with self._post_lookup_lock:
-            if len(self._comment_peer_post_cache) > 2000:
+            if len(self._comment_peer_post_cache) > 4000:
                 self._comment_peer_post_cache.clear()
+                self._comment_peer_posts_loaded.discard(actor_id)
             for pk in peer_keys:
                 norm = str(pk or "").strip().lower()
                 if not norm:
                     continue
-                self._comment_peer_post_cache[(actor_id, v_uid, norm)] = dict(post_info)
+                if v_uid:
+                    prev = self._comment_peer_post_cache.get((actor_id, v_uid, norm))
+                    merged = self._merge_post_info(clean_info, prev) if prev and prev.get("postId") == clean_info.get("postId") else clean_info
+                    if prev != merged:
+                        self._comment_peer_post_cache[(actor_id, v_uid, norm)] = dict(merged)
+                        changed_keys.append((v_uid, norm))
+                if account_id:
+                    self._comment_peer_post_cache[(actor_id, f"acc:{account_id}", norm)] = dict(clean_info)
+        if not (persist and changed_keys and actor_id):
+            return
+        rec_id = f"ops-comment-peer-posts-{actor_id}"
+        ts = now()
+        try:
+            with self.Session() as db:
+                row = db.get(Record, rec_id)
+                items = dict((row.payload or {}).get("items") or {}) if (row and isinstance(row.payload, dict)) else {}
+                for vu, norm in changed_keys:
+                    items[f"{vu}|{norm}"] = {**clean_info, "updated_at": ts}
+                if len(items) > 800:
+                    sorted_k = sorted(items.keys(), key=lambda k: str((items[k] or {}).get("updated_at") or ""), reverse=True)[:700]
+                    items = {k: items[k] for k in sorted_k}
+                payload = {"items": items, "updated_at": ts}
+                if row is None:
+                    db.add(Record(id=rec_id, kind="ops_comment_peer_posts", owner_id=actor_id, payload=payload))
+                else:
+                    row.payload = payload
+                    row.updated_at = ts
+                db.commit()
+        except Exception:
+            pass
 
-    def _lookup_comment_peer_post(self, actor_id: str, v_uid: str, peer_keys: list[str]) -> dict[str, str] | None:
+    def _lookup_comment_peer_post(
+        self,
+        actor_id: str,
+        v_uid: str,
+        peer_keys: list[str],
+        *,
+        account_id: str = "",
+    ) -> dict[str, str] | None:
+        self._ensure_comment_peer_posts_loaded(actor_id)
         with self._post_lookup_lock:
             for pk in peer_keys:
                 norm = str(pk or "").strip().lower()
                 if not norm:
                     continue
-                hit = self._comment_peer_post_cache.get((actor_id, v_uid, norm))
-                if hit:
-                    return dict(hit)
+                if v_uid:
+                    hit = self._comment_peer_post_cache.get((actor_id, v_uid, norm))
+                    if hit:
+                        return dict(hit)
+                if account_id:
+                    hit2 = self._comment_peer_post_cache.get((actor_id, f"acc:{account_id}", norm))
+                    if hit2:
+                        return dict(hit2)
         return None
 
-    def _remember_dm_session_post(self, actor_id: str, account_id: str, session_id: str, post_info: dict[str, str]) -> None:
-        if not (account_id and session_id and (post_info.get("postTitle") or post_info.get("postUrl"))):
+    def _ensure_dm_post_links_loaded(self, owner_id: str) -> None:
+        if not owner_id:
             return
         with self._post_lookup_lock:
-            if len(self._dm_session_post_cache) > 2000:
+            if owner_id in self._dm_post_links_loaded:
+                return
+            self._dm_post_links_loaded.add(owner_id)
+        try:
+            with self.Session() as db:
+                row = db.get(Record, f"ops-dm-post-links-{owner_id}")
+                if row and isinstance(row.payload, dict) and isinstance(row.payload.get("items"), dict):
+                    with self._post_lookup_lock:
+                        for ck, val in row.payload["items"].items():
+                            if isinstance(val, dict) and ":" in str(ck):
+                                acc_id, sid = str(ck).split(":", 1)
+                                self._dm_session_post_cache.setdefault((owner_id, acc_id, sid), dict(val))
+        except Exception:
+            pass
+
+    def _remember_dm_session_post(
+        self,
+        actor_id: str,
+        account_id: str,
+        session_id: str,
+        post_info: dict[str, Any],
+        *,
+        source: str = "",
+        persist: bool = True,
+    ) -> None:
+        if not (account_id and session_id and (post_info.get("postTitle") or post_info.get("postUrl"))):
+            return
+        self._ensure_dm_post_links_loaded(actor_id)
+        in_source = str(source or post_info.get("postMatchSource") or "session").strip()
+        in_rank = self._POST_MATCH_SOURCE_RANK.get(in_source, 1)
+        clean_new = self._merge_post_info(post_info, None)
+        with self._post_lookup_lock:
+            if len(self._dm_session_post_cache) > 4000:
                 self._dm_session_post_cache.clear()
-            self._dm_session_post_cache[(actor_id, account_id, session_id)] = dict(post_info)
+                self._dm_post_links_loaded.discard(actor_id)
+            prev = self._dm_session_post_cache.get((actor_id, account_id, session_id))
+            if prev:
+                prev_source = str(prev.get("postMatchSource") or "session").strip()
+                prev_rank = self._POST_MATCH_SOURCE_RANK.get(prev_source, 1)
+                if prev_rank > in_rank and (prev.get("postTitle") or prev.get("postUrl")):
+                    # Keep higher-confidence match; only upgrade missing excerpt/url if same post
+                    same_post = (
+                        (prev.get("postId") and prev.get("postId") == clean_new.get("postId"))
+                        or (prev.get("postTitle") and prev.get("postTitle") == clean_new.get("postTitle"))
+                    )
+                    if not same_post:
+                        return
+                    merged = self._merge_post_info(prev, clean_new)
+                    final_entry = {**merged, "postMatchSource": prev_source}
+                else:
+                    merged = self._merge_post_info(clean_new, prev if (prev.get("postId") == clean_new.get("postId") or not clean_new.get("postId")) else None)
+                    final_entry = {**merged, "postMatchSource": in_source}
+                if prev == final_entry:
+                    return
+            else:
+                final_entry = {**clean_new, "postMatchSource": in_source}
+            self._dm_session_post_cache[(actor_id, account_id, session_id)] = dict(final_entry)
+        if not (persist and actor_id):
+            return
+        rec_id = f"ops-dm-post-links-{actor_id}"
+        ts = now()
+        try:
+            with self.Session() as db:
+                row = db.get(Record, rec_id)
+                items = dict((row.payload or {}).get("items") or {}) if (row and isinstance(row.payload, dict)) else {}
+                items[f"{account_id}:{session_id}"] = {**final_entry, "updated_at": ts}
+                if len(items) > 800:
+                    sorted_k = sorted(items.keys(), key=lambda k: str((items[k] or {}).get("updated_at") or ""), reverse=True)[:700]
+                    items = {k: items[k] for k in sorted_k}
+                payload = {"items": items, "updated_at": ts}
+                if row is None:
+                    db.add(Record(id=rec_id, kind="ops_dm_post_links", owner_id=actor_id, payload=payload))
+                else:
+                    row.payload = payload
+                    row.updated_at = ts
+                db.commit()
+        except Exception:
+            pass
 
     def _lookup_dm_session_post(self, actor_id: str, account_id: str, session_id: str) -> dict[str, str] | None:
         if not (account_id and session_id):
             return None
+        self._ensure_dm_post_links_loaded(actor_id)
         with self._post_lookup_lock:
             hit = self._dm_session_post_cache.get((actor_id, account_id, session_id))
             return dict(hit) if hit else None
+
+    def _rehydrate_post_info(
+        self,
+        post_info: dict[str, Any],
+        lookup: dict[str, Any] | None = None,
+        *,
+        v_uid: str = "",
+        platform: str = "",
+    ) -> dict[str, str]:
+        """Upgrade a cached post_info with latest title/excerpt/url from post_lookup and ops-post-url-meta-cache."""
+        merged = self._merge_post_info(post_info, None, platform=platform)
+        if lookup:
+            by_uid_id = lookup.get("by_uid_id") or {}
+            by_id = lookup.get("by_id") or {}
+            by_uid_title = lookup.get("by_uid_title") or {}
+            by_title = lookup.get("by_title") or {}
+            by_url = lookup.get("by_url") or {}
+            extra = None
+            pid = merged.get("postId") or ""
+            if pid:
+                extra = by_uid_id.get((v_uid, pid)) or by_id.get(pid)
+            if not extra and merged.get("postUrl"):
+                ukey = self._canonical_post_url_key(merged["postUrl"])
+                if ukey:
+                    extra = by_url.get(ukey)
+            if not extra and merged.get("postTitle"):
+                tkey = self._normalize_post_title_key(merged["postTitle"])
+                if len(tkey) >= 2:
+                    extra = by_uid_title.get((v_uid, tkey)) or by_title.get(tkey)
+            if extra:
+                merged = self._merge_post_info(merged, extra, platform=platform)
+        if not merged.get("postExcerpt") or self._is_placeholder_post_title(merged.get("postTitle") or ""):
+            cached_meta = self._get_cached_post_url_meta(
+                post_id=merged.get("postId") or "",
+                post_url=merged.get("postUrl") or "",
+            )
+            if cached_meta and cached_meta.get("ok"):
+                merged = self._merge_post_info(merged, cached_meta, platform=platform)
+        return merged
+
+    def _hydrate_cached_interaction_items(
+        self,
+        owner_id: str,
+        items: list[dict[str, Any]],
+        *,
+        kind: str,
+    ) -> list[dict[str, Any]]:
+        """Fast (<3ms) hydration for cache_first responses so background post backfill & URL copy conversion surface immediately."""
+        if not items:
+            return items
+        if kind == "dm_sessions":
+            self._ensure_dm_post_links_loaded(owner_id)
+            self._ensure_comment_peer_posts_loaded(owner_id)
+        out: list[dict[str, Any]] = []
+        for raw in items:
+            if not isinstance(raw, dict):
+                continue
+            item = dict(raw)
+            plat = str(item.get("platform") or "")
+            acc_id = str(item.get("account_id") or "")
+            v_uid = str(item.get("uid") or item.get("vendor_uid") or "")
+            if kind == "dm_sessions":
+                sid = str(item.get("sessionId") or "")
+                saved = self._lookup_dm_session_post(owner_id, acc_id, sid) if (acc_id and sid) else None
+                if saved and (not item.get("postTitle") or not item.get("postExcerpt") or not item.get("postUrl")):
+                    merged = self._rehydrate_post_info(
+                        self._merge_post_info(item, saved, platform=plat),
+                        platform=plat,
+                    )
+                    item["postId"] = merged["postId"]
+                    item["postTitle"] = merged["postTitle"]
+                    item["postExcerpt"] = merged["postExcerpt"]
+                    item["postUrl"] = merged["postUrl"]
+                    item["postType"] = merged["postType"]
+                    if not item.get("postMatchSource"):
+                        item["postMatchSource"] = str(saved.get("postMatchSource") or "session")
+                elif not (item.get("postTitle") or item.get("postUrl")):
+                    pkeys = [
+                        str(item.get("peerUid") or item.get("toUserId") or "").strip(),
+                        str(item.get("peerNickname") or item.get("nickname") or "").strip(),
+                    ]
+                    cmt_hit = self._lookup_comment_peer_post(owner_id, v_uid, [k for k in pkeys if k], account_id=acc_id)
+                    if cmt_hit:
+                        merged = self._rehydrate_post_info(cmt_hit, platform=plat)
+                        item["postId"] = merged["postId"]
+                        item["postTitle"] = merged["postTitle"]
+                        item["postExcerpt"] = merged["postExcerpt"]
+                        item["postUrl"] = merged["postUrl"]
+                        item["postType"] = merged["postType"]
+                        item["postMatchSource"] = "comment"
+            if (item.get("postUrl") or item.get("postId")) and (
+                not item.get("postExcerpt") or self._is_placeholder_post_title(str(item.get("postTitle") or ""))
+            ):
+                cached_meta = self._get_cached_post_url_meta(
+                    post_id=str(item.get("postId") or ""),
+                    post_url=str(item.get("postUrl") or ""),
+                )
+                if cached_meta and cached_meta.get("ok"):
+                    merged = self._merge_post_info(item, cached_meta, platform=plat)
+                    item["postTitle"] = merged["postTitle"]
+                    item["postExcerpt"] = merged["postExcerpt"]
+                    if not item.get("postUrl") and merged["postUrl"]:
+                        item["postUrl"] = merged["postUrl"]
+            out.append(item)
+        return out
+
+    def _patch_views_with_enriched_post(
+        self,
+        owner_id: str,
+        *,
+        post_id: str = "",
+        post_url: str = "",
+        enriched: dict[str, str],
+    ) -> None:
+        if not (enriched.get("postTitle") or enriched.get("postExcerpt")):
+            return
+        target_canon = self._canonical_post_url_key(post_url or enriched.get("postUrl") or "")
+        target_pid = str(post_id or enriched.get("postId") or "").strip()
+
+        def _patch(view_entry: dict[str, Any]) -> bool:
+            hit = False
+            for item in (view_entry.get("items") or []):
+                if not isinstance(item, dict):
+                    continue
+                ip = str(item.get("postId") or "").strip()
+                iu = self._canonical_post_url_key(str(item.get("postUrl") or ""))
+                if (target_pid and ip == target_pid) or (target_canon and iu == target_canon):
+                    merged = self._merge_post_info(item, enriched, platform=str(item.get("platform") or ""))
+                    if merged["postTitle"] != str(item.get("postTitle") or "") or merged["postExcerpt"] != str(item.get("postExcerpt") or ""):
+                        item["postTitle"] = merged["postTitle"]
+                        item["postExcerpt"] = merged["postExcerpt"]
+                        hit = True
+            return hit
+
+        self._mutate_interaction_view_caches(owner_id, "comments", _patch)
+        self._mutate_interaction_view_caches(owner_id, "dm_sessions", _patch)
+
+    def _schedule_post_copy_enrichment(
+        self,
+        owner_id: str,
+        candidates: list[dict[str, str]],
+        *,
+        force: bool = False,
+    ) -> int:
+        """Non-blocking background worker that converts post URLs into full postTitle + postExcerpt and caches them in SQLite."""
+        if not candidates:
+            return 0
+        if not force:
+            if os.environ.get("ACQ_DISABLE_BG_POST_ENRICH", "").strip() == "1":
+                return 0
+            if "PYTEST_CURRENT_TEST" in os.environ:
+                return 0
+        todo: list[tuple[str, str, str]] = []
+        with self._post_url_meta_lock:
+            for c in candidates:
+                url = self._clean_http_url(c.get("postUrl"))
+                pid = str(c.get("postId") or self._extract_post_id_from_url(url) or "").strip()
+                if not url:
+                    continue
+                if c.get("postExcerpt") and not self._is_placeholder_post_title(str(c.get("postTitle") or "")):
+                    continue
+                if not any((urlparse(url).hostname or "").lower().endswith(d) for d in self._POST_META_ALLOWED_DOMAINS):
+                    continue
+                dedup_k = f"id:{pid}" if pid else f"url:{self._canonical_post_url_key(url)}"
+                if not dedup_k or dedup_k in self._post_copy_enrich_inflight:
+                    continue
+                # Skip if already recently fetched
+                existing = self._post_url_meta_mem.get(dedup_k)
+                if existing and not force:
+                    ts = float(existing.get("fetched_ts") or 0.0)
+                    ttl = self._POST_URL_META_OK_TTL_SEC if existing.get("ok") else self._POST_URL_META_ERR_TTL_SEC
+                    if ts > 0 and (time.time() - ts) <= ttl:
+                        continue
+                self._post_copy_enrich_inflight.add(dedup_k)
+                todo.append((dedup_k, pid, url))
+                if len(todo) >= 6:
+                    break
+        if not todo:
+            return 0
+
+        def _worker() -> None:
+            try:
+                for dedup_k, pid, url in todo:
+                    try:
+                        meta = self._fetch_post_url_meta_live(url)
+                        ok = bool(meta.get("postTitle") or meta.get("postExcerpt"))
+                        self._save_post_url_meta_cache(post_id=pid, post_url=url, meta=meta, ok=ok)
+                        if ok and owner_id:
+                            self._patch_views_with_enriched_post(
+                                owner_id,
+                                post_id=pid,
+                                post_url=url,
+                                enriched={**meta, "postId": pid},
+                            )
+                    except Exception:
+                        pass
+                    finally:
+                        with self._post_url_meta_lock:
+                            self._post_copy_enrich_inflight.discard(dedup_k)
+                    time.sleep(0.2)
+            finally:
+                with self._post_url_meta_lock:
+                    for dedup_k, _, _ in todo:
+                        self._post_copy_enrich_inflight.discard(dedup_k)
+
+        threading.Thread(target=_worker, daemon=True, name=f"post-meta-{owner_id[:8]}").start()
+        return len(todo)
+
+    def _resolve_post_from_dm_thread(
+        self,
+        actor_id: str,
+        post_lookup: dict[str, Any],
+        *,
+        account_id: str,
+        v_uid: str,
+        platform: str,
+        session_id: str,
+        session_meta: dict[str, Any] | None,
+        raw_messages: list[dict[str, Any]],
+        peer_keys: list[str],
+        now_bj: datetime,
+    ) -> tuple[dict[str, str] | None, str]:
+        """Resolve original post for a DM thread across all tiers: direct meta -> thread card/URL -> saved session -> comment peer -> share-card/context inference."""
+        meta_direct = self._extract_direct_post_info(session_meta or {}, platform=platform)
+        if meta_direct.get("postId") or meta_direct.get("postTitle") or meta_direct.get("postUrl"):
+            rp, rs = self._resolve_interaction_post(post_lookup, v_uid=v_uid, platform=platform, direct=meta_direct)
+            if rp:
+                return rp, rs
+
+        # Scan messages newest-first for explicit cards / URLs / direct fields
+        for m in reversed(raw_messages):
+            if not isinstance(m, dict):
+                continue
+            md = self._extract_direct_post_info(m, platform=platform)
+            mtxt = str(m.get("text") or m.get("content") or m.get("message") or "").strip()
+            if md.get("postId") or md.get("postTitle") or md.get("postUrl") or self._extract_first_http_url(mtxt) or self._strip_shared_post_prefix(mtxt)[1]:
+                rp, rs = self._resolve_interaction_post(post_lookup, v_uid=v_uid, platform=platform, direct=md, text_hint=mtxt)
+                if rp:
+                    return rp, rs
+
+        # Saved persistent DM session post link (preserves previously seen [笔记] card even after later replies)
+        if account_id and session_id:
+            cached_sess = self._lookup_dm_session_post(actor_id, account_id, session_id)
+            if cached_sess:
+                rehydrated = self._rehydrate_post_info(cached_sess, post_lookup, v_uid=v_uid, platform=platform)
+                return rehydrated, str(cached_sess.get("postMatchSource") or "session")
+
+        # Persistent comment peer link (user commented on one of our posts, then sent DM)
+        if (v_uid or account_id) and peer_keys:
+            cached_cmt = self._lookup_comment_peer_post(actor_id, v_uid, peer_keys, account_id=account_id)
+            if cached_cmt:
+                rehydrated = self._rehydrate_post_info(cached_cmt, post_lookup, v_uid=v_uid, platform=platform)
+                return rehydrated, "comment"
+
+        # Conservative share-card & conversation-context matching against this account's own posts
+        inferred = self._infer_post_from_dm_messages(
+            post_lookup,
+            v_uid=v_uid,
+            platform=platform,
+            raw_messages=raw_messages,
+            now_bj=now_bj,
+        )
+        if inferred:
+            return inferred, "inferred"
+
+        return None, ""
+
+    def _schedule_dm_post_backfill(
+        self,
+        actor: User,
+        targets: list[dict[str, Any]],
+        post_lookup: dict[str, Any],
+        *,
+        force: bool = False,
+    ) -> int:
+        """Background worker that reads local VCat DM thread cache (refresh=False, zero platform requests) to backfill missing DM original posts."""
+        if not targets:
+            return 0
+        if not force:
+            if os.environ.get("ACQ_DISABLE_BG_DM_HEARTBEAT", "").strip() == "1":
+                return 0
+            if "PYTEST_CURRENT_TEST" in os.environ:
+                return 0
+        now_mono = time.monotonic()
+        due: list[dict[str, Any]] = []
+        with self._dm_post_backfill_lock:
+            if actor.id in self._dm_post_backfill_inflight:
+                return 0
+            for t in targets:
+                tk = (actor.id, str(t["account_id"]), str(t["session_id"]))
+                if not force and now_mono - self._dm_post_backfill_tried.get(tk, 0.0) < 300.0:
+                    continue
+                due.append(t)
+                if len(due) >= 10:
+                    break
+            if not due:
+                return 0
+            self._dm_post_backfill_inflight.add(actor.id)
+            for t in due:
+                self._dm_post_backfill_tried[(actor.id, str(t["account_id"]), str(t["session_id"]))] = now_mono
+
+        actor_snap = User(
+            id=actor.id,
+            username=actor.username,
+            name=actor.name,
+            role=actor.role,
+            team_id=actor.team_id,
+            active=actor.active,
+        )
+        lookup_snap = copy.deepcopy(post_lookup)
+
+        def _worker() -> None:
+            tz_bj = timezone(timedelta(hours=8))
+            enrich_candidates: list[dict[str, str]] = []
+            try:
+                for item in due:
+                    try:
+                        _, mres = self._call_mcp_routed(
+                            actor=actor_snap,
+                            node_id=item.get("node_id"),
+                            account_id=item["account_id"],
+                            action_type="get_session_messages",
+                            tool_name="vcat_get_session_messages",
+                            arguments={
+                                "sessionId": item["session_id"],
+                                "uid": item["vendor_uid"],
+                                "limit": 20,
+                                "refresh": False,
+                            },
+                            requires_rate_limit=False,
+                            priority=85,
+                            ttl_sec=15.0,
+                            single_flight=True,
+                        )
+                        if not mres.ok:
+                            continue
+                        raw_msgs = self._extract_interaction_rows(mres.payload)
+                        sess_meta = self._extract_session_meta(mres.payload)
+                        rp, rs = self._resolve_post_from_dm_thread(
+                            actor_snap.id,
+                            lookup_snap,
+                            account_id=str(item["account_id"]),
+                            v_uid=str(item.get("vendor_uid") or ""),
+                            platform=str(item.get("platform") or ""),
+                            session_id=str(item["session_id"]),
+                            session_meta=sess_meta,
+                            raw_messages=raw_msgs,
+                            peer_keys=list(item.get("peer_keys") or []),
+                            now_bj=datetime.now(tz_bj),
+                        )
+                        if rp:
+                            self._remember_dm_session_post(
+                                actor_snap.id,
+                                str(item["account_id"]),
+                                str(item["session_id"]),
+                                rp,
+                                source=rs,
+                            )
+                            if rp.get("postUrl") and not rp.get("postExcerpt"):
+                                enrich_candidates.append(rp)
+
+                            def _patch_session_post(view_entry: dict[str, Any], _it=item, _rp=rp, _rs=rs) -> bool:
+                                hit = False
+                                for row_item in (view_entry.get("items") or []):
+                                    if (
+                                        isinstance(row_item, dict)
+                                        and str(row_item.get("account_id") or "") == str(_it["account_id"])
+                                        and str(row_item.get("sessionId") or "") == str(_it["session_id"])
+                                        and not (row_item.get("postTitle") and row_item.get("postUrl"))
+                                    ):
+                                        row_item["postId"] = _rp.get("postId", "")
+                                        row_item["postTitle"] = _rp.get("postTitle", "")
+                                        row_item["postExcerpt"] = _rp.get("postExcerpt", "")
+                                        row_item["postUrl"] = _rp.get("postUrl", "")
+                                        row_item["postType"] = _rp.get("postType", "")
+                                        row_item["postMatchSource"] = _rs
+                                        hit = True
+                                return hit
+
+                            self._mutate_interaction_view_caches(actor_snap.id, "dm_sessions", _patch_session_post)
+                    except Exception:
+                        pass
+                    time.sleep(0.08)
+                if enrich_candidates:
+                    self._schedule_post_copy_enrichment(actor_snap.id, enrich_candidates)
+            finally:
+                with self._dm_post_backfill_lock:
+                    self._dm_post_backfill_inflight.discard(actor_snap.id)
+
+        threading.Thread(target=_worker, daemon=True, name=f"dm-post-{actor.id[:8]}").start()
+        return len(due)
+
+    def resolve_interaction_post_copy(
+        self,
+        actor: User,
+        *,
+        account_id: str | None = None,
+        post_id: str = "",
+        post_url: str = "",
+        platform: str = "",
+        session_id: str = "",
+        comment_id: str = "",
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """On-demand conversion of a post ID / URL into full postTitle + postExcerpt (DB -> Drafts -> URL HTML meta)."""
+        eff_pid = str(post_id or self._extract_post_id_from_url(post_url) or "").strip()
+        eff_url = self._clean_http_url(post_url)
+        eff_plat = str(platform or "").strip()
+        if account_id:
+            acc, _ = self._resolve_accessible_account(actor, account_id, write=False)
+            eff_plat = eff_plat or str(acc.platform or "")
+            uid_to_acc = {str(acc.vendor_uid or ""): {"id": acc.id, "platform": eff_plat, "vendor_uid": acc.vendor_uid or ""}}
+        else:
+            uid_to_acc = {}
+
+        lookup = self._build_interaction_post_lookup(actor, {}, uid_to_acc)
+        seed: dict[str, str] = {"postId": eff_pid, "postUrl": eff_url, "postTitle": "", "postExcerpt": "", "postType": ""}
+        merged = self._rehydrate_post_info(seed, lookup, platform=eff_plat)
+        source = "db" if merged.get("postExcerpt") else ""
+
+        if (not merged.get("postExcerpt") or self._is_placeholder_post_title(merged.get("postTitle") or "") or force_refresh) and merged.get("postUrl"):
+            cached = None if force_refresh else self._get_cached_post_url_meta(post_id=merged["postId"], post_url=merged["postUrl"])
+            if cached and cached.get("ok"):
+                merged = self._merge_post_info(merged, cached, platform=eff_plat)
+                source = "cache"
+            elif self._is_safe_post_meta_url(merged["postUrl"]):
+                live_meta = self._fetch_post_url_meta_live(merged["postUrl"])
+                ok = bool(live_meta.get("postTitle") or live_meta.get("postExcerpt"))
+                self._save_post_url_meta_cache(post_id=merged["postId"], post_url=merged["postUrl"], meta=live_meta, ok=ok)
+                if ok:
+                    merged = self._merge_post_info(merged, live_meta, platform=eff_plat)
+                    source = "url_converted"
+
+        enriched = bool(merged.get("postExcerpt") or (merged.get("postTitle") and not self._is_placeholder_post_title(merged["postTitle"])))
+        if enriched:
+            self._patch_views_with_enriched_post(
+                actor.id,
+                post_id=merged.get("postId") or eff_pid,
+                post_url=merged.get("postUrl") or eff_url,
+                enriched=merged,
+            )
+            if account_id and session_id:
+                self._remember_dm_session_post(actor.id, account_id, session_id, merged, source="session")
+        return {
+            "ok": True,
+            "enriched": enriched,
+            "source": source or ("fallback" if enriched else "unavailable"),
+            "post": merged,
+            "comment_id": comment_id,
+            "session_id": session_id,
+        }
 
     # ---------- Demand-Driven View-Scoped Interaction Cache (LRU <= 20 views/user) ----------
 
@@ -9751,8 +11083,10 @@ class VcatOperationsService:
             and cache_age is not None
             and cache_age <= cache_ttl
         ):
+            hydrated_comments = self._hydrate_cached_interaction_items(actor.id, cached_items, kind="comments")
+            self._schedule_post_copy_enrichment(actor.id, hydrated_comments)
             return _build_comment_response(
-                cached_items,
+                hydrated_comments,
                 fetched_at=str(cached_entry.get("fetched_at") or now_bj.strftime("%Y-%m-%d %H:%M:%S")),
                 from_cache=True,
                 stale=False,
@@ -9909,6 +11243,7 @@ class VcatOperationsService:
                 needed_post_ids=needed_post_ids,
                 fetch_missing_accounts=bool(needed_post_ids),
             )
+            comment_enrich_candidates: list[dict[str, str]] = []
             # Sort oldest-first when populating peer cache so the newest comment wins
             for entry, eff_vuid, plat_val, direct_post, peer_keys in sorted(
                 pending_enrich, key=lambda item: (item[0]["timeTs"] is None, item[0]["timeTs"] or 0)
@@ -9925,8 +11260,18 @@ class VcatOperationsService:
                     entry["postExcerpt"] = resolved.get("postExcerpt", "")
                     entry["postUrl"] = resolved.get("postUrl", "")
                     entry["postType"] = resolved.get("postType", "")
-                    if eff_vuid and peer_keys:
-                        self._remember_comment_peer_post(actor.id, eff_vuid, peer_keys, resolved)
+                    if (eff_vuid or entry.get("account_id")) and peer_keys:
+                        self._remember_comment_peer_post(
+                            actor.id,
+                            eff_vuid,
+                            peer_keys,
+                            resolved,
+                            account_id=str(entry.get("account_id") or ""),
+                        )
+                    if resolved.get("postUrl") and (not resolved.get("postExcerpt") or self._is_placeholder_post_title(resolved.get("postTitle", ""))):
+                        comment_enrich_candidates.append(resolved)
+            if comment_enrich_candidates:
+                self._schedule_post_copy_enrichment(actor.id, comment_enrich_candidates)
 
         # Merge incremental fetch into cached items, or fall back to stale cache if live fetch errored
         if errors and not in_period and cached_entry is not None:
@@ -10140,8 +11485,10 @@ class VcatOperationsService:
         cache_ttl = self._VIEW_CACHE_MAX_REUSE_SEC if cached_items else self._EMPTY_VIEW_CACHE_MAX_REUSE_SEC
 
         if mode_norm == "cache_first" and cached_entry is not None and cache_age is not None and cache_age <= cache_ttl:
+            hydrated_sessions = self._hydrate_cached_interaction_items(actor.id, cached_items, kind="dm_sessions")
+            self._schedule_post_copy_enrichment(actor.id, hydrated_sessions)
             return _build_session_response(
-                cached_items,
+                hydrated_sessions,
                 fetched_at=str(cached_entry.get("fetched_at") or now_bj.strftime("%Y-%m-%d %H:%M:%S")),
                 from_cache=True,
                 stale=False,
@@ -10179,8 +11526,9 @@ class VcatOperationsService:
                 prev_sig = str(cached_entry.get("unread_sig") or "")
                 max_skip_age = self._DM_UNREAD_ZERO_SKIP_SEC if probed_unread_sig == "[]" else 120.0
                 if prev_sig and probed_unread_sig == prev_sig and cache_age <= max_skip_age:
+                    hydrated_unchanged = self._hydrate_cached_interaction_items(actor.id, cached_items, kind="dm_sessions")
                     return _build_session_response(
-                        cached_items,
+                        hydrated_unchanged,
                         fetched_at=str(cached_entry.get("fetched_at") or now_bj.strftime("%Y-%m-%d %H:%M:%S")),
                         from_cache=True,
                         stale=False,
@@ -10355,6 +11703,7 @@ class VcatOperationsService:
             # and push unread/uncached sessions to non-blocking background refresh.
             dir_updates: dict[tuple[str, str], dict[str, Any]] = {}
             bg_calib_targets: list[dict[str, Any]] = []
+            probed_threads: dict[tuple[str, str], tuple[list[dict[str, Any]], dict[str, Any]]] = {}
             cache_probe_budget = 0 if mode_norm == "incremental" else 3
             sorted_pending = sorted(
                 pending_enrich,
@@ -10364,7 +11713,7 @@ class VcatOperationsService:
                     -(tup[0].get("timeTs") or 0),
                 ),
             )
-            for idx_p, (entry, nid, eff_vuid, plat_val, _, _, last_msg) in enumerate(sorted_pending):
+            for idx_p, (entry, nid, eff_vuid, plat_val, _, peer_keys_p, last_msg) in enumerate(sorted_pending):
                 acc_id_s = str(entry.get("account_id") or "")
                 sid_s = str(entry.get("sessionId") or "")
                 if not (acc_id_s and sid_s):
@@ -10411,6 +11760,10 @@ class VcatOperationsService:
                             single_flight=True,
                         )
                         if mres.ok:
+                            probed_threads[(acc_id_s, sid_s)] = (
+                                self._extract_interaction_rows(mres.payload),
+                                self._extract_session_meta(mres.payload),
+                            )
                             info = self._extract_latest_msg_direction(
                                 mres.payload,
                                 account_uid=eff_vuid,
@@ -10445,10 +11798,12 @@ class VcatOperationsService:
                         "node_id": nid,
                         "account_id": acc_id_s,
                         "vendor_uid": eff_vuid,
+                        "platform": plat_val,
                         "session_id": sid_s,
                         "account_nickname": str(entry.get("account_nickname") or ""),
                         "peer_uid": str(entry.get("peerUid") or ""),
                         "peer_nickname": str(entry.get("peerNickname") or ""),
+                        "peer_keys": list(peer_keys_p),
                     })
             if dir_updates:
                 self._save_dm_direction_cache(actor.id, dir_updates)
@@ -10466,22 +11821,67 @@ class VcatOperationsService:
                 needed_post_ids=needed_post_ids,
                 fetch_missing_accounts=has_post_hint and mode_norm == "live",
             )
-            for entry, _nid, eff_vuid, plat_val, direct_post, peer_keys, last_msg in pending_enrich:
+            # Preserve posts captured in previous cached views before newer plain-text replies replaced lastMessage
+            prev_cached_posts: dict[tuple[str, str], tuple[dict[str, str], str]] = {}
+            for old_item in cached_items:
+                if not isinstance(old_item, dict):
+                    continue
+                o_acc = str(old_item.get("account_id") or "")
+                o_sid = str(old_item.get("sessionId") or "")
+                if o_acc and o_sid and (old_item.get("postTitle") or old_item.get("postUrl")):
+                    prev_cached_posts[(o_acc, o_sid)] = (
+                        {
+                            "postId": str(old_item.get("postId") or ""),
+                            "postTitle": str(old_item.get("postTitle") or ""),
+                            "postExcerpt": str(old_item.get("postExcerpt") or ""),
+                            "postUrl": str(old_item.get("postUrl") or ""),
+                            "postType": str(old_item.get("postType") or ""),
+                        },
+                        str(old_item.get("postMatchSource") or "session"),
+                    )
+
+            dm_enrich_candidates: list[dict[str, str]] = []
+            missing_post_targets: list[dict[str, Any]] = []
+            for entry, nid_p, eff_vuid, plat_val, direct_post, peer_keys, last_msg in pending_enrich:
+                acc_id_e = str(entry.get("account_id") or "")
+                sid_e = str(entry.get("sessionId") or "")
                 resolved, source = self._resolve_interaction_post(
                     post_lookup,
                     v_uid=eff_vuid,
                     platform=plat_val,
                     direct=direct_post,
-                    text_hint=last_msg,
+                    text_hint=str(entry.get("lastMessage") or last_msg or ""),
                 )
-                if not resolved and entry.get("account_id") and entry.get("sessionId"):
-                    cached_sess = self._lookup_dm_session_post(actor.id, str(entry["account_id"]), str(entry["sessionId"]))
+                if not resolved and (acc_id_e, sid_e) in probed_threads:
+                    p_msgs, p_meta = probed_threads[(acc_id_e, sid_e)]
+                    p_rp, p_rs = self._resolve_post_from_dm_thread(
+                        actor.id,
+                        post_lookup,
+                        account_id=acc_id_e,
+                        v_uid=eff_vuid,
+                        platform=plat_val,
+                        session_id=sid_e,
+                        session_meta=p_meta,
+                        raw_messages=p_msgs,
+                        peer_keys=peer_keys,
+                        now_bj=now_bj,
+                    )
+                    if p_rp:
+                        resolved, source = p_rp, p_rs
+                if not resolved and acc_id_e and sid_e:
+                    cached_sess = self._lookup_dm_session_post(actor.id, acc_id_e, sid_e)
                     if cached_sess:
-                        resolved, source = self._merge_post_info(cached_sess, None, platform=plat_val), "session"
-                if not resolved and eff_vuid and peer_keys:
-                    cached_cmt = self._lookup_comment_peer_post(actor.id, eff_vuid, peer_keys)
+                        resolved = self._rehydrate_post_info(cached_sess, post_lookup, v_uid=eff_vuid, platform=plat_val)
+                        source = str(cached_sess.get("postMatchSource") or "session")
+                if not resolved and (eff_vuid or acc_id_e) and peer_keys:
+                    cached_cmt = self._lookup_comment_peer_post(actor.id, eff_vuid, peer_keys, account_id=acc_id_e)
                     if cached_cmt:
-                        resolved, source = self._merge_post_info(cached_cmt, None, platform=plat_val), "comment"
+                        resolved = self._rehydrate_post_info(cached_cmt, post_lookup, v_uid=eff_vuid, platform=plat_val)
+                        source = "comment"
+                if not resolved and (acc_id_e, sid_e) in prev_cached_posts:
+                    prev_p, prev_src = prev_cached_posts[(acc_id_e, sid_e)]
+                    resolved = self._rehydrate_post_info(prev_p, post_lookup, v_uid=eff_vuid, platform=plat_val)
+                    source = prev_src
                 if resolved:
                     entry["postId"] = resolved.get("postId", "")
                     entry["postTitle"] = resolved.get("postTitle", "")
@@ -10489,8 +11889,23 @@ class VcatOperationsService:
                     entry["postUrl"] = resolved.get("postUrl", "")
                     entry["postType"] = resolved.get("postType", "")
                     entry["postMatchSource"] = source
-                    if source in ("direct", "message") and entry.get("account_id") and entry.get("sessionId"):
-                        self._remember_dm_session_post(actor.id, str(entry["account_id"]), str(entry["sessionId"]), resolved)
+                    if acc_id_e and sid_e:
+                        self._remember_dm_session_post(actor.id, acc_id_e, sid_e, resolved, source=source)
+                    if resolved.get("postUrl") and (not resolved.get("postExcerpt") or self._is_placeholder_post_title(resolved.get("postTitle", ""))):
+                        dm_enrich_candidates.append(resolved)
+                elif mode_norm == "live" and acc_id_e and sid_e and eff_vuid and (acc_id_e, sid_e) not in probed_threads:
+                    missing_post_targets.append({
+                        "node_id": nid_p,
+                        "account_id": acc_id_e,
+                        "vendor_uid": eff_vuid,
+                        "platform": plat_val,
+                        "session_id": sid_e,
+                        "peer_keys": list(peer_keys),
+                    })
+            if dm_enrich_candidates:
+                self._schedule_post_copy_enrichment(actor.id, dm_enrich_candidates)
+            if missing_post_targets:
+                self._schedule_dm_post_backfill(actor, missing_post_targets, post_lookup)
 
         if errors and not in_period and cached_entry is not None:
             return _build_session_response(
@@ -10910,21 +12325,52 @@ class VcatOperationsService:
                             single_flight=True,
                         )
                         if mres.ok:
+                            now_bg = datetime.now(tz_bj)
                             info = self._extract_latest_msg_direction(
                                 mres.payload,
                                 account_uid=str(item.get("vendor_uid") or ""),
                                 account_nickname=str(item.get("account_nickname") or ""),
                                 peer_uid=str(item.get("peer_uid") or ""),
                                 peer_nickname=str(item.get("peer_nickname") or ""),
-                                now_bj=datetime.now(tz_bj),
+                                now_bj=now_bg,
                             )
-                            if info:
-                                self._save_dm_direction_cache(
+                            bg_post: dict[str, str] | None = None
+                            bg_post_source = ""
+                            try:
+                                bg_vuid = str(item.get("vendor_uid") or "")
+                                bg_plat = str(item.get("platform") or "")
+                                bg_u2a = {bg_vuid: {"id": item["account_id"], "platform": bg_plat, "vendor_uid": bg_vuid}} if bg_vuid else {}
+                                bg_lookup = self._build_interaction_post_lookup(actor_snap, {}, bg_u2a)
+                                bg_post, bg_post_source = self._resolve_post_from_dm_thread(
                                     actor_snap.id,
-                                    {(str(item["account_id"]), str(item["session_id"])): info},
+                                    bg_lookup,
+                                    account_id=str(item["account_id"]),
+                                    v_uid=bg_vuid,
+                                    platform=bg_plat,
+                                    session_id=str(item["session_id"]),
+                                    session_meta=self._extract_session_meta(mres.payload),
+                                    raw_messages=self._extract_interaction_rows(mres.payload),
+                                    peer_keys=list(item.get("peer_keys") or [k for k in (item.get("peer_uid"), item.get("peer_nickname")) if k]),
+                                    now_bj=now_bg,
                                 )
+                                if bg_post:
+                                    self._remember_dm_session_post(
+                                        actor_snap.id,
+                                        str(item["account_id"]),
+                                        str(item["session_id"]),
+                                        bg_post,
+                                        source=bg_post_source,
+                                    )
+                            except Exception:
+                                bg_post = None
+                            if info or bg_post:
+                                if info:
+                                    self._save_dm_direction_cache(
+                                        actor_snap.id,
+                                        {(str(item["account_id"]), str(item["session_id"])): info},
+                                    )
 
-                                def _patch_bg_latest(view_entry: dict[str, Any], _item=item, _info=info) -> bool:
+                                def _patch_bg_latest(view_entry: dict[str, Any], _item=item, _info=info, _bp=bg_post, _bs=bg_post_source) -> bool:
                                     hit = False
                                     for row_item in (view_entry.get("items") or []):
                                         if (
@@ -10932,21 +12378,31 @@ class VcatOperationsService:
                                             and str(row_item.get("account_id") or "") == str(_item["account_id"])
                                             and str(row_item.get("sessionId") or "") == str(_item["session_id"])
                                         ):
-                                            row_item["lastSelfSend"] = bool(_info["last_self_send"])
-                                            row_item["lastDirection"] = "out" if _info["last_self_send"] else "in"
-                                            row_item["lastDirectionVerified"] = True
-                                            row_item["directionSource"] = "verified_thread"
-                                            if _info.get("last_msg"):
-                                                i_ts = _info.get("last_ts")
-                                                r_ts = row_item.get("timeTs")
-                                                if i_ts is None or r_ts is None or int(i_ts) >= int(r_ts) - 5:
-                                                    row_item["lastMessage"] = _info["last_msg"]
-                                                    if _info.get("last_msg_type"):
-                                                        row_item["messageType"] = _info["last_msg_type"]
-                                                    if _info.get("last_time"):
-                                                        row_item["lastTime"] = _info["last_time"]
-                                                    if i_ts is not None:
-                                                        row_item["timeTs"] = int(i_ts)
+                                            if _info:
+                                                row_item["lastSelfSend"] = bool(_info["last_self_send"])
+                                                row_item["lastDirection"] = "out" if _info["last_self_send"] else "in"
+                                                row_item["lastDirectionVerified"] = True
+                                                row_item["directionSource"] = "verified_thread"
+                                                if _info.get("last_msg"):
+                                                    i_ts = _info.get("last_ts")
+                                                    r_ts = row_item.get("timeTs")
+                                                    if i_ts is None or r_ts is None or int(i_ts) >= int(r_ts) - 5:
+                                                        row_item["lastMessage"] = _info["last_msg"]
+                                                        if _info.get("last_msg_type"):
+                                                            row_item["messageType"] = _info["last_msg_type"]
+                                                        if _info.get("last_time"):
+                                                            row_item["lastTime"] = _info["last_time"]
+                                                        if i_ts is not None:
+                                                            row_item["timeTs"] = int(i_ts)
+                                            if _bp and not (row_item.get("postTitle") and row_item.get("postExcerpt")):
+                                                merged_p = self._merge_post_info(row_item, _bp, platform=str(row_item.get("platform") or ""))
+                                                row_item["postId"] = merged_p["postId"]
+                                                row_item["postTitle"] = merged_p["postTitle"]
+                                                row_item["postExcerpt"] = merged_p["postExcerpt"]
+                                                row_item["postUrl"] = merged_p["postUrl"]
+                                                row_item["postType"] = merged_p["postType"]
+                                                if not row_item.get("postMatchSource"):
+                                                    row_item["postMatchSource"] = _bs
                                             hit = True
                                     return hit
 
@@ -11762,48 +13218,39 @@ class VcatOperationsService:
         related_post: dict[str, str] | None = None
         related_source = ""
         meta_direct = self._extract_direct_post_info(session_meta, platform=plat_val)
-        msg_candidates: list[tuple[dict[str, str], str]] = []
         needed_pids: set[str] = set()
         if meta_direct.get("postId"):
             needed_pids.add(meta_direct["postId"])
         for m in reversed(out_list):
             md = self._extract_direct_post_info(m, platform=plat_val)
-            mtxt = str(m.get("text") or "")
             if md.get("postId"):
                 needed_pids.add(md["postId"])
-            if md.get("postId") or md.get("postTitle") or md.get("postUrl") or self._extract_first_http_url(mtxt) or self._strip_shared_post_prefix(mtxt)[1]:
-                msg_candidates.append((md, mtxt))
-        if meta_direct.get("postId") or meta_direct.get("postTitle") or meta_direct.get("postUrl") or msg_candidates:
-            nid = getattr(acc, "executor_node_id", None) or self._owned_operation_node(actor, None)
-            by_node_single = {nid: [eff_vuid]} if (nid and eff_vuid) else {}
-            uid_to_acc_single = {eff_vuid: {"id": acc.id, "platform": plat_val, "vendor_uid": eff_vuid}} if eff_vuid else {}
-            post_lookup = self._build_interaction_post_lookup(
-                actor,
-                by_node_single,
-                uid_to_acc_single,
-                needed_post_ids=needed_pids,
-                fetch_missing_accounts=bool(eff_vuid and refresh),
-            )
-            if meta_direct.get("postId") or meta_direct.get("postTitle") or meta_direct.get("postUrl"):
-                rp, rs = self._resolve_interaction_post(post_lookup, v_uid=eff_vuid, platform=plat_val, direct=meta_direct)
-                if rp:
-                    related_post, related_source = rp, rs
-            if not related_post:
-                for md, mtxt in msg_candidates:
-                    rp, rs = self._resolve_interaction_post(post_lookup, v_uid=eff_vuid, platform=plat_val, direct=md, text_hint=mtxt)
-                    if rp:
-                        related_post, related_source = rp, rs
-                        break
-        if not related_post:
-            cached_sess = self._lookup_dm_session_post(actor.id, acc.id, session_id)
-            if cached_sess:
-                related_post, related_source = cached_sess, "session"
-        if not related_post and eff_vuid:
-            cached_cmt = self._lookup_comment_peer_post(actor.id, eff_vuid, [k for k in (resolved_peer_uid, resolved_peer_nick) if k])
-            if cached_cmt:
-                related_post, related_source = cached_cmt, "comment"
+        nid = getattr(acc, "executor_node_id", None) or self._owned_operation_node(actor, None)
+        by_node_single = {nid: [eff_vuid]} if (nid and eff_vuid) else {}
+        uid_to_acc_single = {eff_vuid: {"id": acc.id, "platform": plat_val, "vendor_uid": eff_vuid}} if eff_vuid else {}
+        post_lookup = self._build_interaction_post_lookup(
+            actor,
+            by_node_single,
+            uid_to_acc_single,
+            needed_post_ids=needed_pids,
+            fetch_missing_accounts=bool(eff_vuid and refresh),
+        )
+        related_post, related_source = self._resolve_post_from_dm_thread(
+            actor.id,
+            post_lookup,
+            account_id=acc.id,
+            v_uid=eff_vuid,
+            platform=plat_val,
+            session_id=session_id,
+            session_meta=session_meta,
+            raw_messages=out_list,
+            peer_keys=[k for k in (resolved_peer_uid, resolved_peer_nick) if k],
+            now_bj=now_bj,
+        )
         if related_post:
-            self._remember_dm_session_post(actor.id, acc.id, session_id, related_post)
+            self._remember_dm_session_post(actor.id, acc.id, session_id, related_post, source=related_source)
+            if related_post.get("postUrl") and (not related_post.get("postExcerpt") or self._is_placeholder_post_title(related_post.get("postTitle", ""))):
+                self._schedule_post_copy_enrichment(actor.id, [related_post])
             related_post = {**related_post, "postMatchSource": related_source}
         latest_self_send: bool | None = None
         latest_msg_text = ""
@@ -11850,6 +13297,15 @@ class VcatOperationsService:
                         if latest_msg_ts is not None:
                             item["timeTs"] = latest_msg_ts
                         item["unreadCount"] = 0
+                        if related_post:
+                            merged_rp = self._merge_post_info(item, related_post, platform=plat_val)
+                            item["postId"] = merged_rp["postId"]
+                            item["postTitle"] = merged_rp["postTitle"]
+                            item["postExcerpt"] = merged_rp["postExcerpt"]
+                            item["postUrl"] = merged_rp["postUrl"]
+                            item["postType"] = merged_rp["postType"]
+                            if not item.get("postMatchSource"):
+                                item["postMatchSource"] = related_source
                         hit = True
                 if hit:
                     view_entry["unread_sig"] = self._unread_signature_from_sessions(view_entry.get("items") or [])
@@ -11903,8 +13359,20 @@ class VcatOperationsService:
             args["commentId"] = comment_id
         if session_id:
             args["sessionId"] = session_id
-        if requirement:
-            args["requirement"] = requirement
+        eff_req = (requirement or "").strip()
+        if not eff_req and session_id:
+            saved_post = self._lookup_dm_session_post(actor.id, acc.id, session_id)
+            if saved_post and (saved_post.get("postTitle") or saved_post.get("postExcerpt")):
+                ref_title = str(saved_post.get("postTitle") or "").strip()
+                ref_excerpt = str(saved_post.get("postExcerpt") or "").strip()[:220]
+                if ref_title and ref_excerpt:
+                    eff_req = f"参考关联原帖《{ref_title}》文案：{ref_excerpt}"
+                elif ref_title:
+                    eff_req = f"参考关联原帖《{ref_title}》"
+                else:
+                    eff_req = f"参考关联原帖文案：{ref_excerpt}"
+        if eff_req:
+            args["requirement"] = eff_req
         _, res = self._execute_mcp(
             actor=actor,
             node_id=None,

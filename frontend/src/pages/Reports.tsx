@@ -1,6 +1,6 @@
 import { Pagination, usePagination, PaginatedList } from "../components/Pagination";
 import { useEffect, useState, useRef } from "react";
-import { ArrowRight, Upload, Download } from "lucide-react";
+import { Upload, Download } from "lucide-react";
 import { api, saveText, type Row } from "../api";
 import { Empty, Card, Modal, Notice, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
@@ -289,14 +289,6 @@ export default function Reports(c: Ctx & { materialId?: string }) {
           />
         </Card>
       )}
-      <Card title="写手复盘" subtitle="独立于播放指标，基于稿件版本与人工改动">
-        <p className="muted">
-          在规则管理中登记规律和证据，经人工采纳后进入写作上下文。当前尚未自动生成改稿率与学习周报。
-        </p>
-        {c.can("writers") && <button onClick={() => c.go("writers")}>
-          查看学习规则 <ArrowRight size={15} />
-        </button>}
-      </Card>
     </>
   );
 }

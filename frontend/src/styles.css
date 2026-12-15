@@ -5007,8 +5007,8 @@ footer {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  max-width: 240px;
-  min-width: 140px;
+  max-width: 290px;
+  min-width: 170px;
 }
 .ops-post-link {
   display: inline-flex;
@@ -5065,14 +5065,103 @@ footer {
 }
 .ops-post-excerpt {
   font-size: 11.5px;
+  line-height: 1.45;
   color: #64748b;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-word;
 }
 .ops-post-source-hint {
   font-size: 11px;
   color: #94a3b8;
+}
+.ops-reply-post-card {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #dbe4f0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ops-reply-post-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ops-reply-post-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.ops-reply-post-icon {
+  color: #2563eb;
+  flex-shrink: 0;
+}
+.ops-reply-post-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+  flex-shrink: 0;
+}
+.ops-reply-post-title-text {
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+  word-break: break-word;
+}
+.ops-reply-post-source-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #eef2ff;
+  color: #4338ca;
+  font-size: 11px;
+  font-weight: 500;
+}
+.ops-reply-post-resolve-btn {
+  font-size: 12px;
+  padding: 2px 6px;
+  flex-shrink: 0;
+}
+.ops-reply-post-body {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #334155;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 150px;
+  overflow-y: auto;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+}
+.ops-reply-post-body.is-clamped {
+  overflow: hidden;
+  max-height: none;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+.ops-reply-post-empty {
+  font-size: 12px;
+  color: #64748b;
+  line-height: 1.45;
+}
+.ops-reply-post-toggle {
+  align-self: flex-start;
+  font-size: 12px;
+  padding: 0 2px;
 }
 
 /* WeChat Mofang 18-component layout panel */
