@@ -1275,7 +1275,7 @@ export default function PersonalSettingsPage(c: Ctx) {
                   >
                     <h3 style={{ margin: "0 0 2px" }}>个人禅境开放平台凭证（独立隔离）</h3>
                     <p className="muted" style={{ fontSize: 12, lineHeight: 1.6, margin: 0 }}>
-                      启用个人凭证后，你在待发布任务生成数字人口播视频、查询并绑定本人数字人形象时，将优先使用你自己的禅境账号额度；留空或不启用时将自动复用平台数字人服务（若管理员已开通）。
+                      启用个人凭证后，你在待发布任务生成数字人口播视频、查询并绑定本人数字人形象时，将使用你自己的禅境账号额度。
                     </p>
                     <Field label="App ID">
                       <input
