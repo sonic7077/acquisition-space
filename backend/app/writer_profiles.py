@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import re
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -206,6 +207,7 @@ def compiled_fields(db, user, writer_id, profile):
     docs = [
         doc for doc in shared_documents(db, user)
         if (doc.payload or {}).get('source_writer_id') != writer_id
+        and (doc.payload or {}).get('category_id') != 'owner-manual'
     ]
     valid_ids = {doc.id for doc in docs if verified_document(doc)}
     selected = [key for key in profile.get('knowledge_ids', []) if key in valid_ids]
@@ -236,16 +238,73 @@ def detach_writer_templates(db):
         change(writer, {'skill': None, 'skill_text': text})
 
 
+def render_owner_manual_content(writer_id: str, payload: dict) -> tuple[str, str]:
+    """Build Knowledge Base Markdown content and verification status from a boss profile."""
+    if not isinstance(payload, dict) or payload.get('status') == 'archived':
+        return '', ''
+    status = str(payload.get('status') or 'draft')
+    skill_text = str(payload.get('skill_text') or '').strip()
+    if status in ('active', 'compiled') and skill_text:
+        return skill_text, 'verified'
+
+    name = str(payload.get('name') or '老板').strip() or '老板'
+    industry = str(payload.get('industry') or '').strip()
+    raw_answers = payload.get('answers') or []
+    answers = [str(raw_answers[i] if i < len(raw_answers) else '').strip() for i in range(len(QUESTIONS))]
+    filled_count = sum(1 for a in answers if a)
+
+    if filled_count == 0 and not industry:
+        if skill_text:
+            return skill_text, 'verified'
+        return '', ''
+
+    # When all 12 answers are filled and Q11 is a valid positive integer, generate the complete manual.
+    if (
+        filled_count == len(QUESTIONS)
+        and answers[10].isascii()
+        and answers[10].isdigit()
+        and 1 <= int(answers[10]) <= 10000
+    ):
+        compiled_text, _ = compile_skill(writer_id, {**payload, 'name': name, 'answers': answers})
+        return compiled_text, 'verified'
+
+    lines = [
+        f'# {name} · 老板说明书',
+        '',
+        f'- 老板名称：{name}',
+        f'- 所属行业：{industry or "未填写"}',
+        f'- 完善进度：已填写 {filled_count}/{len(QUESTIONS)} 项',
+        '',
+        '## 我的12问',
+    ]
+    for idx, (question, answer) in enumerate(zip(QUESTIONS, answers), 1):
+        lines.extend([f'### {idx}. {question}', answer or '（暂未填写）'])
+    adopted = [r for r in (payload.get('rules') or []) if r.get('status') == 'adopted']
+    if adopted:
+        lines.append('## 语感规则（仅已采纳）')
+        for rule in adopted:
+            kind_label = RULE_KINDS.get(rule.get('kind'), str(rule.get('kind') or ''))
+            source_label = RULE_SOURCES.get(rule.get('source'), '改稿证据规律')
+            lines.extend([
+                f'- {rule.get("title", "")}（{kind_label}；{source_label}）',
+                f'  例：{rule.get("before") or "（无）"} → {rule.get("after") or "（删除）"}',
+            ])
+    return '\n'.join(lines), 'pending'
+
+
 def sync_owner_manual_knowledge(db, writer_row: Record) -> str | None:
-    """Persist the generated Boss Manual directly into Knowledge Base under 1-老板说明书/老板说明书."""
+    """Persist the Boss Manual directly into Knowledge Base under 1-老板说明书/老板说明书, keyed per boss."""
+    if not live_record(writer_row, 'writers'):
+        return None
     payload = writer_row.payload or {}
-    text = str(payload.get('skill_text') or '').strip()
+    text, doc_status = render_owner_manual_content(writer_row.id, payload)
     if not text:
         return None
     name = str(payload.get('name') or '老板').strip() or '老板'
+    safe_name = re.sub(r'[\\/:*?"<>|\r\n]+', '_', name).strip() or '老板'
     dest = knowledge_leaf('owner-manual')
     title = f'{name}·老板说明书'
-    doc_path = f'1-老板说明书/{name}-老板说明书.md'
+    doc_path = f'1-老板说明书/{safe_name}-老板说明书.md'
     raw_bytes = text.encode('utf-8')
     digest = hashlib.sha256(raw_bytes).hexdigest()
 
@@ -270,7 +329,7 @@ def sync_owner_manual_knowledge(db, writer_row: Record) -> str | None:
         'text': text,
         'hash': digest,
         'bytes': len(raw_bytes),
-        'status': 'verified',
+        'status': doc_status,
         'source': 'owner_profile',
         'source_writer_id': writer_row.id,
         'source_writer_name': name,
@@ -292,6 +351,24 @@ def sync_owner_manual_knowledge(db, writer_row: Record) -> str | None:
         writer_row.payload = {**payload, 'owner_manual_doc_id': doc_id}
         writer_row.updated_at = ts
     return doc_id
+
+
+def backfill_owner_manual_knowledge(db) -> int:
+    """Idempotently sync existing non-archived boss profiles that have not yet been mirrored to owner-manual."""
+    synced = 0
+    for row in db.scalars(select(Record).where(Record.kind == 'writers')):
+        if not live_record(row, 'writers'):
+            continue
+        payload = row.payload or {}
+        if payload.get('status') == 'archived':
+            continue
+        linked_id = payload.get('owner_manual_doc_id')
+        if isinstance(linked_id, str) and linked_id:
+            # Already linked once; if the linked knowledge doc was manually deleted, respect deletion.
+            continue
+        if sync_owner_manual_knowledge(db, row):
+            synced += 1
+    return synced
 
 
 def remove_owner_manual_knowledge(db, writer_row: Record, actor_id: str) -> None:
@@ -333,7 +410,9 @@ def register(app,get_db,current,audit):
             require_ip(db,user,data.ip_id)
         fields = {**input_fields(data), 'knowledge_ids': selected_knowledge(db, user, data.knowledge_ids)}
         row=Record(kind='writers',ip_id=data.ip_id,owner_id=user.id,payload=new_profile(user, fields))
-        db.add(row);db.flush();audit(db,user,'新建写手',row.id)
+        db.add(row);db.flush()
+        sync_owner_manual_knowledge(db, row)
+        audit(db,user,'新建写手',row.id)
         return writer_view(db,user,row)
 
     @app.post('/api/writers/generate')
@@ -413,6 +492,7 @@ def register(app,get_db,current,audit):
         if 'answers' in patch:patch['answers'],patch['word_limit']=validate_answers(patch['answers'])
         if 'knowledge_ids' in patch:patch['knowledge_ids']=selected_knowledge(db,user,patch['knowledge_ids'])
         change(row,{**patch,'status':'stale' if row.payload.get('skill_text') else 'draft','is_default':False})
+        sync_owner_manual_knowledge(db, row)
         audit(db,user,'修改写手问答',key);return writer_view(db,user,row)
 
     @app.patch('/api/writers/{key}/skill')

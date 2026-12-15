@@ -50,7 +50,7 @@ from .knowledge_categories import (
 from .permissions import (
     FEATURES, ROLE_PERMISSIONS_ID, check_feature_request, has_feature, role_permissions, user_features, writing_feature,
 )
-from .writer_profiles import CONTENT_SKILLS, detach_writer_templates
+from .writer_profiles import CONTENT_SKILLS, backfill_owner_manual_knowledge, detach_writer_templates
 from .integrations import commons_images
 from .integrations.feishu_target import default_url as default_feishu_url
 from .pixel_media import SHORT_SKILLS, cleanup_obsolete_local_tts_files, framevideo_settings, unified_chanjing_config
@@ -229,6 +229,7 @@ def create_app(data_dir=None):
                 job.payload = {**job.payload, 'status': 'cancelled', 'error': '视频生成功能已撤下，本地任务停止；平台任务需在供应商控制台核对'}
         migrate_knowledge(db, Record)
         detach_writer_templates(db)
+        backfill_owner_manual_knowledge(db)
         detach_ip_teams(db)
         db.commit()
 

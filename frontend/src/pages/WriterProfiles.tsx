@@ -307,8 +307,8 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
         if (current) return patch('/writers/' + current.id, { ...fields, version });
         return post('/writers', fields);
       }, generate
-        ? (canManage ? '老板说明书已生成并存入知识库，已同步为默认写手首条规则' : '老板说明书已生成并存入知识库，等待审核')
-        : '老板档案草稿已保存');
+        ? (canManage ? `「${data.name.trim()}」老板说明书已生成并按名称自动存入知识库「1-老板说明书/老板说明书」` : `「${data.name.trim()}」老板说明书已生成并存入知识库，等待审核`)
+        : `「${data.name.trim()}」老板档案已保存，并按老板名称自动存入知识库「1-老板说明书/老板说明书」`);
       if (writer) acceptWriter(writer);
     } finally {
       setBusy(false);
@@ -329,7 +329,7 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
   return <>
     <Card title="老板档案" className="ip-skill-card writer-detail" action={
       <div className="button-row">
-        <button type="button" disabled={busy} onClick={() => selectWriter('')}><Plus size={16} />新建老板档案</button>
+        <button type="button" disabled={busy} onClick={() => { selectWriter(''); setDetailsOpen(true); }}><Plus size={16} />新建老板档案</button>
         {canEditSkill && <button type="button" disabled={busy || !!changes}
           title={changes ? '请先保存老板档案配置' : undefined} onClick={() => {
             setSkillError('');
@@ -534,7 +534,17 @@ function WriterManagement({ c, writer, drafts, busy, hasUnsavedChanges, command 
   return <>
     <details className="ip-skill-management">
       <summary>查看老板说明书与管理</summary>
-      <p className="muted">{writer.name}{writer.is_default ? ' · 默认档案' : ''} · 已同步存入知识库「1-老板说明书/老板说明书」</p>
+      <p className="muted">
+        {writer.name}{writer.is_default ? ' · 默认档案' : ''} · 已按名称同步存入知识库「1-老板说明书/老板说明书」（{writer.name}·老板说明书）
+        {c.can('knowledge') && (
+          <>
+            {' '}
+            <button type="button" className="text-button" onClick={() => c.go('knowledge')}>
+              前往知识库查看 <ArrowRight size={13} />
+            </button>
+          </>
+        )}
+      </p>
       <div className="button-row">
         {writer.skill_text && <>
           <button onClick={async () => {
