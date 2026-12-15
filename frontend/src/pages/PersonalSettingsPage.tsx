@@ -819,10 +819,7 @@ export default function PersonalSettingsPage(c: Ctx) {
             )}
           </Card>
         ) : tab === "voice" ? (
-          <Card
-            title="个人声音克隆与音频配置"
-            subtitle="支持配置你自己的独立音频服务 API Key 与模型参数（与管理员音频配置项一致，严格按账号隔离）；也可在未配置个人密钥时复用平台音频服务上传录音克隆。"
-          >
+          <Card title="个人声音克隆与音频配置">
             {voiceLoadError && <p className="error-text" role="alert">{voiceLoadError}</p>}
             {!voiceState ? (
               <CartoonLoading compact text="正在读取个人声音克隆配置，请稍等…" />
@@ -836,41 +833,8 @@ export default function PersonalSettingsPage(c: Ctx) {
                 voice_name: "",
                 enabled: false,
               };
-              const credLabel =
-                voiceState.credential_source === "personal"
-                  ? "使用个人独立 API Key"
-                  : voiceState.credential_source === "system"
-                    ? "复用平台音频服务"
-                    : "待配置音频密钥";
               return (
                 <div style={{ display: "grid", gap: 18 }}>
-                  <div
-                    className="schema-preview"
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <div>
-                      <strong>当前生效音频通道：</strong>
-                      <Badge value={credLabel} />
-                      <span className="muted" style={{ marginLeft: 10, fontSize: 12 }}>
-                        {voiceState.default_voice
-                          ? `当前默认声音：${voiceState.default_voice.voice_name}（已保存 ${voiceState.voices.length}/${voiceState.max_voices} 个）`
-                          : `暂未配置个人克隆声音（最多可保存 ${voiceState.max_voices} 个）`}
-                      </span>
-                    </div>
-                    {voiceState.voices.length > 0 && c.can("assets") && (
-                      <button type="button" className="text-button" onClick={() => c.go("assets")}>
-                        <Mic size={13} />
-                        前往待发布任务使用
-                      </button>
-                    )}
-                  </div>
-
                   <form
                     key={JSON.stringify([
                       pCfg.base_url,
@@ -885,9 +849,6 @@ export default function PersonalSettingsPage(c: Ctx) {
                     className="settings-form"
                   >
                     <h3 style={{ margin: "0 0 2px" }}>个人音频服务配置（独立密钥，与其他成员完全隔离）</h3>
-                    <p className="muted" style={{ fontSize: 12, lineHeight: 1.6, margin: 0 }}>
-                      配置项与管理员「音频配置」完全一致。填写并启用你自己的 API Key 后，你的声音克隆、试听与视频配音将优先走你的个人密钥；若暂不填写个人密钥，系统将自动复用平台音频服务（你的克隆声音依然严格隔离，仅本人可用）。
-                    </p>
                     <Field label="音频服务地址">
                       <input
                         name="base_url"
