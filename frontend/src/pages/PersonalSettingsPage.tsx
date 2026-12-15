@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
-import { ChevronRight, ShieldCheck, Send, Eye, EyeOff, KeyRound, Mic, Volume2, Trash2, Check, Pencil, Loader2, HelpCircle, ExternalLink, Video } from "lucide-react";
+import { ChevronRight, ShieldCheck, Send, Eye, EyeOff, KeyRound, Mic, Volume2, Trash2, Check, Pencil, Loader2, HelpCircle, ExternalLink } from "lucide-react";
 import { api, post, patch, type Row } from "../api";
 import { Badge, Card, Field, Notice, fmt, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
@@ -1199,7 +1199,7 @@ export default function PersonalSettingsPage(c: Ctx) {
         ) : tab === "chanjing" ? (
           <Card
             title="个人禅境数字人配置"
-            subtitle="配置你自己的禅境开放平台 App ID 与 Secret Key 并绑定本人数字人形象；启用后仅当前账号生效，与其他成员严格隔离。"
+            subtitle="配置你自己的禅境开放平台 App ID 与 Secret Key 并绑定本人数字人形象。"
           >
             {chanjingLoadError && <p className="error-text" role="alert">{chanjingLoadError}</p>}
             {!chanjingState ? (
@@ -1210,41 +1210,8 @@ export default function PersonalSettingsPage(c: Ctx) {
                 secret_key_configured: false,
                 enabled: false,
               };
-              const credLabel =
-                chanjingState.credential_source === "personal"
-                  ? "使用个人独立禅境凭证"
-                  : chanjingState.credential_source === "system"
-                    ? "复用平台数字人服务"
-                    : "待配置禅境凭证";
               return (
                 <div style={{ display: "grid", gap: 18 }}>
-                  <div
-                    className="schema-preview"
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <div>
-                      <strong>当前生效数字人通道：</strong>
-                      <Badge value={credLabel} />
-                      <span className="muted" style={{ marginLeft: 10, fontSize: 12 }}>
-                        {chanjingState.person
-                          ? `已绑定本人形象：${chanjingState.person.name}`
-                          : "尚未绑定本人数字人形象"}
-                      </span>
-                    </div>
-                    {chanjingState.credential_source !== "none" && c.can("assets") && (
-                      <button type="button" className="text-button" onClick={() => c.go("assets")}>
-                        <Video size={13} />
-                        前往待发布任务使用
-                      </button>
-                    )}
-                  </div>
-
                   <div
                     className="schema-preview"
                     style={{ display: "grid", gap: 8 }}
