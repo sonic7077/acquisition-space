@@ -212,7 +212,7 @@ def resolve_user_persona(db, user: User, ip_id: str | None = None) -> dict[str, 
         sources.append(industry)
     source_label = ' · '.join(sources) if sources else '通用行业默认规则'
 
-    # Concise summary for UI & LLM
+    # Concise summary for UI (keep clean industry / boss / IP labels; full owner_manual_excerpt stays separate for LLM)
     summary_parts = []
     if industry:
         summary_parts.append(f'所属行业：{industry}')
@@ -220,13 +220,6 @@ def resolve_user_persona(db, user: User, ip_id: str | None = None) -> dict[str, 
         summary_parts.append(f'主理人：{boss_name}')
     if ip_name:
         summary_parts.append(f'当前IP：{ip_name}')
-    if answer_lines:
-        summary_parts.append('业务定位：' + '；'.join(answer_lines[:2])[:180])
-    elif owner_text:
-        first_clean = ' '.join(owner_text.split())[:180]
-        summary_parts.append('定位摘要：' + first_clean)
-    elif ip_desc:
-        summary_parts.append('IP简介：' + ' '.join(ip_desc.split())[:160])
     summary = '｜'.join(summary_parts) if summary_parts else '尚未配置老板说明书或老板档案，将按通用行业规则筛选。'
 
     default_excludes: list[str] = []

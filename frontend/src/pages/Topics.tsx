@@ -119,8 +119,8 @@ export default function Topics(
     [limitDrafts, setLimitDrafts] = useState(DEFAULT_LIMITS),
     [showLimitErrors, setShowLimitErrors] = useState(false),
     [publishTime, setPublishTime] = useState(DEFAULT_PUBLISH_TIME),
-    [sortType, setSortType] = useState<'0' | '1' | '2' | 'comment' | 'collect'>('1'),
-    [douyinSearchMode, setDouyinSearchMode] = useState<'video' | 'low_fan_v3' | 'general'>('video'),
+    [sortType, setSortType] = useState<'0' | '1' | '2' | 'comment' | 'collect'>('0'),
+    [douyinSearchMode, setDouyinSearchMode] = useState<'video' | 'low_fan_v3' | 'general'>('general'),
     [douyinLabelType, setDouyinLabelType] = useState<'0' | '1' | '2' | '3' | '4'>('1'),
     [durationFilter, setDurationFilter] = useState<'all' | 'short' | 'medium' | 'long'>('all'),
     [filterMinLikes, setFilterMinLikes] = useState('100'),
@@ -767,7 +767,8 @@ export default function Topics(
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <button
                   type="button"
-                  disabled={calibratingPersona || !keywords.trim()}
+                  className="persona-calibrate-btn"
+                  disabled={calibratingPersona}
                   onClick={handleCalibrateWithPersona}
                   title="先根据你的老板说明书/老板档案判断业务边界，给出精准搜索词与非目标排除词"
                 >
@@ -858,8 +859,8 @@ export default function Topics(
                 </span>
               </div>
               <select id="topic-sort-type" value={sortType} onChange={(e) => setSortType(e.target.value as any)}>
-                <option value="1">最多点赞（推荐找爆款）</option>
                 <option value="0">综合排序</option>
+                <option value="1">最多点赞（推荐找爆款）</option>
                 <option value="2">最新发布</option>
                 <option value="comment">最多评论</option>
                 <option value="collect">最多收藏</option>
@@ -884,9 +885,9 @@ export default function Topics(
                     setDouyinSearchMode(next);
                   }}
                 >
+                  <option value="general">综合搜索</option>
                   <option value="video">视频爆款搜（自带粉丝，省额度）</option>
                   <option value="low_fan_v3">官方低粉爆款直搜（抖音精选）</option>
-                  <option value="general">综合搜索</option>
                 </select>
               </div>
             )}

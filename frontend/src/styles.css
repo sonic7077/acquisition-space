@@ -2407,6 +2407,27 @@ footer {
   gap: 12px;
   margin-top: 12px;
 }
+.persona-calibrate-btn {
+  background: linear-gradient(135deg, #2563eb 0%, #4f46e5 100%);
+  border: 1px solid #2563eb;
+  color: #ffffff;
+  font-weight: 600;
+  padding: 7px 14px;
+  border-radius: 8px;
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.32), 0 0 0 2px rgba(59, 130, 246, 0.14);
+}
+.persona-calibrate-btn:hover:not(:disabled) {
+  background: linear-gradient(135deg, #1d4ed8 0%, #4338ca 100%);
+  border-color: #1d4ed8;
+  color: #ffffff;
+  box-shadow: 0 5px 14px rgba(37, 99, 235, 0.42), 0 0 0 3px rgba(59, 130, 246, 0.2);
+  transform: translateY(-1px);
+}
+.persona-calibrate-btn:active:not(:disabled) {
+  background: linear-gradient(135deg, #1e40af 0%, #3730a3 100%);
+  color: #ffffff;
+  transform: scale(0.98);
+}
 .topic-api-params-row .field { margin: 0; min-width: 0; }
 .topic-prefilter-panel {
   grid-column: 1 / -1;
