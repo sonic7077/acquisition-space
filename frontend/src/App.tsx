@@ -506,11 +506,11 @@ export default function App() {
           团队工作空间 <span>LOCAL</span>
         </div>
         <nav>
-          {GROUPS.filter(g => g.items.some(([id]) => can(id as string))).map((g) => (
+          {GROUPS.filter(g => g.items.some(([id]) => can(id as string) && !(id === "users" && me.role === "leader"))).map((g) => (
             <div className="nav-group" key={g.name}>
               {g.name && <div className="nav-label">{g.name}</div>}
               {g.items
-                .filter(([id]) => can(id as string))
+                .filter(([id]) => can(id as string) && !(id === "users" && me.role === "leader"))
                 .map(([id, label, Icon]) => (
                   <button
                     className={page === id ? "active" : ""}
