@@ -54,6 +54,7 @@ from .writer_profiles import CONTENT_SKILLS, detach_writer_templates
 from .integrations import commons_images
 from .integrations.feishu_target import default_url as default_feishu_url
 from .pixel_media import SHORT_SKILLS, cleanup_obsolete_local_tts_files, framevideo_settings, unified_chanjing_config
+from .draft_ai_suggest import DraftAiSuggestInput, suggest_draft_fixes
 from .video_runtime_setup import (
     configure_runtime_env,
     ensure_full_video_runtime_async,
@@ -120,6 +121,18 @@ class ReviewCheckInput(BaseModel):
     cover: str = Field(default='', max_length=2000)
     publish_copy: str = Field(default='', max_length=5000)
     fact_status: Literal['none', 'pending', 'verified'] = 'none'
+
+
+def is_manual_material(payload: dict) -> bool:
+    if payload.get('is_manual') or payload.get('source_type') == 'manual':
+        return True
+    return (
+        not payload.get('collected_at')
+        and not payload.get('legacy_source')
+        and not payload.get('platform_id')
+        and not payload.get('author_id')
+        and not payload.get('source_type')
+    )
 
 
 def ip_fields(data):
@@ -1562,8 +1575,6 @@ def create_app(data_dir=None):
     @app.post('/api/writing/generate')
     def generate(data: ContextInput, user=Depends(current), db=Depends(get_db)):
         ctx = context(db, user, data)
-        if data.skill == 'viral-rewrite-writer' and not relative_length_ranges(data.reference):
-            raise HTTPException(422, '请提供完整对标逐字稿，才能计算 10%–20% 字数差')
         model = setting_data(db).get('model', {})
         if not model.get('base_url') or not model.get('model') or not model.get('api_key_encrypted') or not model.get('enabled'):
             raise HTTPException(409, '管理员尚未启用模型配置；可先导出写作上下文包')
@@ -1608,10 +1619,11 @@ def create_app(data_dir=None):
                 return [{**author, 'read_only': author['id'] not in writable} for author in authors]
             from .integrations.transcript import progress_view, supported_identity, transcript_key, transcript_states
             states = transcript_states(db)
-            material_owners = {r.id: r.owner_id for r in material_rows} if user.role == 'admin' else {}
+            material_owners = {r.id: r.owner_id for r in material_rows}
+            needed_owner_ids = {oid for oid in material_owners.values() if oid}
             owner_names = (
-                {u.id: (u.name or u.username) for u in db.scalars(select(User))}
-                if user.role == 'admin' else {}
+                {u.id: (u.name or u.username) for u in db.scalars(select(User).where(User.id.in_(needed_owner_ids)))}
+                if needed_owner_ids else {}
             )
             # Lightweight per-material lead counts (avoids forcing Topics / PendingMaterials to load entire /records/leads)
             visible_mat_ids = {m['id'] for m in materials}
@@ -1652,8 +1664,15 @@ def create_app(data_dir=None):
             for material in materials:
                 material['read_only'] = material['id'] not in writable
                 material['lead_count'] = lead_counts.get(material['id'], 0)
+                owner_id = material_owners.get(material['id']) or material.get('owner_id')
+                manual = is_manual_material(material)
+                material['is_manual'] = manual
+                if manual:
+                    creator_name = owner_names.get(owner_id) or (user.name or user.username)
+                    material['manual_author_label'] = f'本人-{creator_name}'
+                    if not (material.get('author') or '').strip():
+                        material['author'] = f'本人-{creator_name}'
                 if user.role == 'admin':
-                    owner_id = material_owners.get(material['id']) or material.get('owner_id')
                     material['collector_name'] = (
                         owner_names.get(owner_id)
                         or ('历史存档' if material.get('legacy_source') else '系统')
@@ -1713,6 +1732,12 @@ def create_app(data_dir=None):
             payload = {k: v for k, v in payload.items() if k in ('title', 'body', 'source', 'sel_topic', 'doc_name', 'product', 'note', 'status')}
         if kind == 'leads':
             payload = patch_labels({}, payload, rubric=get_user_eval_rubric(db, user))
+        if kind == 'materials':
+            payload['is_manual'] = True
+            payload['source_type'] = 'manual'
+            creator_name = user.name or user.username
+            if not (payload.get('author') or '').strip():
+                payload['author'] = f'本人-{creator_name}'
         row = Record(kind=kind, ip_id=data.get('ip_id') or None, owner_id=owner_id, payload=payload)
         db.add(row)
         db.flush()
@@ -1854,13 +1879,32 @@ def create_app(data_dir=None):
                 if data.skill not in SKILLS:
                     raise HTTPException(422, '未知写手能力')
                 payload = {'skill': data.skill, 'fact_status': 'pending'}
-            edits = data.model_dump(exclude_unset=True, include={'title', 'body', 'reference', 'cover', 'publish_copy', 'fact_status'})
+            edits = data.model_dump(exclude_unset=True, include={'skill', 'title', 'body', 'reference', 'cover', 'publish_copy', 'fact_status'})
+            if 'skill' in edits:
+                if edits['skill'] not in SKILLS:
+                    raise HTTPException(422, '未知写手能力')
+                if edits['skill'] != payload.get('skill'):
+                    edits['word_limit'] = None
             restricted = not can_review_transcript(db, user, payload)
             if 'reference' in edits:
                 if restricted:
                     raise HTTPException(403, '没有对标素材的访问权限')
                 edits['transcript_confirmed'] = bool(edits['reference'].strip())
             return {'checks': review_checks(db, {**payload, **edits}, setting_data(db).get('rules', {}), restricted)}
+
+    @app.post('/api/drafts/ai-suggest-fix')
+    def draft_ai_suggest_fix(data: DraftAiSuggestInput, request: Request):
+        return suggest_draft_fixes(
+            app,
+            Session,
+            authenticated_user,
+            row_for,
+            setting_data,
+            can_review_transcript,
+            review_checks,
+            request,
+            data,
+        )
 
     def validate_draft_sources(db, user, source_ids):
         if not isinstance(source_ids, list) or any(
@@ -2066,8 +2110,13 @@ def create_app(data_dir=None):
                 raise HTTPException(403, '稿件所有者没有此IP的访问权限')
             row.ip_id = ip_id
         history = list(row.payload.get('history', []))
-        history.append({k: row.payload.get(k) for k in ('version', 'title', 'body', 'publish_copy', 'fact_status')})
-        patch = {k: v for k, v in data.items() if k in ('title', 'body', 'publish_copy', 'reference', 'cover', 'fact_status')}
+        history.append({k: row.payload.get(k) for k in ('version', 'skill', 'title', 'body', 'publish_copy', 'fact_status')})
+        patch = {k: v for k, v in data.items() if k in ('skill', 'title', 'body', 'publish_copy', 'reference', 'cover', 'fact_status')}
+        if 'skill' in patch:
+            if patch['skill'] not in SKILLS:
+                raise HTTPException(422, '未知写手能力')
+            if patch['skill'] != row.payload.get('skill'):
+                patch['word_limit'] = None
         if 'reference' in patch:
             if not can_review_transcript(db, user, row.payload):
                 raise HTTPException(403, '没有对标素材的访问权限')

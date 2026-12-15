@@ -5,6 +5,7 @@ import {Modal,Field,Notice,Badge,STATE} from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
 import LeadDemandSelect, {effectiveLeads} from './LeadDemandSelect';
 import WorkCommentPicker from './WorkCommentPicker';
+import {isManualMaterial} from './materialHelpers';
 import './MaterialWriterDialog.css';
 
 export type WriterPreference = {writerId: string};
@@ -18,6 +19,25 @@ type TranscriptResult = {
   error?: string;
   feishu?: FeishuTranscriptResult;
 };
+
+const DIRECT_DRAFT_SKILLS: Array<{ id: string; label: string }> = [
+  { id: 'original-video-writer', label: '原创口播' },
+  { id: 'viral-rewrite-writer', label: '复刻口播' },
+  { id: 'gzh-writer', label: '公众号' },
+  { id: 'tietu-writer', label: '图文贴' },
+  { id: 'moments-writer', label: '朋友圈' },
+];
+
+function computeJobDisplay(job: Row, nowMs: number): { percent: number; stage: string } {
+  const base = Math.max(0, Math.min(100, Math.round(Number(job.progress ?? 0))));
+  if (job.status === 'completed') return { percent: 100, stage: job.stage || '已生成完成' };
+  if (job.status === 'failed') return { percent: base, stage: job.stage || '生成失败' };
+  if (job.status === 'queued') return { percent: Math.max(5, base || 5), stage: job.stage || '任务已排队，等待后台执行' };
+  const startedMs = job.started_at ? Date.parse(job.started_at) : NaN;
+  const elapsedSec = Number.isFinite(startedMs) ? Math.max(0, (nowMs - startedMs) / 1000) : 0;
+  const estimated = base >= 85 ? base : Math.min(92, Math.max(base || 20, Math.round(20 + (elapsedSec / 45) * 68)));
+  return { percent: estimated, stage: job.stage || '正在组织上下文并调用模型生成' };
+}
 
 export default function MaterialWriterDialog({
   c,
@@ -37,7 +57,8 @@ export default function MaterialWriterDialog({
   initialTopicTitle?: string;
 }) {
   const isMaterial = sourceKind === 'materials';
-  const [manualWriterId,setManualWriterId]=useState<string|null>(null),[reference,setReference]=useState(''),[confirmed,setConfirmed]=useState(false),[instructions,setInstructions]=useState(''),[commentIds,setCommentIds]=useState<string[]>([]),[needId,setNeedId]=useState(initialTopicLead?.id || ''),[topicTitle,setTopicTitle]=useState(initialTopicTitle || ''),[evidenceIds,setEvidenceIds]=useState<string[]>([]),[context,setContext]=useState<Row|null>(null),[busy,setBusy]=useState(false),[job,setJob]=useState<Row|null>(null),[requestId,setRequestId]=useState(()=>crypto.randomUUID()),[pollError,setPollError]=useState('');
+  const isManual = isMaterial && isManualMaterial(material);
+  const [manualWriterId,setManualWriterId]=useState<string|null>(null),[reference,setReference]=useState(() => (isManual && material.body ? String(material.body) : '')),[confirmed,setConfirmed]=useState(false),[instructions,setInstructions]=useState(''),[commentIds,setCommentIds]=useState<string[]>([]),[needId,setNeedId]=useState(initialTopicLead?.id || ''),[topicTitle,setTopicTitle]=useState(initialTopicTitle || ''),[evidenceIds,setEvidenceIds]=useState<string[]>([]),[context,setContext]=useState<Row|null>(null),[busy,setBusy]=useState(false),[job,setJob]=useState<Row|null>(null),[recentJob,setRecentJob]=useState<Row|null>(null),[checkingJob,setCheckingJob]=useState(true),[requestId,setRequestId]=useState(()=>crypto.randomUUID()),[pollError,setPollError]=useState(''),[showDirectionChoice,setShowDirectionChoice]=useState(false),[directSkill,setDirectSkill]=useState('original-video-writer'),[savingDirect,setSavingDirect]=useState(false),[nowMs,setNowMs]=useState(() => Date.now());
   const extract = sourceKind === 'materials' && material.transcript_supported === true;
   const transcriptPath = `/materials/${material.id}/transcript`;
   const [transcript, setTranscript] = useState<TranscriptResult>({});
@@ -49,6 +70,35 @@ export default function MaterialWriterDialog({
   const referenceEdited = useRef(false);
   const receivedTranscript = useRef(false);
   const jobPanel = useRef<HTMLDivElement>(null);
+  const directionPanel = useRef<HTMLDivElement>(null);
+
+  // Restore any ongoing async writing/analysis job when reopening the dialog
+  useEffect(() => {
+    const controller = new AbortController();
+    const latestPath = `/${sourceKind}/${material.id}/${isMaterial ? 'writing' : 'analysis'}/latest-job`;
+    setCheckingJob(true);
+    api<{ active_job?: Row | null; recent_job?: Row | null }>(latestPath, { signal: controller.signal, cache: 'no-store' })
+      .then((res) => {
+        if (controller.signal.aborted || !res) return;
+        if (res.active_job) {
+          setJob(res.active_job);
+          setRecentJob(null);
+          if (res.active_job.reference_preview && !referenceEdited.current) {
+            setReference(String(res.active_job.reference_preview));
+          }
+        } else if (res.recent_job) {
+          setRecentJob(res.recent_job);
+        }
+      })
+      .catch(() => {
+        // ignore lookup errors; user can still submit normally
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setCheckingJob(false);
+      });
+    return () => controller.abort();
+  }, [material.id, sourceKind, isMaterial]);
+
   useEffect(() => {
     if (!extract) return;
     const controller = new AbortController();
@@ -167,14 +217,20 @@ export default function MaterialWriterDialog({
     if (jobId) jobPanel.current?.scrollIntoView({block: 'nearest'});
   }, [jobId]);
   useEffect(() => {
+    if (showDirectionChoice) directionPanel.current?.scrollIntoView({block: 'nearest'});
+  }, [showDirectionChoice]);
+  useEffect(() => {
+    if (!generating) return;
+    const tick = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(tick);
+  }, [generating]);
+  useEffect(() => {
     if (!jobId || !generating) return;
     const controller = new AbortController();
     let timer: number;
     async function poll() {
       try {
-        const latest = c.can('dashboard')
-          ? (await api<Row[]>('/jobs', {signal: controller.signal})).find(j => j.id === jobId)
-          : await api<Row>(`/jobs/${jobId}`, {signal: controller.signal});
+        const latest = await api<Row>(`/jobs/${jobId}`, {signal: controller.signal, cache: 'no-store'});
         if (controller.signal.aborted) return;
         if (!latest) throw new Error('任务不可见');
         setJob(latest);
@@ -182,16 +238,18 @@ export default function MaterialWriterDialog({
         if (latest.status === 'completed' || latest.status === 'failed') return;
       } catch {
         if (controller.signal.aborted) return;
-        setPollError('状态获取失败，请在工作台查看任务，勿重复提交。');
+        setPollError('状态获取失败，后台任务仍在运行，稍后将自动重试查询。');
       }
       timer = window.setTimeout(poll, 2000);
     }
-    timer = window.setTimeout(poll, 2000);
+    timer = window.setTimeout(poll, 1500);
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [jobId, generating]);
+
   async function submit(generate: boolean) {
     if (!chosen) return;
     setBusy(true);
+    setShowDirectionChoice(false);
     try {
       const allowAnyLead = Boolean(initialTopicLead && selectedNeedId === initialTopicLead.id);
       const inputs = {
@@ -208,21 +266,86 @@ export default function MaterialWriterDialog({
       const path = `/${sourceKind}/${material.id}/${isMaterial ? 'writing' : 'analysis'}${generate ? '' : '/context'}`;
       const result = await c.run(() => post(path, isMaterial ? inputs : { ...inputs, ...analysis }),
         generate ? (isMaterial
-          ? '写手任务已提交。可以关闭此窗口，约 5 分钟后到「审稿」查看生成内容。'
+          ? '写手任务已提交。可以关闭此窗口，重新打开可继续查看实时进度，完成后在「审稿」查看内容。'
           : '写手任务已提交，结果另存') : undefined);
       if (result) {
-        if (generate) setJob(result);
-        else setContext(result);
+        if (generate) {
+          setRecentJob(null);
+          setJob(result);
+        } else {
+          setContext(result);
+        }
       }
     } finally {
       setBusy(false);
     }
   }
-  const canSubmit = !!chosen && (!isMaterial || !!reference.trim());
+
+  async function saveManualAsDirectDraft() {
+    const bodyText = reference.trim() || String(material.body || '').trim();
+    if (!bodyText || savingDirect) return;
+    setSavingDirect(true);
+    try {
+      const allowAnyLead = Boolean(initialTopicLead && selectedNeedId === initialTopicLead.id);
+      const created = await c.run(
+        () => post(`/materials/${material.id}/direct-draft`, {
+          title: String(material.title || '').trim(),
+          body: bodyText,
+          skill: directSkill,
+          need_id: selectedNeedId || null,
+          allow_any_lead: allowAnyLead,
+        }),
+        '已直接保存为稿件并转入「审稿」',
+      );
+      if (created?.id) {
+        onClose();
+        c.go('drafts', created.id);
+      }
+    } finally {
+      setSavingDirect(false);
+    }
+  }
+
+  function handlePrimarySubmitClick() {
+    if (isManual) {
+      setShowDirectionChoice(true);
+      return;
+    }
+    void submit(true);
+  }
+
+  const canSubmit = isManual
+    ? Boolean(reference.trim() || String(material.body || '').trim())
+    : (!!chosen && (!isMaterial || !!reference.trim()));
+  const jobDisplay = job ? computeJobDisplay(job, nowMs) : null;
+
   return <Modal title={sourceKind==='drafts'?'稿件辅助分析':'素材调用写手'} onClose={onClose} closeOnBackdrop={false}>
     <p>{material.title}{sourceKind==='materials'&&material.source?.startsWith('https://')&&(
       <> · <a href={material.source} target="_blank" rel="noreferrer">查看原作品</a></>
     )}</p>
+    {checkingJob && <CartoonLoading compact text="正在检查该素材是否有进行中的写手任务…" />}
+    {!job && recentJob && (
+      <div className={`writer-recent-banner${recentJob.status === 'failed' ? ' is-failed' : ''}`}>
+        <span>
+          {recentJob.status === 'completed'
+            ? '后台写手任务刚刚已完成，已自动生成待审稿件。'
+            : `最近一次写手任务未完成：${recentJob.error || '请修改后重试'}`}
+        </span>
+        {recentJob.status === 'completed' && (
+          <button
+            type="button"
+            className="primary"
+            onClick={async () => {
+              await c.run(async () => true);
+              onClose();
+              c.go(recentJob.analysis_id ? 'writers' : 'drafts', recentJob.draft_id);
+            }}
+          >
+            {recentJob.analysis_id ? '查看辅助分析' : '立即查看待审稿'}
+          </button>
+        )}
+      </div>
+    )}
     {!isMaterial && (
       <Field label="选择写手">
         <select aria-label="选择写手" disabled={!!job || (anyWritersLoading && !chosen)} value={chosen?.id||''} onChange={e=>{setManualWriterId(e.target.value);invalidate()}}>
@@ -267,8 +390,12 @@ export default function MaterialWriterDialog({
         {feishuError && <p className="error-text" role="alert">{feishuError}</p>}
       </div>}
     </div>}
-    {isMaterial && !extract && <Notice>此素材不支持语音自动转写（如图文笔记或超长视频）；列表“已同步”仅代表作品基础信息已同步，可手工粘贴或一键填入原作品文案。</Notice>}
-    <Field label="对标逐字稿"><textarea aria-label="对标逐字稿" disabled={!!job} rows={4} maxLength={20000} value={reference} onChange={e=>{referenceEdited.current=true;setReference(e.target.value);setConfirmed(false);invalidate()}} placeholder={transcriptPending?'等待自动提取，也可手工粘贴原视频的口播全文。':'可手工粘贴原视频的口播全文。'}/></Field>
+    {isManual ? (
+      <Notice>此素材为本人手工录入，点击「提交写手任务」后可选择直接保存为稿件并转入审稿，或继续交由 AI 写手进行改写。</Notice>
+    ) : (
+      isMaterial && !extract && <Notice>此素材不支持语音自动转写（如图文笔记或超长视频）；列表“已同步”仅代表作品基础信息已同步，可手工粘贴或一键填入原作品文案。</Notice>
+    )}
+    <Field label={isManual ? '素材正文 / 逐字稿' : '对标逐字稿'}><textarea aria-label={isManual ? '素材正文 / 逐字稿' : '对标逐字稿'} disabled={!!job} rows={4} maxLength={20000} value={reference} onChange={e=>{referenceEdited.current=true;setReference(e.target.value);setConfirmed(false);invalidate()}} placeholder={transcriptPending?'等待自动提取，也可手工粘贴原视频的口播全文。':'可手工粘贴原视频的口播全文或素材正文。'}/></Field>
     {isMaterial && !extract && !reference.trim() && material.body && !job && <button type="button" disabled={busy} onClick={()=>{referenceEdited.current=true;setReference(String(material.body));setConfirmed(false);invalidate()}}>填入原作品文案</button>}
     {transcript.text && referenceEdited.current && !job && reference!==transcript.text && <button type="button" disabled={busy} onClick={()=>{referenceEdited.current=false;setReference(transcript.text || '');setConfirmed(false);invalidate()}}>填入自动转写结果</button>}
     {!isMaterial && <>
@@ -300,21 +427,73 @@ export default function MaterialWriterDialog({
       sourceRestricted={material.reference_restricted} version={c.version} leads={leads} selected={commentIds}
       disabled={!!job} onChange={ids=>{setCommentIds(ids);invalidate()}}/>}
     {chosen?.skill==='writer-self-evolve'&&<details open><summary>真实改稿对照（可选）</summary>{drafts.map(d=><label className="check-row" key={d.id}><input type="checkbox" disabled={!!job} checked={evidenceIds.includes(d.id)} onChange={e=>{setEvidenceIds(e.target.checked?[...evidenceIds,d.id]:evidenceIds.filter(id=>id!==d.id));invalidate()}}/>{d.title}</label>)}<p className="muted">少于3篇独立改稿只生成候选建议，不形成长期语感规律。</p></details>}
-    {!job&&<div className="modal-actions"><button disabled={!canSubmit||busy} onClick={()=>submit(false)}>预览上下文</button><button className="primary" disabled={!canSubmit||busy} onClick={()=>submit(true)}>提交写手任务</button></div>}
+    {!job && !showDirectionChoice && (
+      <div className="modal-actions">
+        <button type="button" disabled={!chosen || (!isMaterial ? false : !reference.trim()) || busy || checkingJob} onClick={()=>submit(false)}>预览上下文</button>
+        <button type="button" className="primary" disabled={!canSubmit || busy || checkingJob} onClick={handlePrimarySubmitClick}>提交写手任务</button>
+      </div>
+    )}
+    {!job && showDirectionChoice && isManual && (
+      <div className="writer-direction-panel" ref={directionPanel}>
+        <h4>请选择处理方向</h4>
+        <div className="writer-direction-cards">
+          <div className="writer-direction-card">
+            <div>
+              <strong>方式一：直接保存为稿件并转入审稿</strong>
+              <p>不经过 AI 改写，直接将当前标题和文案保存为待审稿件并跳转到「审稿」页面进行体检与批准。</p>
+            </div>
+            <Field label="保存文体">
+              <select value={directSkill} disabled={savingDirect || busy} onChange={(e) => setDirectSkill(e.target.value)}>
+                {DIRECT_DRAFT_SKILLS.map((item) => (
+                  <option key={item.id} value={item.id}>{item.label}</option>
+                ))}
+              </select>
+            </Field>
+            <button
+              type="button"
+              className="primary"
+              disabled={savingDirect || busy || !(reference.trim() || String(material.body || '').trim())}
+              onClick={() => void saveManualAsDirectDraft()}
+            >
+              {savingDirect ? '正在保存并跳转…' : '直接保存并进入审稿'}
+            </button>
+          </div>
+          <div className="writer-direction-card">
+            <div>
+              <strong>方式二：继续使用 AI 写手转写 / 改写流程</strong>
+              <p>将当前素材与知识库交由 AI 写手在后台重新改写润色，生成新稿后进入「审稿」；关闭窗口后再次打开仍可查看进度。</p>
+            </div>
+            <button
+              type="button"
+              disabled={savingDirect || busy || !chosen || !reference.trim()}
+              onClick={() => void submit(true)}
+            >
+              {busy ? '正在提交 AI 写手任务…' : '继续使用 AI 写手改写'}
+            </button>
+          </div>
+        </div>
+        <div className="modal-actions">
+          <button type="button" disabled={savingDirect || busy} onClick={() => setShowDirectionChoice(false)}>返回修改</button>
+        </div>
+      </div>
+    )}
     {context&&<div className="rewrite-preview"><p>{context.writer_snapshot.name} · 引用知识 {context.sources.length} 条</p><textarea className="context-text" aria-label="素材写手提示包" readOnly value={context.prompt}/><button onClick={()=>saveText('素材写手提示包.txt',context.prompt)}>导出提示包</button></div>}
     {job&&<div className="rewrite-job" ref={jobPanel}>
       <div className="transcript-progress-label" role="status">
-        <Badge value={job.status}/>
+        <span>
+          <Badge value={job.status}/>{' '}
+          <span>{jobDisplay?.stage || STATE[job.status]}</span>
+        </span>
         {(generating||completed)&&(
-          <strong>{completed ? 100 : typeof job.progress === 'number' ? Math.max(0, Math.min(100, Math.round(job.progress))) : job.status === 'running' ? 50 : 0}%</strong>
+          <strong>{jobDisplay?.percent ?? 0}%</strong>
         )}
       </div>
       {(generating||completed)&&(
-        <progress className="writer-progress" aria-label="写手生成进度" aria-valuetext={STATE[job.status]}
-          max={100} value={completed?100:undefined}/>
+        <progress className="writer-progress" aria-label="写手生成进度" aria-valuetext={jobDisplay?.stage || STATE[job.status]}
+          max={100} value={jobDisplay?.percent ?? 0}/>
       )}
       {isMaterial && generating
-        ? <p className="writer-background-hint"><strong>可以关闭此窗口</strong>，任务会在后台继续。<strong>约 5 分钟后到「审稿」查看生成内容</strong>。</p>
+        ? <p className="writer-background-hint"><strong>可以关闭此窗口</strong>，写手任务仍在后台持续运行（不会丢失）；<strong>随时重新打开本窗口即可继续查看实时进度</strong>，完成后也可在「审稿」中查看生成内容。</p>
         : <p>可在工作台查看任务状态。</p>}
       {pollError&&<p className="error-text" role="status">{pollError}</p>}
       {job.error&&<p className="error-text" role="alert">{job.error}</p>}

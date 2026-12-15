@@ -95,6 +95,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [pasteType, setPasteType] = useState<"video" | "cover" | "cover2" | "image">("video");
   const [pastePaths, setPastePaths] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [approvedNotice, setApprovedNotice] = useState<{ draftId?: string; title: string } | null>(null);
   const uploadPanel = useRef<HTMLDialogElement>(null);
   const uploadBody = useRef<HTMLDivElement>(null);
   const previewTrigger = useRef<HTMLButtonElement>(null);
@@ -127,6 +128,20 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
     }
     void load();
     return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [c.version]);
+
+  useEffect(() => {
+    try {
+      const raw = window.sessionStorage.getItem("approved_draft_redirect_notice");
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.title === "string" && Date.now() - Number(parsed.at || 0) < 3 * 60 * 1000) {
+        setApprovedNotice({ draftId: parsed.draftId, title: parsed.title });
+      }
+      window.sessionStorage.removeItem("approved_draft_redirect_notice");
+    } catch {
+      // ignore storage errors
+    }
   }, [c.version]);
 
   useEffect(() => {
@@ -388,6 +403,30 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
 
   return (
     <>
+      {approvedNotice && (
+        <Notice>
+          <span style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", gap: "8px 12px" }}>
+            <strong>稿件「{approvedNotice.title}」已批准通过，请到待发布任务中进行下一步操作（上传/生成视频或图文媒体、安排发布任务）。</strong>
+            {approvedNotice.draftId && uploadOptions.some(item => item.id === approvedNotice.draftId) && (
+              <button
+                type="button"
+                className="text-button"
+                style={{ fontWeight: 600 }}
+                onClick={() => {
+                  const id = approvedNotice.draftId!;
+                  setApprovedNotice(null);
+                  openUpload(id);
+                }}
+              >
+                立即上传 / 生成媒体
+              </button>
+            )}
+            <button type="button" className="text-button" onClick={() => setApprovedNotice(null)}>
+              我知道了
+            </button>
+          </span>
+        </Notice>
+      )}
       <LocalNodeDeployBanner ctx={c} scene="本机自有视频零上传、发布与推送草稿箱" />
       <Card
         title={`已审批稿件 · ${drafts.length}`}

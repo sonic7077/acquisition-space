@@ -17,6 +17,8 @@ import {
   date,
   describeViral,
   formatDuration,
+  isManualMaterial,
+  manualAuthorDisplay,
   sourcePlatform,
   transcriptLabel,
   transcriptSynced,
@@ -176,10 +178,11 @@ export default function PendingMaterials(
                   const transcript = transcriptLabel(r);
                   const leadCount = Number(r.lead_count ?? r.collected_comments ?? 0);
                   const isRowBusy = rowActionBusy?.id === r.id;
+                  const isManual = isManualMaterial(r);
                   const platName = sourcePlatform(r);
                   const missingFans = authorMissingFollowers(a, platName);
                   const followersDisplay = missingFans ? '—' : count(a?.followers);
-                  const canRefreshFans = Boolean(a && missingFans && canRefreshAuthorProfile(a));
+                  const canRefreshFans = Boolean(!isManual && a && missingFans && canRefreshAuthorProfile(a));
                   const followersHint =
                     missingFans
                       ? (a?.followers_unavailable_reason
@@ -212,34 +215,40 @@ export default function PendingMaterials(
                             <strong className="table-title">{r.title}</strong>
                             <small>
                               <span className="badge">{platName}</span>{' '}
-                              <button className="text-button" onClick={() => c.go('authors')}>
-                                {a?.title || r.author || '未记录作者'}
-                              </button>{' '}
-                              · <span title={followersHint}>粉丝 {followersDisplay}</span>
-                              {canRefreshFans && a && (
+                              {isManual ? (
+                                <span>{manualAuthorDisplay(r, c.me.name || c.me.username)}</span>
+                              ) : (
                                 <>
-                                  {' '}
-                                  <button
-                                    type="button"
-                                    className="text-button"
-                                    style={{ fontSize: 11, padding: '0 2px' }}
-                                    disabled={Boolean(rowActionBusy)}
-                                    title="立即获取该博主实时粉丝数（消耗 1 次当日采集配额）"
-                                    onClick={() =>
-                                      void runRowAction(
-                                        r.id,
-                                        'refresh-author',
-                                        `正在获取博主「${a.title}」最新粉丝数，请稍等…`,
-                                        () => post(`/authors/${a.id}/refresh-profile`, {}),
-                                        `已刷新博主「${a.title}」粉丝数`,
-                                      )
-                                    }
-                                  >
-                                    {isRowBusy && rowActionBusy?.action === 'refresh-author' ? '刷新中…' : '刷新'}
-                                  </button>
+                                  <button className="text-button" onClick={() => c.go('authors')}>
+                                    {a?.title || r.author || '未记录作者'}
+                                  </button>{' '}
+                                  · <span title={followersHint}>粉丝 {followersDisplay}</span>
+                                  {canRefreshFans && a && (
+                                    <>
+                                      {' '}
+                                      <button
+                                        type="button"
+                                        className="text-button"
+                                        style={{ fontSize: 11, padding: '0 2px' }}
+                                        disabled={Boolean(rowActionBusy)}
+                                        title="立即获取该博主实时粉丝数（消耗 1 次当日采集配额）"
+                                        onClick={() =>
+                                          void runRowAction(
+                                            r.id,
+                                            'refresh-author',
+                                            `正在获取博主「${a.title}」最新粉丝数，请稍等…`,
+                                            () => post(`/authors/${a.id}/refresh-profile`, {}),
+                                            `已刷新博主「${a.title}」粉丝数`,
+                                          )
+                                        }
+                                      >
+                                        {isRowBusy && rowActionBusy?.action === 'refresh-author' ? '刷新中…' : '刷新'}
+                                      </button>
+                                    </>
+                                  )}{' '}
+                                  · <span title={r.duration != null && Number(r.duration) > 0 ? `原视频时长约 ${Math.round(Number(r.duration))} 秒` : '暂无视频时长信息'}>{formatDuration(r.duration)}</span>
                                 </>
-                              )}{' '}
-                              · <span title={r.duration != null && Number(r.duration) > 0 ? `原视频时长约 ${Math.round(Number(r.duration))} 秒` : '暂无视频时长信息'}>{formatDuration(r.duration)}</span>
+                              )}
                             </small>
                             <small>
                               来源词：
@@ -281,20 +290,26 @@ export default function PendingMaterials(
                           <small>
                             藏 {count(r.collects)} · 转 {count(r.shares)} · 播 {count(r.plays)}
                           </small>
-                          <div className="topic-comment-sub">
-                            <small className={r.comments_status === 'failed' ? 'error-text' : 'muted'} title={r.comments_error || ''}>
-                              已入库评论 {r.collected_comments || 0} 条 · {commentLabel(r)}
-                            </small>
-                            <button
-                              type="button"
-                              className="text-button topic-leads-toggle"
-                              onClick={() => setLeadsMaterial(r)}
-                            >
-                              <MessageSquareText size={13} />
-                              <span>查看客户线索</span>
-                              {leadCount > 0 && <span className="topic-leads-count">{leadCount}</span>}
-                            </button>
-                          </div>
+                          {isManual ? (
+                            <div className="topic-comment-sub">
+                              <small className="muted">本人手工录入素材</small>
+                            </div>
+                          ) : (
+                            <div className="topic-comment-sub">
+                              <small className={r.comments_status === 'failed' ? 'error-text' : 'muted'} title={r.comments_error || ''}>
+                                已入库评论 {r.collected_comments || 0} 条 · {commentLabel(r)}
+                              </small>
+                              <button
+                                type="button"
+                                className="text-button topic-leads-toggle"
+                                onClick={() => setLeadsMaterial(r)}
+                              >
+                                <MessageSquareText size={13} />
+                                <span>查看客户线索</span>
+                                {leadCount > 0 && <span className="topic-leads-count">{leadCount}</span>}
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </td>
                       <td>

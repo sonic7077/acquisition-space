@@ -204,7 +204,7 @@ export function Modal({
   title,
   children,
   onClose,
-  closeOnBackdrop = true,
+  closeOnBackdrop = false,
   className = "",
 }: {
   title: string;

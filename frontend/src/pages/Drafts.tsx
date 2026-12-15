@@ -24,25 +24,10 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     [approving, setApproving] = useState(false),
     [approveWarnings, setApproveWarnings] = useState<UnifiedWarningItem[] | null>(null),
     [rewrite, setRewrite] = useState<Row | null>(null);
-  const [wordSync, setWordSync] = useState("");
-  const [syncingWords, setSyncingWords] = useState(false);
-  const run = useRef(c.run);
-  run.current = c.run;
 
-  async function refreshWords(force = false) {
-    setSyncingWords(true);
-    try {
-      const result = await run.current(() => post("/drafts/sensitive-words/refresh?force=" + force, {}));
-      if (result?.status === "synced") setWordSync(`飞书词表已读取，共 ${result.count} 个词。`);
-      else if (result?.status === "disabled") setWordSync(force ? "请管理员在系统设置中启用飞书。" : "");
-      else if (result?.status === "stale") setWordSync("飞书词表更新失败，正在使用上次成功读取的词表。");
-      else setWordSync("飞书词表暂未读取成功，请核对授权后重试。");
-    } finally {
-      setSyncingWords(false);
-    }
-  }
-
-  useEffect(() => { void refreshWords(); }, []);
+  useEffect(() => {
+    void post("/drafts/sensitive-words/refresh?force=false", {}).catch(() => {});
+  }, []);
   useEffect(() => {
     if (c.initialDraftId) setSelected(c.initialDraftId);
   }, [c.initialDraftId]);
@@ -86,9 +71,28 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
             version: draft.version,
             ...(confirmWarnings ? { confirm_warnings: true } : {}),
           }),
-        confirmWarnings ? "已确认提示并批准通过，稿件进入下一流程" : "当前版本已批准",
+        confirmWarnings
+          ? "已确认提示并批准通过，请到「待发布任务」中进行下一步操作"
+          : "当前版本已批准，请到「待发布任务」中进行下一步操作",
       );
-      if (ok) setApproveWarnings(null);
+      if (ok) {
+        setApproveWarnings(null);
+        try {
+          window.sessionStorage.setItem(
+            "approved_draft_redirect_notice",
+            JSON.stringify({
+              draftId: draft.id,
+              title: draft.title || "已批准稿件",
+              at: Date.now(),
+            }),
+          );
+        } catch {
+          // ignore storage errors
+        }
+        if (c.can("assets")) {
+          c.go("assets");
+        }
+      }
     } finally {
       setApproving(false);
     }
@@ -239,7 +243,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                   <button className="text-button" type="button" onClick={() => setRewrite(current)}>适配改写</button>
                 </div>
               </div>
-              {current.writer_snapshot&&<Notice>写手：{current.writer_snapshot.name}{current.skill === "viral-rewrite-writer" ? " · 正文较原稿增减 10%–20%" : current.word_limit ? ` · 正文上限${current.word_limit}字` : ""}{current.parent_draft_id?" · 由原稿生成":""}</Notice>}
+              {current.writer_snapshot&&<Notice>写手：{current.writer_snapshot.name}{current.skill !== "viral-rewrite-writer" && current.word_limit ? ` · 正文上限${current.word_limit}字` : ""}{current.parent_draft_id?" · 由原稿生成":""}</Notice>}
               {demand && (
                 <details className="draft-output-details">
                   <summary>{demand.source_kind === 'leads' ? '来源线索' : `关联需求：${demand.title}`} · 提交时快照</summary>
@@ -277,9 +281,24 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               {current.return_reason && (
                 <p className="error-text">退回原因：{current.return_reason}</p>
               )}
-              <ReviewChecks checks={current.checks}
+              <ReviewChecks
+                checks={current.checks}
                 onCleanFormat={!current.read_only ? fields => openEditor(current, fields) : undefined}
-                wordSync={wordSync} syncingWords={syncingWords} onRefreshWords={() => void refreshWords(true)} />
+                draftData={!current.read_only ? {
+                  draft_id: current.id,
+                  version: current.version,
+                  skill: current.skill || "original-video-writer",
+                  title: current.title ?? "",
+                  body: current.body ?? "",
+                  reference: current.reference_restricted ? undefined : current.reference,
+                  cover: current.cover ?? "",
+                  publish_copy: current.publish_copy ?? "",
+                } : undefined}
+                onApplyAiSuggestion={!current.read_only ? fields => {
+                  openEditor(current, fields);
+                  c.notify("已将 AI 修改建议填入编辑区，请核对后点击「保存新版本」");
+                } : undefined}
+              />
               <div className="draft-history">
                 <h3>历史版本 · {current.history?.length || 0}</h3>
                 <PaginatedList<Row> items={current.history ?? []} label="稿件历史版本" resetKey={current.id} compact>
@@ -317,7 +336,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                   aria-label="文体"
                   value={edit.skill || "original-video-writer"}
                   onChange={e=>setEdit({...edit,skill:e.target.value})}
-                  disabled={!!edit.id}
                 >
                   {skills.map((s) => (
                     <option key={s.id} value={s.id}>
@@ -360,12 +378,13 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
             <p id="publish-copy-length" className={publishCopyTooLong ? "error-text" : "muted"}>
               视频发布说明 · {publishCopyLength}/{PUBLISH_COPY_LIMIT} 字
             </p>
-            {!edit.reference_restricted && <Field label="对标逐字稿（复刻必填）">
+            {!edit.reference_restricted && <Field label="对标逐字稿">
               <textarea
                 name="reference"
-                aria-label="对标逐字稿（复刻必填）"
+                aria-label="对标逐字稿"
                 rows={4}
                 maxLength={20000}
+                placeholder="选填：用户自行安排；如需做对标重合度参考可填写原作品逐字稿"
                 value={edit.reference ?? ""}
                 onChange={event => setEdit({ ...edit, reference: event.target.value })}
               />
@@ -388,7 +407,13 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 模型稿自动保留来源。人工稿请明确登记引用，便于资料变更时复核。
               </span>
             </fieldset>
-            <LiveReviewChecks onCleanFormat={fields => setEdit(cleanedDraft(edit, fields))} data={{
+            <LiveReviewChecks
+              onCleanFormat={fields => setEdit(cleanedDraft(edit, fields))}
+              onApplyAiSuggestion={fields => {
+                setEdit(cleanedDraft(edit, fields));
+                c.notify("已将 AI 修改建议应用到当前稿件，核对后请点击「保存新版本」");
+              }}
+              data={{
               draft_id: edit.id,
               version: edit.version,
               skill: edit.skill || "original-video-writer",

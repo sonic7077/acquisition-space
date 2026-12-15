@@ -1,12 +1,13 @@
 """Preview and queue a selected default or personal writer against a material."""
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
-from .db import Record, live_record
+from .db import Record, as_record, live_record, now
 from .security import require_ip, require_record, can_record
-from .writing import ORAL_SKILLS, build_context, reference_context, relative_length_ranges, review_word_limit
+from .writing import ORAL_SKILLS, SKILLS, build_context, reference_context, relative_length_ranges, review_word_limit
 from .writer_profiles import get_writer, CONTENT_SKILLS
 from .default_writers import PREFIX,builtin
 from .rewrite import writer_context
@@ -28,6 +29,37 @@ class MaterialInput(BaseModel):
     topic_title:str=Field(default='',max_length=200)
     instructions:str=Field(default='',max_length=2000)
     request_id:str=Field(default='',max_length=100)
+
+
+class DirectDraftInput(BaseModel):
+    title: str = Field(default='', max_length=2000)
+    body: str = Field(default='', max_length=20000)
+    cover: str = Field(default='', max_length=2000)
+    publish_copy: str = Field(default='', max_length=5000)
+    skill: str = 'original-video-writer'
+    need_id: str | None = None
+    allow_any_lead: bool = False
+
+
+def _job_for_dialog(row: Record, user) -> dict:
+    hidden = {'context'} if user.role == 'admin' or row.owner_id == user.id else {'context', 'raw_output'}
+    out = {k: v for k, v in as_record(row).items() if k not in hidden}
+    ctx = row.payload.get('context') or {}
+    if isinstance(ctx.get('reference'), str) and ctx.get('reference'):
+        out['reference_preview'] = ctx['reference']
+    return out
+
+
+def _is_recent_iso(ts: str | None, minutes: int = 20) -> bool:
+    if not ts:
+        return False
+    try:
+        dt = datetime.fromisoformat(str(ts).replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt) <= timedelta(minutes=minutes)
+    except Exception:
+        return False
 
 
 def material_inputs_current(db,user,ctx):
@@ -155,6 +187,10 @@ def register(app,get_db,current,audit):
             raise HTTPException(409,'写手增强规则已变更，请刷新后重新预览')
         return ctx
 
+    @app.get('/api/drafts/{key}/analysis/latest-job')
+    def draft_latest_job(key: str, user=Depends(current), db=Depends(get_db)):
+        return latest_job_for_source(db, user, key, 'drafts')
+
     @app.post('/api/drafts/{key}/analysis/context')
     def draft_preview(key:str,data:MaterialInput,user=Depends(current),db=Depends(get_db)):
         return assemble(db,user,key,data,'drafts')
@@ -162,6 +198,97 @@ def register(app,get_db,current,audit):
     @app.post('/api/drafts/{key}/analysis')
     def draft_submit(key:str,data:MaterialInput,user=Depends(current),db=Depends(get_db)):
         return queue_job(db,user,key,data,'drafts')
+
+    @app.get('/api/materials/{key}/writing/latest-job')
+    def material_latest_job(key: str, user=Depends(current), db=Depends(get_db)):
+        return latest_job_for_source(db, user, key, 'materials')
+
+    @app.post('/api/materials/{key}/direct-draft')
+    def material_direct_draft(key: str, data: DirectDraftInput, user=Depends(current), db=Depends(get_db)):
+        mat = db.get(Record, key)
+        if not live_record(mat, 'materials'):
+            raise HTTPException(404, '源素材不存在')
+        require_record(db, user, mat)
+        if data.skill not in SKILLS:
+            raise HTTPException(422, '未知写手能力')
+        title = (data.title or mat.payload.get('title') or '').strip()
+        body = (data.body or mat.payload.get('body') or '').strip()
+        if not title:
+            raise HTTPException(422, '请填写稿件标题')
+        if not body:
+            raise HTTPException(422, '请填写稿件正文后再直接保存为稿件')
+        payload: dict = {
+            'title': title,
+            'body': body,
+            'cover': (data.cover or '').strip(),
+            'publish_copy': (data.publish_copy or '').strip(),
+            'skill': data.skill,
+            'material_id': key,
+            'version': 1,
+            'approved_version': None,
+            'status': 'pending',
+            'fact_status': 'none',
+            'history': [],
+            'source_ids': [],
+            'direct_from_manual_material': True,
+        }
+        if data.need_id:
+            tmp_ctx: dict = {'prompt': '', 'ip_id': mat.ip_id, 'skill': data.skill}
+            attach_demand(db, user, tmp_ctx, data.need_id, allow_any_lead=bool(data.allow_any_lead))
+            if tmp_ctx.get('need_id'):
+                payload['need_id'] = tmp_ctx['need_id']
+            if tmp_ctx.get('demand_snapshot'):
+                payload['demand_snapshot'] = tmp_ctx['demand_snapshot']
+        row = Record(kind='drafts', ip_id=mat.ip_id, owner_id=user.id, payload=payload)
+        db.add(row)
+        db.flush()
+        if can_record(db, user, mat, write=True):
+            mat.payload = {**mat.payload, 'status': 'adopted'}
+            mat.updated_at = now()
+        audit(db, user, '手工素材直接转为稿件', row.id)
+        return {'id': row.id, 'title': title, 'skill': data.skill, 'status': 'pending', 'material_id': key}
+
+    def latest_job_for_source(db, user, key: str, source_kind: str):
+        mat = db.get(Record, key)
+        if not live_record(mat, source_kind):
+            raise HTTPException(404, '源记录不存在')
+        require_record(db, user, mat)
+        rows = list(
+            db.scalars(
+                select(Record)
+                .where(Record.kind == 'jobs')
+                .order_by(Record.created_at.desc())
+                .limit(200)
+            )
+        )
+        matched = []
+        for j in rows:
+            if not live_record(j, 'jobs'):
+                continue
+            if j.owner_id != user.id and not (user.role == 'admin' and can_record(db, user, j)):
+                continue
+            ctx = j.payload.get('context') or {}
+            if source_kind == 'materials':
+                if ctx.get('material_id') != key or ctx.get('parent_draft_id'):
+                    continue
+            else:
+                if ctx.get('parent_draft_id') != key:
+                    continue
+            matched.append(j)
+        # Prioritize current user's own jobs if admin views a material
+        own = [j for j in matched if j.owner_id == user.id]
+        pool = own or matched
+        active = next((j for j in pool if j.payload.get('status') in ('queued', 'running')), None)
+        recent = None
+        if active is None:
+            for j in pool:
+                if j.payload.get('status') in ('completed', 'failed') and _is_recent_iso(j.updated_at or j.created_at, minutes=20):
+                    recent = j
+                    break
+        return {
+            'active_job': _job_for_dialog(active, user) if active else None,
+            'recent_job': _job_for_dialog(recent, user) if recent else None,
+        }
 
     @app.post('/api/materials/{key}/writing/context')
     def preview(key:str,data:MaterialInput,user=Depends(current),db=Depends(get_db)):

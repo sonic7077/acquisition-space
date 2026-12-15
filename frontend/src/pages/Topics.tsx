@@ -22,6 +22,8 @@ import {
   date,
   describeViral,
   formatDuration,
+  isManualMaterial,
+  manualAuthorDisplay,
   sourcePlatform,
   transcriptLabel,
   transcriptSynced,
@@ -449,7 +451,7 @@ export default function Topics(
       || (tab === 'adopted' && r.status === 'adopted')
       || (tab === 'available' && r.discovery?.available))
     && (source === 'all' || sourcePlatform(r) === source)
-    && `${r.title} ${r.body || ''} ${authors.find((a) => a.id === r.author_id)?.title || r.author || ''} ${isAdmin ? (r.collector_name || '') : ''} ${(r.keywords || [r.keyword]).join(' ')}`
+    && `${r.title} ${r.body || ''} ${authors.find((a) => a.id === r.author_id)?.title || r.manual_author_label || r.author || ''} ${isAdmin ? (r.collector_name || '') : ''} ${(r.keywords || [r.keyword]).join(' ')}`
       .toLowerCase()
       .includes(q.toLowerCase()),
   ).sort((a, b) =>
@@ -472,7 +474,7 @@ export default function Topics(
   const materialPage = usePagination(shown, JSON.stringify([q, tab, source, sort]));
 
   const filteredExcluded = excludedRows.filter((r) =>
-    `${r.title} ${r.body || ''} ${authors.find((a) => a.id === r.author_id)?.title || r.author || ''} ${(r.keywords || [r.keyword]).join(' ')}`
+    `${r.title} ${r.body || ''} ${authors.find((a) => a.id === r.author_id)?.title || r.manual_author_label || r.author || ''} ${(r.keywords || [r.keyword]).join(' ')}`
       .toLowerCase()
       .includes(excludedQ.toLowerCase()),
   ).sort((a, b) => collectedTime(b) - collectedTime(a));
@@ -1173,10 +1175,11 @@ export default function Topics(
           && r.transcript_feishu_status && !['synced', 'pending'].includes(r.transcript_feishu_status);
         const leadCount = Number(r.lead_count ?? r.collected_comments ?? 0);
         const isRowBusy = rowActionBusy?.id === r.id;
+        const isManual = isManualMaterial(r);
         const platName = sourcePlatform(r);
         const missingFans = authorMissingFollowers(a, platName);
         const followersDisplay = missingFans ? '—' : count(a?.followers);
-        const canRefreshFans = Boolean(a && missingFans && canRefreshAuthorProfile(a));
+        const canRefreshFans = Boolean(!isManual && a && missingFans && canRefreshAuthorProfile(a));
         const followersHint =
           missingFans
             ? (a?.followers_unavailable_reason
@@ -1187,7 +1190,13 @@ export default function Topics(
                   : '历史采集或当日配额耗尽时未补齐抖音作者详情，点击右侧「刷新」可立即补全'))
             : '';
         return <tr key={r.id} className={isRowBusy ? 'is-row-busy' : undefined}>
-          <td><div className="topic-material"><div className="topic-cover">{r.cover ? <img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{platName}</span> <button className="text-button" onClick={() => c.go('authors')}>{a?.title || r.author || '未记录作者'}</button> · <span title={followersHint}>粉丝 {followersDisplay}</span>{canRefreshFans && a && <> <button type="button" className="text-button" style={{ fontSize: 11, padding: '0 2px' }} disabled={Boolean(rowActionBusy)} title="立即获取该博主实时粉丝数（消耗 1 次当日采集配额）" onClick={() => void handleRefreshAuthorFollowers(r.id, a)}>{isRowBusy && rowActionBusy?.action === 'refresh-author' ? '刷新中…' : '刷新'}</button></>} · <span title={r.duration != null && Number(r.duration) > 0 ? `原视频时长约 ${Math.round(Number(r.duration))} 秒` : '暂无视频时长信息'}>{formatDuration(r.duration)}</span></small><small>
+          <td><div className="topic-material"><div className="topic-cover">{r.cover ? <img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{platName}</span> {isManual ? (
+            <span>{manualAuthorDisplay(r, c.me.name || c.me.username)}</span>
+          ) : (
+            <>
+              <button className="text-button" onClick={() => c.go('authors')}>{a?.title || r.author || '未记录作者'}</button> · <span title={followersHint}>粉丝 {followersDisplay}</span>{canRefreshFans && a && <> <button type="button" className="text-button" style={{ fontSize: 11, padding: '0 2px' }} disabled={Boolean(rowActionBusy)} title="立即获取该博主实时粉丝数（消耗 1 次当日采集配额）" onClick={() => void handleRefreshAuthorFollowers(r.id, a)}>{isRowBusy && rowActionBusy?.action === 'refresh-author' ? '刷新中…' : '刷新'}</button></>} · <span title={r.duration != null && Number(r.duration) > 0 ? `原视频时长约 ${Math.round(Number(r.duration))} 秒` : '暂无视频时长信息'}>{formatDuration(r.duration)}</span>
+            </>
+          )}</small><small>
             来源词：{sourceKeyword ? <mark className="topic-source-keyword">{sourceKeyword}</mark> : (r.legacy_source ? '保险行业历史存档' : '手工录入')}
           </small><div className="button-row">{r.source?.startsWith('https://') && <a href={r.source} target="_blank" rel="noreferrer">看原内容 <ExternalLink size={12} /></a>}<Badge value={r.status} /></div></div></div></td>
           {isAdmin && <td className="topic-collector"><strong>{r.collector_name || '—'}</strong></td>}
@@ -1196,37 +1205,43 @@ export default function Topics(
             <div className="topic-metrics">
               <strong>赞 {count(r.likes)} · 评 {count(r.comments_count)}</strong>
               <small>藏 {count(r.collects)} · 转 {count(r.shares)} · 播 {count(r.plays)}</small>
-              <div className="topic-comment-sub">
-                <small className={r.comments_status === 'failed' ? 'error-text' : 'muted'} title={r.comments_error || ''}>
-                  已入库评论 {r.collected_comments || 0} 条 · {commentLabel(r)}
-                </small>
-                <div className="button-row" style={{ gap: 8 }}>
-                  <button
-                    type="button"
-                    className="text-button topic-leads-toggle"
-                    onClick={() => setLeadsMaterial(r)}
-                  >
-                    <MessageSquareText size={13} />
-                    <span>查看客户线索</span>
-                    {leadCount > 0 && <span className="topic-leads-count">{leadCount}</span>}
-                  </button>
-                  {(r.comments_status === 'failed' || r.comments_status === 'skipped') && !r.read_only && r.platform_id && r.comments_count !== 0 && (
+              {isManual ? (
+                <div className="topic-comment-sub">
+                  <small className="muted">本人手工录入素材</small>
+                </div>
+              ) : (
+                <div className="topic-comment-sub">
+                  <small className={r.comments_status === 'failed' ? 'error-text' : 'muted'} title={r.comments_error || ''}>
+                    已入库评论 {r.collected_comments || 0} 条 · {commentLabel(r)}
+                  </small>
+                  <div className="button-row" style={{ gap: 8 }}>
                     <button
                       type="button"
-                      className="text-button"
-                      disabled={Boolean(rowActionBusy)}
-                      title={
-                        budgetExhausted
-                          ? '当日请求额度已经用完，请明日再试（与关键词采集共用每日次数限制）'
-                          : '消耗 1 次采集配额补采该作品评论（与关键词采集共用每日次数限制）'
-                      }
-                      onClick={() => void handleRecollectComments(r)}
+                      className="text-button topic-leads-toggle"
+                      onClick={() => setLeadsMaterial(r)}
                     >
-                      {r.comments_status === 'skipped' ? '补采评论' : '重试采评'}
+                      <MessageSquareText size={13} />
+                      <span>查看客户线索</span>
+                      {leadCount > 0 && <span className="topic-leads-count">{leadCount}</span>}
                     </button>
-                  )}
+                    {(r.comments_status === 'failed' || r.comments_status === 'skipped') && !r.read_only && r.platform_id && r.comments_count !== 0 && (
+                      <button
+                        type="button"
+                        className="text-button"
+                        disabled={Boolean(rowActionBusy)}
+                        title={
+                          budgetExhausted
+                            ? '当日请求额度已经用完，请明日再试（与关键词采集共用每日次数限制）'
+                            : '消耗 1 次采集配额补采该作品评论（与关键词采集共用每日次数限制）'
+                        }
+                        onClick={() => void handleRecollectComments(r)}
+                      >
+                        {r.comments_status === 'skipped' ? '补采评论' : '重试采评'}
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           </td>
           <td>
@@ -1402,7 +1417,7 @@ export default function Topics(
                           <div>
                             <strong className="table-title">{r.title}</strong>
                             <small>
-                              <span className="badge">{sourcePlatform(r)}</span> {a?.title || r.author || '未记录作者'}
+                              <span className="badge">{sourcePlatform(r)}</span> {isManualMaterial(r) ? manualAuthorDisplay(r, c.me.name || c.me.username) : (a?.title || r.author || '未记录作者')}
                               {sourceKeyword ? <> · 来源词：<mark className="topic-source-keyword">{sourceKeyword}</mark></> : null}
                             </small>
                             <div className="button-row">
@@ -1638,7 +1653,7 @@ export default function Topics(
         <form onSubmit={(e) => { e.preventDefault(); const data = Object.fromEntries(new FormData(e.currentTarget)); c.run(async () => { await post('/records/materials', data); setModal(false); }, '素材已保存'); }}>
           <Field label="标题"><input name="title" required disabled={importingLink} /></Field>
           <Field label="正文 / 原话"><textarea name="body" rows={4} disabled={importingLink} /></Field>
-          <Field label="作者"><input name="author" disabled={importingLink} /></Field>
+          <Field label="作者"><input name="author" readOnly value={`本人-${c.me.name || c.me.username}`} disabled={importingLink} /></Field>
           <Field label="来源平台"><select name="platform" disabled={importingLink}><option>抖音</option><option>小红书</option><option>视频号</option><option>公众号</option><option>其他</option></select></Field>
           <Field label="来源链接（可选）"><input name="source" disabled={importingLink} /></Field>
           <div className="modal-actions"><button type="submit" disabled={importingLink}>手工保存素材</button></div>

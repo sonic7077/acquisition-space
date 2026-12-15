@@ -107,10 +107,12 @@ def body_length_check(payload, text):
         return check('body_length', f'正文不超过{maximum}字', len(text) <= maximum, count=len(text), limit=maximum)
     reference = (payload.get('reference') or '') if transcript_available(payload) else ''
     ranges = relative_length_ranges(reference)
+    if not ranges:
+        maximum = review_word_limit(skill, payload.get('word_limit'))
+        return check('body_length', f'正文不超过{maximum}字', len(text) <= maximum, count=len(text), limit=maximum)
     count, original = spoken_length(text), spoken_length(reference)
     allowed = ' 或 '.join(f'{low}–{high}字' for low, high in ranges)
-    message = (f'正文{count}字，原稿{original}字，需写成{allowed}' if ranges
-               else '请提供可计算 10%–20% 字数差的完整逐字稿')
+    message = f'正文{count}字，原稿{original}字，需写成{allowed}'
     return check('body_length', message, any(low <= count <= high for low, high in ranges),
                  count=count, original_count=original, allowed_ranges=ranges)
 
@@ -165,10 +167,9 @@ def overlap_check(payload, normalized_body, settings):
     threshold = float(settings.get('overlap_max', .08))
     context = {'min_match': min_match, 'threshold': threshold,
                'algorithm': 'NFKC-strip-space-punctuation-kgram-union-v1'}
-    required = payload.get('skill') == 'viral-rewrite-writer'
     if not reference:
-        state = 'missing_reference' if required or payload.get('material_id') or payload.get('reference') else 'not_applicable'
-        return check('overlap', '来源重合检查', not required, required, state=state,
+        state = 'missing_reference' if payload.get('material_id') or payload.get('reference') else 'not_applicable'
+        return check('overlap', '来源重合检查', True, False, state=state,
                      ratio=None, snippets=[], **context)
     if not normalized_body:
         return check('overlap', '来源重合检查', False, state='missing_body',
@@ -288,7 +289,7 @@ def checks(payload, settings=None, *, reference_title='', dictionary=None):
     if dictionary is not None:
         from .integrations.feishu_sensitive_words import matches_in
         matches = matches_in(payload, dictionary.get('words', []))
-        result.append(check('sensitive_words', '飞书敏感词校验', bool(dictionary) and not matches,
+        result.append(check('sensitive_words', '敏感词校验', bool(dictionary) and not matches,
                             matches=matches, dictionary_ready=bool(dictionary)))
     if skill in ORAL_SKILLS:
         conflicts = list(dict.fromkeys(TRAFFIC_PHRASES.findall(normalized_body)))

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { Loader2, Sparkles } from "lucide-react";
+import { api, post } from "../api";
 import "./ReviewChecks.css";
 
 type MatchState = "compared" | "missing_reference" | "missing_body" | "not_applicable" | "restricted";
@@ -34,6 +35,28 @@ export interface ReviewCheck {
   matched?: number;
   total?: number;
   matched_sentences?: MatchedSentence[];
+}
+
+export interface EditableFields {
+  draft_id?: string;
+  version?: number;
+  skill: string;
+  title: string;
+  body: string;
+  reference?: string;
+  cover?: string;
+  publish_copy?: string;
+  fact_status?: string;
+}
+
+interface AiSuggestResult {
+  summary: string;
+  changes: string[];
+  suggestion: Record<CopyField, string>;
+  issue_count_before: number;
+  issue_count_after: number;
+  blocking_before?: number;
+  blocking_after?: number;
 }
 
 const missing: Partial<Record<MatchState, string>> = {
@@ -91,15 +114,30 @@ function OverlapReport({ check, live }: { check: ReviewCheck; live?: boolean }) 
   );
 }
 
-export function ReviewChecks({ checks, onReviewFacts, onCleanFormat, live, wordSync, syncingWords, onRefreshWords }: {
+export function ReviewChecks({
+  checks,
+  onCleanFormat,
+  live,
+  draftData,
+  onApplyAiSuggestion,
+}: {
   checks?: ReviewCheck[];
   onReviewFacts?: () => void;
   onCleanFormat?: (fields: CleanedFields) => void;
   live?: boolean;
-  wordSync?: string;
-  syncingWords?: boolean;
-  onRefreshWords?: () => void;
+  draftData?: EditableFields;
+  onApplyAiSuggestion?: (fields: CleanedFields) => void;
 }) {
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiError, setAiError] = useState("");
+  const [aiResult, setAiResult] = useState<AiSuggestResult | null>(null);
+
+  // Reset AI suggestion panel when switching to a different draft
+  useEffect(() => {
+    setAiResult(null);
+    setAiError("");
+  }, [draftData?.draft_id]);
+
   if (!checks?.length) return null;
   const overlap = checks.find(check => check.id === "overlap");
   const rules = checks.filter(check => check.id !== "overlap");
@@ -110,6 +148,36 @@ export function ReviewChecks({ checks, onReviewFacts, onCleanFormat, live, wordS
     { label: "改稿提示", items: rules.filter(check => !check.passed && !check.blocking) },
     { label: "已通过", items: rules.filter(check => check.passed) },
   ];
+
+  async function requestAiSuggestion() {
+    if (!draftData || aiBusy) return;
+    setAiBusy(true);
+    setAiError("");
+    try {
+      const res = (await post("/drafts/ai-suggest-fix", {
+        draft_id: draftData.draft_id,
+        version: draftData.version,
+        skill: draftData.skill || "original-video-writer",
+        title: draftData.title ?? "",
+        cover: draftData.cover ?? "",
+        body: draftData.body ?? "",
+        publish_copy: draftData.publish_copy ?? "",
+        ...(draftData.reference !== undefined ? { reference: draftData.reference } : {}),
+      })) as AiSuggestResult;
+      setAiResult(res);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : "生成 AI 修改建议失败，请稍后重试");
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  function applySuggestion() {
+    if (!aiResult || !onApplyAiSuggestion) return;
+    onApplyAiSuggestion(aiResult.suggestion);
+    setAiResult(null);
+  }
+
   function ruleItem(check: ReviewCheck) {
     const status = check.passed ? "通过" : check.blocking ? "需修正" : "提示";
     const cleaned = check.cleaned_fields;
@@ -143,7 +211,7 @@ export function ReviewChecks({ checks, onReviewFacts, onCleanFormat, live, wordS
             </ul>
           </>}
           {check.id === "sensitive_words" && check.dictionary_ready === false && (
-            <small>尚未读取飞书词表，请先更新词表。</small>
+            <small>敏感词表暂未就绪，请联系管理员检查词表配置。</small>
           )}
           {check.matches?.map(match => (
             <small key={match.word}>
@@ -158,21 +226,68 @@ export function ReviewChecks({ checks, onReviewFacts, onCleanFormat, live, wordS
       </div>
     );
   }
+
   return (
     <div className="checks review-checks">
       <section aria-label="规则体检">
         <div className="review-check-heading">
           <h3>规则体检</h3>
-          <strong className={failures ? "review-fail-text" : advisories ? "review-warning-text" : "review-pass-text"}>
-            {failures ? `${failures} 项需修正` : advisories ? `${advisories} 项改稿提示` : "全部通过"}
-          </strong>
+          <div className="review-check-heading-right">
+            <strong className={failures ? "review-fail-text" : advisories ? "review-warning-text" : "review-pass-text"}>
+              {failures ? `${failures} 项需修正` : advisories ? `${advisories} 项改稿提示` : "全部通过"}
+            </strong>
+            {draftData && onApplyAiSuggestion && (
+              <button
+                type="button"
+                className="review-ai-btn"
+                disabled={aiBusy || (!draftData.title?.trim() && !draftData.body?.trim())}
+                onClick={() => void requestAiSuggestion()}
+              >
+                {aiBusy ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
+                <span>{aiBusy ? "正在生成 AI 修改建议…" : "AI 修改建议"}</span>
+              </button>
+            )}
+          </div>
         </div>
-        {(rules.some(check => check.id === "sensitive_words") || wordSync) && onRefreshWords && (
-          <div className="button-row">
-            <button type="button" disabled={syncingWords} onClick={onRefreshWords}>
-              {syncingWords ? "正在读取飞书词表…" : "更新飞书词表"}
-            </button>
-            {wordSync && <small role="status">{wordSync}</small>}
+        {aiError && <p className="error-text" role="alert" style={{ marginTop: 8 }}>{aiError}</p>}
+        {aiResult && (
+          <div className="review-ai-suggestion" role="region" aria-label="AI 修改建议">
+            <div className="review-ai-suggestion-head">
+              <strong><Sparkles size={14} /> AI 修改建议已生成</strong>
+              <span className="badge good">
+                待处理规则 {aiResult.issue_count_before} 项 → {aiResult.issue_count_after} 项
+              </span>
+            </div>
+            <p className="review-ai-summary">{aiResult.summary}</p>
+            {!!aiResult.changes?.length && (
+              <ul className="review-ai-changes">
+                {aiResult.changes.map((item, idx) => <li key={idx}>{item}</li>)}
+              </ul>
+            )}
+            <div className="review-ai-fields">
+              {(["title", "cover", "body", "publish_copy"] as CopyField[]).map((field) => {
+                const nextVal = aiResult.suggestion[field] ?? "";
+                const prevVal = (draftData?.[field] ?? "") as string;
+                const changed = nextVal.trim() !== prevVal.trim();
+                if (!nextVal && !changed) return null;
+                return (
+                  <div className="review-ai-field" key={field}>
+                    <div className="review-ai-field-label">
+                      <span>{fieldNames[field]}</span>
+                      {changed && <span className="badge good">已调整</span>}
+                    </div>
+                    <p className="review-ai-field-value">{nextVal}</p>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="review-ai-confirm">
+              <span>是否将以上 AI 修改建议应用到当前稿件？</span>
+              <div className="button-row">
+                <button type="button" onClick={() => setAiResult(null)}>暂不应用</button>
+                <button type="button" className="primary" onClick={applySuggestion}>应用到稿件</button>
+              </div>
+            </div>
           </div>
         )}
         {groups.filter(group => group.items.length).map(group => (
@@ -187,21 +302,14 @@ export function ReviewChecks({ checks, onReviewFacts, onCleanFormat, live, wordS
   );
 }
 
-interface EditableFields {
-  draft_id?: string;
-  version?: number;
-  skill: string;
-  title: string;
-  body: string;
-  reference?: string;
-  cover?: string;
-  publish_copy?: string;
-  fact_status?: string;
-}
-
-export function LiveReviewChecks({ data, onCleanFormat }: {
+export function LiveReviewChecks({
+  data,
+  onCleanFormat,
+  onApplyAiSuggestion,
+}: {
   data: EditableFields;
   onCleanFormat?: (fields: CleanedFields) => void;
+  onApplyAiSuggestion?: (fields: CleanedFields) => void;
 }) {
   const body = JSON.stringify(data);
   const [result, setResult] = useState<{ body: string; checks?: ReviewCheck[]; error?: string }>();
@@ -221,7 +329,18 @@ export function LiveReviewChecks({ data, onCleanFormat }: {
     };
   }, [body]);
 
-  if (result?.body !== body) return <p className="muted">正在检查当前改动…</p>;
-  if (result.error) return <p className="error-text">检查暂不可用。{result.error}</p>;
-  return <ReviewChecks checks={result.checks} onCleanFormat={onCleanFormat} live />;
+  if (!result) return <p className="muted">正在检查当前改动…</p>;
+  if (result.error && !result.checks) return <p className="error-text">检查暂不可用。{result.error}</p>;
+  return (
+    <>
+      {result.body !== body && <p className="muted" style={{ margin: "6px 0 4px", fontSize: 12 }}>正在更新规则体检…</p>}
+      <ReviewChecks
+        checks={result.checks}
+        onCleanFormat={onCleanFormat}
+        draftData={data}
+        onApplyAiSuggestion={onApplyAiSuggestion}
+        live
+      />
+    </>
+  );
 }

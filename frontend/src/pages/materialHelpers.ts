@@ -4,6 +4,28 @@ export const PLATFORMS = [['douyin', '抖音'], ['xiaohongshu', '小红书'], ['
 
 export const count = (n: any) => (n == null ? '—' : Number(n).toLocaleString('zh-CN'));
 
+export function isManualMaterial(r: Row | undefined | null): boolean {
+  if (!r) return false;
+  if (r.is_manual === true || r.source_type === 'manual') return true;
+  return (
+    !r.collected_at
+    && !r.legacy_source
+    && !r.platform_id
+    && !r.author_id
+    && !r.source_type
+  );
+}
+
+export function manualAuthorDisplay(r: Row, currentUserName?: string): string {
+  const fromServer = String(r.manual_author_label || '').trim();
+  if (fromServer) return fromServer;
+  const fallbackName = String(currentUserName || '').trim();
+  if (fallbackName) return `本人-${fallbackName}`;
+  const rawAuthor = String(r.author || '').trim();
+  if (rawAuthor) return rawAuthor.startsWith('本人-') ? rawAuthor : `本人-${rawAuthor}`;
+  return '本人-当前账号';
+}
+
 const XHS_UID_RE = /^[a-fA-F0-9]{24}$/;
 
 export function formatDuration(seconds: any): string {

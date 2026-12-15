@@ -618,7 +618,7 @@ def test_legacy_material_description_waits_for_real_reference(env):
     source = {'draft_id': saved['id'], 'version': 1, 'body': body}
     report = admin.post(endpoint, json=source).json()['checks'][-1]
     assert report['state'] == 'missing_reference'
-    assert report['ratio'] is None and report['blocking']
+    assert report['ratio'] is None and not report['blocking'] and report['passed']
     report = admin.post(endpoint, json={**source, 'reference': '这是已核实的来源逐字稿'}).json()['checks'][-1]
     assert report['state'] == 'compared' and report['ratio'] == 0
 

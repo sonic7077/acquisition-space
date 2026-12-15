@@ -24,7 +24,6 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
   const [draft, setDraft] = useState<Row>();
   const [edit, setEdit] = useState<Row>();
   const [error, setError] = useState("");
-  const [wordSync, setWordSync] = useState("");
   const [loading, setLoading] = useState(true);
   const [reload, setReload] = useState(0);
   const [approveWarnings, setApproveWarnings] = useState<UnifiedWarningItem[] | null>(null);
@@ -59,15 +58,6 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
     } finally {
       setBusy(false);
     }
-  }
-
-  async function refreshWords() {
-    await reviewAction(async () => {
-      const result = await post("/drafts/sensitive-words/refresh?force=true", {});
-      setWordSync(result.status === "synced" ? `已读取 ${result.count} 个敏感词。` :
-        result.status === "disabled" ? "请管理员在系统设置中启用飞书。" : "词表暂未更新，请核对飞书授权。");
-      return api<Row>(path);
-    });
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
@@ -136,7 +126,10 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
             value={edit[key] ?? ""} onChange={event => setEdit({ ...edit, [key]: event.target.value })} />}
       </Field>)}
       {copyTooLong && <p className="error-text">简述最多 500 字。</p>}
-      <LiveReviewChecks onCleanFormat={busy ? undefined : fields => setEdit({ ...edit, ...fields })} data={{
+      <LiveReviewChecks
+        onCleanFormat={busy ? undefined : fields => setEdit({ ...edit, ...fields })}
+        onApplyAiSuggestion={busy ? undefined : fields => setEdit({ ...edit, ...fields })}
+        data={{
         draft_id: draft.id, version: edit.version, skill: draft.skill,
         title: edit.title, body: edit.body, cover: edit.cover ?? "",
         publish_copy: edit.publish_copy ?? "",
@@ -148,8 +141,20 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
     </form> : <>
       {!!draft.sources?.length && <p className="muted">引用资料：{draft.sources.map((source: Row) => source.title).join("、")}</p>}
       {draft.fact_check && <details className="draft-output-details"><summary>事实核查提示</summary><p>{draft.fact_check}</p></details>}
-      <ReviewChecks checks={draft.checks} wordSync={wordSync} syncingWords={busy} onRefreshWords={refreshWords}
-        onCleanFormat={!draft.read_only && !busy && !loading ? fields => setEdit({ ...draft, ...fields }) : undefined} />
+      <ReviewChecks
+        checks={draft.checks}
+        onCleanFormat={!draft.read_only && !busy && !loading ? fields => setEdit({ ...draft, ...fields }) : undefined}
+        draftData={!draft.read_only && !busy && !loading ? {
+          draft_id: draft.id,
+          version: draft.version,
+          skill: draft.skill,
+          title: draft.title ?? "",
+          body: draft.body ?? "",
+          cover: draft.cover ?? "",
+          publish_copy: draft.publish_copy ?? "",
+        } : undefined}
+        onApplyAiSuggestion={!draft.read_only && !busy && !loading ? fields => setEdit({ ...draft, ...fields }) : undefined}
+      />
       {!approved && !draft.read_only && <div className="modal-actions">
         <button type="button" disabled={busy || loading} onClick={() => setEdit(draft)}>编辑稿件</button>
         <button type="button" className="primary" disabled={busy || loading || isAnalysisOnly}

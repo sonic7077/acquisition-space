@@ -36,7 +36,7 @@ function formatCheckDetail(check: ReviewCheck): string | undefined {
     return `敏感词命中：${check.matches.map((m) => m.word).join("、")}`;
   }
   if (check.id === "sensitive_words" && check.dictionary_ready === false) {
-    return "尚未读取飞书敏感词表";
+    return "敏感词表暂未就绪";
   }
   if (check.format_hits?.length) {
     return `发现 ${check.hit_count ?? check.format_hits.length} 处 Markdown / 排版标记`;
