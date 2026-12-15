@@ -181,3 +181,45 @@ def test_startup_backfill_syncs_legacy_boss_profiles_idempotently(tmp_path):
         _login(client)
         kb3 = [d for d in client.get('/api/knowledge').json() if d.get('category_id') == 'owner-manual']
         assert len(kb3) == 2
+
+
+def test_core_six_required_allows_generate_with_default_word_limit(tmp_path):
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        _login(client)
+
+        ref = client.get('/api/writers/reference').json()
+        assert ref['required_indices'] == [0, 1, 2, 4, 6, 7]
+        assert ref['optional_indices'] == [3, 5, 8, 9, 10, 11]
+        assert ref['default_word_limit'] == 600
+
+        # Core 6 filled, all 6 optional (including Q11) left blank
+        core_only = [''] * 12
+        core_only[0] = '专注家庭保险规划10年，服务500+家庭'
+        core_only[1] = '30-45岁家庭支柱，担心买错保单'
+        core_only[2] = '家庭全险定制，主力年缴8000-20000元'
+        core_only[4] = '预算1万怎么配？结节能买吗？老人医疗险怎么选？'
+        core_only[6] = '不承诺收益，不做车险，不泄露隐私'
+        core_only[7] = '直白算账风格，原话：先把风险和条款讲明白再掏钱。'
+
+        # Missing one core required item -> 422
+        missing_one = list(core_only)
+        missing_one[4] = ''
+        bad = client.post('/api/writers/generate', json={'name': '残缺老板', 'industry': '保险', 'answers': missing_one})
+        assert bad.status_code == 422
+
+        # All 6 core required items filled, optional all empty -> 200 with default 600 word_limit
+        ok = client.post('/api/writers/generate', json={'name': '极速建档老板', 'industry': '保险', 'answers': core_only})
+        assert ok.status_code == 200, ok.text
+        writer = ok.json()
+        assert writer['status'] == 'active'
+        assert writer['word_limit'] == 600
+        assert '口播正文上限：600字' in writer['skill_text']
+        # Unfilled optional Q4/Q6/Q9/Q12 should be cleanly omitted instead of ugly blank headings
+        assert '### 4.' not in writer['skill_text']
+        assert '### 6.' not in writer['skill_text']
+        assert '### 9.' not in writer['skill_text']
+        assert '### 12.' not in writer['skill_text']
+        # Synced into Knowledge Base under 1-老板说明书/老板说明书
+        kb = [d for d in client.get('/api/knowledge').json() if d.get('category_id') == 'owner-manual']
+        assert any(d['title'] == '极速建档老板·老板说明书' and d['status'] == 'verified' for d in kb)

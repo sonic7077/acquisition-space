@@ -17,6 +17,13 @@ const RULE_SOURCES: Record<string, string> = {
   manual: '人工偏好', learned: '改稿学习', feishu_style: '飞书口吻学习',
 };
 const SKILL_TEXT_LIMIT = 120000;
+const CORE_REQUIRED_INDICES = [0, 1, 2, 4, 6, 7] as const;
+const OPTIONAL_INDICES = [3, 5, 8, 9, 10, 11] as const;
+const DEFAULT_NEW_ANSWERS: Record<number, string> = {
+  9: '称呼你，不用家人们',
+  10: '600',
+};
+const PLATFORM_QUICK_CHIPS = ['视频号', '抖音', '小红书', '公众号'] as const;
 
 function feishuSourceUrl(value: unknown) {
   if (typeof value !== 'string') return;
@@ -144,7 +151,10 @@ function writerForm(writer?: Row): WriterForm {
   return {
     name: writer?.name || '',
     industry: writer?.industry || '',
-    answers: Array.from({ length: 12 }, (_, index) => writer?.answers?.[index] || ''),
+    answers: Array.from({ length: 12 }, (_, index) => {
+      if (writer) return writer?.answers?.[index] || '';
+      return DEFAULT_NEW_ANSWERS[index] ?? '';
+    }),
   };
 }
 
@@ -165,7 +175,8 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
   const [activeGuides, setActiveGuides] = useState<QuestionGuide[] | null>(null);
   const [confirmedIndustry, setConfirmedIndustry] = useState('');
   const [guidesLoading, setGuidesLoading] = useState(false);
-  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(true);
+  const [optionalOpen, setOptionalOpen] = useState(false);
   const [skillEditor, setSkillEditor] = useState<{ id: string; version: number; text: string } | null>(null);
   const [skillError, setSkillError] = useState('');
 
@@ -187,9 +198,16 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
   const canEditSkill = canEdit && current?.skill_text && ['active', 'compiled'].includes(current.status);
   const readyToUse = current?.status === 'active' && !changes;
   const data = changes?.fields ?? writerForm(current);
-  const completed = data.answers.filter(answer => answer.trim()).length;
-  const lengthLimit = data.answers[10];
-  const validLimit = /^[0-9]+$/.test(lengthLimit) && Number(lengthLimit) >= 1 && Number(lengthLimit) <= 10000;
+  const coreIndices: readonly number[] = Array.isArray(refs?.required_indices) && refs.required_indices.length
+    ? refs.required_indices
+    : CORE_REQUIRED_INDICES;
+  const optionalIndices: readonly number[] = Array.isArray(refs?.optional_indices) && refs.optional_indices.length
+    ? refs.optional_indices
+    : OPTIONAL_INDICES;
+  const coreCompleted = coreIndices.filter(idx => (data.answers[idx] || '').trim()).length;
+  const optionalCompleted = optionalIndices.filter(idx => (data.answers[idx] || '').trim()).length;
+  const lengthLimit = (data.answers[10] || '').trim();
+  const validLimit = !lengthLimit || (/^[0-9]+$/.test(lengthLimit) && Number(lengthLimit) >= 1 && Number(lengthLimit) <= 10000);
   const questionGuides: QuestionGuide[] = activeGuides ?? (Array.isArray(refs?.question_guides) ? refs.question_guides : []);
   const trimmedIndustry = data.industry.trim();
   const industryDirty = Boolean(trimmedIndustry) && trimmedIndustry !== confirmedIndustry;
@@ -289,7 +307,7 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
     const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
     const generate = submitter?.value !== 'draft';
     if (busy || !canEdit || !data.name.trim()) return;
-    if (generate && (!refs || completed !== 12 || !validLimit)) return;
+    if (generate && (!refs || coreCompleted !== coreIndices.length || !validLimit)) return;
 
     const fields = {
       name: data.name,
@@ -398,26 +416,43 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
 
         <details className="ip-skill-section" open={detailsOpen} key={current?.id || 'new'}>
           <summary onClick={(e) => { e.preventDefault(); setDetailsOpen((v) => !v); }}>
-            <span>老板内容完善（已填 {completed}/12 项）</span>
+            <span>
+              老板内容完善（核心必填 {coreCompleted}/{coreIndices.length} 项 · 进阶选填 {optionalCompleted}/{optionalIndices.length} 项）
+            </span>
             {confirmedIndustry && <span className="industry-aligned-pill">已按「{confirmedIndustry}」对齐提示</span>}
           </summary>
           <p className="muted writer-q-intro">
             {confirmedIndustry
-              ? `当前 12 项填写提示与示例已按「${confirmedIndustry}」行业对齐；没有的内容可填“无”，尚未核实的事实填“待核实”。鼠标移至每题后的「?」图标可查看行业说明并复制示例。`
+              ? `当前填写提示与示例已按「${confirmedIndustry}」行业对齐；填完下方 ${coreIndices.length} 项核心必填即可直接生成《老板说明书》，进阶选填可按需补充（口播字数默认 600 字）。鼠标移至每题后的「?」图标可查看行业说明并复制示例。`
               : industryDirty
-                ? `已输入所属行业「${trimmedIndustry}」，请点击上方「确认」按钮，将下方 12 项提示与示例切换为该行业专属内容。`
-                : '请先在上方填写「所属行业」并点击「确认」，12 项填写说明与示例将自动按所属行业定制。没有的内容可填“无”，尚未核实的事实填“待核实”。'}
+                ? `已输入所属行业「${trimmedIndustry}」，请点击上方「确认」按钮，将下方提示与示例切换为该行业专属内容。`
+                : `请先在上方填写「所属行业」并点击「确认」，填写说明与示例将自动按所属行业定制。填完 ${coreIndices.length} 项核心必填即可生成《老板说明书》，进阶项可随时按需补充。`}
           </p>
           {!refs && <CartoonLoading compact text="正在读取老板档案问题，请稍等…" />}
-          <div className="writer-questionnaire">
-            {refs?.questions.map((question: string, index: number) => {
+          {refs && (() => {
+            const renderQuestionField = (index: number, displayNo: number, required: boolean) => {
+              const question: string = refs.questions[index] || '';
               const inputId = `boss-q-${index + 1}`;
               const guide = questionGuides[index];
-              const fieldPlaceholder = guide?.placeholder || (guide?.example ? (index === 10 ? guide.example : `例如：${guide.example}`) : '');
+              const fieldPlaceholder = index === 10
+                ? '默认 600（留空自动按 600 字）'
+                : (guide?.placeholder || (guide?.example ? `例如：${guide.example}` : ''));
+              const togglePlatformChip = (plat: string) => {
+                if (!canEdit || busy) return;
+                const cur = (data.answers[11] || '').trim();
+                const parts = cur ? cur.split(/[、，,\s]+/).map(s => s.trim()).filter(Boolean) : [];
+                const next = parts.includes(plat) ? parts.filter(p => p !== plat) : [...parts, plat];
+                changeFields({
+                  answers: data.answers.map((answer, i) => (i === 11 ? next.join('、') : answer)),
+                });
+              };
               return (
                 <div className="field writer-q-field" key={index}>
                   <div className="writer-q-head">
-                    <label htmlFor={inputId}>{`${index + 1}. ${question}`}</label>
+                    <label htmlFor={inputId}>
+                      {`${displayNo}. ${question}`}
+                      {required && <span className="writer-req-star" aria-hidden="true">*</span>}
+                    </label>
                     <QuestionHint
                       index={index}
                       guide={guide}
@@ -425,18 +460,85 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
                       onCopySuccess={c.notify}
                     />
                   </div>
-                  {index === 10
-                    ? <input id={inputId} type="number" min={1} max={10000} aria-label={`第${index + 1}问`} disabled={!canEdit || busy} placeholder={fieldPlaceholder} value={data.answers[index]} onChange={event => changeFields({ answers: data.answers.map((answer, i) => i === index ? event.target.value : answer) })} />
-                    : <textarea id={inputId} rows={2} maxLength={5000} aria-label={`第${index + 1}问`} disabled={!canEdit || busy} placeholder={fieldPlaceholder} value={data.answers[index]} onChange={event => changeFields({ answers: data.answers.map((answer, i) => i === index ? event.target.value : answer) })} />}
+                  {index === 10 ? (
+                    <input
+                      id={inputId}
+                      type="number"
+                      min={1}
+                      max={10000}
+                      aria-label={`第${index + 1}问`}
+                      disabled={!canEdit || busy}
+                      placeholder={fieldPlaceholder}
+                      value={data.answers[index]}
+                      onChange={event => changeFields({ answers: data.answers.map((answer, i) => i === index ? event.target.value : answer) })}
+                    />
+                  ) : (
+                    <>
+                      <textarea
+                        id={inputId}
+                        rows={2}
+                        maxLength={5000}
+                        aria-label={`第${index + 1}问`}
+                        disabled={!canEdit || busy}
+                        placeholder={fieldPlaceholder}
+                        value={data.answers[index]}
+                        onChange={event => changeFields({ answers: data.answers.map((answer, i) => i === index ? event.target.value : answer) })}
+                      />
+                      {index === 11 && (
+                        <div className="writer-platform-chips" role="group" aria-label="快捷勾选发布平台">
+                          <span className="muted">快捷勾选：</span>
+                          {PLATFORM_QUICK_CHIPS.map((plat) => {
+                            const active = (data.answers[11] || '').includes(plat);
+                            return (
+                              <button
+                                key={plat}
+                                type="button"
+                                className={'writer-platform-chip' + (active ? ' active' : '')}
+                                disabled={!canEdit || busy}
+                                onClick={() => togglePlatformChip(plat)}
+                              >
+                                {plat}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
               );
-            })}
-          </div>
+            };
+
+            return (
+              <>
+                <div className="writer-tier-head">
+                  <strong>核心必填（{coreIndices.length} 项）</strong>
+                  <span className={'badge' + (coreCompleted === coreIndices.length ? ' good' : '')}>
+                    已填 {coreCompleted}/{coreIndices.length}
+                  </span>
+                  <span className="muted">填完这 {coreIndices.length} 项即可一键生成并启用《老板说明书》</span>
+                </div>
+                <div className="writer-questionnaire">
+                  {coreIndices.map((idx, pos) => renderQuestionField(idx, pos + 1, true))}
+                </div>
+
+                <details className="writer-optional-section" open={optionalOpen}>
+                  <summary onClick={(e) => { e.preventDefault(); setOptionalOpen((v) => !v); }}>
+                    <span>进阶选填（{optionalIndices.length} 项 · 可不填，已填 {optionalCompleted}/{optionalIndices.length} 项）</span>
+                    <small className="muted">信任背书、同行反差观点、口头禅、称呼习惯、字数上限（默认 600）、发布平台</small>
+                  </summary>
+                  <div className="writer-questionnaire">
+                    {optionalIndices.map((idx, pos) => renderQuestionField(idx, pos + 1, false))}
+                  </div>
+                </details>
+              </>
+            );
+          })()}
         </details>
 
         <div className="button-row ip-skill-footer">
           {canEdit && <>
-            <button type="submit" className={readyToUse ? undefined : 'primary'} value="generate" disabled={busy || !refs || !data.name.trim() || completed !== 12 || !validLimit}><Sparkles size={15} />生成老板说明书</button>
+            <button type="submit" className={readyToUse ? undefined : 'primary'} value="generate" disabled={busy || !refs || !data.name.trim() || coreCompleted !== coreIndices.length || !validLimit}><Sparkles size={15} />生成老板说明书</button>
             {current?.status !== 'active' && <button type="submit" value="draft" disabled={busy || !refs || !data.name.trim()}>保存草稿</button>}
           </>}
           {canManage && current?.status === 'compiled' && !changes && <button type="button" className="primary" disabled={busy} onClick={() => command('activate')}>确认启用老板档案</button>}

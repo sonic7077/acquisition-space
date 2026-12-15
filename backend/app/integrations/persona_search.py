@@ -168,8 +168,10 @@ def resolve_user_persona(db, user: User, ip_id: str | None = None) -> dict[str, 
     ip_profile = _resolve_ip_profile(db, user, ip_id) or {}
     rubric = get_user_eval_rubric(db, user) or {}
 
-    writer_answers = boss_writer.get('answers') if isinstance(boss_writer.get('answers'), dict) else {}
-    writer_industry = str(boss_writer.get('industry') or writer_answers.get('industry') or '').strip()
+    raw_answers = boss_writer.get('answers')
+    writer_answers_dict = raw_answers if isinstance(raw_answers, dict) else {}
+    writer_answers_list = raw_answers if isinstance(raw_answers, list) else []
+    writer_industry = str(boss_writer.get('industry') or writer_answers_dict.get('industry') or '').strip()
     rubric_industry = str(rubric.get('industry') or '').strip()
     industry = writer_industry or rubric_industry
 
@@ -178,18 +180,25 @@ def resolve_user_persona(db, user: User, ip_id: str | None = None) -> dict[str, 
     ip_desc = str(ip_profile.get('profile') or '').strip()[:600]
 
     answer_lines = []
-    for k in ('positioning', 'audience', 'products', 'offerings', 'pain_points', 'boundaries', 'taboo', 'style'):
-        val = str(writer_answers.get(k) or '').strip()
-        if val:
-            answer_lines.append(val[:220])
-    # Fallback: include first few string values from arbitrary answer keys
-    if not answer_lines and writer_answers:
-        for val in writer_answers.values():
-            s = str(val or '').strip()
-            if s and len(s) >= 4:
-                answer_lines.append(s[:180])
-                if len(answer_lines) >= 4:
-                    break
+    if writer_answers_list:
+        # Boss 12-question list: prioritize core positioning/audience/products/FAQ/taboo/style slots
+        for idx in (0, 1, 2, 4, 6, 7):
+            if idx < len(writer_answers_list):
+                val = str(writer_answers_list[idx] or '').strip()
+                if val:
+                    answer_lines.append(val[:220])
+    else:
+        for k in ('positioning', 'audience', 'products', 'offerings', 'pain_points', 'boundaries', 'taboo', 'style'):
+            val = str(writer_answers_dict.get(k) or '').strip()
+            if val:
+                answer_lines.append(val[:220])
+        if not answer_lines and writer_answers_dict:
+            for val in writer_answers_dict.values():
+                s = str(val or '').strip()
+                if s and len(s) >= 4:
+                    answer_lines.append(s[:180])
+                    if len(answer_lines) >= 4:
+                        break
 
     combined_text = '\n'.join(x for x in (industry, boss_name, ip_name, ip_desc, '\n'.join(answer_lines), owner_text) if x)
     pack = _detect_industry_pack(combined_text)
