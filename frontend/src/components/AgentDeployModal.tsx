@@ -43,6 +43,20 @@ function detectBrowserOsSync(): string {
   return "macos_arm64";
 }
 
+function detectOsFromLocalHealth(health?: Row | null): string | null {
+  if (!health) return null;
+  const plat = String(health.os_platform || health.platform || "").toLowerCase();
+  const cpu = String(health.arch || health.machine || "").toLowerCase();
+  if (!plat) return null;
+  if (plat.startsWith("win")) return "windows_x64";
+  if (plat === "darwin" || plat.includes("mac")) {
+    if (cpu.includes("arm") || cpu.includes("aarch")) return "macos_arm64";
+    if (cpu.includes("x86") || cpu.includes("amd64") || cpu.includes("x64")) return "macos_x64";
+    return "macos_arm64";
+  }
+  return null;
+}
+
 function formatBytes(size?: number | null): string {
   if (!size || size <= 0) return "";
   const mb = size / (1024 * 1024);
@@ -67,6 +81,7 @@ type Props = {
 
 export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
   const [config, setConfig] = useState<Row | null>(null);
+  const [detectedOs, setDetectedOs] = useState<string>(() => detectBrowserOsSync());
   const [osKey, setOsKey] = useState<string>(() => detectBrowserOsSync());
 
   // Live local detection & one-click web pairing state
@@ -92,7 +107,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
   const localHealthRef = useRef<Row | null>(null);
 
   useEffect(() => {
-    // Refine macOS CPU architecture asynchronously via User-Agent Client Hints when supported (Chromium)
+    // Refine OS & CPU architecture asynchronously via User-Agent Client Hints when supported (Chromium)
     const navAny = navigator as any;
     if (typeof navigator !== "undefined" && navAny?.userAgentData?.getHighEntropyValues) {
       navAny.userAgentData
@@ -100,14 +115,26 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
         .then((hints: any) => {
           const plat = String(hints?.platform || "").toLowerCase();
           const arch = String(hints?.architecture || "").toLowerCase();
-          if (plat.includes("mac")) {
-            if (arch.includes("arm")) setOsKey("macos_arm64");
-            else if (arch.includes("x86")) setOsKey("macos_x64");
+          if (plat.includes("win")) {
+            setDetectedOs("windows_x64");
+            setOsKey("windows_x64");
+          } else if (plat.includes("mac")) {
+            const resolved = arch.includes("x86") ? "macos_x64" : "macos_arm64";
+            setDetectedOs(resolved);
+            setOsKey(resolved);
           }
         })
         .catch(() => {});
     }
   }, []);
+
+  useEffect(() => {
+    const localDetected = detectOsFromLocalHealth(localHealth);
+    if (localDetected) {
+      setDetectedOs(localDetected);
+      setOsKey(localDetected);
+    }
+  }, [localHealth]);
 
   useEffect(() => {
     api<Row>("/ops/agent/deploy-config")
@@ -219,6 +246,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
   }, []);
 
   const handleOsChange = (nextOs: string) => {
+    if (nextOs !== detectedOs) return;
     setOsKey(nextOs);
   };
 
@@ -423,6 +451,8 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
 
   const installerMeta: Row | null = config?.installers?.[osKey] || null;
   const isMac = osKey === "macos_arm64" || osKey === "macos_x64";
+  const detectedLabel =
+    osEntries.find(([k]) => k === detectedOs)?.[1]?.label || "当前操作系统";
 
   const pairedServerOrigin = normalizeServerOrigin(localHealth?.server_url);
   const currentPageOrigin =
@@ -443,24 +473,32 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
 
       <div className="deploy-tab-content" style={{ marginTop: 12, display: "grid", gap: 14 }}>
         <div className="field">
-          <span>选择目标操作系统</span>
+          <span>当前操作系统（已自动检测）</span>
           <div className="mode-switcher" role="group" aria-label="目标操作系统">
-            {osEntries.map(([k, meta]) => (
-              <button
-                key={k}
-                type="button"
-                className={"mode-pill" + (osKey === k ? " active" : "")}
-                onClick={() => handleOsChange(k)}
-              >
-                {meta.label}
-              </button>
-            ))}
+            {osEntries.map(([k, meta]) => {
+              const isMatched = k === detectedOs;
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  className={"mode-pill" + (isMatched ? " active" : "")}
+                  disabled={!isMatched}
+                  aria-disabled={!isMatched}
+                  title={
+                    isMatched
+                      ? `已自动检测当前电脑为 ${meta.label}`
+                      : `当前电脑已检测为 ${detectedLabel}，不可选择其他系统`
+                  }
+                  onClick={() => handleOsChange(k)}
+                >
+                  {meta.label}
+                </button>
+              );
+            })}
           </div>
-          {isMac && (
-            <small className="muted" style={{ marginTop: 4, display: "block" }}>
-              不确定芯片类型？点击左上角 🍎 →「关于本机」，芯片显示 Apple M1/M2/M3/M4 请选 Apple Silicon，显示 Intel 请选 Intel x64。
-            </small>
-          )}
+          <small className="muted" style={{ marginTop: 4, display: "block" }}>
+            已自动检测当前设备为「{detectedLabel}」，其他不匹配的系统选项已置灰不可选。
+          </small>
         </div>
 
         {/* 图形化安装包 + 跳过拦截操作细节 + 网页自动下发配对 + 客户端连接 */}

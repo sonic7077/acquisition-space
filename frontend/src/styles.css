@@ -3017,6 +3017,7 @@ footer {
 .mode-pill { display:inline-flex; align-items:center; gap:5px; padding:5px 10px; border-radius:999px; border:1px solid #dbe3ef; background:#f8fafd; color:#4f607a; font-size:11px; }
 .mode-pill:hover:not(:disabled) { border-color:#93b6f4; color:#2b6be0; }
 .mode-pill.active { background:#eaf1ff; border-color:#5388e6; color:#235ec7; font-weight:600; }
+.mode-pill:disabled { background:#f1f5f9; border-color:#e2e8f0; color:#94a3b8; opacity:0.62; cursor:not-allowed; box-shadow:none; transform:none; }
 .mode-pill.fallback:not(.active) { border-style:dashed; }
 .exec-node-name { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
 .exec-status-cell { display:grid; gap:3px; justify-items:start; }
