@@ -26,6 +26,7 @@ TREE = [
             node('product-medical-no-disclosure', '免健告医疗险'),
             node('product-medical-cancer', '防癌医疗险'),
             node('product-medical-tax', '税优医疗/防癌险'),
+            node('product-medical-high-end', '高端医疗险'),
         ]),
         node('product-critical-illness', '重疾险', [
             node('product-critical-annual', '一年期重疾险'),
@@ -465,7 +466,7 @@ def legacy_product_destination(key, title):
         'product-savings': ('product-life-increasing', 'product-life-leveraged',
                             'product-annuity-fast', 'product-annuity-standard', 'product-annuity-personal'),
         'product-medical': ('product-medical-standard', 'product-medical-simple', 'product-medical-no-disclosure',
-                            'product-medical-cancer', 'product-medical-tax'),
+                            'product-medical-cancer', 'product-medical-tax', 'product-medical-high-end'),
         'product-critical-illness': ('product-critical-annual', 'product-critical-long-term'),
         'product-tax-health': ('product-medical-tax', 'product-nursing-tax'),
     }.get(key, ())

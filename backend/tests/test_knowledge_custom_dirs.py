@@ -129,6 +129,10 @@ def test_knowledge_custom_directories_crud_and_file_transfer(tmp_path):
         assert [c['name'] for c in cases_node['children']] == ['踩坑经验', '客户案例', '我的故事', '行业金句']
         # Custom child under 2-产品库 is preserved!
         assert any(c['id'] == cat_food_id for c in restored_resp['categories'])
+        # Built-in 高端医疗险 under 医疗险 is present and protected against deletion
+        med_node = next(n for n in next(x for x in restored_resp['tree'] if x['id'] == 'products')['children'] if n['id'] == 'product-medical')
+        assert any(c['id'] == 'product-medical-high-end' and c['name'] == '高端医疗险' for c in med_node['children'])
+        assert admin.delete('/api/knowledge/categories/product-medical-high-end').status_code == 422
 
 
 def test_knowledge_directory_tree_isolated_per_team_and_member_can_move_own_files(tmp_path):
