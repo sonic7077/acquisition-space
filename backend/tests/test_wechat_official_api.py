@@ -975,6 +975,8 @@ def test_ops_interactions_period_filter_and_structured_formatting(tmp_path, monk
                 ],
             })
         if tool_name == 'vcat_get_session_messages':
+            if arguments.get('sessionId') != 's_1d_read':
+                return _res(True, payload={'data': {'messages': []}})
             return _res(True, payload={
                 'data': {
                     'messages': [
@@ -1019,7 +1021,7 @@ def test_ops_interactions_period_filter_and_structured_formatting(tmp_path, monk
         c30 = admin.get('/api/ops/comments', params={'account_id': 'acc-fmt-xhs', 'days': 30}).json()
         assert c30['period_days'] == 30
         assert c30['total'] == 2
-        assert c30['summary_counts'] == {'total': 2, 'unreplied': 1, 'replied': 1}
+        assert c30['summary_counts'] == {'total': 2, 'unreplied': 1, 'replied': 1, 'unread': 1}
         assert [row['commentId'] for row in c30['list']] == ['c_new', 'c_mid']
         assert c30['list'][0]['messageType'] == 'emoji'
         assert c30['list'][1]['content'] == '怎么报名\n求回复'
@@ -1030,7 +1032,7 @@ def test_ops_interactions_period_filter_and_structured_formatting(tmp_path, monk
         c30_un = admin.get('/api/ops/comments', params={'account_id': 'acc-fmt-xhs', 'days': 30, 'status': 'unreplied'}).json()
         assert c30_un['total'] == 1
         assert c30_un['list'][0]['commentId'] == 'c_mid'
-        assert c30_un['summary_counts'] == {'total': 2, 'unreplied': 1, 'replied': 1}
+        assert c30_un['summary_counts'] == {'total': 2, 'unreplied': 1, 'replied': 1, 'unread': 1}
 
         # 3. Comments: 7-day window keeps only c_new; days=0 returns all 3
         c7 = admin.get('/api/ops/comments', params={'account_id': 'acc-fmt-xhs', 'days': 7}).json()

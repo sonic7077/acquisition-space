@@ -61,7 +61,7 @@ def test_revoked_ip_blocks_record_access_and_reserved_keys_stripped(tmp_path):
     assert created.status_code == 200, created.text
     mat_id = created.json()['id']
     assert 'deleted_at' not in created.json()
-    assert 'source_type' not in created.json()
+    assert created.json().get('source_type') == 'manual'
     assert any(r['id'] == mat_id for r in member.get('/api/records/materials').json())
 
     # Revoke IP from member -> even after fresh login, existing record under that IP is no longer accessible
