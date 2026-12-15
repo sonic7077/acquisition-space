@@ -101,9 +101,12 @@ def writer_context(db,user,ctx,writer_id,writer_version,*,knowledge_query='', ge
     if ctx['skill'] == 'viral-rewrite-writer':
         ctx['prompt'] += length_instruction(ctx)
     else:
-        limit = p['word_limit'] if ctx['skill'] in ORAL_SKILLS else DRAFT_LIMITS[ctx['skill']]
+        limit = p.get('word_limit') if ctx['skill'] in ORAL_SKILLS else DRAFT_LIMITS[ctx['skill']]
         ctx['word_limit'] = limit
-        ctx['prompt'] += f'\n本次正文字数硬上限：{limit}字，含标点。此处覆盖模板默认字数。\n'
+        if limit:
+            ctx['prompt'] += f'\n本次正文字数硬上限：{limit}字，含标点。此处覆盖模板默认字数。\n'
+        elif ctx['skill'] in ORAL_SKILLS:
+            ctx['prompt'] += '\n本次口播正文字数不限制，根据原始文案改写生成，不强制固定字数上限。\n'
     ctx['prompt']+='最终返回一个JSON对象，不加代码围栏。字段：title（标题）、cover（封面文字）、body（纯正文）、publish_copy（发布文案）、tags（字符串数组）、comment_insights（评论洞察）、fact_check（事实核查与待核清单）、extras（其他文体输出）。全部使用字符串，只有tags为数组。统计行和[知识ID]引用编号不放进body，编号放在fact_check。没有联网工具，禁止声称已联网核查；未有证据的硬事实列为待核。此JSON格式覆盖模板及前文的输出格式。'
     ctx['prompt'] += PUBLISH_COPY_INSTRUCTION
     return ctx

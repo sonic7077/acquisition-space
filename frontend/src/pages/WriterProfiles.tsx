@@ -19,11 +19,10 @@ const RULE_SOURCES: Record<string, string> = {
 const SKILL_TEXT_LIMIT = 120000;
 const CORE_REQUIRED_INDICES = [0, 1, 2, 4, 6, 7] as const;
 const OPTIONAL_INDICES = [3, 5, 8, 9, 10, 11] as const;
-const DEFAULT_NEW_ANSWERS: Record<number, string> = {
-  9: '称呼你，不用家人们',
-  10: '600',
-};
 const PLATFORM_QUICK_CHIPS = ['视频号', '抖音', '小红书', '公众号'] as const;
+const DEFAULT_NEW_ANSWERS: Record<number, string> = {
+  11: PLATFORM_QUICK_CHIPS.join('、'),
+};
 
 function feishuSourceUrl(value: unknown) {
   if (typeof value !== 'string') return;
@@ -423,7 +422,7 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
           </summary>
           <p className="muted writer-q-intro">
             {confirmedIndustry
-              ? `当前填写提示与示例已按「${confirmedIndustry}」行业对齐；填完下方 ${coreIndices.length} 项核心必填即可直接生成《老板说明书》，进阶选填可按需补充（口播字数默认 600 字）。鼠标移至每题后的「?」图标可查看行业说明并复制示例。`
+              ? `当前填写提示与示例已按「${confirmedIndustry}」行业对齐；填完下方 ${coreIndices.length} 项核心必填即可直接生成《老板说明书》，进阶选填可按需补充（口播字数留空不限制）。鼠标移至每题后的「?」图标可查看行业说明并复制示例。`
               : industryDirty
                 ? `已输入所属行业「${trimmedIndustry}」，请点击上方「确认」按钮，将下方提示与示例切换为该行业专属内容。`
                 : `请先在上方填写「所属行业」并点击「确认」，填写说明与示例将自动按所属行业定制。填完 ${coreIndices.length} 项核心必填即可生成《老板说明书》，进阶项可随时按需补充。`}
@@ -435,7 +434,7 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
               const inputId = `boss-q-${index + 1}`;
               const guide = questionGuides[index];
               const fieldPlaceholder = index === 10
-                ? '默认 600（留空自动按 600 字）'
+                ? '留空不限制，根据原始文案改写生成'
                 : (guide?.placeholder || (guide?.example ? `例如：${guide.example}` : ''));
               const togglePlatformChip = (plat: string) => {
                 if (!canEdit || busy) return;
@@ -525,7 +524,7 @@ export default function WriterProfiles({ c, onRewrite, learning }: Props) {
                 <details className="writer-optional-section" open={optionalOpen}>
                   <summary onClick={(e) => { e.preventDefault(); setOptionalOpen((v) => !v); }}>
                     <span>进阶选填（{optionalIndices.length} 项 · 可不填，已填 {optionalCompleted}/{optionalIndices.length} 项）</span>
-                    <small className="muted">信任背书、同行反差观点、口头禅、称呼习惯、字数上限（默认 600）、发布平台</small>
+                    <small className="muted">信任背书、同行反差观点、口头禅、称呼习惯、字数上限、发布平台</small>
                   </summary>
                   <div className="writer-questionnaire">
                     {optionalIndices.map((idx, pos) => renderQuestionField(idx, pos + 1, false))}

@@ -175,8 +175,15 @@ def register(app,get_db,current,audit):
             threshold = float(rules_config.get('overlap_max', .08))
             ctx['prompt'] += '\n选题口播审稿要求：标题最多16字。'
             if skill != 'viral-rewrite-writer':
-                ctx['word_limit'] = review_word_limit(skill, ctx.get('word_limit'))
-                ctx['prompt'] += f'正文最多{ctx["word_limit"]}字。'
+                if ctx.get('word_limit'):
+                    ctx['word_limit'] = review_word_limit(skill, ctx.get('word_limit'))
+                    ctx['prompt'] += f'正文最多{ctx["word_limit"]}字。'
+                elif ctx.get('writer_snapshot') and not ctx['writer_snapshot'].get('is_system'):
+                    ctx['word_limit'] = None
+                    ctx['prompt'] += '正文字数不限制，根据原始文案自然改写生成。'
+                else:
+                    ctx['word_limit'] = review_word_limit(skill, ctx.get('word_limit'))
+                    ctx['prompt'] += f'正文最多{ctx["word_limit"]}字。'
             ctx['prompt'] += (
                 '重写论述和表达，避免破折号、“评论区”字样和导流话术（打关键词、私信领、加微信等）。'
                 '只有确有适用资料时，结尾自然说明资料价值，不编造赠品或领取渠道。'

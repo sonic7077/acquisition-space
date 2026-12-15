@@ -102,12 +102,22 @@ def length_instruction(ctx):
 
 def body_length_check(payload, text):
     skill = payload.get('skill')
+    custom_unlimited = (
+        skill in ORAL_SKILLS
+        and payload.get('word_limit') is None
+        and isinstance(payload.get('writer_snapshot'), dict)
+        and not payload['writer_snapshot'].get('is_system')
+    )
     if skill != 'viral-rewrite-writer':
+        if custom_unlimited:
+            return check('body_length', f'正文 {len(text)} 字（未设字数上限）', True, blocking=False, count=len(text), limit=None)
         maximum = review_word_limit(skill, payload.get('word_limit'))
         return check('body_length', f'正文不超过{maximum}字', len(text) <= maximum, count=len(text), limit=maximum)
     reference = (payload.get('reference') or '') if transcript_available(payload) else ''
     ranges = relative_length_ranges(reference)
     if not ranges:
+        if custom_unlimited:
+            return check('body_length', f'正文 {len(text)} 字（未设字数上限，按原始文案改写）', True, blocking=False, count=len(text), limit=None)
         maximum = review_word_limit(skill, payload.get('word_limit'))
         return check('body_length', f'正文不超过{maximum}字', len(text) <= maximum, count=len(text), limit=maximum)
     count, original = spoken_length(text), spoken_length(reference)
