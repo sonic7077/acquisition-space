@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from .chanjing_person import official_person, person_binding
+from .chanjing_person import effective_chanjing_settings, official_person, person_binding
 from .chanjing_voice import official_voice, voice_binding
 from .db import Record, User, live_record, now, uid
 from .minimax_voice import (
@@ -248,13 +248,17 @@ def framevideo_settings(db, *, agent=False):
     return unified_chanjing_config(row.payload if row else {}, agent=agent)
 
 
-def framevideo_credentials(app, config, *, agent=False):
+def framevideo_credentials_for_config(secrets, config, *, agent=False):
     from .integrations.chanjing import ChanjingError, configured_credentials
     try:
-        values = configured_credentials(config, app.state.secrets, fallback=True)
+        values = configured_credentials(config, secrets, fallback=True)
     except (ChanjingError, OSError):
         return ()
     return values if all(values) else ()
+
+
+def framevideo_credentials(app, config, *, agent=False):
+    return framevideo_credentials_for_config(app.state.secrets, config, agent=agent)
 
 
 def spark_runtime():
@@ -429,19 +433,19 @@ def register(app, get_db, current, audit):
         pixel = bool(saved.get('enabled') and pixel_env_ok and minimax_enabled)
         lanshu = bool(saved.get('enabled') and lanshu_env_ok and minimax_enabled)
         local = pixel or lanshu
-        frame_config = framevideo_settings(db)
-        agent_config = framevideo_settings(db, agent=True)
-        frame_on = bool(frame_config.get('enabled') or agent_config.get('enabled'))
+        frame_config, frame_credentials, chanjing_cred_source = effective_chanjing_settings(db, user, app.state.secrets)
+        _, agent_credentials, _ = effective_chanjing_settings(db, user, app.state.secrets, agent=True)
+        sys_frame_on = bool(framevideo_settings(db).get('enabled') or framevideo_settings(db, agent=True).get('enabled'))
+        frame_on = chanjing_cred_source != 'none' or sys_frame_on
         runtime_ready = framevideo_runtime_ready()
         fv_status = framevideo_runtime_status() if not runtime_ready else {'ready': True, 'mode': framevideo_runtime_status().get('mode', 'builtin')}
-        frame_credentials = framevideo_credentials(app, frame_config)
         frame_ready = bool(runtime_ready and frame_credentials)
-        agent_ready = bool(runtime_ready and framevideo_credentials(app, agent_config, agent=True))
+        agent_ready = bool(runtime_ready and agent_credentials)
         enabled = local or (frame_on and frame_ready and minimax_enabled)
         frame_reason = (STYLES['framevideo']['presenter'][1] if frame_on and frame_ready and minimax_enabled else
                         '请管理员先在「系统设置 → 音频配置」启用音频服务' if frame_on and frame_ready and not minimax_enabled else
                         '数字人尚未填写有效凭证' if frame_on and not frame_credentials else
-                        '缺少数字人服务端合成环境' if frame_on else '管理员尚未启用数字人')
+                        '缺少数字人服务端合成环境' if frame_on else '尚未启用数字人（可在「个人配置 → 禅境数字人」配置个人凭证或联系管理员启用）')
         schemes = catalog(framevideo_available=frame_on and frame_ready and minimax_enabled, framevideo_description=frame_reason)
         for scheme in schemes:
             for variant in scheme['variants']:
@@ -533,7 +537,10 @@ def register(app, get_db, current, audit):
             'transition_available': bool(local and frame_on and frame_credentials and transition_runtime_ready()),
             'image_cover_enabled': bool(cover_settings(db).get('enabled')),
             'narration_speed': NARRATION_SPEED,
-            'personal_avatar': person_binding(db, user, frame_credentials, allow_system_fallback=True) if frame_on else None,
+            'personal_avatar': person_binding(
+                db, user, frame_credentials, allow_system_fallback=(chanjing_cred_source == 'system'),
+            ) if frame_on else None,
+            'chanjing_credential_source': chanjing_cred_source,
             'personal_voice': None,
             'minimax_available': minimax_enabled,
             'minimax_credential_source': minimax_cred_source,
@@ -590,11 +597,9 @@ def register(app, get_db, current, audit):
 
         if not has_feature(db, user, 'assets'):
             raise HTTPException(403, '无权访问待发布任务')
-        direct_cfg = framevideo_settings(db)
-        agent_cfg = framevideo_settings(db, agent=True)
-        credentials = framevideo_credentials(app, direct_cfg)
-        if not (direct_cfg.get('enabled') or agent_cfg.get('enabled')) or not credentials:
-            raise HTTPException(409, '请管理员先启用数字人')
+        _, credentials, cred_source = effective_chanjing_settings(db, user, app.state.secrets)
+        if cred_source == 'none' or not credentials:
+            raise HTTPException(409, '请先在「个人配置 → 禅境数字人」配置凭证或联系管理员启用数字人')
         db.commit()
         try:
             with ChanjingClient(*credentials) as client:
@@ -685,12 +690,9 @@ def register(app, get_db, current, audit):
             raise HTTPException(409, '请先在「个人配置 → 声音克隆」配置你的个人音频 API Key，或联系管理员启用平台音频服务')
         if framevideo:
             agent = variant == 'agent'
-            direct_config = framevideo_settings(db)
-            agent_config = framevideo_settings(db, agent=True)
-            frame_config = agent_config if agent else direct_config
-            frame_enabled = bool(direct_config.get('enabled') or agent_config.get('enabled'))
-            if not frame_enabled or not framevideo_credentials(app, frame_config, agent=agent) or not framevideo_runtime_ready():
-                raise HTTPException(409, '请管理员启用数字人并检查凭证和渲染运行环境')
+            _, f_creds, f_source = effective_chanjing_settings(db, user, app.state.secrets, agent=agent)
+            if f_source == 'none' or not f_creds or not framevideo_runtime_ready():
+                raise HTTPException(409, '请先在「个人配置 → 禅境数字人」或「系统设置 → 数字人」启用凭证并检查渲染环境')
             if not transition_runtime_ready():
                 raise HTTPException(409, '请管理员检查 FFmpeg 运行环境后再将音频接入数字人')
         transition = transition_person != 'none'
@@ -705,15 +707,13 @@ def register(app, get_db, current, audit):
         person_id = None
         personal_voice = None
         if transition or framevideo_self:
-            direct = framevideo_settings(db)
-            agent_cfg = framevideo_settings(db, agent=True)
-            credentials = framevideo_credentials(app, direct)
-            if not (direct.get('enabled') or agent_cfg.get('enabled')) or not credentials:
-                raise HTTPException(409, '请管理员启用数字人并保存凭证')
+            _, credentials, c_source = effective_chanjing_settings(db, user, app.state.secrets)
+            if c_source == 'none' or not credentials:
+                raise HTTPException(409, '请先在「个人配置 → 禅境数字人」或「系统设置 → 数字人」启用并保存凭证')
             if transition_person == 'self' or framevideo_self:
-                binding = person_binding(db, user, credentials, allow_system_fallback=True)
+                binding = person_binding(db, user, credentials, allow_system_fallback=(c_source == 'system'))
                 if not binding:
-                    raise HTTPException(409, '请管理员先在系统设置中绑定审核通过的数字人形象')
+                    raise HTTPException(409, '请先在「个人配置 → 禅境数字人」或系统设置中绑定审核通过的本人数字人形象')
                 person_id = binding['id']
         if voice != 'minimax' and (reference_audio or reference_text or authorized or use_saved_reference or voice_record_id):
             raise HTTPException(422, '默认男女声不需要上传参考音频')
@@ -880,10 +880,10 @@ def register(app, get_db, current, audit):
             raise HTTPException(409, '请管理员检查数字人服务端合成环境后再恢复')
         if not cloud_sources_ready(work, transition):
             agent = payload.get('variant') == 'agent'
-            frame_config = framevideo_settings(db, agent=agent)
-            credentials = framevideo_credentials(app, frame_config, agent=agent)
-            if not frame_config.get('enabled') or not credentials or payload.get('cloud_app_id', credentials[0]) != credentials[0]:
-                raise HTTPException(409, '请管理员恢复原任务的数字人应用配置')
+            req_user = db.get(User, payload.get('requested_by')) or user
+            _, credentials, c_source = effective_chanjing_settings(db, req_user, app.state.secrets, agent=agent)
+            if c_source == 'none' or not credentials or payload.get('cloud_app_id', credentials[0]) != credentials[0]:
+                raise HTTPException(409, '请恢复原任务的数字人应用配置后再试')
         row.payload = {**payload, 'cloud_video_state': 'completed', 'recovering': True,
                        'status': 'queued', 'progress': 0, 'error': None}
         row.updated_at = now()
@@ -1430,21 +1430,22 @@ def run_locked(app):
         agent = framevideo and row.payload.get('variant') == 'agent'
         ready = saved.get('enabled') and not recovering and not framevideo and (
             lanshu_runtime_ready() if scheme == 'lanshu' else render_ready())
+        chanjing_cred_source = 'none'
+        job_requester = db.get(User, row.payload.get('requested_by'))
         if (framevideo or transition) and not cover_only:
-            direct_config = framevideo_settings(db)
-            agent_config = framevideo_settings(db, agent=True)
-            frame_config = agent_config if agent else direct_config
-            frame_enabled = bool(direct_config.get('enabled') or agent_config.get('enabled'))
-            credentials = framevideo_credentials(app, frame_config, agent=agent)
+            frame_config, credentials, chanjing_cred_source = effective_chanjing_settings(
+                db, job_requester, app.state.secrets, agent=agent,
+            )
+            frame_enabled = chanjing_cred_source != 'none'
             ready = frame_enabled and credentials and (
                 framevideo_runtime_ready() if framevideo else ready and transition_runtime_ready())
             if personal_id and not recovering:
-                user = db.get(User, row.payload['requested_by'])
-                binding = person_binding(db, user, credentials, allow_system_fallback=True) if user else None
+                binding = person_binding(
+                    db, job_requester, credentials, allow_system_fallback=(chanjing_cred_source == 'system'),
+                ) if job_requester else None
                 ready = ready and binding and binding['id'] == personal_id
             if personal_voice_id and not recovering:
-                user = db.get(User, row.payload['requested_by'])
-                v_binding = voice_binding(db, user, credentials) if user else None
+                v_binding = voice_binding(db, job_requester, credentials) if job_requester else None
                 ready = ready and v_binding and v_binding['id'] == personal_voice_id
         if using_minimax:
             ready = ready and minimax_tts.minimax_ready(minimax_config, app.state.secrets)
@@ -1519,16 +1520,18 @@ def run_locked(app):
             if row.payload.get('lease_until') != lease:
                 raise RenderError('生成任务已被更新，请核对数字人任务状态')
             if state == 'submitting':
-                if not still_writable(db, row) or framevideo_settings(db, agent=agent) != frame_config:
+                req_u = db.get(User, row.payload.get('requested_by'))
+                cur_cfg, _, _ = effective_chanjing_settings(db, req_u, app.state.secrets, agent=agent)
+                if not still_writable(db, row) or cur_cfg != frame_config:
                     raise RenderError('稿件版本、权限或配置已变更，数字人服务未接收新的任务')
                 if personal_id:
-                    user = db.get(User, row.payload['requested_by'])
-                    binding = person_binding(db, user, credentials, allow_system_fallback=True) if user else None
+                    binding = person_binding(
+                        db, req_u, credentials, allow_system_fallback=(chanjing_cred_source == 'system'),
+                    ) if req_u else None
                     if not binding or binding['id'] != personal_id:
-                        raise RenderError('系统数字人绑定已变更，数字人服务未接收新的任务')
+                        raise RenderError('数字人形象绑定已变更，数字人服务未接收新的任务')
                 if personal_voice_id:
-                    user = db.get(User, row.payload['requested_by'])
-                    v_binding = voice_binding(db, user, credentials) if user else None
+                    v_binding = voice_binding(db, req_u, credentials) if req_u else None
                     if not v_binding or v_binding['id'] != personal_voice_id:
                         raise RenderError('本人声音绑定已变更，数字人服务未接收新的任务')
             values = dict(row.payload)
@@ -1609,10 +1612,13 @@ def run_locked(app):
         row = db.get(Record, key)
         if row.payload.get('lease_until') != lease:
             return True
-        generation_enabled = (bool(framevideo_settings(db).get('enabled') or framevideo_settings(db, agent=True).get('enabled')) if framevideo
-                              else settings(db).get('enabled'))
+        req_u_end = db.get(User, row.payload.get('requested_by'))
+        end_frame_cfg, _, end_frame_source = effective_chanjing_settings(
+            db, req_u_end, app.state.secrets, agent=agent,
+        ) if (framevideo or transition) else ({}, (), 'none')
+        generation_enabled = ((end_frame_source != 'none') if framevideo else settings(db).get('enabled'))
         if (not still_writable(db, row) or (not cover_only and not local_recovery and not generation_enabled)
-                or ((framevideo or transition) and not (cover_only or local_recovery) and framevideo_settings(db, agent=agent) != frame_config)
+                or ((framevideo or transition) and not (cover_only or local_recovery) and end_frame_cfg != frame_config)
                 or (using_minimax and not minimax_tts.minimax_ready(
                     resolve_job_minimax_config(db, minimax_job_owner, minimax_job_scope, app.state.secrets),
                     app.state.secrets,

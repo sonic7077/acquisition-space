@@ -1366,6 +1366,9 @@ fieldset.field > legend {
   grid-template-columns: 180px 1fr;
   gap: 22px;
 }
+.settings-layout > .card {
+  overflow: visible;
+}
 .settings-nav {
   padding: 8px 0;
 }
@@ -2203,6 +2206,14 @@ footer {
 .topic-field-tip-wrap:hover .topic-field-tip-pop,
 .topic-field-tip-wrap:focus-visible .topic-field-tip-pop {
   display: block;
+}
+.topic-field-tip-pop.tip-align-left {
+  left: 0;
+  transform: none;
+}
+.topic-field-tip-pop.tip-wide {
+  max-width: min(360px, calc(100vw - 48px));
+  text-align: left;
 }
 .topic-leads-toggle {
   display: inline-flex;

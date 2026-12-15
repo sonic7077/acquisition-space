@@ -1,12 +1,32 @@
 import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
-import { ChevronRight, ShieldCheck, Send, Eye, EyeOff, KeyRound, Mic, Volume2, Trash2, Check, Pencil, Loader2 } from "lucide-react";
+import { ChevronRight, ShieldCheck, Send, Eye, EyeOff, KeyRound, Mic, Volume2, Trash2, Check, Pencil, Loader2, HelpCircle, ExternalLink, Video } from "lucide-react";
 import { api, post, patch, type Row } from "../api";
 import { Badge, Card, Field, Notice, fmt, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import AccountNameWithLogin from "../components/AccountNameWithLogin";
 import type { Ctx } from "../context";
 
-type PersonalTab = "wechat" | "voice" | "password";
+type PersonalTab = "wechat" | "voice" | "chanjing" | "password";
+type PersonalChanjingPerson = {
+  id: string;
+  name: string;
+  ready: boolean;
+  status?: number;
+  reason?: string;
+};
+type PersonalChanjingBinding = Pick<PersonalChanjingPerson, "id" | "name">;
+type PersonalChanjingConfig = {
+  app_id: string;
+  secret_key_configured: boolean;
+  enabled: boolean;
+};
+type PersonalChanjingState = {
+  personal_config: PersonalChanjingConfig;
+  credential_source: "personal" | "system" | "none";
+  system_ready: boolean;
+  runtime_ready: boolean;
+  person: PersonalChanjingBinding | null;
+};
 type PersonalVoice = {
   id: string;
   voice_id: string;
@@ -55,7 +75,7 @@ function consumeInitialPersonalTab(): PersonalTab {
   try {
     const wanted = window.sessionStorage.getItem(PERSONAL_SETTINGS_TAB_KEY);
     if (wanted) window.sessionStorage.removeItem(PERSONAL_SETTINGS_TAB_KEY);
-    if (wanted === "voice" || wanted === "password" || wanted === "wechat") return wanted;
+    if (wanted === "voice" || wanted === "chanjing" || wanted === "password" || wanted === "wechat") return wanted;
   } catch {
     // ignore storage errors
   }
@@ -90,6 +110,20 @@ export default function PersonalSettingsPage(c: Ctx) {
   const [auditionAudio, setAuditionAudio] = useState<{ id: string; name: string; url: string } | null>(null);
   const voiceFileInputRef = useRef<HTMLInputElement>(null);
 
+  // Personal Chanjing digital human state
+  const [chanjingState, setChanjingState] = useState<PersonalChanjingState | null>(null);
+  const [chanjingLoadError, setChanjingLoadError] = useState("");
+  const [chanjingBusy, setChanjingBusy] = useState(false);
+  const [chanjingCheckBusy, setChanjingCheckBusy] = useState(false);
+  const [chanjingCheckMsg, setChanjingCheckMsg] = useState<{ text: string; error?: boolean } | null>(null);
+  const [chanjingPeople, setChanjingPeople] = useState<PersonalChanjingPerson[] | undefined>(undefined);
+  const [chanjingPage, setChanjingPage] = useState(1);
+  const [chanjingHasMore, setChanjingHasMore] = useState(false);
+  const [chanjingSelected, setChanjingSelected] = useState("");
+  const [chanjingConfirmed, setChanjingConfirmed] = useState(false);
+  const [chanjingPersonBusy, setChanjingPersonBusy] = useState(false);
+  const [chanjingPersonMsg, setChanjingPersonMsg] = useState<{ text: string; error?: boolean } | null>(null);
+
   // Password form state
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -118,9 +152,19 @@ export default function PersonalSettingsPage(c: Ctx) {
       .catch((err) => setVoiceLoadError(getError(err)));
   }
 
+  function loadChanjingState() {
+    api<PersonalChanjingState>("/my/chanjing-settings", { cache: "no-store" })
+      .then((res) => {
+        setChanjingState(res);
+        setChanjingLoadError("");
+      })
+      .catch((err) => setChanjingLoadError(getError(err)));
+  }
+
   useEffect(() => {
     load();
     loadVoiceState();
+    loadChanjingState();
   }, [c.version]);
 
   useEffect(() => {
@@ -405,6 +449,110 @@ export default function PersonalSettingsPage(c: Ctx) {
     }
   }
 
+  async function submitPersonalChanjingSettings(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setChanjingBusy(true);
+    setChanjingCheckMsg(null);
+    const form = e.currentTarget;
+    const f = new FormData(form);
+    const payload: Row = {
+      app_id: String(f.get("app_id") || "").trim(),
+      enabled: f.get("enabled") === "on",
+    };
+    const secretKey = String(f.get("secret_key") || "").trim();
+    if (secretKey) payload.secret_key = secretKey;
+
+    try {
+      const saved = await c.run(async () => {
+        const res = await api<PersonalChanjingState>("/my/chanjing-settings", {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        setChanjingState(res);
+        setChanjingPeople(undefined);
+        setChanjingSelected("");
+        setChanjingConfirmed(false);
+        return res;
+      }, "个人禅境数字人配置已保存（仅当前账号独立生效）");
+      if (saved) form.reset();
+    } finally {
+      setChanjingBusy(false);
+    }
+  }
+
+  async function clearPersonalChanjingSecret() {
+    if (!window.confirm("确定清除你的个人禅境 Secret Key 吗？清除后将不再使用个人凭证，可重新填写或复用平台数字人服务。")) return;
+    setChanjingBusy(true);
+    setChanjingCheckMsg(null);
+    try {
+      await c.run(async () => {
+        const res = await api<PersonalChanjingState>("/my/chanjing-settings/secret", { method: "DELETE" });
+        setChanjingState(res);
+        setChanjingPeople(undefined);
+        setChanjingSelected("");
+        setChanjingConfirmed(false);
+        return res;
+      }, "已清除个人禅境数字人密钥");
+    } finally {
+      setChanjingBusy(false);
+    }
+  }
+
+  async function checkPersonalChanjingConnection() {
+    setChanjingCheckBusy(true);
+    setChanjingCheckMsg({ text: "正在验证你的个人禅境 App ID 与 Secret Key 连通性…" });
+    try {
+      await post("/my/chanjing-settings/check", {});
+      setChanjingCheckMsg({ text: "个人禅境开放平台接口连通正常，凭证有效。" });
+    } catch (err) {
+      setChanjingCheckMsg({ text: getError(err), error: true });
+    } finally {
+      setChanjingCheckBusy(false);
+    }
+  }
+
+  async function loadMyChanjingPeople(page: number) {
+    setChanjingPersonBusy(true);
+    setChanjingPersonMsg(null);
+    try {
+      const result = await api<{ people: PersonalChanjingPerson[]; has_more: boolean }>(
+        `/my/chanjing-settings/person/catalog?page=${page}`,
+        { cache: "no-store" },
+      );
+      setChanjingPeople(result.people);
+      setChanjingSelected("");
+      setChanjingConfirmed(false);
+      setChanjingPage(page);
+      setChanjingHasMore(result.has_more);
+    } catch (err) {
+      setChanjingPersonMsg({ text: getError(err), error: true });
+    } finally {
+      setChanjingPersonBusy(false);
+    }
+  }
+
+  async function saveMyChanjingPerson(method: "PUT" | "DELETE") {
+    setChanjingPersonBusy(true);
+    setChanjingPersonMsg(null);
+    try {
+      const result = await api<{ person: PersonalChanjingBinding | null }>("/my/chanjing-settings/person", {
+        method,
+        ...(method === "PUT" ? { body: JSON.stringify({ person_id: chanjingSelected, confirmed: chanjingConfirmed }) } : {}),
+      });
+      setChanjingState((prev) => (prev ? { ...prev, person: result.person } : prev));
+      setChanjingConfirmed(false);
+      const okText = method === "PUT"
+        ? `已绑定本人数字人形象：${result.person?.name || ""}`
+        : "已解除本人数字人形象绑定";
+      setChanjingPersonMsg({ text: okText });
+      c.notify(okText);
+    } catch (err) {
+      setChanjingPersonMsg({ text: getError(err), error: true });
+    } finally {
+      setChanjingPersonBusy(false);
+    }
+  }
+
   async function submitPassword(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setPwMsg(null);
@@ -472,6 +620,10 @@ export default function PersonalSettingsPage(c: Ctx) {
         <Notice>
           个人声音克隆数据严格按账号隔离：你在此配置的克隆声音仅绑定当前账号（<strong>{c.me.name}</strong>），与其他成员完全不共享，仅本人可用于视频配音生成（管理员可在后台查看全员音色清单）。
         </Notice>
+      ) : tab === "chanjing" ? (
+        <Notice>
+          个人禅境数字人配置严格按账号隔离：你在此保存的 App ID、Secret Key 与本人数字人形象仅对当前账号（<strong>{c.me.name}</strong>）生效，密钥加密存储且不与其他成员共享。
+        </Notice>
       ) : (
         <Notice>
           正在为当前登录账号（<strong>{c.me.name}</strong> · 登录名 <code>{c.me.username}</code>）修改密码；修改成功后本机自动保持登录状态，其他设备已登录会话将自动下线。
@@ -496,6 +648,18 @@ export default function PersonalSettingsPage(c: Ctx) {
             }}
           >
             声音克隆
+            <ChevronRight size={14} />
+          </button>
+          <button
+            type="button"
+            className={tab === "chanjing" ? "active" : ""}
+            onClick={() => {
+              setTab("chanjing");
+              setChanjingCheckMsg(null);
+              setChanjingPersonMsg(null);
+            }}
+          >
+            禅境数字人
             <ChevronRight size={14} />
           </button>
           <button
@@ -1028,6 +1192,291 @@ export default function PersonalSettingsPage(c: Ctx) {
                       </p>
                     )}
                   </form>
+                </div>
+              );
+            })()}
+          </Card>
+        ) : tab === "chanjing" ? (
+          <Card
+            title="个人禅境数字人配置"
+            subtitle="配置你自己的禅境开放平台 App ID 与 Secret Key 并绑定本人数字人形象；启用后仅当前账号生效，与其他成员严格隔离。"
+          >
+            {chanjingLoadError && <p className="error-text" role="alert">{chanjingLoadError}</p>}
+            {!chanjingState ? (
+              <CartoonLoading compact text="正在读取个人禅境数字人配置，请稍等…" />
+            ) : (() => {
+              const pCfg = chanjingState.personal_config || {
+                app_id: "",
+                secret_key_configured: false,
+                enabled: false,
+              };
+              const credLabel =
+                chanjingState.credential_source === "personal"
+                  ? "使用个人独立禅境凭证"
+                  : chanjingState.credential_source === "system"
+                    ? "复用平台数字人服务"
+                    : "待配置禅境凭证";
+              return (
+                <div style={{ display: "grid", gap: 18 }}>
+                  <div
+                    className="schema-preview"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div>
+                      <strong>当前生效数字人通道：</strong>
+                      <Badge value={credLabel} />
+                      <span className="muted" style={{ marginLeft: 10, fontSize: 12 }}>
+                        {chanjingState.person
+                          ? `已绑定本人形象：${chanjingState.person.name}`
+                          : "尚未绑定本人数字人形象"}
+                      </span>
+                    </div>
+                    {chanjingState.credential_source !== "none" && c.can("assets") && (
+                      <button type="button" className="text-button" onClick={() => c.go("assets")}>
+                        <Video size={13} />
+                        前往待发布任务使用
+                      </button>
+                    )}
+                  </div>
+
+                  <div
+                    className="schema-preview"
+                    style={{ display: "grid", gap: 8 }}
+                  >
+                    <div className="topic-field-label-row">
+                      <strong style={{ fontSize: 13.5, color: "#0f172a" }}>禅境 API 获取入口</strong>
+                      <span
+                        className="topic-field-tip-wrap"
+                        tabIndex={0}
+                        data-tip-for="chanjing_api_portal"
+                        aria-label="查看禅境 API 入口位置说明"
+                      >
+                        <HelpCircle size={15} className="topic-field-tip-icon" />
+                        <span className="topic-field-tip-pop tip-align-left tip-wide" role="tooltip">
+                          禅境 API 入口位置：登录蝉镜官网（https://www.chanjing.cc）→ 点击右上角进入「个人中心 → 个人资料」或导航栏「开放平台 / API 控制台」→ 开通 API 权限后即可创建并复制专属的 App ID 与 Secret Key（OpenAPI 网关：https://open-api.chanjing.cc/open/v1）。
+                        </span>
+                      </span>
+                    </div>
+                    <p className="muted" style={{ margin: 0, fontSize: 12, lineHeight: 1.6 }}>
+                      将鼠标移至右侧「?」可查看详细获取路径；开通后把你的 App ID 与 Secret Key 填入下方保存即可使用。
+                    </p>
+                    <div className="button-row" style={{ gap: 12 }}>
+                      <a
+                        href="https://www.chanjing.cc/"
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 13 }}
+                      >
+                        前往禅境官网 / 开放平台获取密钥
+                        <ExternalLink size={13} />
+                      </a>
+                      <a
+                        href="https://doc.chanjing.cc/"
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 13 }}
+                      >
+                        开放平台开发文档
+                        <ExternalLink size={13} />
+                      </a>
+                      <a
+                        href="https://doc.chanjing.cc/help-center/digital-human-video/select-and-customize-avatar.html"
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 13 }}
+                      >
+                        查阅授权认证说明
+                        <ExternalLink size={13} />
+                      </a>
+                    </div>
+                  </div>
+
+                  <form
+                    key={JSON.stringify([
+                      pCfg.app_id,
+                      pCfg.secret_key_configured,
+                      pCfg.enabled,
+                    ])}
+                    onSubmit={submitPersonalChanjingSettings}
+                    className="settings-form"
+                  >
+                    <h3 style={{ margin: "0 0 2px" }}>个人禅境开放平台凭证（独立隔离）</h3>
+                    <p className="muted" style={{ fontSize: 12, lineHeight: 1.6, margin: 0 }}>
+                      启用个人凭证后，你在待发布任务生成数字人口播视频、查询并绑定本人数字人形象时，将优先使用你自己的禅境账号额度；留空或不启用时将自动复用平台数字人服务（若管理员已开通）。
+                    </p>
+                    <Field label="App ID">
+                      <input
+                        name="app_id"
+                        maxLength={120}
+                        autoComplete="off"
+                        defaultValue={pCfg.app_id || ""}
+                        placeholder="在蝉镜开放平台 / 个人中心 API 控制台获取"
+                      />
+                    </Field>
+                    <Field label={`Secret Key · ${pCfg.secret_key_configured ? "已配置" : "未配置"}`}>
+                      <input
+                        name="secret_key"
+                        type="password"
+                        maxLength={256}
+                        autoComplete="new-password"
+                        defaultValue=""
+                        placeholder="留空保留原值，输入新值替换"
+                      />
+                    </Field>
+                    <label className="check-row">
+                      <input
+                        name="enabled"
+                        type="checkbox"
+                        defaultChecked={pCfg.secret_key_configured ? pCfg.enabled : true}
+                      />
+                      启用我的个人禅境数字人配置（优先使用个人凭证，与其他成员完全隔离）
+                    </label>
+                    <div className="form-actions start">
+                      <button type="submit" className="primary" disabled={chanjingBusy}>
+                        {chanjingBusy ? "保存中…" : "保存个人禅境配置"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={chanjingBusy || chanjingCheckBusy || !pCfg.app_id || !pCfg.secret_key_configured}
+                        onClick={() => void checkPersonalChanjingConnection()}
+                      >
+                        <ShieldCheck size={14} />
+                        {chanjingCheckBusy ? "正在测试…" : "测试禅境连通性"}
+                      </button>
+                      {pCfg.secret_key_configured && (
+                        <button
+                          type="button"
+                          className="danger action-push"
+                          disabled={chanjingBusy}
+                          onClick={() => void clearPersonalChanjingSecret()}
+                        >
+                          清除我的密钥
+                        </button>
+                      )}
+                    </div>
+                    {chanjingCheckMsg && (
+                      <p
+                        role={chanjingCheckMsg.error ? "alert" : "status"}
+                        className={chanjingCheckMsg.error ? "error-text" : "muted"}
+                        style={!chanjingCheckMsg.error ? { color: "#15803d", fontWeight: 500 } : undefined}
+                      >
+                        {chanjingCheckMsg.text}
+                      </p>
+                    )}
+                    <p className="muted" style={{ fontSize: 12, margin: 0 }}>
+                      Secret Key 仅加密保存于服务端且严格绑定当前账号，不会回传浏览器或泄露给其他成员。
+                    </p>
+                  </form>
+
+                  <section className="schema-preview">
+                    <h3 style={{ marginTop: 0 }}>本人数字人形象绑定（仅本人可用）</h3>
+                    <p className="muted" style={{ fontSize: 12, lineHeight: 1.6 }}>
+                      在与上述开放平台应用关联的禅境账号中，上传本人形象素材并完成官方授权认证；认证制作完成后，在此查询并绑定为你自己的数字人分身。
+                    </p>
+                    <p role="status">
+                      {chanjingState.person ? `已绑定本人形象：${chanjingState.person.name}` : "尚未绑定本人形象"}
+                    </p>
+                    <div className="button-row">
+                      <button
+                        type="button"
+                        disabled={chanjingPersonBusy || chanjingState.credential_source === "none"}
+                        onClick={() => void loadMyChanjingPeople(1)}
+                      >
+                        {chanjingPersonBusy ? "查询中…" : "查询认证状态"}
+                      </button>
+                      {chanjingState.person && (
+                        <button
+                          type="button"
+                          className="danger"
+                          disabled={chanjingPersonBusy}
+                          onClick={() => void saveMyChanjingPerson("DELETE")}
+                        >
+                          解除绑定
+                        </button>
+                      )}
+                    </div>
+                    {chanjingPeople && (
+                      <div style={{ marginTop: 12, display: "grid", gap: 10 }}>
+                        {chanjingPeople.length ? (
+                          <Field label="定制数字人形象">
+                            <select
+                              value={chanjingSelected}
+                              disabled={chanjingPersonBusy}
+                              onChange={(event) => {
+                                setChanjingSelected(event.target.value);
+                                setChanjingConfirmed(false);
+                              }}
+                            >
+                              <option value="">请选择审核通过的本人形象</option>
+                              {chanjingPeople.map((person) => (
+                                <option key={person.id} value={person.id} disabled={!person.ready}>
+                                  {person.name} · {person.ready ? "可用" : person.reason || (person.status === 1 ? "制作中" : "暂不可用")}
+                                </option>
+                              ))}
+                            </select>
+                          </Field>
+                        ) : (
+                          <p className="muted" style={{ margin: 0 }}>当前禅境账号未返回定制数字人形象。</p>
+                        )}
+                        {(chanjingPage > 1 || chanjingHasMore) && (
+                          <div className="button-row">
+                            <button
+                              type="button"
+                              disabled={chanjingPersonBusy || chanjingPage === 1}
+                              onClick={() => void loadMyChanjingPeople(chanjingPage - 1)}
+                            >
+                              上一页
+                            </button>
+                            <button
+                              type="button"
+                              disabled={chanjingPersonBusy || !chanjingHasMore}
+                              onClick={() => void loadMyChanjingPeople(chanjingPage + 1)}
+                            >
+                              下一页
+                            </button>
+                          </div>
+                        )}
+                        {chanjingSelected && (
+                          <div className="settings-form" style={{ paddingTop: 0 }}>
+                            <label className="check-row">
+                              <input
+                                type="checkbox"
+                                checked={chanjingConfirmed}
+                                disabled={chanjingPersonBusy}
+                                onChange={(event) => setChanjingConfirmed(event.target.checked)}
+                              />
+                              我确认这是本人已完成授权的数字人形象
+                            </label>
+                            <div className="form-actions start">
+                              <button
+                                className="primary"
+                                type="button"
+                                disabled={chanjingPersonBusy || !chanjingConfirmed}
+                                onClick={() => void saveMyChanjingPerson("PUT")}
+                              >
+                                绑定本人形象
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {chanjingPersonMsg && (
+                      <p
+                        role={chanjingPersonMsg.error ? "alert" : "status"}
+                        className={chanjingPersonMsg.error ? "error-text" : "muted"}
+                        style={!chanjingPersonMsg.error ? { color: "#15803d", fontWeight: 500, marginTop: 8 } : { marginTop: 8 }}
+                      >
+                        {chanjingPersonMsg.text}
+                      </p>
+                    )}
+                  </section>
                 </div>
               );
             })()}

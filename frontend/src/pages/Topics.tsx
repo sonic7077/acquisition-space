@@ -123,7 +123,6 @@ export default function Topics(
     [douyinSearchMode, setDouyinSearchMode] = useState<'video' | 'low_fan_v3' | 'general'>('video'),
     [douyinLabelType, setDouyinLabelType] = useState<'0' | '1' | '2' | '3' | '4'>('1'),
     [durationFilter, setDurationFilter] = useState<'all' | 'short' | 'medium' | 'long'>('all'),
-    [xhsNoteType, setXhsNoteType] = useState<'不限' | '视频笔记' | '普通笔记'>('不限'),
     [filterMinLikes, setFilterMinLikes] = useState('100'),
     [filterMinComments, setFilterMinComments] = useState('10'),
     [filterMaxFollowers, setFilterMaxFollowers] = useState('0'),
@@ -144,8 +143,6 @@ export default function Topics(
     [importingLink, setImportingLink] = useState(false),
     [dismissedSearchRunId, setDismissedSearchRunId] = useState(''),
     [personaCtx, setPersonaCtx] = useState<Row | null>(null),
-    [personaFilterEnabled, setPersonaFilterEnabled] = useState(true),
-    [personaAiFilter, setPersonaAiFilter] = useState(false),
     [personaExcludeText, setPersonaExcludeText] = useState(''),
     [personaExcludeTouched, setPersonaExcludeTouched] = useState(false),
     [calibratingPersona, setCalibratingPersona] = useState(false),
@@ -321,7 +318,6 @@ export default function Topics(
       setPersonaExcludeText(exc.join('，'));
       setPersonaExcludeTouched(true);
     }
-    setPersonaFilterEnabled(true);
     setCalibrationResult(null);
     c.notify('已采纳人设校准后的精准搜索词与排除词');
   }
@@ -481,9 +477,6 @@ export default function Topics(
   const excludedPage = usePagination(filteredExcluded, excludedQ);
 
   const runPage = usePagination(runs);
-  const searchTerms = [...new Set(keywords.split(/[,，、\n]/).map((s) => s.trim()).filter(Boolean))];
-  const validKeywords = searchTerms.length >= 1 && searchTerms.length <= 5 &&
-    searchTerms.every((term) => Array.from(term).length <= 100);
   const limits = Object.fromEntries(LIMIT_FIELDS.map(({ key }) => [key, Number(limitDrafts[key])])) as Record<LimitKey, number>;
   const invalidLimits = LIMIT_FIELDS.filter(({ key, min, max }) => !/^\d+$/.test(limitDrafts[key].trim()) || limits[key] < min || limits[key] > max);
   const { pages, max_videos: maxVideos, comment_limit: commentLimit } = limits;
@@ -491,8 +484,6 @@ export default function Topics(
   const parsedMinLikes = Math.max(0, Number(filterMinLikes) || 0);
   const parsedMinComments = Math.max(0, Number(filterMinComments) || 0);
   const parsedMaxFollowers = Math.max(0, Number(filterMaxFollowers) || 0);
-  const effectivePerWord = Math.max(1, Math.min(maxVideos, Math.ceil(maxVideos / Math.max(1, searchTerms.length))));
-  const maxWorksPerPlatform = Math.min(maxVideos, effectivePerWord * Math.max(1, searchTerms.length));
   const budgetExhausted =
     service.today_calls != null
     && service.daily_budget != null
@@ -501,18 +492,6 @@ export default function Topics(
     service.today_calls != null && service.daily_budget != null
       ? Math.max(0, Number(service.daily_budget) - Number(service.today_calls))
       : null;
-  const fixedSearchCalls = invalidLimits.length || !validKeywords || !platforms.length
-    ? null
-    : platforms.reduce(
-        (sum, p) => sum + searchTerms.length * (p === 'douyin' && douyinSearchMode === 'low_fan_v3' ? 1 : pages),
-        0,
-      );
-  const douyinNeedsProfileCalls = platforms.includes('douyin') && douyinSearchMode === 'general';
-  const dynamicCommentMax = maxWorksPerPlatform * effectiveCommentPages * platforms.length;
-  const dynamicProfileMax = maxWorksPerPlatform * (Number(douyinNeedsProfileCalls) + Number(platforms.includes('xiaohongshu')));
-  const dynamicDetailMax = maxWorksPerPlatform * Number(platforms.includes('wechat_channels'));
-  const dynamicMaxCalls = fixedSearchCalls == null ? null : (dynamicCommentMax + dynamicProfileMax + dynamicDetailMax);
-  const estimate = fixedSearchCalls == null || dynamicMaxCalls == null ? null : (fixedSearchCalls + dynamicMaxCalls);
 
   function buildSearchOptionsFor(kwString: string) {
     const terms = [...new Set(kwString.split(/[,，、\n]/).map((s) => s.trim()).filter(Boolean))];
@@ -547,16 +526,14 @@ export default function Topics(
       douyin_search_mode: douyinSearchMode,
       douyin_label_type: douyinLabelType,
       duration_filter: durationFilter,
-      xhs_note_type: xhsNoteType,
+      xhs_note_type: '不限',
       filter_min_likes: parsedMinLikes,
       filter_min_comments: parsedMinComments,
       filter_max_followers: parsedMaxFollowers,
       low_fan_only: lowFanOnly,
-      persona_filter_enabled: personaFilterEnabled,
-      persona_ai_filter: Boolean(personaFilterEnabled && personaAiFilter && personaCtx?.ai_available),
-      persona_exclude_terms: personaFilterEnabled
-        ? personaExcludeText.split(/[,，、\n;；]+/).map((s) => s.trim()).filter(Boolean).slice(0, 30)
-        : [],
+      persona_filter_enabled: true,
+      persona_ai_filter: Boolean(personaCtx?.ai_available),
+      persona_exclude_terms: personaExcludeText.split(/[,，、\n;；]+/).map((s) => s.trim()).filter(Boolean).slice(0, 30),
     };
   }
 
@@ -852,59 +829,55 @@ export default function Topics(
               </div>
             )}
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
-              <label className="check-row" style={{ margin: 0 }}>
-                <input
-                  type="checkbox"
-                  checked={personaFilterEnabled}
-                  onChange={(e) => setPersonaFilterEnabled(e.target.checked)}
-                />
-                <span>入库前按当前人设自动过滤非目标业务（不浪费评论与逐字稿额度）</span>
+            <div className="field" style={{ margin: 0 }}>
+              <label htmlFor="topic-persona-excludes" style={{ fontSize: 12 }}>
+                排除非目标词（逗号分隔，命中即在入库前自动过滤，可自由增删）
               </label>
-              {personaFilterEnabled && personaCtx?.ai_available && (
-                <label className="check-row" style={{ margin: 0 }}>
-                  <input
-                    type="checkbox"
-                    checked={personaAiFilter}
-                    onChange={(e) => setPersonaAiFilter(e.target.checked)}
-                  />
-                  <span>叠加 AI 语义精筛（批量核验每条标题与人设契合度）</span>
-                </label>
-              )}
+              <input
+                id="topic-persona-excludes"
+                type="text"
+                value={personaExcludeText}
+                onChange={(e) => {
+                  setPersonaExcludeText(e.target.value);
+                  setPersonaExcludeTouched(true);
+                }}
+                placeholder="例如：城乡居民养老保险，农保缴费，社保开户，政务服务中心"
+              />
             </div>
-
-            {personaFilterEnabled && (
-              <div className="field" style={{ margin: 0 }}>
-                <label htmlFor="topic-persona-excludes" style={{ fontSize: 12 }}>
-                  排除非目标词（逗号分隔，命中即在入库前自动过滤，可自由增删）
-                </label>
-                <input
-                  id="topic-persona-excludes"
-                  type="text"
-                  value={personaExcludeText}
-                  onChange={(e) => {
-                    setPersonaExcludeText(e.target.value);
-                    setPersonaExcludeTouched(true);
-                  }}
-                  placeholder="例如：城乡居民养老保险，农保缴费，社保开户，政务服务中心"
-                />
-              </div>
-            )}
           </div>
 
           <div className="topic-api-params-row">
-            <Field label="搜索排序">
-              <select value={sortType} onChange={(e) => setSortType(e.target.value as any)}>
+            <div className="field">
+              <div className="topic-field-label-row">
+                <label htmlFor="topic-sort-type">搜索排序</label>
+                <span className="topic-field-tip-wrap" tabIndex={0} data-tip-for="sort_type" aria-label="查看搜索排序说明">
+                  <HelpCircle size={14} className="topic-field-tip-icon" />
+                  <span className="topic-field-tip-pop tip-align-left tip-wide" role="tooltip">
+                    综合排序：按平台算法综合评估内容相关性、点赞、评论、完播与时效后的默认推荐排序，最贴近用户在 App 中直接搜索看到的结果；也可切换为最多点赞、最新发布、最多评论或最多收藏。
+                  </span>
+                </span>
+              </div>
+              <select id="topic-sort-type" value={sortType} onChange={(e) => setSortType(e.target.value as any)}>
                 <option value="1">最多点赞（推荐找爆款）</option>
                 <option value="0">综合排序</option>
                 <option value="2">最新发布</option>
                 <option value="comment">最多评论</option>
                 <option value="collect">最多收藏</option>
               </select>
-            </Field>
+            </div>
             {platforms.includes('douyin') && (
-              <Field label="抖音搜索模式">
+              <div className="field">
+                <div className="topic-field-label-row">
+                  <label htmlFor="topic-douyin-mode">抖音搜索模式</label>
+                  <span className="topic-field-tip-wrap" tabIndex={0} data-tip-for="douyin_search_mode" aria-label="查看抖音搜索模式说明">
+                    <HelpCircle size={14} className="topic-field-tip-icon" />
+                    <span className="topic-field-tip-pop tip-wide" role="tooltip">
+                      综合搜索：抖音默认全量综合检索模式，召回范围最广、适合通用兜底；返回结果默认不带作者粉丝数，入库时会额外补查博主详情。「视频爆款搜」与「官方低粉爆款直搜」则自带粉丝数，更省额度。
+                    </span>
+                  </span>
+                </div>
                 <select
+                  id="topic-douyin-mode"
                   value={douyinSearchMode}
                   onChange={(e) => {
                     const next = e.target.value as 'video' | 'low_fan_v3' | 'general';
@@ -913,9 +886,9 @@ export default function Topics(
                 >
                   <option value="video">视频爆款搜（自带粉丝，省额度）</option>
                   <option value="low_fan_v3">官方低粉爆款直搜（抖音精选）</option>
-                  <option value="general">综合搜索（通用兜底）</option>
+                  <option value="general">综合搜索</option>
                 </select>
-              </Field>
+              </div>
             )}
             {platforms.includes('douyin') && douyinSearchMode === 'low_fan_v3' && (
               <Field label="抖音精选标签">
@@ -935,15 +908,6 @@ export default function Topics(
                   <option value="short">短视频（1分钟以内）</option>
                   <option value="medium">中长干货（1–5分钟）</option>
                   <option value="long">深度长视频（5分钟以上）</option>
-                </select>
-              </Field>
-            )}
-            {platforms.includes('xiaohongshu') && (
-              <Field label="小红书笔记类型">
-                <select value={xhsNoteType} onChange={(e) => setXhsNoteType(e.target.value as any)}>
-                  <option value="不限">全部类型（图文+视频）</option>
-                  <option value="视频笔记">仅视频笔记</option>
-                  <option value="普通笔记">仅图文笔记</option>
                 </select>
               </Field>
             )}
@@ -980,31 +944,6 @@ export default function Topics(
             })}
 
             <div className="topic-prefilter-panel">
-              <div className="topic-prefilter-head">
-                <span className="topic-prefilter-title">入库前互动门槛（默认屏蔽低互动 ≥100赞 · ≥10评，达标才入库和采评，不浪费评论额度）</span>
-                <div className="topic-prefilter-presets">
-                  <button
-                    type="button"
-                    className={'topic-preset-chip' + (lowFanOnly ? ' active' : '')}
-                    title={lowFanOnly ? '点击恢复默认屏蔽低互动标准（≥100赞 · ≥10评）' : '一键叠加低粉高赞爆款标准（≤5万粉 · ≥300赞 · ≥10评）'}
-                    onClick={() => {
-                      if (lowFanOnly) {
-                        setFilterMinLikes('100');
-                        setFilterMinComments('10');
-                        setFilterMaxFollowers('0');
-                        setLowFanOnly(false);
-                      } else {
-                        setFilterMinLikes('300');
-                        setFilterMinComments('10');
-                        setFilterMaxFollowers('50000');
-                        setLowFanOnly(true);
-                      }
-                    }}
-                  >
-                    低粉高赞爆款（≤5万粉 · ≥300赞）
-                  </button>
-                </div>
-              </div>
               <div className="topic-prefilter-grid">
                 <div className="field">
                   <label htmlFor="topic-min-likes">最低点赞数</label>
@@ -1023,8 +962,24 @@ export default function Topics(
                 </div>
               </div>
               <label className="check-row" style={{ marginTop: 8 }}>
-                <input type="checkbox" checked={lowFanOnly} onChange={(e) => setLowFanOnly(e.target.checked)} />
-                <span>仅保留低粉高赞爆款（自动要求点赞 ≥ 300 且赞粉比达标；抖音视频搜与官方低粉直搜均原生识别粉丝数，淘汰项 0 额外调用）</span>
+                <input
+                  type="checkbox"
+                  checked={lowFanOnly}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setLowFanOnly(checked);
+                    if (checked) {
+                      setFilterMinLikes('300');
+                      setFilterMinComments('10');
+                      setFilterMaxFollowers('50000');
+                    } else {
+                      setFilterMinLikes('100');
+                      setFilterMinComments('10');
+                      setFilterMaxFollowers('0');
+                    }
+                  }}
+                />
+                <span>仅保留低粉高赞爆款（≤5万粉 · ≥300赞）</span>
               </label>
             </div>
           </div>
@@ -1042,22 +997,17 @@ export default function Topics(
                     今日采集服务调用次数已用满（{count(service.today_calls)} / {count(service.daily_budget)} 次），明日 00:00（北京时间）自动重置或联系管理员调高每日配额。关键词搜索、补采评论与链接导入共享该配额；已入库视频的逐字稿提取与重试不受此限制。
                   </p>
                 )}
-                {!budgetExhausted && remainingBudget != null && estimate != null && estimate > remainingBudget && (
+                {!budgetExhausted && remainingBudget != null && (
                   <p className="muted" style={{ color: '#b45309' }}>
-                    提示：今日剩余配额 <strong>{count(remainingBudget)}</strong> 次，低于本次动态上界 {count(estimate)} 次；达到配额上限后将自动停止并保留已获取的数据。
+                    提示：今日剩余配额 <strong>{count(remainingBudget)}</strong> 次
                   </p>
                 )}
               </div>
-              <p className="muted topic-help">
-                {invalidLimits.length > 0
-                  ? <span className="error-text">调整采集范围后估算调用次数。{invalidLimits.map(({ label, min, max }) => `${label}需为 ${min}–${max} 的整数`).join('，')}。</span>
-                  : fixedSearchCalls == null || estimate == null
-                    ? '填写 1 至 5 个有效关键词并选择平台后，可查看精确拆项调用预估。'
-                    : dynamicMaxCalls === 0
-                      ? <>本次固定消耗精确 <strong>{count(fixedSearchCalls)}</strong> 次（抖音原生自带粉丝、且暂不采评，<strong>0</strong> 额外动态调用；完成后通知会展示精确账单）。</>
-                      : <>本次固定搜索消耗 <strong>{count(fixedSearchCalls)}</strong> 次 + 达标作品动态调用上界 <strong>{count(dynamicMaxCalls)}</strong> 次（共最多 <strong>{count(estimate)}</strong> 次{dynamicCommentMax > 0 ? `：评论 ≤ ${count(dynamicCommentMax)} 次` : ''}{dynamicProfileMax > 0 ? ` · 博主详情 ≤ ${count(dynamicProfileMax)} 次` : ''}{dynamicDetailMax > 0 ? ` · 视频号详情 ≤ ${count(dynamicDetailMax)} 次` : ''}；被门槛屏蔽或 0 评论作品均不扣评论次数）。</>}
-              </p>
-              <p className="muted topic-help">作品入库后，按系统设置中的作品推荐规则统一计算；已入库视频的逐字稿提取与重试不占用搜索配额。</p>
+              {invalidLimits.length > 0 && (
+                <p className="error-text topic-help">
+                  {invalidLimits.map(({ label, min, max }) => `${label}需为 ${min}–${max} 的整数`).join('，')}。
+                </p>
+              )}
               {serviceLoaded && (!service.configured || !service.enabled) && <p className="muted topic-help">请管理员在系统设置中配置并启用采集服务。{c.me.role === 'admin' && <button type="button" className="text-button" onClick={() => c.go('settings')}>打开系统设置 <ArrowUpRight size={13} /></button>}</p>}
             </div>
             <div className="topic-search-submit">
