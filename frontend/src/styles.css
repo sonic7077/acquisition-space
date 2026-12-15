@@ -371,7 +371,7 @@ nav {
   display: flex;
   align-items: center;
   width: 100%;
-  padding: 10px 12px;
+  padding: 9px 12px;
   background: transparent;
   color: #b4c3da;
   border: 0;
@@ -380,15 +380,18 @@ nav {
   margin-bottom: 3px;
   gap: 10px;
   font-size: 12px;
+  line-height: 1;
   min-height: 38px;
   box-shadow: none;
 }
 .nav-group button > svg {
   flex: 0 0 auto;
+  display: block;
 }
 .nav-group button > span:not(.nav-alert-badge) {
   flex: 1 1 auto;
   min-width: 0;
+  line-height: 1.25;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2231,8 +2234,12 @@ footer {
   border-radius: 999px;
   background: #eff6ff;
   color: #1d4ed8;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 11px;
   font-weight: 600;
+  line-height: 1;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 .topic-leads-chevron { transition: transform 0.15s ease; }
 .topic-leads-toggle.is-open .topic-leads-chevron { transform: rotate(180deg); }
@@ -3471,25 +3478,32 @@ footer {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 20px;
+  min-width: 18px;
   height: 18px;
-  padding: 0 6px;
+  padding: 0 5px 1px;
   border-radius: 999px;
   background: #ef4444;
   color: #fff;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 11px;
   font-weight: 700;
   line-height: 1;
+  letter-spacing: 0;
+  text-align: center;
   font-variant-numeric: tabular-nums;
   box-shadow: 0 0 0 2px #111e35, 0 2px 6px rgba(239, 68, 68, 0.45);
   animation: nav-alert-pulse 2.2s ease-in-out infinite;
+}
+.nav-group button.active > span.nav-alert-badge {
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.7), 0 2px 6px rgba(239, 68, 68, 0.45);
+  animation: nav-alert-pulse-active 2.2s ease-in-out infinite;
 }
 .collapsed .nav-group button > span.nav-alert-badge {
   display: inline-flex;
   position: absolute;
   top: 4px;
   right: 8px;
-  min-width: 17px;
+  min-width: 16px;
   height: 16px;
   padding: 0 4px;
   font-size: 10px;
@@ -3500,7 +3514,7 @@ footer {
     position: absolute;
     top: 4px;
     right: 8px;
-    min-width: 17px;
+    min-width: 16px;
     height: 16px;
     padding: 0 4px;
     font-size: 10px;
@@ -3509,6 +3523,10 @@ footer {
 @keyframes nav-alert-pulse {
   0%, 100% { box-shadow: 0 0 0 2px #111e35, 0 0 0 0 rgba(239, 68, 68, 0.55); }
   50% { box-shadow: 0 0 0 2px #111e35, 0 0 0 6px rgba(239, 68, 68, 0); }
+}
+@keyframes nav-alert-pulse-active {
+  0%, 100% { box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.75), 0 0 0 0 rgba(239, 68, 68, 0.55); }
+  50% { box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.75), 0 0 0 6px rgba(239, 68, 68, 0); }
 }
 
 /* Top-right notification bell and popover channel */
@@ -3555,15 +3573,20 @@ footer {
   position: absolute;
   top: 1px;
   right: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-width: 16px;
   height: 16px;
-  padding: 0 4px;
+  padding: 0 4px 1px;
   border-radius: 999px;
   background: #ef4444;
   color: #fff;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 10px;
   font-weight: 700;
-  line-height: 16px;
+  line-height: 1;
+  letter-spacing: 0;
   text-align: center;
   font-variant-numeric: tabular-nums;
   box-shadow: 0 0 0 2px #fff;
@@ -4684,8 +4707,10 @@ footer {
 .ops-comment-unread-badge {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
-  padding: 1px 6px;
+  height: 18px;
+  padding: 0 6px;
   margin-right: 4px;
   border-radius: 999px;
   background: #fee2e2;
@@ -4693,7 +4718,7 @@ footer {
   color: #b91c1c;
   font-size: 10.5px;
   font-weight: 700;
-  line-height: 1.4;
+  line-height: 1;
   white-space: nowrap;
   flex: 0 0 auto;
 }
@@ -4714,14 +4739,18 @@ footer {
 .ops-filter-pill {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  padding: 5px 11px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
   border-radius: 999px;
   border: 1px solid #dbe2ee;
   background: #f8fafc;
   color: #475569;
   font-size: 12.5px;
   font-weight: 500;
+  line-height: 1;
   cursor: pointer;
   transition: all 0.15s ease;
 }
@@ -4749,8 +4778,13 @@ footer {
   transform: none;
 }
 .ops-filter-pill span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-variant-numeric: tabular-nums;
   font-size: 11.5px;
+  line-height: 1;
   opacity: 0.85;
 }
 .ops-interactions-table td {
@@ -4849,16 +4883,19 @@ footer {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  min-width: 24px;
+  min-width: 22px;
   height: 22px;
-  padding: 0 8px;
+  padding: 0 6px 1px;
   border-radius: 999px;
   background: linear-gradient(135deg, #ef4444, #dc2626);
   color: #ffffff;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 12px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   line-height: 1;
+  letter-spacing: 0;
+  text-align: center;
 }
 .ops-unread-badge.is-alert {
   box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.18), 0 2px 6px rgba(220, 38, 38, 0.28);
@@ -4879,8 +4916,10 @@ footer {
 .ops-unread-alert-pill {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  padding: 3px 10px;
+  height: 22px;
+  padding: 0 10px;
   border-radius: 999px;
   background: #fef2f2;
   border: 1px solid #fca5a5;
@@ -4888,7 +4927,7 @@ footer {
   font-size: 12px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  line-height: 1.2;
+  line-height: 1;
 }
 .ops-unread-pulse {
   width: 7px;
@@ -4919,12 +4958,16 @@ footer {
   justify-content: center;
   min-width: 18px;
   height: 18px;
-  padding: 0 5px;
+  padding: 0 5px 1px;
   border-radius: 999px;
   background: #ef4444;
   color: #ffffff;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 11px;
   font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0;
+  text-align: center;
   opacity: 1;
 }
 .ops-filter-pill.active .ops-unread-pill-count {
