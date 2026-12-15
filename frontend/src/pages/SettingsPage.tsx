@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, HelpCircle } from "lucide-react";
 import { api, post, type Row } from "../api";
 import { Card, Field, Notice, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
@@ -360,19 +360,22 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
               onSubmit={submit}
               className="settings-form"
             >
-              {CONFIG[tab].fields.map(([key, label, type]) => (
-                <Field
-                  key={key}
-                  label={
-                    label +
-                    (type === "password"
-                      ? (settings[tab]?.[key + "_configured"] || (isChanjing && settings.chanjing_agent?.[key + "_configured"]))
-                        ? " · 已配置"
-                        : " · 未配置"
-                      : "")
-                  }
-                >
-                  {type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "tikhub_base_url" ? <select name={key} defaultValue={settings[tab]?.base_url || "https://api.tikhub.dev"}><option value="https://api.tikhub.dev">https://api.tikhub.dev（中国大陆加速线路，推荐）</option><option value="https://api.tikhub.io">https://api.tikhub.io（国际主线路）</option></select> : type === "backup_provider" ? <select name={key} defaultValue={settings[tab]?.backup_provider || "none"}><option value="none">不启用备源（仅使用 TikHub 双线路）</option><option value="justoneapi">JustOneAPI（极致数据 · 支持抖音/小红书）</option><option value="302ai">302.ai 工具 API（支持抖音/小红书）</option></select> : type === "minimax_model" ? <select name={key} defaultValue={settings[tab]?.model || "speech-2.8-hd"}><option value="speech-2.8-hd">高拟真标准版（推荐）</option><option value="speech-2.8-turbo">极速低延迟版</option><option value="speech-02-hd">经典高拟真版</option><option value="speech-02-turbo">经典极速版</option><option value="speech-2.6-hd">标准版 2.6</option><option value="speech-2.6-turbo">极速版 2.6</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
+              {CONFIG[tab].fields.map(([key, label, type]) => {
+                const fullLabel =
+                  label +
+                  (type === "password"
+                    ? (settings[tab]?.[key + "_configured"] || (isChanjing && settings.chanjing_agent?.[key + "_configured"]))
+                      ? " · 已配置"
+                      : " · 未配置"
+                    : "");
+                const wechatTip =
+                  tab === "wechat" && key === "app_id"
+                    ? "AppID 寻找位置：登录微信公众平台（https://mp.weixin.qq.com）→ 左侧菜单「设置与开发 → 基本配置」→「公众号开发信息」区域 → 复制「开发者ID(AppID)」（以 wx 开头）。"
+                    : tab === "wechat" && key === "app_secret"
+                      ? "AppSecret 寻找位置：登录微信公众平台（https://mp.weixin.qq.com）→ 左侧菜单「设置与开发 → 基本配置」→「公众号开发信息」→「开发者密码(AppSecret)」点击「启用 / 重置」并管理员扫码验证后复制保存（仅生成时明文展示一次）；同时记得在同一页「IP白名单」添加本系统服务器出口 IP。"
+                      : "";
+                const control = type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "tikhub_base_url" ? <select name={key} defaultValue={settings[tab]?.base_url || "https://api.tikhub.dev"}><option value="https://api.tikhub.dev">https://api.tikhub.dev（中国大陆加速线路，推荐）</option><option value="https://api.tikhub.io">https://api.tikhub.io（国际主线路）</option></select> : type === "backup_provider" ? <select name={key} defaultValue={settings[tab]?.backup_provider || "none"}><option value="none">不启用备源（仅使用 TikHub 双线路）</option><option value="justoneapi">JustOneAPI（极致数据 · 支持抖音/小红书）</option><option value="302ai">302.ai 工具 API（支持抖音/小红书）</option></select> : type === "minimax_model" ? <select name={key} defaultValue={settings[tab]?.model || "speech-2.8-hd"}><option value="speech-2.8-hd">高拟真标准版（推荐）</option><option value="speech-2.8-turbo">极速低延迟版</option><option value="speech-02-hd">经典高拟真版</option><option value="speech-02-turbo">经典极速版</option><option value="speech-2.6-hd">标准版 2.6</option><option value="speech-2.6-turbo">极速版 2.6</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
+                    id={`sys-setting-${tab}-${key}`}
                     name={key}
                     type={type === "int" || type === "float" ? "number" : (type || "text")}
                     step={tab === "discovery" || key === "overlap_max" || type === "float" ? "any" : type === "int" ? "1" : undefined}
@@ -392,9 +395,34 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                           ? "例如 https://api.justoneapi.com 或 https://api.302.ai（留空自动填充）"
                           : undefined
                     }
-                  />}
-                </Field>
-              ))}
+                  />;
+                if (wechatTip) {
+                  return (
+                    <div className="field" key={key}>
+                      <div className="topic-field-label-row">
+                        <label htmlFor={`sys-setting-${tab}-${key}`}>{fullLabel}</label>
+                        <span
+                          className="topic-field-tip-wrap"
+                          tabIndex={0}
+                          data-tip-for={`sys-wechat-${key}`}
+                          aria-label={`查看${label}获取位置`}
+                        >
+                          <HelpCircle size={14} className="topic-field-tip-icon" />
+                          <span className="topic-field-tip-pop tip-align-left tip-wide" role="tooltip">
+                            {wechatTip}
+                          </span>
+                        </span>
+                      </div>
+                      {control}
+                    </div>
+                  );
+                }
+                return (
+                  <Field key={key} label={fullLabel}>
+                    {control}
+                  </Field>
+                );
+              })}
               {tab === "model" && (
                 <label className="check-row">
                   <input

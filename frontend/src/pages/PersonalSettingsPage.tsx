@@ -740,17 +740,49 @@ export default function PersonalSettingsPage(c: Ctx) {
                     placeholder="例如：张伟保险规划笔记"
                   />
                 </Field>
-                <Field label="公众号 AppID">
+                <div className="field">
+                  <div className="topic-field-label-row">
+                    <label htmlFor="my-wechat-app-id">公众号 AppID</label>
+                    <span
+                      className="topic-field-tip-wrap"
+                      tabIndex={0}
+                      data-tip-for="wechat_appid"
+                      aria-label="查看公众号 AppID 获取位置"
+                    >
+                      <HelpCircle size={14} className="topic-field-tip-icon" />
+                      <span className="topic-field-tip-pop tip-align-left tip-wide" role="tooltip">
+                        AppID 寻找位置：登录微信公众平台（https://mp.weixin.qq.com）→ 左侧菜单「设置与开发 → 基本配置」→「公众号开发信息」区域 → 复制「开发者ID(AppID)」（以 wx 开头）。
+                      </span>
+                    </span>
+                  </div>
                   <input
+                    id="my-wechat-app-id"
                     name="app_id"
                     maxLength={64}
                     autoComplete="off"
                     defaultValue={cfg.app_id || ""}
                     placeholder="在微信公众平台「设置与开发 → 基本配置」获取，如 wx..."
                   />
-                </Field>
-                <Field label={`公众号 AppSecret · ${cfg.app_secret_configured ? "已配置" : "未配置"}`}>
+                </div>
+                <div className="field">
+                  <div className="topic-field-label-row">
+                    <label htmlFor="my-wechat-app-secret">
+                      {`公众号 AppSecret · ${cfg.app_secret_configured ? "已配置" : "未配置"}`}
+                    </label>
+                    <span
+                      className="topic-field-tip-wrap"
+                      tabIndex={0}
+                      data-tip-for="wechat_appsecret"
+                      aria-label="查看公众号 AppSecret 获取位置"
+                    >
+                      <HelpCircle size={14} className="topic-field-tip-icon" />
+                      <span className="topic-field-tip-pop tip-align-left tip-wide" role="tooltip">
+                        AppSecret 寻找位置：登录微信公众平台（https://mp.weixin.qq.com）→ 左侧菜单「设置与开发 → 基本配置」→「公众号开发信息」→「开发者密码(AppSecret)」点击「启用 / 重置」并管理员扫码验证后复制保存（仅生成时明文展示一次）；同时记得在同一页「IP白名单」添加本系统服务器出口 IP。
+                      </span>
+                    </span>
+                  </div>
                   <input
+                    id="my-wechat-app-secret"
                     name="app_secret"
                     type="password"
                     maxLength={128}
@@ -758,7 +790,7 @@ export default function PersonalSettingsPage(c: Ctx) {
                     defaultValue=""
                     placeholder="留空保留原值，输入新值替换"
                   />
-                </Field>
+                </div>
                 <Field label="默认作者名（最多 8 字，可选）">
                   <input
                     name="author"
