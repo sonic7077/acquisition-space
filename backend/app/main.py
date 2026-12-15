@@ -177,6 +177,11 @@ def create_app(data_dir=None):
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         ensure_full_video_runtime_async(folder)
+        try:
+            from scripts.style_demos import ensure_all_style_demos_async
+            ensure_all_style_demos_async(folder, skill_dir=Path(__file__).resolve().parents[2])
+        except Exception:
+            pass
         yield
 
     app = FastAPI(title='获客空间', version='0.1.0', lifespan=lifespan)
@@ -409,7 +414,9 @@ def create_app(data_dir=None):
 
     @app.get('/api/health')
     def health():
+        from scripts.style_demos import demos_status
         vr = video_runtime_status(folder, include_logs=False)
+        ds = demos_status(folder)
         return {
             'status': 'ok',
             'version': '0.1.0',
@@ -422,6 +429,17 @@ def create_app(data_dir=None):
                 'setup_stage': vr['stage'],
                 'setup_progress': vr['progress'],
                 'setup_error': vr['error'],
+            },
+            'video_demos': {
+                'version': ds['version'],
+                'state': ds['state'],
+                'ready': ds['ready'],
+                'total': ds['total'],
+                'fresh_pixel': ds['fresh_pixel'],
+                'fresh_hyperframes': ds['fresh_hyperframes'],
+                'builtin_fallback': ds['builtin_fallback'],
+                'current': ds['current'],
+                'errors': ds['errors'],
             },
         }
 

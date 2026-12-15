@@ -992,12 +992,17 @@ def provision_full_runtime(data_dir: Path, *, force: bool = False) -> dict:
                         log_fn(msg)
                         errors.append(msg)
 
-            # Clear stale fallback lanshu demos once HyperFrames is ready so users see real HyperFrames demos.
+            # Clear stale fallback lanshu demos once HyperFrames is ready and pre-warm v3 full demos.
             if lanshu_runtime.runtime_ready():
                 stale_demos = data_dir / "video-style-demos" / "lanshu"
                 if stale_demos.is_dir():
                     shutil.rmtree(stale_demos, ignore_errors=True)
-                    log_fn("已清理旧版蓝书兜底 Demo 缓存，下次预览将使用 HyperFrames 实时渲染")
+                    log_fn("已清理旧版蓝书兜底 Demo 缓存，开始预热 HyperFrames 官方完全体 Demo")
+                try:
+                    from scripts.style_demos import ensure_all_style_demos_async
+                    ensure_all_style_demos_async(data_dir, skill_dir=Path(__file__).resolve().parents[2])
+                except Exception:
+                    pass
 
             from .pixel_media import lanshu_engine_mode, pixel_word_align_ready
 

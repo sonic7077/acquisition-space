@@ -462,7 +462,11 @@ def register(app, get_db, current, audit):
                     and scheme['id'] in ('pixel', 'lanshu')
                     and variant.get('available') is not False
                 ):
-                    variant['demo_url'] = str(app.url_path_for('style_demo', scheme=scheme['id'], variant=variant['id']))
+                    url = str(app.url_path_for('style_demo', scheme=scheme['id'], variant=variant['id']))
+                    if auto_demo_enabled():
+                        from scripts.style_demos import DEMO_VERSION
+                        url = f'{url}?v={DEMO_VERSION}'
+                    variant['demo_url'] = url
         user_voices = list_user_voices(db, user) if minimax_enabled else []
         default_voice = next((v for v in user_voices if v.get('is_default')), user_voices[0] if user_voices else None)
         minimax_voice_id = (default_voice['voice_id'] if default_voice else '')
@@ -553,10 +557,15 @@ def register(app, get_db, current, audit):
 
     @app.get('/api/assets/pixel/runtime-status')
     def get_runtime_status(user=Depends(current)):
+        from scripts.style_demos import demos_status
         status_data = video_runtime_status(app.state.data_dir, include_logs=(user.role == 'admin'))
         if user.role != 'admin':
             status_data = {**status_data, 'error': None}
-        return {**status_data, 'llm_director_ready': llm_director_ready(app)}
+        return {
+            **status_data,
+            'llm_director_ready': llm_director_ready(app),
+            'demos': demos_status(app.state.data_dir),
+        }
 
     @app.post('/api/assets/pixel/runtime-install', status_code=202)
     def trigger_runtime_install(user=Depends(current), db=Depends(get_db)):
@@ -565,6 +574,15 @@ def register(app, get_db, current, audit):
         audit(db, user, '触发补齐视频完全体运行环境', 'video-runtime')
         db.commit()
         return {**video_runtime_status(app.state.data_dir, include_logs=True), 'started': started}
+
+    @app.post('/api/assets/pixel/demos/refresh', status_code=202)
+    def refresh_style_demos(user=Depends(current), db=Depends(get_db)):
+        from scripts.style_demos import demos_status, ensure_all_style_demos_async
+        admin_only(user)
+        started = ensure_all_style_demos_async(app.state.data_dir, skill_dir=skill_dir(), force=True)
+        audit(db, user, '触发更新视频风格 Demo', 'video-style-demos')
+        db.commit()
+        return {**demos_status(app.state.data_dir), 'started': started}
 
     @app.get('/api/assets/pixel/public-avatars')
     def public_avatars(user=Depends(current), db=Depends(get_db)):
@@ -588,7 +606,13 @@ def register(app, get_db, current, audit):
         if variant not in STYLES.get(scheme, {}):
             return None
         path = app.state.data_dir / 'video-style-demos' / scheme / f'{variant}.mp4'
-        return path if path.is_file() else None
+        if not path.is_file():
+            return None
+        if auto_demo_enabled():
+            from scripts.style_demos import is_demo_fresh
+            if not is_demo_fresh(app.state.data_dir, scheme, variant):
+                return None
+        return path
 
     @app.get('/api/assets/pixel/demos/{scheme}/{variant}')
     def style_demo(scheme: str, variant: str, user=Depends(current), db=Depends(get_db)):
@@ -604,7 +628,11 @@ def register(app, get_db, current, audit):
         if path is None:
             raise HTTPException(404, '当前风格暂无 Demo')
         db.commit()
-        return FileResponse(path, media_type='video/mp4')
+        return FileResponse(
+            path,
+            media_type='video/mp4',
+            headers={'Cache-Control': 'public, max-age=86400'} if auto_demo_enabled() else None,
+        )
 
     @app.get('/api/assets/pixel')
     def status(draft_id: str, version: int, user=Depends(current), db=Depends(get_db)):

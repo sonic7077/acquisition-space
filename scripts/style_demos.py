@@ -1,15 +1,22 @@
-"""On-demand & background cached preview demo generator for Pixel and Lanshu video styles.
+"""Versioned, style-tailored showcase demo generator for Pixel (3 styles) and Lanshu (12 styles).
 
-Generates high-density official-grade style showcase clips (using 16:9 native pixkit for Pixel
-and real HyperFrames for Lanshu when available, with rich built-in fallback otherwise).
+Generates official-grade 1080p style preview clips using:
+- Native 16:9 Pixkit engine for Pixel styles (arcade / console / quest)
+- Real HyperFrames 1920x1080@30fps engine for all 12 Lanshu styles when ready (with builtin fallback)
+
+Tracks each demo with a sidecar `.meta.json` (`DEMO_VERSION` + render engine) so stale pre-upgrade
+or fallback demos are automatically regenerated once full runtime (HyperFrames + Whisper) is ready.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import fcntl
 import json
 import logging
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock, Thread
 import wave
 
 import numpy as np
@@ -29,103 +36,125 @@ else:
 
 LOG = logging.getLogger(__name__)
 
-_DEMO_SCRIPTS = {
-    'arcade': (
-        '复古街机风 · 三步拆解高咨询内容',
-        '同样发视频，为什么别人咨询多 3 倍？对比发现，讲清场景比堆参数转化高 85%。按这三步落地，立刻起量。',
-        [
-            [0.0, 1.4, '同样发视频，为什么别人咨询多 3 倍？'],
-            [1.4, 2.8, '对比发现，讲清场景比堆参数转化高 85%。'],
-            [2.8, 4.2, '按这三步落地，让客户主动来找你。'],
-        ],
-    ),
-    'console': (
-        '科技终端 · 3 倍咨询效率从哪来',
-        '别再只发产品参数。数据对比显示，痛点开场转化 82%，纯介绍仅 18%。用核心公式拆解转化链路。',
-        [
-            [0.0, 1.4, '避坑提醒：别再只发产品参数。'],
-            [1.4, 2.8, '实测对比：痛点开场 82%，纯介绍仅 18%。'],
-            [2.8, 4.2, '用清晰公式拆解，效率提升 3 倍。'],
-        ],
-    ),
-    'quest': (
-        '冒险图鉴 · 从痛点到信任的通关路径',
-        '先看客户真实担心，再一路打通三个关键节点，最后把复杂条款讲明白，信任自然建立。',
-        [
-            [0.0, 1.4, '先看清客户最真实的担心。'],
-            [1.4, 2.8, '一路打通痛点、方案与证明三个节点。'],
-            [2.8, 4.2, '把复杂条款讲明白，信任自然建立。'],
-        ],
-    ),
-}
+DEMO_VERSION = 'v3-full-20261215'
+DEMO_DURATION = 6.6
+
+_WARM_LOCK = Lock()
+_WARM_THREADS: dict[str, Thread] = {}
+_WARM_STATE: dict[str, dict] = {}
 
 
-def _demo_rich_storyboard(title: str, style_name: str, style_desc: str, duration: float = 4.2) -> dict:
-    return {
-        'title': title,
-        'duration': duration,
-        'source': 'ai_storyboard',
-        'chapters': [
-            {'n': 1, 'title': f'{style_name}视觉拆解', 'start': 0.0},
-            {'n': 2, 'title': '核心数据与对比', 'start': 1.4},
-        ],
-        'recap_points': [
-            {'title': '痛点直击', 'text': '开场点出真实业务卡点'},
-            {'title': '数据对比', 'text': '用图表一眼看清差异'},
-            {'title': '清晰落地', 'text': '三步框架带动客户咨询'},
-        ],
-        'beats': [
-            {
-                'start': 0.0, 'end': 1.4, 'kind': 'opening', 'layout': 'compare',
-                'headline': f'{style_name} · 信息图对比', 'label': '核心对比',
-                'subline': style_desc[:28], 'cue': '对比', 'cue_at': 0.35,
-                'keywords': ['对比', '场景'], 'motif': 'shield', 'stamp': '核心对比', 'scene_bg': 'stage',
-                'text': f'{style_name}：同样发内容，讲场景比堆参数更容易带来精准咨询。',
-                'compare': {
-                    'left_title': '传统硬广', 'left_body': '只堆产品参数，客户划走快',
-                    'right_title': '信息图讲解', 'right_body': '场景痛点 + 清晰结论，主动私信',
-                    'verdict': '转化提升 3 倍',
-                },
-            },
-            {
-                'start': 1.4, 'end': 2.8, 'kind': 'number', 'layout': 'bars',
-                'headline': '不同表达方式咨询率对比', 'label': '数据拆解',
-                'subline': '结构化图解让完播与留资显著领先', 'cue': '85%', 'cue_at': 1.75,
-                'keywords': ['85%', '完播'], 'motif': 'money', 'stamp': '实测数据', 'scene_bg': 'classroom',
-                'text': '实测结构化图解完播率达 85%，咨询意向明显高于纯口播。',
-                'bars': [
-                    {'label': '纯产品背书', 'value': 24, 'max': 100, 'value_text': '24%', 'tone': 'warn'},
-                    {'label': '普通口播', 'value': 52, 'max': 100, 'value_text': '52%', 'tone': 'default'},
-                    {'label': '官方图解', 'value': 85, 'max': 100, 'value_text': '85%', 'tone': 'accent'},
-                ],
-            },
-            {
-                'start': 2.8, 'end': duration, 'kind': 'close', 'layout': 'steps',
-                'headline': '三步打造爆款获客视频', 'label': '三步落地',
-                'subline': '套用官方组件，高密输出', 'cue': '三步', 'cue_at': 3.1,
-                'keywords': ['三步', '获客'], 'motif': 'map', 'stamp': '落地步骤', 'scene_bg': 'hall',
-                'text': '锁定痛点、图表拆解、自然留钩，三步跑通高转化内容。',
-                'steps': [
-                    {'title': '第1步', 'detail': '切中客户真实疑问'},
-                    {'title': '第2步', 'detail': '用对比/数据讲透逻辑'},
-                    {'title': '第3步', 'detail': '给出清晰行动指引'},
-                ],
-            },
-        ],
-    }
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
-def _write_demo_audio(path: Path, seconds: float = 4.2, sample_rate: int = 24000, *, chime: bool = False) -> None:
+def _probe_mp4(path: Path) -> dict:
+    info = {'width': 0, 'height': 0, 'duration': 0.0, 'size_bytes': 0}
+    if not path.is_file():
+        return info
+    info['size_bytes'] = path.stat().st_size
+    try:
+        import av
+        with av.open(str(path)) as container:
+            if container.duration:
+                info['duration'] = round(float(container.duration) / float(av.time_base), 2)
+            vs = next((s for s in container.streams if s.type == 'video'), None)
+            if vs is not None:
+                info['width'] = int(vs.width or 0)
+                info['height'] = int(vs.height or 0)
+    except Exception:
+        pass
+    return info
+
+
+def _demo_paths(data_dir: Path, scheme: str, variant: str) -> tuple[Path, Path]:
+    demo_dir = Path(data_dir) / 'video-style-demos' / scheme
+    return demo_dir / f'{variant}.mp4', demo_dir / f'{variant}.meta.json'
+
+
+def read_demo_meta(data_dir: Path, scheme: str, variant: str) -> dict | None:
+    _, meta_path = _demo_paths(data_dir, scheme, variant)
+    if not meta_path.is_file():
+        return None
+    try:
+        parsed = json.loads(meta_path.read_text(encoding='utf-8'))
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def is_demo_fresh(
+    data_dir: Path,
+    scheme: str,
+    variant: str,
+    *,
+    require_hyperframes: bool | None = None,
+) -> bool:
+    target, _ = _demo_paths(data_dir, scheme, variant)
+    if not target.is_file() or target.stat().st_size <= 1024:
+        return False
+    meta = read_demo_meta(data_dir, scheme, variant)
+    if not meta or meta.get('version') != DEMO_VERSION:
+        return False
+    if scheme == 'lanshu':
+        hf_needed = lanshu_hf_ready() if require_hyperframes is None else require_hyperframes
+        if hf_needed and meta.get('engine') != 'hyperframes':
+            return False
+    return True
+
+
+def _write_demo_audio(path: Path, seconds: float = DEMO_DURATION, sample_rate: int = 24000, *, style: str = 'lanshu') -> None:
+    """Synthesize pleasant, rhythmic showcase background audio (8-bit chiptune for Pixel, warm Rhodes chords for Lanshu)."""
     n = int(round(seconds * sample_rate))
     t = np.linspace(0.0, seconds, n, endpoint=False)
-    if chime:
-        freqs = (261.63, 329.63, 392.0, 523.25)
-        sig = sum(np.sin(2.0 * np.pi * f * t) * (0.045 / (idx + 1)) for idx, f in enumerate(freqs))
-        env = np.minimum(1.0, t / 0.25) * np.minimum(1.0, (seconds - t) / 0.35)
-        sig = sig * env
+    sig = np.zeros(n, dtype=np.float64)
+
+    if style == 'pixel':
+        # Playful 8-bit chiptune arpeggio across 3 musical bars (C major -> F major -> G major -> C)
+        notes = [
+            261.63, 329.63, 392.00, 523.25, 392.00, 329.63,
+            349.23, 440.00, 523.25, 698.46, 523.25, 440.00,
+            392.00, 493.88, 587.33, 783.99, 587.33, 493.88,
+            523.25, 659.25, 783.99, 1046.50,
+        ]
+        step = seconds / len(notes)
+        for idx, freq in enumerate(notes):
+            s0 = int(round(idx * step * sample_rate))
+            s1 = min(n, int(round((idx + 1) * step * sample_rate)))
+            if s1 <= s0:
+                continue
+            lt = np.linspace(0.0, (s1 - s0) / sample_rate, s1 - s0, endpoint=False)
+            # Soft square/triangle blend (pleasant, zero harsh clipping)
+            tone = 0.65 * np.sin(2.0 * np.pi * freq * lt) + 0.22 * np.sin(2.0 * np.pi * (freq * 3.0) * lt) * 0.33
+            env = np.minimum(1.0, lt / 0.015) * np.exp(-lt * 4.5)
+            sig[s0:s1] += tone * env * 0.14
+        # Soft bass pulse on beat boundaries
+        for b_idx, b_freq in enumerate((130.81, 174.61, 196.00)):
+            s0 = int(round(b_idx * (seconds / 3.0) * sample_rate))
+            s1 = min(n, int(round((b_idx + 1) * (seconds / 3.0) * sample_rate)))
+            lt = np.linspace(0.0, (s1 - s0) / sample_rate, s1 - s0, endpoint=False)
+            sig[s0:s1] += np.sin(2.0 * np.pi * b_freq * lt) * np.exp(-lt * 1.6) * 0.07
     else:
-        sig = np.sin(2.0 * np.pi * 220.0 * t) * 0.012
-    pcm = np.clip(sig * 32767.0, -32768, 32767).astype(np.int16)
+        # Warm Rhodes-like chord progression across 3 beats (Cmaj7 -> Am7 -> Fmaj7/G)
+        chords = [
+            (261.63, 329.63, 392.00, 493.88),
+            (220.00, 261.63, 329.63, 392.00),
+            (174.61, 261.63, 329.63, 440.00),
+        ]
+        bar = seconds / len(chords)
+        for idx, chord in enumerate(chords):
+            s0 = int(round(idx * bar * sample_rate))
+            s1 = min(n, int(round((idx + 1) * bar * sample_rate)))
+            lt = np.linspace(0.0, (s1 - s0) / sample_rate, s1 - s0, endpoint=False)
+            env = np.minimum(1.0, lt / 0.08) * np.minimum(1.0, ((s1 - s0) / sample_rate - lt) / 0.18) * np.exp(-lt * 0.55)
+            bar_sig = sum(
+                (np.sin(2.0 * np.pi * f * lt) + 0.18 * np.sin(4.0 * np.pi * f * lt)) * (0.052 / (1 + 0.25 * k))
+                for k, f in enumerate(chord)
+            )
+            sig[s0:s1] += bar_sig * env
+
+    fade = np.minimum(1.0, t / 0.12) * np.minimum(1.0, (seconds - t) / 0.25)
+    pcm = np.clip(sig * fade * 32767.0, -32768, 32767).astype(np.int16)
     with wave.open(str(path), 'wb') as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
@@ -133,7 +162,262 @@ def _write_demo_audio(path: Path, seconds: float = 4.2, sample_rate: int = 24000
         wf.writeframes(pcm.tobytes())
 
 
-def ensure_style_demo(data_dir: Path, scheme: str, variant: str, *, skill_dir: Path) -> Path | None:
+# Reusable rich visual blocks with exact schemas expected by performed_beats.js & pixel_video.py
+_CMP_AD = {
+    'left_title': '传统硬广',
+    'left_body': '只堆产品参数，划走快',
+    'right_title': '信息图解',
+    'right_body': '痛点场景 + 清晰结论',
+    'verdict': '精准咨询提升 3 倍',
+}
+_BARS_CONV = [
+    {'label': '纯产品背书', 'value': 24, 'max': 100, 'value_text': '24%', 'tone': 'warn'},
+    {'label': '普通口播', 'value': 52, 'max': 100, 'value_text': '52%', 'tone': 'default'},
+    {'label': '完全体图解', 'value': 88, 'max': 100, 'value_text': '88%', 'tone': 'accent'},
+]
+_FORMULA_GROWTH = {
+    'parts': [
+        {'text': '痛点场景', 'sub': '真实焦虑', 'role': 'term'},
+        {'text': '×', 'role': 'op'},
+        {'text': '证据对比', 'sub': '一眼看清', 'role': 'term'},
+        {'text': '=', 'role': 'op'},
+        {'text': '3倍咨询', 'sub': '主动私信', 'role': 'res'},
+    ],
+}
+_RECEIPT_AUDIT = {
+    'header': '高转化内容核对单',
+    'rows': [
+        {'k': '痛点钩子开场', 'v': '+45% 完播'},
+        {'k': '对比图表拆解', 'v': '3.0x 咨询'},
+        {'k': '自然资料指引', 'v': '0 限流风险'},
+    ],
+    'total': '稳定获客闭环',
+}
+_STEPS_3 = [
+    {'title': '第1步', 'detail': '切中客户真实疑问'},
+    {'title': '第2步', 'detail': '用对比与数据讲透逻辑'},
+    {'title': '第3步', 'detail': '给出清晰行动指引'},
+]
+_DIALOGUE_DEMO = [
+    {'speaker': 'client', 'text': '同样讲专业知识，为什么别人咨询多 3 倍？'},
+    {'speaker': 'host', 'text': '把枯燥条款换成场景对比和证据清单，客户一看就懂！'},
+]
+
+
+def _make_pixel_demo(variant: str) -> tuple[str, str, list, dict]:
+    style_name, style_desc = PIXEL_STYLES[variant]
+    d = DEMO_DURATION
+    b1, b2 = round(d / 3.0, 2), round(2.0 * d / 3.0, 2)
+
+    if variant == 'console':
+        title = '科技终端 · 3 倍咨询转化公式拆解'
+        body = '精准获客等于痛点场景乘以证据对比。实测痛点开场完播 88%，核对清单跑通获客闭环。'
+        captions = [
+            [0.0, b1, '核心公式：痛点场景 × 证据对比 = 3倍精准咨询。'],
+            [b1, b2, '遥测实测：结构化图解完播 88%，远超纯参数口播。'],
+            [b2, d, '按三项核对清单落地，稳定产出高咨询视频。'],
+        ]
+        beats = [
+            {
+                'start': 0.0, 'end': b1, 'kind': 'opening', 'layout': 'formula',
+                'headline': '科技终端 · 获客公式推演', 'label': '核心公式',
+                'subline': style_desc[:28], 'cue': '3倍咨询', 'cue_at': 0.45,
+                'keywords': ['公式', '场景'], 'motif': 'shield', 'stamp': '系统推演', 'scene_bg': 'classroom',
+                'text': captions[0][2], 'formula': _FORMULA_GROWTH,
+            },
+            {
+                'start': b1, 'end': b2, 'kind': 'number', 'layout': 'bars',
+                'headline': '不同内容形态完播率遥测', 'label': '数据遥测',
+                'subline': 'CRT 柱状图一眼看清转化差距', 'cue': '88%', 'cue_at': b1 + 0.4,
+                'keywords': ['88%', '完播'], 'motif': 'money', 'stamp': '实测数据', 'scene_bg': 'stage',
+                'text': captions[1][2], 'bars': _BARS_CONV,
+            },
+            {
+                'start': b2, 'end': d, 'kind': 'close', 'layout': 'receipt',
+                'headline': '高转化爆款核对清单', 'label': '落地清单',
+                'subline': '每条视频照单核查，稳定起量', 'cue': '闭环', 'cue_at': b2 + 0.4,
+                'keywords': ['清单', '闭环'], 'motif': 'map', 'stamp': '核验通过', 'scene_bg': 'hall',
+                'text': captions[2][2], 'receipt': _RECEIPT_AUDIT,
+            },
+        ]
+    elif variant == 'quest':
+        title = '冒险图鉴 · 从痛点到信任的通关路径'
+        body = '告别盲目发视频，一路打通痛点共鸣、证据拆解与信任成交三个地标，三步拿下精准咨询。'
+        captions = [
+            [0.0, b1, '告别盲目堆参数，场景图解让咨询翻 3 倍。'],
+            [b1, b2, '通关三大地标：痛点共鸣、证据拆解、信任成交。'],
+            [b2, d, '按三步图鉴落地，让客户主动来找你。'],
+        ]
+        beats = [
+            {
+                'start': 0.0, 'end': b1, 'kind': 'opening', 'layout': 'compare',
+                'headline': '冒险图鉴 · 策略对决', 'label': '策略对比',
+                'subline': style_desc[:28], 'cue': '3倍咨询', 'cue_at': 0.45,
+                'keywords': ['对比', '图鉴'], 'motif': 'shield', 'stamp': '策略对比', 'scene_bg': 'stage',
+                'text': captions[0][2], 'compare': _CMP_AD,
+            },
+            {
+                'start': b1, 'end': b2, 'kind': 'steps', 'layout': 'journey',
+                'headline': '客户信任升级通关路线', 'label': '通关地标',
+                'subline': 'RPG 地图串联核心说服节点', 'cue': '升级', 'cue_at': b1 + 0.4,
+                'keywords': ['地标', '信任'], 'motif': 'map', 'stamp': 'LEVEL UP', 'scene_bg': 'hall',
+                'text': captions[1][2], 'landmarks': ['痛点共鸣', '证据拆解', '信任成交'], 'level_up': True,
+            },
+            {
+                'start': b2, 'end': d, 'kind': 'close', 'layout': 'steps',
+                'headline': '三步跑通高咨询内容', 'label': '通关步骤',
+                'subline': '暖琥珀像素风，亲和力拉满', 'cue': '三步', 'cue_at': b2 + 0.4,
+                'keywords': ['三步', '获客'], 'motif': 'money', 'stamp': '任务达成', 'scene_bg': 'classroom',
+                'text': captions[2][2], 'steps': _STEPS_3,
+            },
+        ]
+    else:  # arcade
+        title = '街机闯关 · 三步拆解高咨询爆款'
+        body = '同样发视频，讲场景比堆参数咨询多 3 倍。实测结构化图解完播 88%，三步立刻起量。'
+        captions = [
+            [0.0, b1, '同样发视频，为什么别人咨询多 3 倍？'],
+            [b1, b2, '实测结构化像素图解完播 88%，远超纯参数介绍。'],
+            [b2, d, '按这三步闯关落地，让精准客户主动找你。'],
+        ]
+        beats = [
+            {
+                'start': 0.0, 'end': b1, 'kind': 'opening', 'layout': 'compare',
+                'headline': f'{style_name} · 爆款策略对决', 'label': '核心对比',
+                'subline': style_desc[:28], 'cue': '3倍咨询', 'cue_at': 0.45,
+                'keywords': ['对比', '场景'], 'motif': 'shield', 'stamp': '核心对比', 'scene_bg': 'stage',
+                'text': captions[0][2], 'compare': _CMP_AD,
+            },
+            {
+                'start': b1, 'end': b2, 'kind': 'number', 'layout': 'bars',
+                'headline': '不同表达方式完播率实测', 'label': '数据拆解',
+                'subline': '红金霓虹柱状图，视觉记忆强', 'cue': '88%', 'cue_at': b1 + 0.4,
+                'keywords': ['88%', '完播'], 'motif': 'money', 'stamp': '高分突破', 'scene_bg': 'classroom',
+                'text': captions[1][2], 'bars': _BARS_CONV,
+            },
+            {
+                'start': b2, 'end': d, 'kind': 'close', 'layout': 'steps',
+                'headline': '三步打造爆款获客视频', 'label': '三步落地',
+                'subline': '套用官方像素组件，高密输出', 'cue': '三步', 'cue_at': b2 + 0.4,
+                'keywords': ['三步', '获客'], 'motif': 'map', 'stamp': '通关指南', 'scene_bg': 'hall',
+                'text': captions[2][2], 'steps': _STEPS_3,
+            },
+        ]
+
+    sb = {
+        'title': title,
+        'duration': d,
+        'source': 'ai_storyboard',
+        'chapters': [
+            {'n': 1, 'title': f'{style_name}视觉开场', 'start': 0.0},
+            {'n': 2, 'title': '数据与逻辑拆解', 'start': b1},
+            {'n': 3, 'title': '三步行动落地', 'start': b2},
+        ],
+        'recap_points': [
+            {'title': '痛点直击', 'text': '开场点出真实业务卡点'},
+            {'title': '图解对比', 'text': '用官方像素组件一眼看懂'},
+            {'title': '精准获客', 'text': '三步结构带动主动咨询'},
+        ],
+        'beats': beats,
+    }
+    return title, body, captions, sb
+
+
+# Tailored 3-beat layout triads showcasing each of the 12 official Lanshu visual kits
+_LANSHU_PROFILES: dict[str, tuple[tuple[str, str, str], str]] = {
+    'editorial': (('compare', 'receipt', 'steps'), '暖白纸与朱红重点，适合高信任专业解析'),
+    'signal': (('bars', 'formula', 'steps'), '暗色科技遥测仪表盘，数据趋势一目了然'),
+    'notebook': (('compare', 'steps', 'bars'), '方格纸手帐荧光笔标记，亲切好读易收藏'),
+    'paper': (('compare', 'bars', 'steps'), '立体书折页弹出卡片，多层次视觉叙事'),
+    'comic': (('compare', 'bars', 'steps'), '波普漫画网点冲击波，强节奏抓注意力'),
+    'cinematic': (('bars', 'compare', 'steps'), '深色 3D 空间镜头推进，沉浸感与质感兼备'),
+    'drafting': (('formula', 'compare', 'steps'), '工程蓝图网格与公式标注，条理清晰严谨'),
+    'chalkboard': (('formula', 'bars', 'steps'), '黑板粉笔板书推演，老师讲课式高信任感'),
+    'clay': (('compare', 'bars', 'steps'), '3D 黏土小城圆润道具，生活化场景更易懂'),
+    'reasoning': (('formula', 'number', 'steps'), '逻辑公式与核心指标逐步推导，说服力强'),
+    'casefile': (('receipt', 'compare', 'steps'), '软木板案卷证据清单配红章，深度拆解利器'),
+    'sitcom': (('dialogue', 'receipt', 'steps'), '双人舞台对话配现场证据，还原客户真实问答'),
+}
+
+
+def _make_lanshu_demo(variant: str) -> tuple[str, str, list, dict]:
+    style_name, style_desc = LANSHU_STYLES[variant]
+    layouts, tagline = _LANSHU_PROFILES.get(variant, (('compare', 'bars', 'steps'), style_desc))
+    d = DEMO_DURATION
+    b1, b2 = round(d / 3.0, 2), round(2.0 * d / 3.0, 2)
+    title = f'{style_name} · 蓝书官方完全体示例'
+    body = f'{style_name}风格：{tagline}。用官方 HyperFrames 信息图讲清业务价值，实测完播率达 88%。'
+    captions = [
+        [0.0, b1, f'蓝书「{style_name}」：{tagline}。'],
+        [b1, b2, '官方组件搭配数据与证据拆解，完播率提升至 88%。'],
+        [b2, d, '三步跑通高转化内容，让精准客户主动咨询。'],
+    ]
+
+    def _beat(idx: int, start: float, end: float, layout: str) -> dict:
+        base = {
+            'start': start, 'end': end,
+            'kind': 'opening' if idx == 0 else ('close' if idx == 2 else 'number'),
+            'layout': layout,
+            'subline': style_desc[:30],
+            'cue_at': round(start + 0.4, 2),
+            'keywords': [style_name, '完全体'],
+            'motif': ('shield', 'money', 'map')[idx],
+            'scene_bg': ('stage', 'classroom', 'hall')[idx],
+            'text': captions[idx][2],
+        }
+        if layout == 'compare':
+            return {**base, 'headline': f'{style_name} · 信息图对比', 'label': '核心对比',
+                    'cue': '3倍咨询', 'stamp': '核心对比', 'compare': _CMP_AD}
+        if layout == 'bars':
+            return {**base, 'headline': '不同表达方式完播率对比', 'label': '数据拆解',
+                    'cue': '88%', 'stamp': '实测 88%', 'bars': _BARS_CONV}
+        if layout == 'formula':
+            return {**base, 'headline': f'{style_name} · 高转化公式推导', 'label': '公式推演',
+                    'cue': '3倍咨询', 'stamp': '核心公式', 'formula': _FORMULA_GROWTH}
+        if layout == 'receipt':
+            return {**base, 'headline': '高转化内容证据核对单', 'label': '证据清单',
+                    'cue': '闭环', 'stamp': '证据核验', 'receipt': _RECEIPT_AUDIT}
+        if layout == 'number':
+            return {**base, 'headline': '结构化图解实测完播率', 'label': '关键指标',
+                    'cue': '88%', 'stamp': '实测领先',
+                    'metric': {'value': 88, 'unit': '%', 'display': '88%', 'caption': '结构化信息图平均完播率'}}
+        if layout == 'dialogue':
+            return {**base, 'headline': '客户最常问的获客难题', 'label': '真实对话',
+                    'cue': '3倍咨询', 'stamp': '双人对话', 'dialogue': _DIALOGUE_DEMO}
+        return {**base, 'headline': '三步打造爆款获客视频', 'label': '三步落地',
+                'cue': '三步', 'stamp': '落地步骤', 'steps': _STEPS_3}
+
+    beats = [
+        _beat(0, 0.0, b1, layouts[0]),
+        _beat(1, b1, b2, layouts[1]),
+        _beat(2, b2, d, layouts[2]),
+    ]
+    sb = {
+        'title': title,
+        'duration': d,
+        'source': 'ai_storyboard',
+        'chapters': [
+            {'n': 1, 'title': f'{style_name}核心风格', 'start': 0.0},
+            {'n': 2, 'title': '证据与数据拆解', 'start': b1},
+            {'n': 3, 'title': '三步行动落地', 'start': b2},
+        ],
+        'recap_points': [
+            {'title': '风格辨识', 'text': tagline[:24]},
+            {'title': '结构图解', 'text': '官方 HyperFrames 组件直观表达'},
+            {'title': '高效获客', 'text': '三步闭环提升精准咨询'},
+        ],
+        'beats': beats,
+    }
+    return title, body, captions, sb
+
+
+def ensure_style_demo(
+    data_dir: Path,
+    scheme: str,
+    variant: str,
+    *,
+    skill_dir: Path,
+    force: bool = False,
+) -> Path | None:
     if scheme == 'pixel' and variant not in PIXEL_STYLES:
         return None
     if scheme == 'lanshu' and variant not in LANSHU_STYLES:
@@ -141,29 +425,25 @@ def ensure_style_demo(data_dir: Path, scheme: str, variant: str, *, skill_dir: P
     if scheme not in ('pixel', 'lanshu'):
         return None
 
-    demo_dir = Path(data_dir) / 'video-style-demos' / scheme
-    target = demo_dir / f'{variant}.mp4'
-    if target.is_file() and target.stat().st_size > 1024:
+    target, meta_path = _demo_paths(data_dir, scheme, variant)
+    if not force and is_demo_fresh(data_dir, scheme, variant):
         return target
 
+    demo_dir = target.parent
     demo_dir.mkdir(parents=True, exist_ok=True)
     lock_path = demo_dir / f'.{variant}.lock'
     with lock_path.open('a') as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
-        if target.is_file() and target.stat().st_size > 1024:
+        if not force and is_demo_fresh(data_dir, scheme, variant):
             return target
         with TemporaryDirectory(prefix=f'.demo-{scheme}-{variant}-', dir=demo_dir) as tmp:
             work = Path(tmp)
+            engine_used = 'pixkit'
+            hf_error = None
             if scheme == 'pixel':
-                title, body, captions = _DEMO_SCRIPTS.get(variant, _DEMO_SCRIPTS['arcade'])
-                style_name, style_desc = PIXEL_STYLES[variant]
-                _write_demo_audio(work / 'narration.wav', seconds=4.2, chime=False)
+                title, body, captions, sb = _make_pixel_demo(variant)
+                _write_demo_audio(work / 'narration.wav', seconds=DEMO_DURATION, style='pixel')
                 (work / 'captions.json').write_text(json.dumps(captions, ensure_ascii=False), encoding='utf-8')
-                sb = _demo_rich_storyboard(title, style_name, style_desc, duration=4.2)
-                if variant == 'quest':
-                    sb['beats'][1]['layout'] = 'journey'
-                    sb['beats'][1]['landmarks'] = ['痛点', '方案', '信任']
-                    sb['beats'][1]['level_up'] = True
                 (work / 'storyboard.json').write_text(json.dumps(sb, ensure_ascii=False), encoding='utf-8')
                 manifest = work / 'job.json'
                 manifest.write_text(json.dumps({
@@ -177,43 +457,159 @@ def ensure_style_demo(data_dir: Path, scheme: str, variant: str, *, skill_dir: P
                 }, ensure_ascii=False), encoding='utf-8')
                 render_pixel(manifest, skill_dir)
                 rendered = work / 'video.mp4'
+                engine_used = 'pixkit'
             else:
-                style_name, style_desc = LANSHU_STYLES[variant]
-                title = f'{style_name} · 官方风格示例'
-                body = f'{style_desc}。用结构化信息图讲清业务重点，让客户一眼看懂核心价值。'
-                captions = [
-                    [0.0, 1.4, f'{style_name}：同样发内容，讲场景比堆参数更易转化。'],
-                    [1.4, 2.8, '实测结构化图解完播率达 85%，明显领先纯口播。'],
-                    [2.8, 4.2, '锁定痛点、图表拆解、自然留钩，三步跑通获客。'],
-                ]
-                _write_demo_audio(work / 'narration.wav', seconds=4.2, chime=True)
+                title, body, captions, sb = _make_lanshu_demo(variant)
+                _write_demo_audio(work / 'narration.wav', seconds=DEMO_DURATION, style='lanshu')
                 (work / 'captions.json').write_text(json.dumps(captions, ensure_ascii=False), encoding='utf-8')
-                sb = _demo_rich_storyboard(title, style_name, style_desc, duration=4.2)
                 (work / 'storyboard.json').write_text(json.dumps(sb, ensure_ascii=False), encoding='utf-8')
                 manifest = work / 'job.json'
                 manifest.write_text(json.dumps({
-                    'title': title, 'body': body, 'scheme': 'lanshu', 'variant': variant,
-                    'external_covers': True, 'prompt': '',
+                    'title': title,
+                    'body': body,
+                    'scheme': 'lanshu',
+                    'variant': variant,
+                    'external_covers': True,
+                    'prompt': '',
                 }, ensure_ascii=False), encoding='utf-8')
                 if lanshu_hf_ready():
                     try:
                         render_lanshu(manifest)
                         mix_narration(work)
                         rendered = work / 'video.mp4'
+                        engine_used = 'hyperframes'
                     except Exception as exc:
-                        LOG.warning('HyperFrames style demo failed for %s (%s); using built-in fallback', variant, exc)
+                        hf_error = f'{type(exc).__name__}: {str(exc)[:240]}'
+                        LOG.warning('HyperFrames style demo failed for %s (%s); using built-in fallback', variant, hf_error)
                         rendered = render_builtin_lanshu(
                             work, {'title': title, 'body': body, 'variant': variant, 'prompt': ''}, sb,
-                            width=960, height=540, fps=20, include_outro=False,
+                            width=1280, height=720, fps=24, include_outro=False,
                         )
+                        engine_used = 'builtin'
                 else:
                     rendered = render_builtin_lanshu(
                         work, {'title': title, 'body': body, 'variant': variant, 'prompt': ''}, sb,
-                        width=960, height=540, fps=20, include_outro=False,
+                        width=1280, height=720, fps=24, include_outro=False,
                     )
+                    engine_used = 'builtin'
+
             if rendered.is_file() and rendered.stat().st_size > 1024:
                 staging = demo_dir / f'.tmp-{variant}.mp4'
                 staging.write_bytes(rendered.read_bytes())
                 staging.replace(target)
+                probe = _probe_mp4(target)
+                meta = {
+                    'version': DEMO_VERSION,
+                    'scheme': scheme,
+                    'variant': variant,
+                    'engine': engine_used,
+                    **probe,
+                    'hf_error': hf_error,
+                    'updated_at': _now_iso(),
+                }
+                meta_tmp = demo_dir / f'.tmp-{variant}.meta.json'
+                meta_tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8')
+                meta_tmp.replace(meta_path)
                 return target
     return None
+
+
+def demos_status(data_dir: Path) -> dict:
+    """Summarize freshness and engine coverage for all 15 Pixel + Lanshu style demos."""
+    data_dir = Path(data_dir).resolve()
+    hf_ready = lanshu_hf_ready()
+    fresh_pixel = 0
+    fresh_hyperframes = 0
+    builtin_fallback = 0
+    pending: list[str] = []
+    errors: dict[str, str] = {}
+
+    for variant in PIXEL_STYLES:
+        if is_demo_fresh(data_dir, 'pixel', variant, require_hyperframes=hf_ready):
+            fresh_pixel += 1
+        else:
+            pending.append(f'pixel/{variant}')
+
+    for variant in LANSHU_STYLES:
+        meta = read_demo_meta(data_dir, 'lanshu', variant)
+        if is_demo_fresh(data_dir, 'lanshu', variant, require_hyperframes=hf_ready):
+            if meta and meta.get('engine') == 'hyperframes':
+                fresh_hyperframes += 1
+            else:
+                builtin_fallback += 1
+        else:
+            pending.append(f'lanshu/{variant}')
+        if meta and meta.get('hf_error'):
+            errors[f'lanshu/{variant}'] = str(meta['hf_error'])
+
+    total = len(PIXEL_STYLES) + len(LANSHU_STYLES)
+    ready = fresh_pixel + fresh_hyperframes + builtin_fallback
+    key = str(data_dir)
+    with _WARM_LOCK:
+        th = _WARM_THREADS.get(key)
+        warming = bool(th and th.is_alive())
+        warm_info = dict(_WARM_STATE.get(key) or {})
+
+    if ready >= total and not warming:
+        state = 'ready'
+    elif warming:
+        state = 'warming'
+    elif ready > 0:
+        state = 'partial'
+    else:
+        state = 'pending'
+
+    return {
+        'version': DEMO_VERSION,
+        'total': total,
+        'ready': ready,
+        'fresh_pixel': fresh_pixel,
+        'fresh_hyperframes': fresh_hyperframes,
+        'builtin_fallback': builtin_fallback,
+        'pending': pending,
+        'errors': errors,
+        'state': state,
+        'current': warm_info.get('current') if warming else None,
+    }
+
+
+def ensure_all_style_demos_async(
+    data_dir: Path,
+    *,
+    skill_dir: Path,
+    force: bool = False,
+) -> bool:
+    """Start a single-flight low-priority background thread to pre-warm/update all 15 style demos."""
+    if not force:
+        if os.environ.get('PYTEST_CURRENT_TEST'):
+            return False
+        if os.environ.get('ACQUISITION_AUTO_DEMOS', '1').strip().lower() in ('0', 'false', 'no', 'off'):
+            return False
+        if demos_status(data_dir)['state'] == 'ready':
+            return False
+
+    data_path = Path(data_dir).resolve()
+    key = str(data_path)
+    with _WARM_LOCK:
+        existing = _WARM_THREADS.get(key)
+        if existing and existing.is_alive():
+            return False
+
+        def _runner() -> None:
+            targets = [('pixel', v) for v in PIXEL_STYLES] + [('lanshu', v) for v in LANSHU_STYLES]
+            for scheme, variant in targets:
+                if not force and is_demo_fresh(data_path, scheme, variant):
+                    continue
+                with _WARM_LOCK:
+                    _WARM_STATE[key] = {'current': f'{scheme}/{variant}', 'updated_at': _now_iso()}
+                try:
+                    ensure_style_demo(data_path, scheme, variant, skill_dir=skill_dir, force=force)
+                except Exception as exc:
+                    LOG.warning('Background style demo %s/%s failed: %s', scheme, variant, exc)
+            with _WARM_LOCK:
+                _WARM_STATE.pop(key, None)
+
+        thread = Thread(target=_runner, name='style-demos-warmup', daemon=True)
+        _WARM_THREADS[key] = thread
+        thread.start()
+        return True

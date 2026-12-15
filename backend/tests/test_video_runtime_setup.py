@@ -155,3 +155,44 @@ def test_health_and_runtime_install_endpoints_enforce_admin_and_report_status(en
     assert resp.status_code == 202
     assert resp.json()["started"] is True
     assert triggered == [(app.state.data_dir, True)]
+
+
+def test_versioned_style_demos_invalidation_and_refresh_endpoint(env, monkeypatch):
+    from scripts import style_demos
+
+    app, client, _, users = env
+    data_dir = app.state.data_dir
+    demo_mp4 = data_dir / "video-style-demos" / "lanshu" / "editorial.mp4"
+    demo_meta = data_dir / "video-style-demos" / "lanshu" / "editorial.meta.json"
+    demo_mp4.parent.mkdir(parents=True, exist_ok=True)
+    demo_mp4.write_bytes(b"0" * 4096)
+
+    # Unversioned legacy demo is treated as stale
+    assert style_demos.is_demo_fresh(data_dir, "lanshu", "editorial", require_hyperframes=True) is False
+
+    # Builtin fallback demo is stale when HyperFrames is required
+    demo_meta.write_text(json.dumps({"version": style_demos.DEMO_VERSION, "engine": "builtin"}), encoding="utf-8")
+    assert style_demos.is_demo_fresh(data_dir, "lanshu", "editorial", require_hyperframes=True) is False
+    assert style_demos.is_demo_fresh(data_dir, "lanshu", "editorial", require_hyperframes=False) is True
+
+    # Matching version + hyperframes engine is fresh
+    demo_meta.write_text(json.dumps({"version": style_demos.DEMO_VERSION, "engine": "hyperframes"}), encoding="utf-8")
+    assert style_demos.is_demo_fresh(data_dir, "lanshu", "editorial", require_hyperframes=True) is True
+
+    # Health & runtime-status expose video_demos summary
+    health = client.get("/api/health").json()
+    assert health["video_demos"]["version"] == style_demos.DEMO_VERSION
+    assert health["video_demos"]["total"] == 15
+
+    # Refresh endpoint is admin-only
+    refreshed = []
+    monkeypatch.setattr(
+        style_demos,
+        "ensure_all_style_demos_async",
+        lambda d, *, skill_dir, force=False: refreshed.append((Path(d), force)) or True,
+    )
+    assert users["member"].post("/api/assets/pixel/demos/refresh").status_code == 403
+    r = client.post("/api/assets/pixel/demos/refresh")
+    assert r.status_code == 202
+    assert r.json()["started"] is True
+    assert refreshed == [(data_dir, True)]
