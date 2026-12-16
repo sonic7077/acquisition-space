@@ -1335,6 +1335,11 @@ def create_app(data_dir=None):
         skeleton = data['skeleton'] if 'skeleton' in data else saved_layout.get('skeleton')
         ref_title = str(data.get('reference_title') if 'reference_title' in data else saved_layout.get('reference_title') or '').strip()
         ref_url = str(data.get('reference_url') if 'reference_url' in data else saved_layout.get('reference_url') or '').strip()
+        baoyu_cjk_format = bool(
+            data['baoyu_cjk_format']
+            if 'baoyu_cjk_format' in data
+            else saved_layout.get('baoyu_cjk_format', True)
+        )
 
         rendered = render_mofang_wechat_html(
             body,
@@ -1343,6 +1348,7 @@ def create_app(data_dir=None):
             custom_primary=custom_primary,
             custom_palette=custom_palette if isinstance(custom_palette, dict) else None,
             skeleton=skeleton if isinstance(skeleton, list) else None,
+            baoyu_cjk_format=baoyu_cjk_format,
         )
         layout_cfg = {
             'theme_id': rendered['theme_id'],
@@ -1352,6 +1358,7 @@ def create_app(data_dir=None):
             'skeleton': skeleton[:40] if isinstance(skeleton, list) and skeleton else [],
             'reference_title': ref_title,
             'reference_url': ref_url,
+            'baoyu_cjk_format': baoyu_cjk_format,
             'updated_at': now(),
         }
         if save_to_draft and draft is not None:

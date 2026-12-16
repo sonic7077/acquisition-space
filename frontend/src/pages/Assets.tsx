@@ -552,7 +552,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               {selectedDraft.publish_derivative && <small>{formatName(selectedDraft.skill)}</small>}
             </div>
             {showGeneration ? <PixelMediaPanel key={selectedDraft.id + ":" + selectedDraft.version}
-              draftId={selectedDraft.id} version={selectedDraft.version} run={c.run}
+              draftId={selectedDraft.id} version={selectedDraft.version} draft={selectedDraft} run={c.run}
               onAttached={() => markGenerated(selectedDraft.id, selectedDraft.version)}
               onOpenVoiceSettings={() => {
                 closeUpload();

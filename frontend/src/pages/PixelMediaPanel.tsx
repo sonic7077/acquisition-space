@@ -1,9 +1,10 @@
 import { Loader2, Volume2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { api, post } from "../api";
+import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import type { Ctx } from "../context";
+import WechatLayoutPanel from "./WechatLayoutPanel";
 
 type Gender = "male" | "female";
 type Voice = Gender | "minimax";
@@ -176,9 +177,10 @@ function StyleDemo({ title, src, onClose }: { title: string; src: string; onClos
   </dialog>;
 }
 
-export default function PixelMediaPanel({ draftId, version, run, onAttached, onOpenVoiceSettings }: {
+export default function PixelMediaPanel({ draftId, version, draft, run, onAttached, onOpenVoiceSettings }: {
   draftId: string;
   version: number;
+  draft?: Row;
   run: Ctx["run"];
   onAttached: () => void;
   onOpenVoiceSettings?: () => void;
@@ -591,17 +593,61 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     {accessReady && config.using_system_media && config.enabled && (
       <p className="muted" style={{ fontSize: 12 }}>当前使用管理员配置的系统级音视频服务与默认音色/形象。</p>
     )}
-    {accessReady && !config.enabled && !active && !job?.recoverable && <div role="status">
+    {accessReady && !config.enabled && !active && !job?.recoverable && schemeId !== "wechat_mofang" && <div role="status">
       <p>当前无法生成视频，请联系管理员检查「音频配置」与视频生成开关。</p>
       {!!config.unavailable_reasons?.length && (
         <ul className="muted" style={{ margin: "6px 0 0 18px", fontSize: 12, padding: 0 }}>
           {config.unavailable_reasons.map((reason, idx) => <li key={idx}>{reason}</li>)}
         </ul>
       )}
+      {draft && (
+        <div className="button-row" style={{ marginTop: 10 }}>
+          <button type="button" className="primary" onClick={() => setSchemeId("wechat_mofang")}>
+            切换为「公众号精排图文（魔方 × 宝玉融合）」
+          </button>
+        </div>
+      )}
     </div>}
-    {accessReady && config.enabled && (!previewReady || editing) && !active && !job?.recoverable && <form onSubmit={generate}>
+    {accessReady && schemeId === "wechat_mofang" && draft && (
+      <div style={{ display: "grid", gap: 10 }}>
+        <Field label="生成方案"><select value={schemeId} disabled={busy} onChange={event => {
+          const val = event.target.value;
+          if (val === "wechat_mofang") {
+            setSchemeId("wechat_mofang");
+            return;
+          }
+          const next = schemes.find(item => item.id === val);
+          if (next) {
+            const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
+            setSchemeId(next.id);
+            setVariantId(nextVariant.id);
+            setAspectRatio(next.default_aspect ?? (next.id === "framevideo" ? "9:16" : "16:9"));
+            if (next.id === "framevideo" && nextVariant.id === "agent") {
+              setDigitalPerson("public");
+            }
+          }
+        }}>
+          {schemes.map(item => <option value={item.id} key={item.id} disabled={!config.enabled || item.variants.every(style => style.available === false)}>
+            {item.name}
+          </option>)}
+          <option value="wechat_mofang">公众号精排图文（魔方 × 宝玉融合 · 50 主题）</option>
+        </select></Field>
+        <WechatLayoutPanel
+          key={`mf-gen-${draft.id}:${draft.version}`}
+          draft={draft}
+          run={run}
+          onSaved={onAttached}
+        />
+      </div>
+    )}
+    {accessReady && config.enabled && schemeId !== "wechat_mofang" && (!previewReady || editing) && !active && !job?.recoverable && <form onSubmit={generate}>
       <Field label="生成方案"><select value={scheme.id} disabled={busy} onChange={event => {
-        const next = schemes.find(item => item.id === event.target.value);
+        const val = event.target.value;
+        if (val === "wechat_mofang") {
+          setSchemeId("wechat_mofang");
+          return;
+        }
+        const next = schemes.find(item => item.id === val);
         if (next) {
           const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
           setSchemeId(next.id);
@@ -615,6 +661,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         {schemes.map(item => <option value={item.id} key={item.id} disabled={item.variants.every(style => style.available === false)}>
           {item.name}
         </option>)}
+        {draft && <option value="wechat_mofang">公众号精排图文（魔方 × 宝玉融合 · 50 主题）</option>}
       </select></Field>
       {activeVariants.length > 1 ? (
         <div className="pixel-style-options">

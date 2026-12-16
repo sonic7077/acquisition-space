@@ -194,6 +194,7 @@ def render_wechat_html(
         custom_primary=cfg.get("custom_primary"),
         custom_palette=cfg.get("custom_palette") if isinstance(cfg.get("custom_palette"), dict) else None,
         skeleton=cfg.get("skeleton") if isinstance(cfg.get("skeleton"), list) else None,
+        baoyu_cjk_format=bool(cfg.get("baoyu_cjk_format", True)),
     )
     return str(rendered["html"])
 

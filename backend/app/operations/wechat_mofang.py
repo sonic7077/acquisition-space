@@ -1,9 +1,10 @@
-"""WeChat Official Account typography & reference-skeleton layout engine (42-魔方排版).
+"""WeChat Official Account typography & reference-skeleton layout engine (42-魔方 × 宝玉融合版).
 
-Decouples article structural rhythm (18 WeChat-safe inline-styled HTML components)
-from color skin (12 calibrated themes, custom brand-color derivation, or
-reference-article palette extraction), plus SSRF-safe reference article skeleton
-extraction with 4-dimension feasibility scoring.
+Decouples article structural rhythm (20 WeChat-safe inline-styled HTML components,
+including comparison tables and compliance footnotes) from color skin (all 50 calibrated
+themes from 42-魔方排版, custom brand-color derivation, or reference-article palette
+extraction), combined with Baoyu-inspired zero-dependency CJK typography preprocessing
+and SSRF-safe reference article skeleton extraction with 4-dimension feasibility scoring.
 """
 from __future__ import annotations
 
@@ -52,9 +53,11 @@ COMPONENT_LABELS: dict[str, str] = {
     "divider": "虚线分割线",
     "bullet_list": "小圆环无序列表",
     "data_grid": "多列数据卡片网格",
+    "comparison_table": "多维度对比表格",
     "info_grid": "结构化信息网格",
     "verdict_card": "结尾深色判断卡片",
     "qa_block": "FAQ 问答块",
+    "footnotes_card": "条款与来源脚注",
     "image": "配图",
     "image_chart": "图表/SVG（自动降级）",
 }
@@ -291,6 +294,120 @@ MOFANG_THEMES: list[dict[str, Any]] = [
     },
 ]
 
+# Mark the 12 flagship hand-calibrated themes and assign UI theme groups
+_FLAGSHIP_GROUPS: dict[str, str] = {
+    "elegant-gold": "雅致系列",
+    "yuelu-zaowu": "品牌与创意",
+    "minimal-navy": "简约系列",
+    "focus-navy": "聚焦系列",
+    "nyt-classic": "品牌与创意",
+    "sspai-red": "品牌与创意",
+    "chinese": "品牌与创意",
+    "apple": "科技极简",
+    "mint-fresh": "品牌与创意",
+    "coffee-house": "品牌与创意",
+    "monochrome": "科技极简",
+    "wechat-native": "品牌与创意",
+}
+for _t in MOFANG_THEMES:
+    _t["featured"] = True
+    _t["group"] = _FLAGSHIP_GROUPS.get(_t["id"], "品牌与创意")
+
+
+def _build_calibrated_extra_theme(
+    tid: str,
+    name: str,
+    category: str,
+    group: str,
+    description: str,
+    primary: str,
+    accent: str,
+    card_bg: str,
+    quote_bg: str,
+    divider: str,
+    *,
+    bg_main: str = "#FFFFFF",
+    text_main: str = "#24292F",
+    industries: list[str] | None = None,
+) -> dict[str, Any]:
+    h_str = primary.lstrip("#")
+    r, g, b = int(h_str[:2], 16), int(h_str[2:4], 16), int(h_str[4:], 16)
+    # Soft outer frame tinted 14% toward primary so cards stand out cleanly on WeChat canvas
+    or_, og, ob = int(255 * 0.86 + r * 0.14), int(255 * 0.86 + g * 0.14), int(255 * 0.86 + b * 0.14)
+    bg_outer = f"#{or_:02X}{og:02X}{ob:02X}"
+    return {
+        "id": tid,
+        "name": name,
+        "category": category,
+        "group": group,
+        "featured": False,
+        "industries": industries or ["综合", "科普", "专栏"],
+        "description": description,
+        "palette": {
+            "primary": primary,
+            "accent": accent,
+            "bg_main": bg_main,
+            "bg_outer": bg_outer,
+            "text_main": text_main,
+            "text_dark_bg": bg_main if bg_main != "#FFFFFF" else "#FFFFFF",
+            "card_bg": card_bg,
+            "quote_bg": quote_bg,
+            "highlight_bg": f"rgba({r}, {g}, {b}, 0.12)",
+            "divider": divider,
+        },
+    }
+
+
+# Remaining 38 calibrated themes from 42-魔方排版 (50 themes total, syntax & contrast calibrated)
+_EXTRA_MOFANG_SPECS: list[tuple[Any, ...]] = [
+    # 雅致系列 (7 more + elegant-gold = 8)
+    ("elegant-navy", "雅致·深海蓝", "雅致商务", "雅致系列", "层次丰富的深海蓝商务调，适合金融与深度解析", "#1F4F8A", "#163A68", "#F4F6F9", "#1E293B", "#B7C7DA"),
+    ("elegant-blue", "雅致·宝石蓝", "雅致商务", "雅致系列", "明澈宝石蓝与柔和底卡，兼顾理性与高级感", "#4B6EF5", "#3751B4", "#F6F8FF", "#1E293B", "#C5D0FA"),
+    ("elegant-sky", "雅致·天空蓝", "雅致清爽", "雅致系列", "柔和天空蓝调，轻盈清晰、适合方案讲解", "#3A7FD5", "#295A96", "#F5F9FD", "#1F2937", "#BFD3ED"),
+    ("elegant-green", "雅致·翡翠绿", "雅致健康", "雅致系列", "沉静翡翠绿与浅绿底卡，适合医疗与健康规划", "#2BAE85", "#19644D", "#F4FBF9", "#17332A", "#B8D8CE"),
+    ("elegant-orange", "雅致·暖阳橙", "雅致活力", "雅致系列", "温润琥珀橙调，提升重点卡片辨识度", "#D97724", "#7E4E1E", "#FFFAF5", "#2F241A", "#E3CFBA"),
+    ("elegant-red", "雅致·中国红", "雅致醒目", "雅致系列", "端庄正红点缀，适合避坑警示与政策要点", "#DC4A42", "#983A35", "#FEF7F6", "#2D1E1E", "#EEC6C4"),
+    ("elegant-gray", "雅致·紫灰调", "雅致人文", "雅致系列", "克制灰紫调性，适合深度思考与管理专栏", "#7D3C98", "#5B2C6F", "#F7F5FA", "#26222B", "#D2C4DC"),
+    # 简约系列 (7 more + minimal-navy = 8)
+    ("minimal-gold", "简约·古铜金", "简约商务", "简约系列", "低调奢华古铜金搭配极简浅灰底卡", "#B88C4A", "#6B5534", "#F9FAFB", "#272522", "#DBD2C4"),
+    ("minimal-blue", "简约·宝石蓝", "简约科技", "简约系列", "干净利落的科技蓝调，减少视觉干扰", "#4B6EF5", "#3751B4", "#F9FAFB", "#1F2430", "#C5D0FA"),
+    ("minimal-sky", "简约·天空蓝", "简约清爽", "简约系列", "轻盈通透蓝调，适合高频日更科普", "#3A7FD5", "#295A96", "#F9FAFB", "#1E293B", "#BFD3ED"),
+    ("minimal-green", "简约·翡翠绿", "简约健康", "简约系列", "自然清新翡翠绿，阅读舒适不刺眼", "#2BAE85", "#19644D", "#F9FAFB", "#1A2E27", "#B8D8CE"),
+    ("minimal-orange", "简约·暖阳橙", "简约干货", "简约系列", "明快活力橙搭配纯净白底，干货利落", "#D97724", "#7E4E1E", "#F9FAFB", "#2C241D", "#E3CFBA"),
+    ("minimal-red", "简约·中国红", "简约观点", "简约系列", "大气红黑对比，直奔核心结论", "#DC4A42", "#983A35", "#F9FAFB", "#2B2020", "#EEC6C4"),
+    ("minimal-gray", "简约·高级灰紫", "简约克制", "简约系列", "中性克制色调，聚焦内容结构本身", "#7D3C98", "#5B2C6F", "#F9FAFB", "#25232A", "#CFC7D6"),
+    # 聚焦系列 (7 more + focus-navy = 8)
+    ("focus-gold", "聚焦·古铜金", "聚焦长文", "聚焦系列", "左侧金色视觉锚点，引导逐段深度阅读", "#B88C4A", "#6B5534", "#FCFAF7", "#2B2722", "#DBD2C4"),
+    ("focus-blue", "聚焦·宝石蓝", "聚焦报告", "聚焦系列", "左侧色条聚焦阅读，适合拆解测评与对比", "#4B6EF5", "#3751B4", "#F6F8FF", "#1E2538", "#C5D0FA"),
+    ("focus-sky", "聚焦·天空蓝", "聚焦科普", "聚焦系列", "清亮天蓝聚焦排版，适合问答与流程指南", "#3A7FD5", "#295A96", "#F5F9FD", "#1B2838", "#BFD3ED"),
+    ("focus-green", "聚焦·翡翠绿", "聚焦医疗", "聚焦系列", "翡翠绿聚焦卡片，适合医疗与理赔解读", "#2BAE85", "#19644D", "#F4FBF9", "#173128", "#B8D8CE"),
+    ("focus-orange", "聚焦·暖阳橙", "聚焦干货", "聚焦系列", "暖橙色聚焦提示，强化关键数据与动作", "#D97724", "#7E4E1E", "#FFFAF5", "#2E2318", "#E3CFBA"),
+    ("focus-red", "聚焦·中国红", "聚焦避坑", "聚焦系列", "红条聚焦警示，突出限制条件与避坑提醒", "#DC4A42", "#983A35", "#FEF7F6", "#2E1D1D", "#EEC6C4"),
+    ("focus-gray", "聚焦·灰紫专栏", "聚焦思考", "聚焦系列", "沉稳紫灰聚焦线，适合方法论长文", "#7D3C98", "#5B2C6F", "#F7F5FA", "#26212C", "#D0C4DA"),
+    # 醒目系列 (8)
+    ("bold-navy", "醒目·深海蓝", "醒目强对比", "醒目系列", "高辨识度深海蓝，适合重磅产品横评", "#1F4F8A", "#2E6BB5", "#F4F6F9", "#16263A", "#B7C7DA"),
+    ("bold-gold", "醒目·古铜金", "醒目高端", "醒目系列", "视觉冲击古铜金调，适合高端财富与保障专题", "#B88C4A", "#8F7246", "#FCFAF7", "#29241D", "#DBD2C4"),
+    ("bold-blue", "醒目·宝石蓝", "醒目科技", "醒目系列", "亮眼宝石蓝主色，适合教程与工具合集", "#4B6EF5", "#3B5BDB", "#F6F8FF", "#1A2238", "#C5D0FA"),
+    ("bold-sky", "醒目·天空蓝", "醒目清新", "醒目系列", "明快天空蓝调，结构区块边界分明", "#3A7FD5", "#2563EB", "#F5F9FD", "#1A283A", "#BFD3ED"),
+    ("bold-green", "醒目·翡翠绿", "醒目活力", "醒目系列", "高饱和翡翠绿，重点数据一目了然", "#1E9E75", "#2BAE85", "#F4FBF9", "#153027", "#B8D8CE"),
+    ("bold-orange", "醒目·暖阳橙", "醒目爆款", "醒目系列", "高转化暖阳橙，适合清单汇总与活动指南", "#E07A1F", "#B45D14", "#FFFAF5", "#2F2217", "#E3CFBA"),
+    ("bold-red", "醒目·中国红", "醒目警示", "醒目系列", "强视觉冲击中国红，适合爆款辟谣与避坑", "#E04840", "#B8322C", "#FEF7F6", "#2E1B1B", "#EEC6C4"),
+    ("bold-gray", "醒目·高级紫灰", "醒目创意", "醒目系列", "质感紫灰主色，兼顾辨识度与品味", "#7D3C98", "#6C3483", "#F6F7F8", "#27212C", "#C6CACF"),
+    # 科技极简 & 品牌创意 (9 more -> total 50!)
+    ("bytedance", "字节跳动风格", "科技文档", "科技极简", "科技大厂文档蓝白体系，清晰干练、适合方案拆解", "#1571F1", "#3385FF", "#F2F3F5", "#1D2129", "#B4D2FB"),
+    ("github-readme", "GitHub 文档风", "技术专栏", "科技极简", "开源技术文档风格，清爽理性、适合参数对照", "#0969DA", "#218BFF", "#F6F8FA", "#1F2328", "#B0CFF3"),
+    ("ink-minimal", "水墨极简", "东方意境", "科技极简", "水墨留白配沉雅紫墨点缀，适合叙事与个人随笔", "#5B3A70", "#7D5A94", "#FAFAFA", "#18181B", "#CFCFD4"),
+    ("default", "经典砖红默认", "经典通用", "品牌与创意", "42-魔方经典温暖砖红与米白卡，百搭各类公众号", "#B3593B", "#C87D62", "#FAF9F5", "#2D261F", "#E3C6B9"),
+    ("sunset-amber", "日落琥珀", "温暖叙事", "品牌与创意", "温暖日落琥珀色调，适合家庭案例与走心长文", "#A45A33", "#7F452A", "#FDF6EE", "#3D2C1E", "#E7C2AF"),
+    ("lavender-dream", "薰衣草梦境", "温柔美学", "品牌与创意", "柔和薰衣草紫与浅紫底卡，适合女性与家庭赛道", "#6B4C9A", "#5E4587", "#F5F0FF", "#2A2136", "#C9BCDF"),
+    ("bauhaus-primary", "包豪斯三原色", "现代设计", "品牌与创意", "经典包豪斯蓝主色与克制几何留白", "#004D9F", "#1A66B8", "#F6F9FC", "#1A1A1A", "#ADC6E0"),
+    ("sports", "活力运动绿", "健康运动", "品牌与创意", "活力翠绿主调，适合健康管理与生活方式", "#00995E", "#05875F", "#F5FAF7", "#1B2B24", "#AFD9CC"),
+    ("cyber", "赛博霓虹紫", "前沿科技", "品牌与创意", "前沿科技电光紫，适合 AI 工具与数码趋势", "#7C4DFF", "#6534E0", "#F8F5FF", "#1F1B2E", "#D8CAF9"),
+]
+
+for _spec in _EXTRA_MOFANG_SPECS:
+    MOFANG_THEMES.append(_build_calibrated_extra_theme(*_spec))
+
 THEMES_BY_ID: dict[str, dict[str, Any]] = {t["id"]: t for t in MOFANG_THEMES}
 DEFAULT_THEME_ID = "elegant-gold"
 
@@ -301,6 +418,8 @@ def list_mofang_themes() -> list[dict[str, Any]]:
             "id": t["id"],
             "name": t["name"],
             "category": t["category"],
+            "group": t.get("group") or "品牌与创意",
+            "featured": bool(t.get("featured")),
             "industries": list(t["industries"]),
             "description": t["description"],
             "palette": dict(t["palette"]),
@@ -791,9 +910,101 @@ def analyze_reference_article(*, url: str = "", html_source: str = "") -> dict[s
     }
 
 
-def _render_inline_rich(text: str, pal: dict[str, str]) -> str:
-    """Apply HTML-escaped inline emphasis: ==highlight==, **bold-primary**, __underline__."""
+_CJK_RANGE = r"\u4e00-\u9fff"
+_PROTECT_TOKEN_RE = re.compile(
+    r"(https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+|`[^`\n]+`|<[^<>\n]{1,120}>|\[\^[^\]]+\]|\[[^\]]+\]\([^)]+\))"
+)
+
+
+def format_baoyu_cjk_text(text: str) -> tuple[str, dict[str, int]]:
+    """Baoyu-inspired pure-Python CJK typography preprocessor (0 dependencies).
+
+    Normalizes:
+    1. CJK <-> Latin/Digit spacing (e.g. '康乐一生2026' -> '康乐一生 2026', '按30%' -> '按 30%')
+    2. Chinese-context half-width punctuation (, ; ? !) -> fullwidth (， ； ？ ！)
+    3. Straight double quotes around CJK text -> Chinese fullwidth quotes (“...”)
+    4. CJK-friendly Markdown **bold** boundaries so inner punctuation/spaces never break rendering
+    Protects URLs, inline code, HTML/tag snippets, Markdown links, and table delimiter rows.
+    """
+    stats = {"spaces_added": 0, "punct_normalized": 0, "quotes_converted": 0, "bold_fixed": 0}
+    if not text:
+        return "", stats
+
+    out_lines: list[str] = []
+    in_code_fence = False
+
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            out_lines.append(raw_line)
+            continue
+        if in_code_fence or re.match(r"^\|[\s:|\-]+\|$", stripped) or re.match(r"^[-_*]{3,}$", stripped):
+            out_lines.append(raw_line)
+            continue
+
+        # Protect URLs, inline code, HTML-like tags, footnote markers, Markdown links
+        saved: list[str] = []
+
+        def _stash(m: re.Match[str]) -> str:
+            idx = len(saved)
+            saved.append(m.group(0))
+            return f"\x00P{idx}\x00"
+
+        line = _PROTECT_TOKEN_RE.sub(_stash, raw_line)
+
+        # 1) Fix accidental spaces inside ** bold ** markers (remark-cjk-friendly)
+        line, n_b1 = re.subn(r"\*\*[ \t]+([^*\n]+?)[ \t]*\*\*", r"**\1**", line)
+        line, n_b2 = re.subn(r"\*\*([^*\n]+?)[ \t]+\*\*", r"**\1**", line)
+        stats["bold_fixed"] += n_b1 + n_b2
+
+        # 2) Convert straight ASCII quotes wrapping CJK text -> “...”
+        def _conv_quote(m: re.Match[str]) -> str:
+            stats["quotes_converted"] += 1
+            return f"“{m.group(1)}”"
+
+        line = re.sub(rf'"([^"\n]*[{_CJK_RANGE}][^"\n]*)"', _conv_quote, line)
+
+        # 3) Normalize half-width punctuation in Chinese context (preserve 3,993 digits, 16:9 ratios, Q:/A:)
+        line, n_p1 = re.subn(rf"(?<=[{_CJK_RANGE}%％\)）\]】」”])\s*,\s*(?=[{_CJK_RANGE}\dA-Za-z“（\(])", "，", line)
+        line, n_p2 = re.subn(rf"(?<=\d)\s*,\s*(?=[{_CJK_RANGE}])", "，", line)
+        line, n_p3 = re.subn(rf"(?<=[{_CJK_RANGE}])\s*;\s*", "；", line)
+        line, n_p4 = re.subn(rf"(?<=[{_CJK_RANGE}])\s*\?(?!\s*$|\S)", "？", line)
+        line, n_p5 = re.subn(rf"(?<=[{_CJK_RANGE}])\?(?=\s|$|[{_CJK_RANGE}”」）])", "？", line)
+        line, n_p6 = re.subn(rf"(?<=[{_CJK_RANGE}])!(?=\s|$|[{_CJK_RANGE}”」）])", "！", line)
+        stats["punct_normalized"] += n_p1 + n_p2 + n_p3 + n_p4 + n_p5 + n_p6
+
+        # Strip stray ASCII space directly adjacent to fullwidth CJK punctuation
+        line = re.sub(r"[ \t]+([，。；！？、：）】」”])", r"\1", line)
+        line = re.sub(r"([（【「“])[ \t]+", r"\1", line)
+
+        # 4) CJK <-> Latin/Digit spacing (baoyu autocorrect rule)
+        line, n_s1 = re.subn(rf"([{_CJK_RANGE}])([A-Za-z0-9])", r"\1 \2", line)
+        line, n_s2 = re.subn(rf"([A-Za-z0-9%％])([{_CJK_RANGE}])", r"\1 \2", line)
+        # Keep 'Q：' / 'A：' / '第 1 步' tidy without breaking existing Q： prefix
+        stats["spaces_added"] += n_s1 + n_s2
+
+        # Restore protected tokens (and add clean spacing around URLs adjacent to CJK)
+        for idx, tok in enumerate(saved):
+            placeholder = f"\x00P{idx}\x00"
+            if tok.startswith(("http://", "https://")):
+                line = re.sub(rf"([{_CJK_RANGE}])" + re.escape(placeholder), rf"\1 {placeholder}", line)
+                line = re.sub(re.escape(placeholder) + rf"([{_CJK_RANGE}])", rf"{placeholder} \1", line)
+            line = line.replace(placeholder, tok)
+
+        out_lines.append(line)
+
+    return "\n".join(out_lines), stats
+
+
+def _render_inline_rich(text: str, pal: dict[str, str], footnote_map: dict[str, int] | None = None) -> str:
+    """Apply HTML-escaped inline emphasis: ==highlight==, **bold-primary**, __underline__, `code`, [^fn]."""
     esc = html.escape(text)
+    esc = re.sub(
+        r"`([^`\n]{1,60})`",
+        lambda m: f'<code style="background-color:{pal["card_bg"]};color:{pal["primary"]};padding:1px 5px;border-radius:3px;font-size:13px;font-family:Menlo,Consolas,monospace;">{m.group(1)}</code>',
+        esc,
+    )
     esc = re.sub(
         r"==([^=\n]{1,80})==",
         lambda m: f'<span style="background-color:{pal["highlight_bg"]};padding:1px 5px;border-radius:3px;">{m.group(1)}</span>',
@@ -809,10 +1020,19 @@ def _render_inline_rich(text: str, pal: dict[str, str]) -> str:
         lambda m: f'<span style="border-bottom:2px solid {pal["accent"]};padding-bottom:1px;">{m.group(1)}</span>',
         esc,
     )
+    if footnote_map:
+        def _fn_sub(m: re.Match[str]) -> str:
+            key = m.group(1).strip()
+            num = footnote_map.get(key)
+            if num is None:
+                return m.group(0)
+            return f'<sup style="color:{pal["primary"]};font-weight:700;font-size:11px;margin-left:1px;">[{num}]</sup>'
+
+        esc = re.sub(r"\[\^([^\]]{1,24})\]", _fn_sub, esc)
     return esc
 
 
-def _render_inline_on_dark(text: str, pal: dict[str, str]) -> str:
+def _render_inline_on_dark(text: str, pal: dict[str, str], footnote_map: dict[str, int] | None = None) -> str:
     esc = html.escape(text)
     esc = re.sub(
         r"\*\*([^*\n]{1,100})\*\*",
@@ -824,13 +1044,65 @@ def _render_inline_on_dark(text: str, pal: dict[str, str]) -> str:
         lambda m: f'<strong style="color:{pal["accent"]};font-weight:700;">{m.group(1)}</strong>',
         esc,
     )
+    if footnote_map:
+        def _fn_sub(m: re.Match[str]) -> str:
+            num = footnote_map.get(m.group(1).strip())
+            if num is None:
+                return m.group(0)
+            return f'<sup style="color:{pal["accent"]};font-weight:700;font-size:11px;margin-left:1px;">[{num}]</sup>'
+
+        esc = re.sub(r"\[\^([^\]]{1,24})\]", _fn_sub, esc)
     return esc
 
 
-def _parse_markdown_blocks(body: str) -> list[dict[str, Any]]:
-    """Parse structured/Markdown WeChat article copy into typed blocks covering all 18 components."""
-    raw_lines = (body or "").splitlines()
+_CN_ORDINAL_ITEM_RE = re.compile(r"^(第[一二三四五六七八九十\d]+(?:点|条|项)?)[，,、:：]\s*(.+)$")
+_DISCLAIMER_RE = re.compile(
+    r"^(?:以上为|免责声明|风险提示|条款提示|温馨提示|特别提示|注[：:])|(?:具体以保险条款|合同特约为准|以实际合同为准)"
+)
+_TABLE_DIM_HEADERS = ("维度", "对比", "项目", "指标", "保障", "条款", "内容", "特点", "产品", "类别")
+_PLAIN_SECTION_CUES_RE = re.compile(
+    r"^(先说[^。！？]{1,12}|先看[^。！？]{1,12}|限制有[^。！？]{1,10}|再和[^。！？]{1,16}|再对比[^。！？]{1,14}|"
+    r"怎么选[^。！？]{0,12}|如何选[^。！？]{0,12}|价格上|保费上|核心区别[^。！？]{0,10}|两款[^。！？]{1,10})([。！？，：])(.*)$"
+)
+
+
+def _is_comparison_table(headers: list[str], rows: list[list[str]]) -> bool:
+    if len(headers) < 3 or not rows:
+        return False
+    if len(rows) >= 3:
+        return True
+    first_h = (headers[0] or "").strip()
+    if any(tok in first_h for tok in _TABLE_DIM_HEADERS):
+        return True
+    # Longer descriptive cells look much better as a comparison table than a narrow stat card grid
+    avg_len = sum(len(c) for r in rows for c in r) / max(1, sum(len(r) for r in rows))
+    return avg_len > 10
+
+
+def _parse_markdown_blocks(body: str) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Parse structured/Markdown or natural-prose WeChat copy into typed blocks + footnote index."""
+    # Pre-scan Markdown footnote definitions: [^id]: text
+    footnote_defs: list[tuple[str, str]] = []
+    footnote_map: dict[str, int] = {}
+    cleaned_lines: list[str] = []
+    for raw_l in (body or "").splitlines():
+        m_fn = re.match(r"^\[\^([^\]]{1,24})\]:\s*(.+)$", raw_l.strip())
+        if m_fn:
+            fid = m_fn.group(1).strip()
+            if fid not in footnote_map:
+                footnote_map[fid] = len(footnote_defs) + 1
+                footnote_defs.append((fid, m_fn.group(2).strip()))
+            continue
+        cleaned_lines.append(raw_l)
+
+    raw_lines = cleaned_lines
+    has_explicit_headings = any(
+        re.match(r"^(?:#{1,3}\s|[一二三四五六七八九十]+[、.．])", l.strip())
+        for l in raw_lines
+    )
+
     blocks: list[dict[str, Any]] = []
+    trailing_disclaimers: list[str] = []
     i = 0
     n = len(raw_lines)
 
@@ -846,7 +1118,7 @@ def _parse_markdown_blocks(body: str) -> list[dict[str, Any]]:
             i += 1
             continue
 
-        # Markdown table -> two_column (2 cols) or data_grid (3-4 cols)
+        # Markdown table -> two_column (2 cols) / comparison_table / data_grid
         if line.startswith("|") and line.endswith("|") and i + 1 < n and re.match(r"^\|[\s:|\-]+\|$", raw_lines[i + 1].strip()):
             headers = [c.strip() for c in line.strip("|").split("|")]
             i += 2
@@ -857,7 +1129,10 @@ def _parse_markdown_blocks(body: str) -> list[dict[str, Any]]:
             if len(headers) == 2 and rows:
                 blocks.append({"type": "two_column", "headers": headers, "rows": rows})
             elif len(headers) >= 3 and rows:
-                blocks.append({"type": "data_grid", "headers": headers, "rows": rows})
+                if _is_comparison_table(headers, rows):
+                    blocks.append({"type": "comparison_table", "headers": headers, "rows": rows})
+                else:
+                    blocks.append({"type": "data_grid", "headers": headers, "rows": rows})
             else:
                 blocks.append({"type": "paragraph", "text": " | ".join(headers)})
             continue
@@ -918,6 +1193,33 @@ def _parse_markdown_blocks(body: str) -> list[dict[str, Any]]:
                 blocks.append({"type": "section_heading", "text": f"{steps[0][0]} {steps[0][1]}".strip()})
             continue
 
+        # Consecutive Chinese ordinal items: 第一，... / 第二，... / 第三，...
+        if _CN_ORDINAL_ITEM_RE.match(line):
+            ord_items: list[tuple[str, str]] = []
+            j = i
+            while j < n:
+                cur = raw_lines[j].strip()
+                if not cur:
+                    j += 1
+                    continue
+                mo = _CN_ORDINAL_ITEM_RE.match(cur)
+                if not mo:
+                    break
+                content = mo.group(2).strip()
+                if "，" in content and len(content.split("，", 1)[0]) <= 16:
+                    k, v = content.split("，", 1)
+                    ord_items.append((k.strip(), v.strip()))
+                elif "：" in content and len(content.split("：", 1)[0]) <= 16:
+                    k, v = content.split("：", 1)
+                    ord_items.append((k.strip(), v.strip()))
+                else:
+                    ord_items.append((content, ""))
+                j += 1
+            if len(ord_items) >= 2:
+                blocks.append({"type": "numbered_list", "items": ord_items})
+                i = j
+                continue
+
         # Q&A block: Q:/问： followed by A:/答：
         mq = re.match(r"^(?:Q|问)\s*[:：]\s*(.+)$", line, flags=re.IGNORECASE)
         if mq and i + 1 < n:
@@ -965,19 +1267,52 @@ def _parse_markdown_blocks(body: str) -> list[dict[str, Any]]:
 
         # Structured key: value info_grid (2+ consecutive short-label lines)
         mkv = re.match(r"^([^：:]{2,10})[:：]\s*(.{4,})$", line)
-        if mkv and not line.startswith(("http://", "https://")):
+        if mkv and not line.startswith(("http://", "https://")) and not _DISCLAIMER_RE.search(line):
             kv_rows: list[tuple[str, str]] = []
             j = i
             while j < n:
                 cur = raw_lines[j].strip()
                 m2 = re.match(r"^([^：:]{2,10})[:：]\s*(.{2,})$", cur)
-                if not m2 or cur.startswith(("http://", "https://")):
+                if not m2 or cur.startswith(("http://", "https://")) or _DISCLAIMER_RE.search(cur):
                     break
                 kv_rows.append((m2.group(1).strip(), m2.group(2).strip()))
                 j += 1
             if len(kv_rows) >= 2:
                 blocks.append({"type": "info_grid", "rows": kv_rows})
                 i = j
+                continue
+
+        # Trailing insurance compliance / disclaimer line -> footnote card
+        remaining_nonempty = [l.strip() for l in raw_lines[i + 1:] if l.strip()]
+        if not remaining_nonempty and len(line) <= 120 and _DISCLAIMER_RE.search(line):
+            trailing_disclaimers.append(line)
+            i += 1
+            continue
+
+        # Natural Chinese plain-prose structure detection (only when copy lacks explicit Markdown headings)
+        if not has_explicit_headings and blocks:
+            m_cue = _PLAIN_SECTION_CUES_RE.match(line)
+            if m_cue:
+                cue_head = m_cue.group(1).strip()
+                cue_punct = m_cue.group(2)
+                cue_rest = m_cue.group(3).strip()
+                if cue_head in ("价格上", "保费上") and cue_rest:
+                    blocks.append({"type": "info_box", "title": "价格与投保条件核对", "items": [f"{cue_head}{cue_punct}{cue_rest}"]})
+                    i += 1
+                    continue
+                if cue_head.startswith("两款") and cue_rest:
+                    blocks.append({"type": "accent_paragraph", "text": line})
+                    i += 1
+                    continue
+                if cue_punct in ("。", "！", "？", "："):
+                    blocks.append({"type": "section_heading", "text": cue_head})
+                    if cue_rest:
+                        blocks.append({"type": "paragraph", "text": cue_rest})
+                    i += 1
+                    continue
+            if line.startswith(("所以它", "所以，", "总结来说", "一句话总结")) and len(line) <= 72:
+                blocks.append({"type": "blockquote", "text": line})
+                i += 1
                 continue
 
         # Default paragraph
@@ -989,7 +1324,15 @@ def _parse_markdown_blocks(body: str) -> list[dict[str, Any]]:
         if 20 <= len(blocks[0]["text"]) <= 160:
             blocks[0] = {"type": "intro_card", "text": blocks[0]["text"]}
 
-    return blocks
+    # Append unified footnotes / compliance disclaimer card at the bottom
+    if footnote_defs or trailing_disclaimers:
+        blocks.append({
+            "type": "footnotes_card",
+            "footnotes": [(footnote_map[fid], txt) for fid, txt in footnote_defs],
+            "notes": trailing_disclaimers,
+        })
+
+    return blocks, footnote_map
 
 
 def _apply_skeleton_cadence(blocks: list[dict[str, Any]], skeleton: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1047,11 +1390,19 @@ def _apply_skeleton_cadence(blocks: list[dict[str, Any]], skeleton: list[dict[st
     return out
 
 
-def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_num: int, is_first: bool, is_last: bool) -> str:
+def _render_block_html(
+    block: dict[str, Any],
+    pal: dict[str, str],
+    *,
+    section_num: int,
+    is_first: bool,
+    is_last: bool,
+    footnote_map: dict[str, int] | None = None,
+) -> str:
     btype = block["type"]
 
     if btype == "section_heading":
-        txt = _render_inline_rich(block["text"], pal)
+        txt = _render_inline_rich(block["text"], pal, footnote_map)
         return (
             '<section style="margin:34px 0 18px 0;box-sizing:border-box;">'
             '<section style="display:table;width:100%;box-sizing:border-box;">'
@@ -1068,7 +1419,7 @@ def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_nu
         )
 
     if btype == "subheading":
-        txt = _render_inline_rich(block["text"], pal)
+        txt = _render_inline_rich(block["text"], pal, footnote_map)
         return (
             f'<section style="margin:24px 0 14px 0;border-left:4px solid {pal["accent"]};padding-left:12px;box-sizing:border-box;">'
             f'<h3 style="font-size:16px;color:{pal["primary"]};margin:0;font-weight:700;line-height:1.45;">{txt}</h3>'
@@ -1077,7 +1428,7 @@ def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_nu
 
     if btype == "intro_card":
         margin = "0 0 24px 0" if is_first else "24px 0"
-        txt = _render_inline_on_dark(block["text"], pal)
+        txt = _render_inline_on_dark(block["text"], pal, footnote_map)
         return (
             f'<section style="background-color:{pal["quote_bg"]};padding:20px 18px;margin:{margin};border-radius:6px;box-sizing:border-box;">'
             f'<p style="font-size:15px;color:{pal["text_dark_bg"]};line-height:1.85;margin:0;letter-spacing:0.3px;">{txt}</p>'
@@ -1086,7 +1437,7 @@ def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_nu
 
     if btype == "verdict_card":
         margin = "28px 0 0 0" if is_last else "24px 0"
-        txt = _render_inline_on_dark(block["text"], pal)
+        txt = _render_inline_on_dark(block["text"], pal, footnote_map)
         return (
             f'<section style="background-color:{pal["quote_bg"]};padding:20px 18px;margin:{margin};border-radius:6px;box-sizing:border-box;">'
             f'<p style="font-size:15px;color:{pal["text_dark_bg"]};line-height:1.85;margin:0;letter-spacing:0.4px;">{txt}</p>'
@@ -1094,7 +1445,7 @@ def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_nu
         )
 
     if btype == "blockquote":
-        txt = _render_inline_rich(block["text"], pal)
+        txt = _render_inline_rich(block["text"], pal, footnote_map)
         return (
             f'<section style="background-color:{pal["highlight_bg"]};border-left:4px solid {pal["accent"]};'
             f'padding:14px 16px;margin:20px 0;border-radius:0 6px 6px 0;box-sizing:border-box;">'
@@ -1103,14 +1454,14 @@ def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_nu
         )
 
     if btype == "accent_paragraph":
-        txt = _render_inline_rich(block["text"], pal)
+        txt = _render_inline_rich(block["text"], pal, footnote_map)
         return (
             f'<p style="font-size:14.5px;color:{pal["text_main"]};line-height:1.8;margin:16px 0;'
             f'padding-left:14px;border-left:3px solid {pal["accent"]};box-sizing:border-box;">{txt}</p>'
         )
 
     if btype == "centered_quote":
-        txt = _render_inline_on_dark(block["text"], pal)
+        txt = _render_inline_on_dark(block["text"], pal, footnote_map)
         return (
             f'<section style="background-color:{pal["primary"]};padding:22px 18px;margin:28px 0;border-radius:6px;text-align:center;box-sizing:border-box;">'
             f'<p style="font-size:16px;color:{pal["text_dark_bg"]};line-height:1.75;margin:0;letter-spacing:0.8px;"><strong>{txt}</strong></p>'
@@ -1120,7 +1471,7 @@ def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_nu
     if btype == "info_box":
         title_txt = html.escape(block.get("title") or "核心要点")
         items_html = "".join(
-            f'<p style="font-size:14px;color:{pal["text_main"]};line-height:1.8;margin:0 0 8px 0;">{_render_inline_rich(it, pal)}</p>'
+            f'<p style="font-size:14px;color:{pal["text_main"]};line-height:1.8;margin:0 0 8px 0;">{_render_inline_rich(it, pal, footnote_map)}</p>'
             for it in (block.get("items") or [])
         )
         return (
@@ -1130,11 +1481,68 @@ def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_nu
             "</section>"
         )
 
+    if btype == "comparison_table":
+        headers = block.get("headers") or []
+        rows = block.get("rows") or []
+        col_count = max(len(headers), max((len(r) for r in rows), default=0))
+        th_cells = "".join(
+            f'<th style="padding:10px 8px;text-align:left;font-size:13px;font-weight:700;color:{pal["text_dark_bg"]};'
+            f'background-color:{pal["primary"]};border-bottom:1px solid {pal["divider"]};line-height:1.45;">'
+            f'{_render_inline_on_dark(headers[c] if c < len(headers) else "", pal, footnote_map)}</th>'
+            for c in range(col_count)
+        )
+        tr_rows = []
+        for r_idx, row in enumerate(rows):
+            row_bg = pal["bg_main"] if r_idx % 2 == 0 else pal["card_bg"]
+            td_cells = []
+            for c in range(col_count):
+                val = row[c] if c < len(row) else ""
+                is_dim = c == 0
+                cell_style = (
+                    f'padding:9px 8px;font-size:13px;line-height:1.6;vertical-align:top;'
+                    f'background-color:{row_bg};border-top:1px solid {pal["divider"]};'
+                    + (f'color:{pal["primary"]};font-weight:700;width:24%;' if is_dim else f'color:{pal["text_main"]};')
+                )
+                td_cells.append(f'<td style="{cell_style}">{_render_inline_rich(val, pal, footnote_map)}</td>')
+            tr_rows.append(f'<tr>{"".join(td_cells)}</tr>')
+        return (
+            f'<section style="margin:22px 0;border:1px solid {pal["divider"]};border-radius:8px;overflow:hidden;box-sizing:border-box;">'
+            f'<table style="width:100%;border-collapse:collapse;table-layout:fixed;margin:0;">'
+            f'<thead><tr>{th_cells}</tr></thead>'
+            f'<tbody>{"".join(tr_rows)}</tbody>'
+            "</table>"
+            "</section>"
+        )
+
+    if btype == "footnotes_card":
+        fn_items = block.get("footnotes") or []
+        notes = block.get("notes") or []
+        parts = []
+        if fn_items:
+            parts.append(
+                f'<p style="font-size:12.5px;color:{pal["accent"]};font-weight:700;margin:0 0 8px 0;letter-spacing:0.4px;">参考说明与条款注脚</p>'
+            )
+            for num, fn_txt in fn_items:
+                parts.append(
+                    f'<p style="font-size:12.5px;color:{pal["text_main"]};opacity:0.82;line-height:1.65;margin:0 0 6px 0;">'
+                    f'<span style="color:{pal["primary"]};font-weight:700;">[{num}]</span> {_render_inline_rich(fn_txt, pal)}</p>'
+                )
+        for note in notes:
+            parts.append(
+                f'<p style="font-size:12.5px;color:{pal["text_main"]};opacity:0.78;line-height:1.7;margin:0;">{_render_inline_rich(note, pal)}</p>'
+            )
+        return (
+            f'<section style="margin:26px 0 0 0;padding:14px 16px;background-color:{pal["card_bg"]};'
+            f'border-top:2px solid {pal["divider"]};border-radius:6px;box-sizing:border-box;">'
+            f'{"".join(parts)}'
+            "</section>"
+        )
+
     if btype == "two_column":
         headers = block.get("headers") or ["对比 A", "对比 B"]
         rows = block.get("rows") or []
-        left_body = "<br/>".join(_render_inline_rich(r[0], pal) for r in rows if len(r) > 0)
-        right_body = "<br/>".join(_render_inline_rich(r[1], pal) for r in rows if len(r) > 1)
+        left_body = "<br/>".join(_render_inline_rich(r[0], pal, footnote_map) for r in rows if len(r) > 0)
+        right_body = "<br/>".join(_render_inline_rich(r[1], pal, footnote_map) for r in rows if len(r) > 1)
         return (
             '<section style="display:table;width:100%;border-spacing:8px;margin:24px 0;box-sizing:border-box;">'
             f'<section style="display:table-cell;width:48%;background-color:{pal["card_bg"]};padding:14px;border-left:4px solid {pal["primary"]};vertical-align:top;border-radius:0 6px 6px 0;box-sizing:border-box;">'
@@ -1176,7 +1584,7 @@ def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_nu
             parts.append(
                 f'<section style="{border_css}">'
                 f'<p style="font-size:12.5px;color:{pal["text_dark_bg"]};background-color:{pal["primary"]};display:inline-block;padding:2px 10px;margin:0 0 8px 0;border-radius:3px;font-weight:600;">{html.escape(label)}</p>'
-                f'<p style="font-size:14px;color:{pal["text_main"]};line-height:1.8;margin:0;">{_render_inline_rich(desc, pal)}</p>'
+                f'<p style="font-size:14px;color:{pal["text_main"]};line-height:1.8;margin:0;">{_render_inline_rich(desc, pal, footnote_map)}</p>'
                 "</section>"
             )
         return (
@@ -1192,12 +1600,12 @@ def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_nu
             parts.append(
                 f'<p style="font-size:14.5px;color:{pal["text_main"]};line-height:1.8;margin:0 0 {6 if desc else 10}px 0;">'
                 f'<span style="color:{pal["primary"]};font-weight:700;">{idx}.</span> '
-                + (f'<strong style="color:{pal["text_main"]};font-weight:600;">{_render_inline_rich(head, pal)}</strong>' if desc else _render_inline_rich(head, pal))
+                + (f'<strong style="color:{pal["text_main"]};font-weight:600;">{_render_inline_rich(head, pal, footnote_map)}</strong>' if desc else _render_inline_rich(head, pal, footnote_map))
                 + "</p>"
             )
             if desc:
                 parts.append(
-                    f'<p style="font-size:14px;color:{pal["text_main"]};line-height:1.75;margin:0 0 12px 0;padding-left:18px;">{_render_inline_rich(desc, pal)}</p>'
+                    f'<p style="font-size:14px;color:{pal["text_main"]};line-height:1.75;margin:0 0 12px 0;padding-left:18px;">{_render_inline_rich(desc, pal, footnote_map)}</p>'
                 )
         return (
             f'<section style="background-color:{pal["card_bg"]};padding:16px 18px;border-radius:6px;margin:20px 0;box-sizing:border-box;">'
@@ -1210,7 +1618,7 @@ def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_nu
         parts = [
             f'<p style="font-size:14.5px;color:{pal["text_main"]};line-height:1.8;margin:0 0 10px 0;padding-left:6px;">'
             f'<span style="display:inline-block;width:7px;height:7px;border:2px solid {pal["primary"]};border-radius:50%;margin-right:8px;vertical-align:middle;"></span>'
-            f"{_render_inline_rich(it, pal)}</p>"
+            f"{_render_inline_rich(it, pal, footnote_map)}</p>"
             for it in items
         ]
         return f'<section style="margin:16px 0;box-sizing:border-box;">{"".join(parts)}</section>'
@@ -1220,7 +1628,7 @@ def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_nu
         parts = [
             '<section style="display:table;width:100%;margin:0 0 9px 0;">'
             f'<section style="display:table-cell;width:96px;font-size:13.5px;color:{pal["accent"]};font-weight:600;vertical-align:top;padding-top:2px;">{html.escape(k)}</section>'
-            f'<section style="display:table-cell;font-size:14px;color:{pal["text_main"]};line-height:1.75;vertical-align:top;">{_render_inline_rich(v, pal)}</section>'
+            f'<section style="display:table-cell;font-size:14px;color:{pal["text_main"]};line-height:1.75;vertical-align:top;">{_render_inline_rich(v, pal, footnote_map)}</section>'
             "</section>"
             for k, v in rows
         ]
@@ -1234,7 +1642,7 @@ def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_nu
         return (
             f'<section style="background-color:{pal["card_bg"]};padding:16px 18px;margin:18px 0;border-radius:6px;border-left:3px solid {pal["primary"]};box-sizing:border-box;">'
             f'<p style="font-size:15px;color:{pal["primary"]};font-weight:700;line-height:1.7;margin:0 0 8px 0;">Q：{html.escape(block["question"])}</p>'
-            f'<p style="font-size:14.5px;color:{pal["text_main"]};line-height:1.8;margin:0;">{_render_inline_rich(block["answer"], pal)}</p>'
+            f'<p style="font-size:14.5px;color:{pal["text_main"]};line-height:1.8;margin:0;">{_render_inline_rich(block["answer"], pal, footnote_map)}</p>'
             "</section>"
         )
 
@@ -1242,7 +1650,7 @@ def _render_block_html(block: dict[str, Any], pal: dict[str, str], *, section_nu
         return f'<section style="border-top:2px dashed {pal["divider"]};margin:26px 0;"></section>'
 
     # Default paragraph
-    txt = _render_inline_rich(block.get("text", ""), pal)
+    txt = _render_inline_rich(block.get("text", ""), pal, footnote_map)
     return f'<p style="font-size:15px;color:{pal["text_main"]};line-height:1.85;margin:0 0 18px 0;letter-spacing:0.3px;">{txt}</p>'
 
 
@@ -1254,10 +1662,16 @@ def render_mofang_wechat_html(
     custom_primary: str | None = None,
     custom_palette: dict[str, Any] | None = None,
     skeleton: list[dict[str, Any]] | None = None,
+    baoyu_cjk_format: bool = True,
 ) -> dict[str, Any]:
-    """Render Markdown/plain WeChat copy into Mofang 18-component inline HTML."""
+    """Render Markdown/plain WeChat copy into Mofang x Baoyu 20-component inline HTML."""
     theme, pal = resolve_palette(theme_id=theme_id, custom_primary=custom_primary, custom_palette=custom_palette)
-    parsed = _parse_markdown_blocks(body)
+    if baoyu_cjk_format:
+        effective_body, format_stats = format_baoyu_cjk_text(body or "")
+    else:
+        effective_body = body or ""
+        format_stats = {"spaces_added": 0, "punct_normalized": 0, "quotes_converted": 0, "bold_fixed": 0}
+    parsed, footnote_map = _parse_markdown_blocks(effective_body)
     skeleton_applied = False
     if skeleton:
         parsed = _apply_skeleton_cadence(parsed, skeleton)
@@ -1279,6 +1693,7 @@ def render_mofang_wechat_html(
                 section_num=max(1, sec_num),
                 is_first=(idx == 0),
                 is_last=(idx == total - 1),
+                footnote_map=footnote_map,
             )
         )
 
@@ -1333,4 +1748,7 @@ def render_mofang_wechat_html(
         "component_labels": [COMPONENT_LABELS.get(c, c) for c in components_used],
         "block_count": len(parsed),
         "skeleton_applied": skeleton_applied,
+        "baoyu_cjk_format": baoyu_cjk_format,
+        "format_stats": format_stats,
+        "formatted_body": effective_body,
     }

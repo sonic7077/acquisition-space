@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Check, Copy, Link2, Palette, RefreshCw, Sparkles, Wand2 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Check, Copy, Link2, Palette, RefreshCw, Search, Sparkles, Wand2 } from "lucide-react";
 import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
@@ -9,10 +9,21 @@ type MofangTheme = {
   id: string;
   name: string;
   category: string;
+  group?: string;
+  featured?: boolean;
   industries: string[];
   description: string;
   palette: Record<string, string>;
 };
+
+type FormatStats = {
+  spaces_added: number;
+  punct_normalized: number;
+  quotes_converted: number;
+  bold_fixed: number;
+};
+
+const THEME_GROUPS = ["精选推荐", "全部", "雅致系列", "简约系列", "聚焦系列", "醒目系列", "科技极简", "品牌与创意"] as const;
 
 type SkeletonItem = {
   index: number;
@@ -71,6 +82,12 @@ export default function WechatLayoutPanel({
   const savedCfg = (draft.wechat_layout && typeof draft.wechat_layout === "object" ? draft.wechat_layout : {}) as Row;
   const [themes, setThemes] = useState<MofangTheme[]>([]);
   const [themeId, setThemeId] = useState<string>(String(savedCfg.theme_id || "elegant-gold"));
+  const [themeGroup, setThemeGroup] = useState<string>("精选推荐");
+  const [themeQuery, setThemeQuery] = useState<string>("");
+  const [baoyuCjkFormat, setBaoyuCjkFormat] = useState<boolean>(
+    savedCfg.baoyu_cjk_format !== undefined ? Boolean(savedCfg.baoyu_cjk_format) : true,
+  );
+  const [formatStats, setFormatStats] = useState<FormatStats | null>(null);
   const [customPrimary, setCustomPrimary] = useState<string>(String(savedCfg.custom_primary || ""));
   const [customPalette, setCustomPalette] = useState<Record<string, string> | null>(
     savedCfg.custom_palette && typeof savedCfg.custom_palette === "object" ? savedCfg.custom_palette : null,
@@ -98,12 +115,14 @@ export default function WechatLayoutPanel({
     custom_primary?: string | null;
     custom_palette?: Record<string, string> | null;
     skeleton?: SkeletonItem[];
+    baoyu_cjk_format?: boolean;
     save_to_draft?: boolean;
   }) => {
     const nextTheme = overrides?.theme_id ?? themeId;
     const nextPrimary = overrides?.custom_primary !== undefined ? overrides.custom_primary : customPrimary;
     const nextPalette = overrides?.custom_palette !== undefined ? overrides.custom_palette : customPalette;
     const nextSkeleton = overrides?.skeleton ?? skeleton;
+    const nextCjkFormat = overrides?.baoyu_cjk_format !== undefined ? overrides.baoyu_cjk_format : baoyuCjkFormat;
     const isSave = Boolean(overrides?.save_to_draft);
     if (isSave) setSaving(true);
     else setRendering(true);
@@ -115,12 +134,14 @@ export default function WechatLayoutPanel({
         custom_primary: nextPrimary || null,
         custom_palette: nextPalette || null,
         skeleton: nextSkeleton,
+        baoyu_cjk_format: nextCjkFormat,
         reference_title: refTitle,
         reference_url: refUrl,
         save_to_draft: isSave,
       });
       setPreviewHtml(String(res.html || ""));
       setComponentsUsed(Array.isArray(res.component_labels) ? res.component_labels : []);
+      if (res.format_stats && typeof res.format_stats === "object") setFormatStats(res.format_stats as FormatStats);
       if (res.palette && typeof res.palette === "object") setActivePalette(res.palette);
       if (isSave) {
         setNotice(`已保存「${res.theme_name || nextTheme}」排版方案，推送微信公众号草稿箱或正式发表时将自动套用。`);
@@ -138,6 +159,7 @@ export default function WechatLayoutPanel({
     let active = true;
     setLoadingInit(true);
     setError("");
+    const initCjk = savedCfg.baoyu_cjk_format !== undefined ? Boolean(savedCfg.baoyu_cjk_format) : true;
     Promise.all([
       api<{ themes: MofangTheme[]; default_theme_id?: string }>("/wechat/layout/themes"),
       post("/wechat/layout/preview", {
@@ -146,15 +168,27 @@ export default function WechatLayoutPanel({
         custom_primary: savedCfg.custom_primary || null,
         custom_palette: savedCfg.custom_palette || null,
         skeleton: Array.isArray(savedCfg.skeleton) ? savedCfg.skeleton : [],
+        baoyu_cjk_format: initCjk,
       }),
     ])
       .then(([themeRes, prevRes]) => {
         if (!active) return;
-        setThemes(themeRes.themes || []);
+        const loadedThemes = themeRes.themes || [];
+        setThemes(loadedThemes);
         setPreviewHtml(String(prevRes.html || ""));
         setComponentsUsed(Array.isArray(prevRes.component_labels) ? prevRes.component_labels : []);
+        if (prevRes.format_stats && typeof prevRes.format_stats === "object") {
+          setFormatStats(prevRes.format_stats as FormatStats);
+        }
         if (prevRes.palette && typeof prevRes.palette === "object") setActivePalette(prevRes.palette);
-        if (prevRes.theme_id) setThemeId(String(prevRes.theme_id));
+        if (prevRes.theme_id) {
+          const tid = String(prevRes.theme_id);
+          setThemeId(tid);
+          const matched = loadedThemes.find((item) => item.id === tid);
+          if (matched && !matched.featured && matched.group) {
+            setThemeGroup(matched.group);
+          }
+        }
       })
       .catch((err) => {
         if (active) setError(getError(err));
@@ -267,9 +301,33 @@ export default function WechatLayoutPanel({
     }
   }
 
+  const hasFeatured = useMemo(() => themes.some((t) => Boolean(t.featured)), [themes]);
+  const visibleThemes = useMemo(() => {
+    const q = themeQuery.trim().toLowerCase();
+    return themes.filter((t) => {
+      if (q) {
+        const hay = `${t.name} ${t.id} ${t.category} ${t.group || ""} ${t.description}`.toLowerCase();
+        return hay.includes(q);
+      }
+      if (themeGroup === "全部") return true;
+      if (themeGroup === "精选推荐") return hasFeatured ? Boolean(t.featured) : true;
+      return t.group === themeGroup;
+    });
+  }, [themes, themeGroup, themeQuery, hasFeatured]);
+
+  async function toggleBaoyuCjkFormat(checked: boolean) {
+    setBaoyuCjkFormat(checked);
+    setNotice("");
+    await renderPreview({ baoyu_cjk_format: checked });
+  }
+
   if (loadingInit) {
     return <CartoonLoading compact text="正在加载公众号魔方排版主题与预览…" />;
   }
+
+  const totalFormatFixes = formatStats
+    ? formatStats.spaces_added + formatStats.punct_normalized + formatStats.quotes_converted + formatStats.bold_fixed
+    : 0;
 
   const levelBadge =
     feasibility?.level === "green"
@@ -284,9 +342,9 @@ export default function WechatLayoutPanel({
     <div className="mofang-panel">
       <div className="mofang-header">
         <div>
-          <strong>公众号魔方排版（18 组件微信安全内联样式）</strong>
+          <strong>公众号精排图文（魔方 × 宝玉融合 · {themes.length || 50} 套主题 / 20 组件）</strong>
           <small className="muted" style={{ display: "block", marginTop: 2 }}>
-            自动识别导语、章节编号、步骤卡片、对比双栏、数据网格、FAQ 问答与结语判断卡片，推送微信草稿箱时直接生效。
+            融合宝玉中文预清洗与魔方全量主题，自动识别导语、编号章节、多维度对比表、有序卡片与条款脚注，推送微信草稿箱时直接生效。
           </small>
         </div>
         <button
@@ -299,11 +357,68 @@ export default function WechatLayoutPanel({
         </button>
       </div>
 
+      <div className="mofang-cjk-bar">
+        <label className="mofang-cjk-toggle">
+          <input
+            type="checkbox"
+            checked={baoyuCjkFormat}
+            disabled={rendering}
+            onChange={(e) => void toggleBaoyuCjkFormat(e.target.checked)}
+          />
+          <span>启用中文精排预清洗（中英数字自动空格 · 全角标点与引号 · 粗体边界修复）</span>
+        </label>
+        {baoyuCjkFormat && formatStats && (
+          <span className="mofang-cjk-stats" data-testid="mofang-cjk-stats">
+            {totalFormatFixes > 0
+              ? `本次自动规范：空格 +${formatStats.spaces_added} · 标点 +${formatStats.punct_normalized}${formatStats.quotes_converted ? ` · 引号 +${formatStats.quotes_converted}` : ""}${formatStats.bold_fixed ? ` · 粗体 +${formatStats.bold_fixed}` : ""}`
+              : "正文排版格式已规范"}
+          </span>
+        )}
+      </div>
+
       {error && <div className="mofang-alert is-error">{error}</div>}
       {notice && <div className="mofang-alert is-ok">{notice}</div>}
 
+      <div className="mofang-theme-toolbar">
+        <div className="mofang-group-tabs" role="tablist" aria-label="按风格分组筛选主题">
+          {THEME_GROUPS.map((grp) => {
+            const count = grp === "全部"
+              ? themes.length
+              : grp === "精选推荐"
+                ? themes.filter((t) => t.featured).length
+                : themes.filter((t) => t.group === grp).length;
+            const active = !themeQuery.trim() && themeGroup === grp;
+            return (
+              <button
+                key={grp}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`mofang-group-pill ${active ? "is-active" : ""}`}
+                onClick={() => {
+                  setThemeQuery("");
+                  setThemeGroup(grp);
+                }}
+              >
+                {grp} ({count})
+              </button>
+            );
+          })}
+        </div>
+        <div className="mofang-theme-search">
+          <Search size={13} />
+          <input
+            type="search"
+            aria-label="搜索排版主题"
+            placeholder="搜主题（如 深海蓝 / 琥珀 / 苹果）"
+            value={themeQuery}
+            onChange={(e) => setThemeQuery(e.target.value)}
+          />
+        </div>
+      </div>
+
       <div className="mofang-theme-grid" role="radiogroup" aria-label="选择公众号排版主题">
-        {themes.map((t) => {
+        {visibleThemes.map((t) => {
           const active = themeId === t.id && !customPalette;
           return (
             <button

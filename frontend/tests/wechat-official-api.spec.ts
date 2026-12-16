@@ -749,7 +749,8 @@ test("公众号魔方排版：待发布任务中切换主题、推导品牌色�
   await page.goto("/#assets");
   await page.getByRole("button", { name: "选择上传" }).click();
   await page.getByRole("tab", { name: "文章魔方排版" }).click();
-  await expect(page.getByText("公众号魔方排版（18 组件微信安全内联样式）")).toBeVisible();
+  await expect(page.getByText(/公众号精排图文（魔方 × 宝玉融合/)).toBeVisible();
+  await expect(page.getByLabel(/启用中文精排预清洗/)).toBeChecked();
   await expect(page.locator("iframe[title='公众号魔方排版预览']")).toBeVisible();
 
   // Switch theme to 月鹿造物·编辑暖调

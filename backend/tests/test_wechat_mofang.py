@@ -207,3 +207,65 @@ A：可以通过智能核保或人工预核保，优先选择不留拒保记录�
         assert co['wechat_layout']['theme_id'] == 'yuelu-zaowu'
         assert co['wechat_layout']['reference_title'] == '爆款保险避坑指南'
         assert len(co['wechat_layout']['skeleton']) == 4
+
+
+def test_mofang_baoyu_fusion_50_themes_cjk_format_table_and_footnotes():
+    from backend.app.operations.wechat_mofang import format_baoyu_cjk_text, render_mofang_wechat_html
+
+    # 1) All 50 calibrated themes unlocked with group metadata
+    themes = list_mofang_themes()
+    assert len(themes) == 50
+    groups = {t['group'] for t in themes}
+    assert {'雅致系列', '简约系列', '聚焦系列', '醒目系列', '科技极简', '品牌与创意'}.issubset(groups)
+    assert any(t['id'] == 'sunset-amber' for t in themes)
+    assert any(t['id'] == 'focus-red' and '""' not in t['palette']['highlight_bg'] for t in themes)
+
+    # 2) Baoyu CJK preprocessing cleans spacing, fullwidth commas, quotes, and bold boundaries while keeping URLs/tags safe
+    raw = '康乐一生2026的"特药金",按30%赔付,详见https://example.com/a,b与** 重点条款 **。'
+    cleaned, stats = format_baoyu_cjk_text(raw)
+    assert '康乐一生 2026 的“特药金”，按 30% 赔付，详见 https://example.com/a,b 与**重点条款**。' == cleaned
+    assert stats['spaces_added'] >= 3
+    assert stats['punct_normalized'] >= 2
+    assert stats['quotes_converted'] == 1
+    assert stats['bold_fixed'] == 1
+
+    # 3) Multi-row comparison table + Markdown footnotes + compliance disclaimer card
+    sample_md = """【导语】康乐一生2026与超级玛丽18号怎么选,看清特药金4点限制再决定[^1]。
+
+| 对比维度 | 康乐一生2026 | 超级玛丽18号 |
+| --- | --- | --- |
+| 癌症特药金 | 化疗放疗30%(9万),免疫靶向50%(15万) | 无专项特药金 |
+| 癌症赔付总额 | 主险+专项特药补贴 | 保额200%(60万)现金赔付 |
+| 重疾后医疗 | 需看条款约定 | 终身、无疾病限制、门急诊可赔 |
+| 参考价格 | 4116元 | 3993元(低123元) |
+
+[^1]: 上述保额测算均以30万基本保额口径整理。
+
+以上为责任简述,具体以保险条款及合同特约为准。
+"""
+    res = render_mofang_wechat_html(sample_md, theme_id='elegant-navy', baoyu_cjk_format=True)
+    assert 'comparison_table' in res['components_used']
+    assert 'footnotes_card' in res['components_used']
+    assert '<table ' in res['html']
+    assert '[1]' in res['html']
+    assert '康乐一生 2026' in res['html']
+    assert '参考说明与条款注脚' in res['html']
+    assert '具体以保险条款及合同特约为准' in res['html']
+
+    # 4) Plain oral copy (without Markdown headings) auto-structures ordinals & trailing disclaimer cleanly
+    oral = """康乐一生2026的癌症特药金,有几处限制,看测评时容易漏掉。
+先说内容。化疗放疗按30%,免疫靶向按50%。
+限制有四点。
+第一,只针对癌症特药,其他重疾的用药不在范围内。
+第二,比例固定,化疗放疗30%,免疫靶向50%。
+第三,可能有药品清单限制,不在目录里的药有可能不赔,要看条款。
+第四,是否与主险共享额度,或者有独立上限,也要看条款。
+所以它更像癌症用药的专项补贴,不能按全额报销来理解。
+以上为责任简述,具体以保险条款及合同特约为准"""
+    oral_res = render_mofang_wechat_html(oral, theme_id='elegant-gold', baoyu_cjk_format=True)
+    assert 'intro_card' in oral_res['components_used']
+    assert 'section_heading' in oral_res['components_used']
+    assert 'numbered_list' in oral_res['components_used']
+    assert 'blockquote' in oral_res['components_used']
+    assert 'footnotes_card' in oral_res['components_used']
+    assert '康乐一生 2026 的癌症特药金，有几处限制，看测评时容易漏掉。' in oral_res['html']
