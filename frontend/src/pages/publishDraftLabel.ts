@@ -1,7 +1,7 @@
 import type { Row } from "../api";
 
 export const FORMAT_NAMES = {
-  "original-video-writer": "原创口播视频（短视频）",
+  "original-video-writer": "短视频",
   "gzh-writer": "公众号写手",
   "tietu-writer": "图文贴写手",
   "moments-writer": "朋友圈写手",

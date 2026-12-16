@@ -170,14 +170,16 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const allowsGeneration = !!selectedDraft && isShortVideo(selectedDraft);
   const showGeneration = allowsGeneration && mediaMode === "generate";
   const isWechatDerivative = Boolean(selectedDraft && selectedDraft.skill === "gzh-writer");
+  const isTietuDraft = Boolean(selectedDraft && selectedDraft.skill === "tietu-writer");
   const isImageOnlyDerivative = Boolean(selectedDraft?.publish_derivative && selectedDraft?.skill === "tietu-writer");
   const supportsWebImageMatch = Boolean(selectedDraft && ["tietu-writer", "moments-writer"].includes(selectedDraft.skill));
+  const supportsMofangLayout = isWechatDerivative || isTietuDraft;
 
   useEffect(() => {
-    if (!isWechatDerivative && mediaSubTab === "layout") {
+    if (!supportsMofangLayout && mediaSubTab === "layout") {
       setMediaSubTab("card");
     }
-  }, [isWechatDerivative, mediaSubTab]);
+  }, [supportsMofangLayout, mediaSubTab]);
   const busy = uploading || localBusy;
   const uploadDraftId = selectedDraft?.id;
 
@@ -565,7 +567,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               }} /> : <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10, minWidth: 0 }}>
               {isWechatDerivative && (
                 <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8, minWidth: 0 }}>
-                  <div className="media-subtabs" role="tablist" aria-label="公众号配图方式">
+                  <div className="media-subtabs is-three" role="tablist" aria-label="公众号配图与排版方式">
                     <button
                       type="button"
                       role="tab"
@@ -621,7 +623,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               )}
               {supportsWebImageMatch && (
                 <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8, minWidth: 0 }}>
-                  <div className="media-subtabs" role="tablist" aria-label="图文卡片与搜图方式">
+                  <div className={`media-subtabs ${isTietuDraft ? "is-three" : ""}`} role="tablist" aria-label="图文卡片与排版方式">
                     <button
                       type="button"
                       role="tab"
@@ -640,6 +642,17 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                     >
                       联网智能搜图
                     </button>
+                    {isTietuDraft && (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={mediaSubTab === "layout"}
+                        className={mediaSubTab === "layout" ? "is-active" : ""}
+                        onClick={() => setMediaSubTab("layout")}
+                      >
+                        文章魔方排版
+                      </button>
+                    )}
                   </div>
                   {mediaSubTab === "card" ? (
                     <SocialCardPanel
@@ -648,6 +661,13 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       run={c.run}
                       variant={selectedDraft.skill === "moments-writer" ? "moments" : "tietu"}
                       onAttached={() => { void c.run(async () => {}); }}
+                    />
+                  ) : mediaSubTab === "layout" && isTietuDraft ? (
+                    <WechatLayoutPanel
+                      key={`mf-tt-${selectedDraft.id}:${selectedDraft.version}`}
+                      draft={selectedDraft}
+                      run={c.run}
+                      onSaved={() => { void c.run(async () => {}); }}
                     />
                   ) : (
                     <WebImageMatchPanel

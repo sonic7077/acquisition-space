@@ -4541,6 +4541,9 @@ footer {
   background: #f1f5f9;
   border: 1px solid #e2e8f0;
 }
+.media-subtabs.is-three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
 .media-subtabs > button {
   border: 0;
   border-radius: 7px;
@@ -5398,6 +5401,24 @@ footer {
   border-radius: 8px;
   background: #f8fafc;
   border: 1px solid #e2e8f0;
+}
+.mofang-brand-swatch {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: 1px solid rgba(15, 23, 42, 0.16);
+  flex-shrink: 0;
+}
+.mofang-brand-select {
+  min-width: 220px;
+  flex: 1 1 220px;
+  max-width: 320px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  font-size: 13px;
+  color: #0f172a;
 }
 .mofang-brand-label {
   display: inline-flex;

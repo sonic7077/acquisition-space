@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, Copy, Link2, Palette, RefreshCw, Search, Sparkles, Wand2 } from "lucide-react";
+import { Check, Copy, Link2, Palette, RefreshCw, Search, Sparkles } from "lucide-react";
 import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
@@ -24,6 +24,23 @@ type FormatStats = {
 };
 
 const THEME_GROUPS = ["精选推荐", "全部", "雅致系列", "简约系列", "聚焦系列", "醒目系列", "科技极简", "品牌与创意"] as const;
+
+const BRAND_PRIMARY_OPTIONS: ReadonlyArray<{ hex: string; label: string }> = [
+  { hex: "", label: "跟随当前主题主色（默认）" },
+  { hex: "#B68944", label: "古铜金（#B68944 · 金融 / 保险）" },
+  { hex: "#1F4F8A", label: "深海蓝（#1F4F8A · 商务专业）" },
+  { hex: "#B8623A", label: "月鹿橘棕（#B8623A · 专栏暖调）" },
+  { hex: "#8B1E22", label: "国风朱砂（#8B1E22 · 文化品牌）" },
+  { hex: "#07C160", label: "微信生态绿（#07C160 · 清爽通用）" },
+  { hex: "#0071E3", label: "苹果科技蓝（#0071E3 · 科技极简）" },
+  { hex: "#D71A1B", label: "少数派红（#D71A1B · 测评避坑）" },
+  { hex: "#1A7A5A", label: "薄荷健康绿（#1A7A5A · 医疗健康）" },
+  { hex: "#6F4E37", label: "暖棕咖啡（#6F4E37 · 案例叙事）" },
+  { hex: "#002FA7", label: "克莱因蓝（#002FA7 · 醒目数据）" },
+  { hex: "#D97724", label: "活力暖阳橙（#D97724 · 干货清单）" },
+  { hex: "#6B4C9A", label: "薰衣草紫（#6B4C9A · 温柔美学）" },
+  { hex: "#2C2C2C", label: "炭灰极简（#2C2C2C · 极简黑白）" },
+];
 
 type SkeletonItem = {
   index: number;
@@ -209,17 +226,18 @@ export default function WechatLayoutPanel({
     await renderPreview({ theme_id: id, custom_primary: null, custom_palette: null });
   }
 
-  async function applyBrandColor() {
-    const clean = customPrimary.trim();
-    if (!/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(clean)) {
-      setError("请输入合法的主色 HEX 值，例如 #B8623A 或 #1F4F8A");
+  async function selectBrandColor(hex: string) {
+    const clean = hex.trim().toUpperCase();
+    if (!clean) {
+      await selectTheme(themeId);
       return;
     }
+    setCustomPrimary(clean);
     setError("");
     try {
       const res = await post("/wechat/layout/derive-palette", { primary: clean });
       setCustomPalette(res.palette);
-      setNotice(`已根据品牌主色 ${clean} 自动推导完整 10 项微信安全色板`);
+      setNotice(`已按品牌主色 ${clean} 自动推导完整 10 项微信安全色板`);
       await renderPreview({ custom_primary: clean, custom_palette: res.palette });
     } catch (err) {
       setError(getError(err));
@@ -342,7 +360,7 @@ export default function WechatLayoutPanel({
     <div className="mofang-panel">
       <div className="mofang-header">
         <div>
-          <strong>公众号精排图文（魔方 × 宝玉融合 · {themes.length || 50} 套主题 / 20 组件）</strong>
+          <strong>文章魔方排版（魔方 × 宝玉融合 · {themes.length || 50} 套主题 / 20 组件）</strong>
           <small className="muted" style={{ display: "block", marginTop: 2 }}>
             融合宝玉中文预清洗与魔方全量主题，自动识别导语、编号章节、多维度对比表、有序卡片与条款脚注，推送微信草稿箱时直接生效。
           </small>
@@ -446,29 +464,32 @@ export default function WechatLayoutPanel({
       </div>
 
       <div className="mofang-brand-row">
-        <label className="mofang-brand-label">
+        <label className="mofang-brand-label" htmlFor="mofang-brand-select">
           <Palette size={14} />
-          <span>自定义品牌主色</span>
+          <span>品牌主色</span>
         </label>
-        <input
-          type="color"
+        <span
+          className="mofang-brand-swatch"
+          style={{ background: customPrimary || activePalette.primary || "#B68944" }}
+          aria-hidden="true"
+        />
+        <select
+          id="mofang-brand-select"
           aria-label="选择品牌主色"
-          value={/^#[0-9a-fA-F]{6}$/.test(customPrimary) ? customPrimary : (activePalette.primary || "#B68944")}
-          onChange={(e) => setCustomPrimary(e.target.value.toUpperCase())}
-          className="mofang-color-input"
-        />
-        <input
-          type="text"
-          aria-label="品牌主色 HEX"
-          placeholder="例如 #B8623A"
-          value={customPrimary}
-          onChange={(e) => setCustomPrimary(e.target.value)}
-          className="mofang-hex-input"
-        />
-        <button type="button" onClick={() => void applyBrandColor()} disabled={rendering}>
-          <Wand2 size={14} />
-          推导色板
-        </button>
+          className="mofang-brand-select"
+          disabled={rendering}
+          value={customPrimary ? customPrimary.toUpperCase() : ""}
+          onChange={(e) => void selectBrandColor(e.target.value)}
+        >
+          {BRAND_PRIMARY_OPTIONS.map((opt) => (
+            <option key={opt.hex || "default"} value={opt.hex}>
+              {opt.label}
+            </option>
+          ))}
+          {customPrimary && !BRAND_PRIMARY_OPTIONS.some((o) => o.hex === customPrimary.toUpperCase()) && (
+            <option value={customPrimary.toUpperCase()}>已套用色值（{customPrimary.toUpperCase()}）</option>
+          )}
+        </select>
         {customPalette && (
           <button type="button" className="text-button" onClick={() => void selectTheme(themeId)}>
             恢复预设主题

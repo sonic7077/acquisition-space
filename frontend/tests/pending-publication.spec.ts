@@ -59,7 +59,7 @@ test("通过已审批稿件生成子项，并分别上传短视频和多张图�
     const checkboxTops = await dialog.getByRole("checkbox").evaluateAll(items =>
       items.map(item => Math.round(item.getBoundingClientRect().top)));
     expect(new Set(checkboxTops).size).toBe(1);
-    await dialog.getByRole("checkbox", { name: "原创口播视频（短视频）", exact: true }).check();
+    await dialog.getByRole("checkbox", { name: "短视频", exact: true }).check();
     await dialog.getByRole("checkbox", { name: "图文贴写手", exact: true }).check();
     await dialog.getByRole("button", { name: "继续生成", exact: true }).click();
     await expect(dialog).toBeHidden();

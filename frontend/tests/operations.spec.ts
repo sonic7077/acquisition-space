@@ -162,7 +162,7 @@ test("运营主菜单、1对1本机执行端、零上传本机路径素材、三
     const create = page.getByRole("dialog", { name: "新建发布任务" });
     await expect(create.getByLabel("明确发布账号")).toBeDisabled();
     const article = create.getByLabel("当前批准稿件");
-    await expect(article.getByRole("option", { name: `${draft.title}-原创口播视频（短视频）`, exact: true }))
+    await expect(article.getByRole("option", { name: `${draft.title}-短视频`, exact: true }))
       .toHaveAttribute("value", draft.id);
     await article.selectOption(draft.id);
     const picker = create.getByLabel("明确发布账号");
