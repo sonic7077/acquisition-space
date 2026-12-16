@@ -402,7 +402,7 @@ export default function SocialCardPanel({
               onChange={(e) => setUseExistingPhoto(e.target.checked)}
             />
             <span>
-              自动嵌入已关联实拍图/联网搜图到封面
+              自动嵌入已关联实拍图到封面
               {hasExistingPhoto ? (
                 <small className="muted">（已检测到可用配图）</small>
               ) : (
