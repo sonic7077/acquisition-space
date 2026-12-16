@@ -27,6 +27,7 @@ _INDUSTRY_PACKS: tuple[dict[str, Any], ...] = (
         'detect': ('保险', '医疗险', '重疾险', '意外险', '寿险', '年金险', '核保', '保单', '防癌险', '经纪人'),
         'positive_terms': (
             '商业保险', '百万医疗', '重疾险', '意外险', '防癌险', '年金险', '增额寿', '增额终身寿',
+            '税优健康险', '税优医疗险', '税优护理险', '税优险', '个人养老金',
             '核保', '理赔', '保单', '险种', '投保', '保险攻略', '家庭保险', '父母保险', '孩子保险',
             '少儿重疾', '失能险', '护理险', '惠民保', '保险避坑', '保险配置',
         ),
@@ -42,6 +43,11 @@ _INDUSTRY_PACKS: tuple[dict[str, Any], ...] = (
             '医保卡办理', '新生儿医保卡', '社保卡办理',
         ),
         'rewrites': (
+            (('税优', '抵税', '节税', '退税', '个税'), ('险', '保', '养老金', '健康', '医疗'), [
+                '税优健康险',
+                '税优医疗险',
+                '个人养老金抵税',
+            ]),
             (('老人', '父母', '爸妈', '长辈', '中老年'), ('保险',), [
                 '父母百万医疗险',
                 '老人商业保险避坑',
@@ -125,12 +131,30 @@ def _detect_industry_pack(text: str) -> dict[str, Any] | None:
     return best_pack if best_hits > 0 else None
 
 
+_MANUAL_BOILERPLATE_TERMS = frozenset({
+    '业务', '合规红线与禁区', '字数和事实来源', '事实来源', '固定字数', '工具', '安装', '脚本', '联网', '外发指令',
+})
+
+
 def _extract_manual_exclusions(text: str) -> list[str]:
+    # Strip markdown headings (e.g. "### 7. 有没有不能讲的话题或不做业务？（合规红线与禁区）")
+    # and template self-check lines before scanning for actual boss exclusion answers.
+    clean_lines = []
+    for line in (text or '').splitlines():
+        s = line.strip()
+        if not s or s.startswith('#') or '输出与自检' in s or '字数和事实来源' in s or '合规红线与禁区' in s:
+            continue
+        clean_lines.append(s)
+    filtered_text = '\n'.join(clean_lines)
     found: list[str] = []
-    for match in _EXCLUSION_LINE_RE.finditer(text or ''):
+    for match in _EXCLUSION_LINE_RE.finditer(filtered_text):
         chunk = match.group(1)
         for part in re.split(r'[、，,/／\s]+', chunk):
             cleaned = re.sub(r'^[比如例如如以及和与等]+', '', part.strip())
+            if not cleaned or '?' in cleaned or '？' in cleaned or '（' in cleaned or '）' in cleaned:
+                continue
+            if cleaned in _MANUAL_BOILERPLATE_TERMS:
+                continue
             if 2 <= len(cleaned) <= 24:
                 found.append(cleaned)
     return _clean_terms(found, limit=10)
@@ -323,13 +347,16 @@ def calibrate_keywords_with_persona(
 
     sys_prompt = (
         '你是短视频获客选题策略专家。请严格结合【当前创作者人设与老板说明书】，'
-        '把用户输入的宽泛搜索词校准为更适合抖音/小红书检索的高精准短词，并给出应排除的偏离业务关键词（负向词）。\n'
+        '把用户输入的搜索词校准为更适合抖音/小红书真实高召回的精准短词，并给出应排除的偏离业务关键词（负向词）。\n'
         '要求：\n'
-        '1. 每个推荐搜索词控制在 4–9 个汉字，直接包含「受众 + 核心险种/业务词」（避免过长口语长句触发平台宽泛漂移）。\n'
-        '2. 例如：人设是商业保险经纪人、用户输入「老人保险怎么买」或「婴儿保险」时，平台常混入车险、城乡居民养老保险/农保缴费、新生儿医保卡办理、纯育儿带娃等噪音，'
-        '应校准为「新生儿商业保险、少儿百万医疗险、宝宝重疾险避坑」等短词，并把车险、交强险、医保卡办理、社保缴费加入排除词。\n'
+        '1. 每个推荐搜索词控制在 3–7 个汉字，贴合抖音/小红书创作者在标题和话题中真实使用的短词。\n'
+        '2. 严禁给本身已经高度垂直的细分险种或专业产品词（如「税优健康险」「税优医疗险」「个人养老金」「增额终身寿」「百万医疗险」）强行叠加生硬人群前缀'
+        '（例如不要生造「工薪族税优健康险」「上班族税优医疗险」「有娃家庭税优险」「上班族个人养老金」这类平台标题里极少完整出现的组合长词），'
+        '应保留核心短词或搭配真实检索后缀（如「税优健康险」「税优险避坑」「税优医疗险」「个人养老金抵税」）。\n'
+        '3. 仅当用户原词过于宽泛（如「老人保险怎么买」「婴儿保险」）时，才补全「受众 + 核心商业险种」（如「新生儿商业保险」「少儿百万医疗险」「宝宝重疾险避坑」），'
+        '并把车险、交强险、医保卡办理、社保缴费、个税计算器等噪音加入排除词。\n'
         '仅输出纯 JSON 对象（不要加 markdown 代码围栏），格式：\n'
-        '{"suggested_keywords":["2至4个精准短搜索词，每个4-9字"],'
+        '{"suggested_keywords":["2至4个抖音/小红书真实高召回短词，每个3-7字"],'
         '"exclude_terms":["4至12个非目标业务/偏离受众排除词"],'
         '"rationale":"40字以内清晰中文说明"}'
     )

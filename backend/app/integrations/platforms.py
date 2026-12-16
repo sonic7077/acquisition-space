@@ -17,13 +17,14 @@ _AUDIENCE_ELDERLY: tuple[str, ...] = (
 )
 _AUDIENCE_CHILD: tuple[str, ...] = (
     '孩子', '小孩', '宝宝', '小宝宝', '少儿', '儿童', '新生儿', '婴儿', '婴幼儿',
-    '幼儿', '幼童', '小朋友', '娃', '小娃', '宝妈', '新手爸妈', '满月', '刚出生', '儿子', '女儿', '学生',
+    '幼儿', '幼童', '小朋友', '娃', '小娃', '有娃', '有娃家庭', '宝妈', '宝爸', '新手爸妈',
+    '家长', '满月', '刚出生', '儿子', '女儿', '子女', '一家三口', '学生',
 )
 _AUDIENCE_GROUPS: tuple[tuple[str, ...], ...] = (_AUDIENCE_ELDERLY, _AUDIENCE_CHILD)
 
 _INSURANCE_MEDICAL: tuple[str, ...] = (
-    '百万医疗险', '百万医疗', '长期医疗险', '长期医疗', '商业医疗险',
-    '医疗险', '中端医疗', '高端医疗', '小额医疗', '好医保', '蓝医保', '金医保', '防癌医疗',
+    '百万医疗险', '百万医疗', '长期医疗险', '长期医疗', '商业医疗险', '高端医疗险', '中端医疗险', '小额医疗险',
+    '医疗险', '中端医疗', '高端医疗', '小额医疗', '门诊险', '好医保', '蓝医保', '金医保', '防癌医疗',
 )
 _INSURANCE_CRITICAL: tuple[str, ...] = (
     '少儿重疾险', '成人重疾险', '重疾险', '少儿重疾', '重疾', '重大疾病险', '重大疾病', '大病险',
@@ -37,6 +38,9 @@ _INSURANCE_SAVINGS: tuple[str, ...] = (
     '年金险', '储蓄险', '教育金', '分红险', '养老险',
 )
 _INSURANCE_LIFE: tuple[str, ...] = ('定期寿险', '终身寿险', '寿险')
+_INSURANCE_TAX: tuple[str, ...] = (
+    '税优健康险', '税优医疗险', '税优护理险', '税优重疾险', '税优险', '税优商业健康险', '岁岁享',
+)
 _INSURANCE_SUBTYPE_GROUPS: tuple[tuple[str, ...], ...] = (
     _INSURANCE_MEDICAL,
     _INSURANCE_CRITICAL,
@@ -44,12 +48,24 @@ _INSURANCE_SUBTYPE_GROUPS: tuple[tuple[str, ...], ...] = (
     _INSURANCE_CANCER,
     _INSURANCE_SAVINGS,
     _INSURANCE_LIFE,
+    _INSURANCE_TAX,
 )
+
+# Generic adult / salaried / household modifiers that creators often omit from titles
+# when the query already names a highly specific insurance product (e.g. 税优健康险 / 个人养老金).
+_SOFT_ADULT_PREFIXES: frozenset[str] = frozenset({
+    '工薪族', '工薪', '工薪家庭', '上班族', '上班', '打工人', '职场人', '职场',
+    '白领', '中产', '普通人', '普通家庭', '家庭', '成人', '成年人', '年轻人',
+})
+
+_TAX_BENEFIT_TERMS: tuple[str, ...] = ('抵扣', '抵税', '节税', '退税', '减税', '免税', '省税', '个税抵扣')
 
 _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     _AUDIENCE_ELDERLY,
     _AUDIENCE_CHILD,
     *_INSURANCE_SUBTYPE_GROUPS,
+    _TAX_BENEFIT_TERMS,
+    ('工薪族', '工薪', '上班族', '打工人', '职场人', '白领'),
     ('退休', '养老金', '退休金', '社保'),
     ('获客', '引流', '拓客', '成交', '客源', '找客户'),
     ('创业', '副业', '生意', '变现', '摆摊', '实体'),
@@ -60,6 +76,7 @@ _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
 _BROAD_INSURANCE_TARGETS: tuple[str, ...] = (
     '商业保险', '商保', '保险', '医疗险', '百万医疗险', '百万医疗', '长期医疗', '长期医疗险',
     '重疾险', '重疾', '意外险', '寿险', '年金险', '养老险', '防癌险', '增额寿', '增额终身寿',
+    '税优健康险', '税优医疗险', '税优护理险', '税优险', '个人养老金',
     '惠民保', '长护险', '学平险', '失能险', '护理险', '好医保', '蓝医保', '金医保',
     '投保', '保单', '理赔', '保障',
 )
@@ -69,25 +86,30 @@ _BROAD_SYNONYMS: dict[str, tuple[str, ...]] = {
     '商保': _BROAD_INSURANCE_TARGETS,
 }
 
-# Longest-match Chinese domain vocabulary so multi-char terms like "新生儿百万医疗险" or
-# "宝宝重疾险选购避坑" segment cleanly into semantic words instead of broken 2-char slices ("儿百", "万医", "险选").
-# Intentionally excludes narrow compound phrases like "个人养老金" / "税优健康险" so they split into
-# ["个人", "养老金"] / ["税优", "健康险"] and retain strict compound drift protection.
+# Longest-match Chinese domain vocabulary so multi-char terms like "工薪族税优健康险", "新生儿百万医疗险",
+# or "家庭税优险抵扣" segment cleanly into semantic words instead of broken 2/3-char slices ("族税优", "险抵扣").
+# Intentionally keeps "个人养老金" segmented as ["个人", "养老金"] so plain "养老金上调" stays caught as drift.
 _DOMAIN_TERMS: tuple[str, ...] = tuple(sorted({
-    '增额终身寿险', '增额终身寿',
-    '百万医疗险', '长期医疗险', '商业医疗险', '少儿重疾险', '成人重疾险',
-    '少儿意外险', '成人意外险', '老人意外险', '综合意外险', '意外伤害险',
+    '税优商业健康险', '增额终身寿险', '增额终身寿',
+    '税优健康险', '税优医疗险', '税优护理险', '税优重疾险',
+    '百万医疗险', '长期医疗险', '商业医疗险', '高端医疗险', '中端医疗险', '小额医疗险', '意外医疗险',
+    '少儿重疾险', '成人重疾险', '少儿意外险', '成人意外险', '老人意外险', '综合意外险', '意外伤害险',
     '防癌医疗险', '养老年金险', '重大疾病险', '商业养老险',
     '商业保险', '百万医疗', '长期医疗', '中端医疗', '高端医疗', '小额医疗', '防癌医疗',
-    '少儿重疾', '重大疾病', '定期寿险', '终身寿险', '养老年金',
+    '少儿重疾', '重大疾病', '定期寿险', '终身寿险', '养老年金', '健康告知', '带病投保',
     '意外保障', '意外医疗', '新手爸妈', '全屋定制', '私域流量', '企业服务', '排行榜',
+    '有娃家庭', '工薪家庭', '普通家庭', '一家三口', '个税抵扣',
     '新生儿', '婴幼儿', '小宝宝', '小朋友', '中老年', '老年人', '刚出生',
+    '工薪族', '上班族', '打工人', '职场人', '普通人', '年轻人', '成年人', '免赔额', '等待期', '高血压', '糖尿病',
+    '税优险', '岁岁享', '门诊险',
     '医疗险', '重疾险', '意外险', '防癌险', '年金险', '养老险', '增额寿', '储蓄险', '分红险',
     '教育金', '惠民保', '长护险', '学平险', '失能险', '护理险', '好医保', '蓝医保', '金医保',
     '健康险', '大病险', '养老金', '退休金', '交强险', '车损险', '三者险', '医保卡', '社保卡',
     '轻创业', '短视频', '汽车保险',
-    '婴儿', '宝宝', '少儿', '儿童', '孩子', '小孩', '幼儿', '幼童', '小娃', '宝妈', '满月',
-    '老人', '父母', '爸妈', '长辈', '银发', '家庭', '成人', '退休', '养老',
+    '婴儿', '宝宝', '少儿', '儿童', '孩子', '小孩', '幼儿', '幼童', '小娃', '有娃', '宝妈', '宝爸', '家长', '满月', '子女',
+    '老人', '父母', '爸妈', '长辈', '银发', '家庭', '成人', '个人', '工薪', '上班', '职场', '白领', '中产', '退休', '养老',
+    '税优', '个税', '抵扣', '抵税', '节税', '退税', '减税', '免税', '省税', '报税', '汇算',
+    '结节', '三高', '保费', '保额',
     '保险', '商保', '重疾', '寿险', '车险', '核保', '理赔', '保单', '投保', '保障', '社保', '医保',
     '获客', '引流', '拓客', '创业', '副业', '咨询', '服务', '财税', '装修', '家装', '私域', '直播',
     '选购', '避坑', '防坑', '踩坑', '搭配', '配置', '方案', '攻略', '测评', '对比',
@@ -418,11 +440,44 @@ def keyword_matches_text(keyword, candidate_text):
     parts, is_multi_token = _keyword_parts(keyword)
     if len(parts) <= 1:
         return _part_in_text(parts[0] if parts else compact_kw, compact_text)
+
+    # Specialized tax-advantaged insurance queries (e.g. 工薪族税优健康险 / 家庭税优险抵扣 / 有娃家庭税优险):
+    # creators almost always put 税优健康险/税优险 in titles without repeating 工薪族/上班族/家庭 literally.
+    tax_parts = [p for p in parts if p in _INSURANCE_TAX]
+    if tax_parts:
+        matched_tax = any(_part_in_text(p, compact_text) for p in tax_parts) or (
+            '税优' in compact_text
+            and any(
+                k in compact_text
+                for k in ('健康险', '医疗险', '护理险', '重疾险', '保险', '商保', *_TAX_BENEFIT_TERMS)
+            )
+        )
+        if not matched_tax:
+            return False
+        # Guard against opposite-audience mismatch (e.g. child tax-insurance query vs elderly-only video)
+        if any(p in _AUDIENCE_CHILD for p in parts) and any(t in compact_text for t in _AUDIENCE_ELDERLY) and not any(t in compact_text for t in _AUDIENCE_CHILD):
+            return False
+        if any(p in _AUDIENCE_ELDERLY for p in parts) and any(t in compact_text for t in _AUDIENCE_CHILD) and not any(t in compact_text for t in _AUDIENCE_ELDERLY):
+            return False
+        return True
+
+    # Compound "个人养老金" with optional adult prefix (e.g. 上班族个人养老金):
+    # MUST match both 个人 and 养老金 (so plain 养老金上调 is still blocked), without requiring literal 上班族.
+    if '个人' in parts and '养老金' in parts:
+        return ('个人' in compact_text and '养老金' in compact_text) or ('个人养老' in compact_text)
+
+    # When a query pairs a soft adult/salaried prefix (e.g. 工薪族/上班族/家庭) with a specific insurance subtype
+    # (e.g. 百万医疗险/重疾险/增额终身寿), matching the specific subtype is sufficient (with higher hit ratio ranked first).
+    subtype_parts = [p for p in parts if _is_insurance_subtype_part(p)]
+    audience_parts = [p for p in parts if _is_audience_part(p)]
+    non_soft_parts = [p for p in parts if p not in _SOFT_ADULT_PREFIXES]
+    if subtype_parts and not audience_parts and non_soft_parts and len(non_soft_parts) < len(parts):
+        return all(_part_in_text(p, compact_text) for p in non_soft_parts)
+
     if len(parts) == 2:
         return all(_part_in_text(p, compact_text) for p in parts)
     # 3+ substantive parts:
     # 1) Any audience part (老人/父母 or 孩子/宝宝/婴儿/儿童) is mandatory so child queries never match elderly videos.
-    audience_parts = [p for p in parts if _is_audience_part(p)]
     if audience_parts and not all(_part_in_text(p, compact_text) for p in audience_parts):
         return False
     other_parts = [p for p in parts if p not in audience_parts]

@@ -195,3 +195,56 @@ def test_insurance_persona_hard_excludes_car_insurance_even_with_claim_words(tmp
     assert '车险' in cal['exclude_terms']
     assert '新生儿医保卡' in cal['exclude_terms']
     assert all(len(kw) <= 10 for kw in cal['suggested_keywords'])
+
+
+def test_tax_advantaged_and_salaried_keywords_segment_cleanly_without_gibberish():
+    from backend.app.integrations import persona_search
+
+    # 1) Clean semantic segmentation (never produce gibberish slices like 族税优 / 族个人 / 险抵扣)
+    assert platforms._keyword_parts('工薪族税优健康险')[0] == ['工薪族', '税优健康险']
+    assert platforms._keyword_parts('上班族税优健康险')[0] == ['上班族', '税优健康险']
+    assert platforms._keyword_parts('上班族税优医疗险')[0] == ['上班族', '税优医疗险']
+    assert platforms._keyword_parts('有娃家庭税优险')[0] == ['有娃家庭', '税优险']
+    assert platforms._keyword_parts('家庭税优险抵扣')[0] == ['家庭', '税优险', '抵扣']
+    assert platforms._keyword_parts('上班族个人养老金')[0] == ['上班族', '个人', '养老金']
+
+    # 2) Real tax-advantaged insurance videos MUST pass; pure tax tutorials & unrelated elderly pension news MUST drop
+    tax_title = '年薪20万以上必看！税优健康险怎么买最划算，一年省税2400元 #税优健康险 #个税抵扣'
+    tax_nursing = '税优护理险 vs 税优医疗险，月薪1万以上怎么买不踩坑'
+    pure_tax_noise = '2026个税汇算操作教程：房贷利息抵扣和子女教育专项附加扣除流程'
+    for kw in ('工薪族税优健康险', '上班族税优健康险', '上班族税优医疗险', '家庭税优险抵扣', '有娃家庭税优险'):
+        assert platforms.keyword_matches_text(kw, tax_title), f'{kw} should match {tax_title}'
+        assert platforms.keyword_matches_text(kw, tax_nursing), f'{kw} should match {tax_nursing}'
+        assert not platforms.keyword_matches_text(kw, pure_tax_noise), f'{kw} must block {pure_tax_noise}'
+
+    # Child tax-insurance query still blocks elderly-only video
+    elderly_only = '60岁父母退休老人税优护理险怎么买'
+    assert not platforms.keyword_matches_text('有娃家庭税优险', elderly_only)
+
+    # 上班族个人养老金 matches real personal pension videos while STILL blocking plain 养老金上调 drift
+    assert platforms.keyword_matches_text('上班族个人养老金', '个人养老金一年最高省税5400，到底值不值得开户？')
+    assert not platforms.keyword_matches_text('上班族个人养老金', '定调2027年养老金上调，两类退休人员都受益 #养老金')
+    assert platforms.keyword_is_partial_drift('个人养老金', '定调2027年养老金上调，两类人都受益 #养老金')
+
+    # 3) _extract_manual_exclusions must ignore boss-manual headings & template self-check boilerplate
+    manual_md = (
+        '### 7. 有没有不能讲的话题或不做业务？（合规红线与禁区）\n'
+        '不做车险、不承诺收益\n'
+        '## 输出与自检\n'
+        '按本次任务指定的文体输出，并核对口吻、称呼、禁区、字数和事实来源。\n'
+    )
+    extracted = persona_search._extract_manual_exclusions(manual_md)
+    assert '车险' in extracted
+    assert not any('合规红线' in x or '字数和事实来源' in x or '？' in x for x in extracted)
+
+    # 4) Rule-based persona calibration for tax-advantaged insurance stays concise (no rigid crowd prefix)
+    profile = {
+        'industry': '保险经纪人',
+        'industry_key': 'insurance',
+        'source_label': '测试老板说明书',
+        'default_exclude_terms': ['车险'],
+    }
+    cal = persona_search._rule_calibrate_keywords('工薪族税优健康险，家庭税优保险', profile)
+    assert '税优健康险' in cal['suggested_keywords']
+    assert '税优医疗险' in cal['suggested_keywords']
+    assert not any(kw.startswith(('工薪族', '上班族', '有娃家庭')) for kw in cal['suggested_keywords'])
