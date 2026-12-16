@@ -19,7 +19,6 @@ import Teleprompter from "./Teleprompter";
 import PendingContentDialog from "./PendingContentDialog";
 import PixelMediaPanel from "./PixelMediaPanel";
 import { PERSONAL_SETTINGS_TAB_KEY } from "./PersonalSettingsPage";
-import WechatImagePanel from "./WechatImagePanel";
 import WebImageMatchPanel from "./WebImageMatchPanel";
 import AiCoverPanel from "./AiCoverPanel";
 import SocialCardPanel from "./SocialCardPanel";
@@ -178,8 +177,10 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   useEffect(() => {
     if (!supportsMofangLayout && mediaSubTab === "layout") {
       setMediaSubTab("card");
+    } else if (isWechatDerivative && mediaSubTab === "alt") {
+      setMediaSubTab("card");
     }
-  }, [supportsMofangLayout, mediaSubTab]);
+  }, [supportsMofangLayout, isWechatDerivative, mediaSubTab]);
   const busy = uploading || localBusy;
   const uploadDraftId = selectedDraft?.id;
 
@@ -567,7 +568,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               }} /> : <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10, minWidth: 0 }}>
               {isWechatDerivative && (
                 <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8, minWidth: 0 }}>
-                  <div className="media-subtabs is-three" role="tablist" aria-label="公众号配图与排版方式">
+                  <div className="media-subtabs" role="tablist" aria-label="公众号配图与排版方式">
                     <button
                       type="button"
                       role="tab"
@@ -580,15 +581,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                     <button
                       type="button"
                       role="tab"
-                      aria-selected={mediaSubTab === "alt"}
-                      className={mediaSubTab === "alt" ? "is-active" : ""}
-                      onClick={() => setMediaSubTab("alt")}
-                    >
-                      AI 绘画生图
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
                       aria-selected={mediaSubTab === "layout"}
                       className={mediaSubTab === "layout" ? "is-active" : ""}
                       onClick={() => setMediaSubTab("layout")}
@@ -596,27 +588,20 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       文章魔方排版
                     </button>
                   </div>
-                  {mediaSubTab === "card" ? (
+                  {mediaSubTab === "layout" ? (
+                    <WechatLayoutPanel
+                      key={`mf-${selectedDraft.id}:${selectedDraft.version}`}
+                      draft={selectedDraft}
+                      run={c.run}
+                      onSaved={() => { void c.run(async () => {}); }}
+                    />
+                  ) : (
                     <SocialCardPanel
                       key={`sc-wx-${selectedDraft.id}:${selectedDraft.version}`}
                       draft={selectedDraft}
                       run={c.run}
                       variant="wechat"
                       onAttached={() => { void c.run(async () => {}); }}
-                    />
-                  ) : mediaSubTab === "alt" ? (
-                    <WechatImagePanel
-                      key={`wx-${selectedDraft.id}:${selectedDraft.version}`}
-                      draft={selectedDraft}
-                      run={c.run}
-                      onGenerated={() => { void c.run(async () => {}); }}
-                    />
-                  ) : (
-                    <WechatLayoutPanel
-                      key={`mf-${selectedDraft.id}:${selectedDraft.version}`}
-                      draft={selectedDraft}
-                      run={c.run}
-                      onSaved={() => { void c.run(async () => {}); }}
                     />
                   )}
                 </div>

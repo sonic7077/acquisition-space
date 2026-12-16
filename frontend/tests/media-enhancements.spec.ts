@@ -302,12 +302,9 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
   await expect.poll(() => cardAttachPayload?.filenames?.length).toBe(3);
   await expect(page.getByTestId("pending-publish-badge")).toHaveText("1");
 
-  // Switch to AI 绘画生图 tab
-  await drawer.getByRole("tab", { name: "AI 绘画生图" }).click();
-  await expect(drawer).toContainText("根据文案生成公众号封面与配图");
-  await expect(drawer).toContainText("2.35:1");
-  await drawer.getByRole("button", { name: /根据文案一键生图/ }).click();
-  await expect(drawer).toContainText("已生成并关联 3 张公众号图片");
+  // AI 绘画生图 tab has been removed; 文章魔方排版 remains alongside 排版封面对 / 信息卡
+  await expect(drawer.getByRole("tab", { name: "AI 绘画生图" })).toHaveCount(0);
+  await expect(drawer.getByRole("tab", { name: "文章魔方排版" })).toBeVisible();
   await drawer.getByRole("button", { name: "关闭" }).click();
 
   // 4. 图文贴: 文案一键排版卡片 tab (with no horizontal overflow) + 联网智能搜图 tab
