@@ -5283,6 +5283,28 @@ footer {
   border-radius: 999px;
   padding: 2px 9px;
 }
+.mofang-select-grid {
+  display: grid;
+  grid-template-columns: minmax(135px, 0.85fr) minmax(0, 1.35fr);
+  gap: 8px;
+}
+.mofang-select-grid .field {
+  margin: 0;
+}
+.mofang-selected-theme-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.mofang-selected-theme-bar small {
+  min-width: 0;
+}
 .mofang-theme-toolbar {
   display: flex;
   flex-wrap: wrap;

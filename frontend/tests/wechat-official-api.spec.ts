@@ -754,8 +754,8 @@ test("公众号魔方排版：待发布任务中切换主题、推导品牌色�
   await expect(page.getByRole("combobox", { name: "选择品牌主色" })).toBeVisible();
   await expect(page.locator("iframe[title='公众号魔方排版预览']")).toBeVisible();
 
-  // Switch theme to 月鹿造物·编辑暖调
-  await page.getByRole("radio", { name: /月鹿造物·编辑暖调/ }).click();
+  // Switch theme to 月鹿造物·编辑暖调 via dropdown
+  await page.getByRole("combobox", { name: "选择魔方排版主题" }).selectOption("yuelu-zaowu");
 
   // Analyze reference HTML skeleton
   await page.getByRole("button", { name: "模仿对标文章骨架" }).click();

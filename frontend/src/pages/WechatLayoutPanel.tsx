@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, Copy, Link2, Palette, RefreshCw, Search, Sparkles } from "lucide-react";
+import { Check, Copy, Link2, Palette, RefreshCw, Sparkles } from "lucide-react";
 import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
@@ -23,7 +23,7 @@ type FormatStats = {
   bold_fixed: number;
 };
 
-const THEME_GROUPS = ["精选推荐", "全部", "雅致系列", "简约系列", "聚焦系列", "醒目系列", "科技极简", "品牌与创意"] as const;
+const THEME_GROUPS = ["全部", "精选推荐", "雅致系列", "简约系列", "聚焦系列", "醒目系列", "科技极简", "品牌与创意"] as const;
 
 const BRAND_PRIMARY_OPTIONS: ReadonlyArray<{ hex: string; label: string }> = [
   { hex: "", label: "跟随当前主题主色（默认）" },
@@ -99,8 +99,7 @@ export default function WechatLayoutPanel({
   const savedCfg = (draft.wechat_layout && typeof draft.wechat_layout === "object" ? draft.wechat_layout : {}) as Row;
   const [themes, setThemes] = useState<MofangTheme[]>([]);
   const [themeId, setThemeId] = useState<string>(String(savedCfg.theme_id || "elegant-gold"));
-  const [themeGroup, setThemeGroup] = useState<string>("精选推荐");
-  const [themeQuery, setThemeQuery] = useState<string>("");
+  const [themeGroup, setThemeGroup] = useState<string>("全部");
   const [baoyuCjkFormat, setBaoyuCjkFormat] = useState<boolean>(
     savedCfg.baoyu_cjk_format !== undefined ? Boolean(savedCfg.baoyu_cjk_format) : true,
   );
@@ -321,17 +320,40 @@ export default function WechatLayoutPanel({
 
   const hasFeatured = useMemo(() => themes.some((t) => Boolean(t.featured)), [themes]);
   const visibleThemes = useMemo(() => {
-    const q = themeQuery.trim().toLowerCase();
     return themes.filter((t) => {
-      if (q) {
-        const hay = `${t.name} ${t.id} ${t.category} ${t.group || ""} ${t.description}`.toLowerCase();
-        return hay.includes(q);
-      }
       if (themeGroup === "全部") return true;
       if (themeGroup === "精选推荐") return hasFeatured ? Boolean(t.featured) : true;
       return t.group === themeGroup;
     });
-  }, [themes, themeGroup, themeQuery, hasFeatured]);
+  }, [themes, themeGroup, hasFeatured]);
+
+  const groupedAllThemes = useMemo(() => {
+    const order = ["雅致系列", "简约系列", "聚焦系列", "醒目系列", "科技极简", "品牌与创意"];
+    const buckets = new Map<string, MofangTheme[]>();
+    for (const grp of order) buckets.set(grp, []);
+    for (const t of themes) {
+      const grp = t.group && buckets.has(t.group) ? t.group : "品牌与创意";
+      buckets.get(grp)!.push(t);
+    }
+    return Array.from(buckets.entries()).filter(([, list]) => list.length > 0);
+  }, [themes]);
+
+  const selectedThemeObj = useMemo(
+    () => themes.find((t) => t.id === themeId) || visibleThemes[0] || themes[0] || null,
+    [themes, visibleThemes, themeId],
+  );
+
+  async function selectThemeGroup(nextGroup: string) {
+    setThemeGroup(nextGroup);
+    const nextList = themes.filter((t) => {
+      if (nextGroup === "全部") return true;
+      if (nextGroup === "精选推荐") return hasFeatured ? Boolean(t.featured) : true;
+      return t.group === nextGroup;
+    });
+    if (nextList.length && !nextList.some((t) => t.id === themeId)) {
+      await selectTheme(nextList[0].id);
+    }
+  }
 
   async function toggleBaoyuCjkFormat(checked: boolean) {
     setBaoyuCjkFormat(checked);
@@ -397,71 +419,69 @@ export default function WechatLayoutPanel({
       {error && <div className="mofang-alert is-error">{error}</div>}
       {notice && <div className="mofang-alert is-ok">{notice}</div>}
 
-      <div className="mofang-theme-toolbar">
-        <div className="mofang-group-tabs" role="tablist" aria-label="按风格分组筛选主题">
-          {THEME_GROUPS.map((grp) => {
-            const count = grp === "全部"
-              ? themes.length
-              : grp === "精选推荐"
-                ? themes.filter((t) => t.featured).length
-                : themes.filter((t) => t.group === grp).length;
-            const active = !themeQuery.trim() && themeGroup === grp;
-            return (
-              <button
-                key={grp}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                className={`mofang-group-pill ${active ? "is-active" : ""}`}
-                onClick={() => {
-                  setThemeQuery("");
-                  setThemeGroup(grp);
-                }}
-              >
-                {grp} ({count})
-              </button>
-            );
-          })}
-        </div>
-        <div className="mofang-theme-search">
-          <Search size={13} />
-          <input
-            type="search"
-            aria-label="搜索排版主题"
-            placeholder="搜主题（如 深海蓝 / 琥珀 / 苹果）"
-            value={themeQuery}
-            onChange={(e) => setThemeQuery(e.target.value)}
-          />
-        </div>
+      <div className="mofang-select-grid">
+        <Field label="风格分类">
+          <select
+            aria-label="选择魔方排版风格分类"
+            disabled={rendering}
+            value={themeGroup}
+            onChange={(e) => void selectThemeGroup(e.target.value)}
+          >
+            {THEME_GROUPS.map((grp) => {
+              const count = grp === "全部"
+                ? themes.length
+                : grp === "精选推荐"
+                  ? themes.filter((t) => t.featured).length
+                  : themes.filter((t) => t.group === grp).length;
+              if (grp !== "全部" && count === 0) return null;
+              return (
+                <option key={grp} value={grp}>
+                  {grp}（{count}）
+                </option>
+              );
+            })}
+          </select>
+        </Field>
+        <Field label="排版主题">
+          <select
+            aria-label="选择魔方排版主题"
+            disabled={rendering}
+            value={themeId}
+            onChange={(e) => void selectTheme(e.target.value)}
+          >
+            {themeGroup === "全部" && groupedAllThemes.length > 1
+              ? groupedAllThemes.map(([grp, list]) => (
+                  <optgroup key={grp} label={`${grp}（${list.length}）`}>
+                    {list.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name} · {t.category}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))
+              : visibleThemes.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} · {t.category}
+                  </option>
+                ))}
+          </select>
+        </Field>
       </div>
 
-      <div className="mofang-theme-grid" role="radiogroup" aria-label="选择公众号排版主题">
-        {visibleThemes.map((t) => {
-          const active = themeId === t.id && !customPalette;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              role="radio"
-              aria-checked={active}
-              className={`mofang-theme-card ${active ? "is-active" : ""}`}
-              onClick={() => void selectTheme(t.id)}
-              title={t.description}
-            >
-              <div className="mofang-theme-swatches">
-                <span style={{ background: t.palette.primary }} />
-                <span style={{ background: t.palette.accent }} />
-                <span style={{ background: t.palette.card_bg, border: "1px solid #e2e8f0" }} />
-                <span style={{ background: t.palette.quote_bg }} />
-              </div>
-              <div className="mofang-theme-meta">
-                <strong>{t.name}</strong>
-                <span>{t.category}</span>
-              </div>
-            </button>
-          );
-        })}
-      </div>
+      {selectedThemeObj && (
+        <div className="mofang-selected-theme-bar">
+          <div className="mofang-theme-swatches" aria-hidden="true">
+            <span style={{ background: (customPalette || selectedThemeObj.palette).primary }} />
+            <span style={{ background: (customPalette || selectedThemeObj.palette).accent }} />
+            <span style={{ background: (customPalette || selectedThemeObj.palette).card_bg, border: "1px solid #e2e8f0" }} />
+            <span style={{ background: (customPalette || selectedThemeObj.palette).quote_bg }} />
+          </div>
+          <small className="muted">
+            <strong>{selectedThemeObj.name}</strong>（{selectedThemeObj.category}）
+            {selectedThemeObj.description ? ` · ${selectedThemeObj.description}` : ""}
+          </small>
+        </div>
+      )}
 
       <div className="mofang-brand-row">
         <label className="mofang-brand-label" htmlFor="mofang-brand-select">
