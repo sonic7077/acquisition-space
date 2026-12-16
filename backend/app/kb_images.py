@@ -23,6 +23,7 @@ from .demand_analysis import _latest_owner_manual_context
 from .draft_media_ai import _next_image_sort_order, _require_draft
 from .integrations import guizang_social_card as gz
 from .integrations import web_images
+from .integrations.common import config as integration_config
 from .integrations.persona_search import resolve_user_persona
 from .knowledge_categories import (
     IMAGE_MEDIA_CATEGORY_MAP,
@@ -97,6 +98,124 @@ class KbImageAttachInput(BaseModel):
     version: int = Field(ge=1)
     image_ids: list[str] = Field(min_length=1, max_length=12)
     target_role: Literal['auto', 'cover', 'cover2', 'image'] = 'auto'
+
+
+class GuizangSearchImagesInput(BaseModel):
+    query: str = Field(default='', max_length=120)
+    media_type: Literal['wechat', 'tietu', 'moments', 'video'] = 'tietu'
+    limit: int = Field(default=6, ge=1, le=10)
+    save_to_kb: bool = True
+
+
+def _resolve_llm_config(app) -> dict[str, str] | None:
+    try:
+        cfg = integration_config(app, 'model')
+        if (
+            cfg.get('enabled')
+            and cfg.get('base_url')
+            and cfg.get('model')
+            and cfg.get('api_key_encrypted')
+        ):
+            api_key = app.state.secrets.decrypt(cfg['api_key_encrypted'])
+            if api_key:
+                return {
+                    'base_url': str(cfg['base_url']).strip(),
+                    'model': str(cfg['model']).strip(),
+                    'api_key': api_key,
+                }
+    except Exception:
+        pass
+    return None
+
+
+def search_and_archive_draft_images(
+    app,
+    db,
+    user: User,
+    *,
+    draft: Record,
+    query: str = '',
+    media_type: str = 'tietu',
+    limit: int = 6,
+    save_to_kb: bool = True,
+    transport=None,
+) -> dict[str, Any]:
+    """Search copyright-safe images via Guizang official waterfall (Pexels/Unsplash/Flickr CC/Openverse)
+    for a draft and archive downloaded images into `6-内容生产 / 图片`."""
+    title = str((draft.payload or {}).get('title') or '')
+    body = str((draft.payload or {}).get('body') or '')
+    clean_q = (query or '').strip()
+    used_queries: list[str] = []
+    if clean_q:
+        used_queries = [clean_q]
+        candidates = web_images.search_web_images(clean_q, limit=max(4, limit + 2), transport=transport)
+    else:
+        matched = web_images.auto_match_for_draft(
+            title,
+            body,
+            max_slots=3,
+            per_slot=max(2, (limit + 2) // 3),
+            transport=transport,
+        )
+        used_queries = [str(s.get('query') or '') for s in (matched.get('queries') or []) if s.get('query')]
+        candidates = matched.get('candidates') or []
+
+    channel_map = {'wechat': 'wechat', 'tietu': 'xhs', 'moments': 'moments', 'video': 'video'}
+    ch = channel_map.get(media_type, 'xhs')
+    cat_id = IMAGE_MEDIA_CATEGORY_MAP.get(ch, 'production-images-xhs')
+
+    archived: list[dict[str, Any]] = []
+    skipped_dups = 0
+    failed = 0
+    if save_to_kb and candidates:
+        for hit in candidates:
+            if len(archived) >= limit:
+                break
+            img_url = hit.get('image_url') or ''
+            if not img_url:
+                continue
+            try:
+                raw, mime, _dims = web_images.download_web_image(img_url, transport=transport)
+                row, is_new = save_kb_image(
+                    app,
+                    db,
+                    user,
+                    raw_bytes=raw,
+                    mime=mime,
+                    title=hit.get('title') or clean_q or title[:40] or '实拍配图',
+                    category_id=cat_id,
+                    media_channel=ch,
+                    structure_type='行业实拍图',
+                    source_type='guizang_draft_search',
+                    skill_name='guizang-social-card-skill',
+                    search_query=clean_q or (used_queries[0] if used_queries else title[:40]),
+                    source_url=img_url,
+                    source_name=hit.get('source_name') or '版权安全图库',
+                    license_text=hit.get('license') or '',
+                    creator=hit.get('creator') or '',
+                    tags=['实拍配图', gz.MEDIA_CHANNEL_LABELS.get(ch, ''), *(used_queries[:1])],
+                    draft_id=draft.id,
+                    deduplicate=True,
+                )
+                view = _image_view(row)
+                if is_new:
+                    archived.append(view)
+                else:
+                    skipped_dups += 1
+                    archived.append(view)
+            except Exception:
+                failed += 1
+        db.commit()
+
+    return {
+        'items': archived,
+        'candidates': candidates[:limit],
+        'queries': used_queries,
+        'archived': len(archived),
+        'duplicates': skipped_dups,
+        'failed': failed,
+        'waterfall': 'Pexels（中文优先）→ Unsplash → Flickr CC → Openverse → 无水印图库 → Wikimedia',
+    }
 
 
 def _schedule_key(user: User) -> str:
@@ -646,6 +765,9 @@ def _guizang_job_view(row: Record | None) -> dict[str, Any] | None:
         'previews': p.get('previews') or [],
         'attached_filenames': p.get('attached_filenames') or [],
         'saved_kb_image_ids': p.get('saved_kb_image_ids') or [],
+        'render_engine': p.get('render_engine') or '',
+        'ai_planned': bool(p.get('ai_planned')),
+        'qa': p.get('qa'),
         'html_url': f'/api/assets/guizang-cards/{row.id}/html' if p.get('has_html') else '',
         'updated_at': row.updated_at,
     }
@@ -693,6 +815,7 @@ def _run_guizang_job(
                 db.commit()
 
     try:
+        llm_cfg = _resolve_llm_config(app)
         result = gz.render_guizang_cards(
             media_type=media_type,
             title=title,
@@ -706,6 +829,8 @@ def _run_guizang_job(
             cover_title=cover_title,
             short_title=short_title,
             cover_photo=cover_photo,
+            data_dir=app.state.data_dir,
+            llm_config=llm_cfg,
             on_progress=set_progress,
         )
         (work / 'index.html').write_text(result['html_source'], encoding='utf-8')
@@ -761,18 +886,30 @@ def _run_guizang_job(
                     except Exception:
                         LOG.exception('Failed archiving guizang card into kb_images')
 
+            render_engine = str(result.get('render_engine') or 'chromium_official')
+            qa_info = result.get('qa') or {}
+            ai_planned = bool(result.get('ai_planned'))
+            engine_label = 'Chromium WebGL 官方引擎' if render_engine == 'chromium_official' else '内置排版兜底引擎'
+            qa_label = (
+                ' · R1–R9 质检通过'
+                if qa_info.get('passed')
+                else (f" · 质检提示 {qa_info.get('fails', 0)} 项" if qa_info else '')
+            )
             job.payload = {
                 **job.payload,
                 'status': 'ready',
                 'progress': 100,
                 'theme_name': result['theme'].get('name') or '',
                 'family': result['family'],
+                'render_engine': render_engine,
+                'ai_planned': ai_planned,
+                'qa': qa_info,
                 'has_html': True,
                 'saved_kb_image_ids': saved_kb_ids,
                 'stage': (
-                    f'已按归藏 Skill 生成 {len(previews)} 张卡片，并自动归档 {len(saved_kb_ids)} 张至知识库「6-内容生产 / 图片」'
+                    f'已通过{engine_label}生成 {len(previews)} 张卡片{qa_label}，并自动归档 {len(saved_kb_ids)} 张至知识库「6-内容生产 / 图片」'
                     if saved_kb_ids
-                    else f'已按归藏 Skill 生成 {len(previews)} 张卡片，勾选即可关联至当前稿件'
+                    else f'已通过{engine_label}生成 {len(previews)} 张卡片{qa_label}，勾选即可关联至当前稿件'
                 ),
                 'previews': previews,
                 'error': None,
@@ -867,8 +1004,37 @@ def register(app, get_db, current, audit):
             'counts_by_category': counts_by_category,
             'counts_by_media': counts_by_media,
             'counts_by_structure': counts_by_structure,
-            'skill': gz.skill_info(),
+            'skill': gz.skill_info(app.state.data_dir),
         }
+
+    @app.get('/api/knowledge/images/sources-md')
+    def export_kb_images_sources_md(
+        category_id: str | None = None,
+        media_channel: str | None = None,
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        tree = get_user_tree(db, user)
+        flat = {n['id']: n for n in flatten(tree)}
+        selected_path = flat.get(category_id, {}).get('path') if category_id else None
+        items: list[dict[str, Any]] = []
+        for row in db.scalars(select(Record).where(Record.kind == KB_IMAGE_KIND).order_by(Record.created_at.desc(), Record.id.desc())):
+            if not live_record(row, KB_IMAGE_KIND) or not can_record(db, user, row):
+                continue
+            item = _image_view(row)
+            if selected_path:
+                cpath = item['category_path'] or ''
+                if cpath != selected_path and not cpath.startswith(selected_path + '/'):
+                    continue
+            if media_channel and media_channel != 'all' and item['media_channel'] != media_channel:
+                continue
+            items.append(item)
+        md = web_images.export_sources_markdown(items)
+        return Response(
+            content=md,
+            media_type='text/markdown; charset=utf-8',
+            headers={'Content-Disposition': 'attachment; filename="SOURCES.md"'},
+        )
 
     @app.get('/api/knowledge/images/schedule')
     def get_kb_image_schedule(user=Depends(current), db=Depends(get_db)):
@@ -1044,7 +1210,30 @@ def register(app, get_db, current, audit):
 
     @app.get('/api/assets/guizang-cards/meta')
     def guizang_card_meta(user=Depends(current)):
-        return gz.skill_info()
+        return gz.skill_info(app.state.data_dir)
+
+    @app.post('/api/assets/guizang-cards/{draft_id}/search-images')
+    def guizang_search_draft_images(
+        draft_id: str,
+        data: GuizangSearchImagesInput,
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        draft = _require_draft(db, user, draft_id, write=True)
+        res = search_and_archive_draft_images(
+            app,
+            db,
+            user,
+            draft=draft,
+            query=data.query,
+            media_type=data.media_type,
+            limit=data.limit,
+            save_to_kb=data.save_to_kb,
+        )
+        if res['archived']:
+            audit(db, user, f'按文案通过归藏版权瀑布流检索并入库 {res["archived"]} 张配图', draft.id)
+            db.commit()
+        return res
 
     @app.post('/api/assets/guizang-cards/derive-brand')
     def guizang_derive_brand(data: GuizangBrandInput, user=Depends(current)):

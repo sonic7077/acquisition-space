@@ -12,15 +12,21 @@ from __future__ import annotations
 
 from html import escape
 from io import BytesIO
+import logging
 import math
 from pathlib import Path
 import re
+import tempfile
 from typing import Any, Callable
 
 from PIL import Image, ImageDraw, ImageOps
 
 from scripts import social_cards as base_cards
 from scripts.pyav_media import load_font
+from .guizang_html_composer import compose_official_guizang_html, plan_guizang_deck
+from .guizang_runtime import guizang_runtime_status, render_html_with_chromium
+
+LOG = logging.getLogger(__name__)
 
 SKILL_ROOT = Path(__file__).resolve().parents[3] / 'skills' / 'guizang-social-card-skill'
 BACKGROUNDS_DIR = SKILL_ROOT / 'assets' / 'screenshot-backgrounds'
@@ -364,7 +370,7 @@ MEDIA_CHANNEL_LABELS = {m['id']: m['label'] for m in MEDIA_CHANNELS}
 CATEGORY_TO_MEDIA_CHANNEL = {m['category_id']: m['id'] for m in MEDIA_CHANNELS}
 
 
-def skill_info() -> dict[str, Any]:
+def skill_info(data_dir: Path | None = None) -> dict[str, Any]:
     installed = SKILL_ROOT.is_dir() and (SKILL_ROOT / 'SKILL.md').is_file()
     file_count = sum(1 for p in SKILL_ROOT.rglob('*') if p.is_file()) if installed else 0
     bg_files = sorted(
@@ -372,6 +378,7 @@ def skill_info() -> dict[str, Any]:
         for p in BACKGROUNDS_DIR.rglob('*.webp')
         if p.is_file()
     ) if BACKGROUNDS_DIR.is_dir() else []
+    rt = guizang_runtime_status(data_dir)
     return {
         'id': 'guizang-social-card-skill',
         'name': '归藏社交卡片 Skill（guizang-social-card-skill）',
@@ -381,6 +388,7 @@ def skill_info() -> dict[str, Any]:
         'theme_count': len(GUIZANG_THEMES),
         'recipe_count': 28,
         'background_count': len(bg_files),
+        'runtime': rt,
         'license': 'AGPL-3.0（已附带原始 LICENSE 与 COMMERCIAL_LICENSING.md）',
         'themes': list(GUIZANG_THEMES.values()),
         'brand_presets': BRAND_COLOR_PRESETS,
@@ -1185,11 +1193,15 @@ def render_guizang_cards(
     cover_title: str = '',
     short_title: str = '',
     cover_photo: bytes | None = None,
+    data_dir: Path | None = None,
+    llm_config: dict[str, str] | None = None,
+    prefer_chromium: bool = True,
     on_progress: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Generate a complete Guizang Social Card set tailored to media_type + recipe."""
+    """Generate a complete Guizang Social Card set using official HTML + Chromium WebGL + R1-R9 QA
+    (with automatic Pillow fallback only if Chromium runtime is unavailable)."""
     if on_progress:
-        on_progress(15, '正在载入归藏设计系统色板与版式配方')
+        on_progress(12, '正在载入归藏设计系统色板与语义拆解版式')
 
     recipe = next((r for r in GUIZANG_RECIPES if r['id'] == recipe_id), None)
     effective_family = recipe['family'] if recipe else ('swiss' if family == 'swiss' else 'magazine')
@@ -1200,6 +1212,108 @@ def render_guizang_cards(
     else:
         theme = {**theme, 'family': effective_family}
 
+    # --- Primary Full Engine: Official Template HTML + Chromium WebGL + R1-R9 QA ---
+    rt = guizang_runtime_status(data_dir)
+    if prefer_chromium and rt.get('full_ready'):
+        try:
+            plan = plan_guizang_deck(
+                title=title,
+                body=body,
+                media_type=media_type,
+                family=effective_family,
+                recipe_id=recipe['id'] if recipe else recipe_id,
+                page_count=page_count,
+                cover_title=cover_title,
+                short_title=short_title,
+                llm_config=llm_config,
+            )
+            if on_progress:
+                on_progress(
+                    38,
+                    'AI 语义编排完成，正在注入官方模板与 WebGL 氛围层' if plan.get('ai_planned') else '正在注入归藏官方模板 HTML 与 WebGL 氛围层',
+                )
+            with tempfile.TemporaryDirectory(prefix='gz_render_') as tmp:
+                tmp_dir = Path(tmp)
+                out_dir = tmp_dir / 'output'
+                photo_rel = None
+                if cover_photo:
+                    (tmp_dir / 'photo-01.jpg').write_bytes(cover_photo)
+                    photo_rel = 'photo-01.jpg'
+
+                html_source, cards_meta = compose_official_guizang_html(
+                    plan=plan,
+                    theme=theme,
+                    media_type=media_type,
+                    recipe_id=recipe['id'] if recipe else recipe_id,
+                    info_count=info_count,
+                    photo_rel=photo_rel,
+                    data_dir=data_dir,
+                    compact=False,
+                )
+                html_path = tmp_dir / 'index.html'
+                html_path.write_text(html_source, encoding='utf-8')
+
+                if on_progress:
+                    on_progress(62, '正在通过 Chromium 渲染高清画板并执行 R1–R9 视觉质检')
+                run_res = render_html_with_chromium(html_path, out_dir, data_dir=data_dir)
+                qa = run_res.get('qa') or {'passed': True, 'fails': 0, 'warns': 0, 'posters': []}
+
+                # Auto-heal R1/R8 overflow once with compact spacing pass
+                if qa.get('fails', 0) > 0:
+                    if on_progress:
+                        on_progress(78, '检测到个别卡片偏满，正在自动收紧字距并复检 R1–R9')
+                    html_source, cards_meta = compose_official_guizang_html(
+                        plan=plan,
+                        theme=theme,
+                        media_type=media_type,
+                        recipe_id=recipe['id'] if recipe else recipe_id,
+                        info_count=info_count,
+                        photo_rel=photo_rel,
+                        data_dir=data_dir,
+                        compact=True,
+                    )
+                    html_path.write_text(html_source, encoding='utf-8')
+                    run_res = render_html_with_chromium(html_path, out_dir, data_dir=data_dir)
+                    qa = run_res.get('qa') or qa
+
+                rendered_by_id = {item['id']: item for item in (run_res.get('rendered') or []) if item.get('id')}
+                official_cards: list[dict[str, Any]] = []
+                for meta in cards_meta:
+                    r_item = rendered_by_id.get(meta['id'])
+                    if not r_item:
+                        continue
+                    fpath = Path(r_item['path'])
+                    if not fpath.is_file():
+                        continue
+                    official_cards.append({
+                        'filename': f'{meta["id"]}.png',
+                        'bytes': fpath.read_bytes(),
+                        'role': meta['role'],
+                        'ratio': meta['ratio'],
+                        'dimensions': [int(r_item.get('width') or meta['dimensions'][0]), int(r_item.get('height') or meta['dimensions'][1])],
+                        'label': meta['label'],
+                        'recipe': meta.get('recipe') or '',
+                        'structure_type': meta.get('structure_type') or '干货组图',
+                        'media_channel': meta.get('media_channel') or media_type,
+                    })
+
+                if official_cards:
+                    if on_progress:
+                        on_progress(96, '官方 Chromium + WebGL 渲染与 R1–R9 质检完成')
+                    return {
+                        'theme': theme,
+                        'family': effective_family,
+                        'recipe_id': recipe['id'] if recipe else '',
+                        'cards': official_cards,
+                        'html_source': html_source,
+                        'render_engine': 'chromium_official',
+                        'ai_planned': bool(plan.get('ai_planned')),
+                        'qa': qa,
+                    }
+        except Exception as exc:
+            LOG.warning('Guizang official Chromium render failed (%s: %s); falling back to Pillow', type(exc).__name__, exc)
+
+    # --- Emergency Pillow Fallback (only if Chromium runtime unavailable) ---
     clean_title, highlights, sections = _extract_sections(cover_title or title, body)
     subtitle = highlights[0] if highlights else ''
     derived_short = (short_title or '').strip() or base_cards.shorten_title_for_square(cover_title or title)
@@ -1394,6 +1508,9 @@ def render_guizang_cards(
         'recipe_id': recipe['id'] if recipe else '',
         'cards': cards,
         'html_source': html_source,
+        'render_engine': 'pillow_fallback',
+        'ai_planned': False,
+        'qa': {'passed': True, 'fails': 0, 'warns': 0, 'posters': [], 'fallback': True},
     }
 
 

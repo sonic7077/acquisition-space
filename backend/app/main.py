@@ -187,6 +187,11 @@ def create_app(data_dir=None):
             start_image_schedule_loop(_app)
         except Exception:
             pass
+        try:
+            from .integrations.guizang_runtime import ensure_guizang_runtime_async
+            ensure_guizang_runtime_async(folder)
+        except Exception:
+            pass
         yield
 
     app = FastAPI(title='获客空间', version='0.1.0', lifespan=lifespan)
@@ -421,12 +426,26 @@ def create_app(data_dir=None):
     @app.get('/api/health')
     def health():
         from scripts.style_demos import demos_status
+        from .integrations.guizang_runtime import guizang_runtime_status
         vr = video_runtime_status(folder, include_logs=False)
         ds = demos_status(folder)
+        gr = guizang_runtime_status(folder)
         return {
             'status': 'ok',
             'version': '0.1.0',
             'db_pool': type(engine.pool).__name__,
+            'guizang_runtime': {
+                'engine': gr['engine'],
+                'full_ready': gr['full_ready'],
+                'node_ready': gr['node_ready'],
+                'chromium_ready': gr['chromium_ready'],
+                'playwright_ready': gr['playwright_ready'],
+                'has_serif_font': gr['has_serif_font'],
+                'has_sans_font': gr['has_sans_font'],
+                'provisioning': gr['provisioning'],
+                'stage': gr['stage'],
+                'error': gr.get('error'),
+            },
             'video_runtime': {
                 'lanshu_engine': vr['lanshu_engine'],
                 'word_align': vr['word_align'],

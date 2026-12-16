@@ -95,7 +95,12 @@ test("知识库存储图库（6-内容生产/图片）、老板说明书定时�
       items: kbItems,
       total: kbItems.length,
       filtered_total: kbItems.length,
-      skill: { installed: true, theme_count: 10, recipe_count: 28 },
+      skill: {
+        installed: true,
+        theme_count: 10,
+        recipe_count: 28,
+        runtime: { engine: "chromium_official", full_ready: true },
+      },
     },
   }));
 
@@ -146,6 +151,8 @@ test("知识库存储图库（6-内容生产/图片）、老板说明书定时�
   await expect(page.getByText("6-内容生产")).toBeVisible();
   await page.getByRole("button", { name: /^图片/ }).click();
   await expect(page.getByText("存储图库 · 归藏社交卡片 Skill")).toBeVisible();
+  await expect(page.getByText(/完全体 · Chromium WebGL \+ R1–R9 质检/)).toBeVisible();
+  await expect(page.getByRole("link", { name: "导出 SOURCES.md" })).toBeVisible();
   await expect(page.getByText("定时任务 · 按老板说明书定期收集网络配图")).toBeVisible();
   await expect(page.getByText("张伟-老板说明书")).toBeVisible();
   await expect(page.getByText("家庭保险规划沟通场景")).toBeVisible();
@@ -197,6 +204,7 @@ test("知识库存储图库（6-内容生产/图片）、老板说明书定时�
       installed: true,
       theme_count: 10,
       recipe_count: 28,
+      runtime: { engine: "chromium_official", full_ready: true },
       themes: [
         { id: "indigo-porcelain", name: "青花靛蓝", family: "magazine", description: "冷静瓷白", paper: "#F1F3F5", ink: "#0A1F3D", accent: "#315D93", accent_on: "#F1F3F5", contrast: "WCAG 9.3 / APCA 87" },
         { id: "ikb", name: "克莱因蓝", family: "swiss", description: "瑞士蓝", paper: "#FAFAF8", ink: "#0A0A0A", accent: "#002FA7", accent_on: "#FFFFFF", contrast: "WCAG 14.7 / APCA 99" },
@@ -232,7 +240,10 @@ test("知识库存储图库（6-内容生产/图片）、老板说明书定时�
           id: "gz-job-1",
           status: "ready",
           progress: 100,
-          stage: "已按归藏 Skill 生成 5 张卡片，并自动归档 5 张至知识库「6-内容生产 / 图片」",
+          render_engine: "chromium_official",
+          ai_planned: true,
+          qa: { passed: true, checked: 5, fails: 0, warns: 0 },
+          stage: "已通过Chromium WebGL 官方引擎生成 5 张卡片 · R1–R9 质检通过，并自动归档 5 张至知识库「6-内容生产 / 图片」",
           html_url: "/api/assets/guizang-cards/gz-job-1/html",
           previews: [
             { filename: "gz-card-01-cover.png", role: "image", ratio: "3:4", label: "第 1 张 · 封面卡（M01 · 3:4）", recipe: "M01", preview_url: "/api/assets/guizang-cards/gz-job-1/preview/gz-card-01-cover.png" },
@@ -256,12 +267,17 @@ test("知识库存储图库（6-内容生产/图片）、老板说明书定时�
   const drawer = page.locator("dialog.media-upload-drawer");
   await drawer.getByRole("tab", { name: "归藏卡片 Skill" }).click();
   await expect(drawer).toContainText("归藏社交卡片 Skill · 小红书 3:4 杂志/瑞士组图");
+  await expect(drawer).toContainText("完全体 · Chromium WebGL + R1–R9 质检");
   await drawer.getByRole("button", { name: /从知识库「存储图库」选图/ }).click();
+  await expect(drawer).toContainText("实时搜图入库（Pexels/Unsplash）");
   await expect(drawer).toContainText("家庭保险规划沟通场景");
   await drawer.getByRole("button", { name: "嵌入封面" }).click();
   await drawer.getByRole("button", { name: /使用归藏 Skill 一键生成/ }).click();
   await expect.poll(() => genPayload?.kb_image_id).toBe("kb-img-1");
   await expect.poll(() => genPayload?.save_to_kb).toBe(true);
+  await expect(drawer).toContainText("Chromium WebGL 官方引擎");
+  await expect(drawer).toContainText("AI 语义编排");
+  await expect(drawer).toContainText("R1–R9 质检通过");
   await expect(drawer).toContainText("第 1 张 · 封面卡（M01 · 3:4）");
   await drawer.getByRole("button", { name: /关联所选卡片（1）/ }).click();
   await expect.poll(() => attachPayload?.filenames).toEqual(["gz-card-01-cover.png"]);

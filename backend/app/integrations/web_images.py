@@ -7,9 +7,10 @@ from io import BytesIO
 import ipaddress
 import json
 import logging
+import os
 import re
 import socket
-from urllib.parse import quote_plus, urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 from fastapi import HTTPException
 import httpx
@@ -292,8 +293,219 @@ def _search_commons(query: str, limit: int = 6) -> list[dict]:
     ]
 
 
+def _search_pexels(query: str, limit: int = 8, *, transport=None) -> list[dict]:
+    """Search Pexels (Guizang SKILL.md #1 Chinese-capable stock source, Pexels License)."""
+    q = (query or '').strip()
+    if not q:
+        return []
+    api_key = (os.environ.get('PEXELS_API_KEY') or '').strip()
+    results: list[dict] = []
+    seen: set[str] = set()
+    try:
+        with httpx.Client(
+            timeout=httpx.Timeout(6.0, connect=3.5),
+            headers={
+                'User-Agent': _USER_AGENT,
+                'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+                **({'Authorization': api_key} if api_key else {}),
+            },
+            follow_redirects=True,
+            trust_env=False,
+            transport=transport,
+        ) as client:
+            if api_key:
+                resp = client.get(
+                    'https://api.pexels.com/v1/search',
+                    params={'query': q, 'locale': 'zh-CN', 'per_page': min(16, limit * 2)},
+                )
+                if resp.is_success:
+                    for photo in (resp.json().get('photos') or []):
+                        src = photo.get('src') or {}
+                        img_url = str(src.get('large2x') or src.get('large') or src.get('original') or '').strip()
+                        prev_url = str(src.get('medium') or img_url).strip()
+                        if not img_url or img_url in seen or not _is_safe_public_url(img_url, resolve_dns=False):
+                            continue
+                        seen.add(img_url)
+                        results.append({
+                            'id': f'pexels-{photo.get("id")}',
+                            'title': str(photo.get('alt') or q)[:80],
+                            'image_url': img_url,
+                            'preview_url': prev_url if _is_safe_public_url(prev_url, resolve_dns=False) else img_url,
+                            'source_url': str(photo.get('url') or ''),
+                            'source_name': 'Pexels 免版权图库',
+                            'width': int(photo.get('width') or 0) or None,
+                            'height': int(photo.get('height') or 0) or None,
+                            'license': 'Pexels License（免费可商用）',
+                            'creator': str(photo.get('photographer') or '')[:120],
+                            'query': q,
+                        })
+                        if len(results) >= limit:
+                            return results
+            # Public Chinese search page fallback (zero API key required)
+            resp = client.get(f'https://www.pexels.com/zh-cn/search/{quote(q)}/')
+            if resp.is_success:
+                for m in re.finditer(r'https://images\.pexels\.com/photos/(\d+)/pexels-photo-\1\.(?:jpeg|jpg|png)[^"\'\s<>]*', resp.text):
+                    pid = m.group(1)
+                    img_url = f'https://images.pexels.com/photos/{pid}/pexels-photo-{pid}.jpeg?auto=compress&cs=tinysrgb&w=1400'
+                    prev_url = f'https://images.pexels.com/photos/{pid}/pexels-photo-{pid}.jpeg?auto=compress&cs=tinysrgb&w=640'
+                    if img_url in seen:
+                        continue
+                    seen.add(img_url)
+                    results.append({
+                        'id': f'pexels-{pid}',
+                        'title': f'{q} · Pexels #{pid}'[:80],
+                        'image_url': img_url,
+                        'preview_url': prev_url,
+                        'source_url': f'https://www.pexels.com/photo/{pid}/',
+                        'source_name': 'Pexels 免版权图库',
+                        'width': None,
+                        'height': None,
+                        'license': 'Pexels License（免费可商用）',
+                        'creator': 'Pexels Photographer',
+                        'query': q,
+                    })
+                    if len(results) >= limit:
+                        break
+    except (httpx.HTTPError, ValueError):
+        return results
+    return results
+
+
+def _search_unsplash(query: str, limit: int = 8, *, transport=None) -> list[dict]:
+    """Search Unsplash public catalog (Guizang SKILL.md #2 Editorial atmosphere source)."""
+    q = (query or '').strip()
+    if not q:
+        return []
+    results: list[dict] = []
+    seen: set[str] = set()
+    try:
+        with httpx.Client(
+            timeout=httpx.Timeout(6.0, connect=3.5),
+            headers={'User-Agent': _USER_AGENT, 'Accept': 'application/json'},
+            follow_redirects=True,
+            trust_env=False,
+            transport=transport,
+        ) as client:
+            resp = client.get(
+                'https://unsplash.com/napi/search/photos',
+                params={'query': q, 'per_page': min(16, limit * 2)},
+            )
+            if not resp.is_success:
+                return []
+            data = resp.json()
+        for item in (data.get('results') or []):
+            if not isinstance(item, dict):
+                continue
+            urls = item.get('urls') or {}
+            img_url = str(urls.get('regular') or urls.get('full') or '').strip()
+            prev_url = str(urls.get('small') or img_url).strip()
+            w = int(item.get('width') or 0)
+            h = int(item.get('height') or 0)
+            if not img_url or img_url in seen or not _is_safe_public_url(img_url, resolve_dns=False):
+                continue
+            if w and h and (w < MIN_WIDTH or h < MIN_HEIGHT):
+                continue
+            seen.add(img_url)
+            user_obj = item.get('user') or {}
+            links = item.get('links') or {}
+            results.append({
+                'id': 'uns-' + str(item.get('id') or hashlib.sha256(img_url.encode()).hexdigest()[:10]),
+                'title': str(item.get('alt_description') or item.get('description') or q)[:80],
+                'image_url': img_url,
+                'preview_url': prev_url if _is_safe_public_url(prev_url, resolve_dns=False) else img_url,
+                'source_url': str(links.get('html') or ''),
+                'source_name': 'Unsplash 免版权图库',
+                'width': w or None,
+                'height': h or None,
+                'license': 'Unsplash License（免费可商用）',
+                'creator': str(user_obj.get('name') or user_obj.get('username') or '')[:120],
+                'query': q,
+            })
+            if len(results) >= limit:
+                break
+    except (httpx.HTTPError, ValueError):
+        return []
+    return results
+
+
+def _search_flickr_cc(query: str, limit: int = 8, *, transport=None) -> list[dict]:
+    """Search Flickr Creative Commons pool (`license=2,3,4,5,6,9`, Guizang SKILL.md #3 documentary source)."""
+    q = (query or '').strip()
+    if not q:
+        return []
+    results: list[dict] = []
+    seen: set[str] = set()
+    try:
+        with httpx.Client(
+            timeout=httpx.Timeout(6.0, connect=3.5),
+            headers={'User-Agent': _USER_AGENT, 'Accept-Language': 'en-US,en;q=0.9,zh-CN;q=0.8'},
+            follow_redirects=True,
+            trust_env=False,
+            transport=transport,
+        ) as client:
+            resp = client.get(
+                'https://www.flickr.com/search/',
+                params={'text': q, 'license': '2,3,4,5,6,9'},
+            )
+            if not resp.is_success:
+                return []
+            text = resp.text
+        for m in re.finditer(r'https?:\\?/\\?/live\.staticflickr\.com\\?/\d+\\?/(\d+)_[a-zA-Z0-9]+(?:_[a-z])?\.jpg', text):
+            raw_url = m.group(0).replace('\\/', '/')
+            if not raw_url.startswith('http'):
+                raw_url = 'https:' + raw_url
+            pid = m.group(1)
+            # Upgrade small thumbnail suffix to large `_b.jpg` when present
+            large_url = re.sub(r'_[mnstwq]\.jpg$', '_b.jpg', raw_url)
+            if large_url in seen or not _is_safe_public_url(large_url, resolve_dns=False):
+                continue
+            seen.add(large_url)
+            results.append({
+                'id': f'flickr-{pid}',
+                'title': f'{q} · Flickr CC #{pid}'[:80],
+                'image_url': large_url,
+                'preview_url': raw_url,
+                'source_url': f'https://www.flickr.com/photo.gne?id={pid}',
+                'source_name': 'Flickr CC 纪实图库',
+                'width': None,
+                'height': None,
+                'license': 'Flickr Creative Commons (license 2,3,4,5,6,9)',
+                'creator': 'Flickr CC Creator',
+                'query': q,
+            })
+            if len(results) >= limit:
+                break
+    except (httpx.HTTPError, ValueError):
+        return []
+    return results
+
+
+def export_sources_markdown(items: list[dict]) -> str:
+    """Build Guizang-standard `SOURCES.md` attribution log for collected images."""
+    lines = [
+        '# 知识库存储图库 · 图片来源与授权清单（SOURCES.md）',
+        '',
+        '> 由 `guizang-social-card-skill` 图源瀑布流自动记录（Pexels → Unsplash → Flickr CC → Openverse → 无水印检索）。',
+        '',
+        '| 图片标题 | 归档目录 | 构图结构 | 来源平台 | 作者 / 署名 | 授权说明 | 原图链接 |',
+        '|---|---|---|---|---|---|---|',
+    ]
+    for it in items:
+        title = str(it.get('title') or '').replace('|', ' ')
+        cat = str(it.get('category_path') or '').replace('|', ' ')
+        struct = str(it.get('structure_type') or '').replace('|', ' ')
+        src = str(it.get('source_name') or '').replace('|', ' ')
+        creator = str(it.get('creator') or '—').replace('|', ' ')
+        lic = str(it.get('license') or '—').replace('|', ' ')
+        url = str(it.get('source_url') or it.get('image_url') or '—')
+        lines.append(f'| {title} | {cat} | {struct} | {src} | {creator} | {lic} | {url} |')
+    return '\n'.join(lines) + '\n'
+
+
 def search_web_images(query: str, *, query_en: str = '', limit: int = 8, transport=None) -> list[dict]:
-    """Search multi-source web images with copyright-safe CC libraries + Chinese web recall."""
+    """Official Guizang image waterfall:
+    Pexels (Chinese-first) -> Unsplash -> Flickr CC -> Openverse CC -> Bing watermark-free -> Wikimedia Commons.
+    """
     q = (query or '').strip()
     if not q:
         return []
@@ -308,16 +520,29 @@ def search_web_images(query: str, *, query_en: str = '', limit: int = 8, transpo
                 seen_urls.add(url)
                 collected.append(it)
 
-    # 1. Try Openverse (commercial-friendly CC photos) first when an English/global keyword exists
     en_q = (query_en or '').strip() or (q if re.search(r'[A-Za-z]{3,}', q) else '')
-    if en_q:
-        add_many(_search_openverse(en_q, limit=max(4, limit // 2), transport=transport))
+    per_tier = max(3, (limit + 1) // 2)
 
-    # 2. Chinese web image search for strong topical relevance on Chinese drafts
+    # 1. Pexels (Guizang #1 for Chinese / domestic scenes)
+    add_many(_search_pexels(q, limit=per_tier, transport=transport))
+
+    # 2. Unsplash (Guizang #2 editorial / atmosphere photos; accepts both English and Chinese queries)
+    if len(collected) < limit and (en_q or q):
+        add_many(_search_unsplash(en_q or q, limit=per_tier, transport=transport))
+
+    # 3. Flickr CC (Guizang #3 documentary real-life photography, license=2,3,4,5,6,9)
+    if len(collected) < limit and (en_q or q):
+        add_many(_search_flickr_cc(en_q or q, limit=per_tier, transport=transport))
+
+    # 4. Openverse (commercial-friendly CC catalog)
+    if len(collected) < limit and en_q:
+        add_many(_search_openverse(en_q, limit=per_tier, transport=transport))
+
+    # 5. Chinese watermark-filtered Bing fallback (guarantees China-network recall)
     if len(collected) < limit:
-        add_many(_search_bing(q, limit=limit, transport=transport))
+        add_many(_search_bing(q, limit=limit - len(collected), transport=transport))
 
-    # 3. Wikimedia Commons fallback
+    # 6. Wikimedia Commons fallback
     if len(collected) < limit and transport is None:
         add_many(_search_commons(en_q or q, limit=limit - len(collected)))
 

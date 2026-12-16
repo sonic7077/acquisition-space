@@ -3,8 +3,11 @@ import {
   Check,
   Code2,
   FolderOpen,
+  Globe,
   Image as ImageIcon,
   Palette,
+  RefreshCw,
+  ShieldCheck,
   Sparkles,
   X,
   ZoomIn,
@@ -67,6 +70,7 @@ export default function GuizangCardPanel({
   const [recipes, setRecipes] = useState<GuizangRecipe[]>([]);
   const [brandPresets, setBrandPresets] = useState<BrandPreset[]>([]);
   const [skillInstalled, setSkillInstalled] = useState(true);
+  const [runtimeInfo, setRuntimeInfo] = useState<Row | null>(null);
 
   const [family, setFamily] = useState<"magazine" | "swiss">("magazine");
   const [themeId, setThemeId] = useState("indigo-porcelain");
@@ -87,6 +91,8 @@ export default function GuizangCardPanel({
   const [selectedCoverKbId, setSelectedCoverKbId] = useState("");
   const [directKbIds, setDirectKbIds] = useState<string[]>([]);
   const [attachingKb, setAttachingKb] = useState(false);
+  const [webQuery, setWebQuery] = useState("");
+  const [searchingWeb, setSearchingWeb] = useState(false);
 
   const [job, setJob] = useState<Row | null>(null);
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
@@ -112,6 +118,7 @@ export default function GuizangCardPanel({
         setRecipes(allRecipes);
         setBrandPresets(metaRes.brand_presets || []);
         setSkillInstalled(Boolean(metaRes.installed ?? true));
+        setRuntimeInfo(metaRes.runtime || null);
 
         const matchingRecipes = allRecipes.filter((r) => r.media_types.includes(mediaType));
         const defaultRecipe = matchingRecipes[0];
@@ -303,6 +310,35 @@ export default function GuizangCardPanel({
     }
   }
 
+  async function searchDraftWebImages() {
+    if (searchingWeb) return;
+    setSearchingWeb(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await post(`/assets/guizang-cards/${draft.id}/search-images`, {
+        query: webQuery.trim(),
+        media_type: mediaType,
+        limit: 6,
+        save_to_kb: true,
+      });
+      await loadKbImages();
+      const cnt = Number(res?.archived || 0);
+      if (cnt > 0) {
+        if (res.items?.[0]?.id && !selectedCoverKbId) {
+          setSelectedCoverKbId(String(res.items[0].id));
+        }
+        setNotice(`已通过归藏版权瀑布流（Pexels / Unsplash / Flickr CC）检索并归档 ${cnt} 张配图至存储图库，并默认选中第 1 张作为封面配图。`);
+      } else {
+        setNotice("未检索到新的清晰无水印图片，请尝试更换或简化关键词。");
+      }
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setSearchingWeb(false);
+    }
+  }
+
   const previews: PreviewItem[] = job?.previews || [];
   const attachedSet = new Set<string>(job?.attached_filenames || []);
   const pct = Math.max(0, Math.min(100, Math.round(job?.progress ?? 0)));
@@ -322,11 +358,15 @@ export default function GuizangCardPanel({
       <div className="ai-media-head">
         <strong><Sparkles size={15} /> {heading}</strong>
         <span className="badge good">
-          {skillInstalled ? "10 主题 · 28 配方 · OKLCH 校色" : "归藏卡片"}
+          {runtimeInfo?.full_ready
+            ? "完全体 · Chromium WebGL + R1–R9 质检"
+            : skillInstalled
+              ? "10 主题 · 28 配方 · OKLCH 校色"
+              : "归藏卡片"}
         </span>
       </div>
       <p className="muted" style={{ margin: "2px 0 8px", fontSize: 12, lineHeight: 1.55 }}>
-        基于已安装的 <code>guizang-social-card-skill</code>：内置电子杂志 × E-ink 与瑞士国际网格双视觉系统，自动通过 WCAG + APCA 可读性校验，并可与知识库「6-内容生产 / 图片」图库双向联动。
+        基于完全体 <code>guizang-social-card-skill</code>：直接使用官方电子杂志（WebGL 墨流 + 噪点）与瑞士国际网格 HTML 模板经 Chromium 高清渲染，自动执行 R1–R9 版面质检与 WCAG + APCA 校色，支持 Pexels / Unsplash / Flickr CC 版权安全搜图并与知识库存储图库双向联动。
       </p>
 
       {loadingInit ? (
@@ -527,6 +567,25 @@ export default function GuizangCardPanel({
 
             {showKbPicker && (
               <div className="gz-kb-picker-body">
+                <div className="gz-kb-picker-bar" style={{ flexWrap: "wrap", gap: 8 }}>
+                  <input
+                    aria-label="实时搜图关键词"
+                    style={{ flex: "1 1 180px", minWidth: 160 }}
+                    placeholder="留空按文案自动搜图，或输入场景词（如：家庭保障 办公室）"
+                    value={webQuery}
+                    disabled={searchingWeb}
+                    onChange={(e) => setWebQuery(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    disabled={searchingWeb}
+                    onClick={() => void searchDraftWebImages()}
+                    title="按归藏版权安全瀑布流（Pexels 中文优先 → Unsplash → Flickr CC → Openverse）实时检索并归档到知识库图库"
+                  >
+                    {searchingWeb ? <RefreshCw size={13} className="spin" /> : <Globe size={13} />}
+                    {searchingWeb ? "搜图入库中…" : "实时搜图入库（Pexels/Unsplash）"}
+                  </button>
+                </div>
                 <div className="gz-kb-picker-bar">
                   <select aria-label="筛选图库媒体目录" value={kbFilter} onChange={(e) => setKbFilter(e.target.value)}>
                     <option value="all">全部存储图库（{kbImages.length}）</option>
@@ -636,6 +695,23 @@ export default function GuizangCardPanel({
           {notice && <p className="ok-text" style={{ margin: 0, fontSize: 12 }}>{notice}</p>}
           {!running && job?.status === "ready" && job.stage && !notice && (
             <p className="muted" style={{ margin: 0, fontSize: 12 }}>{job.stage}</p>
+          )}
+
+          {!running && job && (job.render_engine || job.qa) && (
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+              <span className={`badge ${job.render_engine === "chromium_official" ? "good" : ""}`}>
+                {job.render_engine === "chromium_official" ? "Chromium WebGL 官方引擎" : "内置排版兜底引擎"}
+              </span>
+              {job.ai_planned && <span className="badge good">AI 语义编排</span>}
+              {job.qa && (
+                <span className={`badge ${job.qa.passed ? "good" : "warn"}`}>
+                  <ShieldCheck size={12} style={{ verticalAlign: "-2px", marginRight: 3 }} />
+                  {job.qa.passed
+                    ? `R1–R9 质检通过（${job.qa.checked ?? previews.length} 张 · 0 溢出）`
+                    : `R1–R9 质检提示（${job.qa.fails ?? 0} 项告警）`}
+                </span>
+              )}
+            </div>
           )}
 
           {previews.length > 0 && (

@@ -36,6 +36,7 @@ const STRUCTURE_OPTIONS = [
 const SOURCE_LABELS: Record<string, string> = {
   scheduled_boss_search: "定时老板采图",
   manual_boss_search: "手动老板采图",
+  guizang_draft_search: "文案实时搜图",
   guizang_card: "归藏卡片生成",
   manual_upload: "本地上传",
 };
@@ -304,6 +305,11 @@ export default function KnowledgeImageLibrary({
 
   const bossCtx = sched?.boss_context || {};
   const plannedQueries: Row[] = bossCtx.planned_queries || [];
+  const gzRuntime = (skillInfo?.runtime || {}) as Row;
+  const sourcesMdUrl =
+    selectedCategoryId && selectedCategoryId !== "production-images"
+      ? `/api/knowledge/images/sources-md?category_id=${encodeURIComponent(selectedCategoryId)}`
+      : "/api/knowledge/images/sources-md";
 
   return (
     <div style={{ display: "grid", gap: 14, minWidth: 0 }}>
@@ -313,7 +319,11 @@ export default function KnowledgeImageLibrary({
         action={
           <span className="badge good">
             <Sparkles size={12} style={{ marginRight: 4 }} />
-            guizang-social-card-skill {skillInfo?.installed ? `已安装 · ${skillInfo.theme_count} 主题 / ${skillInfo.recipe_count} 配方` : "已就绪"}
+            {gzRuntime.full_ready
+              ? `完全体 · Chromium WebGL + R1–R9 质检（${skillInfo?.theme_count ?? 10} 主题 / ${skillInfo?.recipe_count ?? 28} 配方）`
+              : gzRuntime.provisioning
+                ? "正在初始化 Chromium WebGL 引擎…"
+                : `guizang-social-card-skill ${skillInfo?.installed ? `已安装 · ${skillInfo.theme_count} 主题 / ${skillInfo.recipe_count} 配方` : "已就绪"}`}
           </span>
         }
       >
@@ -325,7 +335,7 @@ export default function KnowledgeImageLibrary({
                 定时任务 · 按老板说明书定期收集网络配图
               </strong>
               <p className="muted" style={{ margin: "4px 0 0", fontSize: 12 }}>
-                自动读取「1-老板说明书」人设定位、目标客户与核心产品，定期搜索无水印公网图片并按媒体名称与构图结构归档到本图库，供待发布任务随时调用。
+                自动读取「1-老板说明书」人设定位、目标客户与核心产品，按归藏官方版权安全瀑布流（Pexels 中文优先 → Unsplash → Flickr CC → Openverse → 无水印图库）定期搜图并按媒体名称与构图结构归档，支持一键导出 SOURCES.md 来源归属清单。
               </p>
             </div>
             <div className="kb-img-sched-badges">
@@ -510,6 +520,15 @@ export default function KnowledgeImageLibrary({
                 <option key={opt} value={opt}>{opt}</option>
               ))}
             </select>
+            <a
+              className="button-link"
+              href={sourcesMdUrl}
+              download="SOURCES.md"
+              title="按归藏规范导出当前图库所有图片的来源、作者与授权许可（SOURCES.md）"
+            >
+              <Download size={14} />
+              导出 SOURCES.md
+            </a>
             <button
               type="button"
               className="primary"

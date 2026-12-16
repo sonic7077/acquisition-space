@@ -6,7 +6,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app.db import Record
-from backend.app.kb_images import execute_boss_image_collection, run_due_image_schedules
+from backend.app.kb_images import (
+    execute_boss_image_collection,
+    run_due_image_schedules,
+    search_and_archive_draft_images,
+)
 from backend.app.main import create_app
 
 
@@ -36,6 +40,13 @@ def test_skill_installed_and_kb_image_tree(env):
     assert info['theme_count'] == 10
     assert info['recipe_count'] == 28
     assert info['background_count'] >= 9
+    assert info['runtime']['engine'] == 'chromium_official'
+    assert info['runtime']['full_ready'] is True
+
+    # /api/health reports guizang_runtime readiness
+    health = c.get('/api/health').json()
+    assert health['guizang_runtime']['engine'] == 'chromium_official'
+    assert health['guizang_runtime']['full_ready'] is True
 
     cats_res = c.get('/api/knowledge/categories')
     assert cats_res.status_code == 200
@@ -196,6 +207,80 @@ def test_boss_manual_scheduled_image_collection(env):
     assert sched_after['last_collected_count'] >= 2
     assert len(sched_after['recent_runs']) == 1
 
+    # Export official SOURCES.md attribution markdown
+    src_md = c.get('/api/knowledge/images/sources-md')
+    assert src_md.status_code == 200
+    assert 'SOURCES.md' in src_md.text
+    assert 'tester' in src_md.text
+    assert 'https://images.example.com/p1.png' in src_md.text
+
+
+def test_official_pexels_unsplash_flickr_waterfall_and_draft_search(env):
+    app, c, ip, team, _ = env
+    png_p = _make_png((20, 80, 150), (960, 640))
+    png_u = _make_png((30, 120, 90), (1080, 720))
+
+    with app.state.Session() as db:
+        from backend.app.db import User
+        admin = db.query(User).filter(User.username == 'admin').first()
+        draft = Record(
+            id='draft-search-1',
+            kind='drafts',
+            ip_id=ip['id'],
+            owner_id=admin.id,
+            payload={
+                'title': '家庭商业医疗险规划指南',
+                'body': '家庭保单整理与医院就诊保障规划',
+                'skill': 'tietu-writer',
+                'version': 1,
+                'approved_version': 1,
+                'status': 'approved',
+            },
+        )
+        db.add(draft)
+        db.commit()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if 'pexels.com/zh-cn/search/' in url:
+            html = (
+                '<img alt="温馨家庭客厅沟通场景" '
+                'src="https://images.pexels.com/photos/123456/pexels-photo-123456.jpeg?auto=compress&cs=tinysrgb&w=1200" />'
+            )
+            return httpx.Response(200, text=html)
+        if 'unsplash.com/napi/search/photos' in url:
+            return httpx.Response(200, json={
+                'results': [
+                    {
+                        'id': 'u1',
+                        'alt_description': 'Modern advisor desk meeting',
+                        'width': 1200,
+                        'height': 800,
+                        'urls': {'regular': 'https://images.unsplash.com/photo-test-u1.jpg', 'small': 'https://images.unsplash.com/photo-test-u1.jpg'},
+                        'user': {'name': 'Alex Photographer'},
+                    }
+                ],
+            })
+        if 'images.pexels.com' in url:
+            return httpx.Response(200, content=png_p, headers={'content-type': 'image/png'})
+        if 'images.unsplash.com' in url:
+            return httpx.Response(200, content=png_u, headers={'content-type': 'image/png'})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    with app.state.Session() as db:
+        from backend.app.db import User
+        admin = db.query(User).filter(User.username == 'admin').first()
+        draft = db.get(Record, 'draft-search-1')
+        res = search_and_archive_draft_images(
+            app, db, admin, draft=draft, query='家庭保障沟通', media_type='tietu', limit=4, save_to_kb=True, transport=transport,
+        )
+    assert res['archived'] >= 2
+    sources = {item['source_name'] for item in res['items']}
+    assert any('Pexels' in s for s in sources)
+    assert any('Unsplash' in s for s in sources)
+    assert all(item['source_type'] == 'guizang_draft_search' for item in res['items'])
+
 
 def test_guizang_cards_generate_archive_and_attach_in_pending_publish(env):
     app, c, ip, team, _ = env
@@ -241,22 +326,26 @@ def test_guizang_cards_generate_archive_and_attach_in_pending_publish(env):
     job_id = gen.json()['job']['id']
 
     job = None
-    for _ in range(40):
+    for _ in range(250):
         st = c.get('/api/assets/guizang-cards/draft-gz-1/status?version=1').json()
         job = st['job']
         if job and job['status'] in ('ready', 'failed'):
             break
         time.sleep(0.1)
     assert job is not None and job['status'] == 'ready', job
+    assert job['render_engine'] == 'chromium_official'
+    assert job['qa']['passed'] is True
+    assert job['qa']['fails'] == 0
     assert len(job['previews']) == 5
     assert len(job['saved_kb_image_ids']) == 5
 
-    # Preview PNG and HTML source work
+    # Preview PNG and official HTML template (with WebGL inkflow) work
     first_url = job['previews'][0]['preview_url']
     assert c.get(first_url).status_code == 200
     html_res = c.get(job['html_url'])
     assert html_res.status_code == 200
     assert 'data-theme="indigo-porcelain"' in html_res.text
+    assert 'data-bg="ink-flow"' in html_res.text
 
     # Cards were archived into 6-内容生产/图片/小红书图文
     kb_xhs = c.get('/api/knowledge/images?category_id=production-images-xhs').json()
