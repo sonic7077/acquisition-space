@@ -36,8 +36,8 @@ export default function SocialCardPanel({
   const [includePair, setIncludePair] = useState(true);
   const [infoCount, setInfoCount] = useState(2);
   const [infoRatio, setInfoRatio] = useState<"16:9" | "4:3">("16:9");
-  const [pageCount, setPageCount] = useState(variant === "moments" ? 3 : 5);
-  const [momentsSingle, setMomentsSingle] = useState(true);
+  const [pageCount, setPageCount] = useState(5);
+  const [momentsSingle, setMomentsSingle] = useState(false);
   const [coverTitle, setCoverTitle] = useState(String(draft.cover || draft.title || ""));
   const [shortTitle, setShortTitle] = useState("");
   const [useExistingPhoto, setUseExistingPhoto] = useState(true);
@@ -349,11 +349,11 @@ export default function SocialCardPanel({
                     onChange={(e) => {
                       const single = e.target.value === "single";
                       setMomentsSingle(single);
-                      if (!single && pageCount < 3) setPageCount(3);
+                      if (!single && pageCount < 3) setPageCount(5);
                     }}
                   >
-                    <option value="single">单张金句/要点卡（3:4，推荐）</option>
-                    <option value="deck">多张干货卡片组图（3:4）</option>
+                    <option value="deck">多张干货卡片组图（3:4，推荐）</option>
+                    <option value="single">单张金句/要点卡（3:4）</option>
                   </select>
                 </Field>
                 {!momentsSingle ? (
@@ -364,7 +364,7 @@ export default function SocialCardPanel({
                       onChange={(e) => setPageCount(Number(e.target.value))}
                     >
                       {[3, 4, 5, 6].map((n) => (
-                        <option key={n} value={n}>{n} 张卡片</option>
+                        <option key={n} value={n}>{n} 张卡片{n === 5 ? "（推荐）" : ""}</option>
                       ))}
                     </select>
                   </Field>
