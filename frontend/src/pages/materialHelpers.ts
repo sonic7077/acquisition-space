@@ -67,6 +67,46 @@ export function collectedTime(row: Row) {
 
 export const date = (n: any) => (n ? new Date(Number(n) * 1000).toLocaleDateString('zh-CN') : '未知');
 
+export type PublishedAgeInfo = {
+  label: string;
+  dateText: string;
+  days: number | null;
+  tone: 'fresh' | 'recent' | 'warm' | 'aged' | 'unknown';
+};
+
+export function describePublishedAge(publishedAt: any, nowMs: number = Date.now()): PublishedAgeInfo {
+  if (publishedAt == null || publishedAt === '') {
+    return { label: '发布时间未知', dateText: '', days: null, tone: 'unknown' };
+  }
+  let ms = NaN;
+  if (typeof publishedAt === 'number' || /^[0-9]+(?:\.[0-9]+)?$/.test(String(publishedAt).trim())) {
+    const num = Number(publishedAt);
+    if (Number.isFinite(num) && num > 0) {
+      ms = num > 1e12 ? num : num * 1000;
+    }
+  } else {
+    ms = Date.parse(String(publishedAt));
+  }
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return { label: '发布时间未知', dateText: '', days: null, tone: 'unknown' };
+  }
+  const pubDate = new Date(ms);
+  const dateText = pubDate.toLocaleDateString('zh-CN');
+  const nowDate = new Date(nowMs);
+  const todayStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+  const pubDayStart = new Date(pubDate.getFullYear(), pubDate.getMonth(), pubDate.getDate()).getTime();
+  const days = Math.round((todayStart - pubDayStart) / 86_400_000);
+  if (days < 0) {
+    return { label: '发布时间待核实', dateText, days: null, tone: 'unknown' };
+  }
+  if (days === 0) {
+    return { label: '发布于今天', dateText, days: 0, tone: 'fresh' };
+  }
+  const tone: PublishedAgeInfo['tone'] =
+    days <= 7 ? 'fresh' : days <= 30 ? 'recent' : days <= 90 ? 'warm' : 'aged';
+  return { label: `发布于 ${days} 天前`, dateText, days, tone };
+}
+
 export function sourcePlatform(r: Row) {
   if (r.platform) return r.platform;
   const url = r.source || '';

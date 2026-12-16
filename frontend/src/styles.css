@@ -2497,6 +2497,62 @@ footer {
 .topic-cover img { width: 100%; height: 100%; object-fit: cover; }
 .topic-actions { display:flex; flex-direction:column; align-items:flex-start; gap:8px; }
 .topic-collector { white-space: nowrap; font-size: 13px; color: #334155; }
+.topic-time-cell { min-width: 155px; white-space: nowrap; }
+.topic-collected-time {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1e293b;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+.topic-publish-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  margin-top: 5px;
+}
+.topic-publish-age {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+.topic-publish-age.is-fresh {
+  background: #ecfdf3;
+  color: #15803d;
+  border: 1px solid #86efac;
+}
+.topic-publish-age.is-recent {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #93c5fd;
+}
+.topic-publish-age.is-warm {
+  background: #fffbeb;
+  color: #b45309;
+  border: 1px solid #fcd34d;
+}
+.topic-publish-age.is-aged {
+  background: #fff1f2;
+  color: #be123c;
+  border: 1px solid #fda4af;
+}
+.topic-publish-age.is-unknown {
+  background: #f1f5f9;
+  color: #64748b;
+  border: 1px solid #cbd5e1;
+  font-weight: 600;
+}
+.topic-publish-date {
+  font-size: 11.5px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
 .topic-metrics { display: flex; flex-direction: column; gap: 4px; min-width: 155px; }
 .topic-comment-sub { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-top: 4px; padding-top: 6px; border-top: 1px dashed #e6edf7; line-height: 1.5; }
 .topic-comment-sub > small { display: block; line-height: 1.5; overflow: visible; }

@@ -19,7 +19,7 @@ import {
   commentLabel,
   compareViral,
   count,
-  date,
+  describePublishedAge,
   describeViral,
   formatDuration,
   isManualMaterial,
@@ -1101,9 +1101,10 @@ export default function Topics(
       )}
       {(active || processingTranscripts) && <CartoonLoading compact text={active ? '搜索任务正在后台执行，内容与评论将自动刷新，请稍等…' : '逐字稿正在后台提取与同步，选为对标素材后可在「待处理素材」查看详情，请稍等…'} />}
       {materialsError && !rows.length && <div className="button-row"><p className="error-text" role="alert">素材列表读取失败：{materialsError}</p><button type="button" onClick={reloadMaterials}>重新加载</button></div>}
-      {materialsLoading && !rows.length ? <CartoonLoading text="正在加载爆款素材，请稍等…" /> : shown.length ? <div className="table-scroll"><table className="topics-table"><thead><tr><th>素材 / 来源博主</th>{isAdmin && <th>获取人</th>}<th>发布时间</th><th>互动数据</th><th>爆款指标</th><th>操作</th></tr></thead><tbody>{materialPage.items.map((r) => {
+      {materialsLoading && !rows.length ? <CartoonLoading text="正在加载爆款素材，请稍等…" /> : shown.length ? <div className="table-scroll"><table className="topics-table"><thead><tr><th>素材 / 来源博主</th>{isAdmin && <th>获取人</th>}<th>采集时间</th><th>互动数据</th><th>爆款指标</th><th>操作</th></tr></thead><tbody>{materialPage.items.map((r) => {
         const a = authors.find((item) => item.id === r.author_id), d = r.discovery || {};
         const viral = describeViral(r, d);
+        const pubAge = describePublishedAge(r.published_at);
         const sourceKeyword = r.keywords?.join('、') || r.keyword;
         const transcript = transcriptLabel(r);
         const transcriptIncomplete = r.transcript_status && ['failed', 'queued', 'running'].includes(r.transcript_status);
@@ -1151,7 +1152,20 @@ export default function Topics(
             来源词：{sourceKeyword ? <mark className="topic-source-keyword">{sourceKeyword}</mark> : (r.legacy_source ? '保险行业历史存档' : '手工录入')}
           </small><div className="button-row">{r.source?.startsWith('https://') && <a href={r.source} target="_blank" rel="noreferrer">看原内容 <ExternalLink size={12} /></a>}<Badge value={r.status} /></div></div></div></td>
           {isAdmin && <td className="topic-collector"><strong>{r.collector_name || '—'}</strong></td>}
-          <td>{date(r.published_at)}<small>采集：{r.collected_at ? fmt(r.collected_at) : r.legacy_source ? '历史存档（采集时间未知）' : '手工记录'}</small></td>
+          <td className="topic-time-cell">
+            <div className="topic-collected-time">
+              {r.collected_at ? fmt(r.collected_at) : r.legacy_source ? '历史存档（采集时间未知）' : (r.created_at ? fmt(r.created_at) : '手工记录')}
+            </div>
+            <div className="topic-publish-meta">
+              <span
+                className={`topic-publish-age is-${pubAge.tone}`}
+                title={pubAge.dateText ? `原发布日期：${pubAge.dateText}` : '暂无原始发布时间'}
+              >
+                {pubAge.label}
+              </span>
+              {pubAge.dateText && <small className="topic-publish-date">{pubAge.dateText}</small>}
+            </div>
+          </td>
           <td>
             <div className="topic-metrics">
               <strong>赞 {count(r.likes)} · 评 {count(r.comments_count)}</strong>
@@ -1349,7 +1363,7 @@ export default function Topics(
               <thead>
                 <tr>
                   <th>素材 / 来源博主</th>
-                  <th>发布时间</th>
+                  <th>采集时间</th>
                   <th>互动数据</th>
                   <th>操作</th>
                 </tr>
@@ -1358,6 +1372,7 @@ export default function Topics(
                 {excludedPage.items.map((r) => {
                   const a = authors.find((item) => item.id === r.author_id);
                   const sourceKeyword = r.keywords?.join('、') || r.keyword;
+                  const pubAge = describePublishedAge(r.published_at);
                   return (
                     <tr key={r.id}>
                       <td>
@@ -1378,9 +1393,19 @@ export default function Topics(
                           </div>
                         </div>
                       </td>
-                      <td>
-                        {date(r.published_at)}
-                        <small>采集：{r.collected_at ? fmt(r.collected_at) : '手工记录'}</small>
+                      <td className="topic-time-cell">
+                        <div className="topic-collected-time">
+                          {r.collected_at ? fmt(r.collected_at) : (r.created_at ? fmt(r.created_at) : '手工记录')}
+                        </div>
+                        <div className="topic-publish-meta">
+                          <span
+                            className={`topic-publish-age is-${pubAge.tone}`}
+                            title={pubAge.dateText ? `原发布日期：${pubAge.dateText}` : '暂无原始发布时间'}
+                          >
+                            {pubAge.label}
+                          </span>
+                          {pubAge.dateText && <small className="topic-publish-date">{pubAge.dateText}</small>}
+                        </div>
                       </td>
                       <td>
                         <div className="topic-metrics">

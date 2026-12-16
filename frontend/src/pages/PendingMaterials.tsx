@@ -14,7 +14,7 @@ import {
   commentLabel,
   compareViral,
   count,
-  date,
+  describePublishedAge,
   describeViral,
   formatDuration,
   isManualMaterial,
@@ -163,7 +163,7 @@ export default function PendingMaterials(
                 <tr>
                   <th>素材 / 来源博主</th>
                   {isAdmin && <th>获取人</th>}
-                  <th>发布时间</th>
+                  <th>采集时间</th>
                   <th>互动数据</th>
                   <th>爆款指标</th>
                   <th>操作</th>
@@ -174,6 +174,7 @@ export default function PendingMaterials(
                   const a = authors.find((item) => item.id === r.author_id);
                   const d = r.discovery || {};
                   const viral = describeViral(r, d);
+                  const pubAge = describePublishedAge(r.published_at);
                   const sourceKeyword = r.keywords?.join('、') || r.keyword;
                   const transcript = transcriptLabel(r);
                   const leadCount = Number(r.lead_count ?? r.collected_comments ?? 0);
@@ -276,11 +277,19 @@ export default function PendingMaterials(
                           <strong>{r.collector_name || '—'}</strong>
                         </td>
                       )}
-                      <td>
-                        {date(r.published_at)}
-                        <small>
-                          采集：{r.collected_at ? fmt(r.collected_at) : r.legacy_source ? '历史存档（采集时间未知）' : '手工记录'}
-                        </small>
+                      <td className="topic-time-cell">
+                        <div className="topic-collected-time">
+                          {r.collected_at ? fmt(r.collected_at) : r.legacy_source ? '历史存档（采集时间未知）' : (r.created_at ? fmt(r.created_at) : '手工记录')}
+                        </div>
+                        <div className="topic-publish-meta">
+                          <span
+                            className={`topic-publish-age is-${pubAge.tone}`}
+                            title={pubAge.dateText ? `原发布日期：${pubAge.dateText}` : '暂无原始发布时间'}
+                          >
+                            {pubAge.label}
+                          </span>
+                          {pubAge.dateText && <small className="topic-publish-date">{pubAge.dateText}</small>}
+                        </div>
                       </td>
                       <td>
                         <div className="topic-metrics">
