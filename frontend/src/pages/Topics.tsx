@@ -1337,7 +1337,7 @@ export default function Topics(
         </tr>;
       })}</tbody></table></div> : <Empty title="暂无符合条件的素材" body="在上方选择平台并搜索关键词，内容和评论会自动入库。" />}
       <Pagination label="爆款素材" state={materialPage} />
-      <details className="topic-criteria"><summary>爆款指标怎么算？</summary><DiscoveryRules version={c.version} /></details>
+      <details className="topic-criteria"><summary>爆款指标怎么算？</summary><DiscoveryRules version={c.version} isAdmin={c.me.role === 'admin'} /></details>
     </Card>
 
     <Card

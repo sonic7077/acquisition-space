@@ -79,20 +79,36 @@ test('评论保留树、支持排序和有效需求筛选',async({page,request})
   await expect(page.locator('.lead-entry')).not.toContainText(/reader-低赞用户|baokuan-comment-rules/);
 });
 
-test('普通成员可看帮助但不能操作设置',async({page,request})=>{
+test('普通成员可看帮助但不能操作设置且隐藏全部管理员内容',async({page,request})=>{
   await request.post('/api/auth/login',{data:{username:'admin',password:'admin'}});
-  const name='help-member-'+Date.now();
+  const ts = Date.now();
   const team=await(await request.post('/api/teams',{data:{name:'帮助测试组'}})).json();
-  const user=await request.post('/api/users',{data:{username:name,password:'Member-123456!',name:'帮助成员',role:'member',team_id:team.id}});
-  expect(user.ok()).toBeTruthy();
-  await page.goto('/');
-  await page.getByLabel('用户名').fill(name);
-  await page.getByLabel('密码',{exact:true}).fill('Member-123456!');
-  await page.getByRole('button',{name:'进入工作台'}).click();
-  await page.getByRole('button',{name:'使用说明',exact:true}).click();
-  await expect(page.getByRole('heading',{name:'从采集到运营'})).toBeVisible();
-  await expect(page.getByRole('button',{name:'系统设置',exact:true})).toHaveCount(0);
-  await expect(page.getByRole('button',{name:'打开管理员设置',exact:true})).toHaveCount(0);
+  const adminRe = /管理员|reset-password|系统设置|用户管理|权限控制|操作日志|本地 → 飞书|master\.key|\badmin\b/i;
+  for (const role of ['leader', 'member'] as const) {
+    const name=`help-${role}-${ts}`;
+    const user=await request.post('/api/users',{data:{username:name,password:'Member-123456!',name:`帮助-${role}`,role,team_id:team.id}});
+    expect(user.ok()).toBeTruthy();
+    await page.goto('/');
+    await page.getByLabel('用户名').fill(name);
+    await page.getByLabel('密码',{exact:true}).fill('Member-123456!');
+    await page.getByRole('button',{name:'进入工作台'}).click();
+    await page.getByRole('button',{name:'使用说明',exact:true}).click();
+    await expect(page.getByRole('heading',{name:'从采集到运营'})).toBeVisible();
+    await expect(page.getByRole('button',{name:'系统设置',exact:true})).toHaveCount(0);
+    await expect(page.getByRole('button',{name:'打开管理员设置',exact:true})).toHaveCount(0);
+    await expect(page.getByRole('button',{name:'管理员视角',exact:true})).toHaveCount(0);
+    await expect(page.getByRole('tab',{name:/管理员/})).toHaveCount(0);
+    await page.getByRole('button',{name:/第 1 步 建底座/}).click();
+    const helpCenter = page.locator('.help-center');
+    await expect(helpCenter).not.toContainText(adminRe);
+    await page.getByRole('button',{name:/第 3 步 写与审/}).click();
+    await expect(helpCenter).not.toContainText(adminRe);
+    await page.getByRole('tab',{name:/团队长/}).click();
+    await expect(helpCenter).not.toContainText(adminRe);
+    await page.getByRole('tab',{name:/队员/}).click();
+    await expect(helpCenter).not.toContainText(adminRe);
+    await page.request.post('/api/auth/logout');
+  }
 });
 
 test('异步加载文体时新建稿件保持原创口播默认值',async({page})=>{
