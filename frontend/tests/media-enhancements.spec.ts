@@ -307,21 +307,16 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
   await expect(drawer.getByRole("tab", { name: "文章魔方排版" })).toBeVisible();
   await drawer.getByRole("button", { name: "关闭" }).click();
 
-  // 4. 图文贴: 文案一键排版卡片 tab (with no horizontal overflow) + 联网智能搜图 tab
+  // 4. 图文贴: 文案一键排版卡片 tab + 文章魔方排版 tab (联网智能搜图 removed)
   const tietuRow = page.getByRole("row", { name: /图文贴写手/ });
   await tietuRow.getByRole("button", { name: "选择上传" }).click();
   await expect(drawer).toContainText("图文贴文案一键排版组图（3:4）");
+  await expect(drawer.getByRole("tab", { name: "联网智能搜图" })).toHaveCount(0);
+  await expect(drawer.getByRole("tab", { name: "文章魔方排版" })).toBeVisible();
   await drawer.getByRole("button", { name: /一键生成排版卡片/ }).click();
   await expect(drawer).toContainText("第 1 张 · 封面卡");
   const overflow = await drawer.locator(".modal-body").evaluate((el) => el.scrollWidth - el.clientWidth);
   expect(overflow).toBeLessThanOrEqual(2);
-
-  await drawer.getByRole("tab", { name: "联网智能搜图" }).click();
-  await expect(drawer).toContainText("根据文案联网智能搜图搭配");
-  await drawer.getByRole("button", { name: /按文案自动搜图/ }).click();
-  await drawer.getByRole("button", { name: /保险顾问与家庭沟通场景/ }).click();
-  await drawer.getByRole("button", { name: /关联所选配图（1）/ }).click();
-  await expect.poll(() => attachedPayload?.items?.[0]?.image_url).toBe("https://cdn.example.org/p1.jpg");
   await drawer.getByRole("button", { name: "关闭" }).click();
 
   // 5. Short-video manual upload rearranged buttons + selectable AI cover generation
@@ -353,15 +348,9 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
   await expect.poll(() => coverAttachPayload).toEqual({ ratios: ["landscape"], target_role: "cover2" });
   await drawer.getByRole("button", { name: "关闭" }).click();
 
-  // 6. 朋友圈 (moments-writer): 文案一键排版卡片 tab + 联网智能搜图 tab
+  // 6. 朋友圈 (moments-writer): 文案一键排版卡片 only (联网智能搜图 removed)
   const momentsRow = page.getByRole("row", { name: /朋友圈写手/ }).filter({ has: page.getByRole("button", { name: "选择上传" }) });
   await momentsRow.getByRole("button", { name: "选择上传" }).click();
   await expect(drawer).toContainText("朋友圈金句/要点排版卡片");
-  await drawer.getByRole("tab", { name: "联网智能搜图" }).click();
-  await expect(drawer).toContainText("根据文案联网智能搜图搭配");
-  await expect(drawer).toContainText("朋友圈推荐 1–9 张");
-  await drawer.getByRole("button", { name: /按文案自动搜图/ }).click();
-  await drawer.getByRole("button", { name: /朋友圈家庭保单沟通场景/ }).click();
-  await drawer.getByRole("button", { name: /关联所选配图（1）/ }).click();
-  await expect.poll(() => momentsAttachPayload?.items?.[0]?.image_url).toBe("https://cdn.example.org/m1.jpg");
+  await expect(drawer.getByRole("tab", { name: "联网智能搜图" })).toHaveCount(0);
 });

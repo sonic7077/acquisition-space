@@ -19,7 +19,6 @@ import Teleprompter from "./Teleprompter";
 import PendingContentDialog from "./PendingContentDialog";
 import PixelMediaPanel from "./PixelMediaPanel";
 import { PERSONAL_SETTINGS_TAB_KEY } from "./PersonalSettingsPage";
-import WebImageMatchPanel from "./WebImageMatchPanel";
 import AiCoverPanel from "./AiCoverPanel";
 import SocialCardPanel from "./SocialCardPanel";
 import WechatLayoutPanel from "./WechatLayoutPanel";
@@ -89,7 +88,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [localBusy, setLocalBusy] = useState(false);
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [mediaMode, setMediaMode] = useState<"upload" | "generate">("upload");
-  const [mediaSubTab, setMediaSubTab] = useState<"card" | "alt" | "layout">("card");
+  const [mediaSubTab, setMediaSubTab] = useState<"card" | "layout">("card");
   const [myNode, setMyNode] = useState<Row | null>(null);
   const [pasteType, setPasteType] = useState<"video" | "cover" | "cover2" | "image">("video");
   const [pastePaths, setPastePaths] = useState("");
@@ -171,16 +170,14 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const isWechatDerivative = Boolean(selectedDraft && selectedDraft.skill === "gzh-writer");
   const isTietuDraft = Boolean(selectedDraft && selectedDraft.skill === "tietu-writer");
   const isImageOnlyDerivative = Boolean(selectedDraft?.publish_derivative && selectedDraft?.skill === "tietu-writer");
-  const supportsWebImageMatch = Boolean(selectedDraft && ["tietu-writer", "moments-writer"].includes(selectedDraft.skill));
+  const supportsSocialCard = Boolean(selectedDraft && ["tietu-writer", "moments-writer"].includes(selectedDraft.skill));
   const supportsMofangLayout = isWechatDerivative || isTietuDraft;
 
   useEffect(() => {
     if (!supportsMofangLayout && mediaSubTab === "layout") {
       setMediaSubTab("card");
-    } else if (isWechatDerivative && mediaSubTab === "alt") {
-      setMediaSubTab("card");
     }
-  }, [supportsMofangLayout, isWechatDerivative, mediaSubTab]);
+  }, [supportsMofangLayout, mediaSubTab]);
   const busy = uploading || localBusy;
   const uploadDraftId = selectedDraft?.id;
 
@@ -606,28 +603,19 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                   )}
                 </div>
               )}
-              {supportsWebImageMatch && (
+              {supportsSocialCard && (
                 <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8, minWidth: 0 }}>
-                  <div className={`media-subtabs ${isTietuDraft ? "is-three" : ""}`} role="tablist" aria-label="图文卡片与排版方式">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={mediaSubTab === "card"}
-                      className={mediaSubTab === "card" ? "is-active" : ""}
-                      onClick={() => setMediaSubTab("card")}
-                    >
-                      文案一键排版卡片
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={mediaSubTab === "alt"}
-                      className={mediaSubTab === "alt" ? "is-active" : ""}
-                      onClick={() => setMediaSubTab("alt")}
-                    >
-                      联网智能搜图
-                    </button>
-                    {isTietuDraft && (
+                  {isTietuDraft && (
+                    <div className="media-subtabs" role="tablist" aria-label="图文卡片与排版方式">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={mediaSubTab === "card"}
+                        className={mediaSubTab === "card" ? "is-active" : ""}
+                        onClick={() => setMediaSubTab("card")}
+                      >
+                        文案一键排版卡片
+                      </button>
                       <button
                         type="button"
                         role="tab"
@@ -637,17 +625,9 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       >
                         文章魔方排版
                       </button>
-                    )}
-                  </div>
-                  {mediaSubTab === "card" ? (
-                    <SocialCardPanel
-                      key={`sc-sm-${selectedDraft.id}:${selectedDraft.version}`}
-                      draft={selectedDraft}
-                      run={c.run}
-                      variant={selectedDraft.skill === "moments-writer" ? "moments" : "tietu"}
-                      onAttached={() => { void c.run(async () => {}); }}
-                    />
-                  ) : mediaSubTab === "layout" && isTietuDraft ? (
+                    </div>
+                  )}
+                  {mediaSubTab === "layout" && isTietuDraft ? (
                     <WechatLayoutPanel
                       key={`mf-tt-${selectedDraft.id}:${selectedDraft.version}`}
                       draft={selectedDraft}
@@ -655,10 +635,11 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       onSaved={() => { void c.run(async () => {}); }}
                     />
                   ) : (
-                    <WebImageMatchPanel
-                      key={`web-${selectedDraft.id}:${selectedDraft.version}`}
+                    <SocialCardPanel
+                      key={`sc-sm-${selectedDraft.id}:${selectedDraft.version}`}
                       draft={selectedDraft}
                       run={c.run}
+                      variant={selectedDraft.skill === "moments-writer" ? "moments" : "tietu"}
                       onAttached={() => { void c.run(async () => {}); }}
                     />
                   )}
@@ -700,7 +681,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                   </div>
                 </div>
               )}
-              {!isWechatDerivative && !supportsWebImageMatch && (
+              {!isWechatDerivative && !supportsSocialCard && (
                 <AiCoverPanel
                   key={`aicover-${selectedDraft.id}:${selectedDraft.version}`}
                   draft={selectedDraft}
