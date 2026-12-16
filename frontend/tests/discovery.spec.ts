@@ -49,7 +49,8 @@ test('管理员阈值设置与帮助说明',async({page})=>{
   await expect(page.getByLabel('推荐最低倍数')).toHaveValue('4');
   await page.getByRole('button',{name:'使用说明',exact:true}).click();
   await expect(page.getByRole('heading',{name:'从采集到运营'})).toBeVisible();
-  await expect(page.getByText('推荐倍数 ≥ 4',{exact:true})).toBeVisible();
+  await expect(page.getByRole('heading',{name:'理解作品推荐'})).toHaveCount(0);
+  await expect(page.getByText('倍数未知 / 时间待核实')).toHaveCount(0);
   await expect(page.getByText('本地 → 飞书',{exact:true})).toBeVisible();
   await expect(page.getByRole('heading',{name:'运营发布与多模式执行',exact:true})).toBeVisible();
   await page.screenshot({path:'/tmp/huoke-discovery-help.png',fullPage:true});
@@ -101,6 +102,7 @@ test('普通成员可看帮助但不能操作设置且隐藏全部管理员内�
     await page.getByRole('button',{name:/第 1 步 建底座/}).click();
     const helpCenter = page.locator('.help-center');
     await expect(helpCenter).not.toContainText(adminRe);
+    await expect(helpCenter).not.toContainText(/理解作品推荐|倍数未知 \/ 时间待核实/);
     await page.getByRole('button',{name:/第 3 步 写与审/}).click();
     await expect(helpCenter).not.toContainText(adminRe);
     await page.getByRole('tab',{name:/团队长/}).click();

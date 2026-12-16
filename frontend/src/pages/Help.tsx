@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import { ArrowLeft, ArrowRight, Pause, Play } from 'lucide-react';
 import { Card, Notice } from '../components/ui';
 import type { Ctx } from '../context';
-import DiscoveryRules from './DiscoveryRules';
 
 type RoleKey = 'admin' | 'leader' | 'member';
 type RoleFilter = 'all' | RoleKey;
@@ -513,15 +512,6 @@ export default function Help(c: Ctx) {
       {link('materials', '开始关键词搜索')}
     </Card>
 
-    <Card title="理解作品推荐">
-      <p>
-        {isAdmin
-          ? '关键词搜索按平台、发布时间、排序和调用范围入库作品与一级评论。列表使用当前作品推荐规则评估已入库素材，管理员可在系统设置修改阈值。'
-          : '关键词搜索按平台、发布时间、排序和调用范围入库作品与一级评论。列表按当前生效的作品推荐规则评估已入库素材。'}
-      </p>
-      <DiscoveryRules version={c.version} isAdmin={isAdmin} />
-    </Card>
-
     <Card title="评论标签与有效需求">
       <p>在选题库每条素材的「互动数据」列点击「查看客户线索」，可在当前位置下拉展开该作品对应的全部客户评论，支持按全部 / 有效需求 / S·A 级快速筛选，并保留原话、规则依据、AI复判与人工修正。</p>
       <p>问价格、问方案或要资料，且评论类型为非反对，归入有效需求。重采和本地重分析均保留人工修正标签。</p>
@@ -594,8 +584,6 @@ export default function Help(c: Ctx) {
             <dd>每个账号享有独立的每日采集配额，当日用完后次日自动重置；已入库视频的逐字稿重试提取优先使用本机转写，不占用每日搜索配额。任务部分完成时已有数据保留。</dd>
           </>
         )}
-        <dt>倍数未知 / 时间待核实</dt>
-        <dd>检查有效点赞样本是否至少 3 条、中位数是否大于 0，发布时间是否缺失或在未来；单次采集没有涨赞，这些提示不代表作品质量差。</dd>
         <dt>零上传选片无响应 / 视频号卡在扫脸 / 本机离线挂起</dt>
         <dd>确认顶部「本机执行端」绿灯在线（18899 端口可用），零上传文件发布前勿移动删除；视频号发布扫脸二维码与离线挂起续跑均在「运营 → 授权中心」处理。</dd>
         {isAdmin ? (
