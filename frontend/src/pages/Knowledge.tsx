@@ -7,10 +7,14 @@ import { Badge, Empty, Card, Modal, Field, Notice } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import { type Ctx, useRowsState, verifiedKnowledge } from "../context";
 import KnowledgeDirectories, { CategoryCombobox, type KnowledgeCategory, type CategoryInfo } from "./KnowledgeDirectories";
+import KnowledgeImageLibrary from "./KnowledgeImageLibrary";
 export default function Knowledge(c: Ctx) {
   const { rows, loading: knowledgeLoading } = useRowsState("/knowledge", c.version),
     [tree,setTree] = useState<KnowledgeCategory[]>([]),
     [categories,setCategories] = useState<CategoryInfo[]>([]),
+    [kbImages, setKbImages] = useState<Row[]>([]),
+    [kbImagesLoading, setKbImagesLoading] = useState(false),
+    [kbSkillInfo, setKbSkillInfo] = useState<Row | null>(null),
     [selected,setSelected] = useState("all"),
     [category,setCategory] = useState(""),
     [q, setQ] = useState(""),
@@ -34,8 +38,21 @@ export default function Knowledge(c: Ctx) {
       })
       .catch(() => c.notify('知识库目录加载失败，请刷新重试'));
   }
+  function loadKbImages(silent = false) {
+    if (!silent) setKbImagesLoading(true);
+    return api<Row>('/knowledge/images', { cache: 'no-store' })
+      .then((d) => {
+        setKbImages(d.items || []);
+        if (d.skill) setKbSkillInfo(d.skill);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!silent) setKbImagesLoading(false);
+      });
+  }
   useEffect(() => {
     void loadCategories();
+    void loadKbImages();
   }, [c.version]);
   useEffect(() => {
     setSelectedDocIds((prev) => prev.filter((id) => rows.some((r) => r.id === id && !r.read_only)));
@@ -165,7 +182,11 @@ export default function Knowledge(c: Ctx) {
       setDirBusy(false);
     }
   }
-  const selectedPath=categories.find(c=>c.id===selected)?.path;
+  const selectedInfo = categories.find(c=>c.id===selected);
+  const selectedPath = selectedInfo?.path;
+  const isImageDirectorySelected = Boolean(selectedInfo?.is_image_dir || selected === 'production-images');
+  const docCategories = categories.filter((item) => !item.is_image_dir);
+  const treeCountRows = [...rows, ...kbImages];
   async function preview(files: FileList | null) {
     if (!files?.length) return;
     if (!categories.some(c=>c.id===category&&c.leaf)) {c.notify("请先选择对应的末级目录");return;}
@@ -208,8 +229,32 @@ export default function Knowledge(c: Ctx) {
           <strong>{rows.filter((r) => r.status === "template").length}</strong>{" "}
           模板资料
         </span>
+        <span
+          role="button"
+          tabIndex={0}
+          style={{ cursor: "pointer" }}
+          title="点击进入「6-内容生产 / 图片」存储图库"
+          onClick={() => selectDirectory("production-images")}
+          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") selectDirectory("production-images"); }}
+        >
+          <strong>{kbImages.length}</strong>{" "}
+          存储图库
+        </span>
       </div>
-      <div className="kb-layout"><KnowledgeDirectories tree={tree} categories={categories} rows={rows} selected={selected} onSelect={selectDirectory} onAddDir={(parentId) => setAddDirModal({ parentId: parentId || '', name: '' })} onRenameDir={(info) => setRenameDirModal({ info, name: info.name })} onDeleteDir={(info) => setDelDirModal({ info, moveTo: '' })}/><div className="kb-content">
+      <div className="kb-layout"><KnowledgeDirectories tree={tree} categories={categories} rows={treeCountRows} selected={selected} onSelect={selectDirectory} onAddDir={(parentId) => setAddDirModal({ parentId: parentId || '', name: '' })} onRenameDir={(info) => setRenameDirModal({ info, name: info.name })} onDeleteDir={(info) => setDelDirModal({ info, moveTo: '' })}/><div className="kb-content">
+      {isImageDirectorySelected ? (
+        <KnowledgeImageLibrary
+          ctx={c}
+          categories={categories}
+          selectedCategoryId={selected}
+          selectedPath={selectedPath || "6-内容生产/图片"}
+          images={kbImages}
+          loading={kbImagesLoading}
+          skillInfo={kbSkillInfo}
+          onChanged={() => void loadKbImages(true)}
+        />
+      ) : (
+      <>
       <Card
         title="接入已有知识库"
         subtitle="选择共享知识库的末级目录，再上传文件、文件夹或ZIP。"
@@ -231,7 +276,7 @@ export default function Knowledge(c: Ctx) {
           <div className="upload-actions">
             <Field label="导入末级目录">
               <CategoryCombobox
-                categories={categories}
+                categories={docCategories}
                 value={category}
                 disabled={busy}
                 ariaLabel="导入末级目录"
@@ -448,6 +493,8 @@ export default function Knowledge(c: Ctx) {
         )}
         <Pagination label="知识资产" state={knowledgePage} />
       </Card>
+      </>
+      )}
       </div></div>
       {batch && (
         <Modal title="确认知识库导入" onClose={() => setBatch(null)}>

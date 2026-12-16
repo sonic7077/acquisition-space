@@ -438,6 +438,8 @@ def main():
 
     Thread(target=consume, args=(run_next_transcript, 'material-transcript', 1), name='material-transcript', daemon=True).start()
     Thread(target=consume, args=(run_pixel_media, 'pixel-media', 5), name='pixel-media', daemon=True).start()
+    from .kb_images import run_due_image_schedules
+    Thread(target=consume, args=(lambda a: bool(run_due_image_schedules(a)), 'kb-boss-image-scheduler', 60), name='kb-boss-image-scheduler', daemon=True).start()
     while True:
         try:
             worked = run_primary(app)

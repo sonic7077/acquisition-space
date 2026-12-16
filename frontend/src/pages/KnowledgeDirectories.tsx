@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, FolderOpen, Folder, FolderPlus, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, FolderOpen, Folder, FolderPlus, Image as ImageIcon, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import type { Row } from '../api';
 
 export type KnowledgeCategory = {
@@ -18,6 +18,7 @@ export type CategoryInfo = {
   protected?: boolean;
   builtin?: boolean;
   deletable?: boolean;
+  is_image_dir?: boolean;
 };
 
 interface Props {
@@ -124,7 +125,7 @@ export default function KnowledgeDirectories({
                   onSelect(n.id);
                 }}
               >
-                <FolderOpen size={15} />
+                {info?.is_image_dir ? <ImageIcon size={15} /> : <FolderOpen size={15} />}
                 <span>{n.name}</span>
                 <small>{count(n.id)}</small>
               </button>
@@ -145,7 +146,7 @@ export default function KnowledgeDirectories({
             aria-label={'目录 ' + (info?.path || n.name)}
             onClick={() => onSelect(n.id)}
           >
-            <Folder size={14} />
+            {info?.is_image_dir ? <ImageIcon size={14} /> : <Folder size={14} />}
             <span>{n.name}</span>
             <small>{count(n.id)}</small>
           </button>

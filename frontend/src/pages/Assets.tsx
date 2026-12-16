@@ -21,6 +21,7 @@ import PixelMediaPanel from "./PixelMediaPanel";
 import { PERSONAL_SETTINGS_TAB_KEY } from "./PersonalSettingsPage";
 import AiCoverPanel from "./AiCoverPanel";
 import SocialCardPanel from "./SocialCardPanel";
+import GuizangCardPanel from "./GuizangCardPanel";
 import WechatLayoutPanel from "./WechatLayoutPanel";
 import { formatName, publishDraftLabel } from "./publishDraftLabel";
 
@@ -88,7 +89,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [localBusy, setLocalBusy] = useState(false);
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [mediaMode, setMediaMode] = useState<"upload" | "generate">("upload");
-  const [mediaSubTab, setMediaSubTab] = useState<"card" | "layout">("card");
+  const [mediaSubTab, setMediaSubTab] = useState<"card" | "guizang" | "layout">("card");
   const [myNode, setMyNode] = useState<Row | null>(null);
   const [pasteType, setPasteType] = useState<"video" | "cover" | "cover2" | "image">("video");
   const [pastePaths, setPastePaths] = useState("");
@@ -565,7 +566,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               }} /> : <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10, minWidth: 0 }}>
               {isWechatDerivative && (
                 <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8, minWidth: 0 }}>
-                  <div className="media-subtabs" role="tablist" aria-label="公众号配图与排版方式">
+                  <div className="media-subtabs is-three" role="tablist" aria-label="公众号配图与排版方式">
                     <button
                       type="button"
                       role="tab"
@@ -574,6 +575,15 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       onClick={() => setMediaSubTab("card")}
                     >
                       排版封面对 / 信息卡
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mediaSubTab === "guizang"}
+                      className={mediaSubTab === "guizang" ? "is-active" : ""}
+                      onClick={() => setMediaSubTab("guizang")}
+                    >
+                      归藏卡片 Skill
                     </button>
                     <button
                       type="button"
@@ -592,6 +602,14 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       run={c.run}
                       onSaved={() => { void c.run(async () => {}); }}
                     />
+                  ) : mediaSubTab === "guizang" ? (
+                    <GuizangCardPanel
+                      key={`gz-wx-${selectedDraft.id}:${selectedDraft.version}`}
+                      draft={selectedDraft}
+                      run={c.run}
+                      mediaType="wechat"
+                      onAttached={() => { void c.run(async () => {}); }}
+                    />
                   ) : (
                     <SocialCardPanel
                       key={`sc-wx-${selectedDraft.id}:${selectedDraft.version}`}
@@ -605,17 +623,26 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               )}
               {supportsSocialCard && (
                 <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8, minWidth: 0 }}>
-                  {isTietuDraft && (
-                    <div className="media-subtabs" role="tablist" aria-label="图文卡片与排版方式">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={mediaSubTab === "card"}
-                        className={mediaSubTab === "card" ? "is-active" : ""}
-                        onClick={() => setMediaSubTab("card")}
-                      >
-                        文案一键排版卡片
-                      </button>
+                  <div className={`media-subtabs ${isTietuDraft ? "is-three" : ""}`} role="tablist" aria-label="图文卡片与排版方式">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mediaSubTab === "card"}
+                      className={mediaSubTab === "card" ? "is-active" : ""}
+                      onClick={() => setMediaSubTab("card")}
+                    >
+                      文案一键排版卡片
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mediaSubTab === "guizang"}
+                      className={mediaSubTab === "guizang" ? "is-active" : ""}
+                      onClick={() => setMediaSubTab("guizang")}
+                    >
+                      归藏卡片 Skill
+                    </button>
+                    {isTietuDraft && (
                       <button
                         type="button"
                         role="tab"
@@ -625,14 +652,22 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       >
                         文章魔方排版
                       </button>
-                    </div>
-                  )}
+                    )}
+                  </div>
                   {mediaSubTab === "layout" && isTietuDraft ? (
                     <WechatLayoutPanel
                       key={`mf-tt-${selectedDraft.id}:${selectedDraft.version}`}
                       draft={selectedDraft}
                       run={c.run}
                       onSaved={() => { void c.run(async () => {}); }}
+                    />
+                  ) : mediaSubTab === "guizang" ? (
+                    <GuizangCardPanel
+                      key={`gz-sm-${selectedDraft.id}:${selectedDraft.version}`}
+                      draft={selectedDraft}
+                      run={c.run}
+                      mediaType={selectedDraft.skill === "moments-writer" ? "moments" : "tietu"}
+                      onAttached={() => { void c.run(async () => {}); }}
                     />
                   ) : (
                     <SocialCardPanel
@@ -682,12 +717,26 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                 </div>
               )}
               {!isWechatDerivative && !supportsSocialCard && (
-                <AiCoverPanel
-                  key={`aicover-${selectedDraft.id}:${selectedDraft.version}`}
-                  draft={selectedDraft}
-                  run={c.run}
-                  onAttached={() => { void c.run(async () => {}); }}
-                />
+                <>
+                  <AiCoverPanel
+                    key={`aicover-${selectedDraft.id}:${selectedDraft.version}`}
+                    draft={selectedDraft}
+                    run={c.run}
+                    onAttached={() => { void c.run(async () => {}); }}
+                  />
+                  <details className="gz-ondemand-details">
+                    <summary>按需展开：归藏卡片 Skill（生成 3:4 / 4:3 封面卡 · 选用知识库存储图库）</summary>
+                    <div style={{ marginTop: 10 }}>
+                      <GuizangCardPanel
+                        key={`gz-vid-${selectedDraft.id}:${selectedDraft.version}`}
+                        draft={selectedDraft}
+                        run={c.run}
+                        mediaType="video"
+                        onAttached={() => { void c.run(async () => {}); }}
+                      />
+                    </div>
+                  </details>
+                </>
               )}
 
               <button className="dropzone" type="button" disabled={busy} onClick={() => input.current?.click()}>

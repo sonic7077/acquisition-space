@@ -182,6 +182,11 @@ def create_app(data_dir=None):
             ensure_all_style_demos_async(folder, skill_dir=Path(__file__).resolve().parents[2])
         except Exception:
             pass
+        try:
+            from .kb_images import start_image_schedule_loop
+            start_image_schedule_loop(_app)
+        except Exception:
+            pass
         yield
 
     app = FastAPI(title='获客空间', version='0.1.0', lifespan=lifespan)
@@ -1494,6 +1499,9 @@ def create_app(data_dir=None):
             for r in visible(db, user, 'knowledge')
             if q.lower() in (r.payload['title'] + r.payload['text']).lower()
         ]
+
+    from .kb_images import register as register_kb_images
+    register_kb_images(app, get_db, current, audit)
 
     @app.get('/api/knowledge/{key}')
     def document(key: str, user=Depends(current), db=Depends(get_db)):

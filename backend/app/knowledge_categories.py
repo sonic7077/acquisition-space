@@ -58,10 +58,36 @@ TREE = [
         node('methods-service','服务交付'),node('methods-content','内容创作'),
         node('methods-sales','营销与销售'),node('methods-judgment','专业判断')]),
     node('production','6-内容生产',[
-        node('production-finished','成稿'),node('production-topics','选题'),node('production-notes','随手记')]),
+        node('production-finished','成稿'),
+        node('production-topics','选题'),
+        node('production-notes','随手记'),
+        node('production-images','图片',[
+            node('production-images-boss','老板人设与行业实拍'),
+            node('production-images-wechat','公众号'),
+            node('production-images-xhs','小红书图文'),
+            node('production-images-moments','朋友圈'),
+            node('production-images-video','短视频封面'),
+            node('production-images-cards','归藏社交卡片'),
+        ]),
+    ]),
 ]
 
 
+IMAGE_ROOT_ID = 'production-images'
+IMAGE_MEDIA_CATEGORY_MAP = {
+    'boss': 'production-images-boss',
+    'wechat': 'production-images-wechat',
+    'gzh-writer': 'production-images-wechat',
+    'xhs': 'production-images-xhs',
+    'tietu': 'production-images-xhs',
+    'tietu-writer': 'production-images-xhs',
+    'moments': 'production-images-moments',
+    'moments-writer': 'production-images-moments',
+    'video': 'production-images-video',
+    'original-video-writer': 'production-images-video',
+    'viral-rewrite-writer': 'production-images-video',
+    'cards': 'production-images-cards',
+}
 PROTECTED_IDS = frozenset({'owner', 'owner-manual'})
 MAX_TREE_DEPTH = 4
 MAX_TREE_NODES = 120
@@ -91,13 +117,14 @@ BUILTIN_RENAMES: dict[str, tuple[str, ...]] = {
 }
 
 
-def flatten(nodes=TREE, parent='', parent_id=None, depth=1):
+def flatten(nodes=TREE, parent='', parent_id=None, depth=1, in_images=False):
     result = []
     for n in nodes:
         path = parent + '/' + n['name'] if parent else n['name']
         children = n.get('children') or []
         is_protected = n['id'] in PROTECTED_IDS
         is_builtin = n['id'] in FRAMEWORK_IDS
+        is_image_dir = in_images or n['id'] == IMAGE_ROOT_ID
         result.append({
             **n,
             'children': children,
@@ -108,9 +135,38 @@ def flatten(nodes=TREE, parent='', parent_id=None, depth=1):
             'protected': is_protected,
             'builtin': is_builtin,
             'deletable': not is_builtin and not is_protected,
+            'is_image_dir': is_image_dir,
         })
-        result.extend(flatten(children, path, n['id'], depth + 1))
+        result.extend(flatten(children, path, n['id'], depth + 1, in_images=is_image_dir))
     return result
+
+
+def is_image_category(category_id: str | None, tree=None) -> bool:
+    if not category_id:
+        return False
+    cats = {n['id']: n for n in flatten(tree)} if tree is not None else CATEGORIES
+    info = cats.get(category_id)
+    return bool(info and info.get('is_image_dir'))
+
+
+def image_leaf_for(db, user, key: str | None) -> dict:
+    tree = get_user_tree(db, user)
+    cats = {n['id']: n for n in flatten(tree)}
+    target_key = (key or '').strip()
+    if target_key == IMAGE_ROOT_ID or not target_key:
+        target_key = 'production-images-boss'
+    info = cats.get(target_key)
+    if not info or not info.get('is_image_dir'):
+        raise HTTPException(422, '请指定「6-内容生产 / 图片」下的有效图库目录')
+    if not info['leaf']:
+        first_leaf = next(
+            (n for n in cats.values() if n['leaf'] and n.get('is_image_dir') and n['path'].startswith(info['path'] + '/')),
+            None,
+        )
+        if not first_leaf:
+            raise HTTPException(422, '请指定图库下的末级目录')
+        info = first_leaf
+    return {'category_id': info['id'], 'category_path': info['path']}
 
 
 CATEGORIES={n['id']:n for n in flatten()}
@@ -356,6 +412,12 @@ def rename_category(db, user, cat_id: str, new_name: str) -> dict:
             if cid in new_flat:
                 doc.payload = {**doc.payload, 'category_path': new_flat[cid]['path']}
                 doc.updated_at = ts
+    for img in db.scalars(select(Record).where(Record.kind == 'kb_images')):
+        if live_record(img, 'kb_images') and (img.payload or {}).get('category_id') in sub_ids and can_record(db, user, img, write=True):
+            cid = img.payload.get('category_id')
+            if cid in new_flat:
+                img.payload = {**img.payload, 'category_path': new_flat[cid]['path']}
+                img.updated_at = ts
     save_user_tree(db, user, tree)
     return {
         'renamed': {k: v for k, v in new_flat[cat_id].items() if k != 'children'},
@@ -408,6 +470,31 @@ def delete_category(db, user, cat_id: str, *, move_to_category_id: str | None = 
             }
             doc.updated_at = ts
         moved_count = len(docs)
+
+    imgs = [
+        row for row in db.scalars(select(Record).where(Record.kind == 'kb_images'))
+        if live_record(row, 'kb_images') and (row.payload or {}).get('category_id') in sub_ids and can_record(db, user, row)
+    ]
+    if imgs:
+        if any(not can_record(db, user, img, write=True) for img in imgs):
+            raise HTTPException(403, '该图库目录包含其他成员的图片，仅管理员或团队长可迁移并删除')
+        img_target_id = str(move_to_category_id or '').strip()
+        if not img_target_id or img_target_id in sub_ids or img_target_id not in remaining_leaves or not remaining_leaves[img_target_id].get('is_image_dir'):
+            img_dest = remaining_leaves.get('production-images-boss') or next(
+                (n for n in remaining_leaves.values() if n.get('is_image_dir')), None,
+            )
+        else:
+            img_dest = remaining_leaves[img_target_id]
+        if img_dest:
+            ts = now()
+            for img in imgs:
+                img.payload = {
+                    **img.payload,
+                    'category_id': img_dest['id'],
+                    'category_path': img_dest['path'],
+                }
+                img.updated_at = ts
+            moved_count += len(imgs)
 
     save_user_tree(db, user, new_tree)
     return {

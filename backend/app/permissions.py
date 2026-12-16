@@ -75,6 +75,8 @@ _SHARED_ROUTES = {
     '/api/leads/ai-review': ('materials', 'writers'),
     '/api/materials/{key}/leads': ('materials', 'drafts'),
     '/api/leads/{key}/topic-keywords': ('materials', 'drafts'),
+    '/api/knowledge/images': ('knowledge', 'assets'),
+    '/api/knowledge/images/{image_id}/file': ('knowledge', 'assets'),
 }
 
 
