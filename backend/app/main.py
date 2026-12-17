@@ -2778,10 +2778,22 @@ def create_app(data_dir=None):
             if not isinstance(options, dict) or len(json.dumps(options, ensure_ascii=False)) > 8000:
                 raise HTTPException(422, '平台扩展参数须为不超过 8000 字的 JSON 对象')
             if platform == '公众号' and options:
-                allowed_wx_opts = {'author', 'digest', 'content_source_url', 'need_open_comment', 'only_fans_can_comment'}
+                allowed_wx_opts = {
+                    'author',
+                    'digest',
+                    'content_source_url',
+                    'need_open_comment',
+                    'only_fans_can_comment',
+                    'theme_id',
+                    'wechat_layout',
+                }
                 unknown = set(options.keys()) - allowed_wx_opts
                 if unknown:
-                    raise HTTPException(422, '公众号仅支持作者、摘要、原文链接与留言开关参数')
+                    raise HTTPException(422, '公众号仅支持作者、摘要、原文链接、留言开关及排版方案参数')
+                if 'theme_id' in options and options['theme_id'] is not None and not isinstance(options['theme_id'], str):
+                    raise HTTPException(422, '排版主题 ID 格式无效')
+                if 'wechat_layout' in options and options['wechat_layout'] is not None and not isinstance(options['wechat_layout'], dict):
+                    raise HTTPException(422, '文章排版方案格式无效')
             if raw_content_type and raw_content_type not in ('video', 'pics', 'wechat_draft'):
                 raise HTTPException(422, '内容形态仅支持 video / pics / wechat_draft')
             if raw_content_type == 'pics' and platform not in ('抖音', '小红书'):

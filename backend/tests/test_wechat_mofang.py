@@ -320,3 +320,97 @@ def test_mofang_layout_preview_uses_valid_asset_preview_url_and_image_mime(tmp_p
         assert img_res.status_code == 200, img_res.text
         assert img_res.headers['content-type'].startswith('image/png')
         assert img_res.content == png_bytes
+
+
+def test_wechat_schedule_accepts_layout_options_and_compresses_oversized_images(tmp_path):
+    """WeChat schedule creation must accept theme_id/wechat_layout without 422, and oversized body images compress <=950KB."""
+    from datetime import datetime, timezone
+    import random
+    from PIL import Image
+    from backend.app.operations.wechat_draft import _prepare_wechat_image
+
+    # 1. Oversized noisy PNG (>1.2 MB) compresses cleanly under WeChat uploadimg 1MB limit
+    rng = random.Random(42)
+    img = Image.frombytes('RGB', (1600, 900), rng.randbytes(1600 * 900 * 3))
+    big_png = tmp_path / '熊掌柜封面.png'
+    img.save(big_png, format='PNG')
+    assert big_png.stat().st_size > 1_000_000
+    fname, data, mime = _prepare_wechat_image(big_png, max_bytes=950_000)
+    assert fname.endswith('.jpg')
+    assert mime == 'image/jpeg'
+    assert data.startswith(b'\xff\xd8\xff')
+    assert len(data) <= 950_000
+
+    # 2. POST /api/schedules for 公众号 accepts theme_id & wechat_layout (no 422!)
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        _login(client, 'admin', 'admin')
+        ip = client.post('/api/ips', json={'name': '公众号排期测试IP', 'positioning': '保险规划'}).json()
+        acc_res = client.post('/api/ops/accounts/wechat', json={
+            'nickname': '测试公众号',
+            'app_id': 'wx_test_layout_001',
+            'app_secret': 'wx_secret_layout_001',
+            'certified': False,
+            'verify': False,
+        })
+        assert acc_res.status_code == 200, acc_res.text
+        acc = acc_res.json()
+        draft = client.post('/api/drafts', json={
+            'ip_id': ip['id'],
+            'title': '康乐一生2026癌症特药金',
+            'skill': 'gzh-writer',
+            'body': '导语：核对条款责任。\n\n正文说明给付条件。',
+            'fact_status': 'none',
+        }).json()
+        assert client.post(f"/api/drafts/{draft['id']}/approve", json={'version': 1}).status_code == 200
+        assert client.post('/api/wechat/layout/preview', json={
+            'draft_id': draft['id'],
+            'theme_id': 'focus-red',
+            'save_to_draft': True,
+        }).status_code == 200
+
+        # Upload a small cover so WeChat schedule passes media check
+        tiny_png = (
+            b'\x89PNG\r\n\x1a\n'
+            b'\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde'
+            b'\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0'
+            b'\x00\x00\x00\x00IEND\xaeB`\x82'
+        )
+        assert client.post(
+            '/api/assets',
+            data={'draft_id': draft['id'], 'draft_version': '1', 'asset_type': 'cover'},
+            files={'file': ('cover.png', tiny_png, 'image/png')},
+        ).status_code in (200, 201)
+
+        sched = client.post('/api/schedules', json={
+            'draft_id': draft['id'],
+            'draft_version': 1,
+            'platform': '公众号',
+            'account_id': acc['id'],
+            'mode': 'draft',
+            'schedule_mode': 'immediate_draft',
+            'schedule_owner': 'server',
+            'content_type': 'wechat_draft',
+            'planned_at': datetime.now(timezone.utc).isoformat(),
+            'platform_options': {
+                'need_open_comment': False,
+                'theme_id': 'focus-red',
+                'wechat_layout': {'theme_id': 'focus-red', 'baoyu_cjk_format': True},
+            },
+        })
+        assert sched.status_code in (200, 201), sched.text
+
+        # Unknown arbitrary option is still rejected with 422
+        bad = client.post('/api/schedules', json={
+            'draft_id': draft['id'],
+            'draft_version': 1,
+            'platform': '公众号',
+            'account_id': acc['id'],
+            'mode': 'draft',
+            'schedule_mode': 'immediate_draft',
+            'schedule_owner': 'server',
+            'content_type': 'wechat_draft',
+            'planned_at': datetime.now(timezone.utc).isoformat(),
+            'platform_options': {'hacked_param': 'x'},
+        })
+        assert bad.status_code == 422

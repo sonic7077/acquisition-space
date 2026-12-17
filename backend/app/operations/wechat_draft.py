@@ -129,24 +129,52 @@ def _format_wx_error(prefix: str, data: dict, secrets: tuple[str, ...] = ()) -> 
     return _sanitize_error(msg, secrets), ip_hint
 
 
-def _prepare_wechat_image(path: Path) -> tuple[str, bytes, str]:
-    """Read image file and convert WebP/unsupported formats to PNG for WeChat API compatibility."""
+def _prepare_wechat_image(path: Path, *, max_bytes: int | None = None) -> tuple[str, bytes, str]:
+    """Read image file, convert WebP/unsupported formats, and compress if exceeding WeChat API limits."""
     raw = path.read_bytes()
     ext = path.suffix.lower()
-    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        fname = path.name if ext == ".png" else f"{path.stem}.png"
-        return fname, raw, "image/png"
-    if raw.startswith(b"\xff\xd8\xff"):
-        fname = path.name if ext in (".jpg", ".jpeg") else f"{path.stem}.jpg"
-        return fname, raw, "image/jpeg"
-    # Convert WebP / BMP / other formats cleanly to PNG in memory
+    is_png = raw.startswith(b"\x89PNG\r\n\x1a\n")
+    is_jpeg = raw.startswith(b"\xff\xd8\xff")
+    needs_compress = bool(max_bytes and len(raw) > max_bytes)
+    if not needs_compress:
+        if is_png:
+            fname = path.name if ext == ".png" else f"{path.stem}.png"
+            return fname, raw, "image/png"
+        if is_jpeg:
+            fname = path.name if ext in (".jpg", ".jpeg") else f"{path.stem}.jpg"
+            return fname, raw, "image/jpeg"
+    # Convert WebP / BMP / oversized images cleanly in memory so WeChat uploadimg (<=1MB) / add_material never fail
     try:
         with Image.open(BytesIO(raw)) as im:
-            buf = BytesIO()
-            im.convert("RGB").save(buf, format="PNG", optimize=True)
-            return f"{path.stem}.png", buf.getvalue(), "image/png"
+            rgb = im.convert("RGB")
+            if not needs_compress:
+                buf = BytesIO()
+                rgb.save(buf, format="PNG", optimize=True)
+                data = buf.getvalue()
+                if not max_bytes or len(data) <= max_bytes:
+                    return f"{path.stem}.png", data, "image/png"
+            limit = int(max_bytes or 950_000)
+            cur = rgb
+            best: bytes | None = None
+            for _ in range(6):
+                for quality in (88, 80, 72, 62):
+                    buf = BytesIO()
+                    cur.save(buf, format="JPEG", quality=quality, optimize=True)
+                    data = buf.getvalue()
+                    best = data
+                    if len(data) <= limit:
+                        return f"{path.stem}.jpg", data, "image/jpeg"
+                w, h = cur.size
+                if max(w, h) <= 480:
+                    break
+                cur = cur.resize((max(1, int(w * 0.78)), max(1, int(h * 0.78))), Image.Resampling.LANCZOS)
+            if best is not None:
+                return f"{path.stem}.jpg", best, "image/jpeg"
     except Exception:
-        return (path.name if ext in (".png", ".jpg", ".jpeg") else f"{path.stem}.png"), raw, "image/png"
+        pass
+    if is_jpeg:
+        return (path.name if ext in (".jpg", ".jpeg") else f"{path.stem}.jpg"), raw, "image/jpeg"
+    return (path.name if ext == ".png" else f"{path.stem}.png"), raw, "image/png"
 
 
 def _get_stable_token(client: httpx.Client, app_id: str, app_secret: str) -> tuple[str | None, str | None, str | None]:
@@ -264,7 +292,7 @@ def push_official_account_draft(
             # 1. Upload cover image (thumb_media_id)
             thumb_media_id = ""
             if cover_path and cover_path.is_file():
-                fname, img_bytes, mime = _prepare_wechat_image(cover_path)
+                fname, img_bytes, mime = _prepare_wechat_image(cover_path, max_bytes=2 * 1024 * 1024)
                 up_resp = client.post(
                     f"{WECHAT_API_BASE}/cgi-bin/material/add_material",
                     params={"type": "image", "access_token": access_token},
@@ -277,12 +305,12 @@ def push_official_account_draft(
                     err_msg, _ = _format_wx_error("上传公众号封面素材失败", up_data, (app_secret, access_token))
                     return WechatDraftResult(ok=False, mode="official_api", error_message=err_msg)
 
-            # 2. Upload body illustrations via /cgi-bin/media/uploadimg -> WeChat CDN URLs
+            # 2. Upload body illustrations via /cgi-bin/media/uploadimg -> WeChat CDN URLs (<= 1 MB limit)
             body_urls: list[str] = []
             for img_path in (body_image_paths or []):
                 if not img_path or not img_path.is_file():
                     continue
-                fname, img_bytes, mime = _prepare_wechat_image(img_path)
+                fname, img_bytes, mime = _prepare_wechat_image(img_path, max_bytes=950_000)
                 img_resp = client.post(
                     f"{WECHAT_API_BASE}/cgi-bin/media/uploadimg",
                     params={"access_token": access_token},
