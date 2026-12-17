@@ -2907,8 +2907,9 @@ class VcatOperationsService:
 
         # Non-admin accounts strictly isolate credentials to that user's own personal config (never inherit admin system settings)
         if is_non_admin_owner and owner is not None:
-            p_row = db.get(Record, f"user-wechat-{owner.id}")
-            pp = (p_row.payload or {}) if (p_row and isinstance(p_row.payload, dict)) else {}
+            from ..personal_wechat import resolve_user_wechat_item_for_account
+            pp = resolve_user_wechat_item_for_account(db, owner.id, acc.id if acc else None) or {}
+            cp_enabled = cp.get("enabled", True) is not False
             p_enabled = bool(pp.get("enabled", True))
             p_app_id = str(pp.get("app_id") or "").strip() if p_enabled else ""
             p_secret = self.app.state.secrets.decrypt(pp.get("app_secret_encrypted", "")) if p_enabled else ""
@@ -2916,7 +2917,7 @@ class VcatOperationsService:
             p_certified = bool(pp.get("enable_freepublish"))
             p_comment = bool(pp.get("need_open_comment"))
 
-            if acc_app_id and acc_secret:
+            if acc_app_id and acc_secret and cp_enabled:
                 return {
                     "app_id": acc_app_id,
                     "app_secret": acc_secret,
@@ -2926,6 +2927,17 @@ class VcatOperationsService:
                     "need_open_comment": bool(cp.get("need_open_comment")) if "need_open_comment" in cp else p_comment,
                     "configured": True,
                     "source": "personal" if (acc and acc.source == "user_wechat_settings") else "account",
+                }
+            if acc and acc.source == "user_wechat_settings" and not cp_enabled:
+                return {
+                    "app_id": "",
+                    "app_secret": "",
+                    "app_id_masked": _mask_app_id(acc_app_id),
+                    "author": acc_author,
+                    "certified": bool(cp.get("certified")),
+                    "need_open_comment": bool(cp.get("need_open_comment")),
+                    "configured": False,
+                    "source": "none",
                 }
             if p_app_id and p_secret:
                 return {
@@ -3371,6 +3383,8 @@ class VcatOperationsService:
                             continue
                     elif norm_name:
                         seen_wx[dedup_key] = app_id_val
+                    from ..personal_wechat import get_user_default_wechat_account_id
+                    default_personal_wx_id = get_user_default_wechat_account_id(db, actor.id)
                     out.append({
                         "id": account.id,
                         "nickname": account.nickname,
@@ -3378,6 +3392,7 @@ class VcatOperationsService:
                         "node_id": None,
                         "node_name": "服务端直连微信官方 API",
                         "source": account.source,
+                        "is_default_personal": account.id == default_personal_wx_id,
                         "wechat_configured": wx_creds["configured"],
                         "wechat_certified": wx_creds["certified"],
                         "wechat_author": wx_creds["author"],
@@ -3385,6 +3400,8 @@ class VcatOperationsService:
                         "wechat_cred_source": wx_creds["source"],
                         "wechat_app_id_masked": wx_creds["app_id_masked"],
                     })
+            if platform == "公众号":
+                out.sort(key=lambda item: (not bool(item.get("is_default_personal")),))
             return out
 
     def require_schedule_account(self, db, actor: User, account_id: str, ip_id: str | None, platform: str) -> PlatformAccount:
@@ -5823,12 +5840,88 @@ class VcatOperationsService:
                 ) else 0
                 only_fans = 1 if wx_opts.get("only_fans_can_comment") else 0
 
-                att.state = "SUBMITTING"
-                att.submit_started_at = current_utc
-                db.commit()
                 wx_layout = wx_opts.get("wechat_layout") or snap.get("wechat_layout")
                 if not wx_layout and wx_opts.get("theme_id"):
                     wx_layout = {"theme_id": str(wx_opts["theme_id"])}
+                article_type = str(
+                    wx_opts.get("article_type")
+                    or (wx_layout.get("article_type") if isinstance(wx_layout, dict) else None)
+                    or ("newspic" if (draft and (draft.payload or {}).get("skill") == "tietu-writer") else "news")
+                ).strip().lower()
+                if article_type not in ("news", "newspic"):
+                    article_type = "news"
+
+                def _resolve_block_asset_paths(layout_obj: dict | None) -> dict[str, Path]:
+                    resolved_map: dict[str, Path] = {}
+                    if not isinstance(layout_obj, dict) or not isinstance(layout_obj.get("blocks"), list):
+                        return resolved_map
+                    for blk in layout_obj["blocks"]:
+                        if not isinstance(blk, dict):
+                            continue
+                        aid = str(blk.get("asset_id") or "").strip()
+                        if not aid or aid in resolved_map:
+                            continue
+                        arow = db.get(Record, aid)
+                        if not live_record(arow, "assets"):
+                            continue
+                        if (arow.payload or {}).get("storage_mode") == "local_path":
+                            continue
+                        try:
+                            require_record(db, owner, arow)
+                        except HTTPException:
+                            continue
+                        fp = self.app.state.data_dir / "assets" / aid
+                        if fp.is_file():
+                            resolved_map[aid] = fp
+                    return resolved_map
+
+                blocks_assets = _resolve_block_asset_paths(wx_layout if isinstance(wx_layout, dict) else None)
+
+                # Resolve optional secondary articles for multi-article draft bundle (`extra_draft_ids`)
+                extra_articles: list[dict[str, Any]] = []
+                raw_extra_ids = wx_opts.get("extra_draft_ids")
+                if article_type != "newspic" and isinstance(raw_extra_ids, list):
+                    for ex_id in raw_extra_ids[:7]:
+                        ex_key = str(ex_id or "").strip()
+                        if not ex_key or ex_key == draft.id:
+                            continue
+                        ex_draft = db.get(Record, ex_key)
+                        if not live_record(ex_draft, "drafts"):
+                            continue
+                        try:
+                            require_record(db, owner, ex_draft)
+                        except HTTPException:
+                            continue
+                        ex_media = self.schedule_media(db, owner, ex_draft)
+                        ex_cov = ex_media.get("cover")
+                        ex_cov_path = (
+                            self.app.state.data_dir / "assets" / ex_cov.id
+                            if ex_cov and (ex_cov.payload or {}).get("storage_mode", "server") != "local_path"
+                            else None
+                        )
+                        ex_img_paths: list[Path] = []
+                        for ex_img in (ex_media.get("images") or []):
+                            if (ex_img.payload or {}).get("storage_mode", "server") != "local_path":
+                                ep = self.app.state.data_dir / "assets" / ex_img.id
+                                if ep.is_file():
+                                    ex_img_paths.append(ep)
+                        if (not ex_cov_path or not ex_cov_path.is_file()) and ex_img_paths:
+                            ex_cov_path = ex_img_paths[0]
+                            ex_img_paths = ex_img_paths[1:]
+                        ex_layout = (ex_draft.payload or {}).get("wechat_layout")
+                        ex_layout_dict = ex_layout if isinstance(ex_layout, dict) else None
+                        extra_articles.append({
+                            "title": str((ex_draft.payload or {}).get("title") or ""),
+                            "body": str((ex_draft.payload or {}).get("body") or ""),
+                            "cover_path": ex_cov_path,
+                            "body_image_paths": ex_img_paths,
+                            "layout_config": ex_layout_dict,
+                            "blocks_assets": _resolve_block_asset_paths(ex_layout_dict),
+                        })
+
+                att.state = "SUBMITTING"
+                att.submit_started_at = current_utc
+                db.commit()
                 return {
                     "kind": "wechat",
                     "wx_call": {
@@ -5845,6 +5938,9 @@ class VcatOperationsService:
                         "only_fans_can_comment": only_fans,
                         "auto_publish": want_auto_publish,
                         "layout_config": wx_layout if isinstance(wx_layout, dict) else None,
+                        "article_type": article_type,
+                        "blocks_assets": blocks_assets,
+                        "extra_articles": extra_articles or None,
                     },
                 }
 

@@ -27,6 +27,7 @@ type ScheduleAccount = {
   wechat_certified?: boolean;
   wechat_author?: string;
   wechat_need_open_comment?: boolean;
+  is_default_personal?: boolean;
 };
 
 const platforms = ["抖音", "视频号", "小红书", "哔哩哔哩", "公众号"];
@@ -106,17 +107,38 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
   const immediate = effectiveAction === "immediate_draft";
   const formal = effectiveAction === "auto_publish";
   const hasLocalWxImage = Boolean((content?.content?.image_metas || []).some((m) => m.storage_mode === "local_path"));
+  const wechatArticleType: "news" | "newspic" =
+    structuredOptions.article_type === "newspic"
+      ? "newspic"
+      : structuredOptions.article_type === "news"
+        ? "news"
+        : content?.content?.wechat_layout?.article_type === "newspic"
+          ? "newspic"
+          : content?.content?.wechat_layout?.article_type === "news"
+            ? "news"
+            : skill === "tietu-writer"
+              ? "newspic"
+              : "news";
   const mediaReady = Boolean(
     content?.content && (
       manual
         ? (imageCount > 0 || hasVideo)
         : wechat
-          ? (content.content.cover_meta?.storage_mode !== "local_path" && !hasLocalWxImage)
+          ? (
+              content.content.cover_meta?.storage_mode !== "local_path" &&
+              !hasLocalWxImage &&
+              (wechatArticleType !== "newspic" || imageCount > 0)
+            )
           : effectiveContentType === "pics"
             ? imageCount > 0
             : hasVideo
     ),
   );
+  const extraWechatDrafts = wechat
+    ? drafts
+        .filter((d) => d.id !== draftId && (d.skill === "gzh-writer" || d.skill === "tietu-writer"))
+        .map((d) => ({ id: d.id, title: publishDraftLabel(d), skill: d.skill }))
+    : [];
   const canCreate = !saving && Boolean((immediate || plannedTime) && mediaReady && (
     manual ? manualAccount.trim() : (accounts.some((a) => a.id === accountId) && !selectedAccountExpired)
   ));
@@ -155,7 +177,19 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
 
   useEffect(() => {
     const info = content?.content;
-    if (!info || platform === "公众号" || platform === "朋友圈") return;
+    if (!info || platform === "朋友圈") return;
+    if (platform === "公众号") {
+      const nextArt: "news" | "newspic" =
+        info.wechat_layout?.article_type === "newspic"
+          ? "newspic"
+          : info.wechat_layout?.article_type === "news"
+            ? "news"
+            : skill === "tietu-writer"
+              ? "newspic"
+              : "news";
+      setStructuredOptions((prev) => (prev.article_type ? prev : { ...prev, article_type: nextArt }));
+      return;
+    }
     if (platform === "抖音" || platform === "小红书") {
       const hasImgs = Boolean(info.image_metas?.length || info.images?.length);
       const nextType = info.video
@@ -174,13 +208,18 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
       .then((available) => {
         if (controller.signal.aborted) return;
         setAccountResult({ query, accounts: available });
-        if (defaultAccountId && available.some(a => a.id === defaultAccountId)) setAccountId(current => current || defaultAccountId);
+        if (defaultAccountId && available.some(a => a.id === defaultAccountId)) {
+          setAccountId(current => current || defaultAccountId);
+        } else if (platform === "公众号") {
+          const defPersonal = available.find((a) => a.is_default_personal);
+          if (defPersonal) setAccountId(current => current || defPersonal.id);
+        }
       })
       .catch((error) => {
         if (!controller.signal.aborted) setAccountResult({ query, accounts: [], error: getError(error) });
       });
     return () => controller.abort();
-  }, [query, defaultAccountId, accountReloadNonce, c.version]);
+  }, [query, defaultAccountId, platform, accountReloadNonce, c.version]);
 
   async function create(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -192,10 +231,22 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
     }
     const wechatOpts: Record<string, any> = {};
     if (wechat) {
+      wechatOpts.article_type = wechatArticleType;
       if (structuredOptions.author?.trim()) wechatOpts.author = structuredOptions.author.trim();
-      if (structuredOptions.digest?.trim()) wechatOpts.digest = structuredOptions.digest.trim();
-      if (structuredOptions.content_source_url?.trim()) wechatOpts.content_source_url = structuredOptions.content_source_url.trim();
-      if (structuredOptions.need_open_comment !== undefined) wechatOpts.need_open_comment = Boolean(structuredOptions.need_open_comment);
+      if (wechatArticleType === "news") {
+        if (structuredOptions.digest?.trim()) wechatOpts.digest = structuredOptions.digest.trim();
+        if (structuredOptions.content_source_url?.trim()) wechatOpts.content_source_url = structuredOptions.content_source_url.trim();
+        const extraIds = Array.isArray(structuredOptions.extra_draft_ids)
+          ? structuredOptions.extra_draft_ids.filter((x: unknown): x is string => typeof x === "string" && Boolean(x.trim())).slice(0, 7)
+          : [];
+        if (extraIds.length > 0) wechatOpts.extra_draft_ids = extraIds;
+      }
+      if (structuredOptions.need_open_comment !== undefined) {
+        wechatOpts.need_open_comment = Boolean(structuredOptions.need_open_comment);
+        if (structuredOptions.need_open_comment && structuredOptions.only_fans_can_comment !== undefined) {
+          wechatOpts.only_fans_can_comment = Boolean(structuredOptions.only_fans_can_comment);
+        }
+      }
     }
     const mergedOpts = manual
       ? { ok: true as const, value: {} }
@@ -307,9 +358,12 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
             {accounts.map((a) => {
               const expired = isAccountExpired(a);
               const suffix = wechat
-                ? (a.wechat_configured
-                    ? (a.wechat_certified ? "官方API · 已认证可发表" : "官方API · 推草稿箱")
-                    : "未配置API密钥")
+                ? [
+                    a.is_default_personal ? "默认个人号" : "",
+                    a.wechat_configured
+                      ? (a.wechat_certified ? "官方API · 已认证可发表" : "官方API · 推草稿箱")
+                      : "未配置API密钥",
+                  ].filter(Boolean).join(" · ")
                 : expired
                   ? "未登录 · 请点击下方登录角标"
                   : a.node_name;
@@ -418,6 +472,7 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
             onStructuredOptionsChange={setStructuredOptions}
             extraJsonText={extraJsonText}
             onExtraJsonTextChange={setExtraJsonText}
+            extraWechatDrafts={extraWechatDrafts}
             disabled={saving}
           />
         )}

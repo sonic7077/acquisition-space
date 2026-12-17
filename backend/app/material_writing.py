@@ -195,22 +195,21 @@ def register(app,get_db,current,audit):
             )
         if data.enhancement_version is not None and ctx['writer_snapshot'].get('is_system') and ctx['writer_snapshot']['enhancement_version']!=data.enhancement_version:
             raise HTTPException(409,'写手增强规则已变更，请刷新后重新预览')
-        if source_kind == 'materials':
-            try:
-                apply_writing_skill_strategy(
-                    ctx,
-                    skill=skill,
-                    topic=f'{data.topic_title or ""} {topic}'.strip(),
-                    reference_text=data.reference or str(mat.payload.get('body') or ''),
-                    koubo_route=data.koubo_route,
-                    world_name=data.world_name,
-                    primary_style=data.primary_style,
-                    secondary_style=data.secondary_style,
-                    db=db,
-                    user=user,
-                )
-            except ValueError as exc:
-                raise HTTPException(422, str(exc)) from None
+        try:
+            apply_writing_skill_strategy(
+                ctx,
+                skill=skill,
+                topic=f'{data.topic_title or ""} {topic}'.strip(),
+                reference_text=data.reference or str(mat.payload.get('body') or ''),
+                koubo_route=data.koubo_route,
+                world_name=data.world_name,
+                primary_style=data.primary_style,
+                secondary_style=data.secondary_style,
+                db=db,
+                user=user,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
         return ctx
 
     @app.get('/api/drafts/{key}/analysis/latest-job')

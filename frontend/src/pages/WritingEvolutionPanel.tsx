@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  ArrowUpCircle,
   BookOpen,
   CheckCircle2,
   Database,
   Loader2,
   Plus,
+  RotateCcw,
   Sparkles,
   Trash2,
   Upload,
@@ -120,6 +122,9 @@ export default function WritingEvolutionPanel(c: Ctx) {
   const [dnaReport, setDnaReport] = useState<Row | null>(null);
   const [savingPack, setSavingPack] = useState(false);
   const [customPacks, setCustomPacks] = useState<Row[]>([]);
+  const [writerOverlays, setWriterOverlays] = useState<Row[]>([]);
+  const [availPacks, setAvailPacks] = useState<Row[]>([]);
+  const [overlayBusySkill, setOverlayBusySkill] = useState("");
   const [panelError, setPanelError] = useState("");
   const [panelNotice, setPanelNotice] = useState("");
 
@@ -132,6 +137,12 @@ export default function WritingEvolutionPanel(c: Ctx) {
       .catch(() => {});
     api<{ items: Row[] }>("/writing/style-packs/custom", { cache: "no-store" })
       .then((res) => setCustomPacks(res.items || []))
+      .catch(() => {});
+    api<{ items: Row[]; available_packs: Row[] }>("/writing/writer-overlays", { cache: "no-store" })
+      .then((res) => {
+        setWriterOverlays(res.items || []);
+        setAvailPacks(res.available_packs || []);
+      })
       .catch(() => {});
   }
 
@@ -279,6 +290,74 @@ export default function WritingEvolutionPanel(c: Ctx) {
     }
   }
 
+  async function adoptToWriter(skill: string, styleKey?: string) {
+    setOverlayBusySkill(skill);
+    setPanelError("");
+    setPanelNotice("");
+    try {
+      const res = await post(`/writing/writer-overlays/${skill}/adopt`, { style_key: styleKey || undefined });
+      setPanelNotice(`已将个人偏好采纳至「${res.writer_name}」，当前个人进化版本：v${res.version}（仅本人账号生效，所有写稿与一键衍生自动应用）。`);
+      loadAll();
+    } catch (err) {
+      setPanelError(getError(err));
+    } finally {
+      setOverlayBusySkill("");
+    }
+  }
+
+  async function bindWriterDefaultPack(skill: string, packName: string) {
+    setOverlayBusySkill(skill);
+    setPanelError("");
+    setPanelNotice("");
+    try {
+      const res = await api<Row>(`/writing/writer-overlays/${skill}`, {
+        method: "PUT",
+        body: JSON.stringify({ default_style_pack: packName }),
+      });
+      setPanelNotice(
+        packName
+          ? `已将「${packName}」绑定为「${res.writer_name}」的个人默认风格包（个人进化 v${res.version}），转写与一键衍生均自动套用。`
+          : `已清除「${res.writer_name}」的默认风格包绑定（个人进化 v${res.version}）。`,
+      );
+      loadAll();
+    } catch (err) {
+      setPanelError(getError(err));
+    } finally {
+      setOverlayBusySkill("");
+    }
+  }
+
+  async function rollbackWriter(skill: string) {
+    setOverlayBusySkill(skill);
+    setPanelError("");
+    setPanelNotice("");
+    try {
+      const res = await post(`/writing/writer-overlays/${skill}/rollback`, {});
+      setPanelNotice(`已将「${res.writer_name}」的个人进化回滚至 v${res.version}。`);
+      loadAll();
+    } catch (err) {
+      setPanelError(getError(err));
+    } finally {
+      setOverlayBusySkill("");
+    }
+  }
+
+  function skillsForStyleKey(styleKey: string): Array<{ skill: string; label: string }> {
+    if (styleKey === "短视频口播通用") {
+      return [
+        { skill: "original-video-writer", label: "短视频写手" },
+        { skill: "viral-rewrite-writer", label: "爆款复刻写手" },
+      ];
+    }
+    if (styleKey === "公众号通用") return [{ skill: "gzh-writer", label: "公众号写手" }];
+    if (styleKey === "图文贴通用") return [{ skill: "tietu-writer", label: "图文贴写手" }];
+    if (styleKey === "朋友圈通用") return [{ skill: "moments-writer", label: "朋友圈写手" }];
+    return [
+      { skill: "gzh-writer", label: "公众号写手" },
+      { skill: "original-video-writer", label: "短视频写手" },
+    ];
+  }
+
   const readyStyles: string[] = prefData?.ready_styles || [];
   const prefStyles: Row[] = prefData?.styles || [];
   const savedPrefs: Row[] = prefData?.preferences || [];
@@ -412,7 +491,21 @@ export default function WritingEvolutionPanel(c: Ctx) {
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                     <strong><CheckCircle2 size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />{pref.style_key}</strong>
-                    <span className="badge">{`累计蒸馏 ${pref.distilled_count} 篇 · 批次 ${pref.last_batch_id || "—"}`}</span>
+                    <div className="button-row">
+                      <span className="badge">{`累计蒸馏 ${pref.distilled_count} 篇 · 批次 ${pref.last_batch_id || "—"}`}</span>
+                      {skillsForStyleKey(String(pref.style_key || "")).map((target) => (
+                        <button
+                          key={target.skill}
+                          type="button"
+                          className="text-button"
+                          disabled={overlayBusySkill === target.skill}
+                          onClick={() => void adoptToWriter(target.skill, String(pref.style_key || ""))}
+                        >
+                          <ArrowUpCircle size={13} />
+                          采纳到{target.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                   {pref.stable_preferences?.length > 0 && (
                     <div><strong>稳定偏好：</strong>{pref.stable_preferences.join("；")}</div>
@@ -428,6 +521,97 @@ export default function WritingEvolutionPanel(c: Ctx) {
                   )}
                 </div>
               ))}
+            </div>
+          )}
+
+          {writerOverlays.length > 0 && (
+            <div style={{ display: "grid", gap: 10, marginTop: 4 }}>
+              <div>
+                <h4 style={{ margin: "0 0 2px", fontSize: 13 }}>我的默认写手个人进化（仅当前账号生效 · 全链路自动注入）</h4>
+                <small className="muted">
+                  涵盖素材调用写手、客户线索写稿、适配改写及「一键生成 4 渠道衍生稿」，绝不修改团队公共写手底稿；支持一键回滚。
+                </small>
+              </div>
+              <div style={{ display: "grid", gap: 8 }}>
+                {writerOverlays.map((ov) => {
+                  const busy = overlayBusySkill === ov.skill;
+                  const ruleTotal =
+                    (ov.stable_preferences?.length || 0) +
+                    (ov.kept_expressions?.length || 0) +
+                    (ov.removed_or_softened?.length || 0) +
+                    (ov.forbidden_or_caution?.length || 0);
+                  const hasDistilledForDefault = (ov.available_style_keys || []).includes(ov.default_style_key);
+                  return (
+                    <div
+                      key={ov.skill}
+                      data-testid={`writer-overlay-${ov.skill}`}
+                      style={{
+                        padding: "10px 12px",
+                        borderRadius: 10,
+                        border: ov.version > 0 ? "1px solid #bfdbfe" : "1px solid var(--border, #e2e8f0)",
+                        background: ov.version > 0 ? "#f8fbff" : "#fff",
+                        display: "grid",
+                        gap: 8,
+                        fontSize: 12,
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 13 }}>{ov.writer_name}</strong>
+                          <span className={`badge ${ov.version > 0 ? "good" : ""}`}>
+                            {ov.version > 0 ? `个人进化 v${ov.version}` : "待首次进化"}
+                          </span>
+                          {ruleTotal > 0 && <span className="muted">已采纳 {ruleTotal} 条偏好规则</span>}
+                        </div>
+                        <div className="button-row">
+                          {hasDistilledForDefault && (
+                            <button
+                              type="button"
+                              className="text-button"
+                              disabled={busy}
+                              onClick={() => void adoptToWriter(ov.skill, ov.default_style_key)}
+                            >
+                              <ArrowUpCircle size={13} />
+                              采纳「{ov.default_style_key}」
+                            </button>
+                          )}
+                          {ov.can_rollback && (
+                            <button
+                              type="button"
+                              className="text-button"
+                              disabled={busy}
+                              onClick={() => void rollbackWriter(ov.skill)}
+                            >
+                              <RotateCcw size={13} />
+                              回滚上一版
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <label htmlFor={`writer-pack-${ov.skill}`} className="muted" style={{ whiteSpace: "nowrap" }}>
+                          默认绑定风格包（含 16 维专属风格）：
+                        </label>
+                        <select
+                          id={`writer-pack-${ov.skill}`}
+                          aria-label={`${ov.writer_name}默认绑定风格包`}
+                          disabled={busy}
+                          value={ov.default_style_pack || ""}
+                          onChange={(e) => void bindWriterDefaultPack(ov.skill, e.target.value)}
+                          style={{ maxWidth: 280, padding: "4px 8px", fontSize: 12 }}
+                        >
+                          <option value="">不绑定（按系统默认 + 自动 38 主题晶体）</option>
+                          {availPacks.map((pk) => (
+                            <option key={pk.id} value={pk.name}>
+                              {pk.is_custom ? `★ 专属 · ${pk.name}` : pk.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
 

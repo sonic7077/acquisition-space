@@ -35,6 +35,18 @@ USER_PREF_KIND = 'user_writing_preference'
 DISTILL_BATCH_KIND = 'preference_distill_batch'
 CRYSTAL_KIND = 'writing_crystal'
 CUSTOM_PACK_KIND = 'custom_style_pack'
+WRITER_OVERLAY_KIND = 'writer_personal_evolution'
+
+EVOLVABLE_WRITERS: tuple[tuple[str, str, str], ...] = (
+    ('original-video-writer', '短视频写手', '短视频口播通用'),
+    ('viral-rewrite-writer', '爆款复刻写手', '短视频口播通用'),
+    ('gzh-writer', '公众号写手', '公众号通用'),
+    ('tietu-writer', '图文贴写手', '图文贴通用'),
+    ('moments-writer', '朋友圈写手', '朋友圈通用'),
+)
+EVOLVABLE_WRITER_MAP: dict[str, tuple[str, str]] = {
+    skill: (name, skey) for skill, name, skey in EVOLVABLE_WRITERS
+}
 
 PREF_DISTILL_THRESHOLD = 5
 _CORPUS_SUMMARY_PATH = ws.WAP_SKILL_ROOT / 'assets' / 'corpus_topic_summary.json'
@@ -507,8 +519,274 @@ def get_preferences_overview(db, user: User) -> dict[str, Any]:
     }
 
 
+def _writer_overlay_record_id(user_id: str, skill: str) -> str:
+    return f'writer-evo-{user_id}-{skill}'
+
+
+def _serialize_writer_overlay(skill: str, payload: dict[str, Any] | None, *, available_style_keys: list[str] | None = None) -> dict[str, Any]:
+    name, default_key = EVOLVABLE_WRITER_MAP.get(skill, (skill, ''))
+    p = payload if isinstance(payload, dict) else {}
+    history = p.get('history') if isinstance(p.get('history'), list) else []
+    return {
+        'skill': skill,
+        'writer_name': name,
+        'default_style_key': default_key,
+        'version': int(p.get('version') or 0),
+        'adopted_count': int(p.get('adopted_count') or 0),
+        'adopted_style_keys': list(p.get('adopted_style_keys') or []),
+        'default_style_pack': str(p.get('default_style_pack') or '').strip(),
+        'stable_preferences': list(p.get('stable_preferences') or []),
+        'kept_expressions': list(p.get('kept_expressions') or []),
+        'removed_or_softened': list(p.get('removed_or_softened') or []),
+        'forbidden_or_caution': list(p.get('forbidden_or_caution') or []),
+        'history_count': len(history),
+        'can_rollback': len(history) > 0,
+        'updated_at': p.get('updated_at'),
+        'available_style_keys': list(available_style_keys or []),
+    }
+
+
+def get_user_writer_overlay(db, user: User | None, skill: str) -> dict[str, Any] | None:
+    if not user or skill not in EVOLVABLE_WRITER_MAP:
+        return None
+    row = db.get(Record, _writer_overlay_record_id(user.id, skill))
+    if not live_record(row, WRITER_OVERLAY_KIND) or row.owner_id != user.id:
+        return None
+    return _serialize_writer_overlay(skill, row.payload or {})
+
+
+def list_user_writer_overlays(db, user: User) -> list[dict[str, Any]]:
+    pref_keys = [
+        str((r.payload or {}).get('style_key') or '')
+        for r in db.scalars(select(Record).where(Record.kind == USER_PREF_KIND, Record.owner_id == user.id))
+        if live_record(r, USER_PREF_KIND) and (r.payload or {}).get('style_key')
+    ]
+    out: list[dict[str, Any]] = []
+    for skill, _, default_key in EVOLVABLE_WRITERS:
+        row = db.get(Record, _writer_overlay_record_id(user.id, skill))
+        payload = (row.payload or {}) if (live_record(row, WRITER_OVERLAY_KIND) and row.owner_id == user.id) else None
+        matching = [k for k in pref_keys if k == default_key] + [k for k in pref_keys if k != default_key]
+        out.append(_serialize_writer_overlay(skill, payload, available_style_keys=matching))
+    return out
+
+
+def _snapshot_overlay(p: dict[str, Any]) -> dict[str, Any]:
+    return {
+        'version': int(p.get('version') or 0),
+        'adopted_count': int(p.get('adopted_count') or 0),
+        'adopted_style_keys': list(p.get('adopted_style_keys') or []),
+        'default_style_pack': str(p.get('default_style_pack') or ''),
+        'stable_preferences': list(p.get('stable_preferences') or []),
+        'kept_expressions': list(p.get('kept_expressions') or []),
+        'removed_or_softened': list(p.get('removed_or_softened') or []),
+        'forbidden_or_caution': list(p.get('forbidden_or_caution') or []),
+        'saved_at': p.get('updated_at') or now(),
+    }
+
+
+def adopt_preference_into_writer(
+    db,
+    user: User,
+    *,
+    skill: str,
+    style_key: str | None = None,
+    default_style_pack: str | None = None,
+) -> dict[str, Any]:
+    if skill not in EVOLVABLE_WRITER_MAP:
+        raise HTTPException(422, f'不支持的默认写手能力：{skill}')
+    writer_name, default_key = EVOLVABLE_WRITER_MAP[skill]
+    target_key = (style_key or '').strip() or default_key
+
+    pref_row = next(
+        (
+            r for r in db.scalars(select(Record).where(Record.kind == USER_PREF_KIND, Record.owner_id == user.id))
+            if live_record(r, USER_PREF_KIND) and (r.payload or {}).get('style_key') == target_key
+        ),
+        None,
+    )
+    if pref_row is None:
+        raise HTTPException(404, f'当前账号尚未蒸馏「{target_key}」的个人偏好，请先点击一键蒸馏')
+    pp = pref_row.payload or {}
+
+    rec_id = _writer_overlay_record_id(user.id, skill)
+    row = db.get(Record, rec_id)
+    prev = dict(row.payload or {}) if (live_record(row, WRITER_OVERLAY_KIND) and row.owner_id == user.id) else {}
+    history = list(prev.get('history') or []) if isinstance(prev.get('history'), list) else []
+    if prev.get('version'):
+        history.append(_snapshot_overlay(prev))
+        history = history[-8:]
+
+    ts = now()
+    next_ver = int(prev.get('version') or 0) + 1
+    adopted_keys = _merge_unique_list(prev.get('adopted_style_keys', []), [target_key], 12)
+    merged: dict[str, Any] = {
+        'skill': skill,
+        'version': next_ver,
+        'adopted_count': max(int(prev.get('adopted_count') or 0), int(pp.get('distilled_count') or 0)),
+        'adopted_style_keys': adopted_keys,
+        'default_style_pack': (
+            str(default_style_pack).strip()
+            if default_style_pack is not None
+            else str(prev.get('default_style_pack') or '')
+        ),
+        'stable_preferences': _merge_unique_list(prev.get('stable_preferences', []), pp.get('stable_preferences', []), 12),
+        'kept_expressions': _merge_unique_list(prev.get('kept_expressions', []), pp.get('kept_expressions', []), 12),
+        'removed_or_softened': _merge_unique_list(prev.get('removed_or_softened', []), pp.get('removed_or_softened', []), 12),
+        'forbidden_or_caution': _merge_unique_list(prev.get('forbidden_or_caution', []), pp.get('forbidden_or_caution', []), 12),
+        'history': history,
+        'updated_at': ts,
+    }
+    if row and row.owner_id == user.id:
+        row.payload = merged
+        row.updated_at = ts
+    else:
+        db.add(Record(id=rec_id, kind=WRITER_OVERLAY_KIND, ip_id=None, owner_id=user.id, payload=merged))
+    db.add(Record(
+        kind='audit',
+        owner_id=user.id,
+        payload={
+            'actor': user.name or user.username,
+            'action': f'默认写手「{writer_name}」采纳个人偏好「{target_key}」进化至 v{next_ver}',
+            'object_id': rec_id,
+        },
+    ))
+    db.commit()
+    return _serialize_writer_overlay(skill, merged)
+
+
+def update_user_writer_overlay(db, user: User, *, skill: str, data: dict[str, Any]) -> dict[str, Any]:
+    if skill not in EVOLVABLE_WRITER_MAP:
+        raise HTTPException(422, f'不支持的默认写手能力：{skill}')
+    writer_name, _ = EVOLVABLE_WRITER_MAP[skill]
+    rec_id = _writer_overlay_record_id(user.id, skill)
+    row = db.get(Record, rec_id)
+    prev = dict(row.payload or {}) if (live_record(row, WRITER_OVERLAY_KIND) and row.owner_id == user.id) else {}
+    history = list(prev.get('history') or []) if isinstance(prev.get('history'), list) else []
+    if prev.get('version'):
+        history.append(_snapshot_overlay(prev))
+        history = history[-8:]
+
+    # Validate optional default_style_pack if non-empty
+    next_pack = str(prev.get('default_style_pack') or '')
+    if 'default_style_pack' in data:
+        cand = str(data.get('default_style_pack') or '').strip()
+        if cand:
+            custom_names = {str(p['name']) for p in list_user_custom_style_packs(db, user) if p.get('name')}
+            builtin_names = {p['id'] for p in ws.load_style_packs()}
+            if cand not in custom_names and cand not in builtin_names:
+                raise HTTPException(422, f'风格包「{cand}」不存在或不属于当前账号')
+        next_pack = cand
+
+    def _clean_list(key: str) -> list[str]:
+        if key not in data:
+            return list(prev.get(key) or [])
+        raw = data.get(key)
+        if not isinstance(raw, list):
+            raise HTTPException(422, f'字段 {key} 必须为列表')
+        return _merge_unique_list([], [str(x).strip()[:160] for x in raw if str(x).strip()], 12)
+
+    ts = now()
+    next_ver = int(prev.get('version') or 0) + 1
+    merged: dict[str, Any] = {
+        'skill': skill,
+        'version': next_ver,
+        'adopted_count': int(prev.get('adopted_count') or 0),
+        'adopted_style_keys': list(prev.get('adopted_style_keys') or []),
+        'default_style_pack': next_pack,
+        'stable_preferences': _clean_list('stable_preferences'),
+        'kept_expressions': _clean_list('kept_expressions'),
+        'removed_or_softened': _clean_list('removed_or_softened'),
+        'forbidden_or_caution': _clean_list('forbidden_or_caution'),
+        'history': history,
+        'updated_at': ts,
+    }
+    if row and row.owner_id == user.id:
+        row.payload = merged
+        row.updated_at = ts
+    else:
+        db.add(Record(id=rec_id, kind=WRITER_OVERLAY_KIND, ip_id=None, owner_id=user.id, payload=merged))
+    db.add(Record(
+        kind='audit',
+        owner_id=user.id,
+        payload={
+            'actor': user.name or user.username,
+            'action': f'更新默认写手「{writer_name}」个人进化规则至 v{next_ver}',
+            'object_id': rec_id,
+        },
+    ))
+    db.commit()
+    return _serialize_writer_overlay(skill, merged)
+
+
+def rollback_user_writer_overlay(db, user: User, *, skill: str) -> dict[str, Any]:
+    if skill not in EVOLVABLE_WRITER_MAP:
+        raise HTTPException(422, f'不支持的默认写手能力：{skill}')
+    writer_name, _ = EVOLVABLE_WRITER_MAP[skill]
+    rec_id = _writer_overlay_record_id(user.id, skill)
+    row = db.get(Record, rec_id)
+    if not live_record(row, WRITER_OVERLAY_KIND) or row.owner_id != user.id:
+        raise HTTPException(404, '该写手尚无个人进化记录')
+    cur = dict(row.payload or {})
+    history = list(cur.get('history') or []) if isinstance(cur.get('history'), list) else []
+    if not history:
+        raise HTTPException(409, '没有可回滚的历史进化版本')
+    prev_snap = history.pop()
+    ts = now()
+    restored: dict[str, Any] = {
+        'skill': skill,
+        'version': int(prev_snap.get('version') or 1),
+        'adopted_count': int(prev_snap.get('adopted_count') or 0),
+        'adopted_style_keys': list(prev_snap.get('adopted_style_keys') or []),
+        'default_style_pack': str(prev_snap.get('default_style_pack') or ''),
+        'stable_preferences': list(prev_snap.get('stable_preferences') or []),
+        'kept_expressions': list(prev_snap.get('kept_expressions') or []),
+        'removed_or_softened': list(prev_snap.get('removed_or_softened') or []),
+        'forbidden_or_caution': list(prev_snap.get('forbidden_or_caution') or []),
+        'history': history,
+        'updated_at': ts,
+    }
+    row.payload = restored
+    row.updated_at = ts
+    db.add(Record(
+        kind='audit',
+        owner_id=user.id,
+        payload={
+            'actor': user.name or user.username,
+            'action': f'默认写手「{writer_name}」个人进化回滚至 v{restored["version"]}',
+            'object_id': rec_id,
+        },
+    ))
+    db.commit()
+    return _serialize_writer_overlay(skill, restored)
+
+
 def build_user_preference_prompt_block(db, user: User, *, primary_style: str | None, skill: str) -> tuple[str, list[str]]:
-    """Load strictly account-isolated distilled preferences matching style/skill into writing prompt."""
+    """Load strictly account-isolated adopted writer evolution rules + distilled preferences into writing prompt."""
+    lines: list[str] = []
+    used_keys: list[str] = []
+
+    overlay = get_user_writer_overlay(db, user, skill)
+    has_overlay_rules = bool(
+        overlay
+        and any(
+            overlay.get(k)
+            for k in ('stable_preferences', 'kept_expressions', 'removed_or_softened', 'forbidden_or_caution')
+        )
+    )
+    if has_overlay_rules and overlay is not None:
+        lines.append(
+            f'\n【默认写手个人进化规则（{overlay["writer_name"]} · 个人进化 v{overlay["version"]}，仅当前登录账号生效）】'
+        )
+        used_keys.append(f'{overlay["writer_name"]}·进化v{overlay["version"]}')
+        if overlay.get('stable_preferences'):
+            lines.append('  稳定偏好：' + '；'.join(overlay['stable_preferences'][:5]))
+        if overlay.get('kept_expressions'):
+            lines.append('  常保留表达：' + '；'.join(overlay['kept_expressions'][:4]))
+        if overlay.get('removed_or_softened'):
+            lines.append('  常删改/弱化：' + '；'.join(overlay['removed_or_softened'][:4]))
+        if overlay.get('forbidden_or_caution'):
+            lines.append('  个人禁用/慎用：' + '；'.join(overlay['forbidden_or_caution'][:4]))
+
     targets = []
     if primary_style:
         targets.append(primary_style.strip())
@@ -516,30 +794,32 @@ def build_user_preference_prompt_block(db, user: User, *, primary_style: str | N
     if fallback_key and fallback_key not in targets:
         targets.append(fallback_key)
 
+    adopted_keys = set((overlay or {}).get('adopted_style_keys') or []) if has_overlay_rules else set()
     matched: list[dict[str, Any]] = []
     for r in db.scalars(select(Record).where(Record.kind == USER_PREF_KIND, Record.owner_id == user.id)):
         if not live_record(r, USER_PREF_KIND):
             continue
         p = r.payload or {}
-        if p.get('style_key') in targets:
+        sk = p.get('style_key')
+        if sk in targets and sk not in adopted_keys:
             matched.append(p)
-    if not matched:
-        return '', []
+    if matched:
+        lines.append('\n【个人历史定稿蒸馏偏好（仅当前登录账号生效，不改动公共风格包）】')
+        for p in matched[:2]:
+            sk = str(p.get('style_key') or '')
+            used_keys.append(sk)
+            lines.append(f'— 偏好来源：{sk}（基于 {p.get("distilled_count", 0)} 篇历史定稿）')
+            if p.get('stable_preferences'):
+                lines.append('  稳定偏好：' + '；'.join(p['stable_preferences'][:4]))
+            if p.get('kept_expressions'):
+                lines.append('  常保留表达：' + '；'.join(p['kept_expressions'][:3]))
+            if p.get('removed_or_softened'):
+                lines.append('  常删改/弱化：' + '；'.join(p['removed_or_softened'][:3]))
+            if p.get('forbidden_or_caution'):
+                lines.append('  个人禁用/慎用：' + '；'.join(p['forbidden_or_caution'][:3]))
 
-    lines = ['\n【个人历史定稿蒸馏偏好（仅当前登录账号生效，不改动公共风格包）】']
-    used_keys: list[str] = []
-    for p in matched[:2]:
-        sk = str(p.get('style_key') or '')
-        used_keys.append(sk)
-        lines.append(f'— 偏好来源：{sk}（基于 {p.get("distilled_count", 0)} 篇历史定稿）')
-        if p.get('stable_preferences'):
-            lines.append('  稳定偏好：' + '；'.join(p['stable_preferences'][:4]))
-        if p.get('kept_expressions'):
-            lines.append('  常保留表达：' + '；'.join(p['kept_expressions'][:3]))
-        if p.get('removed_or_softened'):
-            lines.append('  常删改/弱化：' + '；'.join(p['removed_or_softened'][:3]))
-        if p.get('forbidden_or_caution'):
-            lines.append('  个人禁用/慎用：' + '；'.join(p['forbidden_or_caution'][:3]))
+    if not lines:
+        return '', []
     return '\n'.join(lines) + '\n', used_keys
 
 
@@ -777,7 +1057,7 @@ def distill_crystals_for_topic(
     return {'distilled': len(created), 'items': created}
 
 
-def load_user_crystals(db, user: User | None, style_pack: str) -> list[dict[str, str]]:
+def load_user_crystals(db, user: User | None, style_pack: str | None = None) -> list[dict[str, str]]:
     if not user:
         return []
     out: list[dict[str, str]] = []
@@ -787,8 +1067,15 @@ def load_user_crystals(db, user: User | None, style_pack: str) -> list[dict[str,
         if not live_record(r, CRYSTAL_KIND):
             continue
         p = r.payload or {}
-        if p.get('style_pack') == style_pack:
-            out.append({'id': r.id, 'title': str(p.get('title') or r.id), 'text': str(p.get('text') or '')})
+        if style_pack and p.get('style_pack') != style_pack:
+            continue
+        out.append({
+            'id': r.id,
+            'title': str(p.get('title') or r.id),
+            'topic': str(p.get('topic') or ''),
+            'style_pack': str(p.get('style_pack') or ''),
+            'text': str(p.get('text') or ''),
+        })
     return out
 
 
@@ -1163,3 +1450,39 @@ def register(app, get_db, current, audit):
         audit(db, user, f'删除个人专属风格包：{(row.payload or {}).get("name") or pack_id}', pack_id)
         db.commit()
         return {'deleted': True, 'id': pack_id}
+
+    @app.get('/api/writing/writer-overlays')
+    def writing_writer_overlays_list(user=Depends(current), db=Depends(get_db)):
+        custom_packs = list_user_custom_style_packs(db, user)
+        builtin_packs = [
+            {'id': p['id'], 'name': p['id'], 'is_custom': False, 'tagline': p.get('tagline') or ''}
+            for p in ws.load_style_packs()
+        ]
+        avail_packs = [
+            {'id': p['name'], 'name': p['name'], 'is_custom': True, 'tagline': p.get('tagline') or ''}
+            for p in custom_packs
+            if p.get('name')
+        ] + builtin_packs
+        return {
+            'items': list_user_writer_overlays(db, user),
+            'available_packs': avail_packs,
+        }
+
+    @app.post('/api/writing/writer-overlays/{skill}/adopt')
+    def writing_writer_overlay_adopt(skill: str, data: dict | None = None, user=Depends(current), db=Depends(get_db)):
+        body = data or {}
+        return adopt_preference_into_writer(
+            db,
+            user,
+            skill=skill,
+            style_key=body.get('style_key'),
+            default_style_pack=body.get('default_style_pack') if 'default_style_pack' in body else None,
+        )
+
+    @app.put('/api/writing/writer-overlays/{skill}')
+    def writing_writer_overlay_update(skill: str, data: dict, user=Depends(current), db=Depends(get_db)):
+        return update_user_writer_overlay(db, user, skill=skill, data=data or {})
+
+    @app.post('/api/writing/writer-overlays/{skill}/rollback')
+    def writing_writer_overlay_rollback(skill: str, user=Depends(current), db=Depends(get_db)):
+        return rollback_user_writer_overlay(db, user, skill=skill)

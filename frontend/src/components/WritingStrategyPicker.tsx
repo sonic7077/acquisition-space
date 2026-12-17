@@ -29,6 +29,7 @@ type StylePackOption = {
   rhetoric: string;
   taboo: string;
   crystal_count: number;
+  is_custom?: boolean;
 };
 
 type SkillsMetaPayload = {
@@ -133,10 +134,12 @@ export default function WritingStrategyPicker({
 
   if (isOral && meta.koubo_skill?.installed) {
     const routes = meta.koubo_skill.routes || [];
+    const packs = meta.style_pack_skill?.packs || [];
     const selectedId = value.koubo_route || "auto";
     const activeRoute = routes.find((r) => r.id === selectedId) || routes[0];
     const effectiveId = selectedId === "auto" ? String(detected?.route || "") : selectedId;
     const needsWorld = effectiveId === "A" || effectiveId === "E";
+    const oralStyle = value.primary_style || "";
 
     return (
       <div
@@ -155,11 +158,19 @@ export default function WritingStrategyPicker({
           <strong style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}>
             <Compass size={14} /> 口播题材五分法分流（gameworld-science-koubo）
           </strong>
-          {selectedId === "auto" && detected?.short_label && (
-            <span className="badge good">
-              自动判定：{detected.short_label}
-            </span>
-          )}
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {selectedId === "auto" && detected?.short_label && (
+              <span className="badge good">
+                自动判定：{detected.short_label}
+              </span>
+            )}
+            {oralStyle && (
+              <span className="badge good">
+                <Sparkles size={11} style={{ marginRight: 3 }} />
+                叠加文风：{oralStyle}
+              </span>
+            )}
+          </div>
         </div>
         <div className="form-grid">
           <Field label="口播骨架分型">
@@ -174,6 +185,23 @@ export default function WritingStrategyPicker({
               ))}
             </select>
           </Field>
+          {packs.length > 0 && (
+            <Field label="叠加文风风格包（可选 · 含 16 维专属风格）">
+              <select
+                aria-label="口播叠加文风风格包"
+                disabled={disabled}
+                value={oralStyle}
+                onChange={(e) => onChange({ ...value, primary_style: e.target.value, secondary_style: "" })}
+              >
+                <option value="">自动沿用写手默认（不额外叠加）</option>
+                {packs.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.is_custom ? `★ 专属 · ${p.name}` : p.name}（{p.fit}）
+                  </option>
+                ))}
+              </select>
+            </Field>
+          )}
           {needsWorld && (
             <Field label="专属类比世界名（仅解释/混合型）">
               <input
@@ -191,7 +219,7 @@ export default function WritingStrategyPicker({
           {selectedId === "auto" && detected?.reason
             ? String(detected.reason)
             : activeRoute?.description}
-          {" "}自动遵守：正文 0 分号、避用「核」字、价格给量级+摊月，并在审稿页附《待核实数据清单》与《配音易错词表》。
+          {" "}五分法管骨架与口播硬规范（0 分号、避「核」字、价格量级+摊月），叠加风格包管语气温度与表达禁忌，并按 38 主题自动轻注 ≤1 条钩子晶体。
         </p>
       </div>
     );

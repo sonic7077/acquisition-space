@@ -431,14 +431,22 @@ def validate_style_mix(
     }
 
 
-def _pick_relevant_crystals(crystals: list[dict[str, str]], query: str, limit: int) -> list[dict[str, str]]:
+def _pick_relevant_crystals(
+    crystals: list[dict[str, str]],
+    query: str,
+    limit: int,
+    *,
+    require_match: bool = False,
+) -> list[dict[str, str]]:
     if not crystals or limit <= 0:
         return []
     tokens = {t for t in re.findall(r'[\u4e00-\u9fa5]{2,4}|[A-Za-z0-9]{2,}', query or '') if len(t) >= 2}
     scored: list[tuple[int, int, dict[str, str]]] = []
     for idx, c in enumerate(crystals):
-        hay = c['title'] + '\n' + c['text']
+        hay = c['title'] + '\n' + c.get('topic', '') + '\n' + c['text']
         score = sum(1 for tok in tokens if tok in hay)
+        if require_match and score <= 0:
+            continue
         scored.append((score, -idx, c))
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
     return [item[2] for item in scored[:limit]]
@@ -453,8 +461,13 @@ def build_style_pack_prompt_block(
     reference_text: str = '',
     extra_crystals: list[dict[str, str]] | None = None,
     custom_packs: list[dict[str, Any]] | None = None,
+    oral_overlay: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    """Build authentic `writing-agent-pro` prompt block with recipe, mix constraints, and crystals."""
+    """Build authentic `writing-agent-pro` prompt block with recipe, mix constraints, and crystals.
+
+    When `oral_overlay=True` (短视频口播/爆款复刻叠加风格包), the style pack governs tone/persona/taboos
+    orthogonally while yielding structure and oral hygiene to `gameworld-science-koubo`, and caps crystals to 1.
+    """
     pri = (primary_style or '').strip()
     sec = (secondary_style or '').strip()
     if sec == pri:
@@ -471,16 +484,27 @@ def build_style_pack_prompt_block(
         pack_map[cname] = {**cpack, 'crystals': []}
     pri_pack = pack_map[pri]
     all_crystals = [*(extra_crystals or []), *(pri_pack.get('crystals') or [])]
-    crystal_limit = 1 if skill == 'moments-writer' else (2 if skill == 'tietu-writer' else 3)
+    crystal_limit = 1 if (oral_overlay or skill == 'moments-writer') else (2 if skill == 'tietu-writer' else 3)
     picked = _pick_relevant_crystals(all_crystals, f'{topic}\n{reference_text[:600]}', crystal_limit)
 
-    parts = [
-        f'\n【写作风格包指导（writing-agent-pro · 主风格：{pri}'
-        + (f' + 辅助风格：{sec}（占比 ≤30%）' if sec else '')
-        + '）】',
-        '匿名边界：只学习以下抽象结构、节奏与句式骨架，严禁冒充任何作者/机构、严禁照搬原句、严禁写「欢迎咨询/快来找我买/限时优惠」等硬推销 CTA、严禁承诺收益/理赔/核保结果。',
-        f'\n[主风格配方 · {pri}（决定全文结构、节奏与禁忌）]\n{pri_pack["recipe"]}',
-    ]
+    if oral_overlay:
+        parts = [
+            f'\n【口播叠加文风指导（与五分法正交协作 · 主文风：{pri}'
+            + (f' + 辅助点缀：{sec}' if sec else '')
+            + '）】',
+            '正交优先级裁决：口播骨架顺序、字数节奏与口播硬规范（正文 0 分号、避用「核」字、价格给量级+摊月、全口语短句）一律以「口播五分法」优先；'
+            '以下风格包仅负责说话语气、人设温度、句式节奏与禁忌边界，绝不改写成书面长文。',
+            '匿名边界：严禁冒充任何作者/机构、严禁照搬原句、严禁硬推销 CTA、严禁承诺收益/理赔/核保结果。',
+            f'\n[主文风配方 · {pri}]\n{pri_pack["recipe"][:1800]}',
+        ]
+    else:
+        parts = [
+            f'\n【写作风格包指导（writing-agent-pro · 主风格：{pri}'
+            + (f' + 辅助风格：{sec}（占比 ≤30%）' if sec else '')
+            + '）】',
+            '匿名边界：只学习以下抽象结构、节奏与句式骨架，严禁冒充任何作者/机构、严禁照搬原句、严禁写「欢迎咨询/快来找我买/限时优惠」等硬推销 CTA、严禁承诺收益/理赔/核保结果。',
+            f'\n[主风格配方 · {pri}（决定全文结构、节奏与禁忌）]\n{pri_pack["recipe"]}',
+        ]
     if sec:
         sec_pack = pack_map[sec]
         mix_note = (
@@ -493,7 +517,10 @@ def build_style_pack_prompt_block(
             f'定位：{sec_pack["tagline"]}｜开头参考：{sec_pack["opening"]}｜核心修辞：{sec_pack["rhetoric"]}'
         )
     if picked:
-        parts.append('\n[精选写法晶体骨架（仅复用可填空结构，不得照抄原文）]')
+        if oral_overlay:
+            parts.append('\n[口播轻量写法晶体（仅限 1 条 · 只借开场钩子/反差转折，严格转成口语短句，绝不照抄书面段落）]')
+        else:
+            parts.append('\n[精选写法晶体骨架（仅复用可填空结构，不得照抄原文）]')
         for c in picked:
             parts.append(f'--- 晶体：{c["title"]} ---\n{c["text"][:600]}')
 
@@ -509,6 +536,7 @@ def build_style_pack_prompt_block(
         'mix_status': verdict['status'],
         'mix_note': verdict['message'],
         'crystals_used': [c['title'] for c in picked],
+        'oral_overlay': oral_overlay,
     }
     return '\n'.join(parts) + '\n', meta
 
@@ -526,8 +554,8 @@ def apply_writing_skill_strategy(
     db=None,
     user=None,
 ) -> dict[str, Any]:
-    """Attach selected `gameworld-science-koubo` or `writing-agent-pro` strategy,
-    user-distilled crystals, custom style packs, and account-isolated personal preferences."""
+    """Attach `gameworld-science-koubo`, orthogonal `writing-agent-pro` style packs (for both article & oral),
+    38-topic user/built-in crystals (dose-capped for oral), and account-isolated writer evolution preferences."""
     oral_skills = {'original-video-writer', 'viral-rewrite-writer'}
     article_skills = {'gzh-writer', 'tietu-writer', 'moments-writer'}
     strategy: dict[str, Any] = {}
@@ -546,32 +574,84 @@ def apply_writing_skill_strategy(
             ctx['prompt'] += block
             strategy['koubo'] = meta
 
-    if skill in article_skills and (primary_style or secondary_style):
+    # Resolve user's bound default style pack for this writer when caller did not pick one explicitly
+    effective_primary = (primary_style or '').strip()
+    bound_default_pack = False
+    if not effective_primary and db is not None and user is not None and skill in (oral_skills | article_skills):
+        from .. import writing_evolution as we
+        overlay = we.get_user_writer_overlay(db, user, skill)
+        if overlay and overlay.get('default_style_pack'):
+            effective_primary = str(overlay['default_style_pack']).strip()
+            bound_default_pack = True
+
+    crystals_injected = False
+    if skill in (article_skills | oral_skills) and (effective_primary or secondary_style):
         extra_crystals: list[dict[str, str]] = []
         custom_packs: list[dict[str, Any]] = []
         if db is not None and user is not None:
             from .. import writing_evolution as we
             custom_packs = we.list_user_custom_style_packs(db, user)
-            if primary_style:
-                extra_crystals = we.load_user_crystals(db, user, primary_style.strip())
-        block, meta = build_style_pack_prompt_block(
-            primary_style,
-            secondary_style,
-            skill,
-            topic,
-            reference_text=reference_text,
-            extra_crystals=extra_crystals,
-            custom_packs=custom_packs,
-        )
+            if effective_primary:
+                extra_crystals = we.load_user_crystals(db, user, effective_primary)
+        try:
+            block, meta = build_style_pack_prompt_block(
+                effective_primary,
+                secondary_style,
+                skill,
+                topic,
+                reference_text=reference_text,
+                extra_crystals=extra_crystals,
+                custom_packs=custom_packs,
+                oral_overlay=(skill in oral_skills),
+            )
+        except ValueError:
+            if bound_default_pack:
+                # If a bound default custom pack was later deleted, gracefully skip instead of blocking generation
+                block, meta = '', {}
+            else:
+                raise
         if block:
             ctx['prompt'] += block
+            if bound_default_pack:
+                meta['from_writer_default'] = True
             strategy['style_pack'] = meta
+            crystals_injected = bool(meta.get('crystals_used'))
 
-    # Inject account-isolated distilled personal preferences when available
+    # P2: Auto-inject topic-matched 38-topic crystals when no style pack already injected crystals
+    if not crystals_injected and skill in (article_skills | oral_skills) and db is not None and user is not None:
+        from .. import writing_evolution as we
+        query_text = f'{topic}\n{reference_text[:600]}'
+        topic_tag = we.classify_corpus_topic(topic, reference_text[:400])
+        user_crystals = we.load_user_crystals(db, user)
+        builtin_crystals: list[dict[str, str]] = []
+        for p in load_style_packs():
+            builtin_crystals.extend(p.get('crystals') or [])
+        all_pool = [*user_crystals, *builtin_crystals]
+        limit = 1 if (skill in oral_skills or skill == 'moments-writer') else (2 if skill == 'tietu-writer' else 3)
+        auto_picked = _pick_relevant_crystals(all_pool, f'{topic_tag} {query_text}', limit, require_match=True)
+        if auto_picked:
+            if skill in oral_skills:
+                c_parts = [
+                    f'\n【38主题自动匹配口播晶体（命中主题：{topic_tag} · 仅限 1 条）】',
+                    '仅可轻量借鉴其开场钩子或反差金句，严格转成口语短句并服从口播五分法骨架，绝不照抄书面长文。',
+                ]
+            else:
+                c_parts = [
+                    f'\n【38主题自动匹配写法晶体骨架（命中主题：{topic_tag} · 仅复用可填空结构）】',
+                ]
+            for c in auto_picked:
+                c_parts.append(f'--- 晶体：{c["title"]} ---\n{c["text"][:500]}')
+            ctx['prompt'] += '\n'.join(c_parts) + '\n'
+            strategy['auto_crystals'] = {
+                'topic': topic_tag,
+                'titles': [c['title'] for c in auto_picked],
+            }
+
+    # Inject account-isolated adopted writer evolution rules + distilled personal preferences
     if db is not None and user is not None:
         from .. import writing_evolution as we
         pref_block, pref_keys = we.build_user_preference_prompt_block(
-            db, user, primary_style=primary_style, skill=skill,
+            db, user, primary_style=effective_primary or primary_style, skill=skill,
         )
         if pref_block:
             ctx['prompt'] += pref_block

@@ -261,12 +261,10 @@ export default function MaterialWriterDialog({
         allow_any_lead: allowAnyLead,
         topic_title: allowAnyLead ? topicTitle.trim() : '',
         request_id: requestId,
-        ...(isMaterial ? {
-          koubo_route: strategy.koubo_route || 'auto',
-          world_name: strategy.world_name.trim(),
-          primary_style: strategy.primary_style || null,
-          secondary_style: strategy.secondary_style || null,
-        } : {}),
+        koubo_route: strategy.koubo_route || 'auto',
+        world_name: strategy.world_name.trim(),
+        primary_style: strategy.primary_style || null,
+        secondary_style: strategy.secondary_style || null,
       };
       const analysis = { source_version: material.version, enhancement_version: chosen.enhancement_version,
         transcript_confirmed: confirmed, comment_ids: commentIds, evidence_ids: evidenceIds, instructions };

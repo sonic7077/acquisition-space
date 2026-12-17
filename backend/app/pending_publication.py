@@ -181,6 +181,16 @@ def register(app, get_db, current, audit, review_image_fields):
                 ctx = writer_context(db, user, ctx, writer.id if writer else 'default:' + skill,
                                      writer.payload['version'] if writer else 1,
                                      knowledge_query=source['body'][:5000], generic=ip is None)
+                from .integrations.writing_skills import apply_writing_skill_strategy
+                apply_writing_skill_strategy(
+                    ctx,
+                    skill=skill,
+                    topic=str(source.get('title') or ''),
+                    reference_text=str(source.get('body') or ''),
+                    koubo_route='auto' if skill in ('original-video-writer', 'viral-rewrite-writer') else None,
+                    db=db,
+                    user=user,
+                )
                 job = Record(kind='jobs', ip_id=draft.ip_id, owner_id=user.id,
                              payload={'context': ctx, 'status': 'queued', 'progress': 5, 'stage': '排队等待执行', 'attempts': 0})
                 db.add(job)

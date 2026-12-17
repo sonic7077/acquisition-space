@@ -141,7 +141,7 @@ test("微信公众号官方 API：系统设置、免节点接入账号、发布�
   // 1. SettingsPage: 微信公众号 tab + connectivity check
   await page.goto("/#settings");
   await page.getByRole("button", { name: "微信公众号" }).click();
-  await expect(page.getByLabel("默认 AppID")).toHaveValue("wx_sys_demo");
+  await expect(page.getByRole("textbox", { name: "默认 AppID" })).toHaveValue("wx_sys_demo");
   await page.getByRole("button", { name: "测试微信连通性" }).click();
   await expect(page.getByText(/微信公众号接口连通正常（当前草稿箱已有 5 篇草稿）/)).toBeVisible();
 
@@ -181,20 +181,16 @@ test("微信公众号官方 API：系统设置、免节点接入账号、发布�
 });
 
 test("非管理员通过「管理 → 个人配置」独立配置个人微信公众号，且无法访问管理员系统设置", async ({ page }) => {
-  let personalState: any = {
-    enabled: true,
-    nickname: "",
-    app_id: "",
-    app_secret_configured: false,
-    configured: false,
-    author: "",
-    enable_freepublish: false,
-    need_open_comment: false,
-    account_id: null,
-    login_status: "待配置密钥",
-    is_verified: false,
-  };
-  let putPersonalPayload: any = null;
+  const items: any[] = [];
+  let createdItemPayload: any = null;
+
+  const buildResp = () => ({
+    items,
+    default_id: items.find((i) => i.is_default)?.id || items[0]?.id || null,
+    total_count: items.length,
+    enabled_count: items.filter((i) => i.enabled).length,
+    configured: items.some((i) => i.configured),
+  });
 
   await page.route("**/api/auth/me", (route) => route.fulfill({
     json: {
@@ -206,31 +202,39 @@ test("非管理员通过「管理 → 个人配置」独立配置个人微信公
   await page.route(/\/api\/notifications(?:\?|$)/, (route) => route.fulfill({
     json: { unread_count: 0, items: [], pending_publish: { count: 0, need_media: 0, need_publish: 0 } },
   }));
-  await page.route("**/api/my/wechat-settings", async (route) => {
-    if (route.request().method() === "PUT") {
-      putPersonalPayload = route.request().postDataJSON();
-      personalState = {
-        ...personalState,
-        nickname: putPersonalPayload.nickname,
-        app_id: putPersonalPayload.app_id,
-        author: putPersonalPayload.author,
-        enabled: putPersonalPayload.enabled,
-        enable_freepublish: putPersonalPayload.enable_freepublish,
-        need_open_comment: putPersonalPayload.need_open_comment,
+  await page.route("**/api/my/wechat-settings/items/*/check", async (route) => {
+    if (items[0]) {
+      items[0] = { ...items[0], login_status: "API已连通", is_verified: true };
+    }
+    await route.fulfill({ json: { ok: true, draft_count: 4, item_id: items[0]?.id || "wx-item-1" } });
+  });
+  await page.route("**/api/my/wechat-settings/items", async (route) => {
+    if (route.request().method() === "POST") {
+      createdItemPayload = route.request().postDataJSON();
+      items.push({
+        id: "wx-item-1",
+        is_default: true,
+        enabled: true,
+        nickname: createdItemPayload.nickname,
+        app_id: createdItemPayload.app_id,
         app_secret_configured: true,
         configured: true,
+        author: createdItemPayload.author || "",
+        enable_freepublish: Boolean(createdItemPayload.enable_freepublish),
+        need_open_comment: Boolean(createdItemPayload.need_open_comment),
+        miniprograms: createdItemPayload.miniprograms || [],
         account_id: "wx-personal-acc-1",
-        account_nickname: putPersonalPayload.nickname,
+        account_nickname: createdItemPayload.nickname,
         login_status: "已配置待测",
-      };
-      await route.fulfill({ json: personalState });
+        is_verified: false,
+      });
+      await route.fulfill({ json: buildResp() });
       return;
     }
-    await route.fulfill({ json: personalState });
+    await route.continue();
   });
-  await page.route("**/api/my/wechat-settings/check", async (route) => {
-    personalState = { ...personalState, login_status: "API已连通", is_verified: true };
-    await route.fulfill({ json: { ok: true, draft_count: 4 } });
+  await page.route("**/api/my/wechat-settings", async (route) => {
+    await route.fulfill({ json: buildResp() });
   });
 
   await page.goto("/#assets");
@@ -242,20 +246,22 @@ test("非管理员通过「管理 → 个人配置」独立配置个人微信公
   await page.goto("/#settings");
   await expect(page.getByRole("heading", { name: "仅管理员可访问" })).toBeVisible();
 
-  // Click 「个人配置」 and configure personal isolated WeChat Official Account
+  // Click 「个人配置」 and configure personal isolated WeChat Official Account via multi-OA modal
   await page.getByRole("button", { name: "个人配置", exact: true }).click();
   await expect(page.getByText(/当前配置仅对你的登录账号/)).toBeVisible();
-  await page.getByLabel("公众号名称（必填）").fill("张伟个人规划号");
-  await page.getByLabel("公众号 AppID").fill("wx_zhangwei_888");
-  await page.getByLabel(/公众号 AppSecret/).fill("zw_secret_999");
-  await page.getByLabel("默认作者名（最多 8 字，可选）").fill("张伟");
-  await page.getByLabel(/我的公众号已通过微信认证/).check();
-  await page.getByRole("button", { name: "保存个人配置" }).click();
-  await expect.poll(() => putPersonalPayload?.app_id).toBe("wx_zhangwei_888");
-  await expect(page.getByText(/已绑定专属发布账号「张伟个人规划号」/)).toBeVisible();
+  await page.getByRole("button", { name: /新增公众号/ }).first().click();
+  const modal = page.locator(".modal").last();
+  await modal.getByLabel("公众号名称（必填）").fill("张伟个人规划号");
+  await modal.getByRole("textbox", { name: "公众号 AppID" }).fill("wx_zhangwei_888");
+  await modal.getByRole("textbox", { name: /公众号 AppSecret/ }).fill("zw_secret_999");
+  await modal.getByLabel("默认作者名（最多 8 个汉字，可选）").fill("张伟");
+  await modal.getByLabel(/已通过微信认证/).check();
+  await modal.getByRole("button", { name: /保存/ }).click();
+  await expect.poll(() => createdItemPayload?.app_id).toBe("wx_zhangwei_888");
+  await expect(page.getByText("张伟个人规划号", { exact: true })).toBeVisible();
 
-  await page.getByRole("button", { name: "测试微信连通性" }).click();
-  await expect(page.getByText(/微信公众号接口连通正常（当前草稿箱已有 4 篇草稿）/)).toBeVisible();
+  await page.getByRole("button", { name: /测试连通/ }).click();
+  await expect(page.getByText(/连通正常.*4 篇草稿/)).toBeVisible();
 });
 
 test("非视频图文贴/公众号在新建发布任务中可选图文贴自动发布入口，且公众号不重复展示配图和本机节点名", async ({ page }) => {
@@ -640,7 +646,7 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
   await expect(page.locator(".ops-dir-tag.is-pending")).toHaveCount(0);
 
   // Test unread-only DM filter & structured chat bubble modal
-  await page.getByRole("button", { name: /^仅看未读/ }).click();
+  await page.getByRole("tablist", { name: "私信会话筛选" }).getByRole("button", { name: /^仅看未读/ }).click();
   await expect(page.getByText("私信意向客户")).toBeVisible();
   await expect(page.getByText("已读联系人")).toHaveCount(0);
 

@@ -1070,237 +1070,8 @@ def create_app(data_dir=None):
             raise HTTPException(502, res.error_message or '微信公众号接口连通校验失败')
         return {'ok': True, 'draft_count': res.draft_count}
 
-    def _personal_wechat_view(db, user) -> dict:
-        from .db import PlatformAccount
-        rec = db.get(Record, f'user-wechat-{user.id}')
-        p = (rec.payload or {}) if (rec and isinstance(rec.payload, dict)) else {}
-        acc_id = p.get('account_id')
-        acc = db.get(PlatformAccount, acc_id) if acc_id else None
-        if acc and (not acc.active or acc.owner_user_id != user.id or acc.platform != 'GongZhongHao'):
-            acc = None
-        configured = bool((p.get('app_id') or '').strip() and p.get('app_secret_encrypted'))
-        return {
-            'enabled': bool(p.get('enabled', True)),
-            'nickname': str(p.get('nickname') or ''),
-            'app_id': str(p.get('app_id') or ''),
-            'app_secret_configured': bool(p.get('app_secret_encrypted')),
-            'configured': configured,
-            'author': str(p.get('author') or ''),
-            'enable_freepublish': bool(p.get('enable_freepublish', False)),
-            'need_open_comment': bool(p.get('need_open_comment', False)),
-            'account_id': acc.id if acc else None,
-            'account_nickname': acc.nickname if acc else str(p.get('nickname') or ''),
-            'login_status': acc.login_status if acc else ('已配置待测' if configured else '待配置密钥'),
-            'is_verified': bool(acc.is_verified) if acc else False,
-            'last_verified_at': (acc.last_verified_at if acc else None) or p.get('last_verified_at'),
-            'verify_summary': (acc.verify_summary_json if acc else None) or (p.get('verify_summary') or {}),
-            'owner_user_id': user.id,
-            'owner_name': user.name or user.username,
-        }
-
-    @app.get('/api/my/wechat-settings')
-    def get_my_wechat_settings(user=Depends(current), db=Depends(get_db)):
-        return _personal_wechat_view(db, user)
-
-    @app.put('/api/my/wechat-settings')
-    def update_my_wechat_settings(data: dict, user=Depends(current), db=Depends(get_db)):
-        from .db import PlatformAccount
-        if not isinstance(data, dict):
-            raise HTTPException(422, '配置格式无效')
-        allowed = {'enabled', 'nickname', 'app_id', 'app_secret', 'author', 'enable_freepublish', 'need_open_comment'}
-        unknown = set(data.keys()) - allowed
-        if unknown:
-            raise HTTPException(422, '包含未知配置字段')
-
-        rec_id = f'user-wechat-{user.id}'
-        rec = db.get(Record, rec_id)
-        merged = dict(rec.payload or {}) if (rec and isinstance(rec.payload, dict)) else {}
-
-        for key, val in data.items():
-            if key in ('enabled', 'enable_freepublish', 'need_open_comment'):
-                if not isinstance(val, bool):
-                    raise HTTPException(422, '开关字段必须为布尔值')
-                merged[key] = val
-            elif key == 'app_secret':
-                if val is None:
-                    merged.pop('app_secret_encrypted', None)
-                elif isinstance(val, str):
-                    if val.strip():
-                        merged['app_secret_encrypted'] = app.state.secrets.encrypt(val.strip())
-                else:
-                    raise HTTPException(422, 'AppSecret 格式无效')
-            else:
-                if val is not None and (not isinstance(val, str) or len(val) > 200):
-                    raise HTTPException(422, '文本配置字段长度不能超过 200 字符')
-                clean_v = (val or '').strip()
-                if key == 'author':
-                    clean_v = clean_v[:8]
-                elif key == 'nickname':
-                    clean_v = clean_v[:80]
-                elif key == 'app_id':
-                    clean_v = clean_v[:64]
-                merged[key] = clean_v
-
-        merged.setdefault('enabled', True)
-        nickname = str(merged.get('nickname') or '').strip()
-        app_id = str(merged.get('app_id') or '').strip()
-        has_secret = bool(merged.get('app_secret_encrypted'))
-        enabled = bool(merged.get('enabled', True))
-
-        # Auto-sync a dedicated personal GongZhongHao publish account strictly owned by user.id
-        acc_id = merged.get('account_id')
-        acc = db.get(PlatformAccount, acc_id) if acc_id else None
-        if acc and (not acc.active or acc.owner_user_id != user.id or acc.platform != 'GongZhongHao'):
-            acc = None
-        if not acc and (nickname or app_id):
-            existing_wx = db.scalars(
-                select(PlatformAccount).where(
-                    PlatformAccount.owner_user_id == user.id,
-                    PlatformAccount.platform == 'GongZhongHao',
-                    PlatformAccount.active.is_(True),
-                )
-            ).all()
-            acc = next((row for row in existing_wx if row.source == 'user_wechat_settings'), None)
-            if not acc and app_id:
-                acc = next((row for row in existing_wx if (row.vendor_uid or '').strip() == app_id), None)
-            if acc:
-                acc.node_id = None
-                acc.source = 'user_wechat_settings'
-                merged['account_id'] = acc.id
-        if not acc and (nickname or app_id):
-            acc = PlatformAccount(
-                id=uid(),
-                node_id=None,
-                promoter_account_id=None,
-                owner_user_id=user.id,
-                vendor_uid=app_id or f'wxpersonal_{user.id[:12]}',
-                platform='GongZhongHao',
-                platform_name='公众号',
-                nickname=nickname or f'{user.name or user.username}的公众号',
-                source='user_wechat_settings',
-                remark='个人配置自动绑定',
-                team_id=user.team_id,
-                ip_id=None,
-                bound_by=user.id,
-                login_status='已配置待测' if (app_id and has_secret) else '待配置密钥',
-                account_status='active' if enabled else 'disabled',
-                active=True,
-            )
-            db.add(acc)
-            db.flush()
-            merged['account_id'] = acc.id
-        elif acc:
-            acc.node_id = None
-            acc.active = True
-            acc.deleted_at = None
-            acc.account_status = 'active' if enabled else 'disabled'
-            acc.disabled_at = None if enabled else now()
-            if nickname:
-                acc.nickname = nickname
-            if app_id:
-                acc.vendor_uid = app_id
-            if not (app_id and has_secret):
-                acc.login_status = '待配置密钥'
-                acc.is_verified = False
-            elif acc.login_status != 'API已连通':
-                acc.login_status = '已配置待测'
-            acc.updated_at = now()
-
-        if acc:
-            cred_id = f'wechat-cred-{acc.id}'
-            cred_row = db.get(Record, cred_id)
-            cred_payload = {
-                'account_id': acc.id,
-                'app_id': app_id,
-                'author': str(merged.get('author') or ''),
-                'certified': bool(merged.get('enable_freepublish', False)),
-                'need_open_comment': bool(merged.get('need_open_comment', False)),
-                'personal_owner_id': user.id,
-            }
-            if merged.get('app_secret_encrypted'):
-                cred_payload['app_secret_encrypted'] = merged['app_secret_encrypted']
-            if cred_row:
-                cred_row.payload = cred_payload
-                cred_row.updated_at = now()
-            else:
-                db.add(Record(id=cred_id, kind='wechat_account_creds', owner_id=user.id, payload=cred_payload))
-
-        if rec:
-            rec.payload = merged
-            rec.updated_at = now()
-        else:
-            db.add(Record(id=rec_id, kind='user_wechat_settings', owner_id=user.id, payload=merged))
-        audit(db, user, '更新个人微信公众号配置', rec_id)
-        db.commit()
-        return _personal_wechat_view(db, user)
-
-    @app.delete('/api/my/wechat-settings/secret')
-    def clear_my_wechat_secret(user=Depends(current), db=Depends(get_db)):
-        from .db import PlatformAccount
-        rec_id = f'user-wechat-{user.id}'
-        rec = db.get(Record, rec_id)
-        if rec and isinstance(rec.payload, dict):
-            updated = dict(rec.payload)
-            updated.pop('app_secret_encrypted', None)
-            rec.payload = updated
-            rec.updated_at = now()
-            acc_id = updated.get('account_id')
-            acc = db.get(PlatformAccount, acc_id) if acc_id else None
-            if acc and acc.owner_user_id == user.id and acc.platform == 'GongZhongHao':
-                acc.login_status = '待配置密钥'
-                acc.is_verified = False
-                acc.updated_at = now()
-                cred_row = db.get(Record, f'wechat-cred-{acc.id}')
-                if cred_row and isinstance(cred_row.payload, dict):
-                    cp = dict(cred_row.payload)
-                    cp.pop('app_secret_encrypted', None)
-                    cred_row.payload = cp
-                    cred_row.updated_at = now()
-            audit(db, user, '清除个人微信公众号密钥', rec_id)
-            db.commit()
-        return _personal_wechat_view(db, user)
-
-    @app.post('/api/my/wechat-settings/check')
-    def check_my_wechat_settings(data: dict | None = None, user=Depends(current), db=Depends(get_db)):
-        from .db import PlatformAccount
-        from .operations.wechat_draft import verify_official_account
-        payload = data or {}
-        rec_id = f'user-wechat-{user.id}'
-        rec = db.get(Record, rec_id)
-        p = dict(rec.payload or {}) if (rec and isinstance(rec.payload, dict)) else {}
-        app_id = str(payload.get('app_id') or p.get('app_id') or '').strip()
-        raw_secret = str(payload.get('app_secret') or '').strip()
-        app_secret = raw_secret or app.state.secrets.decrypt(p.get('app_secret_encrypted', ''))
-        has_rec = rec is not None
-        # Release write lock before calling external WeChat API.
-        db.rollback()
-        res = verify_official_account(app_id=app_id, app_secret=app_secret)
-        ts = now()
-        if has_rec:
-            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-            rec = db.get(Record, rec_id)
-            if rec:
-                p = dict(rec.payload or {}) if isinstance(rec.payload, dict) else {}
-                p['last_verified_at'] = ts
-                p['verify_summary'] = (
-                    {'ok': True, 'draft_count': res.draft_count}
-                    if res.ok
-                    else {'ok': False, 'error': res.error_message, 'ip_hint': res.ip_hint}
-                )
-                rec.payload = p
-                rec.updated_at = ts
-                acc_id = p.get('account_id')
-                acc = db.get(PlatformAccount, acc_id) if acc_id else None
-                if acc and acc.owner_user_id == user.id and acc.platform == 'GongZhongHao':
-                    acc.last_verified_at = ts
-                    acc.login_status = 'API已连通' if res.ok else 'API异常'
-                    acc.is_verified = bool(res.ok)
-                    acc.verify_summary_json = p['verify_summary']
-                    acc.updated_at = ts
-                db.commit()
-        if not res.ok:
-            raise HTTPException(502, res.error_message or '个人微信公众号接口连通校验失败')
-        return {'ok': True, 'draft_count': res.draft_count}
+    from .personal_wechat import register as register_personal_wechat
+    register_personal_wechat(app, get_db, current, audit)
 
     @app.get('/api/wechat/layout/themes')
     def wechat_layout_themes(user=Depends(current)):
@@ -1339,9 +1110,87 @@ def create_app(data_dir=None):
         except Exception as exc:
             raise HTTPException(502, f'抓取参考文章失败：{exc}')
 
+    @app.get('/api/wechat/layout/insert-options')
+    def wechat_layout_insert_options(draft_id: str, user=Depends(current), db=Depends(get_db)):
+        from .db import PlatformAccount, PublishedPost
+        from .personal_wechat import list_user_miniprograms
+        draft = row_for(db, user, draft_id, 'drafts')
+        imgs = schedule_images(db, user, draft)
+        image_options = [
+            {
+                'id': img.id,
+                'filename': str((img.payload or {}).get('filename') or img.id),
+                'preview_url': f'/api/assets/{img.id}/preview',
+                'bytes': int((img.payload or {}).get('bytes') or 0),
+            }
+            for img in imgs
+            if (img.payload or {}).get('storage_mode', 'server') != 'local_path'
+        ]
+        # Collect server videos from current draft, its parent, and sibling derivatives
+        parent_id = (draft.payload or {}).get('parent_draft_id') or draft.id
+        family_ids = {draft.id, parent_id}
+        family_titles: dict[str, str] = {draft.id: str((draft.payload or {}).get('title') or '')}
+        for dr in visible(db, user, 'drafts'):
+            dp = dr.payload or {}
+            if dr.id == parent_id or dp.get('parent_draft_id') == parent_id:
+                family_ids.add(dr.id)
+                family_titles[dr.id] = str(dp.get('title') or '')
+        video_options: list[dict] = []
+        for a in visible(db, user, 'assets'):
+            ap = a.payload or {}
+            if (
+                ap.get('type') == 'video'
+                and ap.get('draft_id') in family_ids
+                and (ap.get('storage_mode') or 'server') != 'local_path'
+                and (app.state.data_dir / 'assets' / a.id).is_file()
+            ):
+                video_options.append({
+                    'id': a.id,
+                    'filename': str(ap.get('filename') or a.id),
+                    'draft_title': family_titles.get(str(ap.get('draft_id') or ''), ''),
+                    'bytes': int(ap.get('bytes') or 0),
+                })
+
+        # Published WeChat articles (real mp.weixin.qq.com/s/... URLs visible to this user)
+        wx_acc_ids = {
+            acc.id
+            for acc in db.scalars(select(PlatformAccount).where(PlatformAccount.platform == 'GongZhongHao'))
+            if user.role == 'admin' or acc.owner_user_id == user.id or acc.bound_by == user.id
+        }
+        published_articles: list[dict] = []
+        if wx_acc_ids:
+            posts = db.scalars(
+                select(PublishedPost)
+                .where(PublishedPost.platform == 'GongZhongHao', PublishedPost.account_id.in_(wx_acc_ids))
+                .order_by(PublishedPost.post_time_utc.desc(), PublishedPost.last_synced_at.desc())
+                .limit(30)
+            ).all()
+            seen_urls: set[str] = set()
+            for post_row in posts:
+                u = str(post_row.url or '').strip()
+                if not u.startswith(('https://mp.weixin.qq.com/s/', 'http://mp.weixin.qq.com/s/')) or u in seen_urls:
+                    continue
+                seen_urls.add(u)
+                published_articles.append({
+                    'title': str(post_row.title or '往期公众号文章'),
+                    'url': u,
+                    'published_at': post_row.post_time_utc or post_row.last_synced_at,
+                })
+
+        return {
+            'images': image_options,
+            'videos': video_options,
+            'published_articles': published_articles,
+            'miniprograms': list_user_miniprograms(db, user),
+        }
+
     @app.post('/api/wechat/layout/preview')
     def wechat_layout_preview(data: dict, user=Depends(current), db=Depends(get_db)):
-        from .operations.wechat_mofang import DEFAULT_THEME_ID, render_mofang_wechat_html
+        from .operations.wechat_mofang import (
+            DEFAULT_THEME_ID,
+            render_mofang_wechat_html,
+            sanitize_orchestration_blocks,
+        )
         draft_id = str(data.get('draft_id') or '').strip()
         save_to_draft = bool(data.get('save_to_draft', False))
         draft = None
@@ -1373,6 +1222,28 @@ def create_app(data_dir=None):
             if 'baoyu_cjk_format' in data
             else saved_layout.get('baoyu_cjk_format', True)
         )
+        raw_article_type = str(
+            data.get('article_type')
+            if 'article_type' in data
+            else saved_layout.get('article_type')
+            or ('newspic' if (draft and (draft.payload or {}).get('skill') == 'tietu-writer') else 'news')
+        ).strip().lower()
+        article_type = 'newspic' if raw_article_type == 'newspic' else 'news'
+
+        raw_blocks = data['blocks'] if 'blocks' in data else saved_layout.get('blocks')
+        clean_blocks = sanitize_orchestration_blocks(raw_blocks)
+        preview_blocks: list[dict] = []
+        for blk in clean_blocks:
+            b = dict(blk)
+            aid = str(b.get('asset_id') or '').strip()
+            if aid:
+                asset_row = db.get(Record, aid)
+                if live_record(asset_row, 'assets') and can_record(db, user, asset_row):
+                    if b.get('type') == 'image' and not b.get('url'):
+                        b['url'] = f'/api/assets/{aid}/preview'
+                    elif b.get('type') == 'miniprogram' and not b.get('image_url'):
+                        b['image_url'] = f'/api/assets/{aid}/preview'
+            preview_blocks.append(b)
 
         rendered = render_mofang_wechat_html(
             body,
@@ -1382,10 +1253,14 @@ def create_app(data_dir=None):
             custom_palette=custom_palette if isinstance(custom_palette, dict) else None,
             skeleton=skeleton if isinstance(skeleton, list) else None,
             baoyu_cjk_format=baoyu_cjk_format,
+            blocks=preview_blocks,
+            preview_mode=True,
         )
         layout_cfg = {
             'theme_id': rendered['theme_id'],
             'theme_name': rendered['theme_name'],
+            'article_type': article_type,
+            'blocks': clean_blocks,
             'custom_primary': str(custom_primary or '').strip() or None,
             'custom_palette': rendered['palette'],
             'skeleton': skeleton[:40] if isinstance(skeleton, list) and skeleton else [],
@@ -1399,11 +1274,13 @@ def create_app(data_dir=None):
             p['wechat_layout'] = layout_cfg
             draft.payload = p
             draft.updated_at = now()
-            audit(db, user, '保存公众号魔方排版方案', f"{draft.id}:{layout_cfg['theme_id']}")
+            audit(db, user, '保存公众号文章排版方案', f"{draft.id}:{layout_cfg['theme_id']}:{article_type}")
             db.commit()
         return {
             **rendered,
             'title': title,
+            'article_type': article_type,
+            'blocks': clean_blocks,
             'layout_config': layout_cfg,
             'saved': bool(save_to_draft and draft is not None),
         }
@@ -2786,14 +2663,26 @@ def create_app(data_dir=None):
                     'only_fans_can_comment',
                     'theme_id',
                     'wechat_layout',
+                    'article_type',
+                    'extra_draft_ids',
                 }
                 unknown = set(options.keys()) - allowed_wx_opts
                 if unknown:
-                    raise HTTPException(422, '公众号仅支持作者、摘要、原文链接、留言开关及排版方案参数')
+                    raise HTTPException(422, '公众号仅支持作者、摘要、原文链接、留言开关、文章形态、次条打包及排版方案参数')
                 if 'theme_id' in options and options['theme_id'] is not None and not isinstance(options['theme_id'], str):
                     raise HTTPException(422, '排版主题 ID 格式无效')
                 if 'wechat_layout' in options and options['wechat_layout'] is not None and not isinstance(options['wechat_layout'], dict):
                     raise HTTPException(422, '文章排版方案格式无效')
+                if 'article_type' in options and options['article_type'] not in (None, 'news', 'newspic'):
+                    raise HTTPException(422, '公众号文章形态仅支持 news（长图文）或 newspic（小绿书）')
+                if 'extra_draft_ids' in options and options['extra_draft_ids'] is not None:
+                    ex_ids = options['extra_draft_ids']
+                    if not isinstance(ex_ids, list) or len(ex_ids) > 7 or not all(isinstance(x, str) and x.strip() for x in ex_ids):
+                        raise HTTPException(422, '多图文次条最多选择 7 篇有效稿件')
+                    for ex_id in ex_ids:
+                        if ex_id.strip() == draft.id:
+                            raise HTTPException(422, '多图文次条不能重复选择当前主稿')
+                        row_for(db, user, ex_id.strip(), 'drafts')
             if raw_content_type and raw_content_type not in ('video', 'pics', 'wechat_draft'):
                 raise HTTPException(422, '内容形态仅支持 video / pics / wechat_draft')
             if raw_content_type == 'pics' and platform not in ('抖音', '小红书'):

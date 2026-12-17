@@ -59,6 +59,9 @@ COMPONENT_LABELS: dict[str, str] = {
     "qa_block": "FAQ 问答块",
     "footnotes_card": "条款与来源脚注",
     "image": "配图",
+    "video": "视频积木",
+    "mplink": "往期文章内链",
+    "miniprogram": "小程序转化组件",
     "image_chart": "图表/SVG（自动降级）",
 }
 
@@ -1654,6 +1657,221 @@ def _render_block_html(
     return f'<p style="font-size:15px;color:{pal["text_main"]};line-height:1.85;margin:0 0 18px 0;letter-spacing:0.3px;">{txt}</p>'
 
 
+_TENCENT_VID_RE = re.compile(r'^[A-Za-z0-9_-]{6,32}$')
+_TENCENT_URL_VID_RE = re.compile(r'(?:[?&]vid=|/page/|/cover/[^/]+/)([A-Za-z0-9_-]{6,32})(?:\.html|[&#]|$)')
+
+
+def extract_tencent_vid(raw: str) -> str:
+    s = (raw or '').strip()
+    if not s:
+        return ''
+    if _TENCENT_VID_RE.match(s):
+        return s
+    m = _TENCENT_URL_VID_RE.search(s)
+    return m.group(1) if m else ''
+
+
+def sanitize_orchestration_blocks(raw_blocks: Any) -> list[dict[str, Any]]:
+    """Validate & normalize WeChat content orchestration blocks (image / video / mplink / miniprogram)."""
+    if not isinstance(raw_blocks, list):
+        return []
+    out: list[dict[str, Any]] = []
+    valid_positions = {'after_intro', 'middle', 'end'}
+    for idx, item in enumerate(raw_blocks[:30]):
+        if not isinstance(item, dict):
+            continue
+        btype = str(item.get('type') or '').strip().lower()
+        pos = str(item.get('position') or 'middle').strip()
+        if pos not in valid_positions and not re.match(r'^after_section:[1-9]\d?$', pos):
+            pos = 'middle'
+        bid = str(item.get('id') or f'blk-{idx + 1}')[:48]
+        if btype == 'image':
+            asset_id = str(item.get('asset_id') or '').strip()[:64]
+            url = str(item.get('url') or '').strip()[:1000]
+            if not asset_id and not url.startswith(('http://', 'https://', '/api/')):
+                continue
+            out.append({
+                'id': bid,
+                'type': 'image',
+                'asset_id': asset_id,
+                'url': url,
+                'filename': str(item.get('filename') or '')[:120],
+                'caption': str(item.get('caption') or '').strip()[:120],
+                'position': pos,
+            })
+        elif btype == 'video':
+            source = str(item.get('source') or 'tencent').strip().lower()
+            if source not in ('tencent', 'asset'):
+                source = 'tencent'
+            vid = extract_tencent_vid(str(item.get('vid') or '')) if source == 'tencent' else ''
+            asset_id = str(item.get('asset_id') or '').strip()[:64] if source == 'asset' else ''
+            if source == 'tencent' and not vid:
+                continue
+            if source == 'asset' and not asset_id and not item.get('video_media_id'):
+                continue
+            out.append({
+                'id': bid,
+                'type': 'video',
+                'source': source,
+                'vid': vid,
+                'asset_id': asset_id,
+                'video_media_id': str(item.get('video_media_id') or '').strip()[:128],
+                'title': str(item.get('title') or '').strip()[:80],
+                'position': pos,
+            })
+        elif btype == 'mplink':
+            url = str(item.get('url') or '').strip()[:800]
+            if not url.startswith(('https://mp.weixin.qq.com/s/', 'http://mp.weixin.qq.com/s/')):
+                continue
+            title = str(item.get('title') or '').strip()[:100] or '往期精选文章'
+            out.append({
+                'id': bid,
+                'type': 'mplink',
+                'url': url,
+                'title': title,
+                'summary': str(item.get('summary') or '').strip()[:140],
+                'position': pos,
+            })
+        elif btype == 'miniprogram':
+            app_id = str(item.get('app_id') or '').strip()[:64]
+            if not app_id.startswith('wx') or len(app_id) < 8:
+                continue
+            mode = str(item.get('mode') or 'text').strip().lower()
+            if mode not in ('card', 'text'):
+                mode = 'text'
+            out.append({
+                'id': bid,
+                'type': 'miniprogram',
+                'app_id': app_id,
+                'nickname': str(item.get('nickname') or app_id).strip()[:60],
+                'path': str(item.get('path') or 'pages/index/index').strip()[:200],
+                'title': str(item.get('title') or '').strip()[:80] or '点击进入小程序',
+                'mode': mode,
+                'asset_id': str(item.get('asset_id') or '').strip()[:64],
+                'image_url': str(item.get('image_url') or '').strip()[:1000],
+                'position': pos,
+            })
+    return out
+
+
+def _render_orchestration_block_html(
+    blk: dict[str, Any],
+    pal: dict[str, str],
+    *,
+    preview_mode: bool = False,
+) -> tuple[str, str | None]:
+    btype = blk.get('type')
+    if btype == 'image':
+        u = str(blk.get('url') or '').strip()
+        if not u or not u.startswith(('http://', 'https://', '/api/')):
+            return '', None
+        safe_u = html.escape(u, quote=True)
+        caption = str(blk.get('caption') or '').strip()
+        cap_html = (
+            f'<p style="font-size:12px;color:#6b7280;text-align:center;margin:6px 0 0 0;line-height:1.5;">{html.escape(caption)}</p>'
+            if caption
+            else ''
+        )
+        return (
+            '<section style="margin:22px 0;text-align:center;">'
+            f'<img src="{safe_u}" style="max-width:100%;height:auto;border-radius:8px;display:block;margin:0 auto;" />'
+            f'{cap_html}</section>'
+        ), 'image'
+
+    if btype == 'video':
+        source = blk.get('source') or 'tencent'
+        title = html.escape(str(blk.get('title') or '精选讲解视频'))
+        if source == 'tencent' and blk.get('vid'):
+            safe_vid = html.escape(str(blk['vid']), quote=True)
+            if preview_mode:
+                return (
+                    f'<section style="margin:20px 0;padding:16px;border-radius:10px;background-color:{pal["card_bg"]};'
+                    f'border:1px solid {pal["divider"]};text-align:center;">'
+                    f'<p style="margin:0 0 6px 0;font-size:14px;font-weight:700;color:{pal["primary"]};">▶ 腾讯视频：{title}</p>'
+                    f'<p style="margin:0;font-size:12px;color:#6b7280;">VID：{safe_vid} · 推送公众号草稿箱时自动写入合规 video_iframe</p>'
+                    '</section>'
+                ), 'video'
+            return (
+                '<p style="text-align:center;margin:20px 0;">'
+                f'<iframe class="video_iframe" src="https://v.qq.com/txp/iframe/player.html?vid={safe_vid}" '
+                'frameborder="0" allowfullscreen="true" style="width:100%;min-height:220px;border-radius:8px;"></iframe>'
+                '</p>'
+            ), 'video'
+        if source == 'asset':
+            mid = str(blk.get('video_media_id') or '').strip()
+            if not preview_mode and mid:
+                safe_mid = html.escape(mid, quote=True)
+                return (
+                    f'<p style="text-align:center;margin:20px 0;"><mpvideo data-media-id="{safe_mid}"></mpvideo></p>'
+                ), 'video'
+            return (
+                f'<section style="margin:20px 0;padding:16px;border-radius:10px;background-color:{pal["card_bg"]};'
+                f'border:1px solid {pal["divider"]};text-align:center;">'
+                f'<p style="margin:0 0 6px 0;font-size:14px;font-weight:700;color:{pal["primary"]};">▶ 短视频素材：{title}</p>'
+                '<p style="margin:0;font-size:12px;color:#6b7280;">推送公众号草稿箱时自动上传永久视频素材并嵌入 mpvideo</p>'
+                '</section>'
+            ), 'video'
+        return '', None
+
+    if btype == 'mplink':
+        safe_url = html.escape(str(blk.get('url') or ''), quote=True)
+        safe_title = html.escape(str(blk.get('title') or '往期精选文章'))
+        summary = str(blk.get('summary') or '').strip()
+        sum_html = (
+            f'<p style="margin:4px 0 0 0;font-size:13px;color:#6b7280;line-height:1.6;">{html.escape(summary)}</p>'
+            if summary
+            else ''
+        )
+        return (
+            f'<section style="margin:20px 0;padding:14px 16px;border-radius:8px;background-color:{pal["card_bg"]};'
+            f'border-left:4px solid {pal["primary"]};">'
+            f'<p style="margin:0 0 4px 0;font-size:12px;color:{pal["accent"]};font-weight:700;">延伸阅读</p>'
+            f'<p style="margin:0;font-size:15px;line-height:1.6;">'
+            f'<a href="{safe_url}" style="color:{pal["primary"]};font-weight:700;text-decoration:underline;">{safe_title}</a>'
+            f'</p>{sum_html}</section>'
+        ), 'mplink'
+
+    if btype == 'miniprogram':
+        aid = html.escape(str(blk.get('app_id') or ''), quote=True)
+        path = html.escape(str(blk.get('path') or 'pages/index/index'), quote=True)
+        nick = html.escape(str(blk.get('nickname') or aid), quote=True)
+        title = html.escape(str(blk.get('title') or '点击进入小程序'), quote=True)
+        img_url = str(blk.get('image_url') or '').strip()
+        mode = blk.get('mode') or 'text'
+        if preview_mode:
+            img_preview = (
+                f'<img src="{html.escape(img_url, quote=True)}" style="width:100%;max-height:160px;object-fit:cover;border-radius:6px;margin-bottom:8px;display:block;" />'
+                if mode == 'card' and img_url.startswith(('http://', 'https://', '/api/'))
+                else ''
+            )
+            return (
+                f'<section style="margin:20px 0;padding:14px 16px;border-radius:10px;background-color:{pal["card_bg"]};'
+                f'border:1px solid {pal["divider"]};">'
+                f'{img_preview}'
+                f'<p style="margin:0 0 4px 0;font-size:11px;color:{pal["accent"]};font-weight:700;">小程序{("卡片" if mode == "card" else "文字链")} · {nick}</p>'
+                f'<p style="margin:0;font-size:15px;font-weight:700;color:{pal["primary"]};">{title} →</p>'
+                f'<p style="margin:4px 0 0 0;font-size:11px;color:#6b7280;">路径：{path}</p>'
+                '</section>'
+            ), 'miniprogram'
+        if mode == 'card' and img_url.startswith(('http://', 'https://')):
+            safe_img = html.escape(img_url, quote=True)
+            return (
+                '<p style="margin:20px 0;">'
+                f'<mp-miniprogram data-miniprogram-appid="{aid}" data-miniprogram-path="{path}" '
+                f'data-miniprogram-nickname="{nick}" data-miniprogram-title="{title}" '
+                f'data-miniprogram-imageurl="{safe_img}"></mp-miniprogram>'
+                '</p>'
+            ), 'miniprogram'
+        return (
+            f'<p style="margin:18px 0;padding:12px 14px;background-color:{pal["card_bg"]};border-radius:8px;border:1px solid {pal["divider"]};">'
+            f'<a href="https://mp.weixin.qq.com" data-miniprogram-appid="{aid}" data-miniprogram-path="{path}" '
+            f'data-miniprogram-nickname="{nick}" data-miniprogram-type="text" '
+            f'style="color:{pal["primary"]};font-weight:700;text-decoration:none;">{title} →</a>'
+            '</p>'
+        ), 'miniprogram'
+    return '', None
+
+
 def render_mofang_wechat_html(
     body: str,
     image_urls: list[str] | None = None,
@@ -1663,8 +1881,10 @@ def render_mofang_wechat_html(
     custom_palette: dict[str, Any] | None = None,
     skeleton: list[dict[str, Any]] | None = None,
     baoyu_cjk_format: bool = True,
+    blocks: list[dict[str, Any]] | None = None,
+    preview_mode: bool = False,
 ) -> dict[str, Any]:
-    """Render Markdown/plain WeChat copy into Mofang x Baoyu 20-component inline HTML."""
+    """Render Markdown/plain WeChat copy into Mofang x Baoyu 20-component inline HTML with optional explicit media/interactive blocks."""
     theme, pal = resolve_palette(theme_id=theme_id, custom_primary=custom_primary, custom_palette=custom_palette)
     if baoyu_cjk_format:
         effective_body, format_stats = format_baoyu_cjk_text(body or "")
@@ -1678,12 +1898,14 @@ def render_mofang_wechat_html(
         skeleton_applied = True
 
     rendered: list[str] = []
+    section_indices: list[int] = []
     components_used: list[str] = []
     sec_num = 0
     total = len(parsed)
     for idx, blk in enumerate(parsed):
         if blk["type"] == "section_heading":
             sec_num += 1
+            section_indices.append(idx)
         if blk["type"] not in components_used:
             components_used.append(blk["type"])
         rendered.append(
@@ -1700,8 +1922,15 @@ def render_mofang_wechat_html(
     if not rendered:
         rendered.append(f'<p style="font-size:15px;color:{pal["text_main"]};margin:0;"></p>')
 
-    # Interleave uploaded WeChat CDN or preview image URLs evenly
-    urls = [u for u in (image_urls or []) if isinstance(u, str) and (u.startswith(("http://", "https://", "/api/")))]
+    clean_blocks = sanitize_orchestration_blocks(blocks)
+    explicit_img_blocks = [b for b in clean_blocks if b.get('type') == 'image']
+
+    # Only run legacy uniform interleaving when user has NOT explicitly positioned image blocks
+    urls = (
+        []
+        if explicit_img_blocks
+        else [u for u in (image_urls or []) if isinstance(u, str) and (u.startswith(("http://", "https://", "/api/")))]
+    )
     if urls:
         n_blocks = len(rendered)
         n_imgs = len(urls)
@@ -1729,6 +1958,41 @@ def render_mofang_wechat_html(
         rendered = merged
         if "image" not in components_used:
             components_used.append("image")
+
+    # Insert explicit orchestration blocks at exact requested slots
+    if clean_blocks:
+        slot_inserts: dict[int, list[str]] = {}
+        tail_inserts: list[str] = []
+        last_idx = max(0, len(rendered) - 1)
+        mid_idx = max(0, (len(rendered) - 1) // 2)
+        for blk in clean_blocks:
+            snippet, comp_tag = _render_orchestration_block_html(blk, pal, preview_mode=preview_mode)
+            if not snippet:
+                continue
+            if comp_tag and comp_tag not in components_used:
+                components_used.append(comp_tag)
+            pos = str(blk.get('position') or 'middle')
+            if pos == 'after_intro':
+                slot_inserts.setdefault(0, []).append(snippet)
+            elif pos == 'middle':
+                slot_inserts.setdefault(mid_idx, []).append(snippet)
+            elif pos.startswith('after_section:'):
+                try:
+                    sec_n = int(pos.split(':', 1)[1])
+                except ValueError:
+                    sec_n = 1
+                target_idx = section_indices[sec_n - 1] if 1 <= sec_n <= len(section_indices) else mid_idx
+                target_idx = min(target_idx, last_idx)
+                slot_inserts.setdefault(target_idx, []).append(snippet)
+            else:
+                tail_inserts.append(snippet)
+        assembled: list[str] = []
+        for idx, blk_html in enumerate(rendered):
+            assembled.append(blk_html)
+            if idx in slot_inserts:
+                assembled.extend(slot_inserts[idx])
+        assembled.extend(tail_inserts)
+        rendered = assembled
 
     inner = "".join(rendered)
     outer_html = (

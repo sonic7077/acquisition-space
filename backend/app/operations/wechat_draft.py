@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import html
 from io import BytesIO
+import json
 from pathlib import Path
 import re
 
@@ -201,17 +202,55 @@ def _render_inline_md(escaped_text: str) -> str:
     return re.sub(r"\*\*([^*]{1,80})\*\*", r'<strong style="color:#111827;font-weight:700;">\1</strong>', escaped_text)
 
 
+def _compute_wechat_cover_crops(raw: bytes) -> tuple[str | None, str | None]:
+    """Compute exact centered 2.35:1 (headline) and 1:1 (share/secondary) crop coordinates in [0,1].
+
+    Guarantees aspect-ratio fidelity so WeChat never rejects with errcode 53401.
+    """
+    try:
+        with Image.open(BytesIO(raw)) as im:
+            w, h = im.size
+    except Exception:
+        return None, None
+    if w < 200 or h < 200:
+        return None, None
+
+    def _box(target_ratio: float) -> str | None:
+        cur_ratio = w / float(h)
+        if cur_ratio >= target_ratio:
+            y1, y2 = 0.0, 1.0
+            fw = max(0.05, min(1.0, target_ratio / cur_ratio))
+            x1 = (1.0 - fw) / 2.0
+            x2 = x1 + fw
+            if fw * w < 120:
+                return None
+        else:
+            x1, x2 = 0.0, 1.0
+            fh = max(0.05, min(1.0, cur_ratio / target_ratio))
+            y1 = (1.0 - fh) / 2.0
+            y2 = y1 + fh
+            if fh * h < 85:
+                return None
+        return f"{x1:.6f}_{y1:.6f}_{x2:.6f}_{y2:.6f}"
+
+    return _box(2.35), _box(1.0)
+
+
+def _strip_plain_newspic_text(body: str) -> str:
+    txt = re.sub(r"<[^>]+>", "", body or "")
+    txt = re.sub(r"[#*`_~]+", "", txt)
+    txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
+    return txt[:1000]
+
+
 def render_wechat_html(
     body: str,
     image_urls: list[str] | None = None,
     layout_config: dict | None = None,
+    *,
+    preview_mode: bool = False,
 ) -> str:
-    """Convert plain/markdown draft copy + uploaded WeChat CDN image URLs into clean mobile HTML.
-
-    Uses the 18-component Mofang WeChat layout engine with calibrated theme palettes
-    and optional reference-article skeleton cadence. All user text is HTML-escaped BEFORE
-    wrapping in inline-styled WeChat-safe tags.
-    """
+    """Convert plain/markdown draft copy + uploaded WeChat CDN image URLs + orchestration blocks into mobile HTML."""
     from .wechat_mofang import DEFAULT_THEME_ID, render_mofang_wechat_html
 
     cfg = layout_config if isinstance(layout_config, dict) else {}
@@ -223,6 +262,8 @@ def render_wechat_html(
         custom_palette=cfg.get("custom_palette") if isinstance(cfg.get("custom_palette"), dict) else None,
         skeleton=cfg.get("skeleton") if isinstance(cfg.get("skeleton"), list) else None,
         baoyu_cjk_format=bool(cfg.get("baoyu_cjk_format", True)),
+        blocks=cfg.get("blocks") if isinstance(cfg.get("blocks"), list) else None,
+        preview_mode=preview_mode,
     )
     return str(rendered["html"])
 
@@ -255,6 +296,182 @@ def verify_official_account(*, app_id: str, app_secret: str) -> WechatVerifyResu
         return WechatVerifyResult(ok=False, error_message=f"公众号接口校验异常（{type(exc).__name__}）")
 
 
+def _build_wechat_article_payload(
+    client: httpx.Client,
+    access_token: str,
+    app_secret: str,
+    *,
+    title: str,
+    body: str,
+    cover_path: Path | None,
+    author: str = "",
+    body_image_paths: list[Path] | None = None,
+    digest: str = "",
+    content_source_url: str = "",
+    need_open_comment: int = 0,
+    only_fans_can_comment: int = 0,
+    layout_config: dict | None = None,
+    article_type: str = "news",
+    blocks_assets: dict[str, Path] | None = None,
+) -> tuple[dict[str, object] | None, str | None, int]:
+    """Upload media assets and assemble one WeChat `draft/add` article dict (supports news & newspic)."""
+    effective_type = "newspic" if str(article_type or "").strip().lower() == "newspic" else "news"
+    if effective_type == "newspic":
+        candidates: list[Path] = []
+        seen_paths: set[str] = set()
+        for p in ([cover_path] if cover_path else []) + list(body_image_paths or []):
+            if p and p.is_file():
+                key = str(p.resolve())
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    candidates.append(p)
+        if not candidates:
+            return None, "小绿书图片消息至少需要 1 张图片素材", 0
+        image_list: list[dict[str, str]] = []
+        for img_path in candidates[:20]:
+            fname, img_bytes, mime = _prepare_wechat_image(img_path, max_bytes=2 * 1024 * 1024)
+            up_resp = client.post(
+                f"{WECHAT_API_BASE}/cgi-bin/material/add_material",
+                params={"type": "image", "access_token": access_token},
+                files={"media": (fname, img_bytes, mime)},
+            )
+            up_resp.raise_for_status()
+            up_data = up_resp.json()
+            mid = str(up_data.get("media_id") or "")
+            if not mid:
+                err_msg, _ = _format_wx_error("上传小绿书图片素材失败", up_data, (app_secret, access_token))
+                return None, err_msg, 0
+            image_list.append({"image_media_id": mid})
+        article: dict[str, object] = {
+            "article_type": "newspic",
+            "title": (title or "未命名图文").strip()[:32],
+            "content": _strip_plain_newspic_text(body),
+            "need_open_comment": 1 if need_open_comment else 0,
+            "only_fans_can_comment": 1 if only_fans_can_comment else 0,
+            "image_info": {"image_list": image_list},
+        }
+        return article, None, len(image_list)
+
+    # Standard long-form WeChat article (`news`)
+    thumb_media_id = ""
+    crop_235: str | None = None
+    crop_11: str | None = None
+    if cover_path and cover_path.is_file():
+        fname, img_bytes, mime = _prepare_wechat_image(cover_path, max_bytes=2 * 1024 * 1024)
+        crop_235, crop_11 = _compute_wechat_cover_crops(img_bytes)
+        up_resp = client.post(
+            f"{WECHAT_API_BASE}/cgi-bin/material/add_material",
+            params={"type": "image", "access_token": access_token},
+            files={"media": (fname, img_bytes, mime)},
+        )
+        up_resp.raise_for_status()
+        up_data = up_resp.json()
+        thumb_media_id = str(up_data.get("media_id") or "")
+        if not thumb_media_id:
+            err_msg, _ = _format_wx_error("上传公众号封面素材失败", up_data, (app_secret, access_token))
+            return None, err_msg, 0
+
+    def _upload_body_img(img_path: Path) -> tuple[str | None, str | None]:
+        fname, img_bytes, mime = _prepare_wechat_image(img_path, max_bytes=950_000)
+        img_resp = client.post(
+            f"{WECHAT_API_BASE}/cgi-bin/media/uploadimg",
+            params={"access_token": access_token},
+            files={"media": (fname, img_bytes, mime)},
+        )
+        img_resp.raise_for_status()
+        img_data = img_resp.json()
+        cdn_url = str(img_data.get("url") or "").strip()
+        if not cdn_url:
+            err_msg, _ = _format_wx_error("上传公众号正文配图失败", img_data, (app_secret, access_token))
+            return None, err_msg
+        return cdn_url, None
+
+    resolved_layout = dict(layout_config) if isinstance(layout_config, dict) else {}
+    raw_blocks = resolved_layout.get("blocks")
+    uploaded_img_count = 0
+    has_explicit_images = False
+    if isinstance(raw_blocks, list) and raw_blocks:
+        resolved_blocks: list[dict] = []
+        asset_map = blocks_assets or {}
+        uploaded_cache: dict[str, str] = {}
+        for blk in raw_blocks:
+            if not isinstance(blk, dict):
+                continue
+            item = dict(blk)
+            btype = str(item.get("type") or "").lower()
+            aid = str(item.get("asset_id") or "").strip()
+            if btype == "image":
+                has_explicit_images = True
+                if aid and aid in asset_map and asset_map[aid].is_file():
+                    if aid not in uploaded_cache:
+                        cdn_url, err = _upload_body_img(asset_map[aid])
+                        if err:
+                            return None, err, uploaded_img_count
+                        uploaded_cache[aid] = cdn_url or ""
+                        uploaded_img_count += 1
+                    item["url"] = uploaded_cache[aid]
+            elif btype == "miniprogram" and item.get("mode") == "card" and aid and aid in asset_map and asset_map[aid].is_file():
+                if aid not in uploaded_cache:
+                    cdn_url, err = _upload_body_img(asset_map[aid])
+                    if err:
+                        return None, err, uploaded_img_count
+                    uploaded_cache[aid] = cdn_url or ""
+                    uploaded_img_count += 1
+                item["image_url"] = uploaded_cache[aid]
+            elif btype == "video" and item.get("source") == "asset" and aid and aid in asset_map and asset_map[aid].is_file():
+                vpath = asset_map[aid]
+                v_title = str(item.get("title") or title or "讲解视频")[:30]
+                v_desc = json.dumps({"title": v_title, "introduction": v_title}, ensure_ascii=False)
+                v_resp = client.post(
+                    f"{WECHAT_API_BASE}/cgi-bin/material/add_material",
+                    params={"type": "video", "access_token": access_token},
+                    files={"media": (f"{vpath.stem}.mp4", vpath.read_bytes(), "video/mp4")},
+                    data={"description": v_desc},
+                )
+                v_resp.raise_for_status()
+                v_data = v_resp.json()
+                vmid = str(v_data.get("media_id") or "").strip()
+                if not vmid:
+                    err_msg, _ = _format_wx_error("上传公众号正文视频素材失败", v_data, (app_secret, access_token))
+                    return None, err_msg, uploaded_img_count
+                item["video_media_id"] = vmid
+            resolved_blocks.append(item)
+        resolved_layout["blocks"] = resolved_blocks
+
+    body_urls: list[str] = []
+    if not has_explicit_images:
+        for img_path in (body_image_paths or []):
+            if not img_path or not img_path.is_file():
+                continue
+            cdn_url, err = _upload_body_img(img_path)
+            if err:
+                return None, err, uploaded_img_count
+            if cdn_url:
+                body_urls.append(cdn_url)
+                uploaded_img_count += 1
+
+    html_content = render_wechat_html(body, body_urls, layout_config=resolved_layout, preview_mode=False)
+    clean_digest = (digest or "").strip() or re.sub(r"\s+", " ", (body or "")).strip()[:120]
+    article = {
+        "article_type": "news",
+        "title": (title or "未命名草稿").strip()[:64],
+        "author": (author or "").strip()[:8],
+        "digest": clean_digest[:120],
+        "content": html_content,
+        "need_open_comment": 1 if need_open_comment else 0,
+        "only_fans_can_comment": 1 if only_fans_can_comment else 0,
+    }
+    if content_source_url and content_source_url.strip().startswith(("http://", "https://")):
+        article["content_source_url"] = content_source_url.strip()[:500]
+    if thumb_media_id:
+        article["thumb_media_id"] = thumb_media_id
+        if crop_235:
+            article["pic_crop_235_1"] = crop_235
+        if crop_11:
+            article["pic_crop_1_1"] = crop_11
+    return article, None, uploaded_img_count
+
+
 def push_official_account_draft(
     *,
     app_id: str,
@@ -270,6 +487,9 @@ def push_official_account_draft(
     only_fans_can_comment: int = 0,
     auto_publish: bool = False,
     layout_config: dict | None = None,
+    article_type: str = "news",
+    blocks_assets: dict[str, Path] | None = None,
+    extra_articles: list[dict] | None = None,
 ) -> WechatDraftResult:
     app_id = (app_id or "").strip()
     app_secret = (app_secret or "").strip()
@@ -289,61 +509,60 @@ def push_official_account_draft(
                 return WechatDraftResult(ok=False, mode="official_api", error_message=err)
             access_token = token
 
-            # 1. Upload cover image (thumb_media_id)
-            thumb_media_id = ""
-            if cover_path and cover_path.is_file():
-                fname, img_bytes, mime = _prepare_wechat_image(cover_path, max_bytes=2 * 1024 * 1024)
-                up_resp = client.post(
-                    f"{WECHAT_API_BASE}/cgi-bin/material/add_material",
-                    params={"type": "image", "access_token": access_token},
-                    files={"media": (fname, img_bytes, mime)},
-                )
-                up_resp.raise_for_status()
-                up_data = up_resp.json()
-                thumb_media_id = str(up_data.get("media_id") or "")
-                if not thumb_media_id:
-                    err_msg, _ = _format_wx_error("上传公众号封面素材失败", up_data, (app_secret, access_token))
-                    return WechatDraftResult(ok=False, mode="official_api", error_message=err_msg)
+            primary_article, err, total_imgs = _build_wechat_article_payload(
+                client,
+                access_token,
+                app_secret,
+                title=title,
+                body=body,
+                cover_path=cover_path,
+                author=author,
+                body_image_paths=body_image_paths,
+                digest=digest,
+                content_source_url=content_source_url,
+                need_open_comment=need_open_comment,
+                only_fans_can_comment=only_fans_can_comment,
+                layout_config=layout_config,
+                article_type=article_type,
+                blocks_assets=blocks_assets,
+            )
+            if err or not primary_article:
+                return WechatDraftResult(ok=False, mode="official_api", error_message=err or "构造公众号草稿失败")
 
-            # 2. Upload body illustrations via /cgi-bin/media/uploadimg -> WeChat CDN URLs (<= 1 MB limit)
-            body_urls: list[str] = []
-            for img_path in (body_image_paths or []):
-                if not img_path or not img_path.is_file():
-                    continue
-                fname, img_bytes, mime = _prepare_wechat_image(img_path, max_bytes=950_000)
-                img_resp = client.post(
-                    f"{WECHAT_API_BASE}/cgi-bin/media/uploadimg",
-                    params={"access_token": access_token},
-                    files={"media": (fname, img_bytes, mime)},
-                )
-                img_resp.raise_for_status()
-                img_data = img_resp.json()
-                cdn_url = str(img_data.get("url") or "").strip()
-                if not cdn_url:
-                    err_msg, _ = _format_wx_error("上传公众号正文配图失败", img_data, (app_secret, access_token))
-                    return WechatDraftResult(ok=False, mode="official_api", error_message=err_msg)
-                body_urls.append(cdn_url)
-
-            # 3. Render clean mobile-ready WeChat HTML and create draft
-            html_content = render_wechat_html(body, body_urls, layout_config=layout_config)
-            clean_digest = (digest or "").strip() or re.sub(r"\s+", " ", (body or "")).strip()[:120]
-            article: dict[str, object] = {
-                "title": (title or "未命名草稿").strip()[:64],
-                "author": (author or "").strip()[:8],
-                "digest": clean_digest[:120],
-                "content": html_content,
-                "need_open_comment": 1 if need_open_comment else 0,
-                "only_fans_can_comment": 1 if only_fans_can_comment else 0,
-            }
-            if content_source_url and content_source_url.strip().startswith(("http://", "https://")):
-                article["content_source_url"] = content_source_url.strip()[:500]
-            if thumb_media_id:
-                article["thumb_media_id"] = thumb_media_id
+            articles_payload: list[dict[str, object]] = [primary_article]
+            if primary_article.get("article_type") != "newspic" and extra_articles:
+                for extra in extra_articles[:7]:
+                    if not isinstance(extra, dict):
+                        continue
+                    sub_art, sub_err, sub_imgs = _build_wechat_article_payload(
+                        client,
+                        access_token,
+                        app_secret,
+                        title=str(extra.get("title") or ""),
+                        body=str(extra.get("body") or ""),
+                        cover_path=extra.get("cover_path"),
+                        author=str(extra.get("author") or author),
+                        body_image_paths=extra.get("body_image_paths"),
+                        digest="",
+                        content_source_url=str(extra.get("content_source_url") or ""),
+                        need_open_comment=need_open_comment,
+                        only_fans_can_comment=only_fans_can_comment,
+                        layout_config=extra.get("layout_config"),
+                        article_type="news",
+                        blocks_assets=extra.get("blocks_assets"),
+                    )
+                    if sub_err or not sub_art:
+                        return WechatDraftResult(ok=False, mode="official_api", error_message=sub_err or "构造次条草稿失败")
+                    articles_payload.append(sub_art)
+                    total_imgs += sub_imgs
+                if len(articles_payload) > 1:
+                    articles_payload[0]["digest"] = ""
 
             draft_resp = client.post(
                 f"{WECHAT_API_BASE}/cgi-bin/draft/add",
                 params={"access_token": access_token},
-                json={"articles": [article]},
+                content=json.dumps({"articles": articles_payload}, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json; charset=utf-8"},
             )
             draft_resp.raise_for_status()
             draft_data = draft_resp.json()
@@ -369,7 +588,7 @@ def push_official_account_draft(
                         media_id=media_id,
                         publish_id=publish_id,
                         published_state="submitted",
-                        uploaded_body_images=len(body_urls),
+                        uploaded_body_images=total_imgs,
                     )
                 warn_msg, _ = _format_wx_error("草稿已入箱，但自动正式发表未成功", pub_data, (app_secret, access_token))
                 return WechatDraftResult(
@@ -378,7 +597,7 @@ def push_official_account_draft(
                     media_id=media_id,
                     publish_id=None,
                     published_state="draft",
-                    uploaded_body_images=len(body_urls),
+                    uploaded_body_images=total_imgs,
                     warning_message=warn_msg,
                 )
 
@@ -387,7 +606,7 @@ def push_official_account_draft(
                 mode="official_api",
                 media_id=media_id,
                 published_state="draft",
-                uploaded_body_images=len(body_urls),
+                uploaded_body_images=total_imgs,
             )
     except httpx.HTTPStatusError as exc:
         return WechatDraftResult(

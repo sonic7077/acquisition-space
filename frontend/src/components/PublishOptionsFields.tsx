@@ -38,6 +38,8 @@ export type ScheduleContentInfo = {
   wechat_layout?: {
     theme_id?: string;
     theme_name?: string;
+    article_type?: "news" | "newspic";
+    blocks?: any[];
     skeleton?: any[];
     reference_title?: string;
   } | null;
@@ -108,6 +110,7 @@ type Props = {
   onStructuredOptionsChange: (next: Record<string, any>) => void;
   extraJsonText: string;
   onExtraJsonTextChange: (next: string) => void;
+  extraWechatDrafts?: Array<{ id: string; title: string; skill?: string }>;
   disabled?: boolean;
 };
 
@@ -124,6 +127,7 @@ export default function PublishOptionsFields({
   onStructuredOptionsChange,
   extraJsonText,
   onExtraJsonTextChange,
+  extraWechatDrafts = [],
   disabled = false,
 }: Props) {
   const [schema, setSchema] = useState<Row | null>(null);
@@ -166,41 +170,104 @@ export default function PublishOptionsFields({
 
   if (wechat) {
     const localBodyCount = imageMetas.filter((x) => x.storage_mode === "local_path").length;
+    const articleType: "news" | "newspic" =
+      structuredOptions.article_type === "newspic"
+        ? "newspic"
+        : structuredOptions.article_type === "news"
+          ? "news"
+          : content?.wechat_layout?.article_type === "newspic"
+            ? "newspic"
+            : "news";
+    const blockCount = Array.isArray(content?.wechat_layout?.blocks) ? content.wechat_layout.blocks.length : 0;
+    const selectedExtraIds: string[] = Array.isArray(structuredOptions.extra_draft_ids)
+      ? structuredOptions.extra_draft_ids.filter((x: unknown): x is string => typeof x === "string" && Boolean(x))
+      : [];
+    const toggleExtraDraft = (did: string, checked: boolean) => {
+      const nextIds = checked
+        ? (selectedExtraIds.includes(did) ? selectedExtraIds : [...selectedExtraIds, did].slice(0, 7))
+        : selectedExtraIds.filter((x) => x !== did);
+      onStructuredOptionsChange({ ...structuredOptions, extra_draft_ids: nextIds });
+    };
     return (
       <div style={{ display: "grid", gap: 10, marginBottom: 12 }}>
+        <Field label="公众号文章形态">
+          <div className="button-row" style={{ alignItems: "center" }}>
+            <button
+              type="button"
+              disabled={disabled}
+              className={articleType === "news" ? "primary" : ""}
+              onClick={() => onStructuredOptionsChange({ ...structuredOptions, article_type: "news" })}
+            >
+              长图文消息（news）
+            </button>
+            <button
+              type="button"
+              disabled={disabled}
+              className={articleType === "newspic" ? "primary" : ""}
+              onClick={() => onStructuredOptionsChange({ ...structuredOptions, article_type: "newspic", extra_draft_ids: [] })}
+            >
+              小绿书多图（newspic）
+            </button>
+          </div>
+        </Field>
+
         {content && (
           <div className="schema-preview" style={{ padding: "8px 10px", fontSize: 13 }}>
-            <div>
-              <strong>公众号封面：</strong>
-              {content.cover || (imageMetas.length ? `将自动使用第 1 张配图（${imageMetas[0].filename}）` : "未上传（建议关联 2.35:1 封面）")}
-              <StorageTag meta={content.cover_meta} />
-              {content.cover_meta?.storage_mode === "local_path" && (
-                <span className="error-text" style={{ display: "block" }}>
-                  公众号封面图需上传至服务端托管，不支持本机路径模式。
-                </span>
-              )}
-            </div>
-            <div style={{ marginTop: 4 }}>
-              <strong>正文插图：</strong>
-              {imageMetas.length > 0 ? (
-                <>
-                  <span>已关联 {imageMetas.length} 张服务端配图，推送时自动转存微信素材库并插入文章段落</span>
-                  <div className="muted" style={{ marginTop: 2, wordBreak: "break-all" }}>
-                    {imageMetas.map((x) => x.filename).join("、")}
-                  </div>
-                </>
-              ) : (
-                <span className="muted">无正文插图（纯文字富文本排版）</span>
-              )}
-              {localBodyCount > 0 && (
-                <span className="error-text" style={{ display: "block" }}>
-                  检测到 {localBodyCount} 张本机路径图片，公众号正文插图需使用服务端托管或一键排版/AI配图。
-                </span>
-              )}
-            </div>
+            {articleType === "newspic" ? (
+              <div>
+                <strong>小绿书横滑图集：</strong>
+                {imageMetas.length > 0 ? (
+                  <>
+                    <span>已关联 {Math.min(imageMetas.length, 20)} 张服务端配图（首图自动作为封面，正文转为纯文本配文）</span>
+                    <div className="muted" style={{ marginTop: 2, wordBreak: "break-all" }}>
+                      {imageMetas.slice(0, 20).map((x) => x.filename).join("、")}
+                    </div>
+                  </>
+                ) : (
+                  <span className="error-text">小绿书多图至少需要关联 1 张服务端配图，请先前往「待发布任务」上传或生成图片</span>
+                )}
+              </div>
+            ) : (
+              <>
+                <div>
+                  <strong>公众号封面：</strong>
+                  {content.cover || (imageMetas.length ? `将自动使用第 1 张配图（${imageMetas[0].filename}）` : "未上传（建议关联 2.35:1 封面）")}
+                  <StorageTag meta={content.cover_meta} />
+                  {content.cover_meta?.storage_mode === "local_path" && (
+                    <span className="error-text" style={{ display: "block" }}>
+                      公众号封面图需上传至服务端托管，不支持本机路径模式。
+                    </span>
+                  )}
+                </div>
+                <div style={{ marginTop: 4 }}>
+                  <strong>正文插图与积木：</strong>
+                  {imageMetas.length > 0 ? (
+                    <>
+                      <span>已关联 {imageMetas.length} 张服务端配图，推送时自动转存微信素材库并插入文章段落</span>
+                      <div className="muted" style={{ marginTop: 2, wordBreak: "break-all" }}>
+                        {imageMetas.map((x) => x.filename).join("、")}
+                      </div>
+                    </>
+                  ) : (
+                    <span className="muted">无正文插图（纯文字富文本排版）</span>
+                  )}
+                  {blockCount > 0 && (
+                    <div style={{ marginTop: 3, color: "#0f766e" }}>
+                      已编排 {blockCount} 个内容积木（配图/视频/内链/小程序），推送草稿箱时自动按合规标签写入
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+            {localBodyCount > 0 && (
+              <span className="error-text" style={{ display: "block", marginTop: 4 }}>
+                检测到 {localBodyCount} 张本机路径图片，公众号正文插图需使用服务端托管或一键排版/AI配图。
+              </span>
+            )}
           </div>
         )}
-        <div className="ai-media-grid">
+
+        <div className={articleType === "news" ? "ai-media-grid" : ""}>
           <Field label="文章作者（最多 8 字，可选）">
             <input
               maxLength={8}
@@ -210,34 +277,92 @@ export default function PublishOptionsFields({
               onChange={(e) => onStructuredOptionsChange({ ...structuredOptions, author: e.target.value })}
             />
           </Field>
-          <Field label="原文链接（可选）">
+          {articleType === "news" && (
+            <Field label="原文链接（可选）">
+              <input
+                maxLength={500}
+                disabled={disabled}
+                value={String(structuredOptions.content_source_url || "")}
+                placeholder="https://..."
+                onChange={(e) => onStructuredOptionsChange({ ...structuredOptions, content_source_url: e.target.value })}
+              />
+            </Field>
+          )}
+        </div>
+
+        {articleType === "news" && (
+          <Field label="文章摘要（最多 120 字，留空自动提取）">
             <input
-              maxLength={500}
+              maxLength={120}
               disabled={disabled}
-              value={String(structuredOptions.content_source_url || "")}
-              placeholder="https://..."
-              onChange={(e) => onStructuredOptionsChange({ ...structuredOptions, content_source_url: e.target.value })}
+              value={String(structuredOptions.digest || "")}
+              placeholder="分享卡片与消息列表下方展示的摘要"
+              onChange={(e) => onStructuredOptionsChange({ ...structuredOptions, digest: e.target.value })}
             />
           </Field>
+        )}
+
+        <div style={{ display: "grid", gap: 6 }}>
+          <label className="check-row" style={{ margin: 0 }}>
+            <input
+              type="checkbox"
+              disabled={disabled}
+              checked={Boolean(structuredOptions.need_open_comment)}
+              onChange={(e) =>
+                onStructuredOptionsChange({
+                  ...structuredOptions,
+                  need_open_comment: e.target.checked,
+                  ...(e.target.checked ? {} : { only_fans_can_comment: false }),
+                })
+              }
+            />
+            开启公众号文章留言功能
+          </label>
+          {Boolean(structuredOptions.need_open_comment) && (
+            <label className="check-row" style={{ margin: "0 0 0 22px", fontSize: 13 }}>
+              <input
+                type="checkbox"
+                disabled={disabled}
+                checked={Boolean(structuredOptions.only_fans_can_comment)}
+                onChange={(e) =>
+                  onStructuredOptionsChange({
+                    ...structuredOptions,
+                    only_fans_can_comment: e.target.checked,
+                  })
+                }
+              />
+              仅粉丝可留言（未关注读者无法留言）
+            </label>
+          )}
         </div>
-        <Field label="文章摘要（最多 120 字，留空自动提取）">
-          <input
-            maxLength={120}
-            disabled={disabled}
-            value={String(structuredOptions.digest || "")}
-            placeholder="分享卡片与消息列表下方展示的摘要"
-            onChange={(e) => onStructuredOptionsChange({ ...structuredOptions, digest: e.target.value })}
-          />
-        </Field>
-        <label className="check-row" style={{ margin: 0 }}>
-          <input
-            type="checkbox"
-            disabled={disabled}
-            checked={Boolean(structuredOptions.need_open_comment)}
-            onChange={(e) => onStructuredOptionsChange({ ...structuredOptions, need_open_comment: e.target.checked })}
-          />
-          开启公众号文章留言功能
-        </label>
+
+        {articleType === "news" && extraWechatDrafts.length > 0 && (
+          <details className="wx-extra-bundle" open={selectedExtraIds.length > 0}>
+            <summary>
+              多图文次条打包（选填，最多 7 篇 · 当前已选 {selectedExtraIds.length} 篇）
+            </summary>
+            <small className="muted" style={{ display: "block", margin: "4px 0 8px" }}>
+              将下方已批准稿件作为第 2～8 条次条一并打包进同一条公众号多图文草稿箱。
+            </small>
+            <div className="wx-extra-bundle-list">
+              {extraWechatDrafts.map((item) => {
+                const checked = selectedExtraIds.includes(item.id);
+                const capped = !checked && selectedExtraIds.length >= 7;
+                return (
+                  <label key={item.id} className="check-row" style={{ margin: 0, fontSize: 13 }}>
+                    <input
+                      type="checkbox"
+                      disabled={disabled || capped}
+                      checked={checked}
+                      onChange={(e) => toggleExtraDraft(item.id, e.target.checked)}
+                    />
+                    <span>{item.title}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </details>
+        )}
       </div>
     );
   }
