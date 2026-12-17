@@ -63,6 +63,7 @@ test("账号与授权页清理冗余按钮并将从执行端移除改名为删�
           id: "acc-gzh",
           nickname: "测试公众号",
           vendor_uid: "3634773861",
+          remark: "个人配置自动绑定",
           platform: "GongZhongHao",
           platform_name: "公众号",
           node_name: "服务端直连微信官方 API",
@@ -121,8 +122,16 @@ test("账号与授权页清理冗余按钮并将从执行端移除改名为删�
 
   await page.goto("/#ops-accounts");
 
-  // 1. 抖音 row: only 获取登录链接 + 删除
+  // Header shows 账号昵称 (no UID), UID and remark lines are hidden, platform names render as highlighted pills
+  await expect(page.getByRole("columnheader", { name: "账号昵称", exact: true })).toBeVisible();
+  await expect(page.getByText("2099438400150870")).toHaveCount(0);
+  await expect(page.getByText("sphNqbQR67jYNP0")).toHaveCount(0);
+  await expect(page.getByText("3634773861")).toHaveCount(0);
+  await expect(page.getByText("个人配置自动绑定")).toHaveCount(0);
+
+  // 1. 抖音 row: only 获取登录链接 + 删除 + highlighted platform pill
   const dyRow = page.locator("tr", { hasText: "测试抖音号" });
+  await expect(dyRow.locator(".ops-platform-pill.is-douyin")).toHaveText("抖音");
   await expect(dyRow.getByRole("button", { name: "获取登录链接" })).toBeVisible();
   await expect(dyRow.getByRole("button", { name: "删除", exact: true })).toBeVisible();
   for (const removed of ["备注", "下线禁用", "逻辑删除", "从执行端移除"]) {
@@ -131,6 +140,7 @@ test("账号与授权页清理冗余按钮并将从执行端移除改名为删�
 
   // 2. 视频号 row: only 扫码重登 + 删除 (no 备注/下线禁用/诊断/扫脸验证/逻辑删除)
   const sphRow = page.locator("tr", { hasText: "测试视频号" });
+  await expect(sphRow.locator(".ops-platform-pill.is-channels")).toHaveText("视频号");
   await expect(sphRow.getByRole("button", { name: "扫码重登" })).toBeVisible();
   await expect(sphRow.getByRole("button", { name: "删除", exact: true })).toBeVisible();
   for (const removed of ["备注", "下线禁用", "诊断", "扫脸验证", "逻辑删除", "从执行端移除"]) {
@@ -139,6 +149,7 @@ test("账号与授权页清理冗余按钮并将从执行端移除改名为删�
 
   // 3. 公众号 row: only 测试连通 + 逻辑删除 (no 备注/配置API/下线禁用)
   const gzhRow = page.locator("tr", { hasText: "测试公众号" });
+  await expect(gzhRow.locator(".ops-platform-pill.is-wechat")).toHaveText("公众号");
   await expect(gzhRow.getByRole("button", { name: "测试连通" })).toBeVisible();
   await expect(gzhRow.getByRole("button", { name: "逻辑删除" })).toBeVisible();
   for (const removed of ["备注", "配置API", "下线禁用"]) {

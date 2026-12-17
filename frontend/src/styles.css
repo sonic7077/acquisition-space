@@ -3141,6 +3141,49 @@ footer {
 .ops-accounts-table td:nth-child(2),
 .ops-accounts-table td:nth-child(4) { white-space:nowrap; }
 .ops-chip { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:999px; font-size:11px; background:#edf2fa; color:#3d5170; border:1px solid #dbe4f2; }
+.ops-platform-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+.ops-platform-pill.is-wechat {
+  background: #d1fae5;
+  color: #047857;
+  border-color: #6ee7b7;
+}
+.ops-platform-pill.is-xhs {
+  background: #ffe4e6;
+  color: #be123c;
+  border-color: #fda4af;
+}
+.ops-platform-pill.is-channels {
+  background: #ffedd5;
+  color: #c2410c;
+  border-color: #fdba74;
+}
+.ops-platform-pill.is-douyin {
+  background: #e0e7ff;
+  color: #3730a3;
+  border-color: #a5b4fc;
+}
+.ops-platform-pill.is-bili {
+  background: #e0f2fe;
+  color: #0369a1;
+  border-color: #7dd3fc;
+}
+.ops-platform-pill.is-default {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border-color: #bfdbfe;
+}
 
 .list-pagination {
   display: flex;

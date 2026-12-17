@@ -28,6 +28,17 @@ const PLATFORMS = [
 const isLoginExpired = (status?: string) =>
   /失效|过期|未登录|离线|移除|invalid|expired/i.test(String(status || ""));
 
+function platformHighlightClass(platform?: string, platformName?: string): string {
+  const code = String(platform || "").toLowerCase();
+  const name = String(platformName || "");
+  if (code === "gongzhonghao" || name.includes("公众号")) return "is-wechat";
+  if (code === "xiaohongshu" || name.includes("小红书")) return "is-xhs";
+  if (code === "channels" || name.includes("视频号")) return "is-channels";
+  if (code === "douyin" || name.includes("抖音")) return "is-douyin";
+  if (code === "bili" || name.includes("哔哩") || name.includes("B站")) return "is-bili";
+  return "is-default";
+}
+
 export default function OpsAccounts(c: Ctx) {
   const [accounts, setAccounts] = useState<Row[]>([]),
     [nodesInfo, setNodesInfo] = useState<Row | null>(null),
@@ -423,7 +434,7 @@ export default function OpsAccounts(c: Ctx) {
               </colgroup>
               <thead>
                 <tr>
-                  <th>账号昵称 / UID</th>
+                  <th>账号昵称</th>
                   <th>平台</th>
                   <th>当前执行端</th>
                   <th>登录状态</th>
@@ -480,10 +491,12 @@ export default function OpsAccounts(c: Ctx) {
                             刚刚更新
                           </span>
                         )}
-                        <small style={{ display: "block" }}>{a.vendor_uid}</small>
-                        {a.remark && <small className="muted">备注：{a.remark}</small>}
                       </td>
-                      <td>{a.platform_name}</td>
+                      <td>
+                        <span className={`ops-platform-pill ${platformHighlightClass(a.platform, a.platform_name)}`}>
+                          {a.platform_name}
+                        </span>
+                      </td>
                       <td>
                         <div>{a.node_name || "本机执行端"}</div>
                         <small className="muted">
