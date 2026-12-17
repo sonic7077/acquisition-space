@@ -221,6 +221,8 @@ export default function PixelMediaPanel({ draftId, version, draft, run, onAttach
   const [coverRatios, setCoverRatios] = useState<Cover[]>(allCovers);
   const [selectedCovers, setSelectedCovers] = useState<Cover[]>(allCovers);
   const autoCoverTriggered = useRef("");
+  const sectionRef = useRef<HTMLElement>(null);
+  const formRef = useRef<HTMLFormElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState("");
@@ -581,7 +583,36 @@ export default function PixelMediaPanel({ draftId, version, draft, run, onAttach
     autoCoverTriggered.current = job.id;
     void generateCovers();
   }, [needsAutoCover, job?.id, busy]);
-  return <section className="pixel-media" aria-label="根据文案生成视频">
+
+  // When clicking「重新生成」at the bottom of the drawer, smoothly scroll the drawer back up
+  // to the configuration form at the top so the user can immediately adjust options.
+  useEffect(() => {
+    if (!editing) return;
+    const raf = window.requestAnimationFrame(() => {
+      const scroller = sectionRef.current?.closest(".modal-body");
+      if (scroller) {
+        scroller.scrollTo({ top: 0, behavior: "smooth" });
+      }
+      formRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      const firstControl = formRef.current?.querySelector<HTMLElement>("select, input, textarea");
+      firstControl?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [editing]);
+
+  // Also scroll to the progress area when regeneration starts running
+  useEffect(() => {
+    if (!active) return;
+    const raf = window.requestAnimationFrame(() => {
+      const scroller = sectionRef.current?.closest(".modal-body");
+      if (scroller) {
+        scroller.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [active]);
+
+  return <section ref={sectionRef} className="pixel-media" aria-label="根据文案生成视频">
     {!accessReady && !loadError && <CartoonLoading compact text="正在读取生成配置，请稍等…" />}
     {loadError && <div role="alert" className="error-text">
       <p>{loadError}</p>
@@ -669,7 +700,7 @@ export default function PixelMediaPanel({ draftId, version, draft, run, onAttach
         />
       </div>
     )}
-    {accessReady && config.enabled && schemeId !== "wechat_mofang" && (!previewReady || editing) && !active && !job?.recoverable && <form onSubmit={generate}>
+    {accessReady && config.enabled && schemeId !== "wechat_mofang" && (!previewReady || editing) && !active && !job?.recoverable && <form ref={formRef} onSubmit={generate}>
       <Field label="生成方案"><select value={scheme.id} disabled={busy} onChange={event => {
         const val = event.target.value;
         if (val === "wechat_mofang") {
