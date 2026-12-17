@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Palette, RefreshCw } from "lucide-react";
 import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
@@ -74,10 +74,12 @@ function buildPreviewDoc(title: string, innerHtml: string): string {
 
 export default function WechatLayoutPanel({
   draft,
+  imageSig,
   run,
   onSaved,
 }: {
   draft: Row;
+  imageSig?: string;
   run: Ctx["run"];
   onSaved?: () => void;
 }) {
@@ -183,6 +185,15 @@ export default function WechatLayoutPanel({
       active = false;
     };
   }, [draft.id, draft.version]);
+
+  const prevImageSig = useRef<string | undefined>(imageSig);
+  useEffect(() => {
+    if (prevImageSig.current === imageSig) return;
+    prevImageSig.current = imageSig;
+    if (!loadingInit) {
+      void renderPreview();
+    }
+  }, [imageSig, loadingInit]);
 
   async function selectTheme(id: string) {
     setThemeId(id);

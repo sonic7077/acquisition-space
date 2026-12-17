@@ -659,9 +659,33 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
   await expect(dlg.getByRole("button", { name: "刷新对话" })).toBeVisible();
 });
 
-test("文章排版：待发布任务中默认开启中文精排预清洗、切换主题、选择品牌主色并保存至稿件", async ({ page }) => {
+test("文章排版：待发布任务中默认开启中文精排预清洗、切换主题、删除稿件配图并自动刷新预览", async ({ page }) => {
   let savedLayoutReq: any = null;
   let initialPreviewReq: any = null;
+  let previewCount = 0;
+  let deletedAssetId = "";
+  let mockAssets = [
+    {
+      id: "img-a1",
+      draft_id: "draft-gzh-mofang",
+      draft_version: 1,
+      type: "image",
+      filename: "公众号配图-1-16x9.png",
+      storage_mode: "server",
+      bytes: 1160000,
+      sort_order: 0,
+    },
+    {
+      id: "img-a2",
+      draft_id: "draft-gzh-mofang",
+      draft_version: 1,
+      type: "image",
+      filename: "熊掌柜封面.png",
+      storage_mode: "server",
+      bytes: 4950000,
+      sort_order: 1,
+    },
+  ];
 
   await page.route("**/api/auth/me", (route) => route.fulfill({
     json: { id: "admin-1", name: "管理员", role: "admin", features: ["assets", "drafts", "ops-tasks"] },
@@ -670,7 +694,15 @@ test("文章排版：待发布任务中默认开启中文精排预清洗、切�
   await page.route(/\/api\/notifications(?:\?|$)/, (route) => route.fulfill({
     json: { unread_count: 0, items: [], pending_publish: { count: 1, need_media: 0, need_publish: 1 } },
   }));
-  await page.route("**/api/assets", (route) => route.fulfill({ json: [] }));
+  await page.route("**/api/assets", (route) => route.fulfill({ json: mockAssets }));
+  await page.route("**/api/assets/img-*", (route) => {
+    if (route.request().method() === "DELETE") {
+      deletedAssetId = route.request().url().split("/").pop() || "";
+      mockAssets = mockAssets.filter((a) => a.id !== deletedAssetId);
+      return route.fulfill({ json: { ok: true, id: deletedAssetId } });
+    }
+    return route.continue();
+  });
   await page.route("**/api/assets/pending-content", (route) => route.fulfill({
     json: [
       {
@@ -710,6 +742,7 @@ test("文章排版：待发布任务中默认开启中文精排预清洗、切�
   }));
   await page.route("**/api/wechat/layout/preview", async (route) => {
     const body = route.request().postDataJSON() || {};
+    previewCount += 1;
     if (!initialPreviewReq) initialPreviewReq = body;
     if (body.save_to_draft) savedLayoutReq = body;
     const tid = body.theme_id || "elegant-gold";
@@ -747,6 +780,17 @@ test("文章排版：待发布任务中默认开启中文精排预清洗、切�
   await expect.poll(() => Boolean(savedLayoutReq?.save_to_draft)).toBe(true);
   expect(savedLayoutReq?.theme_id).toBe("yuelu-zaowu");
   expect(savedLayoutReq?.baoyu_cjk_format).toBe(true);
+
+  // Delete uploaded draft image from 当前稿件图文顺序 and verify auto preview refresh
+  const drawer = page.locator("dialog[open]");
+  await expect(drawer.getByText("当前稿件图文顺序（2/35）")).toBeVisible();
+  const previewBeforeDelete = previewCount;
+  await drawer.getByRole("button", { name: "删除配图 熊掌柜封面.png" }).click();
+  await drawer.getByRole("button", { name: "确认删除" }).click();
+  await expect.poll(() => deletedAssetId).toBe("img-a2");
+  await expect(drawer.getByText("当前稿件图文顺序（1/35）")).toBeVisible();
+  await expect(drawer.getByText("熊掌柜封面.png")).toHaveCount(0);
+  await expect.poll(() => previewCount).toBeGreaterThan(previewBeforeDelete);
 });
 
 

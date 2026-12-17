@@ -1,7 +1,7 @@
 import { Pagination, usePagination } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { Fragment, useEffect, useMemo, useState, useRef } from "react";
-import { ArrowDown, ArrowUp, ChevronRight, FolderOpen, HardDrive, Upload, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronRight, FolderOpen, HardDrive, Trash2, Upload, X } from "lucide-react";
 import {
   api,
   callLocalAgent,
@@ -87,6 +87,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [expanded, setExpanded] = useState<string[]>([]);
   const [uploading, setUploading] = useState(false);
   const [localBusy, setLocalBusy] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState("");
+  const [deletingAssetId, setDeletingAssetId] = useState("");
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [mediaMode, setMediaMode] = useState<"upload" | "generate">("upload");
   const [mediaSubTab, setMediaSubTab] = useState<"card" | "guizang" | "layout" | "cover">("card");
@@ -193,6 +195,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       )
       .sort((a, b) => Number(a.sort_order ?? 0) - Number(b.sort_order ?? 0));
   }, [assets, selectedDraft]);
+  const selectedDraftImageSig = selectedDraftImages.map((a) => a.id).join(",");
 
   useEffect(() => {
     if (uploadDraftId && !uploadPanel.current?.open) uploadPanel.current?.showModal();
@@ -215,6 +218,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   function openUpload(draftId: string) {
     setUploads([]);
     setPastePaths("");
+    setConfirmDeleteId("");
     const d = uploadOptions.find(item => item.id === draftId);
     setMediaMode(generationLocked(d) ? "generate" : "upload");
     setMediaSubTab("card");
@@ -396,6 +400,18 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
         asset_ids: nextOrder.map((a) => a.id),
       });
     }, "图文顺序已更新");
+  }
+
+  async function deleteDraftImage(img: Row) {
+    setDeletingAssetId(img.id);
+    try {
+      const removed = await c.run(async () => {
+        return await api(`/assets/${img.id}`, { method: "DELETE" });
+      }, "配图已删除");
+      if (removed) setConfirmDeleteId("");
+    } finally {
+      setDeletingAssetId("");
+    }
   }
 
   const draftPage = usePagination(drafts);
@@ -608,6 +624,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                     <WechatLayoutPanel
                       key={`mf-${selectedDraft.id}:${selectedDraft.version}`}
                       draft={selectedDraft}
+                      imageSig={selectedDraftImageSig}
                       run={c.run}
                       onSaved={() => { void c.run(async () => {}); }}
                     />
@@ -684,6 +701,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                     <WechatLayoutPanel
                       key={`mf-tt-${selectedDraft.id}:${selectedDraft.version}`}
                       draft={selectedDraft}
+                      imageSig={selectedDraftImageSig}
                       run={c.run}
                       onSaved={() => { void c.run(async () => {}); }}
                     />
@@ -813,19 +831,55 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                   <ol style={{ margin: "8px 0 0 18px", padding: 0, display: "grid", gap: 6 }}>
                     {selectedDraftImages.map((img, idx) => (
                       <li key={img.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                        <span>
+                        <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
                           {idx + 1}. {img.filename}{" "}
                           <small className="muted">
                             ({img.storage_mode === "local_path" ? "本机路径" : "服务端"} · {formatSize(img.bytes)})
                           </small>
                         </span>
-                        <span className="button-row">
-                          <button type="button" className="text-button" disabled={idx === 0 || busy} onClick={() => moveImage(idx, -1)} aria-label="上移图片">
+                        <span className="button-row" style={{ flexShrink: 0 }}>
+                          <button type="button" className="text-button" disabled={idx === 0 || busy || Boolean(deletingAssetId)} onClick={() => moveImage(idx, -1)} aria-label="上移图片" title="上移">
                             <ArrowUp size={13} />
                           </button>
-                          <button type="button" className="text-button" disabled={idx === selectedDraftImages.length - 1 || busy} onClick={() => moveImage(idx, 1)} aria-label="下移图片">
+                          <button type="button" className="text-button" disabled={idx === selectedDraftImages.length - 1 || busy || Boolean(deletingAssetId)} onClick={() => moveImage(idx, 1)} aria-label="下移图片" title="下移">
                             <ArrowDown size={13} />
                           </button>
+                          {c.me.role !== "member" && (
+                            img.review_image ? (
+                              <small className="muted">审稿内管理</small>
+                            ) : confirmDeleteId === img.id ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="text-button danger"
+                                  disabled={busy || deletingAssetId === img.id}
+                                  onClick={() => void deleteDraftImage(img)}
+                                >
+                                  {deletingAssetId === img.id ? "删除中…" : "确认删除"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  disabled={deletingAssetId === img.id}
+                                  onClick={() => setConfirmDeleteId("")}
+                                >
+                                  取消
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="text-button danger"
+                                disabled={busy || Boolean(deletingAssetId)}
+                                onClick={() => setConfirmDeleteId(img.id)}
+                                aria-label={`删除配图 ${img.filename}`}
+                                title="删除配图"
+                              >
+                                <Trash2 size={13} />
+                                删除
+                              </button>
+                            )
+                          )}
                         </span>
                       </li>
                     ))}
