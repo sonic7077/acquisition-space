@@ -4,7 +4,8 @@ import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import type { Ctx } from "../context";
-import WechatLayoutPanel from "./WechatLayoutPanel";
+
+const ANIMATION_SCHEME_IDS = new Set(["pixel", "lanshu"]);
 
 type Gender = "male" | "female";
 type Voice = Gender | "minimax";
@@ -183,7 +184,7 @@ function StyleDemo({ title, src, onClose }: { title: string; src: string; onClos
   </dialog>;
 }
 
-export default function PixelMediaPanel({ draftId, version, draft, run, onAttached, onOpenVoiceSettings }: {
+export default function PixelMediaPanel({ draftId, version, run, onAttached, onOpenVoiceSettings }: {
   draftId: string;
   version: number;
   draft?: Row;
@@ -234,7 +235,12 @@ export default function PixelMediaPanel({ draftId, version, draft, run, onAttach
   const progressStage = job && job.status in stage ? stage[job.status as keyof typeof stage] : undefined;
 
   const schemes = config?.schemes ?? fallbackSchemes;
+  const animationSchemes = schemes.filter(item => ANIMATION_SCHEME_IDS.has(item.id));
+  const otherSchemes = schemes.filter(item => !ANIMATION_SCHEME_IDS.has(item.id));
   const scheme = schemes.find(item => item.id === schemeId) ?? schemes[0];
+  const isAnimationGroup = ANIMATION_SCHEME_IDS.has(scheme.id) && animationSchemes.length > 0;
+  const selectedPlanKey = isAnimationGroup ? "animation" : scheme.id;
+  const totalAnimationVariants = animationSchemes.reduce((sum, item) => sum + item.variants.length, 0);
   const activeVariants = scheme.variants;
   const variant = activeVariants.find(item => item.id === variantId) ?? activeVariants[0];
   const demoUrl = variant.available === false ? undefined : variant.demo_url;
@@ -653,58 +659,26 @@ export default function PixelMediaPanel({ draftId, version, draft, run, onAttach
         </ul>
       </details>
     )}
-    {accessReady && !config.enabled && !active && !job?.recoverable && schemeId !== "wechat_mofang" && <div role="status">
+    {accessReady && !config.enabled && !active && !job?.recoverable && <div role="status">
       <p>当前无法生成视频，请联系管理员检查「音频配置」与视频生成开关。</p>
       {!!config.unavailable_reasons?.length && (
         <ul className="muted" style={{ margin: "6px 0 0 18px", fontSize: 12, padding: 0 }}>
           {config.unavailable_reasons.map((reason, idx) => <li key={idx}>{reason}</li>)}
         </ul>
       )}
-      {draft && (
-        <div className="button-row" style={{ marginTop: 10 }}>
-          <button type="button" className="primary" onClick={() => setSchemeId("wechat_mofang")}>
-            切换为「公众号精排图文（魔方 × 宝玉融合）」
-          </button>
-        </div>
-      )}
     </div>}
-    {accessReady && schemeId === "wechat_mofang" && draft && (
-      <div style={{ display: "grid", gap: 10 }}>
-        <Field label="生成方案"><select value={schemeId} disabled={busy} onChange={event => {
-          const val = event.target.value;
-          if (val === "wechat_mofang") {
-            setSchemeId("wechat_mofang");
-            return;
-          }
-          const next = schemes.find(item => item.id === val);
+    {accessReady && config.enabled && (!previewReady || editing) && !active && !job?.recoverable && <form ref={formRef} onSubmit={generate}>
+      <Field label="生成方案"><select value={selectedPlanKey} disabled={busy} onChange={event => {
+        const val = event.target.value;
+        if (val === "animation") {
+          if (ANIMATION_SCHEME_IDS.has(scheme.id)) return;
+          const next = animationSchemes.find(item => item.variants.some(style => style.available !== false)) ?? animationSchemes[0];
           if (next) {
             const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
             setSchemeId(next.id);
             setVariantId(nextVariant.id);
-            setAspectRatio(next.default_aspect ?? (next.id === "framevideo" ? "9:16" : "16:9"));
-            if (next.id === "framevideo" && nextVariant.id === "agent") {
-              setDigitalPerson("public");
-            }
+            setAspectRatio(next.default_aspect ?? "16:9");
           }
-        }}>
-          {schemes.map(item => <option value={item.id} key={item.id} disabled={!config.enabled || item.variants.every(style => style.available === false)}>
-            {item.name}
-          </option>)}
-          <option value="wechat_mofang">公众号精排图文（魔方 × 宝玉融合 · 50 主题）</option>
-        </select></Field>
-        <WechatLayoutPanel
-          key={`mf-gen-${draft.id}:${draft.version}`}
-          draft={draft}
-          run={run}
-          onSaved={onAttached}
-        />
-      </div>
-    )}
-    {accessReady && config.enabled && schemeId !== "wechat_mofang" && (!previewReady || editing) && !active && !job?.recoverable && <form ref={formRef} onSubmit={generate}>
-      <Field label="生成方案"><select value={scheme.id} disabled={busy} onChange={event => {
-        const val = event.target.value;
-        if (val === "wechat_mofang") {
-          setSchemeId("wechat_mofang");
           return;
         }
         const next = schemes.find(item => item.id === val);
@@ -718,12 +692,60 @@ export default function PixelMediaPanel({ draftId, version, draft, run, onAttach
           }
         }
       }}>
-        {schemes.map(item => <option value={item.id} key={item.id} disabled={item.variants.every(style => style.available === false)}>
+        {animationSchemes.length > 0 && (
+          <option
+            value="animation"
+            disabled={animationSchemes.every(item => item.variants.every(style => style.available === false))}
+          >
+            动画方案
+          </option>
+        )}
+        {otherSchemes.map(item => <option value={item.id} key={item.id} disabled={item.variants.every(style => style.available === false)}>
           {item.name}
         </option>)}
-        {draft && <option value="wechat_mofang">公众号精排图文（魔方 × 宝玉融合 · 50 主题）</option>}
       </select></Field>
-      {activeVariants.length > 1 ? (
+      {isAnimationGroup ? (
+        totalAnimationVariants > 1 ? (
+          <div className="pixel-style-options">
+            <Field label="生成风格"><select value={`${scheme.id}:${variant.id}`} disabled={busy} onChange={event => {
+              const raw = event.target.value;
+              const sep = raw.indexOf(":");
+              if (sep < 0) return;
+              const nextSchemeId = raw.slice(0, sep);
+              const nextVariantId = raw.slice(sep + 1);
+              const nextSchemeObj = animationSchemes.find(item => item.id === nextSchemeId);
+              if (nextSchemeId !== scheme.id) {
+                setSchemeId(nextSchemeId);
+                setAspectRatio(nextSchemeObj?.default_aspect ?? "16:9");
+              }
+              setVariantId(nextVariantId);
+            }}>
+              {animationSchemes.length > 1 ? animationSchemes.map(group => (
+                <optgroup key={group.id} label={group.name}>
+                  {group.variants.map(item => (
+                    <option key={`${group.id}:${item.id}`} value={`${group.id}:${item.id}`} disabled={item.available === false}>
+                      {item.name}{item.available === false ? "（暂不可用）" : ""}
+                    </option>
+                  ))}
+                </optgroup>
+              )) : animationSchemes[0].variants.map(item => (
+                <option key={`${animationSchemes[0].id}:${item.id}`} value={`${animationSchemes[0].id}:${item.id}`} disabled={item.available === false}>
+                  {item.name}{item.available === false ? "（暂不可用）" : ""}
+                </option>
+              ))}
+            </select></Field>
+            {demoUrl && <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
+              查看 Demo
+            </button>}
+          </div>
+        ) : demoUrl ? (
+          <div className="pixel-style-options">
+            <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
+              查看 Demo
+            </button>
+          </div>
+        ) : null
+      ) : activeVariants.length > 1 ? (
         <div className="pixel-style-options">
           <Field label="生成风格"><select value={variant.id} disabled={busy} onChange={event => {
             const nextVariant = event.target.value;

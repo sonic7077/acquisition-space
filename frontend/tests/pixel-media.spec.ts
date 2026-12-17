@@ -75,11 +75,13 @@ test("风格 Demo 使用当前方案与风格，关闭后保留媒体上传表�
   await player.dispose();
   await expect(link).toBeFocused();
 
-  await scheme.selectOption("lanshu");
-  await expect(style).toHaveValue("editorial");
+  await expect(scheme).toHaveValue("animation");
+  await expect(style).toHaveValue("pixel:arcade");
+  await style.selectOption("lanshu:editorial");
+  await expect(style).toHaveValue("lanshu:editorial");
   await expect(link).toHaveCount(0);
   await expect(style.getByRole("option", { name: /数字人口播/ })).toHaveCount(0);
-  await style.selectOption("drafting");
+  await style.selectOption("lanshu:drafting");
   await expect(page.getByRole("dialog", { name: /Demo$/ })).toHaveCount(0);
   await link.click();
   const drafting = page.getByRole("dialog", { name: "蓝书讲解 · 图纸与注脚 Demo" });
@@ -87,7 +89,7 @@ test("风格 Demo 使用当前方案与风格，关闭后保留媒体上传表�
   await page.keyboard.press("Escape");
   await expect(page.locator(".pixel-style-demo video")).toHaveCount(0);
   await expect(drawer).toBeVisible();
-  await expect(style).toHaveValue("drafting");
+  await expect(style).toHaveValue("lanshu:drafting");
 });
 
 test("切换至蝉镜数字人时只提交公共音色，并保留重新生成和封面预览", async ({ page, request }) => {
@@ -417,10 +419,10 @@ test("已关联视频可以带提示重新生成，并在等待时预览原版",
   });
   await row.getByRole("button", { name: "查看媒体" }).click();
   await drawer.getByRole("button", { name: "重新生成", exact: true }).click();
-  await drawer.getByRole("combobox", { name: "生成方案" }).selectOption("lanshu");
+  await expect(drawer.getByRole("combobox", { name: "生成方案" })).toHaveValue("animation");
   const styles = drawer.getByRole("combobox", { name: "生成风格" });
   await expect(styles.getByRole("option", { name: /数字人口播/ })).toHaveCount(0);
-  await styles.selectOption("casefile");
+  await styles.selectOption("lanshu:casefile");
   await drawer.getByRole("textbox", { name: "调整提示词（可选）" }).fill("大字幕");
   await drawer.getByRole("button", { name: "提交重新生成" }).click();
   await expect(drawer.getByRole("progressbar")).toBeVisible();
