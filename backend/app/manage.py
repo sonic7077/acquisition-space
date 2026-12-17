@@ -36,10 +36,18 @@ def backup(app, destination):
     try:
         with sqlite3.connect(source / 'system.db') as live, sqlite3.connect(target / 'system.db') as snap:
             live.backup(snap)
+        credits_db = source / 'credits_meta.db'
+        if credits_db.is_file():
+            with sqlite3.connect(credits_db) as clive, sqlite3.connect(target / 'credits_meta.db') as csnap:
+                clive.backup(csnap)
         shutil.copy2(source / 'master.key', target / 'master.key')
         os.chmod(target / 'master.key', 0o600)
         shutil.copytree(source / 'assets', target / 'assets')
-        (target / 'backup-info.txt').write_text('获客空间数据备份\n时间：' + now() + '\n包括数据库、加密主密钥和上传资产。恢复前停止Web与worker，使用整个目录。\n')
+        (target / 'backup-info.txt').write_text(
+            '获客空间数据备份\n时间：' + now()
+            + '\n包括主数据库(system.db)、积分元数据库(credits_meta.db)、加密主密钥和上传资产。'
+            + '\n注：若启用了独立 Blnk PostgreSQL 账本库（blnk_prod / blnk_test），请同步执行 pg_dump 备份。恢复前停止 Web、worker 与 blnk-server。\n'
+        )
     except Exception:
         # Keep partial backups inspectable; never present them as valid.
         (target / 'INCOMPLETE').write_text('备份未完成，不可用于恢复。')

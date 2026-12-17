@@ -441,11 +441,14 @@ def _analyze_oral_transcript(app, db, text: str, filename: str, speaker: str = '
                 'suggested_after（改后具体执行要求，含称呼、句式节奏、口语习惯，300字内）、'
                 'highlights（字符串数组，提炼2-4条表达特征要点）。'
             )
+            from .credits import post_chat_completions
             with http_client(app) as c:
-                resp = c.post(
-                    model_cfg['base_url'].rstrip('/') + '/chat/completions',
-                    headers={'Authorization': 'Bearer ' + app.state.secrets.decrypt(model_cfg['api_key_encrypted'])},
-                    json={
+                resp = post_chat_completions(
+                    app,
+                    base_url=model_cfg['base_url'],
+                    api_key=app.state.secrets.decrypt(model_cfg['api_key_encrypted']),
+                    model=model_cfg['model'],
+                    payload={
                         'model': model_cfg['model'],
                         'max_tokens': 1200,
                         'messages': [
@@ -453,6 +456,8 @@ def _analyze_oral_transcript(app, db, text: str, filename: str, speaker: str = '
                             {'role': 'user', 'content': snippet[:8000]},
                         ],
                     },
+                    client=c,
+                    action_key='non_billable_rule_extract',
                 )
             resp.raise_for_status()
             parsed = json.loads(model_body(resp))

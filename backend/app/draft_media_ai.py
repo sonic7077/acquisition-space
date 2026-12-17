@@ -301,6 +301,16 @@ def _resolve_cover_media_type(draft_payload: dict, requested: str | None) -> str
 def _run_cover_job(app, job_id: str, cfg: dict, title: str, body: str, ratios: list[str], actor_name: str, media_type: str = 'video'):
     work: Path = app.state.data_dir / 'ai-covers' / job_id
     work.mkdir(parents=True, exist_ok=True)
+    credits_svc = getattr(app.state, 'credits', None)
+    credits_op_id = None
+    with app.state.Session() as db:
+        jrow = db.get(Record, job_id)
+        if jrow:
+            credits_op_id = (jrow.payload or {}).get('credits_op_id')
+    op_state = credits_svc.recorder.bind_op_id(credits_op_id) if (credits_svc is not None and credits_op_id) else None
+    op_cm = credits_svc.recorder.use_op(op_state) if (credits_svc is not None and op_state is not None) else None
+    if op_cm is not None:
+        op_cm.__enter__()
 
     def set_progress(percent: int, stage: str):
         with app.state.Session() as db:
@@ -352,14 +362,27 @@ def _run_cover_job(app, job_id: str, cfg: dict, title: str, body: str, ratios: l
                 payload={'actor': actor_name, 'action': '按文案生成备选封面', 'object_id': job.payload.get('draft_id')},
             ))
             db.commit()
+        if op_cm is not None:
+            op_cm.__exit__(None, None, None)
+            op_cm = None
+        if credits_svc is not None and credits_op_id:
+            credits_svc.settle_by_op_id(credits_op_id, success=True, actual_units=len(previews))
     except IntegrationError as exc:
+        if op_cm is not None:
+            op_cm.__exit__(None, None, None)
+            op_cm = None
         with app.state.Session() as db:
             job = db.get(Record, job_id)
             if job:
                 job.payload = {**job.payload, 'status': 'failed', 'stage': '生成失败', 'error': str(exc)}
                 job.updated_at = now()
                 db.commit()
+        if credits_svc is not None and credits_op_id:
+            credits_svc.settle_by_op_id(credits_op_id, success=False, error_message=str(exc))
     except Exception as exc:
+        if op_cm is not None:
+            op_cm.__exit__(None, None, None)
+            op_cm = None
         LOG.warning('AI cover job %s failed (%s)', job_id, type(exc).__name__)
         with app.state.Session() as db:
             job = db.get(Record, job_id)
@@ -367,6 +390,8 @@ def _run_cover_job(app, job_id: str, cfg: dict, title: str, body: str, ratios: l
                 job.payload = {**job.payload, 'status': 'failed', 'stage': '生成失败', 'error': '封面生成中断，请稍后重试'}
                 job.updated_at = now()
                 db.commit()
+        if credits_svc is not None and credits_op_id:
+            credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='封面生成中断，请稍后重试')
 
 
 def _latest_wechat_job(db, draft_id: str, version: int):
@@ -411,6 +436,16 @@ def _next_image_sort_order(db, draft_id: str, draft_version: int) -> int:
 def _run_wechat_job(app, job_id: str, cfg: dict, title: str, body: str, opts: dict, actor_name: str):
     folder: Path = app.state.data_dir / 'assets'
     folder.mkdir(parents=True, exist_ok=True)
+    credits_svc = getattr(app.state, 'credits', None)
+    credits_op_id = None
+    with app.state.Session() as db:
+        jrow = db.get(Record, job_id)
+        if jrow:
+            credits_op_id = (jrow.payload or {}).get('credits_op_id')
+    op_state = credits_svc.recorder.bind_op_id(credits_op_id) if (credits_svc is not None and credits_op_id) else None
+    op_cm = credits_svc.recorder.use_op(op_state) if (credits_svc is not None and op_state is not None) else None
+    if op_cm is not None:
+        op_cm.__enter__()
 
     def set_progress(percent: int, stage: str):
         with app.state.Session() as db:
@@ -449,6 +484,11 @@ def _run_wechat_job(app, job_id: str, cfg: dict, title: str, body: str, opts: di
                     job.payload = {**job.payload, 'status': 'failed', 'error': '稿件版本已变更，请重新生成'}
                     job.updated_at = now()
                     db.commit()
+                    if op_cm is not None:
+                        op_cm.__exit__(None, None, None)
+                        op_cm = None
+                    if credits_svc is not None and credits_op_id:
+                        credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='稿件版本已变更')
                     return
                 sort_order = _next_image_sort_order(db, draft_id, version)
                 for item in generated:
@@ -511,14 +551,27 @@ def _run_wechat_job(app, job_id: str, cfg: dict, title: str, body: str, opts: di
             for p in written_files:
                 p.unlink(missing_ok=True)
             raise
+        if op_cm is not None:
+            op_cm.__exit__(None, None, None)
+            op_cm = None
+        if credits_svc is not None and credits_op_id:
+            credits_svc.settle_by_op_id(credits_op_id, success=True, actual_units=len(created_views))
     except IntegrationError as exc:
+        if op_cm is not None:
+            op_cm.__exit__(None, None, None)
+            op_cm = None
         with app.state.Session() as db:
             job = db.get(Record, job_id)
             if job:
                 job.payload = {**job.payload, 'status': 'failed', 'stage': '生成失败', 'error': str(exc)}
                 job.updated_at = now()
                 db.commit()
+        if credits_svc is not None and credits_op_id:
+            credits_svc.settle_by_op_id(credits_op_id, success=False, error_message=str(exc))
     except Exception as exc:
+        if op_cm is not None:
+            op_cm.__exit__(None, None, None)
+            op_cm = None
         LOG.warning('WeChat AI image job %s failed (%s)', job_id, type(exc).__name__)
         with app.state.Session() as db:
             job = db.get(Record, job_id)
@@ -526,9 +579,30 @@ def _run_wechat_job(app, job_id: str, cfg: dict, title: str, body: str, opts: di
                 job.payload = {**job.payload, 'status': 'failed', 'stage': '生成失败', 'error': '公众号配图生成中断，请稍后重试'}
                 job.updated_at = now()
                 db.commit()
+        if credits_svc is not None and credits_op_id:
+            credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='公众号配图生成中断，请稍后重试')
 
 
 def register(app, get_db, current, audit):
+    credits_svc = getattr(app.state, 'credits', None)
+    stale_media_ops = []
+    try:
+        with app.state.Session() as db:
+            for stale in db.scalars(select(Record).where(Record.kind.in_((WECHAT_JOB_KIND, COVER_JOB_KIND)))):
+                st = (stale.payload or {}).get('status')
+                if st in ('queued', 'running'):
+                    stale.payload = {**stale.payload, 'status': 'failed', 'stage': '服务重启中断', 'error': '服务重启导致生图任务中断，预扣积分已释放'}
+                    stale.updated_at = now()
+                    if (stale.payload or {}).get('credits_op_id'):
+                        stale_media_ops.append(stale.payload.get('credits_op_id'))
+            if stale_media_ops:
+                db.commit()
+        for sop_id in stale_media_ops:
+            if credits_svc is not None:
+                credits_svc.settle_by_op_id(sop_id, success=False, error_message='服务重启导致生图任务中断')
+    except Exception:
+        pass
+
     @app.get('/api/assets/media-ai/config')
     def media_ai_config(user=Depends(current), db=Depends(get_db)):
         cfg = _image_cfg(db)
@@ -595,24 +669,38 @@ def register(app, get_db, current, audit):
         if existing and existing.payload.get('status') in ('queued', 'running'):
             return {'job': _job_view(existing)}
         job_id = uid()
+        wx_payload = {
+            'draft_id': draft_id,
+            'version': data.version,
+            'requested_by': user.id,
+            'status': 'queued',
+            'progress': 5,
+            'stage': '已提交公众号配图任务，准备开始生成',
+            'include_cover': data.include_cover,
+            'body_count': data.body_count,
+            'body_ratio': data.body_ratio,
+            'assets': [],
+            'error': None,
+        }
+        credits_svc = getattr(app.state, 'credits', None)
+        if credits_svc is not None:
+            expected_units = (1 if data.include_cover else 0) + max(0, int(data.body_count or 0))
+            hold = credits_svc.reserve_credits(
+                user_id=user.id,
+                user_role=user.role,
+                team_id=user.team_id,
+                action_key='biz_ai_image_generate',
+                ref_kind='wechat_images',
+                ref_id=draft_id,
+                units=max(1, expected_units),
+            )
+            wx_payload['credits_op_id'] = hold.op_id
         job = Record(
             id=job_id,
             kind=WECHAT_JOB_KIND,
             ip_id=draft.ip_id,
             owner_id=draft.owner_id,
-            payload={
-                'draft_id': draft_id,
-                'version': data.version,
-                'requested_by': user.id,
-                'status': 'queued',
-                'progress': 5,
-                'stage': '已提交公众号配图任务，准备开始生成',
-                'include_cover': data.include_cover,
-                'body_count': data.body_count,
-                'body_ratio': data.body_ratio,
-                'assets': [],
-                'error': None,
-            },
+            payload=wx_payload,
         )
         db.add(job)
         db.commit()
@@ -660,25 +748,37 @@ def register(app, get_db, current, audit):
         if not body.strip():
             raise HTTPException(422, '当前稿件正文为空，无法根据文案生成封面')
         job_id = uid()
+        cov_payload = {
+            'draft_id': draft_id,
+            'version': data.version,
+            'requested_by': user.id,
+            'status': 'queued',
+            'progress': 5,
+            'stage': '已提交封面生成任务，准备开始生成',
+            'ratios': ratios,
+            'cover_title': cover_title,
+            'previews': [],
+            'attached_ratios': [],
+            'error': None,
+        }
+        credits_svc = getattr(app.state, 'credits', None)
+        if credits_svc is not None:
+            hold = credits_svc.reserve_credits(
+                user_id=user.id,
+                user_role=user.role,
+                team_id=user.team_id,
+                action_key='biz_ai_image_generate',
+                ref_kind='ai_cover',
+                ref_id=draft_id,
+                units=max(1, len(ratios)),
+            )
+            cov_payload['credits_op_id'] = hold.op_id
         job = Record(
             id=job_id,
             kind=COVER_JOB_KIND,
             ip_id=draft.ip_id,
             owner_id=draft.owner_id,
-            payload={
-                'draft_id': draft_id,
-                'version': data.version,
-                'media_type': media_type,
-                'requested_by': user.id,
-                'status': 'queued',
-                'progress': 5,
-                'stage': '已提交封面生成任务，准备开始生成',
-                'ratios': ratios,
-                'cover_title': cover_title,
-                'previews': [],
-                'attached_ratios': [],
-                'error': None,
-            },
+            payload={**cov_payload, 'media_type': media_type},
         )
         db.add(job)
         db.commit()

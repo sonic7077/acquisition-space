@@ -208,6 +208,20 @@ class Collector:
                 )
                 raise IntegrationError('采集服务连接异常，未扣减今日配额，请稍后重试') from None
             if not tikhub.is_retryable_upstream_400(response):
+                try:
+                    from ..credits import record_provider_call
+                    record_provider_call(
+                        self.app,
+                        provider='tikhub',
+                        endpoint=path,
+                        http_status=response.status_code,
+                        user_id=str(owner_id or 'system'),
+                        action_key='biz_material_collect',
+                        ref_kind='collection_run',
+                        ref_id=str(self.run['id']),
+                    )
+                except Exception:
+                    pass
                 return tikhub.unwrap(response)
             if attempt < 3:
                 if not mocked:
@@ -278,6 +292,20 @@ class Collector:
             items, more = backup_providers.search_backup_provider(
                 self.http, b_provider, backup_base, backup_key, platform, keyword, opts, page
             )
+            try:
+                from ..credits import record_provider_call
+                record_provider_call(
+                    self.app,
+                    provider=b_provider,
+                    endpoint=api_path,
+                    http_status=200,
+                    user_id=str(owner_id or 'system'),
+                    action_key='biz_material_collect',
+                    ref_kind='collection_run',
+                    ref_id=str(self.run['id']),
+                )
+            except Exception:
+                pass
         except httpx.HTTPError:
             self._refund_reserved_call(
                 budget_key=bkey, owner_id=owner_id, bucket='search', feature=feature,
@@ -752,10 +780,17 @@ def run_collection_job(app, key):
     run = claim(app, key, 'collection')
     if not run:
         return
+    credits_svc = getattr(app.state, 'credits', None)
+    opts = run.get('options') or {}
+    op_id = opts.get('credits_op_id')
+    op_state = credits_svc.recorder.bind_op_id(op_id) if (credits_svc is not None and op_id) else None
+    op_cm = credits_svc.recorder.use_op(op_state) if (credits_svc is not None and op_state is not None) else None
+    if op_cm is not None:
+        op_cm.__enter__()
     collector = None
+    run_err = None
     try:
         collector = Collector(app, run)
-        opts = run['options']
         if opts.get('batch_material_ids'):
             raw_cl = opts.get('comment_limit')
             cl_val = max(1, min(int(raw_cl), 100)) if raw_cl is not None else None
@@ -773,14 +808,21 @@ def run_collection_job(app, key):
         refresh_baselines(app, run['ip_id'])
         finish(app, key)
     except IntegrationError as exc:
-        finish(app, key, str(exc))
+        run_err = str(exc)
+        finish(app, key, run_err)
     except httpx.HTTPError:
-        finish(app, key, 'TikHub 连接失败或超时；未自动重试，请核对调用记录')
+        run_err = 'TikHub 连接失败或超时；未自动重试，请核对调用记录'
+        finish(app, key, run_err)
     except Exception:
-        finish(app, key, '采集发生异常，请管理员核对接口响应；已取得的数据保留')
+        run_err = '采集发生异常，请管理员核对接口响应；已取得的数据保留'
+        finish(app, key, run_err)
     finally:
         if collector:
             collector.http.close()
+        if op_cm is not None:
+            op_cm.__exit__(None, None, None)
+        if credits_svc is not None and op_id:
+            credits_svc.settle_by_op_id(op_id, success=(run_err is None), error_message=run_err or '')
     # Feishu errors are independent of collection status, never re-run paid search.
     cfg = config(app, 'feishu')
     with app.state.Session() as db:

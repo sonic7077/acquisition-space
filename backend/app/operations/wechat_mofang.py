@@ -863,6 +863,17 @@ def fetch_reference_html_safe(url: str) -> tuple[str, str]:
             if not _is_safe_public_url(current, resolve_dns=True):
                 raise ValueError("仅允许解析公网 http/https 文章链接，已拒绝内网或无效地址")
             resp = client.get(current, headers=headers)
+            try:
+                from ..credits import record_provider_call
+                record_provider_call(
+                    None,
+                    provider="wechat_fetch",
+                    endpoint="/mp_article",
+                    http_status=resp.status_code,
+                    action_key="non_billable_wechat_layout",
+                )
+            except Exception:
+                pass
             if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
                 current = urljoin(current, resp.headers["location"])
                 continue

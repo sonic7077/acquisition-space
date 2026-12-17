@@ -22,10 +22,11 @@ import {
   Video,
   MessagesSquare,
   Activity,
+  Coins,
 } from "lucide-react";
 import { api, post, type Row } from "./api";
 
-import { ROLE, Empty, Card, Badge } from "./components/ui";
+import { ROLE, Empty, Card, Badge, Modal } from "./components/ui";
 import CartoonLoading from "./components/CartoonLoading";
 import NotificationBell, { type TranscriptQueue } from "./components/NotificationBell";
 import {
@@ -50,6 +51,8 @@ import Writers from "./pages/Writers";
 import { type WriterPreference } from "./pages/MaterialWriterDialog";
 import SettingsPage from "./pages/SettingsPage";
 import PersonalSettingsPage from "./pages/PersonalSettingsPage";
+import CreditsAdminPage from "./pages/CreditsAdminPage";
+import MyCreditsPage from "./pages/MyCreditsPage";
 import UsersPage from "./pages/UsersPage";
 import Topics, { type TopicSearchRequest } from "./pages/Topics";
 import PendingMaterials from "./pages/PendingMaterials";
@@ -107,7 +110,9 @@ const GROUPS = [
     name: "管理",
     items: [
       ["users", "用户管理", Users],
+      ["credits", "积分管理", Coins],
       ["settings", "系统设置", Settings],
+      ["my-credits", "个人积分", Coins],
       ["my-settings", "个人配置", Settings],
     ],
   },
@@ -159,7 +164,9 @@ export default function App() {
     }),
     [topicSearchReq, setTopicSearchReq] = useState<TopicSearchRequest | null>(null),
     [notifPulse, setNotifPulse] = useState(0),
-    [refreshing, setRefreshing] = useState(false);
+    [refreshing, setRefreshing] = useState(false),
+    [creditBalance, setCreditBalance] = useState<Row | null>(null),
+    [creditAlert, setCreditAlert] = useState<Row | null>(null);
   const can = (feature: string) =>
     canUseFeature(me, feature) || (feature === "ops-calendar" && canUseFeature(me, "ops-tasks"));
   const canManageAccounts = can("ops-accounts");
@@ -235,6 +242,38 @@ export default function App() {
       document.removeEventListener("visibilitychange", refreshPermissions);
     };
   }, [sessionId, version]);
+  useEffect(() => {
+    if (!sessionId || me?.role === "admin") {
+      setCreditBalance(null);
+      return;
+    }
+    let active = true;
+    const fetchBal = () => {
+      api<Row>("/credits/my/balance", { cache: "no-store", retries: 0 })
+        .then((res) => { if (active && res) setCreditBalance(res); })
+        .catch(() => {});
+    };
+    fetchBal();
+    const onUpdated = () => fetchBal();
+    window.addEventListener("acq-credits-updated", onUpdated);
+    const timer =
+      Number(creditBalance?.inflight || 0) > 0
+        ? window.setInterval(fetchBal, 3000)
+        : undefined;
+    return () => {
+      active = false;
+      window.removeEventListener("acq-credits-updated", onUpdated);
+      if (timer !== undefined) window.clearInterval(timer);
+    };
+  }, [sessionId, me?.role, version, page, creditBalance?.inflight]);
+  useEffect(() => {
+    const onInsufficient = (evt: Event) => {
+      const ce = evt as CustomEvent<Row>;
+      if (ce.detail) setCreditAlert(ce.detail);
+    };
+    window.addEventListener("acq-insufficient-credits", onInsufficient);
+    return () => window.removeEventListener("acq-insufficient-credits", onInsufficient);
+  }, []);
   useEffect(() => {
     clearRowsCache();
     if (!sessionId) {
@@ -789,6 +828,30 @@ export default function App() {
                 </div>
               );
             })()}
+            {me.role !== "admin" && creditBalance && (
+              <button
+                type="button"
+                className="text-button"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  background: "rgba(37, 99, 235, 0.08)",
+                  fontSize: 13,
+                  fontWeight: 600,
+                }}
+                onClick={() => go("my-credits")}
+                title="查看个人积分明细与外部操作消耗"
+              >
+                <Coins size={14} />
+                <span>可用积分 {creditBalance.available}</span>
+                {Number(creditBalance.inflight || 0) > 0 && (
+                  <small style={{ color: "var(--muted)", fontWeight: 400 }}>(冻结 {creditBalance.inflight})</small>
+                )}
+              </button>
+            )}
             <NotificationBell
               items={notifItems}
               unreadCount={notifUnread}
@@ -843,6 +906,8 @@ export default function App() {
                     knowledge: "让已有知识成为写手的可靠依据。",
                     settings: "统一管理模型、密钥与外部服务。",
                     "my-settings": "仅对当前账号有效的个人配置、专属声音克隆、禅境数字人、登录密码修改与微信公众号接入，数据独立隔离。",
+                    "my-credits": "查看当前可用积分、进行中冻结、消费与充值流水，以及个人凭证操作明细。",
+                    credits: "全平台成员与操作项积分消耗统计、外部供应商只读余额对账与规则配置。",
                     writers: "完善老板档案并生成老板说明书存入知识库，统一管理默认写手表达规则。",
                   } as Row
                 )[page] || "每一步有记录，让团队协作更清晰。"}
@@ -901,6 +966,10 @@ export default function App() {
             }} />
           ) : page === "settings" ? (
             <SettingsPage {...ctx} initialTab={selectedSettingsTab} />
+          ) : page === "credits" ? (
+            <CreditsAdminPage {...ctx} />
+          ) : page === "my-credits" ? (
+            <MyCreditsPage {...ctx} />
           ) : page === "my-settings" ? (
             <PersonalSettingsPage {...ctx} />
           ) : page === "users" ? (
@@ -966,6 +1035,33 @@ export default function App() {
             api<Row>("/ops/nodes").then(setExecInfo).catch(() => {});
           }}
         />
+      )}
+      {creditAlert && (
+        <Modal title="积分不足，操作已拦截" onClose={() => setCreditAlert(null)}>
+          <div style={{ display: "grid", gap: 12 }}>
+            <p style={{ margin: 0, lineHeight: 1.6 }}>
+              {String(creditAlert.message || "当前可用积分不足以发起该操作，请联系管理员重置或充值积分。")}
+            </p>
+            <div style={{ fontSize: 13, color: "var(--muted)" }}>
+              当前可用积分：<strong>{creditAlert.available_credits ?? "—"}</strong> · 本操作需要：<strong>{creditAlert.required_credits ?? "—"}</strong>
+            </div>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => {
+                  setCreditAlert(null);
+                  go("my-credits");
+                }}
+              >
+                查看个人积分流水
+              </button>
+              <button type="button" className="primary" onClick={() => setCreditAlert(null)}>
+                知道了
+              </button>
+            </div>
+          </div>
+        </Modal>
       )}
       {toast && (
         <div className="toast" role="status">

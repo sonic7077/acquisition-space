@@ -822,11 +822,35 @@ def transcribe_remotely(http, app, settings, audio):
 
 
 def request_cloud_asr(http, url, key, model, audio):
-    with audio.open('rb') as stream:
-        response = http.post(url, headers={'Authorization': 'Bearer ' + key},
-                             files={'file': ('original-audio.wav', stream, 'audio/wav')},
-                             data={'model': model, 'response_format': 'json'},
-                             timeout=115)
+    import time as _time
+    from ..credits import record_provider_call
+    started = _time.monotonic()
+    status = 0
+    try:
+        with audio.open('rb') as stream:
+            response = http.post(url, headers={'Authorization': 'Bearer ' + key},
+                                 files={'file': ('original-audio.wav', stream, 'audio/wav')},
+                                 data={'model': model, 'response_format': 'json'},
+                                 timeout=115)
+        status = response.status_code
+    finally:
+        secs = 0.0
+        try:
+            with wave.open(str(audio), 'rb') as w:
+                secs = round(w.getnframes() / float(w.getframerate() or 1), 2)
+        except Exception:
+            secs = 0.0
+        record_provider_call(
+            None,
+            provider='cloud_asr',
+            endpoint='/audio/transcriptions',
+            model=str(model or ''),
+            units=secs if secs > 0 else 1.0,
+            unit_type='seconds' if secs > 0 else 'calls',
+            http_status=status or 502,
+            duration_ms=int((_time.monotonic() - started) * 1000),
+            action_key='biz_transcript_extract',
+        )
     if response.status_code != 200:
         if response.status_code == 404:
             raise IntegrationError('语音转写服务返回 HTTP 404；当前接口不支持 /audio/transcriptions，请管理员核对语音转写地址与模型或安装本机 Whisper')
@@ -1200,6 +1224,9 @@ def execute_transcript(app, key, prepared, audit):
 
     cache_dir = transcript_cache_dir(app, key)
     keep_cache = False
+    credits_svc = getattr(app.state, 'credits', None)
+    credits_op_id = None
+    op_cm = None
     try:
         prune_stale_transcript_caches(app)
         with app.state.Session() as db:
@@ -1209,6 +1236,25 @@ def execute_transcript(app, key, prepared, audit):
             saved_urls = cached_material_media_urls(material_row.payload)
             material_title = (material_row.payload.get('title') or '视频素材')[:60]
             retries_so_far = int(row.payload.get('retries') or 0)
+            credits_op_id = row.payload.get('credits_op_id')
+            if not credits_op_id and credits_svc is not None:
+                owner_user = db.get(User, user_id)
+                hold = credits_svc.reserve_credits(
+                    user_id=user_id,
+                    user_role=owner_user.role if owner_user else 'member',
+                    team_id=owner_user.team_id if owner_user else None,
+                    action_key='biz_transcript_extract',
+                    ref_kind='material',
+                    ref_id=str(material_id),
+                )
+                credits_op_id = hold.op_id
+                row.payload = {**row.payload, 'credits_op_id': credits_op_id}
+                db.commit()
+        if credits_svc is not None and credits_op_id:
+            op_state = credits_svc.recorder.bind_op_id(credits_op_id)
+            if op_state is not None:
+                op_cm = credits_svc.recorder.use_op(op_state)
+                op_cm.__enter__()
         with client(app) as http:
             ckpt = load_checkpoint(cache_dir)
             audio_target = cache_dir / 'audio.wav'
@@ -1341,7 +1387,15 @@ def execute_transcript(app, key, prepared, audit):
             audit(db, user, '提取素材逐字稿', material_id)
             db.commit()
         cleanup_transcript_cache(app, key)
+        if op_cm is not None:
+            op_cm.__exit__(None, None, None)
+            op_cm = None
+        if credits_svc is not None and credits_op_id:
+            credits_svc.settle_by_op_id(credits_op_id, success=True)
     except Exception as exc:
+        if op_cm is not None:
+            op_cm.__exit__(None, None, None)
+            op_cm = None
         if isinstance(exc, HTTPException):
             error = exc
         elif isinstance(exc, IntegrationError):
@@ -1356,12 +1410,18 @@ def execute_transcript(app, key, prepared, audit):
         has_partial_download = (cache_dir / 'original.media.part').is_file()
         if not (keep_cache or (has_partial_download and error.status_code >= 500)):
             cleanup_transcript_cache(app, key)
+        final_failed = True
         with app.state.Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             row = db.get(Record, key)
             if row and row.payload.get('token') == token:
-                record_failure(row, error.detail, retryable=error.status_code >= 500)
+                err_msg = str(error.detail.get('message') if isinstance(error.detail, dict) else error.detail or '')
+                record_failure(row, err_msg, retryable=error.status_code >= 500)
+                final_failed = row.payload.get('status') == 'failed'
                 db.commit()
+        if final_failed and credits_svc is not None and credits_op_id:
+            err_msg = str(error.detail.get('message') if isinstance(error.detail, dict) else error.detail or '')
+            credits_svc.settle_by_op_id(credits_op_id, success=False, error_message=err_msg)
         raise error from None
     return text, user_id
 
@@ -1459,6 +1519,17 @@ def register(app, audit, authenticated_user):
             if background:
                 checked_settings(db, local_whisper(), require_collection=not has_free_source)
             row = enqueue_transcript(db, material, user.id, retry=True)
+            credits_svc = getattr(app.state, 'credits', None)
+            if row and credits_svc is not None and not row.payload.get('credits_op_id'):
+                hold = credits_svc.reserve_credits(
+                    user_id=user.id,
+                    user_role=user.role,
+                    team_id=user.team_id,
+                    action_key='biz_transcript_extract',
+                    ref_kind='material',
+                    ref_id=key,
+                )
+                row.payload = {**row.payload, 'credits_op_id': hold.op_id}
             cache_id = row.id
             if background:
                 db.commit()

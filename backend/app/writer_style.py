@@ -141,14 +141,21 @@ def analyze(app, settings, speaker, document, *, requirements=False):
     elif speaker == '所提交的样本':
         prompt += ('\n未指定发言人时，单一作者的文本可整体作为表达样本。'
                    '发现多个发言人且无法区分时返回空数组。')
+    from .credits import post_chat_completions
     try:
         with client(app) as model_client:
-            response = model_client.post(settings['base_url'].rstrip('/') + '/chat/completions',
-                headers={'Authorization': 'Bearer ' + app.state.secrets.decrypt(settings['api_key_encrypted'])},
-                json={'model': settings['model'], 'max_tokens': 2400, 'messages': [
+            response = post_chat_completions(
+                app,
+                base_url=settings['base_url'],
+                api_key=app.state.secrets.decrypt(settings['api_key_encrypted']),
+                model=settings['model'],
+                payload={'model': settings['model'], 'max_tokens': 2400, 'messages': [
                     {'role': 'system', 'content': prompt},
                     {'role': 'user', 'content': json.dumps({'speaker': speaker, 'document': document}, ensure_ascii=False)},
-                ]})
+                ]},
+                client=model_client,
+                action_key='non_billable_rule_extract',
+            )
         response.raise_for_status()
         result = Analysis.model_validate_json(model_body(response))
     except (httpx.HTTPError, ModelResponseError, ValidationError):

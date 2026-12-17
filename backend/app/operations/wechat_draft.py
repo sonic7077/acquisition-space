@@ -188,6 +188,17 @@ def _get_stable_token(client: httpx.Client, app_id: str, app_secret: str) -> tup
             "force_refresh": False,
         },
     )
+    try:
+        from ..credits import record_provider_call
+        record_provider_call(
+            None,
+            provider="wechat_official",
+            endpoint="/cgi-bin/stable_token",
+            http_status=tok_resp.status_code,
+            action_key="non_billable_ops_wechat",
+        )
+    except Exception:
+        pass
     tok_resp.raise_for_status()
     tok_data = tok_resp.json()
     access_token = tok_data.get("access_token")

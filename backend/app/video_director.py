@@ -161,9 +161,18 @@ def _call_director_llm(
             {'role': 'user', 'content': user_payload},
         ],
     }
+    from .credits import post_chat_completions
     try:
         with http_client(app, timeout=timeout) as client:
-            resp = client.post(endpoint, headers={'Authorization': 'Bearer ' + api_key}, json=body)
+            resp = post_chat_completions(
+                app,
+                base_url=str(cfg['base_url']),
+                api_key=api_key,
+                model=model_name,
+                payload=body,
+                client=client,
+                action_key='biz_video_generate',
+            )
             resp.raise_for_status()
             return model_body(resp, structured=False, model_name=model_name)
     except Exception as exc:

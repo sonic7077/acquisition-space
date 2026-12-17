@@ -184,7 +184,19 @@ def register(app, get_db, current, audit):
         active = [r for r in db.scalars(select(Record).where(Record.kind == 'collection_runs', Record.ip_id == ip_id)) if r.owner_id == user.id and r.payload.get('status') in ('queued', 'running') and r.payload.get('task') == task]
         if len(active) >= 3:
             raise HTTPException(409, '当前范围已有3个等待或运行中的任务，请稍后提交')
-        result = queue(db, user.id, ip_id, task, opts)
+        opts_with_credits = dict(opts or {})
+        credits_svc = getattr(app.state, 'credits', None)
+        if task == 'collection' and credits_svc is not None and not opts_with_credits.get('credits_op_id'):
+            hold = credits_svc.reserve_credits(
+                user_id=user.id,
+                user_role=user.role,
+                team_id=user.team_id,
+                action_key='biz_material_collect',
+                ref_kind='collection_run',
+                ref_id=str(opts_with_credits.get('material_id') or opts_with_credits.get('keywords') or 'batch'),
+            )
+            opts_with_credits['credits_op_id'] = hold.op_id
+        result = queue(db, user.id, ip_id, task, opts_with_credits)
         audit(db, user, '提交' + task + '任务', result['id'])
         return result
 

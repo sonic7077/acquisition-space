@@ -187,6 +187,8 @@ def _run_primary_locked(app):
     with Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         current_ts = now()
+        credits_svc = getattr(app.state, 'credits', None)
+        stale_ops = []
         for stale in db.scalars(
             select(Record).where(
                 Record.kind == 'jobs',
@@ -196,6 +198,8 @@ def _run_primary_locked(app):
             if stale.payload.get('lease_until', '') < current_ts:
                 stale.payload = {**stale.payload, 'status': 'failed', 'error': '执行器中断；请核对后手动重新生成，避免重复计费'}
                 stale.updated_at = current_ts
+                if stale.payload.get('credits_op_id'):
+                    stale_ops.append((stale.payload.get('credits_op_id'), '执行器中断超时'))
         row = db.scalar(
             select(Record)
             .where(
@@ -207,8 +211,12 @@ def _run_primary_locked(app):
         )
         if not row:
             db.commit()
+            for sop_id, s_msg in stale_ops:
+                if credits_svc is not None:
+                    credits_svc.settle_by_op_id(sop_id, success=False, error_message=s_msg)
             return False
         job_id, ip_id, owner_id, ctx = row.id, row.ip_id, row.owner_id, row.payload['context']
+        credits_op_id = row.payload.get('credits_op_id')
         owner = db.get(User, owner_id)
         settings = db.get(Record, 'system-settings')
         config = settings.payload.get('model', {}) if settings else {}
@@ -216,26 +224,41 @@ def _run_primary_locked(app):
                 or not has_feature(db, owner, writing_feature(ctx))):
             row.payload = {**row.payload, 'status': 'failed', 'error': '提交者权限已变更，任务已取消'}
             db.commit()
+            for sop_id, s_msg in stale_ops:
+                if credits_svc is not None:
+                    credits_svc.settle_by_op_id(sop_id, success=False, error_message=s_msg)
+            if credits_svc is not None and credits_op_id:
+                credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='提交者权限已变更，任务已取消')
             return True
         if not demand_current(db, owner, ctx):
             row.payload = {**row.payload, 'status': 'failed', 'error': '需求证据已失效、变更或权限不足，请重新整理需求'}
             db.commit()
+            if credits_svc is not None and credits_op_id:
+                credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='需求证据已失效或权限不足')
             return True
         if not default_inputs_current(db, owner, ctx) or not material_inputs_current(db, owner, ctx):
             row.payload = {**row.payload, 'status': 'failed', 'error': '写手规则或素材/评论权限已变更，请重新预览'}
             db.commit()
+            if credits_svc is not None and credits_op_id:
+                credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='写手规则或素材权限已变更')
             return True
         if not owner or not rewrite_inputs_current(db, owner, ip_id, ctx):
             row.payload = {**row.payload, 'status': 'failed', 'error': '写手已归档或原稿不可用，请重新选择'}
             db.commit()
+            if credits_svc is not None and credits_op_id:
+                credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='写手已归档或原稿不可用')
             return True
         if not owner or not sources_current(db, owner, ctx):
             row.payload = {**row.payload, 'status': 'failed', 'error': '引用知识已变更或失效，请重新生成写作上下文后提交'}
             db.commit()
+            if credits_svc is not None and credits_op_id:
+                credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='引用知识已变更或失效')
             return True
         if not config.get('enabled') or not all(config.get(k) for k in ('base_url', 'model', 'api_key_encrypted')):
             row.payload = {**row.payload, 'status': 'failed', 'error': '模型配置不完整或未启用'}
             db.commit()
+            if credits_svc is not None and credits_op_id:
+                credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='模型配置不完整或未启用')
             return True
         lease_until = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
         started_at = now()
@@ -250,6 +273,13 @@ def _run_primary_locked(app):
         }
         row.updated_at = started_at
         db.commit()
+    for sop_id, s_msg in stale_ops:
+        if credits_svc is not None:
+            credits_svc.settle_by_op_id(sop_id, success=False, error_message=s_msg)
+    op_state = credits_svc.recorder.bind_op_id(credits_op_id) if (credits_svc is not None and credits_op_id) else None
+    op_cm = credits_svc.recorder.use_op(op_state) if (credits_svc is not None and op_state is not None) else None
+    if op_cm is not None:
+        op_cm.__enter__()
     body = None
     parsed = None
     try:
@@ -268,8 +298,20 @@ def _run_primary_locked(app):
         # This gateway can return tool calls for structured jobs unless JSON mode is explicit.
         if structured and urlsplit(endpoint).hostname == 'api.apikey.fan':
             request_body['response_format'] = {'type': 'json_object'}
+        from .credits import post_chat_completions
         with httpx.Client(timeout=httpx.Timeout(120, connect=15), follow_redirects=False, trust_env=False) as client:
-            response = client.post(endpoint, headers={'Authorization': 'Bearer ' + key}, json=request_body)
+            response = post_chat_completions(
+                app,
+                base_url=config['base_url'],
+                api_key=key,
+                model=model_name,
+                payload=request_body,
+                client=client,
+                user_id=str(row.owner_id or 'system'),
+                action_key='biz_ai_copywriting',
+                ref_kind='writing_job',
+                ref_id=str(job_id),
+            )
             response.raise_for_status()
             try:
                 body = model_body(response, structured=structured, model_name=model_name)
@@ -310,7 +352,18 @@ def _run_primary_locked(app):
                 }
                 if structured:
                     retry_body['response_format'] = {'type': 'json_object'}
-                retry_resp = client.post(endpoint, headers={'Authorization': 'Bearer ' + key}, json=retry_body)
+                retry_resp = post_chat_completions(
+                    app,
+                    base_url=config['base_url'],
+                    api_key=key,
+                    model=model_name,
+                    payload=retry_body,
+                    client=client,
+                    user_id=str(row.owner_id or 'system'),
+                    action_key='biz_ai_copywriting',
+                    ref_kind='writing_job',
+                    ref_id=str(job_id),
+                )
                 if retry_resp.status_code in (400, 422) and 'response_format' in retry_body and 'response_format' not in request_body:
                     raise first_exc from None
                 retry_resp.raise_for_status()
@@ -367,6 +420,9 @@ def _run_primary_locked(app):
         except Exception:
             web_suggestions = None
 
+    if op_cm is not None:
+        op_cm.__exit__(None, None, None)
+    settled_final = False
     with Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         job = db.get(Record, job_id)
@@ -427,7 +483,10 @@ def _run_primary_locked(app):
                 ('draft_id' if result_kind == 'drafts' else 'analysis_id'): draft.id,
             }
         job.updated_at = now()
+        final_ok = job.payload.get('status') == 'completed'
         db.commit()
+    if credits_svc is not None and credits_op_id:
+        credits_svc.settle_by_op_id(credits_op_id, success=final_ok, error_message=error or '')
     return True
 
 

@@ -131,12 +131,15 @@ def _try_llm_json(llm_cfg: dict[str, str] | None, system_prompt: str, user_promp
     if not llm_cfg:
         return None
     endpoint = llm_cfg['base_url'] if llm_cfg['base_url'].endswith('/chat/completions') else llm_cfg['base_url'] + '/chat/completions'
+    from .credits import post_chat_completions
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout, connect=5.0), trust_env=False) as client:
-            resp = client.post(
-                endpoint,
-                headers={'Authorization': f'Bearer {llm_cfg["api_key"]}', 'Content-Type': 'application/json'},
-                json={
+            resp = post_chat_completions(
+                None,
+                base_url=llm_cfg['base_url'],
+                api_key=llm_cfg['api_key'],
+                model=llm_cfg['model'],
+                payload={
                     'model': llm_cfg['model'],
                     'temperature': 0.25,
                     'messages': [
@@ -144,6 +147,8 @@ def _try_llm_json(llm_cfg: dict[str, str] | None, system_prompt: str, user_promp
                         {'role': 'user', 'content': user_prompt},
                     ],
                 },
+                client=client,
+                action_key='non_billable_rule_extract',
             )
             if not resp.is_success:
                 return None

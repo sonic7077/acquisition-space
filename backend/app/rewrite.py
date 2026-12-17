@@ -287,7 +287,7 @@ def register(app,get_db,current,audit):
         config=db.get(Record,'system-settings');model=config.payload.get('model',{}) if config else {}
         if not model.get('enabled') or not all(model.get(k) for k in ('base_url','model','api_key_encrypted')):raise HTTPException(409,'管理员尚未启用模型配置，可先预览或导出改编提示包')
         queued_at = now()
-        job=Record(kind='jobs',ip_id=ctx['ip_id'],owner_id=user.id,payload={
+        job_payload = {
             'status':'queued',
             'progress':5,
             'stage':'改编任务已排队，等待后台执行',
@@ -296,6 +296,18 @@ def register(app,get_db,current,audit):
             'attempts':0,
             'request_id':data.request_id,
             'input_hash':digest,
-        })
+        }
+        credits_svc = getattr(app.state, 'credits', None)
+        if credits_svc is not None:
+            hold = credits_svc.reserve_credits(
+                user_id=user.id,
+                user_role=user.role,
+                team_id=user.team_id,
+                action_key='biz_ai_copywriting',
+                ref_kind='rewrite_draft',
+                ref_id=str(key),
+            )
+            job_payload['credits_op_id'] = hold.op_id
+        job=Record(kind='jobs',ip_id=ctx['ip_id'],owner_id=user.id,payload=job_payload)
         db.add(job);db.flush();audit(db,user,'提交写手改编',job.id)
         return _job_for_rewrite_dialog(job, user)

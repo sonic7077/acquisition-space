@@ -220,10 +220,16 @@ class MiniMaxTTSClient:
         return {'GroupId': self.group_id} if self.group_id else {}
 
     def _request_json(self, method: str, path: str, *, json_body=None, data=None, files=None, retryable: bool = False) -> dict:
+        from ..credits import record_provider_call
         url = f'{self.base_url}{path}'
         delays = (*RETRY_DELAYS, None) if retryable else (None,)
         last_error: IntegrationError | None = None
+        cred_scope = getattr(self, 'credential_scope', 'system')
         for delay in delays:
+            started = time.monotonic()
+            status = 0
+            trace_id = ''
+            chars = 0
             try:
                 response = self._http.request(
                     method,
@@ -234,12 +240,46 @@ class MiniMaxTTSClient:
                     data=data,
                     files=files,
                 )
+                status = response.status_code
             except httpx.HTTPError as exc:
+                record_provider_call(
+                    None,
+                    provider='minimax_tts',
+                    endpoint=path,
+                    model=self.model,
+                    credential_scope=cred_scope,
+                    units=0.0,
+                    unit_type='calls',
+                    http_status=502,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                )
                 last_error = IntegrationError(f'音频服务请求连接失败（{type(exc).__name__}）')
                 if delay is not None:
                     self._sleep(delay)
                     continue
                 raise last_error from None
+            envelope_for_log = None
+            try:
+                envelope_for_log = response.json()
+                if isinstance(envelope_for_log, dict):
+                    trace_id = str(envelope_for_log.get('trace_id') or '')
+                    ei = envelope_for_log.get('extra_info')
+                    if isinstance(ei, dict) and ei.get('usage_characters') is not None:
+                        chars = int(ei.get('usage_characters') or 0)
+            except Exception:
+                envelope_for_log = None
+            record_provider_call(
+                None,
+                provider='minimax_tts',
+                endpoint=path,
+                model=self.model,
+                credential_scope=cred_scope,
+                request_id=trace_id,
+                units=float(chars) if chars > 0 else 1.0,
+                unit_type='chars' if chars > 0 else 'calls',
+                http_status=status,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
             if response.status_code in RETRYABLE_HTTP_STATUS and delay is not None:
                 self._sleep(delay)
                 continue

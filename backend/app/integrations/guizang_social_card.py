@@ -1686,12 +1686,15 @@ def _plan_boss_queries_with_llm(
         + (f'排除词：{", ".join(excluded[:8])}\n' if excluded else '')
         + f'老板说明书核心内容：\n{boss_core_text[:1500]}\n'
     )
+    from ..credits import post_chat_completions
     try:
         with httpx.Client(timeout=httpx.Timeout(18.0, connect=6.0), follow_redirects=False, trust_env=False) as client:
-            resp = client.post(
-                endpoint,
-                headers={'Authorization': 'Bearer ' + llm_config['api_key']},
-                json={
+            resp = post_chat_completions(
+                None,
+                base_url=llm_config['base_url'],
+                api_key=llm_config['api_key'],
+                model=llm_config['model'],
+                payload={
                     'model': llm_config['model'],
                     'messages': [
                         {'role': 'system', 'content': '只输出合法 JSON 数组，不要输出任何额外说明或代码围栏。'},
@@ -1700,6 +1703,8 @@ def _plan_boss_queries_with_llm(
                     'max_tokens': 650,
                     'temperature': 0.2,
                 },
+                client=client,
+                action_key='non_billable_wechat_layout',
             )
             if not resp.is_success:
                 return None

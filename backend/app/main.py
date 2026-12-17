@@ -201,7 +201,31 @@ def create_app(data_dir=None):
             ensure_guizang_runtime_async(folder)
         except Exception:
             pass
+        try:
+            _app.state.credits.start_background_tasks()
+            if 'PYTEST_CURRENT_TEST' not in os.environ:
+                from threading import Thread
+
+                def _auto_init_credits_users():
+                    try:
+                        with Session() as init_db:
+                            active_users = [
+                                {'id': u.id, 'role': u.role, 'team_id': u.team_id}
+                                for u in init_db.scalars(select(User).where(User.active.is_(True)))
+                            ]
+                        _app.state.credits.batch_init_existing_users(active_users)
+                    except Exception:
+                        pass
+
+                Thread(target=_auto_init_credits_users, name='credits-auto-init', daemon=True).start()
+        except Exception:
+            pass
         yield
+        try:
+            _app.state.credits.stop()
+            _app.state.credits_engine.dispose()
+        except Exception:
+            pass
 
     app = FastAPI(title='获客空间', version='0.1.0', lifespan=lifespan)
     app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -214,6 +238,8 @@ def create_app(data_dir=None):
     engine, Session = database(folder / 'system.db')
     app.state.Session = Session
     app.state.secrets = SecretStore(folder)
+    from .credits import init_credits, register_credit_routes
+    init_credits(app, folder, Session)
     metrics_tracker = MetricsTracker()
     app.state.metrics_tracker = metrics_tracker
     with Session() as db:
@@ -710,6 +736,16 @@ def create_app(data_dir=None):
         db.add(u)
         db.flush()
         audit(db, user, '新增用户', u.id)
+        try:
+            if u.role != 'admin' and getattr(app.state, 'credits', None) is not None:
+                app.state.credits.ensure_user_credit_account(
+                    user_id=u.id,
+                    user_role=u.role,
+                    team_id=u.team_id,
+                    grant_initial=True,
+                )
+        except Exception:
+            pass
         return public_user(u)
 
     @app.patch('/api/users/{key}')
@@ -1546,7 +1582,19 @@ def create_app(data_dir=None):
         model = setting_data(db).get('model', {})
         if not model.get('base_url') or not model.get('model') or not model.get('api_key_encrypted') or not model.get('enabled'):
             raise HTTPException(409, '管理员尚未启用模型配置；可先导出写作上下文包')
-        row = Record(kind='jobs', ip_id=data.ip_id, owner_id=user.id, payload={'status': 'queued', 'context': ctx, 'attempts': 0})
+        job_payload = {'status': 'queued', 'context': ctx, 'attempts': 0}
+        credits_svc = getattr(app.state, 'credits', None)
+        if credits_svc is not None:
+            hold = credits_svc.reserve_credits(
+                user_id=user.id,
+                user_role=user.role,
+                team_id=user.team_id,
+                action_key='biz_ai_copywriting',
+                ref_kind='writing_job',
+                ref_id=str(data.ip_id or 'generic'),
+            )
+            job_payload['credits_op_id'] = hold.op_id
+        row = Record(kind='jobs', ip_id=data.ip_id, owner_id=user.id, payload=job_payload)
         db.add(row)
         db.flush()
         audit(db, user, '提交写作任务', row.id)
@@ -3020,6 +3068,7 @@ def create_app(data_dir=None):
     register_operations(app, authenticated_user)
     from .operations.agent_routes import register_agent_routes
     register_agent_routes(app)
+    register_credit_routes(app, current=current, get_db=get_db, audit=audit)
 
     dist = Path(__file__).resolve().parents[2] / 'frontend' / 'dist'
     if dist.exists():

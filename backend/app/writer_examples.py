@@ -1178,8 +1178,11 @@ def _try_llm_question_guides(industry: str, questions: list[str], app: Any) -> l
         return _LLM_GUIDE_CACHE[cache_key]
     try:
         with app.state.Session() as db:
-            row = db.get(Record, 'model')
-            cfg = dict(row.payload or {}) if row and isinstance(row.payload, dict) else {}
+            sys_row = db.get(Record, 'system-settings')
+            cfg = dict((sys_row.payload or {}).get('model') or {}) if sys_row and isinstance(sys_row.payload, dict) else {}
+            if not cfg:
+                row = db.get(Record, 'model')
+                cfg = dict(row.payload or {}) if row and isinstance(row.payload, dict) else {}
         if not cfg.get('enabled') or not cfg.get('base_url') or not cfg.get('model') or not cfg.get('api_key_encrypted'):
             return None
         api_key = app.state.secrets.decrypt(cfg['api_key_encrypted'])
@@ -1194,11 +1197,14 @@ def _try_llm_question_guides(industry: str, questions: list[str], app: Any) -> l
             '4. 严禁混入其他无关行业（例如用户问宠物就绝不能出现保险/装修词）。只输出 JSON，不要多余解释。'
         )
         user_payload = {'industry': industry, 'questions': [f'{i + 1}. {q}' for i, q in enumerate(questions)]}
-        with httpx.Client(timeout=12.0) as client:
-            resp = client.post(
-                str(cfg['base_url']).rstrip('/') + '/chat/completions',
-                headers={'Authorization': f'Bearer {api_key}'},
-                json={
+        from .credits import post_chat_completions
+        with httpx.Client(timeout=12.0, trust_env=False) as client:
+            resp = post_chat_completions(
+                app,
+                base_url=str(cfg['base_url']),
+                api_key=api_key,
+                model=cfg['model'],
+                payload={
                     'model': cfg['model'],
                     'temperature': 0.35,
                     'max_tokens': 2400,
@@ -1207,6 +1213,8 @@ def _try_llm_question_guides(industry: str, questions: list[str], app: Any) -> l
                         {'role': 'user', 'content': json.dumps(user_payload, ensure_ascii=False)},
                     ],
                 },
+                client=client,
+                action_key='non_billable_rule_extract',
             )
             resp.raise_for_status()
             content = resp.json()['choices'][0]['message']['content']
