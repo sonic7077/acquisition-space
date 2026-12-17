@@ -1,0 +1,9 @@
+interface:
+  display_name: "Writing Agent Pro"
+  short_description: "用匿名风格包写文案，并从确认定稿中迭代用户偏好"
+  brand_color: "#2563EB"
+  default_prompt: "使用 $writing-agent-pro 根据我的话题写一篇朋友圈文案；如果我确认定稿，请保存并累计偏好样本。"
+
+policy:
+  allow_implicit_invocation: true
+

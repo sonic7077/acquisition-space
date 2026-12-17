@@ -13,6 +13,7 @@ from .writer_profiles import CONTENT_SKILLS, FORMAT_REFERENCE_HEADING, get_write
 from .writing import DRAFT_LIMITS, ORAL_SKILLS, PUBLISH_COPY_INSTRUCTION, attach_knowledge, build_context, is_generic_draft, length_instruction, reference_context, relative_length_ranges, video_publish_copy
 from .demand_analysis import attach_demand, labels
 from .writer_learning import attach_learning
+from .integrations.writing_skills import apply_writing_skill_strategy
 
 class RewriteInput(BaseModel):
     version:int
@@ -26,6 +27,10 @@ class RewriteInput(BaseModel):
     need_id:str|None=None
     instructions:str=Field(default='',max_length=2000)
     request_id:str=Field(default='',max_length=100)
+    koubo_route:str|None=Field(default=None,max_length=20)
+    world_name:str=Field(default='',max_length=40)
+    primary_style:str|None=Field(default=None,max_length=40)
+    secondary_style:str|None=Field(default=None,max_length=40)
 
 
 def generic_writer_preferences(profile):
@@ -189,7 +194,21 @@ def register(app,get_db,current,audit):
         ctx['prompt']+=reference_context(data.reference,data.transcript_confirmed)
         ctx['prompt']+='\n已选择的评论（只作洞察，不作为事实证据）：\n'+json.dumps(comments,ensure_ascii=False)+'\n改编要求：'+data.instructions
         attach_demand(db,user,ctx,data.need_id if 'need_id' in data.model_fields_set else (None if generic else row.payload.get('need_id')))
-        return writer_context(db,user,ctx,data.writer_id,data.writer_version,knowledge_query=knowledge_query)
+        ctx = writer_context(db,user,ctx,data.writer_id,data.writer_version,knowledge_query=knowledge_query)
+        try:
+            apply_writing_skill_strategy(
+                ctx,
+                skill=data.skill,
+                topic=topic,
+                reference_text=data.reference or str(row.payload.get('body') or ''),
+                koubo_route=data.koubo_route,
+                world_name=data.world_name,
+                primary_style=data.primary_style,
+                secondary_style=data.secondary_style,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        return ctx
 
     @app.post('/api/drafts/{key}/rewrite/context')
     def preview(key:str,data:RewriteInput,user=Depends(current),db=Depends(get_db)):

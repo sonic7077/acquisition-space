@@ -46,7 +46,14 @@ function formatCheckDetail(check: ReviewCheck): string | undefined {
       .slice(0, 3)
       .map((h) => `「${h.matched}」`)
       .join("、");
-    return `发现 ${check.hit_count ?? check.style_hits.length} 处高频模板词或禁用句式（如 ${sample}）`;
+    return `发现 ${check.hit_count ?? check.style_hits.length} 处高频模板词或 AI 指纹（如 ${sample}）`;
+  }
+  if (check.issues?.length) {
+    const sample = check.issues
+      .slice(0, 3)
+      .map((i) => `${i.type}：${i.matched}`)
+      .join("；");
+    return `发现 ${check.hit_count ?? check.issues.length} 处复审提示（${sample}）`;
   }
   if (check.id === "reference_title") {
     return "标题与对标作品重复，建议改用自己的标题";

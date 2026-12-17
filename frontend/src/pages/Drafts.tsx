@@ -243,7 +243,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                   <button className="text-button" type="button" onClick={() => setRewrite(current)}>适配改写</button>
                 </div>
               </div>
-              {current.writer_snapshot&&<Notice>写手：{current.writer_snapshot.name}{current.skill !== "viral-rewrite-writer" && current.word_limit ? ` · 正文上限${current.word_limit}字` : ""}{current.parent_draft_id?" · 由原稿生成":""}</Notice>}
+              {current.writer_snapshot&&<Notice>写手：{current.writer_snapshot.name}{current.skill !== "viral-rewrite-writer" && current.word_limit ? ` · 正文上限${current.word_limit}字` : ""}{current.writing_strategy?.koubo?.name ? ` · 口播分型：${current.writing_strategy.koubo.name}` : ""}{current.writing_strategy?.style_pack?.primary_style ? ` · 风格包：${current.writing_strategy.style_pack.primary_style}${current.writing_strategy.style_pack.secondary_style ? ` + ${current.writing_strategy.style_pack.secondary_style}` : ""}` : ""}{current.parent_draft_id?" · 由原稿生成":""}</Notice>}
               {demand && (
                 <details className="draft-output-details">
                   <summary>{demand.source_kind === 'leads' ? '来源线索' : `关联需求：${demand.title}`} · 提交时快照</summary>
@@ -283,6 +283,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               )}
               <ReviewChecks
                 checks={current.checks}
+                deliveryPack={current.delivery_pack}
                 onCleanFormat={!current.read_only ? fields => openEditor(current, fields) : undefined}
                 draftData={!current.read_only ? {
                   draft_id: current.id,

@@ -276,7 +276,47 @@ _REGEX_RULES: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
         '夸张网络化比喻',
         '改为贴合真实场景的自然描写',
     ),
+    # 融合 gameworld-science-koubo / dbs-ai-check 去 AI 指纹项
+    (
+        re.compile(r'(?:很多人|大家|你|对方)?(?:看到这里|听到这里|列完|算完|看完)[^。！？\n]{0,8}?(?:会沉默|会愣一下|会倒吸一口凉气|可能也会愣)'),
+        'AI指纹',
+        '替读者演假反应',
+        '不要替读者描写现场反应，改为客观推测结果（如「列完常常会发现」）',
+    ),
+    (
+        re.compile(r'(?:你值得拥有|你值得更好|你值得被|你值得拥有更好的)[^。！？\n]{0,18}[。！!]?\s*$', re.MULTILINE),
+        'AI指纹',
+        '「你值得」式鸡汤收尾',
+        '金句或行动建议后直接收尾署名，不加鸡汤祝福句',
+    ),
 )
+
+# Quantified density rules (判密度，不判有无 — from gameworld-science-koubo/references/ai-flavor.md)
+_DENSITY_RULES: tuple[tuple[str, re.Pattern[str], int, str, str], ...] = (
+    (
+        'flip_count',
+        re.compile(r'(?:不是[^。！？!?\n]{1,36}?[，,、]?\s*(?:而是|是)|不在[^。！？!?\n]{1,28}?[，,、]?\s*是)'),
+        3,
+        '翻转句式过密（「不是 X，是 Y」）',
+        '判密度原则：全篇建议 ≤3 次；保留最强的 1 处核心判断，其余改为直陈句',
+    ),
+    (
+        'step_word_count',
+        re.compile(r'(?:很多人|有人会问|有人说|大家总|大家都|大家常)'),
+        2,
+        '「很多人/大家」台阶词过密',
+        '判密度原则：全篇建议 ≤2 次；仅保留开场建立误解的 1 处，其余改为不指认人群的陈述',
+    ),
+    (
+        'elevate_count',
+        re.compile(r'(?:本质上|归根结底|说到底|更根本的|从根本上说)'),
+        1,
+        '升维词过密（硬凑深刻）',
+        '判密度原则：全篇建议 ≤1 次；删掉多余升维词，直接说结论',
+    ),
+)
+
+_ORAL_TRANSLATIONESE_RE = re.compile(r'对于[^，。！？\n]{1,12}而言|基于[^，。！？\n]{1,12}进行')
 
 
 def _excerpt(text: str, start: int, end: int) -> str:
@@ -287,9 +327,10 @@ def _excerpt(text: str, start: int, end: int) -> str:
 
 
 def scan_anti_ai_style(payload: dict) -> list[dict]:
-    """Scan title/cover/body/publish_copy for banned AI-flavor terms & structures."""
+    """Scan title/cover/body/publish_copy for banned AI-flavor terms, structures & density."""
     hits: list[dict] = []
     seen: set[tuple[str, str, str]] = set()
+    skill = str(payload.get('skill') or '')
     for field in ('title', 'cover', 'body', 'publish_copy'):
         raw = payload.get(field)
         if not isinstance(raw, str) or not raw.strip():
@@ -316,7 +357,7 @@ def scan_anti_ai_style(payload: dict) -> list[dict]:
             matched_text = first.group(0).strip()
             detail_suggestion = suggestion
             if label == '「不是……而是……」句式' and len(matches) >= 2:
-                detail_suggestion = f'全文出现 {len(matches)} 次，建议全部改写为直接陈述或具体对比'
+                detail_suggestion = f'全文出现 {len(matches)} 次，建议留一次最强判断或全部改写为直接陈述'
             key = (field, category, label)
             if key not in seen:
                 seen.add(key)
@@ -328,11 +369,49 @@ def scan_anti_ai_style(payload: dict) -> list[dict]:
                     'excerpt': _excerpt(raw, first.start(), first.end()),
                     'suggestion': detail_suggestion,
                 })
+
+    # Quantified density check on body (判密度，不判有无)
+    body = payload.get('body')
+    if isinstance(body, str) and body.strip():
+        for _stat_key, pattern, limit, label, suggestion in _DENSITY_RULES:
+            matches = list(pattern.finditer(body))
+            if len(matches) > limit:
+                first = matches[0]
+                key = ('body', 'AI指纹密度', label)
+                if key not in seen:
+                    seen.add(key)
+                    hits.append({
+                        'field': 'body',
+                        'field_label': FIELD_LABELS['body'],
+                        'category': 'AI指纹密度',
+                        'matched': f'{label}（{len(matches)} 次，阈值 ≤{limit}）',
+                        'excerpt': _excerpt(body, first.start(), first.end()),
+                        'suggestion': suggestion,
+                    })
+        if skill in ('original-video-writer', 'viral-rewrite-writer'):
+            m_tr = _ORAL_TRANSLATIONESE_RE.search(body)
+            if m_tr:
+                key = ('body', 'AI指纹', '口播书面翻译腔')
+                if key not in seen:
+                    seen.add(key)
+                    hits.append({
+                        'field': 'body',
+                        'field_label': FIELD_LABELS['body'],
+                        'category': 'AI指纹',
+                        'matched': m_tr.group(0),
+                        'excerpt': _excerpt(body, m_tr.start(), m_tr.end()),
+                        'suggestion': '口播念起来偏书面翻译腔，建议换成嘴上会说的自然短句',
+                    })
     return hits
 
 
 def check_anti_ai_style(payload: dict) -> dict:
     hits = scan_anti_ai_style(payload)
+    body = payload.get('body') if isinstance(payload.get('body'), str) else ''
+    density_stats = {
+        stat_key: len(pattern.findall(body))
+        for stat_key, pattern, _limit, _label, _suggestion in _DENSITY_RULES
+    }
     return {
         'id': 'anti_ai_style',
         'name': '去 AI 味表达检查',
@@ -340,4 +419,5 @@ def check_anti_ai_style(payload: dict) -> dict:
         'blocking': False,
         'hit_count': len(hits),
         'style_hits': hits[:20],
+        'density_stats': density_stats,
     }

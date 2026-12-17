@@ -4,6 +4,7 @@ import {Field,Modal,Notice,Badge} from '../components/ui';
 import {type Ctx,useRows} from '../context';
 import LeadDemandSelect, {effectiveLeads} from './LeadDemandSelect';
 import WorkCommentPicker from './WorkCommentPicker';
+import WritingStrategyPicker, {emptyWritingStrategy, type WritingStrategyValue} from '../components/WritingStrategyPicker';
 
 const TYPES:Row={'viral-rewrite-writer':'复刻口播','original-video-writer':'原创口播','gzh-writer':'公众号长文','tietu-writer':'图文贴','moments-writer':'朋友圈'};
 export default function RewriteDialog({c,draft,onClose,onCandidate}:{c:Ctx;draft:Row;onClose:()=>void;onCandidate:(id:string)=>void}){
@@ -25,7 +26,7 @@ export default function RewriteDialog({c,draft,onClose,onCandidate}:{c:Ctx;draft
   const initialSkill = snapshot?.source_kind === 'leads' && !draft.reference?.trim()
     ? 'original-video-writer'
     : 'viral-rewrite-writer';
-  const [writerId,setWriterId]=useState(''),[personalSkill,setPersonalSkill]=useState(initialSkill),[reference,setReference]=useState(draft.reference||''),[confirmed,setConfirmed]=useState(false),[instructions,setInstructions]=useState(''),[commentIds,setCommentIds]=useState<string[]>([]),[context,setContext]=useState<Row|null>(null),[busy,setBusy]=useState(false),[requestId,setRequestId]=useState(()=>crypto.randomUUID()),[job,setJob]=useState<Row|null>(null),[pollError,setPollError]=useState('');
+  const [writerId,setWriterId]=useState(''),[personalSkill,setPersonalSkill]=useState(initialSkill),[reference,setReference]=useState(draft.reference||''),[confirmed,setConfirmed]=useState(false),[instructions,setInstructions]=useState(''),[commentIds,setCommentIds]=useState<string[]>([]),[strategy,setStrategy]=useState<WritingStrategyValue>(() => emptyWritingStrategy(initialSkill)),[context,setContext]=useState<Row|null>(null),[busy,setBusy]=useState(false),[requestId,setRequestId]=useState(()=>crypto.randomUUID()),[job,setJob]=useState<Row|null>(null),[pollError,setPollError]=useState('');
   const chosen=writers.find(w=>w.id===writerId);
   const skill = chosen?.is_system ? chosen.skill : personalSkill;
   const fallbackId = (personal.find(w=>w.is_default) || personal[0] || defaults.find(w=>w.skill===initialSkill) || defaults[0])?.id;
@@ -35,13 +36,21 @@ export default function RewriteDialog({c,draft,onClose,onCandidate}:{c:Ctx;draft
   function invalidate(){setContext(null);setRequestId(crypto.randomUUID());}
   useEffect(()=>{if(!job||['completed','failed'].includes(job.status))return;let active=true,inFlight=false;const timer=setInterval(async()=>{if(document.visibilityState!=='visible'||inFlight)return;inFlight=true;try{const latest=c.can('dashboard')?(await api<Row[]>('/jobs')).find(j=>j.id===job.id):await api<Row>('/jobs/'+job.id);if(active&&latest){setJob(latest);setPollError('')}}catch{if(active)setPollError('任务状态读取失败，请在工作台核对后刷新，勿重复提交。')}finally{inFlight=false}},2500);return()=>{active=false;clearInterval(timer)}},[job?.id,job?.status]);
   const valid=!!chosen&&(skill!=='viral-rewrite-writer'||!!reference.trim()&&confirmed);
-  async function submit(generate:boolean){if(!chosen)return;setBusy(true);const r=await c.run(()=>post(`/drafts/${draft.id}/rewrite${generate?'':'/context'}`,{writer_id:chosen.id,writer_version:chosen.version,version:draft.version,skill,reference,transcript_confirmed:confirmed,comment_ids:commentIds,need_id:selectedNeedId||null,instructions,request_id:requestId}),generate?'改编任务已提交，原稿保留':undefined);if(r){if(generate)setJob(r);else setContext(r)}setBusy(false)}
+  async function submit(generate:boolean){if(!chosen)return;setBusy(true);const r=await c.run(()=>post(`/drafts/${draft.id}/rewrite${generate?'':'/context'}`,{writer_id:chosen.id,writer_version:chosen.version,version:draft.version,skill,reference,transcript_confirmed:confirmed,comment_ids:commentIds,need_id:selectedNeedId||null,instructions,request_id:requestId,koubo_route:strategy.koubo_route||null,world_name:strategy.world_name.trim(),primary_style:strategy.primary_style||null,secondary_style:strategy.secondary_style||null}),generate?'改编任务已提交，原稿保留':undefined);if(r){if(generate)setJob(r);else setContext(r)}setBusy(false)}
   return <Modal title="适配改写" onClose={onClose}><p className="muted">{draft.title}。使用所选写手，结果另存为待审候选稿。</p>
     <div className="form-grid"><Field label="专属写手"><select aria-label="专属写手" disabled={!!job} value={writerId} onChange={e=>{setWriterId(e.target.value);invalidate()}}><option value="">请选择可用写手</option>{writers.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</select></Field><Field label="改编文体"><select aria-label="改编文体" disabled={!!job||!chosen||chosen.is_system} value={skill} onChange={e=>{setPersonalSkill(e.target.value);invalidate()}}>{Object.entries(TYPES).map(([key,name])=><option key={key} value={key}>{name}</option>)}</select></Field></div>
     {!writers.length&&<Notice>默认写手正在加载。老板档案可在「规则管理」完善内容并生成老板说明书。</Notice>}
     <Field label="对标逐字稿"><textarea aria-label="对标逐字稿" rows={5} maxLength={20000} disabled={!!job} value={reference} onChange={e=>{setReference(e.target.value);setConfirmed(false);invalidate()}} placeholder="粘贴已核对的口播全文；视频标题、描述不能代替逐字稿。"/></Field>
     <label className="check-row"><input aria-label="我确认这是已核对的逐字稿" type="checkbox" disabled={!!job} checked={confirmed} onChange={e=>{setConfirmed(e.target.checked);invalidate()}}/>我确认这是已核对的逐字稿（复刻口播必选）</label>
     <Field label="改编要求"><textarea aria-label="改编要求" rows={2} maxLength={2000} disabled={!!job} value={instructions} onChange={e=>{setInstructions(e.target.value);invalidate()}} placeholder="例如：开头用真实场景，重点回答预算问题。"/></Field>
+    <WritingStrategyPicker
+      skill={skill}
+      topic={`${draft.title || ''} ${instructions}`.trim()}
+      reference={reference || String(draft.body || '')}
+      value={strategy}
+      disabled={!!job}
+      onChange={(next) => { setStrategy(next); invalidate(); }}
+    />
     <LeadDemandSelect leads={demands} previous={previous} disabled={!!job} value={selectedNeedId} onChange={id=>{setNeedId(id);invalidate()}}/>
     <WorkCommentPicker materialId={draft.material_id} sourceRestricted={draft.reference_restricted} version={c.version}
       leads={leads} selected={commentIds} disabled={!!job} initiallyOpen

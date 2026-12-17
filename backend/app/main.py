@@ -108,6 +108,15 @@ class ContextInput(BaseModel):
     writer_version: int | None = None
     need_id: str | None = None
     reference: str = Field(default='', max_length=20000)
+    koubo_route: str | None = Field(default=None, max_length=20)
+    world_name: str = Field(default='', max_length=40)
+    primary_style: str | None = Field(default=None, max_length=40)
+    secondary_style: str | None = Field(default=None, max_length=40)
+
+
+class ClassifyRouteInput(BaseModel):
+    topic: str = Field(default='', max_length=2000)
+    reference: str = Field(default='', max_length=5000)
 
 
 class ReviewCheckInput(BaseModel):
@@ -1609,7 +1618,31 @@ def create_app(data_dir=None):
             ctx = writer_context(db, user, ctx, data.writer_id, data.writer_version)
         elif data.skill in DRAFT_LIMITS or data.skill == 'viral-rewrite-writer':
             ctx['prompt'] += DRAFT_TEXT_INSTRUCTION + length_instruction(ctx)
+        from .integrations.writing_skills import apply_writing_skill_strategy
+        try:
+            apply_writing_skill_strategy(
+                ctx,
+                skill=data.skill,
+                topic=data.topic,
+                reference_text=data.reference,
+                koubo_route=data.koubo_route,
+                world_name=data.world_name,
+                primary_style=data.primary_style,
+                secondary_style=data.secondary_style,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
         return ctx
+
+    @app.get('/api/writing/skills-meta')
+    def writing_skills_metadata(user=Depends(current)):
+        from .integrations.writing_skills import writing_skills_meta
+        return writing_skills_meta()
+
+    @app.post('/api/writing/classify-route')
+    def writing_classify_route(data: ClassifyRouteInput, user=Depends(current)):
+        from .integrations.writing_skills import classify_koubo_route
+        return classify_koubo_route(data.topic, data.reference)
 
     @app.get('/api/writing/analyses')
     def writing_analyses(user=Depends(current), db=Depends(get_db)):
@@ -1900,6 +1933,7 @@ def create_app(data_dir=None):
         return result
 
     def draft_review(db, user, row, config, *, include_images=False):
+        from .integrations.writing_skills import analyze_delivery_pack
         output = public_record(db, user, row)
         output.pop('review_image_ids', None)
         if include_images and row.payload.get('skill') == 'tietu-writer':
@@ -1908,6 +1942,7 @@ def create_app(data_dir=None):
         if not transcript_available(row.payload):
             output.pop('reference', None)
         output['checks'] = review_checks(db, row.payload, config, output.get('reference_restricted'))
+        output['delivery_pack'] = analyze_delivery_pack(row.payload)
         return output
 
     @app.post('/api/drafts/sensitive-words/refresh')
@@ -1943,7 +1978,12 @@ def create_app(data_dir=None):
                 if restricted:
                     raise HTTPException(403, '没有对标素材的访问权限')
                 edits['transcript_confirmed'] = bool(edits['reference'].strip())
-            return {'checks': review_checks(db, {**payload, **edits}, setting_data(db).get('rules', {}), restricted)}
+            merged_payload = {**payload, **edits}
+            from .integrations.writing_skills import analyze_delivery_pack
+            return {
+                'checks': review_checks(db, merged_payload, setting_data(db).get('rules', {}), restricted),
+                'delivery_pack': analyze_delivery_pack(merged_payload),
+            }
 
     @app.post('/api/drafts/ai-suggest-fix')
     def draft_ai_suggest_fix(data: DraftAiSuggestInput, request: Request):

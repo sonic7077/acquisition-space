@@ -77,6 +77,8 @@ _SHARED_ROUTES = {
     '/api/leads/{key}/topic-keywords': ('materials', 'drafts'),
     '/api/knowledge/images': ('knowledge', 'assets'),
     '/api/knowledge/images/{image_id}/file': ('knowledge', 'assets'),
+    '/api/writing/skills-meta': ('materials', 'drafts', 'writers', 'assets'),
+    '/api/writing/classify-route': ('materials', 'drafts', 'writers', 'assets'),
 }
 
 

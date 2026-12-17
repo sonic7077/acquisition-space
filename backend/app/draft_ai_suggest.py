@@ -52,6 +52,12 @@ def _describe_check_issue(item: dict[str, Any]) -> str:
     if item.get('style_hits'):
         samples = [f"「{h.get('matched', '')}」({h.get('suggestion', '')})" for h in item['style_hits'][:8]]
         parts.append('命中模板腔/AI味表达：' + '；'.join(samples))
+    if item.get('issues'):
+        samples = [
+            f"[{h.get('type', '')}] {h.get('matched', '')}（{h.get('suggestion', '')}）"
+            for h in item['issues'][:8]
+        ]
+        parts.append('复审问题明细：' + '；'.join(samples))
     if cid == 'overlap' and item.get('state') == 'compared':
         ratio = item.get('ratio') or 0
         threshold = item.get('threshold') or 0.08

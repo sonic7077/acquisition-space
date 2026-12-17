@@ -6,6 +6,10 @@ import unicodedata
 from .knowledge import search_documents
 from .db import Record
 from .anti_ai_style import ANTI_AI_PROMPT_RULES, check_anti_ai_style
+from .integrations.writing_skills import (
+    check_insurance_fact_compliance,
+    check_koubo_oral_hygiene,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILLS = {
@@ -308,11 +312,13 @@ def checks(payload, settings=None, *, reference_title='', dictionary=None):
             check('comments_phrase', '没有「评论区」字样', '评论区' not in normalized_body, False),
             check('traffic', '没有导流话术', not conflicts, phrases=conflicts),
             check('resource_hook', '结尾有资料钩子', bool(RESOURCE_HOOK.search(text[-240:]) and not conflicts), False),
+            check_koubo_oral_hygiene(payload),
         ])
     if skill in ('customer-needs-miner', 'ip-writer-skill-builder', 'writer-self-evolve'):
         result.append(check('analysis', '辅助分析结果不能作为发表稿件批准', False))
     else:
         result.append(check_anti_ai_style(payload))
+        result.append(check_insurance_fact_compliance(payload))
     if skill == 'viral-rewrite-writer':
         original_title = normalize(reference_title)
         if original_title:

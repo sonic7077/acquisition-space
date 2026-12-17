@@ -6,6 +6,7 @@ import CartoonLoading from '../components/CartoonLoading';
 import LeadDemandSelect, {effectiveLeads} from './LeadDemandSelect';
 import WorkCommentPicker from './WorkCommentPicker';
 import {isManualMaterial} from './materialHelpers';
+import WritingStrategyPicker, {emptyWritingStrategy, type WritingStrategyValue} from '../components/WritingStrategyPicker';
 import './MaterialWriterDialog.css';
 
 export type WriterPreference = {writerId: string};
@@ -58,7 +59,7 @@ export default function MaterialWriterDialog({
 }) {
   const isMaterial = sourceKind === 'materials';
   const isManual = isMaterial && isManualMaterial(material);
-  const [manualWriterId,setManualWriterId]=useState<string|null>(null),[reference,setReference]=useState(() => (isManual && material.body ? String(material.body) : '')),[confirmed,setConfirmed]=useState(false),[instructions,setInstructions]=useState(''),[commentIds,setCommentIds]=useState<string[]>([]),[needId,setNeedId]=useState(initialTopicLead?.id || ''),[topicTitle,setTopicTitle]=useState(initialTopicTitle || ''),[evidenceIds,setEvidenceIds]=useState<string[]>([]),[context,setContext]=useState<Row|null>(null),[busy,setBusy]=useState(false),[job,setJob]=useState<Row|null>(null),[recentJob,setRecentJob]=useState<Row|null>(null),[checkingJob,setCheckingJob]=useState(true),[requestId,setRequestId]=useState(()=>crypto.randomUUID()),[pollError,setPollError]=useState(''),[showDirectionChoice,setShowDirectionChoice]=useState(false),[directSkill,setDirectSkill]=useState('original-video-writer'),[savingDirect,setSavingDirect]=useState(false),[nowMs,setNowMs]=useState(() => Date.now());
+  const [manualWriterId,setManualWriterId]=useState<string|null>(null),[reference,setReference]=useState(() => (isManual && material.body ? String(material.body) : '')),[confirmed,setConfirmed]=useState(false),[instructions,setInstructions]=useState(''),[commentIds,setCommentIds]=useState<string[]>([]),[needId,setNeedId]=useState(initialTopicLead?.id || ''),[topicTitle,setTopicTitle]=useState(initialTopicTitle || ''),[evidenceIds,setEvidenceIds]=useState<string[]>([]),[strategy,setStrategy]=useState<WritingStrategyValue>(() => emptyWritingStrategy('viral-rewrite-writer')),[context,setContext]=useState<Row|null>(null),[busy,setBusy]=useState(false),[job,setJob]=useState<Row|null>(null),[recentJob,setRecentJob]=useState<Row|null>(null),[checkingJob,setCheckingJob]=useState(true),[requestId,setRequestId]=useState(()=>crypto.randomUUID()),[pollError,setPollError]=useState(''),[showDirectionChoice,setShowDirectionChoice]=useState(false),[directSkill,setDirectSkill]=useState('original-video-writer'),[savingDirect,setSavingDirect]=useState(false),[nowMs,setNowMs]=useState(() => Date.now());
   const extract = sourceKind === 'materials' && material.transcript_supported === true;
   const transcriptPath = `/materials/${material.id}/transcript`;
   const [transcript, setTranscript] = useState<TranscriptResult>({});
@@ -260,6 +261,12 @@ export default function MaterialWriterDialog({
         allow_any_lead: allowAnyLead,
         topic_title: allowAnyLead ? topicTitle.trim() : '',
         request_id: requestId,
+        ...(isMaterial ? {
+          koubo_route: strategy.koubo_route || 'auto',
+          world_name: strategy.world_name.trim(),
+          primary_style: strategy.primary_style || null,
+          secondary_style: strategy.secondary_style || null,
+        } : {}),
       };
       const analysis = { source_version: material.version, enhancement_version: chosen.enhancement_version,
         transcript_confirmed: confirmed, comment_ids: commentIds, evidence_ids: evidenceIds, instructions };
@@ -427,6 +434,16 @@ export default function MaterialWriterDialog({
       sourceRestricted={material.reference_restricted} version={c.version} leads={leads} selected={commentIds}
       disabled={!!job} onChange={ids=>{setCommentIds(ids);invalidate()}}/>}
     {chosen?.skill==='writer-self-evolve'&&<details open><summary>真实改稿对照（可选）</summary>{drafts.map(d=><label className="check-row" key={d.id}><input type="checkbox" disabled={!!job} checked={evidenceIds.includes(d.id)} onChange={e=>{setEvidenceIds(e.target.checked?[...evidenceIds,d.id]:evidenceIds.filter(id=>id!==d.id));invalidate()}}/>{d.title}</label>)}<p className="muted">少于3篇独立改稿只生成候选建议，不形成长期语感规律。</p></details>}
+    {isMaterial && (
+      <WritingStrategyPicker
+        skill="viral-rewrite-writer"
+        topic={`${topicTitle || ''} ${material.title || ''}`.trim()}
+        reference={reference || String(material.body || '')}
+        value={strategy}
+        disabled={!!job}
+        onChange={(next) => { setStrategy(next); invalidate(); }}
+      />
+    )}
     {!job && !showDirectionChoice && (
       <div className="modal-actions">
         <button type="button" disabled={!chosen || (!isMaterial ? false : !reference.trim()) || busy || checkingJob} onClick={()=>submit(false)}>预览上下文</button>

@@ -14,6 +14,12 @@ type CopyField = "title" | "cover" | "body" | "publish_copy";
 export type CleanedFields = Partial<Record<CopyField, string>>;
 const fieldNames: Record<CopyField, string> = { title: "标题", cover: "封面字", body: "正文", publish_copy: "简述" };
 
+export interface DeliveryPack {
+  verify_items?: { kind: string; excerpt: string; tip: string }[];
+  pronunciation_glossary?: { term: string; reading: string; tip: string }[];
+  detected_route?: { route: string; name: string; short_label: string; reason: string } | null;
+}
+
 export interface ReviewCheck {
   id: string;
   name: string;
@@ -25,6 +31,8 @@ export interface ReviewCheck {
   hit_count?: number;
   format_hits?: { field: CopyField; line: number; text: string; reason: string }[];
   style_hits?: { field: CopyField; field_label: string; category: string; matched: string; excerpt: string; suggestion: string }[];
+  issues?: { type: string; matched: string; excerpt: string; suggestion: string }[];
+  density_stats?: { flip_count?: number; step_word_count?: number; elevate_count?: number };
   cleaned_fields?: CleanedFields;
   dictionary_ready?: boolean;
   matches?: { word: string; replacement: string; note: string; fields: string[] }[];
@@ -116,12 +124,14 @@ function OverlapReport({ check, live }: { check: ReviewCheck; live?: boolean }) 
 
 export function ReviewChecks({
   checks,
+  deliveryPack,
   onCleanFormat,
   live,
   draftData,
   onApplyAiSuggestion,
 }: {
   checks?: ReviewCheck[];
+  deliveryPack?: DeliveryPack | null;
   onReviewFacts?: () => void;
   onCleanFormat?: (fields: CleanedFields) => void;
   live?: boolean;
@@ -201,7 +211,7 @@ export function ReviewChecks({
               onClick={() => onCleanFormat(cleaned)}>清理排版标记</button>}
           </>}
           {!!check.style_hits?.length && <>
-            <small>发现 {check.hit_count ?? check.style_hits.length} 处高频模板词或禁用句式，建议改用自然平实的业务表达：</small>
+            <small>发现 {check.hit_count ?? check.style_hits.length} 处高频模板词、AI 指纹或密度超标，建议改用自然平实的业务表达：</small>
             <ul className="review-format-hits" aria-label="去 AI 味改稿提示">
               {check.style_hits.map((hit, index) => <li key={`${hit.field}-${hit.matched}-${index}`}>
                 <span>{hit.field_label || fieldNames[hit.field]} · {hit.category} · 命中「{hit.matched}」</span>
@@ -209,6 +219,26 @@ export function ReviewChecks({
                 <small>{hit.suggestion}</small>
               </li>)}
             </ul>
+          </>}
+          {check.id === "anti_ai_style" && check.density_stats && (
+            <small className="muted">
+              密度监测：翻转句式 {check.density_stats.flip_count ?? 0}/3 · 台阶词 {check.density_stats.step_word_count ?? 0}/2 · 升维词 {check.density_stats.elevate_count ?? 0}/1
+            </small>
+          )}
+          {!!check.issues?.length && <>
+            <small>发现 {check.hit_count ?? check.issues.length} 处复审提示，建议核对后再发布或录制：</small>
+            <ul className="review-format-hits" aria-label={`${check.name}明细`}>
+              {check.issues.map((issue, index) => <li key={`${issue.type}-${index}`}>
+                <span>{issue.type} · {issue.matched}</span>
+                {issue.excerpt && <code>{issue.excerpt}</code>}
+                <small>{issue.suggestion}</small>
+              </li>)}
+            </ul>
+            {check.id === "koubo_oral_hygiene" && cleaned && onCleanFormat && (
+              <button type="button" className="review-fact-action" onClick={() => onCleanFormat(cleaned)}>
+                一键清理正文分号
+              </button>
+            )}
           </>}
           {check.id === "sensitive_words" && check.dictionary_ready === false && (
             <small>敏感词表暂未就绪，请联系管理员检查词表配置。</small>
@@ -297,6 +327,47 @@ export function ReviewChecks({
           </div>
         ))}
       </section>
+      {deliveryPack && (deliveryPack.detected_route || (deliveryPack.verify_items?.length ?? 0) > 0 || (deliveryPack.pronunciation_glossary?.length ?? 0) > 0) && (
+        <section className="draft-output-details" aria-label="录制与交付辅助清单" style={{ marginTop: 12 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+            <strong style={{ fontSize: 13 }}>录制与交付辅助清单（五关复审）</strong>
+            {deliveryPack.detected_route && (
+              <span className="badge">{deliveryPack.detected_route.name}</span>
+            )}
+          </div>
+          {(deliveryPack.verify_items?.length ?? 0) > 0 && (
+            <details open={!live} style={{ marginBottom: 6 }}>
+              <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 600 }}>
+                录制前待核实数据清单（{deliveryPack.verify_items!.length} 项）
+              </summary>
+              <ul className="review-format-hits" style={{ marginTop: 6 }}>
+                {deliveryPack.verify_items!.map((item, idx) => (
+                  <li key={idx}>
+                    <span>{item.kind}</span>
+                    <code>{item.excerpt}</code>
+                    <small>{item.tip}</small>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {(deliveryPack.pronunciation_glossary?.length ?? 0) > 0 && (
+            <details open={!live}>
+              <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 600 }}>
+                配音易错词表（{deliveryPack.pronunciation_glossary!.length} 项）
+              </summary>
+              <ul className="review-format-hits" style={{ marginTop: 6 }}>
+                {deliveryPack.pronunciation_glossary!.map((entry, idx) => (
+                  <li key={idx}>
+                    <span><strong>{entry.term}</strong> → {entry.reading}</span>
+                    <small>{entry.tip}</small>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </section>
+      )}
       {overlap && <OverlapReport check={overlap} live={live} />}
     </div>
   );
@@ -312,13 +383,13 @@ export function LiveReviewChecks({
   onApplyAiSuggestion?: (fields: CleanedFields) => void;
 }) {
   const body = JSON.stringify(data);
-  const [result, setResult] = useState<{ body: string; checks?: ReviewCheck[]; error?: string }>();
+  const [result, setResult] = useState<{ body: string; checks?: ReviewCheck[]; delivery_pack?: DeliveryPack; error?: string }>();
   useEffect(() => {
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
-        const report = await api<{ checks: ReviewCheck[] }>("/drafts/checks", { method: "POST", body, signal: controller.signal });
-        if (!controller.signal.aborted) setResult({ body, checks: report.checks });
+        const report = await api<{ checks: ReviewCheck[]; delivery_pack?: DeliveryPack }>("/drafts/checks", { method: "POST", body, signal: controller.signal });
+        if (!controller.signal.aborted) setResult({ body, checks: report.checks, delivery_pack: report.delivery_pack });
       } catch (error) {
         if (!controller.signal.aborted) setResult({ body, error: error instanceof Error ? error.message : "请稍后重试" });
       }
@@ -336,6 +407,7 @@ export function LiveReviewChecks({
       {result.body !== body && <p className="muted" style={{ margin: "6px 0 4px", fontSize: 12 }}>正在更新规则体检…</p>}
       <ReviewChecks
         checks={result.checks}
+        deliveryPack={result.delivery_pack}
         onCleanFormat={onCleanFormat}
         draftData={data}
         onApplyAiSuggestion={onApplyAiSuggestion}

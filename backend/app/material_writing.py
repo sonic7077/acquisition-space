@@ -13,6 +13,7 @@ from .default_writers import PREFIX,builtin
 from .rewrite import writer_context
 from .demand_analysis import labels,attach_demand
 from .integrations.transcript import video_identity
+from .integrations.writing_skills import apply_writing_skill_strategy
 
 class MaterialInput(BaseModel):
     ip_id:str|None=None
@@ -29,6 +30,10 @@ class MaterialInput(BaseModel):
     topic_title:str=Field(default='',max_length=200)
     instructions:str=Field(default='',max_length=2000)
     request_id:str=Field(default='',max_length=100)
+    koubo_route:str|None=Field(default=None,max_length=20)
+    world_name:str=Field(default='',max_length=40)
+    primary_style:str|None=Field(default=None,max_length=40)
+    secondary_style:str|None=Field(default=None,max_length=40)
 
 
 class DirectDraftInput(BaseModel):
@@ -192,6 +197,20 @@ def register(app,get_db,current,audit):
             )
         if data.enhancement_version is not None and ctx['writer_snapshot'].get('is_system') and ctx['writer_snapshot']['enhancement_version']!=data.enhancement_version:
             raise HTTPException(409,'写手增强规则已变更，请刷新后重新预览')
+        if source_kind == 'materials':
+            try:
+                apply_writing_skill_strategy(
+                    ctx,
+                    skill=skill,
+                    topic=f'{data.topic_title or ""} {topic}'.strip(),
+                    reference_text=data.reference or str(mat.payload.get('body') or ''),
+                    koubo_route=data.koubo_route,
+                    world_name=data.world_name,
+                    primary_style=data.primary_style,
+                    secondary_style=data.secondary_style,
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
         return ctx
 
     @app.get('/api/drafts/{key}/analysis/latest-job')

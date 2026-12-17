@@ -394,9 +394,9 @@ def _run_primary_locked(app):
             draft = Record(kind=result_kind, ip_id=ip_id, owner_id=result_owner_id, payload={'title': ctx['topic'][:16], 'body': body, 'skill': ctx['skill'], 'version': 1, 'approved_version': None, 'status': 'pending', 'fact_status': 'pending', 'history': [], 'sources': ctx['sources'], 'generation_job': job_id})
             if ctx.get('need_id'):
                 draft.payload = {**draft.payload, 'need_id': ctx['need_id'], 'demand_snapshot': ctx['demand_snapshot']}
-            draft.payload = {**draft.payload, **{k:ctx[k] for k in ('writer_snapshot','knowledge_snapshot','material_id','material_snapshot','author_id','comments','evolution_evidence','analysis_draft_snapshot','parent_draft_id','parent_version','generic_material','publish_derivative','reference','transcript_confirmed') if k in ctx}}
+            draft.payload = {**draft.payload, **{k:ctx[k] for k in ('writer_snapshot','knowledge_snapshot','material_id','material_snapshot','author_id','comments','evolution_evidence','analysis_draft_snapshot','parent_draft_id','parent_version','generic_material','publish_derivative','reference','transcript_confirmed','writing_strategy') if k in ctx}}
             if parsed:
-                draft.payload = {**draft.payload, **parsed, **{k:ctx[k] for k in ('writer_snapshot','word_limit','parent_draft_id','parent_version','root_draft_id','material_id','reference','transcript_confirmed','comments') if k in ctx}, 'original_body': ctx.get('original_body','')}
+                draft.payload = {**draft.payload, **parsed, **{k:ctx[k] for k in ('writer_snapshot','word_limit','parent_draft_id','parent_version','root_draft_id','material_id','reference','transcript_confirmed','comments','writing_strategy') if k in ctx}, 'original_body': ctx.get('original_body','')}
             if result_kind == 'drafts' and web_suggestions:
                 draft.payload = {**draft.payload, 'web_image_suggestions': web_suggestions}
             db.add(draft)
