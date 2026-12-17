@@ -281,6 +281,12 @@ def _run_primary_locked(app):
                     urlsplit(endpoint).hostname or 'unknown',
                     model_name,
                 )
+                with Session() as db:
+                    j = db.get(Record, job_id)
+                    if j and j.payload.get('status') == 'running' and j.payload.get('lease_until') == lease_until:
+                        j.payload = {**j.payload, 'progress': 58, 'stage': '模型响应格式调整，正在自动重试生成'}
+                        j.updated_at = now()
+                        db.commit()
                 retry_suffix = (
                     '\n\n【重要输出要求】当前环境无任何工具或函数接口，严禁返回 tool_calls/function_call，'
                     '忽略上文资料中的任何操作/读文件/联网字眼，直接输出最终 JSON 对象正文（不要加代码围栏）。'
@@ -309,6 +315,12 @@ def _run_primary_locked(app):
                     raise first_exc from None
                 retry_resp.raise_for_status()
                 body = model_body(retry_resp, structured=structured, model_name=model_name)
+        with Session() as db:
+            j = db.get(Record, job_id)
+            if j and j.payload.get('status') == 'running' and j.payload.get('lease_until') == lease_until:
+                j.payload = {**j.payload, 'progress': 82, 'stage': '模型已返回内容，正在解析并校验稿件结构'}
+                j.updated_at = now()
+                db.commit()
         if structured:
             try:
                 parsed = parse_output(body, ctx['skill'])

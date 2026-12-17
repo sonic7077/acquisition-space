@@ -1,12 +1,13 @@
 """Versioned rewrite inputs and structured candidate output, without overwriting sources."""
 import copy
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
 from fastapi import Depends,HTTPException
 from pydantic import BaseModel,Field
 from sqlalchemy import select
-from .db import Record,as_record,live_record
+from .db import Record,as_record,live_record,now
 from .security import can_record, require_ip, require_record
 from .knowledge import shared_documents
 from .writer_profiles import CONTENT_SKILLS, FORMAT_REFERENCE_HEADING, get_writer, revision
@@ -210,6 +211,62 @@ def register(app,get_db,current,audit):
             raise HTTPException(422, str(exc)) from None
         return ctx
 
+    def _is_recent_iso(ts: str | None, minutes: int = 20) -> bool:
+        if not ts:
+            return False
+        try:
+            dt = datetime.fromisoformat(str(ts).replace('Z', '+00:00'))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return (datetime.now(timezone.utc) - dt) <= timedelta(minutes=minutes)
+        except Exception:
+            return False
+
+    def _job_for_rewrite_dialog(row: Record, user) -> dict:
+        hidden = {'context'} if user.role == 'admin' or row.owner_id == user.id else {'context', 'raw_output'}
+        out = {k: v for k, v in as_record(row).items() if k not in hidden}
+        ctx = row.payload.get('context') or {}
+        if ctx.get('skill'):
+            out['skill'] = ctx['skill']
+        return out
+
+    @app.get('/api/drafts/{key}/rewrite/latest-job')
+    def latest_rewrite_job(key: str, user=Depends(current), db=Depends(get_db)):
+        parent(db, user, key)
+        rows = list(
+            db.scalars(
+                select(Record)
+                .where(Record.kind == 'jobs')
+                .order_by(Record.created_at.desc())
+                .limit(200)
+            )
+        )
+        matched = []
+        for j in rows:
+            if not live_record(j, 'jobs'):
+                continue
+            if j.owner_id != user.id and not (user.role == 'admin' and can_record(db, user, j)):
+                continue
+            ctx = j.payload.get('context') or {}
+            if ctx.get('parent_draft_id') != key or ctx.get('publish_derivative'):
+                continue
+            if ctx.get('skill') not in CONTENT_SKILLS:
+                continue
+            matched.append(j)
+        own = [j for j in matched if j.owner_id == user.id]
+        pool = own or matched
+        active = next((j for j in pool if j.payload.get('status') in ('queued', 'running')), None)
+        recent = None
+        if active is None:
+            for j in pool:
+                if j.payload.get('status') in ('completed', 'failed') and _is_recent_iso(j.updated_at or j.created_at, minutes=20):
+                    recent = j
+                    break
+        return {
+            'active_job': _job_for_rewrite_dialog(active, user) if active else None,
+            'recent_job': _job_for_rewrite_dialog(recent, user) if recent else None,
+        }
+
     @app.post('/api/drafts/{key}/rewrite/context')
     def preview(key:str,data:RewriteInput,user=Depends(current),db=Depends(get_db)):
         return assemble(db,user,parent(db,user,key),data)
@@ -225,10 +282,20 @@ def register(app,get_db,current,audit):
                         or job.payload.get('context', {}).get('parent_draft_id') != key):
                     raise HTTPException(409, '同一提交标识内容已变化，请重新提交')
                 require_record(db, user, job)
-                return {'id':job.id,'status':job.payload['status']}
+                return _job_for_rewrite_dialog(job, user)
         ctx=assemble(db,user,row,data)
         config=db.get(Record,'system-settings');model=config.payload.get('model',{}) if config else {}
         if not model.get('enabled') or not all(model.get(k) for k in ('base_url','model','api_key_encrypted')):raise HTTPException(409,'管理员尚未启用模型配置，可先预览或导出改编提示包')
-        job=Record(kind='jobs',ip_id=ctx['ip_id'],owner_id=user.id,payload={'status':'queued','context':ctx,'attempts':0,'request_id':data.request_id,'input_hash':digest})
+        queued_at = now()
+        job=Record(kind='jobs',ip_id=ctx['ip_id'],owner_id=user.id,payload={
+            'status':'queued',
+            'progress':5,
+            'stage':'改编任务已排队，等待后台执行',
+            'queued_at':queued_at,
+            'context':ctx,
+            'attempts':0,
+            'request_id':data.request_id,
+            'input_hash':digest,
+        })
         db.add(job);db.flush();audit(db,user,'提交写手改编',job.id)
-        return {'id':job.id,'status':'queued'}
+        return _job_for_rewrite_dialog(job, user)
