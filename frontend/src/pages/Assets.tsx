@@ -89,7 +89,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [localBusy, setLocalBusy] = useState(false);
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [mediaMode, setMediaMode] = useState<"upload" | "generate">("upload");
-  const [mediaSubTab, setMediaSubTab] = useState<"card" | "guizang" | "layout">("card");
+  const [mediaSubTab, setMediaSubTab] = useState<"card" | "guizang" | "layout" | "cover">("card");
   const [myNode, setMyNode] = useState<Row | null>(null);
   const [pasteType, setPasteType] = useState<"video" | "cover" | "cover2" | "image">("video");
   const [pastePaths, setPastePaths] = useState("");
@@ -566,7 +566,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               }} /> : <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10, minWidth: 0 }}>
               {isWechatDerivative && (
                 <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8, minWidth: 0 }}>
-                  <div className="media-subtabs is-three" role="tablist" aria-label="公众号配图与排版方式">
+                  <div className="media-subtabs" role="tablist" aria-label="公众号配图与排版方式">
                     <button
                       type="button"
                       role="tab"
@@ -594,6 +594,15 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                     >
                       文章魔方排版
                     </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mediaSubTab === "cover"}
+                      className={mediaSubTab === "cover" ? "is-active" : ""}
+                      onClick={() => setMediaSubTab("cover")}
+                    >
+                      按文案生成封面
+                    </button>
                   </div>
                   {mediaSubTab === "layout" ? (
                     <WechatLayoutPanel
@@ -610,6 +619,14 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       mediaType="wechat"
                       onAttached={() => { void c.run(async () => {}); }}
                     />
+                  ) : mediaSubTab === "cover" ? (
+                    <AiCoverPanel
+                      key={`aicover-wx-${selectedDraft.id}:${selectedDraft.version}`}
+                      draft={selectedDraft}
+                      mediaType="wechat"
+                      run={c.run}
+                      onAttached={() => { void c.run(async () => {}); }}
+                    />
                   ) : (
                     <SocialCardPanel
                       key={`sc-wx-${selectedDraft.id}:${selectedDraft.version}`}
@@ -623,7 +640,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               )}
               {supportsSocialCard && (
                 <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8, minWidth: 0 }}>
-                  <div className={`media-subtabs ${isTietuDraft ? "is-three" : ""}`} role="tablist" aria-label="图文卡片与排版方式">
+                  <div className={`media-subtabs ${isTietuDraft ? "" : "is-three"}`} role="tablist" aria-label="图文卡片与排版方式">
                     <button
                       type="button"
                       role="tab"
@@ -653,6 +670,15 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                         文章魔方排版
                       </button>
                     )}
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mediaSubTab === "cover"}
+                      className={mediaSubTab === "cover" ? "is-active" : ""}
+                      onClick={() => setMediaSubTab("cover")}
+                    >
+                      按文案生成封面
+                    </button>
                   </div>
                   {mediaSubTab === "layout" && isTietuDraft ? (
                     <WechatLayoutPanel
@@ -667,6 +693,14 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       draft={selectedDraft}
                       run={c.run}
                       mediaType={selectedDraft.skill === "moments-writer" ? "moments" : "tietu"}
+                      onAttached={() => { void c.run(async () => {}); }}
+                    />
+                  ) : mediaSubTab === "cover" ? (
+                    <AiCoverPanel
+                      key={`aicover-sm-${selectedDraft.id}:${selectedDraft.version}`}
+                      draft={selectedDraft}
+                      mediaType={selectedDraft.skill === "moments-writer" ? "moments" : "tietu"}
+                      run={c.run}
                       onAttached={() => { void c.run(async () => {}); }}
                     />
                   ) : (

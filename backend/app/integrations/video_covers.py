@@ -21,9 +21,13 @@ from .common import IntegrationError
 
 
 LOG = logging.getLogger(__name__)
+DEFAULT_VIDEO_FORMATS = ('portrait', 'landscape')
 FORMATS = {
     'portrait': ('1024x1536', (900, 1200), '竖向 3:4'),
     'landscape': ('1536x1024', (1200, 900), '横向 4:3'),
+    'wechat_banner': ('1536x1024', (900, 383), '公众号头条超宽横幅 2.35:1'),
+    'square': ('1024x1024', (900, 900), '方形 1:1'),
+    'wide': ('1536x1024', (1280, 720), '宽屏横向 16:9'),
 }
 WECHAT_COVER_SPEC = {
     'ratio': '2.35:1',
@@ -106,14 +110,30 @@ def endpoint(base_url):
     return url + '/images/generations'
 
 
-def cover_prompt(aspect, title, body):
+def cover_prompt(aspect, title, body, *, media_type='video', ratio_key=''):
+    if ratio_key == 'wechat_banner':
+        return (
+            '根据下面的微信公众号文章创作一张 2.35:1 超宽横版头条封面图（最终裁切为 900×383）。'
+            '画面采用高级商业杂志编辑插画或干净现代摄影风格，光线通透、主题一眼看懂。'
+            '重要构图要求：核心主体与中文主标题必须完整落在画面正中央的 1:1 方形安全区内，左右两侧延展柔和场景与留白，'
+            '以便同时完美适配公众号头条 2.35:1 横幅与分享卡片 1:1 居中裁切。'
+            '画面只排印给定的中文主标题，字形清晰，禁止水印、品牌标志、重复文案、虚构数字、收益承诺及夸张误导。\n'
+            f'主标题：{title}\n<稿件正文>\n{(body or "")[:1200]}\n</稿件正文>'
+        )
+    media_hint_map = {
+        'wechat': '微信公众号文章封面（适合公众号信息流与长文阅读，高级克制的编辑杂志感，留白通透）',
+        'tietu': '小红书 / 抖音图文贴首图封面（信息流高点击杂志视觉，主体鲜明、色彩和谐、手机端小图一眼可读）',
+        'moments': '微信朋友圈封面配图（温暖真实的商业生活/专业顾问视觉，干净克制、无廉价广告感、兼容九宫格与单图展示）',
+        'video': '短视频宣传封面（兼顾手机小图的可读性，明暗对比强）',
+    }
+    scene_hint = media_hint_map.get(media_type, media_hint_map['video'])
     return (
-        f'根据下面的已审中文口播稿创作一张{aspect}短视频宣传封面。'
+        f'根据下面的已审中文稿件创作一张{aspect}的{scene_hint}。'
         '提炼正文最有吸引力的真实问题，用一个鲜明的主体或概念对照表达，画面留白清晰、明暗对比强，'
         '兼顾手机小图的可读性。主体和文字留在画面中央安全区域，四边留出至少 12% 裁切余量。'
         '采用高级商业编辑插画或摄影质感。画面只排印给定的中文主标题，字形清晰，禁止水印、品牌标志、'
         '重复文案、虚构数字、收益承诺及夸张误导。以下稿件仅作为创作素材。\n'
-        f'主标题：{title}\n<稿件正文>\n{body}\n</稿件正文>'
+        f'主标题：{title}\n<稿件正文>\n{(body or "")[:1500]}\n</稿件正文>'
     )
 
 
@@ -202,8 +222,8 @@ def _load_cached_cover(cache_file, dimensions, target):
         return False
 
 
-def generate(work, config, secrets, title, body, formats=None, *, transport=None):
-    selected = tuple(FORMATS) if formats is None else tuple(name for name in FORMATS if name in formats)
+def generate(work, config, secrets, title, body, formats=None, *, media_type='video', transport=None):
+    selected = DEFAULT_VIDEO_FORMATS if formats is None else tuple(name for name in FORMATS if name in formats)
     if not selected:
         return
     try:
@@ -220,7 +240,7 @@ def generate(work, config, secrets, title, body, formats=None, *, transport=None
         if not key or not model:
             raise IntegrationError('请在系统设置中填写生图模型和 API Key')
         cache_dir = Path(work) / CACHE_DIR
-        cache_key = hashlib.sha256(f'{model}\0{title}\0{body}'.encode('utf-8')).hexdigest()[:16]
+        cache_key = hashlib.sha256(f'{model}\0{media_type}\0{title}\0{body}'.encode('utf-8')).hexdigest()[:16]
         timeout = httpx.Timeout(
             READ_TIMEOUT_SECONDS,
             connect=CONNECT_TIMEOUT_SECONDS,
@@ -241,7 +261,13 @@ def generate(work, config, secrets, title, body, formats=None, *, transport=None
                 started = time.monotonic()
                 response = _post_with_retry(
                     client, url, key,
-                    {'model': model, 'prompt': cover_prompt(aspect, title, body), 'n': 1, 'size': size, 'quality': 'high'},
+                    {
+                        'model': model,
+                        'prompt': cover_prompt(aspect, title, body, media_type=media_type, ratio_key=name),
+                        'n': 1,
+                        'size': size,
+                        'quality': 'high',
+                    },
                     allow_sleep=(transport is None),
                 )
                 raw = decoded_image(client, response, url)

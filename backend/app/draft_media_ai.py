@@ -22,9 +22,14 @@ LOG = logging.getLogger(__name__)
 WECHAT_JOB_KIND = 'wechat_image_jobs'
 COVER_JOB_KIND = 'ai_cover_jobs'
 SOCIAL_CARD_JOB_KIND = 'social_card_jobs'
+CoverRatioLiteral = Literal['portrait', 'landscape', 'wechat_banner', 'square', 'wide']
+COVER_RATIO_KEYS: tuple[str, ...] = ('wechat_banner', 'square', 'portrait', 'landscape', 'wide')
 COVER_META = {
-    'portrait': {'ratio': '3:4', 'dimensions': [900, 1200], 'label': '3:4 竖版封面'},
-    'landscape': {'ratio': '4:3', 'dimensions': [1200, 900], 'label': '4:3 横版封面'},
+    'portrait': {'ratio': '3:4', 'dimensions': [900, 1200], 'label': '3:4 竖版封面', 'file_tag': '3x4'},
+    'landscape': {'ratio': '4:3', 'dimensions': [1200, 900], 'label': '4:3 横版封面', 'file_tag': '4x3'},
+    'wechat_banner': {'ratio': '2.35:1', 'dimensions': [900, 383], 'label': '2.35:1 公众号头条封面', 'file_tag': '235x100'},
+    'square': {'ratio': '1:1', 'dimensions': [900, 900], 'label': '1:1 方形封面', 'file_tag': '1x1'},
+    'wide': {'ratio': '16:9', 'dimensions': [1280, 720], 'label': '16:9 宽屏横封', 'file_tag': '16x9'},
 }
 
 
@@ -37,13 +42,14 @@ class WechatGenerateInput(BaseModel):
 
 class AiCoverGenerateInput(BaseModel):
     version: int = Field(ge=1)
-    ratios: list[Literal['portrait', 'landscape']] = Field(default=['portrait', 'landscape'], min_length=1, max_length=2)
+    ratios: list[CoverRatioLiteral] = Field(default=['portrait', 'landscape'], min_length=1, max_length=4)
     cover_title: str = Field(default='', max_length=120)
+    media_type: Literal['video', 'wechat', 'tietu', 'moments'] | None = None
 
 
 class AiCoverAttachInput(BaseModel):
-    ratios: list[Literal['portrait', 'landscape']] = Field(min_length=1, max_length=2)
-    target_role: Literal['auto', 'cover', 'cover2'] = 'auto'
+    ratios: list[CoverRatioLiteral] = Field(min_length=1, max_length=4)
+    target_role: Literal['auto', 'cover', 'cover2', 'image'] = 'auto'
 
 
 class WebMatchInput(BaseModel):
@@ -278,7 +284,20 @@ def _cover_job_view(row: Record | None) -> dict | None:
     }
 
 
-def _run_cover_job(app, job_id: str, cfg: dict, title: str, body: str, ratios: list[str], actor_name: str):
+def _resolve_cover_media_type(draft_payload: dict, requested: str | None) -> str:
+    if requested in ('video', 'wechat', 'tietu', 'moments'):
+        return requested
+    skill = str((draft_payload or {}).get('skill') or '')
+    if skill == 'gzh-writer':
+        return 'wechat'
+    if skill == 'tietu-writer':
+        return 'tietu'
+    if skill == 'moments-writer':
+        return 'moments'
+    return 'video'
+
+
+def _run_cover_job(app, job_id: str, cfg: dict, title: str, body: str, ratios: list[str], actor_name: str, media_type: str = 'video'):
     work: Path = app.state.data_dir / 'ai-covers' / job_id
     work.mkdir(parents=True, exist_ok=True)
 
@@ -300,7 +319,7 @@ def _run_cover_job(app, job_id: str, cfg: dict, title: str, body: str, ratios: l
             pct_start = 18 + idx * (74 // total)
             set_progress(pct_start, f'正在生成 {meta["label"]}（{idx + 1}/{total}）')
             video_covers.generate(
-                work, cfg, app.state.secrets, title, body, [ratio], transport=transport,
+                work, cfg, app.state.secrets, title, body, [ratio], media_type=media_type, transport=transport,
             )
             previews.append({
                 'ratio': ratio,
@@ -608,9 +627,10 @@ def register(app, get_db, current, audit):
     @app.post('/api/assets/ai-covers/{draft_id}/generate', status_code=202)
     def generate_ai_covers(draft_id: str, data: AiCoverGenerateInput, user=Depends(current), db=Depends(get_db)):
         draft = _require_draft(db, user, draft_id, write=True, version=data.version)
-        ratios = [r for r in ('portrait', 'landscape') if r in data.ratios]
+        ratios = list(dict.fromkeys(r for r in data.ratios if r in COVER_META))
         if not ratios:
             raise HTTPException(422, '请至少选择一种封面比例')
+        media_type = _resolve_cover_media_type(draft.payload or {}, data.media_type)
         cfg = _image_cfg(db)
         if not _image_gen_ready(cfg):
             raise HTTPException(409, '请管理员先在「系统设置 → 封面生图」启用并配置生图服务')
@@ -630,6 +650,7 @@ def register(app, get_db, current, audit):
             payload={
                 'draft_id': draft_id,
                 'version': data.version,
+                'media_type': media_type,
                 'requested_by': user.id,
                 'status': 'queued',
                 'progress': 5,
@@ -645,19 +666,19 @@ def register(app, get_db, current, audit):
         db.commit()
         actor_name = user.name or user.username
         if getattr(app.state, 'ai_cover_sync', False):
-            _run_cover_job(app, job_id, dict(cfg), cover_title, body, ratios, actor_name)
+            _run_cover_job(app, job_id, dict(cfg), cover_title, body, ratios, actor_name, media_type)
             with app.state.Session() as fresh:
                 return {'job': _cover_job_view(fresh.get(Record, job_id))}
         threading.Thread(
             target=_run_cover_job,
-            args=(app, job_id, dict(cfg), cover_title, body, ratios, actor_name),
+            args=(app, job_id, dict(cfg), cover_title, body, ratios, actor_name, media_type),
             name=f'ai-cover-{job_id[:8]}',
             daemon=True,
         ).start()
         return {'job': _cover_job_view(job)}
 
     @app.get('/api/assets/ai-covers/{job_id}/preview/{ratio}')
-    def preview_ai_cover(job_id: str, ratio: Literal['portrait', 'landscape'], user=Depends(current), db=Depends(get_db)):
+    def preview_ai_cover(job_id: str, ratio: CoverRatioLiteral, user=Depends(current), db=Depends(get_db)):
         job = db.get(Record, job_id)
         if not live_record(job, COVER_JOB_KIND):
             raise HTTPException(404, '封面任务不存在')
@@ -676,26 +697,41 @@ def register(app, get_db, current, audit):
         if p.get('status') not in ('ready', 'attached'):
             raise HTTPException(409, '请等待封面生成完成后再关联')
         draft = _require_draft(db, user, p['draft_id'], write=True, version=p['version'])
-        chosen = [r for r in ('portrait', 'landscape') if r in data.ratios]
+        chosen = list(dict.fromkeys(r for r in data.ratios if r in COVER_META))
         if not chosen:
             raise HTTPException(422, '请至少勾选一张封面')
+        media_type = _resolve_cover_media_type(draft.payload or {}, p.get('media_type'))
+        # For WeChat multi-selection, ensure 2.35:1 headline banner takes primary `cover` first
+        if media_type == 'wechat' and len(chosen) > 1 and 'wechat_banner' in chosen:
+            chosen = ['wechat_banner', *[r for r in chosen if r != 'wechat_banner']]
         work = app.state.data_dir / 'ai-covers' / job_id
         assets_dir = app.state.data_dir / 'assets'
         assets_dir.mkdir(parents=True, exist_ok=True)
         written: list[Path] = []
         created: list[dict] = []
         try:
+            sort_order = _next_image_sort_order(db, draft.id, p['version'])
             for idx, ratio in enumerate(chosen):
                 src = work / f'cover-{ratio}.png'
                 if not src.is_file():
                     raise HTTPException(409, f'未找到已生成的 {COVER_META[ratio]["label"]}')
                 raw = src.read_bytes()
                 if len(chosen) == 1:
-                    asset_type = 'cover2' if data.target_role == 'cover2' else 'cover'
+                    if data.target_role == 'cover2':
+                        asset_type = 'cover2'
+                    elif data.target_role == 'image':
+                        asset_type = 'image'
+                    else:
+                        asset_type = 'cover'
+                elif data.target_role == 'image':
+                    asset_type = 'image'
+                elif media_type in ('tietu', 'moments'):
+                    asset_type = 'cover' if idx == 0 else 'image'
                 else:
-                    asset_type = 'cover' if idx == 0 else 'cover2'
+                    # video or wechat: 1st -> cover, 2nd -> cover2, extras -> image
+                    asset_type = 'cover' if idx == 0 else ('cover2' if idx == 1 else 'image')
                 meta = COVER_META[ratio]
-                filename = f'AI封面-{"3x4" if ratio == "portrait" else "4x3"}.png'
+                filename = f'AI封面-{meta["file_tag"]}.png'
                 asset_id = uid()
                 target = assets_dir / asset_id
                 target.write_bytes(raw)
@@ -714,6 +750,9 @@ def register(app, get_db, current, audit):
                     'dimensions': meta['dimensions'],
                     'label': meta['label'],
                 }
+                if asset_type == 'image':
+                    payload['sort_order'] = sort_order
+                    sort_order += 1
                 db.add(Record(
                     id=asset_id,
                     kind='assets',
