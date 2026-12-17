@@ -47,6 +47,7 @@ def job_fields(job):
 def draft_media_state(db, app, user, row, media_types) -> tuple[str | None, set[str]]:
     skill = row.payload.get('skill')
     types = media_types.get((row.id, row.payload['version']), set())
+    has_layout = isinstance(row.payload.get('wechat_layout'), dict) and bool(row.payload.get('wechat_layout'))
     if package := package_for(db, row):
         status = 'generated' if package_assets(db, app, user, row, package) else 'generated_incomplete'
     else:
@@ -54,20 +55,21 @@ def draft_media_state(db, app, user, row, media_types) -> tuple[str | None, set[
             complete = 'video' in types
         elif row.payload.get('publish_derivative'):
             if skill == 'moments-writer':
-                complete = bool(types & {'video', 'image'})
-            elif skill == 'gzh-writer':
-                complete = bool(types & {'image', 'cover'})
+                complete = bool(types & {'video', 'image', 'cover'})
+            elif skill in ('gzh-writer', 'tietu-writer'):
+                complete = bool(types & {'image', 'cover'}) or has_layout
             else:
-                complete = 'image' in types
+                complete = bool(types & {'image', 'cover'})
         else:
-            complete = bool(types & {'video', 'image'})
+            complete = bool(types & {'video', 'image', 'cover'}) or (skill in ('gzh-writer', 'tietu-writer') and has_layout)
         status = 'complete' if complete else None
     return status, types
 
 
 def draft_fields(db, app, user, row, media_types):
     fields = ('title', 'body', 'cover', 'publish_copy', 'skill', 'version', 'status',
-              'approved_version', 'approved_at', 'parent_draft_id', 'parent_version', 'publish_derivative')
+              'approved_version', 'approved_at', 'parent_draft_id', 'parent_version',
+              'publish_derivative', 'wechat_layout')
     status, types = draft_media_state(db, app, user, row, media_types)
     return {**{key: row.payload.get(key) for key in fields}, 'id': row.id, 'ip_id': row.ip_id,
             'read_only': not can_record(db, user, row, write=True), 'media_status': status,

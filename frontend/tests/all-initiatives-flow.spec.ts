@@ -324,6 +324,7 @@ test("公众号内容编排重构：双形态（news / newspic）+ 4 类合规�
     contentType: "image/png",
     body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"),
   }));
+  let pendingMediaStatus: string = "pending";
   await page.route("**/api/assets/pending-content", (route) => route.fulfill({
     json: [{
       id: "d-gzh-1",
@@ -332,7 +333,7 @@ test("公众号内容编排重构：双形态（news / newspic）+ 4 类合规�
       version: 1,
       approved_version: 1,
       publish_derivative: true,
-      media_status: "ready",
+      media_status: pendingMediaStatus,
       status: "approved",
       body: "先说结论。\n\n一、四项核心限制\n\n化疗放疗按30%，免疫靶向按50%。",
       platforms: ["公众号"],
@@ -365,7 +366,10 @@ test("公众号内容编排重构：双形态（news / newspic）+ 4 类合规�
   }));
   await page.route("**/api/wechat/layout/preview", (route) => {
     const body = route.request().postDataJSON() || {};
-    if (body.save_to_draft) lastSavedLayout = body;
+    if (body.save_to_draft) {
+      lastSavedLayout = body;
+      pendingMediaStatus = "complete";
+    }
     return route.fulfill({
       json: {
         html: `<section><p>预览（${body.article_type || "news"} · 积木 ${Array.isArray(body.blocks) ? body.blocks.length : 0}）</p></section>`,
@@ -407,6 +411,8 @@ test("公众号内容编排重构：双形态（news / newspic）+ 4 类合规�
   await page.getByRole("button", { name: "保存排版方案到稿件" }).click();
   await expect.poll(() => lastSavedLayout?.blocks?.length).toBe(4);
   expect(lastSavedLayout?.article_type).toBe("news");
+  // After saving layout on an approved draft, the bottom footer 「发送到发布任务」 button immediately appears!
+  await expect(page.locator("dialog[open] .drawer-footer").getByRole("button", { name: "发送到发布任务" })).toBeVisible();
 
   // Switch to 小绿书多图（newspic）and save
   await page.getByRole("tab", { name: /小绿书多图/ }).click();

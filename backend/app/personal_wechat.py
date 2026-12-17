@@ -400,6 +400,25 @@ def _sync_item_platform_account(
             cred_row.updated_at = now()
         else:
             db.add(Record(id=cred_id, kind='wechat_account_creds', owner_id=user.id, payload=cred_payload))
+        norm_nick = (acc.nickname or '').strip().lower()
+        if norm_nick:
+            stale_dups = db.scalars(
+                select(PlatformAccount).where(
+                    PlatformAccount.owner_user_id == user.id,
+                    PlatformAccount.platform == 'GongZhongHao',
+                    PlatformAccount.active.is_(True),
+                    PlatformAccount.id != acc.id,
+                )
+            ).all()
+            for dup in stale_dups:
+                if (
+                    dup.source not in ('user_wechat_settings', 'wechat_api')
+                    and (dup.nickname or '').strip().lower() == norm_nick
+                ):
+                    dup.active = False
+                    dup.account_status = 'removed'
+                    dup.removed_at = now()
+                    dup.updated_at = now()
     return acc
 
 

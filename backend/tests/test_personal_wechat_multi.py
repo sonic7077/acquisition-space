@@ -5,7 +5,7 @@ import json
 import httpx
 from fastapi.testclient import TestClient
 
-from backend.app.db import Record
+from backend.app.db import PlatformAccount, Record, uid
 from backend.app.main import create_app
 
 
@@ -131,3 +131,26 @@ def test_personal_wechat_multi_account_crud_migration_and_isolation(tmp_path, mo
         assert dres.status_code == 200
         assert dres.json()['total_count'] == 1
         assert dres.json()['items'][0]['id'] == first_id
+
+        # 7. Legacy node-synced GongZhongHao duplicate with same owner & nickname must NOT duplicate in /api/ops/accounts
+        # First ensure first_id has its official-API PlatformAccount synced
+        assert user_a.put(f'/api/my/wechat-settings/items/{first_id}', json={'nickname': '森系奶爸'}).status_code == 200
+        with app.state.Session.begin() as db:
+            db.add(PlatformAccount(
+                id=uid(),
+                node_id='legacy-node-1',
+                owner_user_id=me_a['id'],
+                bound_by=me_a['id'],
+                vendor_uid='3634773861',
+                platform='GongZhongHao',
+                platform_name='公众号',
+                nickname='森系奶爸',
+                source='vcat',
+                login_status='登录有效',
+                account_status='active',
+                active=True,
+            ))
+        ops_accs = user_a.get('/api/ops/accounts').json()
+        wx_same_name = [a for a in ops_accs if a.get('platform') == 'GongZhongHao' and a.get('nickname') == '森系奶爸']
+        assert len(wx_same_name) == 1
+        assert wx_same_name[0]['vendor_uid'] == 'wx1111111111111111'

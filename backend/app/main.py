@@ -2526,6 +2526,15 @@ def create_app(data_dir=None):
         valid = [row for row in rows if live_record(row, 'assets') and can_record(db, user, row)
                  and app.state.ops_service._asset_record_available(row)]
         valid.sort(key=lambda r: (int((r.payload or {}).get('sort_order') or 0), r.created_at or '', r.id))
+        if not valid and (draft.payload or {}).get('skill') in ('tietu-writer', 'moments-writer'):
+            cover_rows = db.scalars(select(Record).where(
+                Record.kind == 'assets',
+                Record.payload['type'].as_string() == 'cover',
+                Record.payload['draft_id'].as_string() == draft.id,
+                Record.payload['draft_version'].as_integer() == draft.payload['version'],
+            ).order_by(Record.created_at.desc(), Record.id.desc()))
+            valid = [row for row in cover_rows if live_record(row, 'assets') and can_record(db, user, row)
+                     and app.state.ops_service._asset_record_available(row)][:1]
         return valid[:35]
 
     def _asset_option_meta(asset: Record | None) -> dict | None:

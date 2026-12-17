@@ -2625,7 +2625,12 @@ class VcatOperationsService:
                 continue
             plat_name = str(raw.get("platformName") or PLATFORM_CN_MAP.get(plat_code, plat_code))
             raw_nickname = str(raw.get("nickname") or "").strip()
-            if not existing and plat_code == "GongZhongHao" and owner_id and raw_nickname:
+            if (
+                plat_code == "GongZhongHao"
+                and owner_id
+                and raw_nickname
+                and (not existing or existing.source not in ("wechat_api", "user_wechat_settings"))
+            ):
                 dup_wx = db.scalars(
                     select(PlatformAccount).where(
                         PlatformAccount.owner_user_id == owner_id,
@@ -2635,6 +2640,11 @@ class VcatOperationsService:
                     )
                 ).all()
                 if any((row.nickname or "").strip().lower() == raw_nickname.lower() for row in dup_wx):
+                    if existing and existing.active:
+                        existing.active = False
+                        existing.account_status = "removed"
+                        existing.removed_at = now()
+                        existing.updated_at = now()
                     continue
             raw_tags = raw.get("tags") if isinstance(raw.get("tags"), list) else []
             tags_clean = [str(t.get("name") if isinstance(t, dict) else t).strip() for t in raw_tags if str(t.get("name") if isinstance(t, dict) else t).strip()]
@@ -3270,6 +3280,39 @@ class VcatOperationsService:
                     if availability_status and item["availability_status"] != availability_status:
                         continue
                     result.append(item)
+            if not include_removed:
+                wx_indices = [idx for idx, it in enumerate(result) if it.get("platform") == "GongZhongHao"]
+                if len(wx_indices) > 1:
+                    wx_ranked = sorted(
+                        wx_indices,
+                        key=lambda idx: (
+                            0 if result[idx].get("wechat_configured") else 1,
+                            0 if result[idx].get("source") in ("user_wechat_settings", "wechat_api") else 1,
+                            0 if result[idx].get("is_verified") else 1,
+                            idx,
+                        ),
+                    )
+                    seen_wx: dict[tuple[str, str], str] = {}
+                    drop_indices: set[int] = set()
+                    for idx in wx_ranked:
+                        it = result[idx]
+                        owner_key = str(it.get("owner_user_id") or "")
+                        norm_name = str(it.get("nickname") or "").strip().lower()
+                        app_id_val = str(it.get("wechat_app_id_masked") or "").strip()
+                        dedup_key = (owner_key, norm_name)
+                        if norm_name and dedup_key in seen_wx:
+                            prev_app = seen_wx[dedup_key]
+                            if (
+                                (app_id_val and app_id_val == prev_app)
+                                or not it.get("wechat_configured")
+                                or it.get("source") not in ("user_wechat_settings", "wechat_api")
+                            ):
+                                drop_indices.add(idx)
+                                continue
+                        elif norm_name:
+                            seen_wx[dedup_key] = app_id_val
+                    if drop_indices:
+                        result = [it for idx, it in enumerate(result) if idx not in drop_indices]
             return result
 
     def _schedule_account_error(self, db, actor, account, node, ip_id, platform_code):
@@ -4769,6 +4812,12 @@ class VcatOperationsService:
             )
         )
         assets["images"] = image_rows[:35]
+        if (
+            not assets["images"]
+            and assets.get("cover") is not None
+            and (draft.payload or {}).get("skill") in ("tietu-writer", "moments-writer")
+        ):
+            assets["images"] = [assets["cover"]]
         return assets
 
     def _ensure_account_usable_for_publish(self, db, acc: PlatformAccount) -> None:

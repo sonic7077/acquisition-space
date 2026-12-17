@@ -195,7 +195,16 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       )
       .sort((a, b) => Number(a.sort_order ?? 0) - Number(b.sort_order ?? 0));
   }, [assets, selectedDraft]);
-  const selectedDraftImageSig = selectedDraftImages.map((a) => a.id).join(",");
+  const selectedDraftCovers = useMemo(() => {
+    if (!selectedDraft) return [];
+    return assets.filter(
+      (a) =>
+        a.draft_id === selectedDraft.id &&
+        a.draft_version === selectedDraft.version &&
+        (a.type === "cover" || a.type === "cover2"),
+    );
+  }, [assets, selectedDraft]);
+  const selectedDraftImageSig = [...selectedDraftImages, ...selectedDraftCovers].map((a) => a.id).join(",");
 
   useEffect(() => {
     if (uploadDraftId && !uploadPanel.current?.open) uploadPanel.current?.showModal();
@@ -236,6 +245,20 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       ...update(parent),
       children: parent.children.map(update),
     })));
+  }
+
+  function markLayoutSaved(draftId: string, version: number) {
+    function update(draft: Row) {
+      return draft.id === draftId && draft.version === version && !mediaComplete(draft)
+        ? { ...draft, media_status: "complete" }
+        : draft;
+    }
+    setGroups((previous) =>
+      previous.map((parent) => ({
+        ...update(parent),
+        children: parent.children.map(update),
+      })),
+    );
   }
 
   function mediaActions(draft: Row) {
@@ -626,7 +649,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       draft={selectedDraft}
                       imageSig={selectedDraftImageSig}
                       run={c.run}
-                      onSaved={() => { void c.run(async () => {}); }}
+                      onSaved={() => markLayoutSaved(selectedDraft.id, selectedDraft.version)}
                     />
                   ) : mediaSubTab === "guizang" ? (
                     <GuizangCardPanel
@@ -703,7 +726,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       draft={selectedDraft}
                       imageSig={selectedDraftImageSig}
                       run={c.run}
-                      onSaved={() => { void c.run(async () => {}); }}
+                      onSaved={() => markLayoutSaved(selectedDraft.id, selectedDraft.version)}
                     />
                   ) : mediaSubTab === "guizang" ? (
                     <GuizangCardPanel
@@ -824,6 +847,60 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                 <input hidden type="file" ref={coverInput} accept=".png,.jpg,.jpeg,.webp" disabled={busy}
                   onChange={event => upload(event.target.files, "cover")} />
               </div>}
+
+              {selectedDraftCovers.length > 0 && (
+                <div className="schema-preview">
+                  <strong>当前已关联封面（{selectedDraftCovers.length}）</strong>
+                  <ol style={{ margin: "8px 0 0 18px", padding: 0, display: "grid", gap: 6 }}>
+                    {selectedDraftCovers.map((cov) => (
+                      <li key={cov.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+                          {cov.filename}{" "}
+                          <small className="muted">
+                            ({cov.type === "cover2" ? "第二封面" : "封面"} · {cov.storage_mode === "local_path" ? "本机路径" : "服务端"} · {formatSize(cov.bytes)})
+                          </small>
+                        </span>
+                        {c.me.role !== "member" && (
+                          <span className="button-row" style={{ flexShrink: 0 }}>
+                            {confirmDeleteId === cov.id ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="text-button danger"
+                                  disabled={busy || deletingAssetId === cov.id}
+                                  onClick={() => void deleteDraftImage(cov)}
+                                >
+                                  {deletingAssetId === cov.id ? "删除中…" : "确认删除"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  disabled={deletingAssetId === cov.id}
+                                  onClick={() => setConfirmDeleteId("")}
+                                >
+                                  取消
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="text-button danger"
+                                disabled={busy || Boolean(deletingAssetId)}
+                                onClick={() => setConfirmDeleteId(cov.id)}
+                                aria-label={`删除封面 ${cov.filename}`}
+                                title="删除封面"
+                              >
+                                <Trash2 size={13} />
+                                删除
+                              </button>
+                            )}
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              )}
 
               {selectedDraftImages.length > 0 && (
                 <div className="schema-preview">

@@ -173,3 +173,31 @@ def test_wechat_insert_options_newspic_and_multi_article_push(tmp_path, monkeypa
         assert f"/api/assets/{up['id']}/preview" in pdata['html']
         assert '保单计算器' in pdata['html']
         assert len(pdata['blocks']) == 2
+
+        # 4. tietu-writer with saved wechat_layout (or cover-only asset) immediately reports media_status='complete' & includes wechat_layout
+        tietu = client.post('/api/drafts', json={
+            'ip_id': ip['id'], 'title': '图文贴排版演示', 'skill': 'tietu-writer',
+            'body': '第一条核心要点。\n\n第二条核对动作。', 'fact_status': 'none',
+        }).json()
+        assert client.post(f"/api/drafts/{tietu['id']}/approve", json={'version': 1}).status_code == 200
+        pending_before = {d['id']: d for d in client.get('/api/assets/pending-content').json()}
+        assert pending_before[tietu['id']]['media_status'] is None
+
+        save_tt = client.post('/api/wechat/layout/preview', json={
+            'draft_id': tietu['id'], 'article_type': 'news', 'save_to_draft': True,
+        })
+        assert save_tt.status_code == 200
+        pending_after = {d['id']: d for d in client.get('/api/assets/pending-content').json()}
+        assert pending_after[tietu['id']]['media_status'] == 'complete'
+        assert pending_after[tietu['id']]['wechat_layout']['article_type'] == 'news'
+
+        # Cover-only tietu-writer falls back into schedule_images / content-options
+        cov_up = client.post(
+            '/api/assets',
+            data={'draft_id': tietu['id'], 'draft_version': '1', 'media_role': 'cover'},
+            files={'file': ('AI封面-3x4.png', _make_png(600, 800), 'image/png')},
+        )
+        assert cov_up.status_code in (200, 201), cov_up.text
+        c_opts = client.get('/api/schedules/content-options', params={'draft_id': tietu['id']}).json()
+        assert c_opts['cover'] == 'AI封面-3x4.png'
+        assert 'AI封面-3x4.png' in c_opts['images']
