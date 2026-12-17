@@ -582,7 +582,6 @@ export default function PixelMediaPanel({ draftId, version, draft, run, onAttach
     void generateCovers();
   }, [needsAutoCover, job?.id, busy]);
   return <section className="pixel-media" aria-label="根据文案生成视频">
-    <p className="muted">按当前稿件自动生成视频，并按需同时生成所选比例的封面。</p>
     {!accessReady && !loadError && <CartoonLoading compact text="正在读取生成配置，请稍等…" />}
     {loadError && <div role="alert" className="error-text">
       <p>{loadError}</p>
@@ -598,9 +597,6 @@ export default function PixelMediaPanel({ draftId, version, draft, run, onAttach
         </button>
       </div>
     </div>}
-    {accessReady && config.using_system_media && config.enabled && (
-      <p className="muted" style={{ fontSize: 12 }}>当前使用管理员配置的系统级音视频服务与默认音色/形象。</p>
-    )}
     {accessReady && (pronCalibration?.hit_count ?? 0) > 0 && (
       <details
         style={{
@@ -1053,31 +1049,6 @@ export default function PixelMediaPanel({ draftId, version, draft, run, onAttach
     })()}
     {preview && <div className="pixel-media-result">
       {!previewReady && <p className="muted">上一版预览</p>}
-      {(preview.director_mode || preview.render_engine) && (
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
-          {preview.director_mode && (
-            <span className="pill" style={{ fontSize: 11 }}>
-              分镜：{preview.director_mode === "ai_refined_storyboard" ? "AI 精制导演"
-                : preview.director_mode === "ai_storyboard" ? "AI 智能导演" : "增强规则分镜"}
-            </span>
-          )}
-          {preview.render_engine && (
-            <span className="pill" style={{ fontSize: 11 }}>
-              引擎：{preview.render_engine === "hyperframes" ? "HyperFrames 官方引擎"
-                : preview.render_engine === "builtin_pillow" ? "内置兜底引擎"
-                  : preview.render_engine === "pixkit_16:9" ? "官方像素 16:9" : "像素 9:16"}
-            </span>
-          )}
-          {preview.beats_source === "ai_custom_beats" && (
-            <span className="pill" style={{ fontSize: 11, background: "rgba(37,99,235,0.12)", color: "#1d4ed8" }}>
-              本集定制脚本生效
-            </span>
-          )}
-          {preview.word_timing === "offline_word_alignment" && (
-            <span className="pill" style={{ fontSize: 11 }}>Whisper 逐字对齐</span>
-          )}
-        </div>
-      )}
       <video key={preview.id} controls playsInline preload="metadata" aria-label="视频预览" src={`/api/assets/pixel/${preview.id}/video`} />
       {previewReady && job && <>
         {needsAutoCover ? (
