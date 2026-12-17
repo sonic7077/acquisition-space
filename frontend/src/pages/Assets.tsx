@@ -592,7 +592,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       className={mediaSubTab === "layout" ? "is-active" : ""}
                       onClick={() => setMediaSubTab("layout")}
                     >
-                      文章魔方排版
+                      文章排版
                     </button>
                     <button
                       type="button"
@@ -667,7 +667,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                         className={mediaSubTab === "layout" ? "is-active" : ""}
                         onClick={() => setMediaSubTab("layout")}
                       >
-                        文章魔方排版
+                        文章排版
                       </button>
                     )}
                     <button

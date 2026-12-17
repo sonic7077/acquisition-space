@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, Copy, Link2, Palette, RefreshCw, Sparkles } from "lucide-react";
+import { Check, Copy, Palette, RefreshCw } from "lucide-react";
 import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
@@ -14,13 +14,6 @@ type MofangTheme = {
   industries: string[];
   description: string;
   palette: Record<string, string>;
-};
-
-type FormatStats = {
-  spaces_added: number;
-  punct_normalized: number;
-  quotes_converted: number;
-  bold_fixed: number;
 };
 
 const THEME_GROUPS = ["全部", "精选推荐", "雅致系列", "简约系列", "聚焦系列", "醒目系列", "科技极简", "品牌与创意"] as const;
@@ -47,17 +40,6 @@ type SkeletonItem = {
   type: string;
   label: string;
   preview: string;
-};
-
-type Feasibility = {
-  similarity_pct: number;
-  level: "green" | "yellow" | "red";
-  component_types: number;
-  component_total: number;
-  svg_count: number;
-  major_colors: number;
-  risks: string[];
-  recommendation: string;
 };
 
 function buildPreviewDoc(title: string, innerHtml: string): string {
@@ -100,31 +82,22 @@ export default function WechatLayoutPanel({
   onSaved?: () => void;
 }) {
   const savedCfg = (draft.wechat_layout && typeof draft.wechat_layout === "object" ? draft.wechat_layout : {}) as Row;
+  const savedSkeleton: SkeletonItem[] = Array.isArray(savedCfg.skeleton) ? savedCfg.skeleton : [];
+  const savedRefUrl = String(savedCfg.reference_url || "");
+  const savedRefTitle = String(savedCfg.reference_title || "");
   const [themes, setThemes] = useState<MofangTheme[]>([]);
   const [themeId, setThemeId] = useState<string>(String(savedCfg.theme_id || "elegant-gold"));
   const [themeGroup, setThemeGroup] = useState<string>("全部");
-  const [baoyuCjkFormat, setBaoyuCjkFormat] = useState<boolean>(
-    savedCfg.baoyu_cjk_format !== undefined ? Boolean(savedCfg.baoyu_cjk_format) : true,
-  );
-  const [formatStats, setFormatStats] = useState<FormatStats | null>(null);
   const [customPrimary, setCustomPrimary] = useState<string>(String(savedCfg.custom_primary || ""));
   const [customPalette, setCustomPalette] = useState<Record<string, string> | null>(
     savedCfg.custom_palette && typeof savedCfg.custom_palette === "object" ? savedCfg.custom_palette : null,
   );
-  const [skeleton, setSkeleton] = useState<SkeletonItem[]>(Array.isArray(savedCfg.skeleton) ? savedCfg.skeleton : []);
-  const [refUrl, setRefUrl] = useState<string>(String(savedCfg.reference_url || ""));
-  const [refHtml, setRefHtml] = useState<string>("");
-  const [refTitle, setRefTitle] = useState<string>(String(savedCfg.reference_title || ""));
-  const [feasibility, setFeasibility] = useState<Feasibility | null>(null);
-  const [extractedPalette, setExtractedPalette] = useState<Record<string, string> | null>(null);
-  const [showRefTools, setShowRefTools] = useState<boolean>(Boolean(savedCfg.skeleton?.length));
 
   const [previewHtml, setPreviewHtml] = useState<string>("");
   const [componentsUsed, setComponentsUsed] = useState<string[]>([]);
   const [activePalette, setActivePalette] = useState<Record<string, string>>({});
   const [loadingInit, setLoadingInit] = useState<boolean>(true);
   const [rendering, setRendering] = useState<boolean>(false);
-  const [analyzing, setAnalyzing] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
   const [error, setError] = useState<string>("");
   const [notice, setNotice] = useState<string>("");
@@ -133,15 +106,11 @@ export default function WechatLayoutPanel({
     theme_id?: string;
     custom_primary?: string | null;
     custom_palette?: Record<string, string> | null;
-    skeleton?: SkeletonItem[];
-    baoyu_cjk_format?: boolean;
     save_to_draft?: boolean;
   }) => {
     const nextTheme = overrides?.theme_id ?? themeId;
     const nextPrimary = overrides?.custom_primary !== undefined ? overrides.custom_primary : customPrimary;
     const nextPalette = overrides?.custom_palette !== undefined ? overrides.custom_palette : customPalette;
-    const nextSkeleton = overrides?.skeleton ?? skeleton;
-    const nextCjkFormat = overrides?.baoyu_cjk_format !== undefined ? overrides.baoyu_cjk_format : baoyuCjkFormat;
     const isSave = Boolean(overrides?.save_to_draft);
     if (isSave) setSaving(true);
     else setRendering(true);
@@ -152,15 +121,14 @@ export default function WechatLayoutPanel({
         theme_id: nextTheme,
         custom_primary: nextPrimary || null,
         custom_palette: nextPalette || null,
-        skeleton: nextSkeleton,
-        baoyu_cjk_format: nextCjkFormat,
-        reference_title: refTitle,
-        reference_url: refUrl,
+        skeleton: savedSkeleton,
+        baoyu_cjk_format: true,
+        reference_title: savedRefTitle,
+        reference_url: savedRefUrl,
         save_to_draft: isSave,
       });
       setPreviewHtml(String(res.html || ""));
       setComponentsUsed(Array.isArray(res.component_labels) ? res.component_labels : []);
-      if (res.format_stats && typeof res.format_stats === "object") setFormatStats(res.format_stats as FormatStats);
       if (res.palette && typeof res.palette === "object") setActivePalette(res.palette);
       if (isSave) {
         setNotice(`已保存「${res.theme_name || nextTheme}」排版方案，推送微信公众号草稿箱或正式发表时将自动套用。`);
@@ -178,7 +146,6 @@ export default function WechatLayoutPanel({
     let active = true;
     setLoadingInit(true);
     setError("");
-    const initCjk = savedCfg.baoyu_cjk_format !== undefined ? Boolean(savedCfg.baoyu_cjk_format) : true;
     Promise.all([
       api<{ themes: MofangTheme[]; default_theme_id?: string }>("/wechat/layout/themes"),
       post("/wechat/layout/preview", {
@@ -187,7 +154,7 @@ export default function WechatLayoutPanel({
         custom_primary: savedCfg.custom_primary || null,
         custom_palette: savedCfg.custom_palette || null,
         skeleton: Array.isArray(savedCfg.skeleton) ? savedCfg.skeleton : [],
-        baoyu_cjk_format: initCjk,
+        baoyu_cjk_format: true,
       }),
     ])
       .then(([themeRes, prevRes]) => {
@@ -196,9 +163,6 @@ export default function WechatLayoutPanel({
         setThemes(loadedThemes);
         setPreviewHtml(String(prevRes.html || ""));
         setComponentsUsed(Array.isArray(prevRes.component_labels) ? prevRes.component_labels : []);
-        if (prevRes.format_stats && typeof prevRes.format_stats === "object") {
-          setFormatStats(prevRes.format_stats as FormatStats);
-        }
         if (prevRes.palette && typeof prevRes.palette === "object") setActivePalette(prevRes.palette);
         if (prevRes.theme_id) {
           const tid = String(prevRes.theme_id);
@@ -244,52 +208,6 @@ export default function WechatLayoutPanel({
     } catch (err) {
       setError(getError(err));
     }
-  }
-
-  async function analyzeReference() {
-    if (!refUrl.trim() && !refHtml.trim()) {
-      setError("请输入对标公众号文章 URL 或粘贴网页 HTML 源码");
-      return;
-    }
-    setAnalyzing(true);
-    setError("");
-    setNotice("");
-    try {
-      const res = await post("/wechat/layout/analyze", {
-        url: refUrl.trim(),
-        html: refHtml.trim(),
-      });
-      const skel: SkeletonItem[] = Array.isArray(res.skeleton) ? res.skeleton : [];
-      setFeasibility(res.feasibility || null);
-      setExtractedPalette(res.extracted_palette || null);
-      setRefTitle(String(res.title || ""));
-      if (res.notice && !skel.length) {
-        setError(String(res.notice));
-      } else if (skel.length) {
-        setSkeleton(skel);
-        setNotice(`已识别 ${skel.length} 个排版骨架节点${res.title ? `（${res.title}）` : ""}，并自动按参考节奏预览。`);
-        await renderPreview({ skeleton: skel });
-      }
-    } catch (err) {
-      setError(getError(err));
-    } finally {
-      setAnalyzing(false);
-    }
-  }
-
-  async function applyExtractedPalette() {
-    if (!extractedPalette) return;
-    setCustomPalette(extractedPalette);
-    setCustomPrimary(extractedPalette.primary || "");
-    setNotice("已套用参考文章提取的配色方案");
-    await renderPreview({ custom_primary: extractedPalette.primary || null, custom_palette: extractedPalette });
-  }
-
-  async function clearSkeleton() {
-    setSkeleton([]);
-    setFeasibility(null);
-    setNotice("已恢复 18 组件智能自动排版模式");
-    await renderPreview({ skeleton: [] });
   }
 
   async function copyRichWechatHtml() {
@@ -358,65 +276,19 @@ export default function WechatLayoutPanel({
     }
   }
 
-  async function toggleBaoyuCjkFormat(checked: boolean) {
-    setBaoyuCjkFormat(checked);
-    setNotice("");
-    await renderPreview({ baoyu_cjk_format: checked });
-  }
-
   if (loadingInit) {
-    return <CartoonLoading compact text="正在加载公众号魔方排版主题与预览…" />;
+    return <CartoonLoading compact text="正在加载文章排版主题与预览…" />;
   }
-
-  const totalFormatFixes = formatStats
-    ? formatStats.spaces_added + formatStats.punct_normalized + formatStats.quotes_converted + formatStats.bold_fixed
-    : 0;
-
-  const levelBadge =
-    feasibility?.level === "green"
-      ? { cls: "good", text: `绿灯推荐 · 预估还原度 ${feasibility.similarity_pct}%` }
-      : feasibility?.level === "yellow"
-        ? { cls: "warn", text: `黄灯降级 · 预估还原度 ${feasibility.similarity_pct}%` }
-        : feasibility
-          ? { cls: "bad", text: `红灯警示 · 预估还原度 ${feasibility.similarity_pct}%` }
-          : null;
 
   return (
     <div className="mofang-panel">
       <div className="mofang-header">
         <div>
-          <strong>文章魔方排版（魔方 × 宝玉融合 · {themes.length || 50} 套主题 / 20 组件）</strong>
+          <strong>文章排版（{themes.length || 50} 套主题 / 20 组件）</strong>
           <small className="muted" style={{ display: "block", marginTop: 2 }}>
-            融合宝玉中文预清洗与魔方全量主题，自动识别导语、编号章节、多维度对比表、有序卡片与条款脚注，推送微信草稿箱时直接生效。
+            自动中文精排预清洗，智能识别导语、编号章节、多维度对比表、有序卡片与条款脚注，推送微信草稿箱时直接生效。
           </small>
         </div>
-        <button
-          type="button"
-          className="text-button"
-          onClick={() => setShowRefTools((v) => !v)}
-        >
-          <Link2 size={14} />
-          {showRefTools ? "收起对标骨架模仿" : "模仿对标文章骨架"}
-        </button>
-      </div>
-
-      <div className="mofang-cjk-bar">
-        <label className="mofang-cjk-toggle">
-          <input
-            type="checkbox"
-            checked={baoyuCjkFormat}
-            disabled={rendering}
-            onChange={(e) => void toggleBaoyuCjkFormat(e.target.checked)}
-          />
-          <span>启用中文精排预清洗（中英数字自动空格 · 全角标点与引号 · 粗体边界修复）</span>
-        </label>
-        {baoyuCjkFormat && formatStats && (
-          <span className="mofang-cjk-stats" data-testid="mofang-cjk-stats">
-            {totalFormatFixes > 0
-              ? `本次自动规范：空格 +${formatStats.spaces_added} · 标点 +${formatStats.punct_normalized}${formatStats.quotes_converted ? ` · 引号 +${formatStats.quotes_converted}` : ""}${formatStats.bold_fixed ? ` · 粗体 +${formatStats.bold_fixed}` : ""}`
-              : "正文排版格式已规范"}
-          </span>
-        )}
       </div>
 
       {error && <div className="mofang-alert is-error">{error}</div>}
@@ -425,7 +297,7 @@ export default function WechatLayoutPanel({
       <div className="mofang-select-grid">
         <Field label="风格分类">
           <select
-            aria-label="选择魔方排版风格分类"
+            aria-label="选择文章排版风格分类"
             disabled={rendering}
             value={themeGroup}
             onChange={(e) => void selectThemeGroup(e.target.value)}
@@ -447,7 +319,7 @@ export default function WechatLayoutPanel({
         </Field>
         <Field label="排版主题">
           <select
-            aria-label="选择魔方排版主题"
+            aria-label="选择文章排版主题"
             disabled={rendering}
             value={themeId}
             onChange={(e) => void selectTheme(e.target.value)}
@@ -520,77 +392,6 @@ export default function WechatLayoutPanel({
         )}
       </div>
 
-      {showRefTools && (
-        <div className="mofang-ref-box">
-          <div className="mofang-ref-head">
-            <strong>对标公众号文章骨架模仿 &amp; 四维可行性自评</strong>
-            {skeleton.length > 0 && (
-              <button type="button" className="text-button" onClick={() => void clearSkeleton()}>
-                清除参考骨架
-              </button>
-            )}
-          </div>
-          <Field label="参考公众号文章链接（选填，若遇微信验证请直接粘贴下方源码）">
-            <input
-              value={refUrl}
-              onChange={(e) => setRefUrl(e.target.value)}
-              placeholder="https://mp.weixin.qq.com/s/..."
-            />
-          </Field>
-          <Field label="或直接粘贴网页 HTML / 编辑器源码（选填）">
-            <textarea
-              rows={3}
-              value={refHtml}
-              onChange={(e) => setRefHtml(e.target.value)}
-              placeholder="浏览器右键查看源码或从排版编辑器复制 HTML 粘贴到此处，可绕过微信网页验证"
-            />
-          </Field>
-          <div className="button-row">
-            <button type="button" disabled={analyzing} onClick={() => void analyzeReference()}>
-              <Sparkles size={14} />
-              {analyzing ? "正在抽取骨架…" : "抽取骨架与可行性评估"}
-            </button>
-            {extractedPalette && (
-              <button type="button" className="text-button" onClick={() => void applyExtractedPalette()}>
-                <Palette size={14} />
-                套用参考文章配色（{extractedPalette.primary}）
-              </button>
-            )}
-          </div>
-
-          {feasibility && levelBadge && (
-            <div className={`mofang-feasibility is-${feasibility.level}`} data-testid="mofang-feasibility">
-              <div className="mofang-feasibility-top">
-                <span className={`badge ${levelBadge.cls}`}>{levelBadge.text}</span>
-                <span className="muted">
-                  组件 {feasibility.component_total} 个 · {feasibility.component_types} 类 · SVG {feasibility.svg_count} 处 · 主色 {feasibility.major_colors} 种
-                </span>
-              </div>
-              <p style={{ margin: "6px 0 0", fontSize: 13 }}>{feasibility.recommendation}</p>
-              {feasibility.risks.length > 0 && (
-                <ul className="mofang-risk-list">
-                  {feasibility.risks.map((r, i) => (
-                    <li key={i}>{r}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-
-          {skeleton.length > 0 && (
-            <div className="mofang-skeleton-chips">
-              <span className="muted">当前套用骨架（{skeleton.length} 块）：</span>
-              {skeleton.slice(0, 12).map((s) => (
-                <span key={s.index} className="mofang-chip" title={s.preview}>
-                  {s.index}. {s.label}
-                </span>
-              ))}
-              {skeleton.length > 12 && <span className="muted">…共 {skeleton.length} 块</span>}
-            </div>
-          )}
-        </div>
-      )}
-
       {componentsUsed.length > 0 && (
         <div className="mofang-used-row">
           <span className="muted">本次自动匹配组件：</span>
@@ -604,10 +405,10 @@ export default function WechatLayoutPanel({
 
       <div className="mofang-preview-wrap">
         {rendering ? (
-          <CartoonLoading compact text="正在实时生成公众号排版预览…" />
+          <CartoonLoading compact text="正在实时生成文章排版预览…" />
         ) : (
           <iframe
-            title="公众号魔方排版预览"
+            title="文章排版预览"
             sandbox="allow-same-origin"
             className="mofang-preview-frame"
             srcDoc={buildPreviewDoc(String(draft.title || ""), previewHtml)}

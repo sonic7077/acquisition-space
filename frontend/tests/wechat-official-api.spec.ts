@@ -659,8 +659,9 @@ test("评论与私信页支持获取周期、账号切换、状态筛选与结�
   await expect(dlg.getByRole("button", { name: "刷新对话" })).toBeVisible();
 });
 
-test("公众号魔方排版：待发布任务中切换主题、推导品牌色、模仿对标文章骨架并保存至稿件", async ({ page }) => {
+test("文章排版：待发布任务中默认开启中文精排预清洗、切换主题、选择品牌主色并保存至稿件", async ({ page }) => {
   let savedLayoutReq: any = null;
+  let initialPreviewReq: any = null;
 
   await page.route("**/api/auth/me", (route) => route.fulfill({
     json: { id: "admin-1", name: "管理员", role: "admin", features: ["assets", "drafts", "ops-tasks"] },
@@ -707,30 +708,9 @@ test("公众号魔方排版：待发布任务中切换主题、推导品牌色�
       ],
     },
   }));
-  await page.route("**/api/wechat/layout/analyze", (route) => route.fulfill({
-    json: {
-      ok: true,
-      title: "爆款参考排版示例",
-      skeleton: [
-        { index: 1, type: "intro_card", label: "引言/摘要卡片（深色底）", preview: "导语" },
-        { index: 2, type: "section_heading", label: "章节标题（编号方块+渐变线）", preview: "01 核心判断" },
-        { index: 3, type: "verdict_card", label: "结尾深色判断卡片", preview: "总结" },
-      ],
-      feasibility: {
-        similarity_pct: 90,
-        level: "green",
-        component_types: 3,
-        component_total: 3,
-        svg_count: 0,
-        major_colors: 2,
-        risks: [],
-        recommendation: "结构规整，非常适合模仿此骨架节奏。",
-      },
-      extracted_palette: { primary: "#1F4F8A", accent: "#2E6BB5", bg_main: "#FFFFFF", bg_outer: "#D9E4F0", text_main: "#1F2937", text_dark_bg: "#FFFFFF", card_bg: "#F4F7FB", quote_bg: "#1A2B42", highlight_bg: "rgba(31,79,138,0.12)", divider: "#C4D4E6" },
-    },
-  }));
   await page.route("**/api/wechat/layout/preview", async (route) => {
     const body = route.request().postDataJSON() || {};
+    if (!initialPreviewReq) initialPreviewReq = body;
     if (body.save_to_draft) savedLayoutReq = body;
     const tid = body.theme_id || "elegant-gold";
     await route.fulfill({
@@ -748,27 +728,25 @@ test("公众号魔方排版：待发布任务中切换主题、推导品牌色�
 
   await page.goto("/#assets");
   await page.getByRole("button", { name: "选择上传" }).click();
-  await page.getByRole("tab", { name: "文章魔方排版" }).click();
-  await expect(page.getByText(/文章魔方排版（魔方 × 宝玉融合/)).toBeVisible();
-  await expect(page.getByLabel(/启用中文精排预清洗/)).toBeChecked();
+  await expect(page.getByRole("tab", { name: "文章魔方排版" })).toHaveCount(0);
+  await page.getByRole("tab", { name: "文章排版" }).click();
+  await expect(page.getByText(/文章排版（\d+ 套主题/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "模仿对标文章骨架" })).toHaveCount(0);
+  await expect(page.getByText(/启用中文精排预清洗/)).toHaveCount(0);
   await expect(page.getByRole("combobox", { name: "选择品牌主色" })).toBeVisible();
-  await expect(page.locator("iframe[title='公众号魔方排版预览']")).toBeVisible();
+  const previewFrame = page.locator("iframe[title='文章排版预览']");
+  await expect(previewFrame).toBeVisible();
+  await expect(previewFrame).toHaveAttribute("sandbox", "allow-same-origin");
+  expect(initialPreviewReq?.baoyu_cjk_format).toBe(true);
 
   // Switch theme to 月鹿造物·编辑暖调 via dropdown
-  await page.getByRole("combobox", { name: "选择魔方排版主题" }).selectOption("yuelu-zaowu");
-
-  // Analyze reference HTML skeleton
-  await page.getByRole("button", { name: "模仿对标文章骨架" }).click();
-  await page.getByLabel(/直接粘贴网页 HTML/).fill("<div id='js_content'><h2>01 标题</h2><p>正文</p></div>");
-  await page.getByRole("button", { name: "抽取骨架与可行性评估" }).click();
-  await expect(page.getByTestId("mofang-feasibility")).toContainText("绿灯推荐 · 预估还原度 90%");
-  await expect(page.getByText("当前套用骨架（3 块）")).toBeVisible();
+  await page.getByRole("combobox", { name: "选择文章排版主题" }).selectOption("yuelu-zaowu");
 
   // Save layout config to draft
   await page.getByRole("button", { name: "保存排版方案到稿件" }).click();
   await expect.poll(() => Boolean(savedLayoutReq?.save_to_draft)).toBe(true);
   expect(savedLayoutReq?.theme_id).toBe("yuelu-zaowu");
-  expect(savedLayoutReq?.skeleton?.length).toBe(3);
+  expect(savedLayoutReq?.baoyu_cjk_format).toBe(true);
 });
 
 

@@ -235,7 +235,7 @@ export default function PublishOptionsFields({
             />
           </Field>
         </div>
-        <Field label="正文魔方排版主题">
+        <Field label="文章排版主题">
           <select
             disabled={disabled}
             value={String(structuredOptions.theme_id ?? content?.wechat_layout?.theme_id ?? "elegant-gold")}
@@ -249,7 +249,7 @@ export default function PublishOptionsFields({
           </select>
           {Boolean(content?.wechat_layout?.skeleton?.length) && (
             <small className="muted" style={{ display: "block", marginTop: 4 }}>
-              当前稿件已绑定对标参考骨架（{content?.wechat_layout?.skeleton?.length} 块{content?.wechat_layout?.reference_title ? ` · ${content.wechat_layout.reference_title}` : ""}），推送草稿箱时自动沿用；可在「待发布任务 → 文章魔方排版」中调整。
+              当前稿件已绑定对标参考骨架（{content?.wechat_layout?.skeleton?.length} 块{content?.wechat_layout?.reference_title ? ` · ${content.wechat_layout.reference_title}` : ""}），推送草稿箱时自动沿用；可在「待发布任务 → 文章排版」中调整。
             </small>
           )}
         </Field>
