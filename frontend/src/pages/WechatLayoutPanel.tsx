@@ -65,11 +65,14 @@ function buildPreviewDoc(title: string, innerHtml: string): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
+  const baseOrigin = typeof window !== "undefined" && window.location?.origin ? `${window.location.origin}/` : "/";
+  const safeBase = baseOrigin.replace(/"/g, "&quot;");
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<base href="${safeBase}" />
 <style>
   body { margin: 0; padding: 14px 12px 24px; background: #f3f4f6; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; }
   .wx-header { max-width: 780px; margin: 0 auto 12px; padding: 0 4px; }
@@ -605,7 +608,7 @@ export default function WechatLayoutPanel({
         ) : (
           <iframe
             title="公众号魔方排版预览"
-            sandbox=""
+            sandbox="allow-same-origin"
             className="mofang-preview-frame"
             srcDoc={buildPreviewDoc(String(draft.title || ""), previewHtml)}
           />

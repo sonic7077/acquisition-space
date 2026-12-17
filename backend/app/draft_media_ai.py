@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import mimetypes
 from pathlib import Path
 import threading
 from typing import Literal
@@ -555,7 +556,24 @@ def register(app, get_db, current, audit):
         path = app.state.data_dir / 'assets' / asset_id
         if not path.is_file():
             raise HTTPException(404, '媒体文件不存在')
-        return FileResponse(path, media_type=(row.payload or {}).get('mime') or 'application/octet-stream')
+        payload = row.payload or {}
+        media_type = str(payload.get('mime') or '').strip()
+        if not media_type:
+            guessed, _ = mimetypes.guess_type(str(payload.get('filename') or ''))
+            if guessed:
+                media_type = guessed
+            else:
+                try:
+                    head = path.read_bytes()[:12]
+                    if head.startswith(b'\x89PNG\r\n\x1a\n'):
+                        media_type = 'image/png'
+                    elif head.startswith(b'\xff\xd8\xff'):
+                        media_type = 'image/jpeg'
+                    elif head.startswith(b'RIFF') and head[8:12] == b'WEBP':
+                        media_type = 'image/webp'
+                except OSError:
+                    pass
+        return FileResponse(path, media_type=media_type or 'application/octet-stream')
 
     @app.get('/api/assets/wechat-images/{draft_id}/status')
     def wechat_status(draft_id: str, version: int, user=Depends(current), db=Depends(get_db)):

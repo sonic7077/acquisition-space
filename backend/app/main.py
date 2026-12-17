@@ -1360,7 +1360,7 @@ def create_app(data_dir=None):
                 saved_layout = dict(draft.payload['wechat_layout'])
             if not image_urls:
                 imgs = schedule_images(db, user, draft)
-                image_urls = [f'/api/assets/{img.id}/file' for img in imgs if (img.payload.get('storage_mode') or 'server') != 'local_path']
+                image_urls = [f'/api/assets/{img.id}/preview' for img in imgs if (img.payload.get('storage_mode') or 'server') != 'local_path']
 
         theme_id = str(data.get('theme_id') or saved_layout.get('theme_id') or DEFAULT_THEME_ID).strip()
         custom_primary = data['custom_primary'] if 'custom_primary' in data else saved_layout.get('custom_primary')

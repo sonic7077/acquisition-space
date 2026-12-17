@@ -269,3 +269,54 @@ def test_mofang_baoyu_fusion_50_themes_cjk_format_table_and_footnotes():
     assert 'blockquote' in oral_res['components_used']
     assert 'footnotes_card' in oral_res['components_used']
     assert '康乐一生 2026 的癌症特药金，有几处限制，看测评时容易漏掉。' in oral_res['html']
+
+
+def test_mofang_layout_preview_uses_valid_asset_preview_url_and_image_mime(tmp_path):
+    """Uploaded draft images must render via /api/assets/{id}/preview with proper image/* MIME."""
+    # Minimal valid 1x1 PNG
+    png_bytes = (
+        b'\x89PNG\r\n\x1a\n'
+        b'\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde'
+        b'\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0'
+        b'\x00\x00\x00\x00IEND\xaeB`\x82'
+    )
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        _login(client, 'admin', 'admin')
+        ip_res = client.post('/api/ips', json={'name': '配图测试IP', 'positioning': '家庭保险科普'})
+        assert ip_res.status_code in (200, 201), ip_res.text
+        ip_id = ip_res.json()['id']
+
+        draft_res = client.post('/api/drafts', json={
+            'ip_id': ip_id,
+            'title': '癌症特药金四点核查指南',
+            'skill': 'gzh-writer',
+            'body': '第一段介绍癌症特药金的基本责任范围。\n\n第二段说明药品清单与赔付比例。\n\n第三段总结家庭选品建议。',
+            'fact_status': 'none',
+        })
+        assert draft_res.status_code in (200, 201), draft_res.text
+        draft_id = draft_res.json()['id']
+
+        app_res = client.post(f'/api/drafts/{draft_id}/approve', json={'version': 1})
+        assert app_res.status_code == 200, app_res.text
+
+        up_res = client.post(
+            '/api/assets',
+            data={'draft_id': draft_id, 'draft_version': '1', 'asset_type': 'image'},
+            files={'file': ('特药配图.png', png_bytes, 'image/png')},
+        )
+        assert up_res.status_code in (200, 201), up_res.text
+        asset_id = up_res.json()['id']
+
+        prev_res = client.post('/api/wechat/layout/preview', json={'draft_id': draft_id})
+        assert prev_res.status_code == 200, prev_res.text
+        body_html = prev_res.json()['html']
+        expected_url = f'/api/assets/{asset_id}/preview'
+        assert expected_url in body_html
+        assert f'/api/assets/{asset_id}/file' not in body_html
+        assert 'image' in prev_res.json()['components_used']
+
+        img_res = client.get(expected_url)
+        assert img_res.status_code == 200, img_res.text
+        assert img_res.headers['content-type'].startswith('image/png')
+        assert img_res.content == png_bytes
