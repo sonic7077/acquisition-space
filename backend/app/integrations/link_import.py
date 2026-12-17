@@ -340,6 +340,18 @@ class _TikHubLinkClient:
                 _refund('网络异常未扣费')
                 raise IntegrationError('采集服务连接异常，未扣减今日配额，请稍后重试') from None
             if not tikhub.is_retryable_upstream_400(response):
+                try:
+                    from ..credits import record_provider_call
+                    record_provider_call(
+                        self.app,
+                        provider='tikhub',
+                        endpoint=path,
+                        http_status=response.status_code,
+                        user_id=str(self.owner_id or 'system'),
+                        action_key='non_billable_link_import',
+                    )
+                except Exception:
+                    pass
                 return tikhub.unwrap(response)
             if attempt < 3 and not self.mocked:
                 time.sleep(1.2 * (attempt + 1))

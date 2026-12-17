@@ -1,7 +1,7 @@
 import { Pagination, usePagination } from "../components/Pagination";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Plus } from "lucide-react";
-import { post, patch, type Row } from "../api";
+import { api, post, patch, type Row } from "../api";
 import { Badge, Card, Modal, Field, fmt, ROLE } from "../components/ui";
 import { type Ctx, useRows } from "../context";
 import { DataSharing, RolePermissions } from "./AccessControls";
@@ -24,7 +24,35 @@ function AccountManagement(c: Ctx) {
     [showUser, setShowUser] = useState(false),
     [target, setTarget] = useState<Row | null>(null),
     [team, setTeam] = useState(""),
-    [role, setRole] = useState("member");
+    [role, setRole] = useState("member"),
+    [creditMap, setCreditMap] = useState<Record<string, Row>>({}),
+    [creditTarget, setCreditTarget] = useState<{ user: Row; mode: "reset" | "recharge" } | null>(null),
+    [creditAmount, setCreditAmount] = useState("100"),
+    [creditRemark, setCreditRemark] = useState("");
+  useEffect(() => {
+    api<{ items: Row[] }>("/credits/admin/users")
+      .then((res) => {
+        const next: Record<string, Row> = {};
+        for (const item of res.items || []) next[item.user_id] = item;
+        setCreditMap(next);
+      })
+      .catch(() => {});
+  }, [c.version]);
+  async function submitCredit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!creditTarget) return;
+    const val = Number(creditAmount);
+    if (!Number.isFinite(val) || val < 0) return;
+    await c.run(async () => {
+      if (creditTarget.mode === "reset") {
+        await post(`/credits/admin/users/${creditTarget.user.id}/reset`, { target_credits: val, remark: creditRemark });
+      } else {
+        await post(`/credits/admin/users/${creditTarget.user.id}/adjust`, { amount: val, mode: "recharge", remark: creditRemark });
+      }
+      setCreditTarget(null);
+      window.dispatchEvent(new Event("acq-credits-updated"));
+    }, "积分已更新");
+  }
   const userPage = usePagination(users);
   const auditPage = usePagination(audit);
   function openUser(u?: Row) {
@@ -79,6 +107,7 @@ function AccountManagement(c: Ctx) {
                 <th>用户</th>
                 <th>角色</th>
                 <th>团队</th>
+                <th>可用积分</th>
                 <th>状态 / 会话</th>
                 <th>操作</th>
               </tr>
@@ -98,6 +127,16 @@ function AccountManagement(c: Ctx) {
                     {u.role === "admin" ? "—" : teams.find((t) => t.id === u.team_id)?.name || "直属管理员"}
                   </td>
                   <td>
+                    {u.role === "admin" ? (
+                      <span className="badge">免扣费</span>
+                    ) : creditMap[u.id] ? (
+                      <span>
+                        <strong>{creditMap[u.id].available}</strong>
+                        {Number(creditMap[u.id].inflight || 0) > 0 ? <small>冻结 {creditMap[u.id].inflight}</small> : null}
+                      </span>
+                    ) : "—"}
+                  </td>
+                  <td>
                     <Badge value={u.active ? "正常" : "已停用"} /> ·{" "}
                     {u.sessions}个会话
                   </td>
@@ -109,6 +148,32 @@ function AccountManagement(c: Ctx) {
                       >
                         编辑
                       </button>
+                      {u.role !== "admin" && (
+                        <>
+                          <button
+                            type="button"
+                            className="text-button"
+                            onClick={() => {
+                              setCreditAmount("100");
+                              setCreditRemark("");
+                              setCreditTarget({ user: u, mode: "reset" });
+                            }}
+                          >
+                            重置积分
+                          </button>
+                          <button
+                            type="button"
+                            className="text-button"
+                            onClick={() => {
+                              setCreditAmount("50");
+                              setCreditRemark("");
+                              setCreditTarget({ user: u, mode: "recharge" });
+                            }}
+                          >
+                            充值
+                          </button>
+                        </>
+                      )}
                       <button
                         className="text-button"
                         onClick={() =>
@@ -215,6 +280,35 @@ function AccountManagement(c: Ctx) {
                 )}
             <div className="modal-actions">
               <button className="primary">保存</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+      {creditTarget && (
+        <Modal
+          title={`${creditTarget.mode === "reset" ? "重置积分" : "充值积分"} · ${creditTarget.user.name}`}
+          onClose={() => setCreditTarget(null)}
+        >
+          <form onSubmit={submitCredit}>
+            <Field label={creditTarget.mode === "reset" ? "目标积分余额" : "充值积分数量"}>
+              <input
+                type="number"
+                step="0.01"
+                min={creditTarget.mode === "reset" ? "0" : "0.01"}
+                required
+                value={creditAmount}
+                onChange={(e) => setCreditAmount(e.target.value)}
+              />
+            </Field>
+            <Field label="备注说明（选填）">
+              <input
+                placeholder="例如：内部重置 / 补发"
+                value={creditRemark}
+                onChange={(e) => setCreditRemark(e.target.value)}
+              />
+            </Field>
+            <div className="modal-actions">
+              <button className="primary">确认</button>
             </div>
           </form>
         </Modal>

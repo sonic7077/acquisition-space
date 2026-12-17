@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import wave
@@ -613,15 +614,48 @@ def sound_bed(path, story, options, style="editorial"):
         wav.writeframes(samples.tobytes())
 
 
-def _run_hf_check(cli, project, env):
-    checked = subprocess.run([*cli, "check", "--json", "--samples", "5", "--timeout", "12000"],
-                             cwd=project, env=env, capture_output=True, text=True, timeout=90)
-    (project / "hyperframes-check.json").write_text(checked.stdout, encoding="utf-8")
+def _kill_pgroup(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
     try:
-        verified = json.loads(checked.stdout).get("ok") is True
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, AttributeError):
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+
+
+def _run_hf_check(cli, project, env):
+    proc = subprocess.Popen(
+        [*cli, "check", "--json", "--samples", "5", "--timeout", "12000"],
+        cwd=project,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout_text, _ = proc.communicate(timeout=90)
+    except subprocess.TimeoutExpired:
+        _kill_pgroup(proc)
+        return False
+    except Exception:
+        _kill_pgroup(proc)
+        raise
+    finally:
+        _kill_pgroup(proc)
+    (project / "hyperframes-check.json").write_text(stdout_text or "", encoding="utf-8")
+    try:
+        verified = json.loads(stdout_text or "{}").get("ok") is True
     except (ValueError, AttributeError):
         verified = False
-    return checked.returncode == 0 and verified
+    return proc.returncode == 0 and verified
 
 
 def render_lanshu(manifest):
@@ -656,7 +690,26 @@ def render_lanshu(manifest):
     command = [*cli, "render", "--quality", "looks", "--fps", "30", "--workers", "1",
                "--crf", "23", "--no-best-effort", "-o", str(manifest.parent / "video.mp4")]
     progress = 25
-    with subprocess.Popen(command, cwd=project, env=env, stdout=subprocess.PIPE, text=True) as render:
+    render = subprocess.Popen(
+        command,
+        cwd=project,
+        env=env,
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _on_sigterm(_signum, _frame):
+        _kill_pgroup(render)
+        raise SystemExit(143)
+
+    try:
+        try:
+            signal.signal(signal.SIGTERM, _on_sigterm)
+        except ValueError:
+            pass
+        assert render.stdout is not None
         for line in render.stdout:
             print(line, end="", flush=True)
             match = RENDER_PERCENT.match(line)
@@ -667,6 +720,12 @@ def render_lanshu(manifest):
                     print(f"PROGRESS {progress}", flush=True)
         if render.wait():
             raise subprocess.CalledProcessError(render.returncode, command)
+    finally:
+        _kill_pgroup(render)
+        try:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        except ValueError:
+            pass
     print("PROGRESS 94", flush=True)
 
 

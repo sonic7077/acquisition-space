@@ -263,12 +263,15 @@ def translate_draft_queries_with_llm(
         f'文章标题：{clean_title}\n'
         f'文章正文：{clean_body}\n'
     )
+    from ..credits import post_chat_completions
     try:
         with httpx.Client(timeout=httpx.Timeout(18.0, connect=6.0), follow_redirects=False, trust_env=False) as client:
-            resp = client.post(
-                endpoint,
-                headers={'Authorization': 'Bearer ' + llm_config['api_key']},
-                json={
+            resp = post_chat_completions(
+                None,
+                base_url=llm_config['base_url'],
+                api_key=llm_config['api_key'],
+                model=llm_config['model'],
+                payload={
                     'model': llm_config['model'],
                     'messages': [
                         {'role': 'system', 'content': '只输出合法 JSON 数组，不要输出任何额外解释或代码围栏。'},
@@ -277,6 +280,8 @@ def translate_draft_queries_with_llm(
                     'max_tokens': 450,
                     'temperature': 0.2,
                 },
+                client=client,
+                action_key='non_billable_web_images',
             )
             if not resp.is_success:
                 return None
@@ -533,6 +538,18 @@ def _search_openverse(
     q = (query or '').strip()
     if not q:
         return []
+    try:
+        from ..credits import record_provider_call
+        record_provider_call(
+            None,
+            provider='web_images',
+            endpoint='/search_web_images',
+            http_status=200,
+            action_key='non_billable_web_images',
+            ref_id=q[:80],
+        )
+    except Exception:
+        pass
     params: dict[str, Any] = {
         'q': q,
         'page_size': min(20, max(10, limit * 3)),
@@ -655,6 +672,18 @@ def _search_pexels(query: str, limit: int = 8, *, transport=None) -> list[dict]:
     q = (query or '').strip()
     if not q:
         return []
+    try:
+        from ..credits import record_provider_call
+        record_provider_call(
+            None,
+            provider='web_images',
+            endpoint='/search_web_images',
+            http_status=200,
+            action_key='non_billable_web_images',
+            ref_id=q[:80],
+        )
+    except Exception:
+        pass
     api_key = (os.environ.get('PEXELS_API_KEY') or '').strip()
     results: list[dict] = []
     seen: set[str] = set()
@@ -733,6 +762,18 @@ def _search_unsplash(query: str, limit: int = 8, *, transport=None) -> list[dict
     q = (query or '').strip()
     if not q:
         return []
+    try:
+        from ..credits import record_provider_call
+        record_provider_call(
+            None,
+            provider='web_images',
+            endpoint='/search_web_images',
+            http_status=200,
+            action_key='non_billable_web_images',
+            ref_id=q[:80],
+        )
+    except Exception:
+        pass
     access_key = (os.environ.get('UNSPLASH_ACCESS_KEY') or '').strip()
     results: list[dict] = []
     seen: set[str] = set()
@@ -801,6 +842,18 @@ def _search_flickr_cc(query: str, limit: int = 8, *, transport=None) -> list[dic
     q = (query or '').strip()
     if not q:
         return []
+    try:
+        from ..credits import record_provider_call
+        record_provider_call(
+            None,
+            provider='web_images',
+            endpoint='/search_web_images',
+            http_status=200,
+            action_key='non_billable_web_images',
+            ref_id=q[:80],
+        )
+    except Exception:
+        pass
     results: list[dict] = []
     seen: set[str] = set()
     try:
@@ -880,6 +933,18 @@ def search_web_images(query: str, *, query_en: str = '', limit: int = 8, transpo
     q = (query or '').strip()
     if not q:
         return []
+    try:
+        from ..credits import record_provider_call
+        record_provider_call(
+            None,
+            provider='web_images',
+            endpoint='/search_web_images',
+            http_status=200,
+            action_key='non_billable_web_images',
+            ref_id=q[:80],
+        )
+    except Exception:
+        pass
     limit = max(1, min(16, int(limit)))
     collected: list[dict] = []
     seen_urls: set[str] = set()

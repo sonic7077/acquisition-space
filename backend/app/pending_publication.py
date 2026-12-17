@@ -168,6 +168,25 @@ def register(app, get_db, current, audit, review_image_fields):
                 raise HTTPException(409, '管理员尚未启用模型配置')
             writer = rendition_writer(db, user, draft)
             ip = db.get(Record, draft.ip_id) if draft.ip_id else None
+            credits_svc = getattr(app.state, 'credits', None)
+            reserved_holds = {}
+            if credits_svc is not None:
+                try:
+                    for skill in requested:
+                        if skill not in remaining:
+                            continue
+                        reserved_holds[skill] = credits_svc.reserve_credits(
+                            user_id=user.id,
+                            user_role=user.role,
+                            team_id=user.team_id,
+                            action_key='biz_ai_copywriting',
+                            ref_kind='pending_pub_job',
+                            ref_id=f'{key}:{skill}',
+                        )
+                except Exception as exc:
+                    for h in reserved_holds.values():
+                        credits_svc.settle_credits(h, success=False, error_message=str(exc))
+                    raise
             for skill in requested:
                 if skill not in remaining:
                     continue
@@ -193,8 +212,10 @@ def register(app, get_db, current, audit, review_image_fields):
                     db=db,
                     user=user,
                 )
-                job = Record(kind='jobs', ip_id=draft.ip_id, owner_id=user.id,
-                             payload={'context': ctx, 'status': 'queued', 'progress': 5, 'stage': '排队等待执行', 'attempts': 0})
+                jpayload = {'context': ctx, 'status': 'queued', 'progress': 5, 'stage': '排队等待执行', 'attempts': 0}
+                if skill in reserved_holds:
+                    jpayload['credits_op_id'] = reserved_holds[skill].op_id
+                job = Record(kind='jobs', ip_id=draft.ip_id, owner_id=user.id, payload=jpayload)
                 db.add(job)
                 existing[skill] = job
             audit(db, user, '提交待发布内容生成', key)

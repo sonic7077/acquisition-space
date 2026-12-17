@@ -834,6 +834,20 @@ def register(app, get_db, current, audit):
             except OSError:
                 shutil.rmtree(work, ignore_errors=True)
                 raise
+        credits_svc = getattr(app.state, 'credits', None)
+        if credits_svc is not None:
+            video_action_key = 'biz_digital_human_video' if framevideo else 'biz_video_generate'
+            is_personal_ch = (f_source == 'personal') if framevideo else (minimax_cred_source == 'personal')
+            hold = credits_svc.reserve_credits(
+                user_id=user.id,
+                user_role=user.role,
+                team_id=user.team_id,
+                action_key=video_action_key,
+                ref_kind='video_job',
+                ref_id=key,
+                channel_mode='personal_credential' if is_personal_ch else 'platform_official',
+            )
+            payload['credits_op_id'] = hold.op_id
         row = Record(id=key, kind=KIND, owner_id=draft.owner_id, ip_id=draft.ip_id, payload=payload)
         db.add(row)
         audit(db, user, '重新生成视频' if replace_job_id else '提交视频生成', draft_id)
@@ -857,7 +871,21 @@ def register(app, get_db, current, audit):
             raise HTTPException(409, '当前任务未勾选封面比例')
         if not cover_settings(db).get('enabled'):
             raise HTTPException(409, '请管理员先启用封面生图')
-        row.payload = {**row.payload, 'cover_only': True, 'cover_error': None, 'status': 'queued', 'progress': 0}
+        cov_units = max(1, len(job_cover_ratios(row.payload)))
+        next_payload = {**row.payload, 'cover_only': True, 'cover_error': None, 'status': 'queued', 'progress': 0}
+        credits_svc = getattr(app.state, 'credits', None)
+        if credits_svc is not None:
+            hold = credits_svc.reserve_credits(
+                user_id=user.id,
+                user_role=user.role,
+                team_id=user.team_id,
+                action_key='biz_ai_image_generate',
+                ref_kind='video_cover',
+                ref_id=key,
+                units=cov_units,
+            )
+            next_payload['cover_credits_op_id'] = hold.op_id
+        row.payload = next_payload
         row.updated_at = now()
         audit(db, user, '提交高清封面生成', draft.id)
         db.commit()
@@ -1399,12 +1427,20 @@ def run_once(app):
 
 
 def run_locked(app):
+    credits_svc = getattr(app.state, 'credits', None)
+    stale_video_ops = []
+    early_failed = False
+    early_fail_op = None
+    active_credits_op_id = None
     with app.state.Session.begin() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         active = False
         for running in db.scalars(jobs().where(Record.payload['status'].as_string().in_(RUNNING))):
             # Jobs from an older deployment still rely on the expiration time.
             if running.payload.get('worker_lock') or running.payload.get('lease_until', '') < now():
+                op_key = 'cover_credits_op_id' if running.payload.get('cover_only') else 'credits_op_id'
+                if running.payload.get(op_key):
+                    stale_video_ops.append(running.payload.get(op_key))
                 fail_job(running, job_root(app, running.id), '生成进程已中断')
             else:
                 active = True
@@ -1471,45 +1507,53 @@ def run_locked(app):
             reason = '稿件版本、权限或生成配置已变更，请核对后重试'
             if draft and not ready and scheme == 'lanshu' and not (transition or recovering):
                 reason = LANSHU_UNAVAILABLE
+            early_failed = True
+            early_fail_op = row.payload.get('cover_credits_op_id' if cover_only else 'credits_op_id')
             fail_job(row, work, reason)
-            return True
-        requested_covers = job_cover_ratios(row.payload)
-        payload = {'title': draft.payload['title'], 'body': draft.payload['body'],
-                   'cover': draft.payload.get('cover') or '', 'voice': row.payload['voice'],
-                   'scheme': row.payload.get('scheme', 'pixel'), 'variant': row.payload.get('variant', 'arcade'),
-                   'aspect_ratio': normalize_aspect_ratio(row.payload.get('scheme', 'pixel'), row.payload.get('aspect_ratio')),
-                   'quality': normalize_quality(row.payload.get('quality')),
-                   'prompt': row.payload.get('prompt', ''),
-                   'external_covers': (not requested_covers) or api_covers}
-        for field in ('transition_gender', 'public_avatar_id', 'personal_voice_id', 'personal_voice_name',
-                      'personal_voice_source', 'minimax_voice_id', 'reference_file'):
-            if field in row.payload:
-                payload[field] = row.payload[field]
-        if personal_id:
-            payload['personal_avatar_id'] = personal_id
-        if recovering:
-            payload.update(video_task_id=row.payload['video_task_id'], audio_task_id=row.payload.get('audio_task_id'))
-        work.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if cloning:
-            if row.payload.get('reference_digest'):
-                reference = matching_reference(app, db, row)
-                if not reference:
-                    finish(row, 'failed', '个人参考音频已删除或更换，请重新提交')
-                    shutil.rmtree(work, ignore_errors=True)
-                    return True
-                audio, transcript = reference
-                path = work / 'reference.wav'
-                path.write_bytes(audio)
-            else:
-                path = work / row.payload['reference_file']
-                transcript = row.payload['reference_text']
-            payload.update(runtime, clone_engine=engine, reference_audio=str(path), reference_text=transcript)
-        row.payload = {**row.payload, 'status': 'covering' if cover_only else 'narrating', 'progress': 10,
-                       'worker_lock': True,
-                       'lease_until': (datetime.now(timezone.utc) + timedelta(minutes=105 if framevideo or transition
-                                                                            else 65 if scheme == 'lanshu' else 50)).isoformat()}
-        lease = row.payload['lease_until']
-        row.updated_at = now()
+            # Fall through cleanly to settle after commit
+        else:
+            active_credits_op_id = None if recovering else row.payload.get('cover_credits_op_id' if cover_only else 'credits_op_id')
+            requested_covers = job_cover_ratios(row.payload)
+            payload = {'title': draft.payload['title'], 'body': draft.payload['body'],
+                       'cover': draft.payload.get('cover') or '', 'voice': row.payload['voice'],
+                       'scheme': row.payload.get('scheme', 'pixel'), 'variant': row.payload.get('variant', 'arcade'),
+                       'aspect_ratio': normalize_aspect_ratio(row.payload.get('scheme', 'pixel'), row.payload.get('aspect_ratio')),
+                       'quality': normalize_quality(row.payload.get('quality')),
+                       'prompt': row.payload.get('prompt', ''),
+                       'external_covers': (not requested_covers) or api_covers}
+            for field in ('transition_gender', 'public_avatar_id', 'personal_voice_id', 'personal_voice_name',
+                          'personal_voice_source', 'minimax_voice_id', 'reference_file'):
+                if field in row.payload:
+                    payload[field] = row.payload[field]
+            if personal_id:
+                payload['personal_avatar_id'] = personal_id
+            if recovering:
+                payload.update(video_task_id=row.payload['video_task_id'], audio_task_id=row.payload.get('audio_task_id'))
+            work.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if cloning:
+                if row.payload.get('reference_digest'):
+                    reference = matching_reference(app, db, row)
+                    if not reference:
+                        early_failed = True
+                        early_fail_op = row.payload.get('cover_credits_op_id' if cover_only else 'credits_op_id')
+                        finish(row, 'failed', '个人参考音频已删除或更换，请重新提交')
+                        shutil.rmtree(work, ignore_errors=True)
+                    else:
+                        audio, transcript = reference
+                        path = work / 'reference.wav'
+                        path.write_bytes(audio)
+                        payload.update(runtime, clone_engine=engine, reference_audio=str(path), reference_text=transcript)
+                else:
+                    path = work / row.payload['reference_file']
+                    transcript = row.payload['reference_text']
+                    payload.update(runtime, clone_engine=engine, reference_audio=str(path), reference_text=transcript)
+            if not early_failed:
+                row.payload = {**row.payload, 'status': 'covering' if cover_only else 'narrating', 'progress': 10,
+                               'worker_lock': True,
+                               'lease_until': (datetime.now(timezone.utc) + timedelta(minutes=105 if framevideo or transition
+                                                                                    else 65 if scheme == 'lanshu' else 50)).isoformat()}
+                lease = row.payload['lease_until']
+                row.updated_at = now()
 
     def stage(status, progress):
         with app.state.Session.begin() as db:
@@ -1556,6 +1600,18 @@ def run_locked(app):
             row.payload = values
             row.updated_at = now()
 
+    for sop_id in stale_video_ops:
+        if credits_svc is not None:
+            credits_svc.settle_by_op_id(sop_id, success=False, error_message='生成进程已中断')
+    if early_failed:
+        if credits_svc is not None and early_fail_op:
+            credits_svc.settle_by_op_id(early_fail_op, success=False, error_message='生成配置或权限已变更')
+        return True
+
+    op_state = credits_svc.recorder.bind_op_id(active_credits_op_id) if (credits_svc is not None and active_credits_op_id) else None
+    op_cm = credits_svc.recorder.use_op(op_state) if (credits_svc is not None and op_state is not None) else None
+    if op_cm is not None:
+        op_cm.__enter__()
     error = None
     cover_error = None
     try:
@@ -1612,6 +1668,9 @@ def run_locked(app):
     except Exception as exc:
         LOG.warning('Pixel media task %s failed (%s)', key, type(exc).__name__)
         error = '视频生成遇到错误，请检查运行环境后重试'
+    finally:
+        if op_cm is not None:
+            op_cm.__exit__(None, None, None)
 
     with app.state.Session.begin() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
@@ -1671,4 +1730,11 @@ def run_locked(app):
             elif extra_meta:
                 row.payload = {**row.payload, **extra_meta}
             finish(row, 'ready')
+    if credits_svc is not None and active_credits_op_id:
+        credits_svc.settle_by_op_id(
+            active_credits_op_id,
+            success=(error is None),
+            actual_units=(len(requested_covers) if cover_only else None),
+            error_message=error or '',
+        )
     return True

@@ -107,6 +107,18 @@ class Feishu:
             try:
                 r = self.http.request(method, ROOT + path, json=data, params=params or None,
                                       headers={'Authorization': 'Bearer ' + self.token} if auth else {})
+                if auth:
+                    try:
+                        from ..credits import record_provider_call
+                        record_provider_call(
+                            self.app,
+                            provider='feishu',
+                            endpoint=path,
+                            http_status=r.status_code,
+                            action_key='non_billable_feishu_sync',
+                        )
+                    except Exception:
+                        pass
                 if r.status_code in (429, 502, 503, 504) and attempt < 3:
                     if not mocked:
                         time.sleep(1.5 * (attempt + 1))

@@ -338,6 +338,18 @@ def register(app,get_db,current,audit):
                 raise HTTPException(422, '请先填写并确认对标逐字稿，再提交口播改写')
         settings=db.get(Record,'system-settings');model=settings.payload.get('model',{}) if settings else {}
         if not model.get('enabled') or not all(model.get(k) for k in ('base_url','model','api_key_encrypted')):raise HTTPException(409,'管理员尚未启用模型，可先预览或导出提示包')
-        j=Record(kind='jobs',ip_id=data.ip_id,owner_id=user.id,payload={'status':'queued','context':ctx,'attempts':0,'request_id':data.request_id,'input_hash':digest})
+        job_payload={'status':'queued','context':ctx,'attempts':0,'request_id':data.request_id,'input_hash':digest}
+        credits_svc = getattr(app.state, 'credits', None)
+        if credits_svc is not None:
+            hold = credits_svc.reserve_credits(
+                user_id=user.id,
+                user_role=user.role,
+                team_id=user.team_id,
+                action_key='biz_ai_copywriting',
+                ref_kind=source_kind,
+                ref_id=str(key),
+            )
+            job_payload['credits_op_id'] = hold.op_id
+        j=Record(kind='jobs',ip_id=data.ip_id,owner_id=user.id,payload=job_payload)
         db.add(j);db.flush();audit(db,user,'素材调用写手',j.id)
         return {'id':j.id,'status':'queued'}

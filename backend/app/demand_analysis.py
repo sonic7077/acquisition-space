@@ -1018,12 +1018,15 @@ def _call_llm_review_chunk(
         'owner_manual': {'title': owner_title, 'content': owner_text} if owner_text else None,
         'comments': items,
     }
+    from .credits import post_chat_completions
     try:
         with http_client(app) as c:
-            resp = c.post(
-                model_cfg['base_url'].rstrip('/') + '/chat/completions',
-                headers={'Authorization': 'Bearer ' + app.state.secrets.decrypt(model_cfg['api_key_encrypted'])},
-                json={
+            resp = post_chat_completions(
+                app,
+                base_url=model_cfg['base_url'],
+                api_key=app.state.secrets.decrypt(model_cfg['api_key_encrypted']),
+                model=model_cfg['model'],
+                payload={
                     'model': model_cfg['model'],
                     'max_tokens': 2400,
                     'temperature': 0.1,
@@ -1032,6 +1035,8 @@ def _call_llm_review_chunk(
                         {'role': 'user', 'content': json.dumps(user_payload, ensure_ascii=False)},
                     ],
                 },
+                client=c,
+                action_key='biz_ai_lead_review',
             )
         resp.raise_for_status()
         raw = model_body(resp).strip()
@@ -1233,8 +1238,21 @@ def register(app, get_db, current, audit):
         # Release SQLite BEGIN IMMEDIATE write lock BEFORE calling external LLM APIs!
         db.rollback()
         collected_ai_rows: list[dict[str, Any]] = []
-        for batch_input in batch_chunks:
-            collected_ai_rows.extend(_call_llm_review_chunk(app, model_cfg, rubric, owner_title, owner_text, batch_input))
+        credits_svc = getattr(app.state, 'credits', None)
+        if credits_svc is not None:
+            with credits_svc.billed_op(
+                user_id=user.id,
+                user_role=user.role,
+                team_id=user.team_id,
+                action_key='biz_ai_lead_review',
+                ref_kind='leads_batch',
+                ref_id=','.join(target_ids[:3]),
+            ):
+                for batch_input in batch_chunks:
+                    collected_ai_rows.extend(_call_llm_review_chunk(app, model_cfg, rubric, owner_title, owner_text, batch_input))
+        else:
+            for batch_input in batch_chunks:
+                collected_ai_rows.extend(_call_llm_review_chunk(app, model_cfg, rubric, owner_title, owner_text, batch_input))
 
         # Re-acquire write lock only for the brief (<5ms) persistence phase.
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
@@ -1566,8 +1584,17 @@ def register(app, get_db, current, audit):
                     ],
                     'max_tokens': 300,
                 }
-                with httpx.Client(timeout=httpx.Timeout(15, connect=5), follow_redirects=False, trust_env=False) as http_client:
-                    resp = http_client.post(endpoint, headers={'Authorization': 'Bearer ' + api_key}, json=req_body)
+                from .credits import post_chat_completions
+                with httpx.Client(timeout=httpx.Timeout(15, connect=5), follow_redirects=False, trust_env=False) as http_client_obj:
+                    resp = post_chat_completions(
+                        app,
+                        base_url=str(model_cfg['base_url']),
+                        api_key=api_key,
+                        model=model_cfg['model'],
+                        payload=req_body,
+                        client=http_client_obj,
+                        action_key='non_billable_topic_keywords',
+                    )
                 if resp.status_code == 200:
                     raw_content = ((resp.json().get('choices') or [{}])[0].get('message') or {}).get('content') or ''
                     raw_content = re.sub(r'^```(?:json)?\s*|\s*```$', '', str(raw_content).strip())

@@ -581,11 +581,28 @@ def register(app, get_db, current, audit):
             raise HTTPException(409, f'每个账号最多保存 {MAX_VOICES_PER_USER} 个克隆声音，请先删除不再使用的音色')
 
         client = build_client_from_cfg(eff_cfg, require_enabled=False)
+        setattr(client, 'credential_scope', cred_source)
         db.commit()
+        credits_svc = getattr(app.state, 'credits', None)
+        ch_mode = 'personal_credential' if cred_source == 'personal' else 'platform_official'
         try:
-            with client:
-                file_id = client.upload_clone_audio(filename, content)
-                client.clone_voice(file_id, target_voice_id)
+            if credits_svc is not None:
+                with credits_svc.billed_op(
+                    user_id=user.id,
+                    user_role=user.role,
+                    team_id=user.team_id,
+                    action_key='biz_voice_clone',
+                    ref_kind='voice_clone',
+                    ref_id=target_voice_id,
+                    channel_mode=ch_mode,
+                ):
+                    with client:
+                        file_id = client.upload_clone_audio(filename, content)
+                        client.clone_voice(file_id, target_voice_id)
+            else:
+                with client:
+                    file_id = client.upload_clone_audio(filename, content)
+                    client.clone_voice(file_id, target_voice_id)
         except IntegrationError as exc:
             raise HTTPException(502, str(exc)) from None
 
@@ -788,11 +805,26 @@ def register(app, get_db, current, audit):
             raise HTTPException(422, str(exc)) from None
         _check_voice_id_available(db, target_voice_id, user.id, allow_system_match=True, credential_scope='system')
         client = build_system_client(db)
+        setattr(client, 'credential_scope', 'system')
         db.commit()
+        credits_svc = getattr(app.state, 'credits', None)
         try:
-            with client:
-                file_id = client.upload_clone_audio(filename, content)
-                client.clone_voice(file_id, target_voice_id)
+            if credits_svc is not None:
+                with credits_svc.billed_op(
+                    user_id=user.id,
+                    user_role=user.role,
+                    team_id=user.team_id,
+                    action_key='biz_voice_clone',
+                    ref_kind='voice_clone_admin',
+                    ref_id=target_voice_id,
+                ):
+                    with client:
+                        file_id = client.upload_clone_audio(filename, content)
+                        client.clone_voice(file_id, target_voice_id)
+            else:
+                with client:
+                    file_id = client.upload_clone_audio(filename, content)
+                    client.clone_voice(file_id, target_voice_id)
         except IntegrationError as exc:
             raise HTTPException(502, str(exc)) from None
 

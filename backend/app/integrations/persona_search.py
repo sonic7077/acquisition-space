@@ -368,12 +368,15 @@ def calibrate_keywords_with_persona(
         'owner_manual_excerpt': persona['owner_manual_excerpt'],
         'existing_default_excludes': persona['default_exclude_terms'],
     }
+    from ..credits import post_chat_completions
     try:
         with http_client(app, timeout=20) as c:
-            resp = c.post(
-                model_cfg['base_url'].rstrip('/') + '/chat/completions',
-                headers={'Authorization': 'Bearer ' + app.state.secrets.decrypt(model_cfg['api_key_encrypted'])},
-                json={
+            resp = post_chat_completions(
+                app,
+                base_url=model_cfg['base_url'],
+                api_key=app.state.secrets.decrypt(model_cfg['api_key_encrypted']),
+                model=model_cfg['model'],
+                payload={
                     'model': model_cfg['model'],
                     'max_tokens': 700,
                     'temperature': 0.2,
@@ -382,6 +385,8 @@ def calibrate_keywords_with_persona(
                         {'role': 'user', 'content': json.dumps(user_payload, ensure_ascii=False)},
                     ],
                 },
+                client=c,
+                action_key='non_billable_persona_calibrate',
             )
         resp.raise_for_status()
         raw = model_body(resp).strip()
@@ -503,12 +508,15 @@ def _ai_batch_filter_by_persona(
         'exclude_terms': exclude_terms[:16],
         'candidates': batch,
     }
+    from ..credits import post_chat_completions
     try:
         with http_client(app, timeout=20) as c:
-            resp = c.post(
-                model_cfg['base_url'].rstrip('/') + '/chat/completions',
-                headers={'Authorization': 'Bearer ' + app.state.secrets.decrypt(model_cfg['api_key_encrypted'])},
-                json={
+            resp = post_chat_completions(
+                app,
+                base_url=model_cfg['base_url'],
+                api_key=app.state.secrets.decrypt(model_cfg['api_key_encrypted']),
+                model=model_cfg['model'],
+                payload={
                     'model': model_cfg['model'],
                     'max_tokens': 500,
                     'temperature': 0.0,
@@ -517,6 +525,8 @@ def _ai_batch_filter_by_persona(
                         {'role': 'user', 'content': json.dumps(user_payload, ensure_ascii=False)},
                     ],
                 },
+                client=c,
+                action_key='biz_material_collect',
             )
         resp.raise_for_status()
         raw_out = model_body(resp).strip()

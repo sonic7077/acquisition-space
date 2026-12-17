@@ -307,6 +307,23 @@ class ChanjingClient:
                 'trace_id': self._safe(envelope.get('trace_id')), 'msg': self._safe(envelope.get('msg'))}
         details = self._task_details(path, data) if type(code) is int and code == 0 else {}
         self._emit({**meta, **details})
+        try:
+            from ..credits import record_provider_call
+            if path != '/access_token':
+                record_provider_call(
+                    None,
+                    provider='chanjing',
+                    endpoint=path,
+                    credential_scope=getattr(self, 'credential_scope', 'system'),
+                    request_id=str(meta.get('trace_id') or ''),
+                    units=1.0,
+                    unit_type='calls',
+                    http_status=int(response.status_code or 0),
+                    duration_ms=int(round((meta.get('elapsed_seconds') or 0) * 1000)),
+                    action_key='biz_digital_human_video',
+                )
+        except Exception:
+            pass
         if type(code) is not int or code != 0:
             raise ChanjingError('数字人业务请求失败，已停止', **meta)
         if not response.is_success:

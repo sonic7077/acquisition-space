@@ -396,25 +396,45 @@ export async function api<T = any>(
         : new Error("网络连接异常或服务正在重启，请稍后重试");
     }
     const data = await response.json().catch(() => ({}));
+    if (response.status === 402 && data?.detail && typeof data.detail === "object" && data.detail.code === "INSUFFICIENT_CREDITS") {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("acq-insufficient-credits", { detail: data.detail }));
+      }
+      throw new Error(String(data.detail.message || "积分不足，请联系管理员充值或重置"));
+    }
     if (!response.ok)
       throw new Error(
         typeof data.detail === "string"
           ? data.detail
-          : [502, 503, 504].includes(response.status)
-            ? `服务正在重启或暂时繁忙（HTTP ${response.status}），请等待 5–10 秒后重试`
-            : response.status >= 500
-              ? `服务端异常（HTTP ${response.status}），请稍后重试或查看后端日志`
-              : "请检查输入字段或重新登录",
+          : typeof data.detail?.message === "string"
+            ? data.detail.message
+            : [502, 503, 504].includes(response.status)
+              ? `服务正在重启或暂时繁忙（HTTP ${response.status}），请等待 5–10 秒后重试`
+              : response.status >= 500
+                ? `服务端异常（HTTP ${response.status}），请稍后重试或查看后端日志`
+                : "请检查输入字段或重新登录",
       );
     return data;
   } finally {
+    if (
+      typeof window !== "undefined" &&
+      !isIdempotentGet &&
+      !path.startsWith("/auth/") &&
+      !path.startsWith("/credits/my/")
+    ) {
+      window.dispatchEvent(new Event("acq-credits-updated"));
+    }
     releaseButtonBusy?.();
   }
 }
 export const post = (path: string, data: any) =>
   api(path, { method: "POST", body: JSON.stringify(data) });
+export const put = (path: string, data: any) =>
+  api(path, { method: "PUT", body: JSON.stringify(data) });
 export const patch = (path: string, data: any) =>
   api(path, { method: "PATCH", body: JSON.stringify(data) });
+export const del = (path: string) =>
+  api(path, { method: "DELETE" });
 
 export function uploadAsset(
   form: FormData,

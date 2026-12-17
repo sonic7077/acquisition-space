@@ -153,13 +153,15 @@ def _try_llm_plan_deck(
         '}\n'
         f'注意：pages 数组请输出 {max(1, page_count - 1)} 页，内容页多样化组合，每页信息饱满避免留白。'
     )
+    from ..credits import post_chat_completions
     try:
-        endpoint = base_url if base_url.endswith('/chat/completions') else f'{base_url}/chat/completions'
         with httpx.Client(timeout=httpx.Timeout(18.0, connect=5.0), trust_env=False) as client:
-            resp = client.post(
-                endpoint,
-                headers={'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json'},
-                json={
+            resp = post_chat_completions(
+                None,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                payload={
                     'model': model,
                     'temperature': 0.3,
                     'messages': [
@@ -167,6 +169,8 @@ def _try_llm_plan_deck(
                         {'role': 'user', 'content': user_prompt},
                     ],
                 },
+                client=client,
+                action_key='non_billable_wechat_layout',
             )
             if not resp.is_success:
                 return None

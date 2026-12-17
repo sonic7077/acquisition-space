@@ -127,9 +127,18 @@ def _call_llm(
     }
     if transport is not None:
         client_kwargs['transport'] = transport
+    from .credits import post_chat_completions
     try:
         with httpx.Client(**client_kwargs) as client:
-            resp = client.post(endpoint, headers={'Authorization': 'Bearer ' + api_key}, json=body)
+            resp = post_chat_completions(
+                app,
+                base_url=str(model_cfg['base_url']),
+                api_key=api_key,
+                model=model_name,
+                payload=body,
+                client=client,
+                action_key='biz_ai_review_fix',
+            )
             resp.raise_for_status()
             payload = resp.json()
     except httpx.HTTPStatusError as exc:
@@ -242,9 +251,22 @@ def suggest_draft_fixes(
         '}'
     )
 
-    # Step 2: Call LLM outside any DB transaction
-    raw = _call_llm(app, model_cfg, system_prompt, user_prompt)
-    parsed = _extract_json_object(raw)
+    # Step 2: Reserve credits and call LLM outside any DB transaction
+    credits_svc = getattr(app.state, 'credits', None)
+    if credits_svc is not None:
+        with credits_svc.billed_op(
+            user_id=user.id,
+            user_role=user.role,
+            team_id=user.team_id,
+            action_key='biz_ai_review_fix',
+            ref_kind='draft',
+            ref_id=str(data.draft_id or 'new'),
+        ):
+            raw = _call_llm(app, model_cfg, system_prompt, user_prompt)
+            parsed = _extract_json_object(raw)
+    else:
+        raw = _call_llm(app, model_cfg, system_prompt, user_prompt)
+        parsed = _extract_json_object(raw)
 
     def _clean_field(field_name: str, fallback: str) -> str:
         val = parsed.get(field_name)

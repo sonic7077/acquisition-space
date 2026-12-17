@@ -189,16 +189,47 @@ def decoded_image(client, response, service_url):
 
 
 def _post_with_retry(client, url, key, payload, *, allow_sleep=True):
+    from ..credits import record_provider_call
+    response = None
     for attempt in range(2):
+        started = time.monotonic()
+        status = 0
+        req_id = ''
         try:
             response = client.post(url, headers={'Authorization': f'Bearer {key}'}, json=payload)
+            status = response.status_code
+            req_id = response.headers.get('x-request-id') or ''
         except (httpx.ConnectTimeout, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+            status = 504
+            record_provider_call(
+                None,
+                provider='apikey_fan_image',
+                endpoint='/images/generations',
+                model=str((payload or {}).get('model') or ''),
+                units=0.0,
+                unit_type='images',
+                http_status=status,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                action_key='biz_ai_image_generate',
+            )
             if attempt == 0:
                 LOG.warning('Cover API transient %s, retrying once', type(exc).__name__)
                 if allow_sleep:
                     time.sleep(2.0)
                 continue
             raise
+        record_provider_call(
+            None,
+            provider='apikey_fan_image',
+            endpoint='/images/generations',
+            model=str((payload or {}).get('model') or ''),
+            request_id=req_id,
+            units=float((payload or {}).get('n') or 1) if status < 400 else 0.0,
+            unit_type='images',
+            http_status=status,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            action_key='biz_ai_image_generate',
+        )
         if response.status_code == 429 and attempt == 0:
             LOG.warning('Cover API returned HTTP 429, retrying once after backoff')
             if allow_sleep:

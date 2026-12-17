@@ -50,11 +50,25 @@ class ChanjingAgentClient(ChanjingClient):
         timeout = 30 if deadline is None else min(30, deadline - self._clock())
         if timeout <= 0:
             raise PollDeadline
+        import time as _time
+        from ..credits import record_provider_call
+        started = _time.monotonic()
         if before_request:
             before_request()
         try:
             with self._http.stream('POST', AGENT_URL, headers=self._headers(), json=request, timeout=timeout) as response:
                 status = response.status_code
+                record_provider_call(
+                    None,
+                    provider='chanjing',
+                    endpoint=f'mcp:{method}',
+                    credential_scope=getattr(self, 'credential_scope', 'system'),
+                    units=1.0,
+                    unit_type='calls',
+                    http_status=status,
+                    duration_ms=int((_time.monotonic() - started) * 1000),
+                    action_key='biz_digital_human_video',
+                )
                 if not response.is_success:
                     raise ChanjingError('数字人 Agent HTTP 请求失败', path='/mcp', http_status=status)
                 if method == 'initialize':
