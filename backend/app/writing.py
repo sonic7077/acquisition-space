@@ -93,15 +93,7 @@ def relative_length_ranges(reference):
 
 
 def length_instruction(ctx):
-    if ctx['skill'] != 'viral-rewrite-writer':
-        return ''
-    ranges = relative_length_ranges(ctx.get('reference', ''))
-    if not ranges:
-        return '\n复刻口播按对标逐字稿计算正文长度，缩短或增加10%–20%。请提供完整逐字稿。'
-    allowed = ' 或 '.join(f'{low}–{high}字' for low, high in ranges)
-    return (f'\n本次复刻正文必须为 {allowed}。仅统计正文，含标点，不计空白。'
-            '本规则覆盖写手资料及模板中的任何固定字数。优先保留每段的功能与信息顺序，'
-            '用具体场景或条件调整篇幅，避免填充废话和复用原句。')
+    return ''
 
 
 def body_length_check(payload, text):
@@ -297,7 +289,6 @@ def checks(payload, settings=None, *, reference_title='', dictionary=None):
         check('body_present', '正文已填写', bool(normalized_body)),
         check('title_length', f'标题不超过{title_maximum}字', 0 < title_count <= title_maximum,
               count=title_count, limit=title_maximum),
-        body_length_check(payload, text),
         format_markers_check(payload),
     ]
     if dictionary is not None:

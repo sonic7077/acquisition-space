@@ -4,16 +4,11 @@ from backend.app.writing import checks
 from backend.tests.test_writer_profiles import answers, env
 
 
-@pytest.mark.parametrize(('count', 'passed'), [
-    (79, False), (80, True), (90, True), (91, False),
-    (100, False), (109, False), (110, True), (120, True), (121, False),
-])
-def test_relative_length_in_both_directions(count, passed):
+@pytest.mark.parametrize('count', [79, 80, 100, 120, 1500])
+def test_body_length_check_is_removed(count):
     results = checks({'skill': 'viral-rewrite-writer', 'reference': '原' * 100,
                       'body': '稿' * (count - 1) + '\n。', 'word_limit': 5})
-    length = next(result for result in results if result['id'] == 'body_length')
-    assert length['passed'] == passed
-    assert length['count'] == count
+    assert all(result['id'] != 'body_length' for result in results)
 
 
 def test_learning_file_generates_writer_scoped_evolution_context(env, monkeypatch):

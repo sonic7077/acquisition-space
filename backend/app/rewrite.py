@@ -170,8 +170,6 @@ def register(app,get_db,current,audit):
         if row.payload['version']!=data.version:raise HTTPException(409,'原稿已变更，请刷新后重新选择')
         if data.skill not in CONTENT_SKILLS:raise HTTPException(422,'辅助分析能力不能作为改编文体')
         if data.skill=='viral-rewrite-writer' and (not data.reference.strip() or not data.transcript_confirmed):raise HTTPException(422,'复刻改编请补充并确认对标逐字稿；标题或作品描述不能代替口播正文')
-        if data.skill == 'viral-rewrite-writer' and not relative_length_ranges(data.reference):
-            raise HTTPException(422, '对标逐字稿太短，无法计算 10%–20% 字数差')
         comments=[]
         for key in dict.fromkeys(data.comment_ids):
             lead=db.get(Record,key)

@@ -128,7 +128,7 @@ def test_edit_draft_skill_optional_reference_and_sensitive_word_label(tmp_path):
 
     detail = client.get(f"/api/drafts/{draft['id']}").json()
     by_id = {c['id']: c for c in detail['checks']}
-    assert by_id['body_length']['passed'] is True
+    assert 'body_length' not in by_id
     assert by_id['overlap']['passed'] is True
     assert by_id['overlap']['blocking'] is False
     if 'sensitive_words' in by_id:

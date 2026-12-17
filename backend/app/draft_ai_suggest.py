@@ -36,9 +36,6 @@ def _describe_check_issue(item: dict[str, Any]) -> str:
     parts = [f"{level}{item.get('name', cid)}"]
     if item.get('count') is not None and item.get('limit') is not None:
         parts.append(f"当前 {item['count']} 字，上限 {item['limit']} 字")
-    elif cid == 'body_length' and item.get('allowed_ranges'):
-        ranges_txt = ' 或 '.join(f'{lo}–{hi}字' for lo, hi in item['allowed_ranges'])
-        parts.append(f"当前 {item.get('count')} 字，须控制在 {ranges_txt}")
     if item.get('phrases'):
         parts.append('命中导流话术：' + '、'.join(item['phrases']))
     if item.get('matches'):

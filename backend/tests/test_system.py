@@ -541,7 +541,7 @@ def test_oral_review_rules_preserve_configured_limit_and_flag_phrases():
     report = {rule['id']: rule for rule in checks(payload)}
     assert report['title_length']['passed'] is False
     assert report['title_length']['limit'] == 16
-    assert report['body_length']['limit'] == 1500
+    assert 'body_length' not in report
     assert report['dash']['passed'] is False
     assert report['comments_phrase']['passed'] is False
     assert report['traffic']['passed'] is False and report['traffic']['blocking']
@@ -553,7 +553,7 @@ def test_oral_review_rules_preserve_configured_limit_and_flag_phrases():
     })}
     assert valid['resource_hook']['passed'] is True
     assert valid['traffic']['passed'] is True
-    assert valid['body_length']['limit'] == 700
+    assert 'body_length' not in valid
     non_oral = {rule['id'] for rule in checks({**payload, 'skill': 'gzh-writer', 'word_limit': 2500})}
     assert 'resource_hook' not in non_oral and 'traffic' not in non_oral
 

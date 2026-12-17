@@ -64,9 +64,6 @@ function formatCheckDetail(check: ReviewCheck): string | undefined {
   if (check.id === "resource_hook") {
     return "如有可提供的真实资料，可在结尾说明资料用途";
   }
-  if (check.id === "body_length" && check.count != null) {
-    return `当前正文 ${check.count} 字，建议按规则调整字数区间`;
-  }
   if (check.id === "body_present") {
     return "正文内容为空，建议补充后再进入发布流程";
   }

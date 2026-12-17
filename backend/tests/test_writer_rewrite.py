@@ -220,9 +220,7 @@ def test_queue_candidate_preserves_original_and_parses_fields(env):
         assert c.get('/api/drafts/'+d['id']).json()['body']==d['body']
         assert p['reference'] in seen[0]['messages'][1]['content']
         assert linked['text'] in seen[0]['messages'][1]['content']
-        length = next(check for check in candidate['checks'] if check['id'] == 'body_length')
-        assert length['allowed_ranges'] == [list(bounds) for bounds in relative_length_ranges(p['reference'])]
-        assert not length['passed'] and length['blocking']
+        assert all(check['id'] != 'body_length' for check in candidate['checks'])
     finally:server.shutdown();server.server_close();thread.join()
 
 

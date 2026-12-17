@@ -93,8 +93,6 @@ def register(app,get_db,current,audit):
             if skill in CONTENT_SKILLS:raise HTTPException(422,'此入口只作辅助分析，内容改编请使用适配改写')
         material_id=key if source_kind=='materials' else mat.payload.get('material_id')
         if skill=='viral-rewrite-writer' and not generic and (not data.reference.strip() or not data.transcript_confirmed):raise HTTPException(422,'复刻口播须补充并确认逐字稿，作品描述不能代替全文')
-        if skill == 'viral-rewrite-writer' and not relative_length_ranges(data.reference):
-            raise HTTPException(422, '对标逐字稿太短，无法计算 10%–20% 字数差')
         if generic and (data.comment_ids or data.evidence_ids):
             raise HTTPException(422, '素材改写仅接受当前作品所选需求')
         comments=[]
