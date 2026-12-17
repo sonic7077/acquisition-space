@@ -8,6 +8,7 @@ from io import BytesIO
 import logging
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, Literal
@@ -128,6 +129,58 @@ def _resolve_llm_config(app) -> dict[str, str] | None:
     return None
 
 
+def _resolve_boss_manual_for_images(db, user: User) -> tuple[str, str]:
+    """Resolve the best verified 老板说明书 for image collection, with safe fallback to
+    the user's active writer profile or matched shared owner-manual."""
+    title, text = _latest_owner_manual_context(db, user)
+    if text.strip():
+        return title, text
+
+    # Fallback 1: user's own active/latest personal writer profile
+    writers = [
+        r for r in db.scalars(select(Record).where(Record.kind == 'writers').order_by(Record.updated_at.desc()))
+        if live_record(r, 'writers') and (r.owner_id == user.id or can_record(db, user, r))
+    ]
+    writers.sort(
+        key=lambda r: (
+            1 if r.owner_id == user.id else 0,
+            1 if (r.payload or {}).get('status') == 'active' else 0,
+            str(r.updated_at or r.created_at or ''),
+        ),
+        reverse=True,
+    )
+    for w in writers:
+        wp = w.payload or {}
+        stext = str(wp.get('skill_text') or '').strip()
+        if not stext and isinstance(wp.get('answers'), list):
+            stext = '\n'.join(str(a).strip() for a in wp['answers'] if str(a).strip())
+        if len(stext) >= 20:
+            wname = str(wp.get('name') or '专属写手').strip()
+            return f'{wname}·老板说明书', stext[:2500]
+
+    # Fallback 2: verified workspace owner-manual matching the user's name/username, or latest shared manual
+    uname = (getattr(user, 'username', '') or '').strip().lower()
+    disp = (getattr(user, 'name', '') or '').strip().lower()
+    all_manuals = [
+        doc for doc in db.scalars(select(Record).where(Record.kind == 'knowledge').order_by(Record.updated_at.desc()))
+        if live_record(doc, 'knowledge')
+        and (doc.payload or {}).get('category_id') == 'owner-manual'
+        and (doc.payload or {}).get('status') == 'verified'
+        and str((doc.payload or {}).get('text') or '').strip()
+    ]
+    if all_manuals:
+        def _rank(doc: Record) -> tuple[int, int, str]:
+            t = str((doc.payload or {}).get('title') or '').lower()
+            name_hit = 1 if ((uname and uname in t) or (disp and disp in t)) else 0
+            non_placeholder = 0 if '待核实，请替换为本人资料' in str((doc.payload or {}).get('text') or '') else 1
+            return (name_hit, non_placeholder, str(doc.updated_at or doc.created_at or ''))
+        all_manuals.sort(key=_rank, reverse=True)
+        picked = all_manuals[0]
+        p = picked.payload or {}
+        return str(p.get('title') or '老板说明书'), str(p.get('text') or '')[:2500]
+    return '', ''
+
+
 def search_and_archive_draft_images(
     app,
     db,
@@ -140,21 +193,33 @@ def search_and_archive_draft_images(
     save_to_kb: bool = True,
     transport=None,
 ) -> dict[str, Any]:
-    """Search copyright-safe images via Guizang official waterfall (Pexels/Unsplash/Flickr CC/Openverse)
+    """Search copyright-safe images via Guizang curated waterfall (Pexels/Unsplash/StockSnap CC0/Openverse)
     for a draft and archive downloaded images into `6-内容生产 / 图片`."""
     title = str((draft.payload or {}).get('title') or '')
     body = str((draft.payload or {}).get('body') or '')
     clean_q = (query or '').strip()
+    llm_cfg = _resolve_llm_config(app) if transport is None else None
     used_queries: list[str] = []
     if clean_q:
         used_queries = [clean_q]
-        candidates = web_images.search_web_images(clean_q, limit=max(4, limit + 2), transport=transport)
+        en_q = web_images.chinese_to_visual_en(clean_q, f'{title} {body[:200]}')
+        if llm_cfg and not re.search(r'[A-Za-z]{3,}', clean_q):
+            llm_slots = web_images.translate_draft_queries_with_llm(clean_q, body[:400], llm_config=llm_cfg, max_slots=1)
+            if llm_slots and llm_slots[0].get('query_en'):
+                en_q = llm_slots[0]['query_en']
+        candidates = web_images.search_web_images(
+            clean_q,
+            query_en=en_q,
+            limit=max(4, limit + 2),
+            transport=transport,
+        )
     else:
         matched = web_images.auto_match_for_draft(
             title,
             body,
             max_slots=3,
             per_slot=max(2, (limit + 2) // 3),
+            llm_config=llm_cfg,
             transport=transport,
         )
         used_queries = [str(s.get('query') or '') for s in (matched.get('queries') or []) if s.get('query')]
@@ -175,7 +240,11 @@ def search_and_archive_draft_images(
             if not img_url:
                 continue
             try:
-                raw, mime, _dims = web_images.download_web_image(img_url, transport=transport)
+                raw, mime, _dims = web_images.download_web_image(
+                    img_url,
+                    fallback_url=str(hit.get('preview_url') or ''),
+                    transport=transport,
+                )
                 row, is_new = save_kb_image(
                     app,
                     db,
@@ -214,7 +283,7 @@ def search_and_archive_draft_images(
         'archived': len(archived),
         'duplicates': skipped_dups,
         'failed': failed,
-        'waterfall': 'Pexels（中文优先）→ Unsplash → Flickr CC → Openverse → 无水印图库 → Wikimedia',
+        'waterfall': 'Pexels（中文优先）→ Unsplash → StockSnap CC0 精选摄影 → Openverse 相关性严选 → 无水印图库',
     }
 
 
@@ -434,8 +503,8 @@ def _compute_next_run(interval_hours: int, base_iso: str | None = None) -> str:
     return (base + timedelta(hours=max(1, min(720, int(interval_hours))))).isoformat()
 
 
-def _schedule_view(db, user: User, payload: dict[str, Any]) -> dict[str, Any]:
-    owner_title, owner_text = _latest_owner_manual_context(db, user)
+def _schedule_view(db, user: User, payload: dict[str, Any], *, llm_config: dict[str, str] | None = None) -> dict[str, Any]:
+    owner_title, owner_text = _resolve_boss_manual_for_images(db, user)
     persona = resolve_user_persona(db, user)
     plans = gz.plan_boss_image_queries(
         persona,
@@ -443,6 +512,7 @@ def _schedule_view(db, user: User, payload: dict[str, Any]) -> dict[str, Any]:
         custom_keywords=payload.get('custom_keywords') or [],
         target_category_id=payload.get('target_category_id') or None,
         max_queries=6,
+        llm_config=llm_config,
     )
     key = _schedule_key(user)
     is_running = key in _ACTIVE_SCHED_KEYS or payload.get('status') == 'running'
@@ -504,8 +574,9 @@ def execute_boss_image_collection(
             if not user:
                 return {'skipped': True, 'reason': 'user_missing'}
             sched_row, sched_payload = _get_or_init_schedule(db, user)
-            owner_title, owner_text = _latest_owner_manual_context(db, user)
+            owner_title, owner_text = _resolve_boss_manual_for_images(db, user)
             persona = resolve_user_persona(db, user)
+            llm_cfg = _resolve_llm_config(app) if transport is None else None
 
             max_images = int(max_images_override or sched_payload.get('max_images_per_run') or 8)
             max_images = max(1, min(24, max_images))
@@ -518,6 +589,7 @@ def execute_boss_image_collection(
                 custom_keywords=custom_kws,
                 target_category_id=target_cat or None,
                 max_queries=min(6, max(2, (max_images + 1) // 2)),
+                llm_config=llm_cfg,
             )
             used_queries = [p['query'] for p in plans]
 
@@ -562,7 +634,11 @@ def execute_boss_image_collection(
             if len(downloaded) >= max_images:
                 break
             try:
-                raw, mime, _dims = web_images.download_web_image(hit['image_url'], transport=transport)
+                raw, mime, _dims = web_images.download_web_image(
+                    hit['image_url'],
+                    fallback_url=str(hit.get('preview_url') or ''),
+                    transport=transport,
+                )
                 downloaded.append((plan, hit, raw, mime))
             except Exception:
                 failed_downloads += 1
@@ -572,7 +648,7 @@ def execute_boss_image_collection(
             user = db.get(User, user_id)
             if not user:
                 return {'skipped': True, 'reason': 'user_missing'}
-            owner_title, _ = _latest_owner_manual_context(db, user)
+            owner_title, _ = _resolve_boss_manual_for_images(db, user)
             for plan, hit, raw, mime in downloaded:
                 try:
                     row, created = save_kb_image(

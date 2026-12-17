@@ -328,7 +328,7 @@ export default function GuizangCardPanel({
         if (res.items?.[0]?.id && !selectedCoverKbId) {
           setSelectedCoverKbId(String(res.items[0].id));
         }
-        setNotice(`已通过归藏版权瀑布流（Pexels / Unsplash / Flickr CC）检索并归档 ${cnt} 张配图至存储图库，并默认选中第 1 张作为封面配图。`);
+        setNotice(`已通过归藏精选版权瀑布流（StockSnap CC0 / Pexels / Unsplash）检索并归档 ${cnt} 张高匹配配图至存储图库，并默认选中第 1 张作为封面配图。`);
       } else {
         setNotice("未检索到新的清晰无水印图片，请尝试更换或简化关键词。");
       }
@@ -580,10 +580,10 @@ export default function GuizangCardPanel({
                     type="button"
                     disabled={searchingWeb}
                     onClick={() => void searchDraftWebImages()}
-                    title="按归藏版权安全瀑布流（Pexels 中文优先 → Unsplash → Flickr CC → Openverse）实时检索并归档到知识库图库"
+                    title="按归藏精选版权瀑布流（Pexels → Unsplash → StockSnap CC0 精选摄影 → Openverse 相关性严选）结合文案语义实时搜图并归档到知识库图库"
                   >
                     {searchingWeb ? <RefreshCw size={13} className="spin" /> : <Globe size={13} />}
-                    {searchingWeb ? "搜图入库中…" : "实时搜图入库（Pexels/Unsplash）"}
+                    {searchingWeb ? "智能语义搜图入库中…" : "实时搜图入库（精选无水印）"}
                   </button>
                 </div>
                 <div className="gz-kb-picker-bar">

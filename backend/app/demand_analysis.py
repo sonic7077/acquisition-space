@@ -685,7 +685,7 @@ def _latest_owner_manual_context(db, user: User) -> tuple[str, str]:
     ]
     if not docs:
         return '', ''
-    docs.sort(key=lambda d: (str(d.updated_at or d.created_at or ''), d.id), reverse=True)
+    docs.sort(key=lambda d: (1 if d.owner_id == user.id else 0, str(d.updated_at or d.created_at or ''), d.id), reverse=True)
     doc = docs[0]
     p = doc.payload or {}
     return str(p.get('title') or '老板说明书'), str(p.get('text') or '')[:2500]

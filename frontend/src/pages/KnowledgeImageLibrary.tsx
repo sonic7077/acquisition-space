@@ -335,7 +335,7 @@ export default function KnowledgeImageLibrary({
                 定时任务 · 按老板说明书定期收集网络配图
               </strong>
               <p className="muted" style={{ margin: "4px 0 0", fontSize: 12 }}>
-                自动读取「1-老板说明书」人设定位、目标客户与核心产品，按归藏官方版权安全瀑布流（Pexels 中文优先 → Unsplash → Flickr CC → Openverse → 无水印图库）定期搜图并按媒体名称与构图结构归档，支持一键导出 SOURCES.md 来源归属清单。
+                自动读取「1-老板说明书」真实人设定位、目标客户与高频问题，智能提炼具象摄影场景词，按精选版权安全瀑布流（Pexels → Unsplash → StockSnap CC0 精选摄影 → Openverse 相关性严选）定期搜图并按媒体名称与构图结构归档，支持一键导出 SOURCES.md 来源归属清单。
               </p>
             </div>
             <div className="kb-img-sched-badges">
