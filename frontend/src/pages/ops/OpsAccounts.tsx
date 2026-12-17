@@ -5,7 +5,6 @@ import {
   ShieldCheck,
   QrCode,
   Trash2,
-  MessageSquarePlus,
   Plus,
   Download,
   AlertTriangle,
@@ -39,9 +38,7 @@ export default function OpsAccounts(c: Ctx) {
     [removeTarget, setRemoveTarget] = useState<Row | null>(null),
     [removeError, setRemoveError] = useState(""),
     [removingAccount, setRemovingAccount] = useState(false),
-    [remarkTarget, setRemarkTarget] = useState<Row | null>(null),
     [dupData, setDupData] = useState<Row | null>(null),
-    [offlineAccountTarget, setOfflineAccountTarget] = useState<Row | null>(null),
     [softDeleteTarget, setSoftDeleteTarget] = useState<Row | null>(null),
     [hardDeleteTarget, setHardDeleteTarget] = useState<Row | null>(null),
     [wechatModal, setWechatModal] = useState<{ mode: "create" | "edit"; account?: Row } | null>(null),
@@ -164,8 +161,8 @@ export default function OpsAccounts(c: Ctx) {
       setRemoveError("");
       c.notify(
         res?.already_missing_on_client
-          ? "本机执行端已无该账号，已同步标记为已移除（历史记录已保留）"
-          : "已从本机执行端移除该账号托管（历史记录已保留）",
+          ? "本机执行端已无该账号，已同步标记为已删除（历史记录已保留）"
+          : "已删除该账号托管（历史记录已保留）",
       );
       load();
     } catch (err) {
@@ -173,19 +170,6 @@ export default function OpsAccounts(c: Ctx) {
     } finally {
       setRemovingAccount(false);
     }
-  }
-
-  async function submitRemark(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (!remarkTarget) return;
-    const f = new FormData(e.currentTarget);
-    await c.run(async () => {
-      await post(`/ops/accounts/${remarkTarget.id}/remark`, {
-        remark: String(f.get("remark") || ""),
-      });
-      setRemarkTarget(null);
-      load();
-    }, "账号备注已更新");
   }
 
   function openWechatModal(account?: Row) {
@@ -545,32 +529,21 @@ export default function OpsAccounts(c: Ctx) {
                       <td>
                         {a.active ? (
                           <div className="button-row">
-                            {canManage && (
-                              <button className="text-button" onClick={() => setRemarkTarget(a)}>
-                                <MessageSquarePlus size={14} />
-                                备注
-                              </button>
-                            )}
                             {canManage && a.platform === "GongZhongHao" && (
-                              <>
-                                <button className="text-button" disabled={busy} onClick={() => openWechatModal(a)}>
-                                  配置API
-                                </button>
-                                <button
-                                  className="text-button"
-                                  disabled={busy || !a.wechat_configured}
-                                  onClick={() =>
-                                    c.run(async () => {
-                                      const res = await post(`/ops/accounts/${a.id}/wechat/verify`, {});
-                                      load();
-                                      return res;
-                                    }, `公众号「${a.nickname}」官方接口连通正常`)
-                                  }
-                                >
-                                  <ShieldCheck size={14} />
-                                  测试连通
-                                </button>
-                              </>
+                              <button
+                                className="text-button"
+                                disabled={busy || !a.wechat_configured}
+                                onClick={() =>
+                                  c.run(async () => {
+                                    const res = await post(`/ops/accounts/${a.id}/wechat/verify`, {});
+                                    load();
+                                    return res;
+                                  }, `公众号「${a.nickname}」官方接口连通正常`)
+                                }
+                              >
+                                <ShieldCheck size={14} />
+                                测试连通
+                              </button>
                             )}
                             {canOperateNode && a.platform !== "GongZhongHao" && (
                               <button
@@ -588,55 +561,18 @@ export default function OpsAccounts(c: Ctx) {
                                 {avail === "platform_expired" || isLoginExpired(a.login_status) ? "扫码重登" : "获取登录链接"}
                               </button>
                             )}
-                            {canManage &&
-                              (a.account_status === "disabled" ? (
-                                <button
-                                  className="text-button primary-text"
-                                  onClick={() =>
-                                    c.run(async () => {
-                                      await post(`/ops/accounts/${a.id}/online`, {});
-                                      load();
-                                    }, `已恢复上线「${a.nickname}」`)
-                                  }
-                                >
-                                  上线启用
-                                </button>
-                              ) : (
-                                <button
-                                  className="text-button"
-                                  onClick={() => setOfflineAccountTarget(a)}
-                                >
-                                  下线禁用
-                                </button>
-                              ))}
-                            {canOperateNode && a.platform === "Channels" && (
-                              <>
-                                <button
-                                  className="text-button"
-                                  disabled={liveDisabled}
-                                  onClick={() =>
-                                    c.run(async () => {
-                                      await post(`/ops/accounts/${a.id}/verify`, {});
-                                      load();
-                                    }, "已完成视频号账号诊断")
-                                  }
-                                >
-                                  <ShieldCheck size={14} />
-                                  诊断
-                                </button>
-                                <button
-                                  className="text-button"
-                                  disabled={liveDisabled || avail === "platform_expired" || isLoginExpired(a.login_status)}
-                                  onClick={() =>
-                                    c.run(async () => {
-                                      await post(`/ops/accounts/${a.id}/verify-link`, {});
-                                      c.go("ops-challenges");
-                                    }, "已生成视频号验证二维码，请在授权中心扫码")
-                                  }
-                                >
-                                  扫脸验证
-                                </button>
-                              </>
+                            {canManage && a.account_status === "disabled" && (
+                              <button
+                                className="text-button primary-text"
+                                onClick={() =>
+                                  c.run(async () => {
+                                    await post(`/ops/accounts/${a.id}/online`, {});
+                                    load();
+                                  }, `已恢复上线「${a.nickname}」`)
+                                }
+                              >
+                                上线启用
+                              </button>
                             )}
                             {canRemove && a.platform !== "GongZhongHao" && (
                               <button
@@ -648,10 +584,10 @@ export default function OpsAccounts(c: Ctx) {
                                 }}
                               >
                                 <Trash2 size={14} />
-                                从执行端移除
+                                删除
                               </button>
                             )}
-                            {canManage && (
+                            {canManage && a.platform === "GongZhongHao" && (
                               <button
                                 className="text-button danger-text"
                                 onClick={() => setSoftDeleteTarget(a)}
@@ -712,22 +648,22 @@ export default function OpsAccounts(c: Ctx) {
 
       {removeTarget && (
         <Modal
-          title={`从本机执行端移除账号 · ${removeTarget.nickname}`}
+          title={`删除账号 · ${removeTarget.nickname}`}
           onClose={() => {
             setRemoveTarget(null);
             setRemoveError("");
           }}
         >
           <Notice>
-            此操作会从本机执行端软件中移除对该账号的托管（不会注销平台账号本身；如仅需在获客空间停用/隐藏且保留本机执行端账号，请使用「下线禁用」或「逻辑删除」）；获客空间历史作品与审计记录仍会保留。
+            此操作会从本机执行端软件中删除对该账号的托管（不会注销平台账号本身）；获客空间历史作品与审计记录仍会保留。
           </Notice>
           <form onSubmit={submitRemoveAccount}>
-            <Field label={`请输入账号昵称「${removeTarget.nickname}」以确认移除`}>
+            <Field label={`请输入账号昵称「${removeTarget.nickname}」以确认删除`}>
               <input name="confirm_nickname" required placeholder={removeTarget.nickname} />
             </Field>
             <label className="check-row">
               <input type="checkbox" name="cancel_pending" />
-              若存在排队中的待发任务，同时取消后再移除
+              若存在排队中的待发任务，同时取消后再删除
             </label>
             {removeError && (
               <p className="error-text" role="alert" style={{ marginTop: 8 }}>
@@ -736,21 +672,8 @@ export default function OpsAccounts(c: Ctx) {
             )}
             <div className="modal-actions">
               <button className="primary" disabled={removingAccount}>
-                {removingAccount ? "移除中…" : "确认移除"}
+                {removingAccount ? "删除中…" : "确认删除"}
               </button>
-            </div>
-          </form>
-        </Modal>
-      )}
-
-      {remarkTarget && (
-        <Modal title={`设置账号备注 · ${remarkTarget.nickname}`} onClose={() => setRemarkTarget(null)}>
-          <form onSubmit={submitRemark}>
-            <Field label="备注内容（留空清除）">
-              <input name="remark" maxLength={200} placeholder="例如：核心主号-华东区" />
-            </Field>
-            <div className="modal-actions">
-              <button className="primary">保存备注</button>
             </div>
           </form>
         </Modal>
@@ -771,35 +694,6 @@ export default function OpsAccounts(c: Ctx) {
               }
             >
               确认执行去重
-            </button>
-          </div>
-        </Modal>
-      )}
-
-      {offlineAccountTarget && (
-        <Modal
-          title={`下线禁用业务账号 · ${offlineAccountTarget.nickname}`}
-          onClose={() => setOfflineAccountTarget(null)}
-        >
-          <Notice>
-            仅在获客空间内下线禁用该业务账号：待执行队列任务将暂停、不可再派发新发布；不会影响本机发布端状态，可随时恢复「上线启用」。
-          </Notice>
-          <div className="modal-actions">
-            <button type="button" onClick={() => setOfflineAccountTarget(null)}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="primary"
-              onClick={() =>
-                c.run(async () => {
-                  await post(`/ops/accounts/${offlineAccountTarget.id}/offline`, {});
-                  setOfflineAccountTarget(null);
-                  load();
-                }, `已下线禁用业务账号「${offlineAccountTarget.nickname}」`)
-              }
-            >
-              确认下线禁用
             </button>
           </div>
         </Modal>

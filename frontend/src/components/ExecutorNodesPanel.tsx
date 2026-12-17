@@ -3,13 +3,9 @@ import { useEffect, useMemo, useState } from "react";
 import {
   RefreshCw,
   Radio,
-  Pencil,
   Download,
   ArrowUpCircle,
-  Copy,
-  Check,
   Wrench,
-  Trash2,
   AlertTriangle,
   CheckCircle2,
   ExternalLink,
@@ -101,8 +97,6 @@ type Props = {
 
 export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded = false }: Props) {
   const [data, setData] = useState<Row | null>(nodesInfo || null);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [draftName, setDraftName] = useState("");
   const [deployOpen, setDeployOpen] = useState(false);
   const [commandsModalNode, setCommandsModalNode] = useState<{ id: string; name: string } | null>(null);
   const [upgradingId, setUpgradingId] = useState<string | null>(null);
@@ -126,14 +120,6 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
     repairMessage: null,
     repairOk: null,
   });
-
-  // One-click uninstall modal state
-  const [uninstallTarget, setUninstallTarget] = useState<Row | null>(null);
-  const [uninstallRemoveRecord, setUninstallRemoveRecord] = useState(false);
-  const [uninstallRevokeServer, setUninstallRevokeServer] = useState(true);
-  const [uninstallingId, setUninstallingId] = useState<string | null>(null);
-  const [uninstallResult, setUninstallResult] = useState<Row | null>(null);
-  const [copiedUninstallCmd, setCopiedUninstallCmd] = useState(false);
 
   useEffect(() => {
     if (nodesInfo) setData(nodesInfo);
@@ -207,16 +193,6 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
 
   const canManage = (n: Row) =>
     typeof n.can_manage === "boolean" ? n.can_manage : isAdmin || n.owner_user_id === ctx.me?.id;
-
-  const submitRename = (nodeId: string) =>
-    ctx.run(async () => {
-      await api(`/ops/nodes/${nodeId}`, {
-        method: "PATCH",
-        body: JSON.stringify({ name: draftName }),
-      });
-      setEditingId(null);
-      fetchLatest();
-    }, "本机执行端名称已更新");
 
   const getOptionalLocalTicket = async (nodeId?: string): Promise<string> => {
     try {
@@ -485,56 +461,6 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
       }
     });
 
-  const openUninstallModal = (n: Row) => {
-    setUninstallTarget(n);
-    setUninstallRemoveRecord(false);
-    setUninstallRevokeServer(true);
-    setUninstallResult(null);
-    setCopiedUninstallCmd(false);
-  };
-
-  const executeUninstall = async (targetNode: Row, osKeyOverride?: string) => {
-    setUninstallingId(targetNode.id);
-    setCopiedUninstallCmd(false);
-    try {
-      const res = (await post(`/ops/nodes/${targetNode.id}/uninstall`, {
-        ...(osKeyOverride ? { os_key: osKeyOverride } : {}),
-        remove_record: uninstallRemoveRecord,
-        revoke_server_node: uninstallRevokeServer,
-      })) as Row;
-      setUninstallResult(res);
-      fetchLatest();
-      if (res.mode === "remote_self_uninstall") {
-        ctx.notify(res.message || `已向「${targetNode.name}」下发一键卸载`);
-      }
-    } catch (err: any) {
-      ctx.notify(String(err?.message || "卸载请求失败"));
-    } finally {
-      setUninstallingId(null);
-    }
-  };
-
-  const copyCommand = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedUninstallCmd(true);
-      ctx.notify("已复制一行全量卸载命令");
-      window.setTimeout(() => setCopiedUninstallCmd(false), 2000);
-    } catch {
-      ctx.notify("复制失败，请手动选中命令复制");
-    }
-  };
-
-  const downloadTextScript = (plan: Row, fallbackName: string) => {
-    const blob = new Blob([String(plan.script_content || "")], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = String(plan.script_filename || fallbackName);
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
   const fullyOnlineCount = nodes.filter((n) => n.status === "online").length;
 
   const body = (
@@ -615,42 +541,25 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                     style={isCurrentLocal ? { background: "#f0fdf4" } : undefined}
                   >
                     <td>
-                      {editingId === n.id ? (
-                        <div className="inline-rename">
-                          <input
-                            aria-label="编辑执行端名称"
-                            value={draftName}
-                            onChange={(e) => setDraftName(e.target.value)}
-                            maxLength={80}
-                          />
-                          <button type="button" className="text-button" onClick={() => submitRename(n.id)}>
-                            保存
-                          </button>
-                          <button type="button" className="text-button" onClick={() => setEditingId(null)}>
-                            取消
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="exec-node-name">
-                          <strong>{n.name}</strong>
-                          {isCurrentLocal && (
-                            <span className="badge good">当前本机</span>
-                          )}
-                          {n.is_default && <span className="badge">默认定时</span>}
-                          {n.owner_user_id === ctx.me?.id ? (
-                            !isCurrentLocal && (
-                              <span className="badge">
-                                {isConfirmedOtherMachine ? "其他电脑" : "我的设备"}
-                              </span>
-                            )
-                          ) : (
+                      <div className="exec-node-name">
+                        <strong>{n.name}</strong>
+                        {isCurrentLocal && (
+                          <span className="badge good">当前本机</span>
+                        )}
+                        {n.is_default && <span className="badge">默认定时</span>}
+                        {n.owner_user_id === ctx.me?.id ? (
+                          !isCurrentLocal && (
                             <span className="badge">
-                              {n.owner_name ? `${n.owner_name} · ` : ""}
-                              {canManage(n) ? "可管理" : "队员本机（只读）"}
+                              {isConfirmedOtherMachine ? "其他电脑" : "我的设备"}
                             </span>
-                          )}
-                        </div>
-                      )}
+                          )
+                        ) : (
+                          <span className="badge">
+                            {n.owner_name ? `${n.owner_name} · ` : ""}
+                            {canManage(n) ? "可管理" : "队员本机（只读）"}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td>
                       <div className="exec-status-cell" style={{ gap: 2 }}>
@@ -743,18 +652,6 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                             <ArrowUpCircle size={12} /> {isUpgrading ? "升级中…" : "一键升级"}
                           </button>
                         )}
-                        {canManage(n) && (
-                          <button
-                            type="button"
-                            className="text-button"
-                            onClick={() => {
-                              setEditingId(n.id);
-                              setDraftName(n.name || "");
-                            }}
-                          >
-                            <Pencil size={12} /> 改名
-                          </button>
-                        )}
                         {canManage(n) && !isRevoked && !n.is_default && (
                           <button
                             type="button"
@@ -777,30 +674,6 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                             onClick={() => probeConnection(n)}
                           >
                             探测连接
-                          </button>
-                        )}
-                        {canManage(n) && !isRevoked && (
-                          <button
-                            type="button"
-                            className="text-button"
-                            onClick={() => openUninstallModal(n)}
-                          >
-                            <Trash2 size={12} /> 一键卸载
-                          </button>
-                        )}
-                        {canManage(n) && !isRevoked && (
-                          <button
-                            type="button"
-                            className="text-button"
-                            onClick={() =>
-                              ctx.run(async () => {
-                                await post(`/ops/nodes/${n.id}/revoke`, {});
-                                void probeLocalAgentHealth(true);
-                                fetchLatest();
-                              }, "本机执行端已吊销下线（原有业务账号与历史数据不受影响）")
-                            }
-                          >
-                            吊销下线
                           </button>
                         )}
                         {canManage(n) && ["revoked", "offline"].includes(n.status) && (
@@ -1058,116 +931,6 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
 
             {localCheck.repairMessage && (
               <Notice>{localCheck.repairMessage}</Notice>
-            )}
-          </div>
-        </Modal>
-      )}
-
-      {uninstallTarget && (
-        <Modal
-          title={`一键卸载执行端 · ${uninstallTarget.name}`}
-          onClose={() => setUninstallTarget(null)}
-        >
-          <div style={{ display: "grid", gap: 12 }}>
-            {!uninstallResult ? (
-              <>
-                <Notice>
-                  将停止并彻底卸载本机执行端（<strong>同时兼容清理新版图形化安装包与历史命令行脚本安装的守护进程、状态目录与环境变量</strong>）。不会删除您的任何业务账号、发布历史、本地视频素材或渠道推广器（~/.vcat）数据。
-                </Notice>
-                <label style={{ display: "flex", gap: 8, alignItems: "center", cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={uninstallRevokeServer}
-                    onChange={(e) => setUninstallRevokeServer(e.target.checked)}
-                  />
-                  <span>同时解除服务端节点绑定（吊销该执行端凭据，推荐保持勾选）</span>
-                </label>
-                <label style={{ display: "flex", gap: 8, alignItems: "center", cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={uninstallRemoveRecord}
-                    onChange={(e) => setUninstallRemoveRecord(e.target.checked)}
-                  />
-                  <span>同步从列表移除该节点记录（所有业务账号及历史数据均完整保留）</span>
-                </label>
-                <div className="modal-actions">
-                  <button type="button" onClick={() => setUninstallTarget(null)}>
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    className="danger"
-                    disabled={uninstallingId === uninstallTarget.id}
-                    onClick={() => executeUninstall(uninstallTarget)}
-                  >
-                    <Trash2 size={13} />
-                    {uninstallingId === uninstallTarget.id ? "正在执行卸载…" : "确认一键卸载"}
-                  </button>
-                </div>
-              </>
-            ) : uninstallResult.mode === "remote_self_uninstall" ? (
-              <>
-                <Notice>{uninstallResult.message}</Notice>
-                {uninstallResult.delete_skipped_reason && (
-                  <p className="muted" style={{ margin: 0 }}>
-                    节点记录保留说明：{uninstallResult.delete_skipped_reason}
-                  </p>
-                )}
-                <div className="modal-actions">
-                  <button type="button" className="primary" onClick={() => setUninstallTarget(null)}>
-                    完成
-                  </button>
-                </div>
-              </>
-            ) : (
-              <>
-                <Notice>{uninstallResult.message}</Notice>
-                <Field label="选择该电脑的操作系统（生成对应全量卸载脚本，兼容老命令行安装）">
-                  <select
-                    value={uninstallResult.os_key || "macos_arm64"}
-                    disabled={uninstallingId === uninstallTarget.id}
-                    onChange={(e) => executeUninstall(uninstallTarget, e.target.value)}
-                  >
-                    {OS_OPTIONS.map((opt) => (
-                      <option key={opt.key} value={opt.key}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="一行全量卸载命令（同时清理图形化与老命令行残留）">
-                  <pre
-                    style={{
-                      whiteSpace: "pre-wrap",
-                      wordBreak: "break-all",
-                      background: "var(--surface-2, #f1f5f9)",
-                      padding: 10,
-                      borderRadius: 8,
-                      fontSize: 12,
-                      margin: 0,
-                    }}
-                  >
-                    {uninstallResult.one_line_command}
-                  </pre>
-                </Field>
-                <div className="modal-actions">
-                  <button
-                    type="button"
-                    onClick={() => downloadTextScript(uninstallResult, "uninstall-vcat-agent.sh")}
-                  >
-                    <Download size={14} />
-                    下载卸载脚本（{uninstallResult.script_filename}）
-                  </button>
-                  <button
-                    type="button"
-                    className="primary"
-                    onClick={() => copyCommand(String(uninstallResult.one_line_command || ""))}
-                  >
-                    {copiedUninstallCmd ? <Check size={14} /> : <Copy size={14} />}
-                    {copiedUninstallCmd ? "已复制" : "复制一行卸载命令"}
-                  </button>
-                </div>
-              </>
             )}
           </div>
         </Modal>
