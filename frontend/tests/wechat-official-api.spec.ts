@@ -364,6 +364,7 @@ test("非视频图文贴/公众号在新建发布任务中可选图文贴自动�
   await expect(modal.getByLabel("明确发布账号")).toContainText("农场主Z · 官方API · 推草稿箱");
   await expect(modal.getByLabel("明确发布账号")).not.toContainText("MacBook Air");
   await expect(modal.locator("p", { hasText: /^配图 / })).toHaveCount(0);
+  await expect(modal.getByText(/排版主题/)).toHaveCount(0);
   await expect(modal).toContainText("公众号配图-1-16x9.png、公众号配图-2-16x9.png");
 
   // Switching non-video gzh-writer to 抖音 automatically selects 图文 / 长图发布
