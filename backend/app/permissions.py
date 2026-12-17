@@ -79,6 +79,15 @@ _SHARED_ROUTES = {
     '/api/knowledge/images/{image_id}/file': ('knowledge', 'assets'),
     '/api/writing/skills-meta': ('materials', 'drafts', 'writers', 'assets'),
     '/api/writing/classify-route': ('materials', 'drafts', 'writers', 'assets'),
+    '/api/writing/preferences/status': ('writers', 'drafts', 'materials'),
+    '/api/writing/preferences/distill': ('writers', 'drafts'),
+    '/api/writing/corpus/index': ('writers', 'drafts', 'knowledge'),
+    '/api/writing/corpus/upload': ('writers', 'knowledge'),
+    '/api/writing/crystals/distill': ('writers', 'drafts', 'materials'),
+    '/api/writing/crystals/{crystal_id}': ('writers',),
+    '/api/writing/style-dna/analyze': ('writers',),
+    '/api/writing/style-packs/custom': ('writers', 'drafts', 'materials'),
+    '/api/writing/style-packs/custom/{pack_id}': ('writers',),
 }
 
 

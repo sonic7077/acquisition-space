@@ -77,6 +77,11 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
       );
       if (ok) {
         setApproveWarnings(null);
+        if (ok.final_draft_loop?.distill_ready) {
+          c.notify(
+            `当前风格「${ok.final_draft_loop.style_key}」未蒸馏定稿已满 ${ok.final_draft_loop.undistilled_count} 篇，可前往「规则管理 → 文风进化中心」一键蒸馏个人偏好`,
+          );
+        }
         try {
           window.sessionStorage.setItem(
             "approved_draft_redirect_notice",

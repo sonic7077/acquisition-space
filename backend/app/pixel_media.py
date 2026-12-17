@@ -641,10 +641,12 @@ def register(app, get_db, current, audit):
 
     @app.get('/api/assets/pixel')
     def status(draft_id: str, version: int, user=Depends(current), db=Depends(get_db)):
+        from .integrations.writing_skills import prepare_tts_pronunciation
         draft = draft_for(db, user, draft_id, version)
+        calibration = prepare_tts_pronunciation(str((draft.payload or {}).get('body') or ''))
         row = current_job(db, draft_id, version)
         if not row:
-            return {'job': None}
+            return {'job': None, 'pronunciation_calibration': calibration}
         job = job_view(row)
         if row.payload['status'] == 'attached' and not package_assets(db, app, user, draft, row):
             job = {**job, 'status': 'failed', 'error': '已关联媒体已被删除，可以重新生成'}
@@ -653,7 +655,11 @@ def register(app, get_db, current, audit):
             Record.payload['version'].as_integer() == version,
             Record.payload['status'].as_string().in_(('ready', 'attached')),
         ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1))
-        return {'job': job, **({'previous': job_view(previous)} if previous else {})}
+        return {
+            'job': job,
+            'pronunciation_calibration': calibration,
+            **({'previous': job_view(previous)} if previous else {}),
+        }
 
     @app.post('/api/assets/pixel', status_code=202)
     def enqueue(draft_id: str = Form(...), version: int = Form(...),

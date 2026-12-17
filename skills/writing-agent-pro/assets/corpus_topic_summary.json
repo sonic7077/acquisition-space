@@ -1,0 +1,546 @@
+{
+  "version": "v2-38topics",
+  "total_articles": 12170,
+  "topic_rule_count": 38,
+  "topics": [
+    {
+      "topic": "日更",
+      "count": 1870
+    },
+    {
+      "topic": "未分类",
+      "count": 1802
+    },
+    {
+      "topic": "年度总结",
+      "count": 873
+    },
+    {
+      "topic": "客户案例",
+      "count": 826
+    },
+    {
+      "topic": "养老年金",
+      "count": 752
+    },
+    {
+      "topic": "职业方法论",
+      "count": 736
+    },
+    {
+      "topic": "内容方法论",
+      "count": 733
+    },
+    {
+      "topic": "重疾险",
+      "count": 696
+    },
+    {
+      "topic": "医疗险",
+      "count": 516
+    },
+    {
+      "topic": "自媒体运营",
+      "count": 471
+    },
+    {
+      "topic": "理财投资",
+      "count": 441
+    },
+    {
+      "topic": "教育金",
+      "count": 377
+    },
+    {
+      "topic": "意外险",
+      "count": 353
+    },
+    {
+      "topic": "储蓄险",
+      "count": 276
+    },
+    {
+      "topic": "分红险",
+      "count": 164
+    },
+    {
+      "topic": "增额寿",
+      "count": 163
+    },
+    {
+      "topic": "热爱探索",
+      "count": 124
+    },
+    {
+      "topic": "团队管理",
+      "count": 118
+    },
+    {
+      "topic": "AI反思",
+      "count": 117
+    },
+    {
+      "topic": "职业转型",
+      "count": 90
+    },
+    {
+      "topic": "理赔",
+      "count": 79
+    },
+    {
+      "topic": "极简方案",
+      "count": 76
+    },
+    {
+      "topic": "年龄焦虑",
+      "count": 71
+    },
+    {
+      "topic": "寿险",
+      "count": 66
+    },
+    {
+      "topic": "疗愈",
+      "count": 56
+    },
+    {
+      "topic": "核保",
+      "count": 52
+    },
+    {
+      "topic": "财富心理",
+      "count": 40
+    },
+    {
+      "topic": "建议清单",
+      "count": 37
+    },
+    {
+      "topic": "知识商品化",
+      "count": 33
+    },
+    {
+      "topic": "趋势预判",
+      "count": 31
+    },
+    {
+      "topic": "小众赛道",
+      "count": 27
+    },
+    {
+      "topic": "咨询费",
+      "count": 26
+    },
+    {
+      "topic": "长期主义",
+      "count": 22
+    },
+    {
+      "topic": "个人品牌",
+      "count": 16
+    },
+    {
+      "topic": "真诚哲学",
+      "count": 14
+    },
+    {
+      "topic": "反权威",
+      "count": 11
+    },
+    {
+      "topic": "活动量",
+      "count": 8
+    },
+    {
+      "topic": "保单梳理",
+      "count": 7
+    }
+  ],
+  "by_style_pack": {
+    "普通人理财陪伴型": {
+      "total": 2834,
+      "classified": 1680,
+      "rate_pct": 59.3,
+      "top_topics": [
+        {
+          "topic": "未分类",
+          "count": 1154
+        },
+        {
+          "topic": "理财投资",
+          "count": 370
+        },
+        {
+          "topic": "年度总结",
+          "count": 368
+        },
+        {
+          "topic": "教育金",
+          "count": 103
+        },
+        {
+          "topic": "养老年金",
+          "count": 86
+        },
+        {
+          "topic": "AI反思",
+          "count": 79
+        },
+        {
+          "topic": "自媒体运营",
+          "count": 67
+        },
+        {
+          "topic": "热爱探索",
+          "count": 62
+        },
+        {
+          "topic": "日更",
+          "count": 59
+        },
+        {
+          "topic": "内容方法论",
+          "count": 57
+        },
+        {
+          "topic": "重疾险",
+          "count": 48
+        },
+        {
+          "topic": "职业方法论",
+          "count": 43
+        }
+      ]
+    },
+    "家庭保险测评型": {
+      "total": 2490,
+      "classified": 2273,
+      "rate_pct": 91.3,
+      "top_topics": [
+        {
+          "topic": "医疗险",
+          "count": 401
+        },
+        {
+          "topic": "重疾险",
+          "count": 351
+        },
+        {
+          "topic": "意外险",
+          "count": 308
+        },
+        {
+          "topic": "客户案例",
+          "count": 291
+        },
+        {
+          "topic": "养老年金",
+          "count": 249
+        },
+        {
+          "topic": "未分类",
+          "count": 217
+        },
+        {
+          "topic": "年度总结",
+          "count": 121
+        },
+        {
+          "topic": "教育金",
+          "count": 110
+        },
+        {
+          "topic": "增额寿",
+          "count": 72
+        },
+        {
+          "topic": "分红险",
+          "count": 64
+        },
+        {
+          "topic": "理赔",
+          "count": 48
+        },
+        {
+          "topic": "储蓄险",
+          "count": 46
+        }
+      ]
+    },
+    "行动清单教练型": {
+      "total": 2084,
+      "classified": 2024,
+      "rate_pct": 97.1,
+      "top_topics": [
+        {
+          "topic": "日更",
+          "count": 949
+        },
+        {
+          "topic": "职业方法论",
+          "count": 276
+        },
+        {
+          "topic": "客户案例",
+          "count": 221
+        },
+        {
+          "topic": "自媒体运营",
+          "count": 167
+        },
+        {
+          "topic": "养老年金",
+          "count": 105
+        },
+        {
+          "topic": "未分类",
+          "count": 60
+        },
+        {
+          "topic": "储蓄险",
+          "count": 51
+        },
+        {
+          "topic": "年度总结",
+          "count": 40
+        },
+        {
+          "topic": "教育金",
+          "count": 34
+        },
+        {
+          "topic": "增额寿",
+          "count": 30
+        },
+        {
+          "topic": "医疗险",
+          "count": 18
+        },
+        {
+          "topic": "咨询费",
+          "count": 17
+        }
+      ]
+    },
+    "长期主义书信型": {
+      "total": 1604,
+      "classified": 1553,
+      "rate_pct": 96.8,
+      "top_topics": [
+        {
+          "topic": "日更",
+          "count": 792
+        },
+        {
+          "topic": "职业方法论",
+          "count": 181
+        },
+        {
+          "topic": "客户案例",
+          "count": 115
+        },
+        {
+          "topic": "养老年金",
+          "count": 100
+        },
+        {
+          "topic": "储蓄险",
+          "count": 96
+        },
+        {
+          "topic": "自媒体运营",
+          "count": 54
+        },
+        {
+          "topic": "未分类",
+          "count": 51
+        },
+        {
+          "topic": "重疾险",
+          "count": 37
+        },
+        {
+          "topic": "年度总结",
+          "count": 33
+        },
+        {
+          "topic": "教育金",
+          "count": 24
+        },
+        {
+          "topic": "增额寿",
+          "count": 21
+        },
+        {
+          "topic": "分红险",
+          "count": 18
+        }
+      ]
+    },
+    "保险小白教练型": {
+      "total": 1279,
+      "classified": 1054,
+      "rate_pct": 82.4,
+      "top_topics": [
+        {
+          "topic": "未分类",
+          "count": 225
+        },
+        {
+          "topic": "重疾险",
+          "count": 205
+        },
+        {
+          "topic": "养老年金",
+          "count": 124
+        },
+        {
+          "topic": "年度总结",
+          "count": 107
+        },
+        {
+          "topic": "医疗险",
+          "count": 77
+        },
+        {
+          "topic": "客户案例",
+          "count": 71
+        },
+        {
+          "topic": "自媒体运营",
+          "count": 52
+        },
+        {
+          "topic": "内容方法论",
+          "count": 51
+        },
+        {
+          "topic": "教育金",
+          "count": 48
+        },
+        {
+          "topic": "日更",
+          "count": 44
+        },
+        {
+          "topic": "意外险",
+          "count": 36
+        },
+        {
+          "topic": "核保",
+          "count": 26
+        }
+      ]
+    },
+    "温柔案例陪伴型": {
+      "total": 1159,
+      "classified": 1150,
+      "rate_pct": 99.2,
+      "top_topics": [
+        {
+          "topic": "内容方法论",
+          "count": 594
+        },
+        {
+          "topic": "年度总结",
+          "count": 110
+        },
+        {
+          "topic": "自媒体运营",
+          "count": 86
+        },
+        {
+          "topic": "职业转型",
+          "count": 69
+        },
+        {
+          "topic": "职业方法论",
+          "count": 61
+        },
+        {
+          "topic": "教育金",
+          "count": 44
+        },
+        {
+          "topic": "热爱探索",
+          "count": 23
+        },
+        {
+          "topic": "小众赛道",
+          "count": 21
+        },
+        {
+          "topic": "客户案例",
+          "count": 19
+        },
+        {
+          "topic": "养老年金",
+          "count": 17
+        },
+        {
+          "topic": "日更",
+          "count": 16
+        },
+        {
+          "topic": "团队管理",
+          "count": 15
+        }
+      ]
+    },
+    "反共识短句拆解型": {
+      "total": 720,
+      "classified": 634,
+      "rate_pct": 88.1,
+      "top_topics": [
+        {
+          "topic": "职业方法论",
+          "count": 121
+        },
+        {
+          "topic": "年度总结",
+          "count": 94
+        },
+        {
+          "topic": "未分类",
+          "count": 86
+        },
+        {
+          "topic": "客户案例",
+          "count": 78
+        },
+        {
+          "topic": "养老年金",
+          "count": 71
+        },
+        {
+          "topic": "团队管理",
+          "count": 53
+        },
+        {
+          "topic": "储蓄险",
+          "count": 39
+        },
+        {
+          "topic": "重疾险",
+          "count": 37
+        },
+        {
+          "topic": "自媒体运营",
+          "count": 25
+        },
+        {
+          "topic": "分红险",
+          "count": 20
+        },
+        {
+          "topic": "增额寿",
+          "count": 17
+        },
+        {
+          "topic": "教育金",
+          "count": 14
+        }
+      ]
+    }
+  }
+}

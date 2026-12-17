@@ -1530,6 +1530,8 @@ def create_app(data_dir=None):
 
     from .kb_images import register as register_kb_images
     register_kb_images(app, get_db, current, audit)
+    from .writing_evolution import register as register_writing_evolution
+    register_writing_evolution(app, get_db, current, audit)
 
     @app.get('/api/knowledge/{key}')
     def document(key: str, user=Depends(current), db=Depends(get_db)):
@@ -1629,15 +1631,18 @@ def create_app(data_dir=None):
                 world_name=data.world_name,
                 primary_style=data.primary_style,
                 secondary_style=data.secondary_style,
+                db=db,
+                user=user,
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         return ctx
 
     @app.get('/api/writing/skills-meta')
-    def writing_skills_metadata(user=Depends(current)):
+    def writing_skills_metadata(user=Depends(current), db=Depends(get_db)):
         from .integrations.writing_skills import writing_skills_meta
-        return writing_skills_meta()
+        from .writing_evolution import list_user_custom_style_packs
+        return writing_skills_meta(custom_packs=list_user_custom_style_packs(db, user))
 
     @app.post('/api/writing/classify-route')
     def writing_classify_route(data: ClassifyRouteInput, user=Depends(current)):
@@ -2294,7 +2299,16 @@ def create_app(data_dir=None):
             f'确认提示后批准稿件（忽略{len(acknowledged)}项）' if (confirm_warnings and acknowledged) else '批准稿件',
             key,
         )
-        return draft_review(db, user, row, setting_data(db).get('rules', {}), include_images=True)
+        final_loop: dict | None = None
+        try:
+            from .writing_evolution import record_approved_final_draft
+            final_loop = record_approved_final_draft(db, user, row)
+        except Exception:
+            final_loop = None
+        out = draft_review(db, user, row, setting_data(db).get('rules', {}), include_images=True)
+        if final_loop:
+            out['final_draft_loop'] = final_loop
+        return out
 
     @app.post('/api/drafts/{key}/return')
     def return_draft(key: str, data: dict, user=Depends(current), db=Depends(get_db)):

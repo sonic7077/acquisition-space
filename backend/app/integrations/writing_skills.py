@@ -384,20 +384,32 @@ def load_style_packs() -> list[dict[str, Any]]:
     return packs
 
 
-def validate_style_mix(primary_style: str | None, secondary_style: str | None = None) -> dict[str, Any]:
+def validate_style_mix(
+    primary_style: str | None,
+    secondary_style: str | None = None,
+    *,
+    custom_pack_names: set[str] | None = None,
+) -> dict[str, Any]:
     """Validate primary + optional secondary style mix against `_混合兼容矩阵.md`."""
     pri = (primary_style or '').strip()
     sec = (secondary_style or '').strip()
+    custom_names = custom_pack_names or set()
     if not pri:
         if sec:
             return {'ok': False, 'status': 'missing_primary', 'message': '请先选择主风格包，再搭配辅助风格包'}
         return {'ok': True, 'status': 'none', 'message': ''}
-    if pri not in STYLE_PACK_BRIEF:
+    if pri not in STYLE_PACK_BRIEF and pri not in custom_names:
         return {'ok': False, 'status': 'unknown', 'message': f'未知的主风格包：{pri}'}
     if not sec or sec == pri:
         return {'ok': True, 'status': 'single', 'message': f'使用单一主风格：{pri}'}
-    if sec not in STYLE_PACK_BRIEF:
+    if sec not in STYLE_PACK_BRIEF and sec not in custom_names:
         return {'ok': False, 'status': 'unknown', 'message': f'未知的辅助风格包：{sec}'}
+    if pri in custom_names or sec in custom_names:
+        return {
+            'ok': True,
+            'status': 'ok',
+            'message': f'个人专属风格「{pri}」+「{sec}（≤30% 点缀）」兼容可用。',
+        }
     matrix = load_mix_matrix()
     status = matrix.get(pri, {}).get(sec, 'caution')
     if status == 'forbidden':
@@ -439,22 +451,28 @@ def build_style_pack_prompt_block(
     topic: str,
     *,
     reference_text: str = '',
+    extra_crystals: list[dict[str, str]] | None = None,
+    custom_packs: list[dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build authentic `writing-agent-pro` prompt block with recipe, mix constraints, and crystals."""
     pri = (primary_style or '').strip()
     sec = (secondary_style or '').strip()
     if sec == pri:
         sec = ''
-    verdict = validate_style_mix(pri, sec)
+    custom_map = {str(p['name']): p for p in (custom_packs or []) if p.get('name')}
+    verdict = validate_style_mix(pri, sec, custom_pack_names=set(custom_map.keys()))
     if not verdict['ok']:
         raise ValueError(verdict['message'])
     if not pri:
         return '', {}
 
     pack_map = {p['id']: p for p in load_style_packs()}
+    for cname, cpack in custom_map.items():
+        pack_map[cname] = {**cpack, 'crystals': []}
     pri_pack = pack_map[pri]
+    all_crystals = [*(extra_crystals or []), *(pri_pack.get('crystals') or [])]
     crystal_limit = 1 if skill == 'moments-writer' else (2 if skill == 'tietu-writer' else 3)
-    picked = _pick_relevant_crystals(pri_pack['crystals'], f'{topic}\n{reference_text[:600]}', crystal_limit)
+    picked = _pick_relevant_crystals(all_crystals, f'{topic}\n{reference_text[:600]}', crystal_limit)
 
     parts = [
         f'\n【写作风格包指导（writing-agent-pro · 主风格：{pri}'
@@ -505,8 +523,11 @@ def apply_writing_skill_strategy(
     world_name: str = '',
     primary_style: str | None = None,
     secondary_style: str | None = None,
+    db=None,
+    user=None,
 ) -> dict[str, Any]:
-    """Attach selected `gameworld-science-koubo` or `writing-agent-pro` strategy to job context."""
+    """Attach selected `gameworld-science-koubo` or `writing-agent-pro` strategy,
+    user-distilled crystals, custom style packs, and account-isolated personal preferences."""
     oral_skills = {'original-video-writer', 'viral-rewrite-writer'}
     article_skills = {'gzh-writer', 'tietu-writer', 'moments-writer'}
     strategy: dict[str, Any] = {}
@@ -526,16 +547,35 @@ def apply_writing_skill_strategy(
             strategy['koubo'] = meta
 
     if skill in article_skills and (primary_style or secondary_style):
+        extra_crystals: list[dict[str, str]] = []
+        custom_packs: list[dict[str, Any]] = []
+        if db is not None and user is not None:
+            from .. import writing_evolution as we
+            custom_packs = we.list_user_custom_style_packs(db, user)
+            if primary_style:
+                extra_crystals = we.load_user_crystals(db, user, primary_style.strip())
         block, meta = build_style_pack_prompt_block(
             primary_style,
             secondary_style,
             skill,
             topic,
             reference_text=reference_text,
+            extra_crystals=extra_crystals,
+            custom_packs=custom_packs,
         )
         if block:
             ctx['prompt'] += block
             strategy['style_pack'] = meta
+
+    # Inject account-isolated distilled personal preferences when available
+    if db is not None and user is not None:
+        from .. import writing_evolution as we
+        pref_block, pref_keys = we.build_user_preference_prompt_block(
+            db, user, primary_style=primary_style, skill=skill,
+        )
+        if pref_block:
+            ctx['prompt'] += pref_block
+            strategy['user_preferences'] = pref_keys
 
     if strategy:
         ctx['writing_strategy'] = strategy
@@ -831,9 +871,67 @@ def analyze_delivery_pack(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def writing_skills_meta() -> dict[str, Any]:
+_MINIMAX_TONE_RULES: tuple[tuple[str, str, str, str], ...] = (
+    ('给付', 'jǐ fù', '给付/(ji3)(fu4)', '「给」读第三声 jǐ，不读 gěi'),
+    ('重疾', 'zhòng jí', '重疾/(zhong4)(ji2)', '「重」读第四声 zhòng'),
+    ('重创', 'zhòng chuāng', '重创/(zhong4)(chuang4)', '两字均读第四声'),
+    ('结节', 'jié jié', '结节/(jie2)(jie2)', '两个第二声，防吞字'),
+    ('复效', 'fù xiào', '复效/(fu4)(xiao4)', '清晰咬字区分「失效」'),
+    ('免责', 'miǎn zé', '免责/(mian3)(ze2)', '清晰咬字防听错'),
+    ('趸交', 'dǔn jiāo', '趸交/(dun3)(jiao1)', '「趸」读第三声 dǔn'),
+    ('靶向', 'bǎ xiàng', '靶向/(ba3)(xiang4)', '「靶」读第三声 bǎ'),
+    ('偿付', 'cháng fù', '偿付/(chang2)(fu4)', '「偿」读第二声 cháng'),
+    ('保额', 'bǎo é', '保额/(bao3)(e2)', '重音与「保费」区分'),
+    ('特药', 'tè yào', '特药/(te4)(yao4)', '清晰读出「特药」'),
+)
+
+
+def prepare_tts_pronunciation(text: str) -> dict[str, Any]:
+    """Scan narration text for insurance polyphones and build MiniMax `pronunciation_dict.tone` rules."""
+    src = str(text or '')
+    glossary: list[dict[str, str]] = []
+    tone_rules: list[str] = []
+    for term, reading, minimax_rule, tip in _MINIMAX_TONE_RULES:
+        if term in src:
+            glossary.append({'term': term, 'reading': reading, 'minimax_rule': minimax_rule, 'tip': tip})
+            tone_rules.append(minimax_rule)
+    return {
+        'enabled': True,
+        'hit_count': len(glossary),
+        'glossary': glossary,
+        'minimax_tone_rules': tone_rules,
+    }
+
+
+def writing_skills_meta(custom_packs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Metadata payload returned to frontend writing dialogs."""
-    packs = load_style_packs()
+    packs = [
+        {k: v for k, v in p.items() if k != 'crystals'}
+        for p in load_style_packs()
+    ]
+    matrix = {k: dict(v) for k, v in load_mix_matrix().items()}
+    for cp in (custom_packs or []):
+        cname = str(cp.get('name') or '').strip()
+        if not cname or any(p['id'] == cname for p in packs):
+            continue
+        packs.append({
+            'id': cname,
+            'name': cname,
+            'fit': str(cp.get('fit') or '个人定制'),
+            'tagline': str(cp.get('tagline') or ''),
+            'opening': str(cp.get('opening') or ''),
+            'rhetoric': str(cp.get('rhetoric') or ''),
+            'taboo': str(cp.get('taboo') or ''),
+            'recipe': str(cp.get('recipe') or ''),
+            'crystal_count': int(cp.get('crystal_count') or 0),
+            'is_custom': True,
+        })
+        all_names = [p['id'] for p in packs]
+        matrix[cname] = {n: ('self' if n == cname else 'ok') for n in all_names}
+        for existing_name, row in matrix.items():
+            if existing_name != cname:
+                row[cname] = 'ok'
+
     return {
         'koubo_skill': {
             'id': 'gameworld-science-koubo',
@@ -844,10 +942,7 @@ def writing_skills_meta() -> dict[str, Any]:
         'style_pack_skill': {
             'id': 'writing-agent-pro',
             'installed': (WAP_SKILL_ROOT / 'SKILL.md').is_file(),
-            'packs': [
-                {k: v for k, v in p.items() if k != 'crystals'}
-                for p in packs
-            ],
-            'mix_matrix': load_mix_matrix(),
+            'packs': packs,
+            'mix_matrix': matrix,
         },
     }

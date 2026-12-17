@@ -48,6 +48,10 @@ type SkillsMetaPayload = {
 
 let cachedMeta: SkillsMetaPayload | null = null;
 
+export function invalidateWritingSkillsMetaCache() {
+  cachedMeta = null;
+}
+
 const ORAL_SKILLS = new Set(["original-video-writer", "viral-rewrite-writer"]);
 const ARTICLE_SKILLS = new Set(["gzh-writer", "tietu-writer", "moments-writer"]);
 
@@ -245,7 +249,9 @@ export default function WritingStrategyPicker({
             >
               <option value="">默认（按老板人设与文体通用结构）</option>
               {packs.map((p) => (
-                <option key={p.id} value={p.id}>{p.name}（{p.fit.slice(0, 14)}）</option>
+                <option key={p.id} value={p.id}>
+                  {(p as Row).is_custom ? `★ ${p.name}（个人专属）` : `${p.name}（${p.fit.slice(0, 14)}）`}
+                </option>
               ))}
             </select>
           </Field>

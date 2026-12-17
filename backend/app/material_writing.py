@@ -208,6 +208,8 @@ def register(app,get_db,current,audit):
                     world_name=data.world_name,
                     primary_style=data.primary_style,
                     secondary_style=data.secondary_style,
+                    db=db,
+                    user=user,
                 )
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None

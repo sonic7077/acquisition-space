@@ -350,6 +350,9 @@ class MiniMaxTTSClient:
         if not checked_voice:
             raise IntegrationError('缺少音频音色 ID')
         bounded_speed = max(0.5, min(2.0, float(speed or NARRATION_SPEED)))
+        from .writing_skills import prepare_tts_pronunciation
+        pron = prepare_tts_pronunciation(cleaned_text)
+        tone_rules = pron.get('minimax_tone_rules') or []
         payload = {
             'model': self.model,
             'text': cleaned_text,
@@ -369,7 +372,15 @@ class MiniMaxTTSClient:
                 'channel': 1,
             },
         }
-        data = self._request_json('POST', '/t2a_v2', json_body=payload, retryable=True)
+        if tone_rules:
+            payload['pronunciation_dict'] = {'tone': tone_rules}
+        try:
+            data = self._request_json('POST', '/t2a_v2', json_body=payload, retryable=True)
+        except IntegrationError:
+            if 'pronunciation_dict' not in payload:
+                raise
+            payload.pop('pronunciation_dict', None)
+            data = self._request_json('POST', '/t2a_v2', json_body=payload, retryable=True)
         audio_hex = (data.get('data') or {}).get('audio') if isinstance(data.get('data'), dict) else None
         if not isinstance(audio_hex, str) or not audio_hex.strip():
             raise IntegrationError('音频服务未返回合成音频数据')

@@ -65,7 +65,13 @@ type RuntimeSetup = {
   full_ready?: boolean;
   log_tail?: string[];
 };
-type JobState = { job: PixelJob | null; previous?: PixelJob };
+type PronunciationCalibration = {
+  enabled?: boolean;
+  hit_count?: number;
+  glossary?: { term: string; reading: string; minimax_rule?: string; tip: string }[];
+  minimax_tone_rules?: string[];
+};
+type JobState = { job: PixelJob | null; previous?: PixelJob; pronunciation_calibration?: PronunciationCalibration };
 type PixelConfig = {
   schemes?: Scheme[];
   enabled: boolean;
@@ -221,6 +227,7 @@ export default function PixelMediaPanel({ draftId, version, draft, run, onAttach
   const [reload, setReload] = useState(0);
   const [runtimeSetup, setRuntimeSetup] = useState<RuntimeSetup | null>(null);
   const [runtimeInstallBusy, setRuntimeInstallBusy] = useState(false);
+  const [pronCalibration, setPronCalibration] = useState<PronunciationCalibration | null>(null);
   const query = "/assets/pixel?" + new URLSearchParams({ draft_id: draftId, version: String(version) });
   const progressStage = job && job.status in stage ? stage[job.status as keyof typeof stage] : undefined;
 
@@ -269,6 +276,7 @@ export default function PixelMediaPanel({ draftId, version, draft, run, onAttach
       setRuntimeSetup(settings.runtime_setup ?? null);
       setJob(result.job);
       setPrevious(result.previous);
+      setPronCalibration(result.pronunciation_calibration ?? null);
       const firstScheme = settings.schemes?.find(item => item.variants.some(style => style.available !== false));
       const firstVariant = firstScheme?.variants.find(item => item.available !== false);
       const nextSchemeId = result.job?.scheme ?? firstScheme?.id ?? "pixel";
@@ -592,6 +600,31 @@ export default function PixelMediaPanel({ draftId, version, draft, run, onAttach
     </div>}
     {accessReady && config.using_system_media && config.enabled && (
       <p className="muted" style={{ fontSize: 12 }}>当前使用管理员配置的系统级音视频服务与默认音色/形象。</p>
+    )}
+    {accessReady && (pronCalibration?.hit_count ?? 0) > 0 && (
+      <details
+        style={{
+          padding: "8px 12px",
+          borderRadius: 8,
+          border: "1px solid #bfdbfe",
+          background: "#eff6ff",
+          fontSize: 12,
+          marginBottom: 8,
+        }}
+      >
+        <summary style={{ cursor: "pointer", fontWeight: 600, color: "#1d4ed8" }}>
+          配音多音字自动纠音已启用（命中 {pronCalibration!.hit_count} 处：
+          {(pronCalibration!.glossary || []).slice(0, 3).map((g) => `${g.term} ${g.reading}`).join("、")}
+          {(pronCalibration!.hit_count ?? 0) > 3 ? "…" : ""}）
+        </summary>
+        <ul style={{ margin: "6px 0 0", paddingLeft: 16, color: "#1e3a8a", lineHeight: 1.6 }}>
+          {(pronCalibration!.glossary || []).map((g, idx) => (
+            <li key={idx}>
+              <strong>{g.term}</strong> → <code>{g.reading}</code>（{g.tip}）
+            </li>
+          ))}
+        </ul>
+      </details>
     )}
     {accessReady && !config.enabled && !active && !job?.recoverable && schemeId !== "wechat_mofang" && <div role="status">
       <p>当前无法生成视频，请联系管理员检查「音频配置」与视频生成开关。</p>

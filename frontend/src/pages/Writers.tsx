@@ -7,6 +7,7 @@ import { type Ctx, useRows } from "../context";
 import DefaultWriters from "./DefaultWriters";
 import WriterProfiles from "./WriterProfiles";
 import LeadEvalRulesModal from "./LeadEvalRulesModal";
+import WritingEvolutionPanel from "./WritingEvolutionPanel";
 
 export default function Writers({
   onRewrite,
@@ -40,6 +41,7 @@ export default function Writers({
         }
       />
       <div className="ip-writer-tools">
+        <WritingEvolutionPanel {...c} />
         <details open>
           <summary>默认写手表达规则</summary>
           <DefaultWriters {...c} />
