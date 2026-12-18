@@ -413,3 +413,87 @@ def test_rebuilt_four_pillar_writing_workflow(tmp_path, monkeypatch):
             assert ctx_v['writing_strategy']['koubo']['route'] == 'C'
             assert ctx_v['writing_strategy']['koubo']['ai_matched'] is True
             assert '大模型深度理解后确定的最终口播分型' in ctx_v['prompt']
+
+
+def test_writer_overlay_rule_edit_and_prune(tmp_path):
+    """Editing and pruning individual writer overlay rules persists cleanly, respects empty pruned overlays, and supports rollback."""
+    from backend.app.writing_evolution import build_user_preference_prompt_block
+
+    app = create_app(tmp_path)
+    with TestClient(app) as admin, TestClient(app) as user_c:
+        _login(admin, 'admin', 'admin')
+        team = admin.post('/api/teams', json={'name': '规范编辑测试组'}).json()
+        ip = admin.post('/api/ips', json={'name': '规范编辑IP', 'positioning': '家庭保障规划', 'team_id': team['id']}).json()
+        assert admin.post('/api/users', json={
+            'username': 'edit_u', 'password': 'Password123!', 'name': '编辑测试',
+            'role': 'leader', 'team_id': team['id'], 'ip_ids': [ip['id']],
+        }).status_code in (200, 201)
+        _login(user_c, 'edit_u', 'Password123!')
+
+        # Seed a distilled preference & adopt into viral-rewrite-writer
+        d = user_c.post('/api/drafts', json={
+            'ip_id': ip['id'],
+            'title': '社保缴费怎么选档',
+            'skill': 'original-video-writer',
+            'body': '开头先抛具体缴费场景，再核对缴费记录和历史档位。先别急着点确认，核对清楚再缴费。',
+            'fact_status': 'none',
+        }).json()
+        assert user_c.post(f"/api/drafts/{d['id']}/approve", json={'version': 1}).status_code == 200
+        assert user_c.post('/api/writing/preferences/distill', json={'style_key': '短视频口播通用', 'force': True}).status_code == 200
+        ad = user_c.post('/api/writing/writer-overlays/viral-rewrite-writer/adopt', json={'style_key': '短视频口播通用'})
+        assert ad.status_code == 200, ad.text
+        v1 = ad.json()
+        assert v1['version'] == 1
+
+        # Edit existing rule (including >160 char sentence) and prune other categories
+        long_rule = (
+            '开头直接把听众放进手机已打开、正准备选档或补缴的真实场景里，先讲这一步别急着点确认、应该先核对哪三个页面字段，'
+            '再按参保地和个人缴费年限拆出可执行步骤，结合缴费记录、预计领取时间、实际缴费档次和当年一次性缴费金额逐项算清，'
+            '涉及地方政策差异时明确提示去查对应小程序或柜台记录，最后提醒以当地社保部门正式窗口和页面为准，不替听众下绝对结论，确保口播自然且合规。'
+        )
+        assert len(long_rule) > 160
+        upd = user_c.put('/api/writing/writer-overlays/viral-rewrite-writer', json={
+            'writing_norms': ['先讲核对顺序，再给行动建议'],
+            'structure_rules': ['首句 15 字内直入缴费痛点'],
+            'stable_preferences': [long_rule],
+            'kept_expressions': ['先别急着点确认'],
+            'removed_or_softened': [],
+            'forbidden_or_caution': ['禁止承诺绝对收益'],
+        })
+        assert upd.status_code == 200, upd.text
+        v2 = upd.json()
+        assert v2['version'] == 2
+        assert v2['can_rollback'] is True
+        assert v2['stable_preferences'] == [long_rule]
+        assert v2['writing_norms'] == ['先讲核对顺序，再给行动建议']
+        assert v2['structure_rules'] == ['首句 15 字内直入缴费痛点']
+        assert v2['removed_or_softened'] == []
+        assert v2['forbidden_or_caution'] == ['禁止承诺绝对收益']
+
+        # Prune all rules to empty -> adopted raw preference must NOT resurrect in prompt
+        cleared = user_c.put('/api/writing/writer-overlays/viral-rewrite-writer', json={
+            'writing_norms': [],
+            'structure_rules': [],
+            'stable_preferences': [],
+            'kept_expressions': [],
+            'removed_or_softened': [],
+            'forbidden_or_caution': [],
+        })
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()['version'] == 3
+        with app.state.Session() as db:
+            from backend.app.db import User
+            u_row = db.scalar(select(User).where(User.username == 'edit_u'))
+            prompt_block, used_keys = build_user_preference_prompt_block(
+                db, u_row, primary_style=None, skill='viral-rewrite-writer',
+            )
+            assert prompt_block == ''
+            assert used_keys == []
+
+        # Rollback restores v2 rules intact
+        rb = user_c.post('/api/writing/writer-overlays/viral-rewrite-writer/rollback')
+        assert rb.status_code == 200, rb.text
+        assert rb.json()['version'] == 2
+        assert rb.json()['stable_preferences'] == [long_rule]
+        assert rb.json()['writing_norms'] == ['先讲核对顺序，再给行动建议']
+

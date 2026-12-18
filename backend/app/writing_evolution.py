@@ -722,7 +722,7 @@ def update_user_writer_overlay(db, user: User, *, skill: str, data: dict[str, An
         raw = data.get(key)
         if not isinstance(raw, list):
             raise HTTPException(422, f'字段 {key} 必须为列表')
-        return _merge_unique_list([], [str(x).strip()[:160] for x in raw if str(x).strip()], 12)
+        return _merge_unique_list([], [str(x).strip()[:300] for x in raw if str(x).strip()], 20)
 
     ts = now()
     next_ver = int(prev.get('version') or 0) + 1
@@ -854,7 +854,7 @@ def build_user_preference_prompt_block(db, user: User, *, primary_style: str | N
     if fallback_key and fallback_key not in targets:
         targets.append(fallback_key)
 
-    adopted_keys = set((overlay or {}).get('adopted_style_keys') or []) if has_overlay_rules else set()
+    adopted_keys = set((overlay or {}).get('adopted_style_keys') or []) if overlay else set()
     matched: list[dict[str, Any]] = []
     for r in db.scalars(select(Record).where(Record.kind == USER_PREF_KIND, Record.owner_id == user.id)):
         if not live_record(r, USER_PREF_KIND):
