@@ -430,7 +430,7 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                           onReloginSuccess={() => load()}
                         />
                       </td>
-                      <td>
+                      <td className="ops-time-cell">
                         <div>{publishMode(t)}</div>
                         <small>{fmt(t.planned_at_utc)}</small>
                       </td>
