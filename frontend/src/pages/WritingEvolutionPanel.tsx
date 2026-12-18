@@ -18,6 +18,7 @@ export default function WritingEvolutionPanel(c: Ctx) {
   const [forceDistill, setForceDistill] = useState(false);
 
   const [writerOverlays, setWriterOverlays] = useState<Row[]>([]);
+  const [expandedPrefIds, setExpandedPrefIds] = useState<Record<string, boolean>>({});
   const [expandedRuleSkills, setExpandedRuleSkills] = useState<Record<string, boolean>>({});
   const [overlayBusySkill, setOverlayBusySkill] = useState("");
   const [evolveHubData, setEvolveHubData] = useState<Row | null>(null);
@@ -265,56 +266,131 @@ export default function WritingEvolutionPanel(c: Ctx) {
           />
         )}
 
-        {savedPrefs.length > 0 && (
-          <div style={{ display: "grid", gap: 10 }}>
-            <h4 style={{ margin: "4px 0 0", fontSize: 13 }}>当前生效的个人偏好（写文时自动注入）</h4>
-            {savedPrefs.map((pref) => (
-              <div
-                key={pref.id}
-                style={{
-                  padding: "12px 14px",
-                  borderRadius: 10,
-                  border: "1px solid var(--border, #e2e8f0)",
-                  background: "#fff",
-                  display: "grid",
-                  gap: 6,
-                  fontSize: 13,
-                }}
-              >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                  <strong><CheckCircle2 size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />{pref.style_key}</strong>
-                  <div className="button-row">
-                    <span className="badge">{`累计蒸馏 ${pref.distilled_count} 篇 · 批次 ${pref.last_batch_id || "—"}`}</span>
-                    {skillsForStyleKey(String(pref.style_key || "")).map((target) => (
+        {savedPrefs.length > 0 && (() => {
+          const allPrefsExpanded = savedPrefs.every((p) => Boolean(expandedPrefIds[p.id]));
+          return (
+            <div style={{ display: "grid", gap: 10 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <h4 style={{ margin: "4px 0 0", fontSize: 13 }}>当前生效的个人偏好（写文时自动注入）</h4>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => {
+                    const next: Record<string, boolean> = {};
+                    for (const p of savedPrefs) next[p.id] = !allPrefsExpanded;
+                    setExpandedPrefIds(next);
+                  }}
+                  style={{ minHeight: 0, padding: "2px 6px", fontSize: 12 }}
+                >
+                  {allPrefsExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  {allPrefsExpanded ? "全部收起" : "全部展开"}
+                </button>
+              </div>
+              {savedPrefs.map((pref) => {
+                const isOpen = Boolean(expandedPrefIds[pref.id]);
+                const prefRuleCount =
+                  (pref.stable_preferences?.length || 0) +
+                  (pref.kept_expressions?.length || 0) +
+                  (pref.removed_or_softened?.length || 0) +
+                  (pref.forbidden_or_caution?.length || 0);
+                return (
+                  <div
+                    key={pref.id}
+                    data-testid={`saved-pref-card-${pref.id}`}
+                    style={{
+                      padding: "10px 14px",
+                      borderRadius: 10,
+                      border: "1px solid var(--border, #e2e8f0)",
+                      background: "#fff",
+                      display: "grid",
+                      gap: isOpen ? 8 : 0,
+                      fontSize: 13,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                       <button
-                        key={target.skill}
                         type="button"
                         className="text-button"
-                        disabled={overlayBusySkill === target.skill}
-                        onClick={() => void adoptToWriter(target.skill, String(pref.style_key || ""))}
+                        aria-expanded={isOpen}
+                        data-testid={`saved-pref-toggle-${pref.id}`}
+                        onClick={() =>
+                          setExpandedPrefIds((prev) => ({ ...prev, [pref.id]: !prev[pref.id] }))
+                        }
+                        style={{
+                          minHeight: 0,
+                          padding: "2px 6px",
+                          marginLeft: -6,
+                          color: "#0f172a",
+                          fontWeight: 600,
+                          gap: 6,
+                        }}
                       >
-                        <ArrowUpCircle size={13} />
-                        采纳到{target.label}
+                        <CheckCircle2 size={14} style={{ color: "#15803d" }} />
+                        <span>{pref.style_key}</span>
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 2,
+                            padding: "1px 7px",
+                            borderRadius: 999,
+                            background: isOpen ? "#dbeafe" : "#f1f5f9",
+                            color: isOpen ? "#1d4ed8" : "#475569",
+                            fontSize: 11.5,
+                            fontWeight: 500,
+                          }}
+                        >
+                          {isOpen ? "收起文案" : `展开文案${prefRuleCount > 0 ? `（${prefRuleCount} 条）` : ""}`}
+                          {isOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                        </span>
                       </button>
-                    ))}
+                      <div className="button-row">
+                        <span className="badge">{`累计蒸馏 ${pref.distilled_count} 篇 · 批次 ${pref.last_batch_id || "—"}`}</span>
+                        {skillsForStyleKey(String(pref.style_key || "")).map((target) => (
+                          <button
+                            key={target.skill}
+                            type="button"
+                            className="text-button"
+                            disabled={overlayBusySkill === target.skill}
+                            onClick={() => void adoptToWriter(target.skill, String(pref.style_key || ""))}
+                          >
+                            <ArrowUpCircle size={13} />
+                            采纳到{target.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {isOpen && (
+                      <div
+                        data-testid={`saved-pref-body-${pref.id}`}
+                        style={{
+                          display: "grid",
+                          gap: 6,
+                          paddingTop: 8,
+                          borderTop: "1px dashed #e2e8f0",
+                          lineHeight: 1.7,
+                        }}
+                      >
+                        {pref.stable_preferences?.length > 0 && (
+                          <div><strong>稳定偏好：</strong>{pref.stable_preferences.join("；")}</div>
+                        )}
+                        {pref.kept_expressions?.length > 0 && (
+                          <div><strong>常保留表达：</strong>{pref.kept_expressions.join("；")}</div>
+                        )}
+                        {pref.removed_or_softened?.length > 0 && (
+                          <div><strong>常删改弱化：</strong>{pref.removed_or_softened.join("；")}</div>
+                        )}
+                        {pref.forbidden_or_caution?.length > 0 && (
+                          <div className="muted"><strong>禁用 / 慎用：</strong>{pref.forbidden_or_caution.join("；")}</div>
+                        )}
+                      </div>
+                    )}
                   </div>
-                </div>
-                {pref.stable_preferences?.length > 0 && (
-                  <div><strong>稳定偏好：</strong>{pref.stable_preferences.join("；")}</div>
-                )}
-                {pref.kept_expressions?.length > 0 && (
-                  <div><strong>常保留表达：</strong>{pref.kept_expressions.join("；")}</div>
-                )}
-                {pref.removed_or_softened?.length > 0 && (
-                  <div><strong>常删改弱化：</strong>{pref.removed_or_softened.join("；")}</div>
-                )}
-                {pref.forbidden_or_caution?.length > 0 && (
-                  <div className="muted"><strong>禁用 / 慎用：</strong>{pref.forbidden_or_caution.join("；")}</div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
+                );
+              })}
+            </div>
+          );
+        })()}
 
         {evolveHubData && (
           <div
