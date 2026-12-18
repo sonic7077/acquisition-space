@@ -4,6 +4,8 @@ import {
   ArrowUpCircle,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Database,
   Loader2,
   Plus,
@@ -123,7 +125,7 @@ export default function WritingEvolutionPanel(c: Ctx) {
   const [savingPack, setSavingPack] = useState(false);
   const [customPacks, setCustomPacks] = useState<Row[]>([]);
   const [writerOverlays, setWriterOverlays] = useState<Row[]>([]);
-  const [availPacks, setAvailPacks] = useState<Row[]>([]);
+  const [expandedRuleSkills, setExpandedRuleSkills] = useState<Record<string, boolean>>({});
   const [overlayBusySkill, setOverlayBusySkill] = useState("");
   const [evolveHubData, setEvolveHubData] = useState<Row | null>(null);
   const [schedEnabled, setSchedEnabled] = useState(true);
@@ -143,10 +145,9 @@ export default function WritingEvolutionPanel(c: Ctx) {
     api<{ items: Row[] }>("/writing/style-packs/custom", { cache: "no-store" })
       .then((res) => setCustomPacks(res.items || []))
       .catch(() => {});
-    api<{ items: Row[]; available_packs: Row[] }>("/writing/writer-overlays", { cache: "no-store" })
+    api<{ items: Row[] }>("/writing/writer-overlays", { cache: "no-store" })
       .then((res) => {
         setWriterOverlays(res.items || []);
-        setAvailPacks(res.available_packs || []);
       })
       .catch(() => {});
     api<Row>("/writing/evolve-hub", { cache: "no-store" })
@@ -667,7 +668,7 @@ export default function WritingEvolutionPanel(c: Ctx) {
                 <span>→</span>
                 <span className="badge">③ 客户需求挖掘联动高亮</span>
                 <span>→</span>
-                <span className="badge good">④ 口播五分法 / 公号贴图朋友圈风格包（未绑定大模型智能匹配）</span>
+                <span className="badge good">④ 公众号/贴图/朋友圈风格skill</span>
                 <span>→</span>
                 <span className="badge">⑤ 审稿定稿→蒸馏同步写手进化</span>
                 <span>→</span>
@@ -681,21 +682,35 @@ export default function WritingEvolutionPanel(c: Ctx) {
               <div>
                 <h4 style={{ margin: "0 0 2px", fontSize: 13 }}>我的默认写手个人进化（仅当前账号生效 · 全链路自动注入）</h4>
                 <small className="muted">
-                  视频口播采用口播五分法规范；公众号 / 图文贴 / 朋友圈采用文风风格规范（未绑定风格包时由大模型理解标题与内容智能匹配）。
+                  按当前账号独立沉淀各写手规范与偏好，写稿与一键衍生时自动注入；点击「已沉淀规范与偏好」可展开查看明细。
                 </small>
               </div>
               <div style={{ display: "grid", gap: 8 }}>
                 {writerOverlays.map((ov) => {
                   const busy = overlayBusySkill === ov.skill;
-                  const isOralWriter = ov.core_engine === "gameworld-science-koubo" || ["original-video-writer", "viral-rewrite-writer"].includes(ov.skill);
+                  const writingNorms: string[] = ov.writing_norms || [];
+                  const structureRules: string[] = ov.structure_rules || [];
+                  const stablePrefs: string[] = ov.stable_preferences || [];
+                  const keptExprs: string[] = ov.kept_expressions || [];
+                  const removedSoft: string[] = ov.removed_or_softened || [];
+                  const forbiddenRules: string[] = ov.forbidden_or_caution || [];
                   const ruleTotal =
-                    (ov.writing_norms?.length || 0) +
-                    (ov.structure_rules?.length || 0) +
-                    (ov.stable_preferences?.length || 0) +
-                    (ov.kept_expressions?.length || 0) +
-                    (ov.removed_or_softened?.length || 0) +
-                    (ov.forbidden_or_caution?.length || 0);
+                    writingNorms.length +
+                    structureRules.length +
+                    stablePrefs.length +
+                    keptExprs.length +
+                    removedSoft.length +
+                    forbiddenRules.length;
+                  const isRulesOpen = Boolean(expandedRuleSkills[ov.skill]);
                   const hasDistilledForDefault = (ov.available_style_keys || []).includes(ov.default_style_key);
+                  const ruleGroups: Array<{ key: string; label: string; tone: string; items: string[] }> = [
+                    { key: "norms", label: "写手表达规范", tone: "#1d4ed8", items: writingNorms },
+                    { key: "struct", label: "结构编排规范", tone: "#0f766e", items: structureRules },
+                    { key: "stable", label: "稳定表达偏好", tone: "#2563eb", items: stablePrefs },
+                    { key: "kept", label: "常保留表达", tone: "#15803d", items: keptExprs },
+                    { key: "removed", label: "常删改 / 弱化", tone: "#b45309", items: removedSoft },
+                    { key: "forbidden", label: "禁用 / 慎用红线", tone: "#b91c1c", items: forbiddenRules },
+                  ].filter((g) => g.items.length > 0);
                   return (
                     <div
                       key={ov.skill}
@@ -716,9 +731,42 @@ export default function WritingEvolutionPanel(c: Ctx) {
                           <span className={`badge ${ov.version > 0 ? "good" : ""}`}>
                             {ov.version > 0 ? `个人进化 v${ov.version}` : "待首次进化"}
                           </span>
-                          {ruleTotal > 0 && <span className="muted">已沉淀 {ruleTotal} 条规范与偏好</span>}
+                          {ruleTotal > 0 && (
+                            <button
+                              type="button"
+                              className="text-button"
+                              aria-expanded={isRulesOpen}
+                              data-testid={`writer-rules-toggle-${ov.skill}`}
+                              onClick={() =>
+                                setExpandedRuleSkills((prev) => ({ ...prev, [ov.skill]: !prev[ov.skill] }))
+                              }
+                              style={{
+                                minHeight: 0,
+                                padding: "2px 8px",
+                                borderRadius: 999,
+                                background: isRulesOpen ? "#dbeafe" : "#eff6ff",
+                                color: "#1d4ed8",
+                                fontSize: 12,
+                                fontWeight: 500,
+                                gap: 4,
+                              }}
+                            >
+                              <span>已沉淀 {ruleTotal} 条规范与偏好</span>
+                              {isRulesOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                            </button>
+                          )}
                         </div>
                         <div className="button-row">
+                          {ov.default_style_pack && (
+                            <button
+                              type="button"
+                              className="text-button"
+                              disabled={busy}
+                              onClick={() => void bindWriterDefaultPack(ov.skill, "")}
+                            >
+                              解绑历史风格「{ov.default_style_pack}」
+                            </button>
+                          )}
                           {hasDistilledForDefault && (
                             <button
                               type="button"
@@ -743,53 +791,42 @@ export default function WritingEvolutionPanel(c: Ctx) {
                           )}
                         </div>
                       </div>
-                      {!isOralWriter ? (
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <select
-                            id={`writer-pack-${ov.skill}`}
-                            aria-label={`${ov.writer_name}默认绑定风格包`}
-                            disabled={busy}
-                            value={ov.default_style_pack || ""}
-                            onChange={(e) => void bindWriterDefaultPack(ov.skill, e.target.value)}
-                            style={{ maxWidth: 360, padding: "4px 8px", fontSize: 12 }}
-                          >
-                            <option value="">未绑定风格包（生成时由大模型理解标题与正文智能匹配）</option>
-                            {availPacks.map((pk) => (
-                              <option key={pk.id} value={pk.name}>
-                                {pk.is_custom ? `★ 专属 · ${pk.name}` : pk.name}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      ) : (
-                        <div className="muted" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <span>默认规范：五分法，未指定路线时由大模型结合标题与正文智能分流。</span>
-                          {ov.default_style_pack && (
-                            <button
-                              type="button"
-                              className="text-button"
-                              disabled={busy}
-                              onClick={() => void bindWriterDefaultPack(ov.skill, "")}
-                            >
-                              解绑历史叠加风格「{ov.default_style_pack}」
-                            </button>
+                      {isRulesOpen && ruleTotal > 0 && (
+                        <div
+                          data-testid={`writer-rules-drawer-${ov.skill}`}
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: 8,
+                            background: "#ffffff",
+                            border: "1px solid #dbeafe",
+                            display: "grid",
+                            gap: 10,
+                            fontSize: 12,
+                            lineHeight: 1.65,
+                          }}
+                        >
+                          {(ov.adopted_style_keys?.length > 0 || ov.evolve_summary) && (
+                            <div className="muted" style={{ fontSize: 11.5, borderBottom: "1px dashed #e2e8f0", paddingBottom: 6 }}>
+                              {ov.adopted_style_keys?.length > 0 && (
+                                <span>已采纳来源：{ov.adopted_style_keys.join("、")}</span>
+                              )}
+                              {ov.adopted_style_keys?.length > 0 && ov.evolve_summary ? " · " : ""}
+                              {ov.evolve_summary && <span>{ov.evolve_summary}</span>}
+                            </div>
                           )}
+                          {ruleGroups.map((group) => (
+                            <div key={group.key} style={{ display: "grid", gap: 4 }}>
+                              <div style={{ fontWeight: 600, color: group.tone, fontSize: 12 }}>
+                                {group.label}（{group.items.length} 条）
+                              </div>
+                              <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 3, color: "#334155" }}>
+                                {group.items.map((item, idx) => (
+                                  <li key={`${group.key}-${idx}`}>{item}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          ))}
                         </div>
-                      )}
-                      {((ov.writing_norms?.length || 0) > 0 || (ov.structure_rules?.length || 0) > 0) && (
-                        <details>
-                          <summary style={{ cursor: "pointer", fontSize: 12, color: "#1d4ed8", fontWeight: 600 }}>
-                            查看写手进化 Skill 生成的专项规范（{ov.writing_norms?.length || 0} 条规范 · {ov.structure_rules?.length || 0} 条结构规则）
-                          </summary>
-                          <div style={{ marginTop: 6, display: "grid", gap: 4, paddingLeft: 8, borderLeft: "2px solid #93c5fd" }}>
-                            {(ov.writing_norms || []).map((n: string, idx: number) => (
-                              <div key={`n-${idx}`}>• <strong>规范：</strong>{n}</div>
-                            ))}
-                            {(ov.structure_rules || []).map((s: string, idx: number) => (
-                              <div key={`s-${idx}`}>• <strong>结构：</strong>{s}</div>
-                            ))}
-                          </div>
-                        </details>
                       )}
                     </div>
                   );
