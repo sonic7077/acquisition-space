@@ -366,7 +366,6 @@ MEDIA_CHANNELS: list[dict[str, str]] = [
     {'id': 'xhs', 'label': '小红书图文', 'category_id': 'production-images-xhs'},
     {'id': 'moments', 'label': '朋友圈', 'category_id': 'production-images-moments'},
     {'id': 'video', 'label': '短视频封面', 'category_id': 'production-images-video'},
-    {'id': 'cards', 'label': '归藏社交卡片', 'category_id': 'production-images-cards'},
 ]
 
 MEDIA_CHANNEL_LABELS = {m['id']: m['label'] for m in MEDIA_CHANNELS}
@@ -1572,8 +1571,8 @@ _SIGNAL_SCENE_CATALOG: tuple[dict[str, Any], ...] = (
         'triggers': ('保单', '条款', '理赔', '合同', '预算', '清单', '拆账', '对比', '避坑', '返还型', '退保', '停售', '核对'),
         'query': '保单条款整理 桌面笔记 规划清单',
         'query_en': 'writing desk notebook laptop',
-        'category_id': 'production-images-cards',
-        'media_channel': 'cards',
+        'category_id': 'production-images-wechat',
+        'media_channel': 'wechat',
         'structure_type': '背景素材图',
         'reason': '老板说明书 · 条款拆解与方案核对',
     },
@@ -1680,7 +1679,7 @@ def _plan_boss_queries_with_llm(
         '1. 严格忠于老板说明书里的真实人群与场景：如果客户是「30-45岁已婚有娃家庭支柱」，就聚焦年轻父母与孩子、顾问面谈、体检问诊、家庭保单整理、企业团险会议，**严禁**出现说明书未提及的无关人群（例如未提养老/老人时绝不出现 senior/elderly）；\n'
         '2. `query_en` 必须是 **2 个最常见的高频摄影标签词**（如 "happy family"、"baby mother"、"parents child"、"business meeting"、"doctor patient"、"writing desk"、"team meeting"），不要使用生僻词；\n'
         '3. 严禁在 `query_en` 中使用抽象金融词（禁止 insurance、financial、finance、policy、claim、protection、building、skyscraper）；\n'
-        '4. `media_channel` 从 ["boss","wechat","xhs","moments","cards"] 中选最合适的，`structure_type` 从 ["人设场景图","封面主图","行业实拍图","背景素材图"] 中选；\n'
+        '4. `media_channel` 从 ["boss","wechat","xhs","moments","video"] 中选最合适的，`structure_type` 从 ["人设场景图","封面主图","行业实拍图","背景素材图"] 中选；\n'
         '5. 只输出纯 JSON 数组，不要代码围栏：[{"query":"简洁中文场景词","query_en":"2-3 english nouns","media_channel":"boss","structure_type":"人设场景图","reason":"对应说明书里的哪条特征"}]。\n\n'
         f'老板称呼：{boss_name or "主理人"}；行业：{industry or "专业顾问"}\n'
         + (f'排除词：{", ".join(excluded[:8])}\n' if excluded else '')
@@ -1722,7 +1721,6 @@ def _plan_boss_queries_with_llm(
                 'xhs': 'production-images-xhs',
                 'moments': 'production-images-moments',
                 'video': 'production-images-video',
-                'cards': 'production-images-cards',
             }
             out: list[dict[str, Any]] = []
             seen_en: set[str] = set()

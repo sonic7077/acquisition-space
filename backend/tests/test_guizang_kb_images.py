@@ -78,11 +78,11 @@ def test_skill_installed_and_kb_image_tree(env):
         'production-images-xhs',
         'production-images-moments',
         'production-images-video',
-        'production-images-cards',
     ):
         assert sub in cats
         assert cats[sub]['is_image_dir'] is True
         assert cats[sub]['leaf'] is True
+    assert 'production-images-cards' not in cats
 
     # Brand OKLCH + WCAG/APCA derivation
     brand = c.post('/api/assets/guizang-cards/derive-brand', json={'brand_hex': '#002FA7', 'family': 'magazine'})

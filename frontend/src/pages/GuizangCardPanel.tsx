@@ -594,7 +594,6 @@ export default function GuizangCardPanel({
                     <option value="xhs">小红书图文</option>
                     <option value="moments">朋友圈</option>
                     <option value="video">短视频封面</option>
-                    <option value="cards">归藏社交卡片</option>
                   </select>
                   {directKbIds.length > 0 && (
                     <button

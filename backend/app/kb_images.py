@@ -936,7 +936,7 @@ def _run_guizang_job(
             if save_to_kb and user:
                 for item in result['cards']:
                     ch = item.get('media_channel') or media_type
-                    cat_id = IMAGE_MEDIA_CATEGORY_MAP.get(ch, 'production-images-cards')
+                    cat_id = IMAGE_MEDIA_CATEGORY_MAP.get(ch, 'production-images-xhs')
                     try:
                         kb_row, _created = save_kb_image(
                             app,

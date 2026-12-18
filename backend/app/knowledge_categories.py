@@ -67,7 +67,6 @@ TREE = [
             node('production-images-xhs','小红书图文'),
             node('production-images-moments','朋友圈'),
             node('production-images-video','短视频封面'),
-            node('production-images-cards','归藏社交卡片'),
         ]),
     ]),
 ]
@@ -86,8 +85,9 @@ IMAGE_MEDIA_CATEGORY_MAP = {
     'video': 'production-images-video',
     'original-video-writer': 'production-images-video',
     'viral-rewrite-writer': 'production-images-video',
-    'cards': 'production-images-cards',
+    'cards': 'production-images-xhs',
 }
+RETIRED_BUILTIN_IDS = frozenset({'production-images-cards'})
 PROTECTED_IDS = frozenset({'owner', 'owner-manual'})
 MAX_TREE_DEPTH = 4
 MAX_TREE_NODES = 120
@@ -153,6 +153,8 @@ def image_leaf_for(db, user, key: str | None) -> dict:
     tree = get_user_tree(db, user)
     cats = {n['id']: n for n in flatten(tree)}
     target_key = (key or '').strip()
+    if target_key in RETIRED_BUILTIN_IDS:
+        target_key = 'production-images-xhs'
     if target_key == IMAGE_ROOT_ID or not target_key:
         target_key = 'production-images-boss'
     info = cats.get(target_key)
@@ -245,12 +247,31 @@ def _merge_builtin_level(existing: list[dict], canonical: list[dict], all_existi
     return changed
 
 
+def _prune_retired_nodes(nodes: list[dict]) -> bool:
+    changed = False
+    kept: list[dict] = []
+    for item in nodes:
+        if not isinstance(item, dict):
+            continue
+        children = item.get('children') or []
+        if children and _prune_retired_nodes(children):
+            changed = True
+        if item.get('id') in RETIRED_BUILTIN_IDS and not item.get('children'):
+            changed = True
+            continue
+        kept.append(item)
+    if len(kept) != len(nodes):
+        nodes[:] = kept
+    return changed
+
+
 def ensure_framework_nodes(tree: list[dict]) -> tuple[list[dict], bool]:
-    """Restore any accidentally deleted built-in framework directories without altering custom nodes."""
+    """Restore any accidentally deleted built-in framework directories and prune retired ones."""
     working = copy.deepcopy(tree) if isinstance(tree, list) and tree else copy.deepcopy(TREE)
+    pruned = _prune_retired_nodes(working)
     all_ids = _collect_tree_ids(working)
-    changed = _merge_builtin_level(working, TREE, all_ids)
-    return working, changed
+    merged = _merge_builtin_level(working, TREE, all_ids)
+    return working, (pruned or merged)
 
 
 def get_user_tree(db, user) -> list[dict]:
