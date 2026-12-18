@@ -667,7 +667,7 @@ export default function WritingEvolutionPanel(c: Ctx) {
                 <span>→</span>
                 <span className="badge">③ 客户需求挖掘联动高亮</span>
                 <span>→</span>
-                <span className="badge good">④ 口播=koubo / 公号贴图朋友圈=writing-agent-pro（未绑定大模型智能匹配）</span>
+                <span className="badge good">④ 口播五分法 / 公号贴图朋友圈风格包（未绑定大模型智能匹配）</span>
                 <span>→</span>
                 <span className="badge">⑤ 审稿定稿→蒸馏同步写手进化</span>
                 <span>→</span>
@@ -679,9 +679,9 @@ export default function WritingEvolutionPanel(c: Ctx) {
           {writerOverlays.length > 0 && (
             <div style={{ display: "grid", gap: 10, marginTop: 4 }}>
               <div>
-                <h4 style={{ margin: "0 0 2px", fontSize: 13 }}>我的默认写手个人进化与双轨规范（仅当前账号生效 · 全链路自动注入）</h4>
+                <h4 style={{ margin: "0 0 2px", fontSize: 13 }}>我的默认写手个人进化（仅当前账号生效 · 全链路自动注入）</h4>
                 <small className="muted">
-                  视频口播采用 gameworld-science-koubo 规范；公众号 / 图文贴 / 朋友圈采用 writing-agent-pro 规范（未绑定风格包时由大模型理解标题与内容智能匹配）。
+                  视频口播采用口播五分法规范；公众号 / 图文贴 / 朋友圈采用文风风格规范（未绑定风格包时由大模型理解标题与内容智能匹配）。
                 </small>
               </div>
               <div style={{ display: "grid", gap: 8 }}>
@@ -713,9 +713,6 @@ export default function WritingEvolutionPanel(c: Ctx) {
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                           <strong style={{ fontSize: 13 }}>{ov.writer_name}</strong>
-                          <span className="badge">
-                            {isOralWriter ? "gameworld-science-koubo" : "writing-agent-pro"}
-                          </span>
                           <span className={`badge ${ov.version > 0 ? "good" : ""}`}>
                             {ov.version > 0 ? `个人进化 v${ov.version}` : "待首次进化"}
                           </span>
@@ -748,18 +745,15 @@ export default function WritingEvolutionPanel(c: Ctx) {
                       </div>
                       {!isOralWriter ? (
                         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <label htmlFor={`writer-pack-${ov.skill}`} className="muted" style={{ whiteSpace: "nowrap" }}>
-                            默认绑定风格包（writing-agent-pro）：
-                          </label>
                           <select
                             id={`writer-pack-${ov.skill}`}
                             aria-label={`${ov.writer_name}默认绑定风格包`}
                             disabled={busy}
                             value={ov.default_style_pack || ""}
                             onChange={(e) => void bindWriterDefaultPack(ov.skill, e.target.value)}
-                            style={{ maxWidth: 340, padding: "4px 8px", fontSize: 12 }}
+                            style={{ maxWidth: 360, padding: "4px 8px", fontSize: 12 }}
                           >
-                            <option value="">未绑定（生成时由大模型理解标题与正文智能匹配）</option>
+                            <option value="">未绑定风格包（生成时由大模型理解标题与正文智能匹配）</option>
                             {availPacks.map((pk) => (
                               <option key={pk.id} value={pk.name}>
                                 {pk.is_custom ? `★ 专属 · ${pk.name}` : pk.name}
@@ -769,7 +763,7 @@ export default function WritingEvolutionPanel(c: Ctx) {
                         </div>
                       ) : (
                         <div className="muted" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <span>默认规范：严格执行 gameworld-science-koubo 五分法，未指定路线时由大模型结合标题与正文智能分流。</span>
+                          <span>默认规范：五分法，未指定路线时由大模型结合标题与正文智能分流。</span>
                           {ov.default_style_pack && (
                             <button
                               type="button"
