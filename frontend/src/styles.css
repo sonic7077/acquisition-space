@@ -3347,16 +3347,28 @@ footer {
 }
 
 .pending-table-wrap { overflow-x: auto; }
+.pending-content-table td { vertical-align: middle; }
 .pending-content-table th:nth-child(2),
-.pending-content-table th:last-child { width: 1%; white-space: nowrap; }
-.pending-content-table td:nth-child(2) { min-width: 160px; }
-.pending-row-actions { display: flex; align-items: center; gap: 12px; white-space: nowrap; }
+.pending-content-table th:last-child,
+.pending-content-table td:last-child { width: 1%; white-space: nowrap; }
+.pending-content-table td:nth-child(2) { min-width: 160px; white-space: nowrap; }
+.pending-row-actions { display: inline-flex; align-items: center; gap: 12px; white-space: nowrap; }
+.pending-row-actions .text-button,
+.pending-content-table td:last-child .text-button {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: keep-all;
+  flex-shrink: 0;
+  min-height: 0;
+}
+.pending-row-actions .badge { flex-shrink: 0; white-space: nowrap; }
 .pending-review { border-top: 1px solid var(--border); margin-top: 16px; padding-top: 16px; }
 .pending-review-heading { display: flex; align-items: center; gap: 10px; }
 .pending-review-heading h3 { margin: 0; }
 .pending-content-table time { white-space: nowrap; }
 .pending-title { display: flex; align-items: center; gap: 10px; }
-.pending-title .text-button, .pending-child .text-button { text-align: left; justify-content: flex-start; white-space: normal; overflow-wrap: anywhere; }
+.pending-title .text-button,
+.pending-child td:first-child .text-button { text-align: left; justify-content: flex-start; white-space: normal; overflow-wrap: anywhere; }
 .pending-expand {
   display: inline-flex;
   align-items: center;
