@@ -114,9 +114,13 @@ test("公众号、图文贴、朋友圈均支持按文案生成封面并按平�
   await page.goto("/#assets");
   await page.getByRole("button", { name: /展开/ }).first().click();
 
-  // 1. 公众号 -> 按文案生成封面 -> default 2.35:1 + 1:1, plus optional 16:9
+  // 1. 公众号 -> 封面与配图 -> 按文案生成封面 -> default 2.35:1 + 1:1, plus optional 16:9
+  await page.route("**/api/wechat/layout/themes", (route) => route.fulfill({ json: { default_theme_id: "elegant-gold", themes: [] } }));
+  await page.route("**/api/wechat/layout/insert-options*", (route) => route.fulfill({ json: { images: [], videos: [], published_articles: [], miniprograms: [] } }));
+  await page.route("**/api/wechat/layout/preview", (route) => route.fulfill({ json: { html: "<section></section>", theme_id: "elegant-gold", theme_name: "雅致·古铜金", blocks: [], palette: { primary: "#B68944" } } }));
   await page.locator("tr", { hasText: "0到6岁宝宝保险-公众号测试" }).getByRole("button", { name: "选择上传" }).click();
   let drawer = page.getByRole("dialog", { name: "媒体上传" });
+  await drawer.getByRole("tab", { name: /封面与配图/ }).click();
   await drawer.getByRole("tab", { name: "按文案生成封面" }).click();
   await expect(drawer.getByText("2.35∶1 头条主封面")).toBeVisible();
   await expect(drawer.getByText("1∶1 次条/分享方图")).toBeVisible();

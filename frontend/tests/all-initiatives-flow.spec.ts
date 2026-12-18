@@ -367,6 +367,21 @@ test("公众号内容编排重构：双形态（news / newspic）+ 4 类合规�
       miniprograms: [{ app_id: "wx1111222233334444", nickname: "家庭保单测算", default_path: "pages/calc/index", wechat_name: "森系奶爸" }],
     },
   }));
+  await page.route("**/api/wechat/layout/title-suggest", (route) => route.fulfill({
+    json: {
+      hook_level: 2,
+      source: "rule",
+      current_title: "康乐一生2026癌症特药金四项限制",
+      candidates: [
+        { title: "康乐一生特药金这 4 处限制，看测评最容易漏", angle: "痛点反差", chars: 20 },
+      ],
+    },
+  }));
+  let appliedTitle = "";
+  await page.route("**/api/wechat/layout/apply-title", (route) => {
+    appliedTitle = route.request().postDataJSON()?.title || "";
+    return route.fulfill({ json: { ok: true, title: appliedTitle } });
+  });
   await page.route("**/api/wechat/layout/preview", (route) => {
     const body = route.request().postDataJSON() || {};
     if (body.save_to_draft) {
@@ -383,14 +398,38 @@ test("公众号内容编排重构：双形态（news / newspic）+ 4 类合规�
         palette: { primary: "#B68944" },
         component_labels: ["正文段落"],
         saved: Boolean(body.save_to_draft),
+        inspect: {
+          ready: true,
+          article_type: body.article_type || "news",
+          summary: "无阻断项 · 有 1 项优化提醒",
+          blockers: [],
+          warnings: [{ id: "cover", label: "头条封面", status: "warning", detail: "建议补充封面", action: "open_media" }],
+          checks: [{ id: "cover", label: "头条封面", status: "warning", detail: "建议补充封面", action: "open_media" }],
+        },
       },
     });
   });
 
-  // Part 1: #assets -> 文章排版 dual-mode & 4 orchestration blocks
+  // Part 1: #assets -> streamlined 2-tab WeChat drawer (opens directly on 文章排版!)
   await page.goto("/#assets");
   await page.getByRole("button", { name: "选择上传" }).click();
-  await page.getByRole("tab", { name: "文章排版" }).click();
+  await expect(page.getByRole("tab", { name: "文章排版" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByLabel("微信发布前合规体检")).toContainText("有 1 项优化提醒");
+
+  // Optimize title via md2wechat-inspired 3-level title assistant
+  await page.getByText(/公众号标题优化助手/).click();
+  await page.getByRole("button", { name: "生成备选标题" }).click();
+  await page.getByRole("button", { name: "选用" }).first().click();
+  await expect.poll(() => appliedTitle).toBe("康乐一生特药金这 4 处限制，看测评最容易漏");
+
+  // Expand 正文内容积木 and add structural cards + media/link blocks
+  await page.getByText(/正文内容积木（已插入/).click();
+
+  // Add Myth/Fact card (md2wechat-inspired)
+  await page.getByRole("button", { name: /\+ 误区\/真相卡/ }).click();
+  await page.getByPlaceholder(/全额报销所有靶向药/).fill("买了特药金所有抗癌药全报");
+  await page.getByPlaceholder(/比例限制/).fill("仅限条款特药目录并按比例给付");
+  await page.getByRole("button", { name: "确定插入积木" }).click();
 
   // Add image block
   await page.getByRole("button", { name: /\+ 配图/ }).click();
@@ -410,12 +449,18 @@ test("公众号内容编排重构：双形态（news / newspic）+ 4 类合规�
   await page.getByRole("button", { name: /\+ 关联小程序/ }).click();
   await page.getByRole("button", { name: "确定插入积木" }).click();
 
-  await expect(page.getByText("正文内容编排积木（4）")).toBeVisible();
+  await expect(page.getByText("正文内容积木（已插入 5 个）")).toBeVisible();
   await page.getByRole("button", { name: "保存排版方案到稿件" }).click();
-  await expect.poll(() => lastSavedLayout?.blocks?.length).toBe(4);
+  await expect.poll(() => lastSavedLayout?.blocks?.length).toBe(5);
   expect(lastSavedLayout?.article_type).toBe("news");
   // After saving layout on an approved draft, the bottom footer 「发送到发布任务」 button immediately appears!
   await expect(page.locator("dialog[open] .drawer-footer").getByRole("button", { name: "发送到发布任务" })).toBeVisible();
+
+  // Quick jump from compliance bar to 「封面与配图」 tab
+  await page.getByRole("button", { name: /去配封面\/配图/ }).click();
+  await expect(page.getByRole("tab", { name: /封面与配图/ })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: "本地上传" })).toBeVisible();
+  await page.getByRole("tab", { name: "文章排版" }).click();
 
   // Switch to 小绿书多图（newspic）and save
   await page.getByRole("tab", { name: /小绿书多图/ }).click();

@@ -446,6 +446,23 @@ def _build_wechat_article_payload(
                     err_msg, _ = _format_wx_error("上传公众号正文视频素材失败", v_data, (app_secret, access_token))
                     return None, err_msg, uploaded_img_count
                 item["video_media_id"] = vmid
+            elif btype == "swipe_gallery":
+                gal_urls: list[str] = []
+                for gid in (item.get("asset_ids") or []):
+                    gaid = str(gid or "").strip()
+                    if not gaid or gaid not in asset_map or not asset_map[gaid].is_file():
+                        continue
+                    if gaid not in uploaded_cache:
+                        cdn_url, err = _upload_body_img(asset_map[gaid])
+                        if err:
+                            return None, err, uploaded_img_count
+                        uploaded_cache[gaid] = cdn_url or ""
+                        uploaded_img_count += 1
+                    if uploaded_cache[gaid]:
+                        gal_urls.append(uploaded_cache[gaid])
+                if gal_urls:
+                    item["urls"] = gal_urls
+                    has_explicit_images = True
             resolved_blocks.append(item)
         resolved_layout["blocks"] = resolved_blocks
 

@@ -768,19 +768,25 @@ test("文章排版：待发布任务中默认开启中文精排预清洗、切�
 
   await page.goto("/#assets");
   await page.getByRole("button", { name: "选择上传" }).click();
+  // Streamlined 2-tab WeChat drawer opens directly on 「文章排版」 (redundant 排版封面对 & 文章魔方排版 removed)
   await expect(page.getByRole("tab", { name: "文章魔方排版" })).toHaveCount(0);
-  await page.getByRole("tab", { name: "文章排版" }).click();
-  await expect(page.getByText(/文章排版（\d+ 套主题/)).toBeVisible();
+  await expect(page.getByRole("tab", { name: "排版封面对 / 信息卡" })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: "文章排版" })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("button", { name: "模仿对标文章骨架" })).toHaveCount(0);
   await expect(page.getByText(/启用中文精排预清洗/)).toHaveCount(0);
-  await expect(page.getByRole("combobox", { name: "选择品牌主色" })).toBeVisible();
+  // 6 curated 1-click theme cards visible directly; full 50 themes + brand color tucked under 更多主题
+  await expect(page.getByRole("radio", { name: /金融古铜金/ })).toBeVisible();
   const previewFrame = page.locator("iframe[title='文章排版预览']");
   await expect(previewFrame).toBeVisible();
   await expect(previewFrame).toHaveAttribute("sandbox", "allow-same-origin");
   expect(initialPreviewReq?.baoyu_cjk_format).toBe(true);
 
-  // Switch theme to 月鹿造物·编辑暖调 via dropdown
-  await page.getByRole("combobox", { name: "选择文章排版主题" }).selectOption("yuelu-zaowu");
+  // Switch theme to 月鹿造物·编辑暖调 (杂志暖调) via curated 1-click card
+  await page.getByRole("radio", { name: /杂志暖调/ }).click();
+
+  // Expand 更多主题 to verify brand color select remains accessible
+  await page.getByText(/更多主题（全部/).click();
+  await expect(page.getByRole("combobox", { name: "选择品牌主色" })).toBeVisible();
 
   // Save layout config to draft
   await page.getByRole("button", { name: "保存排版方案到稿件" }).click();
@@ -788,8 +794,9 @@ test("文章排版：待发布任务中默认开启中文精排预清洗、切�
   expect(savedLayoutReq?.theme_id).toBe("yuelu-zaowu");
   expect(savedLayoutReq?.baoyu_cjk_format).toBe(true);
 
-  // Delete uploaded draft image from 当前稿件图文顺序 and verify auto preview refresh
+  // Switch to 「封面与配图」 tab to delete uploaded draft image and verify auto preview refresh
   const drawer = page.locator("dialog[open]");
+  await drawer.getByRole("tab", { name: /封面与配图/ }).click();
   await expect(drawer.getByText("当前稿件图文顺序（2/35）")).toBeVisible();
   const previewBeforeDelete = previewCount;
   await drawer.getByRole("button", { name: "删除配图 熊掌柜封面.png" }).click();
@@ -797,6 +804,8 @@ test("文章排版：待发布任务中默认开启中文精排预清洗、切�
   await expect.poll(() => deletedAssetId).toBe("img-a2");
   await expect(drawer.getByText("当前稿件图文顺序（1/35）")).toBeVisible();
   await expect(drawer.getByText("熊掌柜封面.png")).toHaveCount(0);
+  // Switch back to 文章排版 to verify refreshed preview count
+  await drawer.getByRole("tab", { name: "文章排版" }).click();
   await expect.poll(() => previewCount).toBeGreaterThan(previewBeforeDelete);
 });
 

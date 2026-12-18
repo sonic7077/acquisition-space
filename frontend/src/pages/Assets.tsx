@@ -92,6 +92,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [mediaMode, setMediaMode] = useState<"upload" | "generate">("upload");
   const [mediaSubTab, setMediaSubTab] = useState<"card" | "guizang" | "layout" | "cover">("card");
+  const [wechatTab, setWechatTab] = useState<"layout" | "media">("layout");
+  const [wechatMediaMode, setWechatMediaMode] = useState<"upload" | "cover" | "guizang">("upload");
   const [myNode, setMyNode] = useState<Row | null>(null);
   const [pasteType, setPasteType] = useState<"video" | "cover" | "cover2" | "image">("video");
   const [pastePaths, setPastePaths] = useState("");
@@ -231,6 +233,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
     const d = uploadOptions.find(item => item.id === draftId);
     setMediaMode(generationLocked(d) ? "generate" : "upload");
     setMediaSubTab("card");
+    setWechatTab("layout");
+    setWechatMediaMode("upload");
     setPasteType(d?.publish_derivative && d?.skill === "tietu-writer" ? "image" : "video");
     setTarget(draftId);
     setPreview("");
@@ -604,77 +608,111 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                 }
               }} /> : <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10, minWidth: 0 }}>
               {isWechatDerivative && (
-                <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8, minWidth: 0 }}>
-                  <div className="media-subtabs" role="tablist" aria-label="公众号配图与排版方式">
+                <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10, minWidth: 0 }}>
+                  <div className="media-subtabs is-two" role="tablist" aria-label="公众号配图与排版方式">
                     <button
                       type="button"
                       role="tab"
-                      aria-selected={mediaSubTab === "card"}
-                      className={mediaSubTab === "card" ? "is-active" : ""}
-                      onClick={() => setMediaSubTab("card")}
-                    >
-                      排版封面对 / 信息卡
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={mediaSubTab === "guizang"}
-                      className={mediaSubTab === "guizang" ? "is-active" : ""}
-                      onClick={() => setMediaSubTab("guizang")}
-                    >
-                      归藏卡片 Skill
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={mediaSubTab === "layout"}
-                      className={mediaSubTab === "layout" ? "is-active" : ""}
-                      onClick={() => setMediaSubTab("layout")}
+                      aria-selected={wechatTab === "layout"}
+                      className={wechatTab === "layout" ? "is-active" : ""}
+                      onClick={() => setWechatTab("layout")}
                     >
                       文章排版
                     </button>
                     <button
                       type="button"
                       role="tab"
-                      aria-selected={mediaSubTab === "cover"}
-                      className={mediaSubTab === "cover" ? "is-active" : ""}
-                      onClick={() => setMediaSubTab("cover")}
+                      aria-selected={wechatTab === "media"}
+                      className={wechatTab === "media" ? "is-active" : ""}
+                      onClick={() => setWechatTab("media")}
                     >
-                      按文案生成封面
+                      封面与配图
+                      {selectedDraftCovers.length + selectedDraftImages.length > 0
+                        ? `（${selectedDraftCovers.length + selectedDraftImages.length}）`
+                        : ""}
                     </button>
                   </div>
-                  {mediaSubTab === "layout" ? (
+                  {wechatTab === "layout" ? (
                     <WechatLayoutPanel
                       key={`mf-${selectedDraft.id}:${selectedDraft.version}`}
                       draft={selectedDraft}
                       imageSig={selectedDraftImageSig}
                       run={c.run}
                       onSaved={() => markLayoutSaved(selectedDraft.id, selectedDraft.version)}
-                    />
-                  ) : mediaSubTab === "guizang" ? (
-                    <GuizangCardPanel
-                      key={`gz-wx-${selectedDraft.id}:${selectedDraft.version}`}
-                      draft={selectedDraft}
-                      run={c.run}
-                      mediaType="wechat"
-                      onAttached={() => { void c.run(async () => {}); }}
-                    />
-                  ) : mediaSubTab === "cover" ? (
-                    <AiCoverPanel
-                      key={`aicover-wx-${selectedDraft.id}:${selectedDraft.version}`}
-                      draft={selectedDraft}
-                      mediaType="wechat"
-                      run={c.run}
-                      onAttached={() => { void c.run(async () => {}); }}
+                      onOpenMediaTab={() => setWechatTab("media")}
                     />
                   ) : (
-                    <SocialCardPanel
-                      key={`sc-wx-${selectedDraft.id}:${selectedDraft.version}`}
-                      draft={selectedDraft}
-                      run={c.run}
-                      variant="wechat"
-                      onAttached={() => { void c.run(async () => {}); }}
-                    />
+                    <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10, minWidth: 0 }}>
+                      <div className="wx-media-modes" role="tablist" aria-label="封面与配图来源">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={wechatMediaMode === "upload"}
+                          className={wechatMediaMode === "upload" ? "is-active" : ""}
+                          onClick={() => setWechatMediaMode("upload")}
+                        >
+                          本地上传
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={wechatMediaMode === "cover"}
+                          className={wechatMediaMode === "cover" ? "is-active" : ""}
+                          onClick={() => setWechatMediaMode("cover")}
+                        >
+                          按文案生成封面
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={wechatMediaMode === "guizang"}
+                          className={wechatMediaMode === "guizang" ? "is-active" : ""}
+                          onClick={() => setWechatMediaMode("guizang")}
+                        >
+                          归藏信息图 / 图库
+                        </button>
+                      </div>
+                      {wechatMediaMode === "upload" ? (
+                        <div className="wx-upload-hub">
+                          <button
+                            className="dropzone"
+                            type="button"
+                            disabled={busy}
+                            onClick={() => coverInput.current?.click()}
+                          >
+                            <Upload size={22} />
+                            <strong>选择公众号封面</strong>
+                            <span>推荐 2.35:1 横图（如 900×383），推送时自动兼顾 1:1 裁切</span>
+                          </button>
+                          <button
+                            className="dropzone"
+                            type="button"
+                            disabled={busy}
+                            onClick={() => input.current?.click()}
+                          >
+                            <Upload size={22} />
+                            <strong>选择正文配图</strong>
+                            <span>PNG / JPG / WebP 可多选，上传至服务端托管（≤ 100 MB）</span>
+                          </button>
+                        </div>
+                      ) : wechatMediaMode === "cover" ? (
+                        <AiCoverPanel
+                          key={`aicover-wx-${selectedDraft.id}:${selectedDraft.version}`}
+                          draft={selectedDraft}
+                          mediaType="wechat"
+                          run={c.run}
+                          onAttached={() => { void c.run(async () => {}); }}
+                        />
+                      ) : (
+                        <GuizangCardPanel
+                          key={`gz-wx-${selectedDraft.id}:${selectedDraft.version}`}
+                          draft={selectedDraft}
+                          run={c.run}
+                          mediaType="wechat"
+                          onAttached={() => { void c.run(async () => {}); }}
+                        />
+                      )}
+                    </div>
                   )}
                 </div>
               )}
@@ -814,11 +852,13 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                 </>
               )}
 
-              <button className="dropzone" type="button" disabled={busy} onClick={() => input.current?.click()}>
-                <Upload size={28} />
-                <strong>{media.label}</strong>
-                <span>{media.hint} · 上传至服务端托管，单文件 ≤ 100 MB</span>
-              </button>
+              {!isWechatDerivative && (
+                <button className="dropzone" type="button" disabled={busy} onClick={() => input.current?.click()}>
+                  <Upload size={28} />
+                  <strong>{media.label}</strong>
+                  <span>{media.hint} · 上传至服务端托管，单文件 ≤ 100 MB</span>
+                </button>
+              )}
               <input
                 hidden
                 multiple
@@ -842,13 +882,10 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                 onChange={(e) => upload(e.target.files, "cover2")} />
               <input hidden multiple ref={imageInput} disabled={busy} type="file" accept=".png,.jpg,.jpeg,.webp"
                 onChange={(e) => upload(e.target.files, "image")} />
-              {isWechatDerivative && <div className="button-row">
-                <button type="button" disabled={busy} onClick={() => coverInput.current?.click()}>选择公众号封面</button>
-                <input hidden type="file" ref={coverInput} accept=".png,.jpg,.jpeg,.webp" disabled={busy}
-                  onChange={event => upload(event.target.files, "cover")} />
-              </div>}
+              <input hidden type="file" ref={coverInput} accept=".png,.jpg,.jpeg,.webp" disabled={busy}
+                onChange={event => upload(event.target.files, "cover")} />
 
-              {selectedDraftCovers.length > 0 && (
+              {(!isWechatDerivative || wechatTab === "media") && selectedDraftCovers.length > 0 && (
                 <div className="schema-preview">
                   <strong>当前已关联封面（{selectedDraftCovers.length}）</strong>
                   <ol style={{ margin: "8px 0 0 18px", padding: 0, display: "grid", gap: 6 }}>
@@ -902,7 +939,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                 </div>
               )}
 
-              {selectedDraftImages.length > 0 && (
+              {(!isWechatDerivative || wechatTab === "media") && selectedDraftImages.length > 0 && (
                 <div className="schema-preview">
                   <strong>当前稿件图文顺序（{selectedDraftImages.length}/35）</strong>
                   <ol style={{ margin: "8px 0 0 18px", padding: 0, display: "grid", gap: 6 }}>

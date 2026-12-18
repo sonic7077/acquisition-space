@@ -145,7 +145,7 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
       },
     });
   });
-  await page.route("**/api/assets/cards/card-job-gzh/attach", async (route) => {
+  await page.route("**/api/assets/cards/*/attach", async (route) => {
     cardAttachPayload = route.request().postDataJSON();
     pendingBadgeCount = Math.max(0, pendingBadgeCount - 1);
     await route.fulfill({
@@ -280,34 +280,32 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
   await expect(teleDialog.locator(".teleprompter")).toContainText("不少做保险的朋友");
   await teleDialog.getByRole("button", { name: "关闭" }).click();
 
-  // 3. WeChat Official Account: SocialCard cover-pair tab + AI image generation tab
+  // 3. WeChat Official Account: streamlined 2-tab drawer (文章排版 default + 封面与配图, redundant tabs removed)
+  await page.route("**/api/wechat/layout/themes", (route) => route.fulfill({
+    json: {
+      default_theme_id: "elegant-gold",
+      curated_ids: ["elegant-gold"],
+      themes: [{ id: "elegant-gold", name: "雅致·古铜金", short_name: "金融古铜金", scene_label: "保险规划", category: "金融商务", industries: [], description: "", palette: { primary: "#B68944", card_bg: "#FAF7F2" } }],
+    },
+  }));
+  await page.route("**/api/wechat/layout/insert-options*", (route) => route.fulfill({ json: { images: [], videos: [], published_articles: [], miniprograms: [] } }));
+  await page.route("**/api/wechat/layout/preview", (route) => route.fulfill({
+    json: { html: "<section><p>预览</p></section>", theme_id: "elegant-gold", theme_name: "雅致·古铜金", blocks: [], palette: { primary: "#B68944" }, inspect: { ready: true, summary: "微信合规体检全部通过", blockers: [], warnings: [], checks: [] } },
+  }));
   const gzhRow = page.getByRole("row", { name: /公众号写手/ });
   await gzhRow.getByRole("button", { name: "选择上传" }).click();
   const drawer = page.locator("dialog.media-upload-drawer");
-  await expect(drawer).toContainText("公众号双比例封面对 + 正文信息卡");
-  await drawer.getByRole("radio", { name: /商务网格风/ }).click();
-  await drawer.getByRole("radio", { name: /克莱因蓝/ }).click();
-  await drawer.getByLabel("1:1 方图短标题（4–12字）").fill("没人咨询？");
-  await drawer.getByRole("button", { name: /一键生成排版卡片/ }).click();
-  await expect.poll(() => cardGenPayload?.short_title).toBe("没人咨询？");
-  await expect(drawer).toContainText("公众号头条主封面（2.35:1）");
-  // Lightbox preview opens and closes cleanly
-  await drawer.getByRole("button", { name: /放大预览 公众号头条主封面/ }).click();
-  await expect(drawer.locator(".social-lightbox")).toBeVisible();
-  await drawer.getByRole("button", { name: "关闭大图预览" }).click();
-  await expect(drawer.locator(".social-lightbox")).toHaveCount(0);
-  // Attach all 3 cards -> sidebar red badge immediately decrements 2 -> 1
-  await expect(page.getByTestId("pending-publish-badge")).toHaveText("2");
-  await drawer.getByRole("button", { name: /关联所选卡片（3）/ }).click();
-  await expect.poll(() => cardAttachPayload?.filenames?.length).toBe(3);
-  await expect(page.getByTestId("pending-publish-badge")).toHaveText("1");
-
-  // AI 绘画生图 tab has been removed; 文章排版 remains alongside 排版封面对 / 信息卡
   await expect(drawer.getByRole("tab", { name: "AI 绘画生图" })).toHaveCount(0);
-  await expect(drawer.getByRole("tab", { name: "文章排版" })).toBeVisible();
+  await expect(drawer.getByRole("tab", { name: "排版封面对 / 信息卡" })).toHaveCount(0);
+  await expect(drawer.getByRole("tab", { name: "文章排版" })).toHaveAttribute("aria-selected", "true");
+  await expect(drawer.getByRole("tab", { name: /封面与配图/ })).toBeVisible();
+  await drawer.getByRole("tab", { name: /封面与配图/ }).click();
+  await expect(drawer.getByRole("tab", { name: "本地上传" })).toBeVisible();
+  await expect(drawer.getByRole("tab", { name: "按文案生成封面" })).toBeVisible();
+  await expect(drawer.getByRole("tab", { name: "归藏信息图 / 图库" })).toBeVisible();
   await drawer.getByRole("button", { name: "关闭" }).click();
 
-  // 4. 图文贴: 文案一键排版卡片 tab + 文章排版 tab (联网智能搜图 removed)
+  // 4. 图文贴: 文案一键排版卡片 tab + 关联后侧栏角标递减 + 文章排版 tab (联网智能搜图 removed)
   const tietuRow = page.getByRole("row", { name: /图文贴写手/ });
   await tietuRow.getByRole("button", { name: "选择上传" }).click();
   await expect(drawer).toContainText("图文贴文案一键排版组图（3:4）");
@@ -315,6 +313,10 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
   await expect(drawer.getByRole("tab", { name: "文章排版" })).toBeVisible();
   await drawer.getByRole("button", { name: /一键生成排版卡片/ }).click();
   await expect(drawer).toContainText("第 1 张 · 封面卡");
+  await expect(page.getByTestId("pending-publish-badge")).toHaveText("2");
+  await drawer.getByRole("button", { name: /关联所选卡片/ }).click();
+  await expect.poll(() => cardAttachPayload?.filenames?.length).toBeGreaterThan(0);
+  await expect(page.getByTestId("pending-publish-badge")).toHaveText("1");
   const overflow = await drawer.locator(".modal-body").evaluate((el) => el.scrollWidth - el.clientWidth);
   expect(overflow).toBeLessThanOrEqual(2);
   await drawer.getByRole("button", { name: "关闭" }).click();

@@ -201,3 +201,105 @@ def test_wechat_insert_options_newspic_and_multi_article_push(tmp_path, monkeypa
         c_opts = client.get('/api/schedules/content-options', params={'draft_id': tietu['id']}).json()
         assert c_opts['cover'] == 'AI封面-3x4.png'
         assert 'AI封面-3x4.png' in c_opts['images']
+
+
+def test_wechat_md2wechat_cards_inspect_and_title_suggest(tmp_path, monkeypatch):
+    """Verify curated 6 themes, 5 md2wechat-inspired native cards, inspect readiness, and 3-level title suggest/apply."""
+    from backend.app.operations.wechat_draft import push_official_account_draft
+    from backend.app.operations.wechat_mofang import render_mofang_wechat_html
+
+    # 1. Render all 5 structural/interactive cards cleanly
+    img1 = tmp_path / 'slide1.png'
+    img2 = tmp_path / 'slide2.png'
+    img1.write_bytes(_make_png(800, 600))
+    img2.write_bytes(_make_png(800, 600))
+
+    card_blocks = [
+        {'type': 'myth_fact', 'title': '投保误区对照', 'myth': '买了就能全报', 'fact': '须核对目录与比例', 'position': 'after_intro'},
+        {'type': 'verdict', 'badge': '一句话结论', 'conclusion': '优先核对特药目录', 'detail': '再看续保条款', 'position': 'middle'},
+        {'type': 'checklist', 'title': '投保前 3 步', 'items': ['查目录', '看比例', '核对等待期'], 'position': 'middle'},
+        {'type': 'faq', 'title': '高频问答', 'qa_items': [{'q': '能报非癌症吗？', 'a': '仅针对合同约定癌症特药'}], 'position': 'end'},
+        {'type': 'swipe_gallery', 'title': '保障横滑对比', 'asset_ids': ['g1', 'g2'], 'urls': ['/api/assets/g1/preview', '/api/assets/g2/preview'], 'position': 'end'},
+    ]
+    res = render_mofang_wechat_html('导语内容。\n\n一、核心说明\n\n正文。', blocks=card_blocks, preview_mode=True)
+    assert '常见误区' in res['html'] and '真实口径' in res['html']
+    assert '一句话结论' in res['html'] and '优先核对特药目录' in res['html']
+    assert '投保前 3 步' in res['html'] and '查目录' in res['html']
+    assert '能报非癌症吗？' in res['html']
+    assert '左右滑动 2 张' in res['html']
+
+    # 2. Push swipe_gallery via official API -> uploads both images via uploadimg
+    sent_payloads: list[dict] = []
+    upload_idx = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal upload_idx
+        u = str(req.url)
+        if 'cgi-bin/stable_token' in u:
+            return httpx.Response(200, json={'access_token': 'tok_swipe', 'expires_in': 7200})
+        if 'cgi-bin/media/uploadimg' in u:
+            upload_idx += 1
+            return httpx.Response(200, json={'url': f'https://mmbiz.qpic.cn/swipe_{upload_idx}.png'})
+        if 'cgi-bin/material/add_material' in u:
+            return httpx.Response(200, json={'media_id': 'COV_SWIPE_1'})
+        if 'cgi-bin/draft/add' in u:
+            sent_payloads.append(json.loads(req.content.decode('utf-8')))
+            return httpx.Response(200, json={'media_id': 'DRAFT_SWIPE_1'})
+        return httpx.Response(200, json={'errcode': 0})
+
+    orig_client = httpx.Client
+
+    def mock_client(*args, **kwargs):
+        kwargs['transport'] = httpx.MockTransport(handler)
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setattr('backend.app.operations.wechat_draft.httpx.Client', mock_client)
+    push_res = push_official_account_draft(
+        app_id='wx_swipe_test',
+        app_secret='sec_swipe',
+        title='横滑图集实测',
+        body='导语说明。\n\n正文结束。',
+        cover_path=img1,
+        layout_config={'theme_id': 'elegant-gold', 'blocks': card_blocks},
+        blocks_assets={'g1': img1, 'g2': img2},
+    )
+    assert push_res.ok is True
+    pushed_html = sent_payloads[-1]['articles'][0]['content']
+    assert 'https://mmbiz.qpic.cn/swipe_1.png' in pushed_html
+    assert 'https://mmbiz.qpic.cn/swipe_2.png' in pushed_html
+
+    # 3. API endpoints: curated_ids, inspect readiness, 3-level title-suggest & apply-title preserving approval
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        _login(client, 'admin', 'admin')
+        themes_res = client.get('/api/wechat/layout/themes').json()
+        assert len(themes_res['curated_ids']) == 6
+
+        ip = client.post('/api/ips', json={'name': '重构测试IP', 'positioning': '保险规划'}).json()
+        draft = client.post('/api/drafts', json={
+            'ip_id': ip['id'], 'title': '康乐一生癌症特药金四项限制', 'skill': 'gzh-writer',
+            'body': '先看外部参考 https://example.com/demo 再核对 30% 和 50% 的比例限制。',
+            'fact_status': 'none',
+        }).json()
+        assert client.post(f"/api/drafts/{draft['id']}/approve", json={'version': 1}).status_code == 200
+
+        insp = client.get('/api/wechat/layout/inspect', params={'draft_id': draft['id']}).json()
+        warn_ids = {w['id'] for w in insp['warnings']}
+        assert 'cover' in warn_ids
+        assert 'external_links' in warn_ids
+
+        # Title suggest across hook levels 1, 2, 3 (rule fallback works cleanly without LLM)
+        for lv in (1, 2, 3):
+            ts = client.post('/api/wechat/layout/title-suggest', json={'draft_id': draft['id'], 'hook_level': lv})
+            assert ts.status_code == 200, ts.text
+            tdata = ts.json()
+            assert tdata['hook_level'] == lv
+            assert len(tdata['candidates']) == 4
+
+        # Apply title keeps approval intact on approved draft
+        chosen = ts.json()['candidates'][0]['title']
+        ap = client.post('/api/wechat/layout/apply-title', json={'draft_id': draft['id'], 'title': chosen})
+        assert ap.status_code == 200, ap.text
+        updated = client.get(f"/api/drafts/{draft['id']}").json()
+        assert updated['title'] == chosen
+        assert updated['approved_version'] == updated['version']

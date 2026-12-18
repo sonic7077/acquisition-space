@@ -62,6 +62,11 @@ COMPONENT_LABELS: dict[str, str] = {
     "video": "视频积木",
     "mplink": "往期文章内链",
     "miniprogram": "小程序转化组件",
+    "myth_fact": "误区/真相判断卡",
+    "verdict": "核心结论判断卡",
+    "checklist": "行动核对清单",
+    "faq": "常见问答卡",
+    "swipe_gallery": "微信横滑图集",
     "image_chart": "图表/SVG（自动降级）",
 }
 
@@ -414,6 +419,17 @@ for _spec in _EXTRA_MOFANG_SPECS:
 THEMES_BY_ID: dict[str, dict[str, Any]] = {t["id"]: t for t in MOFANG_THEMES}
 DEFAULT_THEME_ID = "elegant-gold"
 
+# 6 curated high-contrast themes covering 95% of WeChat Official Account scenarios
+CURATED_WECHAT_THEMES: list[dict[str, str]] = [
+    {"id": "elegant-gold", "short_name": "金融古铜金", "scene": "保险规划 · 深度测评"},
+    {"id": "elegant-navy", "short_name": "商务深海蓝", "scene": "方案对比 · 专业报告"},
+    {"id": "yuelu-zaowu", "short_name": "杂志暖调", "scene": "专栏叙事 · 案例拆解"},
+    {"id": "sspai-red", "short_name": "测评避坑红", "scene": "理赔避坑 · 条款红线"},
+    {"id": "mint-fresh", "short_name": "健康翡翠绿", "scene": "医疗科普 · 家庭保障"},
+    {"id": "monochrome", "short_name": "极简黑白", "scene": "纯净长文 · 观点随笔"},
+]
+_CURATED_MAP: dict[str, dict[str, str]] = {item["id"]: item for item in CURATED_WECHAT_THEMES}
+
 
 def list_mofang_themes() -> list[dict[str, Any]]:
     return [
@@ -423,6 +439,9 @@ def list_mofang_themes() -> list[dict[str, Any]]:
             "category": t["category"],
             "group": t.get("group") or "品牌与创意",
             "featured": bool(t.get("featured")),
+            "curated": t["id"] in _CURATED_MAP,
+            "short_name": _CURATED_MAP[t["id"]]["short_name"] if t["id"] in _CURATED_MAP else t["name"],
+            "scene_label": _CURATED_MAP[t["id"]]["scene"] if t["id"] in _CURATED_MAP else t["category"],
             "industries": list(t["industries"]),
             "description": t["description"],
             "palette": dict(t["palette"]),
@@ -1762,6 +1781,93 @@ def sanitize_orchestration_blocks(raw_blocks: Any) -> list[dict[str, Any]]:
                 'image_url': str(item.get('image_url') or '').strip()[:1000],
                 'position': pos,
             })
+        elif btype == 'myth_fact':
+            myth = str(item.get('myth') or '').strip()[:240]
+            fact = str(item.get('fact') or '').strip()[:360]
+            if not myth and not fact:
+                continue
+            out.append({
+                'id': bid,
+                'type': 'myth_fact',
+                'title': str(item.get('title') or '常见误区 vs 条款真相').strip()[:60],
+                'myth': myth or '很多人以为只要确诊就能全额报销',
+                'fact': fact or '需逐项核对约定保障范围、比例限制与特药清单',
+                'position': pos,
+            })
+        elif btype == 'verdict':
+            conclusion = str(item.get('conclusion') or '').strip()[:260]
+            if not conclusion:
+                continue
+            out.append({
+                'id': bid,
+                'type': 'verdict',
+                'badge': str(item.get('badge') or '一句话结论').strip()[:24],
+                'conclusion': conclusion,
+                'detail': str(item.get('detail') or '').strip()[:280],
+                'position': pos,
+            })
+        elif btype == 'checklist':
+            raw_items = item.get('items')
+            if isinstance(raw_items, str):
+                items_list = [ln.strip(' -•·\t') for ln in raw_items.splitlines() if ln.strip(' -•·\t')]
+            elif isinstance(raw_items, list):
+                items_list = [str(x or '').strip()[:140] for x in raw_items if str(x or '').strip()]
+            else:
+                items_list = []
+            items_list = items_list[:10]
+            if not items_list:
+                continue
+            out.append({
+                'id': bid,
+                'type': 'checklist',
+                'title': str(item.get('title') or '行动核对清单').strip()[:60],
+                'items': items_list,
+                'position': pos,
+            })
+        elif btype == 'faq':
+            raw_qa = item.get('qa_items')
+            qa_clean: list[dict[str, str]] = []
+            if isinstance(raw_qa, list):
+                for entry in raw_qa[:6]:
+                    if not isinstance(entry, dict):
+                        continue
+                    q = str(entry.get('q') or '').strip()[:140]
+                    a = str(entry.get('a') or '').strip()[:300]
+                    if q or a:
+                        qa_clean.append({'q': q or '常见问题', 'a': a})
+            if not qa_clean:
+                continue
+            out.append({
+                'id': bid,
+                'type': 'faq',
+                'title': str(item.get('title') or '高频疑问快答').strip()[:60],
+                'qa_items': qa_clean,
+                'position': pos,
+            })
+        elif btype == 'swipe_gallery':
+            raw_aids = item.get('asset_ids')
+            asset_ids = [
+                str(x).strip()[:64]
+                for x in (raw_aids if isinstance(raw_aids, list) else [])
+                if str(x or '').strip()
+            ][:8]
+            raw_urls = item.get('urls')
+            urls_list = [
+                str(x).strip()[:1000]
+                for x in (raw_urls if isinstance(raw_urls, list) else [])
+                if str(x or '').strip().startswith(('http://', 'https://', '/api/'))
+            ][:8]
+            if not asset_ids and not urls_list:
+                continue
+            out.append({
+                'id': bid,
+                'type': 'swipe_gallery',
+                'title': str(item.get('title') or '左右滑动查看对比图集').strip()[:60],
+                'asset_ids': asset_ids,
+                'urls': urls_list,
+                'caption': str(item.get('caption') or '').strip()[:120],
+                'position': pos,
+            })
     return out
 
 
@@ -1880,6 +1986,113 @@ def _render_orchestration_block_html(
             f'style="color:{pal["primary"]};font-weight:700;text-decoration:none;">{title} →</a>'
             '</p>'
         ), 'miniprogram'
+
+    if btype == 'myth_fact':
+        title = html.escape(str(blk.get('title') or '常见误区 vs 条款真相'))
+        myth = html.escape(str(blk.get('myth') or ''))
+        fact = html.escape(str(blk.get('fact') or ''))
+        return (
+            f'<section style="margin:22px 0;border-radius:10px;border:1px solid {pal["divider"]};overflow:hidden;background-color:{pal["bg_main"]};">'
+            f'<section style="padding:10px 14px;background-color:{pal["card_bg"]};border-bottom:1px solid {pal["divider"]};">'
+            f'<p style="margin:0;font-size:13px;font-weight:700;color:{pal["primary"]};letter-spacing:0.5px;">{title}</p>'
+            '</section>'
+            '<section style="padding:12px 14px;background-color:#FEF2F2;border-bottom:1px dashed #FECACA;">'
+            '<p style="margin:0 0 4px 0;font-size:12px;font-weight:700;color:#B91C1C;">✕ 常见误区</p>'
+            f'<p style="margin:0;font-size:14px;line-height:1.7;color:#7F1D1D;">{myth}</p>'
+            '</section>'
+            '<section style="padding:12px 14px;background-color:#F0FDF4;">'
+            '<p style="margin:0 0 4px 0;font-size:12px;font-weight:700;color:#15803D;">✓ 真实口径</p>'
+            f'<p style="margin:0;font-size:14px;line-height:1.7;color:#14532D;">{fact}</p>'
+            '</section>'
+            '</section>'
+        ), 'myth_fact'
+
+    if btype == 'verdict':
+        badge = html.escape(str(blk.get('badge') or '一句话结论'))
+        conclusion = html.escape(str(blk.get('conclusion') or ''))
+        detail = str(blk.get('detail') or '').strip()
+        detail_html = (
+            f'<p style="margin:8px 0 0 0;font-size:13px;line-height:1.7;color:{pal["text_dark_bg"]};opacity:0.88;">{html.escape(detail)}</p>'
+            if detail
+            else ''
+        )
+        return (
+            f'<section style="margin:22px 0;padding:16px 18px;border-radius:10px;background-color:{pal["quote_bg"]};'
+            f'border-left:4px solid {pal["primary"]};">'
+            f'<p style="margin:0 0 8px 0;"><span style="display:inline-block;padding:2px 9px;border-radius:4px;'
+            f'background-color:{pal["primary"]};color:#FFFFFF;font-size:11px;font-weight:700;letter-spacing:0.6px;">{badge}</span></p>'
+            f'<p style="margin:0;font-size:16px;font-weight:700;line-height:1.65;color:{pal["text_dark_bg"]};">{conclusion}</p>'
+            f'{detail_html}'
+            '</section>'
+        ), 'verdict'
+
+    if btype == 'checklist':
+        title = html.escape(str(blk.get('title') or '行动核对清单'))
+        items_html = []
+        for idx, it in enumerate(blk.get('items') or [], start=1):
+            items_html.append(
+                f'<section style="display:flex;align-items:flex-start;margin:{("0" if idx == 1 else "8px 0 0 0")};">'
+                f'<span style="display:inline-block;min-width:20px;height:20px;line-height:20px;text-align:center;'
+                f'border-radius:50%;background-color:{pal["primary"]};color:#FFFFFF;font-size:11px;font-weight:700;margin-right:9px;flex-shrink:0;">{idx}</span>'
+                f'<p style="margin:0;font-size:14px;line-height:1.7;color:{pal["text_main"]};">{html.escape(str(it))}</p>'
+                '</section>'
+            )
+        return (
+            f'<section style="margin:22px 0;padding:15px 16px;border-radius:10px;background-color:{pal["card_bg"]};'
+            f'border:1px solid {pal["divider"]};">'
+            f'<p style="margin:0 0 10px 0;font-size:14px;font-weight:700;color:{pal["primary"]};">☑ {title}</p>'
+            f'{"".join(items_html)}'
+            '</section>'
+        ), 'checklist'
+
+    if btype == 'faq':
+        title = html.escape(str(blk.get('title') or '高频疑问快答'))
+        qa_rows = []
+        for idx, pair in enumerate(blk.get('qa_items') or []):
+            q = html.escape(str(pair.get('q') or ''))
+            a = html.escape(str(pair.get('a') or ''))
+            border_top = f'border-top:1px dashed {pal["divider"]};padding-top:10px;margin-top:10px;' if idx > 0 else ''
+            qa_rows.append(
+                f'<section style="{border_top}">'
+                f'<p style="margin:0 0 4px 0;font-size:14px;font-weight:700;color:{pal["primary"]};">Q：{q}</p>'
+                f'<p style="margin:0;font-size:14px;line-height:1.72;color:{pal["text_main"]};">A：{a}</p>'
+                '</section>'
+            )
+        return (
+            f'<section style="margin:22px 0;padding:15px 16px;border-radius:10px;background-color:{pal["card_bg"]};'
+            f'border:1px solid {pal["divider"]};">'
+            f'<p style="margin:0 0 10px 0;font-size:14px;font-weight:700;color:{pal["accent"]};">{title}</p>'
+            f'{"".join(qa_rows)}'
+            '</section>'
+        ), 'faq'
+
+    if btype == 'swipe_gallery':
+        urls = [str(u).strip() for u in (blk.get('urls') or []) if str(u or '').strip().startswith(('http://', 'https://', '/api/'))]
+        if not urls:
+            return '', None
+        title = html.escape(str(blk.get('title') or '左右滑动查看图集'))
+        caption = str(blk.get('caption') or '').strip()
+        slides = []
+        for i, u in enumerate(urls, start=1):
+            safe_u = html.escape(u, quote=True)
+            slides.append(
+                '<section style="display:inline-block;width:86%;vertical-align:top;margin-right:10px;white-space:normal;">'
+                f'<img src="{safe_u}" style="width:100%;height:auto;border-radius:8px;display:block;border:1px solid {pal["divider"]};" />'
+                f'<p style="margin:5px 0 0 0;font-size:11px;color:#6b7280;text-align:center;">{i} / {len(urls)}</p>'
+                '</section>'
+            )
+        cap_html = (
+            f'<p style="margin:8px 0 0 0;font-size:12px;color:#6b7280;text-align:center;">{html.escape(caption)}</p>'
+            if caption
+            else ''
+        )
+        return (
+            f'<section style="margin:22px 0;padding:12px;border-radius:10px;background-color:{pal["card_bg"]};border:1px solid {pal["divider"]};">'
+            f'<p style="margin:0 0 8px 0;font-size:13px;font-weight:700;color:{pal["primary"]};text-align:center;">{title}（← 左右滑动 {len(urls)} 张 →）</p>'
+            f'<section style="overflow-x:auto;white-space:nowrap;-webkit-overflow-scrolling:touch;padding-bottom:4px;">{"".join(slides)}</section>'
+            f'{cap_html}'
+            '</section>'
+        ), 'swipe_gallery'
     return '', None
 
 
@@ -1934,7 +2147,7 @@ def render_mofang_wechat_html(
         rendered.append(f'<p style="font-size:15px;color:{pal["text_main"]};margin:0;"></p>')
 
     clean_blocks = sanitize_orchestration_blocks(blocks)
-    explicit_img_blocks = [b for b in clean_blocks if b.get('type') == 'image']
+    explicit_img_blocks = [b for b in clean_blocks if b.get('type') in ('image', 'swipe_gallery')]
 
     # Only run legacy uniform interleaving when user has NOT explicitly positioned image blocks
     urls = (
@@ -2027,3 +2240,167 @@ def render_mofang_wechat_html(
         "format_stats": format_stats,
         "formatted_body": effective_body,
     }
+
+
+_EXT_URL_RE = re.compile(r'https?://[^\s\)\]>\"\'<>]+', re.IGNORECASE)
+
+
+def inspect_wechat_readiness(
+    *,
+    title: str,
+    body: str,
+    article_type: str = "news",
+    has_cover: bool = False,
+    cover_is_local: bool = False,
+    server_image_count: int = 0,
+    local_image_count: int = 0,
+    oversized_image_count: int = 0,
+    blocks: list[dict[str, Any]] | None = None,
+    layout_saved: bool = False,
+) -> dict[str, Any]:
+    """Deterministic pre-publish WeChat Official Account compliance inspection (inspired by md2wechat inspect)."""
+    art_type = "newspic" if str(article_type or "").strip().lower() == "newspic" else "news"
+    clean_title = (title or "").strip()
+    clean_body = (body or "").strip()
+    checks: list[dict[str, Any]] = []
+    blockers: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    def _add(cid: str, label: str, status: str, detail: str, action: str = "") -> None:
+        entry = {"id": cid, "label": label, "status": status, "detail": detail}
+        if action:
+            entry["action"] = action
+        checks.append(entry)
+        if status == "blocker":
+            blockers.append(entry)
+        elif status == "warning":
+            warnings.append(entry)
+
+    # 1. Title check (WeChat max 64 bytes / recommended <= 28 chars)
+    title_bytes = len(clean_title.encode("utf-8"))
+    if not clean_title:
+        _add("title", "文章标题", "blocker", "标题为空，无法推送草稿箱", action="optimize_title")
+    elif title_bytes > 64:
+        _add("title", "文章标题", "warning", f"标题偏长（{len(clean_title)} 字 / {title_bytes} 字节），推送时会被微信截断，建议 ≤ 21 字", action="optimize_title")
+    elif len(clean_title) > 28:
+        _add("title", "文章标题", "warning", f"标题 {len(clean_title)} 字，手机端折叠较长，建议优化至 16～26 字", action="optimize_title")
+    else:
+        _add("title", "文章标题", "pass", f"标题 {len(clean_title)} 字，符合公众号展示规范")
+
+    # 2. Cover / image readiness by article_type
+    if art_type == "newspic":
+        if local_image_count > 0:
+            _add("newspic_local", "小绿书图集", "blocker", f"有 {local_image_count} 张本机路径图片，公众号接口仅支持服务端托管图片", action="open_media")
+        if server_image_count == 0:
+            _add("newspic_images", "小绿书图集", "blocker", "小绿书多图至少需要 1 张服务端配图（首图自动作封面）", action="open_media")
+        elif server_image_count > 20:
+            _add("newspic_images", "小绿书图集", "warning", f"已关联 {server_image_count} 张图，超出 20 张上限部分推送时将自动截断", action="open_media")
+        else:
+            _add("newspic_images", "小绿书图集", "pass", f"已就绪 {server_image_count} 张横滑图（首图自动作封面）")
+        if len(clean_body) > 1000:
+            _add("newspic_text", "纯文本配文", "warning", f"正文 {len(clean_body)} 字，小绿书纯文本上限 1000 字，推送时将自动截断")
+    else:
+        if cover_is_local:
+            _add("cover", "头条封面", "blocker", "封面图为本机路径模式，公众号接口需上传至服务端托管", action="open_media")
+        elif not has_cover and server_image_count == 0:
+            _add("cover", "头条封面", "warning", "尚未关联公众号封面（2.35:1），推送草稿箱需要至少 1 张封面或配图", action="open_media")
+        elif not has_cover:
+            _add("cover", "头条封面", "pass", f"未单独上传封面，推送时将自动使用第 1 张配图并按 2.35:1 / 1:1 裁切")
+        else:
+            _add("cover", "头条封面", "pass", "已关联服务端封面，推送时自动按 2.35:1 与 1:1 精确裁切")
+        if local_image_count > 0:
+            _add("local_images", "正文插图", "blocker", f"检测到 {local_image_count} 张本机路径图片，请改用服务端上传或 AI/归藏配图", action="open_media")
+
+    # 3. External non-WeChat links/images warning
+    ext_urls = [
+        u for u in _EXT_URL_RE.findall(clean_body)
+        if not u.lower().startswith(("https://mp.weixin.qq.com/", "http://mp.weixin.qq.com/", "https://v.qq.com/", "http://v.qq.com/"))
+    ]
+    if ext_urls:
+        _add("external_links", "外链合规提示", "warning", f"正文含 {len(ext_urls)} 处外部网址，微信草稿箱 API 会静默剥离非公众号域名链接")
+    else:
+        _add("external_links", "外链合规", "pass", "无会被微信剥离的外部链接")
+
+    # 4. Large image auto-compress note
+    if oversized_image_count > 0:
+        _add("image_size", "图片体积", "pass", f"检测到 {oversized_image_count} 张大图（>950 KB），推送时将自动无损缩放压缩")
+
+    # 5. Blocks & saved status
+    blk_count = len(blocks or [])
+    if layout_saved:
+        _add("layout_saved", "排版方案", "pass", f"已保存排版方案（含 {blk_count} 个编排模块）")
+    else:
+        _add("layout_saved", "排版方案", "warning", "当前修改尚未保存到稿件，点击「保存排版方案」后推送即生效")
+
+    ready = len(blockers) == 0
+    if blockers:
+        summary = f"发现 {len(blockers)} 项发布阻断项，请先处理后再推送草稿箱"
+    elif warnings:
+        summary = f"无阻断项 · 有 {len(warnings)} 项优化提醒"
+    else:
+        summary = "微信合规体检全部通过 · 可直接发送到发布任务"
+    return {
+        "ready": ready,
+        "article_type": art_type,
+        "summary": summary,
+        "blockers": blockers,
+        "warnings": warnings,
+        "checks": checks,
+    }
+
+
+def suggest_wechat_titles_fallback(title: str, body: str, hook_level: int = 2) -> list[dict[str, Any]]:
+    """Deterministic fallback WeChat title candidates when LLM is unavailable (3 hook levels)."""
+    base = re.sub(r'[？?！!。，,、：:；;【】\[\]（）()《》“”"\']+', ' ', (title or '').strip())
+    base = re.sub(r'\s+', '', base)[:18] or "家庭保障配置"
+    nums = re.findall(r'\d+(?:\.\d+)?(?:万|元|岁|%|年|项|点|个|步)', body or '')
+    num_hint = nums[0] if nums else "3处"
+
+    if hook_level == 1:
+        raw = [
+            (f"{base}：逐项核对这几处关键条款", "条款拆解"),
+            (f"看懂{base}，先理清这几个核心边界", "理性科普"),
+            (f"{base}怎么选？按家庭情况对照来看", "实用决策"),
+            (f"关于{base}，看测评前先确认这几点", "专业提醒"),
+        ]
+    elif hook_level == 3:
+        raw = [
+            (f"{base}必查{num_hint}关键点，漏看一条都吃亏", "数字清单"),
+            (f"别急着签字！{base}这 4 处限制最容易踩坑", "避坑清单"),
+            (f"收藏对照：{base}完整核对清单（附判断标准）", "收藏导向"),
+            (f"{num_hint}差在哪？一文拆透{base}核心差别", "数据对比"),
+        ]
+    else:
+        raw = [
+            (f"{base}，为什么很多人买完才发现漏了这几处？", "痛点反差"),
+            (f"以为买对了{base}？这几项限制测评常一笔带过", "打破误区"),
+            (f"{base}怎么选不踩坑？先看清这{num_hint}关键边界", "避坑对比"),
+            (f"同样看{base}，懂行的人都会先查这几条", "内行视角"),
+        ]
+
+    out: list[dict[str, Any]] = []
+    for cand, angle in raw:
+        clean = cand.strip()[:28]
+        out.append({"title": clean, "angle": angle, "chars": len(clean)})
+    return out
+
+
+def build_wechat_title_suggest_prompts(title: str, body: str, hook_level: int = 2) -> tuple[str, str]:
+    level_desc = {
+        1: "1 档 · 克制专业（稳重理性、像资深顾问客观拆解，绝不标题党）",
+        2: "2 档 · 痛点反差（直击读者常见误区与真实顾虑，有点击欲但不夸张）",
+        3: "3 档 · 数字清单（突出数字锚点、步骤或核对清单，适合收藏转发）",
+    }.get(hook_level, "2 档 · 痛点反差")
+    sys_p = (
+        "你是资深微信公众号主编，擅长为专业科普与金融/保险类长文打磨高打开率且合规的微信标题。"
+        "严格遵守：1) 每条标题不超过 26 个汉字（绝不超 28 字）；2) 严禁编造原稿没有的数字、赔付承诺或绝对化夸大词（如必赔/全额报销/稳赚）；"
+        "3) 输出严格纯 JSON 对象，禁止 Markdown 代码块或多余文字。"
+    )
+    usr_p = (
+        f"【期望钩子档位】{level_desc}\n"
+        f"【原标题】{(title or '').strip()}\n"
+        f"【正文摘要】{(body or '').strip()[:1500]}\n\n"
+        "请给出 4 条不同切入角度的公众号备选标题，严格按以下 JSON 格式输出：\n"
+        '{"candidates": [{"title": "标题文本", "angle": "2-4字切入角度"}]}'
+    )
+    return sys_p, usr_p

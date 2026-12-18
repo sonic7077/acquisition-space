@@ -5907,21 +5907,30 @@ class VcatOperationsService:
                     for blk in layout_obj["blocks"]:
                         if not isinstance(blk, dict):
                             continue
-                        aid = str(blk.get("asset_id") or "").strip()
-                        if not aid or aid in resolved_map:
-                            continue
-                        arow = db.get(Record, aid)
-                        if not live_record(arow, "assets"):
-                            continue
-                        if (arow.payload or {}).get("storage_mode") == "local_path":
-                            continue
-                        try:
-                            require_record(db, owner, arow)
-                        except HTTPException:
-                            continue
-                        fp = self.app.state.data_dir / "assets" / aid
-                        if fp.is_file():
-                            resolved_map[aid] = fp
+                        aids: list[str] = []
+                        single_aid = str(blk.get("asset_id") or "").strip()
+                        if single_aid:
+                            aids.append(single_aid)
+                        if isinstance(blk.get("asset_ids"), list):
+                            for raw_id in blk["asset_ids"]:
+                                s_id = str(raw_id or "").strip()
+                                if s_id:
+                                    aids.append(s_id)
+                        for aid in aids:
+                            if not aid or aid in resolved_map:
+                                continue
+                            arow = db.get(Record, aid)
+                            if not live_record(arow, "assets"):
+                                continue
+                            if (arow.payload or {}).get("storage_mode") == "local_path":
+                                continue
+                            try:
+                                require_record(db, owner, arow)
+                            except HTTPException:
+                                continue
+                            fp = self.app.state.data_dir / "assets" / aid
+                            if fp.is_file():
+                                resolved_map[aid] = fp
                     return resolved_map
 
                 blocks_assets = _resolve_block_asset_paths(wx_layout if isinstance(wx_layout, dict) else None)

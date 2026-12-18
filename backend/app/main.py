@@ -1111,9 +1111,15 @@ def create_app(data_dir=None):
 
     @app.get('/api/wechat/layout/themes')
     def wechat_layout_themes(user=Depends(current)):
-        from .operations.wechat_mofang import COMPONENT_LABELS, DEFAULT_THEME_ID, list_mofang_themes
+        from .operations.wechat_mofang import (
+            COMPONENT_LABELS,
+            CURATED_WECHAT_THEMES,
+            DEFAULT_THEME_ID,
+            list_mofang_themes,
+        )
         return {
             'default_theme_id': DEFAULT_THEME_ID,
+            'curated_ids': [c['id'] for c in CURATED_WECHAT_THEMES],
             'themes': list_mofang_themes(),
             'component_labels': COMPONENT_LABELS,
         }
@@ -1279,6 +1285,14 @@ def create_app(data_dir=None):
                         b['url'] = f'/api/assets/{aid}/preview'
                     elif b.get('type') == 'miniprogram' and not b.get('image_url'):
                         b['image_url'] = f'/api/assets/{aid}/preview'
+            if b.get('type') == 'swipe_gallery' and isinstance(b.get('asset_ids'), list):
+                resolved_gal: list[str] = []
+                for gaid in b['asset_ids']:
+                    arow = db.get(Record, str(gaid))
+                    if live_record(arow, 'assets') and can_record(db, user, arow):
+                        resolved_gal.append(f'/api/assets/{gaid}/preview')
+                if resolved_gal:
+                    b['urls'] = resolved_gal
             preview_blocks.append(b)
 
         rendered = render_mofang_wechat_html(
@@ -1312,6 +1326,47 @@ def create_app(data_dir=None):
             draft.updated_at = now()
             audit(db, user, '保存公众号文章排版方案', f"{draft.id}:{layout_cfg['theme_id']}:{article_type}")
             db.commit()
+
+        from .operations.wechat_mofang import inspect_wechat_readiness
+        has_cover = False
+        cover_is_local = False
+        server_img_cnt = 0
+        local_img_cnt = 0
+        oversized_cnt = 0
+        if draft is not None:
+            media_bundle = app.state.ops_service.schedule_media(db, user, draft)
+            cov_row = media_bundle.get('cover')
+            if cov_row:
+                has_cover = True
+                cover_is_local = (cov_row.payload or {}).get('storage_mode') == 'local_path'
+                if int((cov_row.payload or {}).get('bytes') or 0) > 2 * 1024 * 1024:
+                    oversized_cnt += 1
+            for img_row in (media_bundle.get('images') or []):
+                ip = img_row.payload or {}
+                if (ip.get('storage_mode') or 'server') == 'local_path':
+                    local_img_cnt += 1
+                else:
+                    server_img_cnt += 1
+                    if int(ip.get('bytes') or 0) > 950 * 1024:
+                        oversized_cnt += 1
+        is_saved_state = bool(save_to_draft and draft is not None) or (
+            bool(saved_layout)
+            and saved_layout.get('theme_id') == rendered['theme_id']
+            and saved_layout.get('article_type', 'news') == article_type
+            and (saved_layout.get('blocks') or []) == clean_blocks
+        )
+        inspect_report = inspect_wechat_readiness(
+            title=title,
+            body=body,
+            article_type=article_type,
+            has_cover=has_cover,
+            cover_is_local=cover_is_local,
+            server_image_count=server_img_cnt,
+            local_image_count=local_img_cnt,
+            oversized_image_count=oversized_cnt,
+            blocks=clean_blocks,
+            layout_saved=is_saved_state,
+        )
         return {
             **rendered,
             'title': title,
@@ -1319,7 +1374,116 @@ def create_app(data_dir=None):
             'blocks': clean_blocks,
             'layout_config': layout_cfg,
             'saved': bool(save_to_draft and draft is not None),
+            'inspect': inspect_report,
         }
+
+    @app.get('/api/wechat/layout/inspect')
+    def wechat_layout_inspect(draft_id: str, article_type: str | None = None, user=Depends(current), db=Depends(get_db)):
+        from .operations.wechat_mofang import inspect_wechat_readiness
+        draft = row_for(db, user, draft_id, 'drafts')
+        p = draft.payload or {}
+        saved_layout = p.get('wechat_layout') if isinstance(p.get('wechat_layout'), dict) else {}
+        eff_type = str(article_type or saved_layout.get('article_type') or ('newspic' if p.get('skill') == 'tietu-writer' else 'news')).strip().lower()
+        media_bundle = app.state.ops_service.schedule_media(db, user, draft)
+        cov_row = media_bundle.get('cover')
+        has_cover = bool(cov_row)
+        cover_is_local = bool(cov_row and (cov_row.payload or {}).get('storage_mode') == 'local_path')
+        server_img_cnt = 0
+        local_img_cnt = 0
+        oversized_cnt = 0
+        for img_row in (media_bundle.get('images') or []):
+            ip = img_row.payload or {}
+            if (ip.get('storage_mode') or 'server') == 'local_path':
+                local_img_cnt += 1
+            else:
+                server_img_cnt += 1
+                if int(ip.get('bytes') or 0) > 950 * 1024:
+                    oversized_cnt += 1
+        return inspect_wechat_readiness(
+            title=str(p.get('title') or ''),
+            body=str(p.get('body') or ''),
+            article_type=eff_type,
+            has_cover=has_cover,
+            cover_is_local=cover_is_local,
+            server_image_count=server_img_cnt,
+            local_image_count=local_img_cnt,
+            oversized_image_count=oversized_cnt,
+            blocks=saved_layout.get('blocks') if isinstance(saved_layout.get('blocks'), list) else [],
+            layout_saved=bool(saved_layout),
+        )
+
+    @app.post('/api/wechat/layout/title-suggest')
+    def wechat_layout_title_suggest(data: dict, user=Depends(current), db=Depends(get_db)):
+        from .draft_ai_suggest import _call_llm, _extract_json_object
+        from .operations.wechat_mofang import (
+            build_wechat_title_suggest_prompts,
+            suggest_wechat_titles_fallback,
+        )
+        draft_id = str(data.get('draft_id') or '').strip()
+        try:
+            hook_level = int(data.get('hook_level') or 2)
+        except (TypeError, ValueError):
+            hook_level = 2
+        hook_level = max(1, min(3, hook_level))
+        draft = row_for(db, user, draft_id, 'drafts')
+        p = draft.payload or {}
+        title = str(p.get('title') or '')
+        body = str(p.get('body') or '')
+
+        sys_row = db.get(Record, 'system-settings')
+        model_cfg = (sys_row.payload or {}).get('model', {}) if sys_row else {}
+        llm_ready = bool(
+            model_cfg.get('enabled')
+            and all(model_cfg.get(k) for k in ('base_url', 'model', 'api_key_encrypted'))
+        )
+        candidates: list[dict] = []
+        source = 'rule'
+        if llm_ready:
+            sys_p, usr_p = build_wechat_title_suggest_prompts(title, body, hook_level)
+            try:
+                raw = _call_llm(app, model_cfg, sys_p, usr_p)
+                parsed = _extract_json_object(raw)
+                raw_cands = parsed.get('candidates') if isinstance(parsed, dict) else None
+                if isinstance(raw_cands, list):
+                    for item in raw_cands[:5]:
+                        if not isinstance(item, dict):
+                            continue
+                        t = str(item.get('title') or '').strip().strip('《》「」"\'')[:30]
+                        if len(t) >= 4:
+                            candidates.append({
+                                'title': t,
+                                'angle': str(item.get('angle') or '精选推荐').strip()[:12],
+                                'chars': len(t),
+                            })
+                    if candidates:
+                        source = 'llm'
+            except Exception:
+                candidates = []
+        if not candidates:
+            candidates = suggest_wechat_titles_fallback(title, body, hook_level)
+        return {
+            'hook_level': hook_level,
+            'source': source,
+            'current_title': title,
+            'candidates': candidates[:4],
+        }
+
+    @app.post('/api/wechat/layout/apply-title')
+    def wechat_layout_apply_title(data: dict, user=Depends(current), db=Depends(get_db)):
+        draft_id = str(data.get('draft_id') or '').strip()
+        new_title = str(data.get('title') or '').strip()
+        if not new_title:
+            raise HTTPException(422, '标题不能为空')
+        if len(new_title) > 30:
+            raise HTTPException(422, '公众号标题不能超过 30 字')
+        draft = row_for(db, user, draft_id, 'drafts', write=True)
+        p = dict(draft.payload or {})
+        p['title'] = new_title
+        draft.payload = p
+        draft.updated_at = now()
+        audit(db, user, '优化公众号文章标题', f'{draft.id}:{new_title}')
+        db.commit()
+        return {'ok': True, 'draft_id': draft.id, 'title': new_title}
 
     @app.get('/api/audit')
     def audits(user=Depends(current), db=Depends(get_db)):
