@@ -293,6 +293,9 @@ test("文风进化全链路：默认写手采纳偏好/绑定专属风格包/回
     json: [{ id: "default:original-video-writer", name: "短视频写手", skill: "original-video-writer", kind: "content", version: 1, is_system: true }],
   }));
   await page.goto("/#drafts");
+  // Draft with all checks passed (全部通过) must NOT render the 「AI 修改建议」 button
+  await expect(page.getByRole("region", { name: "规则体检" })).toContainText("全部通过");
+  await expect(page.getByRole("button", { name: "AI 修改建议", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "适配改写" }).click();
   await page.getByLabel("改编文体").selectOption("original-video-writer");
   await page.getByLabel("口播骨架分型").selectOption("B");

@@ -52,7 +52,7 @@ test("积分系统端到端：页面真实业务操作扣分、失败免扣退�
       body: JSON.stringify({
         ip_id: ipId,
         title: "真实按钮扣分验证稿件",
-        body: "这是一篇用于验证审稿页真实点击 AI 修改建议按钮后成功扣减积分的完整测试文章正文内容，语言通顺。",
+        body: "## 一、核心要点\n这是一篇用于验证审稿页真实点击 **AI 修改建议** 按钮后成功扣减积分的完整测试文章正文内容。",
         skill: "gzh-writer",
         sources: [],
       }),
@@ -63,7 +63,7 @@ test("积分系统端到端：页面真实业务操作扣分、失败免扣退�
       body: JSON.stringify({
         ip_id: ipId,
         title: "失败退回验证稿件",
-        body: "请模拟上游模型报错 fail_me_please 以验证积分失败免扣并自动解冻预扣。",
+        body: "## 一、异常验证\n请模拟上游模型报错 fail_me_please 以验证积分失败免扣并自动解冻预扣。",
         skill: "gzh-writer",
         sources: [],
       }),

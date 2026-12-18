@@ -40,6 +40,7 @@ test("编辑口播时实时检查格式和对标重合度，保存前原稿不�
   await expect(editor.getByRole("region", { name: "规则体检" })).toContainText("私信领");
   await expect(editor.getByRole("region", { name: "规则体检" })).toContainText(/上限 16 字/);
   await expect(editor.getByRole("region", { name: "规则体检" })).toContainText("提示");
+  await expect(editor.getByRole("button", { name: "AI 修改建议", exact: true })).toBeVisible();
   const detail = await (await request.get("/api/drafts/" + saved.id)).json();
   expect(detail.body).toBe(reference);
 
@@ -47,6 +48,7 @@ test("编辑口播时实时检查格式和对标重合度，保存前原稿不�
   await editor.getByLabel("正文", { exact: true }).fill("先核对合同。步骤已整理成《家庭保单检查清单》一份。");
   await editor.getByRole("combobox", { name: "事实核验状态", exact: true }).selectOption("none");
   await expect(editor.getByRole("region", { name: "规则体检" })).toContainText("全部通过");
+  await expect(editor.getByRole("button", { name: "AI 修改建议", exact: true })).toHaveCount(0);
   await editor.getByRole("button", { name: "保存新版本", exact: true }).click();
   await expect(editor).not.toBeVisible();
   await expect(report).toContainText("0% 未超过 8%");
@@ -117,6 +119,7 @@ test("稿件体检定位排版标记，预填清理结果并由审核人保存",
   await expect(editor.getByLabel("简述", { exact: true })).toHaveValue("检查保障范围 #医疗险");
   expect((await (await request.get(path)).json()).body).toBe(body);
   await expect(editor.getByRole("region", { name: "规则体检" })).toContainText("全部通过");
+  await expect(editor.getByRole("button", { name: "AI 修改建议", exact: true })).toHaveCount(0);
   await editor.getByRole("button", { name: "保存新版本", exact: true }).click();
   await expect(editor).toBeHidden();
   await expect(page.locator(".script-body")).not.toContainText("##");

@@ -153,6 +153,7 @@ export function ReviewChecks({
   const rules = checks.filter(check => check.id !== "overlap");
   const failures = checks.filter(check => !check.passed && check.blocking).length;
   const advisories = checks.filter(check => !check.passed && !check.blocking).length;
+  const hasIssues = failures > 0 || advisories > 0;
   const groups = [
     { label: "需修正", items: rules.filter(check => !check.passed && check.blocking) },
     { label: "改稿提示", items: rules.filter(check => !check.passed && !check.blocking) },
@@ -266,7 +267,7 @@ export function ReviewChecks({
             <strong className={failures ? "review-fail-text" : advisories ? "review-warning-text" : "review-pass-text"}>
               {failures ? `${failures} 项需修正` : advisories ? `${advisories} 项改稿提示` : "全部通过"}
             </strong>
-            {draftData && onApplyAiSuggestion && (
+            {hasIssues && draftData && onApplyAiSuggestion && (
               <button
                 type="button"
                 className="review-ai-btn"

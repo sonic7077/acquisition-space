@@ -128,6 +128,7 @@ test("P0 补强全链路：审稿五关硬检与易错词表 + 适配改写 7 �
   // 1. Draft Review page shows 5-gate check, density telemetry, and Delivery Pack
   await page.goto("/#drafts");
   await expect(page.getByText("口播标点与用字复审")).toBeVisible();
+  await expect(page.getByRole("button", { name: "AI 修改建议", exact: true })).toBeVisible();
   await expect(page.getByText("一键清理正文分号")).toBeVisible();
   await expect(page.getByText(/密度监测：翻转句式 1\/3 · 台阶词 1\/2 · 升维词 0\/1/)).toBeVisible();
   await expect(page.getByText("录制与交付辅助清单（五关复审）")).toBeVisible();
