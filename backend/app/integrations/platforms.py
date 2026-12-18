@@ -576,6 +576,9 @@ def raw_author_followers(platform, raw) -> int | None:
 
 def raw_passes_prefilter(platform, raw, opts) -> bool:
     """Apply pre-admission engagement & low-fan viral filters BEFORE spending author/comment/transcript calls."""
+    # Official Douyin low-fan viral direct search (`low_fan_v3`) already curates hits upstream and does not participate in manual prefilters.
+    if platform == 'douyin' and str(opts.get('douyin_search_mode') or '') == 'low_fan_v3':
+        return True
     min_likes = int(opts.get('filter_min_likes') or 0)
     min_comments = int(opts.get('filter_min_comments') or 0)
     max_followers = int(opts.get('filter_max_followers') or 0)

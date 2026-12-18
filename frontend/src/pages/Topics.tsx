@@ -512,6 +512,7 @@ export default function Topics(
     }
     setShowLimitErrors(false);
     const perWord = Math.max(1, Math.min(maxVideos, Math.ceil(maxVideos / Math.max(1, terms.length))));
+    const skipPrefilter = platforms.includes('douyin') && douyinSearchMode === 'low_fan_v3';
     return {
       platforms,
       keywords: kwString,
@@ -527,10 +528,10 @@ export default function Topics(
       douyin_label_type: douyinLabelType,
       duration_filter: durationFilter,
       xhs_note_type: '不限',
-      filter_min_likes: parsedMinLikes,
-      filter_min_comments: parsedMinComments,
-      filter_max_followers: parsedMaxFollowers,
-      low_fan_only: lowFanOnly,
+      filter_min_likes: skipPrefilter ? 0 : parsedMinLikes,
+      filter_min_comments: skipPrefilter ? 0 : parsedMinComments,
+      filter_max_followers: skipPrefilter ? 0 : parsedMaxFollowers,
+      low_fan_only: skipPrefilter ? false : lowFanOnly,
       persona_filter_enabled: true,
       persona_ai_filter: Boolean(personaCtx?.ai_available),
       persona_exclude_terms: personaExcludeText.split(/[,，、\n;；]+/).map((s) => s.trim()).filter(Boolean).slice(0, 30),
@@ -944,6 +945,7 @@ export default function Topics(
               </div>;
             })}
 
+            {!(platforms.includes('douyin') && douyinSearchMode === 'low_fan_v3') && (
             <div className="topic-prefilter-panel">
               <div className="topic-prefilter-grid">
                 <div className="field">
@@ -983,6 +985,7 @@ export default function Topics(
                 <span>仅保留低粉高赞爆款（≤5万粉 · ≥300赞）</span>
               </label>
             </div>
+            )}
           </div>
           <div className="topic-search-footer">
             <div className="topic-search-meta">

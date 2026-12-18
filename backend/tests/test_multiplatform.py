@@ -595,6 +595,11 @@ def test_douyin_v3_low_fan_viral_mode(env):
         'max_videos': 10,
         'comment_limit': 0,
         'enrich_authors': True,
+        # Even if manual thresholds are supplied, Douyin `low_fan_v3` bypasses prefilter screening.
+        'filter_min_likes': 999999,
+        'filter_min_comments': 999,
+        'filter_max_followers': 10,
+        'low_fan_only': True,
     }).raise_for_status().json()
     assert res['options']['fixed_search_calls'] == 1
     assert res['estimated_calls'] == 1
