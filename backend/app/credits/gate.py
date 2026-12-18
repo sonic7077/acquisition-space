@@ -115,6 +115,14 @@ def compute_effective_precise(
     return _apply_rounding(amt, str(rule.rounding_mode or 'round_2'))
 
 
+def _is_not_found_error(exc: Exception) -> bool:
+    if not isinstance(exc, BlnkError) or isinstance(exc, (BlnkUnavailableError, InsufficientCreditsError)):
+        return False
+    if exc.status_code == 404:
+        return True
+    return 'not found' in str(exc).lower()
+
+
 class CreditsService:
     """Orchestrates Blnk double-entry holds, settlements, resets, compensations, and recorder."""
 
@@ -145,6 +153,126 @@ class CreditsService:
         self._ledger_id: str | None = (os.environ.get('BLNK_LEDGER_ID') or '').strip() or None
         self._stop_event = threading.Event()
         self._sweeper_thread: threading.Thread | None = None
+        if isinstance(self.blnk, InMemoryBlnkClient):
+            self._hydrate_in_memory_blnk()
+
+    def _hydrate_in_memory_blnk(self, only_user_id: str | None = None) -> None:
+        """Restore InMemoryBlnkClient ledgers, balances, and active INFLIGHT holds from credits_meta.db."""
+        if not isinstance(self.blnk, InMemoryBlnkClient):
+            return
+        try:
+            with self.CreditsSession() as db:
+                cfg = db.get(CreditRuleConfig, 'default')
+                if cfg and cfg.blnk_ledger_id:
+                    self.blnk.hydrate_ledger(cfg.blnk_ledger_id, LEDGER_NAME, {'app': 'acquisition-space'})
+                    if not self._ledger_id:
+                        self._ledger_id = cfg.blnk_ledger_id
+                if only_user_id is not None:
+                    row = db.get(UserBlnkAccount, str(only_user_id))
+                    acc_rows = [row] if row is not None else []
+                else:
+                    acc_rows = list(db.scalars(select(UserBlnkAccount)).all())
+                balance_by_user: dict[str, str] = {}
+                for acc in acc_rows:
+                    self.blnk.hydrate_balance(
+                        ledger_id=acc.blnk_ledger_id or self._ledger_id or LEDGER_NAME,
+                        balance_id=acc.blnk_balance_id,
+                        user_id=acc.user_id,
+                        balance_precise=int(acc.cached_balance_precise or 0),
+                        inflight_debit_precise=0,
+                    )
+                    balance_by_user[acc.user_id] = acc.blnk_balance_id
+                if not balance_by_user:
+                    return
+                tx_query = select(CreditTxMirror)
+                if only_user_id is not None:
+                    tx_query = tx_query.where(CreditTxMirror.user_id == str(only_user_id))
+                for tx_row in db.scalars(tx_query).all():
+                    if tx_row.idempotency_key:
+                        self.blnk.hydrate_reference(tx_row.idempotency_key)
+                    if tx_row.status == 'INFLIGHT' and tx_row.blnk_tx_id and int(tx_row.amount_precise or 0) > 0:
+                        bid = balance_by_user.get(tx_row.user_id)
+                        if bid:
+                            self.blnk.hydrate_inflight_hold(
+                                transaction_id=tx_row.blnk_tx_id,
+                                reference=tx_row.idempotency_key or f'hold:{tx_row.op_id or tx_row.id}',
+                                source=bid,
+                                destination='@Revenue:Usage',
+                                amount_precise=int(tx_row.amount_precise),
+                                description=tx_row.remark or '',
+                                meta_data={'user_id': tx_row.user_id, 'op_id': tx_row.op_id or ''},
+                            )
+        except Exception as exc:
+            log.warning('hydrate in-memory blnk state skipped: %s', exc)
+
+    def _refresh_ledger(self) -> str:
+        with self._ledger_lock:
+            self._ledger_id = None
+            lid = self.blnk.ensure_ledger(LEDGER_NAME, {'app': 'acquisition-space'})
+            self._ledger_id = lid
+            with self.CreditsSession() as db:
+                cfg = db.get(CreditRuleConfig, 'default')
+                if cfg:
+                    cfg.blnk_ledger_id = lid
+                    db.commit()
+            return lid
+
+    def _recover_missing_balance(
+        self,
+        *,
+        user_id: str,
+        user_role: str = 'member',
+        team_id: str | None = None,
+        acc: UserBlnkAccount,
+    ) -> UserBlnkAccount:
+        """Self-heal when a persisted blnk_balance_id returns 404 (in-memory restart or reset Blnk DB)."""
+        uid = str(user_id)
+        with self._user_lock(uid):
+            with self.CreditsSession() as db:
+                cur = db.get(UserBlnkAccount, uid)
+            if cur is not None and cur.blnk_balance_id != acc.blnk_balance_id:
+                return cur
+            target = cur or acc
+            if isinstance(self.blnk, InMemoryBlnkClient):
+                log.warning('recovering missing in-memory blnk balance %s for user=%s', target.blnk_balance_id, uid)
+                self._hydrate_in_memory_blnk(only_user_id=uid)
+                return target
+            log.warning(
+                'blnk balance %s missing for user=%s; recreating balance from cached state (%s)',
+                target.blnk_balance_id,
+                uid,
+                target.cached_balance_precise,
+            )
+            ledger_id = self._refresh_ledger()
+            new_bid = self.blnk.create_balance(ledger_id, uid, {'role': user_role, 'recovered_from': target.blnk_balance_id})
+            restore_amt = int(target.cached_balance_precise or 0)
+            if restore_amt == 0 and not target.initialized_at and user_role != 'admin':
+                rule = self.get_rule_config()
+                restore_amt = int(rule.new_user_default_precise or 0)
+            if restore_amt > 0:
+                self.blnk.transfer(
+                    source='@Grant:Init',
+                    destination=new_bid,
+                    amount_precise=restore_amt,
+                    reference=f'recover_bal:{uid}:{new_id()}',
+                    description='积分账本余额自动恢复',
+                    allow_overdraft=True,
+                    meta_data={'user_id': uid, 'entry_type': 'RECOVER_BALANCE', 'old_balance_id': target.blnk_balance_id},
+                )
+            with self.CreditsSession() as db:
+                row = db.get(UserBlnkAccount, uid)
+                if row:
+                    row.blnk_balance_id = new_bid
+                    row.blnk_ledger_id = ledger_id
+                    row.cached_balance_precise = restore_amt
+                    row.cached_inflight_precise = 0
+                    if restore_amt > 0 and not row.initialized_at:
+                        row.initialized_at = utc_now_iso()
+                    row.updated_at = utc_now_iso()
+                    db.commit()
+                    db.refresh(row)
+                    return row
+            return target
 
     def _user_lock(self, user_id: str) -> threading.RLock:
         with self._user_locks_guard:
@@ -298,7 +426,13 @@ class CreditsService:
                     return existing
             try:
                 ledger_id = self.ensure_ledger()
-                balance_id = self.blnk.create_balance(ledger_id, uid, {'role': user_role})
+                try:
+                    balance_id = self.blnk.create_balance(ledger_id, uid, {'role': user_role})
+                except BlnkError as exc:
+                    if not _is_not_found_error(exc):
+                        raise
+                    ledger_id = self._refresh_ledger()
+                    balance_id = self.blnk.create_balance(ledger_id, uid, {'role': user_role})
                 rule = self.get_rule_config()
                 init_amt = int(rule.new_user_default_precise or 0) if (grant_initial and user_role != 'admin') else 0
 
@@ -419,7 +553,13 @@ class CreditsService:
                 'blnk_connected': False,
             }
         try:
-            bal_p, inf_p = self._sync_account_cache(uid, acc.blnk_balance_id)
+            try:
+                bal_p, inf_p = self._sync_account_cache(uid, acc.blnk_balance_id)
+            except BlnkError as exc:
+                if not _is_not_found_error(exc):
+                    raise
+                acc = self._recover_missing_balance(user_id=uid, user_role=user_role, team_id=team_id, acc=acc)
+                bal_p, inf_p = self._sync_account_cache(uid, acc.blnk_balance_id)
             return {
                 'user_id': uid,
                 'role': user_role,
@@ -555,15 +695,29 @@ class CreditsService:
 
         try:
             ref = f'hold:{oid}'
-            tx = self.blnk.create_inflight_hold(
-                source=acc.blnk_balance_id,
-                destination='@Revenue:Usage',
-                amount_precise=reserved_precise,
-                reference=ref,
-                description=f'{label} 预扣冻结',
-                expiry_minutes=ttl_min,
-                meta_data={'user_id': uid, 'op_id': oid, 'action_key': action_key, 'ref_id': str(ref_id or '')},
-            )
+            try:
+                tx = self.blnk.create_inflight_hold(
+                    source=acc.blnk_balance_id,
+                    destination='@Revenue:Usage',
+                    amount_precise=reserved_precise,
+                    reference=ref,
+                    description=f'{label} 预扣冻结',
+                    expiry_minutes=ttl_min,
+                    meta_data={'user_id': uid, 'op_id': oid, 'action_key': action_key, 'ref_id': str(ref_id or '')},
+                )
+            except BlnkError as exc:
+                if not _is_not_found_error(exc):
+                    raise
+                acc = self._recover_missing_balance(user_id=uid, user_role=user_role, team_id=team_id, acc=acc)
+                tx = self.blnk.create_inflight_hold(
+                    source=acc.blnk_balance_id,
+                    destination='@Revenue:Usage',
+                    amount_precise=reserved_precise,
+                    reference=ref,
+                    description=f'{label} 预扣冻结',
+                    expiry_minutes=ttl_min,
+                    meta_data={'user_id': uid, 'op_id': oid, 'action_key': action_key, 'ref_id': str(ref_id or '')},
+                )
             bal_p, _inf_p = self._sync_account_cache(uid, acc.blnk_balance_id)
         except InsufficientCreditsError:
             avail = 0.0
@@ -713,22 +867,61 @@ class CreditsService:
 
         if success:
             try:
-                if actual_precise == hold.reserved_precise:
-                    tx = self.blnk.commit_inflight(hold.blnk_tx_id)
-                elif actual_precise <= 0:
-                    tx = self.blnk.void_inflight(hold.blnk_tx_id)
-                else:
-                    self.blnk.void_inflight(hold.blnk_tx_id)
-                    tx = self.blnk.transfer(
-                        source=hold.blnk_balance_id,
-                        destination='@Revenue:Usage',
-                        amount_precise=actual_precise,
-                        reference=f'commit_adj:{hold.op_id}',
-                        description=f'{hold.action_label} 实扣结算',
-                        allow_overdraft=True,
-                        meta_data={'user_id': hold.user_id, 'op_id': hold.op_id, 'action_key': hold.action_key},
-                    )
-                bal_p, _ = self._sync_account_cache(hold.user_id, hold.blnk_balance_id)
+                target_bid = hold.blnk_balance_id
+                try:
+                    if actual_precise == hold.reserved_precise:
+                        tx = self.blnk.commit_inflight(hold.blnk_tx_id)
+                    elif actual_precise <= 0:
+                        tx = self.blnk.void_inflight(hold.blnk_tx_id)
+                    else:
+                        self.blnk.void_inflight(hold.blnk_tx_id)
+                        tx = self.blnk.transfer(
+                            source=target_bid,
+                            destination='@Revenue:Usage',
+                            amount_precise=actual_precise,
+                            reference=f'commit_adj:{hold.op_id}',
+                            description=f'{hold.action_label} 实扣结算',
+                            allow_overdraft=True,
+                            meta_data={'user_id': hold.user_id, 'op_id': hold.op_id, 'action_key': hold.action_key},
+                        )
+                except BlnkError as exc:
+                    if not _is_not_found_error(exc) or actual_precise <= 0:
+                        raise
+                    log.warning('commit_inflight 404 for op=%s tx=%s; falling back to direct debit', hold.op_id, hold.blnk_tx_id)
+                    with self.CreditsSession() as db:
+                        acc_row = db.get(UserBlnkAccount, hold.user_id)
+                    if acc_row is not None:
+                        target_bid = acc_row.blnk_balance_id
+                    try:
+                        tx = self.blnk.transfer(
+                            source=target_bid,
+                            destination='@Revenue:Usage',
+                            amount_precise=actual_precise,
+                            reference=f'commit_fallback:{hold.op_id}',
+                            description=f'{hold.action_label} 实扣补记',
+                            allow_overdraft=True,
+                            meta_data={'user_id': hold.user_id, 'op_id': hold.op_id, 'action_key': hold.action_key},
+                        )
+                    except BlnkError as inner_exc:
+                        if not _is_not_found_error(inner_exc) or acc_row is None:
+                            raise
+                        acc_row = self._recover_missing_balance(
+                            user_id=hold.user_id,
+                            user_role=hold.user_role,
+                            team_id=hold.team_id,
+                            acc=acc_row,
+                        )
+                        target_bid = acc_row.blnk_balance_id
+                        tx = self.blnk.transfer(
+                            source=target_bid,
+                            destination='@Revenue:Usage',
+                            amount_precise=actual_precise,
+                            reference=f'commit_fallback:{hold.op_id}:r1',
+                            description=f'{hold.action_label} 实扣补记',
+                            allow_overdraft=True,
+                            meta_data={'user_id': hold.user_id, 'op_id': hold.op_id, 'action_key': hold.action_key},
+                        )
+                bal_p, _ = self._sync_account_cache(hold.user_id, target_bid)
                 with self.CreditsSession() as db:
                     mirror = db.scalar(select(CreditTxMirror).where(CreditTxMirror.op_id == hold.op_id))
                     if mirror:
@@ -764,6 +957,16 @@ class CreditsService:
                     error_message=error_message,
                 )
                 return {'op_id': hold.op_id, 'billing_status': 'BILLED', 'fail_open': True}
+            except BlnkError as exc:
+                log.warning('commit_inflight non-transient error for op=%s: %s', hold.op_id, exc)
+                self.recorder.finalize_op(
+                    hold.op_id,
+                    billing_status='BILLED' if actual_precise > 0 else 'NON_BILLABLE',
+                    op_status=op_status or 'succeeded',
+                    billed_precise=actual_precise,
+                    error_message=error_message,
+                )
+                return {'op_id': hold.op_id, 'billing_status': 'BILLED', 'billed': from_precise(actual_precise), 'lost': 0.0}
 
         # Failure path: void hold & check whether external resources were actually touched
         has_usage = self.recorder.has_external_usage(hold.op_id)
@@ -903,7 +1106,13 @@ class CreditsService:
         if acc is None:
             raise HTTPException(503, '积分账本服务暂不可用，无法执行重置')
         with self._user_lock(uid):
-            bal = self.blnk.get_balance(acc.blnk_balance_id)
+            try:
+                bal = self.blnk.get_balance(acc.blnk_balance_id)
+            except BlnkError as exc:
+                if not _is_not_found_error(exc):
+                    raise
+                acc = self._recover_missing_balance(user_id=uid, user_role=user_role, team_id=team_id, acc=acc)
+                bal = self.blnk.get_balance(acc.blnk_balance_id)
             diff = target_p - bal.balance_precise
             ref = f'admin_reset:{uid}:{new_id()}'
             tx_id = None
@@ -988,45 +1197,59 @@ class CreditsService:
 
         ref = f'admin_{mode}:{uid}:{new_id()}'
         with self._user_lock(uid):
-            if mode == 'deduct':
-                tx = self.blnk.transfer(
-                    source=acc.blnk_balance_id,
-                    destination='@Admin:Adjust',
-                    amount_precise=amt_p,
-                    reference=ref,
-                    description=remark or f'管理员扣减 {from_precise(amt_p):g} 积分',
-                    allow_overdraft=True,
-                    meta_data={'user_id': uid, 'operator_id': operator_id, 'entry_type': 'ADMIN_ADJUST'},
+            def _do_adjust(balance_id: str):
+                if mode == 'deduct':
+                    return (
+                        self.blnk.transfer(
+                            source=balance_id,
+                            destination='@Admin:Adjust',
+                            amount_precise=amt_p,
+                            reference=ref,
+                            description=remark or f'管理员扣减 {from_precise(amt_p):g} 积分',
+                            allow_overdraft=True,
+                            meta_data={'user_id': uid, 'operator_id': operator_id, 'entry_type': 'ADMIN_ADJUST'},
+                        ),
+                        'ADMIN_ADJUST',
+                        '管理员扣减',
+                        -amt_p,
+                    )
+                if mode == 'grant':
+                    return (
+                        self.blnk.transfer(
+                            source='@Admin:Grant',
+                            destination=balance_id,
+                            amount_precise=amt_p,
+                            reference=ref,
+                            description=remark or f'管理员赠送 {from_precise(amt_p):g} 积分',
+                            allow_overdraft=True,
+                            meta_data={'user_id': uid, 'operator_id': operator_id, 'entry_type': 'ADMIN_GRANT'},
+                        ),
+                        'ADMIN_GRANT',
+                        '管理员赠送',
+                        amt_p,
+                    )
+                return (
+                    self.blnk.transfer(
+                        source='@Admin:Recharge',
+                        destination=balance_id,
+                        amount_precise=amt_p,
+                        reference=ref,
+                        description=remark or f'管理员充值 {from_precise(amt_p):g} 积分',
+                        allow_overdraft=True,
+                        meta_data={'user_id': uid, 'operator_id': operator_id, 'entry_type': 'ADMIN_RECHARGE'},
+                    ),
+                    'ADMIN_RECHARGE',
+                    '管理员充值',
+                    amt_p,
                 )
-                entry_type = 'ADMIN_ADJUST'
-                label = '管理员扣减'
-                signed = -amt_p
-            elif mode == 'grant':
-                tx = self.blnk.transfer(
-                    source='@Admin:Grant',
-                    destination=acc.blnk_balance_id,
-                    amount_precise=amt_p,
-                    reference=ref,
-                    description=remark or f'管理员赠送 {from_precise(amt_p):g} 积分',
-                    allow_overdraft=True,
-                    meta_data={'user_id': uid, 'operator_id': operator_id, 'entry_type': 'ADMIN_GRANT'},
-                )
-                entry_type = 'ADMIN_GRANT'
-                label = '管理员赠送'
-                signed = amt_p
-            else:
-                tx = self.blnk.transfer(
-                    source='@Admin:Recharge',
-                    destination=acc.blnk_balance_id,
-                    amount_precise=amt_p,
-                    reference=ref,
-                    description=remark or f'管理员充值 {from_precise(amt_p):g} 积分',
-                    allow_overdraft=True,
-                    meta_data={'user_id': uid, 'operator_id': operator_id, 'entry_type': 'ADMIN_RECHARGE'},
-                )
-                entry_type = 'ADMIN_RECHARGE'
-                label = '管理员充值'
-                signed = amt_p
+
+            try:
+                tx, entry_type, label, signed = _do_adjust(acc.blnk_balance_id)
+            except BlnkError as exc:
+                if not _is_not_found_error(exc):
+                    raise
+                acc = self._recover_missing_balance(user_id=uid, user_role=user_role, team_id=team_id, acc=acc)
+                tx, entry_type, label, signed = _do_adjust(acc.blnk_balance_id)
 
             bal_p, inf_p = self._sync_account_cache(uid, acc.blnk_balance_id)
             with self.CreditsSession() as db:

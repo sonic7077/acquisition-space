@@ -298,6 +298,83 @@ class InMemoryBlnkClient:
             }
             return bid
 
+    def hydrate_ledger(self, ledger_id: str, name: str = LEDGER_NAME, meta_data: dict[str, Any] | None = None) -> None:
+        if not ledger_id:
+            return
+        with self._lock:
+            if ledger_id not in self._ledgers:
+                self._ledgers[ledger_id] = {'ledger_id': ledger_id, 'name': name, 'meta_data': meta_data or {}}
+
+    def hydrate_balance(
+        self,
+        *,
+        ledger_id: str,
+        balance_id: str,
+        user_id: str,
+        balance_precise: int,
+        inflight_debit_precise: int = 0,
+        meta_data: dict[str, Any] | None = None,
+    ) -> None:
+        if not balance_id:
+            return
+        with self._lock:
+            if ledger_id:
+                self.hydrate_ledger(ledger_id)
+            if balance_id not in self._balances:
+                bal = int(balance_precise or 0)
+                self._balances[balance_id] = {
+                    'balance_id': balance_id,
+                    'ledger_id': ledger_id or 'default',
+                    'balance': bal,
+                    'inflight_debit_balance': max(0, int(inflight_debit_precise or 0)),
+                    'inflight_credit_balance': 0,
+                    'credit_balance': max(0, bal),
+                    'debit_balance': max(0, -bal),
+                    'meta_data': {'user_id': user_id, **(meta_data or {})},
+                }
+
+    def hydrate_reference(self, reference: str) -> None:
+        if not reference:
+            return
+        with self._lock:
+            self._references.add(reference)
+
+    def hydrate_inflight_hold(
+        self,
+        *,
+        transaction_id: str,
+        reference: str,
+        source: str,
+        destination: str,
+        amount_precise: int,
+        description: str = '',
+        meta_data: dict[str, Any] | None = None,
+    ) -> None:
+        if not transaction_id or int(amount_precise or 0) <= 0:
+            return
+        with self._lock:
+            if transaction_id in self._transactions:
+                return
+            if not _is_internal_account(source) and source not in self._balances:
+                return
+            amt = int(amount_precise)
+            src = self._get_acc(source)
+            dst = self._get_acc(destination)
+            src['inflight_debit_balance'] += amt
+            dst['inflight_credit_balance'] += amt
+            if reference:
+                self._references.add(reference)
+            self._transactions[transaction_id] = {
+                'transaction_id': transaction_id,
+                'status': 'INFLIGHT',
+                'reference': reference,
+                'source': source,
+                'destination': destination,
+                'amount_precise': amt,
+                'description': description,
+                'meta_data': meta_data or {},
+            }
+
     def _ensure_system_balance(self, account: str) -> dict[str, Any]:
         if account not in self._balances:
             self._balances[account] = {

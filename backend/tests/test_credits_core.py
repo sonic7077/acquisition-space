@@ -352,3 +352,173 @@ def test_manage_backup_includes_credits_meta(tmp_path):
     assert 'credits_meta.db' in (out / 'backup-info.txt').read_text(encoding='utf-8')
     app.state.credits.stop()
     app.state.credits_engine.dispose()
+
+
+def test_in_memory_blnk_hydrates_after_restart_and_recovers_missing_balance(tmp_path):
+    """Regression test for HTTP 500 (`Balance not found`) after server restart with InMemoryBlnkClient."""
+    _, main_session = database(tmp_path / 'system.db')
+    engine1, cred_session1 = credits_database(tmp_path / 'credits_meta.db')
+    svc1 = CreditsService(
+        main_session_factory=main_session,
+        credits_session_factory=cred_session1,
+        blnk_client=InMemoryBlnkClient(),
+        async_writer=False,
+    )
+    try:
+        # User starts with 100 credits, spends 5 (balance=95), then creates a 5-credit INFLIGHT hold (available=90)
+        with svc1.billed_op(user_id='u_restart', user_role='leader', action_key='biz_ai_copywriting', ref_id='d1'):
+            svc1.recorder.record_sub_call(provider='apikey_fan_text', input_tokens=10, output_tokens=5)
+        hold_before_restart = svc1.reserve_credits(
+            user_id='u_restart',
+            user_role='leader',
+            action_key='biz_ai_copywriting',
+            ref_id='d2',
+        )
+        assert svc1.get_user_balance_summary('u_restart', 'leader') == {
+            'user_id': 'u_restart',
+            'role': 'leader',
+            'exempt': False,
+            'balance': 95.0,
+            'inflight': 5.0,
+            'available': 90.0,
+            'blnk_connected': True,
+        }
+    finally:
+        svc1.stop()
+        engine1.dispose()
+
+    # Simulate process restart: brand-new empty InMemoryBlnkClient pointing at the SAME persisted credits_meta.db
+    engine2, cred_session2 = credits_database(tmp_path / 'credits_meta.db')
+    fresh_blnk = InMemoryBlnkClient()
+    svc2 = CreditsService(
+        main_session_factory=main_session,
+        credits_session_factory=cred_session2,
+        blnk_client=fresh_blnk,
+        async_writer=False,
+    )
+    try:
+        # 1) Balance query succeeds without 404/500 and preserves exact balance + active inflight hold
+        summary = svc2.get_user_balance_summary('u_restart', 'leader')
+        assert summary['balance'] == 95.0
+        assert summary['inflight'] == 5.0
+        assert summary['available'] == 90.0
+
+        # 2) New reservation (e.g. pending-content generate) succeeds cleanly
+        hold_after = svc2.reserve_credits(
+            user_id='u_restart',
+            user_role='leader',
+            action_key='biz_ai_copywriting',
+            ref_id='d3',
+        )
+        assert svc2.get_user_balance_summary('u_restart', 'leader')['available'] == 85.0
+
+        # 3) Settling pre-restart inflight hold commits cleanly
+        res_pre = svc2.settle_by_op_id(hold_before_restart.op_id, success=True)
+        assert res_pre is not None and res_pre['billing_status'] == 'BILLED'
+        assert svc2.get_user_balance_summary('u_restart', 'leader')['balance'] == 90.0
+        assert svc2.get_user_balance_summary('u_restart', 'leader')['inflight'] == 5.0
+
+        # 4) Even if in-memory balances/transactions are wiped mid-flight, self-heal prevents 500 on query, reserve, admin adjust, and settle
+        fresh_blnk._balances.clear()
+        fresh_blnk._transactions.clear()
+        assert svc2.get_user_balance_summary('u_restart', 'leader')['balance'] == 90.0
+
+        fresh_blnk._balances.clear()
+        fresh_blnk._transactions.clear()
+        settle_fallback = svc2.settle_credits(hold_after, success=True)
+        assert settle_fallback['billing_status'] == 'BILLED'
+        assert svc2.get_user_balance_summary('u_restart', 'leader')['balance'] == 85.0
+
+        fresh_blnk._balances.clear()
+        adj = svc2.admin_adjust_credits(
+            user_id='u_restart',
+            user_role='leader',
+            team_id=None,
+            amount=15.0,
+            mode='recharge',
+            operator_id='admin',
+            remark='补发测试',
+        )
+        assert adj['balance'] == 100.0
+
+        fresh_blnk._balances.clear()
+        rst = svc2.admin_reset_credits(
+            user_id='u_restart',
+            user_role='leader',
+            team_id=None,
+            target_credits=50.0,
+            operator_id='admin',
+            remark='重置测试',
+        )
+        assert rst['balance'] == 50.0
+    finally:
+        svc2.stop()
+        engine2.dispose()
+
+
+def test_external_blnk_client_recovers_stale_balance_id_on_404(tmp_path):
+    """When a real Blnk DB is reset and old balance_id returns 404, CreditsService recreates it from cached state."""
+    from backend.app.credits import BlnkError, UserBlnkAccount
+
+    class FakeRemoteBlnk:
+        def __init__(self):
+            self._inner = InMemoryBlnkClient()
+
+        def close(self):
+            return self._inner.close()
+
+        def ensure_ledger(self, name='acquisition-credits', meta_data=None):
+            return self._inner.ensure_ledger(name, meta_data)
+
+        def create_balance(self, ledger_id, user_id, meta_data=None):
+            return self._inner.create_balance(ledger_id, user_id, meta_data)
+
+        def get_balance(self, balance_id):
+            return self._inner.get_balance(balance_id)
+
+        def transfer(self, **kw):
+            return self._inner.transfer(**kw)
+
+        def create_inflight_hold(self, **kw):
+            return self._inner.create_inflight_hold(**kw)
+
+        def commit_inflight(self, tx_id):
+            return self._inner.commit_inflight(tx_id)
+
+        def void_inflight(self, tx_id):
+            return self._inner.void_inflight(tx_id)
+
+    _, main_session = database(tmp_path / 'system.db')
+    engine, cred_session = credits_database(tmp_path / 'credits_meta.db')
+    fake_remote = FakeRemoteBlnk()
+    svc = CreditsService(
+        main_session_factory=main_session,
+        credits_session_factory=cred_session,
+        blnk_client=fake_remote,
+        async_writer=False,
+    )
+    try:
+        with svc.billed_op(user_id='u_ext', user_role='member', action_key='biz_ai_copywriting', ref_id='e1'):
+            pass
+        assert svc.get_user_balance_summary('u_ext', 'member')['balance'] == 95.0
+        with svc.CreditsSession() as db:
+            old_bid = db.get(UserBlnkAccount, 'u_ext').blnk_balance_id
+
+        # Simulate external Blnk wipe (old balance_id now 404s)
+        fake_remote._inner = InMemoryBlnkClient()
+        with pytest.raises(BlnkError):
+            fake_remote.get_balance(old_bid)
+
+        # Reserve credits should transparently recreate the balance with 95 credits and hold 5 -> 90 available
+        hold = svc.reserve_credits(user_id='u_ext', user_role='member', action_key='biz_ai_copywriting', ref_id='e2')
+        summary = svc.get_user_balance_summary('u_ext', 'member')
+        assert summary['balance'] == 95.0
+        assert summary['available'] == 90.0
+        with svc.CreditsSession() as db:
+            new_bid = db.get(UserBlnkAccount, 'u_ext').blnk_balance_id
+        assert new_bid != old_bid
+        svc.settle_credits(hold, success=True)
+        assert svc.get_user_balance_summary('u_ext', 'member')['balance'] == 90.0
+    finally:
+        svc.stop()
+        engine.dispose()
