@@ -107,7 +107,7 @@ def test_writer_evolution_adopt_rollback_isolation_oral_mix_and_derivatives(tmp_
             assert ctx['writing_strategy']['style_pack']['from_writer_default'] is True
             assert len(ctx['writing_strategy']['style_pack']['crystals_used']) <= 1
 
-            # Also verify P2 auto 38-topic crystal injection when no style pack is bound (gzh-writer)
+            # Verify unbound gzh-writer auto-matches `writing-agent-pro` style pack from title + body
             ctx_gzh = {'prompt': '公众号基础提示词。\n'}
             apply_writing_skill_strategy(
                 ctx_gzh,
@@ -117,8 +117,11 @@ def test_writer_evolution_adopt_rollback_isolation_oral_mix_and_derivatives(tmp_
                 db=db,
                 user=ua_row,
             )
-            assert '38主题自动匹配写法晶体骨架' in ctx_gzh['prompt']
-            assert ctx_gzh['writing_strategy']['auto_crystals']['titles']
+            assert 'writing-agent-pro' in ctx_gzh['prompt']
+            assert ctx_gzh['writing_strategy']['writer_spec']['engine'] == 'writing-agent-pro'
+            assert ctx_gzh['writing_strategy']['style_pack']['auto_matched'] is True
+            assert ctx_gzh['writing_strategy']['style_pack']['primary_style']
+            assert ctx_gzh['strategy_routing_pending']['mode'] == 'style_pack'
 
         # 5. Pending-publication 4-channel derivative generation wires strategy + evolution into jobs!
         # Bind custom pack to gzh-writer too and trigger derivative generation on approved draft d1
@@ -144,3 +147,269 @@ def test_writer_evolution_adopt_rollback_isolation_oral_mix_and_derivatives(tmp_
         assert rb.status_code == 200, rb.text
         assert rb.json()['version'] == 1
         assert rb.json()['default_style_pack'] == ''
+
+
+def test_rebuilt_four_pillar_writing_workflow(tmp_path, monkeypatch):
+    """End-to-end verification for all 4 rebuilt workflow pillars:
+    1) Distillation syncs to `writer-self-evolve` hub & daily scheduled job upgrades writer norms.
+    2) Linked customer demand activates `customer-needs-miner` and highlights `demand_highlights` on drafts.
+    3) `ip-writer-skill-builder` generic material init rewrite integrates Boss Manual (`owner-manual`).
+    4) Dual-track core specs (oral=koubo / gzh+tietu+moments=writing-agent-pro) + LLM semantic routing for unbound packs.
+    """
+    import json
+    from datetime import datetime, timedelta, timezone
+    import httpx
+    from backend.app.db import User
+    from backend.app.integrations.writing_skills import enrich_writing_strategy_with_llm
+    from backend.app.writing_evolution import EVOLVE_SCHED_KIND, run_due_writer_evolve_schedules
+    from backend.app.worker import run_once
+
+    app = create_app(tmp_path)
+    with TestClient(app) as admin, TestClient(app) as user_a:
+        _login(admin, 'admin', 'admin')
+        team = admin.post('/api/teams', json={'name': '全链路测试组'}).json()
+        ip = admin.post('/api/ips', json={'name': '张总测试IP', 'positioning': '家庭保险规划', 'team_id': team['id']}).json()
+        assert admin.post('/api/users', json={
+            'username': 'boss_a', 'password': 'Password123!', 'name': '张总',
+            'role': 'leader', 'team_id': team['id'], 'ip_ids': [ip['id']],
+        }).status_code in (200, 201)
+        assert admin.put('/api/settings', json={
+            'model': {'enabled': True, 'base_url': 'https://api.example.com/v1', 'model': 'gpt-test', 'api_key': 'sk-test-123'},
+        }).status_code == 200
+
+        _login(user_a, 'boss_a', 'Password123!')
+
+        # --- Pillar 1: Distillation -> `writer-self-evolve` hub sync -> Daily scheduled evolution ---
+        d_gzh = user_a.post('/api/drafts', json={
+            'ip_id': ip['id'],
+            'title': '居民养老险提前交怎么核对',
+            'skill': 'gzh-writer',
+            'body': '想提前交明年居民养老险，先确认参保地有没有开放。第一步查渠道，第二步核对年份。具体以当地经办机构为准。',
+            'fact_status': 'none',
+        }).json()
+        assert user_a.post(f"/api/drafts/{d_gzh['id']}/approve", json={'version': 1}).status_code == 200
+
+        dist = user_a.post('/api/writing/preferences/distill', json={'style_key': '公众号通用', 'force': True})
+        assert dist.status_code == 200, dist.text
+        dist_json = dist.json()
+        assert dist_json['evolve_sync']['synced'] is True
+        assert 'gzh-writer' in dist_json['evolve_sync']['target_skills']
+
+        hub_before = user_a.get('/api/writing/evolve-hub').json()
+        assert hub_before['skill_installed'] is True
+        assert any(w['skill'] == 'gzh-writer' for w in hub_before['pending_writers'])
+
+        # Configure daily schedule and make it due -> trigger daily runner
+        sched_res = user_a.put('/api/writing/evolve-hub/schedule', json={'enabled': True, 'daily_hour': 4, 'daily_minute': 30})
+        assert sched_res.status_code == 200
+        assert sched_res.json()['daily_hour'] == 4
+
+        with app.state.Session() as db:
+            ua = db.scalar(select(User).where(User.username == 'boss_a'))
+            srow = db.scalar(select(Record).where(Record.kind == EVOLVE_SCHED_KIND, Record.owner_id == ua.id))
+            assert srow is not None
+            srow.payload = {**(srow.payload or {}), 'next_run_at': (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()}
+            db.commit()
+
+        executed = run_due_writer_evolve_schedules(app)
+        assert executed == 1
+
+        # Verify gzh-writer overlay received synthesized writing_norms & structure_rules from `writer-self-evolve`
+        ov_list = user_a.get('/api/writing/writer-overlays').json()['items']
+        gzh_ov = next(x for x in ov_list if x['skill'] == 'gzh-writer')
+        assert gzh_ov['version'] >= 1
+        assert gzh_ov['evolved_by_skill'] is True
+        assert len(gzh_ov['writing_norms']) >= 2
+        assert len(gzh_ov['structure_rules']) >= 2
+
+        # --- Pillar 2 & 3: Boss Manual + ip-writer-skill-builder generic init + customer-needs-miner highlights ---
+        with app.state.Session() as db:
+            ua = db.scalar(select(User).where(User.username == 'boss_a'))
+            kb_boss = Record(
+                id='kb-boss-manual-1',
+                kind='knowledge',
+                owner_id=ua.id,
+                payload={
+                    'title': '张总·老板说明书',
+                    'category_id': 'owner-manual',
+                    'category_path': '1-老板说明书/老板说明书',
+                    'status': 'verified',
+                    'hash': 'hash-boss-1',
+                    'path': '1-老板说明书/张总·老板说明书.md',
+                    'text': '我是10年资深家庭保险规划顾问张总，服务30-45岁中产家庭，主讲重疾险与医疗险避坑，称呼观众为朋友们，绝不承诺理赔。',
+                },
+            )
+            mat = Record(
+                id='mat-viral-1',
+                kind='materials',
+                owner_id=ua.id,
+                payload={
+                    'title': '35岁买重疾险别踩这3个坑',
+                    'body': '很多人买重疾险只看保额不看癌症特药和免责条款。',
+                    'platform': '抖音',
+                    'status': 'pending',
+                },
+            )
+            lead = Record(
+                id='lead-need-1',
+                kind='leads',
+                owner_id=ua.id,
+                payload={
+                    'material_id': 'mat-viral-1',
+                    'body': '我有甲状腺结节2级，35岁预算5000能买哪款重疾险？会不会被拒保？',
+                    'content_type': '需求',
+                    'intent': '问方案',
+                    'effective_demand': True,
+                    'likes': 18,
+                },
+            )
+            db.add_all([kb_boss, mat, lead])
+            db.commit()
+
+        preview = user_a.post('/api/materials/mat-viral-1/writing/context', json={
+            'writer_id': 'default:ip-writer-skill-builder',
+            'writer_version': 1,
+            'reference': '买重疾险先看这三点：第一看特药清单，第二看体检异常能不能过，第三看续保和等待期。',
+            'need_id': 'lead-need-1',
+            'koubo_route': 'auto',
+        })
+        assert preview.status_code == 200, preview.text
+        pctx = preview.json()
+        assert '已集成《老板说明书》' in pctx['prompt']
+        assert '10年资深家庭保险规划顾问张总' in pctx['prompt']
+        assert '初始化写手（ip-writer-skill-builder）爆款素材通用初改规范' in pctx['prompt']
+        assert '客户需求挖掘写手（customer-needs-miner）联动分析指令' in pctx['prompt']
+        assert 'gameworld-science-koubo' in pctx['prompt']
+        assert pctx['owner_manual_integrated']['title'] == '张总·老板说明书'
+        assert pctx['demand_mining_enabled'] is True
+
+        # Queue & run worker job with mock LLM returning `demand_highlights`
+        submit_job = user_a.post('/api/materials/mat-viral-1/writing', json={
+            'writer_id': 'default:ip-writer-skill-builder',
+            'writer_version': 1,
+            'reference': '买重疾险先看这三点：第一看特药清单，第二看体检异常能不能过，第三看续保和等待期。',
+            'need_id': 'lead-need-1',
+            'koubo_route': 'auto',
+            'request_id': 'req-four-pillar-1',
+        })
+        assert submit_job.status_code == 200, submit_job.text
+        job_id = submit_job.json()['id']
+
+        mock_draft_json = json.dumps({
+            'title': '有结节还能买重疾险吗',
+            'cover': '结节买重疾先看3步',
+            'body': '朋友们，体检发现甲状腺结节别慌，先别直接乱买。第一看结节分级，第二看五档结论差别，第三按预算做规划。',
+            'publish_copy': '甲状腺结节投保重疾险先看分级与通道差异，附三步自查法。',
+            'tags': ['重疾险', '甲状腺结节'],
+            'comment_insights': '客户主要担心结节被拒保和预算5000够不够。',
+            'fact_check': '以实际条款与审核结论为准。',
+            'extras': '',
+            'demand_highlights': [
+                '【核心痛点】35岁带甲状腺结节2级，担心直接被拒保且预算约5000元。',
+                '【必答问题】说清标准体/除外/加费/延期/拒保五档差别，不把除外说成拒保。',
+                '【落地动作】先整理近半年超声复查报告再走智能通道试算。',
+            ],
+        }, ensure_ascii=False)
+
+        import backend.app.worker as worker_mod
+
+        class _FakeWorkerClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def post(self, url, **kwargs):
+                return httpx.Response(
+                    200,
+                    json={'choices': [{'message': {'content': mock_draft_json}}]},
+                    request=httpx.Request('POST', url),
+                )
+
+        monkeypatch.setattr(worker_mod.httpx, 'Client', _FakeWorkerClient)
+        try:
+            assert run_once(app)
+        finally:
+            monkeypatch.undo()
+
+        job_done = user_a.get(f'/api/jobs/{job_id}').json()
+        assert job_done['status'] == 'completed', job_done
+        draft_res = user_a.get(f"/api/drafts/{job_done['draft_id']}").json()
+        assert draft_res['owner_manual_integrated']['title'] == '张总·老板说明书'
+        assert len(draft_res['demand_highlights']) == 3
+        assert draft_res['demand_highlights'][0].startswith('【核心痛点】')
+
+        # User can freely trim/delete a highlight via PATCH /api/drafts/{id}
+        trimmed = user_a.patch(f"/api/drafts/{job_done['draft_id']}", json={
+            'version': draft_res['version'],
+            'demand_highlights': draft_res['demand_highlights'][:1],
+        })
+        assert trimmed.status_code == 200, trimmed.text
+        assert len(trimmed.json()['demand_highlights']) == 1
+
+        # --- Pillar 4: LLM semantic routing for unbound `writing-agent-pro` & `gameworld-science-koubo` ---
+        def _route_mock(request: httpx.Request) -> httpx.Response:
+            req_obj = json.loads(request.content.decode('utf-8'))
+            sys_msg = str((req_obj.get('messages') or [{}])[0].get('content') or '')
+            if 'writing-agent-pro' in sys_msg:
+                ans = json.dumps({
+                    'primary_style': '普通人理财陪伴型',
+                    'secondary_style': '温柔案例陪伴型',
+                    'reason': '文章围绕家庭退休养老金储备与长期钱包安排，最契合普通人理财陪伴型。',
+                    'content_focus': '从退休每月现金流缺口切入，温和讲清缴费年份与领取规划。',
+                }, ensure_ascii=False)
+            else:
+                ans = json.dumps({
+                    'route': 'C',
+                    'reason': '正文围绕甲状腺结节能否投保，属于典型 C 体况型核保问题。',
+                    'audience_angle': '先读报告原文去掉恐吓，再讲齐五档结论与智能通道差别。',
+                }, ensure_ascii=False)
+            return httpx.Response(200, json={'choices': [{'message': {'content': ans}}]})
+
+        app.state.enable_llm_routing = True
+        app.state.llm_routing_transport = httpx.MockTransport(_route_mock)
+        with app.state.Session() as db:
+            ua = db.scalar(select(User).where(User.username == 'boss_a'))
+            # Unbound moments-writer -> LLM upgrades to writing-agent-pro `普通人理财陪伴型`
+            ctx_m = {'prompt': '朋友圈基础提示词。\n'}
+            apply_writing_skill_strategy(
+                ctx_m,
+                skill='moments-writer',
+                topic='40岁开始给家里准备退休养老金晚不晚',
+                reference_text='很多中年家庭担心退休后每月收入断档，想提前规划一笔稳定现金流。',
+                db=db,
+                user=ua,
+            )
+            assert ctx_m['writing_strategy']['writer_spec']['engine'] == 'writing-agent-pro'
+            assert 'koubo' not in ctx_m['writing_strategy']
+            enrich_writing_strategy_with_llm(
+                app, db, ua, ctx_m,
+                base_url='https://api.example.com/v1', api_key='sk-test', model_name='gpt-test',
+            )
+            assert ctx_m['writing_strategy']['style_pack']['primary_style'] == '普通人理财陪伴型'
+            assert ctx_m['writing_strategy']['style_pack']['ai_matched'] is True
+            assert '大模型深度理解后确定的最终风格包' in ctx_m['prompt']
+
+            # Unbound original-video-writer -> stays strictly on `gameworld-science-koubo` (NO writing-agent-pro style pack)
+            ctx_v = {'prompt': '短视频基础提示词。\n', 'word_limit': 600}
+            apply_writing_skill_strategy(
+                ctx_v,
+                skill='original-video-writer',
+                topic='体检查出甲状腺结节还能买保险吗',
+                reference_text='35岁体检查出结节2级，担心直接被拒保。',
+                db=db,
+                user=ua,
+            )
+            assert ctx_v['writing_strategy']['writer_spec']['engine'] == 'gameworld-science-koubo'
+            assert 'style_pack' not in ctx_v['writing_strategy']
+            enrich_writing_strategy_with_llm(
+                app, db, ua, ctx_v,
+                base_url='https://api.example.com/v1', api_key='sk-test', model_name='gpt-test',
+            )
+            assert ctx_v['writing_strategy']['koubo']['route'] == 'C'
+            assert ctx_v['writing_strategy']['koubo']['ai_matched'] is True
+            assert '大模型深度理解后确定的最终口播分型' in ctx_v['prompt']

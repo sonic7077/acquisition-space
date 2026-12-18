@@ -1,7 +1,7 @@
 import { Pagination, usePagination, PaginatedList } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Search, Plus } from "lucide-react";
+import { Search, Plus, Sparkles, ArrowDownToLine, Trash2 } from "lucide-react";
 import { post, patch, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice, fmt, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
@@ -44,12 +44,41 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
   }, [c.initialDraftId, filteredDrafts, draftPage]);
   const current = rows.find((d) => d.id === selected) || rows[0];
   const demand = current?.demand_snapshot;
+  const demandHighlights: string[] = Array.isArray(current?.demand_highlights) ? current.demand_highlights : [];
   const isAnalysisOnly = (current?.checks as ReviewCheck[] | undefined)?.some(check => check.id === "analysis" && !check.passed);
   const skillName = skills.find(skill => skill.id === current?.skill)?.name;
   const editBaseline = useRef<Row | null>(null);
   const availableKnowledge = verifiedKnowledge(knowledge);
   const publishCopyLength = Array.from(edit?.publish_copy ?? "").length;
   const publishCopyTooLong = publishCopyLength > PUBLISH_COPY_LIMIT;
+  const [hlBusy, setHlBusy] = useState(false);
+
+  function splitHighlightTag(item: string): { tag: string; text: string } {
+    const m = /^【([^】]{1,12})】\s*(.*)$/.exec(item.trim());
+    if (m) return { tag: m[1], text: m[2] || item };
+    return { tag: "需求要点", text: item };
+  }
+
+  async function updateHighlights(draft: Row, nextList: string[], msg: string) {
+    if (hlBusy || draft.read_only) return;
+    setHlBusy(true);
+    try {
+      await c.run(
+        () => patch("/drafts/" + draft.id, { version: draft.version, demand_highlights: nextList }),
+        msg,
+      );
+    } finally {
+      setHlBusy(false);
+    }
+  }
+
+  function insertHighlightsIntoEditor(draft: Row, items: string[]) {
+    if (!items.length) return;
+    const addition = items.map((s) => s.replace(/^【[^】]+】\s*/, "")).join("\n");
+    const nextBody = [String(draft.body || "").trim(), addition].filter(Boolean).join("\n\n");
+    openEditor(draft, { body: nextBody });
+    c.notify("已将所选需求挖掘要点带入正文编辑区，可直接修改、删减后点击「保存新版本」");
+  }
 
   function cleanedDraft(draft: Row, fields: CleanedFields) {
     return { ...draft, ...fields };
@@ -248,7 +277,143 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                   <button className="text-button" type="button" onClick={() => setRewrite(current)}>适配改写</button>
                 </div>
               </div>
-              {current.writer_snapshot&&<Notice>写手：{current.writer_snapshot.name}{current.skill !== "viral-rewrite-writer" && current.word_limit ? ` · 正文上限${current.word_limit}字` : ""}{current.writing_strategy?.koubo?.name ? ` · 口播分型：${current.writing_strategy.koubo.name}` : ""}{current.writing_strategy?.style_pack?.primary_style ? ` · 风格包：${current.writing_strategy.style_pack.primary_style}${current.writing_strategy.style_pack.secondary_style ? ` + ${current.writing_strategy.style_pack.secondary_style}` : ""}` : ""}{current.parent_draft_id?" · 由原稿生成":""}</Notice>}
+              {current.writer_snapshot && (
+                <Notice>
+                  写手：{current.writer_snapshot.name}
+                  {current.owner_manual_integrated?.title ? ` · 已集成《${current.owner_manual_integrated.title}》` : ""}
+                  {current.skill !== "viral-rewrite-writer" && current.word_limit ? ` · 正文上限${current.word_limit}字` : ""}
+                  {current.writing_strategy?.koubo?.name
+                    ? ` · 口播规范（gameworld-science-koubo）：${current.writing_strategy.koubo.name}${current.writing_strategy.koubo.ai_matched ? " · 大模型智能分流" : ""}`
+                    : ""}
+                  {current.writing_strategy?.style_pack?.primary_style
+                    ? ` · 风格规范（writing-agent-pro）：${current.writing_strategy.style_pack.primary_style}${current.writing_strategy.style_pack.secondary_style ? ` + ${current.writing_strategy.style_pack.secondary_style}` : ""}${current.writing_strategy.style_pack.auto_matched ? (current.writing_strategy.style_pack.ai_matched ? " · 大模型智能匹配" : " · 智能匹配") : ""}`
+                    : ""}
+                  {current.parent_draft_id ? " · 由原稿生成" : ""}
+                </Notice>
+              )}
+              {demandHighlights.length > 0 && (
+                <section
+                  data-testid="demand-highlights-card"
+                  aria-label="客户需求挖掘要点高亮"
+                  style={{
+                    margin: "12px 0",
+                    padding: "14px 16px",
+                    borderRadius: 12,
+                    border: "1.5px solid #f59e0b",
+                    background: "linear-gradient(135deg, #fffbeb 0%, #fef3c7 100%)",
+                    display: "grid",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "#92400e", fontSize: 14 }}>
+                        <Sparkles size={15} />
+                        客户需求挖掘要点（高亮参考 · 共 {demandHighlights.length} 条）
+                      </strong>
+                      <span
+                        style={{
+                          fontSize: 11,
+                          padding: "2px 8px",
+                          borderRadius: 999,
+                          background: "#fef08a",
+                          color: "#854d0e",
+                          fontWeight: 600,
+                        }}
+                      >
+                        由客户需求挖掘写手提炼 · 可自由删减或改造
+                      </span>
+                    </div>
+                    {!current.read_only && (
+                      <div className="button-row">
+                        <button
+                          type="button"
+                          className="text-button"
+                          disabled={hlBusy}
+                          onClick={() => insertHighlightsIntoEditor(current, demandHighlights)}
+                        >
+                          <ArrowDownToLine size={13} />
+                          全部插入正文编辑
+                        </button>
+                        <button
+                          type="button"
+                          className="text-button"
+                          disabled={hlBusy}
+                          onClick={() => void updateHighlights(current, [], "已清空本次需求挖掘高亮要点")}
+                        >
+                          <Trash2 size={13} />
+                          全部移除
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <div style={{ display: "grid", gap: 8 }}>
+                    {demandHighlights.map((hl, idx) => {
+                      const parsed = splitHighlightTag(hl);
+                      return (
+                        <div
+                          key={`${idx}-${hl.slice(0, 16)}`}
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            background: "rgba(255, 255, 255, 0.85)",
+                            border: "1px solid #fde68a",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "baseline", gap: 8, flex: 1, fontSize: 13, lineHeight: 1.55, color: "#451a03" }}>
+                            <span
+                              style={{
+                                flexShrink: 0,
+                                fontSize: 11,
+                                fontWeight: 700,
+                                padding: "1px 7px",
+                                borderRadius: 6,
+                                background: "#f59e0b",
+                                color: "#fff",
+                              }}
+                            >
+                              {parsed.tag}
+                            </span>
+                            <span>{parsed.text}</span>
+                          </div>
+                          {!current.read_only && (
+                            <div style={{ display: "inline-flex", gap: 4, flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="text-button"
+                                disabled={hlBusy}
+                                title="带入编辑框正文以便改写或融合"
+                                onClick={() => insertHighlightsIntoEditor(current, [hl])}
+                              >
+                                插入正文
+                              </button>
+                              <button
+                                type="button"
+                                className="text-button"
+                                disabled={hlBusy}
+                                title="不需要此条要点，直接删去"
+                                onClick={() =>
+                                  void updateHighlights(
+                                    current,
+                                    demandHighlights.filter((_, i) => i !== idx),
+                                    "已删除该条需求要点",
+                                  )
+                                }
+                              >
+                                删去
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
               {demand && (
                 <details className="draft-output-details">
                   <summary>{demand.source_kind === 'leads' ? '来源线索' : `关联需求：${demand.title}`} · 提交时快照</summary>
@@ -358,6 +523,40 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
             <Field label="封面字">
               <input name="cover" value={edit.cover ?? ""} onChange={event => setEdit({ ...edit, cover: event.target.value })} />
             </Field>
+            {Array.isArray(edit.demand_highlights) && edit.demand_highlights.length > 0 && (
+              <div
+                style={{
+                  margin: "8px 0 12px",
+                  padding: "10px 12px",
+                  borderRadius: 10,
+                  border: "1px solid #f59e0b",
+                  background: "#fffbeb",
+                  display: "grid",
+                  gap: 6,
+                  fontSize: 12,
+                }}
+              >
+                <strong style={{ color: "#92400e" }}>✨ 需求挖掘高亮要点（点击可一键追加到正文进行改写）</strong>
+                {(edit.demand_highlights as string[]).map((hl, idx) => (
+                  <div key={idx} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <span style={{ color: "#451a03", flex: 1 }}>{hl}</span>
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => {
+                        const clean = hl.replace(/^【[^】]+】\s*/, "");
+                        setEdit({
+                          ...edit,
+                          body: [String(edit.body || "").trim(), clean].filter(Boolean).join("\n\n"),
+                        });
+                      }}
+                    >
+                      追加到正文
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
             <Field label="正文">
               <textarea
                 name="body"

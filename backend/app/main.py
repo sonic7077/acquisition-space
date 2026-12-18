@@ -197,6 +197,11 @@ def create_app(data_dir=None):
         except Exception:
             pass
         try:
+            from .writing_evolution import start_writer_evolve_schedule_loop
+            start_writer_evolve_schedule_loop(_app)
+        except Exception:
+            pass
+        try:
             from .integrations.guizang_runtime import ensure_guizang_runtime_async
             ensure_guizang_runtime_async(folder)
         except Exception:
@@ -2299,6 +2304,18 @@ def create_app(data_dir=None):
         history = list(row.payload.get('history', []))
         history.append({k: row.payload.get(k) for k in ('version', 'skill', 'title', 'body', 'publish_copy', 'fact_status')})
         patch = {k: v for k, v in data.items() if k in ('skill', 'title', 'body', 'publish_copy', 'reference', 'cover', 'fact_status')}
+        if 'demand_highlights' in data:
+            raw_hl = data.get('demand_highlights')
+            if raw_hl is None:
+                patch['demand_highlights'] = []
+            elif isinstance(raw_hl, list):
+                patch['demand_highlights'] = [
+                    str(item).strip()[:240]
+                    for item in raw_hl[:12]
+                    if isinstance(item, str) and item.strip()
+                ]
+            else:
+                raise HTTPException(422, '需求要点必须为字符串列表')
         if 'skill' in patch:
             if patch['skill'] not in SKILLS:
                 raise HTTPException(422, '未知写手能力')

@@ -134,12 +134,10 @@ export default function WritingStrategyPicker({
 
   if (isOral && meta.koubo_skill?.installed) {
     const routes = meta.koubo_skill.routes || [];
-    const packs = meta.style_pack_skill?.packs || [];
     const selectedId = value.koubo_route || "auto";
     const activeRoute = routes.find((r) => r.id === selectedId) || routes[0];
     const effectiveId = selectedId === "auto" ? String(detected?.route || "") : selectedId;
     const needsWorld = effectiveId === "A" || effectiveId === "E";
-    const oralStyle = value.primary_style || "";
 
     return (
       <div
@@ -156,18 +154,18 @@ export default function WritingStrategyPicker({
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
           <strong style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}>
-            <Compass size={14} /> 口播题材五分法分流（gameworld-science-koubo）
+            <Compass size={14} /> 视频口播专属规范（gameworld-science-koubo）
           </strong>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             {selectedId === "auto" && detected?.short_label && (
               <span className="badge good">
-                自动判定：{detected.short_label}
+                智能分流预判：{detected.short_label}
               </span>
             )}
-            {oralStyle && (
-              <span className="badge good">
+            {selectedId === "auto" && (
+              <span className="badge">
                 <Sparkles size={11} style={{ marginRight: 3 }} />
-                叠加文风：{oralStyle}
+                生成时由大模型深度研判
               </span>
             )}
           </div>
@@ -178,30 +176,13 @@ export default function WritingStrategyPicker({
               aria-label="口播骨架分型"
               disabled={disabled}
               value={selectedId}
-              onChange={(e) => onChange({ ...value, koubo_route: e.target.value })}
+              onChange={(e) => onChange({ ...value, koubo_route: e.target.value, primary_style: "", secondary_style: "" })}
             >
               {routes.map((r) => (
                 <option key={r.id} value={r.id}>{r.name}</option>
               ))}
             </select>
           </Field>
-          {packs.length > 0 && (
-            <Field label="叠加文风风格包（可选 · 含 16 维专属风格）">
-              <select
-                aria-label="口播叠加文风风格包"
-                disabled={disabled}
-                value={oralStyle}
-                onChange={(e) => onChange({ ...value, primary_style: e.target.value, secondary_style: "" })}
-              >
-                <option value="">自动沿用写手默认（不额外叠加）</option>
-                {packs.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.is_custom ? `★ 专属 · ${p.name}` : p.name}（{p.fit}）
-                  </option>
-                ))}
-              </select>
-            </Field>
-          )}
           {needsWorld && (
             <Field label="专属类比世界名（仅解释/混合型）">
               <input
@@ -219,7 +200,7 @@ export default function WritingStrategyPicker({
           {selectedId === "auto" && detected?.reason
             ? String(detected.reason)
             : activeRoute?.description}
-          {" "}五分法管骨架与口播硬规范（0 分号、避「核」字、价格量级+摊月），叠加风格包管语气温度与表达禁忌，并按 38 主题自动轻注 ≤1 条钩子晶体。
+          {" "}视频口播统一执行 gameworld-science-koubo 规范（五分法骨架、0 分号、避「核」字、价格量级+摊月、5 道门控与配音易错词）；未指定分型时将由大模型结合标题与正文自动匹配最契合路线。
         </p>
       </div>
     );
@@ -258,12 +239,17 @@ export default function WritingStrategyPicker({
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
           <strong style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}>
-            <Layers size={14} /> 匿名风格包与主辅混搭（writing-agent-pro · 7 套保险/理财风格）
+            <Layers size={14} /> 公众号 / 图文贴 / 朋友圈专属规范（writing-agent-pro）
           </strong>
-          {primaryObj && (
+          {primaryObj ? (
             <span className="badge good">
               <Sparkles size={11} style={{ marginRight: 3 }} />
               {secondary ? `${primary} + ${secondary}` : `${primary} · ${primaryObj.crystal_count} 条晶体`}
+            </span>
+          ) : (
+            <span className="badge good">
+              <Sparkles size={11} style={{ marginRight: 3 }} />
+              未绑定时由大模型结合标题与正文自动匹配
             </span>
           )}
         </div>
@@ -275,7 +261,7 @@ export default function WritingStrategyPicker({
               value={primary}
               onChange={(e) => handlePrimaryChange(e.target.value)}
             >
-              <option value="">默认（按老板人设与文体通用结构）</option>
+              <option value="">智能匹配（由大模型理解标题与内容后自动选择最契合风格包）</option>
               {packs.map((p) => (
                 <option key={p.id} value={p.id}>
                   {(p as Row).is_custom ? `★ ${p.name}（个人专属）` : `${p.name}（${p.fit.slice(0, 14)}）`}

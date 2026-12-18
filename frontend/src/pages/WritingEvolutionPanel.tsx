@@ -125,6 +125,11 @@ export default function WritingEvolutionPanel(c: Ctx) {
   const [writerOverlays, setWriterOverlays] = useState<Row[]>([]);
   const [availPacks, setAvailPacks] = useState<Row[]>([]);
   const [overlayBusySkill, setOverlayBusySkill] = useState("");
+  const [evolveHubData, setEvolveHubData] = useState<Row | null>(null);
+  const [schedEnabled, setSchedEnabled] = useState(true);
+  const [schedHour, setSchedHour] = useState(3);
+  const [evolveBusy, setEvolveBusy] = useState(false);
+  const [schedSaving, setSchedSaving] = useState(false);
   const [panelError, setPanelError] = useState("");
   const [panelNotice, setPanelNotice] = useState("");
 
@@ -144,6 +149,15 @@ export default function WritingEvolutionPanel(c: Ctx) {
         setAvailPacks(res.available_packs || []);
       })
       .catch(() => {});
+    api<Row>("/writing/evolve-hub", { cache: "no-store" })
+      .then((res) => {
+        setEvolveHubData(res);
+        if (res?.schedule) {
+          setSchedEnabled(Boolean(res.schedule.enabled ?? true));
+          setSchedHour(Number(res.schedule.daily_hour ?? 3));
+        }
+      })
+      .catch(() => {});
   }
 
   useEffect(() => {
@@ -161,7 +175,11 @@ export default function WritingEvolutionPanel(c: Ctx) {
         max_drafts: 8,
         force: allowForce,
       });
-      setPanelNotice(`已完成「${styleKey}」个人偏好蒸馏（本次消耗 ${res.batch?.draft_count ?? 0} 篇定稿，后续写作将自动生效且绝不重复蒸馏）。`);
+      const syncedNames = (res.evolve_sync?.target_writer_names || []).join("、");
+      setPanelNotice(
+        `已完成「${styleKey}」个人偏好蒸馏（消耗 ${res.batch?.draft_count ?? 0} 篇定稿），并已自动同步至「写手进化 Skill」`
+        + (syncedNames ? `（对应写手：${syncedNames}，等待每日定时进化或立即执行）。` : "。"),
+      );
       loadAll();
     } catch (err) {
       setPanelError(getError(err));
@@ -339,6 +357,45 @@ export default function WritingEvolutionPanel(c: Ctx) {
       setPanelError(getError(err));
     } finally {
       setOverlayBusySkill("");
+    }
+  }
+
+  async function saveEvolveSchedule() {
+    if (schedSaving) return;
+    setSchedSaving(true);
+    setPanelError("");
+    setPanelNotice("");
+    try {
+      const res = await api<Row>("/writing/evolve-hub/schedule", {
+        method: "PUT",
+        body: JSON.stringify({ enabled: schedEnabled, daily_hour: schedHour, daily_minute: 0 }),
+      });
+      setPanelNotice(
+        res.enabled
+          ? `已开启写手进化每日定时任务（每天 ${String(res.daily_hour).padStart(2, "0")}:00 自动吸收蒸馏结果并完善对应写手规范）。`
+          : "已暂停写手进化每日定时任务（仍可随时点击「立即执行一次写手进化」手动触发）。",
+      );
+      loadAll();
+    } catch (err) {
+      setPanelError(getError(err));
+    } finally {
+      setSchedSaving(false);
+    }
+  }
+
+  async function runEvolveNow() {
+    if (evolveBusy) return;
+    setEvolveBusy(true);
+    setPanelError("");
+    setPanelNotice("");
+    try {
+      const res = await post("/writing/evolve-hub/run", { force: true });
+      setPanelNotice(res.summary || "已完成写手进化执行。");
+      loadAll();
+    } catch (err) {
+      setPanelError(getError(err));
+    } finally {
+      setEvolveBusy(false);
     }
   }
 
@@ -524,18 +581,116 @@ export default function WritingEvolutionPanel(c: Ctx) {
             </div>
           )}
 
+          {evolveHubData && (
+            <div
+              data-testid="writer-evolve-hub-card"
+              style={{
+                padding: "12px 14px",
+                borderRadius: 10,
+                border: "1px solid #93c5fd",
+                background: "linear-gradient(135deg, #eff6ff 0%, #f8fafc 100%)",
+                display: "grid",
+                gap: 10,
+                fontSize: 13,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                <div>
+                  <strong style={{ fontSize: 13 }}>
+                    写手进化 Skill 中枢（writer-self-evolve · 蒸馏自动同步 + 每日定时完善写手规范）
+                  </strong>
+                  <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                    已同步蒸馏 <strong>{evolveHubData.hub?.total_synced_drafts ?? 0}</strong> 篇 · 待消化写手{" "}
+                    <strong>{(evolveHubData.pending_writers || []).length}</strong> 个 · 累计进化{" "}
+                    <strong>{evolveHubData.hub?.total_evolve_runs ?? 0}</strong> 次
+                  </div>
+                </div>
+                <div className="button-row">
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={evolveBusy}
+                    onClick={() => void runEvolveNow()}
+                  >
+                    {evolveBusy ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
+                    {evolveBusy ? "进化总结中…" : "立即执行一次写手进化"}
+                  </button>
+                </div>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 12 }}>
+                <label className="check-row" style={{ margin: 0 }}>
+                  <input
+                    type="checkbox"
+                    checked={schedEnabled}
+                    onChange={(e) => setSchedEnabled(e.target.checked)}
+                  />
+                  <span>每日定时自动完善各写手规范</span>
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <span className="muted">执行时间：每天</span>
+                  <select
+                    aria-label="写手进化每日执行时间"
+                    value={schedHour}
+                    onChange={(e) => setSchedHour(Number(e.target.value))}
+                    style={{ width: "auto", padding: "3px 6px", fontSize: 12 }}
+                  >
+                    {Array.from({ length: 24 }, (_, h) => (
+                      <option key={h} value={h}>{String(h).padStart(2, "0")}:00</option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  disabled={schedSaving}
+                  onClick={() => void saveEvolveSchedule()}
+                >
+                  {schedSaving ? "保存中…" : "保存定时设置"}
+                </button>
+                {evolveHubData.schedule?.last_summary && (
+                  <span className="muted">最近记录：{evolveHubData.schedule.last_summary}</span>
+                )}
+              </div>
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 6,
+                  paddingTop: 6,
+                  borderTop: "1px dashed #bfdbfe",
+                  fontSize: 11,
+                  color: "#334155",
+                }}
+              >
+                <span className="badge">① 爆款素材采集</span>
+                <span>→</span>
+                <span className="badge">② 初始化写手 + 老板说明书初改</span>
+                <span>→</span>
+                <span className="badge">③ 客户需求挖掘联动高亮</span>
+                <span>→</span>
+                <span className="badge good">④ 口播=koubo / 公号贴图朋友圈=writing-agent-pro（未绑定大模型智能匹配）</span>
+                <span>→</span>
+                <span className="badge">⑤ 审稿定稿→蒸馏同步写手进化</span>
+                <span>→</span>
+                <span className="badge">⑥ 每日定时完善各写手规范</span>
+              </div>
+            </div>
+          )}
+
           {writerOverlays.length > 0 && (
             <div style={{ display: "grid", gap: 10, marginTop: 4 }}>
               <div>
-                <h4 style={{ margin: "0 0 2px", fontSize: 13 }}>我的默认写手个人进化（仅当前账号生效 · 全链路自动注入）</h4>
+                <h4 style={{ margin: "0 0 2px", fontSize: 13 }}>我的默认写手个人进化与双轨规范（仅当前账号生效 · 全链路自动注入）</h4>
                 <small className="muted">
-                  涵盖素材调用写手、客户线索写稿、适配改写及「一键生成 4 渠道衍生稿」，绝不修改团队公共写手底稿；支持一键回滚。
+                  视频口播采用 gameworld-science-koubo 规范；公众号 / 图文贴 / 朋友圈采用 writing-agent-pro 规范（未绑定风格包时由大模型理解标题与内容智能匹配）。
                 </small>
               </div>
               <div style={{ display: "grid", gap: 8 }}>
                 {writerOverlays.map((ov) => {
                   const busy = overlayBusySkill === ov.skill;
+                  const isOralWriter = ov.core_engine === "gameworld-science-koubo" || ["original-video-writer", "viral-rewrite-writer"].includes(ov.skill);
                   const ruleTotal =
+                    (ov.writing_norms?.length || 0) +
+                    (ov.structure_rules?.length || 0) +
                     (ov.stable_preferences?.length || 0) +
                     (ov.kept_expressions?.length || 0) +
                     (ov.removed_or_softened?.length || 0) +
@@ -558,10 +713,13 @@ export default function WritingEvolutionPanel(c: Ctx) {
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                           <strong style={{ fontSize: 13 }}>{ov.writer_name}</strong>
+                          <span className="badge">
+                            {isOralWriter ? "gameworld-science-koubo" : "writing-agent-pro"}
+                          </span>
                           <span className={`badge ${ov.version > 0 ? "good" : ""}`}>
                             {ov.version > 0 ? `个人进化 v${ov.version}` : "待首次进化"}
                           </span>
-                          {ruleTotal > 0 && <span className="muted">已采纳 {ruleTotal} 条偏好规则</span>}
+                          {ruleTotal > 0 && <span className="muted">已沉淀 {ruleTotal} 条规范与偏好</span>}
                         </div>
                         <div className="button-row">
                           {hasDistilledForDefault && (
@@ -588,26 +746,57 @@ export default function WritingEvolutionPanel(c: Ctx) {
                           )}
                         </div>
                       </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <label htmlFor={`writer-pack-${ov.skill}`} className="muted" style={{ whiteSpace: "nowrap" }}>
-                          默认绑定风格包（含 16 维专属风格）：
-                        </label>
-                        <select
-                          id={`writer-pack-${ov.skill}`}
-                          aria-label={`${ov.writer_name}默认绑定风格包`}
-                          disabled={busy}
-                          value={ov.default_style_pack || ""}
-                          onChange={(e) => void bindWriterDefaultPack(ov.skill, e.target.value)}
-                          style={{ maxWidth: 280, padding: "4px 8px", fontSize: 12 }}
-                        >
-                          <option value="">不绑定（按系统默认 + 自动 38 主题晶体）</option>
-                          {availPacks.map((pk) => (
-                            <option key={pk.id} value={pk.name}>
-                              {pk.is_custom ? `★ 专属 · ${pk.name}` : pk.name}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
+                      {!isOralWriter ? (
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <label htmlFor={`writer-pack-${ov.skill}`} className="muted" style={{ whiteSpace: "nowrap" }}>
+                            默认绑定风格包（writing-agent-pro）：
+                          </label>
+                          <select
+                            id={`writer-pack-${ov.skill}`}
+                            aria-label={`${ov.writer_name}默认绑定风格包`}
+                            disabled={busy}
+                            value={ov.default_style_pack || ""}
+                            onChange={(e) => void bindWriterDefaultPack(ov.skill, e.target.value)}
+                            style={{ maxWidth: 340, padding: "4px 8px", fontSize: 12 }}
+                          >
+                            <option value="">未绑定（生成时由大模型理解标题与正文智能匹配）</option>
+                            {availPacks.map((pk) => (
+                              <option key={pk.id} value={pk.name}>
+                                {pk.is_custom ? `★ 专属 · ${pk.name}` : pk.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ) : (
+                        <div className="muted" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span>默认规范：严格执行 gameworld-science-koubo 五分法，未指定路线时由大模型结合标题与正文智能分流。</span>
+                          {ov.default_style_pack && (
+                            <button
+                              type="button"
+                              className="text-button"
+                              disabled={busy}
+                              onClick={() => void bindWriterDefaultPack(ov.skill, "")}
+                            >
+                              解绑历史叠加风格「{ov.default_style_pack}」
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {((ov.writing_norms?.length || 0) > 0 || (ov.structure_rules?.length || 0) > 0) && (
+                        <details>
+                          <summary style={{ cursor: "pointer", fontSize: 12, color: "#1d4ed8", fontWeight: 600 }}>
+                            查看写手进化 Skill 生成的专项规范（{ov.writing_norms?.length || 0} 条规范 · {ov.structure_rules?.length || 0} 条结构规则）
+                          </summary>
+                          <div style={{ marginTop: 6, display: "grid", gap: 4, paddingLeft: 8, borderLeft: "2px solid #93c5fd" }}>
+                            {(ov.writing_norms || []).map((n: string, idx: number) => (
+                              <div key={`n-${idx}`}>• <strong>规范：</strong>{n}</div>
+                            ))}
+                            {(ov.structure_rules || []).map((s: string, idx: number) => (
+                              <div key={`s-${idx}`}>• <strong>结构：</strong>{s}</div>
+                            ))}
+                          </div>
+                        </details>
+                      )}
                     </div>
                   );
                 })}

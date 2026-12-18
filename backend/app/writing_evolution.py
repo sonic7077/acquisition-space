@@ -9,13 +9,15 @@
 from __future__ import annotations
 
 import collections
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Any
 import zipfile
 
@@ -36,6 +38,10 @@ DISTILL_BATCH_KIND = 'preference_distill_batch'
 CRYSTAL_KIND = 'writing_crystal'
 CUSTOM_PACK_KIND = 'custom_style_pack'
 WRITER_OVERLAY_KIND = 'writer_personal_evolution'
+EVOLVE_HUB_KIND = 'writer_evolve_hub'
+EVOLVE_SCHED_KIND = 'writer_evolve_schedule'
+_CN_TZ = timezone(timedelta(hours=8))
+_EVOLVE_RUN_LOCK = threading.Lock()
 
 EVOLVABLE_WRITERS: tuple[tuple[str, str, str], ...] = (
     ('original-video-writer', '短视频写手', '短视频口播通用'),
@@ -448,12 +454,21 @@ def distill_user_preferences(
         r.payload = {**(r.payload or {}), 'distilled': True, 'batch_id': batch_code, 'distilled_at': ts}
         r.updated_at = ts
 
+    evolve_sync = sync_distillation_to_writer_evolve(
+        db,
+        user,
+        style_key=clean_style,
+        pref_payload=new_pref_payload,
+        batch_payload=batch_row.payload or {},
+        entries=entries,
+    )
+
     db.add(Record(
         kind='audit',
         owner_id=user.id,
         payload={
             'actor': user.name or user.username,
-            'action': f'蒸馏「{clean_style}」个人写作偏好（{len(picked)} 篇定稿 · {batch_code}）',
+            'action': f'蒸馏「{clean_style}」个人写作偏好并同步至写手进化 Skill（{len(picked)} 篇定稿 · {batch_code}）',
             'object_id': pref_row.id,
         },
     ))
@@ -461,6 +476,7 @@ def distill_user_preferences(
     return {
         'batch': {'id': batch_row.id, **(batch_row.payload or {})},
         'preference': {'id': pref_row.id, **(pref_row.payload or {})},
+        'evolve_sync': evolve_sync,
     }
 
 
@@ -530,12 +546,15 @@ def _writer_overlay_record_id(user_id: str, skill: str) -> str:
 
 def _serialize_writer_overlay(skill: str, payload: dict[str, Any] | None, *, available_style_keys: list[str] | None = None) -> dict[str, Any]:
     name, default_key = EVOLVABLE_WRITER_MAP.get(skill, (skill, ''))
+    spec = ws.WRITER_SKILL_SPECS.get(skill, {})
     p = payload if isinstance(payload, dict) else {}
     history = p.get('history') if isinstance(p.get('history'), list) else []
     return {
         'skill': skill,
         'writer_name': name,
         'default_style_key': default_key,
+        'core_engine': spec.get('engine', ''),
+        'core_engine_label': spec.get('engine_label', ''),
         'version': int(p.get('version') or 0),
         'adopted_count': int(p.get('adopted_count') or 0),
         'adopted_style_keys': list(p.get('adopted_style_keys') or []),
@@ -544,6 +563,11 @@ def _serialize_writer_overlay(skill: str, payload: dict[str, Any] | None, *, ava
         'kept_expressions': list(p.get('kept_expressions') or []),
         'removed_or_softened': list(p.get('removed_or_softened') or []),
         'forbidden_or_caution': list(p.get('forbidden_or_caution') or []),
+        'writing_norms': list(p.get('writing_norms') or []),
+        'structure_rules': list(p.get('structure_rules') or []),
+        'evolved_by_skill': bool(p.get('evolved_by_skill')),
+        'last_evolved_at': p.get('last_evolved_at'),
+        'evolve_summary': str(p.get('evolve_summary') or ''),
         'history_count': len(history),
         'can_rollback': len(history) > 0,
         'updated_at': p.get('updated_at'),
@@ -585,6 +609,11 @@ def _snapshot_overlay(p: dict[str, Any]) -> dict[str, Any]:
         'kept_expressions': list(p.get('kept_expressions') or []),
         'removed_or_softened': list(p.get('removed_or_softened') or []),
         'forbidden_or_caution': list(p.get('forbidden_or_caution') or []),
+        'writing_norms': list(p.get('writing_norms') or []),
+        'structure_rules': list(p.get('structure_rules') or []),
+        'evolved_by_skill': bool(p.get('evolved_by_skill')),
+        'last_evolved_at': p.get('last_evolved_at'),
+        'evolve_summary': str(p.get('evolve_summary') or ''),
         'saved_at': p.get('updated_at') or now(),
     }
 
@@ -638,6 +667,11 @@ def adopt_preference_into_writer(
         'kept_expressions': _merge_unique_list(prev.get('kept_expressions', []), pp.get('kept_expressions', []), 12),
         'removed_or_softened': _merge_unique_list(prev.get('removed_or_softened', []), pp.get('removed_or_softened', []), 12),
         'forbidden_or_caution': _merge_unique_list(prev.get('forbidden_or_caution', []), pp.get('forbidden_or_caution', []), 12),
+        'writing_norms': list(prev.get('writing_norms') or []),
+        'structure_rules': list(prev.get('structure_rules') or []),
+        'evolved_by_skill': bool(prev.get('evolved_by_skill')),
+        'last_evolved_at': prev.get('last_evolved_at'),
+        'evolve_summary': str(prev.get('evolve_summary') or ''),
         'history': history,
         'updated_at': ts,
     }
@@ -702,6 +736,11 @@ def update_user_writer_overlay(db, user: User, *, skill: str, data: dict[str, An
         'kept_expressions': _clean_list('kept_expressions'),
         'removed_or_softened': _clean_list('removed_or_softened'),
         'forbidden_or_caution': _clean_list('forbidden_or_caution'),
+        'writing_norms': _clean_list('writing_norms'),
+        'structure_rules': _clean_list('structure_rules'),
+        'evolved_by_skill': bool(prev.get('evolved_by_skill')),
+        'last_evolved_at': prev.get('last_evolved_at'),
+        'evolve_summary': str(prev.get('evolve_summary') or ''),
         'history': history,
         'updated_at': ts,
     }
@@ -747,6 +786,11 @@ def rollback_user_writer_overlay(db, user: User, *, skill: str) -> dict[str, Any
         'kept_expressions': list(prev_snap.get('kept_expressions') or []),
         'removed_or_softened': list(prev_snap.get('removed_or_softened') or []),
         'forbidden_or_caution': list(prev_snap.get('forbidden_or_caution') or []),
+        'writing_norms': list(prev_snap.get('writing_norms') or []),
+        'structure_rules': list(prev_snap.get('structure_rules') or []),
+        'evolved_by_skill': bool(prev_snap.get('evolved_by_skill')),
+        'last_evolved_at': prev_snap.get('last_evolved_at'),
+        'evolve_summary': str(prev_snap.get('evolve_summary') or ''),
         'history': history,
         'updated_at': ts,
     }
@@ -775,7 +819,14 @@ def build_user_preference_prompt_block(db, user: User, *, primary_style: str | N
         overlay
         and any(
             overlay.get(k)
-            for k in ('stable_preferences', 'kept_expressions', 'removed_or_softened', 'forbidden_or_caution')
+            for k in (
+                'stable_preferences',
+                'kept_expressions',
+                'removed_or_softened',
+                'forbidden_or_caution',
+                'writing_norms',
+                'structure_rules',
+            )
         )
     )
     if has_overlay_rules and overlay is not None:
@@ -783,6 +834,10 @@ def build_user_preference_prompt_block(db, user: User, *, primary_style: str | N
             f'\n【默认写手个人进化规则（{overlay["writer_name"]} · 个人进化 v{overlay["version"]}，仅当前登录账号生效）】'
         )
         used_keys.append(f'{overlay["writer_name"]}·进化v{overlay["version"]}')
+        if overlay.get('writing_norms'):
+            lines.append('  写手进化专项规范：' + '；'.join(overlay['writing_norms'][:6]))
+        if overlay.get('structure_rules'):
+            lines.append('  结构与节奏规范：' + '；'.join(overlay['structure_rules'][:5]))
         if overlay.get('stable_preferences'):
             lines.append('  稳定偏好：' + '；'.join(overlay['stable_preferences'][:5]))
         if overlay.get('kept_expressions'):
@@ -1283,8 +1338,610 @@ def list_user_custom_style_packs(db, user: User | None) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# P3: `writer-self-evolve` Distillation Sync Hub & Daily Scheduled Evolution
+# ---------------------------------------------------------------------------
+
+def _evolve_hub_id(user_id: str) -> str:
+    return f'writer-evolve-hub-{user_id}'
+
+
+def _evolve_sched_id(user_id: str) -> str:
+    return f'writer-evolve-sched-{user_id}'
+
+
+def _writer_evolve_skill_md() -> str:
+    p = Path(__file__).resolve().parents[2] / 'docs' / 'AI写手进化_可分享包' / 'writer-self-evolve' / 'SKILL.md'
+    try:
+        return p.read_text(encoding='utf-8').strip() if p.is_file() else ''
+    except OSError:
+        return ''
+
+
+def _next_daily_run_iso(daily_hour: int = 3, daily_minute: int = 0, *, from_dt: datetime | None = None) -> str:
+    now_cn = (from_dt or datetime.now(timezone.utc)).astimezone(_CN_TZ)
+    h = max(0, min(23, int(daily_hour)))
+    m = max(0, min(59, int(daily_minute)))
+    target = now_cn.replace(hour=h, minute=m, second=0, microsecond=0)
+    if target <= now_cn:
+        target = target + timedelta(days=1)
+    return target.astimezone(timezone.utc).isoformat()
+
+
+def _target_skills_for_distillation(style_key: str, entries: list[dict[str, Any]] | None = None) -> list[str]:
+    targets: list[str] = []
+    for entry in (entries or []):
+        sk = str(entry.get('skill') or '').strip()
+        if sk in EVOLVABLE_WRITER_MAP and sk not in targets:
+            targets.append(sk)
+    skey = (style_key or '').strip()
+    if skey == '短视频口播通用':
+        for sk in ('original-video-writer', 'viral-rewrite-writer'):
+            if sk not in targets:
+                targets.append(sk)
+    elif skey == '公众号通用':
+        if 'gzh-writer' not in targets:
+            targets.append('gzh-writer')
+    elif skey == '图文贴通用':
+        if 'tietu-writer' not in targets:
+            targets.append('tietu-writer')
+    elif skey == '朋友圈通用':
+        if 'moments-writer' not in targets:
+            targets.append('moments-writer')
+    elif not targets:
+        # Built-in `writing-agent-pro` or custom style pack defaults to article/social writers
+        targets.extend(['gzh-writer', 'tietu-writer', 'moments-writer'])
+    return targets
+
+
+def _ensure_evolve_schedule_row(db, user: User) -> Record:
+    sid = _evolve_sched_id(user.id)
+    row = db.get(Record, sid)
+    if live_record(row, EVOLVE_SCHED_KIND) and row.owner_id == user.id:
+        return row
+    ts = now()
+    payload = {
+        'enabled': True,
+        'daily_hour': 3,
+        'daily_minute': 0,
+        'timezone': 'Asia/Shanghai',
+        'next_run_at': _next_daily_run_iso(3, 0),
+        'last_run_at': None,
+        'last_status': 'idle',
+        'last_summary': '已开启每日定时进化，将按蒸馏结果自动完善各对应写手规则与规范',
+        'updated_at': ts,
+    }
+    if row is not None:
+        row.kind = EVOLVE_SCHED_KIND
+        row.owner_id = user.id
+        row.payload = payload
+        row.updated_at = ts
+    else:
+        row = Record(id=sid, kind=EVOLVE_SCHED_KIND, ip_id=None, owner_id=user.id, payload=payload)
+        db.add(row)
+    return row
+
+
+def sync_distillation_to_writer_evolve(
+    db,
+    user: User,
+    *,
+    style_key: str,
+    pref_payload: dict[str, Any],
+    batch_payload: dict[str, Any],
+    entries: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Sync every completed distillation into the user's `writer-self-evolve` hub so the daily
+    evolution scheduler can synthesize & upgrade each corresponding writer's rules and norms."""
+    hid = _evolve_hub_id(user.id)
+    row = db.get(Record, hid)
+    hub = dict(row.payload or {}) if (live_record(row, EVOLVE_HUB_KIND) and row.owner_id == user.id) else {}
+    ts = now()
+    target_skills = _target_skills_for_distillation(style_key, entries)
+    batch_code = str(batch_payload.get('batch_code') or pref_payload.get('last_batch_id') or f'sync-{uid()[:8]}')
+    draft_count = int(batch_payload.get('draft_count') or pref_payload.get('distilled_count') or 0)
+    draft_titles = [str(t) for t in (batch_payload.get('draft_titles') or []) if str(t).strip()][:8]
+
+    writer_summaries: dict[str, dict[str, Any]] = dict(hub.get('writer_summaries') or {})
+    for sk in target_skills:
+        w_name, _ = EVOLVABLE_WRITER_MAP[sk]
+        prev = dict(writer_summaries.get(sk) or {})
+        spec = ws.WRITER_SKILL_SPECS.get(sk, {})
+        writer_summaries[sk] = {
+            'skill': sk,
+            'writer_name': w_name,
+            'core_engine': spec.get('engine', ''),
+            'core_engine_label': spec.get('engine_label', ''),
+            'style_keys': _merge_unique_list(prev.get('style_keys', []), [style_key], 12),
+            'synced_batches': _merge_unique_list(prev.get('synced_batches', []), [batch_code], 30),
+            'synced_drafts': int(prev.get('synced_drafts') or 0) + draft_count,
+            'sample_titles': _merge_unique_list(prev.get('sample_titles', []), draft_titles, 12),
+            'stable_preferences': _merge_unique_list(prev.get('stable_preferences', []), pref_payload.get('stable_preferences', []), 12),
+            'kept_expressions': _merge_unique_list(prev.get('kept_expressions', []), pref_payload.get('kept_expressions', []), 12),
+            'removed_or_softened': _merge_unique_list(prev.get('removed_or_softened', []), pref_payload.get('removed_or_softened', []), 12),
+            'forbidden_or_caution': _merge_unique_list(prev.get('forbidden_or_caution', []), pref_payload.get('forbidden_or_caution', []), 12),
+            'pending_consolidation': True,
+            'last_synced_at': ts,
+        }
+
+    synced_batches = list(hub.get('synced_batches') or [])
+    if not any(b.get('batch_code') == batch_code for b in synced_batches):
+        synced_batches.insert(0, {
+            'batch_code': batch_code,
+            'style_key': style_key,
+            'target_skills': target_skills,
+            'target_writer_names': [EVOLVABLE_WRITER_MAP[sk][0] for sk in target_skills],
+            'draft_count': draft_count,
+            'draft_titles': draft_titles,
+            'synced_at': ts,
+            'consolidated': False,
+        })
+    synced_batches = synced_batches[:30]
+
+    new_hub = {
+        'skill': 'writer-self-evolve',
+        'writer_summaries': writer_summaries,
+        'synced_batches': synced_batches,
+        'daily_runs': list(hub.get('daily_runs') or [])[:15],
+        'total_synced_drafts': sum(int(b.get('draft_count') or 0) for b in synced_batches),
+        'total_evolve_runs': int(hub.get('total_evolve_runs') or 0),
+        'last_sync_at': ts,
+        'last_daily_run_at': hub.get('last_daily_run_at'),
+        'last_daily_summary': hub.get('last_daily_summary') or '',
+        'updated_at': ts,
+    }
+    if row is not None and row.owner_id == user.id:
+        row.kind = EVOLVE_HUB_KIND
+        row.payload = new_hub
+        row.updated_at = ts
+    else:
+        db.add(Record(id=hid, kind=EVOLVE_HUB_KIND, ip_id=None, owner_id=user.id, payload=new_hub))
+
+    _ensure_evolve_schedule_row(db, user)
+    return {
+        'synced': True,
+        'batch_code': batch_code,
+        'target_skills': target_skills,
+        'target_writer_names': [EVOLVABLE_WRITER_MAP[sk][0] for sk in target_skills],
+        'pending_writers': [sk for sk, info in writer_summaries.items() if info.get('pending_consolidation')],
+    }
+
+
+def _backfill_evolve_hub_from_existing_prefs(db, user: User) -> bool:
+    """If the user already has distilled preferences created before `writer-self-evolve` sync existed,
+    automatically sync them once into `writer_evolve_hub`."""
+    hid = _evolve_hub_id(user.id)
+    row = db.get(Record, hid)
+    existing_hub = dict(row.payload or {}) if (live_record(row, EVOLVE_HUB_KIND) and row.owner_id == user.id) else {}
+    existing_batches = {str(b.get('batch_code') or '') for b in (existing_hub.get('synced_batches') or [])}
+    existing_styles = {str(b.get('style_key') or '') for b in (existing_hub.get('synced_batches') or [])}
+    prefs = [
+        r for r in db.scalars(select(Record).where(Record.kind == USER_PREF_KIND, Record.owner_id == user.id))
+        if live_record(r, USER_PREF_KIND)
+    ]
+    changed = False
+    for pr in prefs:
+        pp = pr.payload or {}
+        sk = str(pp.get('style_key') or '').strip()
+        bcode = str(pp.get('last_batch_id') or '').strip() or f'legacy-{pr.id[:8]}'
+        if not sk:
+            continue
+        if bcode in existing_batches or (sk in existing_styles and not bcode):
+            continue
+        sync_distillation_to_writer_evolve(
+            db,
+            user,
+            style_key=sk,
+            pref_payload=pp,
+            batch_payload={'batch_code': bcode, 'draft_count': int(pp.get('distilled_count') or 0), 'draft_titles': []},
+            entries=None,
+        )
+        existing_batches.add(bcode)
+        existing_styles.add(sk)
+        changed = True
+    return changed
+
+
+def _deterministic_synthesize_writer_norms(skill: str, summary: dict[str, Any], prev_overlay: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic `writer-self-evolve` synthesis upgrading a writer's norms & structure rules."""
+    spec = ws.WRITER_SKILL_SPECS.get(skill, {})
+    w_name = EVOLVABLE_WRITER_MAP.get(skill, (skill, ''))[0]
+    stable = list(summary.get('stable_preferences') or [])
+    kept = list(summary.get('kept_expressions') or [])
+    removed = list(summary.get('removed_or_softened') or [])
+    forbidden = list(summary.get('forbidden_or_caution') or [])
+
+    base_norms: list[str] = []
+    if spec.get('norms'):
+        base_norms.append(spec['norms'])
+    if skill in ('original-video-writer', 'viral-rewrite-writer'):
+        base_norms.append('口播进化规范：始终执行 gameworld-science-koubo 五分法，正文 0 分号、避用「核」字、价格给量级+上限+摊月。')
+        structure_defaults = [
+            '开场 3 秒直接抛具体场景或反差判断句，不铺垫空泛背景。',
+            '中段按「痛点/机制 → 条款或动作边界 → 具体示例」推进，每句控制在口语易读长度。',
+            '结尾落回 1–3 条今日可执行动作与合规边界提示，不写硬推销 CTA。',
+        ]
+    elif skill == 'gzh-writer':
+        base_norms.append('公众号进化规范：采用 writing-agent-pro 风格骨架，观点清晰、数字与条款注明口径边界、严禁绝对承诺与硬广。')
+        structure_defaults = [
+            '开篇用真实家庭/业务场景切入痛点，前两段亮出核心判断。',
+            '正文按 2–4 个层次清晰的小节展开，逐条拆清条件、限制与适用人群。',
+            '收尾回归读者行动清单或克制观点，保持专业顾问信任感。',
+        ]
+    elif skill == 'tietu-writer':
+        base_norms.append('图文贴进化规范：采用 writing-agent-pro 风格骨架，聚焦 1 个高频搜索问题，短句分点高信息密度，便于卡片化呈现。')
+        structure_defaults = [
+            '标题与首图短字直接命中搜索痛点或反差结论。',
+            '正文拆为 3–5 条精炼要点，每点控制在 1–2 句，避免大段散文。',
+            '结尾附一条自查/核对提醒，不强拉私信或违禁导流。',
+        ]
+    else:
+        base_norms.append('朋友圈进化规范：采用 writing-agent-pro 风格骨架，3–12 行精炼篇幅、留呼吸空行、只说透一件事、熟人真诚口吻。')
+        structure_defaults = [
+            '首行直接抛真实工作片段或一句话观点，抓住刷屏注意力。',
+            '中段用 2–3 段短句讲清一个洞察或避坑点，不堆砌保险黑话。',
+            '末行自然收束或留温和互动空间，绝不硬销。',
+        ]
+
+    for s in stable[:3]:
+        base_norms.append(f'定稿规律沉淀：{s}')
+    if removed:
+        base_norms.append(f'高频改稿纠偏：{"；".join(removed[:2])}')
+
+    return {
+        'writing_norms': _merge_unique_list(prev_overlay.get('writing_norms', []), base_norms, 8),
+        'structure_rules': _merge_unique_list(prev_overlay.get('structure_rules', []), structure_defaults, 6),
+        'stable_preferences': _merge_unique_list(prev_overlay.get('stable_preferences', []), stable, 12),
+        'kept_expressions': _merge_unique_list(prev_overlay.get('kept_expressions', []), kept, 12),
+        'removed_or_softened': _merge_unique_list(prev_overlay.get('removed_or_softened', []), removed, 12),
+        'forbidden_or_caution': _merge_unique_list(prev_overlay.get('forbidden_or_caution', []), forbidden, 12),
+        'summary': f'已吸收「{"、".join(summary.get("style_keys") or [])}」累计 {int(summary.get("synced_drafts") or 0)} 篇蒸馏定稿，完善「{w_name}」写作规范与结构规则。',
+        'ai_synthesized': False,
+    }
+
+
+def run_writer_evolve_for_user(
+    app,
+    user_id: str,
+    *,
+    trigger: str = 'daily_schedule',
+    force: bool = False,
+) -> dict[str, Any]:
+    """Execute `writer-self-evolve` consolidation for one user: reads all synced distillation
+    summaries, synthesizes targeted upgrades per writer (LLM + deterministic fallback),
+    updates each writer's personal evolution overlay with version rollback history, and advances schedule."""
+    with _EVOLVE_RUN_LOCK:
+        with app.state.Session() as db:
+            user = db.get(User, user_id)
+            if not user or not user.active:
+                return {'skipped': True, 'reason': 'user_inactive'}
+            _backfill_evolve_hub_from_existing_prefs(db, user)
+            sched_row = _ensure_evolve_schedule_row(db, user)
+            hid = _evolve_hub_id(user.id)
+            hub_row = db.get(Record, hid)
+            hub = dict(hub_row.payload or {}) if (live_record(hub_row, EVOLVE_HUB_KIND) and hub_row.owner_id == user.id) else {}
+            writer_summaries: dict[str, dict[str, Any]] = dict(hub.get('writer_summaries') or {})
+
+            targets = [
+                sk for sk, info in writer_summaries.items()
+                if sk in EVOLVABLE_WRITER_MAP and (force or info.get('pending_consolidation'))
+            ]
+            ts = now()
+            sched_p = dict(sched_row.payload or {})
+            next_iso = _next_daily_run_iso(int(sched_p.get('daily_hour') or 3), int(sched_p.get('daily_minute') or 0))
+
+            if not targets:
+                sched_row.payload = {
+                    **sched_p,
+                    'last_run_at': ts,
+                    'next_run_at': next_iso,
+                    'last_status': 'skipped',
+                    'last_summary': '当前暂无新增待消化的蒸馏记录，等待下次蒸馏同步后自动进化',
+                    'updated_at': ts,
+                }
+                sched_row.updated_at = ts
+                db.commit()
+                return {
+                    'ran': False,
+                    'skipped': True,
+                    'updated_writers': [],
+                    'summary': sched_row.payload['last_summary'],
+                    'next_run_at': next_iso,
+                }
+
+            use_llm = (not os.environ.get('PYTEST_CURRENT_TEST')) or bool(getattr(app.state, 'enable_evolve_llm', False))
+            llm_cfg = _resolve_llm_config(app) if use_llm else None
+            evolve_skill_md = _writer_evolve_skill_md()[:1200]
+            updated_writers: list[dict[str, Any]] = []
+            any_ai = False
+
+            for sk in targets:
+                w_name, _ = EVOLVABLE_WRITER_MAP[sk]
+                summary = dict(writer_summaries.get(sk) or {})
+                ov_id = _writer_overlay_record_id(user.id, sk)
+                ov_row = db.get(Record, ov_id)
+                prev_ov = dict(ov_row.payload or {}) if (live_record(ov_row, WRITER_OVERLAY_KIND) and ov_row.owner_id == user.id) else {}
+
+                synthesized: dict[str, Any] | None = None
+                if llm_cfg:
+                    spec = ws.WRITER_SKILL_SPECS.get(sk, {})
+                    llm_res = _try_llm_json(
+                        llm_cfg,
+                        '你是获客空间「写手进化（writer-self-evolve）」总控专家。请吸收当前写手已同步的蒸馏偏好，'
+                        '结合该写手专属核心规范，输出全面且可执行的写手规则与规范升级方案。严禁编造事实或污染其他写手，只输出严格 JSON。',
+                        f'目标写手：{w_name}（{sk}）\n'
+                        f'写手专属核心引擎：{spec.get("engine_label", "")}\n'
+                        f'核心规范基线：{spec.get("norms", "")}\n'
+                        f'已同步蒸馏总结：\n{json.dumps(summary, ensure_ascii=False)[:1800]}\n'
+                        f'写手进化方法论摘录：\n{evolve_skill_md}\n\n'
+                        '请输出严格 JSON：'
+                        '{"writing_norms": ["4-6条具体写作规范与合规条款"], "structure_rules": ["3-5条开头/中段/结尾结构规范"], '
+                        '"stable_preferences": ["..."], "kept_expressions": ["..."], "removed_or_softened": ["..."], '
+                        '"forbidden_or_caution": ["..."], "summary": "30-60字本次进化总结"}',
+                        timeout=22.0,
+                    )
+                    if llm_res and isinstance(llm_res.get('writing_norms'), list):
+                        det = _deterministic_synthesize_writer_norms(sk, summary, prev_ov)
+                        synthesized = {
+                            'writing_norms': _merge_unique_list(det['writing_norms'], llm_res.get('writing_norms', []), 10),
+                            'structure_rules': _merge_unique_list(det['structure_rules'], llm_res.get('structure_rules', []), 8),
+                            'stable_preferences': _merge_unique_list(det['stable_preferences'], llm_res.get('stable_preferences', []), 12),
+                            'kept_expressions': _merge_unique_list(det['kept_expressions'], llm_res.get('kept_expressions', []), 12),
+                            'removed_or_softened': _merge_unique_list(det['removed_or_softened'], llm_res.get('removed_or_softened', []), 12),
+                            'forbidden_or_caution': _merge_unique_list(det['forbidden_or_caution'], llm_res.get('forbidden_or_caution', []), 12),
+                            'summary': str(llm_res.get('summary') or det['summary'])[:180],
+                            'ai_synthesized': True,
+                        }
+                        any_ai = True
+
+                if not synthesized:
+                    synthesized = _deterministic_synthesize_writer_norms(sk, summary, prev_ov)
+
+                history = list(prev_ov.get('history') or []) if isinstance(prev_ov.get('history'), list) else []
+                if prev_ov.get('version'):
+                    history.append(_snapshot_overlay(prev_ov))
+                    history = history[-8:]
+
+                next_ver = int(prev_ov.get('version') or 0) + 1
+                merged_ov = {
+                    'skill': sk,
+                    'version': next_ver,
+                    'adopted_count': max(int(prev_ov.get('adopted_count') or 0), int(summary.get('synced_drafts') or 0)),
+                    'adopted_style_keys': _merge_unique_list(prev_ov.get('adopted_style_keys', []), summary.get('style_keys', []), 12),
+                    'default_style_pack': str(prev_ov.get('default_style_pack') or ''),
+                    'stable_preferences': synthesized['stable_preferences'],
+                    'kept_expressions': synthesized['kept_expressions'],
+                    'removed_or_softened': synthesized['removed_or_softened'],
+                    'forbidden_or_caution': synthesized['forbidden_or_caution'],
+                    'writing_norms': synthesized['writing_norms'],
+                    'structure_rules': synthesized['structure_rules'],
+                    'evolved_by_skill': True,
+                    'last_evolved_at': ts,
+                    'evolve_summary': synthesized['summary'],
+                    'history': history,
+                    'updated_at': ts,
+                }
+                if ov_row is not None and ov_row.owner_id == user.id:
+                    ov_row.payload = merged_ov
+                    ov_row.updated_at = ts
+                else:
+                    db.add(Record(id=ov_id, kind=WRITER_OVERLAY_KIND, ip_id=None, owner_id=user.id, payload=merged_ov))
+
+                summary['pending_consolidation'] = False
+                summary['last_evolved_at'] = ts
+                summary['evolved_version'] = next_ver
+                writer_summaries[sk] = summary
+                updated_writers.append({
+                    'skill': sk,
+                    'writer_name': w_name,
+                    'version': next_ver,
+                    'norms_count': len(merged_ov['writing_norms']),
+                    'structure_count': len(merged_ov['structure_rules']),
+                    'summary': synthesized['summary'],
+                })
+
+            synced_batches = [
+                {**b, 'consolidated': True}
+                for b in (hub.get('synced_batches') or [])
+            ]
+            run_summary = (
+                f'已通过写手进化 Skill 完善 {len(updated_writers)} 个写手规范：'
+                + '、'.join(f'{w["writer_name"]}(v{w["version"]})' for w in updated_writers)
+            )
+            daily_runs = list(hub.get('daily_runs') or [])
+            daily_runs.insert(0, {
+                'run_id': uid()[:12],
+                'trigger': trigger,
+                'updated_writers': updated_writers,
+                'summary': run_summary,
+                'ai_synthesized': any_ai,
+                'ran_at': ts,
+            })
+            daily_runs = daily_runs[:15]
+
+            new_hub = {
+                **hub,
+                'skill': 'writer-self-evolve',
+                'writer_summaries': writer_summaries,
+                'synced_batches': synced_batches,
+                'daily_runs': daily_runs,
+                'total_evolve_runs': int(hub.get('total_evolve_runs') or 0) + 1,
+                'last_daily_run_at': ts,
+                'last_daily_summary': run_summary,
+                'updated_at': ts,
+            }
+            if hub_row is not None and hub_row.owner_id == user.id:
+                hub_row.payload = new_hub
+                hub_row.updated_at = ts
+            else:
+                db.add(Record(id=hid, kind=EVOLVE_HUB_KIND, ip_id=None, owner_id=user.id, payload=new_hub))
+
+            sched_row.payload = {
+                **sched_p,
+                'last_run_at': ts,
+                'next_run_at': next_iso,
+                'last_status': 'ok',
+                'last_summary': run_summary,
+                'updated_at': ts,
+            }
+            sched_row.updated_at = ts
+
+            db.add(Record(
+                kind='audit',
+                owner_id=user.id,
+                payload={
+                    'actor': '写手进化定时任务' if trigger == 'daily_schedule' else (user.name or user.username),
+                    'action': run_summary,
+                    'object_id': hid,
+                },
+            ))
+            db.commit()
+            return {
+                'ran': True,
+                'skipped': False,
+                'trigger': trigger,
+                'ai_synthesized': any_ai,
+                'updated_writers': updated_writers,
+                'summary': run_summary,
+                'next_run_at': next_iso,
+            }
+
+
+def get_evolve_hub_status(db, user: User) -> dict[str, Any]:
+    """Return user's `writer-self-evolve` distillation sync hub & daily schedule status."""
+    changed = _backfill_evolve_hub_from_existing_prefs(db, user)
+    sched_row = _ensure_evolve_schedule_row(db, user)
+    if changed:
+        db.commit()
+    else:
+        db.flush()
+    hid = _evolve_hub_id(user.id)
+    hub_row = db.get(Record, hid)
+    hub = dict(hub_row.payload or {}) if (live_record(hub_row, EVOLVE_HUB_KIND) and hub_row.owner_id == user.id) else {
+        'skill': 'writer-self-evolve',
+        'writer_summaries': {},
+        'synced_batches': [],
+        'daily_runs': [],
+        'total_synced_drafts': 0,
+        'total_evolve_runs': 0,
+        'last_sync_at': None,
+        'last_daily_run_at': None,
+        'last_daily_summary': '',
+    }
+    summaries = hub.get('writer_summaries') or {}
+    pending_writers = [
+        {'skill': sk, 'writer_name': info.get('writer_name') or sk, 'synced_drafts': info.get('synced_drafts') or 0}
+        for sk, info in summaries.items()
+        if info.get('pending_consolidation')
+    ]
+    return {
+        'skill_installed': bool(_writer_evolve_skill_md()),
+        'hub': hub,
+        'pending_writers': pending_writers,
+        'schedule': dict(sched_row.payload or {}),
+        'writer_specs': ws.WRITER_SKILL_SPECS,
+    }
+
+
+def update_evolve_schedule(
+    db,
+    user: User,
+    *,
+    enabled: bool | None = None,
+    daily_hour: int | None = None,
+    daily_minute: int | None = None,
+) -> dict[str, Any]:
+    sched_row = _ensure_evolve_schedule_row(db, user)
+    cur = dict(sched_row.payload or {})
+    new_enabled = bool(enabled) if enabled is not None else bool(cur.get('enabled', True))
+    new_hour = max(0, min(23, int(daily_hour))) if daily_hour is not None else int(cur.get('daily_hour') or 3)
+    new_min = max(0, min(59, int(daily_minute))) if daily_minute is not None else int(cur.get('daily_minute') or 0)
+    ts = now()
+    sched_row.payload = {
+        **cur,
+        'enabled': new_enabled,
+        'daily_hour': new_hour,
+        'daily_minute': new_min,
+        'timezone': 'Asia/Shanghai',
+        'next_run_at': _next_daily_run_iso(new_hour, new_min) if new_enabled else None,
+        'updated_at': ts,
+    }
+    sched_row.updated_at = ts
+    db.add(Record(
+        kind='audit',
+        owner_id=user.id,
+        payload={
+            'actor': user.name or user.username,
+            'action': f'更新写手进化每日定时任务（{"已开启" if new_enabled else "已暂停"} · 每天 {new_hour:02d}:{new_min:02d}）',
+            'object_id': sched_row.id,
+        },
+    ))
+    db.commit()
+    return dict(sched_row.payload)
+
+
+def run_due_writer_evolve_schedules(app) -> int:
+    """Check all enabled daily `writer-self-evolve` schedules and execute any due ones."""
+    now_dt = datetime.now(timezone.utc)
+    due_users: list[str] = []
+    with app.state.Session() as db:
+        for row in db.scalars(select(Record).where(Record.kind == EVOLVE_SCHED_KIND)):
+            if not live_record(row, EVOLVE_SCHED_KIND) or not row.owner_id:
+                continue
+            p = row.payload or {}
+            if not p.get('enabled', True):
+                continue
+            next_iso = p.get('next_run_at')
+            is_due = not next_iso
+            if next_iso:
+                try:
+                    is_due = datetime.fromisoformat(str(next_iso).replace('Z', '+00:00')) <= now_dt
+                except ValueError:
+                    is_due = True
+            if is_due:
+                due_users.append(str(row.owner_id))
+    executed = 0
+    for uid_item in due_users:
+        try:
+            res = run_writer_evolve_for_user(app, uid_item, trigger='daily_schedule', force=False)
+            if res.get('ran'):
+                executed += 1
+        except Exception:
+            LOG.exception('Daily writer-self-evolve run failed for user=%s', uid_item)
+    return executed
+
+
+def start_writer_evolve_schedule_loop(app) -> None:
+    """Background daemon checking due daily `writer-self-evolve` schedules every 60 seconds."""
+    if os.environ.get('PYTEST_CURRENT_TEST') or os.environ.get('ACQ_DISABLE_EVOLVE_SCHEDULER') == '1':
+        return
+    if getattr(app.state, '_writer_evolve_scheduler_started', False):
+        return
+    app.state._writer_evolve_scheduler_started = True
+
+    def _loop():
+        time.sleep(45)
+        while True:
+            try:
+                run_due_writer_evolve_schedules(app)
+            except Exception:
+                LOG.exception('Scheduled writer-self-evolve loop error')
+            time.sleep(60)
+
+    threading.Thread(target=_loop, name='writer-evolve-daily-scheduler', daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
 # FastAPI Request Schemas & Route Registration
 # ---------------------------------------------------------------------------
+
+class EvolveScheduleInput(BaseModel):
+    enabled: bool | None = None
+    daily_hour: int | None = Field(default=None, ge=0, le=23)
+    daily_minute: int | None = Field(default=None, ge=0, le=59)
+
+
+class EvolveRunInput(BaseModel):
+    force: bool = True
 
 class DistillPrefInput(BaseModel):
     style_key: str = Field(min_length=1, max_length=60)
@@ -1491,3 +2148,22 @@ def register(app, get_db, current, audit):
     @app.post('/api/writing/writer-overlays/{skill}/rollback')
     def writing_writer_overlay_rollback(skill: str, user=Depends(current), db=Depends(get_db)):
         return rollback_user_writer_overlay(db, user, skill=skill)
+
+    @app.get('/api/writing/evolve-hub')
+    def writing_evolve_hub_status(user=Depends(current), db=Depends(get_db)):
+        return get_evolve_hub_status(db, user)
+
+    @app.put('/api/writing/evolve-hub/schedule')
+    def writing_evolve_hub_schedule_update(data: EvolveScheduleInput, user=Depends(current), db=Depends(get_db)):
+        return update_evolve_schedule(
+            db,
+            user,
+            enabled=data.enabled,
+            daily_hour=data.daily_hour,
+            daily_minute=data.daily_minute,
+        )
+
+    @app.post('/api/writing/evolve-hub/run')
+    def writing_evolve_hub_run_now(data: EvolveRunInput | None = None, user=Depends(current)):
+        force = bool(data.force) if data is not None else True
+        return run_writer_evolve_for_user(app, user.id, trigger='manual', force=force)

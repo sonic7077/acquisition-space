@@ -3,6 +3,7 @@
 style packs, primary+secondary compatibility matrix, and writing-crystal injection)."""
 from __future__ import annotations
 
+import json
 from functools import lru_cache
 from pathlib import Path
 import re
@@ -529,6 +530,8 @@ def build_style_pack_prompt_block(
         parts.append('\n朋友圈篇幅建议：3–12 行，段落留呼吸空行，结尾克制无硬 CTA。')
     elif skill == 'gzh-writer':
         parts.append('\n公众号规范：结构清晰、数据事实留口径与边界说明，结尾落回读者行动或温和观点，不写硬推销。')
+    elif skill == 'tietu-writer':
+        parts.append('\n图文贴规范：围绕 1 个高频搜索问题，短正文信息密度高、分点/分卡清晰，首图短字直击痛点，适配小红书/公众号图片消息。')
 
     meta = {
         'primary_style': pri,
@@ -539,6 +542,343 @@ def build_style_pack_prompt_block(
         'oral_overlay': oral_overlay,
     }
     return '\n'.join(parts) + '\n', meta
+
+
+# ---------------------------------------------------------------------------
+# 2.5 Dual-Track Writer Specifications & Smart Auto-Matching (Unbound Styles)
+# ---------------------------------------------------------------------------
+
+WRITER_SKILL_SPECS: dict[str, dict[str, str]] = {
+    'original-video-writer': {
+        'writer_label': '短视频写手',
+        'engine': 'gameworld-science-koubo',
+        'engine_label': '视频口播规范（gameworld-science-koubo）',
+        'norms': (
+            '视频口播专属规范：严格采用 gameworld-science-koubo 五分法（A/B1/B2/C/D/E）骨架，'
+            '前 3 秒抛出反差或真实场景钩子；全程第二人称大白话短句可直读，正文 0 分号、避用「核」字、'
+            '费率给量级+上限+摊月换算，结尾落回可执行动作与克制收束。'
+        ),
+    },
+    'viral-rewrite-writer': {
+        'writer_label': '爆款复刻写手',
+        'engine': 'gameworld-science-koubo',
+        'engine_label': '爆款复刻口播规范（gameworld-science-koubo）',
+        'norms': (
+            '爆款复刻口播规范：保留原爆款逐字稿的段落功能与信息节奏，采用 gameworld-science-koubo 五分法重塑表达、'
+            '正文 0 分号、避用「核」字、降低文本重合，并结合《老板说明书》与合规边界输出可直接口播的成稿。'
+        ),
+    },
+    'gzh-writer': {
+        'writer_label': '公众号写手',
+        'engine': 'writing-agent-pro',
+        'engine_label': '公众号长文规范（writing-agent-pro）',
+        'norms': (
+            '公众号长文专属规范：采用 writing-agent-pro 风格包与 38 主题晶体驱动全文结构；'
+            '以具体问题/场景开篇 → 分层拆解逻辑、条款口径与适用边界 → 温和读者行动收尾；严禁硬推销 CTA 与绝对化承诺。'
+        ),
+    },
+    'tietu-writer': {
+        'writer_label': '图文贴写手',
+        'engine': 'writing-agent-pro',
+        'engine_label': '图文贴规范（writing-agent-pro）',
+        'norms': (
+            '图文贴专属规范：采用 writing-agent-pro 风格包驱动；围绕 1 个高频搜索痛点，短正文信息密度高、'
+            '分点/分卡结构清晰，首图短字直击痛点，适配小红书与公众号图片消息发布。'
+        ),
+    },
+    'moments-writer': {
+        'writer_label': '朋友圈写手',
+        'engine': 'writing-agent-pro',
+        'engine_label': '朋友圈规范（writing-agent-pro）',
+        'norms': (
+            '朋友圈专属规范：采用 writing-agent-pro 风格包驱动；3–12 行精炼篇幅、段落留呼吸空行、'
+            '只讲透一个观点或真实工作洞察，熟人口吻克制真诚，不堆砌术语、不写硬推销广告。'
+        ),
+    },
+}
+
+_STYLE_PACK_KEYWORDS: dict[str, tuple[str, ...]] = {
+    '家庭保险测评型': (
+        '测评', '对比', '特药', '条款', '赔付', '免赔额', '重疾险', '医疗险', '超级玛丽',
+        '康乐', '保额', '续保', '理赔', '责任', '优缺点', '值不值', 'PK', '哪款', '坑在哪',
+    ),
+    '保险小白教练型': (
+        '怎么交', '怎么买', '怎么配', '入门', '顺序', '健康告知', '结节', '核保', '社保',
+        '养老险', '居民养老', '医保', '先保谁', '避坑', '确认', '新手', '第一份', '怎么选', '投保',
+    ),
+    '普通人理财陪伴型': (
+        '养老金', '退休', '储蓄', '增额寿', '年金', '教育金', '理财', '存钱', '定投',
+        '资产', '月领', '攒钱', '钱包', '现金流', '复利', '分红', '储备',
+    ),
+    '反共识短句拆解型': (
+        '真相', '误区', '揭秘', '底层逻辑', '为什么', '别被', '套路', '反常识', '其实', '错了', '顺序是反的',
+    ),
+    '行动清单教练型': (
+        '清单', '步骤', '怎么确认', '几步', '核对', '自查', '动作', '指南', '规划', '先做', '实操', '攻略',
+    ),
+    '温柔案例陪伴型': (
+        '客户', '故事', '经历', '宝妈', '妈妈', '父母', '老人', '孩子', '宝宝', '家人', '焦虑', '担心', '案例', '安慰',
+    ),
+    '长期主义书信型': (
+        '长期主义', '真诚', '写给', '反思', '坚持', '个人品牌', '信任', '选择', '心态', '这些年', '成长', '感悟',
+    ),
+}
+
+_SKILL_STYLE_PRIOR: dict[str, dict[str, int]] = {
+    'gzh-writer': {'家庭保险测评型': 1, '保险小白教练型': 1, '普通人理财陪伴型': 1},
+    'tietu-writer': {'行动清单教练型': 1, '保险小白教练型': 1, '家庭保险测评型': 1},
+    'moments-writer': {'温柔案例陪伴型': 1, '长期主义书信型': 1, '反共识短句拆解型': 1},
+}
+
+
+def deterministic_match_style_pack(
+    skill: str,
+    topic: str,
+    reference_text: str = '',
+) -> dict[str, Any]:
+    """Deterministically select the best `writing-agent-pro` style pack from title + content."""
+    hay = f'{topic or ""}\n{(reference_text or "")[:1000]}'
+    priors = _SKILL_STYLE_PRIOR.get(skill, {})
+    best_name = '家庭保险测评型' if skill == 'gzh-writer' else ('行动清单教练型' if skill == 'tietu-writer' else '温柔案例陪伴型')
+    best_score = -1
+    best_hits: list[str] = []
+    for pack_name in STYLE_PACK_ORDER:
+        kws = _STYLE_PACK_KEYWORDS.get(pack_name, ())
+        hits = [kw for kw in kws if kw in hay]
+        score = len(hits) * 3 + priors.get(pack_name, 0)
+        if score > best_score:
+            best_score = score
+            best_name = pack_name
+            best_hits = hits
+    brief = STYLE_PACK_BRIEF.get(best_name, {})
+    hit_desc = f'命中关键词「{"、".join(best_hits[:4])}」' if best_hits else '结合文体定位与保险咨询受众习惯'
+    return {
+        'primary_style': best_name,
+        'secondary_style': None,
+        'reason': f'尚未手动绑定风格包，系统依据标题与正文（{hit_desc}）自动匹配「{best_name}」（{brief.get("tagline", "")}）。',
+        'auto_matched': True,
+        'ai_matched': False,
+    }
+
+
+def enrich_writing_strategy_with_llm(
+    app,
+    db,
+    user,
+    ctx: dict[str, Any],
+    *,
+    base_url: str,
+    api_key: str,
+    model_name: str,
+    client=None,
+) -> dict[str, Any]:
+    """Use LLM semantic understanding on title + body to refine unbound style pack (writing-agent-pro)
+    or oral koubo route (gameworld-science-koubo) right before final draft generation."""
+    import os
+    import httpx
+
+    pending = ctx.get('strategy_routing_pending')
+    if not isinstance(pending, dict) or not pending.get('mode'):
+        return ctx
+    if os.environ.get('PYTEST_CURRENT_TEST') and not getattr(app.state, 'enable_llm_routing', False):
+        ctx.pop('strategy_routing_pending', None)
+        return ctx
+    mode = str(pending.get('mode'))
+    skill = str(pending.get('skill') or ctx.get('skill') or '')
+    topic = str(pending.get('topic') or ctx.get('topic') or '').strip()
+    ref_text = str(pending.get('reference_text') or ctx.get('original_body') or ctx.get('reference') or '').strip()[:1600]
+    if len(topic) + len(ref_text) < 8:
+        ctx.pop('strategy_routing_pending', None)
+        return ctx
+
+    from ..credits import post_chat_completions
+    transport = getattr(app.state, 'llm_routing_transport', None) or getattr(app.state, 'integration_transport', None)
+    own_client = client is None
+    http_client = client or httpx.Client(
+        timeout=httpx.Timeout(18.0, connect=5.0),
+        follow_redirects=False,
+        trust_env=False,
+        transport=transport,
+    )
+
+    try:
+        if mode == 'style_pack':
+            custom_packs = []
+            if db is not None and user is not None:
+                from .. import writing_evolution as we
+                custom_packs = we.list_user_custom_style_packs(db, user)
+            pack_lines = [
+                f'- {name}：适用 {STYLE_PACK_BRIEF[name]["fit"]}｜特点 {STYLE_PACK_BRIEF[name]["tagline"]}'
+                for name in STYLE_PACK_ORDER
+            ]
+            for cp in custom_packs:
+                if cp.get('name'):
+                    pack_lines.append(f'- {cp["name"]}（个人专属风格）：适用 {cp.get("fit") or "个人定制"}｜特点 {cp.get("tagline") or ""}')
+            writer_label = WRITER_SKILL_SPECS.get(skill, {}).get('writer_label', skill)
+            sys_prompt = (
+                '你是 writing-agent-pro 智能文风匹配专家。请充分理解给定文章标题与正文/素材内容，'
+                '为目标写手挑选最契合的 1 套主风格包（及可选 1 套兼容辅助风格包），并给出针对本文的核心改写切入角度。只返回严格 JSON 对象。'
+            )
+            user_prompt = (
+                f'目标写手：{writer_label}（{skill}）\n'
+                f'文章标题：{topic}\n'
+                f'文章正文/素材摘录：\n{ref_text}\n\n'
+                f'可选风格包列表：\n' + '\n'.join(pack_lines) + '\n\n'
+                '请输出严格 JSON：'
+                '{"primary_style": "必须完全匹配上方列表中的风格名", "secondary_style": "可选辅助风格名或空字符串", '
+                '"reason": "30-60字说明为什么该风格最契合本文标题与内容", '
+                '"content_focus": "40-80字说明按此风格改写本文时的核心切入重点与读者情绪落点"}'
+            )
+            resp = post_chat_completions(
+                app,
+                base_url=base_url,
+                api_key=api_key,
+                model=model_name,
+                payload={
+                    'model': model_name,
+                    'temperature': 0.2,
+                    'max_tokens': 360,
+                    'messages': [
+                        {'role': 'system', 'content': sys_prompt},
+                        {'role': 'user', 'content': user_prompt},
+                    ],
+                },
+                client=http_client,
+                user_id=str(getattr(user, 'id', '') or 'system'),
+                user_role=str(getattr(user, 'role', '') or 'member'),
+                action_key='non_billable_rule_extract',
+                ref_kind='writing_style_routing',
+                ref_id=skill,
+            )
+            if resp.is_success:
+                raw = str(resp.json()['choices'][0]['message']['content'] or '')
+                m = re.search(r'\{[\s\S]*\}', raw)
+                data = json.loads(m.group(0)) if m else None
+                if isinstance(data, dict):
+                    pri = str(data.get('primary_style') or '').strip()
+                    sec = str(data.get('secondary_style') or '').strip()
+                    custom_names = {str(cp['name']) for cp in custom_packs if cp.get('name')}
+                    if pri in STYLE_PACK_BRIEF or pri in custom_names:
+                        verdict = validate_style_mix(pri, sec or None, custom_pack_names=custom_names)
+                        if not verdict['ok']:
+                            sec = ''
+                        reason = str(data.get('reason') or '').strip()[:160]
+                        focus = str(data.get('content_focus') or '').strip()[:200]
+                        extra_crystals = []
+                        if db is not None and user is not None:
+                            from .. import writing_evolution as we
+                            extra_crystals = we.load_user_crystals(db, user, pri)
+                        block, meta = build_style_pack_prompt_block(
+                            pri,
+                            sec or None,
+                            skill,
+                            topic,
+                            reference_text=ref_text,
+                            extra_crystals=extra_crystals,
+                            custom_packs=custom_packs,
+                            oral_overlay=False,
+                        )
+                        meta['auto_matched'] = True
+                        meta['ai_matched'] = True
+                        if reason:
+                            meta['match_reason'] = reason
+                        if focus:
+                            meta['content_focus'] = focus
+                        override_note = (
+                            f'\n【大模型深度理解后确定的最终风格包（覆盖前文初选风格 · writing-agent-pro）】\n'
+                            f'匹配理由：{reason or "基于文章标题与内容深度语义匹配"}\n'
+                            + (f'本文核心切入重点：{focus}\n' if focus else '')
+                            + block
+                        )
+                        ctx['prompt'] += override_note
+                        strat = dict(ctx.get('writing_strategy') or {})
+                        strat['style_pack'] = meta
+                        ctx['writing_strategy'] = strat
+
+        elif mode == 'koubo':
+            route_lines = [
+                f'- {r["id"]}（{r["name"]}）：{r["audience_question"]}｜{r["description"]}'
+                for r in KOUBO_ROUTES
+                if r['id'] != 'auto'
+            ]
+            sys_prompt = (
+                '你是 gameworld-science-koubo 短视频口播题材分流专家。请充分理解给定文章标题与正文/素材内容，'
+                '判定观众究竟是「想搞懂原理（A）」「已决定买要清单（B1）」「为家人买待唤醒（B2）」'
+                '「带体况问能不能过（C）」「对比测评拆价签（D）」还是「混合借景（E）」。只返回严格 JSON 对象。'
+            )
+            user_prompt = (
+                f'文章标题：{topic}\n'
+                f'正文/素材摘录：\n{ref_text}\n\n'
+                f'可选五分法路线：\n' + '\n'.join(route_lines) + '\n\n'
+                '请输出严格 JSON：'
+                '{"route": "A|B1|B2|C|D|E", "reason": "30-60字说明基于本文内容的分流依据", '
+                '"audience_angle": "40-80字说明本条口播前3秒钩子与核心讲法切入角度"}'
+            )
+            resp = post_chat_completions(
+                app,
+                base_url=base_url,
+                api_key=api_key,
+                model=model_name,
+                payload={
+                    'model': model_name,
+                    'temperature': 0.2,
+                    'max_tokens': 320,
+                    'messages': [
+                        {'role': 'system', 'content': sys_prompt},
+                        {'role': 'user', 'content': user_prompt},
+                    ],
+                },
+                client=http_client,
+                user_id=str(getattr(user, 'id', '') or 'system'),
+                user_role=str(getattr(user, 'role', '') or 'member'),
+                action_key='non_billable_rule_extract',
+                ref_kind='writing_koubo_routing',
+                ref_id=skill,
+            )
+            if resp.is_success:
+                raw = str(resp.json()['choices'][0]['message']['content'] or '')
+                m = re.search(r'\{[\s\S]*\}', raw)
+                data = json.loads(m.group(0)) if m else None
+                if isinstance(data, dict):
+                    rid = str(data.get('route') or '').strip().upper()
+                    if rid in ('A', 'B1', 'B2', 'C', 'D', 'E'):
+                        reason = str(data.get('reason') or '').strip()[:160]
+                        angle = str(data.get('audience_angle') or '').strip()[:200]
+                        wl = ctx.get('word_limit')
+                        short_mode = bool(wl and int(wl) <= 1200)
+                        block, meta = build_koubo_prompt_block(
+                            rid,
+                            topic,
+                            reference_text=ref_text,
+                            world_name=str(pending.get('world_name') or ''),
+                            short_mode=short_mode,
+                        )
+                        meta['auto_detected'] = True
+                        meta['ai_matched'] = True
+                        if reason:
+                            meta['reason'] = reason
+                        if angle:
+                            meta['audience_angle'] = angle
+                        override_note = (
+                            f'\n【大模型深度理解后确定的最终口播分型（覆盖前文初判 · gameworld-science-koubo）】\n'
+                            f'分流依据：{reason or meta["reason"]}\n'
+                            + (f'本条口播钩子与切入角度：{angle}\n' if angle else '')
+                            + block
+                        )
+                        ctx['prompt'] += override_note
+                        strat = dict(ctx.get('writing_strategy') or {})
+                        strat['koubo'] = meta
+                        ctx['writing_strategy'] = strat
+    except Exception:
+        pass
+    finally:
+        ctx.pop('strategy_routing_pending', None)
+        if own_client:
+            try:
+                http_client.close()
+            except Exception:
+                pass
+    return ctx
 
 
 def apply_writing_skill_strategy(
@@ -554,17 +894,35 @@ def apply_writing_skill_strategy(
     db=None,
     user=None,
 ) -> dict[str, Any]:
-    """Attach `gameworld-science-koubo`, orthogonal `writing-agent-pro` style packs (for both article & oral),
-    38-topic user/built-in crystals (dose-capped for oral), and account-isolated writer evolution preferences."""
+    """Attach strict dual-track core skills:
+    - Oral writers (`original-video-writer`, `viral-rewrite-writer`): ALWAYS `gameworld-science-koubo`
+      (plus optional explicit/bound orthogonal style overlay).
+    - Article/Social writers (`gzh-writer`, `tietu-writer`, `moments-writer`): ALWAYS `writing-agent-pro`
+      (auto-matching the best style pack from title + content when unbound, upgraded by LLM in worker),
+      plus 38-topic crystals and account-isolated writer evolution preferences."""
     oral_skills = {'original-video-writer', 'viral-rewrite-writer'}
     article_skills = {'gzh-writer', 'tietu-writer', 'moments-writer'}
     strategy: dict[str, Any] = {}
 
-    if skill in oral_skills and (koubo_route or world_name):
+    spec = WRITER_SKILL_SPECS.get(skill)
+    if spec:
+        ctx['prompt'] += (
+            f'\n【写手专属核心规范（{spec["writer_label"]} · {spec["engine_label"]}）】\n'
+            f'{spec["norms"]}\n'
+        )
+        strategy['writer_spec'] = {
+            'writer_label': spec['writer_label'],
+            'engine': spec['engine'],
+            'engine_label': spec['engine_label'],
+        }
+
+    # Track A: Video oral scripts ALWAYS use `gameworld-science-koubo`
+    if skill in oral_skills:
         wl = ctx.get('word_limit')
         short_mode = bool(wl and int(wl) <= 1200)
+        req_route = (koubo_route or 'auto').strip() or 'auto'
         block, meta = build_koubo_prompt_block(
-            koubo_route or 'auto',
+            req_route,
             topic,
             reference_text=reference_text,
             world_name=world_name,
@@ -573,10 +931,21 @@ def apply_writing_skill_strategy(
         if block:
             ctx['prompt'] += block
             strategy['koubo'] = meta
+        if req_route == 'auto':
+            ctx['strategy_routing_pending'] = {
+                'mode': 'koubo',
+                'skill': skill,
+                'topic': topic,
+                'reference_text': (reference_text or '')[:1800],
+                'world_name': world_name,
+            }
 
-    # Resolve user's bound default style pack for this writer when caller did not pick one explicitly
+    # Resolve user's explicit or bound default style pack
     effective_primary = (primary_style or '').strip()
+    effective_secondary = (secondary_style or '').strip()
     bound_default_pack = False
+    auto_matched_pack: dict[str, Any] | None = None
+
     if not effective_primary and db is not None and user is not None and skill in (oral_skills | article_skills):
         from .. import writing_evolution as we
         overlay = we.get_user_writer_overlay(db, user, skill)
@@ -584,8 +953,22 @@ def apply_writing_skill_strategy(
             effective_primary = str(overlay['default_style_pack']).strip()
             bound_default_pack = True
 
+    # Track B: Unbound article/social writers (`gzh-writer`, `tietu-writer`, `moments-writer`)
+    # automatically match the most suitable `writing-agent-pro` style pack from title + content,
+    # and schedule LLM semantic understanding refinement right before generation in worker.
+    if skill in article_skills and not effective_primary:
+        auto_matched_pack = deterministic_match_style_pack(skill, topic, reference_text)
+        effective_primary = str(auto_matched_pack['primary_style'])
+        ctx['strategy_routing_pending'] = {
+            'mode': 'style_pack',
+            'skill': skill,
+            'topic': topic,
+            'reference_text': (reference_text or '')[:1800],
+            'fallback_primary': effective_primary,
+        }
+
     crystals_injected = False
-    if skill in (article_skills | oral_skills) and (effective_primary or secondary_style):
+    if skill in (article_skills | oral_skills) and (effective_primary or effective_secondary):
         extra_crystals: list[dict[str, str]] = []
         custom_packs: list[dict[str, Any]] = []
         if db is not None and user is not None:
@@ -596,7 +979,7 @@ def apply_writing_skill_strategy(
         try:
             block, meta = build_style_pack_prompt_block(
                 effective_primary,
-                secondary_style,
+                effective_secondary or None,
                 skill,
                 topic,
                 reference_text=reference_text,
@@ -605,8 +988,7 @@ def apply_writing_skill_strategy(
                 oral_overlay=(skill in oral_skills),
             )
         except ValueError:
-            if bound_default_pack:
-                # If a bound default custom pack was later deleted, gracefully skip instead of blocking generation
+            if bound_default_pack or auto_matched_pack:
                 block, meta = '', {}
             else:
                 raise
@@ -614,10 +996,14 @@ def apply_writing_skill_strategy(
             ctx['prompt'] += block
             if bound_default_pack:
                 meta['from_writer_default'] = True
+            if auto_matched_pack:
+                meta['auto_matched'] = True
+                meta['ai_matched'] = False
+                meta['match_reason'] = auto_matched_pack['reason']
             strategy['style_pack'] = meta
             crystals_injected = bool(meta.get('crystals_used'))
 
-    # P2: Auto-inject topic-matched 38-topic crystals when no style pack already injected crystals
+    # Auto-inject topic-matched 38-topic crystals when no style pack injected crystals (or for oral fallback)
     if not crystals_injected and skill in (article_skills | oral_skills) and db is not None and user is not None:
         from .. import writing_evolution as we
         query_text = f'{topic}\n{reference_text[:600]}'
@@ -1019,6 +1405,7 @@ def writing_skills_meta(custom_packs: list[dict[str, Any]] | None = None) -> dic
             'routes': list(KOUBO_ROUTES),
             'default_world_name': '守夜镇',
         },
+        'writer_specs': WRITER_SKILL_SPECS,
         'style_pack_skill': {
             'id': 'writing-agent-pro',
             'installed': (WAP_SKILL_ROOT / 'SKILL.md').is_file(),

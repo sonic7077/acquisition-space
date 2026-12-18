@@ -113,9 +113,44 @@ def writer_context(db,user,ctx,writer_id,writer_version,*,knowledge_query='', ge
             ctx['prompt'] += f'\n本次正文字数硬上限：{limit}字，含标点。此处覆盖模板默认字数。\n'
         elif ctx['skill'] in ORAL_SKILLS:
             ctx['prompt'] += '\n本次口播正文字数不限制，根据原始文案改写生成，不强制固定字数上限。\n'
-    ctx['prompt']+='最终返回一个JSON对象，不加代码围栏。字段：title（标题）、cover（封面文字）、body（纯正文）、publish_copy（发布文案）、tags（字符串数组）、comment_insights（评论洞察）、fact_check（事实核查与待核清单）、extras（其他文体输出）。全部使用字符串，只有tags为数组。统计行和[知识ID]引用编号不放进body，编号放在fact_check。没有联网工具，禁止声称已联网核查；未有证据的硬事实列为待核。此JSON格式覆盖模板及前文的输出格式。'
+    demand_field_hint = (
+        '、demand_highlights（字符串数组，3–6 条由客户需求挖掘写手提炼的核心需求要点，用于稿件高亮特别展示）'
+        if ctx.get('demand_mining_enabled')
+        else ''
+    )
+    ctx['prompt']+=(
+        f'最终返回一个JSON对象，不加代码围栏。字段：title（标题）、cover（封面文字）、body（纯正文）、'
+        f'publish_copy（发布文案）、tags（字符串数组）、comment_insights（评论洞察）、fact_check（事实核查与待核清单）、'
+        f'extras（其他文体输出）{demand_field_hint}。除 tags/demand_highlights 为字符串数组外其余均为字符串。'
+        '统计行和[知识ID]引用编号不放进body，编号放在fact_check。没有联网工具，禁止声称已联网核查；未有证据的硬事实列为待核。此JSON格式覆盖模板及前文的输出格式。'
+    )
     ctx['prompt'] += PUBLISH_COPY_INSTRUCTION
     return ctx
+
+
+def _sanitize_demand_highlights(raw_val) -> list[str]:
+    if not raw_val:
+        return []
+    items: list[str] = []
+    if isinstance(raw_val, str):
+        items = [line.strip(' -•·\t') for line in raw_val.splitlines() if line.strip()]
+    elif isinstance(raw_val, list):
+        for entry in raw_val:
+            if isinstance(entry, str) and entry.strip():
+                items.append(entry.strip())
+            elif isinstance(entry, dict):
+                label = str(entry.get('type') or entry.get('tag') or entry.get('label') or '').strip()
+                text = str(entry.get('text') or entry.get('point') or entry.get('summary') or entry.get('content') or '').strip()
+                if text:
+                    items.append(f'【{label}】{text}' if label and not text.startswith('【') else text)
+    dedup: list[str] = []
+    for s in items:
+        clean = s[:240].strip()
+        if clean and clean not in dedup:
+            dedup.append(clean)
+        if len(dedup) >= 10:
+            break
+    return dedup
 
 
 def parse_output(raw,skill):
@@ -132,7 +167,12 @@ def parse_output(raw,skill):
     if 'publish_copy' in out:
         out['publish_copy'] = video_publish_copy(out)
     if 'tags' in out and (not isinstance(out['tags'],list) or len(out['tags'])>30 or any(not isinstance(t,str) or len(t)>100 for t in out['tags'])):raise ValueError('模型标签格式不正确，原始结果已保留')
-    return {k:v for k,v in out.items() if k in ('title','body','cover','publish_copy','tags','comment_insights','fact_check','extras')}
+    result = {k:v for k,v in out.items() if k in ('title','body','cover','publish_copy','tags','comment_insights','fact_check','extras')}
+    if 'demand_highlights' in out:
+        cleaned_hl = _sanitize_demand_highlights(out.get('demand_highlights'))
+        if cleaned_hl:
+            result['demand_highlights'] = cleaned_hl
+    return result
 
 
 def rewrite_inputs_current(db, user, ip_id, ctx):

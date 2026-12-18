@@ -350,7 +350,7 @@ def build_context(ip, documents, topic, skill, rules=None, *, knowledge_query=''
     template_path = ROOT / 'docs' / 'AI写手进化_可分享包' / SKILLS[skill][1] / 'SKILL.md'
     template = template_path.read_text() if template_path.exists() else ''
     if ip is None:
-        scope = '任务范围：生成通用内容，不假定账号身份、资质、亲身经历或产品承诺。'
+        scope = '任务范围：生成通用内容；如已集成《老板说明书》或写手规则，则以其中明确记载的定位、受众、称呼、主营方向、口吻与禁区为准，未记载的资质、经历和价格一律不编造。'
     else:
         scope = f'目标IP：{ip.payload.get("name")}\n档案：{ip.payload.get("profile", "未填写，不能假定身份")}'
         if ip.payload.get('writing_skill'):
