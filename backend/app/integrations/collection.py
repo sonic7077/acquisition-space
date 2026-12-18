@@ -77,6 +77,7 @@ class Collector:
         self.key = app.state.secrets.decrypt(self.settings['api_key_encrypted']) if self.settings.get('api_key_encrypted') else ''
         self.http = client(app)
         self.used_backup_providers: list[str] = []
+        self.douyin_v3_degraded: bool = False
 
     @staticmethod
     def _call_bucket(path: str) -> str:
@@ -233,16 +234,65 @@ class Collector:
         )
         raise IntegrationError('TikHub 返回 HTTP 400（上游平台接口临时异常，本次未扣费，已自动重试 3 次仍失败，请稍后手动重试或反馈 TikHub 支持）')
 
+    @staticmethod
+    def _is_retryable_tikhub_400_error(exc: Exception) -> bool:
+        if not isinstance(exc, IntegrationError):
+            return False
+        msg = str(exc)
+        return ('HTTP 400' in msg) and ('上游平台接口临时异常' in msg or '未扣费' in msg)
+
+    def _search_douyin_v3_fallback(self, keyword: str, opts: dict):
+        v3_opts = {
+            **opts,
+            'douyin_search_mode': 'low_fan_v3',
+            # Broad recall when degrading from general/video unless user explicitly requested low-fan only.
+            'douyin_label_type': '1' if opts.get('low_fan_only') else '0',
+        }
+        items, more, nxt = platforms.search(self.request, 'douyin', keyword, v3_opts, 1, {})
+        self.douyin_v3_degraded = True
+        label = '抖音视频爆款搜(V3)自动降级'
+        if label not in self.used_backup_providers:
+            self.used_backup_providers.append(label)
+        return items, more, nxt
+
     def _search_page_with_failover(self, platform: str, keyword: str, opts: dict, page: int, state: dict):
         primary_err = None
+        dy_mode = str(opts.get('douyin_search_mode') or 'general')
+        can_degrade_to_v3 = (
+            bool(self.key)
+            and platform == 'douyin'
+            and page == 1
+            and dy_mode in ('general', 'video')
+        )
         if self.key:
-            try:
-                return platforms.search(self.request, platform, keyword, opts, page, state)
-            except (IntegrationError, httpx.HTTPError) as exc:
-                msg = str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'
-                if any(stop_hint in msg for stop_hint in ('预算已耗尽', '权限已变更', '已停用', '变更凭证')):
-                    raise
-                primary_err = exc
+            if can_degrade_to_v3 and self.douyin_v3_degraded:
+                try:
+                    return self._search_douyin_v3_fallback(keyword, opts)
+                except (IntegrationError, httpx.HTTPError) as exc:
+                    msg = str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'
+                    if any(stop_hint in msg for stop_hint in ('预算已耗尽', '权限已变更', '已停用', '变更凭证')):
+                        raise
+                    primary_err = exc
+            else:
+                try:
+                    return platforms.search(self.request, platform, keyword, opts, page, state)
+                except (IntegrationError, httpx.HTTPError) as exc:
+                    msg = str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'
+                    if any(stop_hint in msg for stop_hint in ('预算已耗尽', '权限已变更', '已停用', '变更凭证')):
+                        raise
+                    primary_err = exc
+                    if can_degrade_to_v3 and self._is_retryable_tikhub_400_error(exc):
+                        mode_cn = '视频爆款搜' if dy_mode == 'video' else '综合搜索'
+                        self.progress(
+                            progress=f'抖音 · {keyword}：{mode_cn}上游临时异常，已自动切换视频爆款搜（V3）容灾重试',
+                        )
+                        try:
+                            return self._search_douyin_v3_fallback(keyword, opts)
+                        except (IntegrationError, httpx.HTTPError) as v3_exc:
+                            v3_msg = str(v3_exc) if isinstance(v3_exc, IntegrationError) else '连接失败或超时'
+                            if any(stop_hint in v3_msg for stop_hint in ('预算已耗尽', '权限已变更', '已停用', '变更凭证')):
+                                raise
+                            # Keep primary_err so external backup provider (if configured) or original 400 error applies cleanly.
 
         # Primary unavailable or failed transiently -> try configured backup provider if supported for this platform.
         with self.app.state.Session() as db:
@@ -633,9 +683,14 @@ class Collector:
                                                 upsert(db, 'authors', self.run['ip_id'], self.run['owner_id'], author.payload['platform_id'], {'platform': cached['platform'], 'keyword': keyword})
                                         db.commit()
                                 continue
-                            if cutoff_ts is not None:
+                            item_cutoff_ts = cutoff_ts
+                            if item_cutoff_ts is None and platform == 'douyin' and raw.get('_v3_item'):
+                                raw_pt = str(opts.get('publish_time') or '').strip()
+                                if raw_pt.isdigit() and int(raw_pt) > 0:
+                                    item_cutoff_ts = int(time.time()) - int(raw_pt) * 86400
+                            if item_cutoff_ts is not None:
                                 early_pub_ts = platforms.raw_published_at(platform, raw)
-                                if early_pub_ts and early_pub_ts < cutoff_ts:
+                                if early_pub_ts and early_pub_ts < item_cutoff_ts:
                                     skipped_by_time += 1
                                     kw_stat['skipped_by_time'] += 1
                                     if raw_id:
@@ -671,7 +726,7 @@ class Collector:
                                     attempts = max(0, attempts - 1)
                                     word_attempts = max(0, word_attempts - 1)
                                     continue
-                                if cutoff_ts is not None and m.get('published_at') and m['published_at'] < cutoff_ts:
+                                if item_cutoff_ts is not None and m.get('published_at') and m['published_at'] < item_cutoff_ts:
                                     skipped_by_time += 1
                                     kw_stat['skipped_by_time'] += 1
                                     continue
@@ -750,6 +805,7 @@ class Collector:
                 skipped_by_filter=skipped_by_filter,
                 keyword_stats=list(keyword_stats_map.values()),
                 used_backup_provider=' / '.join(self.used_backup_providers) if self.used_backup_providers else None,
+                douyin_fallback_mode='video_v3' if self.douyin_v3_degraded else None,
             )
         if errors:
             raise IntegrationError('；'.join(dict.fromkeys(errors))[:2000])

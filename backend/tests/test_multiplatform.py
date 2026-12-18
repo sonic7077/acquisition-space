@@ -614,3 +614,141 @@ def test_douyin_v3_low_fan_viral_mode(env):
     authors = client.get('/api/records/authors').json()
     assert authors[0]['followers'] == 3060
 
+
+def test_douyin_general_400_automatically_falls_back_to_video_v3(env):
+    from backend.app.integrations.collection import run_collection_job
+
+    app, client, _, _ = env
+    general_calls = []
+    v3_bodies = []
+
+    def handler(req):
+        if req.url.path.endswith('/douyin/search/fetch_general_search_v1'):
+            general_calls.append(json.loads(req.content).get('keyword'))
+            return httpx.Response(400, json={'detail': {
+                'code': 400,
+                'message': "Request failed. Please retry. You won't be charged for this request.",
+                'message_zh': '请求失败，请重试。本次请求不会被扣费。',
+            }})
+        if req.url.path.endswith('/douyin/search/fetch_video_search_v3'):
+            body = json.loads(req.content)
+            v3_bodies.append(body)
+            kw = body.get('query', '')
+            if kw == '带病投保':
+                return httpx.Response(200, json={'code': 200, 'data': {'data': [
+                    {
+                        'itemId': '7714950392198662001',
+                        'title': '带病投保怎么选医疗险？这三个坑别踩',
+                        'url': 'https://www.douyin.com/video/7714950392198662001',
+                        'thumbnail': 'https://example.org/t1.jpg',
+                        'likes': '1280',
+                        'duration': 95,
+                        'nickname': '核保老陈',
+                        'avatarUrl': 'https://example.org/a1.jpg',
+                        'createTime': '2026-12-10 10:00:00',
+                        'fans': 18500,
+                        'isLowFansButHot': 1,
+                    },
+                    {
+                        'itemId': '7714950392198662002',
+                        'title': '两年前的带病投保老规则',
+                        'url': 'https://www.douyin.com/video/7714950392198662002',
+                        'thumbnail': 'https://example.org/t2.jpg',
+                        'likes': '5000',
+                        'duration': 80,
+                        'nickname': '旧内容号',
+                        'avatarUrl': 'https://example.org/a2.jpg',
+                        'createTime': '2024-01-01 10:00:00',
+                        'fans': 9000,
+                        'isLowFansButHot': 0,
+                    },
+                ]}})
+            return httpx.Response(200, json={'code': 200, 'data': {'data': [
+                {
+                    'itemId': '7714950392198662003',
+                    'title': '健康告知怎么填才不被拒赔？一次讲透',
+                    'url': 'https://www.douyin.com/video/7714950392198662003',
+                    'thumbnail': 'https://example.org/t3.jpg',
+                    'likes': '2100',
+                    'duration': 110,
+                    'nickname': '保单实话室',
+                    'avatarUrl': 'https://example.org/a3.jpg',
+                    'createTime': '2026-12-12 12:00:00',
+                    'fans': 12000,
+                    'isLowFansButHot': 1,
+                },
+            ]}})
+        raise AssertionError(f'Unexpected URL: {req.url}')
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    res = client.post('/api/collection/search', json={
+        'keywords': '带病投保, 健康告知',
+        'platforms': ['douyin'],
+        'douyin_search_mode': 'general',
+        'publish_time': '180',
+        'pages': 2,
+        'max_videos': 10,
+        'comment_limit': 0,
+        'enrich_authors': True,
+        'filter_min_likes': 300,
+        'filter_min_comments': 10,
+        'filter_max_followers': 50000,
+        'low_fan_only': False,
+    }).raise_for_status().json()
+    run_collection_job(app, res['id'])
+
+    # Keyword 1 failed 4 times on general_v1 (refunded) and degraded to video_v3;
+    # Keyword 2 went straight to video_v3 without repeating failing general_v1 retries.
+    assert general_calls == ['带病投保'] * 4
+    assert [b['query'] for b in v3_bodies] == ['带病投保', '健康告知']
+    assert all(b['label_type'] == 0 for b in v3_bodies)
+
+    runs = client.get('/api/collection/runs').json()
+    target = next(r for r in runs if r['id'] == res['id'])
+    assert target['status'] == 'completed'
+    assert target['douyin_fallback_mode'] == 'video_v3'
+    assert 'V3' in (target.get('used_backup_provider') or '')
+    assert target['materials'] == 2
+    assert target['skipped_by_time'] == 1
+    assert client.get('/api/collection/status').json()['today_calls'] == 2
+
+    mats = client.get('/api/records/materials').json()
+    assert {m['platform_id'] for m in mats} == {'7714950392198662001', '7714950392198662003'}
+
+
+def test_douyin_general_and_v3_both_400_refunds_budget_and_reports_error(env):
+    from backend.app.integrations.collection import run_collection_job
+
+    app, client, _, _ = env
+    seen_paths = []
+
+    def handler(req):
+        seen_paths.append(req.url.path)
+        return httpx.Response(400, json={'detail': {
+            'code': 400,
+            'message': "Request failed. Please retry. You won't be charged for this request.",
+            'message_zh': '请求失败，请重试。本次请求不会被扣费。',
+        }})
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    res = client.post('/api/collection/search', json={
+        'keywords': '带病投保',
+        'platforms': ['douyin'],
+        'douyin_search_mode': 'general',
+        'publish_time': '180',
+        'pages': 1,
+        'max_videos': 5,
+        'comment_limit': 0,
+    }).raise_for_status().json()
+    run_collection_job(app, res['id'])
+
+    assert seen_paths.count('/api/v1/douyin/search/fetch_general_search_v1') == 4
+    assert seen_paths.count('/api/v1/douyin/search/fetch_video_search_v3') == 4
+    runs = client.get('/api/collection/runs').json()
+    target = next(r for r in runs if r['id'] == res['id'])
+    assert target['status'] == 'failed'
+    assert 'HTTP 400' in (target.get('error') or '') and '未扣费' in (target.get('error') or '')
+    assert target.get('douyin_fallback_mode') is None
+    assert client.get('/api/collection/status').json()['today_calls'] == 0
+
+
