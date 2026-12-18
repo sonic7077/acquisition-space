@@ -1163,7 +1163,6 @@ export default function Topics(
               >
                 {pubAge.label}
               </span>
-              {pubAge.dateText && <small className="topic-publish-date">{pubAge.dateText}</small>}
             </div>
           </td>
           <td>
@@ -1404,7 +1403,6 @@ export default function Topics(
                           >
                             {pubAge.label}
                           </span>
-                          {pubAge.dateText && <small className="topic-publish-date">{pubAge.dateText}</small>}
                         </div>
                       </td>
                       <td>

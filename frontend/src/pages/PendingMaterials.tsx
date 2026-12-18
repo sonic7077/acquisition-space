@@ -288,7 +288,6 @@ export default function PendingMaterials(
                           >
                             {pubAge.label}
                           </span>
-                          {pubAge.dateText && <small className="topic-publish-date">{pubAge.dateText}</small>}
                         </div>
                       </td>
                       <td>
