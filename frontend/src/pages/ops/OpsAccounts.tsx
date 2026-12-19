@@ -22,7 +22,6 @@ const PLATFORMS = [
   ["抖音", "Douyin"],
   ["小红书", "XiaoHongShu"],
   ["视频号", "Channels"],
-  ["哔哩哔哩", "Bili"],
 ];
 
 const isLoginExpired = (status?: string) =>
