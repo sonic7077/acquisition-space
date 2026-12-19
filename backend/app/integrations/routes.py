@@ -11,7 +11,7 @@ from ..permissions import has_feature
 from ..security import require_ip, admin_only, can_record, require_record, can_ip
 from .common import queue, IntegrationError, tikhub_budget_calls
 from .feishu import Feishu
-from .platforms import PLATFORMS
+from .platforms import PLATFORMS, low_fan_rules_for
 from . import backup_providers, persona_search
 
 
@@ -225,6 +225,7 @@ def register(app, get_db, current, audit):
                 'feishu_enabled': bool(fs.get('enabled')), 'feishu_ready': feishu_ready,
                 'local_whisper_ready': bool(whisper_spec), 'whisper_engine': whisper_engine,
                 'ffmpeg_ready': bool(transcript_mod.ffmpeg_executable() or transcript_mod.pyav_available()),
+                'low_fan_rules': low_fan_rules_for(cfg),
                 'platforms': list(PLATFORMS.values()), 'platform_ids': list(PLATFORMS)}
 
     @app.get('/api/collection/usage-log')
@@ -459,6 +460,7 @@ def register(app, get_db, current, audit):
         ready(db)
         require_budget(db, user)
         opts = search_options(data)
+        opts['low_fan_rules'] = low_fan_rules_for(settings(db, 'collection'))
         if opts.get('persona_filter_enabled'):
             persona = persona_search.resolve_user_persona(db, user, ip_id=data.ip_id)
             custom_excludes = [str(x).strip() for x in (opts.get('persona_exclude_terms') or []) if str(x).strip()]

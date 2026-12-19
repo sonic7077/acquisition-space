@@ -261,10 +261,10 @@ export default function MaterialWriterDialog({
         allow_any_lead: allowAnyLead,
         topic_title: allowAnyLead ? topicTitle.trim() : '',
         request_id: requestId,
-        koubo_route: strategy.koubo_route || 'auto',
-        world_name: strategy.world_name.trim(),
-        primary_style: strategy.primary_style || null,
-        secondary_style: strategy.secondary_style || null,
+        koubo_route: isAdmin ? (strategy.koubo_route || 'auto') : 'auto',
+        world_name: isAdmin ? strategy.world_name.trim() : '',
+        primary_style: isAdmin ? (strategy.primary_style || null) : null,
+        secondary_style: isAdmin ? (strategy.secondary_style || null) : null,
       };
       const analysis = { source_version: material.version, enhancement_version: chosen.enhancement_version,
         transcript_confirmed: confirmed, comment_ids: commentIds, evidence_ids: evidenceIds, instructions };
@@ -319,6 +319,7 @@ export default function MaterialWriterDialog({
     void submit(true);
   }
 
+  const isAdmin = c.me.role === 'admin';
   const canSubmit = isManual
     ? Boolean(reference.trim() || String(material.body || '').trim())
     : (!!chosen && (!isMaterial || !!reference.trim()));
@@ -437,7 +438,7 @@ export default function MaterialWriterDialog({
       sourceRestricted={material.reference_restricted} version={c.version} leads={leads} selected={commentIds}
       disabled={!!job} onChange={ids=>{setCommentIds(ids);invalidate()}}/>}
     {chosen?.skill==='writer-self-evolve'&&<details open><summary>真实改稿对照（可选）</summary>{drafts.map(d=><label className="check-row" key={d.id}><input type="checkbox" disabled={!!job} checked={evidenceIds.includes(d.id)} onChange={e=>{setEvidenceIds(e.target.checked?[...evidenceIds,d.id]:evidenceIds.filter(id=>id!==d.id));invalidate()}}/>{d.title}</label>)}<p className="muted">少于3篇独立改稿只生成候选建议，不形成长期语感规律。</p></details>}
-    {isMaterial && (
+    {isMaterial && isAdmin && (
       <WritingStrategyPicker
         skill="viral-rewrite-writer"
         topic={`${topicTitle || ''} ${material.title || ''}`.trim()}
@@ -449,7 +450,9 @@ export default function MaterialWriterDialog({
     )}
     {!job && !showDirectionChoice && (
       <div className="modal-actions">
-        <button type="button" disabled={!chosen || (!isMaterial ? false : !reference.trim()) || busy || checkingJob} onClick={()=>submit(false)}>预览上下文</button>
+        {isAdmin && (
+          <button type="button" disabled={!chosen || (!isMaterial ? false : !reference.trim()) || busy || checkingJob} onClick={()=>submit(false)}>预览上下文</button>
+        )}
         <button type="button" className="primary" disabled={!canSubmit || busy || checkingJob} onClick={handlePrimarySubmitClick}>提交写手任务</button>
       </div>
     )}

@@ -863,9 +863,12 @@ def create_app(data_dir=None):
 
     @app.get('/api/settings')
     def settings(user=Depends(current), db=Depends(get_db)):
+        from .integrations.platforms import low_fan_rules_for
         admin_only(user)
         data = setting_data(db)
-        return mask_settings({**data, 'discovery': rules_for(data)})
+        col = dict(data.get('collection') or {})
+        col['low_fan_rules'] = low_fan_rules_for(col)
+        return mask_settings({**data, 'collection': col, 'discovery': rules_for(data)})
 
     @app.put('/api/settings')
     def update_settings(data: dict, user=Depends(current), db=Depends(get_db)):
@@ -876,6 +879,7 @@ def create_app(data_dir=None):
             'collection': {
                 'base_url', 'api_key', 'daily_budget', 'enabled',
                 'backup_provider', 'backup_base_url', 'backup_api_key', 'backup_enabled',
+                'low_fan_rules',
             },
             'transcription': {'base_url', 'model', 'api_key'},
             'image_generation': {'base_url', 'model', 'api_key', 'enabled'},
@@ -915,6 +919,13 @@ def create_app(data_dir=None):
                     raise HTTPException(422, '请选择可用的声音克隆引擎')
                 if section == 'feishu' and key == 'auth_mode' and val not in ('app', 'cli'):
                     raise HTTPException(422, '飞书认证方式为app或cli')
+                if section == 'collection' and key == 'low_fan_rules':
+                    from .integrations.platforms import validate_low_fan_rules
+                    try:
+                        merged['low_fan_rules'] = validate_low_fan_rules(val, merged.get('low_fan_rules'))
+                    except ValueError as exc:
+                        raise HTTPException(422, str(exc)) from None
+                    continue
                 if section == 'executor' and key == 'agent_download_urls':
                     from .operations.agent_installer import validate_download_urls
                     try:

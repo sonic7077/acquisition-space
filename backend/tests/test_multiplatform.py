@@ -752,3 +752,76 @@ def test_douyin_general_and_v3_both_400_refunds_budget_and_reports_error(env):
     assert client.get('/api/collection/status').json()['today_calls'] == 0
 
 
+def test_per_platform_low_fan_rules_admin_settings_and_prefilter(env):
+    from backend.app.integrations.platforms import raw_passes_prefilter
+
+    app, client, _, _ = env
+    # Admin configures distinct per-platform low-fan rules
+    saved = client.put('/api/settings', json={
+        'collection': {
+            'low_fan_rules': {
+                'douyin': {'min_likes': 200, 'min_comments': 5, 'max_followers': 30000},
+                'xiaohongshu': {'min_likes': 500, 'min_comments': 20, 'max_followers': 80000},
+                'wechat_channels': {'min_likes': 150, 'min_comments': 0, 'max_followers': 0},
+            },
+        },
+    })
+    assert saved.status_code == 200, saved.text
+    rules = saved.json()['collection']['low_fan_rules']
+    assert rules['douyin'] == {'min_likes': 200, 'min_comments': 5, 'max_followers': 30000}
+    assert rules['xiaohongshu'] == {'min_likes': 500, 'min_comments': 20, 'max_followers': 80000}
+    assert rules['wechat_channels'] == {'min_likes': 150, 'min_comments': 0, 'max_followers': 0}
+
+    # Invalid values are rejected with 422
+    bad = client.put('/api/settings', json={
+        'collection': {'low_fan_rules': {'douyin': {'min_likes': -1}}},
+    })
+    assert bad.status_code == 422
+
+    # /api/collection/status exposes the exact per-platform rules for tooltip display
+    status_rules = client.get('/api/collection/status').json()['low_fan_rules']
+    assert status_rules == rules
+
+    # Search enqueue snapshots the configured low_fan_rules into options
+    job = client.post('/api/collection/search', json={
+        'keywords': '重疾险',
+        'platforms': ['douyin', 'xiaohongshu', 'wechat_channels'],
+        'douyin_search_mode': 'video',
+        'low_fan_only': True,
+        'comment_limit': 0,
+    }).raise_for_status().json()
+    assert job['options']['low_fan_rules'] == rules
+
+    # Prefilter applies each platform's own threshold (search items are already unwrapped)
+    opts = {'low_fan_only': True, 'low_fan_rules': rules}
+    dy_raw = {
+        'aweme_id': 'dy-1', 'desc': '重疾险怎么挑',
+        'author': {'follower_count': 3000},
+        'statistics': {'digg_count': 220, 'comment_count': 6},
+    }
+    assert raw_passes_prefilter('douyin', dy_raw, opts) is True
+    dy_over_fans = {
+        'aweme_id': 'dy-2', 'desc': '重疾险怎么挑',
+        'author': {'follower_count': 40000},
+        'statistics': {'digg_count': 3000, 'comment_count': 60},
+    }
+    assert raw_passes_prefilter('douyin', dy_over_fans, opts) is False
+
+    xhs_raw = {'note': {
+        'id': 'xhs-1', 'title': '重疾险笔记',
+        'user': {'fans': 2000},
+        'interact_info': {'liked_count': 300, 'comment_count': 25},
+    }}
+    assert raw_passes_prefilter('xiaohongshu', xhs_raw, opts) is False  # < 500 likes
+    xhs_ok = {'note': {
+        'id': 'xhs-2', 'title': '重疾险笔记',
+        'user': {'fans': 2000},
+        'interact_info': {'liked_count': 600, 'comment_count': 25},
+    }}
+    assert raw_passes_prefilter('xiaohongshu', xhs_ok, opts) is True
+
+    wx_raw = {'objectDesc': {'description': '重疾险'}, 'likeCount': 180, 'commentCount': 0, 'contact': {'fansCount': 1000}}
+    assert raw_passes_prefilter('wechat_channels', wx_raw, opts) is True
+
+
+

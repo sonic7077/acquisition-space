@@ -9,6 +9,16 @@ import ChanjingPersonSettings from "./ChanjingPersonSettings";
 import MiniMaxVoiceSettings from "./MiniMaxVoiceSettings";
 
 type RuntimeStatus = "checking" | "ready" | "missing" | "error";
+const LOW_FAN_PLATFORMS: ReadonlyArray<readonly [string, string]> = [
+  ["douyin", "抖音"],
+  ["xiaohongshu", "小红书"],
+  ["wechat_channels", "视频号"],
+];
+const DEFAULT_LOW_FAN_RULE = {
+  min_likes: 300,
+  min_comments: 10,
+  max_followers: 50000,
+};
 const CONFIG: Record<
   string,
   { name: string; desc: string; fields: [string, string, string?][] }
@@ -297,6 +307,21 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
     if (isChanjing || ["model","collection","feishu","image_generation","minimax_tts","wechat"].includes(tab)) data.enabled = f.get("enabled") === "on";
     if (tab === "collection") {
       data.backup_enabled = f.get("backup_enabled") === "on";
+      const lowFanRules: Row = {};
+      for (const [plat] of LOW_FAN_PLATFORMS) {
+        const parseNonNegInt = (name: string, fallback: number) => {
+          const raw = f.get(name);
+          if (raw === null || String(raw).trim() === "") return fallback;
+          const n = Math.round(Number(raw));
+          return Number.isFinite(n) && n >= 0 ? n : fallback;
+        };
+        lowFanRules[plat] = {
+          min_likes: parseNonNegInt(`low_fan_${plat}_min_likes`, DEFAULT_LOW_FAN_RULE.min_likes),
+          min_comments: parseNonNegInt(`low_fan_${plat}_min_comments`, DEFAULT_LOW_FAN_RULE.min_comments),
+          max_followers: parseNonNegInt(`low_fan_${plat}_max_followers`, DEFAULT_LOW_FAN_RULE.max_followers),
+        };
+      }
+      data.low_fan_rules = lowFanRules;
     }
     if (tab === "wechat") {
       data.enable_freepublish = f.get("enable_freepublish") === "on";
@@ -435,10 +460,90 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
               )}
               {['collection','feishu'].includes(tab) && <label className="check-row"><input name="enabled" type="checkbox" defaultChecked={settings[tab]?.enabled}/>{tab==='collection'?'启用采集服务（主源 TikHub）':'启用飞书同步（采集完成后自动同步三表）'}</label>}
               {tab === "collection" && (
-                <label className="check-row">
-                  <input name="backup_enabled" type="checkbox" defaultChecked={Boolean(settings.collection?.backup_enabled)} />
-                  启用备用源自动容灾（仅在 TikHub 超时或异常时自动切备源，平时不产生额外调用）
-                </label>
+                <>
+                  <label className="check-row">
+                    <input name="backup_enabled" type="checkbox" defaultChecked={Boolean(settings.collection?.backup_enabled)} />
+                    启用备用源自动容灾（仅在 TikHub 超时或异常时自动切备源，平时不产生额外调用）
+                  </label>
+                  <div
+                    data-testid="low-fan-rules-settings"
+                    style={{
+                      display: "grid",
+                      gap: 10,
+                      padding: "12px 14px",
+                      borderRadius: 10,
+                      border: "1px solid var(--border, #e2e8f0)",
+                      background: "#f8fafc",
+                    }}
+                  >
+                    <div>
+                      <strong style={{ fontSize: 13 }}>低粉爆款筛选配置（按平台独立生效）</strong>
+                      <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                        选题库勾选「仅保留低粉高赞爆款」后自动读取对应平台阈值，填 0 表示该项不限。
+                      </div>
+                    </div>
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+                        gap: 10,
+                      }}
+                    >
+                      {LOW_FAN_PLATFORMS.map(([plat, label]) => {
+                        const rule = settings.collection?.low_fan_rules?.[plat] || DEFAULT_LOW_FAN_RULE;
+                        return (
+                          <div
+                            key={plat}
+                            data-testid={`low-fan-rule-${plat}`}
+                            style={{
+                              display: "grid",
+                              gap: 8,
+                              padding: "10px 12px",
+                              borderRadius: 8,
+                              border: "1px solid #e2e8f0",
+                              background: "#fff",
+                            }}
+                          >
+                            <strong style={{ fontSize: 13, color: "#0f172a" }}>{label}</strong>
+                            <Field label="最低点赞数">
+                              <input
+                                id={`sys-low-fan-${plat}-min-likes`}
+                                name={`low_fan_${plat}_min_likes`}
+                                type="number"
+                                min={0}
+                                max={10000000}
+                                step="1"
+                                defaultValue={rule.min_likes ?? DEFAULT_LOW_FAN_RULE.min_likes}
+                              />
+                            </Field>
+                            <Field label="最低评论数">
+                              <input
+                                id={`sys-low-fan-${plat}-min-comments`}
+                                name={`low_fan_${plat}_min_comments`}
+                                type="number"
+                                min={0}
+                                max={1000000}
+                                step="1"
+                                defaultValue={rule.min_comments ?? DEFAULT_LOW_FAN_RULE.min_comments}
+                              />
+                            </Field>
+                            <Field label="博主粉丝上限">
+                              <input
+                                id={`sys-low-fan-${plat}-max-followers`}
+                                name={`low_fan_${plat}_max_followers`}
+                                type="number"
+                                min={0}
+                                max={100000000}
+                                step="1"
+                                defaultValue={rule.max_followers ?? DEFAULT_LOW_FAN_RULE.max_followers}
+                              />
+                            </Field>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
               )}
               {tab === "pixel_media" && <>
                 <label className="check-row"><input name="enabled" type="checkbox"

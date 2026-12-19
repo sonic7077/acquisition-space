@@ -123,9 +123,6 @@ export default function Topics(
     [douyinSearchMode, setDouyinSearchMode] = useState<'video' | 'low_fan_v3' | 'general'>('general'),
     [douyinLabelType, setDouyinLabelType] = useState<'0' | '1' | '2' | '3' | '4'>('1'),
     [durationFilter, setDurationFilter] = useState<'all' | 'short' | 'medium' | 'long'>('all'),
-    [filterMinLikes, setFilterMinLikes] = useState('100'),
-    [filterMinComments, setFilterMinComments] = useState('10'),
-    [filterMaxFollowers, setFilterMaxFollowers] = useState('0'),
     [lowFanOnly, setLowFanOnly] = useState(false),
     [publishMenuOpen, setPublishMenuOpen] = useState(false),
     [customDaysDraft, setCustomDaysDraft] = useState(''),
@@ -481,9 +478,23 @@ export default function Topics(
   const invalidLimits = LIMIT_FIELDS.filter(({ key, min, max }) => !/^\d+$/.test(limitDrafts[key].trim()) || limits[key] < min || limits[key] > max);
   const { pages, max_videos: maxVideos, comment_limit: commentLimit } = limits;
   const effectiveCommentPages = commentLimit === 0 ? 0 : Math.min(5, Math.max(1, Math.ceil(commentLimit / 20)));
-  const parsedMinLikes = Math.max(0, Number(filterMinLikes) || 0);
-  const parsedMinComments = Math.max(0, Number(filterMinComments) || 0);
-  const parsedMaxFollowers = Math.max(0, Number(filterMaxFollowers) || 0);
+  const lowFanRules = (service.low_fan_rules || {}) as Record<string, { min_likes?: number; min_comments?: number; max_followers?: number }>;
+  const fmtLowFanLimit = (val: number | undefined, prefix: string, fallback: number) => {
+    const n = val == null ? fallback : Number(val);
+    return n > 0 ? `${prefix} ${count(n)}` : '不限';
+  };
+  const lowFanPlatformSummary: Array<{ id: string; label: string; text: string }> = [
+    { id: 'douyin', label: '抖音' },
+    { id: 'xiaohongshu', label: '小红书' },
+    { id: 'wechat_channels', label: '视频号' },
+  ].map(({ id, label }) => {
+    const r = lowFanRules[id] || {};
+    return {
+      id,
+      label,
+      text: `点赞 ${fmtLowFanLimit(r.min_likes, '≥', 300)} · 评论 ${fmtLowFanLimit(r.min_comments, '≥', 10)} · 粉丝 ${fmtLowFanLimit(r.max_followers, '≤', 50000)}`,
+    };
+  });
   const budgetExhausted =
     service.today_calls != null
     && service.daily_budget != null
@@ -528,9 +539,9 @@ export default function Topics(
       douyin_label_type: douyinLabelType,
       duration_filter: durationFilter,
       xhs_note_type: '不限',
-      filter_min_likes: skipPrefilter ? 0 : parsedMinLikes,
-      filter_min_comments: skipPrefilter ? 0 : parsedMinComments,
-      filter_max_followers: skipPrefilter ? 0 : parsedMaxFollowers,
+      filter_min_likes: 0,
+      filter_min_comments: 0,
+      filter_max_followers: 0,
       low_fan_only: skipPrefilter ? false : lowFanOnly,
       persona_filter_enabled: true,
       persona_ai_filter: Boolean(personaCtx?.ai_available),
@@ -946,44 +957,33 @@ export default function Topics(
             })}
 
             {!(platforms.includes('douyin') && douyinSearchMode === 'low_fan_v3') && (
-            <div className="topic-prefilter-panel">
-              <div className="topic-prefilter-grid">
-                <div className="field">
-                  <label htmlFor="topic-min-likes">最低点赞数</label>
-                  <input id="topic-min-likes" type="number" min={0} max={10000000} value={filterMinLikes} onChange={(e) => setFilterMinLikes(e.target.value)} />
-                  <small className="muted">0 表示不限（如填 100 屏蔽几赞文案）</small>
-                </div>
-                <div className="field">
-                  <label htmlFor="topic-min-comments">最低评论数</label>
-                  <input id="topic-min-comments" type="number" min={0} max={1000000} value={filterMinComments} onChange={(e) => setFilterMinComments(e.target.value)} />
-                  <small className="muted">0 表示不限（如填 10 筛有咨询讨论）</small>
-                </div>
-                <div className="field">
-                  <label htmlFor="topic-max-followers">博主粉丝上限</label>
-                  <input id="topic-max-followers" type="number" min={0} max={100000000} value={filterMaxFollowers} onChange={(e) => setFilterMaxFollowers(e.target.value)} />
-                  <small className="muted">0 表示不限（如填 50000 仅看中小号）</small>
-                </div>
+            <div className="topic-prefilter-panel" style={{ padding: '10px 14px' }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <label className="check-row" style={{ margin: 0 }}>
+                  <input
+                    type="checkbox"
+                    checked={lowFanOnly}
+                    onChange={(e) => setLowFanOnly(e.target.checked)}
+                  />
+                  <span>仅保留低粉高赞爆款</span>
+                </label>
+                <span
+                  className="topic-field-tip-wrap"
+                  tabIndex={0}
+                  data-tip-for="low-fan-only"
+                  aria-label="查看系统设置的低粉爆款筛选配置"
+                >
+                  <HelpCircle size={14} className="topic-field-tip-icon" />
+                  <span className="topic-field-tip-pop tip-align-left tip-wide" role="tooltip">
+                    <strong style={{ display: 'block', color: '#fff', fontSize: 11.5, marginBottom: 4 }}>系统设置 · 低粉爆款配置</strong>
+                    {lowFanPlatformSummary.map((item) => (
+                      <span key={item.id} style={{ display: 'block', lineHeight: 1.55 }}>
+                        {item.label}：{item.text}
+                      </span>
+                    ))}
+                  </span>
+                </span>
               </div>
-              <label className="check-row" style={{ marginTop: 8 }}>
-                <input
-                  type="checkbox"
-                  checked={lowFanOnly}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    setLowFanOnly(checked);
-                    if (checked) {
-                      setFilterMinLikes('300');
-                      setFilterMinComments('10');
-                      setFilterMaxFollowers('50000');
-                    } else {
-                      setFilterMinLikes('100');
-                      setFilterMinComments('10');
-                      setFilterMaxFollowers('0');
-                    }
-                  }}
-                />
-                <span>仅保留低粉高赞爆款（≤5万粉 · ≥300赞）</span>
-              </label>
             </div>
             )}
           </div>

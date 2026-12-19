@@ -8,6 +8,67 @@ from .common import IntegrationError
 
 SHANGHAI_TZ = ZoneInfo('Asia/Shanghai')
 
+LOW_FAN_RULE_PLATFORMS: tuple[str, ...] = ('douyin', 'xiaohongshu', 'wechat_channels')
+LOW_FAN_RULE_LABELS: dict[str, str] = {
+    'douyin': '抖音',
+    'xiaohongshu': '小红书',
+    'wechat_channels': '视频号',
+}
+DEFAULT_LOW_FAN_RULES: dict[str, dict[str, int]] = {
+    'douyin': {'min_likes': 300, 'min_comments': 10, 'max_followers': 50000},
+    'xiaohongshu': {'min_likes': 300, 'min_comments': 10, 'max_followers': 50000},
+    'wechat_channels': {'min_likes': 300, 'min_comments': 10, 'max_followers': 50000},
+}
+_LOW_FAN_LIMITS: dict[str, tuple[int, int, str]] = {
+    'min_likes': (0, 10_000_000, '最低点赞数'),
+    'min_comments': (0, 1_000_000, '最低评论数'),
+    'max_followers': (0, 100_000_000, '博主粉丝上限'),
+}
+
+
+def low_fan_rules_for(collection_cfg: dict | None) -> dict[str, dict[str, int]]:
+    """Return normalized per-platform low-fan viral rules from collection settings."""
+    raw = (collection_cfg or {}).get('low_fan_rules')
+    raw_map = raw if isinstance(raw, dict) else {}
+    out: dict[str, dict[str, int]] = {}
+    for plat in LOW_FAN_RULE_PLATFORMS:
+        defaults = DEFAULT_LOW_FAN_RULES[plat]
+        src = raw_map.get(plat) if isinstance(raw_map.get(plat), dict) else {}
+        item: dict[str, int] = {}
+        for field, (lo, hi, _) in _LOW_FAN_LIMITS.items():
+            val = src.get(field, defaults[field])
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                item[field] = defaults[field]
+            else:
+                item[field] = max(lo, min(hi, int(val)))
+        out[plat] = item
+    return out
+
+
+def validate_low_fan_rules(patch: object, existing: object = None) -> dict[str, dict[str, int]]:
+    """Validate and merge admin-configured per-platform low-fan viral rules."""
+    if not isinstance(patch, dict):
+        raise ValueError('低粉爆款配置必须为对象')
+    base = low_fan_rules_for({'low_fan_rules': existing})
+    for plat, cfg in patch.items():
+        if plat not in LOW_FAN_RULE_PLATFORMS:
+            raise ValueError(f'不支持的低粉爆款配置平台：{plat}')
+        if not isinstance(cfg, dict):
+            raise ValueError(f'{LOW_FAN_RULE_LABELS[plat]}低粉爆款配置必须为对象')
+        merged = dict(base[plat])
+        for field, val in cfg.items():
+            if field not in _LOW_FAN_LIMITS:
+                raise ValueError(f'未知的低粉爆款配置字段：{field}')
+            lo, hi, label = _LOW_FAN_LIMITS[field]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or int(val) != val:
+                raise ValueError(f'{LOW_FAN_RULE_LABELS[plat]}{label}必须为整数')
+            ival = int(val)
+            if not (lo <= ival <= hi):
+                raise ValueError(f'{LOW_FAN_RULE_LABELS[plat]}{label}须为 {lo} 至 {hi}')
+            merged[field] = ival
+        base[plat] = merged
+    return base
+
 # Disjoint bidirectional domain synonym groups so colloquial high-engagement titles
 # (e.g. "50岁父母保险" for "老人保险", "宝宝保险/少儿医疗险" for "婴儿商业保险") are matched rather than dropped,
 # while specific product queries (e.g. "重疾险", "百万医疗险") stay focused on their own product family.
@@ -586,30 +647,41 @@ def raw_passes_prefilter(platform, raw, opts) -> bool:
     if not (min_likes or min_comments or max_followers or low_fan_only):
         return True
 
+    plat_rule = low_fan_rules_for({'low_fan_rules': opts.get('low_fan_rules')}).get(platform) if low_fan_only else None
+    if low_fan_only and plat_rule:
+        rule_min_likes = plat_rule['min_likes']
+        rule_min_comments = plat_rule['min_comments']
+        rule_max_followers = plat_rule['max_followers']
+        effective_min_likes = max(min_likes, rule_min_likes)
+        effective_min_comments = max(min_comments, rule_min_comments)
+        if max_followers > 0 and rule_max_followers > 0:
+            effective_max_followers = min(max_followers, rule_max_followers)
+        else:
+            effective_max_followers = max_followers if max_followers > 0 else rule_max_followers
+    else:
+        effective_min_likes = min_likes
+        effective_min_comments = min_comments
+        effective_max_followers = max_followers
+
     known, _score, likes, cmts, _collects = _raw_engagement(platform, raw)
     is_v3_item = platform == 'douyin' and isinstance(raw, dict) and bool(raw.get('_v3_item'))
 
     if known:
-        effective_min_likes = max(min_likes, 300 if low_fan_only else 0)
         if effective_min_likes > 0 and likes < effective_min_likes:
             return False
         # V3 items omit comment count on search card (only carry likes/fans/viral badges)
-        if min_comments > 0 and not is_v3_item and cmts < min_comments:
+        if effective_min_comments > 0 and not is_v3_item and cmts < effective_min_comments:
             return False
 
     fans = raw_author_followers(platform, raw)
-    if max_followers > 0 and fans is not None and fans > max_followers:
+    if effective_max_followers > 0 and fans is not None and fans > effective_max_followers:
         return False
 
     if low_fan_only:
         if is_v3_item and raw.get('isLowFansButHot'):
             return True
-        fan_cap = max_followers if max_followers > 0 else 50_000
-        if fans is not None:
-            if fans > fan_cap:
-                return False
-            if known and (likes / max(fans, 1)) < 0.05:
-                return False
+        if fans is not None and known and (likes / max(fans, 1)) < 0.05:
+            return False
     return True
 
 
