@@ -24,6 +24,7 @@ import {
   formatDuration,
   isManualMaterial,
   manualAuthorDisplay,
+  scrollMaterialRowIntoView,
   sourcePlatform,
   transcriptLabel,
   transcriptSynced,
@@ -108,6 +109,8 @@ export default function Topics(
     preferredWriter?: WriterPreference | null;
     initialSearch?: TopicSearchRequest | null;
     onConsumeInitialSearch?: () => void;
+    initialMaterialId?: string;
+    onConsumeInitialMaterial?: () => void;
   },
 ) {
   const [pulse, setPulse] = useState(0),
@@ -466,12 +469,103 @@ export default function Topics(
   );
   const materialPage = usePagination(shown, JSON.stringify([q, tab, source, sort]));
 
+  const [pendingJumpId, setPendingJumpId] = useState<string | null>(c.initialMaterialId || null);
+  const [highlightedRow, setHighlightedRow] = useState<{ id: string; section: 'active' | 'excluded' } | null>(null);
+
+  useEffect(() => {
+    if (c.initialMaterialId) {
+      setPendingJumpId(c.initialMaterialId);
+    }
+  }, [c.initialMaterialId]);
+
+  useEffect(() => {
+    if (!highlightedRow) return;
+    const timer = window.setTimeout(() => setHighlightedRow(null), 6500);
+    return () => window.clearTimeout(timer);
+  }, [highlightedRow]);
+
   const filteredExcluded = excludedRows.filter((r) =>
     `${r.title} ${r.body || ''} ${authors.find((a) => a.id === r.author_id)?.title || r.manual_author_label || r.author || ''} ${(r.keywords || [r.keyword]).join(' ')}`
       .toLowerCase()
       .includes(excludedQ.toLowerCase()),
   ).sort((a, b) => collectedTime(b) - collectedTime(a));
   const excludedPage = usePagination(filteredExcluded, excludedQ);
+
+  useEffect(() => {
+    if (!pendingJumpId) return;
+    if (materialsLoading && !materials.length) return;
+    const inActive = activeRows.some((r) => r.id === pendingJumpId);
+    const inExcluded = excludedRows.some((r) => r.id === pendingJumpId);
+
+    if (inActive) {
+      const idx = shown.findIndex((r) => r.id === pendingJumpId);
+      if (idx < 0) {
+        if (tab !== 'all' || source !== 'all' || q !== '') {
+          setTab('all');
+          setSource('all');
+          setQ('');
+        } else {
+          setPendingJumpId(null);
+          c.onConsumeInitialMaterial?.();
+        }
+        return;
+      }
+      const targetPage = Math.floor(idx / materialPage.pageSize) + 1;
+      if (materialPage.page !== targetPage) {
+        materialPage.goTo(targetPage);
+        return;
+      }
+      const targetId = pendingJumpId;
+      setPendingJumpId(null);
+      c.onConsumeInitialMaterial?.();
+      setHighlightedRow({ id: targetId, section: 'active' });
+      scrollMaterialRowIntoView('active', targetId);
+      return;
+    }
+
+    if (inExcluded) {
+      const idx = filteredExcluded.findIndex((r) => r.id === pendingJumpId);
+      if (idx < 0) {
+        if (excludedQ !== '') {
+          setExcludedQ('');
+        } else {
+          setPendingJumpId(null);
+          c.onConsumeInitialMaterial?.();
+        }
+        return;
+      }
+      const targetPage = Math.floor(idx / excludedPage.pageSize) + 1;
+      if (excludedPage.page !== targetPage) {
+        excludedPage.goTo(targetPage);
+        return;
+      }
+      const targetId = pendingJumpId;
+      setPendingJumpId(null);
+      c.onConsumeInitialMaterial?.();
+      setHighlightedRow({ id: targetId, section: 'excluded' });
+      scrollMaterialRowIntoView('excluded', targetId);
+      return;
+    }
+
+    setPendingJumpId(null);
+    c.onConsumeInitialMaterial?.();
+  }, [
+    pendingJumpId,
+    materialsLoading,
+    materials.length,
+    activeRows,
+    excludedRows,
+    shown,
+    filteredExcluded,
+    tab,
+    source,
+    q,
+    excludedQ,
+    materialPage.page,
+    materialPage.pageSize,
+    excludedPage.page,
+    excludedPage.pageSize,
+  ]);
 
   const runPage = usePagination(runs);
   const limits = Object.fromEntries(LIMIT_FIELDS.map(({ key }) => [key, Number(limitDrafts[key])])) as Record<LimitKey, number>;
@@ -1144,7 +1238,9 @@ export default function Topics(
                   ? '微信视频号默认搜索不返回粉丝数，可点击右侧「刷新」尝试获取（部分账号未公开）'
                   : '历史采集或当日配额耗尽时未补齐抖音作者详情，点击右侧「刷新」可立即补全'))
             : '';
-        return <tr key={r.id} className={isRowBusy ? 'is-row-busy' : undefined}>
+        const isHighlighted = highlightedRow?.id === r.id && highlightedRow?.section === 'active';
+        const rowClass = [isRowBusy ? 'is-row-busy' : '', isHighlighted ? 'is-jump-highlight' : ''].filter(Boolean).join(' ') || undefined;
+        return <tr key={r.id} data-material-section="active" data-material-id={r.id} className={rowClass}>
           <td><div className="topic-material"><div className="topic-cover">{r.cover ? <img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{platName}</span> {isManual ? (
             <span>{manualAuthorDisplay(r, c.me.name || c.me.username)}</span>
           ) : (
@@ -1375,8 +1471,14 @@ export default function Topics(
                   const a = authors.find((item) => item.id === r.author_id);
                   const sourceKeyword = r.keywords?.join('、') || r.keyword;
                   const pubAge = describePublishedAge(r.published_at);
+                  const isHighlighted = highlightedRow?.id === r.id && highlightedRow?.section === 'excluded';
                   return (
-                    <tr key={r.id}>
+                    <tr
+                      key={r.id}
+                      data-material-section="excluded"
+                      data-material-id={r.id}
+                      className={isHighlighted ? 'is-jump-highlight' : undefined}
+                    >
                       <td>
                         <div className="topic-material">
                           <div className="topic-cover">

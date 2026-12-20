@@ -334,7 +334,7 @@ export default function MaterialWriterDialog({
       <div className={`writer-recent-banner${recentJob.status === 'failed' ? ' is-failed' : ''}`}>
         <span>
           {recentJob.status === 'completed'
-            ? '后台写手任务刚刚已完成，已自动生成待审稿件。'
+            ? '后台写手任务刚刚已完成，已自动生成待审稿件。可直接查看，或在下方继续提交新的写手任务。'
             : `最近一次写手任务未完成：${recentJob.error || '请修改后重试'}`}
         </span>
         {recentJob.status === 'completed' && (
@@ -528,6 +528,13 @@ export default function MaterialWriterDialog({
           setPollError('');
           invalidate();
         }}>返回修改并重试</button>}
+        {isMaterial && completed && <button type="button" onClick={() => {
+          if (chosen) setManualWriterId(chosen.id);
+          setJob(null);
+          setRecentJob(null);
+          setPollError('');
+          invalidate();
+        }}>继续生成新文案</button>}
         {completed&&<button className="primary" onClick={async()=>{await c.run(async()=>true);onClose();c.go(job.analysis_id?'writers':'drafts',job.draft_id)}}>{job.analysis_id?'查看辅助分析':'查看待审稿'}</button>}
       </div>}
     </div>}

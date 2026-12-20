@@ -243,3 +243,66 @@ export function describeViral(r: Row, d: Row) {
   }
   return { verdict, tone, reasons, noHitText };
 }
+
+export function resolveDraftMaterialId(draft: Row | undefined | null, draftById: Map<string, Row>): string {
+  if (!draft) return '';
+  if (draft.origin_material?.id) return String(draft.origin_material.id);
+  const visited = new Set<string>();
+  let cur: Row | undefined = draft;
+  while (cur && !visited.has(cur.id) && visited.size < 8) {
+    visited.add(cur.id);
+    if (cur.material_id) return String(cur.material_id);
+    const nextId: unknown = cur.parent_draft_id || cur.root_draft_id;
+    cur = nextId ? draftById.get(String(nextId)) : undefined;
+  }
+  return '';
+}
+
+export function draftTimestamp(draft: Row | undefined | null): number {
+  if (!draft) return 0;
+  return Date.parse(draft.updated_at || draft.created_at || '') || 0;
+}
+
+export function materialJumpTarget(
+  material: Row | undefined | null,
+  hasGeneratedDrafts = false,
+): { page: 'pending-materials' | 'materials'; sectionLabel: string } {
+  const status = String(material?.status || '');
+  if (status === 'pending_rewrite') {
+    return { page: 'pending-materials', sectionLabel: '待处理素材' };
+  }
+  if (status === 'adopted' || (hasGeneratedDrafts && status !== 'excluded')) {
+    return { page: 'pending-materials', sectionLabel: '已生成文案素材' };
+  }
+  if (status === 'excluded') {
+    return { page: 'materials', sectionLabel: '选题库 · 已标记不要的素材' };
+  }
+  return { page: 'materials', sectionLabel: '选题库' };
+}
+
+export function scrollMaterialRowIntoView(section: string, materialId: string) {
+  const selector = `tr[data-material-section="${section}"][data-material-id="${CSS.escape(materialId)}"]`;
+  let userScrolled = false;
+  const cancel = () => {
+    userScrolled = true;
+  };
+  window.addEventListener('wheel', cancel, { passive: true, once: true });
+  window.addEventListener('touchstart', cancel, { passive: true, once: true });
+  const centerIfNeeded = (behavior: ScrollBehavior) => {
+    if (userScrolled) return;
+    const el = document.querySelector<HTMLElement>(selector);
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const comfortablyVisible = rect.top >= 90 && rect.bottom <= window.innerHeight - 40;
+    if (!comfortablyVisible || behavior === 'auto') {
+      el.scrollIntoView({ behavior, block: 'center' });
+    }
+  };
+  window.requestAnimationFrame(() => centerIfNeeded('auto'));
+  window.setTimeout(() => centerIfNeeded('smooth'), 220);
+  window.setTimeout(() => {
+    centerIfNeeded('smooth');
+    window.removeEventListener('wheel', cancel);
+    window.removeEventListener('touchstart', cancel);
+  }, 600);
+}

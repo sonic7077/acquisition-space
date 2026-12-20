@@ -2042,6 +2042,52 @@ def create_app(data_dir=None):
             result[-1] = {**result[-1], 'state': 'restricted'}
         return result
 
+    def resolve_origin_material(db, user, row):
+        material_id = None
+        snapshot = None
+        cur = row
+        visited = set()
+        for _ in range(8):
+            if not cur or cur.id in visited:
+                break
+            visited.add(cur.id)
+            payload = cur.payload or {}
+            if not snapshot and isinstance(payload.get('material_snapshot'), dict):
+                snapshot = payload.get('material_snapshot')
+            if payload.get('material_id'):
+                material_id = str(payload.get('material_id'))
+                break
+            next_id = payload.get('parent_draft_id') or payload.get('root_draft_id')
+            if not next_id:
+                break
+            cur = db.get(Record, next_id)
+        if material_id:
+            mat = db.get(Record, material_id)
+            if live_record(mat, 'materials'):
+                if not can_record(db, user, mat):
+                    return None
+                mp = mat.payload or {}
+                return {
+                    'id': mat.id,
+                    'title': mp.get('title') or '未命名素材',
+                    'platform': mp.get('platform') or '',
+                    'author': mp.get('author') or '',
+                    'status': mp.get('status') or 'new',
+                    'source': mp.get('source') or '',
+                    'exists': True,
+                }
+        if snapshot and (snapshot.get('title') or snapshot.get('source')):
+            return {
+                'id': material_id or '',
+                'title': snapshot.get('title') or '原始素材',
+                'platform': snapshot.get('platform') or '',
+                'author': snapshot.get('author') or '',
+                'status': 'deleted',
+                'source': snapshot.get('source') or '',
+                'exists': False,
+            }
+        return None
+
     def draft_review(db, user, row, config, *, include_images=False):
         from .integrations.writing_skills import analyze_delivery_pack
         output = public_record(db, user, row)
@@ -2053,6 +2099,7 @@ def create_app(data_dir=None):
             output.pop('reference', None)
         output['checks'] = review_checks(db, row.payload, config, output.get('reference_restricted'))
         output['delivery_pack'] = analyze_delivery_pack(row.payload)
+        output['origin_material'] = resolve_origin_material(db, user, row)
         return output
 
     @app.post('/api/drafts/sensitive-words/refresh')

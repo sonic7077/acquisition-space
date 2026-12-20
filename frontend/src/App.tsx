@@ -128,12 +128,19 @@ function currentPage() {
 function reportSelection() {
   return currentPage() === "reports" ? new URLSearchParams(location.hash.split("?")[1]).get("material") || undefined : undefined;
 }
+function materialSelection() {
+  const p = currentPage();
+  return p === "materials" || p === "pending-materials"
+    ? new URLSearchParams(location.hash.split("?")[1]).get("material") || undefined
+    : undefined;
+}
 
 export default function App() {
   const [me, setMe] = useState<Row | null>(null),
     [ready, setReady] = useState(false),
     [page, setPage] = useState(currentPage),
     [reportMaterialId, setReportMaterialId] = useState(() => reportSelection()),
+    [selectedMaterialId, setSelectedMaterialId] = useState(() => materialSelection()),
     [preferredWriter, setPreferredWriter] = useState<WriterPreference | null>(null),
     [selectedDraftId, setSelectedDraftId] = useState<string>(),
     [selectedScheduleId, setSelectedScheduleId] = useState<string>(),
@@ -458,6 +465,7 @@ export default function App() {
       if (["#needs", "#schedules"].includes(location.hash)) history.replaceState(null, "", "#" + currentPage());
       setPage(currentPage());
       setReportMaterialId(reportSelection());
+      setSelectedMaterialId(materialSelection());
     };
     cb();
     window.addEventListener("hashchange", cb);
@@ -473,8 +481,13 @@ export default function App() {
     setSelectedSettingsTab(next === "settings" ? selectedId : undefined);
     setSelectedInteractionAccountId(next === "ops-interactions" ? selectedId : undefined);
     setReportMaterialId(next === "reports" ? selectedId : undefined);
+    setSelectedMaterialId(next === "materials" || next === "pending-materials" ? selectedId : undefined);
     const destination = next === "ops-tasks/new" ? "ops-tasks" : next;
-    location.hash = next === "reports" && selectedId ? destination + "?material=" + encodeURIComponent(selectedId) : destination;
+    const hasMaterialQuery = (next === "reports" || next === "materials" || next === "pending-materials") && selectedId;
+    location.hash = hasMaterialQuery ? destination + "?material=" + encodeURIComponent(selectedId) : destination;
+    if (destination !== page && !hasMaterialQuery) {
+      window.scrollTo({ top: 0, behavior: "auto" });
+    }
     setPage(destination);
     setError("");
   };
@@ -943,11 +956,21 @@ export default function App() {
               preferredWriter={preferredWriter}
               initialSearch={topicSearchReq}
               onConsumeInitialSearch={() => setTopicSearchReq(null)}
+              initialMaterialId={selectedMaterialId}
+              onConsumeInitialMaterial={() => {
+                setSelectedMaterialId(undefined);
+                if (location.hash.includes("?material=")) history.replaceState(null, "", "#materials");
+              }}
             />
           ) : page === "pending-materials" ? (
             <PendingMaterials
               {...ctx}
               preferredWriter={preferredWriter}
+              initialMaterialId={selectedMaterialId}
+              onConsumeInitialMaterial={() => {
+                setSelectedMaterialId(undefined);
+                if (location.hash.includes("?material=")) history.replaceState(null, "", "#pending-materials");
+              }}
               onSearchFromTopic={(keywords, autoRun) => {
                 setTopicSearchReq({ keywords, autoRun, nonce: Date.now() });
                 go("materials");

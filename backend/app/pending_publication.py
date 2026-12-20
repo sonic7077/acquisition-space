@@ -193,7 +193,10 @@ def register(app, get_db, current, audit, review_image_fields):
                 ctx = build_context(None, None, source['title'], skill)
                 ctx['ip_id'] = draft.ip_id
                 ctx.update(parent_draft_id=key, parent_version=data.version, publish_derivative=True,
-                           original_body=source['body'])
+                           original_body=source['body'],
+                           root_draft_id=source.get('root_draft_id') or key)
+                if source.get('material_id'):
+                    ctx['material_id'] = source['material_id']
                 if ip is None:
                     ctx['generic_material'] = True
                 ctx['prompt'] += ('\n以以下已审稿件为内容依据，按本次文体重新组织。'

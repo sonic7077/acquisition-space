@@ -1,7 +1,7 @@
 import { Pagination, usePagination, PaginatedList } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Search, Plus, Sparkles, ArrowDownToLine, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Search, Plus, Sparkles, ArrowDownToLine, Trash2, ArrowUpRight, FileText } from "lucide-react";
 import { post, patch, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice, fmt, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
@@ -9,6 +9,7 @@ import { type Ctx, useRows, useRowsState, verifiedKnowledge } from "../context";
 import RewriteDialog from "./RewriteDialog";
 import { LiveReviewChecks, ReviewChecks, type CleanedFields, type ReviewCheck } from "./ReviewChecks";
 import RuleWarningConfirmModal, { collectDraftRuleWarnings, type UnifiedWarningItem } from "../components/RuleWarningConfirmModal";
+import { materialJumpTarget, resolveDraftMaterialId, sourcePlatform } from "./materialHelpers";
 
 const PUBLISH_COPY_LIMIT = 500;
 
@@ -16,6 +17,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
   const { rows, loading: draftsLoading } = useRowsState("/drafts", c.version),
     skills = useRows("/skills", c.version),
     knowledge = useRows(c.can("knowledge") ? "/knowledge" : "", c.version),
+    materials = useRows(c.can("materials") ? "/records/materials" : "", c.version),
     [selected, setSelected] = useState(c.initialDraftId || ""),
     [q, setQ] = useState(""),
     [edit, setEdit] = useState<Row | null>(null),
@@ -43,6 +45,45 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     }
   }, [c.initialDraftId, filteredDrafts, draftPage]);
   const current = rows.find((d) => d.id === selected) || rows[0];
+  const draftById = useMemo(() => {
+    const map = new Map<string, Row>();
+    for (const d of rows) {
+      if (d?.id) map.set(String(d.id), d);
+    }
+    return map;
+  }, [rows]);
+  const originMaterialInfo = useMemo(() => {
+    if (!current) return null;
+    const resolvedId = resolveDraftMaterialId(current, draftById);
+    const liveMat = resolvedId ? materials.find((m) => m.id === resolvedId) : undefined;
+    const serverOrigin = current.origin_material as Row | null | undefined;
+    if (liveMat) {
+      const target = materialJumpTarget(liveMat, true);
+      return {
+        id: String(liveMat.id),
+        title: String(liveMat.title || serverOrigin?.title || "未命名素材"),
+        platform: sourcePlatform(liveMat),
+        author: String(liveMat.author || serverOrigin?.author || ""),
+        canJump: c.can("materials"),
+        targetPage: target.page,
+        targetLabel: target.sectionLabel,
+      };
+    }
+    if (serverOrigin && (serverOrigin.title || serverOrigin.id)) {
+      const exists = Boolean(serverOrigin.exists && serverOrigin.id);
+      const target = materialJumpTarget(serverOrigin, true);
+      return {
+        id: String(serverOrigin.id || ""),
+        title: String(serverOrigin.title || "原始素材"),
+        platform: sourcePlatform(serverOrigin),
+        author: String(serverOrigin.author || ""),
+        canJump: exists && c.can("materials"),
+        targetPage: target.page,
+        targetLabel: target.sectionLabel,
+      };
+    }
+    return null;
+  }, [current, draftById, materials, c]);
   const demand = current?.demand_snapshot;
   const demandHighlights: string[] = Array.isArray(current?.demand_highlights) ? current.demand_highlights : [];
   const isAnalysisOnly = (current?.checks as ReviewCheck[] | undefined)?.some(check => check.id === "analysis" && !check.passed);
@@ -251,6 +292,39 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                     {current.is_generic_draft && "通用改编稿 · "}正文{current.body?.length || 0}字
                     {skillName && <> · <strong className="draft-skill">写手类型：{skillName}</strong></>}
                   </p>
+                  {originMaterialInfo && (
+                    <div className="draft-origin-material" data-testid="draft-origin-material">
+                      <span className="draft-origin-label">
+                        <FileText size={13} />
+                        原始素材：
+                      </span>
+                      {originMaterialInfo.canJump ? (
+                        <button
+                          type="button"
+                          className="draft-origin-link"
+                          title={`点击跳转至「${originMaterialInfo.targetLabel}」对应位置`}
+                          onClick={() => c.go(originMaterialInfo.targetPage, originMaterialInfo.id)}
+                        >
+                          {originMaterialInfo.platform && originMaterialInfo.platform !== "其他" && (
+                            <span className="badge">{originMaterialInfo.platform}</span>
+                          )}
+                          <span className="draft-origin-title">{originMaterialInfo.title}</span>
+                          <span className="draft-origin-jump">
+                            定位原素材（{originMaterialInfo.targetLabel}）
+                            <ArrowUpRight size={13} />
+                          </span>
+                        </button>
+                      ) : (
+                        <span className="draft-origin-static">
+                          {originMaterialInfo.platform && originMaterialInfo.platform !== "其他" && (
+                            <span className="badge">{originMaterialInfo.platform}</span>
+                          )}
+                          <span>{originMaterialInfo.title}</span>
+                          <small className="muted">（原素材已移除或暂无访问权限）</small>
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
                 <div className="button-row">
                   {!current.read_only && c.me.role !== "member" && (

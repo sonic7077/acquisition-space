@@ -498,7 +498,7 @@ def _run_primary_locked(app):
                 draft.payload = {**draft.payload, 'web_image_suggestions': web_suggestions}
             db.add(draft)
             db.flush()
-            if result_kind == 'drafts' and ctx.get('material_id'):
+            if result_kind == 'drafts' and ctx.get('material_id') and not ctx.get('publish_derivative'):
                 material = db.get(Record, ctx['material_id'])
                 if (material and material.kind == 'materials' and can_record(db, owner, material, write=True)
                         and material.payload.get('status') != 'excluded'):

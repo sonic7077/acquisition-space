@@ -181,3 +181,95 @@ def test_review_images_are_manually_placed_versioned_and_scoped(env, monkeypatch
     assert client.post(path + '/images', json={**data, 'version': 4, 'after_paragraph': 0}).is_success
     assert client.post(path + '/approve', json={'version': 5}).is_success
     assert client.delete(path + '/images/' + client.get(path).json()['review_images'][0]['id'] + '?version=5').status_code == 409
+
+
+def test_draft_origin_material_and_repeated_generation_on_adopted_material(env, monkeypatch):
+    app, client, ip, users = env
+    assert client.put('/api/settings', json={'model': {
+        'enabled': True, 'base_url': 'https://example.org/v1', 'model': 'test', 'api_key': 'test',
+    }}).is_success
+    mat = client.post('/api/records/materials', json={
+        'title': '老人免费意外险怎么查',
+        'body': '原始素材正文内容，讲述如何核对当地免费意外险政策。',
+        'platform': '抖音',
+        'author': '保险观察员',
+    }).json()
+    assert client.patch(f"/api/records/materials/{mat['id']}", json={'status': 'pending_rewrite'}).is_success
+
+    class ModelClient:
+        call_no = 0
+        def __init__(self, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def post(self, url, **kwargs):
+            ModelClient.call_no += 1
+            result = json.dumps({
+                'title': f'老人意外险核查第{ModelClient.call_no}版',
+                'body': f'第{ModelClient.call_no}次改写后的完整口播文案，按当地核对步骤展开说明。',
+            })
+            return httpx.Response(200, json={'choices': [{'message': {'content': result}}]}, request=httpx.Request('POST', url))
+
+    monkeypatch.setattr(worker.httpx, 'Client', ModelClient)
+    writer_id = 'default:ip-writer-skill-builder'
+
+    # 1st generation from pending_rewrite material
+    j1 = client.post(f"/api/materials/{mat['id']}/writing", json={
+        'writer_id': writer_id,
+        'writer_version': 1,
+        'reference': '对标逐字稿内容：先去社区确认是否纳入政府免费意外险名单。',
+        'request_id': 'req-origin-1',
+    })
+    assert j1.is_success, j1.text
+    assert worker.run_once(app)
+    job1 = client.get('/api/jobs/' + j1.json()['id']).json()
+    assert job1['status'] == 'completed' and job1.get('draft_id')
+
+    # Material transitions to adopted, and can still generate a 2nd draft cleanly
+    mats = {m['id']: m for m in client.get('/api/records/materials').json()}
+    assert mats[mat['id']]['status'] == 'adopted'
+
+    j2 = client.post(f"/api/materials/{mat['id']}/writing", json={
+        'writer_id': writer_id,
+        'writer_version': 1,
+        'reference': '对标逐字稿内容：换一个角度再讲一遍老人免费意外险核查方法。',
+        'request_id': 'req-origin-2',
+    })
+    assert j2.is_success, j2.text
+    assert worker.run_once(app)
+    job2 = client.get('/api/jobs/' + j2.json()['id']).json()
+    assert job2['status'] == 'completed' and job2.get('draft_id')
+    assert job2['draft_id'] != job1['draft_id']
+
+    # Approve draft 1 and generate a publish derivative
+    assert client.post(f"/api/drafts/{job1['draft_id']}/approve", json={'version': 1}).is_success
+    gen = client.post(f"/api/assets/pending-content/{job1['draft_id']}/generate", json={
+        'version': 1, 'skills': ['gzh-writer'],
+    })
+    assert gen.is_success, gen.text
+    assert worker.run_once(app)
+    deriv_job = client.get('/api/jobs/' + gen.json()['jobs'][0]['id']).json()
+    deriv_id = deriv_job['draft_id']
+    assert deriv_id
+
+    # Verify both direct drafts and publish derivative expose origin_material
+    drafts_map = {d['id']: d for d in client.get('/api/drafts').json()}
+    for did in (job1['draft_id'], job2['draft_id'], deriv_id):
+        origin = drafts_map[did]['origin_material']
+        assert origin is not None
+        assert origin['id'] == mat['id']
+        assert origin['title'] == '老人免费意外险怎么查'
+        assert origin['exists'] is True
+        assert origin['status'] == 'adopted'
+
+    # Also verify legacy derivative without material_id still resolves via parent_draft_id
+    with app.state.Session.begin() as db:
+        deriv_row = db.get(Record, deriv_id)
+        stripped = dict(deriv_row.payload)
+        stripped.pop('material_id', None)
+        deriv_row.payload = stripped
+    legacy_deriv = client.get(f"/api/drafts/{deriv_id}").json()
+    assert legacy_deriv['origin_material']['id'] == mat['id']
+    assert legacy_deriv['origin_material']['exists'] is True
