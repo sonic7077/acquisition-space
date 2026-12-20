@@ -535,6 +535,7 @@ class Collector:
         candidates, authors={},{}
         enriched_keys = set()
         enriched_counts: dict[str, int] = {}
+        prefilter_author_cache: dict[tuple[str, str], dict] = {}
         mocked = getattr(self.app.state, 'integration_transport', None) is not None
         disabled_pids, disabled_sec_uids, disabled_names, disabled_no_id_names = self._load_disabled_authors()
 
@@ -611,6 +612,50 @@ class Collector:
                     db.commit()
             except (IntegrationError, httpx.HTTPError) as exc:
                 errors.append(f'{plat_cn}作者详情：' + (str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'))
+
+        def resolve_followers_before_admit(author_dict: dict) -> dict | None:
+            plat_cn = str(author_dict.get('platform') or '')
+            if plat_cn not in ('抖音', '小红书'):
+                return None
+            pid = str(author_dict.get('platform_id') or '').strip()
+            if not pid or pid.startswith('dyv3_'):
+                return None
+            if plat_cn == '小红书' and not is_valid_xhs_user_id(pid, mocked=mocked):
+                return None
+            ekey = (plat_cn, pid)
+            if ekey in prefilter_author_cache:
+                return prefilter_author_cache[ekey]
+            plat_key = 'douyin' if plat_cn == '抖音' else 'xiaohongshu'
+            scope = f"{self.run['ip_id']}:owner-{self.run['owner_id']}" if self.run['ip_id'] else 'owner-' + str(self.run['owner_id'])
+            with self.app.state.Session() as db:
+                existing_row = db.get(Record, stable('authors', scope, pid, plat_key))
+                if existing_row and recently_refreshed_with_followers(existing_row.payload):
+                    cached_fields = {
+                        'followers': existing_row.payload.get('followers'),
+                        'profile_refreshed_at': existing_row.payload.get('profile_refreshed_at'),
+                    }
+                    prefilter_author_cache[ekey] = cached_fields
+                    return cached_fields
+            if ekey in enriched_keys or enriched_counts.get(plat_cn, 0) >= opts['max_videos']:
+                return None
+            enriched_keys.add(ekey)
+            enriched_counts[plat_cn] = enriched_counts.get(plat_cn, 0) + 1
+            try:
+                parsed = fetch_author_profile(self.request, author_dict, allow_fallback=True, mocked=mocked)
+                fields: dict = {'profile_refreshed_at': now()}
+                if parsed.get('title'):
+                    fields['title'] = parsed['title']
+                if parsed.get('followers') is not None and parsed['followers'] > 0:
+                    fields['followers'] = parsed['followers']
+                    fields['followers_unavailable_reason'] = None
+                for field in ('avatar', 'body', 'source', 'sec_uid'):
+                    if parsed.get(field):
+                        fields[field] = parsed[field]
+                prefilter_author_cache[ekey] = fields
+                return fields
+            except (IntegrationError, httpx.HTTPError) as exc:
+                errors.append(f'{plat_cn}作者详情：' + (str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'))
+                return None
 
         selected = list(dict.fromkeys(opts.get('platforms') or ['douyin']))
         raw_fetched = 0
@@ -730,6 +775,26 @@ class Collector:
                                     skipped_by_time += 1
                                     kw_stat['skipped_by_time'] += 1
                                     continue
+                                if not platforms.material_passes_prefilter(platform, m, a, opts):
+                                    skipped_by_filter += 1
+                                    kw_stat['skipped_by_filter'] += 1
+                                    continue
+                                _, _, eff_max_followers = platforms.effective_prefilter_thresholds(platform, opts)
+                                if (
+                                    eff_max_followers > 0
+                                    and a
+                                    and a.get('platform_id')
+                                    and not (number(a.get('followers')) and number(a.get('followers')) > 0)
+                                    and platform in ('douyin', 'xiaohongshu')
+                                    and opts.get('enrich_authors')
+                                ):
+                                    resolved = resolve_followers_before_admit(a)
+                                    if resolved:
+                                        a = {**a, **resolved}
+                                    if not platforms.material_passes_prefilter(platform, m, a, opts):
+                                        skipped_by_filter += 1
+                                        kw_stat['skipped_by_filter'] += 1
+                                        continue
                                 init_comment_status = 'skipped' if eff_comment_pages == 0 else (
                                     'completed' if (m.get('comments_count') == 0 and comment_limit_val is not None) else 'pending'
                                 )

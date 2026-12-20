@@ -583,6 +583,12 @@ def register(app, get_db, current, audit):
         if row.payload['task'] == 'collection':
             ready(db)
             require_budget(db, user)
+            retry_opts = {
+                **row.payload['options'],
+                'low_fan_rules': low_fan_rules_for(settings(db, 'collection')),
+                'retry_of': key,
+            }
+            return enqueue(db, user, row.ip_id, row.payload['task'], retry_opts)
         return enqueue(db, user, row.ip_id, row.payload['task'], {**row.payload['options'], 'retry_of': key})
 
     @app.post('/api/collection/materials/{key}/comments')

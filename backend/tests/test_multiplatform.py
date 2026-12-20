@@ -820,8 +820,125 @@ def test_per_platform_low_fan_rules_admin_settings_and_prefilter(env):
     }}
     assert raw_passes_prefilter('xiaohongshu', xhs_ok, opts) is True
 
+    # Verify no hidden 0.05 ratio silently drops items that satisfy all 3 admin-configured thresholds
+    dy_valid_moderate_ratio = {
+        'aweme_id': 'dy-3', 'desc': '重疾险怎么挑',
+        'author': {'follower_count': 25000},
+        'statistics': {'digg_count': 260, 'comment_count': 12},
+    }
+    assert raw_passes_prefilter('douyin', dy_valid_moderate_ratio, opts) is True
+
     wx_raw = {'objectDesc': {'description': '重疾险'}, 'likeCount': 180, 'commentCount': 0, 'contact': {'fansCount': 1000}}
     assert raw_passes_prefilter('wechat_channels', wx_raw, opts) is True
+    wx_low = {'objectDesc': {'description': '重疾险'}, 'likeCount': 80, 'commentCount': 0, 'contact': {'fansCount': 1000}}
+    assert raw_passes_prefilter('wechat_channels', wx_low, opts) is False  # < 150 likes
+    wx_strict_fans = {
+        'low_fan_only': True,
+        'low_fan_rules': {**rules, 'wechat_channels': {'min_likes': 150, 'min_comments': 0, 'max_followers': 500}},
+    }
+    assert raw_passes_prefilter('wechat_channels', wx_raw, wx_strict_fans) is False  # 1000 > 500 fans
+
+    # PUT /api/settings on another section still returns normalized low_fan_rules & discovery
+    other_save = client.put('/api/settings', json={'rules': {'overlap_min': 8, 'overlap_max': 0.08}})
+    assert other_save.status_code == 200
+    assert other_save.json()['collection']['low_fan_rules'] == rules
+    assert 'platform_low_fan' in other_save.json()['discovery']
+
+
+def test_post_normalize_low_fan_filter_enforces_channels_detail_and_douyin_enriched_followers(env):
+    app, client, _, _ = env
+    client.put('/api/settings', json={
+        'collection': {
+            'low_fan_rules': {
+                'douyin': {'min_likes': 200, 'min_comments': 5, 'max_followers': 30000},
+                'xiaohongshu': {'min_likes': 500, 'min_comments': 10, 'max_followers': 20000},
+                'wechat_channels': {'min_likes': 200, 'min_comments': 5, 'max_followers': 30000},
+            },
+        },
+    }).raise_for_status()
+
+    comment_calls = []
+
+    def handler(req):
+        path = req.url.path
+        if 'douyin/search' in path:
+            # General search omits author follower_count -> must enrich & filter BEFORE admitting
+            return httpx.Response(200, json={'code': 200, 'data': {
+                'data': [
+                    {'aweme_info': {
+                        'aweme_id': 'dy-mega', 'desc': '重疾险避坑指南',
+                        'author': {'uid': 'u-mega', 'sec_uid': 'sec-mega', 'nickname': '百万大V'},
+                        'statistics': {'digg_count': 600, 'comment_count': 20},
+                        'video': {'duration': 60000},
+                    }},
+                    {'aweme_info': {
+                        'aweme_id': 'dy-small', 'desc': '重疾险避坑实操',
+                        'author': {'uid': 'u-small', 'sec_uid': 'sec-small', 'nickname': '小号黑马'},
+                        'statistics': {'digg_count': 400, 'comment_count': 15},
+                        'video': {'duration': 60000},
+                    }},
+                ],
+                'has_more': 0,
+            }})
+        if 'user_profile' in path:
+            sec = req.url.params.get('sec_user_id', '') or req.url.params.get('user_id', '')
+            is_mega = sec in ('sec-mega', 'u-mega')
+            fans = 500000 if is_mega else 18000
+            return httpx.Response(200, json={'code': 200, 'data': {
+                'user': {'uid': 'u-mega' if is_mega else 'u-small', 'sec_uid': 'sec-mega' if is_mega else 'sec-small', 'nickname': '大V' if is_mega else '小号黑马', 'follower_count': fans},
+            }})
+        if path.endswith('fetch_search_videos'):
+            # Channels search cards omit likes/comments -> detail must be checked before admitting
+            return httpx.Response(200, json={'code': 200, 'data': {
+                'items': [
+                    {'title': '重疾险科普一', 'exportId': 'exp/low', 'docID': 1001, 'jumpInfo': {'extInfo': {'feedNonceId': 2001}}},
+                    {'title': '重疾险科普二', 'exportId': 'exp/high', 'docID': 1002, 'jumpInfo': {'extInfo': {'feedNonceId': 2002}}},
+                ],
+                'continue_flag': False,
+            }})
+        if path.endswith('fetch_video_detail'):
+            body = json.loads(req.content)
+            if body.get('export_id') == 'exp/low':
+                return httpx.Response(200, json={'code': 200, 'data': {
+                    'id': 1001, 'username': 'wx_low@finder', 'nickname': '低赞号', 'title': '重疾险科普一',
+                    'like_count': 20, 'comment_count': 1, 'create_time': 1770000000,
+                }})
+            return httpx.Response(200, json={'code': 200, 'data': {
+                'id': 1002, 'username': 'wx_high@finder', 'nickname': '爆款小号', 'title': '重疾险科普二',
+                'like_count': 450, 'comment_count': 18, 'fans_count': 8000, 'create_time': 1770000000,
+            }})
+        if 'comments' in path:
+            comment_calls.append(path)
+            if 'wechat_channels' in path:
+                return httpx.Response(200, json={'code': 200, 'data': {'comments': [], 'down_continue': False}})
+            return httpx.Response(200, json={'code': 200, 'data': {'comments': [], 'has_more': 0}})
+        raise AssertionError(path)
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    key = start(
+        client,
+        platforms=['douyin', 'wechat_channels'],
+        keywords='重疾险',
+        douyin_search_mode='general',
+        enrich_authors=True,
+        low_fan_only=True,
+        comment_pages=1,
+    )
+    run_collection_job(app, key)
+    run = client.get('/api/collection/runs').json()[0]
+    assert run['status'] == 'completed', run
+    assert run['skipped_by_filter'] == 2  # dy-mega (500k fans) + wx exp/low (20 likes)
+
+    mats = client.get('/api/records/materials').json()
+    assert {m['platform_id'] for m in mats} == {'dy-small', '1002'}
+    # Filtered-out mega-account should not pollute the authors table
+    authors = client.get('/api/records/authors').json()
+    assert {a['platform_id'] for a in authors} == {'u-small', 'wx_high@finder'}
+    assert next(a for a in authors if a['platform_id'] == 'u-small')['followers'] == 18000
+    assert next(a for a in authors if a['platform_id'] == 'wx_high@finder')['followers'] == 8000
+    # Comments fetched ONLY for the 2 admitted videos (not the 2 filtered ones)
+    assert len(comment_calls) == 2
+
 
 
 

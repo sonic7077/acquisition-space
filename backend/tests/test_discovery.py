@@ -279,3 +279,32 @@ def test_material_availability_and_candidate_respect_source_and_local_status(cha
     material = {'likes': 100, 'comments_count': 20, 'published_at': at.timestamp() - 86400}
     score = score_material({**material, **changes}, {}, DEFAULT_RULES, at)
     assert (score['available'], score['recommended'], score['candidate']) == (available, recommended, candidate)
+
+
+def test_discovery_per_platform_low_fan_rules_and_scoring(env):
+    from backend.app.discovery import score_material
+    _, c, _, _ = env
+    saved = c.put('/api/settings', json={
+        'discovery': {
+            'platform_low_fan': {
+                'douyin': {'low_fan_min_likes': 600, 'low_fan_ratio': 4},
+                'xiaohongshu': {'low_fan_min_likes': 200, 'low_fan_ratio': 1.5},
+                'wechat_channels': {'low_fan_min_likes': 150, 'low_fan_ratio': 1.0},
+            },
+        },
+    })
+    assert saved.status_code == 200, saved.text
+    rules = c.get('/api/discovery/rules').json()
+    assert rules['platform_low_fan']['douyin'] == {'low_fan_min_likes': 600, 'low_fan_ratio': 4}
+    assert rules['platform_low_fan']['xiaohongshu'] == {'low_fan_min_likes': 200, 'low_fan_ratio': 1.5}
+    assert rules['platform_low_fan']['wechat_channels'] == {'low_fan_min_likes': 150, 'low_fan_ratio': 1.0}
+    assert c.put('/api/settings', json={'discovery': {'platform_low_fan': {'douyin': {'low_fan_min_likes': -5}}}}).status_code == 422
+    assert c.put('/api/settings', json={'discovery': {'platform_low_fan': {'bilibili': {'low_fan_min_likes': 100}}}}).status_code == 422
+
+    at = datetime(2026, 11, 19, tzinfo=timezone.utc)
+    # 300 likes / 100 fans = ratio 3.0 -> misses Douyin (>600 & >4), hits XHS (>200 & >1.5) & WeChat Channels (>150 & >1.0)
+    base = {'likes': 300, 'comments_count': 10, 'published_at': at.timestamp() - 86400}
+    assert score_material({**base, 'platform': '抖音'}, {'followers': 100}, rules, at)['low_fan_hit'] is False
+    assert score_material({**base, 'platform': '小红书'}, {'followers': 100}, rules, at)['low_fan_hit'] is True
+    assert score_material({**base, 'platform': '视频号'}, {'followers': 100}, rules, at)['low_fan_hit'] is True
+

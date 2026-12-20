@@ -877,7 +877,7 @@ def create_app(data_dir=None):
                 'agent_download_urls',
             },
             'rules': {'overlap_min', 'overlap_max'},
-            'discovery': set(DEFAULT_RULES) - {'version'},
+            'discovery': (set(DEFAULT_RULES) - {'version'}) | {'platform_low_fan'},
         }
         value = setting_data(db)
         if 'framevideo' in data or 'chanjing_agent' in data:
@@ -1069,7 +1069,10 @@ def create_app(data_dir=None):
                     source='bound',
                 )
         audit(db, user, '更新系统设置（不记录配置值）')
-        return mask_settings(value)
+        from .integrations.platforms import low_fan_rules_for
+        col_view = dict(value.get('collection') or {})
+        col_view['low_fan_rules'] = low_fan_rules_for(col_view)
+        return mask_settings({**value, 'collection': col_view, 'discovery': rules_for(value)})
 
     def check_chanjing_connection(db, section, client, *, fallback=True):
         from .chanjing_voice import record_system_chanjing_audio_verified

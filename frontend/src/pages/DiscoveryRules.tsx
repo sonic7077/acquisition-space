@@ -8,7 +8,12 @@ export default function DiscoveryRules({version=0,isAdmin=false}:{version?:numbe
   return <div className="discovery-rules"><p><strong>推荐倍数 ≥ {r.min_mult}</strong> · {isAdmin ? '阈值由管理员在系统设置中维护，修改规则不会重新采集。' : '当前生效的推荐规则如下，调整规则不会重新采集。'}</p><div className="table-scroll"><table><thead><tr><th>指标</th><th>计算与当前阈值</th></tr></thead><tbody>
     <tr><td>样本倍数</td><td>点赞 ÷ max(已采作品中位赞, {r.denom_floor})；同一博主与平台至少需要3条有效采集样本，中位数须大于0。倍数 ≥ {r.min_mult} 且点赞 ≥ {r.min_likes_candidate} 命中。该点赞下限仅用于倍数推荐。</td></tr>
     <tr><td>点赞等级</td><td>高赞 &gt; {r.likes_high}；普通 &gt; {r.likes_mid}；其余低赞。等级本身不会直接触发推荐。</td></tr>
-    <tr><td>低粉高赞</td><td>点赞 &gt; {r.low_fan_min_likes} 且点赞/粉丝 &gt; {r.low_fan_ratio}；粉丝缺失或为0时未知。</td></tr>
+    <tr><td>低粉高赞</td><td>{([['douyin', '抖音'], ['xiaohongshu', '小红书'], ['wechat_channels', '视频号']] as const).map(([key, label]) => {
+      const pr = r.platform_low_fan?.[key];
+      const likes = pr?.low_fan_min_likes ?? r.low_fan_min_likes;
+      const ratio = pr?.low_fan_ratio ?? r.low_fan_ratio;
+      return `${label}：点赞 > ${likes} 且赞/粉 > ${ratio}`;
+    }).join('；')}；粉丝缺失或为0时未知。</td></tr>
     <tr><td>评赞比</td><td>评论/点赞；至少 {r.min_comments} 条评论，高 ≥ {(r.traffic_high*100).toFixed(1)}%，中 ≥ {(r.traffic_mid*100).toFixed(1)}%。高评赞比触发参考推荐，不能据此判断引流、成交。</td></tr>
     <tr><td>起量</td><td>相邻两轮有效快照涨赞 ≥ {r.rise_delta}；或发布 {r.rise_hours} 小时内点赞 ≥ {r.rise_new_likes} / 倍数 ≥ {r.rise_mult}。单次数据不能计算涨赞，未来日期不算新作。</td></tr>
     <tr><td>推荐池</td><td>倍数、低粉高赞、高评赞比、起量任一命中，且未排除/不可用、博主启用且非本人、发布时间有效并在 {r.stale_days} 天内。时间未知单列待核实，历史作品仍保留在全部。</td></tr>

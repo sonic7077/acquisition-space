@@ -577,16 +577,21 @@ export default function Topics(
     const n = val == null ? fallback : Number(val);
     return n > 0 ? `${prefix} ${count(n)}` : '不限';
   };
+  const onlyDouyinV3 = platforms.length === 1 && platforms[0] === 'douyin' && douyinSearchMode === 'low_fan_v3';
   const lowFanPlatformSummary: Array<{ id: string; label: string; text: string }> = [
     { id: 'douyin', label: '抖音' },
     { id: 'xiaohongshu', label: '小红书' },
     { id: 'wechat_channels', label: '视频号' },
   ].map(({ id, label }) => {
     const r = lowFanRules[id] || {};
+    const baseText = `点赞 ${fmtLowFanLimit(r.min_likes, '≥', 300)} · 评论 ${fmtLowFanLimit(r.min_comments, '≥', 10)} · 粉丝 ${fmtLowFanLimit(r.max_followers, '≤', 50000)}`;
+    const text = id === 'douyin' && platforms.includes('douyin') && douyinSearchMode === 'low_fan_v3'
+      ? `官方低粉爆款直搜（常规阈值：${baseText}）`
+      : baseText;
     return {
       id,
       label,
-      text: `点赞 ${fmtLowFanLimit(r.min_likes, '≥', 300)} · 评论 ${fmtLowFanLimit(r.min_comments, '≥', 10)} · 粉丝 ${fmtLowFanLimit(r.max_followers, '≤', 50000)}`,
+      text,
     };
   });
   const budgetExhausted =
@@ -617,7 +622,7 @@ export default function Topics(
     }
     setShowLimitErrors(false);
     const perWord = Math.max(1, Math.min(maxVideos, Math.ceil(maxVideos / Math.max(1, terms.length))));
-    const skipPrefilter = platforms.includes('douyin') && douyinSearchMode === 'low_fan_v3';
+    const skipPrefilter = onlyDouyinV3;
     return {
       platforms,
       keywords: kwString,
@@ -1050,7 +1055,7 @@ export default function Topics(
               </div>;
             })}
 
-            {!(platforms.includes('douyin') && douyinSearchMode === 'low_fan_v3') && (
+            {!onlyDouyinV3 && (
             <div className="topic-prefilter-panel" style={{ padding: '10px 14px' }}>
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                 <label className="check-row" style={{ margin: 0 }}>

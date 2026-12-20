@@ -601,9 +601,9 @@ def _raw_engagement(platform, raw):
         cmts = num(stats.get('comment_count', stats.get('comments_count')))
         collects = num(stats.get('collected_count'))
     else:
-        likes = num(raw.get('like_count'))
-        cmts = num(raw.get('comment_count'))
-        collects = num(raw.get('fav_count'))
+        likes = num(raw.get('like_count') if raw.get('like_count') is not None else raw.get('likeCount'))
+        cmts = num(raw.get('comment_count') if raw.get('comment_count') is not None else raw.get('commentCount'))
+        collects = num(raw.get('fav_count') if raw.get('fav_count') is not None else raw.get('favCount'))
     known = any(v is not None for v in (likes, cmts, collects))
     if not known:
         return False, 0, 0, 0, 0
@@ -632,40 +632,60 @@ def raw_author_followers(platform, raw) -> int | None:
         if isinstance(user, dict):
             val = num(user.get('fans') or user.get('follower_count'))
             return val if val and val > 0 else None
+        return None
+    if platform == 'wechat_channels':
+        contact = raw.get('contact') if isinstance(raw.get('contact'), dict) else {}
+        for cand in (
+            raw.get('fans_count'),
+            raw.get('follower_count'),
+            raw.get('fansCount'),
+            contact.get('fansCount'),
+            contact.get('fans_count'),
+            contact.get('follower_count'),
+        ):
+            val = num(cand)
+            if val and val > 0:
+                return val
+        return None
     return None
 
 
-def raw_passes_prefilter(platform, raw, opts) -> bool:
-    """Apply pre-admission engagement & low-fan viral filters BEFORE spending author/comment/transcript calls."""
-    # Official Douyin low-fan viral direct search (`low_fan_v3`) already curates hits upstream and does not participate in manual prefilters.
+def effective_prefilter_thresholds(platform: str, opts: dict | None) -> tuple[int, int, int]:
+    """Return (min_likes, min_comments, max_followers) for the platform under current search opts."""
+    opts = opts or {}
+    # Official Douyin low-fan viral direct search (`low_fan_v3`) already curates hits upstream.
     if platform == 'douyin' and str(opts.get('douyin_search_mode') or '') == 'low_fan_v3':
-        return True
+        return 0, 0, 0
     min_likes = int(opts.get('filter_min_likes') or 0)
     min_comments = int(opts.get('filter_min_comments') or 0)
     max_followers = int(opts.get('filter_max_followers') or 0)
     low_fan_only = bool(opts.get('low_fan_only'))
-    if not (min_likes or min_comments or max_followers or low_fan_only):
+    if low_fan_only:
+        plat_rule = low_fan_rules_for({'low_fan_rules': opts.get('low_fan_rules')}).get(platform)
+        if plat_rule:
+            rule_min_likes = plat_rule['min_likes']
+            rule_min_comments = plat_rule['min_comments']
+            rule_max_followers = plat_rule['max_followers']
+            min_likes = max(min_likes, rule_min_likes)
+            min_comments = max(min_comments, rule_min_comments)
+            if max_followers > 0 and rule_max_followers > 0:
+                max_followers = min(max_followers, rule_max_followers)
+            else:
+                max_followers = max_followers if max_followers > 0 else rule_max_followers
+    return min_likes, min_comments, max_followers
+
+
+def raw_passes_prefilter(platform, raw, opts) -> bool:
+    """Apply pre-admission engagement & low-fan viral filters BEFORE spending author/comment/transcript calls."""
+    effective_min_likes, effective_min_comments, effective_max_followers = effective_prefilter_thresholds(platform, opts)
+    if not (effective_min_likes or effective_min_comments or effective_max_followers):
         return True
 
-    plat_rule = low_fan_rules_for({'low_fan_rules': opts.get('low_fan_rules')}).get(platform) if low_fan_only else None
-    if low_fan_only and plat_rule:
-        rule_min_likes = plat_rule['min_likes']
-        rule_min_comments = plat_rule['min_comments']
-        rule_max_followers = plat_rule['max_followers']
-        effective_min_likes = max(min_likes, rule_min_likes)
-        effective_min_comments = max(min_comments, rule_min_comments)
-        if max_followers > 0 and rule_max_followers > 0:
-            effective_max_followers = min(max_followers, rule_max_followers)
-        else:
-            effective_max_followers = max_followers if max_followers > 0 else rule_max_followers
-    else:
-        effective_min_likes = min_likes
-        effective_min_comments = min_comments
-        effective_max_followers = max_followers
+    is_v3_item = platform == 'douyin' and isinstance(raw, dict) and bool(raw.get('_v3_item'))
+    if bool((opts or {}).get('low_fan_only')) and is_v3_item and raw.get('isLowFansButHot'):
+        return True
 
     known, _score, likes, cmts, _collects = _raw_engagement(platform, raw)
-    is_v3_item = platform == 'douyin' and isinstance(raw, dict) and bool(raw.get('_v3_item'))
-
     if known:
         if effective_min_likes > 0 and likes < effective_min_likes:
             return False
@@ -677,11 +697,33 @@ def raw_passes_prefilter(platform, raw, opts) -> bool:
     if effective_max_followers > 0 and fans is not None and fans > effective_max_followers:
         return False
 
-    if low_fan_only:
-        if is_v3_item and raw.get('isLowFansButHot'):
-            return True
-        if fans is not None and known and (likes / max(fans, 1)) < 0.05:
-            return False
+    return True
+
+
+def material_passes_prefilter(platform: str, material: dict | None, author: dict | None, opts: dict | None) -> bool:
+    """Enforce per-platform engagement & low-fan viral thresholds after detail/profile resolution."""
+    effective_min_likes, effective_min_comments, effective_max_followers = effective_prefilter_thresholds(platform, opts)
+    if not (effective_min_likes or effective_min_comments or effective_max_followers):
+        return True
+
+    mat = material or {}
+    auth = author or {}
+    v3_tags = mat.get('v3_tags') or []
+    if bool((opts or {}).get('low_fan_only')) and '抖音官方低粉爆款' in v3_tags:
+        return True
+
+    likes = num(mat.get('likes'))
+    if effective_min_likes > 0 and likes is not None and likes < effective_min_likes:
+        return False
+
+    cmts = num(mat.get('comments_count'))
+    if effective_min_comments > 0 and cmts is not None and cmts < effective_min_comments:
+        return False
+
+    fans = num(auth.get('followers'))
+    if effective_max_followers > 0 and fans is not None and fans > 0 and fans > effective_max_followers:
+        return False
+
     return True
 
 
@@ -957,7 +999,22 @@ def normalize(request, platform, raw):
     key=str(detail.get('id') or '')
     if not key.isdigit():raise IntegrationError('视频号详情缺少有效作品ID，已停止该作品采集')
     uid=str(detail.get('username') or '')
-    a={'platform':'视频号','platform_id':uid,'title':detail.get('nickname') or jump.get('nickName') or '未知作者','body':'','followers':None,'source':'','source_type':'tikhub'}
+    wx_contact = detail.get('contact') if isinstance(detail.get('contact'), dict) else {}
+    wx_fans = None
+    for cand in (
+        detail.get('fans_count'),
+        detail.get('follower_count'),
+        detail.get('fansCount'),
+        wx_contact.get('fansCount'),
+        wx_contact.get('fans_count'),
+        wx_contact.get('follower_count'),
+        raw_author_followers('wechat_channels', raw),
+    ):
+        val = num(cand)
+        if val and val > 0:
+            wx_fans = val
+            break
+    a={'platform':'视频号','platform_id':uid,'title':detail.get('nickname') or jump.get('nickName') or '未知作者','body':'','followers':wx_fans,'source':'','source_type':'tikhub'}
     media=detail.get('media') or {};media=media if isinstance(media,dict) else {}
     # Do not store encrypted media URLs, tokens or decode keys as source-page URLs.
     from .transcript import media_url as _safe_media_url

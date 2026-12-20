@@ -16,6 +16,13 @@ INTEGER_RULES = {'min_likes_candidate', 'likes_high', 'likes_mid', 'low_fan_min_
                  'min_comments', 'rise_delta', 'rise_new_likes', 'rise_hours', 'stale_days'}
 AUTHOR_FIELDS = {'enabled', 'is_own', 'tier', 'note'}
 TIERS = ('未分层', '头部同行', '低粉黑马', '跨界结构')
+LOW_FAN_PLATFORMS: tuple[str, ...] = ('douyin', 'xiaohongshu', 'wechat_channels')
+LOW_FAN_PLATFORM_LABELS: dict[str, str] = {
+    'douyin': '抖音',
+    'xiaohongshu': '小红书',
+    'wechat_channels': '视频号',
+}
+PLATFORM_CN_TO_KEY: dict[str, str] = {v: k for k, v in LOW_FAN_PLATFORM_LABELS.items()}
 
 
 def number(value):
@@ -32,13 +39,58 @@ def timestamp(value):
         return None
 
 
+def platform_low_fan_for(rules: dict | None) -> dict[str, dict[str, int | float]]:
+    """Return normalized per-platform low-fan discovery rules for Douyin, Xiaohongshu, and WeChat Channels."""
+    src_rules = rules or {}
+    fallback_likes = number(src_rules.get('low_fan_min_likes'))
+    base_likes = int(fallback_likes) if fallback_likes is not None else int(DEFAULT_RULES['low_fan_min_likes'])
+    fallback_ratio = number(src_rules.get('low_fan_ratio'))
+    base_ratio = fallback_ratio if fallback_ratio is not None else DEFAULT_RULES['low_fan_ratio']
+    raw_map = src_rules.get('platform_low_fan')
+    raw_map = raw_map if isinstance(raw_map, dict) else {}
+    out: dict[str, dict[str, int | float]] = {}
+    for plat in LOW_FAN_PLATFORMS:
+        item = raw_map.get(plat) if isinstance(raw_map.get(plat), dict) else {}
+        likes_v = number(item.get('low_fan_min_likes'))
+        ratio_v = number(item.get('low_fan_ratio'))
+        out[plat] = {
+            'low_fan_min_likes': int(likes_v) if likes_v is not None else base_likes,
+            'low_fan_ratio': ratio_v if ratio_v is not None else base_ratio,
+        }
+    return out
+
+
 def rules_for(settings):
-    return {**DEFAULT_RULES, **settings.get('discovery', {})}
+    merged = {**DEFAULT_RULES, **(settings.get('discovery') or {})}
+    merged['platform_low_fan'] = platform_low_fan_for(merged)
+    return merged
 
 
 def validate_rules(patch, previous):
-    result = {**DEFAULT_RULES, **previous}
+    prev_full = {**DEFAULT_RULES, **(previous or {})}
+    prev_platform = platform_low_fan_for(prev_full)
+    result = {**prev_full}
+    new_platform = {k: dict(v) for k, v in prev_platform.items()}
+    platform_patched = False
     for key, value in patch.items():
+        if key == 'platform_low_fan':
+            if not isinstance(value, dict):
+                raise HTTPException(422, '分平台低粉高赞配置必须为对象')
+            for plat, cfg in value.items():
+                if plat not in LOW_FAN_PLATFORMS:
+                    raise HTTPException(422, f'不支持的低粉高赞平台：{plat}')
+                if not isinstance(cfg, dict):
+                    raise HTTPException(422, f'{LOW_FAN_PLATFORM_LABELS[plat]}低粉高赞配置必须为对象')
+                merged_plat = dict(new_platform[plat])
+                for field, fval in cfg.items():
+                    if field not in ('low_fan_min_likes', 'low_fan_ratio'):
+                        raise HTTPException(422, f'未知的分平台低粉高赞字段：{field}')
+                    if number(fval) is None or fval > 100000000 or (field == 'low_fan_min_likes' and fval != int(fval)):
+                        raise HTTPException(422, f'{LOW_FAN_PLATFORM_LABELS[plat]}低粉高赞阈值须为有效非负数字，最低点赞须为整数')
+                    merged_plat[field] = int(fval) if field == 'low_fan_min_likes' else fval
+                new_platform[plat] = merged_plat
+            platform_patched = True
+            continue
         if key not in DEFAULT_RULES or key == 'version':
             raise HTTPException(422, '未知作品推荐规则字段')
         if number(value) is None or value > 100000000 or (key in INTEGER_RULES and value != int(value)):
@@ -48,8 +100,31 @@ def validate_rules(patch, previous):
         result[key] = value
     if not 0 <= result['traffic_mid'] <= result['traffic_high'] <= 1 or result['likes_mid'] > result['likes_high']:
         raise HTTPException(422, '评赞比须在0至1之间，且高档阈值不能小于中档')
-    if any(result[k] != previous.get(k, DEFAULT_RULES[k]) for k in patch):
-        result['version'] = previous.get('version', 1) + 1
+    if platform_patched:
+        result['platform_low_fan'] = new_platform
+        if 'low_fan_min_likes' not in patch:
+            result['low_fan_min_likes'] = new_platform['douyin']['low_fan_min_likes']
+        if 'low_fan_ratio' not in patch:
+            result['low_fan_ratio'] = new_platform['douyin']['low_fan_ratio']
+    elif 'low_fan_min_likes' in patch or 'low_fan_ratio' in patch:
+        # Legacy single-field patch keeps uncustomized platforms aligned with updated global values.
+        raw_prev_plat = (previous or {}).get('platform_low_fan') if isinstance((previous or {}).get('platform_low_fan'), dict) else {}
+        for plat in LOW_FAN_PLATFORMS:
+            if plat not in raw_prev_plat:
+                if 'low_fan_min_likes' in patch:
+                    new_platform[plat]['low_fan_min_likes'] = int(result['low_fan_min_likes'])
+                if 'low_fan_ratio' in patch:
+                    new_platform[plat]['low_fan_ratio'] = result['low_fan_ratio']
+        result['platform_low_fan'] = new_platform
+    else:
+        result['platform_low_fan'] = new_platform
+    changed = any(
+        (result['platform_low_fan'] != prev_platform) if k == 'platform_low_fan'
+        else (result[k] != prev_full.get(k))
+        for k in patch
+    )
+    if changed:
+        result['version'] = prev_full.get('version', 1) + 1
     return result
 
 
@@ -94,7 +169,12 @@ def score_material(p, author, rules, at=None):
     denom = max(base, r['denom_floor']) if count >= 3 and base is not None and base > 0 else None
     mult = likes / denom if likes is not None and denom else None
     low_ratio = likes / fans if likes is not None and fans else None
-    low_hit = low_ratio is not None and likes > r['low_fan_min_likes'] and low_ratio > r['low_fan_ratio']
+    plat_key = PLATFORM_CN_TO_KEY.get(str(p.get('platform') or a.get('platform') or '').strip())
+    plat_map = r.get('platform_low_fan') if isinstance(r.get('platform_low_fan'), dict) else {}
+    plat_rule = plat_map.get(plat_key) if plat_key and isinstance(plat_map.get(plat_key), dict) else None
+    lf_min_likes = plat_rule['low_fan_min_likes'] if plat_rule and number(plat_rule.get('low_fan_min_likes')) is not None else r['low_fan_min_likes']
+    lf_ratio = plat_rule['low_fan_ratio'] if plat_rule and number(plat_rule.get('low_fan_ratio')) is not None else r['low_fan_ratio']
+    low_hit = low_ratio is not None and likes > lf_min_likes and low_ratio > lf_ratio
     ratio = comments / likes if comments is not None and likes else None
     enough_comments = comments is not None and comments >= r['min_comments']
     high_ratio = bool(enough_comments and ratio is not None and ratio >= r['traffic_high'])
