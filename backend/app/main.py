@@ -202,11 +202,6 @@ def create_app(data_dir=None):
         except Exception:
             pass
         try:
-            from .integrations.guizang_runtime import ensure_guizang_runtime_async
-            ensure_guizang_runtime_async(folder)
-        except Exception:
-            pass
-        try:
             _app.state.credits.start_background_tasks()
             if 'PYTEST_CURRENT_TEST' not in os.environ:
                 from threading import Thread
@@ -466,26 +461,12 @@ def create_app(data_dir=None):
     @app.get('/api/health')
     def health():
         from scripts.style_demos import demos_status
-        from .integrations.guizang_runtime import guizang_runtime_status
         vr = video_runtime_status(folder, include_logs=False)
         ds = demos_status(folder)
-        gr = guizang_runtime_status(folder)
         return {
             'status': 'ok',
             'version': '0.1.0',
             'db_pool': type(engine.pool).__name__,
-            'guizang_runtime': {
-                'engine': gr['engine'],
-                'full_ready': gr['full_ready'],
-                'node_ready': gr['node_ready'],
-                'chromium_ready': gr['chromium_ready'],
-                'playwright_ready': gr['playwright_ready'],
-                'has_serif_font': gr['has_serif_font'],
-                'has_sans_font': gr['has_sans_font'],
-                'provisioning': gr['provisioning'],
-                'stage': gr['stage'],
-                'error': gr.get('error'),
-            },
             'video_runtime': {
                 'lanshu_engine': vr['lanshu_engine'],
                 'word_align': vr['word_align'],
@@ -884,9 +865,8 @@ def create_app(data_dir=None):
             'transcription': {'base_url', 'model', 'api_key'},
             'image_generation': {'base_url', 'model', 'api_key', 'enabled'},
             'minimax_tts': {'base_url', 'api_key', 'group_id', 'model', 'voice_id', 'voice_name', 'enabled'},
-            'chanjing_audio': {'enabled', 'app_id', 'secret_key', 'voice_id', 'voice_name', 'voice_source'},
             'pixel_media': {'enabled', 'spark_enabled', 'clone_engine'},
-            'framevideo': {'enabled', 'app_id', 'secret_key'},
+            'framevideo': {'enabled', 'app_id', 'secret_key', 'voice_id', 'voice_name', 'voice_source'},
             'chanjing_agent': {'enabled', 'app_id', 'secret_key'},
             'wechat': {'enabled', 'app_id', 'app_secret', 'author', 'enable_freepublish', 'need_open_comment', 'webhook'},
             'executor': {
@@ -956,7 +936,7 @@ def create_app(data_dir=None):
                     raise HTTPException(422, '禅境音色来源须为 0（公共音色）或 1（定制音色）')
                 if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'account_active_probe_interval_minutes', 'draft_retry_max', 'draft_retry_interval_minutes', 'voice_source') and val is not None and (not isinstance(val, str) or len(val) > 10000):
                     raise HTTPException(422, '配置字段必须为文本且不超过10000字符')
-                if section in ('framevideo', 'chanjing_agent', 'minimax_tts', 'chanjing_audio', 'wechat') and isinstance(val, str):
+                if section in ('framevideo', 'chanjing_agent', 'minimax_tts', 'wechat') and isinstance(val, str):
                     val = val.strip()
                 if section == 'chanjing_agent' and key in ('app_id', 'secret_key'):
                     shared = dict(value.get('framevideo') or {})
@@ -965,10 +945,21 @@ def create_app(data_dir=None):
                             shared.pop('secret_key_encrypted', None)
                         elif isinstance(val, str) and val:
                             shared['secret_key_encrypted'] = app.state.secrets.encrypt(val)
+                        for vk in ('audio_verified', 'audio_verified_app_id', 'audio_common_count', 'audio_custom_count', 'audio_verified_at'):
+                            shared.pop(vk, None)
                     else:
+                        if val != shared.get('app_id'):
+                            for vk in ('audio_verified', 'audio_verified_app_id', 'audio_common_count', 'audio_custom_count', 'audio_verified_at'):
+                                shared.pop(vk, None)
                         shared['app_id'] = val
                     value['framevideo'] = shared
                     continue
+                if section == 'framevideo' and (
+                    (key == 'app_id' and val != merged.get('app_id'))
+                    or (key == 'secret_key' and (val is None or (isinstance(val, str) and bool(val))))
+                ):
+                    for vk in ('audio_verified', 'audio_verified_app_id', 'audio_common_count', 'audio_custom_count', 'audio_verified_at'):
+                        merged.pop(vk, None)
                 if key in ('api_key', 'backup_api_key', 'app_secret', 'token', 'webhook', 'secret_key'):
                     if val is None:
                         merged.pop(key + '_encrypted', None)
@@ -1081,6 +1072,7 @@ def create_app(data_dir=None):
         return mask_settings(value)
 
     def check_chanjing_connection(db, section, client, *, fallback=True):
+        from .chanjing_voice import record_system_chanjing_audio_verified
         from .integrations.chanjing import ChanjingError, configured_credentials, error_message
 
         config = framevideo_settings(db, agent=section == 'chanjing_agent')
@@ -1091,11 +1083,21 @@ def create_app(data_dir=None):
                 raise ChanjingError('请先保存数字人服务的 App ID 和 Secret Key')
         except ChanjingError as exc:
             raise HTTPException(409, error_message(exc)) from exc
+        audio_info = None
         try:
             with client(*credentials) as service:
                 service.check_connection()
+                audio_info = getattr(service, '_last_audio_check', None)
         except ChanjingError as exc:
             raise HTTPException(502, error_message(exc)) from exc
+        if section == 'framevideo' and isinstance(audio_info, dict):
+            record_system_chanjing_audio_verified(
+                db,
+                credentials[0],
+                common_count=int(audio_info.get('common_count') or 0),
+                custom_count=int(audio_info.get('custom_count') or 0),
+            )
+            db.commit()
         return {'ok': True}
 
     @app.post('/api/settings/framevideo/check')

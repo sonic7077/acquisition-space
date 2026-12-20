@@ -1,4 +1,4 @@
-"""Chanjing audio configuration, voice catalog, and per-user personal voice bindings."""
+"""Chanjing audio verification, voice catalog, and bindings unified with Digital Human config."""
 from fastapi import Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
@@ -14,13 +14,17 @@ from .integrations.chanjing import (
 from .security import admin_only
 
 
+AUDIO_VERIFY_KEYS = (
+    'audio_verified',
+    'audio_verified_app_id',
+    'audio_common_count',
+    'audio_custom_count',
+    'audio_verified_at',
+)
+
+
 def binding_key(user_id):
     return f'chanjing-voice:{user_id}'
-
-
-def chanjing_audio_settings(db) -> dict:
-    row = db.get(Record, 'system-settings')
-    return dict((row.payload or {}).get('chanjing_audio') or {}) if row else {}
 
 
 def _decrypt_creds(cfg: dict, secrets, *, fallback: bool = False):
@@ -31,60 +35,71 @@ def _decrypt_creds(cfg: dict, secrets, *, fallback: bool = False):
     return creds if creds and all(creds) else ()
 
 
-def chanjing_audio_credentials_for_admin(db, secrets) -> tuple[tuple[str, str] | tuple[()], str]:
-    """Resolve credentials for admin Chanjing Audio testing/browsing: own creds first, else Digital Human creds."""
-    from .pixel_media import framevideo_credentials_for_config, framevideo_settings
+def _is_audio_verified_for_creds(cfg: dict, creds: tuple[str, str] | tuple[()]) -> bool:
+    if not creds or not cfg.get('audio_verified'):
+        return False
+    verified_app = str(cfg.get('audio_verified_app_id') or '').strip()
+    if verified_app and verified_app != creds[0]:
+        return False
+    total_voices = int(cfg.get('audio_common_count') or 0) + int(cfg.get('audio_custom_count') or 0)
+    return total_voices > 0
 
-    sys_audio = chanjing_audio_settings(db)
-    if sys_audio.get('app_id') and sys_audio.get('secret_key_encrypted'):
-        creds = _decrypt_creds(sys_audio, secrets, fallback=False)
-        if creds:
-            return creds, 'chanjing_audio'
-    fv_creds = framevideo_credentials_for_config(secrets, framevideo_settings(db))
-    if fv_creds:
-        return fv_creds, 'framevideo'
-    return (), 'none'
+
+def record_system_chanjing_audio_verified(db, app_id: str, *, common_count: int, custom_count: int) -> bool:
+    """Persist API-verified Chanjing Audio availability directly on unified `framevideo` settings."""
+    total = int(common_count or 0) + int(custom_count or 0)
+    row = db.get(Record, 'system-settings')
+    payload = dict(row.payload or {}) if row else {}
+    frame = dict(payload.get('framevideo') or {})
+    verified = total > 0
+    frame.update({
+        'audio_verified': verified,
+        'audio_verified_app_id': app_id if verified else '',
+        'audio_common_count': int(common_count or 0),
+        'audio_custom_count': int(custom_count or 0),
+        'audio_verified_at': now() if verified else '',
+    })
+    payload['framevideo'] = frame
+    if row is None:
+        db.add(Record(id='system-settings', kind='settings', payload=payload))
+    else:
+        row.payload = payload
+        row.updated_at = now()
+    return verified
 
 
 def effective_chanjing_audio_settings(db, user, secrets):
-    """Resolve effective Chanjing Audio config/credentials for video generation.
+    """Resolve effective Chanjing Audio from unified Digital Human config ONLY after API test verifies voices.
 
     Priority:
-    1. User's personal Chanjing config when personal `audio_enabled` is True and personal creds are valid.
-    2. System `chanjing_audio` config when `enabled` is True (using its own creds, or falling back to
-       user's personal Chanjing creds, or system Digital Human `framevideo` creds).
+    1. User's personal Chanjing Digital Human config (enabled + API-verified with available voices).
+    2. System unified `framevideo` Digital Human config (enabled + API-verified with available voices).
     """
     from .pixel_media import framevideo_credentials_for_config, framevideo_settings
 
     if user is not None:
         personal = get_user_chanjing_config(db, getattr(user, 'id', None))
-        if personal.get('audio_enabled') and personal.get('app_id') and personal.get('secret_key_encrypted'):
+        if personal.get('enabled') and personal.get('app_id') and personal.get('secret_key_encrypted'):
             creds = _decrypt_creds(personal, secrets, fallback=False)
-            if creds:
+            if _is_audio_verified_for_creds(personal, creds):
                 return {
                     'enabled': True,
+                    'audio_verified': True,
                     'voice_id': str(personal.get('voice_id') or '').strip(),
                     'voice_name': str(personal.get('voice_name') or '').strip(),
                     'voice_source': 1 if int(personal.get('voice_source') or 0) == 1 else 0,
+                    'audio_common_count': int(personal.get('audio_common_count') or 0),
+                    'audio_custom_count': int(personal.get('audio_custom_count') or 0),
                 }, creds, 'personal'
 
-    sys_audio = chanjing_audio_settings(db)
-    if sys_audio.get('enabled'):
-        if sys_audio.get('app_id') and sys_audio.get('secret_key_encrypted'):
-            creds = _decrypt_creds(sys_audio, secrets, fallback=False)
-            if creds:
-                return sys_audio, creds, 'chanjing_audio'
-        if user is not None:
-            personal = get_user_chanjing_config(db, getattr(user, 'id', None))
-            if personal.get('enabled') and personal.get('app_id') and personal.get('secret_key_encrypted'):
-                creds = _decrypt_creds(personal, secrets, fallback=False)
-                if creds:
-                    return sys_audio, creds, 'personal'
-        fv_creds = framevideo_credentials_for_config(secrets, framevideo_settings(db))
-        if fv_creds:
-            return sys_audio, fv_creds, 'framevideo'
+    direct_sys = framevideo_settings(db)
+    agent_sys = framevideo_settings(db, agent=True)
+    if direct_sys.get('enabled') or agent_sys.get('enabled'):
+        fv_creds = framevideo_credentials_for_config(secrets, direct_sys)
+        if _is_audio_verified_for_creds(direct_sys, fv_creds):
+            return direct_sys, fv_creds, 'framevideo'
 
-    return sys_audio, (), 'none'
+    return direct_sys, (), 'none'
 
 
 def resolve_chanjing_audio_credentials_for_job(db, user_id: str | None, scope: str | None, secrets):
@@ -93,20 +108,18 @@ def resolve_chanjing_audio_credentials_for_job(db, user_id: str | None, scope: s
 
     if scope == 'personal' and user_id:
         personal = get_user_chanjing_config(db, user_id)
-        if (personal.get('audio_enabled') or personal.get('enabled')) and personal.get('app_id') and personal.get('secret_key_encrypted'):
+        if personal.get('enabled') and personal.get('app_id') and personal.get('secret_key_encrypted'):
             creds = _decrypt_creds(personal, secrets, fallback=False)
-            if creds:
+            if _is_audio_verified_for_creds(personal, creds):
                 return creds
         return ()
 
-    sys_audio = chanjing_audio_settings(db)
-    if not sys_audio.get('enabled'):
+    direct_sys = framevideo_settings(db)
+    agent_sys = framevideo_settings(db, agent=True)
+    if not (direct_sys.get('enabled') or agent_sys.get('enabled')):
         return ()
-    if scope == 'chanjing_audio' or (sys_audio.get('app_id') and sys_audio.get('secret_key_encrypted')):
-        creds = _decrypt_creds(sys_audio, secrets, fallback=False)
-        if creds:
-            return creds
-    return framevideo_credentials_for_config(secrets, framevideo_settings(db))
+    fv_creds = framevideo_credentials_for_config(secrets, direct_sys)
+    return fv_creds if _is_audio_verified_for_creds(direct_sys, fv_creds) else ()
 
 
 def voice_binding(db, user, credentials):
@@ -172,38 +185,37 @@ def register(app, get_db, current, audit):
     def credentials_for(db, *, required=True):
         credentials = framevideo_credentials(app, framevideo_settings(db))
         if not credentials and required:
-            raise HTTPException(409, '请先保存数字人的 App ID 和 Secret Key')
+            raise HTTPException(409, '请先在「系统设置 → 数字人」保存 App ID 和 Secret Key')
         return credentials
 
     @app.post('/api/settings/chanjing-audio/check')
     def check_chanjing_audio(user=Depends(current), db=Depends(get_db)):
         admin_only(user)
-        creds, source = chanjing_audio_credentials_for_admin(db, app.state.secrets)
-        if not creds:
-            raise HTTPException(409, '请先填写并保存禅境音频的 App ID / Secret Key（或在「数字人」中配置禅境凭证）')
+        creds = credentials_for(db)
         db.commit()
         try:
             with ChanjingClient(*creds) as service:
                 info = service.check_audio_connection()
-                try:
-                    custom_voices, _ = service.list_customised_voices(page=1, page_size=20)
-                except ChanjingError:
-                    custom_voices = []
         except ChanjingError as exc:
             raise HTTPException(502, error_message(exc)) from None
+        common_count = int(info.get('common_count') or 0)
+        custom_count = int(info.get('custom_count') or 0)
+        verified = record_system_chanjing_audio_verified(
+            db, creds[0], common_count=common_count, custom_count=custom_count,
+        )
+        audit(db, user, '测试并开通禅境音频', f'common={common_count},custom={custom_count}')
+        db.commit()
         return {
             'ok': True,
-            'credential_source': source,
-            'common_count': info.get('common_count', 0),
-            'custom_count': len([v for v in custom_voices if v.get('ready')]),
+            'audio_verified': verified,
+            'common_count': common_count,
+            'custom_count': custom_count,
         }
 
     @app.get('/api/settings/chanjing-audio/voices')
     def list_admin_chanjing_audio_voices(page: int = Query(1, ge=1), user=Depends(current), db=Depends(get_db)):
         admin_only(user)
-        creds, source = chanjing_audio_credentials_for_admin(db, app.state.secrets)
-        if not creds:
-            raise HTTPException(409, '请先填写并保存禅境音频的 App ID / Secret Key（或在「数字人」中配置禅境凭证）')
+        creds = credentials_for(db)
         db.commit()
         try:
             with ChanjingClient(*creds) as service:
@@ -214,8 +226,13 @@ def register(app, get_db, current, audit):
                     custom_voices, has_more_custom = [], False
         except ChanjingError as exc:
             raise HTTPException(502, error_message(exc)) from None
+        ready_custom_count = len([v for v in custom_voices if v.get('ready')])
+        verified = record_system_chanjing_audio_verified(
+            db, creds[0], common_count=len(common_voices), custom_count=ready_custom_count,
+        )
+        db.commit()
         return {
-            'credential_source': source,
+            'audio_verified': verified,
             'common_voices': common_voices,
             'custom_voices': custom_voices,
             'has_more_custom': has_more_custom,
@@ -225,9 +242,7 @@ def register(app, get_db, current, audit):
     def list_my_chanjing_voices(page: int = Query(1, ge=1), user=Depends(current), db=Depends(get_db)):
         _, creds, source = effective_chanjing_settings(db, user, app.state.secrets)
         if not creds:
-            _, creds, source = effective_chanjing_audio_settings(db, user, app.state.secrets)
-        if not creds:
-            raise HTTPException(409, '请先保存并启用个人禅境 App ID 与 Secret Key，或联系管理员配置禅境凭证')
+            raise HTTPException(409, '请先保存并启用个人禅境 App ID 与 Secret Key，或联系管理员配置数字人凭证')
         db.commit()
         try:
             with ChanjingClient(*creds) as service:

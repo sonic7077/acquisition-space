@@ -224,15 +224,31 @@ class ChanjingClient:
         self._http.close()
 
     def check_connection(self):
-        if not choose_voice(self._resources('/list_common_audio')):
+        common = self.list_common_voices()
+        if not choose_voice(common):
             raise ChanjingError('数字人账号未返回可用的公共音色', path='/list_common_audio')
         self._select_person(portrait=True)
+        try:
+            custom, _ = self.list_customised_voices(page=1, page_size=20)
+        except ChanjingError:
+            custom = []
+        self._last_audio_check = {
+            'common_count': len(common),
+            'custom_count': len([v for v in custom if v.get('ready')]),
+        }
 
     def check_audio_connection(self):
         common = self.list_common_voices()
-        if not common:
-            raise ChanjingError('禅境账号未返回可用的公共音色', path='/list_common_audio')
-        return {'common_count': len(common)}
+        try:
+            custom, _ = self.list_customised_voices(page=1, page_size=20)
+        except ChanjingError:
+            custom = []
+        ready_custom = [v for v in custom if v.get('ready')]
+        if not common and not ready_custom:
+            raise ChanjingError('禅境账号未返回可用的公共音色或定制音色', path='/list_common_audio')
+        result = {'common_count': len(common), 'custom_count': len(ready_custom)}
+        self._last_audio_check = result
+        return result
 
     def list_common_voices(self):
         items = self._resources('/list_common_audio')

@@ -1,4 +1,4 @@
-"""Unit tests for Guizang visual query precision, StockSnap relevance filtering,
+"""Unit tests for visual query precision, StockSnap relevance filtering,
 and Boss Manual persona-faithful scene planning."""
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app.db import Record, User
-from backend.app.integrations import guizang_social_card as gz
+from backend.app.integrations import boss_image_planner as bip
 from backend.app.integrations import web_images
 from backend.app.kb_images import _resolve_boss_manual_for_images
 from backend.app.main import create_app
@@ -111,7 +111,7 @@ description: "张总的老板说明书"
 ### 5. 客户最常问的问题？
 预算 1 万一家三口怎么配？体检查出结节还能买吗？百万医疗会停售吗？
 """
-    plans = gz.plan_boss_image_queries(
+    plans = bip.plan_boss_image_queries(
         {'industry': '保险经纪人', 'boss_name': '张总', 'positive_terms': ['养老', '老人']},
         young_family_manual,
         max_queries=5,
@@ -133,7 +133,7 @@ description: "张总的老板说明书"
 ### 2. 你的客户是谁？
 50–65 岁准备退休的中老年群体以及替父母买保险的子女。
 """
-    senior_plans = gz.plan_boss_image_queries(
+    senior_plans = bip.plan_boss_image_queries(
         {'industry': '养老保险顾问', 'boss_name': '王姐'},
         senior_manual,
         max_queries=4,

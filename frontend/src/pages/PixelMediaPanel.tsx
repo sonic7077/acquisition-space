@@ -683,7 +683,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       </details>
     )}
     {accessReady && !config.enabled && !active && !job?.recoverable && <div role="status">
-      <p>当前无法生成视频，请联系管理员检查「音频配置」「禅境音频」与视频生成开关。</p>
+      <p>当前无法生成视频，请联系管理员检查「音频配置」或在「数字人」测试开通禅境音频。</p>
       {!!config.unavailable_reasons?.length && (
         <ul className="muted" style={{ margin: "6px 0 0 18px", fontSize: 12, padding: 0 }}>
           {config.unavailable_reasons.map((reason, idx) => <li key={idx}>{reason}</li>)}
@@ -935,7 +935,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           </>
         ) : (
           <option value="chanjing" disabled>
-            禅境音频（需管理员在「系统设置 → 禅境音频」启用）
+            禅境音频（请先在「系统设置 → 数字人」测试连接并确认有可用音色）
           </option>
         )}
       </select></Field>

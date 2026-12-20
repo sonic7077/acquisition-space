@@ -8,7 +8,6 @@ import {
   Play,
   RefreshCw,
   Search,
-  Sparkles,
   Trash2,
   Upload,
   X,
@@ -36,8 +35,7 @@ const STRUCTURE_OPTIONS = [
 const SOURCE_LABELS: Record<string, string> = {
   scheduled_boss_search: "定时老板采图",
   manual_boss_search: "手动老板采图",
-  guizang_draft_search: "文案实时搜图",
-  guizang_card: "归藏卡片生成",
+  draft_search: "文案实时搜图",
   manual_upload: "本地上传",
 };
 
@@ -71,7 +69,6 @@ export default function KnowledgeImageLibrary({
   selectedPath,
   images,
   loading,
-  skillInfo,
   onChanged,
 }: {
   ctx: Ctx;
@@ -80,7 +77,6 @@ export default function KnowledgeImageLibrary({
   selectedPath: string;
   images: Row[];
   loading: boolean;
-  skillInfo: Row | null;
   onChanged: () => void;
 }) {
   const imageLeaves = useMemo(
@@ -305,7 +301,6 @@ export default function KnowledgeImageLibrary({
 
   const bossCtx = sched?.boss_context || {};
   const plannedQueries: Row[] = bossCtx.planned_queries || [];
-  const gzRuntime = (skillInfo?.runtime || {}) as Row;
   const sourcesMdUrl =
     selectedCategoryId && selectedCategoryId !== "production-images"
       ? `/api/knowledge/images/sources-md?category_id=${encodeURIComponent(selectedCategoryId)}`
@@ -314,18 +309,8 @@ export default function KnowledgeImageLibrary({
   return (
     <div style={{ display: "grid", gap: 14, minWidth: 0 }}>
       <Card
-        title="存储图库 · 归藏社交卡片 Skill"
+        title="存储图库"
         subtitle={`当前位置：${selectedPath || "6-内容生产/图片"} · 共 ${images.length} 张入库图片`}
-        action={
-          <span className="badge good">
-            <Sparkles size={12} style={{ marginRight: 4 }} />
-            {gzRuntime.full_ready
-              ? `完全体 · Chromium WebGL + R1–R9 质检（${skillInfo?.theme_count ?? 10} 主题 / ${skillInfo?.recipe_count ?? 28} 配方）`
-              : gzRuntime.provisioning
-                ? "正在初始化 Chromium WebGL 引擎…"
-                : `guizang-social-card-skill ${skillInfo?.installed ? `已安装 · ${skillInfo.theme_count} 主题 / ${skillInfo.recipe_count} 配方` : "已就绪"}`}
-          </span>
-        }
       >
         <div className="kb-img-sched-box">
           <div className="kb-img-sched-head">
@@ -524,7 +509,7 @@ export default function KnowledgeImageLibrary({
               className="button-link"
               href={sourcesMdUrl}
               download="SOURCES.md"
-              title="按归藏规范导出当前图库所有图片的来源、作者与授权许可（SOURCES.md）"
+              title="导出当前图库所有图片的来源、作者与授权许可（SOURCES.md）"
             >
               <Download size={14} />
               导出 SOURCES.md
@@ -610,7 +595,7 @@ export default function KnowledgeImageLibrary({
         ) : (
           <Empty
             title="当前图库目录暂无图片"
-            body="点击上方「立即按老板说明书采集」自动收集网络配图，或在「待发布任务 → 归藏卡片 Skill」生成卡片时自动归档至此，也可以直接上传本地图片。"
+            body="点击上方「立即按老板说明书采集」自动收集网络配图，或直接上传本地图片至存储图库。"
           />
         )}
       </Card>

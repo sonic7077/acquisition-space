@@ -7115,7 +7115,7 @@ tr.ops-row-expired > td {
   background: #fffaf5;
 }
 
-/* Knowledge Base Image Library (6-内容生产/图片) & Guizang Social Card Skill */
+/* Knowledge Base Image Library (6-内容生产/图片) */
 .kb-img-sched-box {
   display: grid;
   gap: 12px;
@@ -7782,7 +7782,7 @@ tr.ops-row-expired > td {
 }
 .wx-media-modes {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
   padding: 4px;
   border-radius: 10px;

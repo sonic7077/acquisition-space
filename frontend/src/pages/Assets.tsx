@@ -21,7 +21,6 @@ import PixelMediaPanel from "./PixelMediaPanel";
 import { PERSONAL_SETTINGS_TAB_KEY } from "./PersonalSettingsPage";
 import AiCoverPanel from "./AiCoverPanel";
 import SocialCardPanel from "./SocialCardPanel";
-import GuizangCardPanel from "./GuizangCardPanel";
 import WechatLayoutPanel from "./WechatLayoutPanel";
 import { formatName, publishDraftLabel } from "./publishDraftLabel";
 
@@ -91,9 +90,9 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [deletingAssetId, setDeletingAssetId] = useState("");
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [mediaMode, setMediaMode] = useState<"upload" | "generate">("upload");
-  const [mediaSubTab, setMediaSubTab] = useState<"card" | "guizang" | "layout" | "cover">("card");
+  const [mediaSubTab, setMediaSubTab] = useState<"card" | "layout" | "cover">("card");
   const [wechatTab, setWechatTab] = useState<"layout" | "media">("layout");
-  const [wechatMediaMode, setWechatMediaMode] = useState<"upload" | "cover" | "guizang">("upload");
+  const [wechatMediaMode, setWechatMediaMode] = useState<"upload" | "cover">("upload");
   const [myNode, setMyNode] = useState<Row | null>(null);
   const [pasteType, setPasteType] = useState<"video" | "cover" | "cover2" | "image">("video");
   const [pastePaths, setPastePaths] = useState("");
@@ -662,15 +661,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                         >
                           按文案生成封面
                         </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={wechatMediaMode === "guizang"}
-                          className={wechatMediaMode === "guizang" ? "is-active" : ""}
-                          onClick={() => setWechatMediaMode("guizang")}
-                        >
-                          归藏信息图 / 图库
-                        </button>
                       </div>
                       {wechatMediaMode === "upload" ? (
                         <div className="wx-upload-hub">
@@ -695,20 +685,12 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                             <span>PNG / JPG / WebP 可多选，上传至服务端托管（≤ 100 MB）</span>
                           </button>
                         </div>
-                      ) : wechatMediaMode === "cover" ? (
+                      ) : (
                         <AiCoverPanel
                           key={`aicover-wx-${selectedDraft.id}:${selectedDraft.version}`}
                           draft={selectedDraft}
                           mediaType="wechat"
                           run={c.run}
-                          onAttached={() => { void c.run(async () => {}); }}
-                        />
-                      ) : (
-                        <GuizangCardPanel
-                          key={`gz-wx-${selectedDraft.id}:${selectedDraft.version}`}
-                          draft={selectedDraft}
-                          run={c.run}
-                          mediaType="wechat"
                           onAttached={() => { void c.run(async () => {}); }}
                         />
                       )}
@@ -718,7 +700,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               )}
               {supportsSocialCard && (
                 <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8, minWidth: 0 }}>
-                  <div className={`media-subtabs ${isTietuDraft ? "" : "is-three"}`} role="tablist" aria-label="图文卡片与排版方式">
+                  <div className={`media-subtabs ${isTietuDraft ? "is-three" : "is-two"}`} role="tablist" aria-label="图文卡片与排版方式">
                     <button
                       type="button"
                       role="tab"
@@ -727,15 +709,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       onClick={() => setMediaSubTab("card")}
                     >
                       文案一键排版卡片
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={mediaSubTab === "guizang"}
-                      className={mediaSubTab === "guizang" ? "is-active" : ""}
-                      onClick={() => setMediaSubTab("guizang")}
-                    >
-                      归藏卡片 Skill
                     </button>
                     {isTietuDraft && (
                       <button
@@ -765,14 +738,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       imageSig={selectedDraftImageSig}
                       run={c.run}
                       onSaved={() => markLayoutSaved(selectedDraft.id, selectedDraft.version)}
-                    />
-                  ) : mediaSubTab === "guizang" ? (
-                    <GuizangCardPanel
-                      key={`gz-sm-${selectedDraft.id}:${selectedDraft.version}`}
-                      draft={selectedDraft}
-                      run={c.run}
-                      mediaType={selectedDraft.skill === "moments-writer" ? "moments" : "tietu"}
-                      onAttached={() => { void c.run(async () => {}); }}
                     />
                   ) : mediaSubTab === "cover" ? (
                     <AiCoverPanel

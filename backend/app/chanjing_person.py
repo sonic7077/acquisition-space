@@ -25,11 +25,18 @@ def get_user_chanjing_config(db, user_id: str | None) -> dict:
 
 
 def mask_user_chanjing_config(cfg: dict) -> dict:
+    verified = bool(
+        cfg.get('audio_verified')
+        and str(cfg.get('audio_verified_app_id') or '').strip() == str(cfg.get('app_id') or '').strip()
+        and (int(cfg.get('audio_common_count') or 0) + int(cfg.get('audio_custom_count') or 0)) > 0
+    )
     return {
         'app_id': str(cfg.get('app_id') or '').strip(),
         'secret_key_configured': bool(cfg.get('secret_key_encrypted')),
         'enabled': bool(cfg.get('enabled', False)),
-        'audio_enabled': bool(cfg.get('audio_enabled', False)),
+        'audio_verified': verified,
+        'audio_common_count': int(cfg.get('audio_common_count') or 0) if verified else 0,
+        'audio_custom_count': int(cfg.get('audio_custom_count') or 0) if verified else 0,
         'voice_id': str(cfg.get('voice_id') or '').strip(),
         'voice_name': str(cfg.get('voice_name') or '').strip(),
         'voice_source': 1 if int(cfg.get('voice_source') or 0) == 1 else 0,
@@ -235,13 +242,18 @@ def register(app, get_db, current, audit):
         key = user_chanjing_key(user.id)
         row = db.get(Record, key)
         existing = dict(row.payload) if row and isinstance(row.payload, dict) else {}
+        creds_changed = (
+            data.app_id.strip() != str(existing.get('app_id') or '').strip()
+            or bool(data.secret_key and data.secret_key.strip())
+        )
         merged = {
             **existing,
             'app_id': data.app_id.strip(),
             'enabled': bool(data.enabled),
         }
-        if data.audio_enabled is not None:
-            merged['audio_enabled'] = bool(data.audio_enabled)
+        if creds_changed:
+            for k in ('audio_verified', 'audio_verified_app_id', 'audio_common_count', 'audio_custom_count', 'audio_verified_at'):
+                merged.pop(k, None)
         if data.voice_id is not None:
             merged['voice_id'] = data.voice_id.strip()
         if data.voice_name is not None:
@@ -250,8 +262,8 @@ def register(app, get_db, current, audit):
             merged['voice_source'] = 1 if int(data.voice_source) == 1 else 0
         if data.secret_key is not None and data.secret_key.strip():
             merged['secret_key_encrypted'] = app.state.secrets.encrypt(data.secret_key.strip())
-        if (merged['enabled'] or merged.get('audio_enabled')) and (not merged.get('app_id') or not merged.get('secret_key_encrypted')):
-            raise HTTPException(422, '启用个人禅境数字人或禅境音频配置时请填写完整的 App ID 和 Secret Key')
+        if merged['enabled'] and (not merged.get('app_id') or not merged.get('secret_key_encrypted')):
+            raise HTTPException(422, '启用个人禅境数字人配置时请填写完整的 App ID 和 Secret Key')
         ts = now()
         if row is None:
             db.add(Record(id=key, kind=USER_CHANJING_KIND, ip_id=None, owner_id=user.id, payload=merged))
@@ -267,9 +279,12 @@ def register(app, get_db, current, audit):
         key = user_chanjing_key(user.id)
         row = db.get(Record, key)
         if row and isinstance(row.payload, dict):
-            cleaned = {k: v for k, v in row.payload.items() if k != 'secret_key_encrypted'}
+            cleaned = {
+                k: v for k, v in row.payload.items()
+                if k not in ('secret_key_encrypted', 'audio_verified', 'audio_verified_app_id',
+                             'audio_common_count', 'audio_custom_count', 'audio_verified_at', 'audio_enabled')
+            }
             cleaned['enabled'] = False
-            cleaned['audio_enabled'] = False
             row.payload = cleaned
             row.updated_at = now()
             db.flush()
@@ -288,12 +303,35 @@ def register(app, get_db, current, audit):
         except ChanjingError as exc:
             raise HTTPException(409, error_message(exc)) from exc
         db.commit()
+        audio_info = None
         try:
             with ChanjingClient(*creds) as service:
                 service.check_connection()
+                audio_info = getattr(service, '_last_audio_check', None)
         except ChanjingError as exc:
             raise HTTPException(502, error_message(exc)) from exc
-        return {'ok': True}
+        common_count = int((audio_info or {}).get('common_count') or 0)
+        custom_count = int((audio_info or {}).get('custom_count') or 0)
+        audio_verified = (common_count + custom_count) > 0
+        if audio_info is not None:
+            row = db.get(Record, user_chanjing_key(user.id))
+            if row and isinstance(row.payload, dict):
+                row.payload = {
+                    **row.payload,
+                    'audio_verified': audio_verified,
+                    'audio_verified_app_id': creds[0] if audio_verified else '',
+                    'audio_common_count': common_count,
+                    'audio_custom_count': custom_count,
+                    'audio_verified_at': now() if audio_verified else '',
+                }
+                row.updated_at = now()
+                db.commit()
+        return {
+            'ok': True,
+            'audio_verified': audio_verified,
+            'common_count': common_count,
+            'custom_count': custom_count,
+        }
 
     def _my_effective_credentials(db, user):
         _, creds, _ = effective_chanjing_settings(db, user, app.state.secrets)

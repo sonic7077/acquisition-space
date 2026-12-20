@@ -302,7 +302,7 @@ test("待发布任务支持提词器编辑、生成进度条百分比、公众�
   await drawer.getByRole("tab", { name: /封面与配图/ }).click();
   await expect(drawer.getByRole("tab", { name: "本地上传" })).toBeVisible();
   await expect(drawer.getByRole("tab", { name: "按文案生成封面" })).toBeVisible();
-  await expect(drawer.getByRole("tab", { name: "归藏信息图 / 图库" })).toBeVisible();
+  await expect(drawer.getByRole("tab", { name: "归藏信息图 / 图库" })).toHaveCount(0);
   await drawer.getByRole("button", { name: "关闭" }).click();
 
   // 4. 图文贴: 文案一键排版卡片 tab + 关联后侧栏角标递减 + 文章排版 tab (联网智能搜图 removed)

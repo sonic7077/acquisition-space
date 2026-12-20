@@ -14,7 +14,6 @@ export default function Knowledge(c: Ctx) {
     [categories,setCategories] = useState<CategoryInfo[]>([]),
     [kbImages, setKbImages] = useState<Row[]>([]),
     [kbImagesLoading, setKbImagesLoading] = useState(false),
-    [kbSkillInfo, setKbSkillInfo] = useState<Row | null>(null),
     [selected,setSelected] = useState("all"),
     [category,setCategory] = useState(""),
     [q, setQ] = useState(""),
@@ -43,7 +42,6 @@ export default function Knowledge(c: Ctx) {
     return api<Row>('/knowledge/images', { cache: 'no-store' })
       .then((d) => {
         setKbImages(d.items || []);
-        if (d.skill) setKbSkillInfo(d.skill);
       })
       .catch(() => {})
       .finally(() => {
@@ -250,7 +248,6 @@ export default function Knowledge(c: Ctx) {
           selectedPath={selectedPath || "6-内容生产/图片"}
           images={kbImages}
           loading={kbImagesLoading}
-          skillInfo={kbSkillInfo}
           onChanged={() => void loadKbImages(true)}
         />
       ) : (

@@ -70,7 +70,7 @@ const CONFIG: Record<
   },
   pixel_media: {
     name: "像素视频",
-    desc: "生成像素风短视频与双比例封面。视频配音支持使用「音频配置」或「禅境音频」服务。",
+    desc: "生成像素风短视频与双比例封面。视频配音支持使用「音频配置」，或使用已在「数字人」中通过 API 测试开通的禅境音频。",
     fields: [],
   },
   image_generation: {
@@ -80,7 +80,7 @@ const CONFIG: Record<
   },
   framevideo: {
     name: "数字人",
-    desc: "统一配置数字人开放平台 App ID 与 Secret Key，支持数字人口播、本人数字人形象绑定与数字人转场；配音可选「音频配置」或「禅境音频」。",
+    desc: "统一配置禅境开放平台 App ID 与 Secret Key，同时用于数字人口播、本人数字人形象绑定、数字人转场及禅境数字音频；通过连接测试确认存在可用音色后，即可在视频生成配音中直接选用禅境音频。",
     fields: [
       ["app_id", "App ID"],
       ["secret_key", "Secret Key", "password"],
@@ -96,17 +96,6 @@ const CONFIG: Record<
       ["model", "音频合成模型", "minimax_model"],
       ["voice_id", "默认克隆音色 ID（可选，也可下方上传音频克隆）"],
       ["voice_name", "默认音色名称（可选）"],
-    ],
-  },
-  chanjing_audio: {
-    name: "禅境音频",
-    desc: "启用禅境开放平台语音合成服务，可直接用于像素风/蓝书动画视频与数字人视频配音；App ID / Secret Key 可留空自动复用「数字人」已保存凭证，也可独立配置。",
-    fields: [
-      ["app_id", "禅境 App ID（留空自动复用「数字人」配置）"],
-      ["secret_key", "禅境 Secret Key（留空自动复用「数字人」配置）", "password"],
-      ["voice_id", "默认禅境音色 ID（可选，也可下方一键查询选择）"],
-      ["voice_name", "默认音色名称（可选）"],
-      ["voice_source", "默认音色来源", "chanjing_voice_source"],
     ],
   },
   wechat: {
@@ -240,10 +229,13 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       const agentErr = agentRes.status === "rejected"
         ? getError(agentRes.reason)
         : agentOk ? "" : "未能验证数字人 Agent MCP 连接，请重试。";
+      if (directOk) {
+        api("/settings").then(setSettings).catch(() => {});
+      }
       if (directOk && agentOk) {
         setConnectionCheck(previous => ({
           ...previous,
-          [tab]: { message: "数字人连接测试通过（开放平台直连正常 · Agent MCP 正常）" },
+          [tab]: { message: "数字人连接测试通过（开放平台直连正常 · 禅境音频已核验 · Agent MCP 正常）" },
         }));
       } else {
         const parts = [
@@ -310,13 +302,13 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       const v = f.get(key) as string;
       if (type === "password") {
         if (v) data[key] = v;
-      } else if (type === "int" || type === "chanjing_voice_source") {
+      } else if (type === "int") {
         data[key] = Math.round(Number(v));
       } else if (type === "float") {
         data[key] = Number(v);
       } else data[key] = key === "overlap_max" ? Number(v) / 100 : type === "number" ? Number(v) : v;
     });
-    if (isChanjing || ["model","collection","feishu","image_generation","minimax_tts","chanjing_audio","wechat"].includes(tab)) data.enabled = f.get("enabled") === "on";
+    if (isChanjing || ["model","collection","feishu","image_generation","minimax_tts","wechat"].includes(tab)) data.enabled = f.get("enabled") === "on";
     if (tab === "collection") {
       data.backup_enabled = f.get("backup_enabled") === "on";
       const lowFanRules: Row = {};
@@ -411,7 +403,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                     : tab === "wechat" && key === "app_secret"
                       ? "AppSecret 寻找位置：登录微信公众平台（https://mp.weixin.qq.com）→ 左侧菜单「设置与开发 → 基本配置」→「公众号开发信息」→「开发者密码(AppSecret)」点击「启用 / 重置」并管理员扫码验证后复制保存（仅生成时明文展示一次）；同时记得在同一页「IP白名单」添加本系统服务器出口 IP。"
                       : "";
-                const control = type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "tikhub_base_url" ? <select name={key} defaultValue={settings[tab]?.base_url || "https://api.tikhub.dev"}><option value="https://api.tikhub.dev">https://api.tikhub.dev（中国大陆加速线路，推荐）</option><option value="https://api.tikhub.io">https://api.tikhub.io（国际主线路）</option></select> : type === "backup_provider" ? <select name={key} defaultValue={settings[tab]?.backup_provider || "none"}><option value="none">不启用备源（仅使用 TikHub 双线路）</option><option value="justoneapi">JustOneAPI（极致数据 · 支持抖音/小红书）</option><option value="302ai">302.ai 工具 API（支持抖音/小红书）</option></select> : type === "minimax_model" ? <select name={key} defaultValue={settings[tab]?.model || "speech-2.8-hd"}><option value="speech-2.8-hd">高拟真标准版（推荐）</option><option value="speech-2.8-turbo">极速低延迟版</option><option value="speech-02-hd">经典高拟真版</option><option value="speech-02-turbo">经典极速版</option><option value="speech-2.6-hd">标准版 2.6</option><option value="speech-2.6-turbo">极速版 2.6</option></select> : type === "chanjing_voice_source" ? <select name={key} defaultValue={String(settings[tab]?.voice_source ?? 0)}><option value="0">公共音色</option><option value="1">禅境主站定制克隆音色</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
+                const control = type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "tikhub_base_url" ? <select name={key} defaultValue={settings[tab]?.base_url || "https://api.tikhub.dev"}><option value="https://api.tikhub.dev">https://api.tikhub.dev（中国大陆加速线路，推荐）</option><option value="https://api.tikhub.io">https://api.tikhub.io（国际主线路）</option></select> : type === "backup_provider" ? <select name={key} defaultValue={settings[tab]?.backup_provider || "none"}><option value="none">不启用备源（仅使用 TikHub 双线路）</option><option value="justoneapi">JustOneAPI（极致数据 · 支持抖音/小红书）</option><option value="302ai">302.ai 工具 API（支持抖音/小红书）</option></select> : type === "minimax_model" ? <select name={key} defaultValue={settings[tab]?.model || "speech-2.8-hd"}><option value="speech-2.8-hd">高拟真标准版（推荐）</option><option value="speech-2.8-turbo">极速低延迟版</option><option value="speech-02-hd">经典高拟真版</option><option value="speech-02-turbo">经典极速版</option><option value="speech-2.6-hd">标准版 2.6</option><option value="speech-2.6-turbo">极速版 2.6</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
                     id={`sys-setting-${tab}-${key}`}
                     name={key}
                     type={type === "int" || type === "float" ? "number" : (type || "text")}
@@ -560,16 +552,13 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
               {tab === "pixel_media" && <>
                 <label className="check-row"><input name="enabled" type="checkbox"
                   defaultChecked={settings.pixel_media?.enabled} />启用视频生成</label>
-                <p className="muted">音频合成支持在「音频配置」或「禅境音频」中启用并切换。</p>
+                <p className="muted">音频合成支持使用「音频配置」，或在「数字人」通过连接测试开通禅境音频后直接选用。</p>
               </>}
               {tab === "image_generation" && <label className="check-row">
                 <input name="enabled" type="checkbox" defaultChecked={settings.image_generation?.enabled} />启用封面生图
               </label>}
               {tab === "minimax_tts" && <label className="check-row">
                 <input name="enabled" type="checkbox" defaultChecked={Boolean(settings.minimax_tts?.enabled)} />启用统一音频服务（用于全站视频配音与声音克隆）
-              </label>}
-              {tab === "chanjing_audio" && <label className="check-row">
-                <input name="enabled" type="checkbox" defaultChecked={Boolean(settings.chanjing_audio?.enabled)} />启用禅境音频（可用于像素/蓝书动画视频与数字人视频配音）
               </label>}
               {tab === "wechat" && <>
                 <label className="check-row">
@@ -654,19 +643,18 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
             <CartoonLoading text="正在加载管理员设置，请稍等…" />
           )}
           {tab === "framevideo" && settings && (
-            <ChanjingPersonSettings revision={c.version} />
+            <>
+              <ChanjingPersonSettings revision={c.version} />
+              <ChanjingAudioSettings
+                framevideoConfig={settings.framevideo}
+                run={c.run}
+                onSettingsUpdated={setSettings}
+              />
+            </>
           )}
           {tab === "minimax_tts" && settings && (
             <MiniMaxVoiceSettings
               config={settings.minimax_tts}
-              run={c.run}
-              onSettingsUpdated={setSettings}
-            />
-          )}
-          {tab === "chanjing_audio" && settings && (
-            <ChanjingAudioSettings
-              config={settings.chanjing_audio}
-              framevideoConfig={settings.framevideo}
               run={c.run}
               onSettingsUpdated={setSettings}
             />

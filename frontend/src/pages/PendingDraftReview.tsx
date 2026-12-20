@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { api, patch, post, type Row } from "../api";
 import { Badge, Field, getError } from "../components/ui";
 import type { Ctx } from "../context";
-import { IllustratedBody, ReviewImagePicker } from "./ReviewImages";
+import { IllustratedBody } from "./ReviewImages";
 import { LiveReviewChecks, ReviewChecks, type ReviewCheck } from "./ReviewChecks";
 import RuleWarningConfirmModal, { collectDraftRuleWarnings, type UnifiedWarningItem } from "../components/RuleWarningConfirmModal";
 
@@ -104,10 +104,6 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
   return <>
     {draft && draft.title !== item.title && <h3>{draft.title}</h3>}
     {renderCopy(draft || item, <IllustratedBody draft={draft || item} busy={busy || loading} onRemove={removeImage} />)}
-    {canPlaceImages && <ReviewImagePicker draft={draft} busy={busy || loading} onInsert={(page_id, after_paragraph) => reviewAction(
-      () => post(`${path}/images`, { version: draft.version, page_id, after_paragraph }),
-      "已将图片插入稿件",
-    )} />}
     <section className="pending-review" aria-label="子稿审核">
     <div className="pending-review-heading"><h3>子稿审核</h3><Badge value={draft?.status || item.status} /></div>
     {loading && <p className="muted" role="status">正在读取规则体检…</p>}

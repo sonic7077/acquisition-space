@@ -444,18 +444,43 @@ def test_chanjing_audio_settings_catalog_and_video_generation(env, monkeypatch):
     monkeypatch.setattr(pixel_media, 'framevideo_runtime_ready', lambda: True)
     monkeypatch.setattr(pixel_media, 'transition_runtime_ready', lambda: True)
 
-    # Enable ONLY pixel_media + framevideo creds + chanjing_audio (MiniMax disabled!)
+    # Guizang endpoints & health metadata must be completely removed
+    assert admin.get('/api/assets/guizang-cards/meta').status_code == 404
+    assert 'guizang_runtime' not in admin.get('/api/health').json()
+
+    # Enable ONLY pixel_media + unified framevideo creds (MiniMax disabled, no separate chanjing_audio tab)
     saved = admin.put('/api/settings', json={
         'pixel_media': {'enabled': True},
         'minimax_tts': {'enabled': False},
-        'framevideo': {'enabled': True, 'app_id': 'cj-shared-app', 'secret_key': 'cj-shared-secret'},
-        'chanjing_audio': {'enabled': True, 'voice_id': 'cj-v-1', 'voice_name': '知性女声', 'voice_source': 0},
+        'framevideo': {
+            'enabled': True,
+            'app_id': 'cj-shared-app',
+            'secret_key': 'cj-shared-secret',
+            'voice_id': 'cj-v-1',
+            'voice_name': '知性女声',
+            'voice_source': 0,
+        },
     })
     assert saved.status_code == 200, saved.text
-    cj_saved = saved.json()['chanjing_audio']
-    assert cj_saved['enabled'] is True
-    assert cj_saved['voice_id'] == 'cj-v-1'
-    assert cj_saved['voice_name'] == '知性女声'
+    fv_saved = saved.json()['framevideo']
+    assert fv_saved['enabled'] is True
+    assert fv_saved['voice_id'] == 'cj-v-1'
+    assert fv_saved['voice_name'] == '知性女声'
+    assert not fv_saved.get('audio_verified')
+
+    # Before API verification succeeds, Chanjing Audio MUST NOT be unlocked for video generation
+    cfg_before = admin.get('/api/assets/pixel/config').json()
+    assert cfg_before['chanjing_audio_available'] is False
+    draft = short_draft(admin, ip)
+    blocked = admin.post('/api/assets/pixel', data={
+        'draft_id': draft['id'],
+        'version': str(draft['version']),
+        'scheme': 'pixel',
+        'variant': 'arcade',
+        'voice': 'chanjing',
+        'cover_ratios': 'none',
+    })
+    assert blocked.status_code == 409
 
     # Mock Chanjing HTTP endpoints including standalone /create_audio_task & WAV download
     wav_buf = BytesIO()
@@ -470,6 +495,10 @@ def test_chanjing_audio_settings_catalog_and_video_generation(env, monkeypatch):
         path = request.url.path
         if path.endswith('/access_token'):
             return httpx.Response(200, json={'code': 0, 'data': {'access_token': 'tok-cj', 'expire_in': 4102444800}})
+        if path.endswith('/list_common_dp'):
+            return httpx.Response(200, json={'code': 0, 'data': {'list': [
+                {'id': 'dp-1', 'name': '数字人A', 'figures': [{'type': 'sit_body', 'width': 1080, 'height': 1920}]},
+            ]}})
         if path.endswith('/list_common_audio'):
             return httpx.Response(200, json={'code': 0, 'data': {'list': [
                 {'id': 'cj-v-1', 'name': '知性女声', 'gender': 'female', 'lang': 'zh-CN', 'audio_path': 'https://res.chanjing.cc/v1.mp3'},
@@ -505,11 +534,17 @@ def test_chanjing_audio_settings_catalog_and_video_generation(env, monkeypatch):
 
     monkeypatch.setattr(ChanjingClient, '__init__', patched_init)
 
-    # Check connection & voice catalog endpoints
+    # Unified framevideo API check verifies token + voices and unlocks Chanjing Audio immediately
+    fv_chk = admin.post('/api/settings/framevideo/check')
+    assert fv_chk.status_code == 200, fv_chk.text
+    assert fv_chk.json() == {'ok': True}
+    cfg_after_fv = admin.get('/api/assets/pixel/config').json()
+    assert cfg_after_fv['chanjing_audio_available'] is True
+
     chk = admin.post('/api/settings/chanjing-audio/check')
     assert chk.status_code == 200, chk.text
     assert chk.json()['ok'] is True
-    assert chk.json()['credential_source'] == 'framevideo'
+    assert chk.json()['audio_verified'] is True
     assert chk.json()['common_count'] == 2
     assert chk.json()['custom_count'] == 1
 
@@ -518,7 +553,7 @@ def test_chanjing_audio_settings_catalog_and_video_generation(env, monkeypatch):
     assert len(cat.json()['common_voices']) == 2
     assert len(cat.json()['custom_voices']) == 1
 
-    # Pixel config reports enabled=True via chanjing_audio even though MiniMax is disabled!
+    # Pixel config reports enabled=True via unified verified framevideo Chanjing Audio even though MiniMax is disabled!
     cfg = admin.get('/api/assets/pixel/config').json()
     assert cfg['enabled'] is True
     assert cfg['minimax_available'] is False
@@ -527,7 +562,6 @@ def test_chanjing_audio_settings_catalog_and_video_generation(env, monkeypatch):
     assert cfg['chanjing_audio_voice_name'] == '知性女声'
 
     # Enqueue & run a video job using voice='chanjing' and verify synthesize_narration produces wav + captions
-    draft = short_draft(admin, ip)
     enq = admin.post('/api/assets/pixel', data={
         'draft_id': draft['id'],
         'version': str(draft['version']),
@@ -553,4 +587,11 @@ def test_chanjing_audio_settings_catalog_and_video_generation(env, monkeypatch):
     assert seen['wav_exists'] is True
     assert len(seen['captions']) == 1
     assert '禅境音频配音测试正文' in seen['captions'][0][2]
+
+    # Changing framevideo app_id must revoke audio_verified until re-tested
+    admin.put('/api/settings', json={
+        'framevideo': {'enabled': True, 'app_id': 'cj-new-unverified-app'},
+    })
+    cfg_after_change = admin.get('/api/assets/pixel/config').json()
+    assert cfg_after_change['chanjing_audio_available'] is False
 

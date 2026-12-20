@@ -253,6 +253,14 @@ def unified_chanjing_config(payload, *, agent=False):
         result['app_id'] = source['app_id']
     if source.get('secret_key_encrypted'):
         result['secret_key_encrypted'] = source['secret_key_encrypted']
+    if not agent:
+        for extra_key in (
+            'voice_id', 'voice_name', 'voice_source',
+            'audio_verified', 'audio_verified_app_id',
+            'audio_common_count', 'audio_custom_count', 'audio_verified_at',
+        ):
+            if extra_key in frame:
+                result[extra_key] = frame[extra_key]
     return result
 
 
@@ -462,7 +470,7 @@ def register(app, get_db, current, audit):
         agent_ready = bool(runtime_ready and agent_credentials)
         enabled = local or (frame_on and frame_ready and any_audio_enabled)
         frame_reason = (STYLES['framevideo']['presenter'][1] if frame_on and frame_ready and any_audio_enabled else
-                        '请管理员先在「系统设置 → 音频配置」或「禅境音频」启用音频服务' if frame_on and frame_ready and not any_audio_enabled else
+                        '请管理员先在「系统设置 → 音频配置」启用音频，或在「数字人」测试连接并开通禅境音频' if frame_on and frame_ready and not any_audio_enabled else
                         '数字人尚未填写有效凭证' if frame_on and not frame_credentials else
                         '缺少数字人服务端合成环境' if frame_on else '尚未启用数字人（可在「个人配置 → 禅境数字人」配置个人凭证或联系管理员启用）')
         schemes = catalog(framevideo_available=frame_on and frame_ready and any_audio_enabled, framevideo_description=frame_reason)
@@ -471,12 +479,12 @@ def register(app, get_db, current, audit):
                 if scheme['id'] == 'pixel':
                     variant['available'] = pixel
                     if saved.get('enabled') and pixel_env_ok and not any_audio_enabled:
-                        variant['description'] = '请管理员先在「系统设置 → 音频配置」或「禅境音频」启用音频服务'
+                        variant['description'] = '请管理员先在「系统设置 → 音频配置」启用音频，或在「数字人」测试连接并开通禅境音频'
                 elif scheme['id'] == 'lanshu':
                     variant['available'] = lanshu
                     if not lanshu:
                         variant['description'] = (
-                            '请管理员先在「系统设置 → 音频配置」或「禅境音频」启用音频服务'
+                            '请管理员先在「系统设置 → 音频配置」启用音频，或在「数字人」测试连接并开通禅境音频'
                             if saved.get('enabled') and lanshu_env_ok and not any_audio_enabled
                             else LANSHU_UNAVAILABLE
                         )
@@ -500,7 +508,7 @@ def register(app, get_db, current, audit):
         py_ok = Path(render_python()).is_file()
         unavailable_reasons: list[str] = []
         if not any_audio_enabled:
-            unavailable_reasons.append('系统级「音频配置」与「禅境音频」均尚未启用或未填写有效凭证')
+            unavailable_reasons.append('系统级「音频配置」未启用，且「数字人」尚未通过 API 测试开通禅境音频')
         if not saved.get('enabled') and not frame_on:
             unavailable_reasons.append('系统设置中「像素视频」和「数字人」开关均未开启')
         elif not enabled:
@@ -725,8 +733,8 @@ def register(app, get_db, current, audit):
         if using_chanjing_voice:
             if not chanjing_audio_enabled:
                 if user.role == 'admin':
-                    raise HTTPException(409, '请管理员先在「系统设置 → 禅境音频」启用并配置禅境音频服务')
-                raise HTTPException(409, '请先在「个人配置 → 禅境数字人」启用个人禅境音频，或联系管理员启用平台「禅境音频」')
+                    raise HTTPException(409, '请先在「系统设置 → 数字人」启用配置并通过 API 测试确认有可用禅境音色')
+                raise HTTPException(409, '请先在「个人配置 → 禅境数字人」启用并通过连通性测试，或联系管理员在「系统设置 → 数字人」测试开通禅境音频')
         elif minimax_cred_source == 'none':
             if user.role == 'admin':
                 raise HTTPException(409, '请管理员先在「系统设置 → 音频配置」启用并配置音频服务')
@@ -1229,7 +1237,7 @@ def generate_chanjing_narration(work, payload, credentials, stage=None):
     from .integrations.chanjing import ChanjingClient, ChanjingError, error_message
 
     if not credentials or not all(credentials):
-        raise RenderError('缺少禅境音频服务凭证，请先在「系统设置 → 禅境音频」配置并启用')
+        raise RenderError('缺少禅境音频服务凭证，请先在「系统设置 → 数字人」配置并通过 API 测试')
     voice = payload.get('voice') or 'chanjing'
     voice_id = str(payload.get('chanjing_voice_id') or '').strip() if voice == 'chanjing' else ''
     voice_source = 1 if int(payload.get('chanjing_voice_source') or 0) == 1 and voice_id else 0

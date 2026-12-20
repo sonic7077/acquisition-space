@@ -668,7 +668,7 @@ def _search_commons(query: str, limit: int = 6) -> list[dict]:
 
 
 def _search_pexels(query: str, limit: int = 8, *, transport=None) -> list[dict]:
-    """Search Pexels (Guizang SKILL.md #1 Chinese-capable stock source, Pexels License)."""
+    """Search Pexels (primary Chinese-capable stock source, Pexels License)."""
     q = (query or '').strip()
     if not q:
         return []
@@ -901,11 +901,11 @@ def _search_flickr_cc(query: str, limit: int = 8, *, transport=None) -> list[dic
 
 
 def export_sources_markdown(items: list[dict]) -> str:
-    """Build Guizang-standard `SOURCES.md` attribution log for collected images."""
+    """Build standard `SOURCES.md` attribution log for collected images."""
     lines = [
         '# 知识库存储图库 · 图片来源与授权清单（SOURCES.md）',
         '',
-        '> 由 `guizang-social-card-skill` 精选图源瀑布流自动记录（Pexels → Unsplash → StockSnap CC0 精选 → Openverse 相关性严选 → 无水印检索）。',
+        '> 由系统版权安全图源瀑布流自动记录（Pexels → Unsplash → StockSnap CC0 精选 → Openverse 相关性严选 → 无水印检索）。',
         '',
         '| 图片标题 | 归档目录 | 构图结构 | 来源平台 | 作者 / 署名 | 授权说明 | 原图链接 |',
         '|---|---|---|---|---|---|---|',
@@ -923,7 +923,7 @@ def export_sources_markdown(items: list[dict]) -> str:
 
 
 def search_web_images(query: str, *, query_en: str = '', limit: int = 8, transport=None) -> list[dict]:
-    """High-precision Guizang copyright-safe image waterfall:
+    """High-precision copyright-safe image waterfall:
     1. Pexels (API / Chinese-first)
     2. Unsplash (API / public editorial)
     3. Openverse curated StockSnap CC0 photography (with relevance & anti-garbage filtering)
@@ -959,10 +959,10 @@ def search_web_images(query: str, *, query_en: str = '', limit: int = 8, transpo
     en_q = (query_en or '').strip() or chinese_to_visual_en(q)
     per_tier = max(3, (limit + 1) // 2)
 
-    # 1. Pexels (Guizang #1 for Chinese / domestic scenes)
+    # 1. Pexels (primary for Chinese / domestic scenes)
     add_many(_search_pexels(q, limit=per_tier, transport=transport))
 
-    # 2. Unsplash (Guizang #2 editorial / atmosphere photos)
+    # 2. Unsplash (editorial / atmosphere photos)
     if len(collected) < limit and (en_q or q):
         add_many(_search_unsplash(en_q or q, limit=per_tier, transport=transport))
 

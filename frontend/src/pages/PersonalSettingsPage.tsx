@@ -19,7 +19,9 @@ type PersonalChanjingConfig = {
   app_id: string;
   secret_key_configured: boolean;
   enabled: boolean;
-  audio_enabled?: boolean;
+  audio_verified?: boolean;
+  audio_common_count?: number;
+  audio_custom_count?: number;
   voice_id?: string;
   voice_name?: string;
   voice_source?: 0 | 1;
@@ -397,7 +399,6 @@ export default function PersonalSettingsPage(c: Ctx) {
     const payload: Row = {
       app_id: String(f.get("app_id") || "").trim(),
       enabled: f.get("enabled") === "on",
-      audio_enabled: f.get("audio_enabled") === "on",
       voice_id: String(f.get("voice_id") || "").trim(),
       voice_name: String(f.get("voice_name") || "").trim(),
       voice_source: Number(f.get("voice_source") || 0) === 1 ? 1 : 0,
@@ -443,10 +444,20 @@ export default function PersonalSettingsPage(c: Ctx) {
 
   async function checkPersonalChanjingConnection() {
     setChanjingCheckBusy(true);
-    setChanjingCheckMsg({ text: "正在验证你的个人禅境 App ID 与 Secret Key 连通性…" });
+    setChanjingCheckMsg({ text: "正在验证你的个人禅境 App ID 与 Secret Key 连通性并检测可用音色…" });
     try {
-      await post("/my/chanjing-settings/check", {});
-      setChanjingCheckMsg({ text: "个人禅境开放平台接口连通正常，凭证有效。" });
+      const res = (await post("/my/chanjing-settings/check", {})) as {
+        ok?: boolean;
+        audio_verified?: boolean;
+        common_count?: number;
+        custom_count?: number;
+      };
+      loadChanjingState();
+      setChanjingCheckMsg({
+        text: res?.audio_verified
+          ? `个人禅境开放平台接口连通正常，禅境音频已自动开通（公共音色 ${res.common_count ?? 0} 个 · 定制音色 ${res.custom_count ?? 0} 个），可在视频生成配音中直接选用。`
+          : "个人禅境开放平台接口连通正常，凭证有效（未检测到可用音色）。",
+      });
     } catch (err) {
       setChanjingCheckMsg({ text: getError(err), error: true });
     } finally {
@@ -1038,7 +1049,7 @@ export default function PersonalSettingsPage(c: Ctx) {
                       pCfg.app_id,
                       pCfg.secret_key_configured,
                       pCfg.enabled,
-                      pCfg.audio_enabled,
+                      pCfg.audio_verified,
                       pCfg.voice_id,
                       pCfg.voice_name,
                       pCfg.voice_source,
@@ -1075,16 +1086,18 @@ export default function PersonalSettingsPage(c: Ctx) {
                         type="checkbox"
                         defaultChecked={pCfg.secret_key_configured ? pCfg.enabled : true}
                       />
-                      启用我的个人禅境数字人配置（优先使用个人凭证，与其他成员完全隔离）
+                      启用我的个人禅境数字人配置（通过下方连通性测试且有可用音色后，禅境音频将自动开通）
                     </label>
-                    <label className="check-row">
-                      <input
-                        name="audio_enabled"
-                        type="checkbox"
-                        defaultChecked={Boolean(pCfg.audio_enabled)}
-                      />
-                      启用我的个人禅境音频（视频生成配音中可直接选择禅境音频）
-                    </label>
+                    <p className="muted" style={{ fontSize: 12, margin: 0 }}>
+                      个人禅境音频状态：
+                      {pCfg.audio_verified ? (
+                        <strong style={{ color: "#15803d" }}>
+                          已通过 API 测试开通（公共音色 {pCfg.audio_common_count ?? 0} 个 · 定制音色 {pCfg.audio_custom_count ?? 0} 个）
+                        </strong>
+                      ) : (
+                        <span>待测试开通（保存后点击「测试禅境连通性」自动检测）</span>
+                      )}
+                    </p>
                     <Field label="个人默认禅境音色 ID（可选，留空自动选用禅境公共音色）">
                       <input
                         name="voice_id"

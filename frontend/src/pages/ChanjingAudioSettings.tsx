@@ -17,19 +17,17 @@ type ChanjingVoiceItem = {
 };
 
 type VoiceCatalogResponse = {
-  credential_source?: string;
+  audio_verified?: boolean;
   common_voices: ChanjingVoiceItem[];
   custom_voices: ChanjingVoiceItem[];
   has_more_custom?: boolean;
 };
 
 export default function ChanjingAudioSettings({
-  config,
   framevideoConfig,
   run,
   onSettingsUpdated,
 }: {
-  config?: Row;
   framevideoConfig?: Row;
   run: Ctx["run"];
   onSettingsUpdated: (next: Row) => void;
@@ -41,28 +39,41 @@ export default function ChanjingAudioSettings({
   const [catalogError, setCatalogError] = useState("");
   const [bindingId, setBindingId] = useState("");
 
-  const hasOwnCreds = Boolean(config?.app_id && config?.secret_key_configured);
-  const hasInheritedCreds = Boolean(framevideoConfig?.app_id && framevideoConfig?.secret_key_configured);
-  const canQuery = hasOwnCreds || hasInheritedCreds;
-  const activeVoiceId = String(config?.voice_id || "").trim();
-  const activeVoiceName = String(config?.voice_name || "").trim();
+  const hasCreds = Boolean(framevideoConfig?.app_id && framevideoConfig?.secret_key_configured);
+  const audioVerified = Boolean(
+    framevideoConfig?.audio_verified &&
+      (!framevideoConfig?.audio_verified_app_id || framevideoConfig.audio_verified_app_id === framevideoConfig.app_id) &&
+      Number(framevideoConfig?.audio_common_count || 0) + Number(framevideoConfig?.audio_custom_count || 0) > 0,
+  );
+  const commonCount = Number(framevideoConfig?.audio_common_count || 0);
+  const customCount = Number(framevideoConfig?.audio_custom_count || 0);
+  const activeVoiceId = String(framevideoConfig?.voice_id || "").trim();
+  const activeVoiceName = String(framevideoConfig?.voice_name || "").trim();
 
-  async function testConnection() {
+  async function refreshSettings() {
+    try {
+      onSettingsUpdated(await api<Row>("/settings"));
+    } catch {
+      // ignore transient refresh failure
+    }
+  }
+
+  async function testAudioConnection() {
     setChecking(true);
-    setCheckMsg({ text: "正在测试禅境音频连通性并读取可用音色数量…" });
+    setCheckMsg({ text: "正在通过禅境 API 检测音频开通状态与可用音色…" });
     try {
       const res = (await post("/settings/chanjing-audio/check", {})) as {
         ok: boolean;
-        credential_source?: string;
+        audio_verified?: boolean;
         common_count?: number;
         custom_count?: number;
       };
-      const srcLabel =
-        res.credential_source === "chanjing_audio"
-          ? "独立禅境音频凭证"
-          : "自动复用「数字人」禅境凭证";
+      await refreshSettings();
       setCheckMsg({
-        text: `禅境音频连接正常（${srcLabel} · 公共音色 ${res.common_count ?? 0} 个 · 可用定制音色 ${res.custom_count ?? 0} 个）`,
+        text: res.audio_verified
+          ? `禅境音频已通过 API 测试开通（公共音色 ${res.common_count ?? 0} 个 · 可用定制音色 ${res.custom_count ?? 0} 个），勾选上方「启用数字人」后即可在视频生成配音中选用。`
+          : "禅境接口已连通，但当前账号暂未返回可用音色。",
+        error: !res.audio_verified,
       });
     } catch (failure) {
       setCheckMsg({ text: getError(failure), error: true });
@@ -79,6 +90,7 @@ export default function ChanjingAudioSettings({
         cache: "no-store",
       });
       setCatalog(res);
+      await refreshSettings();
     } catch (failure) {
       setCatalogError(getError(failure));
     } finally {
@@ -93,7 +105,7 @@ export default function ChanjingAudioSettings({
         const next = await api<Row>("/settings", {
           method: "PUT",
           body: JSON.stringify({
-            chanjing_audio: {
+            framevideo: {
               voice_id: item.id,
               voice_name: item.name,
               voice_source: item.source,
@@ -114,7 +126,7 @@ export default function ChanjingAudioSettings({
         const next = await api<Row>("/settings", {
           method: "PUT",
           body: JSON.stringify({
-            chanjing_audio: {
+            framevideo: {
               voice_id: "",
               voice_name: "",
               voice_source: 0,
@@ -122,7 +134,7 @@ export default function ChanjingAudioSettings({
           }),
         });
         onSettingsUpdated(next);
-      }, "已清除默认禅境音色（将自动匹配中文公共音色）");
+      }, "已恢复自动匹配禅境中文公共音色");
     } finally {
       setBindingId("");
     }
@@ -130,31 +142,36 @@ export default function ChanjingAudioSettings({
 
   return (
     <section className="schema-preview" data-testid="chanjing-audio-panel">
-      <h3>禅境音频连接与默认音色管理</h3>
+      <h3>禅境数字音频（共用当前数字人凭证）</h3>
       <p className="muted" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
-        当前凭证状态：
-        <strong>
-          {hasOwnCreds
-            ? "已配置独立禅境音频 App ID / Secret Key"
-            : hasInheritedCreds
-              ? "自动复用「数字人」已保存的禅境凭证（无需重复填写）"
-              : "尚未配置凭证（请先在上方填写或前往「数字人」保存 App ID 与 Secret Key）"}
-        </strong>
+        无需单独配置密钥；点击上方「测试连接」或下方「测试并开通禅境音频」，通过 API 校验确认当前账号已开通且存在可用音色后，即可在待发布任务的视频生成「配音」选项中使用禅境音频。
       </p>
       <p role="status" style={{ fontSize: 13 }}>
+        音频开通状态：
+        {audioVerified ? (
+          <strong style={{ color: "#15803d" }}>
+            已通过 API 测试开通（公共音色 {commonCount} 个 · 定制音色 {customCount} 个）
+          </strong>
+        ) : hasCreds ? (
+          <strong style={{ color: "#b45309" }}>待测试开通（请先测试连接确认可用音色）</strong>
+        ) : (
+          <strong className="muted">尚未配置数字人凭证</strong>
+        )}
+      </p>
+      <p style={{ fontSize: 13 }}>
         默认禅境音色：
         <strong>
           {activeVoiceId
-            ? `${activeVoiceName || activeVoiceId}（${Number(config?.voice_source) === 1 ? "定制克隆音色" : "公共音色"}）`
-            : "未指定（视频生成时自动选用禅境中文公共音色，也可选禅境公共男声/女声）"}
+            ? `${activeVoiceName || activeVoiceId}（${Number(framevideoConfig?.voice_source) === 1 ? "定制克隆音色" : "公共音色"}）`
+            : "自动匹配中文公共音色（也可在视频生成时直接选禅境公共男声 / 女声）"}
         </strong>
       </p>
       <div className="button-row" style={{ flexWrap: "wrap", gap: 8 }}>
-        <button type="button" disabled={checking || !canQuery} onClick={() => void testConnection()}>
+        <button type="button" disabled={checking || !hasCreds} onClick={() => void testAudioConnection()}>
           {checking ? <Loader2 size={14} className="spin" /> : <ShieldCheck size={14} />}
-          {checking ? "正在测试…" : "测试禅境音频连接"}
+          {checking ? "正在检测…" : "测试并开通禅境音频"}
         </button>
-        <button type="button" disabled={loadingVoices || !canQuery} onClick={() => void loadVoices()}>
+        <button type="button" disabled={loadingVoices || !hasCreds} onClick={() => void loadVoices()}>
           {loadingVoices ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />}
           {loadingVoices ? "正在读取音色…" : "查询禅境可用音色"}
         </button>

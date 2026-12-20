@@ -2309,7 +2309,7 @@ def inspect_wechat_readiness(
         else:
             _add("cover", "头条封面", "pass", "已关联服务端封面，推送时自动按 2.35:1 与 1:1 精确裁切")
         if local_image_count > 0:
-            _add("local_images", "正文插图", "blocker", f"检测到 {local_image_count} 张本机路径图片，请改用服务端上传或 AI/归藏配图", action="open_media")
+            _add("local_images", "正文插图", "blocker", f"检测到 {local_image_count} 张本机路径图片，请改用服务端上传或 AI 配图", action="open_media")
 
     # 3. External non-WeChat links/images warning
     ext_urls = [
