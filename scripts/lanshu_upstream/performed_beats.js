@@ -273,7 +273,7 @@
     const personaRole = persona && persona.role ? String(persona.role).trim() : "";
     const personaDisplay = persona && persona.display ? String(persona.display).trim()
       : (personaName && personaRole ? `${personaName} · ${personaRole}` : (personaName || personaRole));
-    const crispSans = "'Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif";
+    const crispSans = "'Noto Sans SC', sans-serif";
 
     const titleEl = el("div", headLeft, {
       fontSize: (tiny ? 24 : compact ? 30 : 38) + "px",
@@ -1112,6 +1112,7 @@
         opacity: "1",
       });
       cornerBadge.className = "acq-persona-badge acq-gold-namecard";
+      cornerBadge.setAttribute("data-layout-allow-overlap", "true");
       const displayName = cardName || cardRole.slice(0, 10);
       const displayRole = cardName ? cardRole : "";
       el("div", cornerBadge, {

@@ -36,7 +36,7 @@ else:
 
 LOG = logging.getLogger(__name__)
 
-DEMO_VERSION = 'v3-full-20261215'
+DEMO_VERSION = 'v4-full-20261220'
 DEMO_DURATION = 6.6
 
 _WARM_LOCK = Lock()
@@ -410,6 +410,22 @@ def _make_lanshu_demo(variant: str) -> tuple[str, str, list, dict]:
     return title, body, captions, sb
 
 
+def _cleanup_stale_demo_temps(demo_dir: Path, max_age_seconds: float = 1800.0) -> None:
+    """Remove orphaned `.demo-*` temporary directories left behind by interrupted builds."""
+    if not demo_dir.is_dir():
+        return
+    import shutil
+    cutoff = datetime.now(timezone.utc).timestamp() - max_age_seconds
+    for entry in demo_dir.iterdir():
+        if not entry.name.startswith('.demo-') or not entry.is_dir():
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
+
+
 def ensure_style_demo(
     data_dir: Path,
     scheme: str,
@@ -431,6 +447,7 @@ def ensure_style_demo(
 
     demo_dir = target.parent
     demo_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_demo_temps(demo_dir)
     lock_path = demo_dir / f'.{variant}.lock'
     with lock_path.open('a') as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
@@ -539,7 +556,7 @@ def demos_status(data_dir: Path) -> dict:
                 builtin_fallback += 1
         else:
             pending.append(f'lanshu/{variant}')
-        if meta and meta.get('hf_error'):
+        if meta and meta.get('version') == DEMO_VERSION and meta.get('hf_error'):
             errors[f'lanshu/{variant}'] = str(meta['hf_error'])
 
     total = len(PIXEL_STYLES) + len(LANSHU_STYLES)
@@ -596,6 +613,8 @@ def ensure_all_style_demos_async(
             return False
 
         def _runner() -> None:
+            for sub in ('pixel', 'lanshu'):
+                _cleanup_stale_demo_temps(data_path / 'video-style-demos' / sub)
             targets = [('pixel', v) for v in PIXEL_STYLES] + [('lanshu', v) for v in LANSHU_STYLES]
             for scheme, variant in targets:
                 if not force and is_demo_fresh(data_path, scheme, variant):

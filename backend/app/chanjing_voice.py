@@ -136,6 +136,7 @@ def effective_chanjing_audio_settings(db, user, secrets):
                     'voice_id': voice_id,
                     'voice_name': voice_name,
                     'voice_source': voice_source,
+                    'voice_preview_url': str((bound or {}).get('preview_url') or personal.get('voice_preview_url') or '').strip(),
                     'personal_voice_bound': bool(bound),
                     'audio_common_count': int(personal.get('audio_common_count') or 0),
                     'audio_custom_count': int(personal.get('audio_custom_count') or 0),
@@ -152,8 +153,10 @@ def effective_chanjing_audio_settings(db, user, secrets):
                 resolved['voice_id'] = bound['id']
                 resolved['voice_name'] = bound['name']
                 resolved['voice_source'] = 1 if int(bound.get('source', 1)) == 1 else 0
+                resolved['voice_preview_url'] = str(bound.get('preview_url') or '').strip()
                 resolved['personal_voice_bound'] = True
             else:
+                resolved['voice_preview_url'] = str(resolved.get('voice_preview_url') or '').strip()
                 resolved['personal_voice_bound'] = False
             return resolved, fv_creds, 'framevideo'
 

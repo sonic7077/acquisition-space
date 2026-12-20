@@ -137,8 +137,12 @@ def main():
     generic_title = str(spec.get('generic_title') or spec.get('title') or '').strip()
     title = render_options(spec.get('prompt', '')).get('cover') or spec.get('cover') or generic_title or spec['title']
     if runtime_ready():
-        render_lanshu(manifest)
-        mix_narration(work)
+        try:
+            render_lanshu(manifest)
+            mix_narration(work)
+        except Exception as exc:
+            print(f'LANSHU_HF_FALLBACK: {type(exc).__name__}: {str(exc)[:200]}', flush=True)
+            render_builtin_lanshu(work, spec, storyboard)
     else:
         render_builtin_lanshu(work, spec, storyboard)
     if not spec.get('external_covers'):

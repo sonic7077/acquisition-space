@@ -8,8 +8,13 @@ import type { Ctx } from "../context";
 const ANIMATION_SCHEME_IDS = new Set(["pixel", "lanshu"]);
 
 type Gender = "male" | "female";
+type AudioProvider = "" | "minimax" | "chanjing";
 type Voice = Gender | "minimax" | "chanjing" | "chanjing_male" | "chanjing_female";
 const ALL_VOICES: ReadonlySet<string> = new Set(["male", "female", "minimax", "chanjing", "chanjing_male", "chanjing_female"]);
+function providerForVoice(v: Voice | ""): AudioProvider {
+  if (!v) return "";
+  return v === "chanjing" || v === "chanjing_male" || v === "chanjing_female" ? "chanjing" : "minimax";
+}
 type CloneSource = "saved" | "upload";
 type DigitalPerson = "public" | "self";
 type Cover = "portrait" | "landscape";
@@ -96,6 +101,7 @@ type PixelConfig = {
   chanjing_audio_voice_id?: string;
   chanjing_audio_voice_name?: string;
   chanjing_audio_voice_source?: number;
+  chanjing_audio_voice_preview_url?: string;
   chanjing_audio_voice_tts_supported?: boolean;
   minimax_voice_configured?: boolean;
   minimax_voice_name?: string;
@@ -214,13 +220,17 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [digitalPerson, setDigitalPerson] = useState<DigitalPerson>("public");
   const [demoOpen, setDemoOpen] = useState(false);
   const [prompt, setPrompt] = useState("");
-  const [voice, setVoice] = useState<Voice>("male");
+  const [audioProvider, setAudioProvider] = useState<AudioProvider>("");
+  const [voice, setVoice] = useState<Voice | "">("");
   const [cloneSource, setCloneSource] = useState<CloneSource>("saved");
   const [selectedVoiceRecordId, setSelectedVoiceRecordId] = useState("");
   const [cloneAuditionBusy, setCloneAuditionBusy] = useState(false);
   const [cloneAuditionError, setCloneAuditionError] = useState("");
   const [cloneAuditionCache, setCloneAuditionCache] = useState<Record<string, string>>({});
   const cloneAuditionCacheRef = useRef<Record<string, string>>({});
+  const [chanjingAuditionBusy, setChanjingAuditionBusy] = useState(false);
+  const [chanjingAuditionError, setChanjingAuditionError] = useState("");
+  const [chanjingAuditionCache, setChanjingAuditionCache] = useState<Record<string, { url: string; name: string }>>({});
   const [uploadAudioUrl, setUploadAudioUrl] = useState("");
   const [transitionGender, setTransitionGender] = useState<Gender>("male");
   const [publicAvatar, setPublicAvatar] = useState("");
@@ -257,10 +267,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const isFramevideo = scheme.id === "framevideo";
   const supportsTransition = !isFramevideo;
   const publicTransition = supportsTransition && transition && digitalPerson === "public";
-  const selectedVoice: Voice = ALL_VOICES.has(voice) ? voice : "male";
+  const selectedVoice: Voice | "" = voice && ALL_VOICES.has(voice) ? (voice as Voice) : "";
   const standardVoice = selectedVoice === "male" || selectedVoice === "female";
   const usingMinimax = selectedVoice === "minimax";
   const usingChanjingAudio = selectedVoice === "chanjing" || selectedVoice === "chanjing_male" || selectedVoice === "chanjing_female";
+  const voiceChosen = Boolean(audioProvider && selectedVoice);
   const fixedGenderVoice: Gender | null =
     selectedVoice === "male" || selectedVoice === "chanjing_male"
       ? "male"
@@ -275,7 +286,21 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const activeSavedVoiceId = activeSavedVoice?.id || config?.minimax_voice_record_id || "";
   const activeSavedVoiceName = activeSavedVoice?.voice_name || config?.minimax_voice_name || "个人克隆声音";
   const cachedClonePreviewUrl = activeSavedVoiceId ? (cloneAuditionCache[activeSavedVoiceId] || "") : "";
-  const sample = standardVoice ? voiceSamples[selectedVoice] : undefined;
+  const sample = (audioProvider === "minimax" && standardVoice) ? voiceSamples[selectedVoice] : undefined;
+  const activeChanjingPreviewUrl =
+    audioProvider === "chanjing" && usingChanjingAudio
+      ? (chanjingAuditionCache[selectedVoice]?.url
+          || (selectedVoice === "chanjing" ? (config?.chanjing_audio_voice_preview_url || "") : ""))
+      : "";
+  const activeChanjingPreviewName =
+    chanjingAuditionCache[selectedVoice]?.name
+    || (selectedVoice === "chanjing" ? (config?.chanjing_audio_voice_name || "已绑定声音") : selectedVoice === "chanjing_male" ? "禅境公共男声" : "禅境公共女声");
+  const minimaxSelectValue =
+    audioProvider !== "minimax" || !selectedVoice
+      ? ""
+      : selectedVoice === "minimax"
+        ? (effectiveCloneSource === "upload" ? "minimax:upload" : `minimax:${activeSavedVoiceId || "__default__"}`)
+        : selectedVoice;
   const chooseFramevideoPerson = isFramevideo && variant.id !== "agent";
   const showsPerson = chooseFramevideoPerson || (supportsTransition && transition);
   const framevideoPublic = isFramevideo && (!chooseFramevideoPerson || digitalPerson === "public");
@@ -289,9 +314,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     selectedVoice === "chanjing"
     && !isFramevideo
     && Boolean(config?.chanjing_audio_voice_id && config?.chanjing_audio_voice_source === 1);
-  const canGenerateWithVoice = (standardVoice && minimaxAvailable)
-    || (usingChanjingAudio && chanjingAudioAvailable && !chanjingMainSiteBlocked)
-    || (usingMinimax && Boolean(config?.minimax_available && (usingSavedVoice ? config?.minimax_voice_configured : Boolean(audio) && authorized)));
+  const canGenerateWithVoice = voiceChosen && (
+    (audioProvider === "minimax" && standardVoice && minimaxAvailable)
+    || (audioProvider === "chanjing" && usingChanjingAudio && chanjingAudioAvailable && !chanjingMainSiteBlocked)
+    || (audioProvider === "minimax" && usingMinimax && Boolean(config?.minimax_available && (usingSavedVoice ? config?.minimax_voice_configured : Boolean(audio) && authorized)))
+  );
   const canGenerateWithPerson = (!supportsTransition || !transition || config?.transition_available)
     && (!showsPerson || digitalPerson === "public" || config?.personal_avatar);
 
@@ -319,16 +346,10 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setQuality(result.job?.quality === "refined" ? "refined" : "ai");
       setTransition(Boolean(result.job?.transition_person));
       setDigitalPerson(result.job?.framevideo_self ? "self" : result.job?.transition_person ?? "public");
-      const nextIsFramevideo = nextSchemeId === "framevideo";
-      const canUseDefaultChanjing = Boolean(
-        settings.chanjing_audio_voice_id && (nextIsFramevideo || settings.chanjing_audio_voice_source !== 1),
-      );
-      const fallbackVoice: Voice =
-        !settings.minimax_available && settings.chanjing_audio_available
-          ? (canUseDefaultChanjing ? "chanjing" : "chanjing_male")
-          : "male";
-      const jobVoice = result.job?.voice && ALL_VOICES.has(result.job.voice) ? result.job.voice : fallbackVoice;
+      const jobVoice: Voice | "" = result.job?.voice && ALL_VOICES.has(result.job.voice) ? result.job.voice : "";
+      setAudioProvider(providerForVoice(jobVoice));
       setVoice(jobVoice);
+      setChanjingAuditionError("");
       setPrompt(result.job?.prompt ?? "");
       setCloneSource(
         result.job?.voice === "minimax"
@@ -470,6 +491,27 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setCloneAuditionError(getError(failure));
     } finally {
       setCloneAuditionBusy(false);
+    }
+  }
+
+  async function auditionChanjingVoice(targetVoice: Voice) {
+    if (chanjingAuditionBusy) return;
+    setChanjingAuditionBusy(true);
+    setChanjingAuditionError("");
+    try {
+      const res = (await post("/assets/pixel/chanjing-audition", { voice: targetVoice })) as {
+        preview_url?: string;
+        voice_name?: string;
+      };
+      if (!res?.preview_url) throw new Error("当前禅境音色暂无可试听样例");
+      setChanjingAuditionCache((prev) => ({
+        ...prev,
+        [targetVoice]: { url: res.preview_url!, name: res.voice_name || "禅境音色" },
+      }));
+    } catch (failure) {
+      setChanjingAuditionError(getError(failure));
+    } finally {
+      setChanjingAuditionBusy(false);
     }
   }
 
@@ -913,56 +955,150 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           </option>
         </select>
       </Field>}
-      <Field label="配音"><select value={selectedVoice} onChange={event => {
-        const next = event.target.value as Voice;
-        if (next === "male" || next === "female" || next === "chanjing_male" || next === "chanjing_female") {
-          const nextGender: Gender = next === "female" || next === "chanjing_female" ? "female" : "male";
-          if (nextGender !== avatarGender) setPublicAvatar("");
-          setTransitionGender(nextGender);
-        } else if (next === "minimax") {
-          setCloneSource(config.minimax_voice_configured ? "saved" : "upload");
-        }
-        setVoice(next);
-        setAudio(undefined);
-        setAuthorized(false);
-      }} disabled={busy}
-        aria-describedby={isFramevideo ? "pixel-framevideo-notice" : undefined}>
-        <option value="male" disabled={!minimaxAvailable}>默认男声{!minimaxAvailable ? "（需启用音频配置）" : ""}</option>
-        <option value="female" disabled={!minimaxAvailable}>默认女声{!minimaxAvailable ? "（需启用音频配置）" : ""}</option>
-        <option value="minimax" disabled={!config.minimax_available}>
-          {config.minimax_available
-            ? (config.minimax_voice_configured
-              ? `我的克隆声音 · ${config.minimax_voice_name || "个人音色"}`
-              : "声音克隆（去个人配置设置或临时上传）")
-            : "声音克隆（需管理员在「系统设置 → 音频配置」启用）"}
-        </option>
-        {chanjingAudioAvailable ? (
-          <>
+      <fieldset className="field" disabled={busy} data-testid="audio-provider-selector">
+        <legend>配音服务（请先选择音频引擎）</legend>
+        <div className="media-mode-options">
+          <label>
+            <input
+              type="radio"
+              name="audio-provider"
+              value="minimax"
+              checked={audioProvider === "minimax"}
+              disabled={!minimaxAvailable}
+              onChange={() => {
+                setAudioProvider("minimax");
+                setVoice("");
+                setAudio(undefined);
+                setAuthorized(false);
+                setCloneAuditionError("");
+                setChanjingAuditionError("");
+              }}
+            />
+            MiniMax 音频{!minimaxAvailable ? "（未开通）" : ""}
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="audio-provider"
+              value="chanjing"
+              checked={audioProvider === "chanjing"}
+              disabled={!chanjingAudioAvailable}
+              onChange={() => {
+                setAudioProvider("chanjing");
+                setVoice("");
+                setAudio(undefined);
+                setAuthorized(false);
+                setCloneAuditionError("");
+                setChanjingAuditionError("");
+              }}
+            />
+            禅境音频{!chanjingAudioAvailable ? "（未开通）" : ""}
+          </label>
+        </div>
+        {!audioProvider && (
+          <p className="muted" style={{ margin: "6px 0 0", fontSize: 12 }}>
+            请先在上方选择使用 <strong>MiniMax 音频</strong> 或 <strong>禅境音频</strong>，再进一步选择具体视频配音并试听。
+          </p>
+        )}
+      </fieldset>
+
+      {audioProvider === "minimax" && (
+        <Field label="选择 MiniMax 视频音频">
+          <select
+            data-testid="audio-voice-selector"
+            value={minimaxSelectValue}
+            disabled={busy || !minimaxAvailable}
+            aria-describedby={isFramevideo ? "pixel-framevideo-notice" : undefined}
+            onChange={event => {
+              const raw = event.target.value;
+              setCloneAuditionError("");
+              setAudio(undefined);
+              setAuthorized(false);
+              if (!raw) {
+                setVoice("");
+                return;
+              }
+              if (raw === "male" || raw === "female") {
+                if (raw !== avatarGender) setPublicAvatar("");
+                setTransitionGender(raw);
+                setVoice(raw);
+                return;
+              }
+              if (raw === "minimax:upload") {
+                setVoice("minimax");
+                setCloneSource("upload");
+                return;
+              }
+              if (raw.startsWith("minimax:")) {
+                const recId = raw.slice("minimax:".length);
+                setVoice("minimax");
+                setCloneSource("saved");
+                if (recId && recId !== "__default__") setSelectedVoiceRecordId(recId);
+              }
+            }}
+          >
+            <option value="">请选择具体视频音频…</option>
+            <option value="male">默认男声</option>
+            <option value="female">默认女声</option>
+            {config.minimax_voice_configured && (config.minimax_voices?.length ? (
+              config.minimax_voices.map((item) => (
+                <option key={item.id} value={`minimax:${item.id}`}>
+                  我的克隆声音 · {item.voice_name}{item.is_default ? "（默认）" : ""}
+                </option>
+              ))
+            ) : (
+              <option value="minimax:__default__">
+                我的克隆声音 · {config.minimax_voice_name || "个人音色"}
+              </option>
+            ))}
+            <option value="minimax:upload">临时上传参考音频克隆</option>
+          </select>
+        </Field>
+      )}
+
+      {audioProvider === "chanjing" && (
+        <Field label="选择禅境视频音频">
+          <select
+            data-testid="audio-voice-selector"
+            value={usingChanjingAudio ? selectedVoice : ""}
+            disabled={busy || !chanjingAudioAvailable}
+            aria-describedby={isFramevideo ? "pixel-framevideo-notice" : undefined}
+            onChange={event => {
+              const raw = event.target.value as Voice | "";
+              setChanjingAuditionError("");
+              if (!raw) {
+                setVoice("");
+                return;
+              }
+              if (raw === "chanjing_male" || raw === "chanjing_female") {
+                const nextGender: Gender = raw === "chanjing_female" ? "female" : "male";
+                if (nextGender !== avatarGender) setPublicAvatar("");
+                setTransitionGender(nextGender);
+              }
+              setVoice(raw);
+            }}
+          >
+            <option value="">请选择具体视频音频…</option>
             {config.chanjing_audio_voice_id ? (
               <option
                 value="chanjing"
                 disabled={!isFramevideo && config.chanjing_audio_voice_source === 1}
               >
-                禅境音频 · {config.chanjing_audio_voice_name || config.chanjing_audio_voice_id}
+                {config.chanjing_audio_voice_bound ? "已绑定个人声音" : "默认音色"} · {config.chanjing_audio_voice_name || config.chanjing_audio_voice_id}
                 {!isFramevideo && config.chanjing_audio_voice_source === 1
-                  ? "（主站音色仅支持数字人口播，动画方案请改选下方公共音色或克隆 OpenAPI 音色）"
+                  ? "（主站音色仅支持数字人口播，动画方案请改选公共音色或克隆 OpenAPI 音色）"
                   : ""}
               </option>
             ) : (
-              <option value="chanjing">禅境音频 · 自动匹配公共音色</option>
+              <option value="chanjing">禅境音频 · 自动匹配中文公共音色</option>
             )}
             <option value="chanjing_male">禅境公共男声</option>
             <option value="chanjing_female">禅境公共女声</option>
-          </>
-        ) : (
-          <option value="chanjing" disabled>
-            {config.using_system_media
-              ? "禅境音频（请先在「个人配置 → 禅境数字人」测试开通，或联系管理员开启）"
-              : "禅境音频（请先在「系统设置 → 数字人」测试连接并确认有可用音色）"}
-          </option>
-        )}
-      </select></Field>
-      {usingChanjingAudio && chanjingAudioAvailable && (
+          </select>
+        </Field>
+      )}
+
+      {audioProvider === "chanjing" && usingChanjingAudio && chanjingAudioAvailable && (
         selectedVoice === "chanjing" && !isFramevideo && config.chanjing_audio_voice_id && config.chanjing_audio_voice_source === 1 ? (
           <p role="alert" className="error-text" style={{ fontSize: 12.5 }}>
             当前绑定的「{config.chanjing_audio_voice_name || config.chanjing_audio_voice_id}」为蝉镜主站个人音色（source=1），蝉镜开放平台独立语音合成不支持主站音色，仅可用于「数字人」方案。动画方案请改选「禅境公共男声 / 女声」
@@ -977,28 +1113,57 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             。
           </p>
         ) : (
-          <p className="muted">
-            音频模式：禅境音频
-            {selectedVoice === "chanjing" && config.chanjing_audio_voice_name
-              ? `（${config.chanjing_audio_voice_bound ? "已绑定个人声音：" : ""}${config.chanjing_audio_voice_name}）`
-              : ""}
-            {isFramevideo
-              ? (selectedVoice === "chanjing" && config.chanjing_audio_voice_source === 1
-                ? " · 由蝉镜数字人直出接口直接调用主站个人音色合成口播视频"
-                : " · 先由禅境音频合成配音，再驱动数字人口型同步")
-              : " · 由禅境开放平台合成清晰口播配音"}
-            {onOpenChanjingSettings && (
-              <>
-                {" · "}
-                <button type="button" className="text-button" onClick={onOpenChanjingSettings}>
-                  {config.using_system_media ? "前往「个人配置 → 禅境数字人」绑定/切换声音" : "前往「系统设置 → 数字人」调整默认音色"}
-                </button>
-              </>
-            )}
-          </p>
+          <>
+            <p className="muted">
+              音频模式：禅境音频
+              {selectedVoice === "chanjing" && config.chanjing_audio_voice_name
+                ? `（${config.chanjing_audio_voice_bound ? "已绑定个人声音：" : ""}${config.chanjing_audio_voice_name}）`
+                : ""}
+              {isFramevideo
+                ? (selectedVoice === "chanjing" && config.chanjing_audio_voice_source === 1
+                  ? " · 由蝉镜数字人直出接口直接调用主站个人音色合成口播视频"
+                  : " · 先由禅境音频合成配音，再驱动数字人口型同步")
+                : " · 由禅境开放平台合成清晰口播配音"}
+              {onOpenChanjingSettings && (
+                <>
+                  {" · "}
+                  <button type="button" className="text-button" onClick={onOpenChanjingSettings}>
+                    {config.using_system_media ? "前往「个人配置 → 禅境数字人」绑定/切换声音" : "前往「系统设置 → 数字人」调整默认音色"}
+                  </button>
+                </>
+              )}
+            </p>
+            <div className="pixel-voice-sample" data-testid="audio-audition-section">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", width: "100%" }}>
+                <span className="muted">试听禅境音频 · {activeChanjingPreviewName}</span>
+                {!activeChanjingPreviewUrl && (
+                  <button
+                    type="button"
+                    disabled={busy || chanjingAuditionBusy}
+                    onClick={() => void auditionChanjingVoice(selectedVoice as Voice)}
+                  >
+                    {chanjingAuditionBusy ? <Loader2 size={14} className="spin" /> : <Volume2 size={14} />}
+                    {chanjingAuditionBusy ? "正在获取试听…" : "试听禅境音频"}
+                  </button>
+                )}
+              </div>
+              {activeChanjingPreviewUrl && (
+                <audio
+                  key={activeChanjingPreviewUrl}
+                  aria-label={`试听禅境音频：${activeChanjingPreviewName}`}
+                  controls
+                  preload="none"
+                  src={activeChanjingPreviewUrl}
+                />
+              )}
+              {chanjingAuditionError && (
+                <p role="alert" className="error-text" style={{ margin: 0 }}>{chanjingAuditionError}</p>
+              )}
+            </div>
+          </>
         )
       )}
-      {sample && <div className="pixel-voice-sample">
+      {sample && <div className="pixel-voice-sample" data-testid="audio-audition-section">
         <span className="muted">{sample.label}</span>
         <audio key={sample.url} aria-label={sample.label} controls preload="none" src={sample.url} />
       </div>}
@@ -1021,82 +1186,43 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           </label>)}
         </div>}
       </fieldset>}
-      {usingMinimax && config.minimax_available && <>
+      {audioProvider === "minimax" && usingMinimax && config.minimax_available && <>
         <p className="muted">
-          音频模式：个人声音克隆（仅本人声音可用，与其他成员数据隔离）
+          音频模式：MiniMax 声音克隆（仅本人声音可用，与其他成员数据隔离）
           {isFramevideo ? " · 先由音频服务合成配音，再由数字人完成口型同步" : ""}
         </p>
-        {config.minimax_voice_configured && (
-          <fieldset className="field" disabled={busy}>
-            <legend>克隆音源</legend>
-            <div className="media-mode-options">
-              <label>
-                <input type="radio" name="minimax-source" checked={effectiveCloneSource === "saved"}
-                  onChange={() => setCloneSource("saved")} />
-                使用我的克隆声音（{config.minimax_voice_name || "已配置"}）
-              </label>
-              <label>
-                <input type="radio" name="minimax-source" checked={effectiveCloneSource === "upload"}
-                  onChange={() => setCloneSource("upload")} />
-                临时上传参考音频
-              </label>
-            </div>
-          </fieldset>
-        )}
         {usingSavedVoice && config.minimax_voice_configured && (
-          <>
-            {(config.minimax_voices?.length ?? 0) > 1 ? (
-              <Field label="选择我的克隆声音">
-                <select
-                  value={selectedVoiceRecordId}
-                  disabled={busy}
-                  onChange={(event) => {
-                    setSelectedVoiceRecordId(event.target.value);
-                    setCloneAuditionError("");
-                  }}
-                >
-                  {config.minimax_voices!.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.voice_name}{item.is_default ? "（默认）" : ""}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-            ) : (
-              <p className="muted">将直接使用你的个人专属克隆声音「{activeSavedVoiceName}」合成配音。</p>
-            )}
-            <div className="pixel-voice-sample">
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", width: "100%" }}>
-                <span className="muted">试听克隆声音</span>
-                <button
-                  type="button"
-                  className={cachedClonePreviewUrl ? "text-button" : ""}
-                  disabled={busy || cloneAuditionBusy || !activeSavedVoiceId}
-                  onClick={() => void auditionSavedCloneVoice()}
-                >
-                  {cloneAuditionBusy ? <Loader2 size={14} className="spin" /> : <Volume2 size={14} />}
-                  {cloneAuditionBusy
-                    ? "正在生成试听…"
-                    : cachedClonePreviewUrl
-                      ? "重新生成试听"
-                      : "试听克隆声音"}
-                </button>
-              </div>
-              {cachedClonePreviewUrl && (
-                <audio
-                  key={cachedClonePreviewUrl}
-                  aria-label={`试听克隆声音：${activeSavedVoiceName}`}
-                  controls
-                  autoPlay
-                  preload="auto"
-                  src={cachedClonePreviewUrl}
-                />
-              )}
-              {cloneAuditionError && (
-                <p role="alert" className="error-text" style={{ margin: 0 }}>{cloneAuditionError}</p>
-              )}
+          <div className="pixel-voice-sample" data-testid="audio-audition-section">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", width: "100%" }}>
+              <span className="muted">试听克隆声音 · {activeSavedVoiceName}</span>
+              <button
+                type="button"
+                className={cachedClonePreviewUrl ? "text-button" : ""}
+                disabled={busy || cloneAuditionBusy || !activeSavedVoiceId}
+                onClick={() => void auditionSavedCloneVoice()}
+              >
+                {cloneAuditionBusy ? <Loader2 size={14} className="spin" /> : <Volume2 size={14} />}
+                {cloneAuditionBusy
+                  ? "正在生成试听…"
+                  : cachedClonePreviewUrl
+                    ? "重新生成试听"
+                    : "试听克隆声音"}
+              </button>
             </div>
-          </>
+            {cachedClonePreviewUrl && (
+              <audio
+                key={cachedClonePreviewUrl}
+                aria-label={`试听克隆声音：${activeSavedVoiceName}`}
+                controls
+                autoPlay
+                preload="auto"
+                src={cachedClonePreviewUrl}
+              />
+            )}
+            {cloneAuditionError && (
+              <p role="alert" className="error-text" style={{ margin: 0 }}>{cloneAuditionError}</p>
+            )}
+          </div>
         )}
         {!config.minimax_voice_configured && onOpenVoiceSettings && (
           <p className="muted">
@@ -1111,7 +1237,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           <Field label="参考音频"><input type="file" accept=".mp3,.m4a,.wav" required aria-describedby="minimax-reference-hint"
             onChange={event => setAudio(event.target.files?.[0])} disabled={busy} /></Field>
           {uploadAudioUrl && (
-            <div className="pixel-voice-sample">
+            <div className="pixel-voice-sample" data-testid="audio-audition-section">
               <span className="muted">试听已选参考音频</span>
               <audio key={uploadAudioUrl} aria-label="试听已选参考音频" controls preload="metadata" src={uploadAudioUrl} />
             </div>

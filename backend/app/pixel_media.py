@@ -580,6 +580,7 @@ def register(app, get_db, current, audit):
             'chanjing_audio_voice_id': str(chanjing_audio_cfg.get('voice_id') or '').strip() if chanjing_audio_enabled else '',
             'chanjing_audio_voice_name': str(chanjing_audio_cfg.get('voice_name') or '').strip() if chanjing_audio_enabled else '',
             'chanjing_audio_voice_source': (1 if int(chanjing_audio_cfg.get('voice_source') or 0) == 1 else 0) if chanjing_audio_enabled else 0,
+            'chanjing_audio_voice_preview_url': str(chanjing_audio_cfg.get('voice_preview_url') or '').strip() if chanjing_audio_enabled else '',
             'chanjing_audio_voice_tts_supported': (
                 not (str(chanjing_audio_cfg.get('voice_id') or '').strip() and int(chanjing_audio_cfg.get('voice_source') or 0) == 1)
             ) if chanjing_audio_enabled else False,
@@ -645,6 +646,52 @@ def register(app, get_db, current, audit):
                 return client.transition_people()
         except ChanjingError:
             raise HTTPException(502, '暂时无法读取公共数字人形象，请稍后重试') from None
+
+    @app.post('/api/assets/pixel/chanjing-audition')
+    def audition_chanjing_voice(data: dict, user=Depends(current), db=Depends(get_db)):
+        from .integrations.chanjing import ChanjingClient, ChanjingError
+
+        if not has_feature(db, user, 'assets'):
+            raise HTTPException(403, '无权访问待发布任务')
+        voice_kind = str((data or {}).get('voice') or 'chanjing').strip()
+        if voice_kind not in CHANJING_AUDIO_VOICES:
+            raise HTTPException(422, '不支持的禅境音色类型')
+        cj_cfg, cj_creds, cj_src = effective_chanjing_audio_settings(db, user, app.state.secrets)
+        if cj_src == 'none' or not cj_creds:
+            raise HTTPException(409, '尚未开通禅境音频，请先在禅境数字人页面测试开通')
+        cached_url = str(cj_cfg.get('voice_preview_url') or '').strip()
+        bound_id = str(cj_cfg.get('voice_id') or '').strip()
+        bound_name = str(cj_cfg.get('voice_name') or '').strip()
+        bound_source = 1 if int(cj_cfg.get('voice_source') or 0) == 1 else 0
+        db.commit()
+        if voice_kind == 'chanjing' and cached_url:
+            return {'preview_url': cached_url, 'voice_name': bound_name or '禅境音色'}
+        try:
+            with ChanjingClient(*cj_creds) as client:
+                if voice_kind == 'chanjing' and bound_id:
+                    if bound_id.startswith('C-'):
+                        item = official_voice(client, bound_id, source=bound_source)
+                        raw_url = str(item.get('audio_path') or item.get('audition') or item.get('preview_url') or '').strip()
+                        if raw_url:
+                            return {'preview_url': client._verify_url(raw_url), 'voice_name': bound_name or item.get('name') or bound_id}
+                    common = client.list_common_voices()
+                    hit = next((v for v in common if v.get('id') == bound_id and v.get('preview_url')), None)
+                    if hit:
+                        return {'preview_url': hit['preview_url'], 'voice_name': hit.get('name') or bound_name or bound_id}
+                common = client.list_common_voices()
+                want_gender = 'male' if voice_kind == 'chanjing_male' else ('female' if voice_kind == 'chanjing_female' else '')
+                matched = next(
+                    (v for v in common if v.get('preview_url') and (not want_gender or v.get('gender') == want_gender) and 'zh' in str(v.get('lang') or 'zh').lower()),
+                    None,
+                ) or next(
+                    (v for v in common if v.get('preview_url') and (not want_gender or v.get('gender') == want_gender)),
+                    None,
+                ) or next((v for v in common if v.get('preview_url')), None)
+                if matched:
+                    return {'preview_url': matched['preview_url'], 'voice_name': matched.get('name') or '禅境公共音色'}
+        except ChanjingError:
+            raise HTTPException(502, '暂时无法获取禅境试听音频，请稍后重试') from None
+        raise HTTPException(404, '当前音色暂无试听样例')
 
     def style_demo_file(scheme, variant):
         if variant not in STYLES.get(scheme, {}):

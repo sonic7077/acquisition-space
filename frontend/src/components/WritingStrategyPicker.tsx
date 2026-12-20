@@ -154,7 +154,7 @@ export default function WritingStrategyPicker({
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
           <strong style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}>
-            <Compass size={14} /> 视频口播专属规范（gameworld-science-koubo）
+            <Compass size={14} /> 视频口播专属规范
           </strong>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             {selectedId === "auto" && detected?.short_label && (
@@ -200,7 +200,7 @@ export default function WritingStrategyPicker({
           {selectedId === "auto" && detected?.reason
             ? String(detected.reason)
             : activeRoute?.description}
-          {" "}视频口播统一执行 gameworld-science-koubo 规范（五分法骨架、0 分号、避「核」字、价格量级+摊月、5 道门控与配音易错词）；未指定分型时将由大模型结合标题与正文自动匹配最契合路线。
+          {" "}视频口播统一执行口播规范（五分法骨架、0 分号、避「核」字、价格量级+摊月、5 道门控与配音易错词）；未指定分型时将由大模型结合标题与正文自动匹配最契合路线。
         </p>
       </div>
     );

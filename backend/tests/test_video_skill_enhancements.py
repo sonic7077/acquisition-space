@@ -733,3 +733,141 @@ def test_cover_interrupted_on_restart_auto_resumes_instead_of_failing(env, monke
         assert (work / 'cover-portrait.png').is_file()
 
 
+
+def test_lanshu_hf_check_accepts_clean_lint_runtime_and_rejects_real_errors(tmp_path, monkeypatch):
+    class FakeProc:
+        def __init__(self, out, rc=0):
+            self._out = out
+            self.returncode = rc
+            self.pid = 999999
+
+        def poll(self):
+            return self.returncode
+
+        def communicate(self, timeout=None):
+            return self._out, ''
+
+    advisory_json = json.dumps({
+        'ok': False,
+        'lint': {'ok': True, 'errorCount': 0, 'findings': []},
+        'runtime': {'ok': True, 'errorCount': 0, 'findings': []},
+        'contrast': {'ok': False, 'errorCount': 1},
+    })
+    monkeypatch.setattr(lanshu_runtime.subprocess, 'Popen', lambda *a, **kw: FakeProc(advisory_json, rc=1))
+    assert lanshu_runtime._run_hf_check(['node'], tmp_path, {}, allow_advisory_visual=True) is True
+    assert lanshu_runtime._run_hf_check(['node'], tmp_path, {}, allow_advisory_visual=False) is False
+
+    bad_lint_json = json.dumps({
+        'ok': False,
+        'lint': {'ok': False, 'errorCount': 1},
+        'runtime': {'ok': True, 'errorCount': 0},
+    })
+    monkeypatch.setattr(lanshu_runtime.subprocess, 'Popen', lambda *a, **kw: FakeProc(bad_lint_json, rc=1))
+    assert lanshu_runtime._run_hf_check(['node'], tmp_path, {}, allow_advisory_visual=True) is False
+
+
+def test_parallel_writer_jobs_execute_concurrently(env, monkeypatch):
+    import threading
+    import time
+    from backend.app import worker
+    from backend.app.db import Record
+
+    app, admin, ip, _ = env
+    admin.put('/api/settings', json={
+        'model': {'enabled': True, 'base_url': 'https://llm.example/v1', 'model': 'llm-v1', 'api_key': 'llm-key'},
+    })
+    owner_id = admin.get('/api/auth/me').json()['id']
+
+    job_ids = []
+    with app.state.Session.begin() as db:
+        for idx in range(3):
+            rec = Record(
+                kind='jobs',
+                ip_id=ip['id'],
+                owner_id=owner_id,
+                payload={
+                    'status': 'queued',
+                    'progress': 5,
+                    'stage': '排队等待执行',
+                    'context': {
+                        'topic': f'并发测试稿件{idx + 1}',
+                        'skill': 'short-video',
+                        'prompt': f'写一篇关于测试主题{idx + 1}的短视频口播稿',
+                        'sources': [],
+                        'rule_ids': [],
+                    },
+                },
+            )
+            db.add(rec)
+            db.flush()
+            job_ids.append(rec.id)
+
+    lock = threading.Lock()
+    active = {'now': 0, 'peak': 0}
+
+    def fake_post_chat(*args, **kwargs):
+        with lock:
+            active['now'] += 1
+            active['peak'] = max(active['peak'], active['now'])
+        time.sleep(0.25)
+        with lock:
+            active['now'] -= 1
+        return httpx.Response(
+            200,
+            request=httpx.Request('POST', 'https://llm.example/v1/chat/completions'),
+            json={'choices': [{'message': {'content': '这是一篇用于验证多写手并发异步生成的测试口播正文内容，确保逻辑顺畅完整。'}}]},
+        )
+
+    import backend.app.credits as credits_mod
+    monkeypatch.setattr(credits_mod, 'post_chat_completions', fake_post_chat)
+
+    threads = [threading.Thread(target=worker.run_next_writer_job, args=(app,)) for _ in range(3)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=10)
+
+    assert active['peak'] >= 2, f'Expected concurrent execution (peak >= 2), got peak={active["peak"]}'
+    with app.state.Session.begin() as db:
+        for jid in job_ids:
+            j = db.get(Record, jid)
+            assert j.payload['status'] == 'completed', j.payload
+
+
+def test_chanjing_audition_endpoint_returns_preview_url(env, monkeypatch):
+    from backend.app.integrations.chanjing import ChanjingClient
+
+    app, admin, _, _ = env
+
+    def cj_handler(request: httpx.Request):
+        path = request.url.path
+        if path.endswith('/access_token'):
+            return httpx.Response(200, json={'code': 0, 'data': {'access_token': 'tok-aud', 'expire_in': 4102444800}})
+        if path.endswith('/list_common_audio'):
+            return httpx.Response(200, json={'code': 0, 'data': {'list': [
+                {'id': 'cj-m1', 'name': '沉稳男声', 'gender': 'male', 'lang': 'zh-CN', 'audition': 'https://res.chanjing.cc/male.wav'},
+                {'id': 'cj-f1', 'name': '知性女声', 'gender': 'female', 'lang': 'zh-CN', 'audition': 'https://res.chanjing.cc/female.wav'},
+            ]}})
+        if path.endswith('/list_customised_audio'):
+            return httpx.Response(200, json={'code': 0, 'data': {'list': [], 'page_info': {'page': 1, 'total_page': 1}}})
+        return httpx.Response(404)
+
+    orig_init = ChanjingClient.__init__
+    monkeypatch.setattr(
+        ChanjingClient,
+        '__init__',
+        lambda self, *a, **kw: orig_init(self, *a, **{**kw, 'transport': httpx.MockTransport(cj_handler), 'sleep': lambda _s: None}),
+    )
+    assert admin.put('/api/settings', json={
+        'pixel_media': {'enabled': True},
+        'framevideo': {'enabled': True, 'app_id': 'aud-app', 'secret_key': 'aud-sec'},
+    }).is_success
+    assert admin.post('/api/settings/chanjing-audio/check').is_success
+
+    res_m = admin.post('/api/assets/pixel/chanjing-audition', json={'voice': 'chanjing_male'})
+    assert res_m.status_code == 200, res_m.text
+    assert res_m.json()['preview_url'] == 'https://res.chanjing.cc/male.wav'
+
+    res_f = admin.post('/api/assets/pixel/chanjing-audition', json={'voice': 'chanjing_female'})
+    assert res_f.status_code == 200, res_f.text
+    assert res_f.json()['preview_url'] == 'https://res.chanjing.cc/female.wav'

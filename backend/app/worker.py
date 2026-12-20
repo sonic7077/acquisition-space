@@ -3,7 +3,7 @@ import fcntl
 import json
 import logging
 import os
-from threading import Thread
+from threading import Lock, Thread, get_ident
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
@@ -152,9 +152,22 @@ def run_once(app):
     return run_primary(app) or run_next_transcript(app)
 
 
+_CLAIM_THREAD_LOCK = Lock()
+DEFAULT_WRITER_CONCURRENCY = 4
+
+
+def _writer_concurrency() -> int:
+    raw = os.environ.get('ACQUISITION_WRITER_CONCURRENCY', '').strip()
+    try:
+        val = int(raw) if raw else DEFAULT_WRITER_CONCURRENCY
+    except ValueError:
+        val = DEFAULT_WRITER_CONCURRENCY
+    return max(1, min(8, val))
+
+
 def _write_heartbeat(data_dir):
     target = data_dir / 'worker-heartbeat'
-    tmp = data_dir / f'.worker-heartbeat.{os.getpid()}.tmp'
+    tmp = data_dir / f'.worker-heartbeat.{os.getpid()}.{get_ident()}.tmp'
     try:
         tmp.write_text(now(), encoding='utf-8')
         tmp.replace(target)
@@ -165,117 +178,143 @@ def _write_heartbeat(data_dir):
             pass
 
 
-def run_primary(app):
-    with (app.state.data_dir / 'worker-primary.lock').open('a') as lock:
+def run_next_integration(app):
+    """Run one pending collection/feishu integration job under its own lock (does not block writer jobs)."""
+    with (app.state.data_dir / 'worker-integrations.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return False
-        return _run_primary_locked(app)
-
-
-def _run_primary_locked(app):
-    Session = app.state.Session
-    _write_heartbeat(app.state.data_dir)
-    from .integrations.common import pending
-    from .integrations.collection import run_collection_job
-    from .integrations.feishu import run_sync_job
-    integration = pending(app)
-    if integration:
+        _write_heartbeat(app.state.data_dir)
+        from .integrations.common import pending
+        from .integrations.collection import run_collection_job
+        from .integrations.feishu import run_sync_job
+        integration = pending(app)
+        if not integration:
+            return False
         (run_collection_job if integration['task'] == 'collection' else run_sync_job)(app, integration['id'])
         return True
-    with Session() as db:
-        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-        current_ts = now()
-        credits_svc = getattr(app.state, 'credits', None)
-        stale_ops = []
-        for stale in db.scalars(
-            select(Record).where(
-                Record.kind == 'jobs',
-                func.json_extract(Record.payload, '$.status') == 'running',
-            )
-        ):
-            if stale.payload.get('lease_until', '') < current_ts:
-                stale.payload = {**stale.payload, 'status': 'failed', 'error': '执行器中断；请核对后手动重新生成，避免重复计费'}
-                stale.updated_at = current_ts
-                if stale.payload.get('credits_op_id'):
-                    stale_ops.append((stale.payload.get('credits_op_id'), '执行器中断超时'))
-        row = db.scalar(
-            select(Record)
-            .where(
-                Record.kind == 'jobs',
-                func.json_extract(Record.payload, '$.status') == 'queued',
-            )
-            .order_by(Record.created_at)
-            .limit(1)
-        )
-        if not row:
-            db.commit()
-            for sop_id, s_msg in stale_ops:
-                if credits_svc is not None:
-                    credits_svc.settle_by_op_id(sop_id, success=False, error_message=s_msg)
-            return False
-        job_id, ip_id, owner_id, ctx = row.id, row.ip_id, row.owner_id, row.payload['context']
-        credits_op_id = row.payload.get('credits_op_id')
-        owner = db.get(User, owner_id)
-        settings = db.get(Record, 'system-settings')
-        config = settings.payload.get('model', {}) if settings else {}
-        if (not owner or not owner.active or (ip_id and not active_ip(db.get(Record, ip_id)))
-                or not has_feature(db, owner, writing_feature(ctx))):
-            row.payload = {**row.payload, 'status': 'failed', 'error': '提交者权限已变更，任务已取消'}
-            db.commit()
-            for sop_id, s_msg in stale_ops:
-                if credits_svc is not None:
-                    credits_svc.settle_by_op_id(sop_id, success=False, error_message=s_msg)
-            if credits_svc is not None and credits_op_id:
-                credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='提交者权限已变更，任务已取消')
-            return True
-        if not demand_current(db, owner, ctx):
-            row.payload = {**row.payload, 'status': 'failed', 'error': '需求证据已失效、变更或权限不足，请重新整理需求'}
-            db.commit()
-            if credits_svc is not None and credits_op_id:
-                credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='需求证据已失效或权限不足')
-            return True
-        if not default_inputs_current(db, owner, ctx) or not material_inputs_current(db, owner, ctx):
-            row.payload = {**row.payload, 'status': 'failed', 'error': '写手规则或素材/评论权限已变更，请重新预览'}
-            db.commit()
-            if credits_svc is not None and credits_op_id:
-                credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='写手规则或素材权限已变更')
-            return True
-        if not owner or not rewrite_inputs_current(db, owner, ip_id, ctx):
-            row.payload = {**row.payload, 'status': 'failed', 'error': '写手已归档或原稿不可用，请重新选择'}
-            db.commit()
-            if credits_svc is not None and credits_op_id:
-                credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='写手已归档或原稿不可用')
-            return True
-        if not owner or not sources_current(db, owner, ctx):
-            row.payload = {**row.payload, 'status': 'failed', 'error': '引用知识已变更或失效，请重新生成写作上下文后提交'}
-            db.commit()
-            if credits_svc is not None and credits_op_id:
-                credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='引用知识已变更或失效')
-            return True
-        if not config.get('enabled') or not all(config.get(k) for k in ('base_url', 'model', 'api_key_encrypted')):
-            row.payload = {**row.payload, 'status': 'failed', 'error': '模型配置不完整或未启用'}
-            db.commit()
-            if credits_svc is not None and credits_op_id:
-                credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='模型配置不完整或未启用')
-            return True
-        lease_until = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
-        started_at = now()
-        row.payload = {
-            **row.payload,
-            'status': 'running',
-            'progress': 20,
-            'stage': '正在组织上下文并调用模型',
-            'started_at': started_at,
-            'attempts': row.payload.get('attempts', 0) + 1,
-            'lease_until': lease_until,
-        }
-        row.updated_at = started_at
-        db.commit()
+
+
+def _claim_next_writer_job(app):
+    """Atomically claim one queued writer job under a brief lock so multiple writers execute concurrently."""
+    Session = app.state.Session
+    credits_svc = getattr(app.state, 'credits', None)
+    stale_ops = []
+    immediate_fail_op = None
+    claimed = None
+    with _CLAIM_THREAD_LOCK:
+        with (app.state.data_dir / 'worker-claim.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _write_heartbeat(app.state.data_dir)
+            with Session() as db:
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                current_ts = now()
+                for stale in db.scalars(
+                    select(Record).where(
+                        Record.kind == 'jobs',
+                        func.json_extract(Record.payload, '$.status') == 'running',
+                    )
+                ):
+                    if stale.payload.get('lease_until', '') < current_ts:
+                        stale.payload = {**stale.payload, 'status': 'failed', 'error': '执行器中断；请核对后手动重新生成，避免重复计费'}
+                        stale.updated_at = current_ts
+                        if stale.payload.get('credits_op_id'):
+                            stale_ops.append((stale.payload.get('credits_op_id'), '执行器中断超时'))
+                row = db.scalar(
+                    select(Record)
+                    .where(
+                        Record.kind == 'jobs',
+                        func.json_extract(Record.payload, '$.status') == 'queued',
+                    )
+                    .order_by(Record.created_at, Record.id)
+                    .limit(1)
+                )
+                if not row:
+                    db.commit()
+                else:
+                    job_id, ip_id, owner_id, ctx = row.id, row.ip_id, row.owner_id, row.payload['context']
+                    credits_op_id = row.payload.get('credits_op_id')
+                    owner = db.get(User, owner_id)
+                    settings = db.get(Record, 'system-settings')
+                    config = dict(settings.payload.get('model', {})) if settings else {}
+                    fail_reason = None
+                    if (not owner or not owner.active or (ip_id and not active_ip(db.get(Record, ip_id)))
+                            or not has_feature(db, owner, writing_feature(ctx))):
+                        fail_reason = '提交者权限已变更，任务已取消'
+                    elif not demand_current(db, owner, ctx):
+                        fail_reason = '需求证据已失效、变更或权限不足，请重新整理需求'
+                    elif not default_inputs_current(db, owner, ctx) or not material_inputs_current(db, owner, ctx):
+                        fail_reason = '写手规则或素材/评论权限已变更，请重新预览'
+                    elif not rewrite_inputs_current(db, owner, ip_id, ctx):
+                        fail_reason = '写手已归档或原稿不可用，请重新选择'
+                    elif not sources_current(db, owner, ctx):
+                        fail_reason = '引用知识已变更或失效，请重新生成写作上下文后提交'
+                    elif not config.get('enabled') or not all(config.get(k) for k in ('base_url', 'model', 'api_key_encrypted')):
+                        fail_reason = '模型配置不完整或未启用'
+                    if fail_reason:
+                        row.payload = {**row.payload, 'status': 'failed', 'error': fail_reason}
+                        row.updated_at = now()
+                        db.commit()
+                        if credits_op_id:
+                            immediate_fail_op = (credits_op_id, fail_reason)
+                        claimed = {'failed_early': True}
+                    else:
+                        lease_until = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+                        started_at = now()
+                        row.payload = {
+                            **row.payload,
+                            'status': 'running',
+                            'progress': 20,
+                            'stage': '正在组织上下文并调用模型',
+                            'started_at': started_at,
+                            'attempts': row.payload.get('attempts', 0) + 1,
+                            'lease_until': lease_until,
+                        }
+                        row.updated_at = started_at
+                        db.commit()
+                        claimed = {
+                            'failed_early': False,
+                            'job_id': job_id,
+                            'ip_id': ip_id,
+                            'owner_id': owner_id,
+                            'ctx': dict(ctx),
+                            'credits_op_id': credits_op_id,
+                            'config': config,
+                            'lease_until': lease_until,
+                        }
     for sop_id, s_msg in stale_ops:
         if credits_svc is not None:
             credits_svc.settle_by_op_id(sop_id, success=False, error_message=s_msg)
+    if immediate_fail_op and credits_svc is not None:
+        credits_svc.settle_by_op_id(immediate_fail_op[0], success=False, error_message=immediate_fail_op[1])
+    return claimed
+
+
+def run_next_writer_job(app):
+    """Claim and execute one queued writer job (safe to run concurrently across multiple threads)."""
+    claimed = _claim_next_writer_job(app)
+    if not claimed:
+        return False
+    if claimed.get('failed_early'):
+        return True
+    return _execute_writer_job(app, claimed)
+
+
+def run_primary(app):
+    return run_next_integration(app) or run_next_writer_job(app)
+
+
+def _execute_writer_job(app, claimed):
+    Session = app.state.Session
+    credits_svc = getattr(app.state, 'credits', None)
+    job_id = claimed['job_id']
+    ip_id = claimed['ip_id']
+    owner_id = claimed['owner_id']
+    ctx = claimed['ctx']
+    credits_op_id = claimed['credits_op_id']
+    config = claimed['config']
+    lease_until = claimed['lease_until']
     op_state = credits_svc.recorder.bind_op_id(credits_op_id) if (credits_svc is not None and credits_op_id) else None
     op_cm = credits_svc.recorder.use_op(op_state) if (credits_svc is not None and op_state is not None) else None
     if op_cm is not None:
@@ -331,7 +370,7 @@ def _run_primary_locked(app):
                 model=model_name,
                 payload=request_body,
                 client=client,
-                user_id=str(row.owner_id or 'system'),
+                user_id=str(owner_id or 'system'),
                 action_key='biz_ai_copywriting',
                 ref_kind='writing_job',
                 ref_id=str(job_id),
@@ -383,7 +422,7 @@ def _run_primary_locked(app):
                     model=model_name,
                     payload=retry_body,
                     client=client,
-                    user_id=str(row.owner_id or 'system'),
+                    user_id=str(owner_id or 'system'),
                     action_key='biz_ai_copywriting',
                     ref_kind='writing_job',
                     ref_id=str(job_id),
@@ -538,15 +577,19 @@ def main():
 
     Thread(target=consume, args=(run_next_transcript, 'material-transcript', 1), name='material-transcript', daemon=True).start()
     Thread(target=consume, args=(run_pixel_media, 'pixel-media', 5), name='pixel-media', daemon=True).start()
+    Thread(target=consume, args=(run_next_integration, 'integrations', 3), name='integrations', daemon=True).start()
     from .kb_images import run_due_image_schedules
     Thread(target=consume, args=(lambda a: bool(run_due_image_schedules(a)), 'kb-boss-image-scheduler', 60), name='kb-boss-image-scheduler', daemon=True).start()
+    writer_workers = _writer_concurrency()
+    for slot in range(1, writer_workers):
+        Thread(target=consume, args=(run_next_writer_job, f'writer-{slot + 1}', 1.0), name=f'writer-{slot + 1}', daemon=True).start()
     while True:
         try:
-            worked = run_primary(app)
+            worked = run_next_writer_job(app)
         except Exception:
-            logging.getLogger(__name__).exception('primary worker failed; will check the queue again')
+            logging.getLogger(__name__).exception('writer-1 worker failed; will check the queue again')
             worked = False
-        time.sleep(1 if worked else 5)
+        time.sleep(0.5 if worked else 1.5)
 
 
 if __name__ == '__main__':

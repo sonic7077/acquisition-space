@@ -357,7 +357,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                   {current.owner_manual_integrated?.title ? ` · 已集成《${current.owner_manual_integrated.title}》` : ""}
                   {current.skill !== "viral-rewrite-writer" && current.word_limit ? ` · 正文上限${current.word_limit}字` : ""}
                   {current.writing_strategy?.koubo?.name
-                    ? ` · 口播规范（gameworld-science-koubo）：${current.writing_strategy.koubo.name}${current.writing_strategy.koubo.ai_matched ? " · 大模型智能分流" : ""}`
+                    ? ` · 口播规范：${current.writing_strategy.koubo.name}${current.writing_strategy.koubo.ai_matched ? " · 大模型智能分流" : ""}`
                     : ""}
                   {current.writing_strategy?.style_pack?.primary_style
                     ? ` · 风格规范（writing-agent-pro）：${current.writing_strategy.style_pack.primary_style}${current.writing_strategy.style_pack.secondary_style ? ` + ${current.writing_strategy.style_pack.secondary_style}` : ""}${current.writing_strategy.style_pack.auto_matched ? (current.writing_strategy.style_pack.ai_matched ? " · 大模型智能匹配" : " · 智能匹配") : ""}`

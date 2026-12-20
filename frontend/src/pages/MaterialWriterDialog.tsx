@@ -354,7 +354,7 @@ export default function MaterialWriterDialog({
     )}
     {isMaterial && (
       <Notice>
-        当前使用<strong>初始化写手</strong>基于爆款素材生成通用母稿，将自动集成知识库最新《老板说明书》与 <strong>gameworld-science-koubo</strong> 口播规范；如选择关联需求，将同步联动「客户需求挖掘写手」在稿件页高亮展示需求要点。
+        当前使用<strong>初始化写手</strong>基于爆款素材生成通用母稿，将自动集成知识库最新《老板说明书》与口播规范；如选择关联需求，将同步联动「客户需求挖掘写手」在稿件页高亮展示需求要点。
       </Notice>
     )}
     {!isMaterial && (
