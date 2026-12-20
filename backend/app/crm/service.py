@@ -1,0 +1,857 @@
+"""CRM domain service: customers, follow-ups, medical reports, policies, proposals, WeChat/WorkBuddy sync, and shared KB filing."""
+from __future__ import annotations
+
+from datetime import date, timedelta
+import hashlib
+import hmac
+from pathlib import Path, PurePosixPath
+import secrets
+from typing import Any
+
+from fastapi import HTTPException
+import httpx
+from sqlalchemy import select
+
+from ..db import Record, User, as_record, business_today, live_record, mark_deleted, now, uid
+from ..knowledge import shared_documents
+from ..knowledge_categories import ensure_customer_category, is_customer_category
+from ..security import can_record
+from .ai_pipeline import (
+    DEFAULT_SOURCE_TAG_RULES,
+    DEFAULT_SUMMARY_SKILL_PROMPT,
+    generate_product_recommendation,
+    get_owner_manual_context,
+    normalize_conversation_item,
+    process_wechat_conversation,
+    summarize_medical_report,
+)
+
+FOLLOW_LEVELS = ('A-高意向', 'B-持续跟进', 'C-潜在培育', 'D-已成交老客', 'E-暂缓')
+CUSTOMER_SOURCES = ('抖音', '小红书', '视频号', '公众号', '转介绍', '缘故', '老客复购', '微信私域', '其他')
+DEAL_STATUSES = ('潜在沟通', '需求调研', '已出方案', '核保中', '已成交', '已流失')
+POLICY_CATEGORIES = ('医疗险', '重疾险', '意外险', '定期寿险', '终身寿险', '年金险', '护理险', '财产险', '其他')
+
+ALLOWED_CRM_FILE_EXTS = {'.pdf', '.docx', '.doc', '.xlsx', '.xls', '.csv', '.md', '.txt', '.png', '.jpg', '.jpeg', '.webp'}
+MAX_CRM_FILE_BYTES = 20 * 1024 * 1024
+
+
+def visible_crm(db, user, kind: str) -> list[Record]:
+    rows = db.scalars(select(Record).where(Record.kind == kind).order_by(Record.updated_at.desc()))
+    return [r for r in rows if live_record(r, kind) and can_record(db, user, r)]
+
+
+def require_crm_row(db, user, key: str, kind: str, *, write: bool = False) -> Record:
+    row = db.get(Record, key)
+    if not live_record(row, kind):
+        raise HTTPException(404, '记录不存在或已删除')
+    if not can_record(db, user, row, write=write):
+        raise HTTPException(403, '没有此记录的操作权限' if write else '没有此记录的访问权限')
+    return row
+
+
+def upsert_customer_kb_doc(
+    db,
+    user,
+    *,
+    wechat_name: str,
+    doc_title: str,
+    doc_path: str,
+    text: str,
+    status: str = 'pending',
+    crm_customer_id: str | None = None,
+    crm_doc_type: str = 'wechat_summary',
+) -> tuple[Record, dict[str, Any]]:
+    """Ensure `7-客户档案/<wechat_name>` exists in shared KB and create/update a document inside it."""
+    dest = ensure_customer_category(db, user, wechat_name)
+    clean_text = (text or '').strip()
+    if not clean_text:
+        raise HTTPException(422, '归档知识内容不能为空')
+    content_hash = hashlib.sha256(clean_text.encode('utf-8')).hexdigest()
+    existing_docs = [
+        d for d in shared_documents(db, user)
+        if d.owner_id == user.id
+        and (d.payload or {}).get('category_id') == dest['category_id']
+        and (d.payload or {}).get('path') == doc_path
+    ]
+    ts = now()
+    if existing_docs:
+        row = existing_docs[0]
+        old_payload = dict(row.payload or {})
+        if old_payload.get('hash') == content_hash:
+            if status == 'verified' and old_payload.get('status') != 'verified':
+                row.payload = {**old_payload, 'status': 'verified'}
+                row.updated_at = ts
+                db.flush()
+            return row, dest
+        history = list(old_payload.get('history') or [])
+        if old_payload.get('text'):
+            history.append({
+                'text': old_payload['text'],
+                'hash': old_payload.get('hash', ''),
+                'changed_at': ts,
+            })
+        row.payload = {
+            **old_payload,
+            'title': doc_title,
+            'path': doc_path,
+            'text': clean_text,
+            'hash': content_hash,
+            'bytes': len(clean_text.encode('utf-8')),
+            'status': status,
+            'category_id': dest['category_id'],
+            'category_path': dest['category_path'],
+            'crm_customer_id': crm_customer_id or old_payload.get('crm_customer_id'),
+            'crm_doc_type': crm_doc_type,
+            'crm_wechat_name': dest['name'],
+            'history': history[-20:],
+        }
+        row.updated_at = ts
+        db.flush()
+        return row, dest
+
+    payload = {
+        'title': doc_title,
+        'path': doc_path,
+        'text': clean_text,
+        'hash': content_hash,
+        'bytes': len(clean_text.encode('utf-8')),
+        'status': status,
+        'valid_until': None,
+        'category_id': dest['category_id'],
+        'category_path': dest['category_path'],
+        'crm_customer_id': crm_customer_id,
+        'crm_doc_type': crm_doc_type,
+        'crm_wechat_name': dest['name'],
+        'history': [],
+    }
+    row = Record(kind='knowledge', ip_id=None, owner_id=user.id, payload=payload)
+    db.add(row)
+    db.flush()
+    return row, dest
+
+
+def find_customer_by_wechat(db, user, wechat_name: str, wechat_id: str = '') -> Record | None:
+    target_name = (wechat_name or '').strip().lower()
+    target_id = (wechat_id or '').strip().lower()
+    for row in visible_crm(db, user, 'crm_customer'):
+        if not can_record(db, user, row, write=True):
+            continue
+        p = row.payload or {}
+        if target_id and str(p.get('wechat_id') or '').strip().lower() == target_id:
+            return row
+        if target_name and (
+            str(p.get('wechat_name') or '').strip().lower() == target_name
+            or str(p.get('name') or '').strip().lower() == target_name
+        ):
+            return row
+    return None
+
+
+def create_customer(db, user, data: dict[str, Any]) -> Record:
+    name = str(data.get('name') or data.get('wechat_name') or '').strip()
+    wechat_name = str(data.get('wechat_name') or name).strip()
+    if not name:
+        raise HTTPException(422, '请填写客户姓名或微信名称')
+    kb_dest = ensure_customer_category(db, user, wechat_name)
+    raw_tags = data.get('wechat_tags') or []
+    if isinstance(raw_tags, str):
+        wechat_tags = [t.strip() for t in raw_tags.replace('，', ',').split(',') if t.strip()]
+    elif isinstance(raw_tags, list):
+        wechat_tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+    else:
+        wechat_tags = []
+    family_members = data.get('family_members')
+    if not isinstance(family_members, list) or not family_members:
+        family_members = [{
+            'id': uid(),
+            'name': name,
+            'relation': '本人',
+            'age': str(data.get('age') or '').strip(),
+            'occupation': str(data.get('occupation') or '').strip(),
+            'health_notes': str(data.get('health_notes') or '').strip(),
+        }]
+    payload = {
+        'name': name[:60],
+        'wechat_name': wechat_name[:60],
+        'wechat_remark': str(data.get('wechat_remark') or '').strip()[:80],
+        'wechat_id': str(data.get('wechat_id') or '').strip()[:64],
+        'phone': str(data.get('phone') or '').strip()[:30],
+        'source': str(data.get('source') or '微信私域').strip()[:30],
+        'wechat_tags': wechat_tags[:20],
+        'follow_level': str(data.get('follow_level') or 'B-持续跟进').strip()[:30],
+        'deal_status': str(data.get('deal_status') or '潜在沟通').strip()[:30],
+        'has_proposal': bool(data.get('has_proposal', False)),
+        'next_follow_up_at': str(data.get('next_follow_up_at') or '').strip()[:20] or None,
+        'last_contact_at': str(data.get('last_contact_at') or business_today()).strip()[:20],
+        'budget': str(data.get('budget') or '').strip()[:60],
+        'summary': str(data.get('summary') or '').strip()[:2000],
+        'family_members': family_members,
+        'kb_category_id': kb_dest['category_id'],
+        'kb_category_path': kb_dest['category_path'],
+        'auto_synced': bool(data.get('auto_synced', False)),
+        'source_channel': str(data.get('source_channel') or 'manual'),
+    }
+    row = Record(kind='crm_customer', ip_id=None, owner_id=user.id, payload=payload)
+    db.add(row)
+    db.flush()
+    initial_note = str(data.get('initial_followup') or '').strip()
+    if initial_note:
+        create_followup(
+            db,
+            user,
+            row,
+            {
+                'record_type': 'manual',
+                'contact_date': business_today(),
+                'summary': initial_note,
+                'next_follow_up_at': payload['next_follow_up_at'],
+            },
+        )
+    return row
+
+
+def update_customer(db, user, customer_row: Record, data: dict[str, Any]) -> Record:
+    p = dict(customer_row.payload or {})
+    allowed = (
+        'name', 'wechat_name', 'wechat_remark', 'wechat_id', 'phone', 'source',
+        'follow_level', 'deal_status', 'has_proposal', 'next_follow_up_at',
+        'last_contact_at', 'budget', 'summary', 'family_members',
+    )
+    for k in allowed:
+        if k in data:
+            p[k] = data[k]
+    if 'wechat_tags' in data:
+        raw_tags = data['wechat_tags']
+        if isinstance(raw_tags, str):
+            p['wechat_tags'] = [t.strip() for t in raw_tags.replace('，', ',').split(',') if t.strip()][:20]
+        elif isinstance(raw_tags, list):
+            p['wechat_tags'] = [str(t).strip() for t in raw_tags if str(t).strip()][:20]
+    if not p.get('kb_category_id') and (p.get('wechat_name') or p.get('name')):
+        dest = ensure_customer_category(db, user, p.get('wechat_name') or p.get('name'))
+        p['kb_category_id'] = dest['category_id']
+        p['kb_category_path'] = dest['category_path']
+    customer_row.payload = p
+    customer_row.updated_at = now()
+    db.flush()
+    return customer_row
+
+
+def create_followup(db, user, customer_row: Record, data: dict[str, Any]) -> Record:
+    summary = str(data.get('summary') or '').strip()
+    raw_content = str(data.get('raw_content') or '').strip()
+    if not summary and not raw_content:
+        raise HTTPException(422, '请填写跟进总结或沟通纪要内容')
+    record_type = str(data.get('record_type') or 'manual').strip()
+    if record_type not in ('manual', 'wechat_ai', 'meeting_minutes', 'proposal_comm'):
+        record_type = 'manual'
+    contact_date = str(data.get('contact_date') or business_today()).strip()[:20]
+    next_follow_up = str(data.get('next_follow_up_at') or '').strip()[:20] or None
+    kb_doc_id = data.get('kb_doc_id')
+    if data.get('sync_to_kb', record_type in ('meeting_minutes', 'wechat_ai')) and not kb_doc_id:
+        wechat_name = (customer_row.payload or {}).get('wechat_name') or (customer_row.payload or {}).get('name') or '微信客户'
+        label = '沟通纪要' if record_type == 'meeting_minutes' else '跟进记录'
+        md_body = (
+            f"# {label} — {wechat_name}（{contact_date}）\n\n"
+            f"## 沟通总结\n{summary or '详见沟通原文'}\n\n"
+            + (f"## 原始记录 / 纪要详情\n{raw_content}\n" if raw_content else '')
+        )
+        kb_doc, dest = upsert_customer_kb_doc(
+            db,
+            user,
+            wechat_name=wechat_name,
+            doc_title=f'{wechat_name}-{label}-{contact_date}',
+            doc_path=f'{label}_{contact_date}_{uid()[:6]}.md',
+            text=md_body,
+            status='verified',
+            crm_customer_id=customer_row.id,
+            crm_doc_type=record_type,
+        )
+        kb_doc_id = kb_doc.id
+        if not (customer_row.payload or {}).get('kb_category_id'):
+            customer_row.payload = {**(customer_row.payload or {}), 'kb_category_id': dest['category_id'], 'kb_category_path': dest['category_path']}
+
+    payload = {
+        'customer_id': customer_row.id,
+        'record_type': record_type,
+        'contact_date': contact_date,
+        'summary': summary or raw_content[:260],
+        'raw_content': raw_content,
+        'next_action': str(data.get('next_action') or '').strip()[:300],
+        'next_follow_up_at': next_follow_up,
+        'source_ref': str(data.get('source_ref') or '').strip()[:120],
+        'attachments': data.get('attachments') if isinstance(data.get('attachments'), list) else [],
+        'kb_doc_id': kb_doc_id,
+    }
+    row = Record(kind='crm_followup', ip_id=None, owner_id=user.id, payload=payload)
+    db.add(row)
+
+    # Update customer's last_contact_at and next_follow_up_at
+    cp = dict(customer_row.payload or {})
+    if contact_date >= str(cp.get('last_contact_at') or ''):
+        cp['last_contact_at'] = contact_date
+    if next_follow_up:
+        cp['next_follow_up_at'] = next_follow_up
+    customer_row.payload = cp
+    customer_row.updated_at = now()
+    db.flush()
+    return row
+
+
+def save_crm_binary_file(app, db, user, *, filename: str, raw: bytes, customer_id: str, category: str) -> dict[str, Any]:
+    if not raw:
+        raise HTTPException(422, '上传文件不能为空')
+    if len(raw) > MAX_CRM_FILE_BYTES:
+        raise HTTPException(422, '附件大小不能超过 20MB')
+    safe_name = PurePosixPath(filename.replace('\\', '/')).name or 'attachment.bin'
+    ext = PurePosixPath(safe_name).suffix.lower()
+    if ext not in ALLOWED_CRM_FILE_EXTS:
+        raise HTTPException(422, f'不支持的附件格式：{ext}，支持 PDF/Word/Excel/CSV/MD/TXT/图片')
+    file_id = uid()
+    folder = Path(app.state.data_dir) / 'crm-files'
+    folder.mkdir(parents=True, exist_ok=True)
+    disk_name = f'{file_id}{ext}'
+    (folder / disk_name).write_bytes(raw)
+    meta_row = Record(
+        id=file_id,
+        kind='crm_file',
+        ip_id=None,
+        owner_id=user.id,
+        payload={
+            'customer_id': customer_id,
+            'category': category,
+            'file_name': safe_name,
+            'disk_name': disk_name,
+            'ext': ext,
+            'bytes': len(raw),
+            'sha256': hashlib.sha256(raw).hexdigest(),
+        },
+    )
+    db.add(meta_row)
+    db.flush()
+    return {'file_id': file_id, 'file_name': safe_name, 'bytes': len(raw), 'ext': ext}
+
+
+def get_sync_config_row(db, user) -> Record:
+    key = f'crm-wechat-sync-config-{user.id}'
+    row = db.get(Record, key)
+    if row is None:
+        row = Record(
+            id=key,
+            kind='crm_wechat_sync_config',
+            ip_id=None,
+            owner_id=user.id,
+            payload={
+                'sync_token_hash': '',
+                'sync_token_prefix': '',
+                'local_export_dir': '',
+                'filter_mode': 'ai_business',
+                'whitelist_tags': ['保险', '咨询', '客户', '抖音', '小红书', '视频号'],
+                'source_tag_rules': DEFAULT_SOURCE_TAG_RULES,
+                'auto_approve': False,
+                'auto_scan_enabled': False,
+                'auto_scan_interval_minutes': 360,
+                'include_groups': False,
+                'summary_skill_prompt': DEFAULT_SUMMARY_SKILL_PROMPT,
+                'synced_hashes': {},
+                'last_sync_at': None,
+            },
+        )
+        db.add(row)
+        db.flush()
+    return row
+
+
+def public_sync_config(row: Record) -> dict[str, Any]:
+    p = dict(row.payload or {})
+    p.pop('sync_token_hash', None)
+    synced_hashes = p.pop('synced_hashes', {})
+    return {
+        **p,
+        'has_sync_token': bool((row.payload or {}).get('sync_token_hash')),
+        'tracked_contacts_count': len(synced_hashes) if isinstance(synced_hashes, dict) else 0,
+        'updated_at': row.updated_at,
+    }
+
+
+def rotate_sync_token(db, user) -> dict[str, Any]:
+    row = get_sync_config_row(db, user)
+    token = 'crmwx_' + secrets.token_urlsafe(28)
+    token_hash = hashlib.sha256(token.encode('utf-8')).hexdigest()
+    row.payload = {
+        **(row.payload or {}),
+        'sync_token_hash': token_hash,
+        'sync_token_prefix': token[:12],
+    }
+    row.updated_at = now()
+    db.flush()
+    return {'sync_token': token, 'sync_token_prefix': token[:12]}
+
+
+def resolve_user_by_sync_token(db, raw_token: str | None) -> User | None:
+    token = str(raw_token or '').strip()
+    if not token:
+        return None
+    digest = hashlib.sha256(token.encode('utf-8')).hexdigest()
+    for row in db.scalars(select(Record).where(Record.kind == 'crm_wechat_sync_config')):
+        stored = str((row.payload or {}).get('sync_token_hash') or '')
+        if stored and hmac.compare_digest(stored, digest):
+            user = db.get(User, row.owner_id)
+            if user and user.active:
+                return user
+    return None
+
+
+def approve_review_item(db, user, review_row: Record, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    overrides = overrides or {}
+    p = dict(review_row.payload or {})
+    if p.get('status') == 'approved' and p.get('approved_followup_id'):
+        return {'review': as_record(review_row), 'customer_id': p.get('matched_customer_id')}
+
+    wechat_name = str(overrides.get('wechat_name') or p.get('wechat_name') or '微信客户').strip()
+    summary = str(overrides.get('ai_summary') or overrides.get('summary') or p.get('ai_summary') or '').strip()
+    source = str(overrides.get('source') or p.get('source_guess') or '微信私域').strip()
+    follow_level = str(overrides.get('follow_level') or p.get('suggested_follow_level') or 'B-持续跟进').strip()
+    next_follow_up = str(overrides.get('next_follow_up_at') or p.get('suggested_next_follow_up') or '').strip() or None
+    customer_needs = str(overrides.get('customer_needs') or p.get('customer_needs') or '').strip()
+    health_mentions = str(overrides.get('health_mentions') or p.get('health_mentions') or '').strip()
+
+    cust = None
+    if p.get('matched_customer_id'):
+        maybe = db.get(Record, p['matched_customer_id'])
+        if live_record(maybe, 'crm_customer') and can_record(db, user, maybe, write=True):
+            cust = maybe
+    if cust is None:
+        cust = find_customer_by_wechat(db, user, wechat_name, p.get('wechat_id', ''))
+
+    if cust is None:
+        cust = create_customer(
+            db,
+            user,
+            {
+                'name': p.get('wechat_remark') or wechat_name,
+                'wechat_name': wechat_name,
+                'wechat_remark': p.get('wechat_remark') or '',
+                'wechat_id': p.get('wechat_id') or '',
+                'source': source,
+                'wechat_tags': p.get('wechat_tags') or [],
+                'follow_level': follow_level,
+                'deal_status': '已成交' if follow_level == 'D-已成交老客' else '潜在沟通',
+                'next_follow_up_at': next_follow_up,
+                'summary': customer_needs or summary,
+                'health_notes': health_mentions,
+                'auto_synced': True,
+                'source_channel': p.get('channel') or 'wechat_sync',
+            },
+        )
+    else:
+        cp = dict(cust.payload or {})
+        merged_tags = list(dict.fromkeys([*(cp.get('wechat_tags') or []), *(p.get('wechat_tags') or [])]))
+        merged_summary = cp.get('summary') or ''
+        if customer_needs and customer_needs not in merged_summary:
+            merged_summary = (merged_summary + '\n' + customer_needs).strip() if merged_summary else customer_needs
+        # Update primary family member's health_notes if new health_mentions detected
+        members = list(cp.get('family_members') or [])
+        if health_mentions and members:
+            first = dict(members[0])
+            old_h = str(first.get('health_notes') or '')
+            if health_mentions not in old_h:
+                first['health_notes'] = (old_h + '；' + health_mentions).strip('；') if old_h else health_mentions
+                members[0] = first
+        update_customer(
+            db,
+            user,
+            cust,
+            {
+                'source': cp.get('source') if cp.get('source') not in ('', '微信私域', None) else source,
+                'wechat_tags': merged_tags,
+                'follow_level': follow_level or cp.get('follow_level'),
+                'next_follow_up_at': next_follow_up or cp.get('next_follow_up_at'),
+                'summary': merged_summary[:2000],
+                'family_members': members,
+            },
+        )
+
+    # Mark linked KB summary doc verified and link crm_customer_id
+    summary_kb_id = p.get('summary_kb_doc_id')
+    if summary_kb_id:
+        kb_row = db.get(Record, summary_kb_id)
+        if live_record(kb_row, 'knowledge') and can_record(db, user, kb_row, write=True):
+            kb_row.payload = {
+                **(kb_row.payload or {}),
+                'status': 'verified',
+                'crm_customer_id': cust.id,
+            }
+            kb_row.updated_at = now()
+
+    fu = create_followup(
+        db,
+        user,
+        cust,
+        {
+            'record_type': 'wechat_ai',
+            'contact_date': business_today(),
+            'summary': summary,
+            'raw_content': p.get('raw_excerpt') or '',
+            'next_action': p.get('next_action') or '',
+            'next_follow_up_at': next_follow_up,
+            'source_ref': f"微信自动归纳（{p.get('chat_date_range') or business_today()}，{p.get('message_count') or 0}条消息）",
+            'kb_doc_id': summary_kb_id,
+            'sync_to_kb': False,
+        },
+    )
+
+    review_row.payload = {
+        **p,
+        'status': 'approved',
+        'matched_customer_id': cust.id,
+        'approved_followup_id': fu.id,
+        'approved_at': now(),
+        'ai_summary': summary,
+        'source_guess': source,
+        'suggested_follow_level': follow_level,
+        'suggested_next_follow_up': next_follow_up,
+    }
+    review_row.updated_at = now()
+    db.flush()
+    return {'review': as_record(review_row), 'customer': as_record(cust), 'followup': as_record(fu)}
+
+
+def ingest_wechat_conversations(
+    app,
+    db,
+    user,
+    raw_conversations: list[dict[str, Any]],
+    *,
+    channel: str,
+    force: bool = False,
+    skip_filter: bool = False,
+    audit_fn=None,
+) -> dict[str, Any]:
+    """Run the 3-step WeChat/WorkBuddy ingestion pipeline -> Shared KB `7-客户档案/<微信名称>` + CRM review queue."""
+    cfg_row = get_sync_config_row(db, user)
+    cfg = dict(cfg_row.payload or {})
+    effective_cfg = {**cfg, 'filter_mode': 'all'} if skip_filter else cfg
+    synced_hashes = dict(cfg.get('synced_hashes') or {})
+    owner_manual = get_owner_manual_context(db, user)
+
+    run_id = uid()
+    stats = {
+        'run_id': run_id,
+        'channel': channel,
+        'scanned': len(raw_conversations),
+        'skipped_duplicate': 0,
+        'skipped_irrelevant': 0,
+        'business_matched': 0,
+        'kb_docs_written': 0,
+        'kb_dirs_created': 0,
+        'review_items_created': 0,
+        'auto_approved': 0,
+        'details': [],
+    }
+
+    for raw_item in raw_conversations:
+        conv = normalize_conversation_item(raw_item)
+        if not conv['raw_text']:
+            continue
+        dedup_key = conv['wechat_name'].strip().lower()
+        if not force and synced_hashes.get(dedup_key) == conv['content_hash']:
+            stats['skipped_duplicate'] += 1
+            stats['details'].append({
+                'wechat_name': conv['wechat_name'],
+                'result': 'skipped_duplicate',
+                'reason': '内容哈希未变化，已跳过重复导入',
+            })
+            continue
+
+        existing_cust = find_customer_by_wechat(db, user, conv['wechat_name'], conv.get('wechat_id', ''))
+        existing_followups = []
+        if existing_cust:
+            existing_followups = [
+                r.payload for r in visible_crm(db, user, 'crm_followup')
+                if (r.payload or {}).get('customer_id') == existing_cust.id
+            ][:5]
+
+        result = process_wechat_conversation(
+            app,
+            db,
+            user,
+            conv,
+            effective_cfg,
+            owner_manual_text=owner_manual,
+            existing_customer=existing_cust.payload if existing_cust else None,
+            existing_followups=existing_followups,
+        )
+
+        if not result.get('business_relevant'):
+            stats['skipped_irrelevant'] += 1
+            stats['details'].append({
+                'wechat_name': conv['wechat_name'],
+                'result': 'skipped_irrelevant',
+                'reason': result.get('relevance_reason') or '非业务相关会话',
+            })
+            continue
+
+        stats['business_matched'] += 1
+        # Step 2: File into Shared Knowledge Base `7-客户档案 / <微信名称>`
+        summary_doc, dest = upsert_customer_kb_doc(
+            db,
+            user,
+            wechat_name=conv['wechat_name'],
+            doc_title=f"{conv['wechat_name']}-微信沟通归纳",
+            doc_path=f"{conv['wechat_name']}_微信沟通归纳.md",
+            text=result['summary_markdown'],
+            status='verified' if cfg.get('auto_approve') else 'pending',
+            crm_customer_id=existing_cust.id if existing_cust else None,
+            crm_doc_type='wechat_summary',
+        )
+        if dest.get('created'):
+            stats['kb_dirs_created'] += 1
+        stats['kb_docs_written'] += 1
+
+        # Archive raw excerpt / chat text into the same customer directory
+        raw_archive_md = (
+            f"# 微信原始聊天归档：{conv['wechat_name']}（{conv['chat_date_range']}）\n\n"
+            f"- 同步来源：{channel}\n"
+            f"- 源文件：{conv['file_name']}\n"
+            f"- 消息条数：{conv['message_count']}\n\n---\n\n"
+            f"{conv['raw_text']}\n"
+        )
+        raw_doc, _ = upsert_customer_kb_doc(
+            db,
+            user,
+            wechat_name=conv['wechat_name'],
+            doc_title=f"{conv['wechat_name']}-微信聊天记录({conv['chat_date_range']})",
+            doc_path=f"微信聊天记录_{conv['content_hash'][:10]}.md",
+            text=raw_archive_md,
+            status='pending',
+            crm_customer_id=existing_cust.id if existing_cust else None,
+            crm_doc_type='wechat_raw',
+        )
+        stats['kb_docs_written'] += 1
+
+        review_row = Record(
+            kind='crm_review_item',
+            ip_id=None,
+            owner_id=user.id,
+            payload={
+                'status': 'pending',
+                'channel': channel,
+                'sync_run_id': run_id,
+                'wechat_name': conv['wechat_name'],
+                'wechat_remark': conv.get('wechat_remark') or '',
+                'wechat_id': conv.get('wechat_id') or '',
+                'wechat_tags': conv.get('wechat_tags') or [],
+                'matched_customer_id': existing_cust.id if existing_cust else None,
+                'source_guess': result.get('source_guess') or '微信私域',
+                'chat_date_range': conv['chat_date_range'],
+                'message_count': conv['message_count'],
+                'relevance_reason': result.get('relevance_reason') or '',
+                'ai_mode': result.get('ai_mode') or 'heuristic',
+                'ai_summary': result.get('summary') or '',
+                'customer_needs': result.get('customer_needs') or '',
+                'health_mentions': result.get('health_mentions') or '',
+                'family_mentions': result.get('family_mentions') or '',
+                'suggested_follow_level': result.get('suggested_follow_level') or 'B-持续跟进',
+                'suggested_next_follow_up': result.get('suggested_next_follow_up') or business_today(),
+                'next_action': result.get('next_action') or '',
+                'key_quotes': result.get('key_quotes') or [],
+                'summary_kb_doc_id': summary_doc.id,
+                'raw_kb_doc_id': raw_doc.id,
+                'kb_category_id': dest['category_id'],
+                'kb_category_path': dest['category_path'],
+                'raw_excerpt': conv['raw_text'][:2500],
+                'content_hash': conv['content_hash'],
+            },
+        )
+        db.add(review_row)
+        db.flush()
+        stats['review_items_created'] += 1
+
+        if cfg.get('auto_approve'):
+            approve_review_item(db, user, review_row)
+            stats['auto_approved'] += 1
+
+        synced_hashes[dedup_key] = conv['content_hash']
+        stats['details'].append({
+            'wechat_name': conv['wechat_name'],
+            'result': 'auto_approved' if cfg.get('auto_approve') else 'queued_for_review',
+            'kb_category_path': dest['category_path'],
+            'source_guess': result.get('source_guess'),
+            'summary': (result.get('summary') or '')[:120],
+            'review_id': review_row.id,
+        })
+
+    ts = now()
+    cfg_row.payload = {**cfg, 'synced_hashes': synced_hashes, 'last_sync_at': ts}
+    cfg_row.updated_at = ts
+
+    run_row = Record(
+        id=run_id,
+        kind='crm_wechat_sync_run',
+        ip_id=None,
+        owner_id=user.id,
+        payload={
+            'channel': channel,
+            'scanned': stats['scanned'],
+            'skipped_duplicate': stats['skipped_duplicate'],
+            'skipped_irrelevant': stats['skipped_irrelevant'],
+            'business_matched': stats['business_matched'],
+            'kb_docs_written': stats['kb_docs_written'],
+            'kb_dirs_created': stats['kb_dirs_created'],
+            'review_items_created': stats['review_items_created'],
+            'auto_approved': stats['auto_approved'],
+            'details': stats['details'][:50],
+            'synced_at': ts,
+        },
+    )
+    db.add(run_row)
+    db.flush()
+    if audit_fn:
+        audit_fn(db, user, f'微信聊天同步入库（{channel}，命中 {stats["business_matched"]} 位客户）', run_id)
+    return stats
+
+
+def get_crm_dashboard_summary(db, user) -> dict[str, Any]:
+    """Compute lightweight CRM metrics for both Workbench parallel entry card and CRM overview."""
+    today = business_today()
+    soon_cutoff = (date.fromisoformat(today) + timedelta(days=30)).isoformat()
+    customers = visible_crm(db, user, 'crm_customer')
+    policies = visible_crm(db, user, 'crm_policy')
+    reviews = visible_crm(db, user, 'crm_review_item')
+    kb_docs = [
+        d for d in shared_documents(db, user)
+        if is_customer_category((d.payload or {}).get('category_id'), (d.payload or {}).get('category_path'))
+    ]
+
+    due_followups = []
+    source_counts: dict[str, int] = {}
+    level_counts: dict[str, int] = {}
+    deal_counts: dict[str, int] = {}
+    cust_by_id = {c.id: c.payload or {} for c in customers}
+
+    for c in customers:
+        p = c.payload or {}
+        src = str(p.get('source') or '微信私域')
+        source_counts[src] = source_counts.get(src, 0) + 1
+        lvl = str(p.get('follow_level') or 'B-持续跟进')
+        level_counts[lvl] = level_counts.get(lvl, 0) + 1
+        ds = str(p.get('deal_status') or '潜在沟通')
+        deal_counts[ds] = deal_counts.get(ds, 0) + 1
+        nf = str(p.get('next_follow_up_at') or '').strip()
+        if nf and nf <= today and ds not in ('已成交', '已流失'):
+            due_followups.append({
+                'id': c.id,
+                'name': p.get('name') or p.get('wechat_name'),
+                'wechat_name': p.get('wechat_name'),
+                'follow_level': lvl,
+                'source': src,
+                'next_follow_up_at': nf,
+                'overdue': nf < today,
+                'summary': (p.get('summary') or '')[:100],
+            })
+    due_followups.sort(key=lambda x: x['next_follow_up_at'])
+
+    renewals = []
+    total_annual_premium = 0.0
+    for pol in policies:
+        p = pol.payload or {}
+        try:
+            total_annual_premium += float(p.get('annual_premium') or 0)
+        except (TypeError, ValueError):
+            pass
+        rdate = str(p.get('renewal_date') or '').strip()
+        if rdate and today <= rdate <= soon_cutoff and p.get('status', '生效中') == '生效中':
+            cp = cust_by_id.get(p.get('customer_id'), {})
+            renewals.append({
+                'id': pol.id,
+                'customer_id': p.get('customer_id'),
+                'customer_name': cp.get('name') or cp.get('wechat_name') or '客户',
+                'member_name': p.get('member_name') or '本人',
+                'product_name': p.get('product_name') or p.get('category') or '保单',
+                'insurer': p.get('insurer') or '',
+                'annual_premium': p.get('annual_premium') or 0,
+                'renewal_date': rdate,
+            })
+    renewals.sort(key=lambda x: x['renewal_date'])
+
+    pending_reviews = [r for r in reviews if (r.payload or {}).get('status') == 'pending']
+    return {
+        'total_customers': len(customers),
+        'due_followups_count': len(due_followups),
+        'pending_reviews_count': len(pending_reviews),
+        'renewals_30d_count': len(renewals),
+        'total_policies': len(policies),
+        'total_annual_premium': round(total_annual_premium, 2),
+        'customer_kb_docs_count': len(kb_docs),
+        'source_breakdown': sorted(
+            [{'source': k, 'count': v} for k, v in source_counts.items()],
+            key=lambda x: -x['count'],
+        ),
+        'level_breakdown': sorted(
+            [{'level': k, 'count': v} for k, v in level_counts.items()],
+            key=lambda x: x['level'],
+        ),
+        'deal_breakdown': [{'status': k, 'count': v} for k, v in deal_counts.items()],
+        'due_followups': due_followups[:12],
+        'upcoming_renewals': renewals[:12],
+    }
+
+
+def send_wecom_crm_reminders(app, db, user) -> dict[str, Any]:
+    """Send today's CRM follow-up & renewal alert summary via existing WeCom webhook config."""
+    settings_row = db.get(Record, 'system-settings')
+    wecom_cfg = (settings_row.payload or {}).get('wecom', {}) if settings_row and isinstance(settings_row.payload, dict) else {}
+    enc = wecom_cfg.get('webhook_url_encrypted') or ''
+    webhook_url = ''
+    if enc and hasattr(app.state, 'secrets'):
+        try:
+            webhook_url = app.state.secrets.decrypt(enc)
+        except Exception:
+            webhook_url = ''
+    if not webhook_url:
+        webhook_url = str(wecom_cfg.get('webhook_url') or '').strip()
+
+    summary = get_crm_dashboard_summary(db, user)
+    lines = [
+        f"【客户关系管理 CRM 每日主动提醒 · {business_today()}】",
+        f"• 客户总数：{summary['total_customers']} 位｜待检阅微信 AI 归纳：{summary['pending_reviews_count']} 条",
+        f"• 今日/逾期需跟进：{summary['due_followups_count']} 位｜30天内续保预警：{summary['renewals_30d_count']} 单",
+    ]
+    if summary['due_followups']:
+        lines.append('\n待跟进客户：')
+        for item in summary['due_followups'][:6]:
+            tag = '【已逾期】' if item['overdue'] else '【今日】'
+            lines.append(f"- {tag}{item['name']}（{item['follow_level']}，{item['next_follow_up_at']}）")
+    if summary['upcoming_renewals']:
+        lines.append('\n即将续保保单：')
+        for r in summary['upcoming_renewals'][:6]:
+            lines.append(f"- {r['customer_name']}/{r['member_name']} · {r['product_name']}（到期：{r['renewal_date']}）")
+    message = '\n'.join(lines)
+
+    if not webhook_url:
+        return {
+            'sent': False,
+            'configured': False,
+            'message': '尚未在「系统设置」配置企业微信 Webhook，已生成今日提醒预览',
+            'preview': message,
+        }
+
+    transport = getattr(app.state, 'integration_transport', None)
+    try:
+        with httpx.Client(transport=transport, timeout=10.0, follow_redirects=False, trust_env=False) as client:
+            resp = client.post(webhook_url, json={'msgtype': 'text', 'text': {'content': message}})
+            ok = resp.is_success
+            return {
+                'sent': ok,
+                'configured': True,
+                'status_code': resp.status_code,
+                'message': '已推送至企业微信提醒群' if ok else f'企微推送返回 HTTP {resp.status_code}',
+                'preview': message,
+            }
+    except Exception as exc:
+        return {
+            'sent': False,
+            'configured': True,
+            'message': f'企微 Webhook 推送失败：{exc}',
+            'preview': message,
+        }

@@ -164,7 +164,8 @@ def knowledge_terms(text):
     return terms
 
 
-def search_documents(documents, topic, limit=8, *, detail='', preferred_groups=(), pinned_ids=(), preferred_ids=()):
+def search_documents(documents, topic, limit=8, *, detail='', preferred_groups=(), pinned_ids=(), preferred_ids=(), include_customer_archives=False):
+    from .knowledge_categories import is_customer_category
     topic_terms = knowledge_terms(topic)
     detail_terms = knowledge_terms(detail[:6000]) - topic_terms
     pinned_order = {key: order for order, key in enumerate(pinned_ids)}
@@ -174,6 +175,8 @@ def search_documents(documents, topic, limit=8, *, detail='', preferred_groups=(
         if not verified_document(doc):
             continue
         p = doc.payload
+        if not include_customer_archives and doc.id not in pinned_order and is_customer_category(p.get('category_id'), p.get('category_path')):
+            continue
         text = p['text']
         heading = knowledge_terms(p['title'] + '\n' + (p.get('category_path') or ''))
         body_terms = knowledge_terms(text)

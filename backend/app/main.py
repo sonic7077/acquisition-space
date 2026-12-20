@@ -3285,7 +3285,9 @@ def create_app(data_dir=None):
         def scoped(kind):
             return [r for r in visible(db, user, kind) if not ip_id or r.ip_id == ip_id]
         drafts = scoped('drafts')
-        return {'pending': sum(r.payload.get('status') != 'approved' for r in drafts), 'shooting': sum(r.payload.get('status') == 'approved' for r in drafts), 'knowledge': len(visible(db, user, 'knowledge')), 'leads': sum(r.payload.get('contactable', True) is not False for r in scoped('leads')), 'jobs': len(scoped('jobs')), 'integrations': '外部集成尚未真实验证', 'worker': (folder / 'worker-heartbeat').read_text() if (folder / 'worker-heartbeat').exists() else None}
+        from .crm import get_crm_dashboard_summary
+        crm_summary = get_crm_dashboard_summary(db, user) if has_feature(db, user, 'crm-overview') else None
+        return {'pending': sum(r.payload.get('status') != 'approved' for r in drafts), 'shooting': sum(r.payload.get('status') == 'approved' for r in drafts), 'knowledge': len(visible(db, user, 'knowledge')), 'leads': sum(r.payload.get('contactable', True) is not False for r in scoped('leads')), 'jobs': len(scoped('jobs')), 'integrations': '外部集成尚未真实验证', 'worker': (folder / 'worker-heartbeat').read_text() if (folder / 'worker-heartbeat').exists() else None, 'crm': crm_summary}
 
     from .integrations.routes import register
     register(app, get_db, current, audit)
@@ -3324,6 +3326,8 @@ def create_app(data_dir=None):
     register_operations(app, authenticated_user)
     from .operations.agent_routes import register_agent_routes
     register_agent_routes(app)
+    from .crm import register_crm
+    register_crm(app, get_db, current, audit, authenticated_user)
     register_credit_routes(app, current=current, get_db=get_db, audit=audit)
 
     dist = Path(__file__).resolve().parents[2] / 'frontend' / 'dist'

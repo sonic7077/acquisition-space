@@ -1,0 +1,948 @@
+"""AI pipeline & parsers for CRM: WeChat/WorkBuddy chat ingestion, medical reports, and product matching."""
+from __future__ import annotations
+
+import csv
+from datetime import date, datetime, timedelta
+import hashlib
+import io
+import json
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import zipfile
+from typing import Any
+
+from fastapi import HTTPException
+import httpx
+
+from ..db import Record, business_today
+from ..knowledge import MAX_BATCH, MAX_FILE, MAX_FILES, safe_path, search_documents, shared_documents, text_from, verified_document
+
+DEFAULT_SOURCE_TAG_RULES: list[dict[str, str]] = [
+    {'keyword': '抖音', 'source': '抖音'},
+    {'keyword': 'dy', 'source': '抖音'},
+    {'keyword': '小红书', 'source': '小红书'},
+    {'keyword': 'xhs', 'source': '小红书'},
+    {'keyword': '视频号', 'source': '视频号'},
+    {'keyword': '公众号', 'source': '公众号'},
+    {'keyword': '转介绍', 'source': '转介绍'},
+    {'keyword': '介绍', 'source': '转介绍'},
+    {'keyword': '老客', 'source': '老客复购'},
+    {'keyword': '缘故', 'source': '缘故'},
+]
+
+DEFAULT_BUSINESS_KEYWORDS: tuple[str, ...] = (
+    '保险', '重疾', '医疗险', '百万医疗', '意外险', '寿险', '增额', '年金', '储蓄险', '养老',
+    '保单', '保费', '保额', '理赔', '核保', '健告', '健康告知', '体检', '结节', '方案',
+    '投保', '续保', '受益人', '保障', '教育金', '护城河', '免赔额', '报销', '医保', '社保',
+    '小孩保险', '孩子保险', '父母保险', '家庭保障', '防癌', '护理险', '定期寿', '终身寿',
+    '税优', '顾问', '咨询', '预算', '计划书', '条款', '等待期', '豁免',
+)
+
+DEFAULT_SUMMARY_SKILL_PROMPT = (
+    '你是一位资深保险顾问助理。请剔除寒暄废话，用简洁、结论性的业务跟进语言归纳聊天重点：'
+    '1）明确客户家庭结构、核心诉求和预算；2）提炼已讨论的险种/方案进度（如1.0方案已出/待核保）；'
+    '3）单独标出任何体检异常、既往症或健康告知线索；4）给出明确的下一步跟进动作与建议跟进日期。'
+)
+
+CHAT_EXTENSIONS = {'.md', '.txt', '.csv', '.json'}
+IGNORED_EXPORT_FILENAMES = {'index.html', 'search.html', 'split_index.json', 'readme.md', '汇总_按人统计.csv'}
+
+
+def get_llm_config(app, db) -> dict[str, str] | None:
+    """Resolve decrypted LLM model config from system-settings."""
+    row = db.get(Record, 'system-settings')
+    model_cfg = (row.payload or {}).get('model', {}) if row and isinstance(row.payload, dict) else {}
+    base_url = str(model_cfg.get('base_url') or '').strip()
+    model = str(model_cfg.get('model') or '').strip()
+    encrypted = model_cfg.get('api_key_encrypted') or ''
+    api_key = ''
+    if encrypted and hasattr(app.state, 'secrets'):
+        try:
+            api_key = app.state.secrets.decrypt(encrypted)
+        except Exception:
+            api_key = ''
+    if not api_key:
+        api_key = str(model_cfg.get('api_key') or '').strip()
+    if not (base_url and api_key and model):
+        return None
+    return {'base_url': base_url, 'api_key': api_key, 'model': model}
+
+
+def call_crm_llm(
+    app,
+    db,
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int = 1800,
+    temperature: float = 0.2,
+    action_key: str = 'non_billable_crm_ai',
+) -> str | None:
+    """Invoke configured OpenAI-compatible chat completion API, returning None if unavailable."""
+    cfg = get_llm_config(app, db)
+    if not cfg:
+        return None
+    from ..credits import post_chat_completions
+    transport = getattr(app.state, 'integration_transport', None)
+    try:
+        with httpx.Client(
+            transport=transport,
+            timeout=httpx.Timeout(45.0, connect=10.0),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            resp = post_chat_completions(
+                None,
+                base_url=cfg['base_url'],
+                api_key=cfg['api_key'],
+                model=cfg['model'],
+                payload={
+                    'model': cfg['model'],
+                    'messages': [
+                        {'role': 'system', 'content': system_prompt},
+                        {'role': 'user', 'content': user_prompt},
+                    ],
+                    'max_tokens': max_tokens,
+                    'temperature': temperature,
+                },
+                client=client,
+                action_key=action_key,
+            )
+            if not resp.is_success:
+                return None
+            data = resp.json()
+            content = ((data.get('choices') or [{}])[0].get('message') or {}).get('content')
+            return str(content).strip() if content else None
+    except Exception:
+        return None
+
+
+def extract_json_object(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip(), flags=re.I)
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        pass
+    match = re.search(r'\{[\s\S]*\}', cleaned)
+    if not match:
+        return None
+    try:
+        parsed = json.loads(match.group(0))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _decode_text_bytes(raw: bytes) -> str:
+    for enc in ('utf-8-sig', 'utf-8', 'gb18030'):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode('utf-8', errors='replace')
+
+
+def _extract_date_range(text: str) -> str:
+    dates = sorted(set(re.findall(r'\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b', text)))
+    if not dates:
+        return business_today()
+    norm = [d.replace('/', '-').replace('.', '-') for d in dates]
+    if len(norm) == 1:
+        return norm[0]
+    return f'{norm[0]} ~ {norm[-1]}'
+
+
+def _estimate_message_count(text: str) -> int:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    ts_lines = [ln for ln in lines if re.search(r'20\d{2}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}:\d{2}', ln)]
+    if ts_lines:
+        return len(ts_lines)
+    return max(1, len([ln for ln in lines if not ln.startswith('#') and not ln.startswith('---')]))
+
+
+def infer_source_from_text(
+    *,
+    wechat_name: str = '',
+    wechat_remark: str = '',
+    wechat_tags: list[str] | None = None,
+    raw_text: str = '',
+    rules: list[dict[str, str]] | None = None,
+) -> str:
+    effective_rules = rules if rules else DEFAULT_SOURCE_TAG_RULES
+    meta_haystack = ' '.join([wechat_name, wechat_remark, *(wechat_tags or [])]).lower()
+    for rule in effective_rules:
+        kw = str(rule.get('keyword') or '').strip().lower()
+        src = str(rule.get('source') or '').strip()
+        if kw and src and kw in meta_haystack:
+            return src
+    sample = (raw_text or '')[:1200].lower()
+    for rule in effective_rules:
+        kw = str(rule.get('keyword') or '').strip().lower()
+        src = str(rule.get('source') or '').strip()
+        if kw and src and kw in sample:
+            return src
+    return '微信私域'
+
+
+def extract_wechat_name_from_path(rel_path: str, fallback_text: str = '') -> str:
+    """Infer WeChat display/remark name from wx4-chat-reader path like `个人/张三/张三.md` or `张三.md`."""
+    p = PurePosixPath(rel_path.replace('\\', '/'))
+    parts = [part for part in p.parts if part and part not in ('.', '..')]
+    stem = p.stem.strip()
+    # Skip generic monthly split filenames like 2026-12.md -> use parent folder name
+    if re.fullmatch(r'20\d{2}-\d{2}', stem) and len(parts) >= 2:
+        candidate = parts[-2].strip()
+    elif len(parts) >= 2 and parts[-2] not in ('个人', '群聊', '公众号', 'wx_archive', '微信聊天记录_按人分类', 'chats', 'exports'):
+        candidate = parts[-2].strip()
+    else:
+        candidate = stem
+    # Strip trailing date suffixes like _2026-12-20 or -聊天记录
+    candidate = re.sub(r'[_\-\s]*(聊天记录|微信记录|对话记录|20\d{2}[-_]?\d{2}[-_]?\d{2})$', '', candidate).strip()
+    if not candidate and fallback_text:
+        m = re.search(r'^#\s*(.+)$', fallback_text, flags=re.M)
+        if m:
+            candidate = m.group(1).strip()
+    return (candidate or '微信客户')[:40]
+
+
+def _csv_to_markdown(raw_text: str) -> tuple[str, int]:
+    reader = csv.reader(io.StringIO(raw_text))
+    rows = [r for r in reader if any(cell.strip() for cell in r)]
+    if not rows:
+        return '', 0
+    header = [c.strip().lower() for c in rows[0]]
+    body = rows[1:] if any(h in ('time', '时间', 'sender', '发送者', 'content', '内容', 'msg') for h in header) else rows
+    lines = []
+    for r in body[:1200]:
+        joined = ' | '.join(cell.strip() for cell in r if cell.strip())
+        if joined:
+            lines.append(f'- {joined}')
+    return '\n'.join(lines), len(body)
+
+
+def normalize_conversation_item(item: dict[str, Any]) -> dict[str, Any]:
+    wechat_name = str(item.get('wechat_name') or item.get('contact_name') or item.get('name') or '').strip()
+    raw_text = str(item.get('raw_text') or item.get('text') or item.get('content') or '').strip()
+    file_name = str(item.get('file_name') or item.get('path') or f'{wechat_name or "wechat"}.md').strip()
+    if not wechat_name:
+        wechat_name = extract_wechat_name_from_path(file_name, raw_text)
+    wechat_remark = str(item.get('wechat_remark') or item.get('remark') or '').strip()
+    raw_tags = item.get('wechat_tags') or item.get('tags') or []
+    if isinstance(raw_tags, str):
+        wechat_tags = [t.strip() for t in re.split(r'[,，、;\s]+', raw_tags) if t.strip()]
+    elif isinstance(raw_tags, list):
+        wechat_tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+    else:
+        wechat_tags = []
+    chat_date_range = str(item.get('chat_date_range') or '').strip() or _extract_date_range(raw_text)
+    msg_count = int(item.get('message_count') or 0) or _estimate_message_count(raw_text)
+    digest = hashlib.sha256(f'{wechat_name}\n{raw_text}'.encode('utf-8')).hexdigest()
+    return {
+        'wechat_name': wechat_name[:40],
+        'wechat_remark': wechat_remark[:60],
+        'wechat_id': str(item.get('wechat_id') or item.get('wxid') or '').strip()[:64],
+        'wechat_tags': wechat_tags[:20],
+        'source_hint': str(item.get('source') or '').strip()[:30],
+        'chat_date_range': chat_date_range[:40],
+        'message_count': max(1, msg_count),
+        'raw_text': raw_text[:200_000],
+        'file_name': file_name,
+        'content_hash': str(item.get('content_hash') or digest),
+    }
+
+
+def _parse_single_chat_entry(rel_path: str, raw_bytes: bytes, *, include_groups: bool = False) -> list[dict[str, Any]]:
+    norm_path = safe_path(rel_path)
+    p = PurePosixPath(norm_path)
+    if any(part.startswith('.') or part == '__MACOSX' for part in p.parts):
+        return []
+    if p.name.lower() in IGNORED_EXPORT_FILENAMES:
+        return []
+    if not include_groups and any(part in ('群聊', '公众号', '系统', '系统消息') for part in p.parts):
+        return []
+    ext = p.suffix.lower()
+    if ext not in CHAT_EXTENSIONS:
+        return []
+    raw_text = _decode_text_bytes(raw_bytes).strip()
+    if not raw_text:
+        return []
+    if ext == '.json':
+        try:
+            parsed = json.loads(raw_text)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, list) and parsed and all(isinstance(x, dict) for x in parsed):
+            if any(k in parsed[0] for k in ('wechat_name', 'contact_name', 'raw_text', 'messages')):
+                out = []
+                for entry in parsed:
+                    if isinstance(entry.get('messages'), list):
+                        lines = [
+                            f"[{m.get('time', '')}] {m.get('sender', '')}: {m.get('content', '')}".strip()
+                            for m in entry['messages']
+                            if isinstance(m, dict)
+                        ]
+                        entry = {**entry, 'raw_text': '\n'.join(lines), 'message_count': len(lines)}
+                    if str(entry.get('raw_text') or entry.get('text') or entry.get('content') or '').strip():
+                        out.append(normalize_conversation_item(entry))
+                return out
+        elif isinstance(parsed, dict) and isinstance(parsed.get('conversations'), list):
+            return [
+                normalize_conversation_item(x)
+                for x in parsed['conversations']
+                if isinstance(x, dict) and str(x.get('raw_text') or x.get('text') or x.get('content') or '').strip()
+            ]
+        raw_text = json.dumps(parsed, ensure_ascii=False, indent=2) if parsed is not None else raw_text
+    elif ext == '.csv':
+        md_text, count = _csv_to_markdown(raw_text)
+        if not md_text:
+            return []
+        return [
+            normalize_conversation_item({
+                'wechat_name': extract_wechat_name_from_path(norm_path, md_text),
+                'raw_text': md_text,
+                'message_count': count,
+                'file_name': norm_path,
+            })
+        ]
+    return [
+        normalize_conversation_item({
+            'wechat_name': extract_wechat_name_from_path(norm_path, raw_text),
+            'raw_text': raw_text,
+            'file_name': norm_path,
+        })
+    ]
+
+
+def parse_wechat_upload_files(
+    files: list[tuple[str, bytes]],
+    *,
+    include_groups: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Parse uploaded wx4-chat-reader ZIP/folder/single chat exports into normalized conversations."""
+    conversations: list[dict[str, Any]] = []
+    ignored: list[dict[str, str]] = []
+    total = 0
+    for name, raw in files:
+        norm = safe_path(name)
+        if len(raw) > MAX_FILE:
+            raise HTTPException(422, f'单文件 {name} 超过 20MB 上限')
+        total += len(raw)
+        if total > MAX_BATCH:
+            raise HTTPException(422, '单次导入总大小不能超过 80MB')
+        if norm.lower().endswith('.zip'):
+            try:
+                with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                    infos = zf.infolist()
+                    if len(infos) > MAX_FILES * 4:
+                        raise HTTPException(422, '压缩包内文件过多，请按个人会话分批导入')
+                    extracted = 0
+                    for info in infos:
+                        if info.is_dir():
+                            continue
+                        if stat.S_ISLNK(info.external_attr >> 16):
+                            raise HTTPException(422, '不接受包含符号链接的压缩包')
+                        child = safe_path(info.filename)
+                        data = zf.read(info)
+                        extracted += len(data)
+                        if extracted > MAX_BATCH:
+                            raise HTTPException(422, '压缩包解压后超过 80MB 上限')
+                        parsed = _parse_single_chat_entry(child, data, include_groups=include_groups)
+                        if parsed:
+                            conversations.extend(parsed)
+                        else:
+                            ignored.append({'path': child, 'reason': '非单聊文本记录或索引页，已跳过'})
+            except zipfile.BadZipFile:
+                raise HTTPException(422, f'ZIP 文件无效：{name}')
+        else:
+            parsed = _parse_single_chat_entry(norm, raw, include_groups=include_groups)
+            if parsed:
+                conversations.extend(parsed)
+            else:
+                ignored.append({'path': norm, 'reason': '格式不支持或空内容，已跳过'})
+    return _merge_same_contact_conversations(conversations), ignored
+
+
+def _merge_same_contact_conversations(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """If wx4-chat-reader exported both .md and .csv for the same person, keep the richer .md once."""
+    by_contact: dict[str, dict[str, Any]] = {}
+    for item in items:
+        key = item['wechat_name'].strip().lower()
+        existing = by_contact.get(key)
+        if not existing:
+            by_contact[key] = item
+            continue
+        cur_is_md = item['file_name'].lower().endswith('.md')
+        prev_is_md = existing['file_name'].lower().endswith('.md')
+        if cur_is_md and not prev_is_md:
+            by_contact[key] = item
+        elif cur_is_md == prev_is_md and len(item['raw_text']) > len(existing['raw_text']):
+            by_contact[key] = item
+    return list(by_contact.values())
+
+
+def scan_local_wechat_export_dir(
+    dir_path: str,
+    *,
+    include_groups: bool = False,
+    max_contacts: int = 200,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Scan a local wx4-chat-reader or WorkBuddy scheduled export directory."""
+    raw_path = str(dir_path or '').strip()
+    if not raw_path:
+        raise HTTPException(422, '请先填写本地微信聊天记录导出目录路径')
+    root = Path(raw_path).expanduser()
+    if not root.exists() or not root.is_dir():
+        raise HTTPException(422, f'本地导出目录不存在或不可访问：{root}')
+    # Prefer `<root>/个人` when scanning a full wx4-chat-reader archive
+    scan_root = (root / '个人') if (not include_groups and (root / '个人').is_dir()) else root
+    conversations: list[dict[str, Any]] = []
+    ignored: list[dict[str, str]] = []
+    for file_path in sorted(scan_root.rglob('*')):
+        if not file_path.is_file():
+            continue
+        if file_path.suffix.lower() not in CHAT_EXTENSIONS:
+            continue
+        rel = file_path.relative_to(root).as_posix()
+        try:
+            size = file_path.stat().st_size
+            if size == 0 or size > MAX_FILE:
+                ignored.append({'path': rel, 'reason': '文件为空或超过 20MB，已跳过'})
+                continue
+            parsed = _parse_single_chat_entry(rel, file_path.read_bytes(), include_groups=include_groups)
+            if parsed:
+                conversations.extend(parsed)
+            else:
+                ignored.append({'path': rel, 'reason': '非单聊记录或已跳过'})
+        except OSError:
+            ignored.append({'path': rel, 'reason': '文件读取失败'})
+        if len(conversations) >= max_contacts * 2:
+            break
+    merged = _merge_same_contact_conversations(conversations)[:max_contacts]
+    return merged, ignored
+
+
+def get_owner_manual_context(db, user) -> str:
+    docs = shared_documents(db, user)
+    manuals = [
+        d for d in docs
+        if (d.payload or {}).get('category_id') == 'owner-manual'
+        or str((d.payload or {}).get('category_path') or '').startswith('1-老板说明书')
+    ]
+    if not manuals:
+        return ''
+    parts = [f"【{d.payload.get('title', '老板说明书')}】\n{str(d.payload.get('text') or '')[:1800]}" for d in manuals[:2]]
+    return '\n\n'.join(parts)
+
+
+def _heuristic_business_filter(conv: dict[str, Any], config: dict[str, Any]) -> tuple[bool, str]:
+    mode = str(config.get('filter_mode') or 'ai_business')
+    tags = [t.lower() for t in conv.get('wechat_tags') or []]
+    meta = f"{conv.get('wechat_name', '')} {conv.get('wechat_remark', '')} {' '.join(tags)}".lower()
+    whitelist = [str(w).strip().lower() for w in (config.get('whitelist_tags') or []) if str(w).strip()]
+    if mode == 'all':
+        return True, '全量导入模式'
+    if mode == 'label_whitelist':
+        if not whitelist:
+            return True, '未配置白名单标签，默认放行'
+        matched = [w for w in whitelist if w in meta]
+        if matched:
+            return True, f'命中微信标签/备注规则：{", ".join(matched)}'
+        return False, f'未命中微信白名单标签（期望包含：{", ".join(whitelist)}）'
+    # ai_business fallback heuristic
+    if whitelist and any(w in meta for w in whitelist):
+        return True, '命中微信客户标签'
+    text = conv.get('raw_text', '')
+    hits = [kw for kw in DEFAULT_BUSINESS_KEYWORDS if kw in text]
+    if hits:
+        return True, f'命中业务关键词：{", ".join(hits[:5])}'
+    return False, '未检测到保险/咨询业务相关内容'
+
+
+def _heuristic_summarize_chat(conv: dict[str, Any], source_guess: str) -> dict[str, Any]:
+    text = conv.get('raw_text', '')
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith('#')]
+    # Pick informative business lines
+    key_lines = [ln for ln in lines if any(kw in ln for kw in DEFAULT_BUSINESS_KEYWORDS)]
+    selected = key_lines[:6] if key_lines else lines[-5:]
+    summary_bits = []
+    for ln in selected[:3]:
+        clean = re.sub(r'^\[[^\]]+\]\s*', '', ln).strip('-• ')
+        if len(clean) > 90:
+            clean = clean[:87] + '...'
+        if clean:
+            summary_bits.append(clean)
+    summary = '；'.join(summary_bits) if summary_bits else f'与 {conv["wechat_name"]} 进行了微信沟通（共 {conv["message_count"]} 条消息）。'
+
+    # Detect health mentions (match compound terms first)
+    health_kws = ('甲状腺结节', '乳腺结节', '肺结节', '结节', '体检', '高血压', '糖尿病', '息肉', '囊肿', '甲亢', '甲减', '脂肪肝', '住院', '手术', '异常', '乙肝', '既往症', '乳腺', '甲状腺')
+    health_hits = [kw for kw in health_kws if kw in text]
+    health_mentions = '提及体况/异常线索：' + '、'.join(dict.fromkeys(health_hits)) if health_hits else ''
+
+    # Detect family mentions
+    family_kws = ('老公', '老婆', '配偶', '爱人', '孩子', '宝宝', '儿子', '女儿', '爸爸', '妈妈', '父母', '岳母', '公婆', '老人', '一家')
+    family_hits = [kw for kw in family_kws if kw in text]
+    family_mentions = '涉及家庭成员：' + '、'.join(dict.fromkeys(family_hits)) if family_hits else ''
+
+    # Detect product / demand mentions
+    demand_kws = ('重疾', '百万医疗', '医疗险', '意外险', '定期寿险', '增额终身寿', '年金', '养老年金', '储蓄险', '教育金', '防癌', '护理险', '预算', '方案', '对比')
+    demand_hits = [kw for kw in demand_kws if kw in text]
+    needs = '关注保障方向：' + '、'.join(dict.fromkeys(demand_hits)) if demand_hits else '初步咨询需求，待进一步挖掘家庭保障缺口'
+
+    # Follow level heuristic
+    if any(w in text for w in ('投保', '已买', '签单', '保单号', '生效', '付款', '转你')):
+        level = 'D-已成交老客'
+    elif any(w in text for w in ('方案', '报价', '计划书', '核保', '体检报告', '健康告知', '预算')):
+        level = 'A-高意向'
+    elif any(w in text for w in ('了解一下', '先看看', '重疾', '医疗险', '养老', '储蓄')):
+        level = 'B-持续跟进'
+    else:
+        level = 'C-潜在培育'
+
+    next_date = (date.fromisoformat(business_today()) + timedelta(days=2 if level.startswith('A') else 5)).isoformat()
+    return {
+        'summary': summary[:300],
+        'customer_needs': needs[:300],
+        'health_mentions': health_mentions[:300],
+        'family_mentions': family_mentions[:200],
+        'suggested_follow_level': level,
+        'suggested_next_follow_up': next_date,
+        'next_action': '核对体况与保单需求，推进针对性方案沟通' if health_hits or level.startswith('A') else '发送科普资料并跟进核心需求',
+        'source_guess': source_guess,
+        'key_quotes': [ln[:140] for ln in selected[:4]],
+    }
+
+
+def process_wechat_conversation(
+    app,
+    db,
+    user,
+    conv: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    owner_manual_text: str = '',
+    existing_customer: dict[str, Any] | None = None,
+    existing_followups: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run the 3-step pipeline: (1) business filter, (2) AI summarize, (3) build KB archive markdown."""
+    source_rules = config.get('source_tag_rules') or DEFAULT_SOURCE_TAG_RULES
+    source_guess = conv.get('source_hint') or infer_source_from_text(
+        wechat_name=conv['wechat_name'],
+        wechat_remark=conv.get('wechat_remark', ''),
+        wechat_tags=conv.get('wechat_tags') or [],
+        raw_text=conv.get('raw_text', ''),
+        rules=source_rules,
+    )
+
+    filter_mode = str(config.get('filter_mode') or 'ai_business')
+    custom_skill = str(config.get('summary_skill_prompt') or '').strip() or DEFAULT_SUMMARY_SKILL_PROMPT
+    raw_sample = conv['raw_text'][:10000]
+
+    # Step 1 & 2 combined into a single LLM call when filter_mode == 'ai_business' (or summary call after whitelist filter)
+    if filter_mode == 'label_whitelist':
+        passed, reason = _heuristic_business_filter(conv, config)
+        if not passed:
+            return {
+                'business_relevant': False,
+                'relevance_reason': reason,
+                'source_guess': source_guess,
+                'ai_mode': 'rule_filtered',
+            }
+
+    history_hint = ''
+    if existing_followups:
+        recent = [f"- {f.get('contact_date', '')}: {f.get('summary', '')}" for f in existing_followups[:5]]
+        history_hint = '\n已有历史跟进记录（供保持连贯性，勿重复啰嗦）：\n' + '\n'.join(recent)
+
+    llm_prompt = (
+        f"请依据以下「老板业务说明书」与「总结规则 Skill」，对这段本地微信聊天记录执行两步加工：\n"
+        f"第一步：判断该会话是否与老板的主营业务（如保险咨询、家庭保障、保单服务、理赔、客户需求等）相关（过滤掉纯亲友闲聊/快递外卖/广告群发）。\n"
+        f"第二步：若相关，请提炼结论性 CRM 跟进摘要、客户需求、家庭成员线索、体况/体检线索、客户来源判断、跟进等级与下次跟进建议。\n\n"
+        f"【老板业务说明书】\n{owner_manual_text or '主营业务：保险经纪/家庭保障规划咨询与保单服务'}\n\n"
+        f"【总结规则 Skill】\n{custom_skill}\n\n"
+        f"【微信联系人信息】\n"
+        f"- 微信名称：{conv['wechat_name']}\n"
+        f"- 微信备注：{conv.get('wechat_remark') or '无'}\n"
+        f"- 微信标签：{', '.join(conv.get('wechat_tags') or []) or '无'}\n"
+        f"- 日期范围：{conv['chat_date_range']}（共 {conv['message_count']} 条消息）\n"
+        f"{history_hint}\n\n"
+        f"【微信聊天记录】\n{raw_sample}\n\n"
+        f"请只返回严格 JSON 对象（不要代码围栏），字段如下：\n"
+        f'{{"business_relevant": true/false, "relevance_reason": "简短判定理由", '
+        f'"summary": "1-3句结论性沟通摘要（可直接放进CRM跟进记录）", '
+        f'"customer_needs": "核心保障需求与预算", '
+        f'"health_mentions": "提及的体况/体检异常/健康告知线索，无则空字符串", '
+        f'"family_mentions": "提及的家庭成员信息，无则空字符串", '
+        f'"suggested_follow_level": "A-高意向|B-持续跟进|C-潜在培育|D-已成交老客|E-暂缓", '
+        f'"suggested_next_follow_up": "YYYY-MM-DD（基于今日 {business_today()} 建议的下次跟进日期）", '
+        f'"next_action": "下一步建议动作", '
+        f'"source_guess": "抖音|小红书|视频号|公众号|转介绍|缘故|老客复购|微信私域", '
+        f'"key_quotes": ["最多4条关键客户原话"]}}'
+    )
+
+    llm_raw = call_crm_llm(
+        app,
+        db,
+        system_prompt='你是严谨的保险 CRM 沟通分析助手。只输出合法 JSON，不编造聊天记录中没有出现的事实。',
+        user_prompt=llm_prompt,
+        max_tokens=1200,
+        temperature=0.15,
+    )
+    parsed = extract_json_object(llm_raw)
+
+    if parsed is not None:
+        ai_mode = 'llm'
+        if filter_mode == 'all':
+            business_relevant = True
+            relevance_reason = str(parsed.get('relevance_reason') or '全量导入模式')
+        elif filter_mode == 'label_whitelist':
+            business_relevant = True
+            relevance_reason = '命中微信标签白名单'
+        else:
+            business_relevant = bool(parsed.get('business_relevant', True))
+            relevance_reason = str(parsed.get('relevance_reason') or ('业务相关会话' if business_relevant else '非业务日常聊天'))
+        if not business_relevant:
+            return {
+                'business_relevant': False,
+                'relevance_reason': relevance_reason,
+                'source_guess': source_guess,
+                'ai_mode': ai_mode,
+            }
+        extracted = {
+            'summary': str(parsed.get('summary') or '').strip(),
+            'customer_needs': str(parsed.get('customer_needs') or '').strip(),
+            'health_mentions': str(parsed.get('health_mentions') or '').strip(),
+            'family_mentions': str(parsed.get('family_mentions') or '').strip(),
+            'suggested_follow_level': str(parsed.get('suggested_follow_level') or 'B-持续跟进').strip(),
+            'suggested_next_follow_up': str(parsed.get('suggested_next_follow_up') or '').strip(),
+            'next_action': str(parsed.get('next_action') or '').strip(),
+            'source_guess': str(parsed.get('source_guess') or source_guess).strip() or source_guess,
+            'key_quotes': [str(q).strip() for q in (parsed.get('key_quotes') or []) if str(q).strip()][:4],
+        }
+        if not extracted['summary']:
+            extracted.update(_heuristic_summarize_chat(conv, source_guess))
+    else:
+        ai_mode = 'heuristic'
+        passed, relevance_reason = _heuristic_business_filter(conv, config)
+        if not passed:
+            return {
+                'business_relevant': False,
+                'relevance_reason': relevance_reason,
+                'source_guess': source_guess,
+                'ai_mode': ai_mode,
+            }
+        business_relevant = True
+        extracted = _heuristic_summarize_chat(conv, source_guess)
+
+    # Validate suggested_next_follow_up format
+    if not re.fullmatch(r'20\d{2}-\d{2}-\d{2}', extracted.get('suggested_next_follow_up') or ''):
+        extracted['suggested_next_follow_up'] = (date.fromisoformat(business_today()) + timedelta(days=3)).isoformat()
+
+    # Step 3: Build structured KB summary Markdown
+    quotes_md = '\n'.join(f'- {q}' for q in extracted['key_quotes']) if extracted['key_quotes'] else '- （本次同步暂无提炼原话）'
+    summary_md = (
+        f"# 客户微信沟通归纳：{conv['wechat_name']}\n\n"
+        f"- **微信名称**：{conv['wechat_name']}\n"
+        f"- **微信备注**：{conv.get('wechat_remark') or '—'}\n"
+        f"- **微信标签**：{', '.join(conv.get('wechat_tags') or []) or '—'}\n"
+        f"- **识别来源**：{extracted['source_guess']}\n"
+        f"- **沟通时间范围**：{conv['chat_date_range']}（共 {conv['message_count']} 条消息）\n"
+        f"- **建议跟进等级**：{extracted['suggested_follow_level']}\n"
+        f"- **建议下次跟进**：{extracted['suggested_next_follow_up']}\n"
+        f"- **归纳方式**：{'AI 大模型自动归纳' if ai_mode == 'llm' else '本地规则引擎归纳（未配置模型时自动降级）'}\n\n"
+        f"## 一、本次沟通结论\n{extracted['summary']}\n\n"
+        f"## 二、核心需求与关注点\n{extracted['customer_needs'] or '待补充'}\n\n"
+        f"## 三、家庭成员线索\n{extracted['family_mentions'] or '暂无明确提及'}\n\n"
+        f"## 四、体况与健康告知线索\n{extracted['health_mentions'] or '暂无明确提及'}\n\n"
+        f"## 五、下一步跟进建议\n{extracted['next_action'] or '按期回访并完善保障方案'}\n\n"
+        f"## 六、客户关键原话摘录\n{quotes_md}\n"
+    )
+    return {
+        'business_relevant': True,
+        'relevance_reason': relevance_reason,
+        'ai_mode': ai_mode,
+        **extracted,
+        'summary_markdown': summary_md,
+    }
+
+
+def summarize_medical_report(
+    app,
+    db,
+    *,
+    customer_name: str,
+    member_name: str,
+    relation: str,
+    report_date: str,
+    report_text: str,
+    previous_summary: str = '',
+) -> dict[str, Any]:
+    """Generate structured medical abnormality summary suitable for underwriting review."""
+    prev_block = f'\n【该成员历史体检总结（请做增量合并对比变化）】\n{previous_summary[:3000]}\n' if previous_summary else ''
+    prompt = (
+        f"请对以下客户家庭成员的体检报告内容进行结构化异常总结，方便保险顾问核对健康告知与核保条件。\n"
+        f"客户：{customer_name} ｜ 成员：{member_name}（{relation}）｜ 报告日期：{report_date or '未注明'}\n"
+        f"{prev_block}\n"
+        f"【本次体检报告原文】\n{report_text[:12000]}\n\n"
+        f"请只返回 JSON 对象（不要代码围栏）：\n"
+        f'{{"abnormal_items": [{{"item": "异常项目", "value": "检查值/描述", "severity": "高关注|中度观察|轻度常规", "underwriting_hint": "医疗险/重疾险核保关注点"}}], '
+        f'"underwriting_notes": "综合核保与健康告知要点（分医疗险、重疾险、寿险说明）", '
+        f'"follow_up_checks": ["建议向客户核实或补充的复查/病历资料"], '
+        f'"summary_markdown": "完整排版好的结构化体检异常总结 Markdown"}}'
+    )
+    llm_raw = call_crm_llm(
+        app,
+        db,
+        system_prompt='你是专业的保险核保医学资料整理助手。只基于原文提取异常项，绝不编造检查数值，输出合法 JSON。',
+        user_prompt=prompt,
+        max_tokens=1600,
+        temperature=0.1,
+    )
+    parsed = extract_json_object(llm_raw)
+    if parsed and str(parsed.get('summary_markdown') or '').strip():
+        return {
+            'abnormal_items': parsed.get('abnormal_items') if isinstance(parsed.get('abnormal_items'), list) else [],
+            'underwriting_notes': str(parsed.get('underwriting_notes') or '').strip(),
+            'follow_up_checks': parsed.get('follow_up_checks') if isinstance(parsed.get('follow_up_checks'), list) else [],
+            'ai_summary': str(parsed['summary_markdown']).strip(),
+            'ai_mode': 'llm',
+        }
+
+    # Deterministic structured fallback (supports realistic ultrasound phrasing like "甲状腺右叶见...结节")
+    abnormal_patterns = [
+        ('甲状腺结节', r'甲状腺[^，。；\n]{0,20}结节|TI-RADS', '高关注', '核对 TI-RADS 分级、大小及是否穿刺，影响重疾/医疗险核保'),
+        ('乳腺结节', r'乳腺[^，。；\n]{0,20}结节|BI-RADS', '高关注', '核对 BI-RADS 分级及近半年复查超声，影响医疗/重疾险'),
+        ('肺结节', r'肺[^，。；\n]{0,20}结节', '高关注', '核对结节直径、实性/磨玻璃性质及随访是否增大，医疗/重疾重点核保项'),
+        ('高血压', r'高血压|血压偏高', '高关注', '核对血压分级、服药情况及有无并发症'),
+        ('糖尿病', r'糖尿病|血糖偏高|糖化血红蛋白', '高关注', '核对空腹血糖、糖化血红蛋白及并发症，通常需考虑防癌/免健告医疗险'),
+        ('乙肝', r'乙肝|乙型肝炎|HBsAg', '高关注', '核对大小三阳、肝功能及 HBV-DNA 病毒载量'),
+        ('息肉', r'息肉', '中度观察', '核对部位（胆囊/胃肠/宫颈）、大小及是否切除病理'),
+        ('囊肿', r'囊肿', '轻度常规', '核对部位（肝/肾/卵巢）与直径，多数单发小囊肿可标体或除外'),
+        ('脂肪肝', r'脂肪肝', '轻度常规', '核对轻/中/重度及肝功能转氨酶是否正常'),
+        ('血脂异常', r'血脂|甘油三酯|低密度脂蛋白|胆固醇', '中度观察', '核对甘油三酯、低密度脂蛋白数值及是否合并高血压/肥胖'),
+        ('尿酸偏高', r'尿酸|痛风', '中度观察', '核对尿酸值及有无痛风发作史'),
+        ('心电图异常', r'心电图|窦性|ST-T|早搏', '中度观察', '核对具体异常类型（窦性心律不齐一般影响小，ST-T改变需复查）'),
+        ('转氨酶升高', r'转氨酶|ALT|AST', '中度观察', '核对 ALT/AST 超标倍数及原因，建议复查肝功能'),
+    ]
+    found_items = []
+    for label, pattern, sev, hint in abnormal_patterns:
+        if re.search(pattern, report_text, flags=re.I):
+            snippet = ''
+            for ln in report_text.splitlines():
+                if re.search(pattern, ln, flags=re.I):
+                    snippet = ln.strip()[:100]
+                    break
+            found_items.append({'item': label, 'value': snippet or f'报告中提及{label}', 'severity': sev, 'underwriting_hint': hint})
+
+    if not found_items:
+        lines = [ln.strip() for ln in report_text.splitlines() if any(k in ln for k in ('异常', '偏高', '偏低', '阳性', '增高', '建议', '复查', '↑', '↓'))]
+        for ln in lines[:6]:
+            found_items.append({'item': '异常提示', 'value': ln[:100], 'severity': '中度观察', 'underwriting_hint': '建议结合原报告核对健康告知'})
+
+    items_md = '\n'.join(
+        f"| {it['item']} | {it['severity']} | {it['value']} | {it['underwriting_hint']} |"
+        for it in found_items
+    ) if found_items else '| 未检出明显关键词异常 | 轻度常规 | 请人工复核原报告全文 | 常规核对健康告知即可 |'
+
+    notes = (
+        f"共识别 {len(found_items)} 项需关注的体检异常项。"
+        + ('存在高关注核保项，建议优先准备复查报告并走智能核保/预核保。' if any(i['severity'] == '高关注' for i in found_items) else '整体风险可控，投保前按产品健康告知逐条核对。')
+    )
+    follow_checks = ['确认近 2 年内是否有住院/手术/长期服药记录', '如有结节/息肉请补充最新一次 B 超/CT 完整影像描述']
+    prev_section = f"\n## 五、历史体检结论对照\n已保留该成员过往体检档案以便纵向追踪变化。\n" if previous_summary else ''
+    summary_md = (
+        f"# 体检报告异常总结：{member_name}（{relation}）\n\n"
+        f"- **所属客户**：{customer_name}\n"
+        f"- **报告日期**：{report_date or business_today()}\n"
+        f"- **分析引擎**：本地核保结构化规则（配置大模型后自动升级深度医学解读）\n\n"
+        f"## 一、异常指标分级清单\n"
+        f"| 异常项目 | 关注级别 | 报告原文摘录 | 核保关注点 |\n"
+        f"| --- | --- | --- | --- |\n"
+        f"{items_md}\n\n"
+        f"## 二、健康告知与核保综合要点\n{notes}\n\n"
+        f"## 三、建议向客户核实/补充资料\n"
+        + '\n'.join(f'- {c}' for c in follow_checks)
+        + prev_section
+    )
+    return {
+        'abnormal_items': found_items,
+        'underwriting_notes': notes,
+        'follow_up_checks': follow_checks,
+        'ai_summary': summary_md,
+        'ai_mode': 'heuristic',
+    }
+
+
+def generate_product_recommendation(
+    app,
+    db,
+    user,
+    *,
+    customer: dict[str, Any],
+    family_members: list[dict[str, Any]],
+    medical_reports: list[dict[str, Any]],
+    policies: list[dict[str, Any]],
+    followups: list[dict[str, Any]],
+    demand_notes: str = '',
+) -> dict[str, Any]:
+    """Match shared Knowledge Base `2-产品库` products to customer profile & generate a proposal."""
+    all_docs = shared_documents(db, user)
+    product_docs = [
+        d for d in all_docs
+        if str((d.payload or {}).get('category_path') or '').startswith('2-产品库')
+        or str((d.payload or {}).get('category_id') or '').startswith('product-')
+    ]
+    # Prefer verified product docs, fall back to pending product docs if none verified yet
+    verified_products = [d for d in product_docs if verified_document(d)]
+    candidate_products = verified_products if verified_products else [
+        d for d in product_docs if (d.payload or {}).get('status') not in ('template', 'archived')
+    ]
+
+    query_parts = [
+        demand_notes,
+        customer.get('summary') or '',
+        ' '.join(f.get('summary') or '' for f in followups[:5]),
+        ' '.join(m.get('health_notes') or '' for m in family_members),
+        ' '.join(r.get('underwriting_notes') or '' for r in medical_reports[:5]),
+    ]
+    query_text = '\n'.join(p for p in query_parts if p).strip() or '家庭保障 医疗险 重疾险 意外险 寿险'
+
+    # Rank product docs using shared search_documents if verified, else keyword overlap
+    matched_sources: list[dict[str, Any]] = []
+    if verified_products:
+        matched_sources = search_documents(
+            verified_products,
+            query_text[:500],
+            limit=8,
+            detail=query_text,
+            preferred_groups=('product',),
+        )
+    if not matched_sources and candidate_products:
+        for d in candidate_products[:8]:
+            p = d.payload or {}
+            matched_sources.append({
+                'id': d.id,
+                'title': p.get('title') or '未命名产品资料',
+                'category_path': p.get('category_path') or '2-产品库',
+                'excerpt': str(p.get('text') or '')[:1200],
+            })
+
+    owner_manual = get_owner_manual_context(db, user)
+    members_desc = '\n'.join(
+        f"- {m.get('name', '成员')}（{m.get('relation', '本人')}，年龄：{m.get('age') or '未知'}，职业：{m.get('occupation') or '未知'}，体况：{m.get('health_notes') or '无备注'}）"
+        for m in family_members
+    ) or '- 暂未登记家庭成员，默认围绕客户本人配置'
+    med_desc = '\n'.join(
+        f"- {r.get('member_name', '')}（{r.get('report_date', '')}）：{r.get('underwriting_notes') or str(r.get('ai_summary') or '')[:260]}"
+        for r in medical_reports[:6]
+    ) or '- 暂无体检异常记录'
+    policy_desc = '\n'.join(
+        f"- {p.get('member_name', '')} | {p.get('category', '')} | {p.get('product_name', '')} | 保额 {p.get('coverage_amount') or '—'} | 年交 {p.get('annual_premium') or '—'} | 到期 {p.get('renewal_date') or '—'}"
+        for p in policies[:12]
+    ) or '- 暂无已有保单记录'
+    products_desc = '\n\n'.join(
+        f"【产品资料 {idx+1}：{s['title']}（{s.get('category_path', '')}）】\n{s.get('excerpt', '')[:1200]}"
+        for idx, s in enumerate(matched_sources[:6])
+    ) or '（当前知识库「2-产品库」暂无对应条款资料，请基于通用保障配置框架给出险种建议，并提示补充产品库）'
+
+    prompt = (
+        f"你是一位专业保险规划师。请结合共享知识库中的「产品库资料」与「老板说明书」，为下方客户输出一份结构清晰、可直接给客户阅读的家庭保障配置推荐方案。\n\n"
+        f"【老板定位】\n{owner_manual[:1000] or '客观专业、以客户家庭实际风险缺口和核保可行性为核心'}\n\n"
+        f"【客户档案】\n"
+        f"- 客户：{customer.get('name') or customer.get('wechat_name')}（微信：{customer.get('wechat_name') or '—'}，来源：{customer.get('source') or '—'}）\n"
+        f"- 客户背景/需求：{demand_notes or customer.get('summary') or '家庭基础保障配置'}\n\n"
+        f"【家庭成员】\n{members_desc}\n\n"
+        f"【体检与健康告知线索】\n{med_desc}\n\n"
+        f"【现有保单情况】\n{policy_desc}\n\n"
+        f"【共享知识库 2-产品库匹配资料（优先从中选品，严禁编造费率）】\n{products_desc}\n\n"
+        f"请只返回 JSON 对象（不要代码围栏）：\n"
+        f'{{"recommended_products": [{{"member": "被保人", "category": "险种", "product_name": "产品名称", "reason": "推荐理由与体况匹配点", "underwriting_tip": "健康告知/核保注意"}}], '
+        f'"proposal_markdown": "排版精美的家庭保障配置方案 Markdown（包含：1. 家庭风险与缺口诊断；2. 推荐配置清单表格；3. 核保与健康告知特别提醒；4. 已有保单衔接建议；5. 下一步沟通话术）"}}'
+    )
+    llm_raw = call_crm_llm(
+        app,
+        db,
+        system_prompt='你是专业、克制、严谨的家庭保障规划师。必须优先依据产品库资料推荐，不编造具体保费和未核实条款，只输出合法 JSON。',
+        user_prompt=prompt,
+        max_tokens=2200,
+        temperature=0.2,
+    )
+    parsed = extract_json_object(llm_raw)
+    kb_ids = [s['id'] for s in matched_sources]
+    if parsed and str(parsed.get('proposal_markdown') or '').strip():
+        return {
+            'recommended_products': parsed.get('recommended_products') if isinstance(parsed.get('recommended_products'), list) else [],
+            'content_md': str(parsed['proposal_markdown']).strip(),
+            'product_kb_ids': kb_ids,
+            'matched_kb_titles': [s['title'] for s in matched_sources],
+            'ai_mode': 'llm',
+        }
+
+    # Deterministic structured fallback using real matched 2-产品库 entries
+    recs = []
+    has_health_risk = any(
+        r.get('abnormal_items') or any(k in (r.get('underwriting_notes') or '') for k in ('结节', '高关注', '高血压', '糖尿病'))
+        for r in medical_reports
+    )
+    if matched_sources:
+        for src in matched_sources[:4]:
+            cat_name = (src.get('category_path') or '2-产品库').split('/')[-1]
+            recs.append({
+                'member': family_members[0].get('name', '本人') if family_members else (customer.get('name') or '本人'),
+                'category': cat_name,
+                'product_name': src['title'],
+                'reason': f"来自共享知识库「{src.get('category_path', '2-产品库')}」，与客户当前咨询需求匹配",
+                'underwriting_tip': '投保前请对照该成员体检异常总结逐条核对健康告知' if has_health_risk else '按常规健康告知核对即可',
+            })
+    else:
+        default_slots = [
+            ('医疗险', '简易健告/常规百万医疗险' if has_health_risk else '常规百万医疗险', '兜底大额住院与外购药风险'),
+            ('重疾险', '长期/终身重疾险', '弥补大病康复期收入损失'),
+            ('意外险', '综合大意外险', '高杠杆覆盖日常意外医疗与伤残风险'),
+        ]
+        for cat, pname, reason in default_slots:
+            recs.append({
+                'member': family_members[0].get('name', '本人') if family_members else (customer.get('name') or '本人'),
+                'category': cat,
+                'product_name': pname,
+                'reason': reason,
+                'underwriting_tip': '建议先上传实际产品条款至「知识库 / 2-产品库」以生成精确核保匹配',
+            })
+
+    table_rows = '\n'.join(
+        f"| {r['member']} | {r['category']} | {r['product_name']} | {r['reason']} | {r['underwriting_tip']} |"
+        for r in recs
+    )
+    kb_note = (
+        '本次方案已自动引用共享知识库 `2-产品库` 资料：' + '、'.join(f"《{s['title']}》" for s in matched_sources)
+        if matched_sources
+        else '提示：当前共享知识库 `2-产品库` 暂无已入库产品条款，建议先在共享知识库导入产品资料后重新生成精确匹配方案。'
+    )
+    content_md = (
+        f"# 家庭保障配置建议方案 — {customer.get('name') or customer.get('wechat_name')}\n\n"
+        f"- **生成日期**：{business_today()}\n"
+        f"- **客户需求**：{demand_notes or customer.get('summary') or '家庭基础风险保障梳理'}\n"
+        f"- **知识库联动**：{kb_note}\n\n"
+        f"## 一、家庭现状与保障诊断\n"
+        f"### 家庭成员\n{members_desc}\n\n"
+        f"### 体检与健康告知提示\n{med_desc}\n\n"
+        f"### 已有保单梳理\n{policy_desc}\n\n"
+        f"## 二、智能推荐配置清单\n"
+        f"| 被保人 | 险种分类 | 推荐产品/方向 | 匹配理由 | 健康告知/核保提示 |\n"
+        f"| --- | --- | --- | --- | --- |\n"
+        f"{table_rows}\n\n"
+        f"## 三、下一步沟通建议\n"
+        f"1. 与客户确认核心预算区间与优先保障顺序（先医疗意外兜底，再补重疾与储蓄/养老）；\n"
+        f"2. 如有体检异常项，优先核对具体分级报告再确认最终可投保产品；\n"
+        f"3. 本方案支持点击「打印 / 导出 PDF」直接发送给客户沟通。\n"
+    )
+    return {
+        'recommended_products': recs,
+        'content_md': content_md,
+        'product_kb_ids': kb_ids,
+        'matched_kb_titles': [s['title'] for s in matched_sources],
+        'ai_mode': 'heuristic',
+    }

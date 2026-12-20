@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, FolderOpen, Folder, FolderPlus, Image as ImageIcon, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, FolderOpen, Folder, FolderPlus, Image as ImageIcon, Pencil, Plus, Search, Trash2, Users, X } from 'lucide-react';
 import type { Row } from '../api';
 
 export type KnowledgeCategory = {
@@ -19,6 +19,7 @@ export type CategoryInfo = {
   builtin?: boolean;
   deletable?: boolean;
   is_image_dir?: boolean;
+  is_customer_dir?: boolean;
 };
 
 interface Props {
@@ -43,6 +44,7 @@ export default function KnowledgeDirectories({
   onDeleteDir,
 }: Props) {
   const byId = new Map(categories.map((item) => [item.id, item]));
+  const [customerFilter, setCustomerFilter] = useState('');
 
   function count(id: string) {
     const path = byId.get(id)?.path;
@@ -113,8 +115,13 @@ export default function KnowledgeDirectories({
     return nodes.map((n) => {
       const info = byId.get(n.id);
       if (n.children.length) {
+        const isCustomerRoot = n.id === 'customers';
+        const shownChildren =
+          isCustomerRoot && customerFilter.trim()
+            ? n.children.filter((ch) => ch.name.toLowerCase().includes(customerFilter.trim().toLowerCase()))
+            : n.children;
         return (
-          <details key={n.id} className="kb-directory-branch" open>
+          <details key={n.id} className="kb-directory-branch" open={!isCustomerRoot || n.children.length <= 15 || selected === 'customers' || Boolean(byId.get(selected)?.is_customer_dir)}>
             <summary className={selected === n.id ? 'is-selected' : undefined}>
               <ChevronRight size={13} />
               <button
@@ -125,13 +132,31 @@ export default function KnowledgeDirectories({
                   onSelect(n.id);
                 }}
               >
-                {info?.is_image_dir ? <ImageIcon size={15} /> : <FolderOpen size={15} />}
+                {info?.is_image_dir ? (
+                  <ImageIcon size={15} />
+                ) : info?.is_customer_dir ? (
+                  <Users size={15} />
+                ) : (
+                  <FolderOpen size={15} />
+                )}
                 <span>{n.name}</span>
                 <small>{count(n.id)}</small>
               </button>
               {renderActions(info)}
             </summary>
-            <div className="kb-directory-children">{render(n.children)}</div>
+            <div className="kb-directory-children">
+              {isCustomerRoot && n.children.length > 8 && (
+                <div className="kb-customer-filter-box">
+                  <Search size={12} />
+                  <input
+                    value={customerFilter}
+                    onChange={(e) => setCustomerFilter(e.target.value)}
+                    placeholder="按微信名称快速筛选客户…"
+                  />
+                </div>
+              )}
+              {render(shownChildren)}
+            </div>
           </details>
         );
       }
@@ -146,7 +171,13 @@ export default function KnowledgeDirectories({
             aria-label={'目录 ' + (info?.path || n.name)}
             onClick={() => onSelect(n.id)}
           >
-            {info?.is_image_dir ? <ImageIcon size={14} /> : <Folder size={14} />}
+            {info?.is_image_dir ? (
+              <ImageIcon size={14} />
+            ) : info?.is_customer_dir ? (
+              <Users size={14} />
+            ) : (
+              <Folder size={14} />
+            )}
             <span>{n.name}</span>
             <small>{count(n.id)}</small>
           </button>

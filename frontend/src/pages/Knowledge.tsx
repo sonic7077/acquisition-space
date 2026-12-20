@@ -8,13 +8,15 @@ import CartoonLoading from "../components/CartoonLoading";
 import { type Ctx, useRowsState, verifiedKnowledge } from "../context";
 import KnowledgeDirectories, { CategoryCombobox, type KnowledgeCategory, type CategoryInfo } from "./KnowledgeDirectories";
 import KnowledgeImageLibrary from "./KnowledgeImageLibrary";
-export default function Knowledge(c: Ctx) {
+export default function Knowledge(
+  c: Ctx & { initialCategoryId?: string; onConsumeInitialCategory?: () => void },
+) {
   const { rows, loading: knowledgeLoading } = useRowsState("/knowledge", c.version),
     [tree,setTree] = useState<KnowledgeCategory[]>([]),
     [categories,setCategories] = useState<CategoryInfo[]>([]),
     [kbImages, setKbImages] = useState<Row[]>([]),
     [kbImagesLoading, setKbImagesLoading] = useState(false),
-    [selected,setSelected] = useState("all"),
+    [selected,setSelected] = useState(c.initialCategoryId || "all"),
     [category,setCategory] = useState(""),
     [q, setQ] = useState(""),
     [status, setStatus] = useState("all"),
@@ -52,6 +54,16 @@ export default function Knowledge(c: Ctx) {
     void loadCategories();
     void loadKbImages();
   }, [c.version]);
+  useEffect(() => {
+    if (c.initialCategoryId && categories.length) {
+      const target = categories.find((x) => x.id === c.initialCategoryId);
+      if (target) {
+        setSelected(target.id);
+        setCategory(target.leaf ? target.id : "");
+        c.onConsumeInitialCategory?.();
+      }
+    }
+  }, [c.initialCategoryId, categories]);
   useEffect(() => {
     setSelectedDocIds((prev) => prev.filter((id) => rows.some((r) => r.id === id && !r.read_only)));
   }, [rows]);
@@ -183,6 +195,8 @@ export default function Knowledge(c: Ctx) {
   const selectedInfo = categories.find(c=>c.id===selected);
   const selectedPath = selectedInfo?.path;
   const isImageDirectorySelected = Boolean(selectedInfo?.is_image_dir || selected === 'production-images');
+  const isCustomerDirectorySelected = Boolean(selectedInfo?.is_customer_dir || selected === 'customers');
+  const customerDocsCount = rows.filter((r) => r.category_path === '7-客户档案' || r.category_path?.startsWith('7-客户档案/')).length;
   const docCategories = categories.filter((item) => !item.is_image_dir);
   const treeCountRows = [...rows, ...kbImages];
   async function preview(files: FileList | null) {
@@ -238,6 +252,17 @@ export default function Knowledge(c: Ctx) {
           <strong>{kbImages.length}</strong>{" "}
           存储图库
         </span>
+        <span
+          role="button"
+          tabIndex={0}
+          style={{ cursor: "pointer" }}
+          title="点击进入「7-客户档案」查看微信客户与 CRM 共享知识档案"
+          onClick={() => selectDirectory("customers")}
+          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") selectDirectory("customers"); }}
+        >
+          <strong>{customerDocsCount}</strong>{" "}
+          客户档案(CRM共享)
+        </span>
       </div>
       <div className="kb-layout"><KnowledgeDirectories tree={tree} categories={categories} rows={treeCountRows} selected={selected} onSelect={selectDirectory} onAddDir={(parentId) => setAddDirModal({ parentId: parentId || '', name: '' })} onRenameDir={(info) => setRenameDirModal({ info, name: info.name })} onDeleteDir={(info) => setDelDirModal({ info, moveTo: '' })}/><div className="kb-content">
       {isImageDirectorySelected ? (
@@ -252,6 +277,28 @@ export default function Knowledge(c: Ctx) {
         />
       ) : (
       <>
+      {isCustomerDirectorySelected && (
+        <div className="kb-crm-shared-banner">
+          <div>
+            <strong>7-客户档案 · 获客空间与客户关系管理系统（CRM）共享主目录</strong>
+            <p>
+              从本地 WorkBuddy / 微信聊天记录同步的客户会按微信名称自动在此建目录归档；该目录下私人客户资料默认已启用隐私隔离，不会被公域获客 AI 写手自动引用。
+            </p>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {c.can("crm-customers") && (
+              <button className="primary" onClick={() => c.go("crm-customers")}>
+                进入 CRM 客户档案
+              </button>
+            )}
+            {c.can("crm-wechat-sync") && (
+              <button onClick={() => c.go("crm-wechat-sync")}>
+                微信 / WorkBuddy 同步
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       <Card
         title="接入已有知识库"
         subtitle="选择共享知识库的末级目录，再上传文件、文件夹或ZIP。"

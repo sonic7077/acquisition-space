@@ -23,6 +23,11 @@ import {
   MessagesSquare,
   Activity,
   Coins,
+  Inbox,
+  MessageSquareText,
+  FolderHeart,
+  Briefcase,
+  Rocket,
 } from "lucide-react";
 import { api, post, type Row } from "./api";
 
@@ -68,8 +73,18 @@ import OpsTasks from "./pages/ops/OpsTasks";
 import OpsPosts from "./pages/ops/OpsPosts";
 import OpsInteractions from "./pages/ops/OpsInteractions";
 import OpsMonitors from "./pages/ops/OpsMonitors";
-const GROUPS = [
+import CrmOverview from "./pages/crm/CrmOverview";
+import CrmCustomers from "./pages/crm/CrmCustomers";
+import CrmInbox from "./pages/crm/CrmInbox";
+import CrmWechatSync from "./pages/crm/CrmWechatSync";
+import CrmResources from "./pages/crm/CrmResources";
+
+type SystemKey = "acquisition" | "crm";
+
+const SHARED_TOP_GROUPS = [
   { name: "", items: [["dashboard", "工作台", LayoutDashboard]] },
+];
+const ACQUISITION_GROUPS = [
   {
     name: "内容生产",
     items: [
@@ -106,6 +121,31 @@ const GROUPS = [
       ["help", "使用说明", BookOpen],
     ],
   },
+];
+const CRM_GROUPS = [
+  {
+    name: "客户经营",
+    items: [
+      ["crm-overview", "客户看板", Briefcase],
+      ["crm-customers", "客户档案与跟进", Users],
+      ["crm-inbox", "AI 检阅审批", Inbox],
+    ],
+  },
+  {
+    name: "微信自动化与资料",
+    items: [
+      ["crm-wechat-sync", "微信与 WorkBuddy 同步", MessageSquareText],
+      ["crm-resources", "客户常用资料", FolderHeart],
+    ],
+  },
+  {
+    name: "共享基础",
+    items: [
+      ["knowledge", "知识库", BookOpen],
+    ],
+  },
+];
+const MANAGEMENT_GROUPS = [
   {
     name: "管理",
     items: [
@@ -117,16 +157,52 @@ const GROUPS = [
     ],
   },
 ];
-const ALL = GROUPS.flatMap((g) => g.items);
+const ALL = [
+  ...SHARED_TOP_GROUPS,
+  ...ACQUISITION_GROUPS,
+  ...CRM_GROUPS,
+  ...MANAGEMENT_GROUPS,
+].flatMap((g) => g.items);
+
+const CRM_PAGE_IDS = new Set([
+  "crm-overview",
+  "crm-customers",
+  "crm-inbox",
+  "crm-wechat-sync",
+  "crm-resources",
+]);
+const ACQUISITION_ONLY_PAGE_IDS = new Set([
+  "materials",
+  "pending-materials",
+  "authors",
+  "drafts",
+  "assets",
+  "ops-accounts",
+  "ops-challenges",
+  "ops-calendar",
+  "ops-tasks",
+  "ops-posts",
+  "ops-interactions",
+  "ops-monitors",
+  "reports",
+  "writers",
+  "help",
+]);
 const getError = (e: unknown) => (e instanceof Error ? e.message : "操作失败");
 function currentPage() {
   const hash = location.hash.slice(1).split("?")[0];
   if (hash === "needs" || hash === "leads") return "materials";
   if (hash === "schedules") return "ops-tasks";
+  if (hash === "crm") return "crm-overview";
   return ALL.some(([id]) => id === hash) ? hash : "dashboard";
 }
+function hashParam(param: string, targetPage: string) {
+  return currentPage() === targetPage
+    ? new URLSearchParams(location.hash.split("?")[1]).get(param) || undefined
+    : undefined;
+}
 function reportSelection() {
-  return currentPage() === "reports" ? new URLSearchParams(location.hash.split("?")[1]).get("material") || undefined : undefined;
+  return hashParam("material", "reports");
 }
 function materialSelection() {
   const p = currentPage();
@@ -134,13 +210,25 @@ function materialSelection() {
     ? new URLSearchParams(location.hash.split("?")[1]).get("material") || undefined
     : undefined;
 }
+function knowledgeDirSelection() {
+  return hashParam("dir", "knowledge");
+}
+function crmCustomerSelection() {
+  return hashParam("customer", "crm-customers");
+}
 
 export default function App() {
   const [me, setMe] = useState<Row | null>(null),
     [ready, setReady] = useState(false),
     [page, setPage] = useState(currentPage),
+    [activeSystem, setActiveSystem] = useState<SystemKey>(() =>
+      CRM_PAGE_IDS.has(currentPage()) ? "crm" : "acquisition",
+    ),
     [reportMaterialId, setReportMaterialId] = useState(() => reportSelection()),
     [selectedMaterialId, setSelectedMaterialId] = useState(() => materialSelection()),
+    [selectedKnowledgeDirId, setSelectedKnowledgeDirId] = useState(() => knowledgeDirSelection()),
+    [selectedCrmCustomerId, setSelectedCrmCustomerId] = useState(() => crmCustomerSelection()),
+    [crmPendingReviewCount, setCrmPendingReviewCount] = useState(0),
     [preferredWriter, setPreferredWriter] = useState<WriterPreference | null>(null),
     [selectedDraftId, setSelectedDraftId] = useState<string>(),
     [selectedScheduleId, setSelectedScheduleId] = useState<string>(),
@@ -177,6 +265,12 @@ export default function App() {
   const can = (feature: string) =>
     canUseFeature(me, feature) || (feature === "ops-calendar" && canUseFeature(me, "ops-tasks"));
   const canManageAccounts = can("ops-accounts");
+  const canAnyCrm =
+    can("crm-overview") ||
+    can("crm-customers") ||
+    can("crm-inbox") ||
+    can("crm-wechat-sync") ||
+    can("crm-resources");
   const unreadInteractionsCount = unreadDmCount + unreadCommentCount;
   const unreadInteractionsTitle = (() => {
     const parts: string[] = [];
@@ -463,14 +557,34 @@ export default function App() {
   useEffect(() => {
     const cb = () => {
       if (["#needs", "#schedules"].includes(location.hash)) history.replaceState(null, "", "#" + currentPage());
-      setPage(currentPage());
+      const next = currentPage();
+      setPage(next);
+      if (CRM_PAGE_IDS.has(next)) setActiveSystem("crm");
+      else if (ACQUISITION_ONLY_PAGE_IDS.has(next)) setActiveSystem("acquisition");
       setReportMaterialId(reportSelection());
       setSelectedMaterialId(materialSelection());
+      setSelectedKnowledgeDirId(knowledgeDirSelection());
+      setSelectedCrmCustomerId(crmCustomerSelection());
     };
     cb();
     window.addEventListener("hashchange", cb);
     return () => window.removeEventListener("hashchange", cb);
   }, []);
+  useEffect(() => {
+    if (!sessionId || !can("crm-overview")) {
+      setCrmPendingReviewCount(0);
+      return;
+    }
+    let active = true;
+    api<Row>("/crm/overview", { cache: "no-store", retries: 0 })
+      .then((res) => {
+        if (active && res) setCrmPendingReviewCount(Number(res.pending_reviews_count || 0));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [sessionId, version, page]);
   useEffect(() => {
     if (page !== "materials") setPreferredWriter(null);
   }, [page]);
@@ -482,14 +596,40 @@ export default function App() {
     setSelectedInteractionAccountId(next === "ops-interactions" ? selectedId : undefined);
     setReportMaterialId(next === "reports" ? selectedId : undefined);
     setSelectedMaterialId(next === "materials" || next === "pending-materials" ? selectedId : undefined);
+    setSelectedKnowledgeDirId(next === "knowledge" ? selectedId : undefined);
+    setSelectedCrmCustomerId(next === "crm-customers" ? selectedId : undefined);
     const destination = next === "ops-tasks/new" ? "ops-tasks" : next;
+    if (CRM_PAGE_IDS.has(destination)) setActiveSystem("crm");
+    else if (ACQUISITION_ONLY_PAGE_IDS.has(destination)) setActiveSystem("acquisition");
     const hasMaterialQuery = (next === "reports" || next === "materials" || next === "pending-materials") && selectedId;
-    location.hash = hasMaterialQuery ? destination + "?material=" + encodeURIComponent(selectedId) : destination;
-    if (destination !== page && !hasMaterialQuery) {
+    const hasKbDirQuery = next === "knowledge" && selectedId;
+    const hasCrmCustomerQuery = next === "crm-customers" && selectedId;
+    location.hash = hasMaterialQuery
+      ? destination + "?material=" + encodeURIComponent(selectedId)
+      : hasKbDirQuery
+        ? destination + "?dir=" + encodeURIComponent(selectedId)
+        : hasCrmCustomerQuery
+          ? destination + "?customer=" + encodeURIComponent(selectedId)
+          : destination;
+    if (destination !== page && !hasMaterialQuery && !hasKbDirQuery && !hasCrmCustomerQuery) {
       window.scrollTo({ top: 0, behavior: "auto" });
     }
     setPage(destination);
     setError("");
+  };
+  const switchSystem = (target: SystemKey) => {
+    setActiveSystem(target);
+    if (target === "crm") {
+      if (!CRM_PAGE_IDS.has(page) && page !== "dashboard" && page !== "knowledge") {
+        go(can("crm-overview") ? "crm-overview" : "crm-customers");
+      } else if (page === "dashboard") {
+        go(can("crm-overview") ? "crm-overview" : "crm-customers");
+      }
+    } else {
+      if (CRM_PAGE_IDS.has(page)) {
+        go(can("materials") ? "materials" : "dashboard");
+      }
+    }
   };
   if (!ready)
     return (
@@ -523,9 +663,14 @@ export default function App() {
         }}
       />
     );
+  const ACTIVE_GROUPS = [
+    ...SHARED_TOP_GROUPS,
+    ...(activeSystem === "crm" ? CRM_GROUPS : ACQUISITION_GROUPS),
+    ...MANAGEMENT_GROUPS,
+  ];
   const title = page === "users" && me.role === "leader" ? "数据分享" : (ALL.find((r) => r[0] === page)?.[1] as string) || "工作台";
   const pageHeading = page === "assets" ? "待发布内容" : title;
-  const group = GROUPS.find((g) => g.items.some((i) => i[0] === page))?.name;
+  const group = ACTIVE_GROUPS.find((g) => g.items.some((i) => i[0] === page))?.name;
   const ctx = { me, version, run, go, notify, can };
   const expiredAccountsCount = Number(accountHealth.expired_operable_count || 0);
   const localNodeReadyForScan =
@@ -547,18 +692,47 @@ export default function App() {
       onOpenDeploy={() => setDeployOpen(true)}
     >
     <div className={"shell " + (collapsed ? "collapsed" : "")}>
-      <aside>
-        <a className="brand" href="#dashboard">
-          <span className="brand-icon">获</span>
+      <aside className={activeSystem === "crm" ? "is-crm" : ""}>
+        <a className="brand" href="#dashboard" onClick={(e) => { e.preventDefault(); go("dashboard"); }}>
+          <span className={"brand-icon " + (activeSystem === "crm" ? "crm" : "")}>
+            {activeSystem === "crm" ? "客" : "获"}
+          </span>
           <div>
-            获客空间<span>内容驱动 · 持续获客</span>
+            {activeSystem === "crm" ? "客户关系管理" : "获客空间"}
+            <span>{activeSystem === "crm" ? "私域沉淀 · 智能跟进" : "内容驱动 · 持续获客"}</span>
           </div>
         </a>
+        {canAnyCrm && (
+          <div className="system-switcher" role="tablist" aria-label="平行系统切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSystem === "acquisition"}
+              className={activeSystem === "acquisition" ? "active" : ""}
+              onClick={() => switchSystem("acquisition")}
+              title="切换至获客系统"
+            >
+              <Rocket size={13} />
+              <span>获客系统</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSystem === "crm"}
+              className={activeSystem === "crm" ? "active crm" : ""}
+              onClick={() => switchSystem("crm")}
+              title="切换至客户关系管理系统（CRM）"
+            >
+              <Briefcase size={13} />
+              <span>客户 CRM</span>
+            </button>
+          </div>
+        )}
         <div className="workspace-label">
-          团队工作空间 <span>LOCAL</span>
+          {activeSystem === "crm" ? "共享知识库 · 平行系统" : "团队工作空间"} <span>LOCAL</span>
         </div>
         <nav>
-          {GROUPS.filter(g => g.items.some(([id]) => can(id as string) && !(id === "users" && me.role === "leader"))).map((g) => (
+          {ACTIVE_GROUPS.filter(g => g.items.some(([id]) => can(id as string) && !(id === "users" && me.role === "leader"))).map((g) => (
             <div className="nav-group" key={g.name}>
               {g.name && <div className="nav-label">{g.name}</div>}
               {g.items
@@ -621,6 +795,15 @@ export default function App() {
                         {unreadInteractionsCount > 99 ? "99+" : unreadInteractionsCount}
                       </span>
                     )}
+                    {id === "crm-inbox" && crmPendingReviewCount > 0 && (
+                      <span
+                        className="nav-alert-badge"
+                        data-testid="crm-pending-review-badge"
+                        aria-hidden="true"
+                      >
+                        {crmPendingReviewCount > 99 ? "99+" : crmPendingReviewCount}
+                      </span>
+                    )}
                     {page === id && <ChevronRight size={14} />}
                   </button>
                 ))}
@@ -645,6 +828,24 @@ export default function App() {
             <span>{group || "总览"}</span>
             <ChevronRight size={14} />
             <strong>{title}</strong>
+            {canAnyCrm && (
+              <div className="header-system-switch" aria-label="顶部平行系统切换">
+                <button
+                  type="button"
+                  className={activeSystem === "acquisition" ? "active" : ""}
+                  onClick={() => switchSystem("acquisition")}
+                >
+                  获客空间
+                </button>
+                <button
+                  type="button"
+                  className={activeSystem === "crm" ? "active crm" : ""}
+                  onClick={() => switchSystem("crm")}
+                >
+                  客户关系 CRM
+                </button>
+              </div>
+            )}
           </div>
           <div className="header-right">
             <ExpiredAccountsHeaderPill onGoAccounts={() => go("ops-accounts")} />
@@ -909,19 +1110,30 @@ export default function App() {
         <main>
           <div className="page-title">
             <div>
-              {page !== "writers" && <p className="eyebrow">YOUR CONTENT GROWTH WORKSPACE</p>}
+              {page !== "writers" && (
+                <p className="eyebrow">
+                  {activeSystem === "crm"
+                    ? "CUSTOMER RELATIONSHIP MANAGEMENT · SHARED KNOWLEDGE BASE"
+                    : "YOUR CONTENT GROWTH WORKSPACE"}
+                </p>
+              )}
               <h1>{pageHeading}</h1>
               <p>
                 {(
                   {
-                    dashboard: "把灵感变成内容，把内容变成客户。",
+                    dashboard: "双平行系统总工作台：公域内容获客与私域客户经营共用一套知识库。",
                     leads: "按来源查看评论和咨询，从有效需求直接创建选题。",
-                    knowledge: "让已有知识成为写手的可靠依据。",
+                    knowledge: "双系统共享知识库：获客内容与 CRM 客户档案（7-客户档案）统一沉淀、按权限协同。",
                     settings: "统一管理模型、密钥与外部服务。",
                     "my-settings": "仅对当前账号有效的个人配置、专属声音克隆、禅境数字人、登录密码修改与微信公众号接入，数据独立隔离。",
                     "my-credits": "查看当前可用积分、进行中冻结、消费与充值流水，以及个人凭证操作明细。",
                     credits: "全平台成员与操作项积分消耗统计、外部供应商只读余额对账与规则配置。",
                     writers: "完善老板档案并生成老板说明书存入知识库，统一管理默认写手表达规则。",
+                    "crm-overview": "掌控私域客户来源分布、今日待跟进清单、30天续保预警与微信 AI 归纳队列。",
+                    "crm-customers": "维护客户 360° 档案、家庭成员、体检报告 AI 异常总结、保单与基于 2-产品库的智能推荐方案。",
+                    "crm-inbox": "WorkBuddy 与微信聊天记录已自动完成筛选与归纳，顾问只需检阅审批即可入库。",
+                    "crm-wechat-sync": "集成客户本地 WorkBuddy 客户端、wx4-chat-reader 导出目录与手动上传，按微信名称自动归档到知识库「7-客户档案」。",
+                    "crm-resources": "从共享知识库收藏高频发客资料，一键复制发送给客户。",
                   } as Row
                 )[page] || "每一步有记录，让团队协作更清晰。"}
               </p>
@@ -981,7 +1193,31 @@ export default function App() {
           ) : page === "help" ? (
             <Help {...ctx} />
           ) : page === "knowledge" ? (
-            <Knowledge {...ctx} />
+            <Knowledge
+              {...ctx}
+              initialCategoryId={selectedKnowledgeDirId}
+              onConsumeInitialCategory={() => {
+                setSelectedKnowledgeDirId(undefined);
+                if (location.hash.includes("?dir=")) history.replaceState(null, "", "#knowledge");
+              }}
+            />
+          ) : page === "crm-overview" ? (
+            <CrmOverview {...ctx} />
+          ) : page === "crm-customers" ? (
+            <CrmCustomers
+              {...ctx}
+              initialCustomerId={selectedCrmCustomerId}
+              onConsumeInitialCustomer={() => {
+                setSelectedCrmCustomerId(undefined);
+                if (location.hash.includes("?customer=")) history.replaceState(null, "", "#crm-customers");
+              }}
+            />
+          ) : page === "crm-inbox" ? (
+            <CrmInbox {...ctx} />
+          ) : page === "crm-wechat-sync" ? (
+            <CrmWechatSync {...ctx} />
+          ) : page === "crm-resources" ? (
+            <CrmResources {...ctx} />
           ) : page === "writers" ? (
             <Writers {...ctx} onRewrite={(writerId) => {
               setPreferredWriter({writerId});
@@ -1033,7 +1269,10 @@ export default function App() {
           )}
           </Fragment>
           <footer>
-            获客空间 · 让知识持续转化为内容价值 <span>本地工作空间</span>
+            {activeSystem === "crm"
+              ? "客户关系管理 CRM · 与获客空间共享知识库底座"
+              : "获客空间 · 让知识持续转化为内容价值"}{" "}
+            <span>本地工作空间</span>
           </footer>
         </main>
       </div>

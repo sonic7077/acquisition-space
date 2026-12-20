@@ -33,7 +33,7 @@ def test_knowledge_custom_directories_crud_and_file_transfer(tmp_path):
         top_names = [n['name'] for n in init['tree']]
         assert top_names == [
             '0-录音处理', '1-老板说明书', '2-产品库', '3-客户需求库',
-            '4-素材案例库', '5-方法论库', '6-内容生产',
+            '4-素材案例库', '5-方法论库', '6-内容生产', '7-客户档案',
         ]
 
         # 2. Protected & built-in framework directories cannot be deleted
@@ -122,9 +122,9 @@ def test_knowledge_custom_directories_crud_and_file_transfer(tmp_path):
 
         restored_resp = admin.get('/api/knowledge/categories').json()
         restored_top = [n['name'] for n in restored_resp['tree']]
-        assert restored_top[:7] == [
+        assert restored_top[:8] == [
             '0-录音处理', '1-老板说明书', '2-产品库', '3-客户需求库',
-            '4-素材案例库', '5-方法论库', '6-内容生产',
+            '4-素材案例库', '5-方法论库', '6-内容生产', '7-客户档案',
         ]
         cases_node = next(n for n in restored_resp['tree'] if n['id'] == 'cases')
         assert [c['name'] for c in cases_node['children']] == ['踩坑经验', '客户案例', '我的故事', '行业金句']

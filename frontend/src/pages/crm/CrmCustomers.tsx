@@ -1,0 +1,1465 @@
+import { useEffect, useState } from "react";
+import {
+  Plus,
+  Search,
+  UserPlus,
+  HeartPulse,
+  Shield,
+  Sparkles,
+  BookOpen,
+  FileText,
+  Upload,
+  Trash2,
+  Pencil,
+  Download,
+  Printer,
+  Copy,
+  RefreshCw,
+  CheckCircle2,
+  MessageSquareText,
+} from "lucide-react";
+import { api, del, patch, post, type Row } from "../../api";
+import { Badge, Card, Empty, Field, Modal, Notice, fmt, getError } from "../../components/ui";
+import CartoonLoading from "../../components/CartoonLoading";
+import type { Ctx } from "../../context";
+
+const SOURCES = ["抖音", "小红书", "视频号", "公众号", "转介绍", "缘故", "老客复购", "微信私域", "其他"];
+const LEVELS = ["A-高意向", "B-持续跟进", "C-潜在培育", "D-已成交老客", "E-暂缓"];
+const DEAL_STATUSES = ["潜在沟通", "需求调研", "已出方案", "核保中", "已成交", "已流失"];
+const POLICY_CATS = ["医疗险", "重疾险", "意外险", "定期寿险", "终身寿险", "年金险", "护理险", "财产险", "其他"];
+
+type DetailTab = "followups" | "family_medical" | "policies" | "proposals" | "kb";
+
+export default function CrmCustomers(
+  c: Ctx & { initialCustomerId?: string; onConsumeInitialCustomer?: () => void },
+) {
+  const [customers, setCustomers] = useState<Row[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [q, setQ] = useState("");
+  const [sourceFilter, setSourceFilter] = useState("");
+  const [levelFilter, setLevelFilter] = useState("");
+  const [selectedId, setSelectedId] = useState<string>(c.initialCustomerId || "");
+  const [detail, setDetail] = useState<Row | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [tab, setTab] = useState<DetailTab>("followups");
+
+  // Create/Edit customer modal
+  const [custModal, setCustModal] = useState<{ mode: "create" | "edit"; data: Row } | null>(null);
+
+  // Followup form
+  const [fuType, setFuType] = useState("manual");
+  const [fuSummary, setFuSummary] = useState("");
+  const [fuRaw, setFuRaw] = useState("");
+  const [fuNextDate, setFuNextDate] = useState("");
+  const [fuSyncKb, setFuSyncKb] = useState(false);
+  const [editingFu, setEditingFu] = useState<Row | null>(null);
+
+  // Family member modal
+  const [memberModal, setMemberModal] = useState<Row | null>(null);
+
+  // Medical report form
+  const [medMemberId, setMedMemberId] = useState("");
+  const [medDate, setMedDate] = useState("");
+  const [medText, setMedText] = useState("");
+  const [medFile, setMedFile] = useState<File | null>(null);
+  const [refreshMedModal, setRefreshMedModal] = useState<{ id: string; appendText: string } | null>(null);
+
+  // Policy modal
+  const [policyModal, setPolicyModal] = useState<Row | null>(null);
+  const [policyFile, setPolicyFile] = useState<File | null>(null);
+
+  // Proposal AI & Upload
+  const [proposalDemand, setProposalDemand] = useState("");
+  const [proposalBusy, setProposalBusy] = useState(false);
+  const [uploadPropTitle, setUploadPropTitle] = useState("");
+  const [uploadPropFile, setUploadPropFile] = useState<File | null>(null);
+  const [kbPreview, setKbPreview] = useState<Row | null>(null);
+
+  function loadList(keepSelection = true) {
+    setLoading(true);
+    const params = new URLSearchParams();
+    if (q.trim()) params.set("q", q.trim());
+    if (sourceFilter) params.set("source", sourceFilter);
+    if (levelFilter) params.set("follow_level", levelFilter);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    api<Row[]>(`/crm/customers${qs}`)
+      .then((list) => {
+        const rows = Array.isArray(list) ? list : [];
+        setCustomers(rows);
+        if (!keepSelection || !selectedId || !rows.some((r) => r.id === selectedId)) {
+          if (c.initialCustomerId && rows.some((r) => r.id === c.initialCustomerId)) {
+            setSelectedId(c.initialCustomerId);
+          } else if (rows.length && !selectedId) {
+            setSelectedId(rows[0].id);
+          }
+        }
+      })
+      .catch((e) => c.notify(getError(e)))
+      .finally(() => setLoading(false));
+  }
+
+  function loadDetail(id: string) {
+    if (!id) {
+      setDetail(null);
+      return;
+    }
+    setDetailLoading(true);
+    api<Row>(`/crm/customers/${encodeURIComponent(id)}`)
+      .then(setDetail)
+      .catch((e) => {
+        setDetail(null);
+        c.notify(getError(e));
+      })
+      .finally(() => setDetailLoading(false));
+  }
+
+  useEffect(() => {
+    if (c.initialCustomerId) {
+      setSelectedId(c.initialCustomerId);
+      c.onConsumeInitialCustomer?.();
+    }
+  }, [c.initialCustomerId]);
+
+  useEffect(() => {
+    loadList();
+  }, [q, sourceFilter, levelFilter, c.version]);
+
+  useEffect(() => {
+    if (selectedId) loadDetail(selectedId);
+    else setDetail(null);
+  }, [selectedId, c.version]);
+
+  const customer: Row | null = detail?.customer || null;
+  const followups: Row[] = detail?.followups || [];
+  const reports: Row[] = detail?.medical_reports || [];
+  const policies: Row[] = detail?.policies || [];
+  const proposals: Row[] = detail?.proposals || [];
+  const pendingReviews: Row[] = detail?.pending_reviews || [];
+  const kbDocs: Row[] = detail?.kb_docs || [];
+  const familyMembers: Row[] = customer?.family_members || [];
+  const totalPremium = policies.reduce((acc, p) => acc + Number(p.annual_premium || 0), 0);
+
+  async function saveCustomerModal() {
+    if (!custModal) return;
+    const d = custModal.data;
+    if (!String(d.name || d.wechat_name || "").trim()) {
+      c.notify("请填写客户姓名或微信名称");
+      return;
+    }
+    if (custModal.mode === "create") {
+      const created = await c.run(() => post("/crm/customers", d), "已新建客户档案并在共享知识库建立专属目录");
+      if (created?.id) {
+        setCustModal(null);
+        setSelectedId(created.id);
+        loadList(false);
+        loadDetail(created.id);
+      }
+    } else {
+      await c.run(() => patch(`/crm/customers/${encodeURIComponent(d.id)}`, d), "已更新客户信息");
+      setCustModal(null);
+      loadList();
+      loadDetail(d.id);
+    }
+  }
+
+  async function handleDeleteCustomer(id: string) {
+    if (!confirm("确定删除该客户档案吗？（共享知识库已归档的文档将保留）")) return;
+    await c.run(() => del(`/crm/customers/${encodeURIComponent(id)}`), "已删除客户档案");
+    setSelectedId("");
+    setDetail(null);
+    loadList(false);
+  }
+
+  async function submitFollowup() {
+    if (!customer || (!fuSummary.trim() && !fuRaw.trim())) {
+      c.notify("请填写跟进总结或沟通纪要内容");
+      return;
+    }
+    await c.run(
+      () =>
+        post(`/crm/customers/${encodeURIComponent(customer.id)}/followups`, {
+          record_type: fuType,
+          summary: fuSummary.trim(),
+          raw_content: fuRaw.trim(),
+          next_follow_up_at: fuNextDate || undefined,
+          sync_to_kb: fuSyncKb || fuType === "meeting_minutes",
+        }),
+      "已保存跟进记录",
+    );
+    setFuSummary("");
+    setFuRaw("");
+    setFuNextDate("");
+    loadList();
+    loadDetail(customer.id);
+  }
+
+  async function submitEditFollowup() {
+    if (!editingFu || !customer) return;
+    await c.run(
+      () =>
+        patch(`/crm/followups/${encodeURIComponent(editingFu.id)}`, {
+          summary: editingFu.summary,
+          raw_content: editingFu.raw_content,
+          next_follow_up_at: editingFu.next_follow_up_at || null,
+        }),
+      "已更新该条跟进记录",
+    );
+    setEditingFu(null);
+    loadDetail(customer.id);
+  }
+
+  async function saveFamilyMember() {
+    if (!memberModal || !customer) return;
+    if (!String(memberModal.name || "").trim()) {
+      c.notify("请填写家庭成员姓名或称呼");
+      return;
+    }
+    if (memberModal.id) {
+      await c.run(
+        () => patch(`/crm/customers/${encodeURIComponent(customer.id)}/family-members/${encodeURIComponent(memberModal.id)}`, memberModal),
+        "已更新家庭成员",
+      );
+    } else {
+      await c.run(
+        () => post(`/crm/customers/${encodeURIComponent(customer.id)}/family-members`, memberModal),
+        "已新增家庭成员",
+      );
+    }
+    setMemberModal(null);
+    loadDetail(customer.id);
+  }
+
+  async function submitMedicalReport() {
+    if (!customer) return;
+    if (!medText.trim() && !medFile) {
+      c.notify("请上传体检报告文件或粘贴体检异常内容");
+      return;
+    }
+    const chosenMember = familyMembers.find((m) => m.id === medMemberId) || familyMembers[0];
+    const fd = new FormData();
+    fd.append("member_id", chosenMember?.id || "");
+    fd.append("member_name", chosenMember?.name || customer.name || "本人");
+    fd.append("relation", chosenMember?.relation || "本人");
+    fd.append("report_date", medDate);
+    fd.append("report_text", medText.trim());
+    if (medFile) fd.append("file", medFile);
+    await c.run(
+      () => api(`/crm/customers/${encodeURIComponent(customer.id)}/medical-reports`, { method: "POST", body: fd }),
+      "已上传体检报告并生成结构化异常总结（已同步至知识库）",
+    );
+    setMedText("");
+    setMedFile(null);
+    loadList();
+    loadDetail(customer.id);
+  }
+
+  async function submitRefreshMedical() {
+    if (!refreshMedModal || !customer) return;
+    await c.run(
+      () =>
+        post(`/crm/medical-reports/${encodeURIComponent(refreshMedModal.id)}/refresh-summary`, {
+          append_text: refreshMedModal.appendText,
+        }),
+      "已结合补充记录刷新最新体检异常总结并更新知识库",
+    );
+    setRefreshMedModal(null);
+    loadDetail(customer.id);
+  }
+
+  async function submitPolicy() {
+    if (!policyModal || !customer) return;
+    if (!String(policyModal.product_name || "").trim()) {
+      c.notify("请填写保单产品名称");
+      return;
+    }
+    const fd = new FormData();
+    for (const k of [
+      "member_name",
+      "relation",
+      "category",
+      "product_name",
+      "insurer",
+      "policy_no",
+      "coverage_amount",
+      "annual_premium",
+      "payment_years",
+      "effective_date",
+      "renewal_date",
+      "status",
+      "notes",
+    ]) {
+      fd.append(k, String(policyModal[k] ?? ""));
+    }
+    if (policyFile) fd.append("file", policyFile);
+    await c.run(
+      () => api(`/crm/customers/${encodeURIComponent(customer.id)}/policies`, { method: "POST", body: fd }),
+      "已添加家庭保单",
+    );
+    setPolicyModal(null);
+    setPolicyFile(null);
+    loadList();
+    loadDetail(customer.id);
+  }
+
+  async function runProductRecommendation() {
+    if (!customer) return;
+    setProposalBusy(true);
+    try {
+      await c.run(
+        () =>
+          post(`/crm/customers/${encodeURIComponent(customer.id)}/proposals/recommend`, {
+            demand_notes: proposalDemand.trim(),
+          }),
+        "已联动共享知识库 2-产品库生成智能保障配置方案",
+      );
+      setProposalDemand("");
+      loadList();
+      loadDetail(customer.id);
+    } finally {
+      setProposalBusy(false);
+    }
+  }
+
+  async function submitUploadProposal() {
+    if (!customer || !uploadPropFile) {
+      c.notify("请选择要上传的方案文件（Excel / Word / PDF / 图片）");
+      return;
+    }
+    const fd = new FormData();
+    fd.append("title", uploadPropTitle.trim() || uploadPropFile.name);
+    fd.append("file", uploadPropFile);
+    await c.run(
+      () => api(`/crm/customers/${encodeURIComponent(customer.id)}/proposals/upload`, { method: "POST", body: fd }),
+      "已上传沟通方案文件",
+    );
+    setUploadPropTitle("");
+    setUploadPropFile(null);
+    loadList();
+    loadDetail(customer.id);
+  }
+
+  function printProposal(prop: Row) {
+    const win = window.open("", "_blank", "width=900,height=720");
+    if (!win) {
+      c.notify("浏览器拦截了打印窗口，请允许弹窗或复制 Markdown");
+      return;
+    }
+    const escaped = String(prop.content_md || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/\n/g, "<br/>");
+    win.document.write(
+      `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${prop.title}</title>` +
+        `<style>body{font-family:"PingFang SC","Noto Sans SC",sans-serif;max-width:780px;margin:32px auto;line-height:1.75;color:#1e293b;padding:0 20px}h1{font-size:20px;border-bottom:2px solid #0f766e;padding-bottom:8px}.content{white-space:pre-wrap;font-size:14px}</style>` +
+        `</head><body><h1>${prop.title}</h1><div class="content">${escaped}</div><script>window.print();</script></body></html>`,
+    );
+    win.document.close();
+  }
+
+  async function openKbDocPreview(docId: string) {
+    try {
+      const full = await api<Row>(`/knowledge/${encodeURIComponent(docId)}`);
+      setKbPreview(full);
+    } catch (e) {
+      c.notify(getError(e));
+    }
+  }
+
+  return (
+    <>
+      <div className="crm-master-detail">
+        {/* Left pane: Customer Directory List */}
+        <div className="card crm-list-pane">
+          <div className="crm-list-pane-head">
+            <div>
+              <strong style={{ fontSize: 15 }}>客户列表（{customers.length}）</strong>
+            </div>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                className="primary"
+                onClick={() =>
+                  setCustModal({
+                    mode: "create",
+                    data: {
+                      name: "",
+                      wechat_name: "",
+                      wechat_remark: "",
+                      source: "微信私域",
+                      follow_level: "B-持续跟进",
+                      deal_status: "潜在沟通",
+                      next_follow_up_at: "",
+                      wechat_tags: "",
+                      budget: "",
+                      summary: "",
+                      initial_followup: "",
+                    },
+                  })
+                }
+              >
+                <Plus size={14} /> 新建客户
+              </button>
+            </div>
+          </div>
+
+          <div className="crm-filter-stack">
+            <div className="crm-search-box">
+              <Search size={14} />
+              <input
+                placeholder="搜姓名 / 微信名 / 备注 / 标签…"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-row-2">
+              <select value={sourceFilter} onChange={(e) => setSourceFilter(e.target.value)}>
+                <option value="">全部来源</option>
+                {SOURCES.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+              <select value={levelFilter} onChange={(e) => setLevelFilter(e.target.value)}>
+                <option value="">全部等级</option>
+                {LEVELS.map((l) => (
+                  <option key={l} value={l}>
+                    {l}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {loading ? (
+            <CartoonLoading compact text="加载客户中…" />
+          ) : !customers.length ? (
+            <Empty
+              title="暂无客户档案"
+              body="可点击上方「新建客户」，或通过「微信与 WorkBuddy 同步」自动从本地微信聊天记录导入。"
+            />
+          ) : (
+            <div className="crm-customer-items">
+              {customers.map((row) => (
+                <button
+                  key={row.id}
+                  className={"crm-customer-item " + (selectedId === row.id ? "active" : "")}
+                  onClick={() => setSelectedId(row.id)}
+                >
+                  <div className="crm-row-title">
+                    <strong>{row.name || row.wechat_name}</strong>
+                    <span className="crm-chip teal">{row.source || "微信私域"}</span>
+                  </div>
+                  <div className="crm-row-sub">
+                    微信：{row.wechat_name} · {row.follow_level} · {row.deal_status}
+                  </div>
+                  <div className="crm-customer-mini-meta">
+                    <span>跟进 {row.followup_count || 0}</span>
+                    <span>家庭 {row.family_count || 0}</span>
+                    <span>保单 {row.policy_count || 0}</span>
+                    {row.next_follow_up_at && <span className="due">下次 {row.next_follow_up_at}</span>}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Right pane: Customer 360 Detail */}
+        <div className="crm-detail-pane">
+          {!selectedId ? (
+            <Card>
+              <Empty
+                title="请选择左侧客户查看 360° 档案"
+                body="支持跟进记录、腾讯会议/录音豆纪要、家庭成员与体检报告 AI 总结、家庭保单续保、产品库智能推荐及共享知识库直达。"
+              />
+            </Card>
+          ) : detailLoading && !customer ? (
+            <Card>
+              <CartoonLoading compact text="正在加载客户 360° 档案…" />
+            </Card>
+          ) : !customer ? (
+            <Card>
+              <Empty title="未找到该客户档案" body="请选择其他客户。" />
+            </Card>
+          ) : (
+            <>
+              <Card>
+                <div className="crm-profile-header">
+                  <div>
+                    <div className="crm-row-title">
+                      <h2 style={{ margin: 0, fontSize: 20 }}>{customer.name}</h2>
+                      <span className="crm-chip teal">{customer.source || "微信私域"}</span>
+                      <span className="crm-chip neutral">{customer.follow_level}</span>
+                      <Badge value={customer.deal_status || "潜在沟通"} />
+                      {customer.has_proposal && <span className="crm-chip good">已出方案</span>}
+                    </div>
+                    <p className="crm-row-sub" style={{ marginTop: 6 }}>
+                      微信名称：<strong>{customer.wechat_name}</strong>
+                      {customer.wechat_remark ? `（备注：${customer.wechat_remark}）` : ""} · 手机：
+                      {customer.phone || "未登记"} · 预算：{customer.budget || "待确认"} · 下次跟进：
+                      <strong>{customer.next_follow_up_at || "未设置"}</strong>
+                    </p>
+                    <p className="crm-row-sub">
+                      共享知识库专属目录：<code>{customer.kb_category_path || "7-客户档案"}</code>
+                      {Array.isArray(customer.wechat_tags) && customer.wechat_tags.length > 0 && (
+                        <>
+                          {" "}
+                          · 标签：
+                          {customer.wechat_tags.map((t: string) => (
+                            <span key={t} className="crm-chip neutral" style={{ marginLeft: 4 }}>
+                              {t}
+                            </span>
+                          ))}
+                        </>
+                      )}
+                    </p>
+                    {customer.summary && <p className="crm-profile-summary">{customer.summary}</p>}
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-start" }}>
+                    {customer.kb_category_id && c.can("knowledge") && (
+                      <button onClick={() => c.go("knowledge", customer.kb_category_id)}>
+                        <BookOpen size={14} /> 知识库档案
+                      </button>
+                    )}
+                    {!customer.read_only && (
+                      <>
+                        <button
+                          onClick={() =>
+                            setCustModal({
+                              mode: "edit",
+                              data: {
+                                ...customer,
+                                wechat_tags: (customer.wechat_tags || []).join("，"),
+                              },
+                            })
+                          }
+                        >
+                          <Pencil size={14} /> 编辑档案
+                        </button>
+                        <button onClick={() => void handleDeleteCustomer(customer.id)} title="删除客户">
+                          <Trash2 size={14} />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {pendingReviews.length > 0 && (
+                  <div className="crm-pending-banner">
+                    <span>
+                      该客户有 <strong>{pendingReviews.length}</strong> 条最新微信聊天 AI 归纳待检阅审批
+                    </span>
+                    <button className="primary" onClick={() => c.go("crm-inbox")}>
+                      <CheckCircle2 size={14} /> 立即检阅采纳
+                    </button>
+                  </div>
+                )}
+
+                <div className="crm-tabs">
+                  {[
+                    ["followups", `跟进与沟通纪要 (${followups.length})`, MessageSquareText],
+                    ["family_medical", `家庭成员与体检报告 (${familyMembers.length}/${reports.length})`, HeartPulse],
+                    ["policies", `家庭保单 (${policies.length})`, Shield],
+                    ["proposals", `产品智能推荐与方案 (${proposals.length})`, Sparkles],
+                    ["kb", `共享知识库档案 (${kbDocs.length})`, BookOpen],
+                  ].map(([key, label, Icon]: any) => (
+                    <button
+                      key={key}
+                      className={"crm-tab " + (tab === key ? "active" : "")}
+                      onClick={() => setTab(key)}
+                    >
+                      <Icon size={14} /> {label}
+                    </button>
+                  ))}
+                </div>
+              </Card>
+
+              {/* TAB 1: Follow-ups & Meeting Minutes */}
+              {tab === "followups" && (
+                <Card title="跟进时间轴与沟通纪要" subtitle="支持手工跟进、当日追加修改、录入腾讯会议/飞书录音豆纪要，及微信 AI 自动归纳">
+                  {!customer.read_only && (
+                    <div className="crm-subform">
+                      <div className="crm-form-row-3">
+                        <select value={fuType} onChange={(e) => setFuType(e.target.value)}>
+                          <option value="manual">日常人工跟进</option>
+                          <option value="meeting_minutes">腾讯会议 / 飞书录音豆沟通纪要</option>
+                          <option value="proposal_comm">产品方案沟通记录</option>
+                        </select>
+                        <input
+                          type="date"
+                          value={fuNextDate}
+                          onChange={(e) => setFuNextDate(e.target.value)}
+                          title="下次跟进日期（可选）"
+                        />
+                        <label className="crm-checkbox-label">
+                          <input
+                            type="checkbox"
+                            checked={fuSyncKb || fuType === "meeting_minutes"}
+                            onChange={(e) => setFuSyncKb(e.target.checked)}
+                          />
+                          <span>同步归档至知识库 7-客户档案</span>
+                        </label>
+                      </div>
+                      <input
+                        placeholder="一句话结论性总结（例如：1.0方案已沟通，客户重点关注配偶甲状腺结节核保）"
+                        value={fuSummary}
+                        onChange={(e) => setFuSummary(e.target.value)}
+                      />
+                      <textarea
+                        rows={3}
+                        placeholder="详细沟通记录 / 粘贴腾讯会议或飞书录音豆 Markdown 纪要（可选）…"
+                        value={fuRaw}
+                        onChange={(e) => setFuRaw(e.target.value)}
+                      />
+                      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                        <button className="primary" onClick={() => void submitFollowup()}>
+                          <Plus size={14} /> 保存跟进 / 纪要
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {followups.length ? (
+                    <div className="crm-timeline">
+                      {followups.map((fu) => (
+                        <div className="crm-timeline-item" key={fu.id}>
+                          <div className="crm-timeline-head">
+                            <div className="crm-row-title">
+                              <strong>{fu.contact_date || fmt(fu.created_at)}</strong>
+                              <span className="crm-chip teal">
+                                {fu.record_type === "wechat_ai"
+                                  ? "微信AI归纳"
+                                  : fu.record_type === "meeting_minutes"
+                                    ? "会议/录音纪要"
+                                    : fu.record_type === "proposal_comm"
+                                      ? "方案沟通"
+                                      : "人工跟进"}
+                              </span>
+                              {fu.source_ref && <span className="crm-row-sub">{fu.source_ref}</span>}
+                            </div>
+                            <div style={{ display: "flex", gap: 6 }}>
+                              {fu.kb_doc_id && (
+                                <button className="text-button" onClick={() => void openKbDocPreview(fu.kb_doc_id)}>
+                                  查看知识库归档
+                                </button>
+                              )}
+                              {!customer.read_only && (
+                                <>
+                                  <button
+                                    className="text-button"
+                                    onClick={() => setEditingFu({ ...fu })}
+                                    title="当日跟进多次可直接编辑追加"
+                                  >
+                                    编辑/追加
+                                  </button>
+                                  <button
+                                    className="text-button"
+                                    onClick={async () => {
+                                      await c.run(() => del(`/crm/followups/${encodeURIComponent(fu.id)}`), "已删除跟进记录");
+                                      loadDetail(customer.id);
+                                    }}
+                                  >
+                                    删除
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                          <p className="crm-timeline-summary">{fu.summary}</p>
+                          {fu.next_action && <p className="crm-row-sub">下一步建议：{fu.next_action}</p>}
+                          {fu.raw_content && (
+                            <details>
+                              <summary className="crm-details-summary">展开原始纪要 / 聊天节选</summary>
+                              <pre className="crm-code-pre">{fu.raw_content}</pre>
+                            </details>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <Empty title="暂无跟进记录" body="可在上方录入沟通跟进，或等待微信聊天同步后自动归纳生成。" />
+                  )}
+                </Card>
+              )}
+
+              {/* TAB 2: Family Members & Medical Reports */}
+              {tab === "family_medical" && (
+                <>
+                  <Card
+                    title="家庭成员档案"
+                    subtitle="按家庭成员维护年龄、职业与基础体况，方便体检报告和保单按人挂接"
+                    action={
+                      !customer.read_only ? (
+                        <button
+                          className="primary"
+                          onClick={() =>
+                            setMemberModal({ name: "", relation: "配偶", age: "", occupation: "", health_notes: "" })
+                          }
+                        >
+                          <UserPlus size={14} /> 添加家庭成员
+                        </button>
+                      ) : null
+                    }
+                  >
+                    <div className="crm-member-grid">
+                      {familyMembers.map((m) => (
+                        <div className="crm-member-card" key={m.id}>
+                          <div className="crm-row-title">
+                            <strong>{m.name}</strong>
+                            <span className="crm-chip neutral">{m.relation || "家人"}</span>
+                            {m.age && <span className="crm-row-sub">{m.age}岁</span>}
+                          </div>
+                          <p className="crm-row-sub">职业：{m.occupation || "未填写"}</p>
+                          <p className="crm-row-sub">体况备注：{m.health_notes || "暂无异常备注"}</p>
+                          {!customer.read_only && (
+                            <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
+                              <button className="text-button" onClick={() => setMemberModal({ ...m })}>
+                                编辑
+                              </button>
+                              <button
+                                className="text-button"
+                                onClick={async () => {
+                                  await c.run(
+                                    () =>
+                                      del(
+                                        `/crm/customers/${encodeURIComponent(customer.id)}/family-members/${encodeURIComponent(m.id)}`,
+                                      ),
+                                    "已移除家庭成员",
+                                  );
+                                  loadDetail(customer.id);
+                                }}
+                              >
+                                移除
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </Card>
+
+                  <Card
+                    title="体检报告上传与 AI 异常结构化总结"
+                    subtitle="上传 PDF/Word/文本或粘贴异常指标，自动按核保结构生成异常分级与健康告知关注点，并支持后续复查增量更新"
+                  >
+                    {!customer.read_only && (
+                      <div className="crm-subform">
+                        <div className="crm-form-row-3">
+                          <select value={medMemberId} onChange={(e) => setMedMemberId(e.target.value)}>
+                            {familyMembers.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.name}（{m.relation}）
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="date"
+                            value={medDate}
+                            onChange={(e) => setMedDate(e.target.value)}
+                            title="体检日期"
+                          />
+                          <input
+                            type="file"
+                            accept=".pdf,.docx,.md,.txt,.png,.jpg,.jpeg"
+                            onChange={(e) => setMedFile(e.target.files?.[0] || null)}
+                          />
+                        </div>
+                        <textarea
+                          rows={3}
+                          placeholder="粘贴体检报告异常结论（如：甲状腺右叶见4mm结节 TI-RADS 3级，轻度脂肪肝，甘油三酯偏高…）"
+                          value={medText}
+                          onChange={(e) => setMedText(e.target.value)}
+                        />
+                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                          <button className="primary" onClick={() => void submitMedicalReport()}>
+                            <HeartPulse size={14} /> 上传并生成体检异常总结
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {reports.length ? (
+                      <div className="crm-timeline">
+                        {reports.map((rep) => (
+                          <div className="crm-timeline-item" key={rep.id}>
+                            <div className="crm-timeline-head">
+                              <div className="crm-row-title">
+                                <strong>{rep.title}</strong>
+                                <span className="crm-chip neutral">
+                                  {rep.member_name}（{rep.relation}）
+                                </span>
+                                <span className="crm-row-sub">
+                                  已更新 {rep.updated_count || 1} 版 · {rep.report_date}
+                                </span>
+                              </div>
+                              <div style={{ display: "flex", gap: 6 }}>
+                                {rep.file_id && (
+                                  <a className="crm-btn-link small" href={`/api/crm/files/${rep.file_id}`} download>
+                                    <Download size={12} /> 原件
+                                  </a>
+                                )}
+                                {!customer.read_only && (
+                                  <>
+                                    <button
+                                      onClick={() => setRefreshMedModal({ id: rep.id, appendText: "" })}
+                                      title="补充新复查报告并一键刷新合并最新异常总结"
+                                    >
+                                      <RefreshCw size={12} /> 增量更新总结
+                                    </button>
+                                    <button
+                                      onClick={async () => {
+                                        await c.run(
+                                          () => del(`/crm/medical-reports/${encodeURIComponent(rep.id)}`),
+                                          "已删除体检报告",
+                                        );
+                                        loadDetail(customer.id);
+                                      }}
+                                    >
+                                      <Trash2 size={12} />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            {Array.isArray(rep.abnormal_items) && rep.abnormal_items.length > 0 && (
+                              <div className="crm-sync-detail-chips" style={{ margin: "8px 0" }}>
+                                {rep.abnormal_items.map((ab: Row, i: number) => (
+                                  <span
+                                    key={i}
+                                    className={
+                                      "crm-chip " +
+                                      (ab.severity === "高关注"
+                                        ? "danger"
+                                        : ab.severity === "中度观察"
+                                          ? "warn"
+                                          : "neutral")
+                                    }
+                                  >
+                                    {ab.item}（{ab.severity}）
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            <pre className="crm-code-pre">{rep.ai_summary}</pre>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <Empty title="暂无体检报告" body="上传家庭成员体检报告后，AI 将按核保维度沉淀结构化异常总结。" />
+                    )}
+                  </Card>
+                </>
+              )}
+
+              {/* TAB 3: Family Policies */}
+              {tab === "policies" && (
+                <Card
+                  title="家庭保单与续保提醒"
+                  subtitle={`在管保单 ${policies.length} 单 · 家庭年缴总保费 ¥${totalPremium.toLocaleString()} · 未来 30 天到期保单自动进入看板预警`}
+                  action={
+                    !customer.read_only ? (
+                      <button
+                        className="primary"
+                        onClick={() => {
+                          setPolicyFile(null);
+                          setPolicyModal({
+                            member_name: familyMembers[0]?.name || customer.name || "本人",
+                            relation: familyMembers[0]?.relation || "本人",
+                            category: "医疗险",
+                            product_name: "",
+                            insurer: "",
+                            policy_no: "",
+                            coverage_amount: "",
+                            annual_premium: "",
+                            payment_years: "",
+                            effective_date: "",
+                            renewal_date: "",
+                            status: "生效中",
+                            notes: "",
+                          });
+                        }}
+                      >
+                        <Plus size={14} /> 录入家庭保单
+                      </button>
+                    ) : null
+                  }
+                >
+                  {policies.length ? (
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>被保人</th>
+                          <th>险种 / 产品</th>
+                          <th>保险公司</th>
+                          <th>保额</th>
+                          <th>年交保费</th>
+                          <th>下次续保/到期日</th>
+                          <th>状态</th>
+                          <th>操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {policies.map((pol) => (
+                          <tr key={pol.id}>
+                            <td>
+                              <strong>{pol.member_name}</strong>
+                              <div className="crm-row-sub">{pol.relation}</div>
+                            </td>
+                            <td>
+                              <span className="crm-chip teal">{pol.category}</span>{" "}
+                              <strong>{pol.product_name}</strong>
+                              {pol.policy_no && <div className="crm-row-sub">保单号：{pol.policy_no}</div>}
+                            </td>
+                            <td>{pol.insurer || "—"}</td>
+                            <td>{pol.coverage_amount || "—"}</td>
+                            <td>¥{Number(pol.annual_premium || 0).toLocaleString()}</td>
+                            <td>{pol.renewal_date || "—"}</td>
+                            <td>
+                              <Badge value={pol.status || "生效中"} />
+                            </td>
+                            <td>
+                              <div style={{ display: "flex", gap: 6 }}>
+                                {pol.file_id && (
+                                  <a className="crm-btn-link small" href={`/api/crm/files/${pol.file_id}`} download>
+                                    <Download size={12} /> 保单
+                                  </a>
+                                )}
+                                {!customer.read_only && (
+                                  <button
+                                    className="text-button"
+                                    onClick={async () => {
+                                      await c.run(() => del(`/crm/policies/${encodeURIComponent(pol.id)}`), "已删除保单");
+                                      loadDetail(customer.id);
+                                    }}
+                                  >
+                                    删除
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  ) : (
+                    <Empty
+                      title="暂无家庭保单记录"
+                      body="记录父母、配偶及子女的已有保单，方便后续做保单体检、缺口诊断与到期续保提醒。"
+                    />
+                  )}
+                </Card>
+              )}
+
+              {/* TAB 4: Product Recommendation & Proposals */}
+              {tab === "proposals" && (
+                <>
+                  <Card
+                    title="AI 联动「2-产品库」智能推荐与出方案"
+                    subtitle="自动结合该客户家庭成员、体检报告异常、已有保单及共享知识库 2-产品库条款，输出排版清晰的可打印方案"
+                  >
+                    <div className="crm-subform">
+                      <textarea
+                        rows={2}
+                        placeholder="补充本次方案要求（如：一家三口年预算1.2万，老公甲状腺结节3级，希望优先配齐百万医疗和重疾险对比表）…"
+                        value={proposalDemand}
+                        onChange={(e) => setProposalDemand(e.target.value)}
+                      />
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                        <span className="crm-row-sub">
+                          自动检索共享知识库 <code>2-产品库</code> 与 <code>1-老板说明书</code>，方案同步归档至{" "}
+                          <code>{customer.kb_category_path}</code>
+                        </span>
+                        <button
+                          className="primary"
+                          onClick={() => void runProductRecommendation()}
+                          disabled={proposalBusy || customer.read_only}
+                        >
+                          <Sparkles size={14} /> {proposalBusy ? "正在匹配产品库并生成方案…" : "AI 智能匹配产品并出方案"}
+                        </button>
+                      </div>
+                    </div>
+
+                    {!customer.read_only && (
+                      <div className="crm-upload-proposal-row">
+                        <strong>或上传已有沟通方案文件（Excel / Word / PDF / 图片）：</strong>
+                        <input
+                          placeholder="方案标题（可选，如：一家四口1.0配置表）"
+                          value={uploadPropTitle}
+                          onChange={(e) => setUploadPropTitle(e.target.value)}
+                        />
+                        <input
+                          type="file"
+                          accept=".xlsx,.xls,.csv,.docx,.doc,.pdf,.png,.jpg,.jpeg,.md"
+                          onChange={(e) => setUploadPropFile(e.target.files?.[0] || null)}
+                        />
+                        <button onClick={() => void submitUploadProposal()}>
+                          <Upload size={14} /> 上传留存
+                        </button>
+                      </div>
+                    )}
+                  </Card>
+
+                  <Card title={`已留存方案（${proposals.length}）`}>
+                    {proposals.length ? (
+                      <div className="crm-timeline">
+                        {proposals.map((prop) => (
+                          <div className="crm-timeline-item" key={prop.id}>
+                            <div className="crm-timeline-head">
+                              <div className="crm-row-title">
+                                <FileText size={15} />
+                                <strong>{prop.title}</strong>
+                                <span className="crm-chip teal">
+                                  {prop.proposal_type === "ai_recommended" ? "AI产品库推荐方案" : "上传附件方案"}
+                                </span>
+                                <span className="crm-row-sub">{fmt(prop.created_at)}</span>
+                              </div>
+                              <div style={{ display: "flex", gap: 6 }}>
+                                {prop.content_md && (
+                                  <>
+                                    <button onClick={() => printProposal(prop)}>
+                                      <Printer size={13} /> 打印 / 导出PDF
+                                    </button>
+                                    <button
+                                      onClick={() => {
+                                        void navigator.clipboard?.writeText(prop.content_md);
+                                        c.notify("已复制方案正文");
+                                      }}
+                                    >
+                                      <Copy size={13} /> 复制
+                                    </button>
+                                  </>
+                                )}
+                                {prop.file_id && (
+                                  <a className="crm-btn-link small" href={`/api/crm/files/${prop.file_id}`} download>
+                                    <Download size={13} /> 下载 {prop.file_name}
+                                  </a>
+                                )}
+                                {!customer.read_only && (
+                                  <button
+                                    onClick={async () => {
+                                      await c.run(
+                                        () => del(`/crm/proposals/${encodeURIComponent(prop.id)}`),
+                                        "已删除方案",
+                                      );
+                                      loadDetail(customer.id);
+                                    }}
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            {Array.isArray(prop.matched_kb_titles) && prop.matched_kb_titles.length > 0 && (
+                              <p className="crm-row-sub" style={{ marginTop: 6 }}>
+                                引用共享知识库产品资料：{prop.matched_kb_titles.join("、")}
+                              </p>
+                            )}
+                            {prop.content_md && <pre className="crm-code-pre">{prop.content_md}</pre>}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <Empty title="暂无方案记录" body="点击上方按钮让 AI 联动产品库一键生成对比方案，或上传您的 Excel 家庭保障表。" />
+                    )}
+                  </Card>
+                </>
+              )}
+
+              {/* TAB 5: Shared Knowledge Base Archive */}
+              {tab === "kb" && (
+                <Card
+                  title={`共享知识库专属目录：${customer.kb_category_path || "7-客户档案"}`}
+                  subtitle="该客户所有微信聊天归纳、聊天原文、体检报告总结、沟通纪要及推荐方案均自动归档于共享知识库末尾「7-客户档案」主目录中"
+                  action={
+                    customer.kb_category_id && c.can("knowledge") ? (
+                      <button className="primary" onClick={() => c.go("knowledge", customer.kb_category_id)}>
+                        <BookOpen size={14} /> 在共享知识库中管理此目录
+                      </button>
+                    ) : null
+                  }
+                >
+                  <Notice>
+                    隐私保护已启用：<code>7-客户档案</code> 下的私人微信聊天与客户体检资料默认<strong>不会</strong>被公域获客 AI 写手自动引用，仅在 CRM 服务客户或人工显式置顶时使用。
+                  </Notice>
+                  {kbDocs.length ? (
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>知识文档标题</th>
+                          <th>归档目录</th>
+                          <th>状态</th>
+                          <th>字数</th>
+                          <th>更新时间</th>
+                          <th>操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {kbDocs.map((d) => (
+                          <tr key={d.id}>
+                            <td>
+                              <strong>{d.title}</strong>
+                            </td>
+                            <td>
+                              <code>{d.category_path}</code>
+                            </td>
+                            <td>
+                              <Badge value={d.status} />
+                            </td>
+                            <td>{d.characters}</td>
+                            <td>{fmt(d.updated_at)}</td>
+                            <td>
+                              <button className="text-button" onClick={() => void openKbDocPreview(d.id)}>
+                                查看全文
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  ) : (
+                    <Empty title="该客户知识库目录下暂无文档" body="同步微信聊天记录、上传体检报告或生成方案后，将自动沉淀到这里。" />
+                  )}
+                </Card>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Modal: Create / Edit Customer */}
+      {custModal && (
+        <Modal
+          title={custModal.mode === "create" ? "新建 CRM 客户档案" : "编辑客户档案"}
+          onClose={() => setCustModal(null)}
+        >
+          <div style={{ display: "grid", gap: 10 }}>
+            <div className="crm-form-row-2">
+              <Field label="客户姓名 *">
+                <input
+                  value={custModal.data.name || ""}
+                  onChange={(e) => setCustModal({ ...custModal, data: { ...custModal.data, name: e.target.value } })}
+                />
+              </Field>
+              <Field label="微信名称（用于知识库 7-客户档案 归档）*">
+                <input
+                  value={custModal.data.wechat_name || ""}
+                  onChange={(e) =>
+                    setCustModal({ ...custModal, data: { ...custModal.data, wechat_name: e.target.value } })
+                  }
+                />
+              </Field>
+            </div>
+            <div className="crm-form-row-3">
+              <Field label="客户来源">
+                <select
+                  value={custModal.data.source || "微信私域"}
+                  onChange={(e) => setCustModal({ ...custModal, data: { ...custModal.data, source: e.target.value } })}
+                >
+                  {SOURCES.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="跟进等级">
+                <select
+                  value={custModal.data.follow_level || "B-持续跟进"}
+                  onChange={(e) =>
+                    setCustModal({ ...custModal, data: { ...custModal.data, follow_level: e.target.value } })
+                  }
+                >
+                  {LEVELS.map((l) => (
+                    <option key={l} value={l}>
+                      {l}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="成交状态">
+                <select
+                  value={custModal.data.deal_status || "潜在沟通"}
+                  onChange={(e) =>
+                    setCustModal({ ...custModal, data: { ...custModal.data, deal_status: e.target.value } })
+                  }
+                >
+                  {DEAL_STATUSES.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+            <div className="crm-form-row-3">
+              <Field label="微信备注">
+                <input
+                  value={custModal.data.wechat_remark || ""}
+                  onChange={(e) =>
+                    setCustModal({ ...custModal, data: { ...custModal.data, wechat_remark: e.target.value } })
+                  }
+                />
+              </Field>
+              <Field label="预算区间">
+                <input
+                  value={custModal.data.budget || ""}
+                  placeholder="如：年交1万-1.5万"
+                  onChange={(e) => setCustModal({ ...custModal, data: { ...custModal.data, budget: e.target.value } })}
+                />
+              </Field>
+              <Field label="下次跟进日期">
+                <input
+                  type="date"
+                  value={custModal.data.next_follow_up_at || ""}
+                  onChange={(e) =>
+                    setCustModal({ ...custModal, data: { ...custModal.data, next_follow_up_at: e.target.value } })
+                  }
+                />
+              </Field>
+            </div>
+            <Field label="微信标签（逗号分隔）">
+              <input
+                value={custModal.data.wechat_tags || ""}
+                placeholder="例如：抖音，宝妈，关注重疾"
+                onChange={(e) =>
+                  setCustModal({ ...custModal, data: { ...custModal.data, wechat_tags: e.target.value } })
+                }
+              />
+            </Field>
+            <Field label="客户基本情况与核心需求">
+              <textarea
+                rows={3}
+                value={custModal.data.summary || ""}
+                onChange={(e) => setCustModal({ ...custModal, data: { ...custModal.data, summary: e.target.value } })}
+              />
+            </Field>
+            {custModal.mode === "create" && (
+              <Field label="首次沟通记录（可选）">
+                <input
+                  value={custModal.data.initial_followup || ""}
+                  placeholder="如：抖音私信加微信，初步了解家庭成员情况"
+                  onChange={(e) =>
+                    setCustModal({ ...custModal, data: { ...custModal.data, initial_followup: e.target.value } })
+                  }
+                />
+              </Field>
+            )}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button onClick={() => setCustModal(null)}>取消</button>
+              <button className="primary" onClick={() => void saveCustomerModal()}>
+                保存客户
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* Modal: Edit Followup */}
+      {editingFu && (
+        <Modal title="编辑 / 追加跟进记录" onClose={() => setEditingFu(null)}>
+          <div style={{ display: "grid", gap: 10 }}>
+            <Field label="跟进总结">
+              <textarea
+                rows={3}
+                value={editingFu.summary || ""}
+                onChange={(e) => setEditingFu({ ...editingFu, summary: e.target.value })}
+              />
+            </Field>
+            <Field label="原始沟通记录 / 纪要详情">
+              <textarea
+                rows={4}
+                value={editingFu.raw_content || ""}
+                onChange={(e) => setEditingFu({ ...editingFu, raw_content: e.target.value })}
+              />
+            </Field>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button onClick={() => setEditingFu(null)}>取消</button>
+              <button className="primary" onClick={() => void submitEditFollowup()}>
+                保存修改
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* Modal: Family Member */}
+      {memberModal && (
+        <Modal title={memberModal.id ? "编辑家庭成员" : "新增家庭成员"} onClose={() => setMemberModal(null)}>
+          <div style={{ display: "grid", gap: 10 }}>
+            <div className="crm-form-row-2">
+              <Field label="成员姓名 / 称呼 *">
+                <input
+                  value={memberModal.name || ""}
+                  onChange={(e) => setMemberModal({ ...memberModal, name: e.target.value })}
+                />
+              </Field>
+              <Field label="与客户关系">
+                <select
+                  value={memberModal.relation || "家人"}
+                  onChange={(e) => setMemberModal({ ...memberModal, relation: e.target.value })}
+                >
+                  {["本人", "配偶", "父亲", "母亲", "儿子", "女儿", "岳父", "岳母", "其他"].map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+            <div className="crm-form-row-2">
+              <Field label="年龄">
+                <input
+                  value={memberModal.age || ""}
+                  placeholder="如：35"
+                  onChange={(e) => setMemberModal({ ...memberModal, age: e.target.value })}
+                />
+              </Field>
+              <Field label="职业类别">
+                <input
+                  value={memberModal.occupation || ""}
+                  placeholder="如：1类 互联网文职"
+                  onChange={(e) => setMemberModal({ ...memberModal, occupation: e.target.value })}
+                />
+              </Field>
+            </div>
+            <Field label="健康与体况备注">
+              <textarea
+                rows={2}
+                value={memberModal.health_notes || ""}
+                placeholder="如：甲状腺结节3级、轻度脂肪肝"
+                onChange={(e) => setMemberModal({ ...memberModal, health_notes: e.target.value })}
+              />
+            </Field>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button onClick={() => setMemberModal(null)}>取消</button>
+              <button className="primary" onClick={() => void saveFamilyMember()}>
+                保存成员
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* Modal: Incremental Refresh Medical Report */}
+      {refreshMedModal && (
+        <Modal title="补充复查记录并刷新体检异常总结" onClose={() => setRefreshMedModal(null)}>
+          <div style={{ display: "grid", gap: 10 }}>
+            <Field label="补充最新复查 / 体检变化内容">
+              <textarea
+                rows={4}
+                value={refreshMedModal.appendText}
+                placeholder="例如：2026-12 复查 B 超，甲状腺结节大小无变化，TI-RADS 降为 2 级…"
+                onChange={(e) => setRefreshMedModal({ ...refreshMedModal, appendText: e.target.value })}
+              />
+            </Field>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button onClick={() => setRefreshMedModal(null)}>取消</button>
+              <button className="primary" onClick={() => void submitRefreshMedical()}>
+                重新归纳并更新知识库
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* Modal: Add Family Policy */}
+      {policyModal && (
+        <Modal title="录入客户家庭保单" onClose={() => setPolicyModal(null)}>
+          <div style={{ display: "grid", gap: 10 }}>
+            <div className="crm-form-row-3">
+              <Field label="被保人">
+                <input
+                  value={policyModal.member_name || ""}
+                  onChange={(e) => setPolicyModal({ ...policyModal, member_name: e.target.value })}
+                />
+              </Field>
+              <Field label="关系">
+                <input
+                  value={policyModal.relation || ""}
+                  onChange={(e) => setPolicyModal({ ...policyModal, relation: e.target.value })}
+                />
+              </Field>
+              <Field label="险种分类">
+                <select
+                  value={policyModal.category || "医疗险"}
+                  onChange={(e) => setPolicyModal({ ...policyModal, category: e.target.value })}
+                >
+                  {POLICY_CATS.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+            <div className="crm-form-row-2">
+              <Field label="产品名称 *">
+                <input
+                  value={policyModal.product_name || ""}
+                  onChange={(e) => setPolicyModal({ ...policyModal, product_name: e.target.value })}
+                />
+              </Field>
+              <Field label="保险公司">
+                <input
+                  value={policyModal.insurer || ""}
+                  onChange={(e) => setPolicyModal({ ...policyModal, insurer: e.target.value })}
+                />
+              </Field>
+            </div>
+            <div className="crm-form-row-3">
+              <Field label="保额">
+                <input
+                  value={policyModal.coverage_amount || ""}
+                  placeholder="如：50万 / 400万"
+                  onChange={(e) => setPolicyModal({ ...policyModal, coverage_amount: e.target.value })}
+                />
+              </Field>
+              <Field label="年交保费（元）">
+                <input
+                  type="number"
+                  value={policyModal.annual_premium || ""}
+                  onChange={(e) => setPolicyModal({ ...policyModal, annual_premium: e.target.value })}
+                />
+              </Field>
+              <Field label="下次续保/到期日">
+                <input
+                  type="date"
+                  value={policyModal.renewal_date || ""}
+                  onChange={(e) => setPolicyModal({ ...policyModal, renewal_date: e.target.value })}
+                />
+              </Field>
+            </div>
+            <Field label="保单附件（PDF / 图片，可选）">
+              <input
+                type="file"
+                accept=".pdf,.png,.jpg,.jpeg,.docx"
+                onChange={(e) => setPolicyFile(e.target.files?.[0] || null)}
+              />
+            </Field>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button onClick={() => setPolicyModal(null)}>取消</button>
+              <button className="primary" onClick={() => void submitPolicy()}>
+                保存保单
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* Modal: Preview KB Doc */}
+      {kbPreview && (
+        <Modal title={kbPreview.title} onClose={() => setKbPreview(null)}>
+          <div style={{ display: "grid", gap: 10 }}>
+            <div className="crm-row-sub">
+              知识库路径：<code>{kbPreview.category_path}</code>
+            </div>
+            <pre className="crm-code-pre">{kbPreview.text}</pre>
+          </div>
+        </Modal>
+      )}
+    </>
+  );
+}

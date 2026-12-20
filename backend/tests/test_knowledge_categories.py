@@ -29,7 +29,7 @@ def test_leaf_required_and_preview_confirm_destination(env):
     roots=tree.json()['tree']
     assert [root['name'] for root in roots] == [
         '0-录音处理', '1-老板说明书', '2-产品库', '3-客户需求库',
-        '4-素材案例库', '5-方法论库', '6-内容生产',
+        '4-素材案例库', '5-方法论库', '6-内容生产', '7-客户档案',
     ]
     r=upload(c);assert r.status_code==200,r.text
     batch=r.json();assert batch['category_path']=='2-产品库/重疾险/长期/终身重疾险'

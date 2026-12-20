@@ -1,0 +1,955 @@
+"""FastAPI routes for the parallel CRM system (`/api/crm/*`)."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse
+
+from ..db import Record, as_record, business_today, live_record, mark_deleted, now, uid
+from ..knowledge import shared_documents, text_from
+from ..knowledge_categories import ensure_customer_category, is_customer_category
+from ..permissions import has_feature
+from ..security import can_record
+from .ai_pipeline import (
+    DEFAULT_SOURCE_TAG_RULES,
+    DEFAULT_SUMMARY_SKILL_PROMPT,
+    generate_product_recommendation,
+    normalize_conversation_item,
+    parse_wechat_upload_files,
+    scan_local_wechat_export_dir,
+    summarize_medical_report,
+)
+from .service import (
+    CUSTOMER_SOURCES,
+    DEAL_STATUSES,
+    FOLLOW_LEVELS,
+    POLICY_CATEGORIES,
+    approve_review_item,
+    create_customer,
+    create_followup,
+    find_customer_by_wechat,
+    get_crm_dashboard_summary,
+    get_sync_config_row,
+    ingest_wechat_conversations,
+    public_sync_config,
+    require_crm_row,
+    resolve_user_by_sync_token,
+    rotate_sync_token,
+    save_crm_binary_file,
+    send_wecom_crm_reminders,
+    update_customer,
+    upsert_customer_kb_doc,
+    visible_crm,
+)
+from .workbuddy_skill import build_workbuddy_skill_zip
+
+
+def register_crm(app, get_db, current, audit, authenticated_user):
+    """Attach all parallel CRM routes to the FastAPI application."""
+
+    def _auth_cookie_or_sync_token(request: Request, db):
+        token = request.headers.get('x-crm-sync-token') or request.headers.get('X-CRM-Sync-Token')
+        if token:
+            user = resolve_user_by_sync_token(db, token)
+            if not user:
+                raise HTTPException(401, '无效或已失效的 CRM 微信同步密钥（X-CRM-Sync-Token）')
+            if not has_feature(db, user, 'crm-wechat-sync'):
+                raise HTTPException(403, '该账号未获授权使用微信同步功能')
+            return user, 'token'
+        return authenticated_user(request, db), 'cookie'
+
+    @app.get('/api/crm/meta')
+    def crm_meta(user=Depends(current)):
+        return {
+            'follow_levels': list(FOLLOW_LEVELS),
+            'sources': list(CUSTOMER_SOURCES),
+            'deal_statuses': list(DEAL_STATUSES),
+            'policy_categories': list(POLICY_CATEGORIES),
+        }
+
+    @app.get('/api/crm/overview')
+    def crm_overview(user=Depends(current), db=Depends(get_db)):
+        summary = get_crm_dashboard_summary(db, user)
+        recent_runs = [as_record(r) for r in visible_crm(db, user, 'crm_wechat_sync_run')[:8]]
+        cfg = public_sync_config(get_sync_config_row(db, user))
+        return {
+            **summary,
+            'recent_sync_runs': recent_runs,
+            'sync_status': {
+                'has_sync_token': cfg['has_sync_token'],
+                'local_export_dir': cfg.get('local_export_dir') or '',
+                'last_sync_at': cfg.get('last_sync_at'),
+                'filter_mode': cfg.get('filter_mode') or 'ai_business',
+            },
+        }
+
+    # --- Customers CRUD & 360 Detail ---
+    @app.get('/api/crm/customers')
+    def list_customers(
+        q: str = '',
+        source: str = '',
+        follow_level: str = '',
+        deal_status: str = '',
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        customers = visible_crm(db, user, 'crm_customer')
+        followups = visible_crm(db, user, 'crm_followup')
+        policies = visible_crm(db, user, 'crm_policy')
+        reports = visible_crm(db, user, 'crm_medical_report')
+        proposals = visible_crm(db, user, 'crm_proposal')
+
+        fu_counts: dict[str, int] = {}
+        for r in followups:
+            cid = (r.payload or {}).get('customer_id')
+            if cid:
+                fu_counts[cid] = fu_counts.get(cid, 0) + 1
+        pol_counts: dict[str, int] = {}
+        for r in policies:
+            cid = (r.payload or {}).get('customer_id')
+            if cid:
+                pol_counts[cid] = pol_counts.get(cid, 0) + 1
+        rep_counts: dict[str, int] = {}
+        for r in reports:
+            cid = (r.payload or {}).get('customer_id')
+            if cid:
+                rep_counts[cid] = rep_counts.get(cid, 0) + 1
+        prop_counts: dict[str, int] = {}
+        for r in proposals:
+            cid = (r.payload or {}).get('customer_id')
+            if cid:
+                prop_counts[cid] = prop_counts.get(cid, 0) + 1
+
+        q_low = q.strip().lower()
+        out = []
+        for row in customers:
+            p = row.payload or {}
+            if source and p.get('source') != source:
+                continue
+            if follow_level and p.get('follow_level') != follow_level:
+                continue
+            if deal_status and p.get('deal_status') != deal_status:
+                continue
+            if q_low:
+                hay = ' '.join([
+                    str(p.get('name') or ''),
+                    str(p.get('wechat_name') or ''),
+                    str(p.get('wechat_remark') or ''),
+                    str(p.get('phone') or ''),
+                    str(p.get('summary') or ''),
+                    ' '.join(p.get('wechat_tags') or []),
+                ]).lower()
+                if q_low not in hay:
+                    continue
+            out.append({
+                **as_record(row),
+                'read_only': not can_record(db, user, row, write=True),
+                'followup_count': fu_counts.get(row.id, 0),
+                'policy_count': pol_counts.get(row.id, 0),
+                'medical_report_count': rep_counts.get(row.id, 0),
+                'proposal_count': prop_counts.get(row.id, 0),
+                'family_count': len(p.get('family_members') or []),
+            })
+        return out
+
+    @app.post('/api/crm/customers')
+    def post_customer(data: dict, user=Depends(current), db=Depends(get_db)):
+        row = create_customer(db, user, data)
+        audit(db, user, '新建CRM客户档案', row.id)
+        return as_record(row)
+
+    @app.get('/api/crm/customers/{customer_id}')
+    def get_customer_detail(customer_id: str, user=Depends(current), db=Depends(get_db)):
+        cust = require_crm_row(db, user, customer_id, 'crm_customer')
+        followups = [
+            as_record(r) for r in visible_crm(db, user, 'crm_followup')
+            if (r.payload or {}).get('customer_id') == customer_id
+        ]
+        followups.sort(key=lambda x: (x.get('contact_date') or '', x.get('created_at') or ''), reverse=True)
+        reports = [
+            as_record(r) for r in visible_crm(db, user, 'crm_medical_report')
+            if (r.payload or {}).get('customer_id') == customer_id
+        ]
+        policies = [
+            as_record(r) for r in visible_crm(db, user, 'crm_policy')
+            if (r.payload or {}).get('customer_id') == customer_id
+        ]
+        proposals = [
+            as_record(r) for r in visible_crm(db, user, 'crm_proposal')
+            if (r.payload or {}).get('customer_id') == customer_id
+        ]
+        pending_reviews = [
+            as_record(r) for r in visible_crm(db, user, 'crm_review_item')
+            if (r.payload or {}).get('status') == 'pending'
+            and (
+                (r.payload or {}).get('matched_customer_id') == customer_id
+                or str((r.payload or {}).get('wechat_name') or '').strip().lower()
+                == str((cust.payload or {}).get('wechat_name') or '').strip().lower()
+            )
+        ]
+        kb_cat_id = (cust.payload or {}).get('kb_category_id')
+        kb_docs = []
+        for d in shared_documents(db, user):
+            dp = d.payload or {}
+            if (kb_cat_id and dp.get('category_id') == kb_cat_id) or dp.get('crm_customer_id') == customer_id:
+                kb_docs.append({
+                    'id': d.id,
+                    'title': dp.get('title'),
+                    'path': dp.get('path'),
+                    'status': dp.get('status'),
+                    'category_id': dp.get('category_id'),
+                    'category_path': dp.get('category_path'),
+                    'characters': len(str(dp.get('text') or '')),
+                    'updated_at': d.updated_at,
+                })
+        return {
+            'customer': {**as_record(cust), 'read_only': not can_record(db, user, cust, write=True)},
+            'followups': followups,
+            'medical_reports': reports,
+            'policies': policies,
+            'proposals': proposals,
+            'pending_reviews': pending_reviews,
+            'kb_docs': kb_docs,
+        }
+
+    @app.patch('/api/crm/customers/{customer_id}')
+    def patch_customer(customer_id: str, data: dict, user=Depends(current), db=Depends(get_db)):
+        cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
+        update_customer(db, user, cust, data)
+        audit(db, user, '更新CRM客户档案', customer_id)
+        return as_record(cust)
+
+    @app.delete('/api/crm/customers/{customer_id}')
+    def delete_customer(customer_id: str, user=Depends(current), db=Depends(get_db)):
+        cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
+        mark_deleted(cust, user.id)
+        audit(db, user, '删除CRM客户档案', customer_id)
+        return {'deleted': customer_id}
+
+    # --- Family Members ---
+    @app.post('/api/crm/customers/{customer_id}/family-members')
+    def add_family_member(customer_id: str, data: dict, user=Depends(current), db=Depends(get_db)):
+        cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
+        name = str(data.get('name') or '').strip()
+        if not name:
+            raise HTTPException(422, '请填写家庭成员姓名/称呼')
+        member = {
+            'id': uid(),
+            'name': name[:40],
+            'relation': str(data.get('relation') or '家人').strip()[:20],
+            'age': str(data.get('age') or '').strip()[:20],
+            'gender': str(data.get('gender') or '').strip()[:10],
+            'occupation': str(data.get('occupation') or '').strip()[:40],
+            'health_notes': str(data.get('health_notes') or '').strip()[:400],
+        }
+        p = dict(cust.payload or {})
+        members = list(p.get('family_members') or [])
+        members.append(member)
+        cust.payload = {**p, 'family_members': members}
+        cust.updated_at = now()
+        db.flush()
+        audit(db, user, '新增客户家庭成员', customer_id)
+        return {'member': member, 'family_members': members}
+
+    @app.patch('/api/crm/customers/{customer_id}/family-members/{member_id}')
+    def edit_family_member(customer_id: str, member_id: str, data: dict, user=Depends(current), db=Depends(get_db)):
+        cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
+        p = dict(cust.payload or {})
+        members = list(p.get('family_members') or [])
+        updated = None
+        for idx, m in enumerate(members):
+            if m.get('id') == member_id:
+                updated = {**m, **{k: data[k] for k in ('name', 'relation', 'age', 'gender', 'occupation', 'health_notes') if k in data}}
+                members[idx] = updated
+                break
+        if updated is None:
+            raise HTTPException(404, '家庭成员不存在')
+        cust.payload = {**p, 'family_members': members}
+        cust.updated_at = now()
+        db.flush()
+        return {'member': updated, 'family_members': members}
+
+    @app.delete('/api/crm/customers/{customer_id}/family-members/{member_id}')
+    def delete_family_member(customer_id: str, member_id: str, user=Depends(current), db=Depends(get_db)):
+        cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
+        p = dict(cust.payload or {})
+        members = [m for m in (p.get('family_members') or []) if m.get('id') != member_id]
+        cust.payload = {**p, 'family_members': members}
+        cust.updated_at = now()
+        db.flush()
+        return {'family_members': members}
+
+    # --- Follow-ups & Meeting Minutes ---
+    @app.post('/api/crm/customers/{customer_id}/followups')
+    def post_followup(customer_id: str, data: dict, user=Depends(current), db=Depends(get_db)):
+        cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
+        row = create_followup(db, user, cust, data)
+        audit(db, user, '新增客户跟进记录', row.id)
+        return as_record(row)
+
+    @app.patch('/api/crm/followups/{followup_id}')
+    def patch_followup(followup_id: str, data: dict, user=Depends(current), db=Depends(get_db)):
+        row = require_crm_row(db, user, followup_id, 'crm_followup', write=True)
+        p = dict(row.payload or {})
+        for k in ('summary', 'raw_content', 'next_action', 'next_follow_up_at', 'contact_date', 'source_ref'):
+            if k in data:
+                p[k] = data[k]
+        row.payload = p
+        row.updated_at = now()
+        db.flush()
+        return as_record(row)
+
+    @app.delete('/api/crm/followups/{followup_id}')
+    def delete_followup(followup_id: str, user=Depends(current), db=Depends(get_db)):
+        row = require_crm_row(db, user, followup_id, 'crm_followup', write=True)
+        mark_deleted(row, user.id)
+        return {'deleted': followup_id}
+
+    # --- Medical Reports & AI Abnormality Summarization ---
+    @app.post('/api/crm/customers/{customer_id}/medical-reports')
+    async def upload_medical_report(
+        customer_id: str,
+        member_id: str = Form(''),
+        member_name: str = Form(''),
+        relation: str = Form('本人'),
+        report_date: str = Form(''),
+        title: str = Form(''),
+        report_text: str = Form(''),
+        file: UploadFile | None = File(None),
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
+        cp = cust.payload or {}
+        resolved_member = member_name.strip() or cp.get('name') or '本人'
+        resolved_relation = relation.strip() or '本人'
+        for m in cp.get('family_members') or []:
+            if member_id and m.get('id') == member_id:
+                resolved_member = m.get('name') or resolved_member
+                resolved_relation = m.get('relation') or resolved_relation
+                break
+
+        file_meta = None
+        extracted_text = report_text.strip()
+        if file and file.filename:
+            raw = await file.read()
+            file_meta = save_crm_binary_file(app, db, user, filename=file.filename, raw=raw, customer_id=customer_id, category='medical_report')
+            if not extracted_text and file_meta['ext'] in ('.pdf', '.docx', '.md', '.txt', '.csv', '.json'):
+                try:
+                    extracted_text = text_from(file.filename, raw)
+                except HTTPException:
+                    extracted_text = ''
+            if not extracted_text:
+                extracted_text = f'已上传体检报告文件：{file_meta["file_name"]}（图片/扫描件，建议补充关键异常文字以便 AI 深度分析）'
+
+        if not extracted_text:
+            raise HTTPException(422, '请上传体检报告文件或粘贴体检异常内容')
+
+        # Find previous summary for the same family member to support incremental merge
+        prev_reports = [
+            r for r in visible_crm(db, user, 'crm_medical_report')
+            if (r.payload or {}).get('customer_id') == customer_id
+            and (
+                (member_id and (r.payload or {}).get('member_id') == member_id)
+                or (r.payload or {}).get('member_name') == resolved_member
+            )
+        ]
+        prev_summary = str((prev_reports[0].payload or {}).get('ai_summary') or '') if prev_reports else ''
+
+        ai_res = summarize_medical_report(
+            app,
+            db,
+            customer_name=cp.get('name') or cp.get('wechat_name') or '客户',
+            member_name=resolved_member,
+            relation=resolved_relation,
+            report_date=report_date.strip() or business_today(),
+            report_text=extracted_text,
+            previous_summary=prev_summary,
+        )
+
+        wechat_name = cp.get('wechat_name') or cp.get('name') or '微信客户'
+        kb_doc, _ = upsert_customer_kb_doc(
+            db,
+            user,
+            wechat_name=wechat_name,
+            doc_title=f'{wechat_name}-体检报告总结-{resolved_member}',
+            doc_path=f'体检报告总结_{resolved_member}.md',
+            text=ai_res['ai_summary'],
+            status='verified',
+            crm_customer_id=customer_id,
+            crm_doc_type='medical_report',
+        )
+
+        row = Record(
+            kind='crm_medical_report',
+            ip_id=None,
+            owner_id=user.id,
+            payload={
+                'customer_id': customer_id,
+                'member_id': member_id or None,
+                'member_name': resolved_member,
+                'relation': resolved_relation,
+                'report_date': report_date.strip() or business_today(),
+                'title': title.strip() or f'{resolved_member}体检报告（{report_date.strip() or business_today()}）',
+                'raw_text': extracted_text[:40000],
+                'file_id': file_meta['file_id'] if file_meta else None,
+                'file_name': file_meta['file_name'] if file_meta else None,
+                'ai_summary': ai_res['ai_summary'],
+                'abnormal_items': ai_res['abnormal_items'],
+                'underwriting_notes': ai_res['underwriting_notes'],
+                'follow_up_checks': ai_res['follow_up_checks'],
+                'ai_mode': ai_res['ai_mode'],
+                'kb_doc_id': kb_doc.id,
+                'updated_count': 1,
+            },
+        )
+        db.add(row)
+        db.flush()
+        audit(db, user, '上传体检报告并生成异常总结', row.id)
+        return as_record(row)
+
+    @app.post('/api/crm/medical-reports/{report_id}/refresh-summary')
+    def refresh_medical_report_summary(report_id: str, data: dict, user=Depends(current), db=Depends(get_db)):
+        row = require_crm_row(db, user, report_id, 'crm_medical_report', write=True)
+        p = dict(row.payload or {})
+        cust = require_crm_row(db, user, p['customer_id'], 'crm_customer', write=True)
+        extra_text = str(data.get('append_text') or '').strip()
+        merged_raw = (p.get('raw_text') or '') + (f'\n\n--- 补充更新（{business_today()}）---\n{extra_text}' if extra_text else '')
+        ai_res = summarize_medical_report(
+            app,
+            db,
+            customer_name=(cust.payload or {}).get('name') or '客户',
+            member_name=p.get('member_name') or '本人',
+            relation=p.get('relation') or '本人',
+            report_date=str(data.get('report_date') or p.get('report_date') or business_today()),
+            report_text=merged_raw,
+            previous_summary=str(p.get('ai_summary') or ''),
+        )
+        wechat_name = (cust.payload or {}).get('wechat_name') or (cust.payload or {}).get('name') or '微信客户'
+        kb_doc, _ = upsert_customer_kb_doc(
+            db,
+            user,
+            wechat_name=wechat_name,
+            doc_title=f'{wechat_name}-体检报告总结-{p.get("member_name") or "本人"}',
+            doc_path=f'体检报告总结_{p.get("member_name") or "本人"}.md',
+            text=ai_res['ai_summary'],
+            status='verified',
+            crm_customer_id=cust.id,
+            crm_doc_type='medical_report',
+        )
+        row.payload = {
+            **p,
+            'raw_text': merged_raw[:40000],
+            'ai_summary': ai_res['ai_summary'],
+            'abnormal_items': ai_res['abnormal_items'],
+            'underwriting_notes': ai_res['underwriting_notes'],
+            'follow_up_checks': ai_res['follow_up_checks'],
+            'ai_mode': ai_res['ai_mode'],
+            'kb_doc_id': kb_doc.id,
+            'updated_count': int(p.get('updated_count') or 1) + 1,
+        }
+        row.updated_at = now()
+        db.flush()
+        return as_record(row)
+
+    @app.delete('/api/crm/medical-reports/{report_id}')
+    def delete_medical_report(report_id: str, user=Depends(current), db=Depends(get_db)):
+        row = require_crm_row(db, user, report_id, 'crm_medical_report', write=True)
+        mark_deleted(row, user.id)
+        return {'deleted': report_id}
+
+    # --- Family Policies & Renewal Tracking ---
+    @app.post('/api/crm/customers/{customer_id}/policies')
+    async def create_policy(
+        customer_id: str,
+        member_id: str = Form(''),
+        member_name: str = Form(''),
+        relation: str = Form('本人'),
+        category: str = Form('医疗险'),
+        product_name: str = Form(''),
+        insurer: str = Form(''),
+        policy_no: str = Form(''),
+        coverage_amount: str = Form(''),
+        annual_premium: str = Form('0'),
+        payment_years: str = Form(''),
+        effective_date: str = Form(''),
+        renewal_date: str = Form(''),
+        status: str = Form('生效中'),
+        notes: str = Form(''),
+        file: UploadFile | None = File(None),
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
+        if not product_name.strip():
+            raise HTTPException(422, '请填写保单产品名称')
+        file_meta = None
+        if file and file.filename:
+            raw = await file.read()
+            file_meta = save_crm_binary_file(app, db, user, filename=file.filename, raw=raw, customer_id=customer_id, category='policy')
+        try:
+            prem = float(annual_premium or 0)
+        except ValueError:
+            prem = 0.0
+        row = Record(
+            kind='crm_policy',
+            ip_id=None,
+            owner_id=user.id,
+            payload={
+                'customer_id': customer_id,
+                'member_id': member_id or None,
+                'member_name': member_name.strip() or (cust.payload or {}).get('name') or '本人',
+                'relation': relation.strip() or '本人',
+                'category': category.strip() or '医疗险',
+                'product_name': product_name.strip()[:120],
+                'insurer': insurer.strip()[:80],
+                'policy_no': policy_no.strip()[:80],
+                'coverage_amount': coverage_amount.strip()[:40],
+                'annual_premium': prem,
+                'payment_years': payment_years.strip()[:30],
+                'effective_date': effective_date.strip()[:20] or None,
+                'renewal_date': renewal_date.strip()[:20] or None,
+                'status': status.strip() or '生效中',
+                'notes': notes.strip()[:1000],
+                'file_id': file_meta['file_id'] if file_meta else None,
+                'file_name': file_meta['file_name'] if file_meta else None,
+            },
+        )
+        db.add(row)
+        db.flush()
+        audit(db, user, '新增客户家庭保单', row.id)
+        return as_record(row)
+
+    @app.patch('/api/crm/policies/{policy_id}')
+    def patch_policy(policy_id: str, data: dict, user=Depends(current), db=Depends(get_db)):
+        row = require_crm_row(db, user, policy_id, 'crm_policy', write=True)
+        p = dict(row.payload or {})
+        for k in ('member_name', 'relation', 'category', 'product_name', 'insurer', 'policy_no',
+                  'coverage_amount', 'annual_premium', 'payment_years', 'effective_date', 'renewal_date', 'status', 'notes'):
+            if k in data:
+                p[k] = data[k]
+        row.payload = p
+        row.updated_at = now()
+        db.flush()
+        return as_record(row)
+
+    @app.delete('/api/crm/policies/{policy_id}')
+    def delete_policy(policy_id: str, user=Depends(current), db=Depends(get_db)):
+        row = require_crm_row(db, user, policy_id, 'crm_policy', write=True)
+        mark_deleted(row, user.id)
+        return {'deleted': policy_id}
+
+    # --- Product Recommendation & Proposal Storage ---
+    @app.post('/api/crm/customers/{customer_id}/proposals/recommend')
+    def recommend_proposal(customer_id: str, data: dict, user=Depends(current), db=Depends(get_db)):
+        cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
+        cp = cust.payload or {}
+        followups = [r.payload or {} for r in visible_crm(db, user, 'crm_followup') if (r.payload or {}).get('customer_id') == customer_id]
+        reports = [r.payload or {} for r in visible_crm(db, user, 'crm_medical_report') if (r.payload or {}).get('customer_id') == customer_id]
+        policies = [r.payload or {} for r in visible_crm(db, user, 'crm_policy') if (r.payload or {}).get('customer_id') == customer_id]
+        demand_notes = str(data.get('demand_notes') or '').strip()
+
+        rec = generate_product_recommendation(
+            app,
+            db,
+            user,
+            customer=cp,
+            family_members=cp.get('family_members') or [],
+            medical_reports=reports,
+            policies=policies,
+            followups=followups,
+            demand_notes=demand_notes,
+        )
+        title = str(data.get('title') or '').strip() or f"{cp.get('name') or cp.get('wechat_name')}家庭保障配置方案（{business_today()}）"
+        wechat_name = cp.get('wechat_name') or cp.get('name') or '微信客户'
+        kb_doc, _ = upsert_customer_kb_doc(
+            db,
+            user,
+            wechat_name=wechat_name,
+            doc_title=title,
+            doc_path=f'产品推荐方案_{business_today()}_{uid()[:6]}.md',
+            text=rec['content_md'],
+            status='verified',
+            crm_customer_id=customer_id,
+            crm_doc_type='proposal',
+        )
+        row = Record(
+            kind='crm_proposal',
+            ip_id=None,
+            owner_id=user.id,
+            payload={
+                'customer_id': customer_id,
+                'title': title,
+                'proposal_type': 'ai_recommended',
+                'demand_notes': demand_notes,
+                'recommended_products': rec['recommended_products'],
+                'content_md': rec['content_md'],
+                'product_kb_ids': rec['product_kb_ids'],
+                'matched_kb_titles': rec['matched_kb_titles'],
+                'ai_mode': rec['ai_mode'],
+                'kb_doc_id': kb_doc.id,
+                'file_id': None,
+                'file_name': None,
+            },
+        )
+        db.add(row)
+        cust.payload = {**cp, 'has_proposal': True, 'deal_status': '已出方案' if cp.get('deal_status') in ('潜在沟通', '需求调研') else cp.get('deal_status')}
+        cust.updated_at = now()
+        db.flush()
+        audit(db, user, '生成客户智能产品推荐方案', row.id)
+        return as_record(row)
+
+    @app.post('/api/crm/customers/{customer_id}/proposals/upload')
+    async def upload_proposal(
+        customer_id: str,
+        title: str = Form(''),
+        demand_notes: str = Form(''),
+        file: UploadFile = File(...),
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
+        cp = cust.payload or {}
+        raw = await file.read()
+        file_meta = save_crm_binary_file(app, db, user, filename=file.filename or 'proposal.xlsx', raw=raw, customer_id=customer_id, category='proposal')
+        row = Record(
+            kind='crm_proposal',
+            ip_id=None,
+            owner_id=user.id,
+            payload={
+                'customer_id': customer_id,
+                'title': title.strip() or file_meta['file_name'],
+                'proposal_type': 'uploaded_file',
+                'demand_notes': demand_notes.strip(),
+                'recommended_products': [],
+                'content_md': '',
+                'product_kb_ids': [],
+                'matched_kb_titles': [],
+                'file_id': file_meta['file_id'],
+                'file_name': file_meta['file_name'],
+                'file_bytes': file_meta['bytes'],
+                'kb_doc_id': None,
+            },
+        )
+        db.add(row)
+        cust.payload = {**cp, 'has_proposal': True}
+        cust.updated_at = now()
+        db.flush()
+        audit(db, user, '上传客户沟通方案文件', row.id)
+        return as_record(row)
+
+    @app.delete('/api/crm/proposals/{proposal_id}')
+    def delete_proposal(proposal_id: str, user=Depends(current), db=Depends(get_db)):
+        row = require_crm_row(db, user, proposal_id, 'crm_proposal', write=True)
+        mark_deleted(row, user.id)
+        return {'deleted': proposal_id}
+
+    @app.get('/api/crm/files/{file_id}')
+    def download_crm_file(file_id: str, user=Depends(current), db=Depends(get_db)):
+        row = require_crm_row(db, user, file_id, 'crm_file')
+        p = row.payload or {}
+        path = Path(app.state.data_dir) / 'crm-files' / str(p.get('disk_name') or '')
+        if not path.exists():
+            raise HTTPException(404, '附件文件已不存在')
+        return FileResponse(path, filename=str(p.get('file_name') or path.name))
+
+    # --- AI Review Approval Queue (检阅审批) ---
+    @app.get('/api/crm/review-queue')
+    def list_review_queue(status: str = 'pending', user=Depends(current), db=Depends(get_db)):
+        rows = visible_crm(db, user, 'crm_review_item')
+        if status and status != 'all':
+            rows = [r for r in rows if (r.payload or {}).get('status') == status]
+        return [as_record(r) for r in rows]
+
+    @app.post('/api/crm/review-queue/{item_id}/approve')
+    def post_approve_review(item_id: str, data: dict, user=Depends(current), db=Depends(get_db)):
+        row = require_crm_row(db, user, item_id, 'crm_review_item', write=True)
+        res = approve_review_item(db, user, row, data)
+        audit(db, user, '审批采纳微信AI沟通归纳', item_id)
+        return res
+
+    @app.post('/api/crm/review-queue/{item_id}/reject')
+    def post_reject_review(item_id: str, user=Depends(current), db=Depends(get_db)):
+        row = require_crm_row(db, user, item_id, 'crm_review_item', write=True)
+        row.payload = {**(row.payload or {}), 'status': 'rejected', 'rejected_at': now()}
+        row.updated_at = now()
+        db.flush()
+        return as_record(row)
+
+    @app.post('/api/crm/review-queue/batch-approve')
+    def post_batch_approve(data: dict, user=Depends(current), db=Depends(get_db)):
+        ids = data.get('ids') if isinstance(data.get('ids'), list) else []
+        if not ids:
+            rows = [r for r in visible_crm(db, user, 'crm_review_item') if (r.payload or {}).get('status') == 'pending' and can_record(db, user, r, write=True)]
+        else:
+            rows = [require_crm_row(db, user, str(k), 'crm_review_item', write=True) for k in ids[:50]]
+        approved = []
+        for r in rows:
+            if (r.payload or {}).get('status') == 'pending':
+                approved.append(approve_review_item(db, user, r))
+        audit(db, user, f'批量审批采纳微信AI归纳（{len(approved)} 条）', 'batch')
+        return {'approved_count': len(approved)}
+
+    # --- WorkBuddy / WeChat Sync Center ---
+    @app.get('/api/crm/wechat-sync/config')
+    def get_wechat_sync_config(user=Depends(current), db=Depends(get_db)):
+        return public_sync_config(get_sync_config_row(db, user))
+
+    @app.put('/api/crm/wechat-sync/config')
+    def put_wechat_sync_config(data: dict, user=Depends(current), db=Depends(get_db)):
+        row = get_sync_config_row(db, user)
+        p = dict(row.payload or {})
+        if 'local_export_dir' in data:
+            p['local_export_dir'] = str(data['local_export_dir'] or '').strip()[:300]
+        if 'filter_mode' in data and data['filter_mode'] in ('ai_business', 'label_whitelist', 'all'):
+            p['filter_mode'] = data['filter_mode']
+        if 'whitelist_tags' in data:
+            raw = data['whitelist_tags']
+            if isinstance(raw, str):
+                p['whitelist_tags'] = [t.strip() for t in raw.replace('，', ',').split(',') if t.strip()][:40]
+            elif isinstance(raw, list):
+                p['whitelist_tags'] = [str(t).strip() for t in raw if str(t).strip()][:40]
+        if 'source_tag_rules' in data and isinstance(data['source_tag_rules'], list):
+            p['source_tag_rules'] = [
+                {'keyword': str(x.get('keyword') or '').strip(), 'source': str(x.get('source') or '').strip()}
+                for x in data['source_tag_rules']
+                if isinstance(x, dict) and str(x.get('keyword') or '').strip() and str(x.get('source') or '').strip()
+            ] or DEFAULT_SOURCE_TAG_RULES
+        if 'auto_approve' in data:
+            p['auto_approve'] = bool(data['auto_approve'])
+        if 'auto_scan_enabled' in data:
+            p['auto_scan_enabled'] = bool(data['auto_scan_enabled'])
+        if 'auto_scan_interval_minutes' in data:
+            try:
+                p['auto_scan_interval_minutes'] = max(15, min(1440, int(data['auto_scan_interval_minutes'])))
+            except (TypeError, ValueError):
+                pass
+        if 'include_groups' in data:
+            p['include_groups'] = bool(data['include_groups'])
+        if 'summary_skill_prompt' in data:
+            p['summary_skill_prompt'] = str(data['summary_skill_prompt'] or '').strip()[:4000] or DEFAULT_SUMMARY_SKILL_PROMPT
+        row.payload = p
+        row.updated_at = now()
+        db.flush()
+        audit(db, user, '更新CRM微信与WorkBuddy同步配置', row.id)
+        return public_sync_config(row)
+
+    @app.post('/api/crm/wechat-sync/token')
+    def post_rotate_sync_token(user=Depends(current), db=Depends(get_db)):
+        res = rotate_sync_token(db, user)
+        audit(db, user, '重置CRM微信同步密钥', user.id)
+        return res
+
+    @app.get('/api/crm/wechat-sync/skill-package')
+    def download_workbuddy_skill_package(request: Request, user=Depends(current), db=Depends(get_db)):
+        cfg = public_sync_config(get_sync_config_row(db, user))
+        base_url = str(request.base_url).rstrip('/')
+        zip_bytes = build_workbuddy_skill_zip(
+            server_url=base_url,
+            token_prefix=str(cfg.get('sync_token_prefix') or ''),
+        )
+        return Response(
+            content=zip_bytes,
+            media_type='application/zip',
+            headers={'Content-Disposition': 'attachment; filename="crm-wechat-sync-workbuddy-skill.zip"'},
+        )
+
+    @app.post('/api/crm/wechat-sync/push')
+    def push_wechat_conversations(request: Request, data: dict, db=Depends(get_db)):
+        """Endpoint callable directly by local WorkBuddy Skill (`X-CRM-Sync-Token`) or logged-in browser."""
+        user, _ = _auth_cookie_or_sync_token(request, db)
+        raw_convs = data.get('conversations')
+        if not isinstance(raw_convs, list) or not raw_convs:
+            raise HTTPException(422, '请传入至少一条 conversations 微信会话记录')
+        if len(raw_convs) > 100:
+            raise HTTPException(422, '单次推送最多 100 位联系人，请分批提交')
+        channel = str(data.get('channel') or 'workbuddy_skill')[:40]
+        force = bool(data.get('force', False))
+        skip_filter = bool(data.get('skip_filter', False))
+        return ingest_wechat_conversations(
+            app, db, user, raw_convs, channel=channel, force=force, skip_filter=skip_filter, audit_fn=audit
+        )
+
+    @app.post('/api/crm/wechat-sync/scan-local')
+    def scan_local_wechat_dir(data: dict, user=Depends(current), db=Depends(get_db)):
+        cfg_row = get_sync_config_row(db, user)
+        dir_path = str(data.get('dir_path') or (cfg_row.payload or {}).get('local_export_dir') or '').strip()
+        include_groups = bool(data.get('include_groups', (cfg_row.payload or {}).get('include_groups', False)))
+        force = bool(data.get('force', False))
+        convs, ignored = scan_local_wechat_export_dir(dir_path, include_groups=include_groups)
+        if not convs:
+            return {
+                'scanned': 0,
+                'business_matched': 0,
+                'kb_docs_written': 0,
+                'review_items_created': 0,
+                'ignored': ignored[:30],
+                'message': '目录中未扫描到可导入的微信聊天记录（支持 .md/.txt/.csv/.json）',
+            }
+        res = ingest_wechat_conversations(app, db, user, convs, channel='local_dir_scan', force=force, audit_fn=audit)
+        res['ignored'] = ignored[:30]
+        return res
+
+    @app.post('/api/crm/wechat-sync/import-files')
+    async def import_wechat_files(
+        files: list[UploadFile] = File(...),
+        include_groups: bool = Form(False),
+        force: bool = Form(False),
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        if not files:
+            raise HTTPException(422, '请选择要导入的微信聊天记录文件或压缩包')
+        uploads = [(f.filename or 'chat.md', await f.read()) for f in files]
+        convs, ignored = parse_wechat_upload_files(uploads, include_groups=include_groups)
+        if not convs:
+            raise HTTPException(422, '未从上传文件中识别到有效的微信聊天文本记录')
+        res = ingest_wechat_conversations(app, db, user, convs, channel='manual_upload', force=force, audit_fn=audit)
+        res['ignored'] = ignored[:30]
+        return res
+
+    @app.post('/api/crm/wechat-sync/import-text')
+    def import_wechat_text(data: dict, user=Depends(current), db=Depends(get_db)):
+        wechat_name = str(data.get('wechat_name') or '').strip()
+        raw_text = str(data.get('raw_text') or '').strip()
+        if not wechat_name or not raw_text:
+            raise HTTPException(422, '请填写客户微信名称并粘贴聊天记录文本')
+        conv = normalize_conversation_item({
+            'wechat_name': wechat_name,
+            'wechat_remark': data.get('wechat_remark') or '',
+            'wechat_tags': data.get('wechat_tags') or [],
+            'source': data.get('source') or '',
+            'raw_text': raw_text,
+            'file_name': f'{wechat_name}.md',
+        })
+        return ingest_wechat_conversations(
+            app,
+            db,
+            user,
+            [conv],
+            channel='manual_paste',
+            force=bool(data.get('force', True)),
+            audit_fn=audit,
+        )
+
+    @app.get('/api/crm/wechat-sync/runs')
+    def list_wechat_sync_runs(user=Depends(current), db=Depends(get_db)):
+        return [as_record(r) for r in visible_crm(db, user, 'crm_wechat_sync_run')[:30]]
+
+    # --- Frequently Used Customer Resources (常用资料库 linked to Shared KB) ---
+    @app.get('/api/crm/resources')
+    def list_crm_resources(user=Depends(current), db=Depends(get_db)):
+        pins = visible_crm(db, user, 'crm_resource_pin')
+        docs_by_id = {d.id: d for d in shared_documents(db, user)}
+        items = []
+        for pin in pins:
+            pp = pin.payload or {}
+            doc = docs_by_id.get(pp.get('kb_doc_id'))
+            if not doc:
+                continue
+            dp = doc.payload or {}
+            items.append({
+                'id': pin.id,
+                'group_name': pp.get('group_name') or '常用发客资料',
+                'quick_note': pp.get('quick_note') or '',
+                'kb_doc_id': doc.id,
+                'title': dp.get('title') or '',
+                'category_path': dp.get('category_path') or '',
+                'status': dp.get('status') or 'pending',
+                'text': dp.get('text') or '',
+                'updated_at': doc.updated_at,
+            })
+        # Also return available non-customer KB docs for quick pinning
+        available_kb = [
+            {
+                'id': d.id,
+                'title': (d.payload or {}).get('title') or '',
+                'category_path': (d.payload or {}).get('category_path') or '',
+                'status': (d.payload or {}).get('status') or 'pending',
+                'characters': len(str((d.payload or {}).get('text') or '')),
+            }
+            for d in docs_by_id.values()
+            if not is_customer_category((d.payload or {}).get('category_id'), (d.payload or {}).get('category_path'))
+        ]
+        return {'pinned': items, 'available_kb': available_kb}
+
+    @app.post('/api/crm/resources/pin')
+    def pin_crm_resource(data: dict, user=Depends(current), db=Depends(get_db)):
+        kb_doc_id = str(data.get('kb_doc_id') or '').strip()
+        group_name = str(data.get('group_name') or '常用发客资料').strip()[:40]
+        quick_note = str(data.get('quick_note') or '').strip()[:200]
+        doc = db.get(Record, kb_doc_id)
+        if not live_record(doc, 'knowledge') or not can_record(db, user, doc):
+            raise HTTPException(404, '知识库资料不存在或无权访问')
+        existing = [
+            r for r in visible_crm(db, user, 'crm_resource_pin')
+            if r.owner_id == user.id and (r.payload or {}).get('kb_doc_id') == kb_doc_id
+        ]
+        if existing:
+            row = existing[0]
+            row.payload = {**(row.payload or {}), 'group_name': group_name, 'quick_note': quick_note}
+            row.updated_at = now()
+            db.flush()
+            return as_record(row)
+        row = Record(
+            kind='crm_resource_pin',
+            ip_id=None,
+            owner_id=user.id,
+            payload={'kb_doc_id': kb_doc_id, 'group_name': group_name, 'quick_note': quick_note},
+        )
+        db.add(row)
+        db.flush()
+        return as_record(row)
+
+    @app.delete('/api/crm/resources/pin/{pin_id}')
+    def unpin_crm_resource(pin_id: str, user=Depends(current), db=Depends(get_db)):
+        row = require_crm_row(db, user, pin_id, 'crm_resource_pin', write=True)
+        mark_deleted(row, user.id)
+        return {'deleted': pin_id}
+
+    # --- WeCom Active Reminder & Reserved Personal Assistant Query API ---
+    @app.post('/api/crm/reminders/wecom-send')
+    def post_send_wecom_reminders(user=Depends(current), db=Depends(get_db)):
+        return send_wecom_crm_reminders(app, db, user)
+
+    @app.post('/api/crm/bot/query')
+    def crm_bot_policy_query(request: Request, data: dict, db=Depends(get_db)):
+        """Read-only policy & renewal lookup endpoint reserved for future WeCom assistant bot integration."""
+        user, _ = _auth_cookie_or_sync_token(request, db)
+        query_name = str(data.get('customer_name') or data.get('wechat_name') or '').strip()
+        if not query_name:
+            raise HTTPException(422, '请提供 customer_name 或 wechat_name')
+        cust = find_customer_by_wechat(db, user, query_name)
+        if not cust:
+            return {'found': False, 'message': f'未找到客户「{query_name}」的档案'}
+        policies = [
+            as_record(r) for r in visible_crm(db, user, 'crm_policy')
+            if (r.payload or {}).get('customer_id') == cust.id
+        ]
+        return {
+            'found': True,
+            'customer': {
+                'id': cust.id,
+                'name': (cust.payload or {}).get('name'),
+                'wechat_name': (cust.payload or {}).get('wechat_name'),
+                'follow_level': (cust.payload or {}).get('follow_level'),
+                'next_follow_up_at': (cust.payload or {}).get('next_follow_up_at'),
+            },
+            'policies': [
+                {
+                    'member_name': p.get('member_name'),
+                    'relation': p.get('relation'),
+                    'category': p.get('category'),
+                    'product_name': p.get('product_name'),
+                    'insurer': p.get('insurer'),
+                    'coverage_amount': p.get('coverage_amount'),
+                    'annual_premium': p.get('annual_premium'),
+                    'effective_date': p.get('effective_date'),
+                    'renewal_date': p.get('renewal_date'),
+                    'status': p.get('status'),
+                }
+                for p in policies
+            ],
+        }

@@ -20,6 +20,11 @@ FEATURES = {
     'knowledge': ('知识库', '内容基础'),
     'writers': ('规则管理', '内容基础'),
     'help': ('使用说明', '内容基础'),
+    'crm-overview': ('客户看板', '客户关系管理'),
+    'crm-customers': ('客户档案与跟进', '客户关系管理'),
+    'crm-inbox': ('AI检阅审批', '客户关系管理'),
+    'crm-wechat-sync': ('微信与WorkBuddy同步', '客户关系管理'),
+    'crm-resources': ('客户常用资料', '客户关系管理'),
 }
 ROLE_PERMISSIONS_ID = 'role-permissions'
 BUSINESS_ROLES = ('leader', 'member')
@@ -44,6 +49,21 @@ _FEATURE_BY_OPS_RESOURCE = {
     'drafts': 'ops-tasks', 'posts': 'ops-posts', 'stats': 'ops-posts',
     'comments': 'ops-interactions', 'interactions': 'ops-interactions', 'messages': 'ops-interactions',
     'monitors': 'ops-monitors', 'punish-feeds': 'ops-monitors',
+}
+_FEATURE_BY_CRM_RESOURCE = {
+    'meta': 'crm-overview',
+    'overview': 'crm-overview',
+    'reminders': 'crm-overview',
+    'bot': 'crm-overview',
+    'customers': 'crm-customers',
+    'followups': 'crm-customers',
+    'medical-reports': 'crm-customers',
+    'policies': 'crm-customers',
+    'proposals': 'crm-customers',
+    'files': 'crm-customers',
+    'review-queue': 'crm-inbox',
+    'wechat-sync': 'crm-wechat-sync',
+    'resources': 'crm-resources',
 }
 _SHARED_ROUTES = {
     '/api/jobs/{key}': ('materials', 'drafts', 'writers', 'assets'),
@@ -88,6 +108,7 @@ _SHARED_ROUTES = {
     '/api/writing/style-dna/analyze': ('writers',),
     '/api/writing/style-packs/custom': ('writers', 'drafts', 'materials'),
     '/api/writing/style-packs/custom/{pack_id}': ('writers',),
+    '/api/crm/meta': ('crm-overview', 'crm-customers', 'crm-inbox', 'crm-wechat-sync', 'crm-resources'),
 }
 
 
@@ -143,6 +164,8 @@ def check_feature_request(db, user, request):
         if parts[0] == 'accounts' and parts[-2:] in (['stats', 'refresh'], ['posts', 'sync']):
             feature = 'ops-posts'
         required = (feature,)
+    elif resource == 'crm' and parts:
+        required = (_FEATURE_BY_CRM_RESOURCE.get(parts[0]),)
     elif path == '/api/ips/{key}' and request.method == 'PATCH':
         required = ('writers',)
     else:

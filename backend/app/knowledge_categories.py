@@ -69,10 +69,15 @@ TREE = [
             node('production-images-video','短视频封面'),
         ]),
     ]),
+    node('customers', '7-客户档案', [
+        node('customers-unassigned', '未分类客户'),
+    ]),
 ]
 
 
 IMAGE_ROOT_ID = 'production-images'
+CUSTOMER_ROOT_ID = 'customers'
+MAX_CUSTOMER_TREE_NODES = 2000
 IMAGE_MEDIA_CATEGORY_MAP = {
     'boss': 'production-images-boss',
     'wechat': 'production-images-wechat',
@@ -99,6 +104,7 @@ ROOT_GROUP_PREFIX = {
     'cases': 'cases',
     'methods': 'methods',
     'production': 'production',
+    'customers': 'customer',
 }
 
 
@@ -117,7 +123,7 @@ BUILTIN_RENAMES: dict[str, tuple[str, ...]] = {
 }
 
 
-def flatten(nodes=TREE, parent='', parent_id=None, depth=1, in_images=False):
+def flatten(nodes=TREE, parent='', parent_id=None, depth=1, in_images=False, in_customers=False):
     result = []
     for n in nodes:
         path = parent + '/' + n['name'] if parent else n['name']
@@ -125,6 +131,7 @@ def flatten(nodes=TREE, parent='', parent_id=None, depth=1, in_images=False):
         is_protected = n['id'] in PROTECTED_IDS
         is_builtin = n['id'] in FRAMEWORK_IDS
         is_image_dir = in_images or n['id'] == IMAGE_ROOT_ID
+        is_customer_dir = in_customers or n['id'] == CUSTOMER_ROOT_ID
         result.append({
             **n,
             'children': children,
@@ -136,9 +143,76 @@ def flatten(nodes=TREE, parent='', parent_id=None, depth=1, in_images=False):
             'builtin': is_builtin,
             'deletable': not is_builtin and not is_protected,
             'is_image_dir': is_image_dir,
+            'is_customer_dir': is_customer_dir,
         })
-        result.extend(flatten(children, path, n['id'], depth + 1, in_images=is_image_dir))
+        result.extend(
+            flatten(
+                children,
+                path,
+                n['id'],
+                depth + 1,
+                in_images=is_image_dir,
+                in_customers=is_customer_dir,
+            )
+        )
     return result
+
+
+def is_customer_category(category_id: str | None, category_path: str | None = None) -> bool:
+    cid = str(category_id or '').strip()
+    cpath = str(category_path or '').strip()
+    return (
+        cid == CUSTOMER_ROOT_ID
+        or cid.startswith('customers-')
+        or cid.startswith('customer-')
+        or cpath == '7-客户档案'
+        or cpath.startswith('7-客户档案/')
+    )
+
+
+def sanitize_customer_dir_name(raw_name: str) -> str:
+    cleaned = str(raw_name or '').replace('/', '_').replace('\\', '_').replace('\x00', '').replace('\r', ' ').replace('\n', ' ').strip()
+    while '..' in cleaned:
+        cleaned = cleaned.replace('..', '_')
+    cleaned = ' '.join(cleaned.split())
+    if not cleaned:
+        return '微信客户'
+    return cleaned[:40]
+
+
+def ensure_customer_category(db, user, wechat_name: str) -> dict:
+    """Create or reuse a per-customer leaf directory directly under 「7-客户档案」."""
+    clean_name = sanitize_customer_dir_name(wechat_name)
+    tree = get_user_tree(db, user)
+    found = _find_node_with_ancestors(tree, CUSTOMER_ROOT_ID)
+    if not found:
+        tree, _ = ensure_framework_nodes(tree)
+        found = _find_node_with_ancestors(tree, CUSTOMER_ROOT_ID)
+    assert found is not None
+    _, _, root_node, _ = found
+    children = root_node.setdefault('children', [])
+    for child in children:
+        if str(child.get('name') or '').strip().lower() == clean_name.lower():
+            return {
+                'category_id': child['id'],
+                'category_path': f"{root_node['name']}/{child['name']}",
+                'name': child['name'],
+                'created': False,
+            }
+    if len(children) >= MAX_CUSTOMER_TREE_NODES:
+        raise HTTPException(422, f'客户档案子目录数量已达上限（{MAX_CUSTOMER_TREE_NODES} 个）')
+    existing_ids = {n['id'] for n in flatten(tree)}
+    new_id = f'customer-wx-{uuid4().hex[:8]}'
+    while new_id in existing_ids:
+        new_id = f'customer-wx-{uuid4().hex[:8]}'
+    children.append(node(new_id, clean_name, []))
+    save_user_tree(db, user, tree)
+    return {
+        'category_id': new_id,
+        'category_path': f"{root_node['name']}/{clean_name}",
+        'name': clean_name,
+        'created': True,
+    }
 
 
 def is_image_category(category_id: str | None, tree=None) -> bool:
@@ -354,12 +428,13 @@ def create_category(db, user, *, parent_id: str | None, name: str) -> dict:
     clean_name = _validate_dir_name(name)
     tree = get_user_tree(db, user)
     flat = flatten(tree)
-    if len(flat) >= MAX_TREE_NODES:
-        raise HTTPException(422, f'知识库目录总数已达上限（{MAX_TREE_NODES} 个）')
+    non_customer_count = sum(1 for n in flat if not n.get('is_customer_dir'))
+    customer_count = sum(1 for n in flat if n.get('is_customer_dir'))
 
     parent_node = None
     parent_was_leaf = False
     prefix = 'custom'
+    adding_under_customers = False
     if parent_id:
         found = _find_node_with_ancestors(tree, parent_id)
         if not found:
@@ -370,11 +445,18 @@ def create_category(db, user, *, parent_id: str | None, name: str) -> dict:
         if len(ancestors) + 1 >= MAX_TREE_DEPTH:
             raise HTTPException(422, f'目录层级最多支持 {MAX_TREE_DEPTH} 级')
         root_node = ancestors[0] if ancestors else parent_node
+        adding_under_customers = root_node['id'] == CUSTOMER_ROOT_ID
         prefix = ROOT_GROUP_PREFIX.get(root_node['id'], 'custom')
         siblings = parent_node.setdefault('children', [])
         parent_was_leaf = len(siblings) == 0
     else:
         siblings = tree
+
+    if adding_under_customers:
+        if customer_count >= MAX_CUSTOMER_TREE_NODES:
+            raise HTTPException(422, f'客户档案目录总数已达上限（{MAX_CUSTOMER_TREE_NODES} 个）')
+    elif non_customer_count >= MAX_TREE_NODES:
+        raise HTTPException(422, f'知识库目录总数已达上限（{MAX_TREE_NODES} 个）')
 
     if any(str(s.get('name') or '').strip().lower() == clean_name.lower() for s in siblings):
         raise HTTPException(409, f'同级目录中已存在「{clean_name}」')

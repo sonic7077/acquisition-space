@@ -1,0 +1,274 @@
+"""Comprehensive tests for parallel CRM system, shared KB `7-客户档案`, and WorkBuddy/WeChat sync."""
+from datetime import date, timedelta
+import io
+import zipfile
+
+from fastapi.testclient import TestClient
+
+from backend.app.db import business_today
+from backend.app.knowledge import search_documents, shared_documents
+from backend.app.main import create_app
+
+
+def _login(client: TestClient, username: str = 'admin', password: str = 'admin'):
+    res = client.post('/api/auth/login', json={'username': username, 'password': password})
+    assert res.status_code == 200, res.text
+
+
+def test_crm_workbuddy_push_local_scan_kb_filing_and_privacy(tmp_path):
+    app = create_app(tmp_path)
+    with TestClient(app) as admin:
+        _login(admin)
+
+        # 1. Knowledge Base has `7-客户档案` at the very end
+        cats = admin.get('/api/knowledge/categories').json()
+        assert cats['tree'][-1]['id'] == 'customers'
+        assert cats['tree'][-1]['name'] == '7-客户档案'
+
+        # 2. Generate personal WorkBuddy sync token & download Skill ZIP
+        tok_res = admin.post('/api/crm/wechat-sync/token')
+        assert tok_res.status_code == 200, tok_res.text
+        sync_token = tok_res.json()['sync_token']
+        assert sync_token.startswith('crmwx_')
+
+        zip_res = admin.get('/api/crm/wechat-sync/skill-package')
+        assert zip_res.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(zip_res.content)) as zf:
+            names = set(zf.namelist())
+            assert 'crm-wechat-sync/SKILL.md' in names
+            assert 'crm-wechat-sync/scripts/sync_to_crm.py' in names
+            assert 'crm-wechat-sync/config.example.json' in names
+
+        # 3. Push WeChat conversations using X-CRM-Sync-Token (unauthenticated client, simulating local WorkBuddy)
+        with TestClient(app) as wb_client:
+            # Invalid token rejected
+            bad = wb_client.post(
+                '/api/crm/wechat-sync/push',
+                headers={'X-CRM-Sync-Token': 'crmwx_invalid'},
+                json={'conversations': [{'wechat_name': '张三', 'raw_text': '想咨询百万医疗险'}]},
+            )
+            assert bad.status_code == 401
+
+            push = wb_client.post(
+                '/api/crm/wechat-sync/push',
+                headers={'X-CRM-Sync-Token': sync_token},
+                json={
+                    'channel': 'workbuddy_skill',
+                    'conversations': [
+                        {
+                            'wechat_name': '张敏-抖音',
+                            'wechat_remark': '张敏(抖音宝妈)',
+                            'wechat_tags': ['抖音', '保险咨询'],
+                            'raw_text': (
+                                '[2026-12-18 10:05] 张敏-抖音: 你好，在抖音看到你讲孩子保险的视频，想给3岁宝宝和老公配百万医疗和重疾险，预算每年1万左右。\n'
+                                '[2026-12-18 10:08] 我: 没问题，先了解一下家里人近两年有没有体检异常？\n'
+                                '[2026-12-18 10:12] 张敏-抖音: 老公去年体检查出甲状腺结节3级，其他都正常。'
+                            ),
+                        },
+                        {
+                            'wechat_name': '快递小哥',
+                            'raw_text': '[2026-12-18 11:00] 快递小哥: 您的包裹放丰巢柜了，取件码8899。',
+                        },
+                    ],
+                },
+            )
+            assert push.status_code == 200, push.text
+            pdata = push.json()
+            assert pdata['scanned'] == 2
+            assert pdata['business_matched'] == 1
+            assert pdata['skipped_irrelevant'] == 1
+            assert pdata['kb_docs_written'] == 2
+            assert pdata['review_items_created'] == 1
+
+            # Re-pushing identical content deduplicates cleanly
+            push_dup = wb_client.post(
+                '/api/crm/wechat-sync/push',
+                headers={'X-CRM-Sync-Token': sync_token},
+                json={
+                    'channel': 'workbuddy_skill',
+                    'conversations': [
+                        {
+                            'wechat_name': '张敏-抖音',
+                            'raw_text': (
+                                '[2026-12-18 10:05] 张敏-抖音: 你好，在抖音看到你讲孩子保险的视频，想给3岁宝宝和老公配百万医疗和重疾险，预算每年1万左右。\n'
+                                '[2026-12-18 10:08] 我: 没问题，先了解一下家里人近两年有没有体检异常？\n'
+                                '[2026-12-18 10:12] 张敏-抖音: 老公去年体检查出甲状腺结节3级，其他都正常。'
+                            ),
+                        }
+                    ],
+                },
+            )
+            assert push_dup.status_code == 200
+            assert push_dup.json()['skipped_duplicate'] == 1
+
+        # 4. Shared KB now has `7-客户档案/张敏-抖音` containing her docs
+        cats_after = admin.get('/api/knowledge/categories').json()
+        cust_root = next(n for n in cats_after['tree'] if n['id'] == 'customers')
+        assert any(child['name'] == '张敏-抖音' for child in cust_root['children'])
+
+        # 5. Review queue has 1 pending item -> Approve it -> creates CRM customer & verifies KB summary
+        queue = admin.get('/api/crm/review-queue').json()
+        assert len(queue) == 1
+        item = queue[0]
+        assert item['wechat_name'] == '张敏-抖音'
+        assert item['source_guess'] == '抖音'
+        assert '甲状腺结节' in item['health_mentions']
+
+        approved = admin.post(f"/api/crm/review-queue/{item['id']}/approve", json={})
+        assert approved.status_code == 200, approved.text
+        cust = approved.json()['customer']
+        assert cust['wechat_name'] == '张敏-抖音'
+        assert cust['source'] == '抖音'
+        assert cust['kb_category_path'] == '7-客户档案/张敏-抖音'
+
+        # 6. Verify privacy guard: public writer search_documents() excludes `7-客户档案` by default
+        with app.state.Session() as db:
+            docs = shared_documents(db)
+            pub_hits = search_documents(docs, '张敏 甲状腺结节 百万医疗', include_customer_archives=False)
+            assert all('7-客户档案' not in (h.get('category_path') or '') for h in pub_hits)
+            crm_hits = search_documents(docs, '张敏 甲状腺结节 百万医疗', include_customer_archives=True)
+            assert any('7-客户档案/张敏-抖音' == h.get('category_path') for h in crm_hits)
+
+        # 7. Test local directory scan on wx4-chat-reader layout
+        wx_dir = tmp_path / 'wx_archive'
+        (wx_dir / '个人' / '林老板_小红书').mkdir(parents=True)
+        (wx_dir / '群聊' / '业主闲聊群').mkdir(parents=True)
+        (wx_dir / 'index.html').write_text('<html>overview</html>', encoding='utf-8')
+        (wx_dir / '群聊' / '业主闲聊群' / '业主闲聊群.md').write_text('今晚吃啥', encoding='utf-8')
+        (wx_dir / '个人' / '林老板_小红书' / '林老板_小红书.md').write_text(
+            '[2026-12-19 15:20] 林老板_小红书: 小红书加的你，想给家里配置50万保费的养老年金险和高端医疗险方案。\n',
+            encoding='utf-8',
+        )
+        scan = admin.post('/api/crm/wechat-sync/scan-local', json={'dir_path': str(wx_dir)})
+        assert scan.status_code == 200, scan.text
+        sdata = scan.json()
+        assert sdata['scanned'] == 1
+        assert sdata['business_matched'] == 1
+        assert sdata['details'][0]['kb_category_path'] == '7-客户档案/林老板_小红书'
+        assert sdata['details'][0]['source_guess'] == '小红书'
+
+
+def test_crm_customer_360_medical_policy_product_recommend_and_dashboard(tmp_path):
+    app = create_app(tmp_path)
+    with TestClient(app) as admin:
+        _login(admin)
+
+        # Seed a verified product doc in shared KB `2-产品库`
+        prev = admin.post(
+            '/api/knowledge/preview',
+            data={'category_id': 'product-medical-simple'},
+            files=[('files', ('超越保简易健告医疗险.md', '简易健告百万医疗险，甲状腺结节3级可标体或除外承保，免赔额1万元，含质子重离子与外购药。'.encode('utf-8'), 'text/markdown'))],
+        )
+        assert prev.status_code == 200, prev.text
+        kb_prod = admin.post('/api/knowledge/confirm', json={'batch_id': prev.json()['id']}).json()['items'][0]
+        assert admin.patch(f"/api/knowledge/{kb_prod['id']}", json={'status': 'verified'}).status_code == 200
+
+        # Create customer manually
+        c_res = admin.post('/api/crm/customers', json={
+            'name': '大玲',
+            'wechat_name': '尹大玲',
+            'source': '缘故',
+            'follow_level': 'A-高意向',
+            'next_follow_up_at': business_today(),
+            'summary': '关注家庭百万医疗与孩子重疾',
+            'initial_followup': '首次沟通：了解一家三口保障诉求',
+        })
+        assert c_res.status_code == 200, c_res.text
+        cust_id = c_res.json()['id']
+        assert c_res.json()['kb_category_path'] == '7-客户档案/尹大玲'
+
+        # Add family member
+        fm = admin.post(f'/api/crm/customers/{cust_id}/family-members', json={
+            'name': '配偶',
+            'relation': '配偶',
+            'age': '35',
+            'health_notes': '甲状腺结节',
+        })
+        assert fm.status_code == 200, fm.text
+        member_id = fm.json()['member']['id']
+
+        # Upload medical report & verify structured abnormality summary + KB archiving
+        med = admin.post(
+            f'/api/crm/customers/{cust_id}/medical-reports',
+            data={
+                'member_id': member_id,
+                'member_name': '配偶',
+                'relation': '配偶',
+                'report_date': '2026-12-10',
+                'report_text': '超声检查：甲状腺右叶见4mmx3mm结节，TI-RADS 3级；轻度脂肪肝；血脂偏高。',
+            },
+        )
+        assert med.status_code == 200, med.text
+        med_data = med.json()
+        assert any(it['item'] == '甲状腺结节' for it in med_data['abnormal_items'])
+        assert med_data['kb_doc_id']
+
+        # Incremental refresh of medical report summary
+        refreshed = admin.post(
+            f"/api/crm/medical-reports/{med_data['id']}/refresh-summary",
+            json={'append_text': '2026-12-18 复查超声：甲状腺结节较前无明显变化，大小稳定。'},
+        )
+        assert refreshed.status_code == 200
+        assert refreshed.json()['updated_count'] == 2
+
+        # Add policy with renewal within 15 days
+        renewal_soon = (date.fromisoformat(business_today()) + timedelta(days=15)).isoformat()
+        pol = admin.post(
+            f'/api/crm/customers/{cust_id}/policies',
+            data={
+                'member_name': '大玲',
+                'relation': '本人',
+                'category': '医疗险',
+                'product_name': '好医保长期医疗',
+                'insurer': '人保健康',
+                'coverage_amount': '400万',
+                'annual_premium': '860',
+                'renewal_date': renewal_soon,
+            },
+        )
+        assert pol.status_code == 200, pol.text
+
+        # Generate AI product recommendation linked to shared KB `2-产品库`
+        prop = admin.post(
+            f'/api/crm/customers/{cust_id}/proposals/recommend',
+            json={'demand_notes': '配偶有甲状腺结节，需要简易健告百万医疗险方案'},
+        )
+        assert prop.status_code == 200, prop.text
+        prop_data = prop.json()
+        assert kb_prod['id'] in prop_data['product_kb_ids']
+        assert '超越保简易健告医疗险' in prop_data['content_md']
+
+        # Upload a proposal Excel/CSV attachment & download it back
+        up_prop = admin.post(
+            f'/api/crm/customers/{cust_id}/proposals/upload',
+            data={'title': '家庭1.0方案对比表', 'demand_notes': '初版方案'},
+            files={'file': ('方案1.0.csv', '成员,险种,保费\n大玲,医疗险,860\n'.encode('utf-8'), 'text/csv')},
+        )
+        assert up_prop.status_code == 200, up_prop.text
+        file_id = up_prop.json()['file_id']
+        dl = admin.get(f'/api/crm/files/{file_id}')
+        assert dl.status_code == 200
+        assert '大玲,医疗险,860' in dl.text
+
+        # Pin shared KB product doc as CRM frequent resource
+        pin = admin.post('/api/crm/resources/pin', json={'kb_doc_id': kb_prod['id'], 'group_name': '医疗险发客资料'})
+        assert pin.status_code == 200
+        res_list = admin.get('/api/crm/resources').json()
+        assert any(p['kb_doc_id'] == kb_prod['id'] for p in res_list['pinned'])
+
+        # Check Workbench `/api/dashboard` includes parallel CRM metrics
+        dash = admin.get('/api/dashboard').json()
+        assert dash['crm']['total_customers'] == 1
+        assert dash['crm']['due_followups_count'] == 1
+        assert dash['crm']['renewals_30d_count'] == 1
+        assert dash['crm']['customer_kb_docs_count'] >= 2
+
+        # Check reserved WeCom Bot policy query API & WeCom reminder preview
+        bot = admin.post('/api/crm/bot/query', json={'wechat_name': '尹大玲'}).json()
+        assert bot['found'] is True
+        assert len(bot['policies']) == 1
+        assert bot['policies'][0]['product_name'] == '好医保长期医疗'
+
+        rem = admin.post('/api/crm/reminders/wecom-send').json()
+        assert rem['configured'] is False
+        assert '好医保长期医疗' in rem['preview']
