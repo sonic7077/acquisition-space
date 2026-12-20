@@ -65,7 +65,7 @@ export default function PendingContentDialog({ item, run, onClose, onGenerated, 
         </div>
       )}
     </div>
-    {canReview ? <PendingDraftReview item={item} run={run} busy={busy} setBusy={setBusy} renderCopy={draftCopy} /> : draftCopy(item)}
+    {canReview ? <PendingDraftReview item={item} run={run} busy={busy} setBusy={setBusy} renderCopy={draftCopy} onApproved={onClose} /> : draftCopy(item)}
     {canGenerate && <div className="pending-generation">
       <fieldset className="field pending-formats">
         <legend>选择继续生成的内容</legend>

@@ -66,7 +66,7 @@ test("风格 Demo 使用当前方案与风格，关闭后保留媒体上传表�
   const style = drawer.getByRole("combobox", { name: "生成风格" });
   const link = drawer.getByRole("button", { name: "查看 Demo" });
   await link.click();
-  const arcade = page.getByRole("dialog", { name: "像素风讲解 · 街机闯关 Demo" });
+  const arcade = page.getByRole("dialog", { name: "街机闯关 Demo" });
   await expect(arcade.locator("video")).toHaveAttribute("src", `${demoPrefix}/pixel/arcade`);
   const player = await arcade.locator("video").elementHandle();
   await arcade.getByRole("button", { name: "关闭" }).click();
@@ -84,7 +84,7 @@ test("风格 Demo 使用当前方案与风格，关闭后保留媒体上传表�
   await style.selectOption("lanshu:drafting");
   await expect(page.getByRole("dialog", { name: /Demo$/ })).toHaveCount(0);
   await link.click();
-  const drafting = page.getByRole("dialog", { name: "蓝书讲解 · 图纸与注脚 Demo" });
+  const drafting = page.getByRole("dialog", { name: "图纸与注脚 Demo" });
   await expect(drafting.locator("video")).toHaveAttribute("src", `${demoPrefix}/lanshu/drafting`);
   await page.keyboard.press("Escape");
   await expect(page.locator(".pixel-style-demo video")).toHaveCount(0);

@@ -815,32 +815,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             >
               AI 导演：{config.llm_director_ready ? "已就绪" : "未配置模型（走增强规则）"}
             </span>
-            {scheme.id === "lanshu" && (
-              <span
-                className="pill"
-                style={{
-                  fontSize: 11,
-                  background: config.lanshu_engine === "hyperframes" ? "rgba(22,163,74,0.12)" : "rgba(217,119,6,0.14)",
-                  color: config.lanshu_engine === "hyperframes" ? "#15803d" : "#b45309",
-                }}
-              >
-                {config.lanshu_engine === "hyperframes"
-                  ? "蓝书引擎：HyperFrames 官方完全体"
-                  : runtimeSetup?.state === "installing"
-                    ? `蓝书引擎：正在自动补齐 HyperFrames（${runtimeSetup.progress}%）`
-                    : "蓝书引擎：内置兜底（服务器待补齐 HyperFrames 完全体）"}
-              </span>
-            )}
-            <span
-              className="pill"
-              style={{
-                fontSize: 11,
-                background: config.pixel_word_align_ready ? "rgba(22,163,74,0.12)" : "rgba(217,119,6,0.14)",
-                color: config.pixel_word_align_ready ? "#15803d" : "#b45309",
-              }}
-            >
-              逐字对齐：{config.pixel_word_align_ready ? "Whisper 精准词级对齐" : (runtimeSetup?.state === "installing" ? "正在自动下载词级模型" : "句级配音对齐")}
-            </span>
           </div>
           {runtimeSetup?.state === "installing" && (
             <div style={{ marginBottom: 10, padding: "8px 10px", borderRadius: 8, background: "rgba(37,99,235,0.06)", border: "1px solid rgba(37,99,235,0.18)" }}>
@@ -1088,8 +1062,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         </button>
       </div>
     </form>}
-    {demoOpen && demoUrl && <StyleDemo title={`${scheme.name} · ${variant.name} Demo`} src={demoUrl}
-      onClose={() => setDemoOpen(false)} />}
+    {demoOpen && demoUrl && <StyleDemo
+      title={ANIMATION_SCHEME_IDS.has(scheme.id) ? `${variant.name} Demo` : `${scheme.name} · ${variant.name} Demo`}
+      src={demoUrl}
+      onClose={() => setDemoOpen(false)}
+    />}
     {job && progressStage && (() => {
       const percent = Math.max(0, Math.min(100, Math.round(job.progress ?? 0)));
       return <div className="pixel-media-progress">

@@ -13,12 +13,13 @@ const textFields = [
   ["publish_copy", "简述", 3],
 ] as const;
 
-export default function PendingDraftReview({ item, run, busy, setBusy, renderCopy }: {
+export default function PendingDraftReview({ item, run, busy, setBusy, renderCopy, onApproved }: {
   item: Row;
   run: Ctx["run"];
   busy: boolean;
   setBusy: (busy: boolean) => void;
   renderCopy: (draft: Row, body?: ReactNode) => ReactNode;
+  onApproved?: () => void;
 }) {
   const path = `/drafts/${item.id}`;
   const [draft, setDraft] = useState<Row>();
@@ -91,7 +92,8 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
       setApproveWarnings(warnings);
       return;
     }
-    void reviewAction(() => post(`${path}/approve`, { version: draft.version }), "子稿已批准");
+    void reviewAction(() => post(`${path}/approve`, { version: draft.version }), "子稿已批准")
+      .then(res => { if (res) onApproved?.(); });
   }
   const canPlaceImages = !!draft && draft.skill === "tietu-writer" &&
     !draft.read_only && !approved && !edit;
@@ -140,7 +142,6 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
       </div>
     </form> : <>
       {!!draft.sources?.length && <p className="muted">引用资料：{draft.sources.map((source: Row) => source.title).join("、")}</p>}
-      {draft.fact_check && <details className="draft-output-details"><summary>事实核查提示</summary><p>{draft.fact_check}</p></details>}
       <ReviewChecks
         checks={draft.checks}
         onCleanFormat={!draft.read_only && !busy && !loading ? fields => setEdit({ ...draft, ...fields }) : undefined}
@@ -173,7 +174,10 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
               () => post(`${path}/approve`, { version: draft.version, confirm_warnings: true }),
               "已确认提示并批准子稿，进入下一流程",
             );
-            if (res) setApproveWarnings(null);
+            if (res) {
+              setApproveWarnings(null);
+              onApproved?.();
+            }
           }}
           onClose={() => setApproveWarnings(null)}
         />

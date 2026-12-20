@@ -830,26 +830,12 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                 </div>
               )}
               {!isWechatDerivative && !supportsSocialCard && (
-                <>
-                  <AiCoverPanel
-                    key={`aicover-${selectedDraft.id}:${selectedDraft.version}`}
-                    draft={selectedDraft}
-                    run={c.run}
-                    onAttached={() => { void c.run(async () => {}); }}
-                  />
-                  <details className="gz-ondemand-details">
-                    <summary>按需展开：归藏卡片 Skill（生成 3:4 / 4:3 封面卡 · 选用知识库存储图库）</summary>
-                    <div style={{ marginTop: 10 }}>
-                      <GuizangCardPanel
-                        key={`gz-vid-${selectedDraft.id}:${selectedDraft.version}`}
-                        draft={selectedDraft}
-                        run={c.run}
-                        mediaType="video"
-                        onAttached={() => { void c.run(async () => {}); }}
-                      />
-                    </div>
-                  </details>
-                </>
+                <AiCoverPanel
+                  key={`aicover-${selectedDraft.id}:${selectedDraft.version}`}
+                  draft={selectedDraft}
+                  run={c.run}
+                  onAttached={() => { void c.run(async () => {}); }}
+                />
               )}
 
               {!isWechatDerivative && (
