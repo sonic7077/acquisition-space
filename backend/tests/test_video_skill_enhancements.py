@@ -871,3 +871,136 @@ def test_chanjing_audition_endpoint_returns_preview_url(env, monkeypatch):
     res_f = admin.post('/api/assets/pixel/chanjing-audition', json={'voice': 'chanjing_female'})
     assert res_f.status_code == 200, res_f.text
     assert res_f.json()['preview_url'] == 'https://res.chanjing.cc/female.wav'
+
+
+def test_prepare_storyboard_preserves_actual_wav_duration_for_ai_storyboard(tmp_path):
+    """ai_storyboard with trailing TTS silence must preserve actual WAV duration so verify_render matches."""
+    import struct
+    import wave
+    from scripts.video_story import prepare_storyboard
+
+    sr = 22050
+    wav_dur = 6.0
+    with wave.open(str(tmp_path / 'narration.wav'), 'wb') as wf:
+        wf.setparams((1, 2, sr, 0, 'NONE', 'not compressed'))
+        wf.writeframes(struct.pack('<' + 'h' * int(sr * wav_dur), *([0] * int(sr * wav_dur))))
+    # Captions end 0.8s earlier than WAV (trailing silence from TTS)
+    captions = [[0.0, 2.4, '年金大单能从短视频开始吗？'], [2.5, 5.2, '先帮客户理清需求再聊产品。']]
+    (tmp_path / 'captions.json').write_text(json.dumps(captions, ensure_ascii=False), encoding='utf-8')
+    (tmp_path / 'storyboard.json').write_text(json.dumps({
+        'source': 'ai_storyboard',
+        'title': '年金大单',
+        'beats': [
+            {'start': 0.0, 'end': 2.4, 'text': '年金大单能从短视频开始吗？', 'kind': 'opening', 'layout': 'hero', 'headline': '短视频做大单'},
+            {'start': 2.4, 'end': 5.2, 'text': '先帮客户理清需求再聊产品。', 'kind': 'steps', 'layout': 'steps', 'headline': '先聊需求'},
+        ],
+    }, ensure_ascii=False), encoding='utf-8')
+
+    sb = prepare_storyboard(tmp_path, {'title': '年金大单', 'body': '年金大单能从短视频开始吗？先帮客户理清需求再聊产品。'})
+    assert abs(sb['duration'] - 6.0) < 0.01
+    assert abs(sb['beats'][-1]['end'] - 6.0) < 0.01
+
+
+def test_prepare_storyboard_repairs_overlapping_chanjing_captions(tmp_path):
+    """Overlapping or tail-overshooting cloud TTS captions on disk are repaired before make_story."""
+    import struct
+    import wave
+    from scripts.lanshu_runtime import make_story
+    from scripts.video_story import prepare_storyboard
+
+    sr = 22050
+    wav_dur = 5.5
+    with wave.open(str(tmp_path / 'narration.wav'), 'wb') as wf:
+        wf.setparams((1, 2, sr, 0, 'NONE', 'not compressed'))
+        wf.writeframes(struct.pack('<' + 'h' * int(sr * wav_dur), *([0] * int(sr * wav_dur))))
+    # Slightly overlapping & tail slightly exceeding WAV duration (real Chanjing edge case)
+    bad_captions = [
+        [0.0, 2.6, '第一步先看家庭保障缺口。'],
+        [2.52, 5.75, '第二步再核对条款与免责。'],
+    ]
+    (tmp_path / 'captions.json').write_text(json.dumps(bad_captions, ensure_ascii=False), encoding='utf-8')
+    sb = prepare_storyboard(tmp_path, {'title': '保障核对', 'body': '第一步先看家庭保障缺口。第二步再核对条款与免责。'})
+    fixed = json.loads((tmp_path / 'captions.json').read_text(encoding='utf-8'))
+    assert fixed[0][1] <= fixed[1][0]
+    assert fixed[-1][1] <= wav_dur + 1e-4
+    story = make_story('保障核对', fixed, sb, wav_dur)
+    assert len(story['lines']) == 2
+
+
+def test_chanjing_caption_rows_deduplicates_overlaps():
+    from backend.app.integrations.chanjing import caption_rows
+
+    rows = caption_rows([
+        {'start_time': 0.0, 'end_time': 2.1, 'subtitle': '第一句'},
+        {'start_time': 2.0, 'end_time': 4.5, 'subtitle': '第二句'},
+        {'start_time': 4.4, 'end_time': 6.9, 'subtitle': '第三句'},
+    ], 6.0)
+    assert len(rows) == 3
+    for idx in range(len(rows) - 1):
+        assert rows[idx][1] <= rows[idx + 1][0]
+    assert rows[-1][1] <= 6.0
+
+
+def test_lanshu_video_falls_back_to_builtin_when_hf_verify_fails(tmp_path, monkeypatch):
+    """If HyperFrames output fails verify_render, lanshu_video must clean stale video.mp4 and fall back cleanly."""
+    import struct
+    import wave
+    import sys as _sys
+    from scripts import lanshu_video
+
+    sr = 22050
+    wav_dur = 3.0
+    with wave.open(str(tmp_path / 'narration.wav'), 'wb') as wf:
+        wf.setparams((1, 2, sr, 0, 'NONE', 'not compressed'))
+        wf.writeframes(struct.pack('<' + 'h' * int(sr * wav_dur), *([0] * int(sr * wav_dur))))
+    (tmp_path / 'captions.json').write_text(json.dumps([[0.0, 3.0, '测试降级兜底逻辑。']], ensure_ascii=False), encoding='utf-8')
+    manifest = tmp_path / 'job.json'
+    manifest.write_text(json.dumps({
+        'title': '测试兜底',
+        'body': '测试降级兜底逻辑。',
+        'scheme': 'lanshu',
+        'variant': 'notebook',
+        'external_covers': True,
+    }, ensure_ascii=False), encoding='utf-8')
+
+    calls = {'builtin': 0, 'verify': 0}
+
+    def fake_render_lanshu(_m):
+        (tmp_path / 'video.mp4').write_bytes(b'corrupt-hf-output')
+
+    def fake_mix(_w):
+        pass
+
+    def fake_builtin(work, spec, sb):
+        calls['builtin'] += 1
+        assert not (work / 'video.mp4').exists(), 'stale HF video.mp4 should be removed before builtin fallback'
+        (work / 'video.mp4').write_bytes(b'clean-builtin-output')
+
+    def fake_verify(work, scheme, expected, *, covers=True):
+        calls['verify'] += 1
+        if (work / 'video.mp4').read_bytes() == b'corrupt-hf-output':
+            raise ValueError('static frames')
+        assert abs(expected - (wav_dur + lanshu_video.OUTRO_TAIL_SECONDS)) < 0.01
+        return {'width': 1920, 'height': 1080, 'fps': 30, 'duration': expected}
+
+    monkeypatch.setattr(lanshu_video, 'runtime_ready', lambda: True)
+    monkeypatch.setattr(lanshu_video, 'render_lanshu', fake_render_lanshu)
+    monkeypatch.setattr(lanshu_video, 'mix_narration', fake_mix)
+    monkeypatch.setattr(lanshu_video, 'render_builtin_lanshu', fake_builtin)
+    monkeypatch.setattr(lanshu_video, 'verify_render', fake_verify)
+    monkeypatch.setattr(_sys, 'argv', ['lanshu_video.py', '--manifest', str(manifest)])
+
+    lanshu_video.main()
+    assert calls['builtin'] == 1
+    assert calls['verify'] == 2
+    assert (tmp_path / 'video.mp4').read_bytes() == b'clean-builtin-output'
+
+
+def test_lanshu_3d_kits_include_software_webgl_fast_path():
+    from scripts.lanshu_runtime import SOURCES
+
+    for kit in ('v6-cinematic', 'v9-clay'):
+        src = (SOURCES / 'kits' / kit / 'kit.js').read_text(encoding='utf-8')
+        assert '_isSoftwareGL' in src
+        assert 'swiftshader' in src
+        assert 'EffectComposer' in src  # hardware GPU path kept intact

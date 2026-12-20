@@ -374,13 +374,17 @@
     // ---------- the stage: soft VSM sun + hemisphere fill, GTAO for clay contact shadows, Neutral tone mapping ----------
     const canvas = o.canvas;
     const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true, powerPreference: "high-performance" });
+    const _gl = renderer.getContext();
+    const _dbg = _gl && _gl.getExtension("WEBGL_debug_renderer_info");
+    const _glRenderer = String((_dbg ? _gl.getParameter(_dbg.UNMASKED_RENDERER_WEBGL) : _gl && _gl.getParameter(_gl.RENDERER)) || "").toLowerCase();
+    const _isSoftwareGL = /swiftshader|llvmpipe|softpipe|lavapipe|mesa offscreen|software/.test(_glRenderer);
     renderer.setPixelRatio(1);
     renderer.setSize(W, H, false);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.NeutralToneMapping;
     renderer.toneMappingExposure = o.exposure ?? 1.0;
     renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.VSMShadowMap;
+    renderer.shadowMap.type = _isSoftwareGL ? THREE.PCFSoftShadowMap : THREE.VSMShadowMap;
     const scene = new THREE.Scene();
     scene.background = (() => {
       const c = document.createElement("canvas");
@@ -398,42 +402,53 @@
       return tx;
     })();
     const camera = new THREE.OrthographicCamera(-10, 10, 5.6, -5.6, 40, 280);
-    scene.add(new THREE.HemisphereLight(0xfffaf2, 0xe7b9a0, o.hemi ?? 1.55));
+    scene.add(new THREE.HemisphereLight(0xfffaf2, 0xe7b9a0, o.hemi ?? (_isSoftwareGL ? 1.45 : 1.55)));
     const sun = new THREE.DirectionalLight(0xfff0dc, o.sun ?? 2.2);
     const sunAt = o.sunPos || [-18, 42, 22], sunTo = o.sunTarget || [2, 0, -2], ext = o.shadowExtent || 38;
     sun.position.set(sunAt[0], sunAt[1], sunAt[2]);
     sun.target.position.set(sunTo[0], sunTo[1], sunTo[2]);
     sun.castShadow = true;
-    sun.shadow.mapSize.set(4096, 4096);
+    sun.shadow.mapSize.set(_isSoftwareGL ? 1024 : 4096, _isSoftwareGL ? 1024 : 4096);
     Object.assign(sun.shadow.camera, { left: -ext, right: ext, top: ext, bottom: -ext, near: 1, far: 140 });
     sun.shadow.bias = -0.0004;
     sun.shadow.normalBias = 0.02;
-    sun.shadow.radius = 9;
-    sun.shadow.blurSamples = 16;
+    if (!_isSoftwareGL) {
+      sun.shadow.radius = 9;
+      sun.shadow.blurSamples = 16;
+    }
     scene.add(sun, sun.target);
-    const composer = new A.EffectComposer(renderer, new THREE.WebGLRenderTarget(W, H, { type: THREE.HalfFloatType, samples: 4 }));
-    composer.setPixelRatio(1);
-    composer.setSize(W, H);
-    composer.addPass(new A.RenderPass(scene, camera));
-    const gtao = new A.GTAOPass(scene, camera, W, H);
-    gtao.updateGtaoMaterial({ radius: 0.55, distanceExponent: 1.6, thickness: 1.2, scale: 1.25, samples: 16 });
-    gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 16 });
-    gtao.blendIntensity = 0.85;
-    // glass, light cones and other see-through things must not darken what sits behind them: hide them from the AO pass
     const NOAO = [];
-    const aoRender = gtao.render.bind(gtao);
-    gtao.render = (...args) => {
-      const was = NOAO.map((m) => m.visible);
-      NOAO.forEach((m) => { m.visible = false; });
-      aoRender(...args);
-      NOAO.forEach((m, i) => { m.visible = was[i]; });
-    };
     const noAO = (...ms) => { NOAO.push(...ms); return ms[0]; };
     // VSM gotcha: three.js draws every *receiving* mesh into a VSM shadow map too, so castShadow = false is not enough —
     // glass, light cones, ghosts and thin frames must also stop receiving, or they throw shadows on what is behind them
     const noShadow = (...ms) => { ms.forEach((m) => m.traverse((o) => { o.castShadow = false; o.receiveShadow = false; })); return ms[0]; };
-    composer.addPass(gtao);
-    composer.addPass(new A.OutputPass());
+    let composer;
+    let gtao;
+    if (_isSoftwareGL) {
+      // Software WebGL (headless Linux SwiftShader): skip 4x MSAA HalfFloat + 32-tap full-res GTAO pass
+      // to keep clay diorama rendering responsive (~30x faster) while keeping soft shadows and pastel shading.
+      gtao = { blendIntensity: 0, render() {} };
+      composer = { render: () => renderer.render(scene, camera) };
+    } else {
+      composer = new A.EffectComposer(renderer, new THREE.WebGLRenderTarget(W, H, { type: THREE.HalfFloatType, samples: 4 }));
+      composer.setPixelRatio(1);
+      composer.setSize(W, H);
+      composer.addPass(new A.RenderPass(scene, camera));
+      gtao = new A.GTAOPass(scene, camera, W, H);
+      gtao.updateGtaoMaterial({ radius: 0.55, distanceExponent: 1.6, thickness: 1.2, scale: 1.25, samples: 16 });
+      gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 16 });
+      gtao.blendIntensity = 0.85;
+      // glass, light cones and other see-through things must not darken what sits behind them: hide them from the AO pass
+      const aoRender = gtao.render.bind(gtao);
+      gtao.render = (...args) => {
+        const was = NOAO.map((m) => m.visible);
+        NOAO.forEach((m) => { m.visible = false; });
+        aoRender(...args);
+        NOAO.forEach((m, i) => { m.visible = was[i]; });
+      };
+      composer.addPass(gtao);
+      composer.addPass(new A.OutputPass());
+    }
 
     // ---------- plasticine: a thumb-pressed bump, a matte body with a velvet sheen ----------
     const bump = (() => {

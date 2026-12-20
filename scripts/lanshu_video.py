@@ -72,7 +72,10 @@ def render_covers(work, title, storyboard):
     font_path = cover_font()
     target = next((beat for beat in storyboard['beats'] if beat['kind'] not in ('opening', 'close')),
                   storyboard['beats'][0])
-    at = min(target['end'] - .01, max(target['start'], target['cue_at']) + .35)
+    cue_at = target.get('cue_at')
+    if not isinstance(cue_at, (int, float)):
+        cue_at = target.get('start', 0.0)
+    at = min(max(0.0, float(target.get('end', 1.0)) - .01), max(float(target.get('start', 0.0)), float(cue_at)) + .35)
     ff = ffmpeg_bin()
     source = None
     if ff:
@@ -126,6 +129,20 @@ def mix_narration(work):
     mixed.replace(video)
 
 
+def _narration_duration(work: Path, fallback: float) -> float:
+    import wave
+
+    wav = work / 'narration.wav'
+    if wav.is_file():
+        try:
+            with wave.open(str(wav), 'rb') as wf:
+                if wf.getframerate() > 0 and wf.getnframes() > 0:
+                    return wf.getnframes() / wf.getframerate()
+        except Exception:
+            pass
+    return float(fallback)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--manifest', type=Path, required=True)
@@ -134,20 +151,28 @@ def main():
     spec = json.loads(manifest.read_text(encoding='utf-8'))
     work = manifest.parent
     storyboard = prepare_storyboard(work, spec)
+    expected_duration = _narration_duration(work, storyboard['duration']) + OUTRO_TAIL_SECONDS
     generic_title = str(spec.get('generic_title') or spec.get('title') or '').strip()
     title = render_options(spec.get('prompt', '')).get('cover') or spec.get('cover') or generic_title or spec['title']
+    used_builtin = False
     if runtime_ready():
         try:
             render_lanshu(manifest)
             mix_narration(work)
+            verify_render(work, 'lanshu', expected_duration, covers=False)
         except Exception as exc:
-            print(f'LANSHU_HF_FALLBACK: {type(exc).__name__}: {str(exc)[:200]}', flush=True)
+            print(f'LANSHU_HF_FALLBACK: {type(exc).__name__}: {str(exc)[:240]}', flush=True)
+            for stale in ('video.mp4', 'video-mixed.mp4'):
+                (work / stale).unlink(missing_ok=True)
             render_builtin_lanshu(work, spec, storyboard)
+            used_builtin = True
     else:
         render_builtin_lanshu(work, spec, storyboard)
+        used_builtin = True
     if not spec.get('external_covers'):
         render_covers(work, title, storyboard)
-    verify_render(work, 'lanshu', storyboard['duration'] + OUTRO_TAIL_SECONDS, covers=not spec.get('external_covers'))
+    if used_builtin or not spec.get('external_covers'):
+        verify_render(work, 'lanshu', expected_duration, covers=not spec.get('external_covers'))
     print('PROGRESS 100', flush=True)
 
 

@@ -357,7 +357,7 @@ def offline_lanshu_words(work, narration, duration):
 
 
 def make_story(title, captions, storyboard, duration, emphasis="", aligned_words=None, persona=None):
-    if not isinstance(captions, list) or not captions or not 0.25 <= duration <= 300:
+    if not isinstance(captions, list) or not captions or not 0.25 <= duration <= 600:
         raise ValueError("蓝书配音或字幕格式无效")
     focus = tuple(split_emphasis_terms(emphasis))
     lines, previous_end = [], 0
@@ -626,7 +626,9 @@ def sound_bed(path, story, options, style="editorial"):
     for line in story.get("lines") or []:
         visual = line.get("visual") or {}
         layout = visual.get("layout") or visual.get("kind") or "chalk"
-        cue_at = visual.get("cue_at", line["start"])
+        cue_at = visual.get("cue_at")
+        if not isinstance(cue_at, (int, float)) or not math.isfinite(cue_at):
+            cue_at = line["start"]
         at = max(line["start"], min(float(cue_at), line["end"]))
         hz = tone_map.get(layout, 440.0)
         if style == "chalkboard":
@@ -669,9 +671,46 @@ def _kill_pgroup(proc: subprocess.Popen) -> None:
         pass
 
 
-def _run_hf_check(cli, project, env, *, allow_advisory_visual=True):
+def _summarize_hf_check_failure(report, stderr_text, returncode):
+    parts = []
+    if isinstance(report, dict) and report:
+        lint = report.get("lint") if isinstance(report.get("lint"), dict) else {}
+        if lint.get("ok") is False:
+            findings = [f for f in (lint.get("findings") or []) if isinstance(f, dict) and f.get("severity") == "error"]
+            if findings:
+                msg = "; ".join(f"{f.get('code') or 'lint'}: {str(f.get('message') or '')[:80]}" for f in findings[:2])
+                parts.append(f"lint={msg}")
+            else:
+                parts.append(f"lint_errors={lint.get('errors')}")
+        runtime = report.get("runtime") if isinstance(report.get("runtime"), dict) else {}
+        if runtime.get("ok") is False:
+            findings = [f for f in (runtime.get("findings") or []) if isinstance(f, dict) and f.get("severity") == "error"]
+            if findings:
+                msg = "; ".join(f"{f.get('code') or 'runtime'}: {str(f.get('message') or '')[:80]}" for f in findings[:2])
+                parts.append(f"runtime={msg}")
+            else:
+                parts.append("runtime_failed")
+    if not parts and stderr_text:
+        tail = " | ".join(line.strip() for line in stderr_text.splitlines()[-3:] if line.strip())
+        if tail:
+            parts.append(tail[:160])
+    if not parts:
+        parts.append(f"exit={returncode}")
+    return "; ".join(parts)[:220]
+
+
+def _run_hf_check_detailed(cli, project, env, *, allow_advisory_visual=True, style=None):
+    is_webgl = style in {"cinematic", "clay"}
+    samples = "2" if is_webgl else "4"
+    nav_timeout_ms = "30000" if is_webgl else "18000"
+    proc_timeout = 180 if is_webgl else 120
+    cmd = [*cli, "check", "--json", "--samples", samples, "--timeout", nav_timeout_ms]
+    if allow_advisory_visual:
+        # Built-in official kits ignore advisory WCAG contrast heuristics; skipping full-frame
+        # contrast ReadPixels cuts check latency dramatically on software SwiftShader servers.
+        cmd.append("--no-contrast")
     proc = subprocess.Popen(
-        [*cli, "check", "--json", "--samples", "5", "--timeout", "12000"],
+        cmd,
         cwd=project,
         env=env,
         stdout=subprocess.PIPE,
@@ -680,10 +719,10 @@ def _run_hf_check(cli, project, env, *, allow_advisory_visual=True):
         start_new_session=True,
     )
     try:
-        stdout_text, _ = proc.communicate(timeout=90)
+        stdout_text, stderr_text = proc.communicate(timeout=proc_timeout)
     except subprocess.TimeoutExpired:
         _kill_pgroup(proc)
-        return False
+        return False, f"check_timeout>{proc_timeout}s"
     except Exception:
         _kill_pgroup(proc)
         raise
@@ -693,19 +732,26 @@ def _run_hf_check(cli, project, env, *, allow_advisory_visual=True):
     try:
         report = json.loads(stdout_text or "{}")
     except (ValueError, AttributeError):
-        return False
+        return False, _summarize_hf_check_failure({}, stderr_text, proc.returncode)
     if not isinstance(report, dict) or not report:
-        return False
+        return False, _summarize_hf_check_failure({}, stderr_text, proc.returncode)
     if report.get("ok") is True and proc.returncode == 0:
-        return True
+        return True, ""
     if not allow_advisory_visual:
-        return False
+        return False, _summarize_hf_check_failure(report, stderr_text, proc.returncode)
     # Official built-in kits may trigger heuristic layout-overlap warnings during fade transitions
     # or slight WCAG contrast advisories (e.g. 4.1 vs 4.5 on kraft paper); allow render whenever
     # HTML/CSS lint and headless browser runtime execution both pass with 0 errors.
     lint = report.get("lint") if isinstance(report.get("lint"), dict) else {}
     runtime = report.get("runtime") if isinstance(report.get("runtime"), dict) else {}
-    return lint.get("ok") is True and runtime.get("ok") is True
+    if lint.get("ok") is True and runtime.get("ok") is True:
+        return True, ""
+    return False, _summarize_hf_check_failure(report, stderr_text, proc.returncode)
+
+
+def _run_hf_check(cli, project, env, *, allow_advisory_visual=True, style=None):
+    ok, _ = _run_hf_check_detailed(cli, project, env, allow_advisory_visual=allow_advisory_visual, style=style)
+    return ok
 
 
 def render_lanshu(manifest):
@@ -715,15 +761,15 @@ def render_lanshu(manifest):
     root, node_cli, browser = settings
     manifest = Path(manifest).resolve()
     spec = json.loads(manifest.read_text(encoding="utf-8"))
+    style = spec.get("variant", "editorial")
     project = prepare_project(manifest, root)
     env = {**safe_environment(), "HYPERFRAMES_BROWSER_PATH": str(browser)}
     cli = [*node_cli, str(root / "node_modules/hyperframes/bin/hyperframes.mjs")]
 
     has_custom = (manifest.parent / "custom_beats.js").is_file()
-    ok = _run_hf_check(cli, project, env, allow_advisory_visual=not has_custom)
+    ok, check_reason = _run_hf_check_detailed(cli, project, env, allow_advisory_visual=not has_custom, style=style)
     if not ok and has_custom:
         # Auto-fallback from LLM-authored custom_beats.js to upgraded rich performed_beats.js
-        style = spec.get("variant", "editorial")
         shutil.copyfile(CLAY_BEATS if style == "clay" else SOURCES / "performed_beats.js", project / "beats.js")
         meta_path = manifest.parent / "lanshu-render.json"
         if meta_path.is_file():
@@ -733,13 +779,16 @@ def render_lanshu(manifest):
                 meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
             except (OSError, ValueError):
                 pass
-        ok = _run_hf_check(cli, project, env, allow_advisory_visual=True)
+        ok, check_reason = _run_hf_check_detailed(cli, project, env, allow_advisory_visual=True, style=style)
     if not ok:
-        raise RuntimeError("蓝书工程未通过 HyperFrames 检查")
+        detail = f"（{check_reason}）" if check_reason else ""
+        raise RuntimeError(f"蓝书工程未通过 HyperFrames 检查{detail}")
 
     print("PROGRESS 25", flush=True)
     command = [*cli, "render", "--quality", "looks", "--fps", "30", "--workers", "1",
-               "--crf", "23", "--no-best-effort", "-o", str(manifest.parent / "video.mp4")]
+               "--crf", "23", "--no-best-effort",
+               "--player-ready-timeout", "90000", "--protocol-timeout", "600000",
+               "-o", str(manifest.parent / "video.mp4")]
     progress = 25
     render = subprocess.Popen(
         command,

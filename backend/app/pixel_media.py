@@ -1158,8 +1158,16 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
                 try:
                     code = proc.wait(timeout=min(remaining, 3) if progress else remaining)
                     if code:
-                        LOG.warning('Pixel media job %s: %s exited with status %s',
-                                    work.name, Path(command[1]).name, code)
+                        tail = ''
+                        try:
+                            raw_log = log_path.read_text(encoding='utf-8', errors='replace')
+                            lines = [ln.strip() for ln in raw_log.splitlines() if ln.strip()][-12:]
+                            if lines:
+                                tail = ' | '.join(lines)[-800:]
+                        except OSError:
+                            pass
+                        LOG.warning('Pixel media job %s: %s exited with status %s%s',
+                                    work.name, Path(command[1]).name, code, f' — {tail}' if tail else '')
                         raise RenderError((exit_errors or {}).get(code, error))
                     return
                 except subprocess.TimeoutExpired:

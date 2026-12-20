@@ -416,7 +416,11 @@
    *           shoot(t, CAM, TGT, APT), render(), screen(v), place(item, worldPos, o, opts), pool(x, z, r, o), surface(...) } */
   function studio({ THREE, addons, canvas, exposure = 1.0, fov = 32, fog = [46, 150], bloom: bl = {}, mirror = true } = {}) {
     const A = addons;
-    const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true, powerPreference: "high-performance" });
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true, powerPreference: "high-performance" });
+    const _gl = renderer.getContext();
+    const _dbg = _gl && _gl.getExtension("WEBGL_debug_renderer_info");
+    const _glRenderer = String((_dbg ? _gl.getParameter(_dbg.UNMASKED_RENDERER_WEBGL) : _gl && _gl.getParameter(_gl.RENDERER)) || "").toLowerCase();
+    const _isSoftwareGL = /swiftshader|llvmpipe|softpipe|lavapipe|mesa offscreen|software/.test(_glRenderer);
     renderer.setPixelRatio(1);
     renderer.setSize(W, H, false);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -465,7 +469,7 @@
     key.position.set(-16, 36, 28);
     key.target.position.set(4, 0, 0);
     key.castShadow = true;
-    key.shadow.mapSize.set(4096, 4096);
+    key.shadow.mapSize.set(_isSoftwareGL ? 1024 : 4096, _isSoftwareGL ? 1024 : 4096);
     Object.assign(key.shadow.camera, { left: -46, right: 46, top: 46, bottom: -46, near: 1, far: 150 });
     key.shadow.bias = -0.0004;
     key.shadow.normalBias = 0.03;
@@ -480,7 +484,12 @@
     scene.add(hemi);
 
     if (mirror && A.Reflector) {
-      const m = new A.Reflector(new THREE.PlaneGeometry(800, 800), { textureWidth: W / 2, textureHeight: H / 2, color: 0x80808a, clipBias: 0.003 });
+      const m = new A.Reflector(new THREE.PlaneGeometry(800, 800), {
+        textureWidth: _isSoftwareGL ? Math.round(W / 4) : W / 2,
+        textureHeight: _isSoftwareGL ? Math.round(H / 4) : H / 2,
+        color: 0x80808a,
+        clipBias: 0.003,
+      });
       m.rotation.x = -Math.PI / 2;
       scene.add(m);
     }
@@ -523,16 +532,27 @@
       return m;
     }
 
-    const rt = new THREE.WebGLRenderTarget(W, H, { type: THREE.HalfFloatType, samples: 4 });
-    const composer = new A.EffectComposer(renderer, rt);
-    composer.setPixelRatio(1);
-    composer.setSize(W, H);
-    composer.addPass(new A.RenderPass(scene, camera));
-    const bokeh = new A.BokehPass(scene, camera, { focus: 20, aperture: 0.0012, maxblur: 0.008 });
-    composer.addPass(bokeh);
-    const bloom = new A.UnrealBloomPass(new THREE.Vector2(W, H), bl.strength ?? 0.75, bl.radius ?? 0.5, bl.threshold ?? 1.1);
-    composer.addPass(bloom);
-    composer.addPass(new A.OutputPass());
+    let composer;
+    let bokeh;
+    let bloom;
+    if (_isSoftwareGL) {
+      // Software WebGL (headless Linux SwiftShader): skip 4x MSAA HalfFloat + 41-tap full-res BokehPass
+      // so 3D cinematic renders complete quickly without timing out on CPU-only servers.
+      bokeh = { uniforms: { focus: { value: 20 }, aperture: { value: 0.0012 } } };
+      bloom = { strength: 0, radius: 0, threshold: 1.1 };
+      composer = { render: () => renderer.render(scene, camera) };
+    } else {
+      const rt = new THREE.WebGLRenderTarget(W, H, { type: THREE.HalfFloatType, samples: 4 });
+      composer = new A.EffectComposer(renderer, rt);
+      composer.setPixelRatio(1);
+      composer.setSize(W, H);
+      composer.addPass(new A.RenderPass(scene, camera));
+      bokeh = new A.BokehPass(scene, camera, { focus: 20, aperture: 0.0012, maxblur: 0.008 });
+      composer.addPass(bokeh);
+      bloom = new A.UnrealBloomPass(new THREE.Vector2(W, H), bl.strength ?? 0.75, bl.radius ?? 0.5, bl.threshold ?? 1.1);
+      composer.addPass(bloom);
+      composer.addPass(new A.OutputPass());
+    }
 
     // ---- palette ----
     const glow = (c, o = 1) => new THREE.MeshBasicMaterial({ color: c, toneMapped: false, transparent: true, opacity: o, depthWrite: false });

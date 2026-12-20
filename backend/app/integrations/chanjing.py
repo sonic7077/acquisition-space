@@ -148,19 +148,31 @@ def nonempty_text(value):
 
 
 def caption_rows(subtitles, seconds):
-    rows = []
+    raw = []
     if not isinstance(subtitles, list):
-        return rows
+        return raw
+    limit = float(seconds) if (isinstance(seconds, (int, float)) and math.isfinite(seconds) and seconds > 0) else 0.0
     for item in subtitles:
         if not isinstance(item, dict):
             continue
         start, end, text = (item.get(key) for key in ('start_time', 'end_time', 'subtitle'))
         if not nonempty_text(text) or not all(type(value) in (int, float) and math.isfinite(value) for value in (start, end)):
             continue
-        start, end = max(0, start), min(seconds, end)
+        start = max(0.0, float(start))
+        end = min(limit, float(end)) if limit > 0 else float(end)
         if start < end:
-            rows.append((start, end, text.strip()))
-    return sorted(rows)
+            raw.append((start, end, text.strip()))
+    raw.sort(key=lambda row: (row[0], row[1]))
+    rows = []
+    last_end = 0.0
+    for start, end, text in raw:
+        if start < last_end:
+            start = last_end
+        if end <= start + 1e-4:
+            continue
+        rows.append((round(start, 4), round(end, 4), text))
+        last_end = end
+    return rows
 
 
 def local_values():
@@ -436,11 +448,13 @@ class ChanjingClient:
         audio_duration = duration(audio['full'].get('duration'), AUDIO_POLL.path)
         if on_progress:
             on_progress(75)
-        self._probe('audio', audio_url, work / 'narration.wav')
-        self._save_captions(work, audio, audio_duration, fallback_text=cleaned)
+        wav_path = work / 'narration.wav'
+        self._probe('audio', audio_url, wav_path)
+        actual_duration = self._ensure_pcm_wav_duration(wav_path, audio_duration)
+        self._save_captions(work, audio, actual_duration, fallback_text=cleaned)
         if on_progress:
             on_progress(100)
-        return audio_duration
+        return actual_duration
 
     def _safe(self, value):
         if not isinstance(value, str):
@@ -964,6 +978,35 @@ class ChanjingClient:
             'duration_difference': round(abs(video['duration'] - seconds), 3),
             'elapsed_seconds': round(self._clock() - start, 3),
         }
+
+    @staticmethod
+    def _ensure_pcm_wav_duration(wav_path: Path, fallback_duration: float) -> float:
+        """Ensure downloaded WAV is readable by Python wave.open (PCM16) and return exact duration."""
+        import wave
+
+        try:
+            with wave.open(str(wav_path), 'rb') as wf:
+                frames = wf.getnframes()
+                rate = wf.getframerate()
+                if frames > 0 and rate > 0:
+                    return frames / rate
+        except Exception:
+            pass
+        # Transcode non-standard WAV (e.g. IEEE float32 / RF64 / extensible) into standard PCM16 WAV
+        from scripts.pyav_media import convert_audio_to_wav
+
+        fixed = wav_path.with_suffix('.pcm16.wav')
+        try:
+            convert_audio_to_wav(wav_path, fixed, sample_rate=24000, channels=1)
+            fixed.replace(wav_path)
+            with wave.open(str(wav_path), 'rb') as wf:
+                frames = wf.getnframes()
+                rate = wf.getframerate()
+                if frames > 0 and rate > 0:
+                    return frames / rate
+        except Exception:
+            fixed.unlink(missing_ok=True)
+        return float(fallback_duration)
 
     @staticmethod
     def _save_captions(work, audio, seconds, *, fallback_text=''):

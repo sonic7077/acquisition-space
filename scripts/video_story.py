@@ -72,7 +72,7 @@ def _extract_clauses(text: str) -> list[str]:
 
 
 def caption_intervals(captions, duration):
-    if not math.isfinite(duration) or not 0 < duration <= 300:
+    if not math.isfinite(duration) or not 0 < duration <= 600:
         raise ValueError('配音时长无效')
     last_end = 0
     result = []
@@ -87,6 +87,46 @@ def caption_intervals(captions, duration):
     if not result:
         raise ValueError('没有可用的配音字幕')
     return result
+
+
+def normalize_disk_captions(rows, duration, fallback_text=''):
+    """Repair minor cloud-TTS subtitle overlap or tail-duration rounding against actual WAV duration."""
+    if not math.isfinite(duration) or not 0 < duration <= 600:
+        return rows
+    cleaned = []
+    if isinstance(rows, list):
+        for entry in rows:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 3:
+                continue
+            start, end, text = entry[0], entry[1], entry[2]
+            if not isinstance(text, str) or not text.strip():
+                continue
+            if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (start, end)):
+                continue
+            s = max(0.0, float(start))
+            e = min(float(duration), float(end))
+            if e > s:
+                cleaned.append((s, e, text.strip()))
+    if not cleaned:
+        text = _clean_text(fallback_text) or '讲解内容'
+        return [[0.0, round(float(duration), 4), text]]
+    cleaned.sort(key=lambda item: (item[0], item[1]))
+    normalized = []
+    last_end = 0.0
+    for s, e, text in cleaned:
+        if s < last_end:
+            s = last_end
+        if e <= s + 1e-4:
+            continue
+        s = round(s, 4)
+        e = round(min(float(duration), e), 4)
+        if e > s:
+            normalized.append([s, e, text])
+            last_end = e
+    if not normalized:
+        text = _clean_text(fallback_text) or cleaned[0][2]
+        return [[0.0, round(float(duration), 4), text]]
+    return normalized
 
 
 def match_first(text, expressions):
@@ -1084,12 +1124,30 @@ def plan_storyboard(title: str, body: str, captions: list, *, prompt: str = '') 
     )
 
 
-def enrich_storyboard(raw_storyboard: dict | None, title: str, body: str, captions: list, *, prompt: str = '') -> dict:
-    """Normalize LLM-directed storyboard into exact validated structure matching real caption timing."""
-    duration = max((float(row[1]) for row in captions), default=3.0) if captions else 3.0
+def enrich_storyboard(
+    raw_storyboard: dict | None,
+    title: str,
+    body: str,
+    captions: list,
+    *,
+    duration: float | None = None,
+    prompt: str = '',
+) -> dict:
+    """Normalize LLM-directed storyboard into exact validated structure matching real audio duration."""
+    captions_max = max((float(row[1]) for row in captions), default=3.0) if captions else 3.0
+    if isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0:
+        effective_duration = float(duration)
+    else:
+        effective_duration = captions_max
     raw_beats = list((raw_storyboard or {}).get('beats') or [])
     if not raw_beats:
-        return plan_storyboard(title, body, captions, prompt=prompt)
+        return build_storyboard(
+            title,
+            body or title or '讲解内容',
+            captions or [[0.0, effective_duration, title or '讲解内容']],
+            effective_duration,
+            prompt=prompt,
+        )
 
     enriched: list[dict] = []
     prev_layout = ''
@@ -1101,15 +1159,30 @@ def enrich_storyboard(raw_storyboard: dict | None, title: str, body: str, captio
         enriched.append(item)
         prev_layout = item['layout']
     if not enriched:
-        return plan_storyboard(title, body, captions, prompt=prompt)
+        return build_storyboard(
+            title,
+            body or title or '讲解内容',
+            captions or [[0.0, effective_duration, title or '讲解内容']],
+            effective_duration,
+            prompt=prompt,
+        )
 
     enriched.sort(key=lambda b: b['start'])
     enriched[0]['start'] = 0.0
     for idx in range(len(enriched) - 1):
-        if enriched[idx]['end'] <= enriched[idx]['start'] + 0.12:
-            enriched[idx]['end'] = round(enriched[idx]['start'] + 0.4, 3)
+        # Keep interior beat boundaries safely within [0, effective_duration)
+        if enriched[idx + 1]['start'] >= effective_duration - 0.05:
+            enriched[idx + 1]['start'] = round(max(enriched[idx]['start'] + 0.05, effective_duration - 0.05 * (len(enriched) - 1 - idx)), 3)
+        if enriched[idx + 1]['start'] <= enriched[idx]['start']:
+            enriched[idx + 1]['start'] = round(min(effective_duration, enriched[idx]['start'] + 0.05), 3)
         enriched[idx]['end'] = enriched[idx + 1]['start']
-    enriched[-1]['end'] = round(max(enriched[-1]['end'], duration), 3)
+    enriched[-1]['end'] = round(effective_duration, 3)
+    for item in enriched:
+        cue_at = item.get('cue_at')
+        if not isinstance(cue_at, (int, float)) or not math.isfinite(cue_at):
+            item['cue_at'] = item['start']
+        else:
+            item['cue_at'] = round(max(item['start'], min(max(item['start'], item['end'] - 0.01), float(cue_at))), 3)
     enriched = _unify_paragraph_and_step_groups(enriched, title, body)
 
     chapters = []
@@ -1118,7 +1191,7 @@ def enrich_storyboard(raw_storyboard: dict | None, title: str, body: str, captio
             chapters.append({
                 'n': idx_c,
                 'title': _clean_text(ch.get('title'))[:16],
-                'start': round(max(0.0, float(ch.get('start', 0.0))), 3),
+                'start': round(max(0.0, min(effective_duration, float(ch.get('start', 0.0)))), 3),
             })
     recap_points = []
     for pt in ((raw_storyboard or {}).get('recap_points') or [])[:4]:
@@ -1134,7 +1207,7 @@ def enrich_storyboard(raw_storyboard: dict | None, title: str, body: str, captio
 
     storyboard = {
         'title': title,
-        'duration': round(duration, 3),
+        'duration': round(effective_duration, 3),
         'source': str((raw_storyboard or {}).get('source') or 'ai_storyboard'),
         'beats': enriched,
         'chapters': chapters,
@@ -1151,9 +1224,17 @@ def srt_time(seconds):
 
 
 def prepare_storyboard(directory: Path, payload: dict):
-    with wave.open(str(directory / 'narration.wav'), 'rb') as audio:
+    wav_path = directory / 'narration.wav'
+    with wave.open(str(wav_path), 'rb') as audio:
         duration = audio.getnframes() / audio.getframerate()
-    rows = json.loads((directory / 'captions.json').read_text(encoding='utf-8'))
+    captions_path = directory / 'captions.json'
+    raw_rows = json.loads(captions_path.read_text(encoding='utf-8'))
+    try:
+        caption_intervals(raw_rows, duration)
+        rows = raw_rows
+    except ValueError:
+        rows = normalize_disk_captions(raw_rows, duration, fallback_text=payload.get('body') or payload.get('title') or '')
+        captions_path.write_text(json.dumps(rows, ensure_ascii=False), encoding='utf-8')
     prompt = str(payload.get('prompt') or '')
     existing_path = directory / 'storyboard.json'
     storyboard = None
@@ -1161,7 +1242,9 @@ def prepare_storyboard(directory: Path, payload: dict):
         try:
             existing = json.loads(existing_path.read_text(encoding='utf-8'))
             if isinstance(existing, dict) and str(existing.get('source', '')).startswith('ai_') and existing.get('beats'):
-                storyboard = enrich_storyboard(existing, payload['title'], payload['body'], rows, prompt=prompt)
+                storyboard = enrich_storyboard(
+                    existing, payload['title'], payload['body'], rows, duration=duration, prompt=prompt,
+                )
         except (OSError, ValueError):
             storyboard = None
     if storyboard is None:

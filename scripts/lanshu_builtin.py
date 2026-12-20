@@ -693,7 +693,16 @@ def render_builtin_lanshu(
         tokens['bg'] = _mix(tokens['bg'], (218, 236, 248) if _luminance(tokens['bg']) >= 0.45 else (10, 26, 44), 0.22)
 
     title = display_text(spec.get('title') or '图解说明')
+    wav_path = work / 'narration.wav'
     narration_dur = float(storyboard.get('duration') or 3.0)
+    if wav_path.is_file():
+        try:
+            import wave as _wave
+            with _wave.open(str(wav_path), 'rb') as _wf:
+                if _wf.getframerate() > 0 and _wf.getnframes() > 0:
+                    narration_dur = _wf.getnframes() / _wf.getframerate()
+        except Exception:
+            pass
     total_dur = narration_dur + (OUTRO_TAIL_SECONDS if include_outro else 0.0)
     frames = max(1, math.ceil(total_dur * fps))
     beats = list(storyboard.get('beats') or [{'kind': 'opening', 'label': title, 'cue': title, 'summary': spec.get('body', ''), 'start': 0.0, 'end': total_dur}])
@@ -714,7 +723,6 @@ def render_builtin_lanshu(
     large_captions = bool(options.get('large_captions'))
 
     # Read narration WAV + mix pleasant style-matched music/SFX bed
-    wav_path = work / 'narration.wav'
     sr = 44100
     target_samples = max(1, int(round(total_dur * sr)))
     audio_f = np.zeros((target_samples, 2), dtype=np.float32)
