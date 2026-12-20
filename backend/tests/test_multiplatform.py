@@ -756,27 +756,37 @@ def test_per_platform_low_fan_rules_admin_settings_and_prefilter(env):
     from backend.app.integrations.platforms import raw_passes_prefilter
 
     app, client, _, _ = env
-    # Admin configures distinct per-platform low-fan rules
+    # Verify calibrated differentiated defaults are returned out of the box (NOT uniform across platforms)
+    defaults = client.get('/api/collection/status').json()['low_fan_rules']
+    assert defaults['douyin'] == {'min_likes': 500, 'min_comments': 15, 'max_followers': 30000, 'min_like_fan_ratio': 0.1}
+    assert defaults['xiaohongshu'] == {'min_likes': 150, 'min_comments': 10, 'max_followers': 10000, 'min_like_fan_ratio': 0.08}
+    assert defaults['wechat_channels'] == {'min_likes': 100, 'min_comments': 5, 'max_followers': 20000, 'min_like_fan_ratio': 0.05}
+
+    # Admin configures distinct per-platform low-fan rules (including min_like_fan_ratio)
     saved = client.put('/api/settings', json={
         'collection': {
             'low_fan_rules': {
-                'douyin': {'min_likes': 200, 'min_comments': 5, 'max_followers': 30000},
-                'xiaohongshu': {'min_likes': 500, 'min_comments': 20, 'max_followers': 80000},
-                'wechat_channels': {'min_likes': 150, 'min_comments': 0, 'max_followers': 0},
+                'douyin': {'min_likes': 200, 'min_comments': 5, 'max_followers': 30000, 'min_like_fan_ratio': 0.05},
+                'xiaohongshu': {'min_likes': 500, 'min_comments': 20, 'max_followers': 80000, 'min_like_fan_ratio': 0.08},
+                'wechat_channels': {'min_likes': 150, 'min_comments': 0, 'max_followers': 0, 'min_like_fan_ratio': 0.0},
             },
         },
     })
     assert saved.status_code == 200, saved.text
     rules = saved.json()['collection']['low_fan_rules']
-    assert rules['douyin'] == {'min_likes': 200, 'min_comments': 5, 'max_followers': 30000}
-    assert rules['xiaohongshu'] == {'min_likes': 500, 'min_comments': 20, 'max_followers': 80000}
-    assert rules['wechat_channels'] == {'min_likes': 150, 'min_comments': 0, 'max_followers': 0}
+    assert rules['douyin'] == {'min_likes': 200, 'min_comments': 5, 'max_followers': 30000, 'min_like_fan_ratio': 0.05}
+    assert rules['xiaohongshu'] == {'min_likes': 500, 'min_comments': 20, 'max_followers': 80000, 'min_like_fan_ratio': 0.08}
+    assert rules['wechat_channels'] == {'min_likes': 150, 'min_comments': 0, 'max_followers': 0, 'min_like_fan_ratio': 0.0}
 
     # Invalid values are rejected with 422
     bad = client.put('/api/settings', json={
         'collection': {'low_fan_rules': {'douyin': {'min_likes': -1}}},
     })
     assert bad.status_code == 422
+    bad_ratio = client.put('/api/settings', json={
+        'collection': {'low_fan_rules': {'douyin': {'min_like_fan_ratio': -0.1}}},
+    })
+    assert bad_ratio.status_code == 422
 
     # /api/collection/status exposes the exact per-platform rules for tooltip display
     status_rules = client.get('/api/collection/status').json()['low_fan_rules']
@@ -799,13 +809,25 @@ def test_per_platform_low_fan_rules_admin_settings_and_prefilter(env):
         'author': {'follower_count': 3000},
         'statistics': {'digg_count': 220, 'comment_count': 6},
     }
-    assert raw_passes_prefilter('douyin', dy_raw, opts) is True
+    assert raw_passes_prefilter('douyin', dy_raw, opts) is True  # 220/3000 = 0.073 >= 0.05
     dy_over_fans = {
         'aweme_id': 'dy-2', 'desc': '重疾险怎么挑',
         'author': {'follower_count': 40000},
         'statistics': {'digg_count': 3000, 'comment_count': 60},
     }
     assert raw_passes_prefilter('douyin', dy_over_fans, opts) is False
+    # Configurable min_like_fan_ratio blocks mediocre ratio (260/25000 = 0.0104 < 0.05) when > 0, and allows when set to 0
+    dy_moderate_ratio = {
+        'aweme_id': 'dy-3', 'desc': '重疾险怎么挑',
+        'author': {'follower_count': 25000},
+        'statistics': {'digg_count': 260, 'comment_count': 12},
+    }
+    assert raw_passes_prefilter('douyin', dy_moderate_ratio, opts) is False
+    opts_no_ratio = {
+        'low_fan_only': True,
+        'low_fan_rules': {**rules, 'douyin': {**rules['douyin'], 'min_like_fan_ratio': 0}},
+    }
+    assert raw_passes_prefilter('douyin', dy_moderate_ratio, opts_no_ratio) is True
 
     xhs_raw = {'note': {
         'id': 'xhs-1', 'title': '重疾险笔记',
@@ -820,21 +842,13 @@ def test_per_platform_low_fan_rules_admin_settings_and_prefilter(env):
     }}
     assert raw_passes_prefilter('xiaohongshu', xhs_ok, opts) is True
 
-    # Verify no hidden 0.05 ratio silently drops items that satisfy all 3 admin-configured thresholds
-    dy_valid_moderate_ratio = {
-        'aweme_id': 'dy-3', 'desc': '重疾险怎么挑',
-        'author': {'follower_count': 25000},
-        'statistics': {'digg_count': 260, 'comment_count': 12},
-    }
-    assert raw_passes_prefilter('douyin', dy_valid_moderate_ratio, opts) is True
-
     wx_raw = {'objectDesc': {'description': '重疾险'}, 'likeCount': 180, 'commentCount': 0, 'contact': {'fansCount': 1000}}
     assert raw_passes_prefilter('wechat_channels', wx_raw, opts) is True
     wx_low = {'objectDesc': {'description': '重疾险'}, 'likeCount': 80, 'commentCount': 0, 'contact': {'fansCount': 1000}}
     assert raw_passes_prefilter('wechat_channels', wx_low, opts) is False  # < 150 likes
     wx_strict_fans = {
         'low_fan_only': True,
-        'low_fan_rules': {**rules, 'wechat_channels': {'min_likes': 150, 'min_comments': 0, 'max_followers': 500}},
+        'low_fan_rules': {**rules, 'wechat_channels': {'min_likes': 150, 'min_comments': 0, 'max_followers': 500, 'min_like_fan_ratio': 0.0}},
     }
     assert raw_passes_prefilter('wechat_channels', wx_raw, wx_strict_fans) is False  # 1000 > 500 fans
 
@@ -850,9 +864,9 @@ def test_post_normalize_low_fan_filter_enforces_channels_detail_and_douyin_enric
     client.put('/api/settings', json={
         'collection': {
             'low_fan_rules': {
-                'douyin': {'min_likes': 200, 'min_comments': 5, 'max_followers': 30000},
-                'xiaohongshu': {'min_likes': 500, 'min_comments': 10, 'max_followers': 20000},
-                'wechat_channels': {'min_likes': 200, 'min_comments': 5, 'max_followers': 30000},
+                'douyin': {'min_likes': 200, 'min_comments': 5, 'max_followers': 30000, 'min_like_fan_ratio': 0.1},
+                'xiaohongshu': {'min_likes': 500, 'min_comments': 10, 'max_followers': 20000, 'min_like_fan_ratio': 0.08},
+                'wechat_channels': {'min_likes': 200, 'min_comments': 5, 'max_followers': 30000, 'min_like_fan_ratio': 0.05},
             },
         },
     }).raise_for_status()
@@ -872,6 +886,12 @@ def test_post_normalize_low_fan_filter_enforces_channels_detail_and_douyin_enric
                         'video': {'duration': 60000},
                     }},
                     {'aweme_info': {
+                        'aweme_id': 'dy-lowratio', 'desc': '重疾险日常科普',
+                        'author': {'uid': 'u-mid', 'sec_uid': 'sec-mid', 'nickname': '中腰日常号'},
+                        'statistics': {'digg_count': 400, 'comment_count': 15},
+                        'video': {'duration': 60000},
+                    }},
+                    {'aweme_info': {
                         'aweme_id': 'dy-small', 'desc': '重疾险避坑实操',
                         'author': {'uid': 'u-small', 'sec_uid': 'sec-small', 'nickname': '小号黑马'},
                         'statistics': {'digg_count': 400, 'comment_count': 15},
@@ -882,10 +902,14 @@ def test_post_normalize_low_fan_filter_enforces_channels_detail_and_douyin_enric
             }})
         if 'user_profile' in path:
             sec = req.url.params.get('sec_user_id', '') or req.url.params.get('user_id', '')
-            is_mega = sec in ('sec-mega', 'u-mega')
-            fans = 500000 if is_mega else 18000
+            if sec in ('sec-mega', 'u-mega'):
+                uid, sec_id, nick, fans = 'u-mega', 'sec-mega', '大V', 500000
+            elif sec in ('sec-mid', 'u-mid'):
+                uid, sec_id, nick, fans = 'u-mid', 'sec-mid', '中腰日常号', 20000  # 400/20000 = 0.02 < 0.1
+            else:
+                uid, sec_id, nick, fans = 'u-small', 'sec-small', '小号黑马', 3000  # 400/3000 = 0.133 >= 0.1
             return httpx.Response(200, json={'code': 200, 'data': {
-                'user': {'uid': 'u-mega' if is_mega else 'u-small', 'sec_uid': 'sec-mega' if is_mega else 'sec-small', 'nickname': '大V' if is_mega else '小号黑马', 'follower_count': fans},
+                'user': {'uid': uid, 'sec_uid': sec_id, 'nickname': nick, 'follower_count': fans},
             }})
         if path.endswith('fetch_search_videos'):
             # Channels search cards omit likes/comments -> detail must be checked before admitting
@@ -927,16 +951,16 @@ def test_post_normalize_low_fan_filter_enforces_channels_detail_and_douyin_enric
     run_collection_job(app, key)
     run = client.get('/api/collection/runs').json()[0]
     assert run['status'] == 'completed', run
-    assert run['skipped_by_filter'] == 2  # dy-mega (500k fans) + wx exp/low (20 likes)
+    assert run['skipped_by_filter'] == 3  # dy-mega (500k fans) + dy-lowratio (0.02 < 0.1) + wx exp/low (20 likes)
 
     mats = client.get('/api/records/materials').json()
     assert {m['platform_id'] for m in mats} == {'dy-small', '1002'}
-    # Filtered-out mega-account should not pollute the authors table
+    # Filtered-out mega & low-ratio accounts should not pollute the authors table
     authors = client.get('/api/records/authors').json()
     assert {a['platform_id'] for a in authors} == {'u-small', 'wx_high@finder'}
-    assert next(a for a in authors if a['platform_id'] == 'u-small')['followers'] == 18000
+    assert next(a for a in authors if a['platform_id'] == 'u-small')['followers'] == 3000
     assert next(a for a in authors if a['platform_id'] == 'wx_high@finder')['followers'] == 8000
-    # Comments fetched ONLY for the 2 admitted videos (not the 2 filtered ones)
+    # Comments fetched ONLY for the 2 admitted videos (not the 3 filtered ones)
     assert len(comment_calls) == 2
 
 

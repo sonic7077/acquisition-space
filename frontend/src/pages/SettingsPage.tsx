@@ -15,14 +15,51 @@ const LOW_FAN_PLATFORMS: ReadonlyArray<readonly [string, string]> = [
   ["xiaohongshu", "小红书"],
   ["wechat_channels", "视频号"],
 ];
-const DEFAULT_LOW_FAN_RULE = {
-  min_likes: 300,
-  min_comments: 10,
-  max_followers: 50000,
+const DEFAULT_LOW_FAN_RULES: Record<
+  string,
+  { min_likes: number; min_comments: number; max_followers: number; min_like_fan_ratio: number; hint: string }
+> = {
+  douyin: {
+    min_likes: 500,
+    min_comments: 15,
+    max_followers: 30000,
+    min_like_fan_ratio: 0.1,
+    hint: "公域大盘 · 点赞容易、起量快",
+  },
+  xiaohongshu: {
+    min_likes: 150,
+    min_comments: 10,
+    max_followers: 10000,
+    min_like_fan_ratio: 0.08,
+    hint: "搜索种草 · 小粉丝盘、重收藏评论",
+  },
+  wechat_channels: {
+    min_likes: 100,
+    min_comments: 5,
+    max_followers: 20000,
+    min_like_fan_ratio: 0.05,
+    hint: "熟人社交 · 高客单、公开点赞克制",
+  },
 };
-const DEFAULT_DISCOVERY_LOW_FAN = {
-  low_fan_min_likes: 500,
-  low_fan_ratio: 3,
+const DEFAULT_DISCOVERY_LOW_FAN_BY_PLATFORM: Record<
+  string,
+  { low_fan_min_likes: number; low_fan_ratio: number; hint: string }
+> = {
+  douyin: {
+    low_fan_min_likes: 500,
+    low_fan_ratio: 1.0,
+    hint: "公域破圈杠杆高，单条赞超粉丝 1 倍",
+  },
+  xiaohongshu: {
+    low_fan_min_likes: 200,
+    low_fan_ratio: 0.6,
+    hint: "大盘约抖音 1/5 且收藏分流近半互动",
+  },
+  wechat_channels: {
+    low_fan_min_likes: 150,
+    low_fan_ratio: 0.3,
+    hint: "熟人可见点赞克制，转发/私信转化高",
+  },
 };
 const CONFIG: Record<
   string,
@@ -315,16 +352,24 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       data.backup_enabled = f.get("backup_enabled") === "on";
       const lowFanRules: Row = {};
       for (const [plat] of LOW_FAN_PLATFORMS) {
+        const defs = DEFAULT_LOW_FAN_RULES[plat];
         const parseNonNegInt = (name: string, fallback: number) => {
           const raw = f.get(name);
           if (raw === null || String(raw).trim() === "") return fallback;
           const n = Math.round(Number(raw));
           return Number.isFinite(n) && n >= 0 ? n : fallback;
         };
+        const parseNonNegFloat = (name: string, fallback: number) => {
+          const raw = f.get(name);
+          if (raw === null || String(raw).trim() === "") return fallback;
+          const n = Number(raw);
+          return Number.isFinite(n) && n >= 0 ? Math.round(n * 10000) / 10000 : fallback;
+        };
         lowFanRules[plat] = {
-          min_likes: parseNonNegInt(`low_fan_${plat}_min_likes`, DEFAULT_LOW_FAN_RULE.min_likes),
-          min_comments: parseNonNegInt(`low_fan_${plat}_min_comments`, DEFAULT_LOW_FAN_RULE.min_comments),
-          max_followers: parseNonNegInt(`low_fan_${plat}_max_followers`, DEFAULT_LOW_FAN_RULE.max_followers),
+          min_likes: parseNonNegInt(`low_fan_${plat}_min_likes`, defs.min_likes),
+          min_comments: parseNonNegInt(`low_fan_${plat}_min_comments`, defs.min_comments),
+          max_followers: parseNonNegInt(`low_fan_${plat}_max_followers`, defs.max_followers),
+          min_like_fan_ratio: parseNonNegFloat(`low_fan_${plat}_min_like_fan_ratio`, defs.min_like_fan_ratio),
         };
       }
       data.low_fan_rules = lowFanRules;
@@ -332,17 +377,18 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
     if (tab === "discovery") {
       const platformLowFan: Row = {};
       for (const [plat] of LOW_FAN_PLATFORMS) {
+        const defs = DEFAULT_DISCOVERY_LOW_FAN_BY_PLATFORM[plat];
         const rawLikes = f.get(`discovery_low_fan_${plat}_min_likes`);
         const rawRatio = f.get(`discovery_low_fan_${plat}_ratio`);
         const likesNum = rawLikes === null || String(rawLikes).trim() === ""
-          ? DEFAULT_DISCOVERY_LOW_FAN.low_fan_min_likes
+          ? defs.low_fan_min_likes
           : Math.round(Number(rawLikes));
         const ratioNum = rawRatio === null || String(rawRatio).trim() === ""
-          ? DEFAULT_DISCOVERY_LOW_FAN.low_fan_ratio
+          ? defs.low_fan_ratio
           : Number(rawRatio);
         platformLowFan[plat] = {
-          low_fan_min_likes: Number.isFinite(likesNum) && likesNum >= 0 ? likesNum : DEFAULT_DISCOVERY_LOW_FAN.low_fan_min_likes,
-          low_fan_ratio: Number.isFinite(ratioNum) && ratioNum >= 0 ? ratioNum : DEFAULT_DISCOVERY_LOW_FAN.low_fan_ratio,
+          low_fan_min_likes: Number.isFinite(likesNum) && likesNum >= 0 ? likesNum : defs.low_fan_min_likes,
+          low_fan_ratio: Number.isFinite(ratioNum) && ratioNum >= 0 ? Math.round(ratioNum * 10000) / 10000 : defs.low_fan_ratio,
         };
       }
       data.platform_low_fan = platformLowFan;
@@ -502,29 +548,53 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                   >
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
                       <div>
-                        <strong style={{ fontSize: 13 }}>低粉爆款筛选配置（按平台独立生效）</strong>
+                        <strong style={{ fontSize: 13 }}>低粉爆款筛选配置（按平台体量差异化生效）</strong>
                         <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
                           选题库勾选「仅保留低粉高赞爆款」后按抖音、小红书、视频号各自阈值在入库前拦截，填 0 表示该项不限。
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="text-button"
-                        style={{ fontSize: 12 }}
-                        onClick={() => setTab("discovery")}
-                      >
-                        作品推荐规则（已入库低粉高赞打标）→
-                      </button>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="text-button"
+                          style={{ fontSize: 12 }}
+                          onClick={() => {
+                            for (const [plat] of LOW_FAN_PLATFORMS) {
+                              const defs = DEFAULT_LOW_FAN_RULES[plat];
+                              const setVal = (id: string, val: number) => {
+                                const el = document.getElementById(id) as HTMLInputElement | null;
+                                if (el) el.value = String(val);
+                              };
+                              setVal(`sys-low-fan-${plat}-min-likes`, defs.min_likes);
+                              setVal(`sys-low-fan-${plat}-min-comments`, defs.min_comments);
+                              setVal(`sys-low-fan-${plat}-max-followers`, defs.max_followers);
+                              setVal(`sys-low-fan-${plat}-min-ratio`, defs.min_like_fan_ratio);
+                            }
+                            c.notify("已填入三平台推荐默认值，请点击「保存设置」生效");
+                          }}
+                        >
+                          填入平台推荐值
+                        </button>
+                        <button
+                          type="button"
+                          className="text-button"
+                          style={{ fontSize: 12 }}
+                          onClick={() => setTab("discovery")}
+                        >
+                          作品推荐规则（已入库低粉高赞打标）→
+                        </button>
+                      </div>
                     </div>
                     <div
                       style={{
                         display: "grid",
-                        gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+                        gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
                         gap: 10,
                       }}
                     >
                       {LOW_FAN_PLATFORMS.map(([plat, label]) => {
-                        const rule = settings.collection?.low_fan_rules?.[plat] || DEFAULT_LOW_FAN_RULE;
+                        const defs = DEFAULT_LOW_FAN_RULES[plat];
+                        const rule = settings.collection?.low_fan_rules?.[plat] || defs;
                         return (
                           <div
                             key={plat}
@@ -538,7 +608,10 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                               background: "#fff",
                             }}
                           >
-                            <strong style={{ fontSize: 13, color: "#0f172a" }}>{label}</strong>
+                            <div>
+                              <strong style={{ fontSize: 13, color: "#0f172a", display: "block" }}>{label}</strong>
+                              <span className="muted" style={{ fontSize: 11 }}>{defs.hint}</span>
+                            </div>
                             <Field label="最低点赞数">
                               <input
                                 id={`sys-low-fan-${plat}-min-likes`}
@@ -547,7 +620,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                                 min={0}
                                 max={10000000}
                                 step="1"
-                                defaultValue={rule.min_likes ?? DEFAULT_LOW_FAN_RULE.min_likes}
+                                defaultValue={rule.min_likes ?? defs.min_likes}
                               />
                             </Field>
                             <Field label="最低评论数">
@@ -558,7 +631,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                                 min={0}
                                 max={1000000}
                                 step="1"
-                                defaultValue={rule.min_comments ?? DEFAULT_LOW_FAN_RULE.min_comments}
+                                defaultValue={rule.min_comments ?? defs.min_comments}
                               />
                             </Field>
                             <Field label="博主粉丝上限">
@@ -569,7 +642,18 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                                 min={0}
                                 max={100000000}
                                 step="1"
-                                defaultValue={rule.max_followers ?? DEFAULT_LOW_FAN_RULE.max_followers}
+                                defaultValue={rule.max_followers ?? defs.max_followers}
+                              />
+                            </Field>
+                            <Field label="最低赞/粉比（0 不限）">
+                              <input
+                                id={`sys-low-fan-${plat}-min-ratio`}
+                                name={`low_fan_${plat}_min_like_fan_ratio`}
+                                type="number"
+                                min={0}
+                                max={1000}
+                                step="any"
+                                defaultValue={rule.min_like_fan_ratio ?? defs.min_like_fan_ratio}
                               />
                             </Field>
                           </div>
@@ -593,32 +677,49 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
                     <div>
-                      <strong style={{ fontSize: 13 }}>低粉高赞推荐规则（按平台独立生效）</strong>
+                      <strong style={{ fontSize: 13 }}>低粉高赞推荐规则（按平台体量差异化生效）</strong>
                       <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                        用于已入库素材在选题库「推荐 / 低粉高赞」标签下的自动打标判定，抖音、小红书、视频号独立生效。
+                        用于已入库素材在选题库「推荐 / 低粉高赞」标签下的自动打标判定，依据各平台流量体量与互动习惯独立配置。
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      className="text-button"
-                      style={{ fontSize: 12 }}
-                      onClick={() => setTab("collection")}
-                    >
-                      采集入库低粉爆款筛选配置 →
-                    </button>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="text-button"
+                        style={{ fontSize: 12 }}
+                        onClick={() => {
+                          for (const [plat] of LOW_FAN_PLATFORMS) {
+                            const defs = DEFAULT_DISCOVERY_LOW_FAN_BY_PLATFORM[plat];
+                            const likesEl = document.getElementById(`sys-discovery-low-fan-${plat}-min-likes`) as HTMLInputElement | null;
+                            const ratioEl = document.getElementById(`sys-discovery-low-fan-${plat}-ratio`) as HTMLInputElement | null;
+                            if (likesEl) likesEl.value = String(defs.low_fan_min_likes);
+                            if (ratioEl) ratioEl.value = String(defs.low_fan_ratio);
+                          }
+                          c.notify("已填入三平台推荐默认值，请点击「保存设置」生效");
+                        }}
+                      >
+                        填入平台推荐值
+                      </button>
+                      <button
+                        type="button"
+                        className="text-button"
+                        style={{ fontSize: 12 }}
+                        onClick={() => setTab("collection")}
+                      >
+                        采集入库低粉爆款筛选配置 →
+                      </button>
+                    </div>
                   </div>
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
                       gap: 10,
                     }}
                   >
                     {LOW_FAN_PLATFORMS.map(([plat, label]) => {
-                      const platRule = settings.discovery?.platform_low_fan?.[plat] || {
-                        low_fan_min_likes: settings.discovery?.low_fan_min_likes ?? DEFAULT_DISCOVERY_LOW_FAN.low_fan_min_likes,
-                        low_fan_ratio: settings.discovery?.low_fan_ratio ?? DEFAULT_DISCOVERY_LOW_FAN.low_fan_ratio,
-                      };
+                      const defs = DEFAULT_DISCOVERY_LOW_FAN_BY_PLATFORM[plat];
+                      const platRule = settings.discovery?.platform_low_fan?.[plat] || defs;
                       return (
                         <div
                           key={plat}
@@ -632,7 +733,10 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                             background: "#fff",
                           }}
                         >
-                          <strong style={{ fontSize: 13, color: "#0f172a" }}>{label}</strong>
+                          <div>
+                            <strong style={{ fontSize: 13, color: "#0f172a", display: "block" }}>{label}</strong>
+                            <span className="muted" style={{ fontSize: 11 }}>{defs.hint}</span>
+                          </div>
                           <Field label="低粉高赞最低点赞（大于）">
                             <input
                               id={`sys-discovery-low-fan-${plat}-min-likes`}
@@ -641,7 +745,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                               min={0}
                               max={100000000}
                               step="1"
-                              defaultValue={platRule.low_fan_min_likes ?? DEFAULT_DISCOVERY_LOW_FAN.low_fan_min_likes}
+                              defaultValue={platRule.low_fan_min_likes ?? defs.low_fan_min_likes}
                             />
                           </Field>
                           <Field label="低粉高赞比例（赞/粉，大于）">
@@ -652,7 +756,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                               min={0}
                               max={100000000}
                               step="any"
-                              defaultValue={platRule.low_fan_ratio ?? DEFAULT_DISCOVERY_LOW_FAN.low_fan_ratio}
+                              defaultValue={platRule.low_fan_ratio ?? defs.low_fan_ratio}
                             />
                           </Field>
                         </div>

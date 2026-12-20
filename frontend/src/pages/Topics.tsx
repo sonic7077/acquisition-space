@@ -572,10 +572,22 @@ export default function Topics(
   const invalidLimits = LIMIT_FIELDS.filter(({ key, min, max }) => !/^\d+$/.test(limitDrafts[key].trim()) || limits[key] < min || limits[key] > max);
   const { pages, max_videos: maxVideos, comment_limit: commentLimit } = limits;
   const effectiveCommentPages = commentLimit === 0 ? 0 : Math.min(5, Math.max(1, Math.ceil(commentLimit / 20)));
-  const lowFanRules = (service.low_fan_rules || {}) as Record<string, { min_likes?: number; min_comments?: number; max_followers?: number }>;
+  const lowFanRules = (service.low_fan_rules || {}) as Record<
+    string,
+    { min_likes?: number; min_comments?: number; max_followers?: number; min_like_fan_ratio?: number }
+  >;
+  const lowFanDefaults: Record<string, { min_likes: number; min_comments: number; max_followers: number; min_like_fan_ratio: number }> = {
+    douyin: { min_likes: 500, min_comments: 15, max_followers: 30000, min_like_fan_ratio: 0.1 },
+    xiaohongshu: { min_likes: 150, min_comments: 10, max_followers: 10000, min_like_fan_ratio: 0.08 },
+    wechat_channels: { min_likes: 100, min_comments: 5, max_followers: 20000, min_like_fan_ratio: 0.05 },
+  };
   const fmtLowFanLimit = (val: number | undefined, prefix: string, fallback: number) => {
     const n = val == null ? fallback : Number(val);
     return n > 0 ? `${prefix} ${count(n)}` : '不限';
+  };
+  const fmtLowFanRatio = (val: number | undefined, fallback: number) => {
+    const n = val == null ? fallback : Number(val);
+    return n > 0 ? `≥ ${Number(n.toFixed(4))}` : '不限';
   };
   const onlyDouyinV3 = platforms.length === 1 && platforms[0] === 'douyin' && douyinSearchMode === 'low_fan_v3';
   const lowFanPlatformSummary: Array<{ id: string; label: string; text: string }> = [
@@ -583,8 +595,9 @@ export default function Topics(
     { id: 'xiaohongshu', label: '小红书' },
     { id: 'wechat_channels', label: '视频号' },
   ].map(({ id, label }) => {
+    const defs = lowFanDefaults[id];
     const r = lowFanRules[id] || {};
-    const baseText = `点赞 ${fmtLowFanLimit(r.min_likes, '≥', 300)} · 评论 ${fmtLowFanLimit(r.min_comments, '≥', 10)} · 粉丝 ${fmtLowFanLimit(r.max_followers, '≤', 50000)}`;
+    const baseText = `点赞 ${fmtLowFanLimit(r.min_likes, '≥', defs.min_likes)} · 评论 ${fmtLowFanLimit(r.min_comments, '≥', defs.min_comments)} · 粉丝 ${fmtLowFanLimit(r.max_followers, '≤', defs.max_followers)} · 赞/粉 ${fmtLowFanRatio(r.min_like_fan_ratio, defs.min_like_fan_ratio)}`;
     const text = id === 'douyin' && platforms.includes('douyin') && douyinSearchMode === 'low_fan_v3'
       ? `官方低粉爆款直搜（常规阈值：${baseText}）`
       : baseText;

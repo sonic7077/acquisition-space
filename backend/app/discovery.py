@@ -7,7 +7,7 @@ from .db import as_record
 
 DEFAULT_RULES = {
     'denom_floor': 100, 'min_mult': 3, 'min_likes_candidate': 0,
-    'likes_high': 1000, 'likes_mid': 300, 'low_fan_min_likes': 500, 'low_fan_ratio': 3,
+    'likes_high': 1000, 'likes_mid': 300, 'low_fan_min_likes': 500, 'low_fan_ratio': 1.0,
     'traffic_high': .05, 'traffic_mid': .02, 'min_comments': 20,
     'rise_delta': 300, 'rise_new_likes': 1000, 'rise_mult': 3, 'rise_hours': 48,
     'stale_days': 180, 'version': 1,
@@ -23,6 +23,15 @@ LOW_FAN_PLATFORM_LABELS: dict[str, str] = {
     'wechat_channels': '视频号',
 }
 PLATFORM_CN_TO_KEY: dict[str, str] = {v: k for k, v in LOW_FAN_PLATFORM_LABELS.items()}
+# Calibrated per-platform low-fan viral discovery thresholds:
+# - Douyin: largest public feed & strongest viral leverage -> likes > 500 & like/fan > 1.0
+# - Xiaohongshu: ~1/5 traffic pool + saves absorb ~half of engagement -> likes > 200 & like/fan > 0.6
+# - WeChat Channels: social-graph privacy suppresses public likes, high-ticket leads -> likes > 150 & like/fan > 0.3
+DEFAULT_PLATFORM_LOW_FAN: dict[str, dict[str, int | float]] = {
+    'douyin': {'low_fan_min_likes': 500, 'low_fan_ratio': 1.0},
+    'xiaohongshu': {'low_fan_min_likes': 200, 'low_fan_ratio': 0.6},
+    'wechat_channels': {'low_fan_min_likes': 150, 'low_fan_ratio': 0.3},
+}
 
 
 def number(value):
@@ -42,20 +51,17 @@ def timestamp(value):
 def platform_low_fan_for(rules: dict | None) -> dict[str, dict[str, int | float]]:
     """Return normalized per-platform low-fan discovery rules for Douyin, Xiaohongshu, and WeChat Channels."""
     src_rules = rules or {}
-    fallback_likes = number(src_rules.get('low_fan_min_likes'))
-    base_likes = int(fallback_likes) if fallback_likes is not None else int(DEFAULT_RULES['low_fan_min_likes'])
-    fallback_ratio = number(src_rules.get('low_fan_ratio'))
-    base_ratio = fallback_ratio if fallback_ratio is not None else DEFAULT_RULES['low_fan_ratio']
     raw_map = src_rules.get('platform_low_fan')
     raw_map = raw_map if isinstance(raw_map, dict) else {}
     out: dict[str, dict[str, int | float]] = {}
     for plat in LOW_FAN_PLATFORMS:
+        defaults = DEFAULT_PLATFORM_LOW_FAN[plat]
         item = raw_map.get(plat) if isinstance(raw_map.get(plat), dict) else {}
         likes_v = number(item.get('low_fan_min_likes'))
         ratio_v = number(item.get('low_fan_ratio'))
         out[plat] = {
-            'low_fan_min_likes': int(likes_v) if likes_v is not None else base_likes,
-            'low_fan_ratio': ratio_v if ratio_v is not None else base_ratio,
+            'low_fan_min_likes': int(likes_v) if likes_v is not None else int(defaults['low_fan_min_likes']),
+            'low_fan_ratio': round(float(ratio_v), 4) if ratio_v is not None else defaults['low_fan_ratio'],
         }
     return out
 
@@ -171,7 +177,11 @@ def score_material(p, author, rules, at=None):
     low_ratio = likes / fans if likes is not None and fans else None
     plat_key = PLATFORM_CN_TO_KEY.get(str(p.get('platform') or a.get('platform') or '').strip())
     plat_map = r.get('platform_low_fan') if isinstance(r.get('platform_low_fan'), dict) else {}
-    plat_rule = plat_map.get(plat_key) if plat_key and isinstance(plat_map.get(plat_key), dict) else None
+    plat_rule = (
+        plat_map.get(plat_key)
+        if plat_key and isinstance(plat_map.get(plat_key), dict)
+        else (DEFAULT_PLATFORM_LOW_FAN.get(plat_key) if plat_key else None)
+    )
     lf_min_likes = plat_rule['low_fan_min_likes'] if plat_rule and number(plat_rule.get('low_fan_min_likes')) is not None else r['low_fan_min_likes']
     lf_ratio = plat_rule['low_fan_ratio'] if plat_rule and number(plat_rule.get('low_fan_ratio')) is not None else r['low_fan_ratio']
     low_hit = low_ratio is not None and likes > lf_min_likes and low_ratio > lf_ratio

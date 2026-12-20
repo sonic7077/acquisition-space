@@ -1,6 +1,7 @@
 """TikHub platform protocols, verified from official OpenAPI 2026-11-17."""
 from datetime import datetime, timezone
 import html
+import math
 import re
 from zoneinfo import ZoneInfo
 from . import tikhub
@@ -14,38 +15,45 @@ LOW_FAN_RULE_LABELS: dict[str, str] = {
     'xiaohongshu': '小红书',
     'wechat_channels': '视频号',
 }
-DEFAULT_LOW_FAN_RULES: dict[str, dict[str, int]] = {
-    'douyin': {'min_likes': 300, 'min_comments': 10, 'max_followers': 50000},
-    'xiaohongshu': {'min_likes': 300, 'min_comments': 10, 'max_followers': 50000},
-    'wechat_channels': {'min_likes': 300, 'min_comments': 10, 'max_followers': 50000},
+# Platform-calibrated defaults reflecting traffic pool size, engagement habits & follower monetization weight:
+# - Douyin (~600M DAU, high-velocity public feed): higher likes/comments & 30k fan cap, >=0.10 like/fan ratio
+# - Xiaohongshu (~110M DAU, search + high-save decision community, hard-to-grow fans): 10k fan cap, lower likes, >=0.08 ratio
+# - WeChat Channels (~600M DAU social graph, high-ticket 30+ audience, restrained public likes/comments): 20k fan cap, 100 likes / 5 cmts, >=0.05 ratio
+DEFAULT_LOW_FAN_RULES: dict[str, dict[str, int | float]] = {
+    'douyin': {'min_likes': 500, 'min_comments': 15, 'max_followers': 30000, 'min_like_fan_ratio': 0.1},
+    'xiaohongshu': {'min_likes': 150, 'min_comments': 10, 'max_followers': 10000, 'min_like_fan_ratio': 0.08},
+    'wechat_channels': {'min_likes': 100, 'min_comments': 5, 'max_followers': 20000, 'min_like_fan_ratio': 0.05},
 }
-_LOW_FAN_LIMITS: dict[str, tuple[int, int, str]] = {
-    'min_likes': (0, 10_000_000, '最低点赞数'),
-    'min_comments': (0, 1_000_000, '最低评论数'),
-    'max_followers': (0, 100_000_000, '博主粉丝上限'),
+_LOW_FAN_LIMITS: dict[str, tuple[float, float, str, bool]] = {
+    'min_likes': (0, 10_000_000, '最低点赞数', True),
+    'min_comments': (0, 1_000_000, '最低评论数', True),
+    'max_followers': (0, 100_000_000, '博主粉丝上限', True),
+    'min_like_fan_ratio': (0.0, 1000.0, '最低赞/粉比', False),
 }
 
 
-def low_fan_rules_for(collection_cfg: dict | None) -> dict[str, dict[str, int]]:
+def low_fan_rules_for(collection_cfg: dict | None) -> dict[str, dict[str, int | float]]:
     """Return normalized per-platform low-fan viral rules from collection settings."""
     raw = (collection_cfg or {}).get('low_fan_rules')
     raw_map = raw if isinstance(raw, dict) else {}
-    out: dict[str, dict[str, int]] = {}
+    out: dict[str, dict[str, int | float]] = {}
     for plat in LOW_FAN_RULE_PLATFORMS:
         defaults = DEFAULT_LOW_FAN_RULES[plat]
         src = raw_map.get(plat) if isinstance(raw_map.get(plat), dict) else {}
-        item: dict[str, int] = {}
-        for field, (lo, hi, _) in _LOW_FAN_LIMITS.items():
+        item: dict[str, int | float] = {}
+        for field, (lo, hi, _, is_int) in _LOW_FAN_LIMITS.items():
             val = src.get(field, defaults[field])
-            if isinstance(val, bool) or not isinstance(val, (int, float)):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
                 item[field] = defaults[field]
+            elif is_int:
+                item[field] = max(int(lo), min(int(hi), int(val)))
             else:
-                item[field] = max(lo, min(hi, int(val)))
+                item[field] = round(max(float(lo), min(float(hi), float(val))), 4)
         out[plat] = item
     return out
 
 
-def validate_low_fan_rules(patch: object, existing: object = None) -> dict[str, dict[str, int]]:
+def validate_low_fan_rules(patch: object, existing: object = None) -> dict[str, dict[str, int | float]]:
     """Validate and merge admin-configured per-platform low-fan viral rules."""
     if not isinstance(patch, dict):
         raise ValueError('低粉爆款配置必须为对象')
@@ -59,13 +67,21 @@ def validate_low_fan_rules(patch: object, existing: object = None) -> dict[str, 
         for field, val in cfg.items():
             if field not in _LOW_FAN_LIMITS:
                 raise ValueError(f'未知的低粉爆款配置字段：{field}')
-            lo, hi, label = _LOW_FAN_LIMITS[field]
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or int(val) != val:
-                raise ValueError(f'{LOW_FAN_RULE_LABELS[plat]}{label}必须为整数')
-            ival = int(val)
-            if not (lo <= ival <= hi):
-                raise ValueError(f'{LOW_FAN_RULE_LABELS[plat]}{label}须为 {lo} 至 {hi}')
-            merged[field] = ival
+            lo, hi, label, is_int = _LOW_FAN_LIMITS[field]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError(f'{LOW_FAN_RULE_LABELS[plat]}{label}必须为有效数字')
+            if is_int:
+                if int(val) != val:
+                    raise ValueError(f'{LOW_FAN_RULE_LABELS[plat]}{label}必须为整数')
+                ival = int(val)
+                if not (int(lo) <= ival <= int(hi)):
+                    raise ValueError(f'{LOW_FAN_RULE_LABELS[plat]}{label}须为 {int(lo)} 至 {int(hi)}')
+                merged[field] = ival
+            else:
+                fval = round(float(val), 4)
+                if not (float(lo) <= fval <= float(hi)):
+                    raise ValueError(f'{LOW_FAN_RULE_LABELS[plat]}{label}须为 {lo:g} 至 {hi:g}')
+                merged[field] = fval
         base[plat] = merged
     return base
 
@@ -650,35 +666,37 @@ def raw_author_followers(platform, raw) -> int | None:
     return None
 
 
-def effective_prefilter_thresholds(platform: str, opts: dict | None) -> tuple[int, int, int]:
-    """Return (min_likes, min_comments, max_followers) for the platform under current search opts."""
+def effective_prefilter_thresholds(platform: str, opts: dict | None) -> tuple[int, int, int, float]:
+    """Return (min_likes, min_comments, max_followers, min_like_fan_ratio) for the platform under current opts."""
     opts = opts or {}
     # Official Douyin low-fan viral direct search (`low_fan_v3`) already curates hits upstream.
     if platform == 'douyin' and str(opts.get('douyin_search_mode') or '') == 'low_fan_v3':
-        return 0, 0, 0
+        return 0, 0, 0, 0.0
     min_likes = int(opts.get('filter_min_likes') or 0)
     min_comments = int(opts.get('filter_min_comments') or 0)
     max_followers = int(opts.get('filter_max_followers') or 0)
+    min_ratio = 0.0
     low_fan_only = bool(opts.get('low_fan_only'))
     if low_fan_only:
         plat_rule = low_fan_rules_for({'low_fan_rules': opts.get('low_fan_rules')}).get(platform)
         if plat_rule:
-            rule_min_likes = plat_rule['min_likes']
-            rule_min_comments = plat_rule['min_comments']
-            rule_max_followers = plat_rule['max_followers']
+            rule_min_likes = int(plat_rule['min_likes'])
+            rule_min_comments = int(plat_rule['min_comments'])
+            rule_max_followers = int(plat_rule['max_followers'])
             min_likes = max(min_likes, rule_min_likes)
             min_comments = max(min_comments, rule_min_comments)
             if max_followers > 0 and rule_max_followers > 0:
                 max_followers = min(max_followers, rule_max_followers)
             else:
                 max_followers = max_followers if max_followers > 0 else rule_max_followers
-    return min_likes, min_comments, max_followers
+            min_ratio = float(plat_rule.get('min_like_fan_ratio') or 0.0)
+    return min_likes, min_comments, max_followers, min_ratio
 
 
 def raw_passes_prefilter(platform, raw, opts) -> bool:
     """Apply pre-admission engagement & low-fan viral filters BEFORE spending author/comment/transcript calls."""
-    effective_min_likes, effective_min_comments, effective_max_followers = effective_prefilter_thresholds(platform, opts)
-    if not (effective_min_likes or effective_min_comments or effective_max_followers):
+    effective_min_likes, effective_min_comments, effective_max_followers, effective_min_ratio = effective_prefilter_thresholds(platform, opts)
+    if not (effective_min_likes or effective_min_comments or effective_max_followers or effective_min_ratio > 0):
         return True
 
     is_v3_item = platform == 'douyin' and isinstance(raw, dict) and bool(raw.get('_v3_item'))
@@ -697,13 +715,16 @@ def raw_passes_prefilter(platform, raw, opts) -> bool:
     if effective_max_followers > 0 and fans is not None and fans > effective_max_followers:
         return False
 
+    if effective_min_ratio > 0 and known and fans is not None and fans > 0 and (likes / fans) < effective_min_ratio:
+        return False
+
     return True
 
 
 def material_passes_prefilter(platform: str, material: dict | None, author: dict | None, opts: dict | None) -> bool:
     """Enforce per-platform engagement & low-fan viral thresholds after detail/profile resolution."""
-    effective_min_likes, effective_min_comments, effective_max_followers = effective_prefilter_thresholds(platform, opts)
-    if not (effective_min_likes or effective_min_comments or effective_max_followers):
+    effective_min_likes, effective_min_comments, effective_max_followers, effective_min_ratio = effective_prefilter_thresholds(platform, opts)
+    if not (effective_min_likes or effective_min_comments or effective_max_followers or effective_min_ratio > 0):
         return True
 
     mat = material or {}
@@ -722,6 +743,9 @@ def material_passes_prefilter(platform: str, material: dict | None, author: dict
 
     fans = num(auth.get('followers'))
     if effective_max_followers > 0 and fans is not None and fans > 0 and fans > effective_max_followers:
+        return False
+
+    if effective_min_ratio > 0 and likes is not None and fans is not None and fans > 0 and (likes / fans) < effective_min_ratio:
         return False
 
     return True

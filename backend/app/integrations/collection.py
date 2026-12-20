@@ -779,9 +779,9 @@ class Collector:
                                     skipped_by_filter += 1
                                     kw_stat['skipped_by_filter'] += 1
                                     continue
-                                _, _, eff_max_followers = platforms.effective_prefilter_thresholds(platform, opts)
+                                _, _, eff_max_followers, eff_min_ratio = platforms.effective_prefilter_thresholds(platform, opts)
                                 if (
-                                    eff_max_followers > 0
+                                    (eff_max_followers > 0 or eff_min_ratio > 0)
                                     and a
                                     and a.get('platform_id')
                                     and not (number(a.get('followers')) and number(a.get('followers')) > 0)
