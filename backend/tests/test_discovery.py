@@ -321,3 +321,74 @@ def test_discovery_per_platform_low_fan_rules_and_scoring(env):
     assert score_material({**base, 'platform': '小红书'}, {'followers': 100}, rules, at)['low_fan_hit'] is True
     assert score_material({**base, 'platform': '视频号'}, {'followers': 100}, rules, at)['low_fan_hit'] is True
 
+
+def test_discovery_full_15_params_per_platform_live_effect_and_verify_endpoint(env):
+    _, c, _, ip = env
+    # 1. Default full 15-param platform_rules differ across Douyin / Xiaohongshu / WeChat Channels
+    rules = c.get('/api/discovery/rules').json()
+    pr = rules['platform_rules']
+    assert pr['douyin']['likes_high'] == 1000 and pr['douyin']['stale_days'] == 180 and pr['douyin']['rise_hours'] == 48
+    assert pr['xiaohongshu']['likes_high'] == 500 and pr['xiaohongshu']['stale_days'] == 365 and pr['xiaohongshu']['traffic_high'] == 0.08
+    assert pr['wechat_channels']['likes_high'] == 300 and pr['wechat_channels']['min_comments'] == 8 and pr['wechat_channels']['traffic_high'] == 0.04
+
+    # 2. Invalid per-platform cross-bounds are rejected with 422
+    assert c.put('/api/settings', json={'discovery': {'platform_rules': {'xiaohongshu': {'likes_mid': 900, 'likes_high': 400}}}}).status_code == 422
+    assert c.put('/api/settings', json={'discovery': {'platform_rules': {'wechat_channels': {'traffic_mid': 0.2, 'traffic_high': 0.05}}}}).status_code == 422
+
+    # 3. Create 3 identical-metric materials across the 3 platforms (350 likes, 18 comments, 60h old, 220d-old check)
+    now_ts = datetime.now(timezone.utc).timestamp()
+    for plat, title in [('抖音', 'dy-same'), ('小红书', 'xhs-same'), ('视频号', 'wx-same')]:
+        r = c.post('/api/records/materials', json={
+            'ip_id': ip['id'], 'platform': plat, 'title': title,
+            'likes': 350, 'comments_count': 18, 'published_at': now_ts - 60 * 3600,
+        })
+        assert r.status_code == 200, r.text
+    # Add a 240-day-old Xiaohongshu vs Douyin note to test per-platform stale_days (365 vs 180)
+    for plat, title in [('抖音', 'dy-240d'), ('小红书', 'xhs-240d')]:
+        c.post('/api/records/materials', json={
+            'ip_id': ip['id'], 'platform': plat, 'title': title,
+            'likes': 1200, 'comments_count': 120, 'published_at': now_ts - 240 * 86400,
+        }).raise_for_status()
+
+    by_title = {m['title']: m['discovery'] for m in c.get('/api/records/materials').json()}
+    # 350 likes -> Douyin: 普通 (>300, <=1000), XHS: 普通 (>100, <=500), WeChat Channels: 高赞 (>300)!
+    assert by_title['dy-same']['rule_platform'] == 'douyin' and by_title['dy-same']['like_level'] == '普通'
+    assert by_title['xhs-same']['rule_platform'] == 'xiaohongshu' and by_title['xhs-same']['like_level'] == '普通'
+    assert by_title['wx-same']['rule_platform'] == 'wechat_channels' and by_title['wx-same']['like_level'] == '高赞'
+    # 60h old & 350 likes -> Douyin (48h/1000): not rising; XHS (72h/300): RISING; WeChat Channels (72h/200): RISING!
+    assert by_title['dy-same']['rising'] is False
+    assert by_title['xhs-same']['rising'] is True
+    assert by_title['wx-same']['rising'] is True
+    # 18 comments / 350 likes = 5.14% -> Douyin (min 20 cmts): 评论样本不足; XHS (min 15, high 8%): 中; WeChat Channels (min 8, high 4%): 高!
+    assert by_title['dy-same']['comment_ratio_level'] == '评论样本不足'
+    assert by_title['xhs-same']['comment_ratio_level'] == '中'
+    assert by_title['wx-same']['comment_ratio_level'] == '高'
+    # 240 days old -> Douyin (180d): stale; XHS (365d): fresh!
+    assert by_title['dy-240d']['freshness'] == 'stale' and by_title['dy-240d']['recommended'] is False
+    assert by_title['xhs-240d']['freshness'] == 'fresh' and by_title['xhs-240d']['recommended'] is True
+
+    # 4. Update ONLY Xiaohongshu likes_high from 500 -> 300 and verify live score flips ONLY for Xiaohongshu!
+    upd = c.put('/api/settings', json={'discovery': {'platform_rules': {'xiaohongshu': {'likes_high': 300}}}})
+    assert upd.status_code == 200, upd.text
+    by_title_after = {m['title']: m['discovery'] for m in c.get('/api/records/materials').json()}
+    assert by_title_after['xhs-same']['like_level'] == '高赞'
+    assert by_title_after['dy-same']['like_level'] == '普通'  # Douyin untouched!
+
+    # 5. Live connectivity verification endpoint passes for all 3 platforms and reflects real DB stats
+    verify = c.post('/api/discovery/verify', json={})
+    assert verify.status_code == 200, verify.text
+    vdata = verify.json()
+    assert vdata['ok'] is True
+    for plat in ('douyin', 'xiaohongshu', 'wechat_channels'):
+        pinfo = vdata['platforms'][plat]
+        assert pinfo['ok'] is True
+        assert pinfo['discovery_hit_ok'] is True
+        assert pinfo['discovery_miss_ok'] is True
+        assert pinfo['prefilter_pass_ok'] is True
+        assert pinfo['prefilter_block_ok'] is True
+    assert vdata['platforms']['xiaohongshu']['active_discovery_rules']['likes_high'] == 300
+    assert vdata['platforms']['xiaohongshu']['db_stats']['total'] == 2
+    assert vdata['platforms']['xiaohongshu']['db_stats']['high_likes'] == 2
+    assert vdata['platforms']['douyin']['db_stats']['stale'] == 1
+
+

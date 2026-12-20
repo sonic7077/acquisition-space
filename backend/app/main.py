@@ -877,7 +877,7 @@ def create_app(data_dir=None):
                 'agent_download_urls',
             },
             'rules': {'overlap_min', 'overlap_max'},
-            'discovery': (set(DEFAULT_RULES) - {'version'}) | {'platform_low_fan'},
+            'discovery': (set(DEFAULT_RULES) - {'version'}) | {'platform_low_fan', 'platform_rules'},
         }
         value = setting_data(db)
         if 'framevideo' in data or 'chanjing_agent' in data:

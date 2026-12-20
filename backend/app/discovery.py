@@ -23,14 +23,45 @@ LOW_FAN_PLATFORM_LABELS: dict[str, str] = {
     'wechat_channels': '视频号',
 }
 PLATFORM_CN_TO_KEY: dict[str, str] = {v: k for k, v in LOW_FAN_PLATFORM_LABELS.items()}
-# Calibrated per-platform low-fan viral discovery thresholds:
-# - Douyin: largest public feed & strongest viral leverage -> likes > 500 & like/fan > 1.0
-# - Xiaohongshu: ~1/5 traffic pool + saves absorb ~half of engagement -> likes > 200 & like/fan > 0.6
-# - WeChat Channels: social-graph privacy suppresses public likes, high-ticket leads -> likes > 150 & like/fan > 0.3
+SCALAR_RULE_KEYS: tuple[str, ...] = tuple(k for k in DEFAULT_RULES if k != 'version')
+
+# Full 15-parameter platform-calibrated discovery rules reflecting each platform's traffic scale,
+# engagement velocity, comment/save behavior, and content shelf life:
+# - Douyin (~600M DAU, fast public waterfall): higher likes/delta thresholds, 48h rise window, 180d freshness
+# - Xiaohongshu (~110M DAU, search long-tail + high-save/comment CES): lower likes, higher comment-ratio bar, 72h rise, 365d freshness
+# - WeChat Channels (~600M DAU social graph, high-ticket 30+ audience, restrained public likes/comments): lower likes/comments/ratio, 72h social fermentation
+DEFAULT_PLATFORM_RULES: dict[str, dict[str, int | float]] = {
+    'douyin': {
+        'denom_floor': 100, 'min_mult': 3, 'min_likes_candidate': 300,
+        'likes_high': 1000, 'likes_mid': 300,
+        'low_fan_min_likes': 500, 'low_fan_ratio': 1.0,
+        'traffic_high': 0.05, 'traffic_mid': 0.02, 'min_comments': 20,
+        'rise_delta': 300, 'rise_new_likes': 1000, 'rise_mult': 3, 'rise_hours': 48,
+        'stale_days': 180,
+    },
+    'xiaohongshu': {
+        'denom_floor': 50, 'min_mult': 2.5, 'min_likes_candidate': 100,
+        'likes_high': 500, 'likes_mid': 100,
+        'low_fan_min_likes': 200, 'low_fan_ratio': 0.6,
+        'traffic_high': 0.08, 'traffic_mid': 0.03, 'min_comments': 15,
+        'rise_delta': 100, 'rise_new_likes': 300, 'rise_mult': 2.5, 'rise_hours': 72,
+        'stale_days': 365,
+    },
+    'wechat_channels': {
+        'denom_floor': 30, 'min_mult': 2.5, 'min_likes_candidate': 80,
+        'likes_high': 300, 'likes_mid': 80,
+        'low_fan_min_likes': 150, 'low_fan_ratio': 0.3,
+        'traffic_high': 0.04, 'traffic_mid': 0.015, 'min_comments': 8,
+        'rise_delta': 80, 'rise_new_likes': 200, 'rise_mult': 2.5, 'rise_hours': 72,
+        'stale_days': 180,
+    },
+}
 DEFAULT_PLATFORM_LOW_FAN: dict[str, dict[str, int | float]] = {
-    'douyin': {'low_fan_min_likes': 500, 'low_fan_ratio': 1.0},
-    'xiaohongshu': {'low_fan_min_likes': 200, 'low_fan_ratio': 0.6},
-    'wechat_channels': {'low_fan_min_likes': 150, 'low_fan_ratio': 0.3},
+    plat: {
+        'low_fan_min_likes': int(cfg['low_fan_min_likes']),
+        'low_fan_ratio': cfg['low_fan_ratio'],
+    }
+    for plat, cfg in DEFAULT_PLATFORM_RULES.items()
 }
 
 
@@ -48,37 +79,104 @@ def timestamp(value):
         return None
 
 
-def platform_low_fan_for(rules: dict | None) -> dict[str, dict[str, int | float]]:
-    """Return normalized per-platform low-fan discovery rules for Douyin, Xiaohongshu, and WeChat Channels."""
+def platform_rules_for(rules: dict | None) -> dict[str, dict[str, int | float]]:
+    """Return normalized full 15-parameter discovery rules for Douyin, Xiaohongshu, and WeChat Channels."""
     src_rules = rules or {}
-    raw_map = src_rules.get('platform_low_fan')
-    raw_map = raw_map if isinstance(raw_map, dict) else {}
+    raw_pr = src_rules.get('platform_rules')
+    raw_pr = raw_pr if isinstance(raw_pr, dict) else {}
+    raw_lf = src_rules.get('platform_low_fan')
+    raw_lf = raw_lf if isinstance(raw_lf, dict) else {}
     out: dict[str, dict[str, int | float]] = {}
     for plat in LOW_FAN_PLATFORMS:
-        defaults = DEFAULT_PLATFORM_LOW_FAN[plat]
-        item = raw_map.get(plat) if isinstance(raw_map.get(plat), dict) else {}
-        likes_v = number(item.get('low_fan_min_likes'))
-        ratio_v = number(item.get('low_fan_ratio'))
-        out[plat] = {
-            'low_fan_min_likes': int(likes_v) if likes_v is not None else int(defaults['low_fan_min_likes']),
-            'low_fan_ratio': round(float(ratio_v), 4) if ratio_v is not None else defaults['low_fan_ratio'],
-        }
+        defaults = DEFAULT_PLATFORM_RULES[plat]
+        pr_item = raw_pr.get(plat) if isinstance(raw_pr.get(plat), dict) else {}
+        lf_item = raw_lf.get(plat) if isinstance(raw_lf.get(plat), dict) else {}
+        merged_plat: dict[str, int | float] = {}
+        for field in SCALAR_RULE_KEYS:
+            raw_v = pr_item.get(field)
+            if raw_v is None and field in ('low_fan_min_likes', 'low_fan_ratio'):
+                raw_v = lf_item.get(field)
+            val = number(raw_v)
+            if val is None:
+                merged_plat[field] = defaults[field]
+            elif field in INTEGER_RULES:
+                iv = int(val)
+                if field in ('stale_days', 'rise_hours'):
+                    iv = max(1, iv)
+                merged_plat[field] = iv
+            else:
+                merged_plat[field] = round(float(val), 4)
+        out[plat] = merged_plat
     return out
+
+
+def platform_low_fan_for(rules: dict | None) -> dict[str, dict[str, int | float]]:
+    """Return normalized per-platform low-fan discovery rules synchronized with platform_rules."""
+    pr = platform_rules_for(rules)
+    return {
+        plat: {
+            'low_fan_min_likes': int(pr[plat]['low_fan_min_likes']),
+            'low_fan_ratio': pr[plat]['low_fan_ratio'],
+        }
+        for plat in LOW_FAN_PLATFORMS
+    }
 
 
 def rules_for(settings):
     merged = {**DEFAULT_RULES, **(settings.get('discovery') or {})}
-    merged['platform_low_fan'] = platform_low_fan_for(merged)
+    pr = platform_rules_for(merged)
+    merged['platform_rules'] = pr
+    merged['platform_low_fan'] = {
+        plat: {
+            'low_fan_min_likes': int(pr[plat]['low_fan_min_likes']),
+            'low_fan_ratio': pr[plat]['low_fan_ratio'],
+        }
+        for plat in LOW_FAN_PLATFORMS
+    }
     return merged
+
+
+def _validate_scalar_rule(key: str, value: object, prefix: str = ''):
+    if key not in DEFAULT_RULES or key == 'version':
+        raise HTTPException(422, f'{prefix}未知作品推荐规则字段')
+    if number(value) is None or value > 100000000 or (key in INTEGER_RULES and value != int(value)):
+        raise HTTPException(422, f'{prefix}作品推荐阈值须为有效非负数字，计数与时间须为整数')
+    if key in ('stale_days', 'rise_hours') and value < 1:
+        raise HTTPException(422, f'{prefix}保鲜天数和起量小时数至少为1')
+    return int(value) if key in INTEGER_RULES else round(float(value), 4)
+
+
+def _validate_rule_cross_bounds(cfg: dict, prefix: str = '') -> None:
+    if not 0 <= cfg['traffic_mid'] <= cfg['traffic_high'] <= 1 or cfg['likes_mid'] > cfg['likes_high']:
+        raise HTTPException(422, f'{prefix}评赞比须在0至1之间，且高档阈值不能小于中档')
 
 
 def validate_rules(patch, previous):
     prev_full = {**DEFAULT_RULES, **(previous or {})}
-    prev_platform = platform_low_fan_for(prev_full)
+    prev_platform_rules = platform_rules_for(prev_full)
     result = {**prev_full}
-    new_platform = {k: dict(v) for k, v in prev_platform.items()}
-    platform_patched = False
+    new_platform_rules = {k: dict(v) for k, v in prev_platform_rules.items()}
+    platform_rules_patched = False
+    platform_low_fan_patched = False
+    scalar_patched_keys: list[str] = []
+
     for key, value in patch.items():
+        if key == 'platform_rules':
+            if not isinstance(value, dict):
+                raise HTTPException(422, '分平台作品推荐规则必须为对象')
+            for plat, cfg in value.items():
+                if plat not in LOW_FAN_PLATFORMS:
+                    raise HTTPException(422, f'不支持的作品推荐规则平台：{plat}')
+                if not isinstance(cfg, dict):
+                    raise HTTPException(422, f'{LOW_FAN_PLATFORM_LABELS[plat]}作品推荐规则必须为对象')
+                merged_plat = dict(new_platform_rules[plat])
+                prefix = f'{LOW_FAN_PLATFORM_LABELS[plat]}'
+                for field, fval in cfg.items():
+                    merged_plat[field] = _validate_scalar_rule(field, fval, prefix=prefix)
+                _validate_rule_cross_bounds(merged_plat, prefix=prefix)
+                new_platform_rules[plat] = merged_plat
+            platform_rules_patched = True
+            continue
         if key == 'platform_low_fan':
             if not isinstance(value, dict):
                 raise HTTPException(422, '分平台低粉高赞配置必须为对象')
@@ -87,47 +185,52 @@ def validate_rules(patch, previous):
                     raise HTTPException(422, f'不支持的低粉高赞平台：{plat}')
                 if not isinstance(cfg, dict):
                     raise HTTPException(422, f'{LOW_FAN_PLATFORM_LABELS[plat]}低粉高赞配置必须为对象')
-                merged_plat = dict(new_platform[plat])
+                merged_plat = dict(new_platform_rules[plat])
                 for field, fval in cfg.items():
                     if field not in ('low_fan_min_likes', 'low_fan_ratio'):
                         raise HTTPException(422, f'未知的分平台低粉高赞字段：{field}')
                     if number(fval) is None or fval > 100000000 or (field == 'low_fan_min_likes' and fval != int(fval)):
                         raise HTTPException(422, f'{LOW_FAN_PLATFORM_LABELS[plat]}低粉高赞阈值须为有效非负数字，最低点赞须为整数')
-                    merged_plat[field] = int(fval) if field == 'low_fan_min_likes' else fval
-                new_platform[plat] = merged_plat
-            platform_patched = True
+                    merged_plat[field] = int(fval) if field == 'low_fan_min_likes' else round(float(fval), 4)
+                new_platform_rules[plat] = merged_plat
+            platform_low_fan_patched = True
             continue
-        if key not in DEFAULT_RULES or key == 'version':
-            raise HTTPException(422, '未知作品推荐规则字段')
-        if number(value) is None or value > 100000000 or (key in INTEGER_RULES and value != int(value)):
-            raise HTTPException(422, '作品推荐阈值须为有效非负数字，计数与时间须为整数')
-        if key in ('stale_days', 'rise_hours') and value < 1:
-            raise HTTPException(422, '保鲜天数和起量小时数至少为1')
-        result[key] = value
-    if not 0 <= result['traffic_mid'] <= result['traffic_high'] <= 1 or result['likes_mid'] > result['likes_high']:
-        raise HTTPException(422, '评赞比须在0至1之间，且高档阈值不能小于中档')
-    if platform_patched:
-        result['platform_low_fan'] = new_platform
+        result[key] = _validate_scalar_rule(key, value)
+        scalar_patched_keys.append(key)
+
+    _validate_rule_cross_bounds(result)
+
+    if platform_rules_patched:
+        for field in SCALAR_RULE_KEYS:
+            if field not in patch:
+                result[field] = new_platform_rules['douyin'][field]
+    elif platform_low_fan_patched:
         if 'low_fan_min_likes' not in patch:
-            result['low_fan_min_likes'] = new_platform['douyin']['low_fan_min_likes']
+            result['low_fan_min_likes'] = new_platform_rules['douyin']['low_fan_min_likes']
         if 'low_fan_ratio' not in patch:
-            result['low_fan_ratio'] = new_platform['douyin']['low_fan_ratio']
-    elif 'low_fan_min_likes' in patch or 'low_fan_ratio' in patch:
-        # Legacy single-field patch keeps uncustomized platforms aligned with updated global values.
-        raw_prev_plat = (previous or {}).get('platform_low_fan') if isinstance((previous or {}).get('platform_low_fan'), dict) else {}
+            result['low_fan_ratio'] = new_platform_rules['douyin']['low_fan_ratio']
+
+    # Legacy flat scalar patches propagate cleanly to all platforms so existing global edits take effect everywhere.
+    if scalar_patched_keys and not platform_rules_patched:
         for plat in LOW_FAN_PLATFORMS:
-            if plat not in raw_prev_plat:
-                if 'low_fan_min_likes' in patch:
-                    new_platform[plat]['low_fan_min_likes'] = int(result['low_fan_min_likes'])
-                if 'low_fan_ratio' in patch:
-                    new_platform[plat]['low_fan_ratio'] = result['low_fan_ratio']
-        result['platform_low_fan'] = new_platform
-    else:
-        result['platform_low_fan'] = new_platform
-    changed = any(
-        (result['platform_low_fan'] != prev_platform) if k == 'platform_low_fan'
-        else (result[k] != prev_full.get(k))
-        for k in patch
+            for field in scalar_patched_keys:
+                if platform_low_fan_patched and field in ('low_fan_min_likes', 'low_fan_ratio'):
+                    continue
+                new_platform_rules[plat][field] = result[field]
+            _validate_rule_cross_bounds(new_platform_rules[plat], prefix=LOW_FAN_PLATFORM_LABELS[plat])
+
+    result['platform_rules'] = new_platform_rules
+    result['platform_low_fan'] = {
+        plat: {
+            'low_fan_min_likes': int(new_platform_rules[plat]['low_fan_min_likes']),
+            'low_fan_ratio': new_platform_rules[plat]['low_fan_ratio'],
+        }
+        for plat in LOW_FAN_PLATFORMS
+    }
+
+    changed = (new_platform_rules != prev_platform_rules) or any(
+        result.get(k) != prev_full.get(k)
+        for k in scalar_patched_keys
     )
     if changed:
         result['version'] = prev_full.get('version', 1) + 1
@@ -169,22 +272,19 @@ def snapshot_patch(previous, incoming):
 def score_material(p, author, rules, at=None):
     r = {**DEFAULT_RULES, **rules}
     a = author or {}
+    plat_key = PLATFORM_CN_TO_KEY.get(str(p.get('platform') or a.get('platform') or '').strip())
+    plat_rules_map = rules.get('platform_rules') if isinstance(rules, dict) and isinstance(rules.get('platform_rules'), dict) else None
+    if plat_key and plat_rules_map and isinstance(plat_rules_map.get(plat_key), dict):
+        r = {**r, **plat_rules_map[plat_key]}
+    elif plat_key and isinstance(rules, dict) and isinstance(rules.get('platform_low_fan'), dict) and isinstance(rules['platform_low_fan'].get(plat_key), dict):
+        r = {**r, **rules['platform_low_fan'][plat_key]}
     current = (at or datetime.now(timezone.utc)).timestamp()
     likes, comments, fans = number(p.get('likes')), number(p.get('comments_count')), number(a.get('followers'))
     base, count = number(p.get('author_sample_median_likes')), number(p.get('author_sample_count')) or 0
     denom = max(base, r['denom_floor']) if count >= 3 and base is not None and base > 0 else None
     mult = likes / denom if likes is not None and denom else None
     low_ratio = likes / fans if likes is not None and fans else None
-    plat_key = PLATFORM_CN_TO_KEY.get(str(p.get('platform') or a.get('platform') or '').strip())
-    plat_map = r.get('platform_low_fan') if isinstance(r.get('platform_low_fan'), dict) else {}
-    plat_rule = (
-        plat_map.get(plat_key)
-        if plat_key and isinstance(plat_map.get(plat_key), dict)
-        else (DEFAULT_PLATFORM_LOW_FAN.get(plat_key) if plat_key else None)
-    )
-    lf_min_likes = plat_rule['low_fan_min_likes'] if plat_rule and number(plat_rule.get('low_fan_min_likes')) is not None else r['low_fan_min_likes']
-    lf_ratio = plat_rule['low_fan_ratio'] if plat_rule and number(plat_rule.get('low_fan_ratio')) is not None else r['low_fan_ratio']
-    low_hit = low_ratio is not None and likes > lf_min_likes and low_ratio > lf_ratio
+    low_hit = low_ratio is not None and likes > r['low_fan_min_likes'] and low_ratio > r['low_fan_ratio']
     ratio = comments / likes if comments is not None and likes else None
     enough_comments = comments is not None and comments >= r['min_comments']
     high_ratio = bool(enough_comments and ratio is not None and ratio >= r['traffic_high'])
@@ -217,7 +317,7 @@ def score_material(p, author, rules, at=None):
     excluded = '博主已停用' if a.get('enabled') is False else '本人账号' if a.get('is_own') else '素材已排除' if status == 'excluded' else '作品不可用' if unavailable else '超过保鲜期' if freshness == 'stale' else '发布时间待核实' if freshness != 'fresh' else ''
     recommended = bool(reasons and not excluded)
     reference = .45*math.log2(1+(mult or 0)) + .35*min((ratio or 0)*100, 15)/3 + .2*int(rising)
-    return {'version': r['version'], 'multiplier': mult, 'denominator': denom, 'baseline': base, 'sample_count': count,
+    return {'version': r['version'], 'rule_platform': plat_key or 'default', 'multiplier': mult, 'denominator': denom, 'baseline': base, 'sample_count': count,
             'like_level': '未知' if likes is None else '高赞' if likes > r['likes_high'] else '普通' if likes > r['likes_mid'] else '低赞',
             'low_fan_ratio': low_ratio, 'low_fan_hit': low_hit, 'comment_ratio': ratio, 'comment_ratio_level': ratio_level,
             'high_comment_ratio': high_ratio, 'likes_delta': delta, 'observation_seconds': interval, 'rising': rising,

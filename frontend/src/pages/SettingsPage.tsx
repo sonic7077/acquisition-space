@@ -41,26 +41,93 @@ const DEFAULT_LOW_FAN_RULES: Record<
     hint: "熟人社交 · 高客单、公开点赞克制",
   },
 };
-const DEFAULT_DISCOVERY_LOW_FAN_BY_PLATFORM: Record<
+const DISCOVERY_INTEGER_KEYS = new Set([
+  "min_likes_candidate",
+  "likes_high",
+  "likes_mid",
+  "low_fan_min_likes",
+  "min_comments",
+  "rise_delta",
+  "rise_new_likes",
+  "rise_hours",
+  "stale_days",
+]);
+const DEFAULT_DISCOVERY_RULES_BY_PLATFORM: Record<
   string,
-  { low_fan_min_likes: number; low_fan_ratio: number; hint: string }
+  Record<string, number> & { _hint?: never }
 > = {
   douyin: {
+    denom_floor: 100,
+    min_mult: 3,
+    min_likes_candidate: 300,
+    likes_high: 1000,
+    likes_mid: 300,
     low_fan_min_likes: 500,
     low_fan_ratio: 1.0,
-    hint: "公域破圈杠杆高，单条赞超粉丝 1 倍",
+    traffic_high: 0.05,
+    traffic_mid: 0.02,
+    min_comments: 20,
+    rise_delta: 300,
+    rise_new_likes: 1000,
+    rise_mult: 3,
+    rise_hours: 48,
+    stale_days: 180,
   },
   xiaohongshu: {
+    denom_floor: 50,
+    min_mult: 2.5,
+    min_likes_candidate: 100,
+    likes_high: 500,
+    likes_mid: 100,
     low_fan_min_likes: 200,
     low_fan_ratio: 0.6,
-    hint: "大盘约抖音 1/5 且收藏分流近半互动",
+    traffic_high: 0.08,
+    traffic_mid: 0.03,
+    min_comments: 15,
+    rise_delta: 100,
+    rise_new_likes: 300,
+    rise_mult: 2.5,
+    rise_hours: 72,
+    stale_days: 365,
   },
   wechat_channels: {
+    denom_floor: 30,
+    min_mult: 2.5,
+    min_likes_candidate: 80,
+    likes_high: 300,
+    likes_mid: 80,
     low_fan_min_likes: 150,
     low_fan_ratio: 0.3,
-    hint: "熟人可见点赞克制，转发/私信转化高",
+    traffic_high: 0.04,
+    traffic_mid: 0.015,
+    min_comments: 8,
+    rise_delta: 80,
+    rise_new_likes: 200,
+    rise_mult: 2.5,
+    rise_hours: 72,
+    stale_days: 180,
   },
 };
+const DISCOVERY_PLATFORM_HINTS: Record<string, string> = {
+  douyin: "公域超级大盘（DAU ~6亿）：点赞易起量、48h 快速赛马，高赞与倍数门槛最高，低粉高赞比 > 1.0。",
+  xiaohongshu: "搜索长尾社区（DAU ~1.1亿）：赞数约为抖音 1/5 但评论/收藏占比极高，72h 起量、保鲜 365 天，低粉高赞比 > 0.6。",
+  wechat_channels: "熟人社交高客单生态（30岁+中产）：朋友可见致点赞/评论克制，72h 社交转发发酵，低粉高赞比 > 0.3。",
+};
+function buildDiscoveryDraft(discoveryCfg: Row | null | undefined): Record<string, Record<string, string>> {
+  const out: Record<string, Record<string, string>> = {};
+  for (const [plat] of LOW_FAN_PLATFORMS) {
+    const defs = DEFAULT_DISCOVERY_RULES_BY_PLATFORM[plat];
+    const savedPlat = discoveryCfg?.platform_rules?.[plat] || {};
+    const savedLowFan = discoveryCfg?.platform_low_fan?.[plat] || {};
+    const item: Record<string, string> = {};
+    for (const [k, defVal] of Object.entries(defs)) {
+      const raw = savedPlat[k] ?? (k === "low_fan_min_likes" || k === "low_fan_ratio" ? savedLowFan[k] : undefined);
+      item[k] = String(raw ?? defVal);
+    }
+    out[plat] = item;
+  }
+  return out;
+}
 const CONFIG: Record<
   string,
   { name: string; desc: string; fields: [string, string, string?][] }
@@ -162,13 +229,15 @@ const CONFIG: Record<
   },
   discovery: {
     name: "作品推荐规则",
-    desc: "透明的运营参考阈值；修改不调用外部平台，也不等于爆款或成交认定。",
+    desc: "按抖音、小红书、视频号三大平台体量分别维护推荐参考阈值；切换平台动态展示与调整，保存后全站打分立即生效（不调用外部平台）。",
     fields: [
       ["denom_floor", "倍数分母下限", "number"],
       ["min_mult", "推荐最低倍数", "number"],
       ["min_likes_candidate", "倍数推荐最低点赞", "number"],
       ["likes_high", "高赞阈值（大于）", "number"],
       ["likes_mid", "普通点赞阈值（大于）", "number"],
+      ["low_fan_min_likes", "低粉高赞最低点赞（大于）", "number"],
+      ["low_fan_ratio", "低粉高赞比例（赞/粉，大于）", "number"],
       ["traffic_high", "高评赞比（0—1）", "number"],
       ["traffic_mid", "中评赞比（0—1）", "number"],
       ["min_comments", "评赞比最低评论数", "number"],
@@ -207,8 +276,17 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
     [customUrls,setCustomUrls] = useState<Record<string,string>>({}),
     [videoRuntime, setVideoRuntime] = useState<RuntimeStatus>("checking"),
     [agentRuntime, setAgentRuntime] = useState<RuntimeStatus>("checking"),
-    [connectionCheck, setConnectionCheck] = useState<Record<string, { message: string; error?: boolean } | null>>({});
+    [connectionCheck, setConnectionCheck] = useState<Record<string, { message: string; error?: boolean } | null>>({}),
+    [discoveryPlat, setDiscoveryPlat] = useState<"douyin" | "xiaohongshu" | "wechat_channels">("douyin"),
+    [discoveryDraft, setDiscoveryDraft] = useState<Record<string, Record<string, string>>>(() => buildDiscoveryDraft(null)),
+    [discoveryVerify, setDiscoveryVerify] = useState<Row | null>(null),
+    [verifyingDiscovery, setVerifyingDiscovery] = useState(false);
   const isChanjing = tab === "framevideo";
+  useEffect(() => {
+    if (settings?.discovery) {
+      setDiscoveryDraft(buildDiscoveryDraft(settings.discovery));
+    }
+  }, [settings?.discovery]);
   useEffect(() => {
     if (c.initialTab === "chanjing_agent" || (c.initialTab && CONFIG[c.initialTab])) {
       setTab(resolveSettingsTab(c.initialTab));
@@ -313,6 +391,18 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       setBusy(false);
     }
   }
+  async function verifyDiscoveryRulesLive() {
+    setVerifyingDiscovery(true);
+    try {
+      const res = await post("/discovery/verify", {});
+      setDiscoveryVerify(res);
+      c.notify(res?.ok ? "三平台作品推荐与低粉筛选规则连通测试通过" : "部分平台规则连通检查未通过，请查看下方详情");
+    } catch (err) {
+      c.notify(getError(err));
+    } finally {
+      setVerifyingDiscovery(false);
+    }
+  }
   async function clearCredentials() {
     setBusy(true);
     try {
@@ -337,16 +427,18 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
     const form = e.currentTarget;
     const f = new FormData(form),
       data: Row = {};
-    CONFIG[tab].fields.forEach(([key, , type]) => {
-      const v = f.get(key) as string;
-      if (type === "password") {
-        if (v) data[key] = v;
-      } else if (type === "int") {
-        data[key] = Math.round(Number(v));
-      } else if (type === "float") {
-        data[key] = Number(v);
-      } else data[key] = key === "overlap_max" ? Number(v) / 100 : type === "number" ? Number(v) : v;
-    });
+    if (tab !== "discovery") {
+      CONFIG[tab].fields.forEach(([key, , type]) => {
+        const v = f.get(key) as string;
+        if (type === "password") {
+          if (v) data[key] = v;
+        } else if (type === "int") {
+          data[key] = Math.round(Number(v));
+        } else if (type === "float") {
+          data[key] = Number(v);
+        } else data[key] = key === "overlap_max" ? Number(v) / 100 : type === "number" ? Number(v) : v;
+      });
+    }
     if (isChanjing || ["model","collection","feishu","image_generation","minimax_tts","wechat"].includes(tab)) data.enabled = f.get("enabled") === "on";
     if (tab === "collection") {
       data.backup_enabled = f.get("backup_enabled") === "on";
@@ -375,23 +467,25 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       data.low_fan_rules = lowFanRules;
     }
     if (tab === "discovery") {
-      const platformLowFan: Row = {};
+      const platformRules: Row = {};
       for (const [plat] of LOW_FAN_PLATFORMS) {
-        const defs = DEFAULT_DISCOVERY_LOW_FAN_BY_PLATFORM[plat];
-        const rawLikes = f.get(`discovery_low_fan_${plat}_min_likes`);
-        const rawRatio = f.get(`discovery_low_fan_${plat}_ratio`);
-        const likesNum = rawLikes === null || String(rawLikes).trim() === ""
-          ? defs.low_fan_min_likes
-          : Math.round(Number(rawLikes));
-        const ratioNum = rawRatio === null || String(rawRatio).trim() === ""
-          ? defs.low_fan_ratio
-          : Number(rawRatio);
-        platformLowFan[plat] = {
-          low_fan_min_likes: Number.isFinite(likesNum) && likesNum >= 0 ? likesNum : defs.low_fan_min_likes,
-          low_fan_ratio: Number.isFinite(ratioNum) && ratioNum >= 0 ? Math.round(ratioNum * 10000) / 10000 : defs.low_fan_ratio,
-        };
+        const defs = DEFAULT_DISCOVERY_RULES_BY_PLATFORM[plat];
+        const draftPlat = discoveryDraft[plat] || {};
+        const parsedPlat: Row = {};
+        for (const [fieldKey, defVal] of Object.entries(defs)) {
+          const raw = draftPlat[fieldKey];
+          const n = raw === undefined || String(raw).trim() === "" ? defVal : Number(raw);
+          if (!Number.isFinite(n)) {
+            parsedPlat[fieldKey] = defVal;
+          } else if (DISCOVERY_INTEGER_KEYS.has(fieldKey)) {
+            parsedPlat[fieldKey] = Math.round(n);
+          } else {
+            parsedPlat[fieldKey] = Math.round(n * 10000) / 10000;
+          }
+        }
+        platformRules[plat] = parsedPlat;
       }
-      data.platform_low_fan = platformLowFan;
+      data.platform_rules = platformRules;
     }
     if (tab === "wechat") {
       data.enable_freepublish = f.get("enable_freepublish") === "on";
@@ -451,11 +545,115 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
         <Card title={CONFIG[tab].name} subtitle={CONFIG[tab].desc}>
           {settings ? (
             <form
-              key={tab + JSON.stringify(isChanjing ? [settings.framevideo, settings.chanjing_agent] : settings[tab])}
+              key={tab === "discovery" ? "discovery-form" : tab + JSON.stringify(isChanjing ? [settings.framevideo, settings.chanjing_agent] : settings[tab])}
               onSubmit={submit}
               className="settings-form"
             >
+              {tab === "discovery" && (
+                <div
+                  data-testid="discovery-platform-tabs"
+                  style={{
+                    display: "grid",
+                    gap: 10,
+                    padding: "12px 14px",
+                    borderRadius: 10,
+                    border: "1px solid var(--border, #e2e8f0)",
+                    background: "#f8fafc",
+                    marginBottom: 4,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }} role="tablist" aria-label="选择媒体平台规则">
+                      {LOW_FAN_PLATFORMS.map(([plat, label]) => {
+                        const active = discoveryPlat === plat;
+                        return (
+                          <button
+                            key={plat}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            data-testid={`discovery-plat-tab-${plat}`}
+                            className={active ? "primary" : ""}
+                            style={{ padding: "6px 14px", fontSize: 13 }}
+                            onClick={() => setDiscoveryPlat(plat as "douyin" | "xiaohongshu" | "wechat_channels")}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="text-button"
+                        style={{ fontSize: 12 }}
+                        onClick={() => {
+                          const defs = DEFAULT_DISCOVERY_RULES_BY_PLATFORM[discoveryPlat];
+                          setDiscoveryDraft((prev) => ({
+                            ...prev,
+                            [discoveryPlat]: Object.fromEntries(Object.entries(defs).map(([k, v]) => [k, String(v)])),
+                          }));
+                          c.notify(`已填入${LOW_FAN_PLATFORMS.find(([p]) => p === discoveryPlat)?.[1] || ""}推荐默认值，请点击「保存设置」生效`);
+                        }}
+                      >
+                        填入当前平台推荐值
+                      </button>
+                      <button
+                        type="button"
+                        className="text-button"
+                        style={{ fontSize: 12 }}
+                        onClick={() => {
+                          setDiscoveryDraft(buildDiscoveryDraft(null));
+                          c.notify("已恢复抖音 / 小红书 / 视频号三平台全部推荐默认值，请点击「保存设置」生效");
+                        }}
+                      >
+                        三平台全部恢复推荐值
+                      </button>
+                      <button
+                        type="button"
+                        className="text-button"
+                        style={{ fontSize: 12 }}
+                        onClick={() => setTab("collection")}
+                      >
+                        采集入库低粉筛选配置 →
+                      </button>
+                    </div>
+                  </div>
+                  <div className="muted" style={{ fontSize: 12, lineHeight: 1.5 }} data-testid="discovery-platform-hint">
+                    <strong>{LOW_FAN_PLATFORMS.find(([p]) => p === discoveryPlat)?.[1]}当前规则：</strong>
+                    {DISCOVERY_PLATFORM_HINTS[discoveryPlat]}（切换上方平台即可分别查看与微调全部 15 项参数，点一次「保存设置」会同步保存三平台配置。）
+                  </div>
+                </div>
+              )}
               {CONFIG[tab].fields.map(([key, label, type]) => {
+                if (tab === "discovery") {
+                  const isIntField = DISCOVERY_INTEGER_KEYS.has(key);
+                  const currentVal = discoveryDraft[discoveryPlat]?.[key] ?? String(DEFAULT_DISCOVERY_RULES_BY_PLATFORM[discoveryPlat]?.[key] ?? "");
+                  return (
+                    <Field key={`${discoveryPlat}-${key}`} label={label}>
+                      <input
+                        id={`sys-setting-discovery-${key}`}
+                        data-testid={`discovery-input-${key}`}
+                        name={key}
+                        type="number"
+                        step={isIntField ? "1" : "any"}
+                        min={key === "stale_days" || key === "rise_hours" ? 1 : 0}
+                        max={key === "traffic_high" || key === "traffic_mid" ? 1 : 100000000}
+                        value={currentVal}
+                        onChange={(ev) => {
+                          const nextVal = ev.target.value;
+                          setDiscoveryDraft((prev) => ({
+                            ...prev,
+                            [discoveryPlat]: {
+                              ...(prev[discoveryPlat] || {}),
+                              [key]: nextVal,
+                            },
+                          }));
+                        }}
+                      />
+                    </Field>
+                  );
+                }
                 const fullLabel =
                   label +
                   (type === "password"
@@ -663,108 +861,6 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                   </div>
                 </>
               )}
-              {tab === "discovery" && (
-                <div
-                  data-testid="discovery-low-fan-rules-settings"
-                  style={{
-                    display: "grid",
-                    gap: 10,
-                    padding: "12px 14px",
-                    borderRadius: 10,
-                    border: "1px solid var(--border, #e2e8f0)",
-                    background: "#f8fafc",
-                  }}
-                >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
-                    <div>
-                      <strong style={{ fontSize: 13 }}>低粉高赞推荐规则（按平台体量差异化生效）</strong>
-                      <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                        用于已入库素材在选题库「推荐 / 低粉高赞」标签下的自动打标判定，依据各平台流量体量与互动习惯独立配置。
-                      </div>
-                    </div>
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                      <button
-                        type="button"
-                        className="text-button"
-                        style={{ fontSize: 12 }}
-                        onClick={() => {
-                          for (const [plat] of LOW_FAN_PLATFORMS) {
-                            const defs = DEFAULT_DISCOVERY_LOW_FAN_BY_PLATFORM[plat];
-                            const likesEl = document.getElementById(`sys-discovery-low-fan-${plat}-min-likes`) as HTMLInputElement | null;
-                            const ratioEl = document.getElementById(`sys-discovery-low-fan-${plat}-ratio`) as HTMLInputElement | null;
-                            if (likesEl) likesEl.value = String(defs.low_fan_min_likes);
-                            if (ratioEl) ratioEl.value = String(defs.low_fan_ratio);
-                          }
-                          c.notify("已填入三平台推荐默认值，请点击「保存设置」生效");
-                        }}
-                      >
-                        填入平台推荐值
-                      </button>
-                      <button
-                        type="button"
-                        className="text-button"
-                        style={{ fontSize: 12 }}
-                        onClick={() => setTab("collection")}
-                      >
-                        采集入库低粉爆款筛选配置 →
-                      </button>
-                    </div>
-                  </div>
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
-                      gap: 10,
-                    }}
-                  >
-                    {LOW_FAN_PLATFORMS.map(([plat, label]) => {
-                      const defs = DEFAULT_DISCOVERY_LOW_FAN_BY_PLATFORM[plat];
-                      const platRule = settings.discovery?.platform_low_fan?.[plat] || defs;
-                      return (
-                        <div
-                          key={plat}
-                          data-testid={`discovery-low-fan-rule-${plat}`}
-                          style={{
-                            display: "grid",
-                            gap: 8,
-                            padding: "10px 12px",
-                            borderRadius: 8,
-                            border: "1px solid #e2e8f0",
-                            background: "#fff",
-                          }}
-                        >
-                          <div>
-                            <strong style={{ fontSize: 13, color: "#0f172a", display: "block" }}>{label}</strong>
-                            <span className="muted" style={{ fontSize: 11 }}>{defs.hint}</span>
-                          </div>
-                          <Field label="低粉高赞最低点赞（大于）">
-                            <input
-                              id={`sys-discovery-low-fan-${plat}-min-likes`}
-                              name={`discovery_low_fan_${plat}_min_likes`}
-                              type="number"
-                              min={0}
-                              max={100000000}
-                              step="1"
-                              defaultValue={platRule.low_fan_min_likes ?? defs.low_fan_min_likes}
-                            />
-                          </Field>
-                          <Field label="低粉高赞比例（赞/粉，大于）">
-                            <input
-                              id={`sys-discovery-low-fan-${plat}-ratio`}
-                              name={`discovery_low_fan_${plat}_ratio`}
-                              type="number"
-                              min={0}
-                              max={100000000}
-                              step="any"
-                              defaultValue={platRule.low_fan_ratio ?? defs.low_fan_ratio}
-                            />
-                          </Field>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
               {tab === "pixel_media" && <>
                 <label className="check-row"><input name="enabled" type="checkbox"
                   defaultChecked={settings.pixel_media?.enabled} />启用视频生成</label>
@@ -824,6 +920,16 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                     测试微信连通性
                   </button>
                 )}
+                {tab === "discovery" && (
+                  <button
+                    type="button"
+                    data-testid="btn-verify-discovery-rules"
+                    disabled={busy || verifyingDiscovery}
+                    onClick={verifyDiscoveryRulesLive}
+                  >
+                    {verifyingDiscovery ? "正在连通验证…" : "测试规则连通生效"}
+                  </button>
+                )}
                 {CONFIG[tab].fields.some(
                   (f) =>
                     f[2] === "password" &&
@@ -850,6 +956,62 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                   className={connectionCheck.wechat.error ? "error-text" : "muted"}>
                   {connectionCheck.wechat.message}
                 </p>
+              )}
+              {tab === "discovery" && discoveryVerify && (
+                <div
+                  data-testid="discovery-verify-result"
+                  style={{
+                    display: "grid",
+                    gap: 10,
+                    padding: "12px 14px",
+                    borderRadius: 10,
+                    border: `1px solid ${discoveryVerify.ok ? "#86efac" : "#fca5a5"}`,
+                    background: discoveryVerify.ok ? "#f0fdf4" : "#fef2f2",
+                  }}
+                >
+                  <div style={{ fontSize: 13, fontWeight: 600, color: discoveryVerify.ok ? "#166534" : "#991b1b" }}>
+                    {discoveryVerify.ok ? "✓ " : "✗ "}
+                    {discoveryVerify.summary}
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 10 }}>
+                    {LOW_FAN_PLATFORMS.map(([plat, label]) => {
+                      const item = discoveryVerify.platforms?.[plat];
+                      if (!item) return null;
+                      const dr = item.active_discovery_rules || {};
+                      const stats = item.db_stats || {};
+                      return (
+                        <div
+                          key={plat}
+                          data-testid={`discovery-verify-card-${plat}`}
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: 8,
+                            background: "#fff",
+                            border: "1px solid #e2e8f0",
+                            fontSize: 12,
+                            lineHeight: 1.6,
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                            <strong style={{ color: "#0f172a" }}>{label}</strong>
+                            <span style={{ color: item.ok ? "#15803d" : "#b91c1c", fontWeight: 600 }}>
+                              {item.ok ? "已连通生效" : "待核查"}
+                            </span>
+                          </div>
+                          <div className="muted">
+                            高赞 &gt;{dr.likes_high} · 低粉 &gt;{dr.low_fan_min_likes}/赞粉&gt;{dr.low_fan_ratio} · 评赞 ≥{((dr.traffic_high || 0) * 100).toFixed(1)}%（≥{dr.min_comments}评）· 起量 {dr.rise_hours}h/≥{dr.rise_new_likes}赞 · 保鲜 {dr.stale_days}天
+                          </div>
+                          <div style={{ marginTop: 4, color: "#334155" }}>
+                            探针：推荐命中 {item.discovery_hit_ok ? "✓" : "✗"} · 低质拦截 {item.discovery_miss_ok ? "✓" : "✗"} · 采集过滤 {item.prefilter_pass_ok && item.prefilter_block_ok ? "✓" : "✗"}
+                          </div>
+                          <div className="muted" style={{ marginTop: 2 }}>
+                            当前库内实算：共 {stats.total ?? 0} 条 · 推荐 {stats.recommended ?? 0} · 低粉高赞 {stats.low_fan_hits ?? 0} · 高赞 {stats.high_likes ?? 0} · 高评赞 {stats.high_comment_ratio ?? 0}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               )}
               {CONFIG[tab].fields.some(([, , type]) => type === "password") && <p className="muted">
                 密钥不会回传到浏览器或记录在审计日志中。备份时请保留本机主密钥文件。

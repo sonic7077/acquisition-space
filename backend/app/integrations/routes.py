@@ -539,6 +539,139 @@ def register(app, get_db, current, audit):
         row = db.get(Record, 'system-settings')
         return rules_for(row.payload if row else {})
 
+    @app.post('/api/discovery/verify')
+    def verify_discovery_rules(user=Depends(current), db=Depends(get_db)):
+        from ..discovery import LOW_FAN_PLATFORMS, LOW_FAN_PLATFORM_LABELS, discovery_records, score_material
+        from .platforms import raw_passes_prefilter
+
+        admin_only(user)
+        row = db.get(Record, 'system-settings')
+        all_settings = row.payload if row else {}
+        active_rules = rules_for(all_settings)
+        col_low_fan = low_fan_rules_for(all_settings.get('collection') or {})
+
+        # 1. Score live persisted materials in DB using the active per-platform rules
+        material_rows = [
+            r for r in db.scalars(select(Record).where(Record.kind == 'materials'))
+            if not (r.payload or {}).get('deleted_at')
+        ]
+        author_rows = [
+            r for r in db.scalars(select(Record).where(Record.kind == 'authors'))
+            if not (r.payload or {}).get('deleted_at')
+        ]
+        scored_materials, _ = discovery_records(material_rows, author_rows, active_rules)
+        at_dt = datetime.now(timezone.utc)
+        now_ts = at_dt.timestamp()
+
+        per_platform = {}
+        all_ok = True
+        for plat in LOW_FAN_PLATFORMS:
+            cn_label = LOW_FAN_PLATFORM_LABELS[plat]
+            pr = active_rules['platform_rules'][plat]
+            clf = col_low_fan[plat]
+
+            plat_mats = [m for m in scored_materials if m.get('platform') == cn_label]
+            db_stats = {
+                'total': len(plat_mats),
+                'recommended': sum(1 for m in plat_mats if m['discovery']['recommended']),
+                'low_fan_hits': sum(1 for m in plat_mats if m['discovery']['low_fan_hit']),
+                'high_likes': sum(1 for m in plat_mats if m['discovery']['like_level'] == '高赞'),
+                'high_comment_ratio': sum(1 for m in plat_mats if m['discovery']['high_comment_ratio']),
+                'rising': sum(1 for m in plat_mats if m['discovery']['rising']),
+                'stale': sum(1 for m in plat_mats if m['discovery']['freshness'] == 'stale'),
+            }
+
+            # 2. Deterministic live probes directly exercising score_material() & raw_passes_prefilter()
+            hit_likes = max(int(pr['likes_high']) + 10, int(pr['low_fan_min_likes']) + 10, int(pr['rise_new_likes']) + 10, 100)
+            hit_fans = max(1, int(hit_likes / max(float(pr['low_fan_ratio']) + 0.5, 1.0)))
+            hit_comments = max(int(pr['min_comments']) + 2, int(hit_likes * min(1.0, float(pr['traffic_high']) + 0.02)) + 2)
+            probe_hit = score_material(
+                {
+                    'platform': cn_label,
+                    'likes': hit_likes,
+                    'comments_count': hit_comments,
+                    'published_at': now_ts - 3600,
+                },
+                {'followers': hit_fans, 'platform': cn_label},
+                active_rules,
+                at_dt,
+            )
+
+            miss_likes = max(0, min(int(pr['likes_mid']), int(pr['low_fan_min_likes']), int(pr['rise_new_likes'])) - 1)
+            miss_comments = max(0, int(pr['min_comments']) - 1)
+            probe_miss = score_material(
+                {
+                    'platform': cn_label,
+                    'likes': miss_likes,
+                    'comments_count': miss_comments,
+                    'published_at': now_ts - max(1, int(pr['stale_days']) + 5) * 86400,
+                },
+                {'followers': max(100000, hit_fans * 100), 'platform': cn_label},
+                active_rules,
+                at_dt,
+            )
+
+            # Collection prefilter probe
+            prefilter_opts = {'low_fan_only': True, 'low_fan_rules': col_low_fan}
+            pf_pass_likes = max(int(clf['min_likes']) + 20, 50)
+            pf_pass_cmts = max(int(clf['min_comments']) + 2, 1)
+            pf_max_fans = int(clf['max_followers'])
+            pf_ratio = float(clf.get('min_like_fan_ratio') or 0.0)
+            pf_pass_fans = max(1, min(pf_max_fans - 1 if pf_max_fans > 1 else 500, int(pf_pass_likes / max(pf_ratio + 0.1, 0.1))))
+            if plat == 'douyin':
+                raw_pass = {'aweme_id': 'probe-1', 'author': {'follower_count': pf_pass_fans}, 'statistics': {'digg_count': pf_pass_likes, 'comment_count': pf_pass_cmts}}
+                raw_block = {'aweme_id': 'probe-0', 'author': {'follower_count': (pf_max_fans + 1000) if pf_max_fans > 0 else 500}, 'statistics': {'digg_count': max(0, int(clf['min_likes']) - 1), 'comment_count': 0}}
+            elif plat == 'xiaohongshu':
+                raw_pass = {'note': {'id': 'probe-1', 'user': {'fans': pf_pass_fans}, 'interact_info': {'liked_count': pf_pass_likes, 'comment_count': pf_pass_cmts}}}
+                raw_block = {'note': {'id': 'probe-0', 'user': {'fans': (pf_max_fans + 1000) if pf_max_fans > 0 else 500}, 'interact_info': {'liked_count': max(0, int(clf['min_likes']) - 1), 'comment_count': 0}}}
+            else:
+                raw_pass = {'like_count': pf_pass_likes, 'comment_count': pf_pass_cmts, 'contact': {'fansCount': pf_pass_fans}}
+                raw_block = {'like_count': max(0, int(clf['min_likes']) - 1), 'comment_count': 0, 'contact': {'fansCount': (pf_max_fans + 1000) if pf_max_fans > 0 else 500}}
+
+            has_block_threshold = int(clf['min_likes']) > 0 or int(clf['min_comments']) > 0 or pf_max_fans > 0 or pf_ratio > 0
+            prefilter_pass_ok = raw_passes_prefilter(plat, raw_pass, prefilter_opts) is True
+            prefilter_block_ok = (raw_passes_prefilter(plat, raw_block, prefilter_opts) is False) if has_block_threshold else True
+
+            discovery_hit_ok = (
+                probe_hit['rule_platform'] == plat
+                and probe_hit['like_level'] == '高赞'
+                and probe_hit['low_fan_hit'] is True
+                and probe_hit['high_comment_ratio'] is True
+                and probe_hit['rising'] is True
+                and probe_hit['recommended'] is True
+            )
+            discovery_miss_ok = (
+                probe_miss['rule_platform'] == plat
+                and probe_miss['low_fan_hit'] is False
+                and probe_miss['high_comment_ratio'] is False
+                and probe_miss['freshness'] == 'stale'
+                and probe_miss['recommended'] is False
+            )
+            plat_ok = discovery_hit_ok and discovery_miss_ok and prefilter_pass_ok and prefilter_block_ok
+            if not plat_ok:
+                all_ok = False
+            per_platform[plat] = {
+                'label': cn_label,
+                'ok': plat_ok,
+                'discovery_hit_ok': discovery_hit_ok,
+                'discovery_miss_ok': discovery_miss_ok,
+                'prefilter_pass_ok': prefilter_pass_ok,
+                'prefilter_block_ok': prefilter_block_ok,
+                'active_discovery_rules': pr,
+                'active_collection_low_fan': clf,
+                'db_stats': db_stats,
+            }
+
+        return {
+            'ok': all_ok,
+            'rules_version': active_rules.get('version', 1),
+            'platforms': per_platform,
+            'summary': (
+                f"三平台（抖音 / 小红书 / 视频号）作品推荐规则 v{active_rules.get('version', 1)} 与低粉爆款筛选已全部连通生效"
+                if all_ok else "部分平台规则校验未通过，请检查阈值配置"
+            ),
+        }
+
     @app.get('/api/discovery/searches')
     def saved_searches(user=Depends(current), db=Depends(get_db)):
         return [as_record(r) for r in db.scalars(select(Record).where(Record.kind == 'search_plans', Record.owner_id == user.id).order_by(Record.created_at.desc())) if not r.ip_id or can_ip(db, user, r.ip_id)]
