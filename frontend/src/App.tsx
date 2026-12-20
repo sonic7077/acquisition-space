@@ -1215,7 +1215,7 @@ export default function App() {
           ) : page === "crm-inbox" ? (
             <CrmInbox {...ctx} />
           ) : page === "crm-wechat-sync" ? (
-            <CrmWechatSync {...ctx} />
+            <CrmWechatSync {...ctx} onOpenDeploy={() => setDeployOpen(true)} />
           ) : page === "crm-resources" ? (
             <CrmResources {...ctx} />
           ) : page === "writers" ? (
@@ -1276,7 +1276,7 @@ export default function App() {
           </footer>
         </main>
       </div>
-      {canManageAccounts && deployOpen && (
+      {(canManageAccounts || can("crm-wechat-sync")) && deployOpen && (
         <AgentDeployModal
           ctx={ctx}
           onClose={() => setDeployOpen(false)}

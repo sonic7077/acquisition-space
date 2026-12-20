@@ -37,7 +37,12 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.3.0"
+try:
+    import workbuddy_bridge  # type: ignore
+except ImportError:
+    from . import workbuddy_bridge  # type: ignore
+
+AGENT_VERSION = "3.4.0"
 
 
 def _raise_for_status(resp: Any) -> Any:
@@ -2228,6 +2233,7 @@ class VcatAgentRunner:
             ),
             "supports_self_uninstall": True,
             "supports_port_change": True,
+            "supports_workbuddy_bridge": True,
             "state_dir_hash": _state_dir_hash(self.state_dir),
             "node_id": self.node_id or None,
             "node_name": self.node_name or None,
@@ -3505,7 +3511,68 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                 self._send_json(200, {"ok": True}, origin=origin)
                 return
 
+            if self.path == "/local/pick-directory":
+                prompt_text = str(payload.get("prompt") or "请选择或新建微信聊天记录保存目录").strip()
+                initial_dir = str(payload.get("initial_dir") or "").strip()
+                try:
+                    res = workbuddy_bridge.open_native_directory_picker(prompt=prompt_text, initial_dir=initial_dir)
+                    self._send_json(200, {**res, "node_id": runner.node_id}, origin=origin)
+                except Exception as exc:
+                    self._send_json(500, {"detail": str(exc)}, origin=origin)
+                return
+
+            if self.path == "/local/open-dir":
+                raw_path = str(payload.get("path") or "").strip()
+                if not raw_path:
+                    self._send_json(422, {"detail": "请提供目录路径"}, origin=origin)
+                    return
+                ok_open = workbuddy_bridge.open_directory_in_explorer(raw_path)
+                self._send_json(200 if ok_open else 500, {"ok": ok_open, "path": raw_path}, origin=origin)
+                return
+
+            if self.path == "/local/workbuddy/status":
+                try:
+                    st = workbuddy_bridge.get_workbuddy_local_status()
+                    self._send_json(200, {**st, "node_id": runner.node_id, "agent_version": AGENT_VERSION}, origin=origin)
+                except Exception as exc:
+                    self._send_json(500, {"detail": str(exc)}, origin=origin)
+                return
+
+            if self.path == "/local/workbuddy/install-skills":
+                try:
+                    res = workbuddy_bridge.install_workbuddy_crm_skill(
+                        server_url=str(payload.get("server_url") or runner.server_url or "").strip(),
+                        sync_token=str(payload.get("sync_token") or "").strip(),
+                        archive_dir=str(payload.get("archive_dir") or "").strip(),
+                        files=payload.get("files") if isinstance(payload.get("files"), dict) else None,
+                        init_wx4_venv=bool(payload.get("init_wx4_venv", False)),
+                    )
+                    self._send_json(200, {**res, "node_id": runner.node_id}, origin=origin)
+                except Exception as exc:
+                    self._send_json(500, {"detail": str(exc)}, origin=origin)
+                return
+
+            if self.path == "/local/workbuddy/run-export":
+                try:
+                    res = workbuddy_bridge.run_workbuddy_export_command(
+                        target_mode=str(payload.get("target_mode") or "all").strip(),
+                        tags=payload.get("tags") if isinstance(payload.get("tags"), list) else [],
+                        contact_name=str(payload.get("contact_name") or "").strip(),
+                        since_date=str(payload.get("since_date") or "").strip(),
+                        include_groups=bool(payload.get("include_groups", False)),
+                        save_dir=str(payload.get("save_dir") or "").strip(),
+                        server_url=str(payload.get("server_url") or runner.server_url or "").strip(),
+                        sync_token=str(payload.get("sync_token") or "").strip(),
+                        force=bool(payload.get("force", True)),
+                    )
+                    self._send_json(200, {**res, "node_id": runner.node_id}, origin=origin)
+                except Exception as exc:
+                    self._send_json(500, {"detail": str(exc)}, origin=origin)
+                return
+
             self._send_json(404, {"detail": "unknown endpoint"}, origin=origin)
+
+    workbuddy_bridge.ensure_bundled_skill_on_startup(runner.server_url or "")
 
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", bind_port), Handler)

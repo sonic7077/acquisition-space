@@ -54,6 +54,7 @@ rm -rf "$DIST_DIR" "$WORK_DIR"
   --osx-bundle-identifier "$BUNDLE_ID" \
   --paths "$EXECUTOR_DIR" \
   --hidden-import "vcat_agent" \
+  --hidden-import "workbuddy_bridge" \
   --hidden-import "pystray._darwin" \
   --hidden-import "PIL._tkinter_finder" \
   --distpath "$DIST_DIR" \

@@ -29,6 +29,7 @@ from .service import (
     approve_review_item,
     create_customer,
     create_followup,
+    ensure_sync_token,
     find_customer_by_wechat,
     get_crm_dashboard_summary,
     get_sync_config_row,
@@ -43,7 +44,12 @@ from .service import (
     upsert_customer_kb_doc,
     visible_crm,
 )
-from .workbuddy_skill import build_workbuddy_skill_zip
+from .workbuddy_skill import (
+    build_oneclick_installer_script,
+    build_skill_files_dict,
+    build_workbuddy_skill_zip,
+)
+from executor import workbuddy_bridge
 
 
 def register_crm(app, get_db, current, audit, authenticated_user):
@@ -738,17 +744,154 @@ def register_crm(app, get_db, current, audit, authenticated_user):
 
     @app.post('/api/crm/wechat-sync/token')
     def post_rotate_sync_token(user=Depends(current), db=Depends(get_db)):
-        res = rotate_sync_token(db, user)
+        res = rotate_sync_token(db, user, app=app)
         audit(db, user, '重置CRM微信同步密钥', user.id)
         return res
+
+    @app.post('/api/crm/wechat-sync/skill-bundle')
+    def post_workbuddy_skill_bundle(request: Request, data: dict, user=Depends(current), db=Depends(get_db)):
+        """Return pre-authorized skill files + sync token so the local companion agent can install in 1 click."""
+        cfg_row = get_sync_config_row(db, user)
+        tok = ensure_sync_token(app, db, user)
+        archive_dir = str(data.get('archive_dir') or (cfg_row.payload or {}).get('local_export_dir') or '').strip()
+        if archive_dir:
+            cfg_row.payload = {**(cfg_row.payload or {}), 'local_export_dir': archive_dir}
+            cfg_row.updated_at = now()
+            db.flush()
+        base_url = str(request.base_url).rstrip('/')
+        files = build_skill_files_dict(
+            server_url=base_url,
+            sync_token=tok['sync_token'],
+            token_prefix=tok['sync_token_prefix'],
+            archive_dir=archive_dir,
+        )
+        return {
+            'server_url': base_url,
+            'sync_token': tok['sync_token'],
+            'sync_token_prefix': tok['sync_token_prefix'],
+            'archive_dir': archive_dir,
+            'files': files,
+        }
+
+    @app.get('/api/crm/wechat-sync/oneclick-installer')
+    def download_oneclick_installer(
+        request: Request,
+        os_type: str = 'macos',
+        archive_dir: str = '',
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        """Download a double-clickable one-click WorkBuddy skill installer (.command or .bat) with token pre-filled."""
+        cfg_row = get_sync_config_row(db, user)
+        tok = ensure_sync_token(app, db, user)
+        resolved_dir = str(archive_dir or (cfg_row.payload or {}).get('local_export_dir') or '').strip()
+        base_url = str(request.base_url).rstrip('/')
+        filename, raw_bytes = build_oneclick_installer_script(
+            os_type,
+            server_url=base_url,
+            sync_token=tok['sync_token'],
+            archive_dir=resolved_dir,
+        )
+        audit(db, user, f'下载WorkBuddy一键安装器（{os_type}）', user.id)
+        return Response(
+            content=raw_bytes,
+            media_type='application/octet-stream',
+            headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+        )
+
+    def _require_loopback_host(request: Request):
+        client_host = (request.client.host if request.client else '') or ''
+        req_host = (request.url.hostname or '').lower()
+        if client_host not in ('127.0.0.1', '::1', 'localhost', 'testclient') or req_host not in ('127.0.0.1', 'localhost', '::1', 'testserver'):
+            raise HTTPException(
+                403,
+                '当前正在访问远程线上服务，请先安装或升级「获客空间本机执行端（v3.4+）」以在您自己的电脑上弹窗选择目录并指挥 WorkBuddy。',
+            )
+
+    @app.post('/api/crm/wechat-sync/local-host/status')
+    def local_host_workbuddy_status(request: Request, user=Depends(current)):
+        _require_loopback_host(request)
+        return {**workbuddy_bridge.get_workbuddy_local_status(), 'bridge_mode': 'local_host'}
+
+    @app.post('/api/crm/wechat-sync/local-host/pick-directory')
+    def local_host_pick_directory(request: Request, data: dict, user=Depends(current), db=Depends(get_db)):
+        _require_loopback_host(request)
+        res = workbuddy_bridge.open_native_directory_picker(
+            prompt=str(data.get('prompt') or '请选择或新建微信聊天记录保存目录'),
+            initial_dir=str(data.get('initial_dir') or ''),
+        )
+        if not res.get('cancelled') and res.get('path'):
+            cfg_row = get_sync_config_row(db, user)
+            cfg_row.payload = {**(cfg_row.payload or {}), 'local_export_dir': res['path']}
+            cfg_row.updated_at = now()
+            db.flush()
+        return {**res, 'bridge_mode': 'local_host'}
+
+    @app.post('/api/crm/wechat-sync/local-host/open-dir')
+    def local_host_open_dir(request: Request, data: dict, user=Depends(current)):
+        _require_loopback_host(request)
+        raw_path = str(data.get('path') or '').strip()
+        if not raw_path:
+            raise HTTPException(422, '请先指定保存目录')
+        ok = workbuddy_bridge.open_directory_in_explorer(raw_path)
+        return {'ok': ok, 'path': raw_path}
+
+    @app.post('/api/crm/wechat-sync/local-host/install-skills')
+    def local_host_install_skills(request: Request, data: dict, user=Depends(current), db=Depends(get_db)):
+        _require_loopback_host(request)
+        cfg_row = get_sync_config_row(db, user)
+        tok = ensure_sync_token(app, db, user)
+        archive_dir = str(data.get('archive_dir') or (cfg_row.payload or {}).get('local_export_dir') or '').strip()
+        base_url = str(request.base_url).rstrip('/')
+        res = workbuddy_bridge.install_workbuddy_crm_skill(
+            server_url=base_url,
+            sync_token=tok['sync_token'],
+            archive_dir=archive_dir,
+            init_wx4_venv=bool(data.get('init_wx4_venv', False)),
+        )
+        saved_dir = str((res.get('status') or {}).get('saved_archive_dir') or archive_dir)
+        if saved_dir:
+            cfg_row.payload = {**(cfg_row.payload or {}), 'local_export_dir': saved_dir}
+            cfg_row.updated_at = now()
+            db.flush()
+        audit(db, user, '本机一键安装配置WorkBuddy技能', user.id)
+        return {**res, 'bridge_mode': 'local_host'}
+
+    @app.post('/api/crm/wechat-sync/local-host/run-export')
+    def local_host_run_export(request: Request, data: dict, user=Depends(current), db=Depends(get_db)):
+        _require_loopback_host(request)
+        cfg_row = get_sync_config_row(db, user)
+        tok = ensure_sync_token(app, db, user)
+        save_dir = str(data.get('save_dir') or (cfg_row.payload or {}).get('local_export_dir') or '').strip()
+        if save_dir:
+            cfg_row.payload = {**(cfg_row.payload or {}), 'local_export_dir': save_dir}
+            cfg_row.updated_at = now()
+            db.flush()
+        base_url = str(request.base_url).rstrip('/')
+        # Commit config/token before subprocess calls back into /api/crm/wechat-sync/push
+        db.commit()
+        return workbuddy_bridge.run_workbuddy_export_command(
+            target_mode=str(data.get('target_mode') or 'all').strip(),
+            tags=data.get('tags') if isinstance(data.get('tags'), list) else [],
+            contact_name=str(data.get('contact_name') or '').strip(),
+            since_date=str(data.get('since_date') or '').strip(),
+            include_groups=bool(data.get('include_groups', False)),
+            save_dir=save_dir,
+            server_url=base_url,
+            sync_token=tok['sync_token'],
+            force=bool(data.get('force', True)),
+        )
 
     @app.get('/api/crm/wechat-sync/skill-package')
     def download_workbuddy_skill_package(request: Request, user=Depends(current), db=Depends(get_db)):
         cfg = public_sync_config(get_sync_config_row(db, user))
+        tok = ensure_sync_token(app, db, user)
         base_url = str(request.base_url).rstrip('/')
         zip_bytes = build_workbuddy_skill_zip(
             server_url=base_url,
-            token_prefix=str(cfg.get('sync_token_prefix') or ''),
+            token_prefix=str(cfg.get('sync_token_prefix') or tok['sync_token_prefix']),
+            sync_token=tok['sync_token'],
+            archive_dir=str(cfg.get('local_export_dir') or ''),
         )
         return Response(
             content=zip_bytes,

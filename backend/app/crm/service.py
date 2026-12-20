@@ -364,6 +364,7 @@ def get_sync_config_row(db, user) -> Record:
 def public_sync_config(row: Record) -> dict[str, Any]:
     p = dict(row.payload or {})
     p.pop('sync_token_hash', None)
+    p.pop('sync_token_encrypted', None)
     synced_hashes = p.pop('synced_hashes', {})
     return {
         **p,
@@ -373,18 +374,41 @@ def public_sync_config(row: Record) -> dict[str, Any]:
     }
 
 
-def rotate_sync_token(db, user) -> dict[str, Any]:
+def rotate_sync_token(db, user, app=None) -> dict[str, Any]:
     row = get_sync_config_row(db, user)
     token = 'crmwx_' + secrets.token_urlsafe(28)
     token_hash = hashlib.sha256(token.encode('utf-8')).hexdigest()
+    encrypted = ''
+    if app is not None and hasattr(app.state, 'secrets'):
+        try:
+            encrypted = app.state.secrets.encrypt(token)
+        except Exception:
+            encrypted = ''
     row.payload = {
         **(row.payload or {}),
         'sync_token_hash': token_hash,
+        'sync_token_encrypted': encrypted,
         'sync_token_prefix': token[:12],
     }
     row.updated_at = now()
     db.flush()
     return {'sync_token': token, 'sync_token_prefix': token[:12]}
+
+
+def ensure_sync_token(app, db, user) -> dict[str, Any]:
+    """Return existing decrypted sync token for one-click install/commander, or auto-generate one."""
+    row = get_sync_config_row(db, user)
+    p = row.payload or {}
+    enc = str(p.get('sync_token_encrypted') or '')
+    if enc and hasattr(app.state, 'secrets'):
+        try:
+            plain = app.state.secrets.decrypt(enc)
+            if plain and hashlib.sha256(plain.encode('utf-8')).hexdigest() == str(p.get('sync_token_hash') or ''):
+                return {'sync_token': plain, 'sync_token_prefix': str(p.get('sync_token_prefix') or plain[:12]), 'rotated': False}
+        except Exception:
+            pass
+    created = rotate_sync_token(db, user, app=app)
+    return {**created, 'rotated': True}
 
 
 def resolve_user_by_sync_token(db, raw_token: str | None) -> User | None:

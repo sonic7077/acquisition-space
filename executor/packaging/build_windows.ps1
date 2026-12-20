@@ -37,6 +37,7 @@ if (Test-Path $WorkDir) { Remove-Item -Recurse -Force $WorkDir }
   --name "AcquisitionAgent" `
   --paths $ExecutorDir `
   --hidden-import "vcat_agent" `
+  --hidden-import "workbuddy_bridge" `
   --hidden-import "pystray._win32" `
   --distpath $DistDir `
   --workpath $WorkDir `

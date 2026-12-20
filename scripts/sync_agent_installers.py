@@ -16,6 +16,7 @@ from typing import Any
 
 TRACKED_INSTALLER_PATHS: tuple[str, ...] = (
     "executor/vcat_agent.py",
+    "executor/workbuddy_bridge.py",
     "executor/desktop_app.py",
     "executor/packaging",
 )

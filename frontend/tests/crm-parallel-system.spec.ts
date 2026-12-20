@@ -19,9 +19,12 @@ test("工作台平行系统卡片入口、CRM全流程、微信归纳入7-客户
   await expect(page.getByRole("button", { name: "微信与 WorkBuddy 同步", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "知识库", exact: true })).toBeVisible();
 
-  // 3. Go to WeChat / WorkBuddy sync page, generate Sync Token, and paste a WeChat chat
+  // 3. Go to WeChat / WorkBuddy sync page, verify Command Center & one-click installer, and paste a WeChat chat
   await page.getByRole("button", { name: "微信与 WorkBuddy 同步", exact: true }).click();
-  await expect(page.getByText("WorkBuddy 客户端集成与本地微信聊天归档架构")).toBeVisible();
+  await expect(page.getByText("一次性安装包与本机 WorkBuddy 就绪检测")).toBeVisible();
+  await expect(page.getByText("WorkBuddy 页面指挥台")).toBeVisible();
+  await expect(page.getByTestId("wb-pick-dir-btn")).toBeVisible();
+  await expect(page.getByTestId("wb-run-command-btn")).toBeVisible();
   await page.getByRole("button", { name: /生成个人同步密钥|重置同步密钥/ }).click();
   await expect(page.getByText(/crmwx_/)).toBeVisible();
 

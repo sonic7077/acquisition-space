@@ -272,3 +272,68 @@ def test_crm_customer_360_medical_policy_product_recommend_and_dashboard(tmp_pat
         rem = admin.post('/api/crm/reminders/wecom-send').json()
         assert rem['configured'] is False
         assert '好医保长期医疗' in rem['preview']
+
+
+def test_workbuddy_skill_bundle_oneclick_installers_and_commander_filters(tmp_path):
+    from executor import workbuddy_bridge
+
+    app = create_app(tmp_path)
+    with TestClient(app) as admin:
+        _login(admin)
+
+        # 1. Skill bundle auto-creates encrypted token and returns complete files dict
+        b1 = admin.post('/api/crm/wechat-sync/skill-bundle', json={'archive_dir': str(tmp_path / 'my_wx')})
+        assert b1.status_code == 200, b1.text
+        d1 = b1.json()
+        assert d1['sync_token'].startswith('crmwx_')
+        assert 'SKILL.md' in d1['files']
+        assert 'scripts/sync_to_crm.py' in d1['files']
+        assert '--since' in d1['files']['scripts/sync_to_crm.py']
+        assert '--tags' in d1['files']['scripts/sync_to_crm.py']
+
+        # Re-requesting reuses the same encrypted sync_token cleanly
+        b2 = admin.post('/api/crm/wechat-sync/skill-bundle', json={})
+        assert b2.status_code == 200
+        assert b2.json()['sync_token'] == d1['sync_token']
+
+        # 2. Download macOS .command and Windows .bat zero-manual one-click installers
+        mac_inst = admin.get('/api/crm/wechat-sync/oneclick-installer', params={'os_type': 'macos'})
+        assert mac_inst.status_code == 200
+        assert 'install-workbuddy-crm-sync-macOS.command' in mac_inst.headers.get('content-disposition', '')
+        assert '#!/usr/bin/env bash' in mac_inst.text
+        assert 'sync_to_crm.py' in mac_inst.text
+
+        win_inst = admin.get('/api/crm/wechat-sync/oneclick-installer', params={'os_type': 'windows'})
+        assert win_inst.status_code == 200
+        assert 'install-workbuddy-crm-sync-Windows.bat' in win_inst.headers.get('content-disposition', '')
+        assert 'Expand-Archive' in win_inst.text
+
+        # 3. Verify sync_to_crm.py date (--since) & tag (--tags) filtering logic
+        ns: dict = {}
+        exec(workbuddy_bridge.SYNC_TO_CRM_SCRIPT, ns)
+        sample_dir = tmp_path / 'sample_wx'
+        (sample_dir / '个人' / '赵姐_抖音').mkdir(parents=True)
+        (sample_dir / '个人' / '赵姐_抖音' / '赵姐_抖音.md').write_text(
+            '# 赵姐_抖音\n'
+            '[2026-11-01 09:00] 赵姐_抖音: 之前问过一次意外险\n'
+            '[2026-12-15 14:30] 赵姐_抖音: 从抖音看到你的重疾险视频，想给孩子配一份重疾险\n',
+            encoding='utf-8',
+        )
+        (sample_dir / '个人' / '王哥_小红书').mkdir(parents=True)
+        (sample_dir / '个人' / '王哥_小红书' / '王哥_小红书.md').write_text(
+            '# 王哥_小红书\n'
+            '[2026-12-18 10:00] 王哥_小红书: 小红书加的你，想看年金险\n',
+            encoding='utf-8',
+        )
+
+        # Filter by tag "抖音" + since 2026-12-01 -> only 赵姐_抖音 and only Dec 15 message
+        filtered = ns['collect_conversations'](sample_dir, since_date='2026-12-01', tags=['抖音'])
+        assert len(filtered) == 1
+        assert filtered[0]['wechat_name'] == '赵姐_抖音'
+        assert '2026-12-15' in filtered[0]['raw_text']
+        assert '2026-11-01' not in filtered[0]['raw_text']
+
+        # Filter by contact "王哥"
+        by_contact = ns['collect_conversations'](sample_dir, contact_filter='王哥')
+        assert len(by_contact) == 1
+        assert by_contact[0]['wechat_name'] == '王哥_小红书'

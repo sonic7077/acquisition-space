@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "executor/vcat_agent.py"
+      - "executor/workbuddy_bridge.py"
       - "executor/desktop_app.py"
       - "executor/packaging/**"
   workflow_dispatch:
@@ -102,6 +103,7 @@ jobs:
 
           tracked_paths = [
               "executor/vcat_agent.py",
+              "executor/workbuddy_bridge.py",
               "executor/desktop_app.py",
               "executor/packaging",
           ]
