@@ -884,6 +884,7 @@ def create_app(data_dir=None):
             'transcription': {'base_url', 'model', 'api_key'},
             'image_generation': {'base_url', 'model', 'api_key', 'enabled'},
             'minimax_tts': {'base_url', 'api_key', 'group_id', 'model', 'voice_id', 'voice_name', 'enabled'},
+            'chanjing_audio': {'enabled', 'app_id', 'secret_key', 'voice_id', 'voice_name', 'voice_source'},
             'pixel_media': {'enabled', 'spark_enabled', 'clone_engine'},
             'framevideo': {'enabled', 'app_id', 'secret_key'},
             'chanjing_agent': {'enabled', 'app_id', 'secret_key'},
@@ -951,9 +952,11 @@ def create_app(data_dir=None):
                     raise HTTPException(422, '草稿重试次数须为0至20')
                 if key == 'draft_retry_interval_minutes' and (not isinstance(val, int) or isinstance(val, bool) or not 1 <= val <= 120):
                     raise HTTPException(422, '草稿重试间隔须为1至120分钟')
-                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'account_active_probe_interval_minutes', 'draft_retry_max', 'draft_retry_interval_minutes') and val is not None and (not isinstance(val, str) or len(val) > 10000):
+                if key == 'voice_source' and (not isinstance(val, int) or isinstance(val, bool) or val not in (0, 1)):
+                    raise HTTPException(422, '禅境音色来源须为 0（公共音色）或 1（定制音色）')
+                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'account_active_probe_interval_minutes', 'draft_retry_max', 'draft_retry_interval_minutes', 'voice_source') and val is not None and (not isinstance(val, str) or len(val) > 10000):
                     raise HTTPException(422, '配置字段必须为文本且不超过10000字符')
-                if section in ('framevideo', 'chanjing_agent', 'minimax_tts', 'wechat') and isinstance(val, str):
+                if section in ('framevideo', 'chanjing_agent', 'minimax_tts', 'chanjing_audio', 'wechat') and isinstance(val, str):
                     val = val.strip()
                 if section == 'chanjing_agent' and key in ('app_id', 'secret_key'):
                     shared = dict(value.get('framevideo') or {})

@@ -228,6 +228,118 @@ class ChanjingClient:
             raise ChanjingError('数字人账号未返回可用的公共音色', path='/list_common_audio')
         self._select_person(portrait=True)
 
+    def check_audio_connection(self):
+        common = self.list_common_voices()
+        if not common:
+            raise ChanjingError('禅境账号未返回可用的公共音色', path='/list_common_audio')
+        return {'common_count': len(common)}
+
+    def list_common_voices(self):
+        items = self._resources('/list_common_audio')
+        voices = []
+        for item in named(items):
+            preview_url = None
+            raw_url = item.get('audio_path') or item.get('preview_url') or item.get('sample_url')
+            if isinstance(raw_url, str) and raw_url.strip():
+                try:
+                    preview_url = self._verify_url(raw_url.strip())
+                except ChanjingError:
+                    preview_url = None
+            raw_gender = str(item.get('gender') or '').strip().lower()
+            gender = next((g for g, aliases in GENDER_ALIASES.items() if raw_gender in aliases), '')
+            voices.append({
+                'id': item['id'],
+                'name': clean_person_name(self._safe(item.get('name')) or '公共音色'),
+                'gender': gender,
+                'lang': self._safe(item.get('lang')) or '',
+                'source': 0,
+                'ready': True,
+                **({'preview_url': preview_url} if preview_url else {}),
+            })
+        return voices
+
+    def list_customised_voices(self, *, page=1, page_size=20):
+        path = '/list_customised_audio'
+        data, _ = self._call('POST', path, json={'source': 1, 'page': page, 'page_size': page_size})
+        data = object_data(data, path)
+        items = data.get('list')
+        pagination = data.get('page_info')
+        if not isinstance(items, list):
+            raise ChanjingError('禅境音频服务未返回有效的定制音色列表', path=path)
+        voices = []
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get('id'), str):
+                continue
+            preview_url = None
+            raw_url = item.get('audio_path') or item.get('preview_url')
+            if isinstance(raw_url, str) and raw_url.strip():
+                try:
+                    preview_url = self._verify_url(raw_url.strip())
+                except ChanjingError:
+                    preview_url = None
+            voices.append({
+                'id': item['id'],
+                'name': clean_person_name(self._safe(item.get('name')) or '定制音色'),
+                'status': item.get('status'),
+                'ready': type(item.get('status')) is int and item['status'] == 2,
+                'reason': self._safe(item.get('err_msg') or item.get('err_reason') or item.get('reason')),
+                'source': 1,
+                **({'preview_url': preview_url} if preview_url else {}),
+            })
+        total_pages = pagination.get('total_page') if isinstance(pagination, dict) else None
+        return voices, isinstance(total_pages, int) and page < total_pages
+
+    def synthesize_narration(self, work, text, *, voice_id='', voice_source=0, gender=None,
+                             speed=NARRATION_SPEED, on_progress=None):
+        """Synthesize standalone WAV narration + captions.json via Chanjing OpenAPI TTS."""
+        cleaned = str(text or '').strip()
+        if not nonempty_text(cleaned):
+            raise ChanjingError('请输入语音合成文案')
+        work = Path(work)
+        work.mkdir(parents=True, exist_ok=True)
+        chosen_id = (voice_id or '').strip()
+        chosen_source = 1 if int(voice_source or 0) == 1 else 0
+        if chosen_id:
+            voice = {'id': chosen_id, 'name': chosen_id}
+            self._emit({'selection': 'voice', 'id': chosen_id, 'source': chosen_source})
+        else:
+            voice = choose_voice(self._resources('/list_common_audio'), gender)
+            if not voice:
+                raise ChanjingError('请确认当前禅境账号可以访问公共音色', path='/list_common_audio')
+            chosen_source = 0
+            self._emit({'selection': 'voice', 'id': voice['id'], 'name': voice['name']})
+        if on_progress:
+            on_progress(20)
+        audio_payload = {
+            'audio_man': voice['id'],
+            'speed': speed,
+            'text': {'text': cleaned, 'plain_text': cleaned},
+        }
+        if chosen_source == 1:
+            try:
+                data, meta = self._call('POST', '/create_audio_task', json={**audio_payload, 'source': 1})
+            except ChanjingError as exc:
+                if exc.details.get('code') != 400:
+                    raise
+                data, meta = self._call('POST', '/create_audio_task', json=audio_payload)
+        else:
+            data, meta = self._call('POST', '/create_audio_task', json=audio_payload)
+        audio_task_id = object_data(data, '/create_audio_task').get('task_id')
+        if not nonempty_text(audio_task_id):
+            raise ChanjingError('禅境音频服务未返回语音任务 ID', **meta)
+        if on_progress:
+            on_progress(45)
+        audio, _ = self._poll(AUDIO_POLL, audio_task_id, self._audio_ready, json={'task_id': audio_task_id})
+        audio_url = self._verify_url(audio['full']['url'])
+        audio_duration = duration(audio['full'].get('duration'), AUDIO_POLL.path)
+        if on_progress:
+            on_progress(75)
+        self._probe('audio', audio_url, work / 'narration.wav')
+        self._save_captions(work, audio, audio_duration, fallback_text=cleaned)
+        if on_progress:
+            on_progress(100)
+        return audio_duration
+
     def _safe(self, value):
         if not isinstance(value, str):
             return value if value is None or type(value) in (bool, int, float) else None
@@ -691,8 +803,25 @@ class ChanjingClient:
         }
 
     @staticmethod
-    def _save_captions(work, audio, seconds):
-        if captions := caption_rows(audio.get('subtitles'), seconds):
+    def _save_captions(work, audio, seconds, *, fallback_text=''):
+        captions = caption_rows(audio.get('subtitles'), seconds)
+        if not captions and nonempty_text(fallback_text):
+            # Deterministic proportional fallback when Chanjing omits per-sentence subtitles
+            segments = [s.strip() for s in re.split(r'(?<=[。！？!?；;\n])', fallback_text.strip()) if s.strip()]
+            if not segments:
+                segments = [fallback_text.strip()]
+            weights = [max(1, len(s)) for s in segments]
+            total_w = sum(weights) or 1
+            cursor = 0.0
+            captions = []
+            for idx, (seg, w) in enumerate(zip(segments, weights)):
+                end = seconds if idx == len(segments) - 1 else round(cursor + seconds * w / total_w, 4)
+                if end <= cursor:
+                    end = min(seconds, round(cursor + 0.05, 4))
+                if end > cursor:
+                    captions.append((round(cursor, 4), end, seg))
+                    cursor = end
+        if captions:
             with TemporaryDirectory(prefix='.captions-', dir=work) as scratch:
                 pending = Path(scratch) / 'captions.json'
                 pending.write_text(json.dumps(captions, ensure_ascii=False), encoding='utf-8')

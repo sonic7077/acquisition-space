@@ -13,9 +13,9 @@ import sys
 import wave
 
 if __package__:
-    from .video_schemes import render_options
+    from .video_schemes import render_options, split_emphasis_terms
 else:
-    from video_schemes import render_options
+    from video_schemes import render_options, split_emphasis_terms
 
 
 SOURCES = Path(__file__).resolve().parent / "lanshu_upstream"
@@ -244,7 +244,7 @@ def local_html(source, duration, narration_duration, style, font_css, large_capt
         '<link rel="stylesheet" href="assets/acquisition.css">\n'
     )
     if large_captions:
-        link += '<style>.kit-cap { scale: 1.06; }</style>\n'
+        link += '<style>.kit-cap { scale: 1.14; font-weight: 700; }</style>\n'
     source = source.replace("</head>", link + "</head>", 1)
     lengths = {"story": duration, "narration": narration_duration}
 
@@ -359,7 +359,7 @@ def offline_lanshu_words(work, narration, duration):
 def make_story(title, captions, storyboard, duration, emphasis="", aligned_words=None, persona=None):
     if not isinstance(captions, list) or not captions or not 0.25 <= duration <= 300:
         raise ValueError("蓝书配音或字幕格式无效")
-    focus = tuple(dict.fromkeys(term.strip() for term in re.split(r"[、，,]", emphasis) if term.strip()))
+    focus = tuple(split_emphasis_terms(emphasis))
     lines, previous_end = [], 0
     for i, caption in enumerate(captions, 1):
         start, end, text = caption
@@ -506,8 +506,22 @@ def prepare_project(manifest, root):
         '\n.kit-ghost > span { color: rgba(237, 235, 230, 0.56) !important; }'
         if style == "drafting" else ''
     )
+    tone_opt = options.get("tone")
+    tone_css = ""
+    if tone_opt == "warm":
+        tone_css = (
+            '\n:root { --kit-accent: #c94c24; --acquisition-tone: #c94c24; }'
+            '\n#root::after { content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 45;'
+            ' background: radial-gradient(circle at 50% 45%, rgba(255,176,92,0.06), rgba(196,78,34,0.12)); }'
+        )
+    elif tone_opt == "cool":
+        tone_css = (
+            '\n:root { --kit-accent: #1d86b8; --acquisition-tone: #1d86b8; }'
+            '\n#root::after { content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 45;'
+            ' background: radial-gradient(circle at 50% 45%, rgba(72,188,242,0.06), rgba(20,96,148,0.13)); }'
+        )
     (project / "assets/acquisition.css").write_text(
-        ':root { --acquisition-tone: ' + {"warm": "#b25932", "cool": "#24769c"}.get(options.get("tone"), "currentColor") + '; }'
+        ':root { --acquisition-tone: ' + {"warm": "#b25932", "cool": "#24769c"}.get(tone_opt, "currentColor") + '; }'
         '\n.acq-beat-art { pointer-events: none; position: absolute; -webkit-font-smoothing: antialiased;'
         ' -moz-osx-font-smoothing: grayscale; text-rendering: geometricPrecision; font-synthesis: none; }'
         '\n.acq-step-title { font-family: "Noto Sans SC", "PingFang SC", sans-serif !important; font-weight: 600;'
@@ -517,7 +531,8 @@ def prepare_project(manifest, root):
         '\n.acq-persona-badge { font-family: "Noto Sans SC", "PingFang SC", sans-serif; font-synthesis: none;'
         ' -webkit-font-smoothing: antialiased; text-rendering: geometricPrecision; pointer-events: none; }'
         '\n.kit-cap > .acq-emphasis { font-weight: 700; text-decoration: underline; '
-        'text-underline-offset: .15em; text-decoration-color: var(--kit-accent, #f19953); }' + extra_css, encoding="utf-8")
+        'text-underline-offset: .15em; text-decoration-color: var(--kit-accent, #f19953); }'
+        + tone_css + extra_css, encoding="utf-8")
     html = (SOURCES / "kits" / kit / "index.html").read_text(encoding="utf-8")
     (project / "index.html").write_text(local_html(html, story["duration"], duration, style, font_css,
                                                    options.get("large_captions", False)), encoding="utf-8")

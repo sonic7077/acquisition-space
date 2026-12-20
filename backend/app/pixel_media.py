@@ -22,7 +22,12 @@ from pydantic import BaseModel
 from sqlalchemy import select
 
 from .chanjing_person import effective_chanjing_settings, official_person, person_binding
-from .chanjing_voice import official_voice, voice_binding
+from .chanjing_voice import (
+    effective_chanjing_audio_settings,
+    official_voice,
+    resolve_chanjing_audio_credentials_for_job,
+    voice_binding,
+)
 from .db import Record, User, live_record, now, uid
 from .minimax_voice import (
     effective_minimax_settings,
@@ -76,6 +81,7 @@ LOG = logging.getLogger(__name__)
 
 
 COVER_KINDS = ('portrait', 'landscape')
+CHANJING_AUDIO_VOICES = ('chanjing', 'chanjing_male', 'chanjing_female')
 
 
 class AttachInput(BaseModel):
@@ -326,7 +332,7 @@ def completed_cloud_video(payload):
         return payload.get('cloud_video_state') == 'completed'
     if payload.get('scheme') != 'framevideo':
         return False
-    if payload.get('voice') == 'minimax':
+    if payload.get('voice') in ('minimax', *CHANJING_AUDIO_VOICES):
         return payload.get('cloud_video_state') == 'completed'
     if not payload.get('audio_task_id'):
         return False
@@ -339,9 +345,10 @@ def completed_cloud_video(payload):
 def job_view(row):
     fields = ('draft_id', 'version', 'status', 'progress', 'error', 'cover', 'covers', 'cover_ratios',
               'scheme', 'variant', 'aspect_ratio', 'quality', 'director_mode', 'render_engine',
-              'beats_source', 'word_timing', 'voice', 'replace_job_id',
+              'beats_source', 'word_timing', 'voice', 'prompt', 'replace_job_id',
               'transition_person', 'transition_gender', 'public_avatar_id', 'framevideo_self',
-              'personal_voice_name', 'minimax_voice_name', 'minimax_voice_record_id', 'cover_source', 'cover_error')
+              'personal_voice_name', 'minimax_voice_name', 'minimax_voice_record_id',
+              'chanjing_voice_name', 'cover_source', 'cover_error')
     payload = row.payload
     view = {'id': row.id, 'saved_voice': bool(payload.get('saved_voice')), **{field: payload[field] for field in fields if field in payload}}
     if payload['status'] == 'failed' and completed_cloud_video(payload):
@@ -435,10 +442,15 @@ def register(app, get_db, current, audit):
         saved = settings(db)
         minimax_cfg, minimax_cred_source = effective_minimax_settings(db, user, app.state.secrets)
         minimax_enabled = minimax_cred_source != 'none'
+        chanjing_audio_cfg, chanjing_audio_creds, chanjing_audio_source = effective_chanjing_audio_settings(
+            db, user, app.state.secrets,
+        )
+        chanjing_audio_enabled = bool(chanjing_audio_source != 'none' and chanjing_audio_creds)
+        any_audio_enabled = minimax_enabled or chanjing_audio_enabled
         pixel_env_ok = render_ready()
         lanshu_env_ok = lanshu_runtime_ready()
-        pixel = bool(saved.get('enabled') and pixel_env_ok and minimax_enabled)
-        lanshu = bool(saved.get('enabled') and lanshu_env_ok and minimax_enabled)
+        pixel = bool(saved.get('enabled') and pixel_env_ok and any_audio_enabled)
+        lanshu = bool(saved.get('enabled') and lanshu_env_ok and any_audio_enabled)
         local = pixel or lanshu
         frame_config, frame_credentials, chanjing_cred_source = effective_chanjing_settings(db, user, app.state.secrets)
         _, agent_credentials, _ = effective_chanjing_settings(db, user, app.state.secrets, agent=True)
@@ -448,24 +460,24 @@ def register(app, get_db, current, audit):
         fv_status = framevideo_runtime_status() if not runtime_ready else {'ready': True, 'mode': framevideo_runtime_status().get('mode', 'builtin')}
         frame_ready = bool(runtime_ready and frame_credentials)
         agent_ready = bool(runtime_ready and agent_credentials)
-        enabled = local or (frame_on and frame_ready and minimax_enabled)
-        frame_reason = (STYLES['framevideo']['presenter'][1] if frame_on and frame_ready and minimax_enabled else
-                        '请管理员先在「系统设置 → 音频配置」启用音频服务' if frame_on and frame_ready and not minimax_enabled else
+        enabled = local or (frame_on and frame_ready and any_audio_enabled)
+        frame_reason = (STYLES['framevideo']['presenter'][1] if frame_on and frame_ready and any_audio_enabled else
+                        '请管理员先在「系统设置 → 音频配置」或「禅境音频」启用音频服务' if frame_on and frame_ready and not any_audio_enabled else
                         '数字人尚未填写有效凭证' if frame_on and not frame_credentials else
                         '缺少数字人服务端合成环境' if frame_on else '尚未启用数字人（可在「个人配置 → 禅境数字人」配置个人凭证或联系管理员启用）')
-        schemes = catalog(framevideo_available=frame_on and frame_ready and minimax_enabled, framevideo_description=frame_reason)
+        schemes = catalog(framevideo_available=frame_on and frame_ready and any_audio_enabled, framevideo_description=frame_reason)
         for scheme in schemes:
             for variant in scheme['variants']:
                 if scheme['id'] == 'pixel':
                     variant['available'] = pixel
-                    if saved.get('enabled') and pixel_env_ok and not minimax_enabled:
-                        variant['description'] = '请管理员先在「系统设置 → 音频配置」启用音频服务'
+                    if saved.get('enabled') and pixel_env_ok and not any_audio_enabled:
+                        variant['description'] = '请管理员先在「系统设置 → 音频配置」或「禅境音频」启用音频服务'
                 elif scheme['id'] == 'lanshu':
                     variant['available'] = lanshu
                     if not lanshu:
                         variant['description'] = (
-                            '请管理员先在「系统设置 → 音频配置」启用音频服务'
-                            if saved.get('enabled') and lanshu_env_ok and not minimax_enabled
+                            '请管理员先在「系统设置 → 音频配置」或「禅境音频」启用音频服务'
+                            if saved.get('enabled') and lanshu_env_ok and not any_audio_enabled
                             else LANSHU_UNAVAILABLE
                         )
                 if style_demo_file(scheme['id'], variant['id']) or (
@@ -487,8 +499,8 @@ def register(app, get_db, current, audit):
         pixkit_ok = (skill_dir() / 'scripts/pixkit.py').is_file()
         py_ok = Path(render_python()).is_file()
         unavailable_reasons: list[str] = []
-        if not minimax_enabled:
-            unavailable_reasons.append('系统级「音频配置」尚未启用或未填写 API Key')
+        if not any_audio_enabled:
+            unavailable_reasons.append('系统级「音频配置」与「禅境音频」均尚未启用或未填写有效凭证')
         if not saved.get('enabled') and not frame_on:
             unavailable_reasons.append('系统设置中「像素视频」和「数字人」开关均未开启')
         elif not enabled:
@@ -523,6 +535,7 @@ def register(app, get_db, current, audit):
             'runtime_setup': rt_setup,
             'diagnostics': {
                 'minimax_ready': minimax_enabled,
+                'chanjing_audio_ready': chanjing_audio_enabled,
                 'pixel_enabled': bool(saved.get('enabled')),
                 'audio_backend': audio_backend_name(),
                 'pixkit_ready': pixkit_ok,
@@ -551,6 +564,11 @@ def register(app, get_db, current, audit):
             'personal_voice': None,
             'minimax_available': minimax_enabled,
             'minimax_credential_source': minimax_cred_source,
+            'chanjing_audio_available': chanjing_audio_enabled,
+            'chanjing_audio_credential_source': chanjing_audio_source,
+            'chanjing_audio_voice_id': str(chanjing_audio_cfg.get('voice_id') or '').strip() if chanjing_audio_enabled else '',
+            'chanjing_audio_voice_name': str(chanjing_audio_cfg.get('voice_name') or '').strip() if chanjing_audio_enabled else '',
+            'chanjing_audio_voice_source': (1 if int(chanjing_audio_cfg.get('voice_source') or 0) == 1 else 0) if chanjing_audio_enabled else 0,
             'minimax_voice_configured': bool(minimax_voice_id),
             'minimax_voice_name': minimax_voice_name,
             'minimax_voice_record_id': minimax_voice_record_id,
@@ -670,7 +688,7 @@ def register(app, get_db, current, audit):
 
     @app.post('/api/assets/pixel', status_code=202)
     def enqueue(draft_id: str = Form(...), version: int = Form(...),
-                voice: Literal['male', 'female', 'clone', 'minimax', 'chanjing_self'] = Form(...),
+                voice: Literal['male', 'female', 'clone', 'minimax', 'chanjing_self', 'chanjing', 'chanjing_male', 'chanjing_female'] = Form(...),
                 reference_audio: UploadFile | None = File(None), reference_text: str = Form(''),
                 authorized: bool = Form(False), use_saved_reference: bool = Form(False),
                 voice_record_id: str = Form('', max_length=120),
@@ -693,11 +711,23 @@ def register(app, get_db, current, audit):
                 raise HTTPException(409, '数字人已生成视频，请先恢复现有任务')
         saved = settings(db)
         minimax_cfg, minimax_cred_source = effective_minimax_settings(db, user, app.state.secrets)
+        chanjing_audio_cfg, chanjing_audio_creds, chanjing_audio_source = effective_chanjing_audio_settings(
+            db, user, app.state.secrets,
+        )
+        chanjing_audio_enabled = bool(chanjing_audio_source != 'none' and chanjing_audio_creds)
+        using_chanjing_voice = voice in CHANJING_AUDIO_VOICES
         variant = variant or next(iter(STYLES[scheme]))
         framevideo = scheme == 'framevideo'
         if variant not in STYLES[scheme]:
             raise HTTPException(422, '请选择当前方案支持的风格')
-        if minimax_cred_source == 'none':
+        if voice in ('clone', 'chanjing_self'):
+            raise HTTPException(422, '本地音色克隆与独立数字人音色已下线，请统一使用「音频配置」或「禅境音频」配音')
+        if using_chanjing_voice:
+            if not chanjing_audio_enabled:
+                if user.role == 'admin':
+                    raise HTTPException(409, '请管理员先在「系统设置 → 禅境音频」启用并配置禅境音频服务')
+                raise HTTPException(409, '请先在「个人配置 → 禅境数字人」启用个人禅境音频，或联系管理员启用平台「禅境音频」')
+        elif minimax_cred_source == 'none':
             if user.role == 'admin':
                 raise HTTPException(409, '请管理员先在「系统设置 → 音频配置」启用并配置音频服务')
             raise HTTPException(409, '请先在「个人配置 → 声音克隆」配置你的个人音频 API Key，或联系管理员启用平台音频服务')
@@ -715,8 +745,6 @@ def register(app, get_db, current, audit):
             raise HTTPException(409, '请管理员检查 FFmpeg 运行环境后再使用数字人转场')
         if framevideo_self and (not framevideo or variant != 'presenter'):
             raise HTTPException(422, '本人形象请使用数字人方案')
-        if voice in ('clone', 'chanjing_self'):
-            raise HTTPException(422, '本地音色克隆与独立数字人音色已下线，请统一使用「音频配置」默认男女声或声音克隆')
         person_id = None
         personal_voice = None
         if transition or framevideo_self:
@@ -729,13 +757,13 @@ def register(app, get_db, current, audit):
                     raise HTTPException(409, '请先在「个人配置 → 禅境数字人」或系统设置中绑定审核通过的本人数字人形象')
                 person_id = binding['id']
         if voice != 'minimax' and (reference_audio or reference_text or authorized or use_saved_reference or voice_record_id):
-            raise HTTPException(422, '默认男女声不需要上传参考音频')
+            raise HTTPException(422, '当前配音模式不需要上传参考音频')
         allow_transition_gender = (
-            (transition_person == 'public' and voice == 'minimax')
-            or (framevideo and not framevideo_self and voice == 'minimax')
+            (transition_person == 'public' and voice in ('minimax', 'chanjing'))
+            or (framevideo and not framevideo_self and voice in ('minimax', 'chanjing'))
         )
         if transition_gender and not allow_transition_gender:
-            raise HTTPException(422, '公共数字人形象性别仅用于搭配克隆配音')
+            raise HTTPException(422, '公共数字人形象性别仅用于搭配克隆或禅境自定义配音')
         allow_public_avatar = transition_person == 'public' or (framevideo and not framevideo_self)
         if public_avatar_id and not allow_public_avatar:
             raise HTTPException(422, '所选形象仅适用于公共数字人')
@@ -805,7 +833,22 @@ def register(app, get_db, current, audit):
             payload['replace_job_id'] = replace_job_id
         if use_saved_reference and (voice not in ('clone', 'minimax') or reference_audio or reference_text):
             raise HTTPException(422, '请选择一种参考音频来源')
-        payload['minimax_credential_scope'] = minimax_cred_source
+        if using_chanjing_voice:
+            payload['chanjing_audio_credential_scope'] = chanjing_audio_source
+            if voice == 'chanjing':
+                cj_vid = str(chanjing_audio_cfg.get('voice_id') or '').strip()
+                cj_vname = str(chanjing_audio_cfg.get('voice_name') or '').strip()
+                cj_vsrc = 1 if int(chanjing_audio_cfg.get('voice_source') or 0) == 1 else 0
+                if cj_vid:
+                    payload['chanjing_voice_id'] = cj_vid
+                    payload['chanjing_voice_name'] = cj_vname or cj_vid
+                    payload['chanjing_voice_source'] = cj_vsrc
+                else:
+                    payload['chanjing_voice_name'] = '禅境默认公共音色'
+            else:
+                payload['chanjing_voice_name'] = '禅境公共男声' if voice == 'chanjing_male' else '禅境公共女声'
+        else:
+            payload['minimax_credential_scope'] = minimax_cred_source
         clip = b''
         if voice == 'minimax':
             if use_saved_reference:
@@ -844,7 +887,11 @@ def register(app, get_db, current, audit):
         credits_svc = getattr(app.state, 'credits', None)
         if credits_svc is not None:
             video_action_key = 'biz_digital_human_video' if framevideo else 'biz_video_generate'
-            is_personal_ch = (f_source == 'personal') if framevideo else (minimax_cred_source == 'personal')
+            is_personal_ch = (
+                (f_source == 'personal')
+                if framevideo
+                else (chanjing_audio_source == 'personal' if using_chanjing_voice else minimax_cred_source == 'personal')
+            )
             hold = credits_svc.reserve_credits(
                 user_id=user.id,
                 user_role=user.role,
@@ -1178,15 +1225,59 @@ def prepare_presenter_wav(src, dst, work, error_msg):
         raise RenderError(error_msg) from exc
 
 
-def generate_framevideo(work, payload, stage, checkpoint, *, credentials, minimax_config=None, secrets=None):
+def generate_chanjing_narration(work, payload, credentials, stage=None):
+    from .integrations.chanjing import ChanjingClient, ChanjingError, error_message
+
+    if not credentials or not all(credentials):
+        raise RenderError('缺少禅境音频服务凭证，请先在「系统设置 → 禅境音频」配置并启用')
+    voice = payload.get('voice') or 'chanjing'
+    voice_id = str(payload.get('chanjing_voice_id') or '').strip() if voice == 'chanjing' else ''
+    voice_source = 1 if int(payload.get('chanjing_voice_source') or 0) == 1 and voice_id else 0
+    gender = 'male' if voice == 'chanjing_male' else ('female' if voice == 'chanjing_female' else None)
+    try:
+        with ChanjingClient(*credentials) as client:
+            return client.synthesize_narration(
+                work,
+                payload['body'],
+                voice_id=voice_id,
+                voice_source=voice_source,
+                gender=gender,
+                speed=NARRATION_SPEED,
+                on_progress=(lambda pct: stage('narrating', 10 + pct * 28 // 100)) if stage else None,
+            )
+    except ChanjingError as exc:
+        raise RenderError(error_message(exc)) from exc
+
+
+def generate_framevideo(work, payload, stage, checkpoint, *, credentials, minimax_config=None,
+                        chanjing_audio_creds=None, secrets=None):
     from .integrations.chanjing import ChanjingError, error_message
 
+    voice = payload['voice']
     avatar_gender = (
         payload.get('transition_gender', 'male')
-        if payload['voice'] in ('chanjing_self', 'minimax')
-        else payload['voice']
+        if voice in ('chanjing_self', 'minimax', 'chanjing')
+        else ('male' if voice == 'chanjing_male' else 'female' if voice == 'chanjing_female' else voice)
     )
-    if payload['voice'] in ('minimax', 'male', 'female') and minimax_config and secrets:
+    if voice in CHANJING_AUDIO_VOICES:
+        seconds = generate_chanjing_narration(work, payload, chanjing_audio_creds or credentials, stage)
+        narration = work / 'presenter.wav'
+        prepare_presenter_wav(work / 'narration.wav', narration, work, '无法准备禅境配音供数字人口型同步')
+        stage('presenting', 40)
+        try:
+            with chanjing_session(framevideo_client(payload), credentials, stage, checkpoint) as service:
+                options = {}
+                if person_id := payload.get('personal_avatar_id'):
+                    options['personal_avatar'] = official_person(service, person_id)
+                elif public_id := payload.get('public_avatar_id'):
+                    options['public_avatar_id'] = public_id
+                service.acceptance_with_audio(narration, seconds, gender=avatar_gender, work=work, **options)
+        except ChanjingError as exc:
+            raise RenderError(error_message(exc)) from exc
+        compose_framevideo(work, payload, stage)
+        return
+
+    if voice in ('minimax', 'male', 'female') and minimax_config and secrets:
         seconds = generate_minimax_narration(work, payload, minimax_config or {}, secrets, stage)
         narration = work / 'presenter.wav'
         prepare_presenter_wav(work / 'narration.wav', narration, work, '无法准备配音供数字人口型同步')
@@ -1241,7 +1332,7 @@ def recover_framevideo(work, payload, stage, *, credentials):
         stage('presenting', 40)
         try:
             with framevideo_client(payload)(*credentials) as service:
-                if payload.get('voice') in ('minimax', 'male', 'female') or not payload.get('audio_task_id'):
+                if payload.get('voice') in ('minimax', 'male', 'female', *CHANJING_AUDIO_VOICES) or not payload.get('audio_task_id'):
                     if not files_ready(work, ('narration.wav',)):
                         raise RenderError('本地配音文件已缺失，请重新生成')
                     service.recover_video(
@@ -1283,7 +1374,12 @@ def generate_transition(work, payload, stage, checkpoint, credentials):
                               lambda status, percent: stage(status, 70 + (percent - 40) * 19 // 30),
                               checkpoint) as service:
             person_id = payload.get('personal_avatar_id')
-            gender = payload.get('transition_gender', 'male') if payload['voice'] in ('clone', 'minimax') else payload['voice']
+            voice = payload['voice']
+            gender = (
+                payload.get('transition_gender', 'male')
+                if voice in ('clone', 'minimax', 'chanjing')
+                else ('male' if voice == 'chanjing_male' else 'female' if voice == 'chanjing_female' else voice)
+            )
             if person_id:
                 person = official_person(service, person_id)
             elif public_id := payload.get('public_avatar_id'):
@@ -1397,13 +1493,15 @@ def _resolve_owner_persona_for_draft(db, user: User | None, draft: Record) -> di
     return None
 
 
-def _call_video_covers(work, image_settings, secrets, title, body, requested_covers, *, reference_title='', scheme='', variant=''):
-    """Invoke video_covers.generate with style/title kwargs while staying compatible with positional test mocks."""
+def _call_video_covers(work, image_settings, secrets, title, body, requested_covers, *,
+                       reference_title='', scheme='', variant='', user_prompt=''):
+    """Invoke video_covers.generate with style/title/prompt kwargs while staying compatible with positional test mocks."""
     fn = video_covers.generate
     kwargs: dict = {
         'reference_title': reference_title,
         'scheme': scheme,
         'variant': variant,
+        'user_prompt': user_prompt,
     }
     try:
         sig = inspect.signature(fn)
@@ -1417,8 +1515,11 @@ def _call_video_covers(work, image_settings, secrets, title, body, requested_cov
     return fn(work, image_settings, secrets, title, body, requested_covers, **kwargs)
 
 
-def generate(work, payload, stage, *, minimax_config=None, secrets=None, app=None):
-    generate_minimax_narration(work, payload, minimax_config or {}, secrets, stage)
+def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=None, secrets=None, app=None):
+    if payload.get('voice') in CHANJING_AUDIO_VOICES:
+        generate_chanjing_narration(work, payload, chanjing_audio_creds, stage)
+    else:
+        generate_minimax_narration(work, payload, minimax_config or {}, secrets, stage)
     captions_path = work / 'captions.json'
     if app is not None and captions_path.is_file():
         try:
@@ -1569,7 +1670,13 @@ def run_locked(app):
         local_recovery = recovering and cloud_sources_ready(work, transition)
         personal_id = row.payload.get('personal_avatar_id')
         personal_voice_id = row.payload.get('personal_voice_id')
+        using_chanjing_audio = not (recovering or cover_only) and row.payload.get('voice') in CHANJING_AUDIO_VOICES
         using_minimax = not (recovering or cover_only) and row.payload.get('voice') in ('minimax', 'male', 'female')
+        chanjing_audio_job_scope = row.payload.get('chanjing_audio_credential_scope')
+        chanjing_audio_creds = (
+            resolve_chanjing_audio_credentials_for_job(db, minimax_job_owner, chanjing_audio_job_scope, app.state.secrets)
+            if using_chanjing_audio else ()
+        )
         agent = framevideo and row.payload.get('variant') == 'agent'
         ready = saved.get('enabled') and not recovering and not framevideo and (
             lanshu_runtime_ready() if scheme == 'lanshu' else render_ready())
@@ -1592,6 +1699,10 @@ def run_locked(app):
                 ready = ready and v_binding and v_binding['id'] == personal_voice_id
         if using_minimax:
             ready = ready and minimax_tts.minimax_ready(minimax_config, app.state.secrets)
+            if framevideo:
+                ready = ready and transition_runtime_ready()
+        if using_chanjing_audio:
+            ready = ready and bool(chanjing_audio_creds)
             if framevideo:
                 ready = ready and transition_runtime_ready()
         if recovering and not cover_only:
@@ -1627,7 +1738,8 @@ def run_locked(app):
                        'owner_persona': owner_persona,
                        'external_covers': (not requested_covers) or api_covers}
             for field in ('transition_gender', 'public_avatar_id', 'personal_voice_id', 'personal_voice_name',
-                          'personal_voice_source', 'minimax_voice_id', 'reference_file'):
+                          'personal_voice_source', 'minimax_voice_id', 'reference_file',
+                          'chanjing_voice_id', 'chanjing_voice_name', 'chanjing_voice_source'):
                 if field in row.payload:
                     payload[field] = row.payload[field]
             if personal_id:
@@ -1750,7 +1862,12 @@ def run_locked(app):
                 else:
                     recover_framevideo(work, payload, stage, credentials=credentials)
             elif framevideo:
-                if using_minimax:
+                if using_chanjing_audio:
+                    generate_framevideo(
+                        work, payload, stage, checkpoint,
+                        credentials=credentials, chanjing_audio_creds=chanjing_audio_creds, secrets=app.state.secrets,
+                    )
+                elif using_minimax:
                     generate_framevideo(
                         work, payload, stage, checkpoint,
                         credentials=credentials, minimax_config=minimax_config, secrets=app.state.secrets,
@@ -1758,7 +1875,13 @@ def run_locked(app):
                 else:
                     generate_framevideo(work, payload, stage, checkpoint, credentials=credentials)
             else:
-                if using_minimax:
+                if using_chanjing_audio:
+                    generate(
+                        work, payload,
+                        (lambda status, percent: stage(status, percent * 2 // 3)) if transition else stage,
+                        chanjing_audio_creds=chanjing_audio_creds, secrets=app.state.secrets, app=app,
+                    )
+                elif using_minimax:
                     generate(
                         work, payload,
                         (lambda status, percent: stage(status, percent * 2 // 3)) if transition else stage,
@@ -1790,6 +1913,7 @@ def run_locked(app):
                     reference_title=generic_title_ref,
                     scheme=payload.get('scheme', ''),
                     variant=payload.get('variant', ''),
+                    user_prompt=payload.get('prompt', ''),
                 )
             except IntegrationError as exc:
                 cover_error = str(exc)
@@ -1823,6 +1947,9 @@ def run_locked(app):
                 or (using_minimax and not minimax_tts.minimax_ready(
                     resolve_job_minimax_config(db, minimax_job_owner, minimax_job_scope, app.state.secrets),
                     app.state.secrets,
+                ))
+                or (using_chanjing_audio and not resolve_chanjing_audio_credentials_for_job(
+                    db, minimax_job_owner, chanjing_audio_job_scope, app.state.secrets,
                 ))
                 or (cloning and clone_engine(settings(db)) != engine)):
             error = '生成期间稿件版本、权限或配置已变化，请重新提交'

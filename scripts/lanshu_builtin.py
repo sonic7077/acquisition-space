@@ -238,6 +238,8 @@ def _render_frame(
     large_captions: bool,
     fonts: dict,
     persona: dict | None = None,
+    pace: str | None = None,
+    emphasis_terms: list[str] | None = None,
 ) -> Image.Image:
     s = width / 1920.0
     canvas = base_bg.copy()
@@ -260,7 +262,8 @@ def _render_frame(
             beat_idx = idx
             break
     local_dur = max(0.25, active_beat['end'] - active_beat['start'])
-    p = _ease_out((t - active_beat['start']) / min(0.55, local_dur * 0.45))
+    ease_span = (0.32 if pace == 'fast' else (0.78 if pace == 'slow' else 0.55))
+    p = _ease_out((t - active_beat['start']) / min(ease_span, local_dur * 0.45))
 
     # Top chapter strip + progress indicator
     pad_x = int(96 * s)
@@ -555,9 +558,17 @@ def _render_frame(
         cap_y0 = cap_y1 - box_h
         cap_box = (int(110 * s), cap_y0, width - int(110 * s), cap_y1)
         pill_bg = _mix(tokens['surface'], bg, 0.12)
-        draw.rounded_rectangle(cap_box, radius=int(18 * s), fill=pill_bg, outline=_mix(ink, bg, 0.72), width=2)
+        has_emph = bool(emphasis_terms and any(term in cap_text for term in emphasis_terms))
+        draw.rounded_rectangle(
+            cap_box,
+            radius=int(18 * s),
+            fill=pill_bg,
+            outline=accent if has_emph else _mix(ink, bg, 0.72),
+            width=4 if has_emph else 2,
+        )
         for i, line in enumerate(cap_lines):
-            draw.text((width // 2, cap_y0 + int(14 * s) + i * lh + lh // 2), line, font=cap_font, fill=ink, anchor='mm')
+            draw.text((width // 2, cap_y0 + int(14 * s) + i * lh + lh // 2), line, font=cap_font,
+                      fill=accent if (has_emph and i == 0 and len(cap_lines) == 1) else ink, anchor='mm')
 
     return canvas
 
@@ -594,9 +605,13 @@ def render_builtin_lanshu(
     options = render_options(spec.get('prompt') or '')
     tokens = kit_tokens(style)
     if options.get('tone') == 'warm':
-        tokens['accent'] = (212, 92, 54)
+        tokens['accent'] = (212, 84, 42)
+        tokens['accent2'] = (196, 128, 48)
+        tokens['bg'] = _mix(tokens['bg'], (250, 232, 210) if _luminance(tokens['bg']) >= 0.45 else (42, 20, 14), 0.22)
     elif options.get('tone') == 'cool':
-        tokens['accent'] = (48, 148, 168)
+        tokens['accent'] = (34, 144, 186)
+        tokens['accent2'] = (64, 184, 168)
+        tokens['bg'] = _mix(tokens['bg'], (218, 236, 248) if _luminance(tokens['bg']) >= 0.45 else (10, 26, 44), 0.22)
 
     title = display_text(spec.get('title') or '图解说明')
     narration_dur = float(storyboard.get('duration') or 3.0)
@@ -656,6 +671,8 @@ def render_builtin_lanshu(
     }, ensure_ascii=False), encoding='utf-8')
 
     persona = spec.get('owner_persona') or (storyboard.get('persona') if isinstance(storyboard, dict) else None)
+    pace_opt = options.get('pace')
+    emph_terms = list(options.get('emphasis_terms') or [])
     def frame_iter():
         last_pct = 15
         for idx in range(frames):
@@ -675,6 +692,8 @@ def render_builtin_lanshu(
                 large_captions=large_captions,
                 fonts=fonts,
                 persona=persona,
+                pace=pace_opt,
+                emphasis_terms=emph_terms,
             )
             pct = 15 + int((idx + 1) * 78 / frames)
             if pct >= last_pct + 5:

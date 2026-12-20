@@ -16,6 +16,7 @@ import re
 from typing import Any
 
 from .integrations.common import client as http_client, config as integration_config
+from scripts.video_schemes import render_options
 from scripts.video_story import enrich_storyboard, plan_storyboard
 
 LOG = logging.getLogger(__name__)
@@ -159,6 +160,7 @@ def orchestrate_video_script(
         '4. 【严守事实底线】必须保留原文全部真实数字、年龄、金额、险种逻辑与核心观点，严禁编造原文未出现的产品、价格、案例、政策或承诺；总字数控制在原文的 80%–120% 之间（且不超过 1500 字）。\n'
         '5. 【纯口播格式】仅输出纯口播正文，禁止 Markdown 符号（#、*、-）、破折号、括号舞台指示（如（笑）[镜头]）及导流词（评论区、私信、加微信等）。\n'
         '6. 【老板说明书身份】如提供了 owner_persona（来自《老板说明书》的名称与角色简介），可据此提炼 6–14 字的精炼视频角色称谓输出到 persona_role（严禁虚构原简介没有的头衔），并让口播口吻自然贴合其身份。\n'
+        '7. 【遵循导演要求】如 `user_prompt` 指定了重点词（如“重点突出等待期和免赔额”）或节奏要求（如“节奏紧凑”），校对时必须原样保留这些重点词不被改写替换，并按要求优化断句节奏。\n'
         '严格仅输出纯 JSON 对象（禁止 markdown 代码围栏与多余说明）：\n'
         '{"polished_body":"校对编排后的纯口播正文","issues_fixed":["修正说明1"],"persona_role":"精炼角色称谓或空串"}'
     )
@@ -404,11 +406,36 @@ def direct_storyboard(
     generic_title: str = '',
 ) -> dict[str, Any]:
     """Generate a rich official-grade visual storyboard via LLM with deterministic fallback."""
-    baseline = plan_storyboard(title, body, captions)
+    baseline = plan_storyboard(title, body, captions, prompt=prompt)
     if owner_persona:
         baseline['persona'] = dict(owner_persona)
     if not llm_director_ready(app):
         return baseline
+
+    parsed_directives = render_options(prompt)
+    directive_rules = []
+    if prompt and prompt.strip():
+        directive_rules.append(f'【最高优先级·用户导演原话】{prompt.strip()}')
+    if parsed_directives.get('segment_layouts'):
+        seg_desc = '；'.join(
+            f'{"结尾拍" if idx == -1 else f"第{idx}拍"}必须使用 layout="{ly}" 并生成对应结构字段'
+            for idx, ly in parsed_directives['segment_layouts'].items()
+        )
+        directive_rules.append(f'【强制分段版式】{seg_desc}')
+    if parsed_directives.get('preferred_layouts'):
+        directive_rules.append(f'【偏好版式】中段优先使用：{", ".join(parsed_directives["preferred_layouts"])}')
+    if parsed_directives.get('emphasis_terms'):
+        directive_rules.append(
+            f'【强制重点词】以下词若出现在对应拍字幕中，必须放入该拍 keywords 首位并设为 cue：{"、".join(parsed_directives["emphasis_terms"])}'
+        )
+    if parsed_directives.get('pace') == 'fast':
+        directive_rules.append('【强制快节奏】切分更紧凑（每拍 2.5–4.5 秒，增加镜头切换频率），标题与要点精炼短促。')
+    elif parsed_directives.get('pace') == 'slow':
+        directive_rules.append('【强制舒缓节奏】放慢镜头切换（每拍 5.5–8.5 秒），留足信息阅读时间。')
+    hard_directive_block = (
+        '\n最高优先级导演指令（必须严格落地，不得忽略或弱化）：\n' + '\n'.join(f'- {r}' for r in directive_rules) + '\n'
+        if directive_rules else ''
+    )
 
     style_context = (
         f'像素风讲解 ({variant}, 画幅 {aspect_ratio}) —— 像复古游戏通关一样用视觉隐喻讲解，'
@@ -447,8 +474,9 @@ def direct_storyboard(
         '4. 每拍的 `keywords` 必须是该拍口播 `text` 中原样出现过的 1–3 个核心词（用于精准逐字高亮与动效触发）。\n'
         '5. `headline` 控制在 6–14 字，直击痛点/结论；`subline` 10–22 字；`stamp` 2–4 字短印章（如 避坑/核心/实测/对比/结论）。\n'
         '6. `scene_bg` 从 city/study/chalk/classroom/stage/street/live/hall/chasm/land/calendar 中选择最契合语境的场景。\n'
-        '7. 严格遵循用户的导演/调整提示词（若用户要求某类图表、重点词、节奏或风格倾向，优先体现）。\n'
+        '7. 严格遵循用户的导演/调整提示词（若用户要求某类图表、指定某段版式、重点词、节奏或配色倾向，必须逐条硬性落地）。\n'
         '8. 若输入包含 `owner_persona`（来自《老板说明书》的名称与角色），可在开场(hero)、对话解答(dialogue)与结尾总结(summary)等合适位置自然体现主讲人称谓，不要每拍硬塞。\n'
+        f'{hard_directive_block}'
         '输出 JSON 结构：\n'
         '{"chapters":[{"title":"4-10字章名","start":0.0}],'
         '"recap_points":[{"title":"6-10字","text":"18字内总结"}],'
@@ -467,6 +495,7 @@ def direct_storyboard(
         'style_brief': style_context,
         'owner_persona': owner_persona,
         'user_director_prompt': prompt or '无额外要求，按最契合口播内容的方式设计高信息密度视觉分镜。',
+        'parsed_directives': parsed_directives,
         'total_duration': baseline['duration'],
         'body': body[:1500],
         'captions': caption_rows,
@@ -489,7 +518,7 @@ def direct_storyboard(
         return baseline
 
     parsed['source'] = 'ai_refined_storyboard' if quality == 'refined' else 'ai_storyboard'
-    enriched = enrich_storyboard(parsed, title, body, captions)
+    enriched = enrich_storyboard(parsed, title, body, captions, prompt=prompt)
     enriched['source'] = parsed['source']
     if owner_persona:
         enriched['persona'] = dict(owner_persona)

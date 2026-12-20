@@ -159,9 +159,23 @@
 
   function themeFor(style, options) {
     const base = { ...(THEMES[style] || THEMES["v1-editorial"]) };
-    if (options.tone === "warm") base.accent = base.dark ? "#f59d63" : "#c6502c";
-    if (options.tone === "cool") base.accent = base.dark ? "#5fd0f2" : "#226c9a";
+    if (options.tone === "warm") {
+      base.accent = base.dark ? "#ff9f5a" : "#c94c24";
+      base.accent2 = base.dark ? "#f5c469" : "#b86b24";
+      if (!base.dark && !base.comic) base.surface = "rgba(255,248,236,0.95)";
+    }
+    if (options.tone === "cool") {
+      base.accent = base.dark ? "#5fd4f8" : "#1d76a8";
+      base.accent2 = base.dark ? "#7be6c4" : "#2d6a8e";
+      if (!base.dark && !base.comic) base.surface = "rgba(240,248,255,0.95)";
+    }
     return base;
+  }
+
+  function paceFactor(options) {
+    if (options && options.pace === "fast") return 0.65;
+    if (options && options.pace === "slow") return 1.35;
+    return 1.0;
   }
 
   // Build rich, responsive, kit-native visual choreography inside `box` (DOM/SVG styles)
@@ -217,6 +231,7 @@
 
     const updaters = [];
     const total = Math.max(0.25, line.end - line.start);
+    const pf = paceFactor(options);
 
     // Optional v2-signal animated telemetry wire across top
     if (style === "v2-signal" && api.Kit && api.Kit.wire) {
@@ -307,7 +322,7 @@
       transformOrigin: "left center", transform: "scaleX(0)", flexShrink: "0",
     });
     updaters.push((t) => {
-      rule.style.transform = `scaleX(${ease((t - line.start) / 0.35).toFixed(4)})`;
+      rule.style.transform = `scaleX(${ease((t - line.start) / (0.35 * pf)).toFixed(4)})`;
     });
 
     // Main stage body container
@@ -348,9 +363,9 @@
           fontFamily: th.mono, color: col, opacity: "0", whiteSpace: "nowrap",
         }, r.value_text || String(r.value));
         const frac = clamp((Number(r.value) || 50) / Math.max(0.1, Number(r.max) || 100));
-        const t0 = line.start + 0.14 + idx * 0.14;
+        const t0 = line.start + (0.14 + idx * 0.14) * pf;
         return (t) => {
-          const u = ease((t - t0) / 0.45);
+          const u = ease((t - t0) / (0.45 * pf));
           fill.style.transform = `scaleX(${(frac * u).toFixed(4)})`;
           valEl.style.opacity = String(clamp((u - 0.3) / 0.5));
         };

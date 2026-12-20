@@ -109,7 +109,10 @@ def describe(text):
     return kind or 'scene', motif or 'light', label, cue, offset
 
 
-def group_captions(rows):
+def group_captions(rows, *, pace: str | None = None):
+    target_sec = 3.2 if pace == 'fast' else (7.4 if pace == 'slow' else TARGET_SHOT_SECONDS)
+    max_sec = 5.2 if pace == 'fast' else (11.2 if pace == 'slow' else MAX_SHOT_SECONDS)
+    min_idea_sec = 1.0 if pace == 'fast' else (2.2 if pace == 'slow' else 1.5)
     groups = []
     group = []
     last = len(rows) - 1
@@ -119,9 +122,9 @@ def group_captions(rows):
             current_kind, current_motif, *_ = describe(row[2])
             previous_kind, previous_motif, *_ = describe(group[-1][2])
             new_idea = (current_kind, current_motif) != (previous_kind, previous_motif)
-            if (row[1] - group[0][0] > MAX_SHOT_SECONDS or elapsed >= TARGET_SHOT_SECONDS
-                    or elapsed >= 1.5 and (new_idea or index == last)
-                    or index == 1 and elapsed >= 1.2):
+            if (row[1] - group[0][0] > max_sec or elapsed >= target_sec
+                    or elapsed >= min_idea_sec and (new_idea or index == last)
+                    or index == 1 and elapsed >= (0.9 if pace == 'fast' else 1.2)):
                 groups.append(group)
                 group = []
         group.append(row)
@@ -529,11 +532,112 @@ def _enrich_beat(beat: dict, index: int, total: int, title: str, prev_layout: st
     return out
 
 
-def build_storyboard(title, body, captions, duration):
+def _options_from_prompt(prompt: str) -> dict:
+    if not (prompt or '').strip():
+        return {}
+    try:
+        from .video_schemes import render_options
+    except ImportError:
+        from video_schemes import render_options  # type: ignore
+    return render_options(prompt)
+
+
+def apply_director_directives(storyboard: dict, prompt: str, title: str = '') -> dict:
+    """Deterministically enforce parsed user director directives onto storyboard beats."""
+    options = _options_from_prompt(prompt)
+    if not options or not isinstance(storyboard, dict) or not storyboard.get('beats'):
+        return storyboard
+    beats = list(storyboard['beats'])
+    total = len(beats)
+    story_title = title or str(storyboard.get('title') or '')
+    applied: dict = {}
+
+    # 1) Explicit per-segment layout overrides (e.g. "第二段用柱状图对比保费")
+    seg_layouts = options.get('segment_layouts') or {}
+    if isinstance(seg_layouts, dict) and seg_layouts:
+        enforced_segs: dict[str, str] = {}
+        for raw_idx, wanted_layout in seg_layouts.items():
+            if wanted_layout not in VALID_LAYOUTS:
+                continue
+            target_pos = (total - 1) if raw_idx == -1 else (raw_idx - 1)
+            if not (0 <= target_pos < total):
+                continue
+            existing = dict(beats[target_pos])
+            if existing.get('layout') != wanted_layout:
+                # Rebuild layout-specific structured payload so renderer actually renders this layout
+                for stale_key in ('compare', 'bars', 'metric', 'formula', 'steps', 'receipt',
+                                  'callout', 'flow', 'landmarks', 'dialogue', 'takeaways'):
+                    existing.pop(stale_key, None)
+                existing['layout'] = wanted_layout
+                existing['stamp'] = ''
+                beats[target_pos] = _enrich_beat(
+                    existing, target_pos, total, story_title,
+                    beats[target_pos - 1]['layout'] if target_pos > 0 else '',
+                )
+            enforced_segs[str(raw_idx)] = wanted_layout
+        if enforced_segs:
+            applied['segment_layouts'] = enforced_segs
+
+    # 2) Global preferred layouts (e.g. "多用柱状图和对比") applied to non-locked middle beats
+    preferred = [ly for ly in (options.get('preferred_layouts') or []) if ly in VALID_LAYOUTS]
+    if preferred and total >= 2:
+        locked = {((total - 1) if idx == -1 else (idx - 1)) for idx in seg_layouts}
+        mid_indices = [i for i in range(1, total - 1 if total > 2 else total) if i not in locked]
+        pref_applied: list[str] = []
+        for slot_i, b_idx in enumerate(mid_indices):
+            wanted = preferred[slot_i % len(preferred)]
+            if beats[b_idx].get('layout') != wanted:
+                existing = dict(beats[b_idx])
+                for stale_key in ('compare', 'bars', 'metric', 'formula', 'steps', 'receipt',
+                                  'callout', 'flow', 'landmarks', 'dialogue', 'takeaways'):
+                    existing.pop(stale_key, None)
+                existing['layout'] = wanted
+                existing['stamp'] = ''
+                beats[b_idx] = _enrich_beat(
+                    existing, b_idx, total, story_title,
+                    beats[b_idx - 1]['layout'] if b_idx > 0 else '',
+                )
+            pref_applied.append(wanted)
+        if pref_applied:
+            applied['preferred_layouts'] = preferred
+
+    # 3) Emphasis terms (e.g. "重点突出等待期和免赔额") prioritized into keywords & cue
+    emph_terms = list(options.get('emphasis_terms') or [])
+    if emph_terms:
+        matched_terms: list[str] = []
+        for idx, b in enumerate(beats):
+            b_text = str(b.get('text') or '')
+            hits = [term for term in emph_terms if term and term in b_text]
+            if hits:
+                merged_kw = list(dict.fromkeys([*hits, *(b.get('keywords') or [])]))[:3]
+                new_b = {**b, 'keywords': merged_kw, 'cue': hits[0][:16]}
+                pos = b_text.find(hits[0])
+                if pos >= 0:
+                    span = max(0.05, float(b['end']) - float(b['start']))
+                    frac = min(0.85, max(0.15, (pos + len(hits[0]) / 2) / max(1, len(b_text))))
+                    new_b['cue_at'] = round(float(b['start']) + span * frac, 4)
+                beats[idx] = new_b
+                matched_terms.extend(hits)
+        applied['emphasis_terms'] = emph_terms
+        if matched_terms:
+            applied['emphasis_matched'] = list(dict.fromkeys(matched_terms))
+
+    for flag in ('pace', 'tone', 'music', 'large_captions', 'cover', 'aspect_ratio'):
+        if flag in options:
+            applied[flag] = options[flag]
+
+    out = {**storyboard, 'beats': beats}
+    if applied:
+        out['applied_directives'] = applied
+    return out
+
+
+def build_storyboard(title, body, captions, duration, *, prompt: str = ''):
     if not isinstance(body, str) or not body.strip():
         raise ValueError('稿件没有可用于分镜的内容')
+    options = _options_from_prompt(prompt)
     rows = caption_intervals(captions, duration)
-    groups = group_captions(rows)
+    groups = group_captions(rows, pace=options.get('pace'))
     beats = []
     prev_layout = ''
     total = len(groups)
@@ -564,7 +668,7 @@ def build_storyboard(title, body, captions, duration):
         {'title': b['headline'][:12], 'text': (b['subline'] or b['text'])[:32]}
         for b in beats[:4]
     ]
-    return {
+    storyboard = {
         'title': title,
         'duration': duration,
         'source': 'rule_storyboard',
@@ -572,19 +676,23 @@ def build_storyboard(title, body, captions, duration):
         'chapters': chapters,
         'recap_points': recap_points,
     }
+    return apply_director_directives(storyboard, prompt, title=title) if prompt else storyboard
 
 
-def plan_storyboard(title: str, body: str, captions: list) -> dict:
+def plan_storyboard(title: str, body: str, captions: list, *, prompt: str = '') -> dict:
     duration = max((float(row[1]) for row in captions), default=3.0) if captions else 3.0
-    return build_storyboard(title, body or title or '讲解内容', captions or [[0.0, duration, title or '讲解内容']], duration)
+    return build_storyboard(
+        title, body or title or '讲解内容', captions or [[0.0, duration, title or '讲解内容']], duration,
+        prompt=prompt,
+    )
 
 
-def enrich_storyboard(raw_storyboard: dict | None, title: str, body: str, captions: list) -> dict:
+def enrich_storyboard(raw_storyboard: dict | None, title: str, body: str, captions: list, *, prompt: str = '') -> dict:
     """Normalize LLM-directed storyboard into exact validated structure matching real caption timing."""
     duration = max((float(row[1]) for row in captions), default=3.0) if captions else 3.0
     raw_beats = list((raw_storyboard or {}).get('beats') or [])
     if not raw_beats:
-        return plan_storyboard(title, body, captions)
+        return plan_storyboard(title, body, captions, prompt=prompt)
 
     enriched: list[dict] = []
     prev_layout = ''
@@ -596,7 +704,7 @@ def enrich_storyboard(raw_storyboard: dict | None, title: str, body: str, captio
         enriched.append(item)
         prev_layout = item['layout']
     if not enriched:
-        return plan_storyboard(title, body, captions)
+        return plan_storyboard(title, body, captions, prompt=prompt)
 
     enriched.sort(key=lambda b: b['start'])
     enriched[0]['start'] = 0.0
@@ -626,7 +734,7 @@ def enrich_storyboard(raw_storyboard: dict | None, title: str, body: str, captio
     if not recap_points:
         recap_points = [{'title': b['headline'][:12], 'text': (b['subline'] or b['text'])[:32]} for b in enriched[:4]]
 
-    return {
+    storyboard = {
         'title': title,
         'duration': round(duration, 3),
         'source': str((raw_storyboard or {}).get('source') or 'ai_storyboard'),
@@ -634,6 +742,7 @@ def enrich_storyboard(raw_storyboard: dict | None, title: str, body: str, captio
         'chapters': chapters,
         'recap_points': recap_points,
     }
+    return apply_director_directives(storyboard, prompt, title=title) if prompt else storyboard
 
 
 def srt_time(seconds):
@@ -647,17 +756,18 @@ def prepare_storyboard(directory: Path, payload: dict):
     with wave.open(str(directory / 'narration.wav'), 'rb') as audio:
         duration = audio.getnframes() / audio.getframerate()
     rows = json.loads((directory / 'captions.json').read_text(encoding='utf-8'))
+    prompt = str(payload.get('prompt') or '')
     existing_path = directory / 'storyboard.json'
     storyboard = None
     if existing_path.is_file():
         try:
             existing = json.loads(existing_path.read_text(encoding='utf-8'))
             if isinstance(existing, dict) and str(existing.get('source', '')).startswith('ai_') and existing.get('beats'):
-                storyboard = enrich_storyboard(existing, payload['title'], payload['body'], rows)
+                storyboard = enrich_storyboard(existing, payload['title'], payload['body'], rows, prompt=prompt)
         except (OSError, ValueError):
             storyboard = None
     if storyboard is None:
-        storyboard = build_storyboard(payload['title'], payload['body'], rows, duration)
+        storyboard = build_storyboard(payload['title'], payload['body'], rows, duration, prompt=prompt)
     existing_path.write_text(json.dumps(storyboard, ensure_ascii=False), encoding='utf-8')
     write_subtitles(directory, duration, rows)
     return storyboard

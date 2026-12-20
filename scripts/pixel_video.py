@@ -22,11 +22,11 @@ import wave
 from PIL import Image, ImageDraw
 
 if __package__:
-    from .video_schemes import normalize_aspect_ratio, render_options
+    from .video_schemes import normalize_aspect_ratio, render_options, split_emphasis_terms
     from .video_story import _enrich_beat, prepare_storyboard
     from .video_validation import verify_render
 else:
-    from video_schemes import normalize_aspect_ratio, render_options
+    from video_schemes import normalize_aspect_ratio, render_options, split_emphasis_terms
     from video_story import _enrich_beat, prepare_storyboard
     from video_validation import verify_render
 
@@ -231,58 +231,144 @@ def cover_sprite(px, motif):
     return sprite
 
 
-def cover_title(px, canvas, title, cx, cy, width, preferred_size):
+def _sticker_text_block(px, canvas, text, cx, cy, width, preferred_size, *, max_rows=2, fill=(52, 46, 42)):
+    """Render thick white-sticker-outlined bold dark text matching the reference notebook-grid cover style."""
     size = preferred_size
-    rows = [title]
-    for size in range(preferred_size, 33, -2):
-        rows = list(wrap((title,), px.font(size), width))
-        if len(rows) <= 3:
+    rows = [text]
+    for size in range(preferred_size, 32, -2):
+        rows = list(wrap((text,), px.font(size), width))
+        if len(rows) <= max_rows:
             break
-    if len(rows) > 3:
-        rows = rows[:3]
-        while px.font(size).getlength(rows[-1] + '…') > width:
+    if len(rows) > max_rows:
+        rows = rows[:max_rows]
+        while rows[-1] and px.font(size).getlength(rows[-1] + '…') > width:
             rows[-1] = rows[-1][:-1]
         rows[-1] += '…'
-    step = size * 1.11
+    step = size * 1.18
+    font = px.font(size)
+    draw = ImageDraw.Draw(canvas)
+    outline_w = max(8, round(size * 0.14))
+    shadow_off = max(4, round(size * 0.06))
     for index, row in enumerate(rows):
         y = cy + (index - (len(rows) - 1) / 2) * step
-        px.put(canvas, px.txt(row, size, COVER_GOLD, stroke=12), cx + 2, y + 5)
-        px.put(canvas, px.txt(row, size, (255, 246, 220), stroke=9), cx, y)
+        # Soft dark drop shadow behind white sticker border
+        draw.text((cx + shadow_off, y + shadow_off), row, font=font, fill=(138, 122, 102, 165),
+                  stroke_width=outline_w, stroke_fill=(138, 122, 102, 165), anchor='mm')
+        # Outer thin dark ink contour + crisp thick white sticker ring + dark charcoal fill
+        draw.text((cx, y), row, font=font, fill=(255, 255, 255, 255),
+                  stroke_width=outline_w + 3, stroke_fill=(68, 56, 48, 255), anchor='mm')
+        draw.text((cx, y), row, font=font, fill=(255, 255, 255, 255),
+                  stroke_width=outline_w, stroke_fill=(255, 255, 255, 255), anchor='mm')
+        draw.text((cx, y), row, font=font, fill=fill + (255,),
+                  stroke_width=max(2, round(size * 0.03)), stroke_fill=(38, 34, 30, 255), anchor='mm')
 
 
-def cover_image(px, path, size, title, sprites, character, colors):
+def _extract_cover_pair_labels(body: str, title: str) -> tuple[str, str]:
+    """Extract two short real concept/product labels from body/title for comparison plaques."""
+    text = f'{title} {body}'
+    m_vs = re.search(
+        r'([\u4e00-\u9fffA-Za-z0-9]{2,10}?)\s*(?:对比|还是|和|与|vs|VS)\s*'
+        r'([\u4e00-\u9fffA-Za-z0-9]{2,10}?)(?=[，。！？；：、,\s]|怎么|如何|哪个|哪款|区别|谁更|值不值|能不能|$)',
+        text,
+    )
+    if m_vs:
+        left = re.sub(r'^(?:在|把|将|给|买|选|看)', '', m_vs.group(1)).strip()[:9]
+        right = re.sub(r'(?:怎么|如何|哪个|哪款|区别).*$', '', m_vs.group(2)).strip()[:9]
+        if len(left) >= 2 and len(right) >= 2:
+            return left, right
+    clauses = [c.strip() for c in re.split(r'[，。！？；：、,\n]+', body or '') if 2 <= len(c.strip()) <= 8]
+    if len(clauses) >= 2:
+        return clauses[0][:8], clauses[1][:8]
+    return '核心要点', '关键做法'
+
+
+def _extract_cover_bottom_hook(title: str, reference_title: str, body: str) -> str:
+    for cand in (reference_title, title):
+        txt = display_text(cand)
+        if '？' in txt or '?' in txt:
+            seg = re.split(r'[？?]', txt)[0].strip() + '？'
+            if 4 <= len(seg) <= 16:
+                return seg
+    parts = [p.strip() for p in re.split(r'[。！？!?\n]+', body or '') if len(p.strip()) >= 4]
+    if parts:
+        first = re.split(r'[，,；;]', parts[0])[0].strip()
+        if first:
+            return first[:14]
+    return display_text(reference_title or title)[:14]
+
+
+def cover_title(px, canvas, title, cx, cy, width, preferred_size):
+    _sticker_text_block(px, canvas, title, cx, cy, width, preferred_size, max_rows=2)
+
+
+def cover_image(px, path, size, title, sprites, character, colors, *, body='', reference_title=''):
     width, height = size
     portrait = height > width
-    base, thin, thick, light, ground = colors
-    low = Image.new('RGBA', (width // px.S, height // px.S), base)
-    w, h = low.size
-    draw = ImageDraw.Draw(low)
-    for x in range(0, w, 7):
-        draw.line((x, 0, x, h), fill=thin if x % 28 else thick)
-    for y in range(0, h, 7):
-        draw.line((0, y, w, y), fill=thin if y % 28 else thick)
-    cx, cy = (w * .54, h * .61) if portrait else (w * .735, h * .50)
-    radius = int(min(w, h) * .27)
-    px.glow(low, cx, cy, radius * 1.33, light, 65, ry=radius * 1.13)
-    draw.ellipse((cx - radius, cy + radius * .88, cx + radius, cy + radius * 1.12), fill=ground)
-    rng = random.Random(18)
-    for _ in range(13):
-        angle = rng.uniform(0, math.tau)
-        rad = radius * rng.uniform(.86, 1.35)
-        x, y = cx + math.cos(angle) * rad, cy + math.sin(angle) * rad
-        draw.rectangle((x - 1, y - 4, x + 1, y + 4), fill=COVER_GOLD)
-        draw.rectangle((x - 4, y - 1, x + 4, y + 1), fill=COVER_GOLD)
-    positions = ((.04, -.06, 1.80), (.64, .50, 1.00))
-    for brush, (dx, dy, scale) in zip(sprites, positions):
-        image_size = round(radius * scale)
-        px.put(low, brush.resize((image_size, image_size), Image.Resampling.NEAREST),
-               cx + dx * radius, cy + dy * radius)
-    px.draw_char(low, character, cx - radius * .72, cy + radius * 1.09, 0, scale=2)
-    canvas = low.resize(size, Image.Resampling.NEAREST)
-    if portrait:
-        cover_title(px, canvas, title, width * .5, height * .202, width * .82, 106)
-    else:
-        cover_title(px, canvas, title, width * .275, height * .49, width * .43, 102)
+    # Clean warm-cream notebook grid paper matching the reference 3:4 & 4:3 cover pattern
+    grid_bg = (252, 249, 242)
+    grid_line = (224, 206, 178)
+    canvas = Image.new('RGBA', (width, height), grid_bg + (255,))
+    draw = ImageDraw.Draw(canvas)
+    cell = 44 if portrait else 48
+    for x in range(0, width, cell):
+        draw.line((x, 0, x, height), fill=grid_line + (195,), width=2)
+    for y in range(0, height, cell):
+        draw.line((0, y, width, y), fill=grid_line + (195,), width=2)
+    # Subtle corner speckle flecks (clean breathing space)
+    rng = random.Random(2026)
+    for _ in range(18):
+        side_x = rng.randint(12, int(width * 0.08)) if rng.random() < 0.5 else rng.randint(int(width * 0.92), width - 12)
+        side_y = rng.randint(16, height - 16)
+        r = rng.choice((3, 4, 5))
+        dot_c = (242, 204, 48, 220) if rng.random() < 0.25 else (44, 38, 34, 210)
+        draw.ellipse((side_x - r, side_y - r, side_x + r, side_y + r), fill=dot_c)
+
+    # 1) Top thick white-sticker-outlined bold headline
+    top_y = int(height * (0.145 if portrait else 0.165))
+    _sticker_text_block(px, canvas, display_text(title)[:14], width // 2, top_y,
+                        int(width * 0.84), 108 if portrait else 102, max_rows=2)
+
+    # 2) Middle paired pixel props + bidirectional comparison arrow + cream bordered label plaques
+    mid_y = int(height * (0.52 if portrait else 0.50))
+    spread = int(width * (0.25 if portrait else 0.22))
+    prop_sz = int(min(width, height) * (0.27 if portrait else 0.26))
+    left_sprite = sprites[0] if sprites else cover_sprite(px, 'shield')
+    right_sprite = sprites[1] if len(sprites) > 1 else cover_sprite(px, 'coin')
+    px.put(canvas, left_sprite.resize((prop_sz, prop_sz), Image.Resampling.NEAREST), width // 2 - spread, mid_y)
+    px.put(canvas, right_sprite.resize((prop_sz, prop_sz), Image.Resampling.NEAREST), width // 2 + spread, mid_y)
+
+    # Crisp pixel-style bidirectional arrow ↔ between left and right prop clusters
+    ay = mid_y + int(prop_sz * 0.18)
+    ax = width // 2
+    aw = int(width * 0.048)
+    ah = 14
+    arrow_pts = [
+        (ax - aw, ay), (ax - aw + 22, ay - ah - 8), (ax - aw + 22, ay - ah // 2),
+        (ax + aw - 22, ay - ah // 2), (ax + aw - 22, ay - ah - 8), (ax + aw, ay),
+        (ax + aw - 22, ay + ah + 8), (ax + aw - 22, ay + ah // 2),
+        (ax - aw + 22, ay + ah // 2), (ax - aw + 22, ay + ah + 8),
+    ]
+    draw.polygon(arrow_pts, fill=(132, 186, 255, 255), outline=(36, 32, 28, 255))
+
+    # Cream rounded pixel-bordered label plaques underneath each prop
+    lbl_l, lbl_r = _extract_cover_pair_labels(body, f'{reference_title} {title}')
+    plaque_y = mid_y + prop_sz // 2 + (54 if portrait else 44)
+    plaque_w = int(width * (0.37 if portrait else 0.30))
+    plaque_h = 68 if portrait else 62
+    plaque_font = px.font(34 if portrait else 32)
+    for pcx, lbl in ((width // 2 - spread, lbl_l), (width // 2 + spread, lbl_r)):
+        box = (pcx - plaque_w // 2, plaque_y - plaque_h // 2, pcx + plaque_w // 2, plaque_y + plaque_h // 2)
+        draw.rounded_rectangle((box[0] + 5, box[1] + 5, box[2] + 5, box[3] + 5), radius=14, fill=(176, 158, 132, 145))
+        draw.rounded_rectangle(box, radius=14, fill=(254, 244, 214, 255), outline=(44, 38, 34, 255), width=4)
+        draw.text((pcx, plaque_y), display_text(lbl)[:9], font=plaque_font, fill=(34, 30, 26, 255), anchor='mm')
+
+    # 3) Bottom punchy hook/question in matching white-sticker-outlined bold style
+    hook = _extract_cover_bottom_hook(title, reference_title, body)
+    if hook and hook != display_text(title):
+        bot_y = int(height * (0.87 if portrait else 0.875))
+        _sticker_text_block(px, canvas, hook, width // 2, bot_y,
+                            int(width * 0.78), 64 if portrait else 56, max_rows=2)
+
     canvas.convert('RGB').save(path, 'PNG')
 
 
@@ -296,8 +382,10 @@ def render_covers(px, directory, title, body, *, palette=0, variant='arcade', re
     colors = variant_palettes.get(variant, COVER_COLORS[palette % len(COVER_COLORS)])
     accent = PALETTES[palette % len(PALETTES)][3]
     character, _ = variant_characters(px, variant, accent)
-    cover_image(px, directory / 'cover-portrait.png', PORTRAIT_COVER, title, sprites, character, colors)
-    cover_image(px, directory / 'cover-landscape.png', LANDSCAPE_COVER, title, sprites, character, colors)
+    cover_image(px, directory / 'cover-portrait.png', PORTRAIT_COVER, title, sprites, character, colors,
+                body=body, reference_title=reference_title)
+    cover_image(px, directory / 'cover-landscape.png', LANDSCAPE_COVER, title, sprites, character, colors,
+                body=body, reference_title=reference_title)
 
 
 def find_transcribe_script(skill_dir: Path) -> Path | None:
@@ -391,7 +479,7 @@ def cue_time(beat, captions, timeline=None):
     return aligned_time(timeline, cue, beat['start'], beat['end'], default)
 
 
-def _tint_and_fit_bg(px, raw_bg, variant: str, palette: int) -> Image.Image:
+def _tint_and_fit_bg(px, raw_bg, variant: str, palette: int, *, tone: str | None = None) -> Image.Image:
     """Adapt an official pixkit background to current (LW, LH) without destructive sliver cropping."""
     if isinstance(raw_bg, tuple):
         raw_bg = raw_bg[0]
@@ -421,8 +509,12 @@ def _tint_and_fit_bg(px, raw_bg, variant: str, palette: int) -> Image.Image:
         draw.line((0, floor_y, px.LW, floor_y), fill=PALETTES[palette][3] + (140,))
         bg = composed
 
-    # Distinct atmospheric grading per variant
-    if variant == 'console':
+    # Distinct atmospheric grading per variant + explicit user warm/cool tone directive
+    if tone == 'warm':
+        tint_color, tint_alpha = (118, 44, 18), 0.48
+    elif tone == 'cool':
+        tint_color, tint_alpha = (8, 56, 86), 0.50
+    elif variant == 'console':
         tint_color, tint_alpha = (6, 68, 72), 0.56
     elif variant == 'quest':
         tint_color, tint_alpha = (96, 46, 18), 0.44
@@ -440,7 +532,7 @@ def _tint_and_fit_bg(px, raw_bg, variant: str, palette: int) -> Image.Image:
     return bg
 
 
-def build_stage_backgrounds(px, variant: str, palette: int) -> dict[str, Image.Image]:
+def build_stage_backgrounds(px, variant: str, palette: int, *, tone: str | None = None) -> dict[str, Image.Image]:
     """Generate full library of official pixkit backgrounds tuned for variant & aspect ratio."""
     orig = (px.LW, px.LH)
     px.LW, px.LH = 480, 270
@@ -466,7 +558,7 @@ def build_stage_backgrounds(px, variant: str, palette: int) -> dict[str, Image.I
         raw['city'] = raw['classroom']
     elif variant == 'quest':
         raw['city'] = raw['land']
-    return {name: _tint_and_fit_bg(px, img, variant, palette) for name, img in raw.items()}
+    return {name: _tint_and_fit_bg(px, img, variant, palette, tone=tone) for name, img in raw.items()}
 
 
 def variant_characters(px, variant, accent):
@@ -705,17 +797,23 @@ def draw_variant_chrome(px, canvas, variant, accent, part, parts, t, beat_start,
             _draw_pill_badge(px, canvas, px.W // 2, 138, persona_display, (24, 20, 38), (242, 246, 255), font_size=18)
 
 
-def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis, timeline, persona=None):
+def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis, timeline, persona=None, *, tone=None, pace=None):
     """Build official-grade pixel scenes supporting both 16:9 native and 9:16 portrait."""
     landscape = px.W > px.H
-    backgrounds = build_stage_backgrounds(px, variant, palette)
+    backgrounds = build_stage_backgrounds(px, variant, palette, tone=tone)
     accent = PALETTES[palette][3]
     host, other = variant_characters(px, variant, accent)
     idle = host['idle']
     head_img = idle.crop((0, 0, idle.width, min(16, idle.height))).resize((64, 52), Image.Resampling.NEAREST)
     vig = px.vignette() if variant == 'console' else None
-    panel_fill = (10, 32, 38) if variant == 'console' else (56, 28, 18) if variant == 'quest' else (22, 15, 34)
-    panel_border = (96, 240, 210) if variant == 'console' else (244, 174, 84) if variant == 'quest' else accent
+    if tone == 'warm':
+        panel_fill, panel_border = (56, 26, 18), (255, 174, 86)
+    elif tone == 'cool':
+        panel_fill, panel_border = (10, 30, 44), (96, 224, 248)
+    else:
+        panel_fill = (10, 32, 38) if variant == 'console' else (56, 28, 18) if variant == 'quest' else (22, 15, 34)
+        panel_border = (96, 240, 210) if variant == 'console' else (244, 174, 84) if variant == 'quest' else accent
+    emphasis_terms = split_emphasis_terms(emphasis)
     persona_name = display_text((persona or {}).get('name') or '')[:10]
     persona_display = display_text((persona or {}).get('display') or '')[:22]
     progress = 20
@@ -741,10 +839,12 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
         subline = display_text(beat.get('subline') or '')
         stamp_text = display_text(beat.get('stamp') or '')
         spoken_text = display_text(beat.get('text') or '')
-        term = emphasis if emphasis and emphasis in spoken_text else (beat.get('cue') or '')
+        matched_emph = next((kw for kw in emphasis_terms if kw in spoken_text), '')
+        term = matched_emph or (beat.get('cue') or '')
         spoken_at = cue_time({**beat, 'cue': term}, captions, timeline)
         trigger = min(end - min(.10, (end - start) / 3), spoken_at)
-        reveal_t = start + min(.12, (end - start) * .12)
+        reveal_ratio = .07 if pace == 'fast' else (.18 if pace == 'slow' else .12)
+        reveal_t = start + min(reveal_ratio, (end - start) * reveal_ratio)
         sound = LAYOUT_SOUNDS.get(layout) or SCENE_SOUNDS.get(kind, 'item')
         motif = PROP_NAMES.get(beat.get('motif', 'light'), 'star')
         sprite = cover_sprite(px, motif)
@@ -765,7 +865,8 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                      display_text(text)[:8])
                     for i, text in enumerate(lm_list[:4])
                 ]
-                sidescroll = px.SideScroll(start, lm_tuples, host, v=82, hero_x=130, ground=222)
+                scroll_v = 108 if pace == 'fast' else (62 if pace == 'slow' else 82)
+                sidescroll = px.SideScroll(start, lm_tuples, host, v=scroll_v, hero_x=130, ground=222)
             finally:
                 px.LW, px.LH = orig_dims
 
@@ -1248,7 +1349,7 @@ def timed_subtitles(px, captions, beats, emphasis, size):
         beat = next((item for item in beats if item['start'] < end and item['end'] > start), None)
         cues = []
         if emphasis:
-            cues.extend(t.strip() for t in re.split(r'[、，,]', emphasis) if t.strip())
+            cues.extend(split_emphasis_terms(emphasis))
         if beat:
             cues.extend(beat.get('keywords') or [])
             if beat.get('cue'):
@@ -1294,7 +1395,11 @@ def render(manifest_path: Path, skill_dir: Path):
     if not spec.get('external_covers'):
         render_covers(px, directory, title, body, palette=palette, variant=variant, reference_title=generic_title)
     print('PROGRESS 20', flush=True)
-    scenes = game_scenes(px, beats, captions, duration, title, variant, palette, options.get('emphasis', ''), timeline, persona=persona)
+    scenes = game_scenes(
+        px, beats, captions, duration, title, variant, palette,
+        options.get('emphasis', ''), timeline, persona=persona,
+        tone=options.get('tone'), pace=options.get('pace'),
+    )
     cuts = [beat['start'] for beat in beats[1:]]
     sub_size = (46 if options.get('large_captions') else 38) if landscape else (40 if options.get('large_captions') else 34)
     sub_y = (px.H - 76) if landscape else 1188

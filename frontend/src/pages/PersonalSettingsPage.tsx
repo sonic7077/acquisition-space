@@ -19,6 +19,10 @@ type PersonalChanjingConfig = {
   app_id: string;
   secret_key_configured: boolean;
   enabled: boolean;
+  audio_enabled?: boolean;
+  voice_id?: string;
+  voice_name?: string;
+  voice_source?: 0 | 1;
 };
 type PersonalChanjingState = {
   personal_config: PersonalChanjingConfig;
@@ -393,6 +397,10 @@ export default function PersonalSettingsPage(c: Ctx) {
     const payload: Row = {
       app_id: String(f.get("app_id") || "").trim(),
       enabled: f.get("enabled") === "on",
+      audio_enabled: f.get("audio_enabled") === "on",
+      voice_id: String(f.get("voice_id") || "").trim(),
+      voice_name: String(f.get("voice_name") || "").trim(),
+      voice_source: Number(f.get("voice_source") || 0) === 1 ? 1 : 0,
     };
     const secretKey = String(f.get("secret_key") || "").trim();
     if (secretKey) payload.secret_key = secretKey;
@@ -1030,6 +1038,10 @@ export default function PersonalSettingsPage(c: Ctx) {
                       pCfg.app_id,
                       pCfg.secret_key_configured,
                       pCfg.enabled,
+                      pCfg.audio_enabled,
+                      pCfg.voice_id,
+                      pCfg.voice_name,
+                      pCfg.voice_source,
                     ])}
                     onSubmit={submitPersonalChanjingSettings}
                     className="settings-form"
@@ -1065,6 +1077,38 @@ export default function PersonalSettingsPage(c: Ctx) {
                       />
                       启用我的个人禅境数字人配置（优先使用个人凭证，与其他成员完全隔离）
                     </label>
+                    <label className="check-row">
+                      <input
+                        name="audio_enabled"
+                        type="checkbox"
+                        defaultChecked={Boolean(pCfg.audio_enabled)}
+                      />
+                      启用我的个人禅境音频（视频生成配音中可直接选择禅境音频）
+                    </label>
+                    <Field label="个人默认禅境音色 ID（可选，留空自动选用禅境公共音色）">
+                      <input
+                        name="voice_id"
+                        maxLength={120}
+                        autoComplete="off"
+                        defaultValue={pCfg.voice_id || ""}
+                        placeholder="可填禅境公共音色或定制克隆音色 ID"
+                      />
+                    </Field>
+                    <Field label="个人默认禅境音色名称（可选）">
+                      <input
+                        name="voice_name"
+                        maxLength={80}
+                        autoComplete="off"
+                        defaultValue={pCfg.voice_name || ""}
+                        placeholder="便于在视频生成配音列表中识别"
+                      />
+                    </Field>
+                    <Field label="个人禅境音色来源">
+                      <select name="voice_source" defaultValue={String(pCfg.voice_source ?? 0)}>
+                        <option value="0">禅境公共音色</option>
+                        <option value="1">禅境主站定制克隆音色</option>
+                      </select>
+                    </Field>
                     <div className="form-actions start">
                       <button type="submit" className="primary" disabled={chanjingBusy}>
                         {chanjingBusy ? "保存中…" : "保存个人禅境配置"}

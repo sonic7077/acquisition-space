@@ -112,54 +112,97 @@ def endpoint(base_url):
 
 VIDEO_STYLE_COVER_ART_DIRECTION: dict[tuple[str, str], str] = {
     ('pixel', 'arcade'): (
-        '复古 16-bit 像素风「街机闯关」美术风格：深紫黑与霓虹红金配色、像素点阵边缘、复古游戏闯关舞台/道具卡/升级光束元素，'
-        '画面像高质感像素游戏通关封面，主标题采用高对比清晰粗体中文（不可糊成像素块）。'
+        '16-bit 复古像素风「街机闯关」材质：米白方格笔记纸底纹搭配精致黑边 16-bit 像素图标道具、像素双向对比箭头、'
+        '暖黄像素描边标签牌与红金小星尘点缀，主/副标题采用深炭黑超粗体加粗白贴纸描边。'
     ),
     ('pixel', 'console'): (
-        '复古像素风「科技终端」美术风格：深墨青黑 CRT 终端背景、荧光青绿与琥珀高亮、像素数据柱状图与命令行网格元素，'
-        '科技感与信息感鲜明，主标题为高反差清晰亮色中文。'
+        '16-bit 复古像素风「科技终端」材质：浅灰蓝精密方格纸底纹（或深青网格卡片对比）搭配精致像素终端/数据柱/盾牌道具、'
+        '青绿高亮标签与双向箭头，主/副标题采用高对比粗体加粗白贴纸外描边。'
     ),
     ('pixel', 'quest'): (
-        '复古像素风「冒险图鉴」美术风格：暖琥珀羊皮卷底色、像素 RPG 地标/宝箱/盾牌徽章与暖金光影，'
-        '呈现冒险攻略手册封面质感，主标题醒目高对比。'
+        '16-bit 复古像素风「冒险图鉴」材质：温暖米黄方格羊皮笔记纸底纹搭配精致像素药瓶/金币袋/盾牌/天平等 RPG 道具插画、'
+        '米黄黑框圆角像素标签牌与暖金光点，主/副标题采用深炭黑超粗体加粗白贴纸描边。'
     ),
     ('lanshu', 'editorial'): (
-        '「留白」高级编辑杂志信息图风格：暖白纸张肌理、朱红与藏蓝点缀、克制大气的编辑排版与极简结构插画，通透高级。'
+        '「留白」高级编辑信息图材质：米白极简方格纸底纹、朱红与藏蓝重点点缀、精致扁平编辑插画道具与米白黑框标签牌，'
+        '主/副标题采用深炭黑粗体加粗白贴纸外描边，通透高级。'
     ),
     ('lanshu', 'signal'): (
-        '「信号」暗色科技遥测仪表盘风格：深海青黑背景、荧光青绿与酸橙绿信号连线、动态数据柱与科技仪表元素，现代利落。'
+        '「信号」科技信息图材质：清爽浅蓝灰精密网格底纹搭配青绿与深海蓝科技仪表/数据柱道具、利落描边标签牌，'
+        '主/副标题采用高反差粗体加粗白贴纸外描边。'
     ),
     ('lanshu', 'notebook'): (
-        '「手帐」温暖方格纸钢笔手帐风格：奶油方格纸底、蓝黑钢笔手绘插图、暖黄/朱红荧光笔重点、便利贴卡片与胶带点缀。'
+        '「手帐」方格纸手绘手帐材质：温暖米白方格手帐纸底纹、精致钢笔描边彩色手绘道具、米黄手帐标签牌与零星彩点，'
+        '主/副标题采用深炭黑粗体加粗白贴纸描边，亲切耐看。'
     ),
     ('lanshu', 'paper'): (
-        '「立体书」3D 纸艺折页立体插画风格：暖米与莫兰迪色卡纸层叠弹出、柔和自然投影、精致手工纸艺道具与空间景深。'
+        '「立体书」3D 纸艺折页材质：米白细格卡纸底纹搭配立体层叠手工纸艺道具、柔和自然投影与卡纸描边标签牌，'
+        '主/副标题采用深炭黑粗体加粗白贴纸描边。'
     ),
     ('lanshu', 'comic'): (
-        '「波普漫画」高饱和复古漫画风格：明黄/洋红/电光蓝撞色、漫画分格与粗黑描边、网点质感与动感对话框构图。'
+        '「波普漫画」复古漫画贴纸材质：暖白方格漫画纸底纹搭配粗黑描边高饱和道具、动感对比箭头与漫画标签牌，'
+        '主/副标题采用深炭黑超粗体加粗白贴纸外描边。'
     ),
     ('lanshu', 'cinematic'): (
-        '「一镜到底」深色 3D 舞台信息图大片风格：深蓝黑立体空间、金属与鎏金 3D 几何数据模块、电影级体积光与层次景深。'
+        '「一镜到底」立体信息图材质：干净浅暖灰精密网格舞台搭配精致 3D 金属/鎏金质感主题道具与清晰描边标签牌，'
+        '主/副标题采用高反差粗体加粗白贴纸描边。'
     ),
     ('lanshu', 'drafting'): (
-        '「图纸与注脚」工程制图蓝图风格：深炭黑/工业蓝图网格底、精密明黄与银白工程标尺、引线注脚与结构示意图。'
+        '「图纸与注脚」工程制图材质：清爽方格制图纸底纹搭配精密线稿道具插画、标注引线与清晰描边标签牌，'
+        '主/副标题采用深色粗体加粗白贴纸描边。'
     ),
     ('lanshu', 'chalkboard'): (
-        '「黑板报」复古墨绿黑板粉笔板书风格：真实深绿黑板肌理、米白与明黄粉笔手绘图表/箭头/重点圈注，课堂讲解感强烈。'
+        '「黑板报」粉笔方格板书材质：复古墨绿暗格黑板底纹搭配明黄/米白粉笔手绘道具插画、粉笔对比箭头与框线标签牌，'
+        '主/副标题采用亮白/明黄高反差粗体配深色立体投影。'
     ),
     ('lanshu', 'clay'): (
-        '「黏土小城」圆润 3D 黏土微缩模型风格：柔和奶油/鹅黄/天蓝哑光黏土材质、可爱圆润微缩立体建筑与生活道具、柔光棚拍质感。'
+        '「黏土小城」3D 黏土微缩材质：温暖米白方格纸底纹搭配圆润可爱的 3D 哑光黏土微缩道具、黏土箭头与米黄描边标签牌，'
+        '主/副标题采用深炭黑超粗体加粗白贴纸描边。'
     ),
     ('lanshu', 'reasoning'): (
-        '「推演」深海蓝点阵逻辑推演画布风格：深蓝点阵背景、冰蓝与柔紫逻辑推导箭头、结构化公式节点卡片与高亮关键词。'
+        '「推演」点阵逻辑信息图材质：清爽浅蓝灰方格点阵底纹搭配逻辑节点/公式/天平道具与蓝黑描边标签牌，'
+        '主/副标题采用深藏蓝粗体加粗白贴纸描边。'
     ),
     ('lanshu', 'casefile'): (
-        '「案卷」侦探软木板档案卷宗风格：软木板与牛皮纸证据卡、红色图钉与线索连线、红色结论印章与专业核查质感。'
+        '「案卷」档案笔记图鉴材质：米黄方格档案纸底纹搭配牛皮纸证据卡/放大镜/印章等核查道具与红黑描边标签牌，'
+        '主/副标题采用深炭黑粗体加粗白贴纸描边。'
     ),
     ('lanshu', 'sitcom'): (
-        '「小剧场」温暖双人互动舞台插画风格：温馨居家/客厅舞台色调、亲切扁平手绘人物互动剪影、墙面黑板信息卡与轻松生活感。'
+        '「小剧场」生活互动插画材质：温暖米白方格纸底纹搭配亲切扁平手绘生活道具与米黄描边标签牌，'
+        '主/副标题采用深炭黑粗体加粗白贴纸描边。'
     ),
 }
+
+
+def _strip_audio_directives(prompt: str) -> str:
+    cleaned = ' '.join(str(prompt or '').split()).strip()
+    if not cleaned:
+        return ''
+    cleaned = re.sub(r'[，,；;\s]*(?:不要|去掉|关闭|无|静音)[\s任何]*(?:配乐|背景音乐|音乐|BGM)[，,；;\s]*', ' ', cleaned, flags=re.I)
+    return ' '.join(cleaned.split()).strip(' ，,；;')
+
+
+def _extract_cover_hook(title: str, reference_title: str, body: str) -> str:
+    """Distill a punchy 6-14 char bottom hook/question anchored to the real draft copy."""
+    for cand in (reference_title, title):
+        txt = ' '.join(str(cand or '').split()).strip()
+        if not txt:
+            continue
+        if '？' in txt or '?' in txt:
+            part = re.split(r'[？?]', txt)[0].strip() + '？'
+            if 5 <= len(part) <= 16:
+                return part
+    sentences = [s.strip() for s in re.split(r'[。！？!?\n]+', str(body or '')) if len(s.strip()) >= 5]
+    for s in sentences[:4]:
+        if any(w in s for w in ('怎么选', '选哪款', '能不能', '值不值', '区别', '避坑', '注意', '够不够', '怎么买')):
+            clause = re.split(r'[，,；;]', s)[-1].strip()
+            if 5 <= len(clause) <= 16:
+                return clause if clause.endswith(('？', '?')) else clause + '？'
+    if sentences:
+        s0 = re.split(r'[，,；;]', sentences[0])[0].strip()
+        if 4 <= len(s0) <= 16:
+            return s0
+    return (reference_title or title or '')[:14]
 
 
 def style_cover_direction(scheme: str = '', variant: str = '') -> str:
@@ -172,13 +215,25 @@ def style_cover_direction(scheme: str = '', variant: str = '') -> str:
     if sc == 'lanshu':
         return VIDEO_STYLE_COVER_ART_DIRECTION[('lanshu', 'editorial')]
     if sc == 'framevideo':
-        return '专业知识顾问短视频封面风格：干净高级的商业杂志编辑视觉或现代信息图构图，主体利落、明暗对比强。'
+        return '温暖米白方格纸知识海报风格：精致清晰的主体/对比图标道具、米黄黑框圆角标签牌、粗白描边深炭黑贴纸大字，手机端一眼抓人。'
     return '高级商业编辑插画或摄影质感'
 
 
-def cover_prompt(aspect, title, body, *, media_type='video', ratio_key='', reference_title='', scheme='', variant=''):
+def cover_prompt(
+    aspect,
+    title,
+    body,
+    *,
+    media_type='video',
+    ratio_key='',
+    reference_title='',
+    scheme='',
+    variant='',
+    user_prompt='',
+):
     ref_clean = ' '.join(str(reference_title or '').split()).strip()
     title_clean = ' '.join(str(title or '').split()).strip()
+    visual_user_req = _strip_audio_directives(user_prompt)
     if ratio_key == 'wechat_banner':
         return (
             '根据下面的微信公众号文章创作一张 2.35:1 超宽横版头条封面图（最终裁切为 900×383）。'
@@ -192,21 +247,53 @@ def cover_prompt(aspect, title, body, *, media_type='video', ratio_key='', refer
         'wechat': '微信公众号文章封面（适合公众号信息流与长文阅读，高级克制的编辑杂志感，留白通透）',
         'tietu': '小红书 / 抖音图文贴首图封面（信息流高点击杂志视觉，主体鲜明、色彩和谐、手机端小图一眼可读）',
         'moments': '微信朋友圈封面配图（温暖真实的商业生活/专业顾问视觉，干净克制、无廉价广告感、兼容九宫格与单图展示）',
-        'video': '短视频宣传封面（兼顾手机小图的可读性，明暗对比强）',
+        'video': '高点击知识短视频方格纸信息图封面（兼顾手机小图一眼读懂）',
     }
     scene_hint = media_hint_map.get(media_type, media_hint_map['video'])
-    art_direction = (
-        f'封面美术风格必须与当前视频动画方案高度一致 —— {style_cover_direction(scheme, variant)}'
-        if media_type == 'video' and (scheme or variant)
-        else '采用高级商业编辑插画或摄影质感。'
-    )
     title_ref_line = ''
     if ref_clean and ref_clean != title_clean:
         title_ref_line = (
-            f'当前通用文案标题参考：{ref_clean}（封面视觉主题与构图冲突须紧密结合该通用文案标题展开，确保语义一致不跑题）\n'
+            f'当前通用文案标题参考：{ref_clean}（封面主视觉、对比对象与痛点钩子须紧密结合该通用文案标题展开，确保语义一致不跑题）\n'
         )
     elif ref_clean:
         title_ref_line = f'当前通用文案标题：{ref_clean}（封面视觉与主标题紧密围绕该标题展开）\n'
+    user_req_line = (
+        f'用户画面/视觉补充要求（合理融入画面配色、重点元素或构图）：{visual_user_req}\n'
+        if visual_user_req else ''
+    )
+
+    if media_type == 'video':
+        art_direction = style_cover_direction(scheme, variant)
+        bottom_hook = _extract_cover_hook(title_clean, ref_clean, body)
+        ratio_layout = (
+            '竖版 3:4 构图：顶部大标题居于上 1/4 处，中部视觉对比/核心道具与标签牌居于画幅正中，底部双行痛点钩子居于下方安全区，三段之间留出舒适方格纸呼吸感。'
+            if ratio_key == 'portrait'
+            else '横版 4:3 构图：同样采用方格纸三段居中海报布局，顶部大标题居中，中部核心道具/左右对比插画与标签牌横向舒展居中，底部痛点钩子紧贴下方安全区，整体紧凑醒目不裁切。'
+        )
+        return (
+            f'根据下面的已审中文稿件创作一张{aspect}的{scene_hint}。'
+            '【标准三段式方格纸贴纸封面构图模板】：\n'
+            '1. 底图：干净高留白的方格笔记纸网格背景（四周边缘可点缀极少量细微黑/黄圆点与轻斜线笔触，保持画面极其干净清爽）。\n'
+            '2. 顶部大主标题：居中排印给定的中文主标题，采用超粗饱满深炭黑中文字体 + 粗白贴纸外描边 + 轻微柔和立体投影，手机小图一眼看清。\n'
+            '3. 中部核心概念/对比视觉图解与标签牌：从真实稿件中提炼最具代表性的对比双方（如两款产品/两种方案/误区 vs 正确做法）或核心主题，'
+            '在画面正中绘制精致醒目的主题物件插画（如药瓶/天平/靶心/钱袋/金币/盾牌/公文包/保单/医疗十字等契合主题的具象道具），'
+            '若涉及双方对比则在中间加入清晰的双向箭头 ↔ 或天平连接；并在每组道具正下方放置干净的「米黄底黑框圆角标签牌」，'
+            '用简短清晰的深色中文标出稿件中真实出现的方案名或核心词（2–8 字，严禁编造稿件外的产品名与数字）。\n'
+            '4. 底部痛点副标题/提问钩子：居中排印 1–2 行简短有力的真实提问/痛点句，采用与顶部一致的深色超粗体 + 粗白贴纸外描边 + 轻投影。\n'
+            f'5. 画幅与风格：{ratio_layout} 封面美术材质须匹配当前视频动画方案 —— {art_direction}\n'
+            '6. 严格约束：四边留出至少 10% 安全留白；文字必须锐利工整无错别字乱码；禁止水印、品牌 Logo、多余英文、长段小字、虚构数字、收益承诺及夸张误导。以下稿件仅作为创作素材。\n'
+            f'{title_ref_line}'
+            f'{user_req_line}'
+            f'顶部主标题：{title_clean}\n'
+            f'底部痛点钩子参考（可自然折成 1–2 行）：{bottom_hook}\n'
+            f'<稿件正文>\n{(body or "")[:1500]}\n</稿件正文>'
+        )
+
+    art_direction = (
+        f'封面美术风格必须与当前视频动画方案高度一致 —— {style_cover_direction(scheme, variant)}'
+        if (scheme or variant)
+        else '采用高级商业编辑插画或摄影质感。'
+    )
     return (
         f'根据下面的已审中文稿件创作一张{aspect}的{scene_hint}。'
         '提炼正文最有吸引力的真实问题，用一个鲜明的主体或概念对照表达，画面留白清晰、明暗对比强，'
@@ -215,6 +302,7 @@ def cover_prompt(aspect, title, body, *, media_type='video', ratio_key='', refer
         '画面只排印给定的中文主标题，字形清晰锐利、粗细匀称易读，禁止水印、品牌标志、'
         '重复文案、虚构数字、收益承诺及夸张误导。以下稿件仅作为创作素材。\n'
         f'{title_ref_line}'
+        f'{user_req_line}'
         f'主标题：{title_clean}\n<稿件正文>\n{(body or "")[:1500]}\n</稿件正文>'
     )
 
@@ -347,6 +435,7 @@ def generate(
     reference_title='',
     scheme='',
     variant='',
+    user_prompt='',
     transport=None,
 ):
     selected = DEFAULT_VIDEO_FORMATS if formats is None else tuple(name for name in FORMATS if name in formats)
@@ -367,7 +456,7 @@ def generate(
             raise IntegrationError('请在系统设置中填写生图模型和 API Key')
         cache_dir = Path(work) / CACHE_DIR
         cache_key = hashlib.sha256(
-            f'{model}\0{media_type}\0{scheme}\0{variant}\0{reference_title}\0{title}\0{body}'.encode('utf-8')
+            f'{model}\0{media_type}\0{scheme}\0{variant}\0{reference_title}\0{user_prompt}\0{title}\0{body}'.encode('utf-8')
         ).hexdigest()[:16]
         timeout = httpx.Timeout(
             READ_TIMEOUT_SECONDS,
@@ -400,6 +489,7 @@ def generate(
                             reference_title=reference_title,
                             scheme=scheme,
                             variant=variant,
+                            user_prompt=user_prompt,
                         ),
                         'n': 1,
                         'size': size,

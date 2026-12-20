@@ -1,14 +1,112 @@
-"""Per-user bindings to personal cloned voices on the Chanjing site."""
+"""Chanjing audio configuration, voice catalog, and per-user personal voice bindings."""
 from fastapi import Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from .chanjing_person import effective_chanjing_settings, get_user_chanjing_config
 from .db import Record, now
-from .integrations.chanjing import ChanjingClient, ChanjingError, error_message, object_data
+from .integrations.chanjing import (
+    ChanjingClient,
+    ChanjingError,
+    configured_credentials,
+    error_message,
+    object_data,
+)
 from .security import admin_only
 
 
 def binding_key(user_id):
     return f'chanjing-voice:{user_id}'
+
+
+def chanjing_audio_settings(db) -> dict:
+    row = db.get(Record, 'system-settings')
+    return dict((row.payload or {}).get('chanjing_audio') or {}) if row else {}
+
+
+def _decrypt_creds(cfg: dict, secrets, *, fallback: bool = False):
+    try:
+        creds = configured_credentials(cfg, secrets, fallback=fallback)
+    except (ChanjingError, OSError):
+        return ()
+    return creds if creds and all(creds) else ()
+
+
+def chanjing_audio_credentials_for_admin(db, secrets) -> tuple[tuple[str, str] | tuple[()], str]:
+    """Resolve credentials for admin Chanjing Audio testing/browsing: own creds first, else Digital Human creds."""
+    from .pixel_media import framevideo_credentials_for_config, framevideo_settings
+
+    sys_audio = chanjing_audio_settings(db)
+    if sys_audio.get('app_id') and sys_audio.get('secret_key_encrypted'):
+        creds = _decrypt_creds(sys_audio, secrets, fallback=False)
+        if creds:
+            return creds, 'chanjing_audio'
+    fv_creds = framevideo_credentials_for_config(secrets, framevideo_settings(db))
+    if fv_creds:
+        return fv_creds, 'framevideo'
+    return (), 'none'
+
+
+def effective_chanjing_audio_settings(db, user, secrets):
+    """Resolve effective Chanjing Audio config/credentials for video generation.
+
+    Priority:
+    1. User's personal Chanjing config when personal `audio_enabled` is True and personal creds are valid.
+    2. System `chanjing_audio` config when `enabled` is True (using its own creds, or falling back to
+       user's personal Chanjing creds, or system Digital Human `framevideo` creds).
+    """
+    from .pixel_media import framevideo_credentials_for_config, framevideo_settings
+
+    if user is not None:
+        personal = get_user_chanjing_config(db, getattr(user, 'id', None))
+        if personal.get('audio_enabled') and personal.get('app_id') and personal.get('secret_key_encrypted'):
+            creds = _decrypt_creds(personal, secrets, fallback=False)
+            if creds:
+                return {
+                    'enabled': True,
+                    'voice_id': str(personal.get('voice_id') or '').strip(),
+                    'voice_name': str(personal.get('voice_name') or '').strip(),
+                    'voice_source': 1 if int(personal.get('voice_source') or 0) == 1 else 0,
+                }, creds, 'personal'
+
+    sys_audio = chanjing_audio_settings(db)
+    if sys_audio.get('enabled'):
+        if sys_audio.get('app_id') and sys_audio.get('secret_key_encrypted'):
+            creds = _decrypt_creds(sys_audio, secrets, fallback=False)
+            if creds:
+                return sys_audio, creds, 'chanjing_audio'
+        if user is not None:
+            personal = get_user_chanjing_config(db, getattr(user, 'id', None))
+            if personal.get('enabled') and personal.get('app_id') and personal.get('secret_key_encrypted'):
+                creds = _decrypt_creds(personal, secrets, fallback=False)
+                if creds:
+                    return sys_audio, creds, 'personal'
+        fv_creds = framevideo_credentials_for_config(secrets, framevideo_settings(db))
+        if fv_creds:
+            return sys_audio, fv_creds, 'framevideo'
+
+    return sys_audio, (), 'none'
+
+
+def resolve_chanjing_audio_credentials_for_job(db, user_id: str | None, scope: str | None, secrets):
+    """Resolve Chanjing Audio credentials inside the background worker matching the job's credential scope."""
+    from .pixel_media import framevideo_credentials_for_config, framevideo_settings
+
+    if scope == 'personal' and user_id:
+        personal = get_user_chanjing_config(db, user_id)
+        if (personal.get('audio_enabled') or personal.get('enabled')) and personal.get('app_id') and personal.get('secret_key_encrypted'):
+            creds = _decrypt_creds(personal, secrets, fallback=False)
+            if creds:
+                return creds
+        return ()
+
+    sys_audio = chanjing_audio_settings(db)
+    if not sys_audio.get('enabled'):
+        return ()
+    if scope == 'chanjing_audio' or (sys_audio.get('app_id') and sys_audio.get('secret_key_encrypted')):
+        creds = _decrypt_creds(sys_audio, secrets, fallback=False)
+        if creds:
+            return creds
+    return framevideo_credentials_for_config(secrets, framevideo_settings(db))
 
 
 def voice_binding(db, user, credentials):
@@ -76,6 +174,76 @@ def register(app, get_db, current, audit):
         if not credentials and required:
             raise HTTPException(409, '请先保存数字人的 App ID 和 Secret Key')
         return credentials
+
+    @app.post('/api/settings/chanjing-audio/check')
+    def check_chanjing_audio(user=Depends(current), db=Depends(get_db)):
+        admin_only(user)
+        creds, source = chanjing_audio_credentials_for_admin(db, app.state.secrets)
+        if not creds:
+            raise HTTPException(409, '请先填写并保存禅境音频的 App ID / Secret Key（或在「数字人」中配置禅境凭证）')
+        db.commit()
+        try:
+            with ChanjingClient(*creds) as service:
+                info = service.check_audio_connection()
+                try:
+                    custom_voices, _ = service.list_customised_voices(page=1, page_size=20)
+                except ChanjingError:
+                    custom_voices = []
+        except ChanjingError as exc:
+            raise HTTPException(502, error_message(exc)) from None
+        return {
+            'ok': True,
+            'credential_source': source,
+            'common_count': info.get('common_count', 0),
+            'custom_count': len([v for v in custom_voices if v.get('ready')]),
+        }
+
+    @app.get('/api/settings/chanjing-audio/voices')
+    def list_admin_chanjing_audio_voices(page: int = Query(1, ge=1), user=Depends(current), db=Depends(get_db)):
+        admin_only(user)
+        creds, source = chanjing_audio_credentials_for_admin(db, app.state.secrets)
+        if not creds:
+            raise HTTPException(409, '请先填写并保存禅境音频的 App ID / Secret Key（或在「数字人」中配置禅境凭证）')
+        db.commit()
+        try:
+            with ChanjingClient(*creds) as service:
+                common_voices = service.list_common_voices()
+                try:
+                    custom_voices, has_more_custom = service.list_customised_voices(page=page, page_size=20)
+                except ChanjingError:
+                    custom_voices, has_more_custom = [], False
+        except ChanjingError as exc:
+            raise HTTPException(502, error_message(exc)) from None
+        return {
+            'credential_source': source,
+            'common_voices': common_voices,
+            'custom_voices': custom_voices,
+            'has_more_custom': has_more_custom,
+        }
+
+    @app.get('/api/my/chanjing-settings/voices')
+    def list_my_chanjing_voices(page: int = Query(1, ge=1), user=Depends(current), db=Depends(get_db)):
+        _, creds, source = effective_chanjing_settings(db, user, app.state.secrets)
+        if not creds:
+            _, creds, source = effective_chanjing_audio_settings(db, user, app.state.secrets)
+        if not creds:
+            raise HTTPException(409, '请先保存并启用个人禅境 App ID 与 Secret Key，或联系管理员配置禅境凭证')
+        db.commit()
+        try:
+            with ChanjingClient(*creds) as service:
+                common_voices = service.list_common_voices()
+                try:
+                    custom_voices, has_more_custom = service.list_customised_voices(page=page, page_size=20)
+                except ChanjingError:
+                    custom_voices, has_more_custom = [], False
+        except ChanjingError as exc:
+            raise HTTPException(502, error_message(exc)) from None
+        return {
+            'credential_source': source,
+            'common_voices': common_voices,
+            'custom_voices': custom_voices,
+            'has_more_custom': has_more_custom,
+        }
 
     @app.get('/api/settings/framevideo/voice')
     def get_voice_binding(user=Depends(current), db=Depends(get_db)):

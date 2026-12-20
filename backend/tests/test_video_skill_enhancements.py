@@ -359,3 +359,198 @@ def test_lanshu_and_pixel_step_clarity_and_persona_rendering(tmp_path):
         )
         assert (cover_dir / 'cover-portrait.png').is_file()
         assert (cover_dir / 'cover-landscape.png').is_file()
+
+
+def test_director_prompt_directives_take_deterministic_effect():
+    from scripts.video_schemes import render_options, split_emphasis_terms
+    from scripts.video_story import build_storyboard, enrich_storyboard
+
+    sample_prompt = '第二段用柱状图对比保费，节奏紧凑，重点突出等待期和免赔额，暖色调，大字幕，不要配乐，封面文案：两款怎么选'
+    opts = render_options(sample_prompt)
+    assert opts['cover'] == '两款怎么选'
+    assert opts['music'] is False
+    assert opts['tone'] == 'warm'
+    assert opts['large_captions'] is True
+    assert opts['pace'] == 'fast'
+    assert opts['segment_layouts'] == {2: 'bars'}
+    assert opts['emphasis_terms'] == ['等待期', '免赔额']
+    assert split_emphasis_terms('等待期和免赔额、保费') == ['等待期', '免赔额', '保费']
+
+    captions = [
+        [0.0, 2.2, '康乐一生2026和超级玛丽18号怎么选？'],
+        [2.2, 4.6, '先看等待期90天还是180天，差别很大。'],
+        [4.6, 7.2, '再看免赔额和住院保费，不同预算选不同方案。'],
+        [7.2, 9.8, '最后核对健康告知再投保更安心。'],
+    ]
+    body = ''.join(c[2] for c in captions)
+    story = build_storyboard('两款怎么选', body, captions, 9.8, prompt=sample_prompt)
+    assert len(story['beats']) >= 3
+    assert story['beats'][1]['layout'] == 'bars'
+    assert isinstance(story['beats'][1].get('bars'), list) and len(story['beats'][1]['bars']) >= 2
+    assert '等待期' in story['beats'][1]['keywords']
+    assert story['applied_directives']['segment_layouts'] == {'2': 'bars'}
+    assert story['applied_directives']['pace'] == 'fast'
+
+    # Even if an LLM returned a wrong layout on beat #2, enrich_storyboard MUST enforce the user directive
+    raw_llm = {
+        'source': 'ai_storyboard',
+        'beats': [
+            {'start': 0.0, 'end': 3.0, 'layout': 'hero', 'text': captions[0][2], 'headline': '两款对比'},
+            {'start': 3.0, 'end': 6.5, 'layout': 'chalk', 'text': captions[1][2] + captions[2][2], 'headline': '条款说明'},
+            {'start': 6.5, 'end': 9.8, 'layout': 'summary', 'text': captions[3][2], 'headline': '投保总结'},
+        ],
+    }
+    enforced = enrich_storyboard(raw_llm, '两款怎么选', body, captions, prompt=sample_prompt)
+    assert enforced['beats'][1]['layout'] == 'bars'
+    assert 'bars' in enforced['beats'][1]
+    assert '等待期' in enforced['beats'][1]['keywords']
+
+    # Lanshu make_story must split emphasis joined by "和"
+    lanshu_story = lanshu_runtime.make_story(
+        '两款怎么选', captions, enforced, 9.8, emphasis=opts['emphasis'],
+    )
+    assert '等待期' in lanshu_story['lines'][1]['emphasis']
+    assert '免赔额' in lanshu_story['lines'][2]['emphasis']
+
+
+def test_cover_prompt_uses_grid_sticker_comparison_blueprint_and_user_prompt():
+    portrait_p = video_covers.cover_prompt(
+        '竖向 3:4',
+        '两款怎么选',
+        '康乐一生2026和超级玛丽18号对比，药费不够选哪款？',
+        media_type='video',
+        ratio_key='portrait',
+        reference_title='康乐一生2026对比超级玛丽18号怎么选',
+        scheme='pixel',
+        variant='arcade',
+        user_prompt='暖色调，突出药瓶和盾牌对比，不要配乐',
+    )
+    assert '方格笔记纸' in portrait_p
+    assert '粗白贴纸外描边' in portrait_p
+    assert '米黄底黑框圆角标签牌' in portrait_p
+    assert '双向箭头' in portrait_p
+    assert '底部痛点钩子参考' in portrait_p
+    assert '暖色调，突出药瓶和盾牌对比' in portrait_p
+    assert '不要配乐' not in portrait_p
+
+
+def test_chanjing_audio_settings_catalog_and_video_generation(env, monkeypatch):
+    import wave as _wave
+    from backend.app.integrations.chanjing import ChanjingClient
+
+    app, admin, ip, users = env
+    monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'lanshu_runtime_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'framevideo_runtime_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'transition_runtime_ready', lambda: True)
+
+    # Enable ONLY pixel_media + framevideo creds + chanjing_audio (MiniMax disabled!)
+    saved = admin.put('/api/settings', json={
+        'pixel_media': {'enabled': True},
+        'minimax_tts': {'enabled': False},
+        'framevideo': {'enabled': True, 'app_id': 'cj-shared-app', 'secret_key': 'cj-shared-secret'},
+        'chanjing_audio': {'enabled': True, 'voice_id': 'cj-v-1', 'voice_name': '知性女声', 'voice_source': 0},
+    })
+    assert saved.status_code == 200, saved.text
+    cj_saved = saved.json()['chanjing_audio']
+    assert cj_saved['enabled'] is True
+    assert cj_saved['voice_id'] == 'cj-v-1'
+    assert cj_saved['voice_name'] == '知性女声'
+
+    # Mock Chanjing HTTP endpoints including standalone /create_audio_task & WAV download
+    wav_buf = BytesIO()
+    with _wave.open(wav_buf, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b'\x00\x00' * 16000)
+    wav_bytes = wav_buf.getvalue()
+
+    def cj_handler(request: httpx.Request):
+        path = request.url.path
+        if path.endswith('/access_token'):
+            return httpx.Response(200, json={'code': 0, 'data': {'access_token': 'tok-cj', 'expire_in': 4102444800}})
+        if path.endswith('/list_common_audio'):
+            return httpx.Response(200, json={'code': 0, 'data': {'list': [
+                {'id': 'cj-v-1', 'name': '知性女声', 'gender': 'female', 'lang': 'zh-CN', 'audio_path': 'https://res.chanjing.cc/v1.mp3'},
+                {'id': 'cj-v-2', 'name': '稳重男声', 'gender': 'male', 'lang': 'zh-CN'},
+            ]}})
+        if path.endswith('/list_customised_audio'):
+            return httpx.Response(200, json={'code': 0, 'data': {'list': [
+                {'id': 'cj-custom-1', 'name': '老板本人音色', 'status': 2, 'audio_path': 'https://res.chanjing.cc/c1.mp3'},
+            ], 'page_info': {'page': 1, 'total_page': 1}}})
+        if path.endswith('/create_audio_task'):
+            return httpx.Response(200, json={'code': 0, 'data': {'task_id': 'cj-audio-task-99'}})
+        if path.endswith('/audio_task_state'):
+            return httpx.Response(200, json={'code': 0, 'data': {
+                'id': 'cj-audio-task-99',
+                'status': 9,
+                'full': {'url': 'https://res.chanjing.cc/narration.wav', 'duration': 2.0},
+                'subtitles': [{'start_time': 0.0, 'end_time': 2.0, 'subtitle': '禅境音频配音测试正文。'}],
+            }})
+        if request.url.host == 'res.chanjing.cc':
+            return httpx.Response(
+                200,
+                stream=httpx.ByteStream(wav_bytes),
+                headers={'content-type': 'audio/wav', 'content-length': str(len(wav_bytes))},
+            )
+        return httpx.Response(404)
+
+    orig_init = ChanjingClient.__init__
+
+    def patched_init(self, *args, **kwargs):
+        kwargs['transport'] = httpx.MockTransport(cj_handler)
+        kwargs['sleep'] = lambda _s: None
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChanjingClient, '__init__', patched_init)
+
+    # Check connection & voice catalog endpoints
+    chk = admin.post('/api/settings/chanjing-audio/check')
+    assert chk.status_code == 200, chk.text
+    assert chk.json()['ok'] is True
+    assert chk.json()['credential_source'] == 'framevideo'
+    assert chk.json()['common_count'] == 2
+    assert chk.json()['custom_count'] == 1
+
+    cat = admin.get('/api/settings/chanjing-audio/voices')
+    assert cat.status_code == 200, cat.text
+    assert len(cat.json()['common_voices']) == 2
+    assert len(cat.json()['custom_voices']) == 1
+
+    # Pixel config reports enabled=True via chanjing_audio even though MiniMax is disabled!
+    cfg = admin.get('/api/assets/pixel/config').json()
+    assert cfg['enabled'] is True
+    assert cfg['minimax_available'] is False
+    assert cfg['chanjing_audio_available'] is True
+    assert cfg['chanjing_audio_voice_id'] == 'cj-v-1'
+    assert cfg['chanjing_audio_voice_name'] == '知性女声'
+
+    # Enqueue & run a video job using voice='chanjing' and verify synthesize_narration produces wav + captions
+    draft = short_draft(admin, ip)
+    enq = admin.post('/api/assets/pixel', data={
+        'draft_id': draft['id'],
+        'version': str(draft['version']),
+        'scheme': 'pixel',
+        'variant': 'arcade',
+        'voice': 'chanjing',
+        'prompt': '第二段用柱状图，重点突出等待期',
+        'cover_ratios': 'none',
+    })
+    assert enq.status_code == 202, enq.text
+    assert enq.json()['voice'] == 'chanjing'
+    assert enq.json()['prompt'] == '第二段用柱状图，重点突出等待期'
+
+    seen = {}
+
+    def fake_run_command(cmd, work, *args, **kwargs):
+        seen['wav_exists'] = (work / 'narration.wav').is_file()
+        seen['captions'] = json.loads((work / 'captions.json').read_text(encoding='utf-8'))
+        (work / 'video.mp4').write_bytes(b'chanjing-audio-mp4')
+
+    monkeypatch.setattr(pixel_media, 'run_command', fake_run_command)
+    assert pixel_media.run_once(app)
+    assert seen['wav_exists'] is True
+    assert len(seen['captions']) == 1
+    assert '禅境音频配音测试正文' in seen['captions'][0][2]
+

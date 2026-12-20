@@ -29,6 +29,10 @@ def mask_user_chanjing_config(cfg: dict) -> dict:
         'app_id': str(cfg.get('app_id') or '').strip(),
         'secret_key_configured': bool(cfg.get('secret_key_encrypted')),
         'enabled': bool(cfg.get('enabled', False)),
+        'audio_enabled': bool(cfg.get('audio_enabled', False)),
+        'voice_id': str(cfg.get('voice_id') or '').strip(),
+        'voice_name': str(cfg.get('voice_name') or '').strip(),
+        'voice_source': 1 if int(cfg.get('voice_source') or 0) == 1 else 0,
     }
 
 
@@ -122,6 +126,10 @@ class PersonalChanjingSettingsInput(BaseModel):
     app_id: str = Field(default='', max_length=120)
     secret_key: str | None = Field(default=None, max_length=256)
     enabled: bool = True
+    audio_enabled: bool | None = None
+    voice_id: str | None = Field(default=None, max_length=120)
+    voice_name: str | None = Field(default=None, max_length=80)
+    voice_source: int | None = None
 
 
 def register(app, get_db, current, audit):
@@ -232,10 +240,18 @@ def register(app, get_db, current, audit):
             'app_id': data.app_id.strip(),
             'enabled': bool(data.enabled),
         }
+        if data.audio_enabled is not None:
+            merged['audio_enabled'] = bool(data.audio_enabled)
+        if data.voice_id is not None:
+            merged['voice_id'] = data.voice_id.strip()
+        if data.voice_name is not None:
+            merged['voice_name'] = data.voice_name.strip()
+        if data.voice_source is not None:
+            merged['voice_source'] = 1 if int(data.voice_source) == 1 else 0
         if data.secret_key is not None and data.secret_key.strip():
             merged['secret_key_encrypted'] = app.state.secrets.encrypt(data.secret_key.strip())
-        if merged['enabled'] and (not merged.get('app_id') or not merged.get('secret_key_encrypted')):
-            raise HTTPException(422, '启用个人禅境数字人配置时请填写完整的 App ID 和 Secret Key')
+        if (merged['enabled'] or merged.get('audio_enabled')) and (not merged.get('app_id') or not merged.get('secret_key_encrypted')):
+            raise HTTPException(422, '启用个人禅境数字人或禅境音频配置时请填写完整的 App ID 和 Secret Key')
         ts = now()
         if row is None:
             db.add(Record(id=key, kind=USER_CHANJING_KIND, ip_id=None, owner_id=user.id, payload=merged))
@@ -253,6 +269,7 @@ def register(app, get_db, current, audit):
         if row and isinstance(row.payload, dict):
             cleaned = {k: v for k, v in row.payload.items() if k != 'secret_key_encrypted'}
             cleaned['enabled'] = False
+            cleaned['audio_enabled'] = False
             row.payload = cleaned
             row.updated_at = now()
             db.flush()
