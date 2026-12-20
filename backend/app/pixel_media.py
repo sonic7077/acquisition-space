@@ -574,6 +574,7 @@ def register(app, get_db, current, audit):
             'minimax_credential_source': minimax_cred_source,
             'chanjing_audio_available': chanjing_audio_enabled,
             'chanjing_audio_credential_source': chanjing_audio_source,
+            'chanjing_audio_voice_bound': bool(chanjing_audio_cfg.get('personal_voice_bound')) if chanjing_audio_enabled else False,
             'chanjing_audio_voice_id': str(chanjing_audio_cfg.get('voice_id') or '').strip() if chanjing_audio_enabled else '',
             'chanjing_audio_voice_name': str(chanjing_audio_cfg.get('voice_name') or '').strip() if chanjing_audio_enabled else '',
             'chanjing_audio_voice_source': (1 if int(chanjing_audio_cfg.get('voice_source') or 0) == 1 else 0) if chanjing_audio_enabled else 0,

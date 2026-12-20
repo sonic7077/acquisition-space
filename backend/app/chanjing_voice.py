@@ -1,8 +1,15 @@
 """Chanjing audio verification, voice catalog, and bindings unified with Digital Human config."""
+from typing import Literal
+
 from fastapi import Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from .chanjing_person import effective_chanjing_settings, get_user_chanjing_config
+from .chanjing_person import (
+    USER_CHANJING_KIND,
+    effective_chanjing_settings,
+    get_user_chanjing_config,
+    user_chanjing_key,
+)
 from .db import Record, now
 from .integrations.chanjing import (
     ChanjingClient,
@@ -45,6 +52,35 @@ def _is_audio_verified_for_creds(cfg: dict, creds: tuple[str, str] | tuple[()]) 
     return total_voices > 0
 
 
+def record_user_chanjing_audio_verified(
+    db,
+    user_id: str,
+    app_id: str,
+    *,
+    common_count: int,
+    custom_count: int,
+) -> bool:
+    """Persist API-verified Chanjing Audio availability on `user-chanjing-settings:{user_id}`."""
+    if not user_id:
+        return False
+    total = int(common_count or 0) + int(custom_count or 0)
+    verified = total > 0
+    key = user_chanjing_key(user_id)
+    row = db.get(Record, key)
+    if row is None or not isinstance(row.payload, dict):
+        return verified
+    row.payload = {
+        **row.payload,
+        'audio_verified': verified,
+        'audio_verified_app_id': app_id if verified else '',
+        'audio_common_count': int(common_count or 0),
+        'audio_custom_count': int(custom_count or 0),
+        'audio_verified_at': now() if verified else '',
+    }
+    row.updated_at = now()
+    return verified
+
+
 def record_system_chanjing_audio_verified(db, app_id: str, *, common_count: int, custom_count: int) -> bool:
     """Persist API-verified Chanjing Audio availability directly on unified `framevideo` settings."""
     total = int(common_count or 0) + int(custom_count or 0)
@@ -72,8 +108,11 @@ def effective_chanjing_audio_settings(db, user, secrets):
     """Resolve effective Chanjing Audio from unified Digital Human config ONLY after API test verifies voices.
 
     Priority:
-    1. User's personal Chanjing Digital Human config (enabled + API-verified with available voices).
-    2. System unified `framevideo` Digital Human config (enabled + API-verified with available voices).
+    1. User's personal Chanjing Digital Human config (enabled + API-verified with available voices),
+       applying the user's own bound Chanjing voice (`chanjing-voice:{user.id}`) first.
+    2. System unified `framevideo` Digital Human config (enabled + API-verified with available voices),
+       applying THIS user's own bound Chanjing voice (`chanjing-voice:{user.id}`) when bound for the
+       same App ID (strictly isolated per user), otherwise falling back to system default voice.
     """
     from .pixel_media import framevideo_credentials_for_config, framevideo_settings
 
@@ -82,12 +121,21 @@ def effective_chanjing_audio_settings(db, user, secrets):
         if personal.get('enabled') and personal.get('app_id') and personal.get('secret_key_encrypted'):
             creds = _decrypt_creds(personal, secrets, fallback=False)
             if _is_audio_verified_for_creds(personal, creds):
+                bound = voice_binding(db, user, creds)
+                voice_id = bound['id'] if bound else str(personal.get('voice_id') or '').strip()
+                voice_name = bound['name'] if bound else str(personal.get('voice_name') or '').strip()
+                voice_source = (
+                    (1 if int(bound.get('source', 1)) == 1 else 0)
+                    if bound
+                    else (1 if int(personal.get('voice_source') or 0) == 1 else 0)
+                )
                 return {
                     'enabled': True,
                     'audio_verified': True,
-                    'voice_id': str(personal.get('voice_id') or '').strip(),
-                    'voice_name': str(personal.get('voice_name') or '').strip(),
-                    'voice_source': 1 if int(personal.get('voice_source') or 0) == 1 else 0,
+                    'voice_id': voice_id,
+                    'voice_name': voice_name,
+                    'voice_source': voice_source,
+                    'personal_voice_bound': bool(bound),
                     'audio_common_count': int(personal.get('audio_common_count') or 0),
                     'audio_custom_count': int(personal.get('audio_custom_count') or 0),
                 }, creds, 'personal'
@@ -97,7 +145,16 @@ def effective_chanjing_audio_settings(db, user, secrets):
     if direct_sys.get('enabled') or agent_sys.get('enabled'):
         fv_creds = framevideo_credentials_for_config(secrets, direct_sys)
         if _is_audio_verified_for_creds(direct_sys, fv_creds):
-            return direct_sys, fv_creds, 'framevideo'
+            resolved = dict(direct_sys)
+            bound = voice_binding(db, user, fv_creds) if user is not None else None
+            if bound:
+                resolved['voice_id'] = bound['id']
+                resolved['voice_name'] = bound['name']
+                resolved['voice_source'] = 1 if int(bound.get('source', 1)) == 1 else 0
+                resolved['personal_voice_bound'] = True
+            else:
+                resolved['personal_voice_bound'] = False
+            return resolved, fv_creds, 'framevideo'
 
     return direct_sys, (), 'none'
 
@@ -123,14 +180,14 @@ def resolve_chanjing_audio_credentials_for_job(db, user_id: str | None, scope: s
 
 
 def voice_binding(db, user, credentials):
-    if user.role != 'admin' or not credentials:
+    if user is None or not credentials:
         return None
     row = db.get(Record, binding_key(user.id))
     if row and row.payload.get('app_id') == credentials[0]:
         return {
             'id': row.payload['id'],
             'name': row.payload['name'],
-            'source': row.payload.get('source', 1),
+            'source': 1 if int(row.payload.get('source', 1)) == 1 else 0,
             **({'preview_url': row.payload['preview_url']} if row.payload.get('preview_url') else {}),
         }
     return None
@@ -177,6 +234,12 @@ def official_voice(service, voice_id, *, source=1):
 class VoiceInput(BaseModel):
     voice_id: str = Field(min_length=1, max_length=120, pattern=r'^[A-Za-z0-9_-]+$')
     confirmed: bool
+
+
+class MyChanjingVoiceInput(BaseModel):
+    voice_id: str = Field(min_length=1, max_length=120, pattern=r'^[A-Za-z0-9_.:-]+$')
+    voice_source: Literal[0, 1] = 1
+    confirmed: bool = True
 
 
 def register(app, get_db, current, audit):
@@ -238,6 +301,37 @@ def register(app, get_db, current, audit):
             'has_more_custom': has_more_custom,
         }
 
+    @app.post('/api/my/chanjing-settings/audio/check')
+    def check_my_chanjing_audio(user=Depends(current), db=Depends(get_db)):
+        _, creds, source = effective_chanjing_settings(db, user, app.state.secrets)
+        if not creds:
+            raise HTTPException(409, '请先保存并启用个人禅境 App ID 与 Secret Key，或联系管理员在「系统设置 → 数字人」启用数字人')
+        db.commit()
+        try:
+            with ChanjingClient(*creds) as service:
+                info = service.check_audio_connection()
+        except ChanjingError as exc:
+            raise HTTPException(502, error_message(exc)) from None
+        common_count = int(info.get('common_count') or 0)
+        custom_count = int(info.get('custom_count') or 0)
+        if source == 'personal':
+            verified = record_user_chanjing_audio_verified(
+                db, user.id, creds[0], common_count=common_count, custom_count=custom_count,
+            )
+        else:
+            verified = record_system_chanjing_audio_verified(
+                db, creds[0], common_count=common_count, custom_count=custom_count,
+            )
+        audit(db, user, '测试并开通个人禅境音频', f'source={source},common={common_count},custom={custom_count}')
+        db.commit()
+        return {
+            'ok': True,
+            'credential_source': source,
+            'audio_verified': verified,
+            'common_count': common_count,
+            'custom_count': custom_count,
+        }
+
     @app.get('/api/my/chanjing-settings/voices')
     def list_my_chanjing_voices(page: int = Query(1, ge=1), user=Depends(current), db=Depends(get_db)):
         _, creds, source = effective_chanjing_settings(db, user, app.state.secrets)
@@ -253,12 +347,130 @@ def register(app, get_db, current, audit):
                     custom_voices, has_more_custom = [], False
         except ChanjingError as exc:
             raise HTTPException(502, error_message(exc)) from None
+        ready_custom_count = len([v for v in custom_voices if v.get('ready')])
+        if source == 'personal':
+            verified = record_user_chanjing_audio_verified(
+                db, user.id, creds[0], common_count=len(common_voices), custom_count=ready_custom_count,
+            )
+        else:
+            verified = record_system_chanjing_audio_verified(
+                db, creds[0], common_count=len(common_voices), custom_count=ready_custom_count,
+            )
+        db.commit()
         return {
             'credential_source': source,
+            'audio_verified': verified,
             'common_voices': common_voices,
             'custom_voices': custom_voices,
             'has_more_custom': has_more_custom,
         }
+
+    @app.put('/api/my/chanjing-settings/voice')
+    def bind_my_chanjing_voice(data: MyChanjingVoiceInput, user=Depends(current), db=Depends(get_db)):
+        if data.voice_source == 1 and not data.confirmed:
+            raise HTTPException(422, '请确认该定制音色为本人或已获得声音授权')
+        _, creds, source = effective_chanjing_settings(db, user, app.state.secrets)
+        if not creds:
+            raise HTTPException(409, '请先保存并启用个人禅境 App ID 与 Secret Key，或联系管理员启用平台数字人')
+        db.commit()
+        common_count = 0
+        custom_count = 0
+        try:
+            with ChanjingClient(*creds) as service:
+                if data.voice_source == 1:
+                    item = public_voice(service, official_voice(service, data.voice_id, source=1))
+                    custom_count = 1
+                else:
+                    common_list = service.list_common_voices()
+                    common_count = len(common_list)
+                    matched = next((v for v in common_list if v.get('id') == data.voice_id), None)
+                    if not matched:
+                        raise HTTPException(409, '未在当前禅境账号的公共音色列表中找到该音色，请刷新音色列表后重试')
+                    item = {
+                        'id': matched['id'],
+                        'name': matched.get('name') or matched['id'],
+                        'source': 0,
+                        **({'preview_url': matched['preview_url']} if matched.get('preview_url') else {}),
+                    }
+        except HTTPException:
+            raise
+        except ChanjingError as exc:
+            status = 409 if 'status' in exc.details else 502
+            raise HTTPException(status, error_message(exc)) from None
+
+        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        db.refresh(user)
+        _, latest_creds, latest_source = effective_chanjing_settings(db, user, app.state.secrets)
+        if not user.active or latest_creds != creds:
+            raise HTTPException(409, '账号或数字人配置已变更，请重新查询音色')
+        key = binding_key(user.id)
+        row = db.get(Record, key)
+        voice = {
+            'id': item['id'],
+            'name': item['name'],
+            'source': 1 if int(item.get('source', data.voice_source)) == 1 else 0,
+            **({'preview_url': item['preview_url']} if item.get('preview_url') else {}),
+        }
+        values = {**voice, 'app_id': creds[0]}
+        if row is None:
+            db.add(Record(id=key, kind='chanjing_voice', owner_id=user.id, payload=values))
+        else:
+            row.payload = values
+            row.updated_at = now()
+        if latest_source == 'personal':
+            cfg_row = db.get(Record, user_chanjing_key(user.id))
+            if cfg_row and isinstance(cfg_row.payload, dict):
+                next_payload = {
+                    **cfg_row.payload,
+                    'voice_id': voice['id'],
+                    'voice_name': voice['name'],
+                    'voice_source': voice['source'],
+                }
+                if not _is_audio_verified_for_creds(next_payload, creds):
+                    next_payload.update({
+                        'audio_verified': True,
+                        'audio_verified_app_id': creds[0],
+                        'audio_common_count': max(int(next_payload.get('audio_common_count') or 0), common_count),
+                        'audio_custom_count': max(int(next_payload.get('audio_custom_count') or 0), custom_count),
+                        'audio_verified_at': now(),
+                    })
+                cfg_row.payload = next_payload
+                cfg_row.updated_at = now()
+        else:
+            sys_row = db.get(Record, 'system-settings')
+            sys_frame = dict((sys_row.payload or {}).get('framevideo') or {}) if sys_row else {}
+            if not _is_audio_verified_for_creds(sys_frame, creds):
+                record_system_chanjing_audio_verified(
+                    db,
+                    creds[0],
+                    common_count=max(int(sys_frame.get('audio_common_count') or 0), common_count),
+                    custom_count=max(int(sys_frame.get('audio_custom_count') or 0), custom_count),
+                )
+        audit(db, user, '绑定个人禅境声音', voice['id'])
+        db.commit()
+        return {'voice': voice}
+
+    @app.delete('/api/my/chanjing-settings/voice')
+    def unbind_my_chanjing_voice(user=Depends(current), db=Depends(get_db)):
+        removed_id = None
+        if row := db.get(Record, binding_key(user.id)):
+            removed_id = (row.payload or {}).get('id')
+            db.delete(row)
+        cfg_row = db.get(Record, user_chanjing_key(user.id))
+        if cfg_row and isinstance(cfg_row.payload, dict) and any(
+            cfg_row.payload.get(k) for k in ('voice_id', 'voice_name', 'voice_source')
+        ):
+            cfg_row.payload = {
+                **cfg_row.payload,
+                'voice_id': '',
+                'voice_name': '',
+                'voice_source': 0,
+            }
+            cfg_row.updated_at = now()
+        if removed_id:
+            audit(db, user, '解除个人禅境声音绑定', removed_id)
+        db.commit()
+        return {'voice': None}
 
     @app.get('/api/settings/framevideo/voice')
     def get_voice_binding(user=Depends(current), db=Depends(get_db)):

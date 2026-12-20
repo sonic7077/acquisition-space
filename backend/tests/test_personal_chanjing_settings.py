@@ -210,3 +210,188 @@ def test_personal_chanjing_check_and_person_binding_flow(tmp_path, monkeypatch):
         assert unb.status_code == 200
         assert unb.json()['person'] is None
         assert alice.get('/api/my/chanjing-settings').json()['person'] is None
+
+
+def test_non_admin_chanjing_personal_voice_binding_personal_and_system_modes(tmp_path, monkeypatch):
+    import httpx
+    from backend.app.integrations.chanjing import ChanjingClient
+
+    app = create_app(str(tmp_path / 'data'))
+    monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'lanshu_runtime_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'framevideo_runtime_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'framevideo_runtime_status', lambda: {'ready': True, 'mode': 'builtin'})
+    monkeypatch.setattr(pixel_media, 'transition_runtime_ready', lambda: True)
+
+    def cj_handler(request: httpx.Request):
+        path = request.url.path
+        if path.endswith('/access_token'):
+            return httpx.Response(200, json={'code': 0, 'data': {'access_token': 'tok-my-cj', 'expire_in': 4102444800}})
+        if path.endswith('/list_common_audio'):
+            return httpx.Response(200, json={'code': 0, 'data': {'list': [
+                {'id': 'cj-common-1', 'name': '知性女声', 'gender': 'female', 'lang': 'zh-CN', 'audio_path': 'https://res.chanjing.cc/cm1.mp3'},
+                {'id': 'cj-common-2', 'name': '沉稳男声', 'gender': 'male', 'lang': 'zh-CN'},
+            ]}})
+        if path.endswith('/list_customised_audio'):
+            return httpx.Response(200, json={'code': 0, 'data': {'list': [
+                {'id': 'C-Alice-Voice', 'name': '爱丽丝本声', 'status': 2, 'audio_path': 'https://res.chanjing.cc/alice.mp3'},
+                {'id': 'C-Bob-Voice', 'name': '鲍勃本声', 'status': 2, 'audio_path': 'https://res.chanjing.cc/bob.mp3'},
+                {'id': 'C-Pending-Voice', 'name': '制作中音色', 'status': 1},
+            ], 'page_info': {'page': 1, 'total_page': 1}}})
+        if path.endswith('/customised_audio'):
+            vid = request.url.params.get('id')
+            mapping = {
+                'C-Alice-Voice': {'id': 'C-Alice-Voice', 'name': '爱丽丝本声', 'status': 2, 'audio_path': 'https://res.chanjing.cc/alice.mp3'},
+                'C-Bob-Voice': {'id': 'C-Bob-Voice', 'name': '鲍勃本声', 'status': 2, 'audio_path': 'https://res.chanjing.cc/bob.mp3'},
+                'C-Pending-Voice': {'id': 'C-Pending-Voice', 'name': '制作中音色', 'status': 1},
+            }
+            if vid in mapping:
+                return httpx.Response(200, json={'code': 0, 'data': mapping[vid]})
+            return httpx.Response(200, json={'code': 50000, 'msg': '不存在'})
+        return httpx.Response(404)
+
+    orig_init = ChanjingClient.__init__
+
+    def patched_init(self, *args, **kwargs):
+        kwargs['transport'] = httpx.MockTransport(cj_handler)
+        kwargs['sleep'] = lambda _s: None
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChanjingClient, '__init__', patched_init)
+
+    with TestClient(app) as admin_client:
+        _login(admin_client, 'admin', 'admin')
+        ip = admin_client.post('/api/ips', json={'name': '共享IP'}).json()
+        team = admin_client.post('/api/teams', json={'name': '一组'}).json()['id']
+        for uname, display, pwd in (('alice', '爱丽丝', 'alice1234567'), ('bob', '鲍勃', 'bob123456789')):
+            res = admin_client.post('/api/users', json={
+                'username': uname, 'name': display, 'password': pwd,
+                'role': 'member', 'team_id': team, 'ip_ids': [ip['id']], 'active': True,
+            })
+            assert res.status_code == 200, res.text
+        # Admin configures unified platform Digital Human (with default common voice) + pixel_media
+        assert admin_client.put('/api/settings', json={
+            'pixel_media': {'enabled': True},
+            'minimax_tts': {'enabled': False},
+            'framevideo': {
+                'enabled': True,
+                'app_id': 'sys-shared-app',
+                'secret_key': 'sys-shared-secret',
+                'voice_id': 'cj-common-2',
+                'voice_name': '沉稳男声',
+                'voice_source': 0,
+            },
+        }).status_code == 200
+
+    with TestClient(app) as alice, TestClient(app) as bob, TestClient(app) as admin_client:
+        _login(alice, 'alice', 'alice1234567')
+        _login(bob, 'bob', 'bob123456789')
+        _login(admin_client, 'admin', 'admin')
+
+        # Mode A: Non-admin inheriting platform shared Chanjing credentials
+        st_a0 = alice.get('/api/my/chanjing-settings').json()
+        assert st_a0['credential_source'] == 'system'
+        assert st_a0['audio_status']['verified'] is False
+        assert st_a0['voice'] is None
+        assert st_a0['audio_status']['system_default_voice']['id'] == 'cj-common-2'
+
+        # Non-admin tests & activates Chanjing Audio via /api/my/chanjing-settings/audio/check
+        chk = alice.post('/api/my/chanjing-settings/audio/check')
+        assert chk.status_code == 200, chk.text
+        assert chk.json()['audio_verified'] is True
+        assert chk.json()['credential_source'] == 'system'
+        assert chk.json()['common_count'] == 2
+        assert chk.json()['custom_count'] == 2
+
+        # Non-admin lists voices
+        voices_res = alice.get('/api/my/chanjing-settings/voices?page=1')
+        assert voices_res.status_code == 200, voices_res.text
+        assert len(voices_res.json()['common_voices']) == 2
+        assert len(voices_res.json()['custom_voices']) == 3
+
+        # Binding custom voice requires confirmed=True and ready status==2
+        assert alice.put('/api/my/chanjing-settings/voice', json={
+            'voice_id': 'C-Alice-Voice', 'voice_source': 1, 'confirmed': False,
+        }).status_code == 422
+        assert alice.put('/api/my/chanjing-settings/voice', json={
+            'voice_id': 'C-Pending-Voice', 'voice_source': 1, 'confirmed': True,
+        }).status_code == 409
+
+        # Alice binds her personal Chanjing cloned voice on shared system credentials
+        bound_a = alice.put('/api/my/chanjing-settings/voice', json={
+            'voice_id': 'C-Alice-Voice', 'voice_source': 1, 'confirmed': True,
+        })
+        assert bound_a.status_code == 200, bound_a.text
+        assert bound_a.json()['voice']['id'] == 'C-Alice-Voice'
+        assert bound_a.json()['voice']['name'] == '爱丽丝本声'
+        assert bound_a.json()['voice']['source'] == 1
+        assert bound_a.json()['voice']['preview_url'] == 'https://res.chanjing.cc/alice.mp3'
+
+        # Alice's pixel config uses HER bound Chanjing voice
+        pix_a = alice.get('/api/assets/pixel/config').json()
+        assert pix_a['chanjing_audio_available'] is True
+        assert pix_a['chanjing_audio_voice_bound'] is True
+        assert pix_a['chanjing_audio_voice_id'] == 'C-Alice-Voice'
+        assert pix_a['chanjing_audio_voice_name'] == '爱丽丝本声'
+        assert pix_a['chanjing_audio_voice_source'] == 1
+
+        # Bob is STRICTLY isolated from Alice's bound voice (Bob falls back to system default)
+        assert bob.get('/api/my/chanjing-settings').json()['voice'] is None
+        pix_b = bob.get('/api/assets/pixel/config').json()
+        assert pix_b['chanjing_audio_available'] is True
+        assert pix_b['chanjing_audio_voice_bound'] is False
+        assert pix_b['chanjing_audio_voice_id'] == 'cj-common-2'
+        assert pix_b['chanjing_audio_voice_name'] == '沉稳男声'
+
+        # Admin's system default is untouched
+        pix_adm = admin_client.get('/api/assets/pixel/config').json()
+        assert pix_adm['chanjing_audio_voice_id'] == 'cj-common-2'
+
+        # Alice creates a draft, admin approves it, then Alice enqueues video with voice='chanjing' -> picks up C-Alice-Voice
+        draft = alice.post('/api/drafts', json={
+            'ip_id': ip['id'],
+            'title': '非管理员绑定禅境声音测试',
+            'body': '这是非管理员账号使用个人绑定禅境声音生成短视频的正文内容，核对条款后再投保。',
+            'skill': 'original-video-writer',
+        }).json()
+        assert admin_client.post(f"/api/drafts/{draft['id']}/approve", json={'version': draft['version']}).status_code == 200
+        enq = alice.post('/api/assets/pixel', data={
+            'draft_id': draft['id'],
+            'version': str(draft['version']),
+            'scheme': 'pixel',
+            'variant': 'arcade',
+            'voice': 'chanjing',
+            'cover_ratios': 'none',
+        })
+        assert enq.status_code == 202, enq.text
+        assert enq.json()['chanjing_voice_name'] == '爱丽丝本声'
+
+        # Alice can also bind a common Chanjing voice (source=0) and then unbind
+        bound_common = alice.put('/api/my/chanjing-settings/voice', json={
+            'voice_id': 'cj-common-1', 'voice_source': 0, 'confirmed': True,
+        })
+        assert bound_common.status_code == 200, bound_common.text
+        assert bound_common.json()['voice']['id'] == 'cj-common-1'
+        assert bound_common.json()['voice']['source'] == 0
+
+        unb = alice.delete('/api/my/chanjing-settings/voice')
+        assert unb.status_code == 200
+        assert alice.get('/api/my/chanjing-settings').json()['voice'] is None
+        assert alice.get('/api/assets/pixel/config').json()['chanjing_audio_voice_id'] == 'cj-common-2'
+
+        # Mode B: Non-admin saves own personal Chanjing credentials, verifies audio, binds personal voice
+        assert bob.put('/api/my/chanjing-settings', json={
+            'app_id': 'bob-own-app', 'secret_key': 'bob-own-secret', 'enabled': True,
+        }).status_code == 200
+        st_b1 = bob.get('/api/my/chanjing-settings').json()
+        assert st_b1['credential_source'] == 'personal'
+        assert st_b1['audio_status']['verified'] is False
+        assert bob.post('/api/my/chanjing-settings/audio/check').json()['audio_verified'] is True
+        assert bob.put('/api/my/chanjing-settings/voice', json={
+            'voice_id': 'C-Bob-Voice', 'voice_source': 1, 'confirmed': True,
+        }).status_code == 200
+        pix_b2 = bob.get('/api/assets/pixel/config').json()
+        assert pix_b2['chanjing_audio_credential_source'] == 'personal'
+        assert pix_b2['chanjing_audio_voice_id'] == 'C-Bob-Voice'
+        assert pix_b2['chanjing_audio_voice_name'] == '鲍勃本声'
+        assert pix_b2['chanjing_audio_voice_source'] == 1

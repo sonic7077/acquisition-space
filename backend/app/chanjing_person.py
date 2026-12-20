@@ -213,6 +213,7 @@ def register(app, get_db, current, audit):
         return {'person': None}
 
     def _personal_state(db, user):
+        from .chanjing_voice import _is_audio_verified_for_creds, voice_binding
         from .pixel_media import framevideo_credentials, framevideo_runtime_ready, framevideo_settings
 
         personal_raw = get_user_chanjing_config(db, user.id)
@@ -223,14 +224,38 @@ def register(app, get_db, current, audit):
             (direct_sys.get('enabled') or agent_sys.get('enabled'))
             and framevideo_credentials(app, direct_sys)
         )
-        # Personal page shows strictly the user's own bound avatar matching their active credentials
+        # Personal page shows strictly the user's own bound avatar & voice matching their active credentials
         own_person = person_binding(db, user, eff_creds, allow_system_fallback=False) if eff_creds else None
+        own_voice = voice_binding(db, user, eff_creds) if eff_creds else None
+        if not own_voice and cred_source == 'personal' and str(personal_raw.get('voice_id') or '').strip():
+            own_voice = {
+                'id': str(personal_raw.get('voice_id') or '').strip(),
+                'name': str(personal_raw.get('voice_name') or personal_raw.get('voice_id') or '').strip(),
+                'source': 1 if int(personal_raw.get('voice_source') or 0) == 1 else 0,
+            }
+        active_audio_cfg = personal_raw if cred_source == 'personal' else direct_sys
+        audio_verified = bool(eff_creds and _is_audio_verified_for_creds(active_audio_cfg, eff_creds))
+        sys_default_voice = None
+        if cred_source == 'system' and str(direct_sys.get('voice_id') or '').strip():
+            sys_default_voice = {
+                'id': str(direct_sys.get('voice_id') or '').strip(),
+                'name': str(direct_sys.get('voice_name') or direct_sys.get('voice_id') or '').strip(),
+                'source': 1 if int(direct_sys.get('voice_source') or 0) == 1 else 0,
+            }
         return {
             'personal_config': mask_user_chanjing_config(personal_raw),
             'credential_source': cred_source,
             'system_ready': sys_ready,
             'runtime_ready': framevideo_runtime_ready(),
             'person': own_person,
+            'voice': own_voice,
+            'audio_status': {
+                'verified': audio_verified,
+                'common_count': int(active_audio_cfg.get('audio_common_count') or 0) if audio_verified else 0,
+                'custom_count': int(active_audio_cfg.get('audio_custom_count') or 0) if audio_verified else 0,
+                'credential_source': cred_source,
+                'system_default_voice': sys_default_voice,
+            },
         }
 
     @app.get('/api/my/chanjing-settings')
@@ -310,22 +335,23 @@ def register(app, get_db, current, audit):
                 audio_info = getattr(service, '_last_audio_check', None)
         except ChanjingError as exc:
             raise HTTPException(502, error_message(exc)) from exc
-        common_count = int((audio_info or {}).get('common_count') or 0)
-        custom_count = int((audio_info or {}).get('custom_count') or 0)
+        if audio_info is None:
+            return {'ok': True}
+        common_count = int(audio_info.get('common_count') or 0)
+        custom_count = int(audio_info.get('custom_count') or 0)
         audio_verified = (common_count + custom_count) > 0
-        if audio_info is not None:
-            row = db.get(Record, user_chanjing_key(user.id))
-            if row and isinstance(row.payload, dict):
-                row.payload = {
-                    **row.payload,
-                    'audio_verified': audio_verified,
-                    'audio_verified_app_id': creds[0] if audio_verified else '',
-                    'audio_common_count': common_count,
-                    'audio_custom_count': custom_count,
-                    'audio_verified_at': now() if audio_verified else '',
-                }
-                row.updated_at = now()
-                db.commit()
+        row = db.get(Record, user_chanjing_key(user.id))
+        if row and isinstance(row.payload, dict):
+            row.payload = {
+                **row.payload,
+                'audio_verified': audio_verified,
+                'audio_verified_app_id': creds[0] if audio_verified else '',
+                'audio_common_count': common_count,
+                'audio_custom_count': custom_count,
+                'audio_verified_at': now() if audio_verified else '',
+            }
+            row.updated_at = now()
+            db.commit()
         return {
             'ok': True,
             'audio_verified': audio_verified,

@@ -4,6 +4,10 @@ import { api, post, patch, type Row } from "../api";
 import { Card, Field, Notice, fmt, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import PersonalWechatSection, { type PersonalWechatResponse } from "./PersonalWechatSection";
+import PersonalChanjingAudioSection, {
+  type PersonalChanjingAudioStatus,
+  type PersonalChanjingVoiceBinding,
+} from "./PersonalChanjingAudioSection";
 import type { Ctx } from "../context";
 
 type PersonalTab = "wechat" | "voice" | "chanjing" | "password";
@@ -32,6 +36,8 @@ type PersonalChanjingState = {
   system_ready: boolean;
   runtime_ready: boolean;
   person: PersonalChanjingBinding | null;
+  voice?: PersonalChanjingVoiceBinding | null;
+  audio_status?: PersonalChanjingAudioStatus;
 };
 type PersonalVoice = {
   id: string;
@@ -399,9 +405,6 @@ export default function PersonalSettingsPage(c: Ctx) {
     const payload: Row = {
       app_id: String(f.get("app_id") || "").trim(),
       enabled: f.get("enabled") === "on",
-      voice_id: String(f.get("voice_id") || "").trim(),
-      voice_name: String(f.get("voice_name") || "").trim(),
-      voice_source: Number(f.get("voice_source") || 0) === 1 ? 1 : 0,
     };
     const secretKey = String(f.get("secret_key") || "").trim();
     if (secretKey) payload.secret_key = secretKey;
@@ -576,7 +579,7 @@ export default function PersonalSettingsPage(c: Ctx) {
         </Notice>
       ) : tab === "chanjing" ? (
         <Notice>
-          个人禅境数字人配置严格按账号隔离：你在此保存的 App ID、Secret Key 与本人数字人形象仅对当前账号（<strong>{c.me.name}</strong>）生效，密钥加密存储且不与其他成员共享。
+          个人禅境数字人与声音配置严格按账号隔离：你在此保存的 App ID、Secret Key、本人数字人形象与个人禅境声音绑定仅对当前账号（<strong>{c.me.name}</strong>）生效，密钥加密存储且不与其他成员共享。
         </Notice>
       ) : (
         <Notice>
@@ -638,7 +641,10 @@ export default function PersonalSettingsPage(c: Ctx) {
             onReload={load}
           />
         ) : tab === "voice" ? (
-          <Card title="个人声音克隆与音频配置">
+          <Card
+            title="个人声音克隆与音频配置"
+            subtitle="配置独立声音克隆服务；如需绑定禅境主站个人声音或禅境公共音色，请切换至左侧「禅境数字人」页签。"
+          >
             {voiceLoadError && <p className="error-text" role="alert">{voiceLoadError}</p>}
             {!voiceState ? (
               <CartoonLoading compact text="正在读取个人声音克隆配置，请稍等…" />
@@ -978,8 +984,8 @@ export default function PersonalSettingsPage(c: Ctx) {
           </Card>
         ) : tab === "chanjing" ? (
           <Card
-            title="个人禅境数字人配置"
-            subtitle="配置你自己的禅境开放平台 App ID 与 Secret Key 并绑定本人数字人形象。"
+            title="个人禅境数字人与声音配置"
+            subtitle="配置你自己的禅境开放平台 App ID 与 Secret Key（或复用平台数字人凭证），绑定本人数字人形象与个人禅境声音。"
           >
             {chanjingLoadError && <p className="error-text" role="alert">{chanjingLoadError}</p>}
             {!chanjingState ? (
@@ -1088,40 +1094,6 @@ export default function PersonalSettingsPage(c: Ctx) {
                       />
                       启用我的个人禅境数字人配置（通过下方连通性测试且有可用音色后，禅境音频将自动开通）
                     </label>
-                    <p className="muted" style={{ fontSize: 12, margin: 0 }}>
-                      个人禅境音频状态：
-                      {pCfg.audio_verified ? (
-                        <strong style={{ color: "#15803d" }}>
-                          已通过 API 测试开通（公共音色 {pCfg.audio_common_count ?? 0} 个 · 定制音色 {pCfg.audio_custom_count ?? 0} 个）
-                        </strong>
-                      ) : (
-                        <span>待测试开通（保存后点击「测试禅境连通性」自动检测）</span>
-                      )}
-                    </p>
-                    <Field label="个人默认禅境音色 ID（可选，留空自动选用禅境公共音色）">
-                      <input
-                        name="voice_id"
-                        maxLength={120}
-                        autoComplete="off"
-                        defaultValue={pCfg.voice_id || ""}
-                        placeholder="可填禅境公共音色或定制克隆音色 ID"
-                      />
-                    </Field>
-                    <Field label="个人默认禅境音色名称（可选）">
-                      <input
-                        name="voice_name"
-                        maxLength={80}
-                        autoComplete="off"
-                        defaultValue={pCfg.voice_name || ""}
-                        placeholder="便于在视频生成配音列表中识别"
-                      />
-                    </Field>
-                    <Field label="个人禅境音色来源">
-                      <select name="voice_source" defaultValue={String(pCfg.voice_source ?? 0)}>
-                        <option value="0">禅境公共音色</option>
-                        <option value="1">禅境主站定制克隆音色</option>
-                      </select>
-                    </Field>
                     <div className="form-actions start">
                       <button type="submit" className="primary" disabled={chanjingBusy}>
                         {chanjingBusy ? "保存中…" : "保存个人禅境配置"}
@@ -1262,6 +1234,17 @@ export default function PersonalSettingsPage(c: Ctx) {
                       </p>
                     )}
                   </section>
+
+                  <PersonalChanjingAudioSection
+                    credentialSource={chanjingState.credential_source}
+                    audioStatus={chanjingState.audio_status}
+                    voice={chanjingState.voice ?? null}
+                    onRefreshState={loadChanjingState}
+                    onVoiceChanged={(nextVoice) =>
+                      setChanjingState((prev) => (prev ? { ...prev, voice: nextVoice } : prev))
+                    }
+                    notify={c.notify}
+                  />
                 </div>
               );
             })()}

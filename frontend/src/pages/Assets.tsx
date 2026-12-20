@@ -605,6 +605,15 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                   try { window.sessionStorage.setItem(PERSONAL_SETTINGS_TAB_KEY, "voice"); } catch { /* ignore */ }
                   c.go("my-settings");
                 }
+              }}
+              onOpenChanjingSettings={() => {
+                closeUpload();
+                if (c.me.role === "admin") {
+                  c.go("settings");
+                } else {
+                  try { window.sessionStorage.setItem(PERSONAL_SETTINGS_TAB_KEY, "chanjing"); } catch { /* ignore */ }
+                  c.go("my-settings");
+                }
               }} /> : <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10, minWidth: 0 }}>
               {isWechatDerivative && (
                 <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10, minWidth: 0 }}>

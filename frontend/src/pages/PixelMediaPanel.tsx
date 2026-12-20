@@ -92,6 +92,7 @@ type PixelConfig = {
   personal_voice?: { id: string; name: string; preview_url?: string } | null;
   minimax_available?: boolean;
   chanjing_audio_available?: boolean;
+  chanjing_audio_voice_bound?: boolean;
   chanjing_audio_voice_id?: string;
   chanjing_audio_voice_name?: string;
   chanjing_audio_voice_source?: number;
@@ -191,13 +192,14 @@ function StyleDemo({ title, src, onClose }: { title: string; src: string; onClos
   </dialog>;
 }
 
-export default function PixelMediaPanel({ draftId, version, run, onAttached, onOpenVoiceSettings }: {
+export default function PixelMediaPanel({ draftId, version, run, onAttached, onOpenVoiceSettings, onOpenChanjingSettings }: {
   draftId: string;
   version: number;
   draft?: Row;
   run: Ctx["run"];
   onAttached: () => void;
   onOpenVoiceSettings?: () => void;
+  onOpenChanjingSettings?: () => void;
 }) {
   const [config, setConfig] = useState<PixelConfig>();
   const [job, setJob] = useState<PixelJob | null>();
@@ -894,7 +896,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           }}>
           <option value="public">公共数字人</option>
           <option value="self" disabled={!config.personal_avatar}>
-            {config.personal_avatar ? `本人数字人 · ${config.personal_avatar.name}` : "本人数字人（请先在系统设置完成认证并绑定）"}
+            {config.personal_avatar
+              ? `本人数字人 · ${config.personal_avatar.name}`
+              : config.using_system_media
+                ? "本人数字人（请先在「个人配置 → 禅境数字人」完成认证并绑定）"
+                : "本人数字人（请先在系统设置完成认证并绑定）"}
           </option>
         </select>
       </Field>}
@@ -935,15 +941,27 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           </>
         ) : (
           <option value="chanjing" disabled>
-            禅境音频（请先在「系统设置 → 数字人」测试连接并确认有可用音色）
+            {config.using_system_media
+              ? "禅境音频（请先在「个人配置 → 禅境数字人」测试开通，或联系管理员开启）"
+              : "禅境音频（请先在「系统设置 → 数字人」测试连接并确认有可用音色）"}
           </option>
         )}
       </select></Field>
       {usingChanjingAudio && chanjingAudioAvailable && (
         <p className="muted">
           音频模式：禅境音频
-          {selectedVoice === "chanjing" && config.chanjing_audio_voice_name ? `（${config.chanjing_audio_voice_name}）` : ""}
+          {selectedVoice === "chanjing" && config.chanjing_audio_voice_name
+            ? `（${config.chanjing_audio_voice_bound ? "已绑定个人声音：" : ""}${config.chanjing_audio_voice_name}）`
+            : ""}
           {isFramevideo ? " · 先由禅境音频合成配音，再驱动数字人口型同步" : " · 由禅境开放平台合成清晰口播配音"}
+          {onOpenChanjingSettings && (
+            <>
+              {" · "}
+              <button type="button" className="text-button" onClick={onOpenChanjingSettings}>
+                {config.using_system_media ? "前往「个人配置 → 禅境数字人」绑定/切换声音" : "前往「系统设置 → 数字人」调整默认音色"}
+              </button>
+            </>
+          )}
         </p>
       )}
       {sample && <div className="pixel-voice-sample">
