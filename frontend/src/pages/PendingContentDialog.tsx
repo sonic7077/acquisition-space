@@ -58,10 +58,12 @@ export default function PendingContentDialog({ item, run, onClose, onGenerated, 
       <div>
         <strong>{item.publish_derivative ? formatName(item.skill) : "已审批稿件"}</strong>
       </div>
-      <div className="button-row">
-        {onTeleprompter && <button type="button" disabled={busy} onClick={onTeleprompter}>提词器</button>}
-        {onUpload && <button type="button" aria-haspopup="dialog" disabled={busy} onClick={onUpload}>选择上传</button>}
-      </div>
+      {item.publish_derivative && (onTeleprompter || onUpload) && (
+        <div className="button-row">
+          {onTeleprompter && <button type="button" disabled={busy} onClick={onTeleprompter}>提词器</button>}
+          {onUpload && <button type="button" aria-haspopup="dialog" disabled={busy} onClick={onUpload}>选择上传</button>}
+        </div>
+      )}
     </div>
     {canReview ? <PendingDraftReview item={item} run={run} busy={busy} setBusy={setBusy} renderCopy={draftCopy} /> : draftCopy(item)}
     {canGenerate && <div className="pending-generation">

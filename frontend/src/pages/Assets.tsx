@@ -1114,9 +1114,9 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       </Card>
       {availablePreview && <PendingContentDialog key={availablePreview.id} item={availablePreview} run={c.run}
         onClose={closePreview}
-        onUpload={uploadOptions.includes(availablePreview) && !availablePreview.media_status && !busy
+        onUpload={availablePreview.publish_derivative && uploadOptions.includes(availablePreview) && !availablePreview.media_status && !busy
           ? () => openUpload(availablePreview.id) : undefined}
-        onTeleprompter={!availablePreview.publish_derivative || availablePreview.skill === "original-video-writer" ? () => {
+        onTeleprompter={availablePreview.publish_derivative && availablePreview.skill === "original-video-writer" ? () => {
           setTele(availablePreview);
           setPreview("");
         } : undefined}
