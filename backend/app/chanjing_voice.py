@@ -1,7 +1,8 @@
 """Chanjing audio verification, voice catalog, and bindings unified with Digital Human config."""
+from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
 from .chanjing_person import (
@@ -184,10 +185,12 @@ def voice_binding(db, user, credentials):
         return None
     row = db.get(Record, binding_key(user.id))
     if row and row.payload.get('app_id') == credentials[0]:
+        src = 1 if int(row.payload.get('source', 1)) == 1 else 0
         return {
             'id': row.payload['id'],
             'name': row.payload['name'],
-            'source': 1 if int(row.payload.get('source', 1)) == 1 else 0,
+            'source': src,
+            'voice_channel': row.payload.get('voice_channel') or ('main_site' if src == 1 else ('openapi' if str(row.payload['id']).startswith('C-') else 'common')),
             **({'preview_url': row.payload['preview_url']} if row.payload.get('preview_url') else {}),
         }
     return None
@@ -239,7 +242,12 @@ class VoiceInput(BaseModel):
 class MyChanjingVoiceInput(BaseModel):
     voice_id: str = Field(min_length=1, max_length=120, pattern=r'^[A-Za-z0-9_.:-]+$')
     voice_source: Literal[0, 1] = 1
+    voice_channel: Literal['common', 'openapi', 'main_site'] | None = None
     confirmed: bool = True
+
+
+_ALLOWED_CLONE_EXTS = {'.mp3', '.wav', '.m4a'}
+_MAX_CLONE_BYTES = 100 * 1024 * 1024
 
 
 def register(app, get_db, current, audit):
@@ -284,7 +292,7 @@ def register(app, get_db, current, audit):
             with ChanjingClient(*creds) as service:
                 common_voices = service.list_common_voices()
                 try:
-                    custom_voices, has_more_custom = service.list_customised_voices(page=page, page_size=20)
+                    custom_voices, has_more_custom = service.list_all_customised_voices(page=page, page_size=20)
                 except ChanjingError:
                     custom_voices, has_more_custom = [], False
         except ChanjingError as exc:
@@ -299,6 +307,48 @@ def register(app, get_db, current, audit):
             'common_voices': common_voices,
             'custom_voices': custom_voices,
             'has_more_custom': has_more_custom,
+        }
+
+    @app.post('/api/settings/chanjing-audio/clone')
+    async def clone_admin_chanjing_voice(
+        voice_name: str = Form(default=''),
+        model_type: str = Form(default='cicada2.0'),
+        authorized: bool = Form(default=False),
+        reference_audio: UploadFile = File(...),
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        admin_only(user)
+        if not authorized:
+            raise HTTPException(422, '请确认录音为本人或已获得声音授权')
+        creds = credentials_for(db)
+        db.commit()
+        raw = await reference_audio.read(_MAX_CLONE_BYTES + 1)
+        if not raw or len(raw) > _MAX_CLONE_BYTES:
+            raise HTTPException(422, '录音文件须大于 0 且不超过 100 MB')
+        ext = Path(reference_audio.filename or '').suffix.lower()
+        if ext not in _ALLOWED_CLONE_EXTS:
+            raise HTTPException(422, '仅支持 MP3、WAV、M4A 格式音频（建议 30 秒至 5 分钟清晰人声）')
+        clean_name = (voice_name or '').strip()[:40] or (Path(reference_audio.filename or '定制音色').stem[:40] or '定制音色')
+        try:
+            with ChanjingClient(*creds) as service:
+                voice_id = service.upload_and_create_customised_voice(
+                    reference_audio.filename or f'sample{ext}',
+                    raw,
+                    name=clean_name,
+                    model_type=model_type,
+                )
+        except ChanjingError as exc:
+            raise HTTPException(502, error_message(exc)) from None
+        audit(db, user, '提交禅境 OpenAPI 声音克隆任务', voice_id)
+        db.commit()
+        return {
+            'voice_id': voice_id,
+            'voice_name': clean_name,
+            'source': 0,
+            'voice_channel': 'openapi',
+            'status': 1,
+            'message': f'已提交禅境 OpenAPI 定制音色「{clean_name}」（ID: {voice_id}），制作完成后刷新音色列表即可一键设为默认并用于全部视频方案。',
         }
 
     @app.post('/api/my/chanjing-settings/audio/check')
@@ -342,7 +392,7 @@ def register(app, get_db, current, audit):
             with ChanjingClient(*creds) as service:
                 common_voices = service.list_common_voices()
                 try:
-                    custom_voices, has_more_custom = service.list_customised_voices(page=page, page_size=20)
+                    custom_voices, has_more_custom = service.list_all_customised_voices(page=page, page_size=20)
                 except ChanjingError:
                     custom_voices, has_more_custom = [], False
         except ChanjingError as exc:
@@ -365,9 +415,56 @@ def register(app, get_db, current, audit):
             'has_more_custom': has_more_custom,
         }
 
+    @app.post('/api/my/chanjing-settings/voice/clone')
+    async def clone_my_chanjing_voice(
+        voice_name: str = Form(default=''),
+        model_type: str = Form(default='cicada2.0'),
+        authorized: bool = Form(default=False),
+        reference_audio: UploadFile = File(...),
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        if not authorized:
+            raise HTTPException(422, '请确认录音为本人或已获得声音授权')
+        _, creds, source = effective_chanjing_settings(db, user, app.state.secrets)
+        if not creds:
+            raise HTTPException(409, '请先保存并启用个人禅境 App ID 与 Secret Key，或联系管理员启用平台数字人')
+        db.commit()
+        raw = await reference_audio.read(_MAX_CLONE_BYTES + 1)
+        if not raw or len(raw) > _MAX_CLONE_BYTES:
+            raise HTTPException(422, '录音文件须大于 0 且不超过 100 MB')
+        ext = Path(reference_audio.filename or '').suffix.lower()
+        if ext not in _ALLOWED_CLONE_EXTS:
+            raise HTTPException(422, '仅支持 MP3、WAV、M4A 格式音频（建议 30 秒至 5 分钟清晰人声）')
+        clean_name = (voice_name or '').strip()[:40] or f'{user.name or user.username}禅境音色'[:40]
+        try:
+            with ChanjingClient(*creds) as service:
+                voice_id = service.upload_and_create_customised_voice(
+                    reference_audio.filename or f'sample{ext}',
+                    raw,
+                    name=clean_name,
+                    model_type=model_type,
+                )
+        except ChanjingError as exc:
+            raise HTTPException(502, error_message(exc)) from None
+        audit(db, user, '提交个人禅境 OpenAPI 声音克隆任务', f'source={source},id={voice_id}')
+        db.commit()
+        return {
+            'voice_id': voice_id,
+            'voice_name': clean_name,
+            'source': 0,
+            'voice_channel': 'openapi',
+            'status': 1,
+            'message': f'已提交禅境 OpenAPI 定制音色「{clean_name}」（ID: {voice_id}），制作完成后刷新音色列表即可一键绑定并用于全部视频方案。',
+        }
+
     @app.put('/api/my/chanjing-settings/voice')
     def bind_my_chanjing_voice(data: MyChanjingVoiceInput, user=Depends(current), db=Depends(get_db)):
-        if data.voice_source == 1 and not data.confirmed:
+        channel = data.voice_channel or (
+            'main_site' if data.voice_source == 1
+            else ('openapi' if data.voice_id.startswith('C-') else 'common')
+        )
+        if channel in ('main_site', 'openapi') and not data.confirmed:
             raise HTTPException(422, '请确认该定制音色为本人或已获得声音授权')
         _, creds, source = effective_chanjing_settings(db, user, app.state.secrets)
         if not creds:
@@ -377,8 +474,15 @@ def register(app, get_db, current, audit):
         custom_count = 0
         try:
             with ChanjingClient(*creds) as service:
-                if data.voice_source == 1:
+                if channel == 'main_site':
                     item = public_voice(service, official_voice(service, data.voice_id, source=1))
+                    item['source'] = 1
+                    item['voice_channel'] = 'main_site'
+                    custom_count = 1
+                elif channel == 'openapi':
+                    item = public_voice(service, official_voice(service, data.voice_id, source=0))
+                    item['source'] = 0
+                    item['voice_channel'] = 'openapi'
                     custom_count = 1
                 else:
                     common_list = service.list_common_voices()
@@ -390,6 +494,7 @@ def register(app, get_db, current, audit):
                         'id': matched['id'],
                         'name': matched.get('name') or matched['id'],
                         'source': 0,
+                        'voice_channel': 'common',
                         **({'preview_url': matched['preview_url']} if matched.get('preview_url') else {}),
                     }
         except HTTPException:
@@ -408,7 +513,8 @@ def register(app, get_db, current, audit):
         voice = {
             'id': item['id'],
             'name': item['name'],
-            'source': 1 if int(item.get('source', data.voice_source)) == 1 else 0,
+            'source': 1 if int(item.get('source', 0)) == 1 else 0,
+            'voice_channel': item.get('voice_channel') or channel,
             **({'preview_url': item['preview_url']} if item.get('preview_url') else {}),
         }
         values = {**voice, 'app_id': creds[0]}

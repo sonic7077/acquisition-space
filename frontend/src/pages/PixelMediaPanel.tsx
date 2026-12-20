@@ -96,6 +96,7 @@ type PixelConfig = {
   chanjing_audio_voice_id?: string;
   chanjing_audio_voice_name?: string;
   chanjing_audio_voice_source?: number;
+  chanjing_audio_voice_tts_supported?: boolean;
   minimax_voice_configured?: boolean;
   minimax_voice_name?: string;
   minimax_voice_record_id?: string;
@@ -284,8 +285,12 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const visibleAvatars = avatars ? dedupeAvatars(avatars, avatarGender) : undefined;
   const minimaxAvailable = Boolean(config?.minimax_available ?? true);
   const chanjingAudioAvailable = Boolean(config?.chanjing_audio_available);
+  const chanjingMainSiteBlocked =
+    selectedVoice === "chanjing"
+    && !isFramevideo
+    && Boolean(config?.chanjing_audio_voice_id && config?.chanjing_audio_voice_source === 1);
   const canGenerateWithVoice = (standardVoice && minimaxAvailable)
-    || (usingChanjingAudio && chanjingAudioAvailable)
+    || (usingChanjingAudio && chanjingAudioAvailable && !chanjingMainSiteBlocked)
     || (usingMinimax && Boolean(config?.minimax_available && (usingSavedVoice ? config?.minimax_voice_configured : Boolean(audio) && authorized)));
   const canGenerateWithPerson = (!supportsTransition || !transition || config?.transition_available)
     && (!showsPerson || digitalPerson === "public" || config?.personal_avatar);
@@ -314,9 +319,13 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setQuality(result.job?.quality === "refined" ? "refined" : "ai");
       setTransition(Boolean(result.job?.transition_person));
       setDigitalPerson(result.job?.framevideo_self ? "self" : result.job?.transition_person ?? "public");
+      const nextIsFramevideo = nextSchemeId === "framevideo";
+      const canUseDefaultChanjing = Boolean(
+        settings.chanjing_audio_voice_id && (nextIsFramevideo || settings.chanjing_audio_voice_source !== 1),
+      );
       const fallbackVoice: Voice =
         !settings.minimax_available && settings.chanjing_audio_available
-          ? (settings.chanjing_audio_voice_id ? "chanjing" : "chanjing_male")
+          ? (canUseDefaultChanjing ? "chanjing" : "chanjing_male")
           : "male";
       const jobVoice = result.job?.voice && ALL_VOICES.has(result.job.voice) ? result.job.voice : fallbackVoice;
       setVoice(jobVoice);
@@ -930,8 +939,14 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         {chanjingAudioAvailable ? (
           <>
             {config.chanjing_audio_voice_id ? (
-              <option value="chanjing">
+              <option
+                value="chanjing"
+                disabled={!isFramevideo && config.chanjing_audio_voice_source === 1}
+              >
                 禅境音频 · {config.chanjing_audio_voice_name || config.chanjing_audio_voice_id}
+                {!isFramevideo && config.chanjing_audio_voice_source === 1
+                  ? "（主站音色仅支持数字人口播，动画方案请改选下方公共音色或克隆 OpenAPI 音色）"
+                  : ""}
               </option>
             ) : (
               <option value="chanjing">禅境音频 · 自动匹配公共音色</option>
@@ -948,21 +963,40 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         )}
       </select></Field>
       {usingChanjingAudio && chanjingAudioAvailable && (
-        <p className="muted">
-          音频模式：禅境音频
-          {selectedVoice === "chanjing" && config.chanjing_audio_voice_name
-            ? `（${config.chanjing_audio_voice_bound ? "已绑定个人声音：" : ""}${config.chanjing_audio_voice_name}）`
-            : ""}
-          {isFramevideo ? " · 先由禅境音频合成配音，再驱动数字人口型同步" : " · 由禅境开放平台合成清晰口播配音"}
-          {onOpenChanjingSettings && (
-            <>
-              {" · "}
-              <button type="button" className="text-button" onClick={onOpenChanjingSettings}>
-                {config.using_system_media ? "前往「个人配置 → 禅境数字人」绑定/切换声音" : "前往「系统设置 → 数字人」调整默认音色"}
-              </button>
-            </>
-          )}
-        </p>
+        selectedVoice === "chanjing" && !isFramevideo && config.chanjing_audio_voice_id && config.chanjing_audio_voice_source === 1 ? (
+          <p role="alert" className="error-text" style={{ fontSize: 12.5 }}>
+            当前绑定的「{config.chanjing_audio_voice_name || config.chanjing_audio_voice_id}」为蝉镜主站个人音色（source=1），蝉镜开放平台独立语音合成不支持主站音色，仅可用于「数字人」方案。动画方案请改选「禅境公共男声 / 女声」
+            {onOpenChanjingSettings && (
+              <>
+                ，或{" "}
+                <button type="button" className="text-button" onClick={onOpenChanjingSettings}>
+                  {config.using_system_media ? "前往「个人配置 → 禅境数字人」克隆 OpenAPI 定制音色" : "前往「系统设置 → 数字人」克隆 OpenAPI 定制音色"}
+                </button>
+              </>
+            )}
+            。
+          </p>
+        ) : (
+          <p className="muted">
+            音频模式：禅境音频
+            {selectedVoice === "chanjing" && config.chanjing_audio_voice_name
+              ? `（${config.chanjing_audio_voice_bound ? "已绑定个人声音：" : ""}${config.chanjing_audio_voice_name}）`
+              : ""}
+            {isFramevideo
+              ? (selectedVoice === "chanjing" && config.chanjing_audio_voice_source === 1
+                ? " · 由蝉镜数字人直出接口直接调用主站个人音色合成口播视频"
+                : " · 先由禅境音频合成配音，再驱动数字人口型同步")
+              : " · 由禅境开放平台合成清晰口播配音"}
+            {onOpenChanjingSettings && (
+              <>
+                {" · "}
+                <button type="button" className="text-button" onClick={onOpenChanjingSettings}>
+                  {config.using_system_media ? "前往「个人配置 → 禅境数字人」绑定/切换声音" : "前往「系统设置 → 数字人」调整默认音色"}
+                </button>
+              </>
+            )}
+          </p>
+        )
       )}
       {sample && <div className="pixel-voice-sample">
         <span className="muted">{sample.label}</span>

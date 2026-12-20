@@ -578,6 +578,9 @@ def register(app, get_db, current, audit):
             'chanjing_audio_voice_id': str(chanjing_audio_cfg.get('voice_id') or '').strip() if chanjing_audio_enabled else '',
             'chanjing_audio_voice_name': str(chanjing_audio_cfg.get('voice_name') or '').strip() if chanjing_audio_enabled else '',
             'chanjing_audio_voice_source': (1 if int(chanjing_audio_cfg.get('voice_source') or 0) == 1 else 0) if chanjing_audio_enabled else 0,
+            'chanjing_audio_voice_tts_supported': (
+                not (str(chanjing_audio_cfg.get('voice_id') or '').strip() and int(chanjing_audio_cfg.get('voice_source') or 0) == 1)
+            ) if chanjing_audio_enabled else False,
             'minimax_voice_configured': bool(minimax_voice_id),
             'minimax_voice_name': minimax_voice_name,
             'minimax_voice_record_id': minimax_voice_record_id,
@@ -736,6 +739,18 @@ def register(app, get_db, current, audit):
                 if user.role == 'admin':
                     raise HTTPException(409, '请先在「系统设置 → 数字人」启用配置并通过 API 测试确认有可用禅境音色')
                 raise HTTPException(409, '请先在「个人配置 → 禅境数字人」启用并通过连通性测试，或联系管理员在「系统设置 → 数字人」测试开通禅境音频')
+            if (
+                voice == 'chanjing'
+                and not framevideo
+                and str(chanjing_audio_cfg.get('voice_id') or '').strip()
+                and int(chanjing_audio_cfg.get('voice_source') or 0) == 1
+            ):
+                vlabel = str(chanjing_audio_cfg.get('voice_name') or chanjing_audio_cfg.get('voice_id') or '主站音色').strip()
+                loc = '「系统设置 → 数字人」' if user.role == 'admin' else '「个人配置 → 禅境数字人」'
+                raise HTTPException(
+                    409,
+                    f'当前绑定的禅境声音「{vlabel}」为蝉镜主站个人音色（source=1），蝉镜开放平台独立语音合成接口（/create_audio_task）不支持调用主站音色，仅可用于「数字人口播」方案。用于动画方案请改选「禅境公共男声 / 女声」，或在{loc}上传录音克隆 OpenAPI 定制音色。',
+                )
         elif minimax_cred_source == 'none':
             if user.role == 'admin':
                 raise HTTPException(409, '请管理员先在「系统设置 → 音频配置」启用并配置音频服务')
@@ -1269,6 +1284,33 @@ def generate_framevideo(work, payload, stage, checkpoint, *, credentials, minima
         else ('male' if voice == 'chanjing_male' else 'female' if voice == 'chanjing_female' else voice)
     )
     if voice in CHANJING_AUDIO_VOICES:
+        cj_vid = str(payload.get('chanjing_voice_id') or '').strip() if voice == 'chanjing' else ''
+        cj_vsrc = 1 if int(payload.get('chanjing_voice_source') or 0) == 1 and cj_vid else 0
+        if cj_vid and cj_vsrc == 1:
+            # Main-site cloned voice (source=1) MUST go directly through /create_video with audio_source=1
+            # because Chanjing's standalone /create_audio_task does not accept source=1 voices.
+            stage('presenting', 30)
+            try:
+                with chanjing_session(framevideo_client(payload), credentials, stage, checkpoint) as service:
+                    options = {}
+                    if person_id := payload.get('personal_avatar_id'):
+                        options['personal_avatar'] = official_person(service, person_id)
+                    elif public_id := payload.get('public_avatar_id'):
+                        options['public_avatar_id'] = public_id
+                    service.video_for_tts(
+                        payload['body'],
+                        cj_vid,
+                        gender=avatar_gender,
+                        work=work,
+                        audio_source=1,
+                        speed=NARRATION_SPEED,
+                        **options,
+                    )
+            except ChanjingError as exc:
+                raise RenderError(error_message(exc)) from exc
+            prepare_presenter_wav(work / 'presenter-source.mp4', work / 'narration.wav', work, '无法从数字人成片提取配音轨道')
+            compose_framevideo(work, payload, stage)
+            return
         seconds = generate_chanjing_narration(work, payload, chanjing_audio_creds or credentials, stage)
         narration = work / 'presenter.wav'
         prepare_presenter_wav(work / 'narration.wav', narration, work, '无法准备禅境配音供数字人口型同步')

@@ -1,12 +1,13 @@
-import { useState } from "react";
-import { ExternalLink, Loader2, RefreshCw, ShieldCheck } from "lucide-react";
+import { useRef, useState, type FormEvent } from "react";
+import { ExternalLink, Loader2, Mic, RefreshCw, ShieldCheck } from "lucide-react";
 import { api, post } from "../api";
-import { getError } from "../components/ui";
+import { Field, getError } from "../components/ui";
 
 export type PersonalChanjingVoiceBinding = {
   id: string;
   name: string;
   source: 0 | 1;
+  voice_channel?: "common" | "openapi" | "main_site";
   preview_url?: string;
 };
 
@@ -23,7 +24,10 @@ type ChanjingVoiceItem = {
   name: string;
   gender?: string;
   lang?: string;
+  model_type?: string;
   source: 0 | 1;
+  voice_channel?: "common" | "openapi" | "main_site";
+  tts_supported?: boolean;
   ready: boolean;
   status?: number;
   reason?: string;
@@ -62,6 +66,15 @@ export default function PersonalChanjingAudioSection({
   const [customConfirmed, setCustomConfirmed] = useState(false);
   const [bindingId, setBindingId] = useState("");
   const [bindMsg, setBindMsg] = useState<{ text: string; error?: boolean } | null>(null);
+
+  // OpenAPI voice clone state (source=0 -> works in both animation + digital human)
+  const [cloneFile, setCloneFile] = useState<File | undefined>(undefined);
+  const [cloneName, setCloneName] = useState("");
+  const [cloneModel, setCloneModel] = useState("cicada2.0");
+  const [cloneAuthorized, setCloneAuthorized] = useState(false);
+  const [cloning, setCloning] = useState(false);
+  const [cloneMsg, setCloneMsg] = useState<{ text: string; error?: boolean } | null>(null);
+  const cloneFileRef = useRef<HTMLInputElement>(null);
 
   const hasEffectiveCreds = credentialSource !== "none";
   const verified = Boolean(audioStatus?.verified);
@@ -112,8 +125,10 @@ export default function PersonalChanjingAudioSection({
   }
 
   async function bindVoice(item: ChanjingVoiceItem) {
-    if (item.source === 1 && !customConfirmed) {
-      setBindMsg({ text: "请先勾选下方授权确认，再绑定禅境主站定制克隆音色。", error: true });
+    const channel = item.voice_channel || (item.source === 1 ? "main_site" : item.id.startsWith("C-") ? "openapi" : "common");
+    const isCustom = channel === "openapi" || channel === "main_site";
+    if (isCustom && !customConfirmed) {
+      setBindMsg({ text: "请先勾选下方授权确认，再绑定定制克隆音色。", error: true });
       return;
     }
     setBindingId(item.id);
@@ -123,8 +138,9 @@ export default function PersonalChanjingAudioSection({
         method: "PUT",
         body: JSON.stringify({
           voice_id: item.id,
-          voice_source: item.source,
-          confirmed: item.source === 1 ? customConfirmed : true,
+          voice_source: channel === "main_site" ? 1 : 0,
+          voice_channel: channel,
+          confirmed: isCustom ? customConfirmed : true,
         }),
       });
       onVoiceChanged(res.voice);
@@ -156,6 +172,41 @@ export default function PersonalChanjingAudioSection({
     }
   }
 
+  async function submitClone(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!cloneFile || !cloneAuthorized || cloning) return;
+    setCloning(true);
+    setCloneMsg({ text: "正在上传录音并提交禅境 OpenAPI 声音克隆任务…" });
+    try {
+      const form = new FormData();
+      form.append("reference_audio", cloneFile);
+      form.append("voice_name", cloneName.trim());
+      form.append("model_type", cloneModel);
+      form.append("authorized", "true");
+      const res = await api<{ voice_id: string; message?: string }>("/my/chanjing-settings/voice/clone", {
+        method: "POST",
+        body: form,
+      });
+      setCloneFile(undefined);
+      setCloneName("");
+      setCloneAuthorized(false);
+      if (cloneFileRef.current) cloneFileRef.current.value = "";
+      setCloneMsg({ text: res.message || `已提交 OpenAPI 定制音色克隆（ID: ${res.voice_id}），制作完成后刷新音色列表即可一键绑定。` });
+      void loadVoices(1);
+    } catch (err) {
+      setCloneMsg({ text: getError(err), error: true });
+    } finally {
+      setCloning(false);
+    }
+  }
+
+  const openapiCustomVoices = (catalog?.custom_voices || []).filter(
+    (v) => v.voice_channel === "openapi" || v.source === 0,
+  );
+  const mainSiteCustomVoices = (catalog?.custom_voices || []).filter(
+    (v) => v.voice_channel === "main_site" || (v.voice_channel !== "openapi" && v.source === 1),
+  );
+
   return (
     <section className="schema-preview" data-testid="personal-chanjing-audio-panel">
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
@@ -169,7 +220,7 @@ export default function PersonalChanjingAudioSection({
         </span>
       </div>
       <p className="muted" style={{ fontSize: 12, lineHeight: 1.6, marginTop: 6 }}>
-        与当前数字人凭证共用（支持自有个人禅境凭证，或直接复用管理员已启用的平台禅境凭证）。通过 API 校验确认有可用音色后，可查询并试听禅境主站定制克隆音色与公共音色，一键绑定为你自己的专属禅境配音（与其他成员严格隔离）。
+        与当前数字人凭证共用（支持自有个人禅境凭证，或直接复用管理员已启用的平台禅境凭证）。通过 API 校验确认有可用音色后，可查询并试听 OpenAPI 定制音色、主站个人音色与公共音色，一键绑定为你自己的专属禅境配音（与其他成员严格隔离）。
       </p>
 
       <div style={{ display: "grid", gap: 6, fontSize: 13 }}>
@@ -189,7 +240,13 @@ export default function PersonalChanjingAudioSection({
           我的禅境声音：
           {voice ? (
             <strong>
-              {voice.name}（{voice.source === 1 ? "定制克隆音色" : "公共音色"} · ID: <code>{voice.id}</code>）
+              {voice.name}（
+              {voice.source === 1
+                ? "主站个人音色 · 仅数字人口播"
+                : voice.id.startsWith("C-")
+                  ? "OpenAPI 定制音色 · 全方案可用"
+                  : "公共音色 · 全方案可用"}
+              {" · ID: "}<code>{voice.id}</code>）
             </strong>
           ) : sysDefault ? (
             <span className="muted">
@@ -199,6 +256,11 @@ export default function PersonalChanjingAudioSection({
             <span className="muted">尚未绑定个人声音（将自动匹配中文公共音色，可在下方查询并一键绑定）</span>
           )}
         </p>
+        {voice && voice.source === 1 && (
+          <p className="muted" style={{ fontSize: 12, color: "#b45309", margin: 0 }}>
+            提示：主站个人音色（source=1）受蝉镜开放平台限制仅可用于「数字人口播」直出；动画方案需改选公共音色，或展开下方上传 30 秒以上录音克隆 OpenAPI 定制音色。
+          </p>
+        )}
       </div>
 
       {voice?.preview_url && (
@@ -270,93 +332,221 @@ export default function PersonalChanjingAudioSection({
         </p>
       )}
 
+      {hasEffectiveCreds && (
+        <details style={{ marginTop: 12, padding: "10px 12px", borderRadius: 8, border: "1px solid #e2e8f0", background: "#fff" }}>
+          <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 13 }}>
+            <Mic size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+            上传录音克隆 OpenAPI 禅境定制音色（支持动画方案 + 数字人口播）
+          </summary>
+          <form onSubmit={submitClone} className="settings-form" style={{ marginTop: 10 }}>
+            <p className="muted" style={{ fontSize: 12, lineHeight: 1.6, margin: 0 }}>
+              通过蝉镜开放平台创建的定制音色（<code>source=0</code>，ID 以 <code>C-Audio-</code> 开头）可同时用于<strong>动画方案</strong>和<strong>数字人口播</strong>。请上传 30 秒至 5 分钟安静清晰的 MP3 / WAV / M4A 录音（有效说话时长 ≥ 10 秒）；按蝉镜开放平台应用档位计费（0–80 蝉豆/次）。
+            </p>
+            <Field label="声音名称">
+              <input
+                value={cloneName}
+                maxLength={40}
+                disabled={cloning}
+                placeholder="例如：我的口播声音"
+                onChange={(e) => setCloneName(e.target.value)}
+              />
+            </Field>
+            <Field label="克隆模型">
+              <select value={cloneModel} disabled={cloning} onChange={(e) => setCloneModel(e.target.value)}>
+                <option value="cicada2.0">speech 5.0 蝉镜语音·升级版（推荐 · 高还原）</option>
+                <option value="cicada1.0">speech 1.0 蝉镜语音·基础版（稳定）</option>
+                <option value="cicada3.0-turbo">speech 2.0 蝉镜语音·保真版（情感丰富）</option>
+              </select>
+            </Field>
+            <Field label="参考录音文件（MP3 / WAV / M4A，30 秒–5 分钟）">
+              <input
+                ref={cloneFileRef}
+                type="file"
+                accept=".mp3,.wav,.m4a"
+                disabled={cloning}
+                onChange={(e) => setCloneFile(e.target.files?.[0])}
+              />
+            </Field>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={cloneAuthorized}
+                disabled={cloning}
+                onChange={(e) => setCloneAuthorized(e.target.checked)}
+              />
+              我确认这是本人录音或已获得声音权利人授权，同意提交至蝉镜开放平台克隆
+            </label>
+            <div className="form-actions start">
+              <button
+                type="submit"
+                className="primary"
+                disabled={cloning || !cloneFile || !cloneAuthorized}
+              >
+                {cloning ? <Loader2 size={14} className="spin" /> : <Mic size={14} />}
+                {cloning ? "正在上传并提交克隆…" : "提交 OpenAPI 声音克隆"}
+              </button>
+            </div>
+            {cloneMsg && (
+              <p
+                role={cloneMsg.error ? "alert" : "status"}
+                className={cloneMsg.error ? "error-text" : "muted"}
+                style={!cloneMsg.error ? { color: "#15803d", fontWeight: 500, margin: 0 } : { margin: 0 }}
+              >
+                {cloneMsg.text}
+              </p>
+            )}
+          </form>
+        </details>
+      )}
+
       {catalog && (
         <div style={{ display: "grid", gap: 14, marginTop: 14 }}>
+          {(openapiCustomVoices.length > 0 || mainSiteCustomVoices.length > 0) && (
+            <label className="check-row" style={{ margin: 0 }}>
+              <input
+                type="checkbox"
+                checked={customConfirmed}
+                disabled={Boolean(bindingId)}
+                onChange={(e) => setCustomConfirmed(e.target.checked)}
+              />
+              我确认所选定制音色为本人在禅境完成授权克隆的声音
+            </label>
+          )}
+
           <div>
-            <strong style={{ fontSize: 13 }}>禅境定制克隆音色（本人声音 · {catalog.custom_voices.length}）</strong>
-            {catalog.custom_voices.length === 0 ? (
+            <strong style={{ fontSize: 13 }}>
+              OpenAPI 定制音色（全方案可用 · {openapiCustomVoices.length}）
+            </strong>
+            {openapiCustomVoices.length === 0 ? (
               <p className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                当前禅境账号暂无主站定制克隆音色；可前往禅境主站完成声音克隆后再查询绑定，或直接选用下方公共音色。
+                当前暂无 OpenAPI 渠道定制音色；可展开上方上传 30 秒以上录音克隆，或直接选用下方公共音色。
               </p>
             ) : (
-              <>
-                <label className="check-row" style={{ marginTop: 8, marginBottom: 4 }}>
-                  <input
-                    type="checkbox"
-                    checked={customConfirmed}
-                    disabled={Boolean(bindingId)}
-                    onChange={(e) => setCustomConfirmed(e.target.checked)}
-                  />
-                  我确认所选定制音色为本人在禅境完成授权克隆的声音
-                </label>
-                <div style={{ display: "grid", gap: 8, marginTop: 6 }}>
-                  {catalog.custom_voices.map((v) => {
-                    const isCurrent = voice?.id === v.id && voice?.source === 1;
-                    return (
-                      <div
-                        key={`my-custom-${v.id}`}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 10,
-                          flexWrap: "wrap",
-                          padding: "8px 12px",
-                          borderRadius: 8,
-                          border: isCurrent ? "1.5px solid #2563eb" : "1px solid #e2e8f0",
-                          background: isCurrent ? "rgba(37,99,235,0.05)" : "#fff",
-                        }}
-                      >
-                        <div style={{ display: "grid", gap: 2 }}>
-                          <span style={{ fontWeight: 600, fontSize: 13 }}>
-                            {v.name}
-                            {isCurrent ? "（当前已绑定）" : ""}
-                          </span>
-                          <span className="muted" style={{ fontSize: 11.5 }}>
-                            ID: {v.id} · {v.ready ? "可用" : v.reason || (v.status === 1 ? "制作中" : "暂不可用")}
-                          </span>
-                        </div>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          {v.preview_url && (
-                            <audio controls preload="none" src={v.preview_url} style={{ height: 30, maxWidth: 220 }} />
-                          )}
-                          <button
-                            type="button"
-                            className={isCurrent ? "text-button" : "primary"}
-                            disabled={!v.ready || isCurrent || !customConfirmed || bindingId === v.id}
-                            onClick={() => void bindVoice(v)}
-                          >
-                            {isCurrent ? "已绑定" : bindingId === v.id ? "绑定中…" : "绑定为我的声音"}
-                          </button>
-                        </div>
+              <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
+                {openapiCustomVoices.map((v) => {
+                  const isCurrent = voice?.id === v.id && voice?.source === 0;
+                  return (
+                    <div
+                      key={`my-openapi-${v.id}`}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        flexWrap: "wrap",
+                        padding: "8px 12px",
+                        borderRadius: 8,
+                        border: isCurrent ? "1.5px solid #2563eb" : "1px solid #e2e8f0",
+                        background: isCurrent ? "rgba(37,99,235,0.05)" : "#fff",
+                      }}
+                    >
+                      <div style={{ display: "grid", gap: 2 }}>
+                        <span style={{ fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          {v.name}
+                          <span className="badge good" style={{ fontSize: 11 }}>动画 + 数字人可用</span>
+                          {isCurrent ? "（当前已绑定）" : ""}
+                        </span>
+                        <span className="muted" style={{ fontSize: 11.5 }}>
+                          ID: {v.id}{v.model_type ? ` · ${v.model_type}` : ""} · {v.ready ? "可用" : v.reason || (v.status === 1 ? "制作中" : "暂不可用")}
+                        </span>
                       </div>
-                    );
-                  })}
-                </div>
-                {(customPage > 1 || catalog.has_more_custom) && (
-                  <div className="button-row" style={{ marginTop: 8 }}>
-                    <button
-                      type="button"
-                      disabled={loadingVoices || customPage === 1}
-                      onClick={() => void loadVoices(customPage - 1)}
-                    >
-                      上一页
-                    </button>
-                    <button
-                      type="button"
-                      disabled={loadingVoices || !catalog.has_more_custom}
-                      onClick={() => void loadVoices(customPage + 1)}
-                    >
-                      下一页
-                    </button>
-                  </div>
-                )}
-              </>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        {v.preview_url && (
+                          <audio controls preload="none" src={v.preview_url} style={{ height: 30, maxWidth: 220 }} />
+                        )}
+                        <button
+                          type="button"
+                          className={isCurrent ? "text-button" : "primary"}
+                          disabled={!v.ready || isCurrent || !customConfirmed || bindingId === v.id}
+                          onClick={() => void bindVoice({ ...v, source: 0, voice_channel: "openapi" })}
+                        >
+                          {isCurrent ? "已绑定" : bindingId === v.id ? "绑定中…" : "绑定为我的声音"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
 
+          {mainSiteCustomVoices.length > 0 && (
+            <div>
+              <strong style={{ fontSize: 13 }}>
+                蝉镜主站个人音色（仅支持「数字人口播」直出 · {mainSiteCustomVoices.length}）
+              </strong>
+              <p className="muted" style={{ fontSize: 12, margin: "4px 0 6px" }}>
+                蝉镜官方接口限制：主站网页/App 克隆的音色（<code>source=1</code>）仅支持数字人口播视频直出，不支持动画方案独立配音。
+              </p>
+              <div style={{ display: "grid", gap: 8 }}>
+                {mainSiteCustomVoices.map((v) => {
+                  const isCurrent = voice?.id === v.id && voice?.source === 1;
+                  return (
+                    <div
+                      key={`my-mainsite-${v.id}`}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        flexWrap: "wrap",
+                        padding: "8px 12px",
+                        borderRadius: 8,
+                        border: isCurrent ? "1.5px solid #2563eb" : "1px solid #e2e8f0",
+                        background: isCurrent ? "rgba(37,99,235,0.05)" : "#fff",
+                      }}
+                    >
+                      <div style={{ display: "grid", gap: 2 }}>
+                        <span style={{ fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          {v.name}
+                          <span className="badge" style={{ fontSize: 11, color: "#92400e", background: "#fef3c7" }}>仅数字人口播</span>
+                          {isCurrent ? "（当前已绑定）" : ""}
+                        </span>
+                        <span className="muted" style={{ fontSize: 11.5 }}>
+                          ID: {v.id}{v.model_type ? ` · ${v.model_type}` : ""} · {v.ready ? "可用" : v.reason || (v.status === 1 ? "制作中" : "暂不可用")}
+                        </span>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        {v.preview_url && (
+                          <audio controls preload="none" src={v.preview_url} style={{ height: 30, maxWidth: 220 }} />
+                        )}
+                        <button
+                          type="button"
+                          className={isCurrent ? "text-button" : "secondary-button"}
+                          disabled={!v.ready || isCurrent || !customConfirmed || bindingId === v.id}
+                          onClick={() => void bindVoice({ ...v, source: 1, voice_channel: "main_site" })}
+                        >
+                          {isCurrent ? "已绑定" : bindingId === v.id ? "绑定中…" : "绑定为我的声音"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {(customPage > 1 || catalog.has_more_custom) && (
+            <div className="button-row">
+              <button
+                type="button"
+                disabled={loadingVoices || customPage === 1}
+                onClick={() => void loadVoices(customPage - 1)}
+              >
+                上一页
+              </button>
+              <button
+                type="button"
+                disabled={loadingVoices || !catalog.has_more_custom}
+                onClick={() => void loadVoices(customPage + 1)}
+              >
+                下一页
+              </button>
+            </div>
+          )}
+
           <div>
-            <strong style={{ fontSize: 13 }}>禅境公共音色（{catalog.common_voices.length}）</strong>
+            <strong style={{ fontSize: 13 }}>禅境公共音色（全方案可用 · {catalog.common_voices.length}）</strong>
             {catalog.common_voices.length === 0 ? (
               <p className="muted" style={{ fontSize: 12, marginTop: 4 }}>
                 当前禅境账号未返回公共音色。
@@ -399,7 +589,7 @@ export default function PersonalChanjingAudioSection({
                           type="button"
                           className={isCurrent ? "text-button" : "secondary-button"}
                           disabled={isCurrent || bindingId === v.id}
-                          onClick={() => void bindVoice(v)}
+                          onClick={() => void bindVoice({ ...v, source: 0, voice_channel: "common" })}
                         >
                           {isCurrent ? "已绑定" : bindingId === v.id ? "绑定中…" : "绑定为我的声音"}
                         </button>

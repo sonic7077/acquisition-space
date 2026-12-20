@@ -229,7 +229,7 @@ class ChanjingClient:
             raise ChanjingError('数字人账号未返回可用的公共音色', path='/list_common_audio')
         self._select_person(portrait=True)
         try:
-            custom, _ = self.list_customised_voices(page=1, page_size=20)
+            custom, _ = self.list_all_customised_voices(page=1, page_size=20)
         except ChanjingError:
             custom = []
         self._last_audio_check = {
@@ -240,7 +240,7 @@ class ChanjingClient:
     def check_audio_connection(self):
         common = self.list_common_voices()
         try:
-            custom, _ = self.list_customised_voices(page=1, page_size=20)
+            custom, _ = self.list_all_customised_voices(page=1, page_size=20)
         except ChanjingError:
             custom = []
         ready_custom = [v for v in custom if v.get('ready')]
@@ -255,7 +255,7 @@ class ChanjingClient:
         voices = []
         for item in named(items):
             preview_url = None
-            raw_url = item.get('audio_path') or item.get('preview_url') or item.get('sample_url')
+            raw_url = item.get('audition') or item.get('audio_path') or item.get('preview_url') or item.get('sample_url')
             if isinstance(raw_url, str) and raw_url.strip():
                 try:
                     preview_url = self._verify_url(raw_url.strip())
@@ -269,14 +269,17 @@ class ChanjingClient:
                 'gender': gender,
                 'lang': self._safe(item.get('lang')) or '',
                 'source': 0,
+                'voice_channel': 'common',
+                'tts_supported': True,
                 'ready': True,
                 **({'preview_url': preview_url} if preview_url else {}),
             })
         return voices
 
-    def list_customised_voices(self, *, page=1, page_size=20):
+    def list_customised_voices(self, *, page=1, page_size=20, source=1):
         path = '/list_customised_audio'
-        data, _ = self._call('POST', path, json={'source': 1, 'page': page, 'page_size': page_size})
+        src = 1 if int(source or 0) == 1 else 0
+        data, _ = self._call('POST', path, json={'source': src, 'page': page, 'page_size': page_size})
         data = object_data(data, path)
         items = data.get('list')
         pagination = data.get('page_info')
@@ -287,7 +290,7 @@ class ChanjingClient:
             if not isinstance(item, dict) or not isinstance(item.get('id'), str):
                 continue
             preview_url = None
-            raw_url = item.get('audio_path') or item.get('preview_url')
+            raw_url = item.get('audio_path') or item.get('audition') or item.get('preview_url')
             if isinstance(raw_url, str) and raw_url.strip():
                 try:
                     preview_url = self._verify_url(raw_url.strip())
@@ -296,14 +299,99 @@ class ChanjingClient:
             voices.append({
                 'id': item['id'],
                 'name': clean_person_name(self._safe(item.get('name')) or '定制音色'),
+                'model_type': self._safe(item.get('type')) or '',
                 'status': item.get('status'),
                 'ready': type(item.get('status')) is int and item['status'] == 2,
                 'reason': self._safe(item.get('err_msg') or item.get('err_reason') or item.get('reason')),
-                'source': 1,
+                'source': src,
+                'voice_channel': 'main_site' if src == 1 else 'openapi',
+                'tts_supported': src == 0,
                 **({'preview_url': preview_url} if preview_url else {}),
             })
         total_pages = pagination.get('total_page') if isinstance(pagination, dict) else None
         return voices, isinstance(total_pages, int) and page < total_pages
+
+    def list_all_customised_voices(self, *, page=1, page_size=20):
+        """Return both OpenAPI channel custom voices (source=0, full TTS + video support)
+        and main-site personal voices (source=1, digital human /create_video only)."""
+        openapi_voices, has_more_0 = [], False
+        mainsite_voices, has_more_1 = [], False
+        try:
+            openapi_voices, has_more_0 = self.list_customised_voices(page=page, page_size=page_size, source=0)
+        except ChanjingError:
+            openapi_voices, has_more_0 = [], False
+        try:
+            mainsite_voices, has_more_1 = self.list_customised_voices(page=page, page_size=page_size, source=1)
+        except ChanjingError:
+            mainsite_voices, has_more_1 = [], False
+        combined = []
+        seen = set()
+        for item in (*openapi_voices, *mainsite_voices):
+            vid = item.get('id')
+            if vid and vid not in seen:
+                seen.add(vid)
+                combined.append(item)
+        return combined, bool(has_more_0 or has_more_1)
+
+    def upload_and_create_customised_voice(
+        self,
+        filename,
+        content,
+        *,
+        name,
+        model_type='cicada2.0',
+        language='cn',
+        preview_text='你好，这是我的定制音色。',
+    ):
+        """Upload a 30s-5min audio clip to Chanjing OSS and submit an OpenAPI customised voice (source=0)."""
+        clean_name = str(name or '').strip()[:40] or '我的禅境定制音色'
+        ext = Path(str(filename or 'sample.mp3')).suffix.lower()
+        if ext not in ('.mp3', '.wav', '.m4a'):
+            ext = '.mp3'
+        safe_name = f'voice-clone{ext}'
+        endpoint = '/common/create_upload_url'
+        data, meta = self._call('GET', endpoint, params={'service': 'make_video_audio', 'name': safe_name})
+        info = object_data(data, endpoint)
+        sign_url = info.get('sign_url')
+        full_path = info.get('full_path')
+        file_id = info.get('file_id')
+        if not nonempty_text(sign_url) or not nonempty_text(full_path) or not nonempty_text(file_id):
+            raise ChanjingError('禅境未返回有效的音频上传地址', **meta)
+        allowed_upload_hosts = {'chanjing-prod.oss-cn-shanghai.aliyuncs.com', 'res.chanjing.cc'}
+        try:
+            link = urlsplit(sign_url)
+            allowed = (
+                link.scheme == 'https'
+                and link.hostname in allowed_upload_hosts
+                and link.port in (None, 443)
+                and link.username is None
+                and link.password is None
+                and not any(secret in unquote(sign_url) for secret in (self._secret, self._token) if secret)
+            )
+        except ValueError:
+            allowed = False
+        if not allowed:
+            raise ChanjingError('禅境音频签名上传域未通过安全验证', **meta)
+        public_audio_url = self._verify_url(full_path)
+        headers = {'Content-Type': info.get('mime_type') or 'audio/mpeg'}
+        try:
+            uploaded = self._http.put(sign_url, content=content, headers=headers, timeout=120)
+        except httpx.HTTPError as exc:
+            raise ChanjingError('禅境克隆音频上传连接失败', method='PUT', reason=type(exc).__name__) from None
+        if uploaded.status_code not in (200, 204):
+            raise ChanjingError('禅境克隆音频上传被拒绝', method='PUT', http_status=uploaded.status_code)
+        self._poll(FILE_POLL, file_id, self._file_ready, params={'id': file_id})
+        req_body = {
+            'name': clean_name,
+            'url': public_audio_url,
+            'model_type': model_type if model_type in ('cicada1.0', 'cicada2.0', 'cicada3.0-turbo') else 'cicada2.0',
+            'language': 'en' if language == 'en' else 'cn',
+            'text': (preview_text or '你好，这是我的定制音色。').strip()[:50],
+        }
+        voice_id, cmeta = self._call('POST', '/create_customised_audio', json=req_body)
+        if not nonempty_text(voice_id):
+            raise ChanjingError('禅境未返回新建定制音色 ID', **cmeta)
+        return str(voice_id).strip()
 
     def synthesize_narration(self, work, text, *, voice_id='', voice_source=0, gender=None,
                              speed=NARRATION_SPEED, on_progress=None):
@@ -315,31 +403,29 @@ class ChanjingClient:
         work.mkdir(parents=True, exist_ok=True)
         chosen_id = (voice_id or '').strip()
         chosen_source = 1 if int(voice_source or 0) == 1 else 0
+        if chosen_id and chosen_source == 1:
+            raise ChanjingError(
+                '当前所选声音属于蝉镜主站个人音色（source=1），蝉镜开放平台独立语音合成接口（/create_audio_task）暂不支持直接调用主站音色，仅支持「数字人口播」直出；动画方案请改选禅境公共音色，或在「数字人 / 禅境数字人」上传录音克隆 OpenAPI 定制音色。',
+                path='/create_audio_task',
+            )
         if chosen_id:
             voice = {'id': chosen_id, 'name': chosen_id}
-            self._emit({'selection': 'voice', 'id': chosen_id, 'source': chosen_source})
+            self._emit({'selection': 'voice', 'id': chosen_id, 'source': 0})
         else:
             voice = choose_voice(self._resources('/list_common_audio'), gender)
             if not voice:
                 raise ChanjingError('请确认当前禅境账号可以访问公共音色', path='/list_common_audio')
-            chosen_source = 0
             self._emit({'selection': 'voice', 'id': voice['id'], 'name': voice['name']})
         if on_progress:
             on_progress(20)
+        is_custom_openapi = chosen_id.startswith('C-')
         audio_payload = {
             'audio_man': voice['id'],
             'speed': speed,
+            'pitch': 0 if is_custom_openapi else 1,
             'text': {'text': cleaned, 'plain_text': cleaned},
         }
-        if chosen_source == 1:
-            try:
-                data, meta = self._call('POST', '/create_audio_task', json={**audio_payload, 'source': 1})
-            except ChanjingError as exc:
-                if exc.details.get('code') != 400:
-                    raise
-                data, meta = self._call('POST', '/create_audio_task', json=audio_payload)
-        else:
-            data, meta = self._call('POST', '/create_audio_task', json=audio_payload)
+        data, meta = self._call('POST', '/create_audio_task', json=audio_payload)
         audio_task_id = object_data(data, '/create_audio_task').get('task_id')
         if not nonempty_text(audio_task_id):
             raise ChanjingError('禅境音频服务未返回语音任务 ID', **meta)
@@ -732,6 +818,67 @@ class ChanjingClient:
         checks = self._probe('video', url, output)
         return {**checks, 'task_id': self._safe(task_id), 'status': video.get('queue_status'),
                 'url': url, 'duration': actual, 'poll_seconds': wait}
+
+    def video_for_tts(
+        self,
+        text,
+        voice_id,
+        *,
+        gender=None,
+        work=None,
+        personal_avatar=None,
+        public_avatar_id=None,
+        audio_source=0,
+        speed=NARRATION_SPEED,
+    ):
+        """Synthesize a digital-human video directly via /create_video TTS (natively supports source=1 main-site voices)."""
+        cleaned = str(text or '').strip()
+        if not nonempty_text(cleaned):
+            raise ChanjingError('请输入语音合成文案')
+        if not nonempty_text(voice_id):
+            raise ChanjingError('请指定有效的禅境音色 ID')
+        person = personal_avatar
+        if person is None and public_avatar_id:
+            person = self.selected_transition_person(public_avatar_id, gender)
+        elif person is None:
+            person = self._select_person(portrait=True, gender=gender)
+        request = {
+            'person': {key: person[key] for key in ('id', 'figure_type', 'width', 'height') if key in person},
+            'audio': {
+                'type': 'tts',
+                'volume': 100,
+                'language': 'cn',
+                'tts': {
+                    'text': [cleaned],
+                    'speed': speed,
+                    'audio_man': voice_id,
+                },
+            },
+            'screen_width': person['width'],
+            'screen_height': person['height'],
+        }
+        if personal_avatar is not None:
+            request['source'] = 1
+        if int(audio_source or 0) == 1:
+            request['audio_source'] = 1
+        task_id, meta = self._call('POST', '/create_video', json=request)
+        if not nonempty_text(task_id):
+            raise ChanjingError('数字人服务未返回视频任务 ID 字符串', **meta)
+        video, wait = self._poll(VIDEO_POLL, task_id, self._video_ready, params={'id': task_id})
+        url = self._verify_url(video['video_url'])
+        actual = duration(video.get('duration'), VIDEO_POLL.path)
+        output = (Path(work) / 'presenter-source.mp4') if work is not None else None
+        checks = self._probe('video', url, output)
+        if work is not None:
+            self._save_captions(Path(work), {}, actual, fallback_text=cleaned)
+        return {
+            **checks,
+            'task_id': self._safe(task_id),
+            'status': video.get('queue_status'),
+            'url': url,
+            'duration': actual,
+            'poll_seconds': wait,
+        }
 
     def acceptance(self, text=ACCEPTANCE_TEXT, *, gender=None, work=None, personal_avatar=None, public_avatar_id=None,
                    personal_voice=None):
