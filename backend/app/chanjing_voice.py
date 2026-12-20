@@ -208,13 +208,14 @@ def public_voice(service, item):
             preview_url = service._verify_url(raw_url.strip())
         except ChanjingError:
             preview_url = None
+    src = 1 if int(item.get('source', 1)) == 1 else 0
     return {
         'id': item['id'],
         'name': service._safe(item.get('name')) or '本人声音',
         'status': item.get('status'),
         'ready': ready_voice(item),
         'reason': service._safe(item.get('err_msg') or item.get('err_reason') or item.get('reason')),
-        'source': 1,
+        'source': src,
         **({'preview_url': preview_url} if preview_url else {}),
     }
 

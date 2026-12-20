@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Loader2, Mic, RefreshCw, ShieldCheck } from "lucide-react";
 import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
@@ -26,6 +26,31 @@ type VoiceCatalogResponse = {
   has_more_custom?: boolean;
 };
 
+const SYS_PENDING_CLONE_KEY = "acq.sys_chanjing_pending_clone";
+
+function readSysPendingClone(): { id: string; name: string } | null {
+  try {
+    const raw = window.sessionStorage.getItem(SYS_PENDING_CLONE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.id === "string" && parsed.id) {
+      return { id: parsed.id, name: String(parsed.name || parsed.id) };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeSysPendingClone(value: { id: string; name: string } | null) {
+  try {
+    if (value) window.sessionStorage.setItem(SYS_PENDING_CLONE_KEY, JSON.stringify(value));
+    else window.sessionStorage.removeItem(SYS_PENDING_CLONE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export default function ChanjingAudioSettings({
   framevideoConfig,
   run,
@@ -49,12 +74,26 @@ export default function ChanjingAudioSettings({
   const [cloneAuthorized, setCloneAuthorized] = useState(false);
   const [cloning, setCloning] = useState(false);
   const [cloneMsg, setCloneMsg] = useState<{ text: string; error?: boolean } | null>(null);
+  const [pendingClone, setPendingCloneState] = useState<{ id: string; name: string } | null>(readSysPendingClone);
   const cloneFileRef = useRef<HTMLInputElement>(null);
+  const autoLoadedAppRef = useRef<string>("");
+  const autoBindingRef = useRef<string>("");
+  const pendingCloneRef = useRef(pendingClone);
+  pendingCloneRef.current = pendingClone;
+  const callbacksRef = useRef({ run, onSettingsUpdated });
+  callbacksRef.current = { run, onSettingsUpdated };
 
-  const hasCreds = Boolean(framevideoConfig?.app_id && framevideoConfig?.secret_key_configured);
+  const setPendingClone = useCallback((next: { id: string; name: string } | null) => {
+    pendingCloneRef.current = next;
+    setPendingCloneState(next);
+    writeSysPendingClone(next);
+  }, []);
+
+  const appId = String(framevideoConfig?.app_id || "").trim();
+  const hasCreds = Boolean(appId && framevideoConfig?.secret_key_configured);
   const audioVerified = Boolean(
     framevideoConfig?.audio_verified &&
-      (!framevideoConfig?.audio_verified_app_id || framevideoConfig.audio_verified_app_id === framevideoConfig.app_id) &&
+      (!framevideoConfig?.audio_verified_app_id || framevideoConfig.audio_verified_app_id === appId) &&
       Number(framevideoConfig?.audio_common_count || 0) + Number(framevideoConfig?.audio_custom_count || 0) > 0,
   );
   const commonCount = Number(framevideoConfig?.audio_common_count || 0);
@@ -63,13 +102,127 @@ export default function ChanjingAudioSettings({
   const activeVoiceName = String(framevideoConfig?.voice_name || "").trim();
   const activeVoiceSource = Number(framevideoConfig?.voice_source) === 1 ? 1 : 0;
 
-  async function refreshSettings() {
+  const refreshSettings = useCallback(async () => {
     try {
-      onSettingsUpdated(await api<Row>("/settings"));
+      callbacksRef.current.onSettingsUpdated(await api<Row>("/settings"));
     } catch {
       // ignore transient refresh failure
     }
-  }
+  }, []);
+
+  const bindDefaultVoice = useCallback(async (item: ChanjingVoiceItem) => {
+    setBindingId(item.id);
+    try {
+      await callbacksRef.current.run(async () => {
+        const next = await api<Row>("/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            framevideo: {
+              voice_id: item.id,
+              voice_name: item.name,
+              voice_source: item.source,
+            },
+          }),
+        });
+        callbacksRef.current.onSettingsUpdated(next);
+      }, `已将「${item.name}」设为默认禅境音色`);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      setBindingId("");
+    }
+  }, []);
+
+  const reconcilePendingClone = useCallback(
+    (res: VoiceCatalogResponse | null) => {
+      const pending = pendingCloneRef.current;
+      if (!pending || !res) return;
+      const list = res.custom_voices || [];
+      const hit = list.find((v) => v.id === pending.id);
+      if (hit?.ready && autoBindingRef.current !== hit.id) {
+        autoBindingRef.current = hit.id;
+        setPendingClone(null);
+        setCloneMsg({ text: `定制音色「${hit.name}」制作完成，正在自动设为默认禅境音色…` });
+        void bindDefaultVoice({ ...hit, source: 0 }).then((ok) => {
+          if (ok) {
+            setCloneMsg({ text: `定制音色「${hit.name}」制作完成并已自动设为默认，可直接用于动画方案与数字人口播。` });
+          }
+        });
+      } else if (hit && hit.status !== 0 && hit.status !== 1 && !hit.ready) {
+        setPendingClone(null);
+        setCloneMsg({
+          text: `定制音色「${hit.name}」制作失败：${hit.reason || "请检查录音时长（30 秒–5 分钟）和清晰度后重试"}`,
+          error: true,
+        });
+      }
+    },
+    [bindDefaultVoice, setPendingClone],
+  );
+
+  const loadVoices = useCallback(
+    async ({ silent = false }: { silent?: boolean } = {}) => {
+      if (!silent) {
+        setLoadingVoices(true);
+        setCatalogError("");
+      }
+      try {
+        const res = await api<VoiceCatalogResponse>("/settings/chanjing-audio/voices?page=1", {
+          cache: "no-store",
+        });
+        setCatalog(res);
+        if (!silent) await refreshSettings();
+        reconcilePendingClone(res);
+        return res;
+      } catch (failure) {
+        if (!silent) setCatalogError(getError(failure));
+        return null;
+      } finally {
+        if (!silent) setLoadingVoices(false);
+      }
+    },
+    [reconcilePendingClone, refreshSettings],
+  );
+
+  // Auto-load voices on mount whenever credentials are verified so voices stay visible after refresh
+  useEffect(() => {
+    if (!hasCreds) {
+      autoLoadedAppRef.current = "";
+      setCatalog(null);
+      return;
+    }
+    const key = `${appId}:${audioVerified ? "1" : "0"}`;
+    if ((audioVerified || Boolean(pendingCloneRef.current)) && autoLoadedAppRef.current !== key) {
+      autoLoadedAppRef.current = key;
+      void loadVoices({ silent: false });
+    }
+  }, [hasCreds, appId, audioVerified, loadVoices]);
+
+  const hasProcessingVoice = Boolean(
+    pendingClone ||
+      (catalog?.custom_voices || []).some((v) => v.status === 0 || v.status === 1),
+  );
+
+  useEffect(() => {
+    if (!hasCreds || !hasProcessingVoice) return;
+    let cancelled = false;
+    let ticks = 0;
+    const timer = window.setInterval(() => {
+      ticks += 1;
+      if (ticks > 45) {
+        window.clearInterval(timer);
+        setPendingClone(null);
+        return;
+      }
+      void loadVoices({ silent: true }).then(() => {
+        if (cancelled) return;
+      });
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [hasCreds, hasProcessingVoice, loadVoices, setPendingClone]);
 
   async function testAudioConnection() {
     setChecking(true);
@@ -88,47 +241,13 @@ export default function ChanjingAudioSettings({
           : "禅境接口已连通，但当前账号暂未返回可用音色。",
         error: !res.audio_verified,
       });
+      if (res.audio_verified) {
+        void loadVoices();
+      }
     } catch (failure) {
       setCheckMsg({ text: getError(failure), error: true });
     } finally {
       setChecking(false);
-    }
-  }
-
-  async function loadVoices() {
-    setLoadingVoices(true);
-    setCatalogError("");
-    try {
-      const res = await api<VoiceCatalogResponse>("/settings/chanjing-audio/voices?page=1", {
-        cache: "no-store",
-      });
-      setCatalog(res);
-      await refreshSettings();
-    } catch (failure) {
-      setCatalogError(getError(failure));
-    } finally {
-      setLoadingVoices(false);
-    }
-  }
-
-  async function bindDefaultVoice(item: ChanjingVoiceItem) {
-    setBindingId(item.id);
-    try {
-      await run(async () => {
-        const next = await api<Row>("/settings", {
-          method: "PUT",
-          body: JSON.stringify({
-            framevideo: {
-              voice_id: item.id,
-              voice_name: item.name,
-              voice_source: item.source,
-            },
-          }),
-        });
-        onSettingsUpdated(next);
-      }, `已将「${item.name}」设为默认禅境音色`);
-    } finally {
-      setBindingId("");
     }
   }
 
@@ -164,16 +283,20 @@ export default function ChanjingAudioSettings({
       form.append("voice_name", cloneName.trim());
       form.append("model_type", cloneModel);
       form.append("authorized", "true");
-      const res = await api<{ voice_id: string; message?: string }>("/settings/chanjing-audio/clone", {
+      const res = await api<{ voice_id: string; voice_name?: string; message?: string }>("/settings/chanjing-audio/clone", {
         method: "POST",
         body: form,
       });
+      const newName = res.voice_name || cloneName.trim() || res.voice_id;
       setCloneFile(undefined);
       setCloneName("");
       setCloneAuthorized(false);
       if (cloneFileRef.current) cloneFileRef.current.value = "";
-      setCloneMsg({ text: res.message || `已提交 OpenAPI 定制音色克隆（ID: ${res.voice_id}），制作完成后刷新列表即可选用。` });
-      void loadVoices();
+      setPendingClone({ id: res.voice_id, name: newName });
+      setCloneMsg({
+        text: `已提交禅境 OpenAPI 定制音色「${newName}」（ID: ${res.voice_id}），系统正在自动刷新制作进度，制作完成后将自动设为默认禅境音色（约需 15–60 秒）。`,
+      });
+      await loadVoices();
     } catch (failure) {
       setCloneMsg({ text: getError(failure), error: true });
     } finally {
@@ -232,7 +355,7 @@ export default function ChanjingAudioSettings({
         </button>
         <button type="button" disabled={loadingVoices || !hasCreds} onClick={() => void loadVoices()}>
           {loadingVoices ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />}
-          {loadingVoices ? "正在读取音色…" : "查询禅境可用音色"}
+          {loadingVoices ? "正在读取音色…" : catalog ? "刷新禅境可用音色" : "查询禅境可用音色"}
         </button>
         {activeVoiceId && (
           <button
@@ -255,6 +378,25 @@ export default function ChanjingAudioSettings({
           {checkMsg.text}
         </p>
       )}
+      {cloneMsg ? (
+        <p
+          role={cloneMsg.error ? "alert" : "status"}
+          className={cloneMsg.error ? "error-text" : "muted"}
+          style={!cloneMsg.error ? { color: "#15803d", fontWeight: 500, display: "flex", alignItems: "center", gap: 6 } : undefined}
+        >
+          {pendingClone && !cloneMsg.error && <Loader2 size={14} className="spin" />}
+          <span>{cloneMsg.text}</span>
+        </p>
+      ) : pendingClone ? (
+        <p
+          role="status"
+          className="muted"
+          style={{ color: "#15803d", fontWeight: 500, display: "flex", alignItems: "center", gap: 6 }}
+        >
+          <Loader2 size={14} className="spin" />
+          <span>正在自动监测新克隆音色「{pendingClone.name}」的制作进度，完成后将自动设为默认禅境音色…</span>
+        </p>
+      ) : null}
       {catalogError && (
         <p role="alert" className="error-text">
           {catalogError}
@@ -269,7 +411,7 @@ export default function ChanjingAudioSettings({
           </summary>
           <form onSubmit={submitClone} className="settings-form" style={{ marginTop: 10 }}>
             <p className="muted" style={{ fontSize: 12, lineHeight: 1.6, margin: 0 }}>
-              通过蝉镜开放平台接口创建的定制音色（<code>source=0</code>，ID 以 <code>C-Audio-</code> 开头）可同时用于<strong>动画方案</strong>和<strong>数字人口播</strong>。请上传 30 秒至 5 分钟安静清晰的 MP3 / WAV / M4A 录音（有效说话时长 ≥ 10 秒）；按蝉镜开放平台应用档位计费（0–80 蝉豆/次）。
+              通过蝉镜开放平台接口创建的定制音色（<code>source=0</code>，ID 以 <code>C-Audio-</code> 开头）可同时用于<strong>动画方案</strong>和<strong>数字人口播</strong>。请上传 30 秒至 5 分钟安静清晰的 MP3 / WAV / M4A 录音（有效说话时长 ≥ 10 秒）；按蝉镜开放平台应用档位计费（0–80 蝉豆/次）。提交后系统会自动轮询制作进度并在完成后自动设为默认。
             </p>
             <Field label="声音名称">
               <input
@@ -315,17 +457,15 @@ export default function ChanjingAudioSettings({
                 {cloning ? "正在上传并提交克隆…" : "提交 OpenAPI 声音克隆"}
               </button>
             </div>
-            {cloneMsg && (
-              <p
-                role={cloneMsg.error ? "alert" : "status"}
-                className={cloneMsg.error ? "error-text" : "muted"}
-                style={!cloneMsg.error ? { color: "#15803d", fontWeight: 500, margin: 0 } : { margin: 0 }}
-              >
-                {cloneMsg.text}
-              </p>
-            )}
           </form>
         </details>
+      )}
+
+      {loadingVoices && !catalog && (
+        <p className="muted" style={{ marginTop: 12, fontSize: 12.5, display: "flex", alignItems: "center", gap: 6 }}>
+          <Loader2 size={14} className="spin" />
+          正在加载禅境定制音色与公共音色列表…
+        </p>
       )}
 
       {catalog && (
@@ -342,6 +482,7 @@ export default function ChanjingAudioSettings({
               <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
                 {openapiCustomVoices.map((v) => {
                   const isCurrent = activeVoiceId === v.id;
+                  const isBuilding = v.status === 0 || v.status === 1;
                   return (
                     <div
                       key={`openapi-${v.id}`}
@@ -361,10 +502,11 @@ export default function ChanjingAudioSettings({
                         <span style={{ fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                           {v.name}
                           <span className="badge good" style={{ fontSize: 11 }}>动画 + 数字人可用</span>
+                          {isBuilding && <span className="badge" style={{ fontSize: 11 }}>制作中（自动刷新）</span>}
                           {isCurrent ? "（当前默认）" : ""}
                         </span>
                         <span className="muted" style={{ fontSize: 11.5 }}>
-                          ID: {v.id}{v.model_type ? ` · ${v.model_type}` : ""} · {v.ready ? "可用" : v.reason || (v.status === 1 ? "制作中" : "暂不可用")}
+                          ID: {v.id}{v.model_type ? ` · ${v.model_type}` : ""} · {v.ready ? "可用" : v.reason || (isBuilding ? "制作中，完成后自动可用" : "暂不可用")}
                         </span>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -377,7 +519,7 @@ export default function ChanjingAudioSettings({
                           disabled={!v.ready || isCurrent || bindingId === v.id}
                           onClick={() => void bindDefaultVoice({ ...v, source: 0 })}
                         >
-                          {isCurrent ? "已设为默认" : bindingId === v.id ? "保存中…" : "设为默认音色"}
+                          {isCurrent ? "已设为默认" : isBuilding ? "制作中…" : bindingId === v.id ? "保存中…" : "设为默认音色"}
                         </button>
                       </div>
                     </div>

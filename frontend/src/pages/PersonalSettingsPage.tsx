@@ -82,12 +82,19 @@ const MINIMAX_MODELS = [
 
 const MAX_CLONE_BYTES = 20 * 1024 * 1024;
 export const PERSONAL_SETTINGS_TAB_KEY = "acq.personal_settings_tab";
+const PERSONAL_SETTINGS_LAST_TAB_KEY = "acq.personal_settings_last_tab";
 
 function consumeInitialPersonalTab(): PersonalTab {
   try {
     const wanted = window.sessionStorage.getItem(PERSONAL_SETTINGS_TAB_KEY);
-    if (wanted) window.sessionStorage.removeItem(PERSONAL_SETTINGS_TAB_KEY);
-    if (wanted === "voice" || wanted === "chanjing" || wanted === "password" || wanted === "wechat") return wanted;
+    if (wanted) {
+      window.sessionStorage.removeItem(PERSONAL_SETTINGS_TAB_KEY);
+      if (wanted === "voice" || wanted === "chanjing" || wanted === "password" || wanted === "wechat") {
+        return wanted;
+      }
+    }
+    const last = window.sessionStorage.getItem(PERSONAL_SETTINGS_LAST_TAB_KEY);
+    if (last === "voice" || last === "chanjing" || last === "password" || last === "wechat") return last;
   } catch {
     // ignore storage errors
   }
@@ -96,6 +103,13 @@ function consumeInitialPersonalTab(): PersonalTab {
 
 export default function PersonalSettingsPage(c: Ctx) {
   const [tab, setTab] = useState<PersonalTab>(consumeInitialPersonalTab);
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(PERSONAL_SETTINGS_LAST_TAB_KEY, tab);
+    } catch {
+      // ignore storage errors
+    }
+  }, [tab]);
   const [cfg, setCfg] = useState<PersonalWechatResponse | null>(null);
   const [loadError, setLoadError] = useState("");
 
