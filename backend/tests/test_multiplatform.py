@@ -964,5 +964,156 @@ def test_post_normalize_low_fan_filter_enforces_channels_detail_and_douyin_enric
     assert len(comment_calls) == 2
 
 
+def test_low_fan_relax_rule_20_percent_progression():
+    from backend.app.integrations.platforms import relax_low_fan_rule
+
+    base = {'min_likes': 500, 'min_comments': 15, 'max_followers': 30000, 'min_like_fan_ratio': 0.1}
+    assert relax_low_fan_rule(base, 0) == {'min_likes': 500, 'min_comments': 15, 'max_followers': 30000, 'min_like_fan_ratio': 0.1}
+    assert relax_low_fan_rule(base, 1) == {'min_likes': 400, 'min_comments': 12, 'max_followers': 36000, 'min_like_fan_ratio': 0.08}
+    assert relax_low_fan_rule(base, 2) == {'min_likes': 300, 'min_comments': 9, 'max_followers': 42000, 'min_like_fan_ratio': 0.06}
+    assert relax_low_fan_rule(base, 3) == {'min_likes': 200, 'min_comments': 6, 'max_followers': 48000, 'min_like_fan_ratio': 0.04}
+    assert relax_low_fan_rule(base, 4) == {'min_likes': 100, 'min_comments': 3, 'max_followers': 54000, 'min_like_fan_ratio': 0.02}
+    assert relax_low_fan_rule(base, 5) == {'min_likes': 0, 'min_comments': 0, 'max_followers': 0, 'min_like_fan_ratio': 0.0}
+
+
+def test_low_fan_auto_relaxation_stops_at_first_matching_round_with_zero_duplicate_calls(env):
+    app, client, _, _ = env
+    # Use default calibrated rules:
+    # - douyin: 500 / 15 / 30000 / 0.10
+    # - wechat_channels: 100 / 5 / 20000 / 0.05
+    call_paths: list[str] = []
+
+    def handler(req):
+        path = req.url.path
+        call_paths.append(path)
+        if path.endswith('/douyin/search/fetch_video_search_v1'):
+            return httpx.Response(200, json={'code': 200, 'data': {
+                'data': [
+                    # Passes Round 3 (-40%: likes>=300, cmts>=9, fans<=42000, ratio>=0.06)
+                    {'aweme_info': {
+                        'aweme_id': 'dy-r3', 'desc': '重疾险避坑实操',
+                        'author': {'uid': 'u-r3', 'nickname': '实操博主'},
+                        'statistics': {'digg_count': 310, 'comment_count': 10},
+                        'video': {'duration': 60000},
+                    }},
+                    # Only passes Round 5 (-80%) -> must NOT be admitted because Round 3 already found data!
+                    {'aweme_info': {
+                        'aweme_id': 'dy-r5', 'desc': '重疾险入门介绍',
+                        'author': {'uid': 'u-r5', 'nickname': '新人博主'},
+                        'statistics': {'digg_count': 120, 'comment_count': 4},
+                        'video': {'duration': 60000},
+                    }},
+                ],
+                'has_more': 0,
+            }})
+        if path.endswith('fetch_search_videos'):
+            return httpx.Response(200, json={'code': 200, 'data': {
+                'items': [
+                    {'title': '重疾险视频号长尾分享', 'exportId': 'exp/fallback', 'docID': 9001, 'jumpInfo': {'extInfo': {'feedNonceId': 9002}}},
+                ],
+                'continue_flag': False,
+            }})
+        if path.endswith('fetch_video_detail'):
+            # Low engagement (12 likes, 1 comment) -> fails Rounds 1..5, admitted at Round 6 fallback with ZERO duplicate detail calls!
+            return httpx.Response(200, json={'code': 200, 'data': {
+                'id': 9001, 'username': 'wx_fb@finder', 'nickname': '视频号新号', 'title': '重疾险视频号长尾分享',
+                'like_count': 12, 'comment_count': 1, 'create_time': 1770000000,
+            }})
+        raise AssertionError(path)
+
+    # Inject follower counts directly on search items for Douyin video mode
+    def handler_with_fans(req):
+        resp = handler(req)
+        if req.url.path.endswith('/douyin/search/fetch_video_search_v1'):
+            payload = resp.json()
+            payload['data']['data'][0]['aweme_info']['author']['follower_count'] = 4800  # 310/4800 = 0.0646 >= 0.06
+            payload['data']['data'][1]['aweme_info']['author']['follower_count'] = 3000  # 120/3000 = 0.04
+            return httpx.Response(200, json=payload)
+        return resp
+
+    app.state.integration_transport = httpx.MockTransport(handler_with_fans)
+    key = start(
+        client,
+        platforms=['douyin', 'wechat_channels'],
+        keywords='重疾险',
+        douyin_search_mode='video',
+        low_fan_only=True,
+        comment_limit=0,
+    )
+    run_collection_job(app, key)
+    run = client.get('/api/collection/runs').json()[0]
+    assert run['status'] == 'completed', run
+
+    # Exactly 1 search per platform + 1 WX_DETAIL call (zero wasted duplicate API calls across relaxation rounds!)
+    assert call_paths.count('/api/v1/douyin/search/fetch_video_search_v1') == 1
+    assert call_paths.count('/api/v1/wechat_search/v2/fetch_search_videos') == 1
+    assert call_paths.count('/api/v1/wechat_channels/v2/fetch_video_detail') == 1
+
+    mats = client.get('/api/records/materials').json()
+    assert {m['platform_id'] for m in mats} == {'dy-r3', '9001'}  # dy-r5 NOT admitted because Round 3 stopped cleanly!
+    assert run['skipped_by_filter'] == 1  # only dy-r5 remains filtered out
+
+    relaxations = {rx['platform_key']: rx for rx in (run.get('low_fan_relaxations') or [])}
+    assert relaxations['douyin']['round'] == 3
+    assert relaxations['douyin']['relax_pct'] == 40
+    assert relaxations['douyin']['is_fallback'] is False
+    assert relaxations['douyin']['admitted'] == 1
+    assert relaxations['douyin']['effective_rule'] == {'min_likes': 300, 'min_comments': 9, 'max_followers': 42000, 'min_like_fan_ratio': 0.06}
+
+    assert relaxations['wechat_channels']['round'] == 6
+    assert relaxations['wechat_channels']['relax_pct'] == 100
+    assert relaxations['wechat_channels']['is_fallback'] is True
+    assert relaxations['wechat_channels']['admitted'] == 1
+
+
+def test_low_fan_auto_relaxation_widens_max_followers_on_enriched_general_search(env):
+    app, client, _, _ = env
+    profile_calls = 0
+
+    def handler(req):
+        nonlocal profile_calls
+        path = req.url.path
+        if 'douyin/search' in path:
+            return httpx.Response(200, json={'code': 200, 'data': {
+                'data': [
+                    {'aweme_info': {
+                        'aweme_id': 'dy-widen', 'desc': '重疾险深度对比',
+                        'author': {'uid': 'u-widen', 'sec_uid': 'sec-widen', 'nickname': '腰部小号'},
+                        'statistics': {'digg_count': 2900, 'comment_count': 20},
+                        'video': {'duration': 60000},
+                    }},
+                ],
+                'has_more': 0,
+            }})
+        if 'user_profile' in path:
+            profile_calls += 1
+            # 35,000 fans: exceeds Round 1 cap (30,000) & ratio 2900/35000=0.0829 < 0.10,
+            # but PASSES Round 2 (-20%): max_followers=36,000 & min_like_fan_ratio=0.08!
+            return httpx.Response(200, json={'code': 200, 'data': {
+                'user': {'uid': 'u-widen', 'sec_uid': 'sec-widen', 'nickname': '腰部小号', 'follower_count': 35000},
+            }})
+        raise AssertionError(path)
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    key = start(
+        client,
+        platforms=['douyin'],
+        keywords='重疾险',
+        douyin_search_mode='general',
+        enrich_authors=True,
+        low_fan_only=True,
+        comment_limit=0,
+    )
+    run_collection_job(app, key)
+    run = client.get('/api/collection/runs').json()[0]
+    assert run['status'] == 'completed', run
+    assert profile_calls == 1  # Profile cached from Round 1, zero duplicate call in Round 2!
+    mats = client.get('/api/records/materials').json()
+    assert [m['platform_id'] for m in mats] == ['dy-widen']
+    rx = run['low_fan_relaxations'][0]
+    assert rx['round'] == 2 and rx['relax_pct'] == 20 and rx['effective_rule']['max_followers'] == 36000
+
+
+
 
 

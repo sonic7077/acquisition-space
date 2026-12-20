@@ -381,7 +381,28 @@ export default function Topics(
           return `${term}（入库 ${adm}${dedupN > 0 ? `+复用 ${dedupN}` : ''} / 候选 ${rawN}）`;
         })
         .join(' · ');
+    const relaxations: Row[] = Array.isArray(latestSearchRun.low_fan_relaxations)
+      ? latestSearchRun.low_fan_relaxations
+      : [];
+    const formatRelaxations = () =>
+      relaxations
+        .map((rx) => {
+          const rRule = rx.effective_rule || {};
+          const ruleText = rx.is_fallback
+            ? '兜底不限低粉指标'
+            : `标准降低 ${rx.relax_pct}%：点赞 ${Number(rRule.min_likes || 0) > 0 ? `≥ ${count(Number(rRule.min_likes))}` : '不限'} · 评论 ${Number(rRule.min_comments || 0) > 0 ? `≥ ${count(Number(rRule.min_comments))}` : '不限'} · 粉丝 ${Number(rRule.max_followers || 0) > 0 ? `≤ ${count(Number(rRule.max_followers))}` : '不限'}${Number(rRule.min_like_fan_ratio || 0) > 0 ? ` · 赞/粉 ≥ ${Number(Number(rRule.min_like_fan_ratio).toFixed(4))}` : ''}`;
+          return `${rx.platform}·${rx.keyword} 第 ${rx.round} 轮（${ruleText}）命中 ${rx.admitted} 条`;
+        })
+        .join('；');
     if (added > 0) {
+      if (latestSearchRun.status === 'completed' && relaxations.length > 0) {
+        return {
+          id: latestSearchRun.id,
+          tone: 'info' as const,
+          dismissible: true,
+          text: `「${kw}」首轮低粉标准未命中，已按默认 20% 阶梯轮循放宽并成功入库 ${added} 条：${formatRelaxations()}`,
+        };
+      }
       if (latestSearchRun.status === 'completed' && kwStats.length > 1) {
         const rawFetched = Number(latestSearchRun.raw_fetched || 0);
         const byPersona = Number(latestSearchRun.skipped_by_persona || 0);
@@ -1093,6 +1114,9 @@ export default function Topics(
                         {item.label}：{item.text}
                       </span>
                     ))}
+                    <span style={{ display: 'block', marginTop: 6, paddingTop: 6, borderTop: '1px solid rgba(255,255,255,0.18)', lineHeight: 1.5, color: '#cbd5e1' }}>
+                      默认轮循降级规则：第 1 轮未搜到素材时，自动每轮降低 20% 指标要求（粉丝上限同步放宽 20%，依次 80% → 60% → 40% → 20% → 兜底），直至满足规则搜到素材为止（复用候选，不额外消耗搜索额度）。
+                    </span>
                   </span>
                 </span>
               </div>

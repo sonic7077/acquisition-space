@@ -663,6 +663,7 @@ class Collector:
         skipped_by_persona = 0
         skipped_by_time = 0
         skipped_by_filter = 0
+        low_fan_relaxations: list[dict] = []
         keyword_stats_map: dict[str, dict] = {
             kw: {
                 'keyword': kw,
@@ -694,9 +695,67 @@ class Collector:
                     cutoff_days = int(raw_pt)
             cutoff_ts = int(time.time()) - cutoff_days * 86400 if cutoff_days else None
             max_pages = 1 if (platform == 'douyin' and opts.get('douyin_search_mode') == 'low_fan_v3') else opts['pages']
+            can_relax_low_fan = bool(opts.get('low_fan_only')) and not (
+                platform == 'douyin' and str(opts.get('douyin_search_mode') or '') == 'low_fan_v3'
+            )
+
+            def admit_material_item(keyword: str, kw_stat: dict, page: int, raw_id: str, m: dict, a: dict | None, *, round_tag: str = '') -> None:
+                init_comment_status = 'skipped' if eff_comment_pages == 0 else (
+                    'completed' if (m.get('comments_count') == 0 and comment_limit_val is not None) else 'pending'
+                )
+                with self.app.state.Session() as db:
+                    db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                    author_row = None
+                    if a and a['platform_id']:
+                        a_save = {**a, 'collected_at': now(), 'keyword': keyword}
+                        author_row = upsert(db, 'authors', self.run['ip_id'], self.run['owner_id'], a_save['platform_id'], a_save)
+                        authors[author_row.id] = as_record(author_row)
+                    m_save = {
+                        **m,
+                        'author_id': author_row.id if author_row else None,
+                        'keyword': keyword,
+                        'collected_at': now(),
+                        'comments_status': init_comment_status,
+                    }
+                    if init_comment_status == 'completed':
+                        m_save.setdefault('collected_comments', 0)
+                        m_save['comments_has_more'] = False
+                        m_save['comments_fetched_at'] = now()
+                    row = upsert(db, 'materials', self.run['ip_id'], self.run['owner_id'], m_save['platform_id'], m_save)
+                    enqueue_transcript(db, row, self.run['owner_id'])
+                    material = as_record(row)
+                    candidates[row.id] = material
+                    platform_materials[row.id] = material
+                    kw_stat['admitted'] += 1
+                    if raw_id:
+                        seen_results[raw_id] = material
+                    db.commit()
+                self.progress(
+                    materials=len(candidates),
+                    authors=len(authors),
+                    processed=len(candidates),
+                    skipped_by_filter=skipped_by_filter,
+                    progress=f"{platforms.PLATFORMS[platform]} · {keyword}：第 {page} 页{round_tag}，{'仅入库作品' if eff_comment_pages == 0 else '自动采集评论'}",
+                )
+                # Enrich Douyin / Xiaohongshu author profiles right away when real followers aren't already present.
+                if platform in ('douyin', 'xiaohongshu') and author_row is not None:
+                    enrich_author_now(authors.get(author_row.id))
+                if eff_comment_pages > 0 and init_comment_status == 'pending':
+                    try:
+                        self.comments(material, eff_comment_pages, max_comments=comment_limit_val)
+                    except (IntegrationError, httpx.HTTPError) as exc:
+                        error = str(exc) if isinstance(exc, IntegrationError) else '评论请求连接失败或超时，未自动重试'
+                        with self.app.state.Session() as db:
+                            row = db.get(Record, material['id'])
+                            row.payload = {**row.payload, 'comments_status': 'failed', 'comments_error': error}
+                            db.commit()
+                        errors.append(f"{platforms.PLATFORMS[platform]}作品评论：{error}")
+
             for keyword in opts['keywords_list']:
                 kw_stat = keyword_stats_map[keyword]
                 word_attempts = 0
+                kw_plat_admitted = 0
+                deferred_low_fan: list[dict] = []
                 state, seen = {}, set()
                 for page in range(1, max_pages + 1):
                     try:
@@ -751,6 +810,16 @@ class Collector:
                                 kw_stat['skipped_by_filter'] += 1
                                 if raw_id:
                                     seen_results[raw_id] = None
+                                if can_relax_low_fan:
+                                    deferred_low_fan.append({
+                                        'raw': raw,
+                                        'raw_id': raw_id,
+                                        'page': page,
+                                        'cutoff_ts': item_cutoff_ts,
+                                        'm': None,
+                                        'a': None,
+                                        'invalid': False,
+                                    })
                                 continue
                             if attempts >= opts['max_videos'] or word_attempts >= opts.get('per_word_limit', 20):
                                 break
@@ -778,6 +847,16 @@ class Collector:
                                 if not platforms.material_passes_prefilter(platform, m, a, opts):
                                     skipped_by_filter += 1
                                     kw_stat['skipped_by_filter'] += 1
+                                    if can_relax_low_fan:
+                                        deferred_low_fan.append({
+                                            'raw': raw,
+                                            'raw_id': raw_id,
+                                            'page': page,
+                                            'cutoff_ts': item_cutoff_ts,
+                                            'm': m,
+                                            'a': a,
+                                            'invalid': False,
+                                        })
                                     continue
                                 _, _, eff_max_followers, eff_min_ratio = platforms.effective_prefilter_thresholds(platform, opts)
                                 if (
@@ -794,56 +873,19 @@ class Collector:
                                     if not platforms.material_passes_prefilter(platform, m, a, opts):
                                         skipped_by_filter += 1
                                         kw_stat['skipped_by_filter'] += 1
+                                        if can_relax_low_fan:
+                                            deferred_low_fan.append({
+                                                'raw': raw,
+                                                'raw_id': raw_id,
+                                                'page': page,
+                                                'cutoff_ts': item_cutoff_ts,
+                                                'm': m,
+                                                'a': a,
+                                                'invalid': False,
+                                            })
                                         continue
-                                init_comment_status = 'skipped' if eff_comment_pages == 0 else (
-                                    'completed' if (m.get('comments_count') == 0 and comment_limit_val is not None) else 'pending'
-                                )
-                                with self.app.state.Session() as db:
-                                    db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-                                    author_row = None
-                                    if a and a['platform_id']:
-                                        a.update({'collected_at': now(), 'keyword': keyword})
-                                        author_row = upsert(db, 'authors', self.run['ip_id'], self.run['owner_id'], a['platform_id'], a)
-                                        authors[author_row.id] = as_record(author_row)
-                                    m.update({
-                                        'author_id': author_row.id if author_row else None,
-                                        'keyword': keyword,
-                                        'collected_at': now(),
-                                        'comments_status': init_comment_status,
-                                    })
-                                    if init_comment_status == 'completed':
-                                        m.setdefault('collected_comments', 0)
-                                        m['comments_has_more'] = False
-                                        m['comments_fetched_at'] = now()
-                                    row = upsert(db, 'materials', self.run['ip_id'], self.run['owner_id'], m['platform_id'], m)
-                                    enqueue_transcript(db, row, self.run['owner_id'])
-                                    material = as_record(row)
-                                    candidates[row.id] = material
-                                    platform_materials[row.id] = material
-                                    kw_stat['admitted'] += 1
-                                    if raw_id:
-                                        seen_results[raw_id] = material
-                                    db.commit()
-                                self.progress(
-                                    materials=len(candidates),
-                                    authors=len(authors),
-                                    processed=len(candidates),
-                                    skipped_by_filter=skipped_by_filter,
-                                    progress=f"{platforms.PLATFORMS[platform]} · {keyword}：第 {page} 页，{'仅入库作品' if eff_comment_pages == 0 else '自动采集评论'}",
-                                )
-                                # Enrich Douyin / Xiaohongshu author profiles right away when real followers aren't already present.
-                                if platform in ('douyin', 'xiaohongshu') and author_row is not None:
-                                    enrich_author_now(authors.get(author_row.id))
-                                if eff_comment_pages > 0 and init_comment_status == 'pending':
-                                    try:
-                                        self.comments(material, eff_comment_pages, max_comments=comment_limit_val)
-                                    except (IntegrationError, httpx.HTTPError) as exc:
-                                        error = str(exc) if isinstance(exc, IntegrationError) else '评论请求连接失败或超时，未自动重试'
-                                        with self.app.state.Session() as db:
-                                            row = db.get(Record, material['id'])
-                                            row.payload = {**row.payload, 'comments_status': 'failed', 'comments_error': error}
-                                            db.commit()
-                                        errors.append(f"{platforms.PLATFORMS[platform]}作品评论：{error}")
+                                admit_material_item(keyword, kw_stat, page, raw_id, m, a)
+                                kw_plat_admitted += 1
                             except (IntegrationError, httpx.HTTPError) as exc:
                                 errors.append(platforms.PLATFORMS[platform] + '作品：' + (str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'))
                         if not more or page == max_pages or attempts >= opts['max_videos'] or word_attempts >= opts.get('per_word_limit', 20):
@@ -856,12 +898,131 @@ class Collector:
                     except (IntegrationError, httpx.HTTPError) as exc:
                         errors.append(platforms.PLATFORMS[platform] + '搜索：' + (str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'))
                         break
-                if attempts >= opts['max_videos']:
+
+                # Auto step-down relaxation loop (20% per round -> 80% / 60% / 40% / 20% / fallback)
+                # when `low_fan_only` yielded 0 admitted materials on Round 1 while relevant candidates exist.
+                if (
+                    can_relax_low_fan
+                    and kw_plat_admitted == 0
+                    and deferred_low_fan
+                    and len(platform_materials) < opts['max_videos']
+                ):
+                    def _deferred_sort_key(entry: dict) -> float:
+                        mat_cached = entry.get('m')
+                        if isinstance(mat_cached, dict) and mat_cached.get('likes') is not None:
+                            return float(mat_cached.get('likes') or 0) + float(mat_cached.get('comments_count') or 0) * 3.0
+                        _, score, _, _, _ = platforms._raw_engagement(platform, entry['raw'])
+                        return float(score)
+
+                    deferred_low_fan.sort(key=_deferred_sort_key, reverse=True)
+                    per_word_cap = opts.get('per_word_limit', 20)
+                    for step in range(1, platforms.LOW_FAN_MAX_RELAX_ROUNDS + 1):
+                        round_num = step + 1
+                        is_fallback = step >= platforms.LOW_FAN_MAX_RELAX_ROUNDS
+                        relax_pct = 100 if is_fallback else step * platforms.LOW_FAN_RELAX_STEP_PCT
+                        round_opts, relaxed_rule = platforms.relaxed_opts_for_round(platform, opts, step)
+                        round_desc = (
+                            f"第 {round_num} 轮（放开低粉指标兜底）"
+                            if is_fallback
+                            else f"第 {round_num} 轮（指标降低 {relax_pct}%）"
+                        )
+                        self.progress(
+                            progress=f"{platforms.PLATFORMS[platform]} · {keyword}：第 {round_num - 1} 轮未找到素材，自动进入{round_desc}筛选…"
+                        )
+                        round_admitted = 0
+                        _, _, r_max_followers, r_min_ratio = platforms.effective_prefilter_thresholds(platform, round_opts)
+                        for entry in deferred_low_fan:
+                            if entry['invalid']:
+                                continue
+                            if len(platform_materials) >= opts['max_videos'] or kw_plat_admitted >= per_word_cap:
+                                break
+                            try:
+                                if entry['m'] is None:
+                                    if not platforms.raw_passes_prefilter(platform, entry['raw'], round_opts):
+                                        continue
+                                    if platform == 'wechat_channels' and attempts >= opts['max_videos']:
+                                        break
+                                    if platform == 'wechat_channels':
+                                        attempts += 1
+                                    m, a = platforms.normalize(self.request, platform, entry['raw'])
+                                    entry['m'], entry['a'] = m, a
+                                    if not m or not m.get('platform_id'):
+                                        entry['invalid'] = True
+                                        continue
+                                    if a and is_disabled_author(
+                                        platform,
+                                        uid=str(a.get('platform_id') or ''),
+                                        sec_uid=str(a.get('sec_uid') or ''),
+                                        name=str(a.get('title') or ''),
+                                    ):
+                                        entry['invalid'] = True
+                                        skipped_by_filter = max(0, skipped_by_filter - 1)
+                                        kw_stat['skipped_by_filter'] = max(0, kw_stat['skipped_by_filter'] - 1)
+                                        continue
+                                    if entry['cutoff_ts'] is not None and m.get('published_at') and m['published_at'] < entry['cutoff_ts']:
+                                        entry['invalid'] = True
+                                        skipped_by_filter = max(0, skipped_by_filter - 1)
+                                        kw_stat['skipped_by_filter'] = max(0, kw_stat['skipped_by_filter'] - 1)
+                                        skipped_by_time += 1
+                                        kw_stat['skipped_by_time'] += 1
+                                        continue
+                                m, a = entry['m'], entry['a']
+                                if not platforms.material_passes_prefilter(platform, m, a, round_opts):
+                                    continue
+                                if (
+                                    (r_max_followers > 0 or r_min_ratio > 0)
+                                    and a
+                                    and a.get('platform_id')
+                                    and not (number(a.get('followers')) and number(a.get('followers')) > 0)
+                                    and platform in ('douyin', 'xiaohongshu')
+                                    and opts.get('enrich_authors')
+                                ):
+                                    resolved = resolve_followers_before_admit(a)
+                                    if resolved:
+                                        a = {**a, **resolved}
+                                        entry['a'] = a
+                                    if not platforms.material_passes_prefilter(platform, m, a, round_opts):
+                                        continue
+                                skipped_by_filter = max(0, skipped_by_filter - 1)
+                                kw_stat['skipped_by_filter'] = max(0, kw_stat['skipped_by_filter'] - 1)
+                                admit_material_item(
+                                    keyword,
+                                    kw_stat,
+                                    entry['page'],
+                                    entry['raw_id'],
+                                    m,
+                                    a,
+                                    round_tag=f" · {round_desc}",
+                                )
+                                entry['invalid'] = True
+                                round_admitted += 1
+                                kw_plat_admitted += 1
+                            except (IntegrationError, httpx.HTTPError) as exc:
+                                entry['invalid'] = True
+                                errors.append(platforms.PLATFORMS[platform] + '作品：' + (str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'))
+                        if round_admitted > 0:
+                            relax_info = {
+                                'platform': platforms.PLATFORMS[platform],
+                                'platform_key': platform,
+                                'keyword': keyword,
+                                'round': round_num,
+                                'relax_pct': relax_pct,
+                                'is_fallback': is_fallback,
+                                'admitted': round_admitted,
+                                'effective_rule': relaxed_rule,
+                            }
+                            low_fan_relaxations.append(relax_info)
+                            kw_stat['low_fan_relax_round'] = round_num
+                            kw_stat['low_fan_relax_pct'] = relax_pct
+                            kw_stat['low_fan_effective_rule'] = relaxed_rule
+                            break
+
+                if attempts >= opts['max_videos'] and len(platform_materials) >= opts['max_videos']:
                     break
         if opts.get('enrich_authors'):
             for a in [a for a in authors.values() if a.get('platform') in ('抖音', '小红书')]:
                 enrich_author_now(a)
-        if raw_fetched or skipped_by_filter or skipped_by_time or skipped_by_relevance or skipped_by_persona or self.used_backup_providers or keyword_stats_map:
+        if raw_fetched or skipped_by_filter or skipped_by_time or skipped_by_relevance or skipped_by_persona or self.used_backup_providers or keyword_stats_map or low_fan_relaxations:
             self.progress(
                 raw_fetched=raw_fetched,
                 skipped_by_relevance=skipped_by_relevance,
@@ -869,6 +1030,7 @@ class Collector:
                 skipped_by_time=skipped_by_time,
                 skipped_by_filter=skipped_by_filter,
                 keyword_stats=list(keyword_stats_map.values()),
+                low_fan_relaxations=low_fan_relaxations or None,
                 used_backup_provider=' / '.join(self.used_backup_providers) if self.used_backup_providers else None,
                 douyin_fallback_mode='video_v3' if self.douyin_v3_degraded else None,
             )

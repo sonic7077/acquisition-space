@@ -30,6 +30,55 @@ _LOW_FAN_LIMITS: dict[str, tuple[float, float, str, bool]] = {
     'max_followers': (0, 100_000_000, '博主粉丝上限', True),
     'min_like_fan_ratio': (0.0, 1000.0, '最低赞/粉比', False),
 }
+LOW_FAN_RELAX_STEP_PCT: int = 20
+LOW_FAN_MAX_RELAX_ROUNDS: int = 5  # Round 1=100%, Round 2=80% (-20%), Round 3=60% (-40%), Round 4=40% (-60%), Round 5=20% (-80%), Round 6=0% (fallback)
+
+
+def relax_low_fan_rule(rule: dict[str, int | float], step: int) -> dict[str, int | float]:
+    """Relax one platform's low-fan viral rule by `step * 20%` until a match is found.
+
+    - Lower bounds (`min_likes`, `min_comments`, `min_like_fan_ratio`) reduce by 20% per step.
+    - Upper bound (`max_followers`, when > 0) widens by +20% per step, becoming unlimited (0) on the final fallback round.
+    """
+    if step <= 0:
+        return {
+            'min_likes': int(rule.get('min_likes') or 0),
+            'min_comments': int(rule.get('min_comments') or 0),
+            'max_followers': int(rule.get('max_followers') or 0),
+            'min_like_fan_ratio': round(float(rule.get('min_like_fan_ratio') or 0.0), 4),
+        }
+    if step >= LOW_FAN_MAX_RELAX_ROUNDS:
+        return {'min_likes': 0, 'min_comments': 0, 'max_followers': 0, 'min_like_fan_ratio': 0.0}
+    pct_down = max(0, 100 - LOW_FAN_RELAX_STEP_PCT * step)
+    pct_up = 100 + LOW_FAN_RELAX_STEP_PCT * step
+    base_likes = int(rule.get('min_likes') or 0)
+    base_cmts = int(rule.get('min_comments') or 0)
+    base_fans = int(rule.get('max_followers') or 0)
+    base_ratio = float(rule.get('min_like_fan_ratio') or 0.0)
+    return {
+        'min_likes': (base_likes * pct_down) // 100,
+        'min_comments': (base_cmts * pct_down) // 100,
+        'max_followers': ((base_fans * pct_up) + 50) // 100 if base_fans > 0 else 0,
+        'min_like_fan_ratio': round(base_ratio * pct_down / 100.0, 4),
+    }
+
+
+def relaxed_opts_for_round(platform: str, opts: dict | None, step: int) -> tuple[dict, dict[str, int | float]]:
+    """Return a copy of `opts` with `platform`'s low-fan thresholds relaxed by `step * 20%`."""
+    base_opts = dict(opts or {})
+    all_rules = low_fan_rules_for({'low_fan_rules': base_opts.get('low_fan_rules')})
+    base_rule = all_rules.get(platform) or DEFAULT_LOW_FAN_RULES['douyin']
+    relaxed_rule = relax_low_fan_rule(base_rule, step)
+    pct_down = 0 if step >= LOW_FAN_MAX_RELAX_ROUNDS else max(0, 100 - LOW_FAN_RELAX_STEP_PCT * step)
+    pct_up = 0 if step >= LOW_FAN_MAX_RELAX_ROUNDS else 100 + LOW_FAN_RELAX_STEP_PCT * step
+    base_opts['low_fan_rules'] = {**all_rules, platform: relaxed_rule}
+    if base_opts.get('filter_min_likes'):
+        base_opts['filter_min_likes'] = (int(base_opts['filter_min_likes']) * pct_down) // 100
+    if base_opts.get('filter_min_comments'):
+        base_opts['filter_min_comments'] = (int(base_opts['filter_min_comments']) * pct_down) // 100
+    if base_opts.get('filter_max_followers'):
+        base_opts['filter_max_followers'] = 0 if step >= LOW_FAN_MAX_RELAX_ROUNDS else ((int(base_opts['filter_max_followers']) * pct_up) + 50) // 100
+    return base_opts, relaxed_rule
 
 
 def low_fan_rules_for(collection_cfg: dict | None) -> dict[str, dict[str, int | float]]:
