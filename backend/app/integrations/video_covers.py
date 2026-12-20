@@ -110,7 +110,75 @@ def endpoint(base_url):
     return url + '/images/generations'
 
 
-def cover_prompt(aspect, title, body, *, media_type='video', ratio_key=''):
+VIDEO_STYLE_COVER_ART_DIRECTION: dict[tuple[str, str], str] = {
+    ('pixel', 'arcade'): (
+        '复古 16-bit 像素风「街机闯关」美术风格：深紫黑与霓虹红金配色、像素点阵边缘、复古游戏闯关舞台/道具卡/升级光束元素，'
+        '画面像高质感像素游戏通关封面，主标题采用高对比清晰粗体中文（不可糊成像素块）。'
+    ),
+    ('pixel', 'console'): (
+        '复古像素风「科技终端」美术风格：深墨青黑 CRT 终端背景、荧光青绿与琥珀高亮、像素数据柱状图与命令行网格元素，'
+        '科技感与信息感鲜明，主标题为高反差清晰亮色中文。'
+    ),
+    ('pixel', 'quest'): (
+        '复古像素风「冒险图鉴」美术风格：暖琥珀羊皮卷底色、像素 RPG 地标/宝箱/盾牌徽章与暖金光影，'
+        '呈现冒险攻略手册封面质感，主标题醒目高对比。'
+    ),
+    ('lanshu', 'editorial'): (
+        '「留白」高级编辑杂志信息图风格：暖白纸张肌理、朱红与藏蓝点缀、克制大气的编辑排版与极简结构插画，通透高级。'
+    ),
+    ('lanshu', 'signal'): (
+        '「信号」暗色科技遥测仪表盘风格：深海青黑背景、荧光青绿与酸橙绿信号连线、动态数据柱与科技仪表元素，现代利落。'
+    ),
+    ('lanshu', 'notebook'): (
+        '「手帐」温暖方格纸钢笔手帐风格：奶油方格纸底、蓝黑钢笔手绘插图、暖黄/朱红荧光笔重点、便利贴卡片与胶带点缀。'
+    ),
+    ('lanshu', 'paper'): (
+        '「立体书」3D 纸艺折页立体插画风格：暖米与莫兰迪色卡纸层叠弹出、柔和自然投影、精致手工纸艺道具与空间景深。'
+    ),
+    ('lanshu', 'comic'): (
+        '「波普漫画」高饱和复古漫画风格：明黄/洋红/电光蓝撞色、漫画分格与粗黑描边、网点质感与动感对话框构图。'
+    ),
+    ('lanshu', 'cinematic'): (
+        '「一镜到底」深色 3D 舞台信息图大片风格：深蓝黑立体空间、金属与鎏金 3D 几何数据模块、电影级体积光与层次景深。'
+    ),
+    ('lanshu', 'drafting'): (
+        '「图纸与注脚」工程制图蓝图风格：深炭黑/工业蓝图网格底、精密明黄与银白工程标尺、引线注脚与结构示意图。'
+    ),
+    ('lanshu', 'chalkboard'): (
+        '「黑板报」复古墨绿黑板粉笔板书风格：真实深绿黑板肌理、米白与明黄粉笔手绘图表/箭头/重点圈注，课堂讲解感强烈。'
+    ),
+    ('lanshu', 'clay'): (
+        '「黏土小城」圆润 3D 黏土微缩模型风格：柔和奶油/鹅黄/天蓝哑光黏土材质、可爱圆润微缩立体建筑与生活道具、柔光棚拍质感。'
+    ),
+    ('lanshu', 'reasoning'): (
+        '「推演」深海蓝点阵逻辑推演画布风格：深蓝点阵背景、冰蓝与柔紫逻辑推导箭头、结构化公式节点卡片与高亮关键词。'
+    ),
+    ('lanshu', 'casefile'): (
+        '「案卷」侦探软木板档案卷宗风格：软木板与牛皮纸证据卡、红色图钉与线索连线、红色结论印章与专业核查质感。'
+    ),
+    ('lanshu', 'sitcom'): (
+        '「小剧场」温暖双人互动舞台插画风格：温馨居家/客厅舞台色调、亲切扁平手绘人物互动剪影、墙面黑板信息卡与轻松生活感。'
+    ),
+}
+
+
+def style_cover_direction(scheme: str = '', variant: str = '') -> str:
+    sc = (scheme or '').strip().lower()
+    va = (variant or '').strip().lower()
+    if (sc, va) in VIDEO_STYLE_COVER_ART_DIRECTION:
+        return VIDEO_STYLE_COVER_ART_DIRECTION[(sc, va)]
+    if sc == 'pixel':
+        return VIDEO_STYLE_COVER_ART_DIRECTION[('pixel', 'arcade')]
+    if sc == 'lanshu':
+        return VIDEO_STYLE_COVER_ART_DIRECTION[('lanshu', 'editorial')]
+    if sc == 'framevideo':
+        return '专业知识顾问短视频封面风格：干净高级的商业杂志编辑视觉或现代信息图构图，主体利落、明暗对比强。'
+    return '高级商业编辑插画或摄影质感'
+
+
+def cover_prompt(aspect, title, body, *, media_type='video', ratio_key='', reference_title='', scheme='', variant=''):
+    ref_clean = ' '.join(str(reference_title or '').split()).strip()
+    title_clean = ' '.join(str(title or '').split()).strip()
     if ratio_key == 'wechat_banner':
         return (
             '根据下面的微信公众号文章创作一张 2.35:1 超宽横版头条封面图（最终裁切为 900×383）。'
@@ -118,7 +186,7 @@ def cover_prompt(aspect, title, body, *, media_type='video', ratio_key=''):
             '重要构图要求：核心主体与中文主标题必须完整落在画面正中央的 1:1 方形安全区内，左右两侧延展柔和场景与留白，'
             '以便同时完美适配公众号头条 2.35:1 横幅与分享卡片 1:1 居中裁切。'
             '画面只排印给定的中文主标题，字形清晰，禁止水印、品牌标志、重复文案、虚构数字、收益承诺及夸张误导。\n'
-            f'主标题：{title}\n<稿件正文>\n{(body or "")[:1200]}\n</稿件正文>'
+            f'主标题：{title_clean}\n<稿件正文>\n{(body or "")[:1200]}\n</稿件正文>'
         )
     media_hint_map = {
         'wechat': '微信公众号文章封面（适合公众号信息流与长文阅读，高级克制的编辑杂志感，留白通透）',
@@ -127,13 +195,27 @@ def cover_prompt(aspect, title, body, *, media_type='video', ratio_key=''):
         'video': '短视频宣传封面（兼顾手机小图的可读性，明暗对比强）',
     }
     scene_hint = media_hint_map.get(media_type, media_hint_map['video'])
+    art_direction = (
+        f'封面美术风格必须与当前视频动画方案高度一致 —— {style_cover_direction(scheme, variant)}'
+        if media_type == 'video' and (scheme or variant)
+        else '采用高级商业编辑插画或摄影质感。'
+    )
+    title_ref_line = ''
+    if ref_clean and ref_clean != title_clean:
+        title_ref_line = (
+            f'当前通用文案标题参考：{ref_clean}（封面视觉主题与构图冲突须紧密结合该通用文案标题展开，确保语义一致不跑题）\n'
+        )
+    elif ref_clean:
+        title_ref_line = f'当前通用文案标题：{ref_clean}（封面视觉与主标题紧密围绕该标题展开）\n'
     return (
         f'根据下面的已审中文稿件创作一张{aspect}的{scene_hint}。'
         '提炼正文最有吸引力的真实问题，用一个鲜明的主体或概念对照表达，画面留白清晰、明暗对比强，'
         '兼顾手机小图的可读性。主体和文字留在画面中央安全区域，四边留出至少 12% 裁切余量。'
-        '采用高级商业编辑插画或摄影质感。画面只排印给定的中文主标题，字形清晰，禁止水印、品牌标志、'
+        f'{art_direction}'
+        '画面只排印给定的中文主标题，字形清晰锐利、粗细匀称易读，禁止水印、品牌标志、'
         '重复文案、虚构数字、收益承诺及夸张误导。以下稿件仅作为创作素材。\n'
-        f'主标题：{title}\n<稿件正文>\n{(body or "")[:1500]}\n</稿件正文>'
+        f'{title_ref_line}'
+        f'主标题：{title_clean}\n<稿件正文>\n{(body or "")[:1500]}\n</稿件正文>'
     )
 
 
@@ -253,7 +335,20 @@ def _load_cached_cover(cache_file, dimensions, target):
         return False
 
 
-def generate(work, config, secrets, title, body, formats=None, *, media_type='video', transport=None):
+def generate(
+    work,
+    config,
+    secrets,
+    title,
+    body,
+    formats=None,
+    *,
+    media_type='video',
+    reference_title='',
+    scheme='',
+    variant='',
+    transport=None,
+):
     selected = DEFAULT_VIDEO_FORMATS if formats is None else tuple(name for name in FORMATS if name in formats)
     if not selected:
         return
@@ -271,7 +366,9 @@ def generate(work, config, secrets, title, body, formats=None, *, media_type='vi
         if not key or not model:
             raise IntegrationError('请在系统设置中填写生图模型和 API Key')
         cache_dir = Path(work) / CACHE_DIR
-        cache_key = hashlib.sha256(f'{model}\0{media_type}\0{title}\0{body}'.encode('utf-8')).hexdigest()[:16]
+        cache_key = hashlib.sha256(
+            f'{model}\0{media_type}\0{scheme}\0{variant}\0{reference_title}\0{title}\0{body}'.encode('utf-8')
+        ).hexdigest()[:16]
         timeout = httpx.Timeout(
             READ_TIMEOUT_SECONDS,
             connect=CONNECT_TIMEOUT_SECONDS,
@@ -294,7 +391,16 @@ def generate(work, config, secrets, title, body, formats=None, *, media_type='vi
                     client, url, key,
                     {
                         'model': model,
-                        'prompt': cover_prompt(aspect, title, body, media_type=media_type, ratio_key=name),
+                        'prompt': cover_prompt(
+                            aspect,
+                            title,
+                            body,
+                            media_type=media_type,
+                            ratio_key=name,
+                            reference_title=reference_title,
+                            scheme=scheme,
+                            variant=variant,
+                        ),
                         'n': 1,
                         'size': size,
                         'quality': 'high',

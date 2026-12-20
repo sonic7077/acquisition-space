@@ -298,7 +298,58 @@ def _resolve_cover_media_type(draft_payload: dict, requested: str | None) -> str
     return 'video'
 
 
-def _run_cover_job(app, job_id: str, cfg: dict, title: str, body: str, ratios: list[str], actor_name: str, media_type: str = 'video'):
+def _resolve_generic_draft_title(db, draft: Record) -> str:
+    """Resolve the current/root generic draft title to anchor cover generation."""
+    cur = draft
+    visited = set()
+    generic_title = ''
+    for _ in range(6):
+        if not cur or cur.id in visited:
+            break
+        visited.add(cur.id)
+        p = cur.payload or {}
+        t = str(p.get('title') or '').strip()
+        if not p.get('publish_derivative') and t:
+            generic_title = t
+        parent_id = p.get('parent_draft_id') or p.get('root_draft_id')
+        if not parent_id:
+            if t and not generic_title:
+                generic_title = t
+            break
+        cur = db.get(Record, parent_id)
+    return generic_title or str((draft.payload or {}).get('title') or '').strip()
+
+
+def _latest_video_scheme_for_draft(db, draft_id: str, version: int) -> tuple[str, str]:
+    row = db.scalar(
+        select(Record)
+        .where(
+            Record.kind == 'pixel_media_jobs',
+            Record.payload['draft_id'].as_string() == draft_id,
+            Record.payload['version'].as_integer() == version,
+        )
+        .order_by(Record.created_at.desc(), Record.id.desc())
+        .limit(1)
+    )
+    if row and live_record(row, 'pixel_media_jobs'):
+        p = row.payload or {}
+        return str(p.get('scheme') or ''), str(p.get('variant') or '')
+    return '', ''
+
+
+def _run_cover_job(
+    app,
+    job_id: str,
+    cfg: dict,
+    title: str,
+    body: str,
+    ratios: list[str],
+    actor_name: str,
+    media_type: str = 'video',
+    reference_title: str = '',
+    scheme: str = '',
+    variant: str = '',
+):
     work: Path = app.state.data_dir / 'ai-covers' / job_id
     work.mkdir(parents=True, exist_ok=True)
     credits_svc = getattr(app.state, 'credits', None)
@@ -330,7 +381,17 @@ def _run_cover_job(app, job_id: str, cfg: dict, title: str, body: str, ratios: l
             pct_start = 18 + idx * (74 // total)
             set_progress(pct_start, f'正在生成 {meta["label"]}（{idx + 1}/{total}）')
             video_covers.generate(
-                work, cfg, app.state.secrets, title, body, [ratio], media_type=media_type, transport=transport,
+                work,
+                cfg,
+                app.state.secrets,
+                title,
+                body,
+                [ratio],
+                media_type=media_type,
+                reference_title=reference_title,
+                scheme=scheme,
+                variant=variant,
+                transport=transport,
             )
             previews.append({
                 'ratio': ratio,
@@ -743,7 +804,18 @@ def register(app, get_db, current, audit):
         existing = _latest_cover_job(db, draft_id, data.version)
         if existing and existing.payload.get('status') in ('queued', 'running'):
             return {'job': _cover_job_view(existing)}
-        cover_title = data.cover_title.strip() or str(draft.payload.get('cover') or draft.payload.get('title') or '精彩内容')
+        generic_title = _resolve_generic_draft_title(db, draft)
+        cover_title = (
+            data.cover_title.strip()
+            or str(draft.payload.get('cover') or '').strip()
+            or generic_title
+            or str(draft.payload.get('title') or '精彩内容')
+        )
+        video_scheme, video_variant = (
+            _latest_video_scheme_for_draft(db, draft_id, data.version)
+            if media_type == 'video'
+            else ('', '')
+        )
         body = str(draft.payload.get('body') or '')
         if not body.strip():
             raise HTTPException(422, '当前稿件正文为空，无法根据文案生成封面')
@@ -757,6 +829,9 @@ def register(app, get_db, current, audit):
             'stage': '已提交封面生成任务，准备开始生成',
             'ratios': ratios,
             'cover_title': cover_title,
+            'reference_title': generic_title,
+            'scheme': video_scheme,
+            'variant': video_variant,
             'previews': [],
             'attached_ratios': [],
             'error': None,
@@ -784,12 +859,18 @@ def register(app, get_db, current, audit):
         db.commit()
         actor_name = user.name or user.username
         if getattr(app.state, 'ai_cover_sync', False):
-            _run_cover_job(app, job_id, dict(cfg), cover_title, body, ratios, actor_name, media_type)
+            _run_cover_job(
+                app, job_id, dict(cfg), cover_title, body, ratios, actor_name,
+                media_type, generic_title, video_scheme, video_variant,
+            )
             with app.state.Session() as fresh:
                 return {'job': _cover_job_view(fresh.get(Record, job_id))}
         threading.Thread(
             target=_run_cover_job,
-            args=(app, job_id, dict(cfg), cover_title, body, ratios, actor_name, media_type),
+            args=(
+                app, job_id, dict(cfg), cover_title, body, ratios, actor_name,
+                media_type, generic_title, video_scheme, video_variant,
+            ),
             name=f'ai-cover-{job_id[:8]}',
             daemon=True,
         ).start()

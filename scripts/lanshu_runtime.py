@@ -356,7 +356,7 @@ def offline_lanshu_words(work, narration, duration):
         return None
 
 
-def make_story(title, captions, storyboard, duration, emphasis="", aligned_words=None):
+def make_story(title, captions, storyboard, duration, emphasis="", aligned_words=None, persona=None):
     if not isinstance(captions, list) or not captions or not 0.25 <= duration <= 300:
         raise ValueError("蓝书配音或字幕格式无效")
     focus = tuple(dict.fromkeys(term.strip() for term in re.split(r"[、，,]", emphasis) if term.strip()))
@@ -419,12 +419,17 @@ def make_story(title, captions, storyboard, duration, emphasis="", aligned_words
                 points = recap_pts
 
     total = round(duration + OUTRO_TAIL_SECONDS, 5)
+    persona_dict = persona if isinstance(persona, dict) and (persona.get("name") or persona.get("role")) else None
+    persona_display = str(persona_dict.get("display") or "").strip() if persona_dict else ""
     story = {
-        "title": title, "subtitle": "", "duration": total, "lines": lines, "chapters": chapters,
+        "title": title, "subtitle": persona_display, "duration": total, "lines": lines, "chapters": chapters,
         "facts": {}, "notes": notes,
         "recap": {"start": round(duration + OUTRO_GAP_SECONDS, 5), "end": total, "center": title[:22],
-                  "tagline": lines[-1]["text"][:28], "points": points},
+                  "tagline": lines[-1]["text"][:28], "points": points,
+                  **({"presenter": persona_display} if persona_display else {})},
     }
+    if persona_dict:
+        story["persona"] = persona_dict
     if closing:
         cue = closing["visual"].get("cue")
         story["end"] = {"line": closing["i"], "start": closing["start"],
@@ -474,8 +479,10 @@ def prepare_project(manifest, root):
         duration = audio.getnframes() / audio.getframerate()
     captions = json.loads((work / "captions.json").read_text(encoding="utf-8"))
     title = str(spec["title"]).strip()[:48]
+    persona = spec.get("owner_persona") or (storyboard.get("persona") if isinstance(storyboard, dict) else None)
     aligned_words = offline_lanshu_words(work, narration, duration)
-    story = make_story(title, captions, storyboard, duration, options.get("emphasis", ""), aligned_words=aligned_words)
+    story = make_story(title, captions, storyboard, duration, options.get("emphasis", ""),
+                       aligned_words=aligned_words, persona=persona)
     project = work / "lanshu-project"
     if project.exists():
         shutil.rmtree(project)
@@ -485,7 +492,8 @@ def prepare_project(manifest, root):
     shutil.copyfile(SOURCES / "core.js", lib / "core.js")
     with (lib / "story.js").open("w", encoding="utf-8") as stream:
         for var_name, value in (("STORY", story), ("ACQUISITION_BEATS", storyboard.get("beats", [])),
-                                ("ACQUISITION_OPTIONS", options), ("ACQUISITION_STYLE", kit)):
+                                ("ACQUISITION_OPTIONS", options), ("ACQUISITION_STYLE", kit),
+                                ("ACQUISITION_PERSONA", persona)):
             stream.write(f"window.{var_name} = {json.dumps(value, allow_nan=False)};\n")
     custom_beats = work / "custom_beats.js"
     if custom_beats.is_file() and style not in ("clay", "cinematic"):
@@ -500,8 +508,15 @@ def prepare_project(manifest, root):
     )
     (project / "assets/acquisition.css").write_text(
         ':root { --acquisition-tone: ' + {"warm": "#b25932", "cool": "#24769c"}.get(options.get("tone"), "currentColor") + '; }'
-        '\n.acq-beat-art { pointer-events: none; position: absolute; }'
-        '\n.kit-cap > .acq-emphasis { font-weight: 900; text-decoration: underline; '
+        '\n.acq-beat-art { pointer-events: none; position: absolute; -webkit-font-smoothing: antialiased;'
+        ' -moz-osx-font-smoothing: grayscale; text-rendering: geometricPrecision; font-synthesis: none; }'
+        '\n.acq-step-title { font-family: "Noto Sans SC", "PingFang SC", sans-serif !important; font-weight: 600;'
+        ' letter-spacing: 0.02em; line-height: 1.3; font-synthesis: none; }'
+        '\n.acq-step-text { font-family: "Noto Sans SC", "PingFang SC", sans-serif !important; font-weight: 500;'
+        ' letter-spacing: 0.02em; line-height: 1.4; font-synthesis: none; }'
+        '\n.acq-persona-badge { font-family: "Noto Sans SC", "PingFang SC", sans-serif; font-synthesis: none;'
+        ' -webkit-font-smoothing: antialiased; text-rendering: geometricPrecision; pointer-events: none; }'
+        '\n.kit-cap > .acq-emphasis { font-weight: 700; text-decoration: underline; '
         'text-underline-offset: .15em; text-decoration-color: var(--kit-accent, #f19953); }' + extra_css, encoding="utf-8")
     html = (SOURCES / "kits" / kit / "index.html").read_text(encoding="utf-8")
     (project / "index.html").write_text(local_html(html, story["duration"], duration, style, font_css,

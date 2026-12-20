@@ -253,11 +253,19 @@
     });
     iconWrap.appendChild(makeSvgIcon(data.motif, tiny ? 22 : compact ? 28 : 34, th.accent));
 
+    const persona = window.ACQUISITION_PERSONA || api.story?.persona || null;
+    const personaName = persona && persona.name ? String(persona.name).trim() : "";
+    const personaRole = persona && persona.role ? String(persona.role).trim() : "";
+    const personaDisplay = persona && persona.display ? String(persona.display).trim()
+      : (personaName && personaRole ? `${personaName} · ${personaRole}` : (personaName || personaRole));
+    const crispSans = "'Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif";
+
     const titleEl = el("div", headLeft, {
       fontSize: (tiny ? 24 : compact ? 30 : 38) + "px",
-      fontWeight: "800",
-      lineHeight: "1.18",
-      letterSpacing: "-0.01em",
+      fontFamily: crispSans,
+      fontWeight: "700",
+      lineHeight: "1.24",
+      letterSpacing: "0.015em",
       color: th.ink,
       overflow: "hidden",
       textOverflow: "ellipsis",
@@ -532,31 +540,69 @@
       const nodes = rawItems.slice(0, 4).map((st, idx) => {
         const row = el("div", body, {
           display: "flex", alignItems: "center", gap: (tiny ? 10 : 16) + "px",
-          padding: tiny ? "6px 10px" : compact ? "10px 14px" : "12px 18px",
+          padding: tiny ? "8px 12px" : compact ? "11px 16px" : "14px 20px",
           borderRadius: th.comic ? "4px" : "10px",
           background: th.cardBg,
           border: `1.5px solid ${idx === 0 ? th.accent : th.border}`,
           opacity: "0", transform: "translateX(20px)",
         });
         el("div", row, {
-          minWidth: (tiny ? 28 : 38) + "px", height: (tiny ? 28 : 38) + "px",
+          minWidth: (tiny ? 30 : 40) + "px", height: (tiny ? 30 : 40) + "px",
           borderRadius: th.comic ? "4px" : "999px",
           background: idx === 0 ? th.accent : th.accent2,
           color: th.dark ? "#101c26" : "#ffffff",
           display: "flex", alignItems: "center", justifyContent: "center",
-          fontWeight: "900", fontFamily: th.mono, fontSize: (tiny ? 15 : 20) + "px", flexShrink: "0",
+          fontWeight: "700", fontFamily: th.mono, fontSize: (tiny ? 15 : 20) + "px",
+          letterSpacing: "0", flexShrink: "0",
         }, data.layout === "summary" ? "★" : String(idx + 1));
-        el("div", row, {
-          fontSize: (tiny ? 18 : compact ? 23 : 28) + "px", fontWeight: "700", color: th.ink,
-          overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
-        }, st.detail || st.title);
+        const textWrap = el("div", row, {
+          display: "flex", flexDirection: "column", gap: "2px", minWidth: "0", flex: "1",
+        });
+        const stepTitle = String(st.title || "").trim();
+        const stepDetail = String(st.detail || "").trim();
+        if (data.layout === "steps" && stepTitle && stepDetail && stepTitle !== stepDetail && !/^第\d+步$/.test(stepTitle)) {
+          const tNode = el("div", textWrap, {
+            fontSize: (tiny ? 15 : compact ? 18 : 22) + "px",
+            fontFamily: crispSans, fontWeight: "600",
+            letterSpacing: "0.02em", lineHeight: "1.28",
+            color: idx === 0 ? th.accent : th.accent2,
+            overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+          }, stepTitle);
+          tNode.className = "acq-step-title";
+        }
+        const dNode = el("div", textWrap, {
+          fontSize: (tiny ? 17 : compact ? 22 : 26) + "px",
+          fontFamily: crispSans, fontWeight: "500",
+          letterSpacing: "0.02em", lineHeight: "1.38",
+          color: th.ink,
+          display: "-webkit-box", WebkitLineClamp: "2", WebkitBoxOrient: "vertical",
+          overflow: "hidden",
+        }, stepDetail || stepTitle);
+        dNode.className = "acq-step-text";
         return { el: row, at: line.start + 0.1 + idx * 0.18 };
       });
+      let footerEl = null;
+      if (data.layout === "summary" && personaDisplay) {
+        footerEl = el("div", body, {
+          alignSelf: "flex-end", marginTop: "4px",
+          padding: tiny ? "4px 10px" : "6px 14px",
+          borderRadius: "999px",
+          background: th.dark ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.05)",
+          border: `1px solid ${th.border}`,
+          fontSize: (tiny ? 14 : compact ? 17 : 20) + "px",
+          fontFamily: crispSans, fontWeight: "600",
+          letterSpacing: "0.02em", color: th.muted, opacity: "0",
+        }, `主讲：${personaDisplay}`);
+        footerEl.className = "acq-persona-badge";
+      }
       updaters.push((t) => {
         for (const item of nodes) {
           const u = ease((t - item.at) / 0.30);
           item.el.style.opacity = String(u);
           item.el.style.transform = `translateX(${((1 - u) * 20).toFixed(1)}px)`;
+        }
+        if (footerEl) {
+          footerEl.style.opacity = String(ease((t - data.cueTime) / 0.35));
         }
       });
 
@@ -600,13 +646,15 @@
           opacity: "0", transform: "translateY(14px)",
         });
         el("div", card, {
-          fontSize: (tiny ? 13 : 16) + "px", fontFamily: th.mono, fontWeight: "800",
-          color: idx === list.length - 1 ? th.accent : th.muted, marginBottom: "4px",
+          fontSize: (tiny ? 14 : 17) + "px", fontFamily: th.mono, fontWeight: "700",
+          color: idx === list.length - 1 ? th.accent : th.muted, marginBottom: "6px",
         }, `0${idx + 1}`);
-        el("div", card, {
-          fontSize: (tiny ? 17 : compact ? 22 : 27) + "px", fontWeight: "800",
-          color: th.ink, lineHeight: "1.28",
+        const stepCardText = el("div", card, {
+          fontSize: (tiny ? 17 : compact ? 22 : 26) + "px",
+          fontFamily: crispSans, fontWeight: "600",
+          letterSpacing: "0.02em", color: th.ink, lineHeight: "1.36",
         }, txt);
+        stepCardText.className = "acq-step-text";
         nodes.push({ el: card, at: line.start + 0.1 + idx * 0.22 });
         if (idx < list.length - 1) {
           const arrow = el("div", track, {
@@ -633,16 +681,19 @@
         padding: tiny ? "8px 12px" : "12px 18px",
         borderRadius: "14px 14px 14px 4px",
         background: th.cardBg, border: `2px solid ${th.border}`,
-        fontSize: (tiny ? 18 : compact ? 23 : 28) + "px", fontWeight: "700", color: th.ink, opacity: "0",
+        fontSize: (tiny ? 18 : compact ? 22 : 27) + "px", fontFamily: crispSans, fontWeight: "500",
+        letterSpacing: "0.015em", lineHeight: "1.36", color: th.ink, opacity: "0",
       }, "问：" + (dlg[0]?.text || data.headline));
+      const hostPrefix = personaName ? `${personaName}答：` : "答：";
       const a = el("div", body, {
         alignSelf: "flex-end", maxWidth: "82%",
         padding: tiny ? "8px 12px" : "12px 18px",
         borderRadius: "14px 14px 4px 14px",
         background: th.dark ? "rgba(255,255,255,0.12)" : "rgba(194,59,43,0.10)",
         border: `2px solid ${th.accent}`,
-        fontSize: (tiny ? 18 : compact ? 23 : 28) + "px", fontWeight: "800", color: th.accent, opacity: "0",
-      }, "答：" + (dlg[1]?.text || data.subline));
+        fontSize: (tiny ? 18 : compact ? 22 : 27) + "px", fontFamily: crispSans, fontWeight: "600",
+        letterSpacing: "0.015em", lineHeight: "1.36", color: th.accent, opacity: "0",
+      }, hostPrefix + (dlg[1]?.text || data.subline));
       updaters.push((t) => {
         const u1 = ease((t - line.start - 0.08) / 0.28);
         const u2 = ease((t - data.cueTime) / 0.30);
@@ -657,8 +708,9 @@
         padding: (tiny ? 8 : 14) + "px 4px",
       });
       const sub = el("div", heroBox, {
-        fontSize: (tiny ? 20 : compact ? 26 : 34) + "px", fontWeight: "700",
-        lineHeight: "1.4", color: th.ink, opacity: "0",
+        fontSize: (tiny ? 20 : compact ? 26 : 33) + "px",
+        fontFamily: crispSans, fontWeight: "600",
+        letterSpacing: "0.015em", lineHeight: "1.42", color: th.ink, opacity: "0",
       }, data.subline || data.headline);
       const chips = el("div", heroBox, { display: "flex", flexWrap: "wrap", gap: "10px", opacity: "0" });
       for (const kw of (data.keywords.length ? data.keywords : [data.cue]).slice(0, 3)) {
@@ -666,12 +718,30 @@
           padding: "4px 12px", borderRadius: "999px",
           background: th.dark ? "rgba(255,255,255,0.10)" : "rgba(0,0,0,0.06)",
           border: `1.5px solid ${th.accent}`,
-          fontSize: (tiny ? 15 : 20) + "px", fontWeight: "700", color: th.accent,
+          fontSize: (tiny ? 15 : 20) + "px", fontFamily: crispSans, fontWeight: "600", color: th.accent,
         }, "# " + kw);
+      }
+      let heroPersona = null;
+      if (personaDisplay) {
+        heroPersona = el("div", heroBox, {
+          display: "inline-flex", alignItems: "center", gap: "8px", alignSelf: "flex-start",
+          padding: tiny ? "4px 10px" : "6px 14px", borderRadius: "999px",
+          background: th.dark ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.05)",
+          border: `1px solid ${th.border}`,
+          fontSize: (tiny ? 14 : compact ? 17 : 21) + "px",
+          fontFamily: crispSans, fontWeight: "600", color: th.ink, opacity: "0",
+        });
+        heroPersona.className = "acq-persona-badge";
+        el("span", heroPersona, {
+          width: "8px", height: "8px", borderRadius: "999px",
+          background: th.accent, display: "inline-block", flexShrink: "0",
+        });
+        el("span", heroPersona, {}, `主讲：${personaDisplay}`);
       }
       updaters.push((t) => {
         sub.style.opacity = String(ease((t - line.start - 0.1) / 0.34));
         chips.style.opacity = String(ease((t - data.cueTime) / 0.30));
+        if (heroPersona) heroPersona.style.opacity = String(ease((t - line.start - 0.16) / 0.34));
       });
     }
 
@@ -780,7 +850,9 @@
 
     const subStr = (data.layout === "number" && data.metric?.display)
       ? `${data.metric.display} · ${data.metric.caption || ""}`.slice(0, 18)
-      : data.subline.slice(0, 20);
+      : (line.i === 1 && window.ACQUISITION_PERSONA?.display
+        ? `主讲：${String(window.ACQUISITION_PERSONA.display).slice(0, 18)}`
+        : data.subline.slice(0, 20));
     const subPlane = api.text(subStr, 8.4, 1.0, { font: '600 44px "Noto Sans SC"', tint: "#b7cce4" });
     subPlane.mesh.position.set(0, 1.05, 0.2);
     holder.add(subPlane.mesh);
@@ -903,10 +975,12 @@
       fontFamily: "'Noto Sans SC',sans-serif", color: "#221c16",
       overflow: "hidden", opacity: "0", pointerEvents: "none",
     });
+    const sitcomPersona = window.ACQUISITION_PERSONA || api.story?.persona || null;
+    const sitcomHostTag = sitcomPersona?.display ? ` · ${String(sitcomPersona.display).slice(0, 16)}` : "";
     el("div", board, {
-      fontSize: "20px", fontWeight: "800", color: "#c23b2b",
+      fontSize: "20px", fontWeight: "700", color: "#c23b2b",
       borderBottom: "2px solid rgba(43,36,29,0.18)", paddingBottom: "4px",
-    }, (data.stamp ? `【${data.stamp}】` : "") + data.headline);
+    }, (data.stamp ? `【${data.stamp}】` : "") + data.headline + (index === 0 ? sitcomHostTag : ""));
 
     if (data.layout === "bars" && data.bars?.length) {
       for (const r of data.bars.slice(0, 3)) {
@@ -928,7 +1002,7 @@
     } else {
       const bullets = (data.steps?.map(s => s.detail) || data.flow || [data.subline]).slice(0, 3);
       for (const item of bullets) {
-        el("div", board, { fontSize: "20px", fontWeight: "600", lineHeight: "1.32" }, "• " + item);
+        el("div", board, { fontSize: "20px", fontWeight: "500", letterSpacing: "0.015em", lineHeight: "1.38" }, "• " + item);
       }
     }
 
@@ -975,9 +1049,50 @@
       }
       return art;
     });
+    // Subtle top-right presenter badge anchored in safe zone (away from top-left chapter chip & bottom captions)
+    const persona = window.ACQUISITION_PERSONA || story.persona || null;
+    const personaDisplay = persona && (persona.display || persona.name || persona.role)
+      ? String(persona.display || (persona.name && persona.role ? `${persona.name} · ${persona.role}` : (persona.name || persona.role))).trim()
+      : "";
+    let cornerBadge = null;
+    if (personaDisplay && style !== "v6-cinematic") {
+      const th = themeFor(style, options);
+      const stageRoot = document.getElementById("root") || document.body;
+      cornerBadge = el("div", stageRoot, {
+        position: "absolute",
+        top: "26px",
+        right: "34px",
+        zIndex: "60",
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "8px",
+        padding: "8px 16px",
+        borderRadius: th.comic ? "4px" : "999px",
+        background: th.dark ? "rgba(16,24,36,0.78)" : "rgba(255,252,246,0.88)",
+        border: `1.5px solid ${th.border}`,
+        boxShadow: th.dark ? "0 6px 18px rgba(0,0,0,0.30)" : "0 4px 14px rgba(28,23,19,0.10)",
+        color: th.ink,
+        fontSize: "20px",
+        fontWeight: "600",
+        letterSpacing: "0.02em",
+        opacity: "0",
+      });
+      cornerBadge.className = "acq-persona-badge";
+      el("span", cornerBadge, {
+        width: "9px", height: "9px", borderRadius: "999px",
+        background: th.accent, display: "inline-block", flexShrink: "0",
+      });
+      el("span", cornerBadge, {}, personaDisplay);
+    }
+
     return {
       render(t) {
         for (const item of items) item.render(t);
+        if (cornerBadge) {
+          const vis = ease((t - 0.35) / 0.40);
+          cornerBadge.style.opacity = vis.toFixed(3);
+          cornerBadge.style.visibility = vis > 0.01 ? "visible" : "hidden";
+        }
       },
     };
   };

@@ -286,11 +286,16 @@ def cover_image(px, path, size, title, sprites, character, colors):
     canvas.convert('RGB').save(path, 'PNG')
 
 
-def render_covers(px, directory, title, body, *, palette=0):
-    sprites = [cover_sprite(px, motif) for motif in cover_motifs(body, title)]
-    colors = COVER_COLORS[palette]
-    jacket = px.mix(PALETTES[palette][3], (110, 64, 57), .55)
-    character = px.make_character(hair='bob', glasses='round', mouth='smile', top_color=jacket)
+def render_covers(px, directory, title, body, *, palette=0, variant='arcade', reference_title=''):
+    motif_title = f'{reference_title} {title}'.strip() if reference_title else title
+    sprites = [cover_sprite(px, motif) for motif in cover_motifs(body, motif_title)]
+    variant_palettes = {
+        'console': ((18, 42, 48), (26, 60, 66), (42, 92, 98), (74, 214, 188), (12, 28, 34)),
+        'quest': ((243, 224, 195), (235, 206, 167), (205, 173, 128), (242, 157, 83), (207, 153, 104)),
+    }
+    colors = variant_palettes.get(variant, COVER_COLORS[palette % len(COVER_COLORS)])
+    accent = PALETTES[palette % len(PALETTES)][3]
+    character, _ = variant_characters(px, variant, accent)
     cover_image(px, directory / 'cover-portrait.png', PORTRAIT_COVER, title, sprites, character, colors)
     cover_image(px, directory / 'cover-landscape.png', LANDSCAPE_COVER, title, sprites, character, colors)
 
@@ -478,12 +483,37 @@ def variant_characters(px, variant, accent):
     return host, other
 
 
-def _draw_pill_badge(px, canvas, cx, cy, text, bg, fg):
-    label = display_text(text)[:12]
-    bw = max(110, int(px.font(22).getlength(label)) + 34)
-    box = px.panel(bw, 44, fg, bg)
-    px.put(canvas, box, cx, cy)
-    px.put(canvas, px.txt(label, 22, fg, stroke=2), cx, cy)
+def _draw_pill_badge(px, canvas, cx, cy, text, bg, fg, *, font_size=22, anchor='c', max_chars=24):
+    """Draw a high-contrast pill badge with crisp stroke-free text (no black-on-black ink smear)."""
+    label = display_text(text)[:max_chars]
+    bw = max(92, int(px.font(font_size).getlength(label)) + 34)
+    bh = max(44, font_size + 22)
+    box = px.panel(bw, bh, fg, bg)
+    draw_cx = cx + bw // 2 if anchor == 'l' else cx
+    px.put(canvas, box, draw_cx, cy)
+    # Crisp stroke=0 inside solid pill prevents faux-bold muddying on CJK characters
+    px.put(canvas, px.txt(label, font_size, fg, stroke=0), draw_cx, cy)
+    return bw
+
+
+def _draw_left_wrapped(px, canvas, text, x, cy, width, size, *, color=(244, 248, 255), stroke=1, max_rows=2, alpha=1.0):
+    """Left-aligned clean wrapped text with minimal stroke for razor-sharp CJK legibility."""
+    font_size = size
+    rows = [text]
+    for font_size in range(size, 18, -2):
+        rows = list(wrap((text,), px.font(font_size), width))
+        if len(rows) <= max_rows:
+            break
+    if len(rows) > max_rows:
+        rows = rows[:max_rows]
+        tail = rows[-1]
+        while tail and px.font(font_size).getlength(tail + '…') > width:
+            tail = tail[:-1]
+        rows[-1] = tail + '…'
+    step = font_size * 1.26
+    for idx, line in enumerate(rows):
+        y = cy + (idx - (len(rows) - 1) / 2) * step
+        px.put(canvas, px.txt(line, font_size, color, stroke=stroke), x, y, alpha, anchor='l')
 
 
 def _draw_structured_card(px, canvas, cx, cy, w, h, heading, body_text, *, border, fill, title_color, alpha=1.0, scale=1.0):
@@ -592,9 +622,9 @@ def _draw_receipt_card(px, canvas, receipt, t, trigger, cx, cy, width, height, p
         ry = row_y + idx * row_step
         k_txt = display_text(row.get('k', ''))[:13]
         v_txt = display_text(row.get('v', ''))[:10]
-        px.put(canvas, px.txt('▪ ' + k_txt, 25 if width >= 620 else 21, (242, 246, 252), stroke=3),
+        px.put(canvas, px.txt('▪ ' + k_txt, 25 if width >= 620 else 21, (242, 246, 252), stroke=1),
                x0 + 28, ry, alpha, anchor='l')
-        px.put(canvas, px.txt(v_txt, 25 if width >= 620 else 21, accent, stroke=3),
+        px.put(canvas, px.txt(v_txt, 25 if width >= 620 else 21, accent, stroke=1),
                x0 + width - 28, ry, alpha, anchor='r')
         draw.line((x0 + 24, ry + row_step // 2, x0 + width - 24, ry + row_step // 2),
                   fill=(140, 152, 178, 80), width=1)
@@ -616,7 +646,7 @@ def _draw_stamp_badge(px, canvas, text, x, y, color, t, trigger):
     px.put(canvas, px.txt(display_text(text)[:8], 24, color, stroke=3), x, y, alpha, scale)
 
 
-def draw_variant_chrome(px, canvas, variant, accent, part, parts, t, beat_start, trigger, focus, head_img):
+def draw_variant_chrome(px, canvas, variant, accent, part, parts, t, beat_start, trigger, focus, head_img, persona=None):
     """Draw variant-distinct HUD chrome adapted cleanly to both 16:9 (1920x1080) and 9:16 (720x1280)."""
     draw = ImageDraw.Draw(canvas)
     landscape = px.W > px.H
@@ -639,7 +669,9 @@ def draw_variant_chrome(px, canvas, variant, accent, part, parts, t, beat_start,
             px.put(canvas, bar_img, px.W // 2, 1104)
     elif variant == 'quest':
         if landscape:
-            px.player_hud(canvas, t, beat_start, head_img, '主讲顾问', part + 1, focus[:8])
+            quest_host_name = display_text((persona or {}).get('name') or '主讲顾问')[:8]
+            quest_sub = display_text((persona or {}).get('role') or focus)[:10]
+            px.player_hud(canvas, t, beat_start, head_img, quest_host_name, part + 1, quest_sub)
         else:
             _draw_pill_badge(px, canvas, 134, 92, f'LV.{part + 1} 冒险图鉴', (112, 62, 28), (255, 238, 196))
             _draw_pill_badge(px, canvas, px.W - 118, 92, f'第 {part + 1}/{parts} 站', (92, 50, 24), (255, 214, 130))
@@ -662,9 +694,18 @@ def draw_variant_chrome(px, canvas, variant, accent, part, parts, t, beat_start,
                 draw.rectangle((x, 1112, x + 32, 1126),
                                fill=(accent if idx < done else (42, 36, 66)) + (255,),
                                outline=(255, 232, 160, 180) if idx < done else None)
+    persona_display = display_text((persona or {}).get('display') or '')[:18]
+    if persona_display and t >= 0.35:
+        if landscape:
+            if variant == 'console':
+                _draw_pill_badge(px, canvas, px.W - 500, 104, persona_display, (12, 42, 46), (176, 252, 234), font_size=19)
+            elif variant != 'quest':
+                _draw_pill_badge(px, canvas, px.W // 2, 104, persona_display, (24, 20, 38), (242, 246, 255), font_size=20)
+        else:
+            _draw_pill_badge(px, canvas, px.W // 2, 138, persona_display, (24, 20, 38), (242, 246, 255), font_size=18)
 
 
-def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis, timeline):
+def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis, timeline, persona=None):
     """Build official-grade pixel scenes supporting both 16:9 native and 9:16 portrait."""
     landscape = px.W > px.H
     backgrounds = build_stage_backgrounds(px, variant, palette)
@@ -675,6 +716,8 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
     vig = px.vignette() if variant == 'console' else None
     panel_fill = (10, 32, 38) if variant == 'console' else (56, 28, 18) if variant == 'quest' else (22, 15, 34)
     panel_border = (96, 240, 210) if variant == 'console' else (244, 174, 84) if variant == 'quest' else accent
+    persona_name = display_text((persona or {}).get('name') or '')[:10]
+    persona_display = display_text((persona or {}).get('display') or '')[:22]
     progress = 20
 
     enriched_beats = []
@@ -817,7 +860,10 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     px.put(canvas, icon_hi, cx - 380, 482, alpha, scale)
                     title_block(px, canvas, focus, cx + 110, 456, 860, 44, max_rows=2)
                     if subline:
-                        px.put(canvas, px.txt(subline[:26], 28, (206, 218, 236), stroke=3), cx + 110, 526, alpha)
+                        px.put(canvas, px.txt(subline[:26], 28, (206, 218, 236), stroke=1), cx + 110, 526, alpha)
+                    if persona_display:
+                        _draw_pill_badge(px, canvas, cx + 80, 622, f'主讲：{persona_display}',
+                                         px.mix(panel_fill, accent, 0.25), (255, 244, 204), font_size=24)
                     _draw_stamp_badge(px, canvas, stamp_text, cx + 480, 386, accent, t, trigger)
 
                 elif layout == 'compare':
@@ -876,22 +922,45 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     _draw_stamp_badge(px, canvas, stamp_text, cx + 520, 232, accent, t, trigger)
 
                 elif layout == 'steps':
-                    title_block(px, canvas, focus, cx + 60, 198, 1300, 46, color=px.GOLD, stroke=5, max_rows=1)
+                    title_block(px, canvas, focus, cx + 60, 198, 1300, 44, color=px.GOLD, stroke=3, max_rows=1)
                     steps = beat.get('steps') or []
-                    board = px.panel(1240, 470, panel_border, panel_fill)
-                    px.put(canvas, board, cx + 60, 478)
-                    step_h = max(84, 410 // max(1, len(steps)))
+                    board_w, board_h = 1240, 486
+                    board_cx, board_cy = cx + 60, 486
+                    board = px.panel(board_w, board_h, panel_border, panel_fill)
+                    px.put(canvas, board, board_cx, board_cy)
+                    bx0 = board_cx - board_w // 2
+                    by0 = board_cy - board_h // 2
+                    n_steps = max(1, len(steps[:4]))
+                    step_h = max(92, (board_h - 40) // n_steps)
                     step_gap = min(0.24, max(0.10, (end - start) * 0.22))
+                    draw_hi = ImageDraw.Draw(canvas)
                     for idx_s, st in enumerate(steps[:4]):
                         at = reveal_t + idx_s * step_gap
                         if t < at:
                             continue
                         a, _ = px.pop_k(t, at)
-                        sy = 304 + idx_s * step_h
-                        _draw_pill_badge(px, canvas, 512, sy, f'0{idx_s + 1} {display_text(st.get("title", f"第{idx_s + 1}步"))[:5]}',
-                                         accent, (22, 18, 28))
-                        px.put(canvas, px.txt(display_text(st.get('detail', ''))[:24], 34, (244, 248, 255), stroke=3),
-                               614, sy, a, anchor='l')
+                        sy = by0 + 24 + idx_s * step_h + step_h // 2
+                        row_fill = px.mix(panel_fill, panel_border, 0.16)
+                        draw_hi.rectangle(
+                            (bx0 + 24, sy - step_h // 2 + 6, bx0 + board_w - 24, sy + step_h // 2 - 6),
+                            fill=row_fill + (int(220 * a),),
+                            outline=panel_border + (int(110 * a),),
+                            width=2,
+                        )
+                        st_title = display_text(st.get('title', f'第{idx_s + 1}步'))[:6]
+                        pill_x = bx0 + 42
+                        pill_w = _draw_pill_badge(
+                            px, canvas, pill_x, sy, f'0{idx_s + 1} {st_title}',
+                            accent if idx_s == 0 else px.mix(accent, panel_fill, 0.25),
+                            (22, 18, 28), font_size=24, anchor='l',
+                        )
+                        detail_x = pill_x + pill_w + 24
+                        detail_max_w = max(260, (bx0 + board_w - 40) - detail_x)
+                        _draw_left_wrapped(
+                            px, canvas, display_text(st.get('detail') or st.get('title') or ''),
+                            detail_x, sy, detail_max_w, 30,
+                            color=(246, 250, 255), stroke=1, max_rows=2, alpha=a,
+                        )
 
                 elif layout == 'warning':
                     box = px.panel(1180, 340, (242, 86, 76), (52, 16, 22))
@@ -918,8 +987,8 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                         a, s = px.pop_k(t, at)
                         card = px.panel(slot_w, 220, px.GOLD if idx_f == n_f - 1 else px.CHALK, (24, 46, 38))
                         px.put(canvas, card, fx, 466, a, s)
-                        px.put(canvas, px.txt(f'0{idx_f + 1}', 28, px.GOLD, stroke=3), fx, 390, a)
-                        title_block(px, canvas, display_text(item), fx, 484, slot_w - 48, 32, color=px.CHALK, stroke=3, max_rows=3)
+                        px.put(canvas, px.txt(f'0{idx_f + 1}', 28, px.GOLD, stroke=1), fx, 390, a)
+                        title_block(px, canvas, display_text(item), fx, 484, slot_w - 48, 30, color=px.CHALK, stroke=1, max_rows=3)
                         if idx_f < n_f - 1:
                             px.arrow(canvas, t, at + 0.08, fx + slot_w // 2 + 8, 466, fx + slot_w // 2 + 56, 466, px.GOLD, width=6)
 
@@ -936,7 +1005,10 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     if len(dlg) >= 1:
                         px.bubble(canvas, t, start + 0.1, 610, 420, display_text(dlg[0].get('text', ''))[:16], size=34)
                     if len(dlg) >= 2:
-                        px.card(canvas, t, trigger, 1300, 520, display_text(dlg[1].get('text', ''))[:16], size=34,
+                        host_reply = display_text(dlg[1].get('text', ''))[:16]
+                        if persona_name:
+                            host_reply = f'{persona_name}：{host_reply[:13]}'
+                        px.card(canvas, t, trigger, 1300, 520, host_reply, size=32,
                                 border=px.GOLD, fill=(255, 228, 134), color=(28, 20, 16), sfx='pop')
 
                 else:  # summary
@@ -945,8 +1017,11 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                             border=px.GOLD, fill=panel_fill, color=px.GOLD, img=trophy, sfx='achieve')
                     takeaways = beat.get('takeaways') or [subline or focus]
                     for idx_t, tk in enumerate(takeaways[:3]):
-                        px.label(canvas, t, trigger + idx_t * 0.22, cx, 504 + idx_t * 76,
-                                 f'★ {display_text(tk)[:22]}', 34, px.CHALK, stroke=4)
+                        px.label(canvas, t, trigger + idx_t * 0.22, cx, 504 + idx_t * 74,
+                                 f'★ {display_text(tk)[:22]}', 32, px.CHALK, stroke=2)
+                    if persona_display and t >= trigger:
+                        _draw_pill_badge(px, canvas, cx, 738, f'主讲：{persona_display}',
+                                         px.mix(panel_fill, accent, 0.24), (255, 244, 204), font_size=22)
 
             else:
                 if layout == 'hero':
@@ -957,8 +1032,13 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     px.put(canvas, icon_hi, 108, 424, a, s)
                     title_block(px, canvas, focus, cx + 36, 404, px.W - 220, 34, max_rows=2)
                     if subline:
-                        px.put(canvas, px.txt(subline[:18], 22, (206, 218, 236), stroke=2), cx + 36, 468, a)
-                    _draw_stamp_badge(px, canvas, stamp_text, cx, 558, accent, t, trigger)
+                        px.put(canvas, px.txt(subline[:18], 22, (206, 218, 236), stroke=1), cx + 36, 468, a)
+                    if persona_display:
+                        _draw_pill_badge(px, canvas, cx, 556, f'主讲：{persona_display}',
+                                         px.mix(panel_fill, accent, 0.25), (255, 244, 204), font_size=20)
+                        _draw_stamp_badge(px, canvas, stamp_text, cx, 622, accent, t, trigger)
+                    else:
+                        _draw_stamp_badge(px, canvas, stamp_text, cx, 558, accent, t, trigger)
 
                 elif layout == 'compare':
                     cmp = beat.get('compare') or {}
@@ -1012,21 +1092,44 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                                        cx, 444, px.W - 84, 464, panel_fill, panel_border, accent)
 
                 elif layout == 'steps':
-                    title_block(px, canvas, focus, cx, 192, px.W - 96, 36, color=px.GOLD, stroke=4, max_rows=2)
+                    title_block(px, canvas, focus, cx, 192, px.W - 96, 36, color=px.GOLD, stroke=2, max_rows=2)
                     steps = beat.get('steps') or []
-                    board = px.panel(px.W - 84, 430, panel_border, panel_fill)
-                    px.put(canvas, board, cx, 466)
-                    step_h = max(84, 380 // max(1, len(steps)))
+                    board_w, board_h = px.W - 80, 456
+                    board_cy = 482
+                    board = px.panel(board_w, board_h, panel_border, panel_fill)
+                    px.put(canvas, board, cx, board_cy)
+                    bx0 = cx - board_w // 2
+                    by0 = board_cy - board_h // 2
+                    n_steps = max(1, len(steps[:4]))
+                    step_h = max(92, (board_h - 32) // n_steps)
                     step_gap = min(0.22, max(0.10, (end - start) * 0.22))
+                    draw_hi = ImageDraw.Draw(canvas)
                     for idx_s, st in enumerate(steps[:4]):
                         at = reveal_t + idx_s * step_gap
                         if t < at:
                             continue
                         a, _ = px.pop_k(t, at)
-                        sy = 312 + idx_s * step_h
-                        _draw_pill_badge(px, canvas, 128, sy, f'0{idx_s + 1}', accent, (22, 18, 28))
-                        px.put(canvas, px.txt(display_text(st.get('detail', ''))[:16], 25, (244, 248, 255), stroke=3),
-                               196, sy, a, anchor='l')
+                        sy = by0 + 18 + idx_s * step_h + step_h // 2
+                        row_fill = px.mix(panel_fill, panel_border, 0.16)
+                        draw_hi.rectangle(
+                            (bx0 + 18, sy - step_h // 2 + 5, bx0 + board_w - 18, sy + step_h // 2 - 5),
+                            fill=row_fill + (int(220 * a),),
+                            outline=panel_border + (int(110 * a),),
+                            width=2,
+                        )
+                        pill_x = bx0 + 28
+                        pill_w = _draw_pill_badge(
+                            px, canvas, pill_x, sy, f'0{idx_s + 1}',
+                            accent if idx_s == 0 else px.mix(accent, panel_fill, 0.25),
+                            (22, 18, 28), font_size=21, anchor='l',
+                        )
+                        detail_x = pill_x + pill_w + 16
+                        detail_max_w = max(200, (bx0 + board_w - 28) - detail_x)
+                        _draw_left_wrapped(
+                            px, canvas, display_text(st.get('detail') or st.get('title') or ''),
+                            detail_x, sy, detail_max_w, 24,
+                            color=(246, 250, 255), stroke=1, max_rows=2, alpha=a,
+                        )
 
                 elif layout == 'warning':
                     box = px.panel(px.W - 88, 326, (242, 86, 76), (52, 16, 22))
@@ -1049,8 +1152,8 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                         a, s = px.pop_k(t, at)
                         box = px.panel(px.W - 110, 108, px.GOLD if idx_f == len(flow[:3]) - 1 else px.CHALK, (24, 46, 38))
                         px.put(canvas, box, cx, fy, a, s)
-                        title_block(px, canvas, f'0{idx_f + 1} · {display_text(item)}', cx, fy, px.W - 160, 26,
-                                    color=px.CHALK, stroke=3, max_rows=2)
+                        title_block(px, canvas, f'0{idx_f + 1} · {display_text(item)}', cx, fy, px.W - 160, 25,
+                                    color=px.CHALK, stroke=1, max_rows=2)
                         if idx_f < len(flow[:3]) - 1:
                             px.arrow(canvas, t, at + 0.08, cx, fy + 58, cx, fy + 94, px.GOLD, width=5)
 
@@ -1075,7 +1178,10 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     if len(dlg) >= 1:
                         px.bubble(canvas, t, start + 0.1, cx - 26, 354, display_text(dlg[0].get('text', ''))[:14], size=28)
                     if len(dlg) >= 2:
-                        px.card(canvas, t, trigger, cx + 26, 540, display_text(dlg[1].get('text', ''))[:14], size=28,
+                        host_reply = display_text(dlg[1].get('text', ''))[:14]
+                        if persona_name:
+                            host_reply = f'{persona_name}：{host_reply[:11]}'
+                        px.card(canvas, t, trigger, cx + 26, 540, host_reply, size=26,
                                 border=px.GOLD, fill=(255, 228, 134), color=(28, 20, 16), sfx='pop')
 
                 else:  # summary
@@ -1084,10 +1190,13 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                             border=px.GOLD, fill=panel_fill, color=px.GOLD, img=trophy, sfx='achieve')
                     takeaways = beat.get('takeaways') or [subline or focus]
                     for idx_t, tk in enumerate(takeaways[:3]):
-                        px.label(canvas, t, trigger + idx_t * 0.2, cx, 502 + idx_t * 72,
-                                 f'★ {display_text(tk)[:16]}', 28, px.CHALK, stroke=4)
+                        px.label(canvas, t, trigger + idx_t * 0.2, cx, 502 + idx_t * 70,
+                                 f'★ {display_text(tk)[:16]}', 26, px.CHALK, stroke=2)
+                    if persona_display and t >= trigger:
+                        _draw_pill_badge(px, canvas, cx, 728, f'主讲：{persona_display}',
+                                         px.mix(panel_fill, accent, 0.24), (255, 244, 204), font_size=19)
 
-            draw_variant_chrome(px, canvas, variant, accent, index, len(enriched_beats), t, start, trigger, focus, head_img)
+            draw_variant_chrome(px, canvas, variant, accent, index, len(enriched_beats), t, start, trigger, focus, head_img, persona=persona)
 
         return start, end, low, high
 
@@ -1165,11 +1274,13 @@ def render(manifest_path: Path, skill_dir: Path):
     voice = directory / 'narration.wav'
     with wave.open(str(voice), 'rb') as audio:
         duration = audio.getnframes() / audio.getframerate()
-    title = display_text(options.get('cover') or spec.get('cover') or spec['title'])
+    generic_title = display_text(spec.get('generic_title') or spec['title'])
+    title = display_text(options.get('cover') or spec.get('cover') or generic_title or spec['title'])
     body = spec['body']
     variant = spec.get('variant', 'arcade')
     palette = {'warm': 2, 'cool': 1}.get(options.get('tone'), {'arcade': 0, 'console': 1, 'quest': 2}.get(variant, 0))
     story = prepare_storyboard(directory, spec)
+    persona = spec.get('owner_persona') or story.get('persona')
     beats = story['beats']
     captions = read_caption_rows(directory / 'captions.json', duration)
     timeline = offline_timeline(px, skill_dir, voice, body, duration)
@@ -1181,9 +1292,9 @@ def render(manifest_path: Path, skill_dir: Path):
         'fps': px.FPS,
     }, ensure_ascii=False), encoding='utf-8')
     if not spec.get('external_covers'):
-        render_covers(px, directory, title, body, palette=palette)
+        render_covers(px, directory, title, body, palette=palette, variant=variant, reference_title=generic_title)
     print('PROGRESS 20', flush=True)
-    scenes = game_scenes(px, beats, captions, duration, title, variant, palette, options.get('emphasis', ''), timeline)
+    scenes = game_scenes(px, beats, captions, duration, title, variant, palette, options.get('emphasis', ''), timeline, persona=persona)
     cuts = [beat['start'] for beat in beats[1:]]
     sub_size = (46 if options.get('large_captions') else 38) if landscape else (40 if options.get('large_captions') else 34)
     sub_y = (px.H - 76) if landscape else 1188

@@ -32,12 +32,19 @@ from .minimax_voice import (
     resolve_voice_for_user,
 )
 from .permissions import has_feature
+import inspect
 from . import pixel_voice
 from .integrations import minimax_tts, video_covers
 from .integrations.common import IntegrationError
 from .integrations.transcript import ffmpeg_executable, pyav_available
 from .security import admin_only, can_record, require_record
-from .video_director import author_lanshu_beats_js, direct_storyboard, llm_director_ready
+from .video_director import (
+    author_lanshu_beats_js,
+    direct_storyboard,
+    extract_owner_persona,
+    llm_director_ready,
+    orchestrate_video_script,
+)
 from .video_runtime_setup import ensure_full_video_runtime_async, runtime_status as video_runtime_status
 from scripts.video_schemes import (
     NARRATION_SPEED,
@@ -1319,6 +1326,97 @@ def compose_transition(work, payload, stage):
                 work, 900, '数字人转场合成失败，请检查视频环境')
 
 
+def _resolve_generic_title_for_draft(db, draft: Record) -> str:
+    """Walk parent/root draft chain to obtain the current generic copy title as cover/video anchor."""
+    cur = draft
+    visited = set()
+    generic_title = ''
+    for _ in range(6):
+        if not cur or cur.id in visited:
+            break
+        visited.add(cur.id)
+        p = cur.payload or {}
+        t = str(p.get('title') or '').strip()
+        if not p.get('publish_derivative') and t:
+            generic_title = t
+        parent_id = p.get('parent_draft_id') or p.get('root_draft_id')
+        if not parent_id:
+            if t and not generic_title:
+                generic_title = t
+            break
+        cur = db.get(Record, parent_id)
+    return generic_title or str((draft.payload or {}).get('title') or '').strip()
+
+
+def _resolve_owner_persona_for_draft(db, user: User | None, draft: Record) -> dict[str, str] | None:
+    """Resolve boss name & role from the verified 老板说明书 linked to this draft or user."""
+    # 1. Check owner_manual_integrated on draft or its parent/root draft
+    cur = draft
+    visited = set()
+    for _ in range(5):
+        if not cur or cur.id in visited:
+            break
+        visited.add(cur.id)
+        p = cur.payload or {}
+        om = p.get('owner_manual_integrated')
+        if isinstance(om, dict):
+            doc_id = om.get('id') or om.get('doc_id')
+            if doc_id:
+                doc = db.get(Record, doc_id)
+                if live_record(doc, 'knowledge') and (user is None or can_record(db, user, doc)):
+                    dp = doc.payload or {}
+                    persona = extract_owner_persona(str(dp.get('title') or om.get('title') or ''), str(dp.get('text') or ''))
+                    if persona:
+                        return persona
+        parent_id = p.get('parent_draft_id') or p.get('root_draft_id')
+        if not parent_id:
+            break
+        cur = db.get(Record, parent_id)
+
+    # 2. Fall back to user's latest verified owner-manual document in knowledge base
+    if user is not None:
+        try:
+            from .demand_analysis import _latest_owner_manual_context
+            manual_title, manual_text = _latest_owner_manual_context(db, user)
+            if manual_title or manual_text:
+                persona = extract_owner_persona(manual_title, manual_text)
+                if persona:
+                    return persona
+        except Exception as exc:
+            LOG.debug('Owner manual lookup for video skipped: %s', exc)
+
+    # 3. Last fallback: personal writer snapshot attached to the draft
+    ws = (draft.payload or {}).get('writer_snapshot')
+    if isinstance(ws, dict) and not ws.get('is_system'):
+        wname = str(ws.get('name') or '').strip()
+        answers = ws.get('answers')
+        intro = str(answers[0]).strip() if isinstance(answers, list) and answers else str(ws.get('skill_text') or '')[:400]
+        persona = extract_owner_persona(wname, intro)
+        if persona:
+            return persona
+    return None
+
+
+def _call_video_covers(work, image_settings, secrets, title, body, requested_covers, *, reference_title='', scheme='', variant=''):
+    """Invoke video_covers.generate with style/title kwargs while staying compatible with positional test mocks."""
+    fn = video_covers.generate
+    kwargs: dict = {
+        'reference_title': reference_title,
+        'scheme': scheme,
+        'variant': variant,
+    }
+    try:
+        sig = inspect.signature(fn)
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if not accepts_kwargs:
+            kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+    except (TypeError, ValueError):
+        kwargs = {}
+    if len(requested_covers) == len(COVER_KINDS):
+        return fn(work, image_settings, secrets, title, body, **kwargs)
+    return fn(work, image_settings, secrets, title, body, requested_covers, **kwargs)
+
+
 def generate(work, payload, stage, *, minimax_config=None, secrets=None, app=None):
     generate_minimax_narration(work, payload, minimax_config or {}, secrets, stage)
     captions_path = work / 'captions.json'
@@ -1336,6 +1434,8 @@ def generate(work, payload, stage, *, minimax_config=None, secrets=None, app=Non
                 aspect_ratio=payload.get('aspect_ratio') or ('16:9' if payload.get('scheme') == 'lanshu' else '9:16'),
                 prompt=payload.get('prompt', ''),
                 quality=payload.get('quality', 'ai'),
+                owner_persona=payload.get('owner_persona'),
+                generic_title=payload.get('generic_title') or '',
             )
             (work / 'storyboard.json').write_text(json.dumps(directed, ensure_ascii=False), encoding='utf-8')
             if (payload.get('scheme') == 'lanshu'
@@ -1349,6 +1449,7 @@ def generate(work, payload, stage, *, minimax_config=None, secrets=None, app=Non
                     storyboard=directed,
                     captions=captions,
                     prompt=payload.get('prompt', ''),
+                    owner_persona=payload.get('owner_persona'),
                 )
                 if custom_js:
                     (work / 'custom_beats.js').write_text(custom_js, encoding='utf-8')
@@ -1514,12 +1615,16 @@ def run_locked(app):
         else:
             active_credits_op_id = None if recovering else row.payload.get('cover_credits_op_id' if cover_only else 'credits_op_id')
             requested_covers = job_cover_ratios(row.payload)
-            payload = {'title': draft.payload['title'], 'body': draft.payload['body'],
+            generic_title = _resolve_generic_title_for_draft(db, draft)
+            owner_persona = _resolve_owner_persona_for_draft(db, job_requester, draft)
+            payload = {'title': draft.payload['title'], 'generic_title': generic_title,
+                       'body': draft.payload['body'],
                        'cover': draft.payload.get('cover') or '', 'voice': row.payload['voice'],
                        'scheme': row.payload.get('scheme', 'pixel'), 'variant': row.payload.get('variant', 'arcade'),
                        'aspect_ratio': normalize_aspect_ratio(row.payload.get('scheme', 'pixel'), row.payload.get('aspect_ratio')),
                        'quality': normalize_quality(row.payload.get('quality')),
                        'prompt': row.payload.get('prompt', ''),
+                       'owner_persona': owner_persona,
                        'external_covers': (not requested_covers) or api_covers}
             for field in ('transition_gender', 'public_avatar_id', 'personal_voice_id', 'personal_voice_name',
                           'personal_voice_source', 'minimax_voice_id', 'reference_file'):
@@ -1616,6 +1721,29 @@ def run_locked(app):
     cover_error = None
     try:
         if not cover_only:
+            if not recovering and llm_director_ready(app):
+                try:
+                    stage('narrating', 12)
+                    orch = orchestrate_video_script(
+                        app,
+                        title=payload.get('title') or '',
+                        body=payload.get('body') or '',
+                        generic_title=payload.get('generic_title') or '',
+                        scheme=payload.get('scheme', 'pixel'),
+                        variant=payload.get('variant', 'arcade'),
+                        prompt=payload.get('prompt', ''),
+                        owner_persona=payload.get('owner_persona'),
+                    )
+                    (work / 'script_orchestration.json').write_text(
+                        json.dumps(orch, ensure_ascii=False), encoding='utf-8',
+                    )
+                    if orch.get('applied') and orch.get('body'):
+                        payload['raw_body'] = payload['body']
+                        payload['body'] = orch['body']
+                    if orch.get('persona'):
+                        payload['owner_persona'] = orch['persona']
+                except Exception as exc:
+                    LOG.warning('Video script orchestration skipped for %s (%s): %s', work.name, type(exc).__name__, str(exc)[:180])
             if recovering:
                 if transition:
                     recover_transition(work, payload, stage, credentials)
@@ -1649,12 +1777,20 @@ def run_locked(app):
             raise RenderError('生成文件缺失或超过 100 MB')
         if requested_covers and api_covers:
             stage('covering', 99)
-            title = render_options(payload['prompt']).get('cover') or payload['cover'] or payload['title']
+            generic_title_ref = str(payload.get('generic_title') or payload.get('title') or '').strip()
+            title = render_options(payload['prompt']).get('cover') or payload['cover'] or generic_title_ref or payload['title']
             try:
-                if len(requested_covers) == len(COVER_KINDS):
-                    video_covers.generate(work, image_settings, app.state.secrets, title, payload['body'])
-                else:
-                    video_covers.generate(work, image_settings, app.state.secrets, title, payload['body'], requested_covers)
+                _call_video_covers(
+                    work,
+                    image_settings,
+                    app.state.secrets,
+                    title,
+                    payload['body'],
+                    requested_covers,
+                    reference_title=generic_title_ref,
+                    scheme=payload.get('scheme', ''),
+                    variant=payload.get('variant', ''),
+                )
             except IntegrationError as exc:
                 cover_error = str(exc)
         elif requested_covers and payload['external_covers']:

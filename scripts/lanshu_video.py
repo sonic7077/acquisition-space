@@ -134,7 +134,8 @@ def main():
     spec = json.loads(manifest.read_text(encoding='utf-8'))
     work = manifest.parent
     storyboard = prepare_storyboard(work, spec)
-    title = render_options(spec.get('prompt', '')).get('cover') or spec.get('cover') or spec['title']
+    generic_title = str(spec.get('generic_title') or spec.get('title') or '').strip()
+    title = render_options(spec.get('prompt', '')).get('cover') or spec.get('cover') or generic_title or spec['title']
     if runtime_ready():
         render_lanshu(manifest)
         mix_narration(work)

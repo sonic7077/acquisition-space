@@ -237,6 +237,7 @@ def _render_frame(
     height: int,
     large_captions: bool,
     fonts: dict,
+    persona: dict | None = None,
 ) -> Image.Image:
     s = width / 1920.0
     canvas = base_bg.copy()
@@ -274,14 +275,29 @@ def _render_frame(
     chap_label = display_text(active_beat.get('label') or title)[:24]
     draw.text((pad_x + tw + int(22 * s), top_y + th // 2), chap_label, font=fonts['meta'], fill=muted, anchor='lm')
 
-    # Animated progress bar top-right
-    bar_w = int(280 * s)
+    # Animated progress bar top-right (+ optional boss persona badge to its left)
+    bar_w = int(260 * s)
     bar_h = max(6, int(10 * s))
     bar_x = width - pad_x - bar_w
     bar_y = top_y + (th - bar_h) // 2
     draw.rounded_rectangle((bar_x, bar_y, bar_x + bar_w, bar_y + bar_h), radius=bar_h // 2, fill=_mix(ink, bg, 0.8))
     fill_w = max(bar_h, int(bar_w * max(0.02, min(1.0, t / max(0.1, duration)))))
     draw.rounded_rectangle((bar_x, bar_y, bar_x + fill_w, bar_y + bar_h), radius=bar_h // 2, fill=accent)
+
+    persona_display = display_text((persona or {}).get('display') or '')[:22]
+    if persona_display:
+        p_w = int(fonts['tag'].getlength(persona_display)) + int(34 * s)
+        p_x1 = bar_x - int(22 * s)
+        p_x0 = p_x1 - p_w
+        if p_x0 > pad_x + tw + int(260 * s):
+            draw.rounded_rectangle(
+                (p_x0, top_y + int(3 * s), p_x1, top_y + th - int(3 * s)),
+                radius=int(18 * s),
+                fill=_mix(tokens['surface'], bg, 0.14),
+                outline=_mix(ink, bg, 0.72),
+                width=2,
+            )
+            draw.text((p_x0 + int(17 * s), top_y + th // 2), persona_display, font=fonts['tag'], fill=ink, anchor='lm')
 
     # Main visual stage region
     stage_top = top_y + th + int(38 * s)
@@ -308,6 +324,18 @@ def _render_frame(
         s_lines = list(wrap((summary,), fonts['body'], card[2] - cx - int(96 * s)))[:2]
         for i, line in enumerate(s_lines):
             draw.text((cx + int(38 * s), sub_y + i * int(50 * s)), line, font=fonts['body'], fill=muted, anchor='lt')
+        if persona_display:
+            badge_y = min(card[3] - int(94 * s), sub_y + len(s_lines) * int(50 * s) + int(24 * s))
+            badge_txt = f'主讲：{persona_display}'
+            badge_w = int(fonts['meta'].getlength(badge_txt)) + int(40 * s)
+            draw.rounded_rectangle(
+                (cx + int(38 * s), badge_y, cx + int(38 * s) + badge_w, badge_y + int(48 * s)),
+                radius=int(24 * s),
+                fill=_mix(accent, tokens['surface'], 0.86),
+                outline=accent,
+                width=2,
+            )
+            draw.text((cx + int(58 * s), badge_y + int(24 * s)), badge_txt, font=fonts['meta'], fill=ink, anchor='lm')
         # Subtle animated beacon bars on right
         pulse = 0.5 + 0.5 * math.sin(t * 4.5)
         for idx in range(4):
@@ -422,23 +450,73 @@ def _render_frame(
         for i, line in enumerate(list(wrap((cap_str,), fonts['h2'], card[2] - card[0] - int(140 * s)))[:2]):
             draw.text((width // 2, card[1] + int(stage_h * 0.64) + i * int(64 * s)), line, font=fonts['h2'], fill=ink, anchor='mm')
     elif layout in ('steps', 'close', 'summary', 'journey'):
-        # Structured step / recap cards revealed progressively
+        # Structured step / recap cards with clean un-smeared typography and generous spacing
         card = (pad_x, stage_top + int(16 * s) + slide_dy, width - pad_x, stage_bot - int(16 * s) + slide_dy)
         _draw_card(draw, card, style=style, tokens=tokens, radius=int(22 * s), accent_border=(kind == 'close'))
         heading = '要点总结' if kind == 'close' else f'拆解步骤 · {cue}'
-        draw.text((card[0] + int(48 * s), card[1] + int(42 * s)), heading, font=fonts['h2'], fill=accent if kind == 'close' else accent2, anchor='lt')
-        items = points if points else list(wrap((summary,), fonts['body'], card[2] - card[0] - int(160 * s)))[:3]
-        row_h = min(int(128 * s), max(int(84 * s), (card[3] - card[1] - int(140 * s)) // max(1, len(items))))
-        for idx, item in enumerate(items[:4]):
+        draw.text((card[0] + int(48 * s), card[1] + int(38 * s)), heading, font=fonts['h2'], fill=accent if kind == 'close' else accent2, anchor='lt')
+        raw_steps = active_beat.get('steps') if isinstance(active_beat.get('steps'), list) and active_beat['steps'] else None
+        if raw_steps and layout == 'steps':
+            step_entries = [
+                (display_text(st.get('title') or ''), display_text(st.get('detail') or st.get('title') or ''))
+                for st in raw_steps[:4] if isinstance(st, dict)
+            ]
+        else:
+            fallback_items = points if points else list(wrap((summary,), fonts['body'], card[2] - card[0] - int(160 * s)))[:3]
+            step_entries = [('', item) for item in fallback_items[:4]]
+        bottom_reserve = int(68 * s) if (kind == 'close' and persona_display) else int(24 * s)
+        avail_h = max(int(200 * s), (card[3] - card[1] - int(118 * s) - bottom_reserve))
+        row_h = min(int(138 * s), max(int(88 * s), avail_h // max(1, len(step_entries))))
+        for idx, (st_title, st_detail) in enumerate(step_entries[:4]):
             reveal = _ease_out((t - active_beat['start'] - idx * 0.16) / 0.35)
             if reveal <= 0.02:
                 continue
-            rx0 = card[0] + int(48 * s) + int((1.0 - reveal) * 40 * s)
-            ry0 = card[1] + int(118 * s) + idx * row_h
-            draw.rounded_rectangle((rx0, ry0, rx0 + int(52 * s), ry0 + int(52 * s)), radius=int(12 * s), fill=accent if idx == 0 else accent2)
-            draw.text((rx0 + int(26 * s), ry0 + int(26 * s)), str(idx + 1), font=fonts['tag'], fill=accent_text if idx == 0 else (255, 255, 255), anchor='mm')
-            line = list(wrap((item,), fonts['body'], card[2] - rx0 - int(110 * s)))[0]
-            draw.text((rx0 + int(72 * s), ry0 + int(26 * s)), line, font=fonts['body'], fill=ink, anchor='lm')
+            rx0 = card[0] + int(44 * s) + int((1.0 - reveal) * 34 * s)
+            ry0 = card[1] + int(110 * s) + idx * row_h
+            row_box = (rx0, ry0, card[2] - int(44 * s), ry0 + row_h - int(14 * s))
+            draw.rounded_rectangle(
+                row_box,
+                radius=int(14 * s),
+                fill=_mix(tokens['surface'], bg, 0.20),
+                outline=accent if idx == 0 else _mix(ink, bg, 0.78),
+                width=2,
+            )
+            num_cy = (row_box[1] + row_box[3]) // 2
+            num_x0 = rx0 + int(20 * s)
+            num_sz = int(48 * s)
+            draw.rounded_rectangle(
+                (num_x0, num_cy - num_sz // 2, num_x0 + num_sz, num_cy + num_sz // 2),
+                radius=int(12 * s),
+                fill=accent if idx == 0 else accent2,
+            )
+            draw.text((num_x0 + num_sz // 2, num_cy), str(idx + 1), font=fonts['tag'],
+                      fill=accent_text if idx == 0 else (255, 255, 255), anchor='mm')
+            tx = num_x0 + num_sz + int(22 * s)
+            max_tw = max(int(240 * s), row_box[2] - tx - int(22 * s))
+            show_title = bool(st_title and st_detail and st_title != st_detail and not re.match(r'^第\d+步$', st_title))
+            if show_title:
+                draw.text((tx, row_box[1] + int(16 * s)), st_title[:12], font=fonts['meta'],
+                          fill=accent if idx == 0 else accent2, anchor='lt')
+                detail_lines = list(wrap((st_detail,), fonts['body'], max_tw))[:1]
+                if detail_lines:
+                    draw.text((tx, row_box[1] + int(52 * s)), detail_lines[0], font=fonts['body'], fill=ink, anchor='lt')
+            else:
+                detail_lines = list(wrap((st_detail or st_title,), fonts['body'], max_tw))[:2]
+                if len(detail_lines) == 1:
+                    draw.text((tx, num_cy), detail_lines[0], font=fonts['body'], fill=ink, anchor='lm')
+                else:
+                    lh_step = int(40 * s)
+                    start_ty = num_cy - (len(detail_lines) - 1) * lh_step // 2
+                    for li, line in enumerate(detail_lines):
+                        draw.text((tx, start_ty + li * lh_step), line, font=fonts['body'], fill=ink, anchor='lm')
+        if kind == 'close' and persona_display:
+            draw.text(
+                (card[2] - int(48 * s), card[3] - int(34 * s)),
+                f'主讲：{persona_display}',
+                font=fonts['meta'],
+                fill=muted,
+                anchor='rm',
+            )
     else:
         # Clean editorial / illustration narrative card + animated diagram strip
         left_w = int((width - 2 * pad_x) * 0.62)
@@ -577,6 +655,7 @@ def render_builtin_lanshu(
         'style': style,
     }, ensure_ascii=False), encoding='utf-8')
 
+    persona = spec.get('owner_persona') or (storyboard.get('persona') if isinstance(storyboard, dict) else None)
     def frame_iter():
         last_pct = 15
         for idx in range(frames):
@@ -595,6 +674,7 @@ def render_builtin_lanshu(
                 height=height,
                 large_captions=large_captions,
                 fonts=fonts,
+                persona=persona,
             )
             pct = 15 + int((idx + 1) * 78 / frames)
             if pct >= last_pct + 5:

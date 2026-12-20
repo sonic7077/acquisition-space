@@ -20,6 +20,215 @@ from scripts.video_story import enrich_storyboard, plan_storyboard
 
 LOG = logging.getLogger(__name__)
 
+_PLACEHOLDER_PERSONA_TOKENS = ('待核实', '请替换', '默认写手', '系统默认', '未知', '未填写', '暂无')
+_ROLE_SUFFIX_RE = re.compile(
+    r'([^\s，。！？；：,.;:（）()]{2,16}?'
+    r'(?:独立顾问|规划师|咨询师|顾问|经纪人|理财师|专家|创始人|主理人|合伙人|讲师|导师|老师|律师|医生|博主|策划师|经理|总监|设计师|教练|店主|老板|团队长|从业者))'
+)
+_MD_NOISE_RE = re.compile(r'(?m)^(?:\s*#{1,6}\s+|\s*[-*•]\s+)')
+_STAGE_DIR_RE = re.compile(r'(?:【[^】]{1,18}(?:镜头|画面|字幕|配乐|转场|音效|特写|旁白)[^】]*】|\[[^\]]{1,18}(?:镜头|画面|字幕|配乐|转场|音效)\])')
+_REFUSAL_RE = re.compile(r'作为\s*(?:一个\s*)?AI|以下(?:是|为您)|我无法(?:提供|完成|修改)|抱歉，?我(?:不能|无法)')
+
+
+def _clean_owner_name(raw: str) -> str:
+    text = re.sub(r'\s+', ' ', str(raw or '')).strip()
+    text = re.sub(r'^#+\s*', '', text)
+    text = re.sub(r'(?:\s*[·•\-—|｜/]\s*|\s*的\s*)?老板说明书.*$', '', text).strip()
+    text = text.strip('·•-—|｜/:："\'「」《》 ')
+    if not text or len(text) < 1 or any(tok in text for tok in _PLACEHOLDER_PERSONA_TOKENS):
+        return ''
+    if text in ('老板', '说明书', '个人', '默认'):
+        return ''
+    return text[:12]
+
+
+def _extract_role_from_intro(intro: str) -> str:
+    clean = re.sub(r'\s+', ' ', str(intro or '')).strip()
+    if not clean or any(tok in clean for tok in _PLACEHOLDER_PERSONA_TOKENS):
+        return ''
+    first_sentence = re.split(r'[。！？!?\n]', clean)[0].strip()
+    first_clause = re.split(r'[，,；;]', first_sentence)[0].strip()
+    candidate = re.sub(r'^(?:我叫|我是|本人是|我是一名|一名|一位|长期|一直|专注|专门)\s*', '', first_clause).strip()
+    # Compress "从事家庭风险与保障规划 9 年的独立顾问" -> "9年家庭保障独立顾问" or compact role
+    m_work = re.match(r'^从事\s*(.{2,16}?)\s*(\d+\s*年(?:以上)?)\s*的\s*(.{2,10})$', candidate)
+    if m_work:
+        domain = re.sub(r'(?:规划|服务|工作|行业)$', '', m_work.group(1).strip())
+        domain = re.sub(r'与', '', domain)
+        years = re.sub(r'\s+', '', m_work.group(2))
+        title_tail = m_work.group(3).strip()
+        compact = f'{years}{domain[:6]}{title_tail}'
+        if len(compact) <= 16:
+            return compact
+        return f'{years}{title_tail}'[:16]
+    m_role = _ROLE_SUFFIX_RE.search(first_sentence)
+    if m_role:
+        role_txt = re.sub(r'^(?:从事|做了|拥有|有着|资深|专业)?\s*', '', m_role.group(1)).strip()
+        role_txt = re.sub(r'\s+', '', role_txt)
+        if len(role_txt) <= 16:
+            return role_txt
+        return role_txt[-16:]
+    candidate = re.sub(r'^从事\s*', '', candidate).strip()
+    return candidate[:16] if len(candidate) >= 2 else ''
+
+
+def extract_owner_persona(title: str, text: str) -> dict[str, str] | None:
+    """Deterministically extract boss name & role from a verified 老板说明书 document."""
+    raw_text = str(text or '')
+    name = _clean_owner_name(title)
+    if not name:
+        m_h1 = re.search(r'(?m)^#\s+(.+)$', raw_text)
+        if m_h1:
+            name = _clean_owner_name(m_h1.group(1))
+    if not name:
+        m_desc = re.search(r'description\s*:\s*["\']?([^"\'\n]+)', raw_text)
+        if m_desc:
+            name = _clean_owner_name(m_desc.group(1))
+
+    raw_intro = ''
+    m_q1 = re.search(
+        r'(?ms)^###\s*1[\.、\s]+[^\n]*\n+(.*?)(?=^#{2,3}\s|\Z)',
+        raw_text,
+    )
+    if m_q1:
+        raw_intro = re.sub(r'\s+', ' ', m_q1.group(1)).strip()
+    if not raw_intro:
+        m_id = re.search(r'(?:身份|角色|定位|简介)[：:]\s*([^\n]{2,120})', raw_text)
+        if m_id:
+            raw_intro = m_id.group(1).strip()
+
+    role = _extract_role_from_intro(raw_intro)
+    if not name and not role:
+        return None
+    display = f'{name} · {role}' if (name and role) else (name or role)
+    return {
+        'name': name,
+        'role': role,
+        'display': display,
+        'raw_intro': raw_intro[:160],
+        'source_title': str(title or '').strip()[:40],
+    }
+
+
+def _sanitize_spoken_script(text: str) -> str:
+    cleaned = str(text or '').replace('\r\n', '\n').replace('\r', '\n')
+    cleaned = _MD_NOISE_RE.sub('', cleaned)
+    cleaned = cleaned.replace('**', '').replace('__', '').replace('`', '')
+    cleaned = _STAGE_DIR_RE.sub('', cleaned)
+    cleaned = re.sub(r'[—–]{2,}', '，', cleaned)
+    lines = [re.sub(r'[ \t]+', ' ', ln).strip() for ln in cleaned.split('\n')]
+    lines = [ln for ln in lines if ln]
+    return '\n'.join(lines).strip()
+
+
+def orchestrate_video_script(
+    app: Any,
+    *,
+    title: str,
+    body: str,
+    generic_title: str = '',
+    scheme: str = 'pixel',
+    variant: str = 'arcade',
+    prompt: str = '',
+    owner_persona: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Use the LLM to holistically polish & orchestrate video copy before TTS narration.
+
+    Prevents jumbled/broken sentences and disputable/risky expressions while strictly
+    preserving factual boundaries, numbers, and original intent. Falls back safely to
+    the original script whenever LLM is unavailable or output fails strict validation.
+    """
+    raw_body = str(body or '').strip()
+    persona_copy = dict(owner_persona) if isinstance(owner_persona, dict) else None
+    fallback = {
+        'body': raw_body,
+        'raw_body': raw_body,
+        'applied': False,
+        'issues_fixed': [],
+        'persona': persona_copy,
+        'cover_suggestion': '',
+    }
+    if not raw_body or not llm_director_ready(app):
+        return fallback
+
+    sys_prompt = (
+        '你是专业短视频口播总编审与导演。在视频配音与分镜生成前，请通读全篇口播文案并进行整体编排与质量校对。\n'
+        '核心目标：\n'
+        '1. 【杜绝错乱句】理顺语序颠倒、缺主语、断句别扭、重复啰嗦、口误残句与错误标点，使每句话自然顺畅、适合 1.2 倍速口播朗读。\n'
+        '2. 【消除有异议表达】修正前后逻辑矛盾、歧义指代，将绝对化/夸大/易引发争议的说法（如“百分百赔”“稳赚”“绝对没问题”“一定能买”）调整为客观、准确、严谨、经得起核查的口播表达。\n'
+        '3. 【整体结构编排】保持「开场切入 → 核心要点/对比/步骤 → 清晰收尾」的流畅节奏，合理分段分句（每句 10–28 字为宜），方便后续配音断句与分镜呈现。\n'
+        '4. 【严守事实底线】必须保留原文全部真实数字、年龄、金额、险种逻辑与核心观点，严禁编造原文未出现的产品、价格、案例、政策或承诺；总字数控制在原文的 80%–120% 之间（且不超过 1500 字）。\n'
+        '5. 【纯口播格式】仅输出纯口播正文，禁止 Markdown 符号（#、*、-）、破折号、括号舞台指示（如（笑）[镜头]）及导流词（评论区、私信、加微信等）。\n'
+        '6. 【老板说明书身份】如提供了 owner_persona（来自《老板说明书》的名称与角色简介），可据此提炼 6–14 字的精炼视频角色称谓输出到 persona_role（严禁虚构原简介没有的头衔），并让口播口吻自然贴合其身份。\n'
+        '严格仅输出纯 JSON 对象（禁止 markdown 代码围栏与多余说明）：\n'
+        '{"polished_body":"校对编排后的纯口播正文","issues_fixed":["修正说明1"],"persona_role":"精炼角色称谓或空串"}'
+    )
+    user_payload = json.dumps(
+        {
+            'title': title,
+            'generic_title': generic_title or title,
+            'scheme': scheme,
+            'variant': variant,
+            'user_prompt': prompt or '',
+            'owner_persona': (
+                {
+                    'name': persona_copy.get('name', ''),
+                    'role': persona_copy.get('role', ''),
+                    'raw_intro': persona_copy.get('raw_intro', ''),
+                }
+                if persona_copy
+                else None
+            ),
+            'original_body': raw_body,
+        },
+        ensure_ascii=False,
+    )
+    raw = _call_director_llm(
+        app,
+        system_prompt=sys_prompt,
+        user_payload=user_payload,
+        max_tokens=2400,
+        temperature=0.2,
+        timeout=45,
+    )
+    if not raw:
+        return fallback
+
+    parsed = _extract_json_object(raw)
+    if not parsed or not isinstance(parsed.get('polished_body'), str):
+        LOG.warning('Video script orchestration returned unusable JSON; keeping original body')
+        return fallback
+
+    polished = _sanitize_spoken_script(parsed['polished_body'])
+    orig_len = len(raw_body)
+    pol_len = len(polished)
+    if (
+        not polished
+        or pol_len > 1500
+        or (orig_len >= 30 and not (orig_len * 0.58 <= pol_len <= max(1500, orig_len * 1.45)))
+        or _REFUSAL_RE.search(polished)
+    ):
+        LOG.warning('Video script orchestration failed guardrails (orig=%d, polished=%d); keeping original body', orig_len, pol_len)
+        return fallback
+
+    if persona_copy is not None:
+        refined_role = re.sub(r'\s+', '', str(parsed.get('persona_role') or '')).strip('·•-—|｜/:："\'「」 ')
+        if refined_role and 2 <= len(refined_role) <= 16 and not any(tok in refined_role for tok in _PLACEHOLDER_PERSONA_TOKENS):
+            persona_copy['role'] = refined_role
+            persona_copy['display'] = (
+                f"{persona_copy['name']} · {refined_role}" if persona_copy.get('name') else refined_role
+            )
+
+    issues_raw = parsed.get('issues_fixed')
+    issues = [str(item).strip()[:80] for item in issues_raw[:5] if str(item).strip()] if isinstance(issues_raw, list) else []
+    return {
+        'body': polished,
+        'raw_body': raw_body,
+        'applied': True,
+        'issues_fixed': issues,
+        'persona': persona_copy,
+        'cover_suggestion': str(parsed.get('cover_headline') or '').strip()[:24],
+    }
+
 # Kit API cheat sheets for Mode C bespoke beats.js authoring
 LANSHU_KIT_GUIDES: dict[str, str] = {
     'editorial': (
@@ -191,9 +400,13 @@ def direct_storyboard(
     aspect_ratio: str = '16:9',
     prompt: str = '',
     quality: str = 'ai',
+    owner_persona: dict[str, str] | None = None,
+    generic_title: str = '',
 ) -> dict[str, Any]:
     """Generate a rich official-grade visual storyboard via LLM with deterministic fallback."""
     baseline = plan_storyboard(title, body, captions)
+    if owner_persona:
+        baseline['persona'] = dict(owner_persona)
     if not llm_director_ready(app):
         return baseline
 
@@ -224,7 +437,7 @@ def direct_storyboard(
         '   - bars: 数据/维度柱状图（bars: [{label, value, max, value_text, tone("default"|"accent"|"warn"|"ok")}]，2-4条）\n'
         '   - number: 震撼数字指标（metric: {value(数字), prefix, unit, display, caption}）\n'
         '   - formula: 逻辑/计算公式（formula: {parts: [{text, role("term"|"op"|"res"), sub}]}，3-5项）\n'
-        '   - steps: 分步拆解（steps: [{title, detail}]，2-4步）\n'
+        '   - steps: 分步拆解（steps: [{title, detail}]，2-4步；每步 title 控制 3–6 字简明标签，detail 控制 8–20 字清晰动作句，避免长段落拥挤）\n'
         '   - receipt: 核对清单/费用小票（receipt: {header, rows:[{k, v}], total}）\n'
         '   - warning: 红色/高反差避坑警示（stamp, callout）\n'
         '   - chalk: 黑板报/逻辑推导流（flow: ["要点1","要点2","要点3"]）\n'
@@ -235,6 +448,7 @@ def direct_storyboard(
         '5. `headline` 控制在 6–14 字，直击痛点/结论；`subline` 10–22 字；`stamp` 2–4 字短印章（如 避坑/核心/实测/对比/结论）。\n'
         '6. `scene_bg` 从 city/study/chalk/classroom/stage/street/live/hall/chasm/land/calendar 中选择最契合语境的场景。\n'
         '7. 严格遵循用户的导演/调整提示词（若用户要求某类图表、重点词、节奏或风格倾向，优先体现）。\n'
+        '8. 若输入包含 `owner_persona`（来自《老板说明书》的名称与角色），可在开场(hero)、对话解答(dialogue)与结尾总结(summary)等合适位置自然体现主讲人称谓，不要每拍硬塞。\n'
         '输出 JSON 结构：\n'
         '{"chapters":[{"title":"4-10字章名","start":0.0}],'
         '"recap_points":[{"title":"6-10字","text":"18字内总结"}],'
@@ -245,11 +459,13 @@ def direct_storyboard(
 
     user_data = {
         'title': title,
+        'generic_title': generic_title or title,
         'scheme': scheme,
         'variant': variant,
         'aspect_ratio': aspect_ratio,
         'quality': quality,
         'style_brief': style_context,
+        'owner_persona': owner_persona,
         'user_director_prompt': prompt or '无额外要求，按最契合口播内容的方式设计高信息密度视觉分镜。',
         'total_duration': baseline['duration'],
         'body': body[:1500],
@@ -275,6 +491,8 @@ def direct_storyboard(
     parsed['source'] = 'ai_refined_storyboard' if quality == 'refined' else 'ai_storyboard'
     enriched = enrich_storyboard(parsed, title, body, captions)
     enriched['source'] = parsed['source']
+    if owner_persona:
+        enriched['persona'] = dict(owner_persona)
     return enriched
 
 
@@ -301,6 +519,7 @@ def author_lanshu_beats_js(
     storyboard: dict[str, Any],
     captions: list[list],
     prompt: str = '',
+    owner_persona: dict[str, str] | None = None,
 ) -> str | None:
     """Mode C (精制模式): ask LLM to author a bespoke per-episode Lanshu beats.js using official Kit APIs."""
     if not llm_director_ready(app):
@@ -327,7 +546,8 @@ def author_lanshu_beats_js(
         '7. 深度调用当前样式的官方 `api.Kit` 组件（如 `Kit.bars`, `Kit.number`, `Kit.formula`, `Kit.label`, `Kit.note`, '
         '`Kit.stamp`, `Kit.receipt`, `Kit.card`）来可视化每一拍的具体数据/对比/公式/步骤，绝不能退化成单调的小图标！\n'
         '8. 必须过滤掉结束句：`const closing = api.story.end ? api.story.end.line : null;` 且对所有外部读取做空值防御。\n'
-        '9. `window.ACQUISITION_BEATS` 中已注入本集完整结构化分镜，可直接读取也可结合 `api.story.lines` 渲染。\n'
+        '9. `window.ACQUISITION_BEATS` 中已注入本集完整结构化分镜，`window.ACQUISITION_PERSONA` 包含老板说明书主讲人名称与角色（可能为空），可直接读取并在开场/对话/结尾等合适位置展示。\n'
+        '10. 步骤与正文排版统一使用无衬线清晰字重（Noto Sans SC, font-weight 500–600, font-synthesis: none），避免过粗假加粗导致中文字迹模糊。\n'
     )
     compact_beats = [
         {
@@ -347,6 +567,7 @@ def author_lanshu_beats_js(
             'title': title,
             'variant': variant,
             'kit_api_reference': kit_guide,
+            'owner_persona': owner_persona,
             'user_director_prompt': prompt or '充分发挥该风格官方组件质感，信息清晰、排版大气、动效随口播节奏推进。',
             'lines_count': len(captions),
             'beats': compact_beats,
