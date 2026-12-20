@@ -267,8 +267,9 @@ def test_pixel_media_pipeline_runs_script_orchestration_persona_and_matched_cove
     job_id = resp.json()['id']
     assert pixel_media.run_once(app)
 
-    # Verify Requirement 5 (script orchestrated BEFORE narration/generate)
-    assert seen_generate['body'] == polished_text
+    # Verify Requirement 5 (script orchestrated BEFORE narration/generate) + fixed boss outro appended
+    assert seen_generate['body'].startswith(polished_text)
+    assert seen_generate['body'].endswith('我是张总，9年家庭保障独立顾问，欢迎前来咨询。')
     assert '错乱句' in seen_generate['raw_body']
     assert seen_generate['orch_file_exists'] is True
     assert seen_generate['orch_data']['applied'] is True
@@ -594,4 +595,141 @@ def test_chanjing_audio_settings_catalog_and_video_generation(env, monkeypatch):
     })
     cfg_after_change = admin.get('/api/assets/pixel/config').json()
     assert cfg_after_change['chanjing_audio_available'] is False
+
+
+def test_owner_outro_and_unified_step_paragraph_storyboard():
+    from scripts import video_story
+    persona = {'name': '张总', 'role': '9年家庭风险保障独立顾问', 'display': '张总 · 9年家庭风险保障独立顾问'}
+    outro = video_director.build_owner_outro_line(persona)
+    assert outro == '我是张总，9年家庭风险保障独立顾问，欢迎前来咨询。'
+
+    body = (
+        '爸妈有糖尿病，就只能买防癌险吗？\n\n'
+        '接下来，你要看懂保险公司给出的五种结论。\n\n'
+        '标准体，按正常条件买。\n\n'
+        '除外，能买但写明除外的费用不赔。\n\n'
+        '加费，得多交保费。\n\n'
+        '延期，要问清楚还缺什么检查。\n\n'
+        '拒保，说明这次申请没通过。\n\n'
+        '今天你就做三件事。把爸妈的病历按日期放好。对照投保问题如实回答。请保险公司指出合同保障条款。'
+    )
+    with_outro = video_director.append_owner_outro(body, persona)
+    assert with_outro.endswith(outro)
+    # Idempotent: calling twice does not duplicate outro
+    assert video_director.append_owner_outro(with_outro, persona) == with_outro
+
+    import re
+    sents = [s.strip() for s in re.split(r'(?<=[。！？])|\n+', with_outro) if s.strip()]
+    t = 0.0
+    caps = []
+    for s in sents:
+        dur = max(1.6, len(s) * 0.18)
+        caps.append([round(t, 2), round(t + dur, 2), s])
+        t += dur
+    sb = video_story.build_storyboard('爸妈有糖尿病只能买防癌险吗', with_outro, caps, round(t, 2))
+    step_beats = [b for b in sb['beats'] if b['layout'] == 'steps']
+    assert len(step_beats) >= 2
+    # The "三件事" paragraph must display all 3 steps together in one unified steps beat (not just step 1)
+    three_beat = next((b for b in step_beats if '三件事' in b.get('text', '') or '病历' in b.get('text', '')), None)
+    assert three_beat is not None
+    assert len(three_beat['steps']) == 3
+    assert [s['num'] for s in three_beat['steps']] == [1, 2, 3]
+    # All beats in the 5-conclusion group stay unified in `steps` with matching scene_bg
+    five_beats = [b for b in sb['beats'] if any(k in b.get('text', '') for k in ('标准体', '除外', '加费', '延期', '拒保'))]
+    assert len(five_beats) >= 1
+    assert all(b['layout'] == 'steps' for b in five_beats)
+    assert len({b['scene_bg'] for b in five_beats}) == 1
+    assert sb['beats'][-1]['layout'] == 'summary'
+    assert '欢迎前来咨询' in sb['beats'][-1]['text']
+
+
+def test_console_no_scanline_mask_and_gold_namecard_outro_render(tmp_path):
+    persona = {'name': '张总', 'role': '9年家庭风险保障独立顾问', 'display': '张总 · 9年家庭风险保障独立顾问'}
+    outro = video_director.build_owner_outro_line(persona)
+    beats = [
+        {
+            'start': 0.0, 'end': 3.5, 'layout': 'steps', 'kind': 'steps', 'scene_bg': 'study',
+            'headline': '今天你就做三件事', 'subline': '三步核对清楚', 'text': '把病历放好 对照回答 核对条款',
+            'steps': [
+                {'num': 1, 'title': '第1步', 'detail': '把爸妈的病历和复查记录按日期放好', 'at': 0.2},
+                {'num': 2, 'title': '第2步', 'detail': '对照投保页面的问题如实回答', 'at': 1.0},
+                {'num': 3, 'title': '第3步', 'detail': '请保险公司指出合同里哪一段写了保障条件', 'at': 1.8},
+            ],
+        },
+        {
+            'start': 3.5, 'end': 6.5, 'layout': 'summary', 'kind': 'close', 'scene_bg': 'hall',
+            'headline': '专业咨询', 'subline': outro, 'text': outro, 'takeaways': [outro],
+        },
+    ]
+    caps = [[0.0, 3.5, '今天你就做三件事'], [3.5, 6.5, outro]]
+    for ar in ('16:9', '9:16'):
+        px = pixel_video.load_engine(Path(__file__).resolve().parents[2], aspect_ratio=ar)
+        scenes = pixel_video.game_scenes(
+            px, beats, caps, 6.5, '爸妈有糖尿病只能买防癌险吗', 'console', 1, '', None,
+            persona=persona, outro_line=outro,
+        )
+        # Render step frame at t=2.5 (all 3 steps visible) and outro frame at t=5.0
+        for idx, check_t in ((0, 2.5), (1, 5.0)):
+            lo = scenes[idx][2](check_t)
+            hi = lo.resize((px.W, px.H), Image.Resampling.NEAREST)
+            scenes[idx][3](hi, check_t)
+            # Top-left gold namecard border pixel must contain warm gold (high R, high G, lower B)
+            box_crop = hi.crop((20, 64, 180, 152)).convert('RGB')
+            gold_pixels = sum(1 for r, g, b in box_crop.getdata() if r >= 220 and g >= 175 and b <= 145)
+            assert gold_pixels >= 120, f'Expected luminous gold namecard border at top-left ({ar}), got {gold_pixels}'
+
+
+def test_cover_interrupted_on_restart_auto_resumes_instead_of_failing(env, monkeypatch):
+    app, admin, ip, _ = env
+    monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'lanshu_runtime_ready', lambda: True)
+    draft = short_draft(admin, ip)
+    admin.put('/api/settings', json={
+        'pixel_media': {'enabled': True},
+        'image_generation': {'enabled': True, 'base_url': 'https://img.example.com/v1', 'api_key': 'img-key', 'model': 'img-m'},
+    })
+    # Seed a job that finished rendering video.mp4 and was interrupted in covering stage on restart
+    job_id = 'job-cover-interrupted-1'
+    work = pixel_media.job_root(app, job_id)
+    work.mkdir(parents=True, exist_ok=True)
+    (work / 'video.mp4').write_bytes(b'completed-video-bytes')
+    owner_id = admin.get('/api/auth/me').json()['id']
+    with app.state.Session.begin() as db:
+        from backend.app.db import Record, now as db_now
+        db.add(Record(
+            id=job_id,
+            kind='pixel_media_jobs',
+            owner_id=owner_id,
+            payload={
+                'draft_id': draft['id'],
+                'version': draft['version'],
+                'voice': 'chanjing',
+                'requested_by': owner_id,
+                'status': 'covering',
+                'progress': 99,
+                'scheme': 'pixel',
+                'variant': 'console',
+                'aspect_ratio': '16:9',
+                'quality': 'refined',
+                'prompt': '',
+                'cover_ratios': ['portrait'],
+                'worker_lock': True,
+                'lease_until': db_now(),
+                'external_covers': True,
+                'cover_only': False,
+            },
+        ))
+
+    def fake_covers(work_dir, image_settings, secrets, title, body, requested_covers, **kwargs):
+        (work_dir / 'cover-portrait.png').write_bytes(b'png-bytes')
+
+    monkeypatch.setattr(video_covers, 'generate', fake_covers)
+    assert pixel_media.run_once(app) is True
+    with app.state.Session() as db:
+        from backend.app.db import Record
+        rec = db.get(Record, job_id)
+        assert rec.payload['status'] == 'ready'
+        assert rec.payload.get('cover_error') is None
+        assert (work / 'cover-portrait.png').is_file()
+
 

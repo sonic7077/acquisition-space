@@ -265,21 +265,60 @@ def _render_frame(
     ease_span = (0.32 if pace == 'fast' else (0.78 if pace == 'slow' else 0.55))
     p = _ease_out((t - active_beat['start']) / min(ease_span, local_dur * 0.45))
 
-    # Top chapter strip + progress indicator
+    # Top-left persistent gold-bordered luminous business card (when 老板说明书 persona is loaded)
     pad_x = int(96 * s)
-    top_y = int(46 * s) if style != 'cinematic' else int(92 * s)
+    top_y = int(42 * s) if style != 'cinematic' else int(88 * s)
+    persona_name = display_text((persona or {}).get('name') or '')[:10]
+    persona_role = display_text((persona or {}).get('role') or '')[:16]
+    persona_display = display_text((persona or {}).get('display') or '')[:22]
+    has_gold_card = bool(persona_name or persona_role)
+    th = int(72 * s) if has_gold_card else int(46 * s)
+    left_cursor = pad_x
+    if has_gold_card:
+        card_name = persona_name or persona_role[:10]
+        card_role = persona_role if persona_name else ''
+        med = int(46 * s)
+        nw = int(fonts['tag'].getlength(card_name))
+        rw = int(fonts['tag'].getlength(card_role)) if card_role else 0
+        cw = min(int(500 * s), max(int(240 * s), med + int(42 * s) + max(nw + int(68 * s), rw) + int(28 * s)))
+        cx0, cy0, cx1, cy1 = pad_x, top_y, pad_x + cw, top_y + th
+        # Soft gold outer halo + luxury obsidian card + metallic gold double border
+        overlay = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
+        od = ImageDraw.Draw(overlay)
+        od.rounded_rectangle((cx0 - int(6 * s), cy0 - int(6 * s), cx1 + int(6 * s), cy1 + int(6 * s)),
+                             radius=int(18 * s), fill=(255, 208, 78, 44))
+        od.rounded_rectangle((cx0 - int(3 * s), cy0 - int(3 * s), cx1 + int(3 * s), cy1 + int(3 * s)),
+                             radius=int(15 * s), fill=(255, 224, 128, 78))
+        od.rounded_rectangle((cx0, cy0, cx1, cy1), radius=int(13 * s), fill=(18, 20, 30, 236))
+        od.rounded_rectangle((cx0 + 2, cy0 + 2, cx1 - 2, cy0 + th // 2), radius=int(11 * s), fill=(255, 226, 138, 28))
+        od.rounded_rectangle((cx0, cy0, cx1, cy1), radius=int(13 * s), outline=(248, 200, 76, 255), width=max(2, int(3 * s)))
+        od.rounded_rectangle((cx0 + 3, cy0 + 3, cx1 - 3, cy1 - 3), radius=int(10 * s), outline=(255, 242, 188, 175), width=1)
+        mx0 = cx0 + int(14 * s)
+        my0 = cy0 + (th - med) // 2
+        od.rounded_rectangle((mx0, my0, mx0 + med, my0 + med), radius=int(10 * s),
+                             fill=(248, 200, 76, 255), outline=(255, 244, 198, 255), width=2)
+        canvas = Image.alpha_composite(canvas.convert('RGBA'), overlay).convert('RGB')
+        draw = ImageDraw.Draw(canvas)
+        draw.text((mx0 + med // 2, my0 + med // 2), card_name[0], font=fonts['tag'], fill=(28, 20, 10), anchor='mm')
+        tx = mx0 + med + int(14 * s)
+        if card_role:
+            draw.text((tx, cy0 + int(th * 0.34)), card_name, font=fonts['tag'], fill=(255, 228, 136), anchor='lm')
+            draw.text((tx, cy0 + int(th * 0.72)), card_role, font=fonts['tag'], fill=(244, 248, 255), anchor='lm')
+        else:
+            draw.text((tx, cy0 + th // 2), card_name, font=fonts['meta'], fill=(255, 228, 136), anchor='lm')
+        left_cursor = cx1 + int(22 * s)
+
+    # Style / stage tag cleanly placed beside namecard (zero overlap)
     tag_text = f'{style_name} · {beat_idx + 1}/{len(beats)}'
     tag_f = fonts['tag']
     tw = int(tag_f.getlength(tag_text)) + int(34 * s)
-    th = int(46 * s)
-    draw.rounded_rectangle((pad_x, top_y, pad_x + tw, top_y + th), radius=int(12 * s), fill=accent)
-    draw.text((pad_x + int(17 * s), top_y + th // 2), tag_text, font=tag_f, fill=accent_text, anchor='lm')
+    tag_h = int(44 * s)
+    tag_y = top_y + (th - tag_h) // 2
+    draw.rounded_rectangle((left_cursor, tag_y, left_cursor + tw, tag_y + tag_h), radius=int(12 * s), fill=accent)
+    draw.text((left_cursor + int(17 * s), tag_y + tag_h // 2), tag_text, font=tag_f, fill=accent_text, anchor='lm')
 
-    chap_label = display_text(active_beat.get('label') or title)[:24]
-    draw.text((pad_x + tw + int(22 * s), top_y + th // 2), chap_label, font=fonts['meta'], fill=muted, anchor='lm')
-
-    # Animated progress bar top-right (+ optional boss persona badge to its left)
-    bar_w = int(260 * s)
+    # Animated progress bar top-right
+    bar_w = int(240 * s)
     bar_h = max(6, int(10 * s))
     bar_x = width - pad_x - bar_w
     bar_y = top_y + (th - bar_h) // 2
@@ -287,20 +326,9 @@ def _render_frame(
     fill_w = max(bar_h, int(bar_w * max(0.02, min(1.0, t / max(0.1, duration)))))
     draw.rounded_rectangle((bar_x, bar_y, bar_x + fill_w, bar_y + bar_h), radius=bar_h // 2, fill=accent)
 
-    persona_display = display_text((persona or {}).get('display') or '')[:22]
-    if persona_display:
-        p_w = int(fonts['tag'].getlength(persona_display)) + int(34 * s)
-        p_x1 = bar_x - int(22 * s)
-        p_x0 = p_x1 - p_w
-        if p_x0 > pad_x + tw + int(260 * s):
-            draw.rounded_rectangle(
-                (p_x0, top_y + int(3 * s), p_x1, top_y + th - int(3 * s)),
-                radius=int(18 * s),
-                fill=_mix(tokens['surface'], bg, 0.14),
-                outline=_mix(ink, bg, 0.72),
-                width=2,
-            )
-            draw.text((p_x0 + int(17 * s), top_y + th // 2), persona_display, font=fonts['tag'], fill=ink, anchor='lm')
+    chap_label = display_text(active_beat.get('label') or title)[:16]
+    if left_cursor + tw + int(180 * s) < bar_x:
+        draw.text((left_cursor + tw + int(20 * s), top_y + th // 2), chap_label, font=fonts['meta'], fill=muted, anchor='lm')
 
     # Main visual stage region
     stage_top = top_y + th + int(38 * s)
@@ -461,19 +489,72 @@ def _render_frame(
         raw_steps = active_beat.get('steps') if isinstance(active_beat.get('steps'), list) and active_beat['steps'] else None
         if raw_steps and layout == 'steps':
             step_entries = [
-                (display_text(st.get('title') or ''), display_text(st.get('detail') or st.get('title') or ''))
-                for st in raw_steps[:4] if isinstance(st, dict)
+                (
+                    int(st.get('num') or (i + 1)),
+                    display_text(st.get('title') or ''),
+                    display_text(st.get('detail') or st.get('title') or ''),
+                    st.get('at'),
+                )
+                for i, st in enumerate(raw_steps[:4]) if isinstance(st, dict)
             ]
         else:
             fallback_items = points if points else list(wrap((summary,), fonts['body'], card[2] - card[0] - int(160 * s)))[:3]
-            step_entries = [('', item) for item in fallback_items[:4]]
-        bottom_reserve = int(68 * s) if (kind == 'close' and persona_display) else int(24 * s)
+            step_entries = [(i + 1, '', item, None) for i, item in enumerate(fallback_items[:4])]
+        outro_text = (
+            f'我是{persona_name}，{persona_role}，欢迎前来咨询。' if (persona_name and persona_role)
+            else f'我是{persona_name}，欢迎前来咨询。' if persona_name
+            else f'我是{persona_role}，欢迎前来咨询。' if persona_role
+            else ''
+        )
+        show_outro = bool((kind == 'close' or layout == 'summary') and outro_text)
+        # If this closing card IS the dedicated boss outro beat, render a clean centered gold-framed business outro card
+        only_outro_beat = show_outro and (
+            not step_entries
+            or (len(step_entries) == 1 and ('欢迎前来咨询' in step_entries[0][2] or (persona_name and f'我是{persona_name}' in step_entries[0][2])))
+        )
+        if only_outro_beat:
+            cx_card = (card[0] + card[2]) // 2
+            cy_card = (card[1] + card[3]) // 2
+            ow, oh = int(1120 * s), int(380 * s)
+            ox0, oy0, ox1, oy1 = cx_card - ow // 2, cy_card - oh // 2, cx_card + ow // 2, cy_card + oh // 2
+            olay = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
+            od = ImageDraw.Draw(olay)
+            od.rounded_rectangle((ox0 - int(8 * s), oy0 - int(8 * s), ox1 + int(8 * s), oy1 + int(8 * s)),
+                                 radius=int(26 * s), fill=(255, 210, 82, 48))
+            od.rounded_rectangle((ox0, oy0, ox1, oy1), radius=int(20 * s), fill=(18, 22, 34, 242),
+                                 outline=(248, 200, 76, 255), width=max(3, int(4 * s)))
+            od.rounded_rectangle((ox0 + int(6 * s), oy0 + int(6 * s), ox1 - int(6 * s), oy1 - int(6 * s)),
+                                 radius=int(16 * s), outline=(255, 240, 186, 175), width=1)
+            canvas = Image.alpha_composite(canvas.convert('RGBA'), olay).convert('RGB')
+            draw = ImageDraw.Draw(canvas)
+            head_txt = f'我是{persona_name}' if persona_name else '专业咨询'
+            draw.text((cx_card, oy0 + int(102 * s)), head_txt, font=fonts['h1'], fill=(255, 226, 132), anchor='mm')
+            if persona_role:
+                draw.text((cx_card, oy0 + int(196 * s)), persona_role, font=fonts['h2'], fill=(244, 248, 255), anchor='mm')
+            pill_w, pill_h = int(280 * s), int(62 * s)
+            draw.rounded_rectangle(
+                (cx_card - pill_w // 2, oy0 + int(266 * s), cx_card + pill_w // 2, oy0 + int(266 * s) + pill_h),
+                radius=int(14 * s), fill=(248, 200, 76), outline=(255, 244, 198), width=2,
+            )
+            draw.text((cx_card, oy0 + int(266 * s) + pill_h // 2), '欢迎前来咨询', font=fonts['meta'], fill=(26, 18, 10), anchor='mm')
+            bottom_reserve = 0
+            step_entries = []
+        else:
+            bottom_reserve = int(96 * s) if show_outro else int(24 * s)
         avail_h = max(int(200 * s), (card[3] - card[1] - int(118 * s) - bottom_reserve))
         row_h = min(int(138 * s), max(int(88 * s), avail_h // max(1, len(step_entries))))
-        for idx, (st_title, st_detail) in enumerate(step_entries[:4]):
-            reveal = _ease_out((t - active_beat['start'] - idx * 0.16) / 0.35)
+        step_times = [
+            max(active_beat['start'], min(active_beat['end'] - 0.12, float(at_v)))
+            if isinstance(at_v, (int, float)) and math.isfinite(at_v)
+            else (active_beat['start'] + i * 0.22)
+            for i, (_n, _t, _d, at_v) in enumerate(step_entries)
+        ]
+        active_step_idx = max((i for i, st_t in enumerate(step_times) if t >= st_t), default=0)
+        for idx, ((s_num, st_title, st_detail, _at_raw), st_t) in enumerate(zip(step_entries[:4], step_times)):
+            reveal = _ease_out((t - st_t) / 0.35)
             if reveal <= 0.02:
                 continue
+            is_active = (idx == active_step_idx)
             rx0 = card[0] + int(44 * s) + int((1.0 - reveal) * 34 * s)
             ry0 = card[1] + int(110 * s) + idx * row_h
             row_box = (rx0, ry0, card[2] - int(44 * s), ry0 + row_h - int(14 * s))
@@ -481,8 +562,8 @@ def _render_frame(
                 row_box,
                 radius=int(14 * s),
                 fill=_mix(tokens['surface'], bg, 0.20),
-                outline=accent if idx == 0 else _mix(ink, bg, 0.78),
-                width=2,
+                outline=(248, 200, 76) if is_active else _mix(ink, bg, 0.78),
+                width=3 if is_active else 2,
             )
             num_cy = (row_box[1] + row_box[3]) // 2
             num_x0 = rx0 + int(20 * s)
@@ -490,16 +571,16 @@ def _render_frame(
             draw.rounded_rectangle(
                 (num_x0, num_cy - num_sz // 2, num_x0 + num_sz, num_cy + num_sz // 2),
                 radius=int(12 * s),
-                fill=accent if idx == 0 else accent2,
+                fill=accent if is_active else accent2,
             )
-            draw.text((num_x0 + num_sz // 2, num_cy), str(idx + 1), font=fonts['tag'],
-                      fill=accent_text if idx == 0 else (255, 255, 255), anchor='mm')
+            draw.text((num_x0 + num_sz // 2, num_cy), f'{s_num:02d}' if layout == 'steps' else str(s_num), font=fonts['tag'],
+                      fill=accent_text if is_active else (255, 255, 255), anchor='mm')
             tx = num_x0 + num_sz + int(22 * s)
             max_tw = max(int(240 * s), row_box[2] - tx - int(22 * s))
             show_title = bool(st_title and st_detail and st_title != st_detail and not re.match(r'^第\d+步$', st_title))
             if show_title:
                 draw.text((tx, row_box[1] + int(16 * s)), st_title[:12], font=fonts['meta'],
-                          fill=accent if idx == 0 else accent2, anchor='lt')
+                          fill=accent if is_active else accent2, anchor='lt')
                 detail_lines = list(wrap((st_detail,), fonts['body'], max_tw))[:1]
                 if detail_lines:
                     draw.text((tx, row_box[1] + int(52 * s)), detail_lines[0], font=fonts['body'], fill=ink, anchor='lt')
@@ -512,14 +593,12 @@ def _render_frame(
                     start_ty = num_cy - (len(detail_lines) - 1) * lh_step // 2
                     for li, line in enumerate(detail_lines):
                         draw.text((tx, start_ty + li * lh_step), line, font=fonts['body'], fill=ink, anchor='lm')
-        if kind == 'close' and persona_display:
-            draw.text(
-                (card[2] - int(48 * s), card[3] - int(34 * s)),
-                f'主讲：{persona_display}',
-                font=fonts['meta'],
-                fill=muted,
-                anchor='rm',
-            )
+        if show_outro and not only_outro_beat:
+            ob_y0 = card[3] - int(82 * s)
+            ob_box = (card[0] + int(44 * s), ob_y0, card[2] - int(44 * s), card[3] - int(20 * s))
+            draw.rounded_rectangle(ob_box, radius=int(14 * s), fill=(24, 24, 34), outline=(248, 200, 76), width=3)
+            draw.text(((ob_box[0] + ob_box[2]) // 2, (ob_box[1] + ob_box[3]) // 2),
+                      outro_text, font=fonts['meta'], fill=(255, 228, 136), anchor='mm')
     else:
         # Clean editorial / illustration narrative card + animated diagram strip
         left_w = int((width - 2 * pad_x) * 0.62)

@@ -110,6 +110,38 @@ def extract_owner_persona(title: str, text: str) -> dict[str, str] | None:
     }
 
 
+def build_owner_outro_line(owner_persona: dict[str, str] | None) -> str:
+    """Build the standardized closing self-introduction line from 老板说明书."""
+    if not isinstance(owner_persona, dict):
+        return ''
+    name = re.sub(r'\s+', '', str(owner_persona.get('name') or '')).strip('·•-—|｜/:："\'「」 ')
+    role = re.sub(r'\s+', '', str(owner_persona.get('role') or '')).strip('·•-—|｜/:："\'「」 ')
+    if name and role:
+        return f'我是{name}，{role}，欢迎前来咨询。'
+    if name:
+        return f'我是{name}，欢迎前来咨询。'
+    if role:
+        return f'我是{role}，欢迎前来咨询。'
+    return ''
+
+
+def append_owner_outro(body: str, owner_persona: dict[str, str] | None) -> str:
+    """Deterministically append the fixed boss self-introduction closing sentence unless already present."""
+    clean_body = str(body or '').strip()
+    outro = build_owner_outro_line(owner_persona)
+    if not outro:
+        return clean_body
+    if not clean_body:
+        return outro
+    tail = clean_body[-80:]
+    name = str((owner_persona or {}).get('name') or '').strip()
+    if '欢迎前来咨询' in tail and (not name or name in tail):
+        return clean_body
+    if clean_body[-1] not in '。！？!?':
+        clean_body = clean_body + '。'
+    return f'{clean_body}\n\n{outro}'
+
+
 def _sanitize_spoken_script(text: str) -> str:
     cleaned = str(text or '').replace('\r\n', '\n').replace('\r', '\n')
     cleaned = _MD_NOISE_RE.sub('', cleaned)
@@ -457,7 +489,11 @@ def direct_storyboard(
         '请通读口播稿、字幕精确时间戳与用户导演要求，输出高信息密度、节奏变化丰富、画面绝不单调的【结构化分镜 JSON】。\n'
         '严格要求：\n'
         '1. 仅输出纯 JSON 对象（禁止 markdown 代码围栏、禁止解释文字、禁止 tool_calls）。\n'
-        '2. `beats` 必须完整覆盖从 0 到视频总时长，按语义合并为 4–12 拍（每拍约 3–7 秒）；相邻两拍的 `layout` 尽量不同，杜绝全片重复同一模板！\n'
+        '2. `beats` 必须完整覆盖从 0 到视频总时长，按自然段落合并为 5–12 拍（每拍约 5–12 秒，切忌把 1 句话拆成 2 秒碎片拍）。\n'
+        '   【同段落与连续步骤统一化硬规则】：\n'
+        '   - 同一段落的连续描述必须合并在同 1 拍内，或保持完全相同的 `layout`、相同的 `scene_bg` 与统一节奏，严禁在同一段话讲到一半时突然切换风格！\n'
+        '   - 凡出现「第一步/第二步/第三步」「三件事」「五种结论」等连续列举步骤，必须合并展示完整步骤（layout="steps"，把第1/2/3/4步完整放进 `steps` 数组，并尽量按口播顺序递增呈现），严禁只放第一步后就把后续步骤切到 compare/receipt/chalk 等无关版式！\n'
+        '   - 只有在切换到下一个不同主题的段落时，再合理变化 `layout` 以保持整片节奏层次感。\n'
         '3. 每拍必须从真实文案中提炼具体视觉内容，严禁空泛占位词。可用 layout 及必填字段：\n'
         '   - hero: 开场主标题卡片（headline, subline, stamp）\n'
         '   - compare: 双栏强对比（compare: {left_title, left_body, right_title, right_body, verdict}）\n'
@@ -475,7 +511,7 @@ def direct_storyboard(
         '5. `headline` 控制在 6–14 字，直击痛点/结论；`subline` 10–22 字；`stamp` 2–4 字短印章（如 避坑/核心/实测/对比/结论）。\n'
         '6. `scene_bg` 从 city/study/chalk/classroom/stage/street/live/hall/chasm/land/calendar 中选择最契合语境的场景。\n'
         '7. 严格遵循用户的导演/调整提示词（若用户要求某类图表、指定某段版式、重点词、节奏或配色倾向，必须逐条硬性落地）。\n'
-        '8. 若输入包含 `owner_persona`（来自《老板说明书》的名称与角色），可在开场(hero)、对话解答(dialogue)与结尾总结(summary)等合适位置自然体现主讲人称谓，不要每拍硬塞。\n'
+        '8. 若输入包含 `owner_persona`（来自《老板说明书》的名称与角色），左上角已由系统固定展示金色名片；结尾拍（summary）需自然承接片尾固定自我介绍（如“我是xxx，xxx，欢迎前来咨询”）。\n'
         f'{hard_directive_block}'
         '输出 JSON 结构：\n'
         '{"chapters":[{"title":"4-10字章名","start":0.0}],'

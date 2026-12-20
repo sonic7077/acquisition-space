@@ -420,12 +420,20 @@ def make_story(title, captions, storyboard, duration, emphasis="", aligned_words
 
     total = round(duration + OUTRO_TAIL_SECONDS, 5)
     persona_dict = persona if isinstance(persona, dict) and (persona.get("name") or persona.get("role")) else None
+    persona_name = str(persona_dict.get("name") or "").strip() if persona_dict else ""
+    persona_role = str(persona_dict.get("role") or "").strip() if persona_dict else ""
     persona_display = str(persona_dict.get("display") or "").strip() if persona_dict else ""
+    outro_tagline = (
+        f"我是{persona_name}，{persona_role}，欢迎前来咨询。" if (persona_name and persona_role)
+        else f"我是{persona_name}，欢迎前来咨询。" if persona_name
+        else f"我是{persona_role}，欢迎前来咨询。" if persona_role
+        else lines[-1]["text"][:28]
+    )
     story = {
         "title": title, "subtitle": persona_display, "duration": total, "lines": lines, "chapters": chapters,
         "facts": {}, "notes": notes,
         "recap": {"start": round(duration + OUTRO_GAP_SECONDS, 5), "end": total, "center": title[:22],
-                  "tagline": lines[-1]["text"][:28], "points": points,
+                  "tagline": outro_tagline[:34], "points": points,
                   **({"presenter": persona_display} if persona_display else {})},
     }
     if persona_dict:
@@ -530,6 +538,7 @@ def prepare_project(manifest, root):
         ' letter-spacing: 0.02em; line-height: 1.4; font-synthesis: none; }'
         '\n.acq-persona-badge { font-family: "Noto Sans SC", "PingFang SC", sans-serif; font-synthesis: none;'
         ' -webkit-font-smoothing: antialiased; text-rendering: geometricPrecision; pointer-events: none; }'
+        '\n.acq-has-gold-namecard .kit-chap, .acq-has-gold-namecard .kit-recap-badge { left: auto !important; right: 44px !important; }'
         '\n.kit-cap > .acq-emphasis { font-weight: 700; text-decoration: underline; '
         'text-underline-offset: .15em; text-decoration-color: var(--kit-accent, #f19953); }'
         + tone_css + extra_css, encoding="utf-8")

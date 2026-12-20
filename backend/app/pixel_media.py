@@ -44,7 +44,9 @@ from .integrations.common import IntegrationError
 from .integrations.transcript import ffmpeg_executable, pyav_available
 from .security import admin_only, can_record, require_record
 from .video_director import (
+    append_owner_outro,
     author_lanshu_beats_js,
+    build_owner_outro_line,
     direct_storyboard,
     extract_owner_persona,
     llm_director_ready,
@@ -1682,6 +1684,7 @@ def run_once(app):
 def run_locked(app):
     credits_svc = getattr(app.state, 'credits', None)
     stale_video_ops = []
+    settled_video_ops = []
     early_failed = False
     early_fail_op = None
     active_credits_op_id = None
@@ -1691,10 +1694,39 @@ def run_locked(app):
         for running in db.scalars(jobs().where(Record.payload['status'].as_string().in_(RUNNING))):
             # Jobs from an older deployment still rely on the expiration time.
             if running.payload.get('worker_lock') or running.payload.get('lease_until', '') < now():
+                running_work = job_root(app, running.id)
+                is_cover_stage = running.payload.get('status') == 'covering' or bool(running.payload.get('cover_only'))
+                if (
+                    is_cover_stage
+                    and files_ready(running_work, ('video.mp4',))
+                    and int(running.payload.get('cover_restart_retries') or 0) < 1
+                ):
+                    # Video already finished before restart; settle video credits (if full job) and auto-resume cover once
+                    if not running.payload.get('cover_only') and running.payload.get('credits_op_id'):
+                        settled_video_ops.append(running.payload.get('credits_op_id'))
+                    next_payload = {
+                        k: v for k, v in running.payload.items()
+                        if k not in ('lease_until', 'worker_lock')
+                    }
+                    next_payload.update({
+                        'status': 'queued',
+                        'cover_only': True,
+                        'cover_restart_retries': int(running.payload.get('cover_restart_retries') or 0) + 1,
+                        'cover_error': None,
+                        'error': None,
+                    })
+                    running.payload = next_payload
+                    running.updated_at = now()
+                    continue
                 op_key = 'cover_credits_op_id' if running.payload.get('cover_only') else 'credits_op_id'
                 if running.payload.get(op_key):
                     stale_video_ops.append(running.payload.get(op_key))
-                fail_job(running, job_root(app, running.id), '生成进程已中断')
+                fail_msg = (
+                    '服务重启导致封面生成中断，视频已完整保存，点击「重试生成高清封面」即可补生成'
+                    if is_cover_stage and files_ready(running_work, ('video.mp4',))
+                    else '生成进程已中断'
+                )
+                fail_job(running, running_work, fail_msg)
             else:
                 active = True
         if active:
@@ -1868,6 +1900,9 @@ def run_locked(app):
             row.payload = values
             row.updated_at = now()
 
+    for sop_id in settled_video_ops:
+        if credits_svc is not None:
+            credits_svc.settle_by_op_id(sop_id, success=True)
     for sop_id in stale_video_ops:
         if credits_svc is not None:
             credits_svc.settle_by_op_id(sop_id, success=False, error_message='生成进程已中断')
@@ -1907,6 +1942,11 @@ def run_locked(app):
                         payload['owner_persona'] = orch['persona']
                 except Exception as exc:
                     LOG.warning('Video script orchestration skipped for %s (%s): %s', work.name, type(exc).__name__, str(exc)[:180])
+            outro_line = build_owner_outro_line(payload.get('owner_persona'))
+            if outro_line:
+                payload['outro_line'] = outro_line
+                if not recovering:
+                    payload['body'] = append_owner_outro(payload.get('body') or '', payload.get('owner_persona'))
             if recovering:
                 if transition:
                     recover_transition(work, payload, stage, credentials)

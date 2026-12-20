@@ -1284,12 +1284,13 @@ class Video:
     """scenes=[(开始秒, 结束秒, lo函数(t)->低分辨率图, hi函数(hi, t))]"""
 
     def __init__(self, scenes, duration, captions, voice, out, chapters=(), chapter_start=None, cuts=None,
-                 extra_sfx=None, bgm=True, bgm_vol=1.0, caption_until=None):
+                 extra_sfx=None, bgm=True, bgm_vol=1.0, caption_until=None, use_vignette=False):
         self.scenes, self.duration, self.captions, self.voice, self.out = scenes, duration, captions, voice, out
         self.chapters, self.chapter_start = list(chapters), chapter_start
         self.cuts = cuts if cuts is not None else [s[0] for s in scenes[1:]]
         self.extra_sfx, self.bgm, self.bgm_vol = extra_sfx, bgm, bgm_vol
         self.caption_until = caption_until or duration
+        self.use_vignette = use_vignette
         self.black = Image.new("RGBA", (W, H), (0, 0, 0, 255))
 
     def frame(self, t):
@@ -1297,7 +1298,8 @@ class Video:
         for a, b, flo, fhi in self.scenes:
             if a <= t < b:
                 lo = flo(t)
-                lo.alpha_composite(vignette())
+                if self.use_vignette:
+                    lo.alpha_composite(vignette())
                 hi = lo.resize((W, H), Image.NEAREST)
                 fhi(hi, t)
                 break

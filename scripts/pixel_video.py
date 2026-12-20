@@ -511,22 +511,18 @@ def _tint_and_fit_bg(px, raw_bg, variant: str, palette: int, *, tone: str | None
 
     # Distinct atmospheric grading per variant + explicit user warm/cool tone directive
     if tone == 'warm':
-        tint_color, tint_alpha = (118, 44, 18), 0.48
+        tint_color, tint_alpha = (118, 44, 18), 0.36
     elif tone == 'cool':
-        tint_color, tint_alpha = (8, 56, 86), 0.50
+        tint_color, tint_alpha = (8, 56, 86), 0.36
     elif variant == 'console':
-        tint_color, tint_alpha = (6, 68, 72), 0.56
+        tint_color, tint_alpha = (10, 58, 66), 0.28
     elif variant == 'quest':
-        tint_color, tint_alpha = (96, 46, 18), 0.44
+        tint_color, tint_alpha = (96, 46, 18), 0.34
     else:
-        tint_color, tint_alpha = (22, 12, 54), 0.24
+        tint_color, tint_alpha = (22, 12, 54), 0.22
     overlay = Image.new('RGBA', bg.size, tint_color + (int(255 * tint_alpha),))
     bg.alpha_composite(overlay)
-    if variant == 'console':
-        draw = ImageDraw.Draw(bg)
-        for y in range(0, bg.height, 3):
-            draw.line((0, y, bg.width, y), fill=(0, 26, 28, 72))
-    elif variant == 'quest':
+    if variant == 'quest':
         draw = ImageDraw.Draw(bg)
         draw.rectangle((2, 2, bg.width - 3, bg.height - 3), outline=(244, 182, 92, 140))
     return bg
@@ -738,66 +734,171 @@ def _draw_stamp_badge(px, canvas, text, x, y, color, t, trigger):
     px.put(canvas, px.txt(display_text(text)[:8], 24, color, stroke=3), x, y, alpha, scale)
 
 
+def _build_outro_line(persona: dict | None) -> str:
+    if not isinstance(persona, dict):
+        return ''
+    name = display_text(persona.get('name') or '')[:12]
+    role = display_text(persona.get('role') or '')[:18]
+    if name and role:
+        return f'我是{name}，{role}，欢迎前来咨询。'
+    if name:
+        return f'我是{name}，欢迎前来咨询。'
+    if role:
+        return f'我是{role}，欢迎前来咨询。'
+    return ''
+
+
+def _draw_gold_namecard(px, canvas, persona: dict | None, t: float) -> int:
+    """Render a persistent luminous gold-bordered business-card badge pinned at top-left.
+
+    Returns the right-edge X coordinate of the drawn namecard (or 0 if no persona).
+    """
+    if not isinstance(persona, dict):
+        return 0
+    name = display_text(persona.get('name') or '')[:10]
+    role = display_text(persona.get('role') or '')[:16]
+    if not name and not role:
+        return 0
+    if not name:
+        name, role = role[:10], ''
+
+    landscape = px.W > px.H
+    x0 = 42 if landscape else 24
+    y0 = 72 if landscape else 68
+    card_h = 74 if landscape else 64
+    name_size = 24 if landscape else 21
+    role_size = 17 if landscape else 15
+    tag_size = 13 if landscape else 12
+    medallion = 46 if landscape else 40
+
+    name_w = int(px.font(name_size).getlength(name))
+    tag_txt = '主理人'
+    tag_w = int(px.font(tag_size).getlength(tag_txt)) + 16 if role else 0
+    role_w = int(px.font(role_size).getlength(role)) if role else 0
+    text_block_w = max(name_w + (tag_w + 10 if tag_w else 0), role_w)
+    card_w = min(500 if landscape else 440, max(240 if landscape else 210, medallion + 34 + text_block_w + 26))
+    x1, y1 = x0 + card_w, y0 + card_h
+
+    layer = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    # Soft outer golden luminous halo
+    d.rounded_rectangle((x0 - 6, y0 - 6, x1 + 6, y1 + 6), radius=18, fill=(255, 208, 78, 42))
+    d.rounded_rectangle((x0 - 3, y0 - 3, x1 + 3, y1 + 3), radius=15, fill=(255, 224, 128, 78))
+    # Luxury obsidian card body + top specular gold highlight sheen
+    d.rounded_rectangle((x0, y0, x1, y1), radius=13, fill=(18, 20, 30, 236))
+    d.rounded_rectangle((x0 + 2, y0 + 2, x1 - 2, y0 + card_h // 2), radius=11, fill=(255, 226, 138, 28))
+    # Bright metallic gold outer border + warm champagne inner highlight line
+    d.rounded_rectangle((x0, y0, x1, y1), radius=13, outline=(248, 200, 76, 255), width=3)
+    d.rounded_rectangle((x0 + 3, y0 + 3, x1 - 3, y1 - 3), radius=10, outline=(255, 242, 188, 175), width=1)
+    # Left gold vertical bar + monogram medallion
+    mx0 = x0 + 14
+    my0 = y0 + (card_h - medallion) // 2
+    d.rounded_rectangle((mx0, my0, mx0 + medallion, my0 + medallion), radius=10,
+                        fill=(248, 200, 76, 255), outline=(255, 244, 198, 255), width=2)
+    # Subtle animated corner sparkle on top-right gold rim
+    pulse = 0.55 + 0.45 * math.sin(t * 3.2)
+    d.ellipse((x1 - 16, y0 + 8, x1 - 8, y0 + 16), fill=(255, 246, 196, int(150 + 100 * pulse)))
+    canvas.alpha_composite(layer)
+
+    # Monogram initial + crisp executive business card text (stroke=0 for zero muddying)
+    initial = name[0]
+    px.put(canvas, px.txt(initial, 24 if landscape else 20, (28, 20, 10), stroke=0),
+           mx0 + medallion // 2, my0 + medallion // 2)
+    tx = mx0 + medallion + 14
+    if role:
+        name_cy = y0 + int(card_h * 0.34)
+        role_cy = y0 + int(card_h * 0.72)
+        px.put(canvas, px.txt(name, name_size, (255, 228, 136), stroke=0), tx, name_cy, anchor='l')
+        # Small subtle gold pill tag beside boss name
+        tag_x0 = tx + name_w + 10
+        if tag_x0 + tag_w < x1 - 14:
+            tl = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
+            td = ImageDraw.Draw(tl)
+            td.rounded_rectangle((tag_x0, name_cy - 11, tag_x0 + tag_w, name_cy + 11), radius=6,
+                                 fill=(248, 200, 76, 48), outline=(248, 200, 76, 190), width=1)
+            canvas.alpha_composite(tl)
+            px.put(canvas, px.txt(tag_txt, tag_size, (255, 234, 158), stroke=0),
+                   tag_x0 + tag_w // 2, name_cy)
+        px.put(canvas, px.txt(role, role_size, (244, 248, 255), stroke=0), tx, role_cy, anchor='l')
+    else:
+        px.put(canvas, px.txt(name, name_size + 2, (255, 228, 136), stroke=0), tx, y0 + card_h // 2, anchor='l')
+    return x1
+
+
 def draw_variant_chrome(px, canvas, variant, accent, part, parts, t, beat_start, trigger, focus, head_img, persona=None):
-    """Draw variant-distinct HUD chrome adapted cleanly to both 16:9 (1920x1080) and 9:16 (720x1280)."""
+    """Draw clean variant-distinct HUD chrome + persistent top-left gold boss namecard (zero scanlines, zero overlap)."""
     draw = ImageDraw.Draw(canvas)
     landscape = px.W > px.H
+    namecard_right = _draw_gold_namecard(px, canvas, persona, t)
+    has_card = namecard_right > 0
+
     if variant == 'console':
-        for y in range(0, px.H, 6):
-            draw.line((0, y, px.W, y), fill=(0, 28, 30, 34))
         if landscape:
-            draw.rectangle((48, 82, px.W - 48, 126), fill=(8, 32, 36, 220), outline=(72, 236, 206, 220), width=2)
-            px.put(canvas, px.txt(f'SYS://STAGE {part + 1:02d}/{parts:02d}', 22, (112, 245, 214), stroke=2),
-                   72, 104, anchor='l')
-            px.put(canvas, px.txt(f'> {focus[:18]}', 22, (214, 255, 242), stroke=2),
-                   340, 104, anchor='l')
-            bar_img = px.progress_bar(240, 16, (part + 1) / max(1, parts), fg=(92, 246, 204), bg=(18, 56, 60))
-            px.put(canvas, bar_img, px.W - 190, 104)
+            bar_x0 = (namecard_right + 22) if has_card else 48
+            bar_y0, bar_y1 = 86, 132
+            bar_cy = (bar_y0 + bar_y1) // 2
+            draw.rectangle((bar_x0, bar_y0, px.W - 42, bar_y1), fill=(8, 34, 40, 212), outline=(80, 232, 208, 220), width=2)
+            px.put(canvas, px.txt(f'STAGE {part + 1:02d}/{parts:02d}', 20, (118, 246, 220), stroke=0),
+                   bar_x0 + 18, bar_cy, anchor='l')
+            focus_x = bar_x0 + 188
+            max_focus_chars = max(8, min(18, (px.W - 310 - focus_x) // 22))
+            if focus_x < px.W - 320:
+                px.put(canvas, px.txt(f'> {focus[:max_focus_chars]}', 20, (226, 255, 246), stroke=0),
+                       focus_x, bar_cy, anchor='l')
+            bar_img = px.progress_bar(210, 14, (part + 1) / max(1, parts), fg=(92, 246, 204), bg=(18, 56, 60))
+            px.put(canvas, bar_img, px.W - 168, bar_cy)
         else:
-            draw.rectangle((28, 74, px.W - 28, 114), fill=(8, 32, 36, 220), outline=(72, 236, 206, 220), width=2)
-            px.put(canvas, px.txt(f'SYS {part + 1:02d}/{parts:02d} > {focus[:12]}', 20, (132, 248, 218), stroke=2),
-                   44, 94, anchor='l')
-            bar_img = px.progress_bar(px.W - 76, 14, (part + 1) / max(1, parts), fg=(82, 244, 206), bg=(16, 46, 50))
+            if has_card:
+                _draw_pill_badge(px, canvas, px.W - 92, 100, f'{part + 1:02d}/{parts:02d}', (8, 36, 42), (128, 248, 220), font_size=18)
+            else:
+                draw.rectangle((28, 74, px.W - 28, 114), fill=(8, 34, 40, 212), outline=(80, 232, 208, 220), width=2)
+                px.put(canvas, px.txt(f'STAGE {part + 1:02d}/{parts:02d} > {focus[:12]}', 19, (132, 248, 218), stroke=0),
+                       44, 94, anchor='l')
+            bar_img = px.progress_bar(px.W - 76, 12, (part + 1) / max(1, parts), fg=(82, 244, 206), bg=(16, 46, 50))
             px.put(canvas, bar_img, px.W // 2, 1104)
     elif variant == 'quest':
         if landscape:
-            quest_host_name = display_text((persona or {}).get('name') or '主讲顾问')[:8]
-            quest_sub = display_text((persona or {}).get('role') or focus)[:10]
-            px.player_hud(canvas, t, beat_start, head_img, quest_host_name, part + 1, quest_sub)
+            if has_card:
+                _draw_pill_badge(px, canvas, px.W - 156, 108, f'LV.{part + 1} · 第{part + 1}/{parts}站', (92, 50, 24), (255, 224, 148), font_size=20)
+            else:
+                px.player_hud(canvas, t, beat_start, head_img, '主讲顾问', part + 1, focus[:10])
         else:
-            _draw_pill_badge(px, canvas, 134, 92, f'LV.{part + 1} 冒险图鉴', (112, 62, 28), (255, 238, 196))
-            _draw_pill_badge(px, canvas, px.W - 118, 92, f'第 {part + 1}/{parts} 站', (92, 50, 24), (255, 214, 130))
-            bar_img = px.progress_bar(px.W - 76, 14, (part + 1) / max(1, parts), fg=(244, 174, 84), bg=(66, 36, 24))
+            if has_card:
+                _draw_pill_badge(px, canvas, px.W - 96, 100, f'第{part + 1}/{parts}站', (92, 50, 24), (255, 214, 130), font_size=18)
+            else:
+                _draw_pill_badge(px, canvas, 134, 92, f'LV.{part + 1} 冒险图鉴', (112, 62, 28), (255, 238, 196))
+                _draw_pill_badge(px, canvas, px.W - 118, 92, f'第 {part + 1}/{parts} 站', (92, 50, 24), (255, 214, 130))
+            bar_img = px.progress_bar(px.W - 76, 12, (part + 1) / max(1, parts), fg=(244, 174, 84), bg=(66, 36, 24))
             px.put(canvas, bar_img, px.W // 2, 1104)
     else:
         score = (part + 1) * 1000 + (250 if t >= trigger else 0)
         if landscape:
-            _draw_pill_badge(px, canvas, 144, 104, f'STAGE {part + 1}/{parts}', (62, 28, 92), (255, 236, 146))
-            _draw_pill_badge(px, canvas, px.W - 148, 104, f'SCORE {score:05d}', (136, 46, 86), (255, 244, 198))
+            if has_card:
+                _draw_pill_badge(px, canvas, px.W - 356, 108, f'STAGE {part + 1}/{parts}', (62, 28, 92), (255, 236, 146), font_size=20)
+                _draw_pill_badge(px, canvas, px.W - 148, 108, f'SCORE {score:05d}', (136, 46, 86), (255, 244, 198), font_size=20)
+            else:
+                _draw_pill_badge(px, canvas, 144, 104, f'STAGE {part + 1}/{parts}', (62, 28, 92), (255, 236, 146))
+                _draw_pill_badge(px, canvas, px.W - 148, 104, f'SCORE {score:05d}', (136, 46, 86), (255, 244, 198))
             for bx, by, sx, sy in ((26, 70, 1, 1), (px.W - 26, 70, -1, 1), (26, px.H - 26, 1, -1), (px.W - 26, px.H - 26, -1, -1)):
+                if has_card and bx < 100 and by < 100:
+                    continue
                 draw.line(((bx, by), (bx + sx * 36, by)), fill=accent + (230,), width=4)
                 draw.line(((bx, by), (bx, by + sy * 36)), fill=accent + (230,), width=4)
         else:
-            _draw_pill_badge(px, canvas, 128, 92, f'STAGE {part + 1}/{parts}', (62, 28, 92), (255, 236, 146))
-            _draw_pill_badge(px, canvas, px.W - 130, 92, f'SCORE {score:05d}', (136, 46, 86), (255, 244, 198))
+            if has_card:
+                _draw_pill_badge(px, canvas, px.W - 96, 100, f'S{part + 1}/{parts}', (62, 28, 92), (255, 236, 146), font_size=18)
+            else:
+                _draw_pill_badge(px, canvas, 128, 92, f'STAGE {part + 1}/{parts}', (62, 28, 92), (255, 236, 146))
+                _draw_pill_badge(px, canvas, px.W - 130, 92, f'SCORE {score:05d}', (136, 46, 86), (255, 244, 198))
             done = max(1, round(12 * (part + 1) / max(1, parts)))
             for idx in range(12):
                 x = 104 + 44 * idx
                 draw.rectangle((x, 1112, x + 32, 1126),
                                fill=(accent if idx < done else (42, 36, 66)) + (255,),
                                outline=(255, 232, 160, 180) if idx < done else None)
-    persona_display = display_text((persona or {}).get('display') or '')[:18]
-    if persona_display and t >= 0.35:
-        if landscape:
-            if variant == 'console':
-                _draw_pill_badge(px, canvas, px.W - 500, 104, persona_display, (12, 42, 46), (176, 252, 234), font_size=19)
-            elif variant != 'quest':
-                _draw_pill_badge(px, canvas, px.W // 2, 104, persona_display, (24, 20, 38), (242, 246, 255), font_size=20)
-        else:
-            _draw_pill_badge(px, canvas, px.W // 2, 138, persona_display, (24, 20, 38), (242, 246, 255), font_size=18)
 
 
-def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis, timeline, persona=None, *, tone=None, pace=None):
+def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis, timeline, persona=None, *, tone=None, pace=None, outro_line=''):
     """Build official-grade pixel scenes supporting both 16:9 native and 9:16 portrait."""
     landscape = px.W > px.H
     backgrounds = build_stage_backgrounds(px, variant, palette, tone=tone)
@@ -805,17 +906,17 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
     host, other = variant_characters(px, variant, accent)
     idle = host['idle']
     head_img = idle.crop((0, 0, idle.width, min(16, idle.height))).resize((64, 52), Image.Resampling.NEAREST)
-    vig = px.vignette() if variant == 'console' else None
     if tone == 'warm':
         panel_fill, panel_border = (56, 26, 18), (255, 174, 86)
     elif tone == 'cool':
         panel_fill, panel_border = (10, 30, 44), (96, 224, 248)
     else:
-        panel_fill = (10, 32, 38) if variant == 'console' else (56, 28, 18) if variant == 'quest' else (22, 15, 34)
+        panel_fill = (12, 36, 44) if variant == 'console' else (56, 28, 18) if variant == 'quest' else (22, 15, 34)
         panel_border = (96, 240, 210) if variant == 'console' else (244, 174, 84) if variant == 'quest' else accent
     emphasis_terms = split_emphasis_terms(emphasis)
     persona_name = display_text((persona or {}).get('name') or '')[:10]
-    persona_display = display_text((persona or {}).get('display') or '')[:22]
+    persona_role = display_text((persona or {}).get('role') or '')[:18]
+    effective_outro = display_text(outro_line or _build_outro_line(persona))
     progress = 20
 
     enriched_beats = []
@@ -946,8 +1047,6 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
             return image
 
         def high(canvas, t):
-            if vig is not None:
-                canvas.alpha_composite(vig)
             cx = px.W // 2
             if t >= trigger:
                 px.sfx_at(trigger, sound)
@@ -962,9 +1061,6 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     title_block(px, canvas, focus, cx + 110, 456, 860, 44, max_rows=2)
                     if subline:
                         px.put(canvas, px.txt(subline[:26], 28, (206, 218, 236), stroke=1), cx + 110, 526, alpha)
-                    if persona_display:
-                        _draw_pill_badge(px, canvas, cx + 80, 622, f'主讲：{persona_display}',
-                                         px.mix(panel_fill, accent, 0.25), (255, 244, 204), font_size=24)
                     _draw_stamp_badge(px, canvas, stamp_text, cx + 480, 386, accent, t, trigger)
 
                 elif layout == 'compare':
@@ -1024,43 +1120,55 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
 
                 elif layout == 'steps':
                     title_block(px, canvas, focus, cx + 60, 198, 1300, 44, color=px.GOLD, stroke=3, max_rows=1)
-                    steps = beat.get('steps') or []
+                    steps = (beat.get('steps') or [])[:4]
                     board_w, board_h = 1240, 486
                     board_cx, board_cy = cx + 60, 486
                     board = px.panel(board_w, board_h, panel_border, panel_fill)
                     px.put(canvas, board, board_cx, board_cy)
                     bx0 = board_cx - board_w // 2
                     by0 = board_cy - board_h // 2
-                    n_steps = max(1, len(steps[:4]))
+                    n_steps = max(1, len(steps))
                     step_h = max(92, (board_h - 40) // n_steps)
-                    step_gap = min(0.24, max(0.10, (end - start) * 0.22))
+                    step_gap = min(0.32, max(0.14, (end - start) * 0.18))
+                    step_times = []
+                    for idx_s, st in enumerate(steps):
+                        raw_at = st.get('at')
+                        if isinstance(raw_at, (int, float)) and math.isfinite(raw_at):
+                            st_at = max(start, min(end - 0.15, float(raw_at)))
+                        else:
+                            st_at = reveal_t + idx_s * step_gap
+                        step_times.append(st_at)
+                    active_idx = max((i for i, at in enumerate(step_times) if t >= at), default=0)
                     draw_hi = ImageDraw.Draw(canvas)
-                    for idx_s, st in enumerate(steps[:4]):
-                        at = reveal_t + idx_s * step_gap
+                    for idx_s, (st, at) in enumerate(zip(steps, step_times)):
                         if t < at:
                             continue
                         a, _ = px.pop_k(t, at)
+                        is_active = (idx_s == active_idx)
                         sy = by0 + 24 + idx_s * step_h + step_h // 2
-                        row_fill = px.mix(panel_fill, panel_border, 0.16)
+                        row_fill = px.mix(panel_fill, px.GOLD if is_active else panel_border, 0.22 if is_active else 0.12)
+                        row_outline = px.GOLD if is_active else panel_border
                         draw_hi.rectangle(
                             (bx0 + 24, sy - step_h // 2 + 6, bx0 + board_w - 24, sy + step_h // 2 - 6),
-                            fill=row_fill + (int(220 * a),),
-                            outline=panel_border + (int(110 * a),),
-                            width=2,
+                            fill=row_fill + (int(228 * a),),
+                            outline=row_outline + (int((225 if is_active else 115) * a),),
+                            width=3 if is_active else 2,
                         )
-                        st_title = display_text(st.get('title', f'第{idx_s + 1}步'))[:6]
+                        s_num = int(st.get('num') or (idx_s + 1))
+                        st_title = display_text(st.get('title') or f'第{s_num}步')[:6]
+                        pill_label = f'{s_num:02d} {st_title}'
                         pill_x = bx0 + 42
                         pill_w = _draw_pill_badge(
-                            px, canvas, pill_x, sy, f'0{idx_s + 1} {st_title}',
-                            accent if idx_s == 0 else px.mix(accent, panel_fill, 0.25),
-                            (22, 18, 28), font_size=24, anchor='l',
+                            px, canvas, pill_x, sy, pill_label,
+                            px.GOLD if is_active else px.mix(accent, panel_fill, 0.30),
+                            (22, 18, 28) if is_active else (240, 248, 255), font_size=24, anchor='l',
                         )
                         detail_x = pill_x + pill_w + 24
                         detail_max_w = max(260, (bx0 + board_w - 40) - detail_x)
                         _draw_left_wrapped(
                             px, canvas, display_text(st.get('detail') or st.get('title') or ''),
                             detail_x, sy, detail_max_w, 30,
-                            color=(246, 250, 255), stroke=1, max_rows=2, alpha=a,
+                            color=(255, 252, 240) if is_active else (232, 240, 250), stroke=1, max_rows=2, alpha=a,
                         )
 
                 elif layout == 'warning':
@@ -1113,16 +1221,32 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                                 border=px.GOLD, fill=(255, 228, 134), color=(28, 20, 16), sfx='pop')
 
                 else:  # summary
-                    trophy = px.ICONS.get('trophy') or icon_hi
-                    px.card(canvas, t, start + 0.1, cx, 324, f'成就解锁 · {focus[:12]}', size=40, w=960, h=180,
-                            border=px.GOLD, fill=panel_fill, color=px.GOLD, img=trophy, sfx='achieve')
-                    takeaways = beat.get('takeaways') or [subline or focus]
-                    for idx_t, tk in enumerate(takeaways[:3]):
-                        px.label(canvas, t, trigger + idx_t * 0.22, cx, 504 + idx_t * 74,
-                                 f'★ {display_text(tk)[:22]}', 32, px.CHALK, stroke=2)
-                    if persona_display and t >= trigger:
-                        _draw_pill_badge(px, canvas, cx, 738, f'主讲：{persona_display}',
-                                         px.mix(panel_fill, accent, 0.24), (255, 244, 204), font_size=22)
+                    if effective_outro:
+                        a, s = px.pop_k(t, start + 0.08)
+                        card_w, card_h = 1120, 390
+                        cx0, cy0 = cx - card_w // 2, 468 - card_h // 2
+                        cx1, cy1 = cx0 + card_w, cy0 + card_h
+                        olay = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
+                        od = ImageDraw.Draw(olay)
+                        od.rounded_rectangle((cx0 - 8, cy0 - 8, cx1 + 8, cy1 + 8), radius=26, fill=(255, 210, 82, int(48 * a)))
+                        od.rounded_rectangle((cx0, cy0, cx1, cy1), radius=20, fill=(18, 22, 34, int(242 * a)),
+                                             outline=(248, 200, 76, int(255 * a)), width=4)
+                        od.rounded_rectangle((cx0 + 6, cy0 + 6, cx1 - 6, cy1 - 6), radius=16,
+                                             outline=(255, 240, 186, int(170 * a)), width=1)
+                        canvas.alpha_composite(olay)
+                        heading_txt = f'我是{persona_name}' if persona_name else '专业咨询'
+                        px.put(canvas, px.txt(heading_txt, 56, (255, 226, 132), stroke=2), cx, cy0 + 104, a, s)
+                        if persona_role:
+                            px.put(canvas, px.txt(persona_role, 36, (244, 248, 255), stroke=1), cx, cy0 + 196, a)
+                        _draw_pill_badge(px, canvas, cx, cy0 + 298, '欢迎前来咨询', (248, 200, 76), (26, 18, 10), font_size=32)
+                    else:
+                        trophy = px.ICONS.get('trophy') or icon_hi
+                        px.card(canvas, t, start + 0.1, cx, 324, f'成就解锁 · {focus[:12]}', size=40, w=960, h=180,
+                                border=px.GOLD, fill=panel_fill, color=px.GOLD, img=trophy, sfx='achieve')
+                        takeaways = beat.get('takeaways') or [subline or focus]
+                        for idx_t, tk in enumerate(takeaways[:3]):
+                            px.label(canvas, t, trigger + idx_t * 0.22, cx, 504 + idx_t * 74,
+                                     f'★ {display_text(tk)[:22]}', 32, px.CHALK, stroke=2)
 
             else:
                 if layout == 'hero':
@@ -1134,12 +1258,7 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     title_block(px, canvas, focus, cx + 36, 404, px.W - 220, 34, max_rows=2)
                     if subline:
                         px.put(canvas, px.txt(subline[:18], 22, (206, 218, 236), stroke=1), cx + 36, 468, a)
-                    if persona_display:
-                        _draw_pill_badge(px, canvas, cx, 556, f'主讲：{persona_display}',
-                                         px.mix(panel_fill, accent, 0.25), (255, 244, 204), font_size=20)
-                        _draw_stamp_badge(px, canvas, stamp_text, cx, 622, accent, t, trigger)
-                    else:
-                        _draw_stamp_badge(px, canvas, stamp_text, cx, 558, accent, t, trigger)
+                    _draw_stamp_badge(px, canvas, stamp_text, cx, 558, accent, t, trigger)
 
                 elif layout == 'compare':
                     cmp = beat.get('compare') or {}
@@ -1194,42 +1313,53 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
 
                 elif layout == 'steps':
                     title_block(px, canvas, focus, cx, 192, px.W - 96, 36, color=px.GOLD, stroke=2, max_rows=2)
-                    steps = beat.get('steps') or []
+                    steps = (beat.get('steps') or [])[:4]
                     board_w, board_h = px.W - 80, 456
                     board_cy = 482
                     board = px.panel(board_w, board_h, panel_border, panel_fill)
                     px.put(canvas, board, cx, board_cy)
                     bx0 = cx - board_w // 2
                     by0 = board_cy - board_h // 2
-                    n_steps = max(1, len(steps[:4]))
+                    n_steps = max(1, len(steps))
                     step_h = max(92, (board_h - 32) // n_steps)
-                    step_gap = min(0.22, max(0.10, (end - start) * 0.22))
+                    step_gap = min(0.28, max(0.12, (end - start) * 0.18))
+                    step_times = []
+                    for idx_s, st in enumerate(steps):
+                        raw_at = st.get('at')
+                        if isinstance(raw_at, (int, float)) and math.isfinite(raw_at):
+                            st_at = max(start, min(end - 0.15, float(raw_at)))
+                        else:
+                            st_at = reveal_t + idx_s * step_gap
+                        step_times.append(st_at)
+                    active_idx = max((i for i, at in enumerate(step_times) if t >= at), default=0)
                     draw_hi = ImageDraw.Draw(canvas)
-                    for idx_s, st in enumerate(steps[:4]):
-                        at = reveal_t + idx_s * step_gap
+                    for idx_s, (st, at) in enumerate(zip(steps, step_times)):
                         if t < at:
                             continue
                         a, _ = px.pop_k(t, at)
+                        is_active = (idx_s == active_idx)
                         sy = by0 + 18 + idx_s * step_h + step_h // 2
-                        row_fill = px.mix(panel_fill, panel_border, 0.16)
+                        row_fill = px.mix(panel_fill, px.GOLD if is_active else panel_border, 0.22 if is_active else 0.12)
+                        row_outline = px.GOLD if is_active else panel_border
                         draw_hi.rectangle(
                             (bx0 + 18, sy - step_h // 2 + 5, bx0 + board_w - 18, sy + step_h // 2 - 5),
-                            fill=row_fill + (int(220 * a),),
-                            outline=panel_border + (int(110 * a),),
-                            width=2,
+                            fill=row_fill + (int(228 * a),),
+                            outline=row_outline + (int((225 if is_active else 115) * a),),
+                            width=3 if is_active else 2,
                         )
+                        s_num = int(st.get('num') or (idx_s + 1))
                         pill_x = bx0 + 28
                         pill_w = _draw_pill_badge(
-                            px, canvas, pill_x, sy, f'0{idx_s + 1}',
-                            accent if idx_s == 0 else px.mix(accent, panel_fill, 0.25),
-                            (22, 18, 28), font_size=21, anchor='l',
+                            px, canvas, pill_x, sy, f'{s_num:02d}',
+                            px.GOLD if is_active else px.mix(accent, panel_fill, 0.30),
+                            (22, 18, 28) if is_active else (240, 248, 255), font_size=21, anchor='l',
                         )
                         detail_x = pill_x + pill_w + 16
                         detail_max_w = max(200, (bx0 + board_w - 28) - detail_x)
                         _draw_left_wrapped(
                             px, canvas, display_text(st.get('detail') or st.get('title') or ''),
                             detail_x, sy, detail_max_w, 24,
-                            color=(246, 250, 255), stroke=1, max_rows=2, alpha=a,
+                            color=(255, 252, 240) if is_active else (232, 240, 250), stroke=1, max_rows=2, alpha=a,
                         )
 
                 elif layout == 'warning':
@@ -1286,16 +1416,33 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                                 border=px.GOLD, fill=(255, 228, 134), color=(28, 20, 16), sfx='pop')
 
                 else:  # summary
-                    trophy = px.ICONS.get('trophy') or icon_hi
-                    px.card(canvas, t, start + 0.1, cx, 326, f'成就解锁 · {focus[:10]}', size=30, w=px.W - 92, h=154,
-                            border=px.GOLD, fill=panel_fill, color=px.GOLD, img=trophy, sfx='achieve')
-                    takeaways = beat.get('takeaways') or [subline or focus]
-                    for idx_t, tk in enumerate(takeaways[:3]):
-                        px.label(canvas, t, trigger + idx_t * 0.2, cx, 502 + idx_t * 70,
-                                 f'★ {display_text(tk)[:16]}', 26, px.CHALK, stroke=2)
-                    if persona_display and t >= trigger:
-                        _draw_pill_badge(px, canvas, cx, 728, f'主讲：{persona_display}',
-                                         px.mix(panel_fill, accent, 0.24), (255, 244, 204), font_size=19)
+                    if effective_outro:
+                        a, s = px.pop_k(t, start + 0.08)
+                        card_w, card_h = px.W - 80, 360
+                        cx0, cy0 = cx - card_w // 2, 466 - card_h // 2
+                        cx1, cy1 = cx0 + card_w, cy0 + card_h
+                        olay = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
+                        od = ImageDraw.Draw(olay)
+                        od.rounded_rectangle((cx0 - 6, cy0 - 6, cx1 + 6, cy1 + 6), radius=22, fill=(255, 210, 82, int(48 * a)))
+                        od.rounded_rectangle((cx0, cy0, cx1, cy1), radius=18, fill=(18, 22, 34, int(242 * a)),
+                                             outline=(248, 200, 76, int(255 * a)), width=4)
+                        od.rounded_rectangle((cx0 + 5, cy0 + 5, cx1 - 5, cy1 - 5), radius=14,
+                                             outline=(255, 240, 186, int(170 * a)), width=1)
+                        canvas.alpha_composite(olay)
+                        heading_txt = f'我是{persona_name}' if persona_name else '专业咨询'
+                        px.put(canvas, px.txt(heading_txt, 42, (255, 226, 132), stroke=2), cx, cy0 + 86, a, s)
+                        if persona_role:
+                            title_block(px, canvas, persona_role, cx, cy0 + 178, card_w - 72, 28,
+                                        color=(244, 248, 255), stroke=1, max_rows=2)
+                        _draw_pill_badge(px, canvas, cx, cy0 + 280, '欢迎前来咨询', (248, 200, 76), (26, 18, 10), font_size=26)
+                    else:
+                        trophy = px.ICONS.get('trophy') or icon_hi
+                        px.card(canvas, t, start + 0.1, cx, 326, f'成就解锁 · {focus[:10]}', size=30, w=px.W - 92, h=154,
+                                border=px.GOLD, fill=panel_fill, color=px.GOLD, img=trophy, sfx='achieve')
+                        takeaways = beat.get('takeaways') or [subline or focus]
+                        for idx_t, tk in enumerate(takeaways[:3]):
+                            px.label(canvas, t, trigger + idx_t * 0.2, cx, 502 + idx_t * 70,
+                                     f'★ {display_text(tk)[:16]}', 26, px.CHALK, stroke=2)
 
             draw_variant_chrome(px, canvas, variant, accent, index, len(enriched_beats), t, start, trigger, focus, head_img, persona=persona)
 
@@ -1399,6 +1546,7 @@ def render(manifest_path: Path, skill_dir: Path):
         px, beats, captions, duration, title, variant, palette,
         options.get('emphasis', ''), timeline, persona=persona,
         tone=options.get('tone'), pace=options.get('pace'),
+        outro_line=spec.get('outro_line', ''),
     )
     cuts = [beat['start'] for beat in beats[1:]]
     sub_size = (46 if options.get('large_captions') else 38) if landscape else (40 if options.get('large_captions') else 34)
@@ -1415,6 +1563,7 @@ def render(manifest_path: Path, skill_dir: Path):
         cuts=cuts,
         bgm=options.get('music', True),
         bgm_vol=.40,
+        use_vignette=False,
     )
     video.sub_y, video.sub_size, video.sub_max_w = sub_y, sub_size, sub_max_w
     video.render()

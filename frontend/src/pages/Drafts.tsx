@@ -292,39 +292,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                     {current.is_generic_draft && "通用改编稿 · "}正文{current.body?.length || 0}字
                     {skillName && <> · <strong className="draft-skill">写手类型：{skillName}</strong></>}
                   </p>
-                  {originMaterialInfo && (
-                    <div className="draft-origin-material" data-testid="draft-origin-material">
-                      <span className="draft-origin-label">
-                        <FileText size={13} />
-                        原始素材：
-                      </span>
-                      {originMaterialInfo.canJump ? (
-                        <button
-                          type="button"
-                          className="draft-origin-link"
-                          title={`点击跳转至「${originMaterialInfo.targetLabel}」对应位置`}
-                          onClick={() => c.go(originMaterialInfo.targetPage, originMaterialInfo.id)}
-                        >
-                          {originMaterialInfo.platform && originMaterialInfo.platform !== "其他" && (
-                            <span className="badge">{originMaterialInfo.platform}</span>
-                          )}
-                          <span className="draft-origin-title">{originMaterialInfo.title}</span>
-                          <span className="draft-origin-jump">
-                            定位原素材（{originMaterialInfo.targetLabel}）
-                            <ArrowUpRight size={13} />
-                          </span>
-                        </button>
-                      ) : (
-                        <span className="draft-origin-static">
-                          {originMaterialInfo.platform && originMaterialInfo.platform !== "其他" && (
-                            <span className="badge">{originMaterialInfo.platform}</span>
-                          )}
-                          <span>{originMaterialInfo.title}</span>
-                          <small className="muted">（原素材已移除或暂无访问权限）</small>
-                        </span>
-                      )}
-                    </div>
-                  )}
                 </div>
                 <div className="button-row">
                   {!current.read_only && c.me.role !== "member" && (
@@ -342,6 +309,39 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                   )}
                 </div>
               </div>
+              {originMaterialInfo && (
+                <div className="draft-origin-material" data-testid="draft-origin-material">
+                  <span className="draft-origin-label">
+                    <FileText size={13} />
+                    原始素材：
+                  </span>
+                  {originMaterialInfo.canJump ? (
+                    <button
+                      type="button"
+                      className="draft-origin-link"
+                      title={`${originMaterialInfo.title}（点击跳转至「${originMaterialInfo.targetLabel}」对应位置）`}
+                      onClick={() => c.go(originMaterialInfo.targetPage, originMaterialInfo.id)}
+                    >
+                      {originMaterialInfo.platform && originMaterialInfo.platform !== "其他" && (
+                        <span className="badge">{originMaterialInfo.platform}</span>
+                      )}
+                      <span className="draft-origin-title">{originMaterialInfo.title}</span>
+                      <span className="draft-origin-jump">
+                        定位原素材（{originMaterialInfo.targetLabel}）
+                        <ArrowUpRight size={13} />
+                      </span>
+                    </button>
+                  ) : (
+                    <span className="draft-origin-static" title={originMaterialInfo.title}>
+                      {originMaterialInfo.platform && originMaterialInfo.platform !== "其他" && (
+                        <span className="badge">{originMaterialInfo.platform}</span>
+                      )}
+                      <span className="draft-origin-title">{originMaterialInfo.title}</span>
+                      <small className="muted draft-origin-note">（原素材已移除或暂无访问权限）</small>
+                    </span>
+                  )}
+                </div>
+              )}
               <div className="draft-meta">
                 <Badge value={current.status} />
                 <span>封面字：{current.cover || "未设置"}</span>

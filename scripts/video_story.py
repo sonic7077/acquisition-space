@@ -27,7 +27,7 @@ MOTIFS = {
 QUANTITY_UNIT = r'(?:个百分点|[万亿千]元|小时|分钟|个月|[%％万亿千元岁年天倍人件条项步次])'
 KINDS = {
     'compare': r'对比|比较|区别|差别|相比|两种|一个是|还是|不同|一边|而是|而非|不如',
-    'steps': r'首先|第一|其次|再看|再对照|下一步|先.{1,12}[，、]?再|步骤|依次|流程|第[一二三四五六七八九十\d]+[步点条项]',
+    'steps': r'首先|第一|第二|第三|第四|第五|其次|再看|再对照|下一步|先.{1,12}[，、]?再|步骤|依次|流程|做[一二两三四五\d]+件事|[一二两三四五\d]+种结论|第[一二三四五六七八九十\d]+[步点条项种]',
     'warning': r'别忘|别误|一定要|注意|陷阱|误区|避免|不能|并不|不要|千万|风险|避坑|限制|免责|拒赔|警惕',
     'number': rf'(?:\d+(?:\.\d+)?|[零一二两三四五六七八九十百千万亿]+)\s*{QUANTITY_UNIT}',
 }
@@ -37,10 +37,15 @@ NUMBER_RE = re.compile(
 FORMULA_RE = re.compile(r'等于|减去|加上|除以|乘以|公式|计算|缺口|占比|换算|取决于|本质上就是')
 JOURNEY_RE = re.compile(r'从.+到|一步步|阶段|成长|过程|路径|规划|长远|未来|升级|闯关|突破|历程')
 DIALOGUE_RE = re.compile(r'有人问|很多人问|客户问|经常被问|你可能会想|不少朋友|大家常问|为什么.+呢|真的吗')
+STEP_INTRO_RE = re.compile(r'(?:做|看懂|记住|做好|分|以下|先看|给你|弄清楚)?[二两三四五六2-9](?:件事|种结论|种情况|个步骤|个重点|步|点|条|项)')
+STEP_ORDINAL_RE = re.compile(r'第\s*([一二三四五六七八九十\d]+)\s*([步点条种项件个]?)')
+CN_NUM_MAP = {'一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10}
+FILLER_OPENERS = {'接下来', '那么', '其实', '另外', '今天', '但是', '不过', '所以', '因此', '同时', '而且'}
+OUTRO_RE = re.compile(r'欢迎前来咨询|我是.{1,16}[，,]')
 PUNCTUATION = re.compile(r'[，。！？：；、,.!?:;\s]+')
 CLAUSE_RE = re.compile(r'[^，。！？；：、,!?;:\n]+')
-TARGET_SHOT_SECONDS = 5.5
-MAX_SHOT_SECONDS = 9
+TARGET_SHOT_SECONDS = 7.5
+MAX_SHOT_SECONDS = 13.5
 
 VALID_MOTIFS = set(MOTIFS.keys())
 VALID_KINDS = {'opening', 'compare', 'steps', 'warning', 'number', 'close', 'scene'}
@@ -99,7 +104,10 @@ def describe(text):
     motif, motif_cue, motif_offset = match_first(text, MOTIFS)
     kind, action_cue, action_offset = match_first(text, KINDS)
     phrases = [phrase for phrase in PUNCTUATION.split(text) if phrase]
-    first = next((phrase for phrase in phrases if len(phrase) > 2), phrases[0] if phrases else text)
+    first = next(
+        (phrase for phrase in phrases if len(phrase) > 2 and phrase not in FILLER_OPENERS),
+        next((phrase for phrase in phrases if len(phrase) > 2), phrases[0] if phrases else text),
+    )
     label = first[:18]
     if kind == 'number':
         cue, offset = action_cue, action_offset
@@ -109,24 +117,192 @@ def describe(text):
     return kind or 'scene', motif or 'light', label, cue, offset
 
 
-def group_captions(rows, *, pace: str | None = None):
-    target_sec = 3.2 if pace == 'fast' else (7.4 if pace == 'slow' else TARGET_SHOT_SECONDS)
-    max_sec = 5.2 if pace == 'fast' else (11.2 if pace == 'slow' else MAX_SHOT_SECONDS)
-    min_idea_sec = 1.0 if pace == 'fast' else (2.2 if pace == 'slow' else 1.5)
+def _norm_match(text: str) -> str:
+    return re.sub(r'[^\u4e00-\u9fffA-Za-z0-9]+', '', str(text or '')).lower()
+
+
+def _detect_step_ordinal(text: str) -> int | None:
+    clean = _clean_text(text)
+    m = STEP_ORDINAL_RE.search(clean)
+    if m:
+        tok = m.group(1)
+        if tok.isdigit():
+            return int(tok)
+        return CN_NUM_MAP.get(tok)
+    if re.match(r'^(?:首先|先看|先翻|先说|先查)', clean):
+        return 1
+    if re.match(r'^(?:其次|再看|再对照|第二步|第二)', clean):
+        return 2
+    if re.match(r'^(?:第三|接着|然后|再请)', clean):
+        return 3
+    if re.match(r'^(?:最后|第四|第五)', clean):
+        return 4
+    return None
+
+
+def _is_enumerated_item_para(para: str) -> bool:
+    """Detect short parallel enumerated item paragraphs like '标准体，按正常条件买...'."""
+    clean = _clean_text(para)
+    if not clean or len(clean) > 48:
+        return False
+    if _detect_step_ordinal(clean) is not None:
+        return True
+    # Pattern: 2-5 char term immediately followed by comma/colon explaining that item
+    return bool(re.match(r'^[\u4e00-\u9fffA-Za-z0-9]{2,5}[，,:：]\s*[\u4e00-\u9fff]', clean))
+
+
+def _split_paragraphs_with_groups(body: str) -> tuple[list[str], list[int]]:
+    """Split body into non-empty paragraphs and assign logical section_group IDs.
+
+    Consecutive short parallel enumerated paragraphs (e.g. 5 underwriting conclusions after
+    '看懂五种结论') share a unified logical group so their visual style & pacing stay consistent.
+    """
+    paras = [p.strip() for p in re.split(r'\n\s*\n+|\n+', str(body or '')) if p.strip()]
+    if not paras:
+        return [], []
+    groups: list[int] = []
+    cur_gid = 0
+    in_enum_series = False
+    for idx, para in enumerate(paras):
+        if idx == 0:
+            groups.append(cur_gid)
+            if STEP_INTRO_RE.search(para) and len(para) <= 36:
+                in_enum_series = True
+            continue
+        is_outro = bool(OUTRO_RE.search(para)) and idx == len(paras) - 1
+        if is_outro:
+            cur_gid += 1
+            in_enum_series = False
+            groups.append(cur_gid)
+            continue
+        ord_cur = _detect_step_ordinal(para)
+        ord_prev = _detect_step_ordinal(paras[idx - 1])
+        if in_enum_series and _is_enumerated_item_para(para):
+            groups.append(cur_gid)
+            continue
+        if ord_cur is not None and ord_prev is not None and ord_cur >= ord_prev:
+            groups.append(cur_gid)
+            in_enum_series = True
+            continue
+        if ord_cur is not None and ord_cur >= 2 and STEP_INTRO_RE.search(paras[idx - 1]):
+            groups.append(cur_gid)
+            in_enum_series = True
+            continue
+        cur_gid += 1
+        groups.append(cur_gid)
+        in_enum_series = bool(STEP_INTRO_RE.search(para)) and len(para) <= 42
+    return paras, groups
+
+
+def _map_rows_to_groups(rows: list[tuple[float, float, str]], body: str) -> list[int]:
+    """Map each timed caption row sequentially back to its logical paragraph/step group index.
+
+    Returns [] when the script is a single un-paragraphed block so sentence-level pacing takes over.
+    """
+    paras, para_groups = _split_paragraphs_with_groups(body)
+    if len(paras) < 2:
+        return []
+    spans: list[tuple[int, int, int]] = []
+    joined_parts: list[str] = []
+    offset = 0
+    for para, gid in zip(paras, para_groups):
+        n = _norm_match(para)
+        if not n:
+            continue
+        spans.append((offset, offset + len(n), gid))
+        joined_parts.append(n)
+        offset += len(n)
+    joined = ''.join(joined_parts)
+    if not joined:
+        return []
+
+    def gid_at(pos: int) -> int:
+        for s, e, gid in spans:
+            if s <= pos < e:
+                return gid
+        return spans[-1][2]
+
+    cursor = 0
+    result: list[int] = []
+    total_len = len(joined)
+    for idx, (_s, _e, text) in enumerate(rows):
+        needle = _norm_match(text)
+        found = -1
+        if needle:
+            search_end = min(total_len, cursor + 160)
+            for probe in (needle[:12], needle[:6], needle[:4]):
+                if len(probe) >= 3:
+                    pos = joined.find(probe, cursor, search_end)
+                    if pos >= 0:
+                        found = pos
+                        break
+            if found < 0 and len(needle) >= 4:
+                pos = joined.find(needle[:6], max(0, cursor - 20))
+                if pos >= 0:
+                    found = pos
+        if found >= 0:
+            result.append(gid_at(found))
+            cursor = min(total_len, found + max(1, len(needle) // 2))
+        else:
+            est_pos = min(total_len - 1, int(idx * total_len / max(1, len(rows))))
+            result.append(result[-1] if result else gid_at(est_pos))
+    return result
+
+
+def group_captions(rows, *, pace: str | None = None, body: str = ''):
+    target_sec = 3.2 if pace == 'fast' else (10.0 if pace == 'slow' else TARGET_SHOT_SECONDS)
+    max_sec = 5.4 if pace == 'fast' else (16.5 if pace == 'slow' else MAX_SHOT_SECONDS)
+    min_para_sec = 1.6 if pace == 'fast' else (4.2 if pace == 'slow' else 3.2)
+    row_groups = _map_rows_to_groups(rows, body) if body else []
     groups = []
     group = []
+    group_gid = None
     last = len(rows) - 1
     for index, row in enumerate(rows):
+        cur_gid = row_groups[index] if index < len(row_groups) else None
+        is_outro_row = bool(OUTRO_RE.search(row[2])) and index >= max(1, last - 1)
         if group:
             elapsed = group[-1][1] - group[0][0]
-            current_kind, current_motif, *_ = describe(row[2])
-            previous_kind, previous_motif, *_ = describe(group[-1][2])
-            new_idea = (current_kind, current_motif) != (previous_kind, previous_motif)
-            if (row[1] - group[0][0] > max_sec or elapsed >= target_sec
-                    or elapsed >= min_idea_sec and (new_idea or index == last)
-                    or index == 1 and elapsed >= (0.9 if pace == 'fast' else 1.2)):
+            projected = row[1] - group[0][0]
+            same_logical_group = (cur_gid is not None and group_gid is not None and cur_gid == group_gid)
+            prev_text = ''.join(r[2] for r in group)
+            is_step_cont = (
+                (_detect_step_ordinal(row[2]) is not None and _detect_step_ordinal(row[2]) >= 2)
+                or (STEP_INTRO_RE.search(prev_text) and len(group) < 5)
+            )
+            should_cut = False
+            if is_outro_row and not OUTRO_RE.search(prev_text):
+                should_cut = True
+            elif (
+                not same_logical_group
+                and (STEP_INTRO_RE.search(row[2]) or _detect_step_ordinal(row[2]) == 1)
+                and elapsed >= 1.5
+            ):
+                # Start a fresh cohesive beat when entering a new step/enumerated paragraph
+                should_cut = True
+            elif same_logical_group or (is_step_cont and not row_groups and pace != 'fast'):
+                # Stay unified inside the same paragraph / step series until max_sec
+                if projected > max_sec + (2.5 if is_step_cont else 0.0):
+                    should_cut = True
+            else:
+                # Different logical paragraph or single-paragraph script: cut cleanly on steady rhythm
+                if index == 1 and elapsed >= (1.0 if pace == 'fast' else 2.2):
+                    should_cut = True
+                elif projected > max_sec or elapsed >= target_sec:
+                    should_cut = True
+                elif elapsed >= min_para_sec and cur_gid is not None and group_gid is not None and cur_gid != group_gid:
+                    should_cut = True
+                elif not row_groups and elapsed >= min_para_sec:
+                    current_kind, current_motif, *_ = describe(row[2])
+                    previous_kind, previous_motif, *_ = describe(group[-1][2])
+                    if (current_kind, current_motif) != (previous_kind, previous_motif) or index == last:
+                        should_cut = True
+            if should_cut:
                 groups.append(group)
                 group = []
+                group_gid = None
+        if not group:
+            group_gid = cur_gid
         group.append(row)
     if group:
         groups.append(group)
@@ -176,9 +352,10 @@ def _pick_layout(text: str, kind: str, index: int, total: int, prev_layout: str)
     if kind == 'compare':
         return 'dialogue' if (DIALOGUE_RE.search(text) and prev_layout == 'compare') else 'compare'
     if kind == 'steps':
-        if JOURNEY_RE.search(text) and prev_layout != 'journey':
+        if JOURNEY_RE.search(text) and prev_layout not in ('steps', 'journey') and not STEP_ORDINAL_RE.search(text):
             return 'journey'
-        return 'receipt' if prev_layout == 'steps' else 'steps'
+        # Keep steps layout consistent across consecutive step beats instead of abruptly flipping to receipt
+        return 'steps'
     if DIALOGUE_RE.search(text) and prev_layout != 'dialogue':
         return 'dialogue'
     if JOURNEY_RE.search(text) and prev_layout != 'journey':
@@ -201,24 +378,95 @@ def _extract_compare(text: str, label: str) -> dict:
     else:
         clauses = _extract_clauses(text)
         left_body = (clauses[0] if clauses else '常见做法')[:22]
-        right_body = (clauses[1] if len(clauses) > 1 else label)[:22]
+        right_body = (clauses[1] if len(clauses) > 1 else '核心关键点')[:22]
+    # Prevent duplicate left/right copy in VS cards
+    if left_body == right_body or (len(left_body) >= 6 and (left_body[:6] == right_body[:6])):
+        clauses = _extract_clauses(text)
+        if len(clauses) >= 2:
+            left_body = clauses[0][:22]
+            right_body = clauses[-1][:22]
+        else:
+            right_body = '按条款与实际核对'
     return {
-        'left_title': '对比项 A',
+        'left_title': '常见情况',
         'left_body': left_body,
-        'right_title': '关键重点 B',
+        'right_title': '关键做法',
         'right_body': right_body,
         'verdict': label[:14],
     }
 
 
-def _extract_steps(text: str, label: str) -> list[dict]:
-    parts = [p.strip('，。！？；：、 ') for p in re.split(r'[，。！？；;\n]+', text) if len(p.strip()) >= 2]
+def _extract_steps(text: str, label: str, *, start_num: int = 1, group_rows: list | None = None) -> list[dict]:
+    """Extract crisp multi-step entries with true ordinal numbers and optional audio-synced timestamps."""
+    # Prefer timed sentence/caption items when available so each step aligns to its spoken second!
+    raw_items: list[tuple[str, float | None]] = []
+    if group_rows and len(group_rows) >= 2:
+        # Merge continuation sentences that belong to the same named enumerated item (e.g. "标准体，...。糖尿病相关费用...")
+        has_named_items = sum(
+            1 for _rs, _re, rtxt in group_rows
+            if re.match(r'^[\u4e00-\u9fffA-Za-z0-9]{2,5}[，,:：]\s*[\u4e00-\u9fff]', _clean_text(rtxt))
+        ) >= 2
+        merged: list[tuple[str, float]] = []
+        for rs, _re, rtxt in group_rows:
+            ct = _clean_text(rtxt)
+            if not ct:
+                continue
+            is_named = bool(re.match(r'^[\u4e00-\u9fffA-Za-z0-9]{2,5}[，,:：]\s*[\u4e00-\u9fff]', ct))
+            is_ord = _detect_step_ordinal(ct) is not None
+            if (
+                merged
+                and has_named_items
+                and not is_named
+                and not is_ord
+                and not STEP_INTRO_RE.search(merged[-1][0])
+            ):
+                # Continuation explanation of the previous named item — keep its crisp primary clause
+                continue
+            if merged and len(merged[-1][0]) < 8 and not is_ord and not _is_enumerated_item_para(ct):
+                merged[-1] = (merged[-1][0] + '，' + ct, merged[-1][1])
+            else:
+                merged.append((ct, round(float(rs), 3)))
+        # Drop leading intro-only line if >= 2 real action items follow
+        if len(merged) >= 3 and STEP_INTRO_RE.search(merged[0][0]) and _detect_step_ordinal(merged[0][0]) is None:
+            merged = merged[1:]
+        raw_items = [(t, at) for t, at in merged]
+    else:
+        parts = [p.strip('，。！？；：、 ') for p in re.split(r'[。！？；;\n]+', text) if len(p.strip()) >= 2]
+        if len(parts) <= 1:
+            parts = [p.strip('，。！？；：、 ') for p in re.split(r'[，。！？；;\n]+', text) if len(p.strip()) >= 2]
+        if len(parts) >= 3 and STEP_INTRO_RE.search(parts[0]) and _detect_step_ordinal(parts[0]) is None:
+            parts = parts[1:]
+        raw_items = [(p, None) for p in parts]
+
     out: list[dict] = []
-    for idx, part in enumerate(parts[:4], 1):
-        short = re.sub(r'^(?:第[一二三四五六七八九十\d]+[步点条项]?|首先|其次|先|再|然后|接着|最后)[：:、，\s]*', '', part) or part
-        out.append({'title': f'第{idx}步', 'detail': short[:24]})
+    next_num = start_num
+    for idx, (part, at_sec) in enumerate(raw_items[:5]):
+        detected_ord = _detect_step_ordinal(part)
+        if detected_ord is not None and detected_ord >= next_num:
+            step_num = detected_ord
+        else:
+            step_num = next_num
+        next_num = step_num + 1
+
+        # Check for "术语，说明" pattern (e.g. "标准体，按正常条件买")
+        m_term = re.match(r'^([\u4e00-\u9fffA-Za-z0-9]{2,5})[，,:：]\s*(.+)$', part)
+        if m_term and _detect_step_ordinal(m_term.group(1)) is None and len(m_term.group(2).strip()) >= 3:
+            st_title = m_term.group(1).strip()[:6]
+            st_detail = m_term.group(2).strip('，。！？；：、 ')[:24]
+        else:
+            st_title = f'第{step_num}步'
+            st_detail = re.sub(
+                r'^(?:第\s*[一二三四五六七八九十\d]+\s*[步点条项种件个]?|首先|其次|先|再|然后|接着|最后)[：:、，\s]*',
+                '',
+                part,
+            ).strip('，。！？；：、 ') or part
+            st_detail = st_detail[:24]
+        entry: dict = {'num': step_num, 'title': st_title, 'detail': st_detail}
+        if at_sec is not None:
+            entry['at'] = at_sec
+        out.append(entry)
     if not out:
-        out.append({'title': '第1步', 'detail': label[:24]})
+        out.append({'num': start_num, 'title': f'第{start_num}步', 'detail': label[:24]})
     return out
 
 
@@ -469,15 +717,22 @@ def _enrich_beat(beat: dict, index: int, total: int, title: str, prev_layout: st
     elif layout in ('steps', 'receipt'):
         raw_steps = beat.get('steps') if isinstance(beat.get('steps'), list) else []
         cleaned_steps: list[dict] = []
-        for idx_s, item in enumerate(raw_steps[:4], 1):
+        for idx_s, item in enumerate(raw_steps[:5], 1):
             if isinstance(item, dict):
                 detail = _clean_text(item.get('detail') or item.get('text') or item.get('title'))[:24]
                 if detail:
-                    cleaned_steps.append({'title': _clean_text(item.get('title') or f'第{idx_s}步')[:10], 'detail': detail})
+                    entry = {
+                        'num': int(item.get('num') or idx_s),
+                        'title': _clean_text(item.get('title') or f'第{idx_s}步')[:10],
+                        'detail': detail,
+                    }
+                    if isinstance(item.get('at'), (int, float)) and math.isfinite(item['at']):
+                        entry['at'] = round(float(item['at']), 3)
+                    cleaned_steps.append(entry)
             elif isinstance(item, str) and _clean_text(item):
-                cleaned_steps.append({'title': f'第{idx_s}步', 'detail': _clean_text(item)[:24]})
+                cleaned_steps.append({'num': idx_s, 'title': f'第{idx_s}步', 'detail': _clean_text(item)[:24]})
         if not cleaned_steps:
-            cleaned_steps = _extract_steps(clean_text, label)
+            cleaned_steps = _extract_steps(clean_text, label, group_rows=beat.get('_rows'))
         out['steps'] = cleaned_steps
         out['points'] = [item['detail'] for item in cleaned_steps]
         if layout == 'receipt':
@@ -529,7 +784,143 @@ def _enrich_beat(beat: dict, index: int, total: int, title: str, prev_layout: st
         out['takeaways'] = takeaways
         out['points'] = takeaways
 
+    out.pop('_rows', None)
     return out
+
+
+def _unify_paragraph_and_step_groups(beats: list[dict], title: str, body: str = '') -> list[dict]:
+    """Enforce unified visual style, rhythm, and continuous step progression within the same paragraph or step series.
+
+    Prevents:
+    - Showing only Step 1 and then abruptly switching to compare/receipt/chalk for Step 2/3.
+    - Changing visual template/background/rhythm mid-paragraph.
+    """
+    if len(beats) <= 1:
+        return beats
+
+    # Assign logical paragraph/step group IDs when missing (e.g. LLM-directed storyboards)
+    if body:
+        pseudo_rows = [(float(b['start']), float(b['end']), str(b.get('text') or b.get('headline') or '')) for b in beats]
+        mapped = _map_rows_to_groups(pseudo_rows, body)
+        for b, gid in zip(beats, mapped):
+            if 'section_group' not in b:
+                b['section_group'] = gid
+
+    total = len(beats)
+    # Pass 1: Detect contiguous step chains (explicit ordinal progressions or same-group step series)
+    idx = 0
+    while idx < total:
+        b = beats[idx]
+        if idx in (0, total - 1) and b.get('layout') in ('hero', 'summary'):
+            idx += 1
+            continue
+        b_text = str(b.get('text') or '')
+        b_ord = _detect_step_ordinal(b_text)
+        starts_steps = (
+            b.get('layout') == 'steps'
+            or b_ord == 1
+            or bool(STEP_INTRO_RE.search(b_text))
+        )
+        if not starts_steps:
+            idx += 1
+            continue
+
+        chain = [idx]
+        anchor_gid = b.get('section_group')
+        last_ord = b_ord or 1
+        j = idx + 1
+        while j < total - 1:
+            nb = beats[j]
+            nb_text = str(nb.get('text') or '')
+            nb_ord = _detect_step_ordinal(nb_text)
+            same_gid = (anchor_gid is not None and nb.get('section_group') == anchor_gid)
+            continues_ord = (nb_ord is not None and nb_ord >= max(2, last_ord))
+            continues_enum = (
+                same_gid
+                and (_is_enumerated_item_para(nb_text) or nb.get('layout') in ('steps', 'receipt', 'chalk', 'compare'))
+            )
+            if same_gid or continues_ord or continues_enum:
+                chain.append(j)
+                if nb_ord is not None:
+                    last_ord = nb_ord
+                j += 1
+            else:
+                break
+
+        if len(chain) >= 2:
+            # Unify the entire multi-beat step chain into consistent `steps` layout + same scene_bg
+            # with progressive cumulative steps so Step 1 -> Step 2 -> Step 3... stay visually unified!
+            lead_bg = beats[chain[0]].get('scene_bg') or 'study'
+            lead_headline = beats[chain[0]].get('headline') or title
+            cumulative: list[dict] = []
+            running_num = 1
+            for c_pos, bi in enumerate(chain):
+                cur = dict(beats[bi])
+                cur_steps = cur.get('steps') if (cur.get('layout') == 'steps' and isinstance(cur.get('steps'), list) and cur['steps']) else None
+                if not cur_steps:
+                    cur_steps = _extract_steps(str(cur.get('text') or ''), str(cur.get('headline') or lead_headline), start_num=running_num)
+                new_entries: list[dict] = []
+                for st in cur_steps:
+                    det = _clean_text(st.get('detail') or st.get('title') or '')[:24]
+                    if not det:
+                        continue
+                    if any(prev['detail'] == det for prev in cumulative):
+                        continue
+                    s_num = int(st.get('num') or running_num)
+                    if s_num < running_num:
+                        s_num = running_num
+                    running_num = s_num + 1
+                    s_title = _clean_text(st.get('title') or f'第{s_num}步')[:10]
+                    if re.match(r'^第\d+步$', s_title):
+                        s_title = f'第{s_num}步'
+                    entry = {'num': s_num, 'title': s_title, 'detail': det}
+                    if isinstance(st.get('at'), (int, float)):
+                        entry['at'] = float(st['at'])
+                    else:
+                        entry['at'] = round(float(cur['start']) + 0.12 + len(new_entries) * 0.22, 3)
+                    new_entries.append(entry)
+                # Prior steps in the chain are already visible at beat start; new steps animate in cleanly
+                carried = [{**prev, 'at': float(cur['start'])} for prev in cumulative]
+                cumulative.extend(new_entries)
+                visible = (carried + new_entries)[-4:]
+                first_new_idx = max(0, len(visible) - max(1, len(new_entries)))
+                for stale_key in ('compare', 'bars', 'metric', 'formula', 'receipt', 'callout', 'flow', 'landmarks', 'dialogue', 'takeaways'):
+                    cur.pop(stale_key, None)
+                cur['layout'] = 'steps'
+                cur['kind'] = 'steps'
+                cur['scene_bg'] = lead_bg
+                cur['steps'] = visible
+                cur['active_step_start'] = first_new_idx
+                cur['step_chain_size'] = len(chain)
+                cur['step_chain_pos'] = c_pos
+                cur['points'] = [item['detail'] for item in visible]
+                if STEP_INTRO_RE.search(str(beats[chain[0]].get('text') or '')) and c_pos > 0:
+                    cur['headline'] = lead_headline
+                beats[bi] = cur
+            idx = chain[-1] + 1
+            continue
+        idx += 1
+
+    # Pass 2: For any non-step consecutive beats sharing the exact same paragraph `section_group`,
+    # unify their layout & scene_bg so style and rhythm never jerk mid-paragraph!
+    for i in range(1, total - 1):
+        prev = beats[i - 1]
+        cur = beats[i]
+        if prev.get('layout') in ('hero', 'summary') or cur.get('layout') in ('hero', 'summary'):
+            continue
+        if prev.get('section_group') is not None and prev.get('section_group') == cur.get('section_group'):
+            target_layout = prev['layout']
+            cur['scene_bg'] = prev.get('scene_bg') or cur.get('scene_bg') or 'study'
+            if cur.get('layout') != target_layout:
+                rebuilt = dict(cur)
+                for stale_key in ('compare', 'bars', 'metric', 'formula', 'steps', 'receipt',
+                                  'callout', 'flow', 'landmarks', 'dialogue', 'takeaways'):
+                    rebuilt.pop(stale_key, None)
+                rebuilt['layout'] = target_layout
+                rebuilt['scene_bg'] = cur['scene_bg']
+                beats[i] = _enrich_beat(rebuilt, i, total, title, prev['layout'])
+
+    return beats
 
 
 def _options_from_prompt(prompt: str) -> dict:
@@ -637,7 +1028,9 @@ def build_storyboard(title, body, captions, duration, *, prompt: str = ''):
         raise ValueError('稿件没有可用于分镜的内容')
     options = _options_from_prompt(prompt)
     rows = caption_intervals(captions, duration)
-    groups = group_captions(rows, pace=options.get('pace'))
+    groups = group_captions(rows, pace=options.get('pace'), body=body)
+    row_groups = _map_rows_to_groups(rows, body)
+    row_to_gid = {id(r): gid for r, gid in zip(rows, row_groups)}
     beats = []
     prev_layout = ''
     total = len(groups)
@@ -651,13 +1044,17 @@ def build_storyboard(title, body, captions, duration, *, prompt: str = ''):
                 kind = 'opening'
             elif index == total - 1:
                 kind = 'close'
+        gid = row_to_gid.get(id(group[0]))
         base = {
             'start': start, 'end': end, 'text': text, 'label': label, 'cue': cue,
             'cue_at': cue_time(group, offset, cue), 'kind': kind, 'motif': motif,
+            '_rows': group,
+            **({'section_group': gid} if gid is not None else {}),
         }
         enriched = _enrich_beat(base, index, total, title, prev_layout)
         beats.append(enriched)
         prev_layout = enriched['layout']
+    beats = _unify_paragraph_and_step_groups(beats, title, body)
 
     chapter_count = min(5, max(1, math.ceil(len(beats) / 2)))
     chapters = []
@@ -713,6 +1110,7 @@ def enrich_storyboard(raw_storyboard: dict | None, title: str, body: str, captio
             enriched[idx]['end'] = round(enriched[idx]['start'] + 0.4, 3)
         enriched[idx]['end'] = enriched[idx + 1]['start']
     enriched[-1]['end'] = round(max(enriched[-1]['end'], duration), 3)
+    enriched = _unify_paragraph_and_step_groups(enriched, title, body)
 
     chapters = []
     for idx_c, ch in enumerate(((raw_storyboard or {}).get('chapters') or [])[:5], 1):

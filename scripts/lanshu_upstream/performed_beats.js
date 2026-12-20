@@ -550,9 +550,13 @@
 
     } else if (data.layout === "steps" || data.layout === "summary") {
       const rawItems = data.layout === "summary"
-        ? (data.takeaways || [data.subline]).map((txt, idx) => ({ title: `要点 ${idx + 1}`, detail: txt }))
-        : (data.steps || [{ title: "第1步", detail: data.subline }]);
+        ? (data.takeaways || [data.subline]).map((txt, idx) => ({ num: idx + 1, title: `要点 ${idx + 1}`, detail: txt }))
+        : (data.steps || [{ num: 1, title: "第1步", detail: data.subline }]);
       const nodes = rawItems.slice(0, 4).map((st, idx) => {
+        const sNum = Number(st.num) > 0 ? Number(st.num) : (idx + 1);
+        const stepAt = (typeof st.at === "number" && Number.isFinite(st.at))
+          ? Math.max(line.start, Math.min(line.end - 0.12, st.at))
+          : (line.start + 0.1 + idx * 0.22);
         const row = el("div", body, {
           display: "flex", alignItems: "center", gap: (tiny ? 10 : 16) + "px",
           padding: tiny ? "8px 12px" : compact ? "11px 16px" : "14px 20px",
@@ -560,16 +564,17 @@
           background: th.cardBg,
           border: `1.5px solid ${idx === 0 ? th.accent : th.border}`,
           opacity: "0", transform: "translateX(20px)",
+          transition: "none",
         });
-        el("div", row, {
-          minWidth: (tiny ? 30 : 40) + "px", height: (tiny ? 30 : 40) + "px",
+        const badgeEl = el("div", row, {
+          minWidth: (tiny ? 34 : 44) + "px", height: (tiny ? 30 : 40) + "px",
           borderRadius: th.comic ? "4px" : "999px",
           background: idx === 0 ? th.accent : th.accent2,
           color: th.dark ? "#101c26" : "#ffffff",
           display: "flex", alignItems: "center", justifyContent: "center",
           fontWeight: "700", fontFamily: th.mono, fontSize: (tiny ? 15 : 20) + "px",
           letterSpacing: "0", flexShrink: "0",
-        }, data.layout === "summary" ? "★" : String(idx + 1));
+        }, data.layout === "summary" ? "★" : String(sNum).padStart(2, "0"));
         const textWrap = el("div", row, {
           display: "flex", flexDirection: "column", gap: "2px", minWidth: "0", flex: "1",
         });
@@ -594,30 +599,47 @@
           overflow: "hidden",
         }, stepDetail || stepTitle);
         dNode.className = "acq-step-text";
-        return { el: row, at: line.start + 0.1 + idx * 0.18 };
+        return { el: row, badge: badgeEl, at: stepAt };
       });
+      const outroText = personaName && personaRole
+        ? `我是${personaName}，${personaRole}，欢迎前来咨询。`
+        : personaName
+          ? `我是${personaName}，欢迎前来咨询。`
+          : personaRole
+            ? `我是${personaRole}，欢迎前来咨询。`
+            : "";
       let footerEl = null;
-      if (data.layout === "summary" && personaDisplay) {
+      if (data.layout === "summary" && outroText) {
         footerEl = el("div", body, {
-          alignSelf: "flex-end", marginTop: "4px",
-          padding: tiny ? "4px 10px" : "6px 14px",
-          borderRadius: "999px",
-          background: th.dark ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.05)",
-          border: `1px solid ${th.border}`,
-          fontSize: (tiny ? 14 : compact ? 17 : 20) + "px",
-          fontFamily: crispSans, fontWeight: "600",
-          letterSpacing: "0.02em", color: th.muted, opacity: "0",
-        }, `主讲：${personaDisplay}`);
+          alignSelf: "stretch", marginTop: "6px",
+          padding: tiny ? "8px 14px" : "12px 20px",
+          borderRadius: "12px",
+          background: "linear-gradient(135deg, rgba(22,20,16,0.94), rgba(38,30,16,0.92))",
+          border: "2px solid #F5C451",
+          boxShadow: "0 0 18px rgba(245,196,81,0.34), inset 0 1px 0 rgba(255,244,198,0.55)",
+          fontSize: (tiny ? 16 : compact ? 20 : 24) + "px",
+          fontFamily: crispSans, fontWeight: "600", textAlign: "center",
+          letterSpacing: "0.03em", color: "#FFE28A", opacity: "0",
+        }, outroText);
         footerEl.className = "acq-persona-badge";
       }
       updaters.push((t) => {
-        for (const item of nodes) {
+        let activeIdx = 0;
+        for (let i = 0; i < nodes.length; i++) {
+          if (t >= nodes[i].at) activeIdx = i;
+        }
+        for (let i = 0; i < nodes.length; i++) {
+          const item = nodes[i];
           const u = ease((t - item.at) / 0.30);
           item.el.style.opacity = String(u);
           item.el.style.transform = `translateX(${((1 - u) * 20).toFixed(1)}px)`;
+          if (data.layout === "steps") {
+            item.el.style.borderColor = i === activeIdx ? "#F5C451" : th.border;
+            item.badge.style.background = i === activeIdx ? th.accent : th.accent2;
+          }
         }
         if (footerEl) {
-          footerEl.style.opacity = String(ease((t - data.cueTime) / 0.35));
+          footerEl.style.opacity = String(ease((t - line.start - 0.15) / 0.35));
         }
       });
 
@@ -1064,49 +1086,95 @@
       }
       return art;
     });
-    // Subtle top-right presenter badge anchored in safe zone (away from top-left chapter chip & bottom captions)
+    // Persistent top-left luminous gold-bordered executive business-card badge (老板说明书)
     const persona = window.ACQUISITION_PERSONA || story.persona || null;
-    const personaDisplay = persona && (persona.display || persona.name || persona.role)
-      ? String(persona.display || (persona.name && persona.role ? `${persona.name} · ${persona.role}` : (persona.name || persona.role))).trim()
-      : "";
+    const cardName = persona && persona.name ? String(persona.name).trim().slice(0, 10) : "";
+    const cardRole = persona && persona.role ? String(persona.role).trim().slice(0, 16) : "";
+    const hasCard = Boolean(cardName || cardRole);
     let cornerBadge = null;
-    if (personaDisplay && style !== "v6-cinematic") {
-      const th = themeFor(style, options);
+    if (hasCard) {
       const stageRoot = document.getElementById("root") || document.body;
+      stageRoot.classList.add("acq-has-gold-namecard");
+      const topPos = style === "v6-cinematic" ? "82px" : "24px";
       cornerBadge = el("div", stageRoot, {
         position: "absolute",
-        top: "26px",
-        right: "34px",
-        zIndex: "60",
+        top: topPos,
+        left: "30px",
+        zIndex: "85",
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "12px",
+        padding: "10px 18px 10px 12px",
+        borderRadius: "14px",
+        background: "linear-gradient(135deg, rgba(20,22,32,0.94) 0%, rgba(36,29,18,0.92) 100%)",
+        border: "2.5px solid #F5C451",
+        boxShadow: "0 0 22px rgba(245,196,81,0.44), inset 0 1px 0 rgba(255,244,198,0.68), 0 8px 20px rgba(0,0,0,0.34)",
+        opacity: "1",
+      });
+      cornerBadge.className = "acq-persona-badge acq-gold-namecard";
+      const displayName = cardName || cardRole.slice(0, 10);
+      const displayRole = cardName ? cardRole : "";
+      el("div", cornerBadge, {
+        width: "42px",
+        height: "42px",
+        borderRadius: "10px",
+        background: "linear-gradient(135deg, #FFE494 0%, #EAB338 100%)",
+        border: "1.5px solid #FFF4C8",
+        color: "#1C140A",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        fontSize: "21px",
+        fontWeight: "700",
+        flexShrink: "0",
+      }, displayName.slice(0, 1));
+      const infoCol = el("div", cornerBadge, {
+        display: "flex",
+        flexDirection: "column",
+        gap: "2px",
+        minWidth: "0",
+      });
+      const nameRow = el("div", infoCol, {
         display: "inline-flex",
         alignItems: "center",
         gap: "8px",
-        padding: "8px 16px",
-        borderRadius: th.comic ? "4px" : "999px",
-        background: th.dark ? "rgba(16,24,36,0.78)" : "rgba(255,252,246,0.88)",
-        border: `1.5px solid ${th.border}`,
-        boxShadow: th.dark ? "0 6px 18px rgba(0,0,0,0.30)" : "0 4px 14px rgba(28,23,19,0.10)",
-        color: th.ink,
-        fontSize: "20px",
-        fontWeight: "600",
+      });
+      el("span", nameRow, {
+        color: "#FFE28A",
+        fontSize: "21px",
+        fontWeight: "700",
+        lineHeight: "1.2",
         letterSpacing: "0.02em",
-        opacity: "0",
-      });
-      cornerBadge.className = "acq-persona-badge";
-      el("span", cornerBadge, {
-        width: "9px", height: "9px", borderRadius: "999px",
-        background: th.accent, display: "inline-block", flexShrink: "0",
-      });
-      el("span", cornerBadge, {}, personaDisplay);
+      }, displayName);
+      if (displayRole) {
+        el("span", nameRow, {
+          padding: "1px 7px",
+          borderRadius: "5px",
+          background: "rgba(245,196,81,0.18)",
+          border: "1px solid rgba(245,196,81,0.65)",
+          color: "#FFEAAC",
+          fontSize: "12px",
+          fontWeight: "600",
+          lineHeight: "1.35",
+        }, "主理人");
+        el("span", infoCol, {
+          color: "#F8FAFC",
+          fontSize: "15px",
+          fontWeight: "500",
+          lineHeight: "1.25",
+          letterSpacing: "0.02em",
+          whiteSpace: "nowrap",
+        }, displayRole);
+      }
     }
 
     return {
       render(t) {
         for (const item of items) item.render(t);
         if (cornerBadge) {
-          const vis = ease((t - 0.35) / 0.40);
-          cornerBadge.style.opacity = vis.toFixed(3);
-          cornerBadge.style.visibility = vis > 0.01 ? "visible" : "hidden";
+          const vis = ease(t / 0.25);
+          cornerBadge.style.opacity = String(Math.max(0.92, vis));
+          cornerBadge.style.visibility = "visible";
         }
       },
     };
