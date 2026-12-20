@@ -19,14 +19,20 @@ import {
   Calendar,
   Monitor,
   Wand2,
-  PackageCheck,
   AlertCircle,
   ExternalLink,
   Rocket,
+  Clock,
+  PlugZap,
+  Send,
+  Trash2,
+  XCircle,
+  Plus,
 } from "lucide-react";
 import {
   api,
   callLocalAgent,
+  del,
   post,
   probeLocalAgentHealth,
   put,
@@ -38,11 +44,27 @@ import CartoonLoading from "../../components/CartoonLoading";
 import type { Ctx } from "../../context";
 
 const CHANNEL_LABEL: Record<string, string> = {
-  workbuddy_commander: "页面指挥 WorkBuddy 导出",
-  workbuddy_skill: "WorkBuddy Skill 定时推送",
+  workbuddy_mcp: "WorkBuddy 官方 MCP",
+  workbuddy_commander: "本机执行端直接同步",
+  workbuddy_skill: "WorkBuddy Skill 推送",
   local_dir_scan: "本机固定目录扫描",
   manual_upload: "手动上传文件/ZIP",
   manual_paste: "手动粘贴聊天记录",
+};
+
+const CMD_STATUS_LABEL: Record<string, string> = {
+  pending: "待 WorkBuddy / 执行端拉取",
+  running: "执行中",
+  succeeded: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
+};
+
+const SCHED_STATUS_LABEL: Record<string, string> = {
+  succeeded: "上次成功",
+  idle_no_files: "目录暂无新文件",
+  needs_export_source: "待放入导出文件",
+  failed: "上次失败",
 };
 
 const QUICK_TAGS = ["抖音", "小红书", "视频号", "保险咨询", "高意向", "老客", "VIP"];
@@ -77,7 +99,9 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [newToken, setNewToken] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [commandBusy, setCommandBusy] = useState(false);
+  const [dispatchingWb, setDispatchingWb] = useState(false);
   const [installingSkill, setInstallingSkill] = useState(false);
+  const [registeringMcp, setRegisteringMcp] = useState(false);
   const [pickingDir, setPickingDir] = useState(false);
 
   // Client OS & Local bridge status
@@ -94,7 +118,20 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [sinceDate, setSinceDate] = useState<string>(() => daysAgoDate(7));
   const [cmdIncludeGroups, setCmdIncludeGroups] = useState(false);
   const [saveDir, setSaveDir] = useState("");
+  const [customPrompt, setCustomPrompt] = useState("");
   const [commandResult, setCommandResult] = useState<Row | null>(null);
+
+  // Scheme 1 + Scheme 3: Command Queue & Scheduled Sync Rules
+  const [commands, setCommands] = useState<Row[]>([]);
+  const [cmdCounts, setCmdCounts] = useState<Row>({});
+  const [schedules, setSchedules] = useState<Row[]>([]);
+  const [schedBusy, setSchedBusy] = useState(false);
+  const [schedName, setSchedName] = useState("每日意向客户微信同步");
+  const [schedExecMode, setSchedExecMode] = useState<"local_agent" | "workbuddy_mcp">("local_agent");
+  const [schedType, setSchedType] = useState<"daily" | "interval_hours">("daily");
+  const [schedRunTime, setSchedRunTime] = useState("21:00");
+  const [schedIntervalHours, setSchedIntervalHours] = useState(6);
+  const [schedLookbackDays, setSchedLookbackDays] = useState(3);
 
   // Config & rules states
   const [filterMode, setFilterMode] = useState("ai_business");
@@ -151,16 +188,24 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   }
 
   function loadAll() {
-    Promise.all([api<Row>("/crm/wechat-sync/config"), api<Row[]>("/crm/wechat-sync/runs")])
-      .then(([configData, runList]) => {
+    Promise.all([
+      api<Row>("/crm/wechat-sync/config"),
+      api<Row[]>("/crm/wechat-sync/runs"),
+      api<Row>("/crm/workbuddy/commands"),
+      api<Row>("/crm/workbuddy/schedules"),
+    ])
+      .then(([configData, runList, cmdResp, schedResp]) => {
         setCfg(configData);
-        if (configData.local_export_dir) setSaveDir(configData.local_export_dir);
+        if (configData.local_export_dir) setSaveDir((cur) => cur || configData.local_export_dir);
         setFilterMode(configData.filter_mode || "ai_business");
         setWhitelistText((configData.whitelist_tags || []).join("，"));
         setAutoApprove(Boolean(configData.auto_approve));
         setIncludeGroups(Boolean(configData.include_groups));
         setSkillPrompt(configData.summary_skill_prompt || "");
         setRuns(Array.isArray(runList) ? runList : []);
+        setCommands(Array.isArray(cmdResp?.items) ? cmdResp.items : []);
+        setCmdCounts(cmdResp?.counts || {});
+        setSchedules(Array.isArray(schedResp?.items) ? schedResp.items : []);
       })
       .catch((e) => c.notify(getError(e)));
   }
@@ -235,7 +280,11 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           init_wx4_venv: clientOs === "windows",
         });
         if (res?.status) setWbStatus(res.status);
-        c.notify("WorkBuddy 微信同步技能已全自动安装并写入密钥配置，无需手动操作！");
+        c.notify(
+          res?.mcp_registered
+            ? "已完成！WorkBuddy 技能与官方 MCP（~/.workbuddy/mcp.json）均已自动配置，重启一次 WorkBuddy 即可看到 crm-wechat-sync 工具。"
+            : "WorkBuddy 微信同步技能已全自动安装并写入密钥配置，无需手动操作！",
+        );
         loadAll();
       } else if (bridgeSource === "local_host") {
         const res = await post("/crm/wechat-sync/local-host/install-skills", {
@@ -243,18 +292,218 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           init_wx4_venv: clientOs === "windows",
         });
         if (res?.status) setWbStatus(res.status);
-        c.notify("WorkBuddy 微信同步技能已全自动安装并写入密钥配置，无需手动操作！");
+        c.notify(
+          res?.mcp_registered
+            ? "已完成！WorkBuddy 技能与官方 MCP（~/.workbuddy/mcp.json）均已自动配置，重启一次 WorkBuddy 即可生效。"
+            : "WorkBuddy 微信同步技能已全自动安装并写入密钥配置，无需手动操作！",
+        );
         loadAll();
       } else {
         // Trigger platform-native double-click installer automatically
         const url = `/api/crm/wechat-sync/oneclick-installer?os_type=${clientOs}&archive_dir=${encodeURIComponent(targetDir)}`;
         window.location.href = url;
-        c.notify("已开始下载免解压一键安装器，双击运行一次即可完成全部技能与密钥配置！");
+        c.notify("已开始下载免解压一键安装器（自动安装技能并注册 WorkBuddy MCP），双击运行一次即可！");
       }
     } catch (e) {
       c.notify(getError(e));
     } finally {
       setInstallingSkill(false);
+    }
+  }
+
+  async function handleRegisterWorkbuddyMcp() {
+    setRegisteringMcp(true);
+    try {
+      const targetDir = saveDir.trim() || wbStatus?.default_suggested_dir || "";
+      let res: Row;
+      if (bridgeSource === "agent" && agentProbe?.supports_workbuddy_mcp) {
+        const bundle = await post("/crm/wechat-sync/skill-bundle", { archive_dir: targetDir });
+        res = await callLocalAgent<Row>("/local/workbuddy/register-mcp", {
+          server_url: bundle.server_url,
+          sync_token: bundle.sync_token,
+          archive_dir: bundle.archive_dir || targetDir,
+        });
+      } else if (isLoopbackPage()) {
+        res = await post("/crm/wechat-sync/local-host/register-mcp", { archive_dir: targetDir });
+      } else {
+        c.notify("请先将本机执行端一键升级至 v3.5.0（或下载免解压一键安装器）以自动注册 WorkBuddy 官方 MCP");
+        return;
+      }
+      if (res?.status) setWbStatus(res.status);
+      c.notify(
+        res?.mcp_verified
+          ? `WorkBuddy 官方 MCP 注册成功并通过握手验证（共 ${(res.tool_names || []).length} 个工具）！重启一次 WorkBuddy 即可使用。`
+          : res?.restart_hint || "已写入 ~/.workbuddy/mcp.json",
+      );
+      void detectBridgeAndStatus();
+    } catch (e) {
+      c.notify(getError(e));
+    } finally {
+      setRegisteringMcp(false);
+    }
+  }
+
+  async function handleDispatchToWorkbuddyMcp() {
+    if (targetMode === "contact" && !contactName.trim() && !customPrompt.trim()) {
+      c.notify("请输入要导出的客户微信名称或群聊名称");
+      return;
+    }
+    if (targetMode === "tags" && selectedTags.length === 0 && !customPrompt.trim()) {
+      c.notify("请至少选择一个微信标签");
+      return;
+    }
+    const targetDir = saveDir.trim() || wbStatus?.default_suggested_dir || "";
+    setDispatchingWb(true);
+    try {
+      // 1. Enqueue command in CRM backend (for WorkBuddy MCP pull + receipt tracking)
+      const cmd = await post("/crm/workbuddy/commands", {
+        dispatch_via: "workbuddy_mcp",
+        target_mode: targetMode,
+        tags: targetMode === "tags" ? selectedTags : [],
+        contact_name: targetMode === "contact" ? contactName.trim() : "",
+        since_date: sinceDate,
+        include_groups: cmdIncludeGroups || targetMode === "contact",
+        save_dir: targetDir,
+        custom_prompt: customPrompt.trim(),
+      });
+      // 2. Copy prompt & bring WorkBuddy desktop app to foreground
+      let launchMsg = "指令已入队等待 WorkBuddy MCP 拉取执行";
+      const promptToSend = String(cmd?.prompt || customPrompt || "");
+      try {
+        let lres: Row | null = null;
+        if (bridgeSource === "agent" && agentProbe?.supports_workbuddy_mcp) {
+          lres = await callLocalAgent<Row>("/local/workbuddy/launch", { prompt: promptToSend });
+        } else if (isLoopbackPage()) {
+          lres = await post("/crm/wechat-sync/local-host/launch-workbuddy", { prompt: promptToSend });
+        } else if (promptToSend) {
+          await navigator.clipboard?.writeText(promptToSend);
+        }
+        if (lres?.message) launchMsg = lres.message;
+      } catch {
+        if (promptToSend) {
+          void navigator.clipboard?.writeText(promptToSend);
+        }
+      }
+      c.notify(`已下发至 WorkBuddy 指令队列！${launchMsg}`);
+      loadAll();
+    } catch (e) {
+      c.notify(getError(e));
+    } finally {
+      setDispatchingWb(false);
+    }
+  }
+
+  async function handleCreateSchedule() {
+    if (targetMode === "contact" && !contactName.trim()) {
+      c.notify("当前按指定客户/群模式，请先在上方填写客户微信名或群名");
+      return;
+    }
+    if (targetMode === "tags" && selectedTags.length === 0) {
+      c.notify("当前按标签模式，请先在上方至少选择一个标签");
+      return;
+    }
+    setSchedBusy(true);
+    try {
+      await post("/crm/workbuddy/schedules", {
+        name: schedName.trim(),
+        enabled: true,
+        schedule_type: schedType,
+        run_time: schedRunTime,
+        interval_hours: schedIntervalHours,
+        executor_mode: schedExecMode,
+        target_mode: targetMode,
+        tags: targetMode === "tags" ? selectedTags : [],
+        contact_name: targetMode === "contact" ? contactName.trim() : "",
+        lookback_days: schedLookbackDays,
+        since_date: schedLookbackDays === 0 ? sinceDate : "",
+        include_groups: cmdIncludeGroups || targetMode === "contact",
+        save_dir: saveDir.trim() || wbStatus?.default_suggested_dir || "",
+        custom_prompt: customPrompt.trim(),
+      });
+      c.notify(
+        schedExecMode === "local_agent"
+          ? "已创建本机执行端后台定时任务（v3.5+ 自动按时执行，零 WorkBuddy 积分消耗）"
+          : "已创建 WorkBuddy MCP 定时规则（WorkBuddy 常驻任务将按规则拉取并执行）",
+      );
+      loadAll();
+      void detectBridgeAndStatus();
+    } catch (e) {
+      c.notify(getError(e));
+    } finally {
+      setSchedBusy(false);
+    }
+  }
+
+  async function handleToggleSchedule(s: Row) {
+    try {
+      await put(`/crm/workbuddy/schedules/${s.id}`, { enabled: !s.enabled });
+      loadAll();
+    } catch (e) {
+      c.notify(getError(e));
+    }
+  }
+
+  async function handleTriggerSchedule(s: Row) {
+    try {
+      const res = await post(`/crm/workbuddy/schedules/${s.id}/trigger`, {});
+      if (s.executor_mode === "workbuddy_mcp" && res?.command?.prompt) {
+        try {
+          if (bridgeSource === "agent" && agentProbe?.supports_workbuddy_mcp) {
+            await callLocalAgent("/local/workbuddy/launch", { prompt: res.command.prompt });
+          } else if (isLoopbackPage()) {
+            await post("/crm/wechat-sync/local-host/launch-workbuddy", { prompt: res.command.prompt });
+          }
+        } catch {
+          // best effort
+        }
+      }
+      c.notify(
+        s.executor_mode === "local_agent"
+          ? `已立即触发定时规则「${s.name}」，本机执行端将在 30 秒内自动执行并回传结果`
+          : `已将定时规则「${s.name}」写入 WorkBuddy 指令队列并尝试唤起 WorkBuddy`,
+      );
+      loadAll();
+    } catch (e) {
+      c.notify(getError(e));
+    }
+  }
+
+  async function handleDeleteSchedule(s: Row) {
+    try {
+      await del(`/crm/workbuddy/schedules/${s.id}`);
+      c.notify(`已删除定时规则「${s.name}」`);
+      loadAll();
+    } catch (e) {
+      c.notify(getError(e));
+    }
+  }
+
+  async function handleCancelCommand(cmdId: string) {
+    try {
+      await post(`/crm/workbuddy/commands/${cmdId}/cancel`, {});
+      c.notify("已取消待执行指令");
+      loadAll();
+    } catch (e) {
+      c.notify(getError(e));
+    }
+  }
+
+  async function handleLaunchWorkbuddyRecurringPrompt() {
+    const promptText = String(wbStatus?.workbuddy_recurring_prompt || "");
+    if (!promptText) return;
+    try {
+      if (bridgeSource === "agent" && agentProbe?.supports_workbuddy_mcp) {
+        const res = await callLocalAgent<Row>("/local/workbuddy/launch", { prompt: promptText });
+        c.notify(res?.message || "已复制常驻任务提示词并唤起 WorkBuddy");
+      } else if (isLoopbackPage()) {
+        const res = await post("/crm/wechat-sync/local-host/launch-workbuddy", { prompt: promptText });
+        c.notify(res?.message || "已复制常驻任务提示词并唤起 WorkBuddy");
+      } else {
+        await navigator.clipboard?.writeText(promptText);
+        c.notify("已复制 WorkBuddy 常驻定时任务提示词，请在 WorkBuddy「定时任务」中粘贴创建");
+      }
+    } catch (e) {
+      c.notify(getError(e));
     }
   }
 
@@ -431,8 +680,11 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   }
 
   const osDisplay = clientOs === "windows" ? "Windows" : "macOS";
-  const agentNeedsUpgrade = Boolean(agentProbe?.reachable && agentProbe.paired && !agentProbe.supports_workbuddy_bridge);
+  const agentNeedsUpgrade = Boolean(
+    agentProbe?.reachable && agentProbe.paired && (!agentProbe.supports_workbuddy_bridge || !agentProbe.supports_workbuddy_mcp),
+  );
   const oneclickInstallerUrl = `/api/crm/wechat-sync/oneclick-installer?os_type=${clientOs}&archive_dir=${encodeURIComponent(saveDir.trim())}`;
+  const schedulerState = wbStatus?.scheduler || {};
 
   return (
     <>
@@ -468,33 +720,41 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           </div>
           <div className="wb-status-tile">
             <span className="wb-status-label">
-              <Rocket size={14} /> 桌面执行端桥接
+              <Rocket size={14} /> 桌面执行端（方案 3 调度）
             </span>
             <strong>
               {bridgeSource === "agent"
-                ? `在线 v${agentProbe?.agent_version || "3.4.0"}`
+                ? `在线 v${agentProbe?.agent_version || "3.5.0"}`
                 : bridgeSource === "local_host"
                   ? "本机直连已就绪"
                   : agentNeedsUpgrade
-                    ? `旧版 v${agentProbe?.agent_version}（建议升级）`
+                    ? `旧版 v${agentProbe?.agent_version}（建议升 v3.5.0）`
                     : "尚未安装执行端"}
             </strong>
             <small>
-              {bridgeSource !== "none" ? "支持系统弹窗自选目录与页面指挥" : "安装桌面执行端后即可在任意线上页面弹窗选目录"}
+              {schedulerState.running
+                ? `后台定时调度运行中（活跃规则 ${schedulerState.active_local_schedules ?? 0} 条）`
+                : agentNeedsUpgrade
+                  ? "前往运营→账号与授权点一键升级至 v3.5.0 解锁内置定时与 MCP"
+                  : "支持系统弹窗自选目录、零积分定时同步"}
             </small>
           </div>
           <div className="wb-status-tile">
             <span className="wb-status-label">
-              <PackageCheck size={14} /> WorkBuddy 同步技能
+              <PlugZap size={14} /> WorkBuddy 官方 MCP（方案 1）
             </span>
-            <strong style={{ color: wbStatus?.crm_skill_configured ? "#0f766e" : undefined }}>
-              {wbStatus?.crm_skill_configured
-                ? "已自动安装并配好密钥"
-                : wbStatus?.crm_skill_installed
-                  ? "已安装（待注入密钥）"
-                  : "待一键安装"}
+            <strong style={{ color: wbStatus?.mcp_enabled ? "#0f766e" : undefined }}>
+              {wbStatus?.mcp_enabled
+                ? "已注册并启用 crm-wechat-sync"
+                : wbStatus?.mcp_registered
+                  ? "已写入（待启用）"
+                  : "待一键注册至 mcp.json"}
             </strong>
-            <small>crm-wechat-sync（零手动解压与改配置）</small>
+            <small>
+              {wbStatus?.crm_skill_configured
+                ? `技能 v${wbStatus.crm_skill_version || "1.3.0"} 与密钥已就绪`
+                : "点击下方按钮一次性配好技能 + 官方 MCP"}
+            </small>
           </div>
           <div className="wb-status-tile">
             <span className="wb-status-label">
@@ -502,24 +762,30 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             </span>
             <strong>
               {wbStatus?.wx4_reader_installed
-                ? "已检测到 wx4-chat-reader"
+                ? clientOs === "windows"
+                  ? "已就绪 wx4-chat-reader"
+                  : "macOS 目录同步 + MCP 模式"
                 : wbStatus?.wechat_cli_installed
                   ? "已检测到 wechat-cli"
                   : clientOs === "windows"
                     ? "待装 wx4-chat-reader"
-                    : "macOS 目录同步模式"}
+                    : "macOS 目录同步 + MCP 模式"}
             </strong>
-            <small>{wbStatus?.can_direct_export_wechat ? "可直接一键导出本地微信" : "支持导出目录归档与 WorkBuddy 联动"}</small>
+            <small>
+              {wbStatus?.can_direct_export_wechat
+                ? "Windows 端可直接零积分定时导出本地微信"
+                : "macOS 端支持 WorkBuddy MCP 拉取执行 + 定时监控导出目录"}
+            </small>
           </div>
         </div>
 
         <div className="wb-installer-bar">
           <div className="wb-installer-copy">
-            <strong>一次性安装引导（无需客户自行解压、改文件名或复制密钥）：</strong>
+            <strong>一次性安装与官方 MCP 接入（无需手动解压、无需改配置文件）：</strong>
             <p>
               {bridgeSource !== "none"
-                ? "检测到当前电脑已连接本机通道：点击右侧「一键自动安装并配置 WorkBuddy 技能」，系统将自动把技能与个人加密密钥写入 WorkBuddy 目录并创建默认保存目录。"
-                : `已识别您的设备为 ${osDisplay}：建议下载「桌面端一次性安装包」（已内置 WorkBuddy 技能与本机弹窗选目录能力），或直接下载「免解压一键 Skill 安装器」双击完成配置。`}
+                ? "点击右侧按钮将一次性自动安装 WorkBuddy 技能、写入加密密钥，并将标准官方 MCP 服务 crm-wechat-sync 自动合并进 ~/.workbuddy/mcp.json（不覆盖你已有的其他 MCP 配置）。"
+                : `已识别您的设备为 ${osDisplay}：建议下载「桌面端一次性安装包」（v3.5.0 内置定时调度与 MCP 注册），或下载「免解压一键安装器」双击运行一次完成全部配置。`}
             </p>
           </div>
           <div className="wb-installer-actions">
@@ -530,16 +796,24 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             >
               <Wand2 size={15} />{" "}
               {installingSkill
-                ? "正在自动安装与配置…"
+                ? "正在自动安装技能并注册 MCP…"
                 : bridgeSource !== "none"
-                  ? "一键自动安装并配置 WorkBuddy 技能"
-                  : `一键安装 ${osDisplay} WorkBuddy 技能`}
+                  ? "一键安装技能并自动注册 WorkBuddy MCP"
+                  : `一键安装 ${osDisplay} 技能与 MCP`}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleRegisterWorkbuddyMcp()}
+              disabled={registeringMcp}
+              data-testid="wb-register-mcp-btn"
+            >
+              <PlugZap size={14} /> {registeringMcp ? "正在注册并验证 MCP…" : "单独校验 / 注册官方 MCP"}
             </button>
             {c.onOpenDeploy && (
               <button onClick={c.onOpenDeploy}>
                 <Download size={14} />{" "}
                 {agentNeedsUpgrade
-                  ? `升级桌面执行端安装包（${osDisplay} v3.4+）`
+                  ? `升级桌面执行端（${osDisplay} v3.5.0）`
                   : `下载桌面端一次性安装包（${osDisplay}）`}
               </button>
             )}
@@ -731,10 +1005,22 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             </p>
           </div>
 
-          {/* Step 4: Dispatch Button */}
+          {/* Step 4: Optional Custom Prompt & Dual-Engine Dispatch */}
+          <div className="wb-cmd-block">
+            <div className="wb-cmd-step-title">
+              <span className="wb-step-num">4</span> 附加给 WorkBuddy 的自定义提示词（可选，留空自动按上述条件生成精准指令）
+            </div>
+            <textarea
+              rows={2}
+              value={customPrompt}
+              onChange={(e) => setCustomPrompt(e.target.value)}
+              placeholder="可选：例如「重点提炼客户提到的重疾险预算、体检异常项和家庭成员结构，并整理成周报后推送到 CRM 知识库」"
+            />
+          </div>
+
           <div className="wb-cmd-footer">
             <div className="wb-cmd-summary">
-              本次指挥：
+              本次目标：
               <strong>
                 {targetMode === "tags"
                   ? `标签「${selectedTags.join("、") || "未选"}」`
@@ -747,17 +1033,56 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
               {" · "}
               保存至：<code>{saveDir || "尚未选择目录"}</code>
             </div>
-            <button
-              type="button"
-              className="primary crm-primary-btn wb-run-btn"
-              onClick={() => void handleDispatchWorkbuddyCommand()}
-              disabled={commandBusy}
-              data-testid="wb-run-command-btn"
-            >
-              <Play size={15} /> {commandBusy ? "正在指挥执行并归纳入库…" : "立即指挥 WorkBuddy 导出并归档至知识库"}
-            </button>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="primary crm-primary-btn wb-run-btn"
+                onClick={() => void handleDispatchToWorkbuddyMcp()}
+                disabled={dispatchingWb}
+                data-testid="wb-dispatch-mcp-btn"
+              >
+                <Send size={15} />{" "}
+                {dispatchingWb ? "正在入队并唤起 WorkBuddy…" : "下发至 WorkBuddy 执行（方案 1 · MCP 队列 + 唤起客户端）"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDispatchWorkbuddyCommand()}
+                disabled={commandBusy}
+                data-testid="wb-run-command-btn"
+              >
+                <Play size={15} />{" "}
+                {commandBusy ? "正在执行并归纳入库…" : "由本机执行端直接执行（方案 3 · 零积分直跑）"}
+              </button>
+            </div>
           </div>
         </div>
+
+        {/* One-time WorkBuddy Recurring MCP Prompt */}
+        {wbStatus?.workbuddy_recurring_prompt && (
+          <div className="wb-cmd-block" style={{ marginTop: 14, background: "#f0fdfa", borderColor: "#99f6e4" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <strong style={{ fontSize: 13, color: "#0f766e" }}>
+                <PlugZap size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                方案 1 全自动闭环：在 WorkBuddy「定时任务」配一次下方常驻指令，以后网页每次点「下发至 WorkBuddy」都会自动在 WorkBuddy 里拉取执行并回传结果
+              </strong>
+              <button type="button" onClick={() => void handleLaunchWorkbuddyRecurringPrompt()}>
+                <ExternalLink size={13} /> 复制并唤起 WorkBuddy 设置
+              </button>
+            </div>
+            <div className="crm-copyable-prompt">
+              <code>{wbStatus.workbuddy_recurring_prompt}</code>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(wbStatus.workbuddy_recurring_prompt || "");
+                  c.notify("已复制 WorkBuddy 常驻定时任务提示词");
+                }}
+              >
+                <Copy size={12} /> 复制
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Execution Steps & Live Result */}
         {commandResult && (
@@ -826,6 +1151,242 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
               </div>
             )}
           </div>
+        )}
+      </Card>
+
+      {/* SECTION 2B: Scheme 3 & 1 Scheduled Sync Rules */}
+      <Card
+        title="定时同步规则（方案 3 执行端零积分后台定时 / 方案 1 WorkBuddy MCP 队列）"
+        subtitle="直接使用上方选好的「标签/客户、保存目录」一键保存为定时规则；支持每天定时或每隔 N 小时自动同步至共享知识库 7-客户档案"
+        action={
+          <span className="crm-row-sub">
+            共 <strong>{schedules.length}</strong> 条规则 · 本机调度器：
+            <strong>{schedulerState.running ? "运行中" : "待升级 v3.5.0 启动"}</strong>
+          </span>
+        }
+      >
+        <div style={{ display: "grid", gap: 12, marginBottom: 16, padding: 14, borderRadius: 10, background: "#f8fafc", border: "1px solid #e2e8f0" }}>
+          <div className="crm-form-row-3">
+            <Field label="定时规则名称">
+              <input value={schedName} onChange={(e) => setSchedName(e.target.value)} placeholder="例如：每晚 21:00 同步抖音意向客户" />
+            </Field>
+            <Field label="执行引擎">
+              <select value={schedExecMode} onChange={(e) => setSchedExecMode(e.target.value as "local_agent" | "workbuddy_mcp")}>
+                <option value="local_agent">方案 3：本机执行端 v3.5+ 后台自动跑（零 WorkBuddy 积分，推荐）</option>
+                <option value="workbuddy_mcp">方案 1：写入队列由 WorkBuddy 官方 MCP 拉取执行</option>
+              </select>
+            </Field>
+            <Field label="每次自动回看最近几天聊天">
+              <input
+                type="number"
+                min={0}
+                max={365}
+                value={schedLookbackDays}
+                onChange={(e) => setSchedLookbackDays(Math.max(0, Number(e.target.value) || 0))}
+              />
+            </Field>
+          </div>
+
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end", justifyContent: "space-between" }}>
+            <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+              <Field label="调度周期">
+                <select value={schedType} onChange={(e) => setSchedType(e.target.value as "daily" | "interval_hours")}>
+                  <option value="daily">每天固定时间</option>
+                  <option value="interval_hours">每隔 N 小时</option>
+                </select>
+              </Field>
+              {schedType === "daily" ? (
+                <Field label="每日执行时间">
+                  <input type="time" value={schedRunTime} onChange={(e) => setSchedRunTime(e.target.value)} />
+                </Field>
+              ) : (
+                <Field label="间隔小时数 (1–168)">
+                  <input
+                    type="number"
+                    min={1}
+                    max={168}
+                    value={schedIntervalHours}
+                    onChange={(e) => setSchedIntervalHours(Math.max(1, Math.min(168, Number(e.target.value) || 6)))}
+                  />
+                </Field>
+              )}
+            </div>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => void handleCreateSchedule()}
+              disabled={schedBusy}
+              data-testid="wb-create-schedule-btn"
+            >
+              <Plus size={14} /> {schedBusy ? "正在保存定时规则…" : "按当前指挥条件保存为定时规则"}
+            </button>
+          </div>
+        </div>
+
+        {schedules.length > 0 ? (
+          <table>
+            <thead>
+              <tr>
+                <th>规则名称</th>
+                <th>引擎与周期</th>
+                <th>筛选范围与目录</th>
+                <th>上次执行与摘要</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {schedules.map((s) => (
+                <tr key={s.id}>
+                  <td>
+                    <strong>{s.name}</strong>
+                    <div className="crm-row-sub">累计运行 {s.run_count ?? 0} 次</div>
+                  </td>
+                  <td>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 4 }}>
+                      <Badge value={s.executor_mode === "workbuddy_mcp" ? "方案1·WorkBuddy MCP" : "方案3·执行端定时"} />
+                      <Badge value={s.enabled ? "已启用" : "已暂停"} />
+                    </div>
+                    <div className="crm-row-sub">
+                      <Clock size={12} style={{ verticalAlign: "-2px", marginRight: 3 }} />
+                      {s.schedule_type === "daily" ? `每天 ${s.run_time}` : `每 ${s.interval_hours} 小时`} · 回看 {s.lookback_days ? `近 ${s.lookback_days} 天` : s.since_date || "全量"}
+                    </div>
+                  </td>
+                  <td>
+                    <div>
+                      {s.target_mode === "tags"
+                        ? `标签：${(s.tags || []).join("、")}`
+                        : s.target_mode === "contact"
+                          ? `客户/群：${s.contact_name}`
+                          : "全部个人单聊"}
+                    </div>
+                    <div className="crm-row-sub">
+                      <code>{s.save_dir || "默认目录"}</code>
+                    </div>
+                  </td>
+                  <td>
+                    {s.last_run_at ? (
+                      <>
+                        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                          <Badge value={SCHED_STATUS_LABEL[s.last_status] || s.last_status || "已执行"} />
+                          <span className="crm-row-sub">{fmt(s.last_run_at)}</span>
+                        </div>
+                        {s.last_summary && <div className="crm-row-sub" style={{ marginTop: 3 }}>{s.last_summary}</div>}
+                      </>
+                    ) : (
+                      <span className="crm-row-sub">尚未运行</span>
+                    )}
+                  </td>
+                  <td>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <button type="button" onClick={() => void handleTriggerSchedule(s)}>
+                        <Play size={12} /> 立即触发
+                      </button>
+                      <button type="button" onClick={() => void handleToggleSchedule(s)}>
+                        {s.enabled ? "暂停" : "启用"}
+                      </button>
+                      <button type="button" onClick={() => void handleDeleteSchedule(s)}>
+                        <Trash2 size={12} /> 删除
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <Empty title="暂无定时同步规则" body="点击上方「按当前指挥条件保存为定时规则」即可让执行端后台零积分自动同步，或交由 WorkBuddy MCP 拉取执行。" />
+        )}
+      </Card>
+
+      {/* SECTION 2C: WorkBuddy Command Queue & Execution Receipts */}
+      <Card
+        title="WorkBuddy 指挥队列与执行回执"
+        subtitle="实时追踪从网页下发至 WorkBuddy（方案 1）或由定时规则触发（方案 3）的指令状态与知识库入库回执"
+        action={
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <Badge value={`待拉取 ${cmdCounts.pending ?? 0}`} />
+            <Badge value={`执行中 ${cmdCounts.running ?? 0}`} />
+            <Badge value={`已完成 ${cmdCounts.succeeded ?? 0}`} />
+            <button type="button" onClick={() => loadAll()}>
+              <RefreshCw size={13} /> 刷新回执
+            </button>
+          </div>
+        }
+      >
+        {commands.length > 0 ? (
+          <table>
+            <thead>
+              <tr>
+                <th>下发时间</th>
+                <th>通道与状态</th>
+                <th>目标与提示词</th>
+                <th>执行回执</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {commands.map((cmd) => (
+                <tr key={cmd.id}>
+                  <td>{fmt(cmd.created_at)}</td>
+                  <td>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <Badge value={cmd.dispatch_via === "workbuddy_mcp" ? "WorkBuddy MCP" : "本机执行端"} />
+                      <Badge value={CMD_STATUS_LABEL[cmd.status] || cmd.status} />
+                    </div>
+                    {cmd.schedule_name && <div className="crm-row-sub">来自规则：{cmd.schedule_name}</div>}
+                  </td>
+                  <td style={{ maxWidth: 380 }}>
+                    <div style={{ fontWeight: 500 }}>
+                      {cmd.target_mode === "tags"
+                        ? `标签：${(cmd.tags || []).join("、")}`
+                        : cmd.target_mode === "contact"
+                          ? `客户/群：${cmd.contact_name}`
+                          : "全部单聊"}
+                      {cmd.since_date ? `（${cmd.since_date} 起）` : ""}
+                    </div>
+                    <div className="crm-row-sub" style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                      {String(cmd.prompt || "").slice(0, 140)}
+                      {String(cmd.prompt || "").length > 140 ? "…" : ""}
+                    </div>
+                  </td>
+                  <td style={{ maxWidth: 280 }}>
+                    {cmd.result_summary || cmd.error_message ? (
+                      <>
+                        <div>{cmd.result_summary || cmd.error_message}</div>
+                        {(cmd.synced_contacts > 0 || cmd.kb_docs_written > 0) && (
+                          <div className="crm-row-sub">
+                            命中 {cmd.synced_contacts || 0} 位 · 写入知识库 {cmd.kb_docs_written || 0} 篇
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <span className="crm-row-sub">等待拉取或回报</span>
+                    )}
+                  </td>
+                  <td>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(String(cmd.prompt || ""));
+                          c.notify("已复制该指令提示词");
+                        }}
+                      >
+                        <Copy size={12} /> 复制
+                      </button>
+                      {cmd.status === "pending" && (
+                        <button type="button" onClick={() => void handleCancelCommand(cmd.id)}>
+                          <XCircle size={12} /> 取消
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <Empty title="暂无下发指令记录" body="点击上方「下发至 WorkBuddy 执行（方案 1）」或触发定时规则后，这里会实时追踪拉取状态与执行回执。" />
         )}
       </Card>
 

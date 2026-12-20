@@ -5,6 +5,7 @@ from datetime import date, timedelta
 import hashlib
 import hmac
 from pathlib import Path, PurePosixPath
+import re
 import secrets
 from typing import Any
 
@@ -879,3 +880,432 @@ def send_wecom_crm_reminders(app, db, user) -> dict[str, Any]:
             'message': f'企微 Webhook 推送失败：{exc}',
             'preview': message,
         }
+
+
+# ---------------------------------------------------------------------------
+# Scheme 1 + Scheme 3: WorkBuddy Command Queue (MCP pull) & Scheduled Rules
+# ---------------------------------------------------------------------------
+
+_HHMM_RE = re.compile(r'^([01]\d|2[0-3]):([0-5]\d)$')
+_DATE_RE = re.compile(r'^20\d{2}-\d{2}-\d{2}$')
+
+
+def _clean_tags_list(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        return [t.strip() for t in re.split(r'[,，、;；]+', raw) if t.strip()][:20]
+    if isinstance(raw, list):
+        return [str(t).strip() for t in raw if str(t).strip()][:20]
+    return []
+
+
+def _build_default_wb_prompt(
+    *,
+    target_mode: str,
+    tags: list[str],
+    contact_name: str,
+    since_date: str,
+    include_groups: bool,
+    save_dir: str,
+    command_id: str = '',
+) -> str:
+    try:
+        from executor import workbuddy_bridge as _wb
+        base = _wb.build_workbuddy_command_prompt(
+            target_mode=target_mode,
+            tags=tags,
+            contact_name=contact_name,
+            since_date=since_date,
+            include_groups=include_groups,
+            save_dir=save_dir,
+        )
+    except Exception:
+        out_dir = save_dir or '~/wx_archive'
+        base = f'请导出微信聊天记录到 "{out_dir}" 并通过 crm-wechat-sync 同步到 CRM 共享知识库「7-客户档案」。'
+    if command_id:
+        base += f'（完成后请通过 crm-wechat-sync MCP 的 crm_report_command_result 回报任务 {command_id} 的结果）'
+    return base
+
+
+def _owner_crm_records(db, user, kind: str) -> list[Record]:
+    rows = db.scalars(
+        select(Record)
+        .where(Record.kind == kind, Record.owner_id == user.id)
+        .order_by(Record.created_at.desc())
+    )
+    return [r for r in rows if live_record(r, kind)]
+
+
+def list_wb_commands(db, user, *, limit: int = 40) -> dict[str, Any]:
+    rows = _owner_crm_records(db, user, 'crm_wb_command')
+    counts = {'pending': 0, 'running': 0, 'succeeded': 0, 'failed': 0, 'cancelled': 0}
+    items = []
+    for r in rows:
+        st = str((r.payload or {}).get('status') or 'pending')
+        if st in counts:
+            counts[st] += 1
+        if len(items) < limit:
+            items.append(as_record(r))
+    return {'items': items, 'counts': counts, 'total': len(rows)}
+
+
+def create_wb_command(db, user, data: dict[str, Any], *, audit_fn=None) -> dict[str, Any]:
+    dispatch_via = str(data.get('dispatch_via') or 'workbuddy_mcp').strip()
+    if dispatch_via not in ('workbuddy_mcp', 'local_agent', 'hybrid'):
+        dispatch_via = 'workbuddy_mcp'
+    target_mode = str(data.get('target_mode') or 'all').strip()
+    if target_mode not in ('all', 'tags', 'contact'):
+        target_mode = 'all'
+    tags = _clean_tags_list(data.get('tags'))
+    contact_name = str(data.get('contact_name') or '').strip()[:120]
+    since_date = str(data.get('since_date') or '').strip()
+    if since_date and not _DATE_RE.match(since_date):
+        raise HTTPException(422, '起始日期格式需为 YYYY-MM-DD')
+    include_groups = bool(data.get('include_groups', False))
+    save_dir = str(data.get('save_dir') or '').strip()[:500]
+    custom_prompt = str(data.get('custom_prompt') or '').strip()[:2000]
+    schedule_id = str(data.get('schedule_id') or '').strip()[:80]
+    schedule_name = str(data.get('schedule_name') or '').strip()[:120]
+    initial_status = str(data.get('status') or 'pending').strip()
+    if initial_status not in ('pending', 'running', 'succeeded', 'failed', 'cancelled'):
+        initial_status = 'pending'
+
+    if target_mode == 'tags' and not tags and not custom_prompt:
+        raise HTTPException(422, '按标签导出时请至少选择一个微信标签或填写自定义提示词')
+    if target_mode == 'contact' and not contact_name and not custom_prompt:
+        raise HTTPException(422, '按指定客户/群导出时请填写微信名或群名')
+
+    cmd_id = uid()
+    prompt = custom_prompt or _build_default_wb_prompt(
+        target_mode=target_mode,
+        tags=tags,
+        contact_name=contact_name,
+        since_date=since_date,
+        include_groups=include_groups,
+        save_dir=save_dir,
+        command_id=cmd_id,
+    )
+    ts = now()
+    payload = {
+        'status': initial_status,
+        'dispatch_via': dispatch_via,
+        'target_mode': target_mode,
+        'tags': tags,
+        'contact_name': contact_name,
+        'since_date': since_date,
+        'include_groups': include_groups,
+        'save_dir': save_dir,
+        'prompt': prompt,
+        'custom_prompt': custom_prompt,
+        'schedule_id': schedule_id,
+        'schedule_name': schedule_name,
+        'executor_source': str(data.get('executor_source') or '').strip()[:60],
+        'result_summary': str(data.get('result_summary') or '').strip()[:1500],
+        'error_message': str(data.get('error_message') or '').strip()[:800],
+        'synced_contacts': int(data.get('synced_contacts') or 0),
+        'kb_docs_written': int(data.get('kb_docs_written') or 0),
+        'claimed_at': ts if initial_status == 'running' else None,
+        'finished_at': ts if initial_status in ('succeeded', 'failed', 'cancelled') else None,
+    }
+    row = Record(id=cmd_id, kind='crm_wb_command', ip_id=None, owner_id=user.id, payload=payload, created_at=ts, updated_at=ts)
+    db.add(row)
+    db.flush()
+    if audit_fn:
+        audit_fn(db, user, f'下发WorkBuddy/执行端同步指令（{dispatch_via}）', cmd_id)
+    return as_record(row)
+
+
+def cancel_wb_command(db, user, cmd_id: str) -> dict[str, Any]:
+    row = db.get(Record, cmd_id)
+    if not live_record(row, 'crm_wb_command') or row.owner_id != user.id:
+        raise HTTPException(404, '指令不存在或无权操作')
+    p = dict(row.payload or {})
+    if p.get('status') in ('succeeded', 'cancelled'):
+        return as_record(row)
+    p['status'] = 'cancelled'
+    p['finished_at'] = now()
+    p['result_summary'] = p.get('result_summary') or '已由用户手动取消'
+    row.payload = p
+    row.updated_at = now()
+    db.flush()
+    return as_record(row)
+
+
+def pull_wb_commands_for_bot(
+    db,
+    user,
+    *,
+    dispatch_via: str = 'any',
+    claim: bool = True,
+    limit: int = 5,
+) -> dict[str, Any]:
+    """Return oldest pending commands for WorkBuddy MCP or local agent scheduler."""
+    rows = list(
+        db.scalars(
+            select(Record)
+            .where(Record.kind == 'crm_wb_command', Record.owner_id == user.id)
+            .order_by(Record.created_at.asc())
+        )
+    )
+    wanted = (dispatch_via or 'any').strip()
+    matched: list[Record] = []
+    for r in rows:
+        if not live_record(r, 'crm_wb_command'):
+            continue
+        p = r.payload or {}
+        if p.get('status') != 'pending':
+            continue
+        via = str(p.get('dispatch_via') or 'workbuddy_mcp')
+        if wanted == 'workbuddy_mcp' and via not in ('workbuddy_mcp', 'hybrid'):
+            continue
+        if wanted == 'local_agent' and via not in ('local_agent', 'hybrid'):
+            continue
+        matched.append(r)
+        if len(matched) >= max(1, min(20, int(limit or 5))):
+            break
+
+    ts = now()
+    out_cmds = []
+    for r in matched:
+        if claim:
+            p = dict(r.payload or {})
+            p['status'] = 'running'
+            p['claimed_at'] = ts
+            p['executor_source'] = wanted if wanted != 'any' else 'workbuddy_mcp'
+            r.payload = p
+            r.updated_at = ts
+        out_cmds.append(as_record(r))
+    if claim and matched:
+        db.flush()
+
+    schedules = [as_record(s) for s in _owner_crm_records(db, user, 'crm_wb_schedule') if (s.payload or {}).get('enabled', True)]
+    return {
+        'ok': True,
+        'count': len(out_cmds),
+        'commands': out_cmds,
+        'active_schedules': schedules,
+    }
+
+
+def report_wb_command_result(db, user, cmd_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    row = db.get(Record, cmd_id)
+    if not live_record(row, 'crm_wb_command') or row.owner_id != user.id:
+        raise HTTPException(404, '指令不存在或无权回报')
+    status = str(data.get('status') or 'succeeded').strip()
+    if status not in ('succeeded', 'failed', 'running', 'pending'):
+        status = 'succeeded'
+    p = dict(row.payload or {})
+    p['status'] = status
+    if data.get('result_summary') is not None:
+        p['result_summary'] = str(data.get('result_summary') or '').strip()[:1500]
+    if data.get('error_message') is not None:
+        p['error_message'] = str(data.get('error_message') or '').strip()[:800]
+    if data.get('executor_source'):
+        p['executor_source'] = str(data.get('executor_source')).strip()[:60]
+    if data.get('synced_contacts') is not None:
+        try:
+            p['synced_contacts'] = int(data.get('synced_contacts') or 0)
+        except (TypeError, ValueError):
+            pass
+    if data.get('kb_docs_written') is not None:
+        try:
+            p['kb_docs_written'] = int(data.get('kb_docs_written') or 0)
+        except (TypeError, ValueError):
+            pass
+    if status in ('succeeded', 'failed'):
+        p['finished_at'] = now()
+    row.payload = p
+    row.updated_at = now()
+    db.flush()
+    return as_record(row)
+
+
+def list_wb_schedules(db, user) -> list[dict[str, Any]]:
+    return [as_record(r) for r in _owner_crm_records(db, user, 'crm_wb_schedule')]
+
+
+def upsert_wb_schedule(db, user, data: dict[str, Any], *, sched_id: str | None = None, audit_fn=None) -> dict[str, Any]:
+    existing: Record | None = None
+    if sched_id:
+        existing = db.get(Record, sched_id)
+        if not live_record(existing, 'crm_wb_schedule') or existing.owner_id != user.id:
+            raise HTTPException(404, '定时同步规则不存在或无权修改')
+    prev = dict(existing.payload or {}) if existing else {}
+
+    schedule_type = str(data.get('schedule_type', prev.get('schedule_type') or 'daily')).strip()
+    if schedule_type not in ('daily', 'interval_hours'):
+        schedule_type = 'daily'
+    run_time = str(data.get('run_time', prev.get('run_time') or '21:00')).strip()
+    if schedule_type == 'daily' and not _HHMM_RE.match(run_time):
+        raise HTTPException(422, '每日执行时间格式需为 HH:MM（例如 21:00）')
+    try:
+        interval_hours = int(data.get('interval_hours', prev.get('interval_hours') or 6))
+    except (TypeError, ValueError):
+        interval_hours = 6
+    interval_hours = max(1, min(168, interval_hours))
+
+    executor_mode = str(data.get('executor_mode', prev.get('executor_mode') or 'local_agent')).strip()
+    if executor_mode not in ('local_agent', 'workbuddy_mcp'):
+        executor_mode = 'local_agent'
+
+    target_mode = str(data.get('target_mode', prev.get('target_mode') or 'all')).strip()
+    if target_mode not in ('all', 'tags', 'contact'):
+        target_mode = 'all'
+    tags = _clean_tags_list(data.get('tags')) if 'tags' in data else list(prev.get('tags') or [])
+    contact_name = str(data.get('contact_name', prev.get('contact_name') or '')).strip()[:120]
+    try:
+        lookback_days = int(data.get('lookback_days', prev.get('lookback_days', 3)))
+    except (TypeError, ValueError):
+        lookback_days = 3
+    lookback_days = max(0, min(365, lookback_days))
+    since_date = str(data.get('since_date', prev.get('since_date') or '')).strip()
+    if since_date and not _DATE_RE.match(since_date):
+        raise HTTPException(422, '起始日期格式需为 YYYY-MM-DD')
+    include_groups = bool(data.get('include_groups', prev.get('include_groups', False)))
+    save_dir = str(data.get('save_dir', prev.get('save_dir') or '')).strip()[:500]
+    custom_prompt = str(data.get('custom_prompt', prev.get('custom_prompt') or '')).strip()[:2000]
+    enabled = bool(data.get('enabled', prev.get('enabled', True)))
+
+    if target_mode == 'tags' and not tags:
+        raise HTTPException(422, '按标签定时同步时请至少配置一个标签')
+    if target_mode == 'contact' and not contact_name:
+        raise HTTPException(422, '按指定客户/群定时同步时请填写微信名称')
+
+    default_name = (
+        f"每日 {run_time} 微信同步" if schedule_type == 'daily' else f"每 {interval_hours} 小时微信同步"
+    )
+    name = str(data.get('name', prev.get('name') or '')).strip()[:80] or default_name
+
+    payload = {
+        'name': name,
+        'enabled': enabled,
+        'schedule_type': schedule_type,
+        'run_time': run_time,
+        'interval_hours': interval_hours,
+        'executor_mode': executor_mode,
+        'target_mode': target_mode,
+        'tags': tags,
+        'contact_name': contact_name,
+        'lookback_days': lookback_days,
+        'since_date': since_date,
+        'include_groups': include_groups,
+        'save_dir': save_dir,
+        'custom_prompt': custom_prompt,
+        'last_run_at': prev.get('last_run_at'),
+        'last_status': prev.get('last_status'),
+        'last_summary': prev.get('last_summary') or '',
+        'run_count': int(prev.get('run_count') or 0),
+    }
+    ts = now()
+    if existing:
+        existing.payload = payload
+        existing.updated_at = ts
+        db.flush()
+        return as_record(existing)
+
+    row = Record(kind='crm_wb_schedule', ip_id=None, owner_id=user.id, payload=payload, created_at=ts, updated_at=ts)
+    db.add(row)
+    db.flush()
+    if audit_fn:
+        audit_fn(db, user, f'创建微信定时同步规则「{name}」（{executor_mode}）', row.id)
+    return as_record(row)
+
+
+def delete_wb_schedule(db, user, sched_id: str) -> dict[str, Any]:
+    row = db.get(Record, sched_id)
+    if not live_record(row, 'crm_wb_schedule') or row.owner_id != user.id:
+        raise HTTPException(404, '定时同步规则不存在或无权删除')
+    mark_deleted(row, user.id)
+    return {'deleted': sched_id}
+
+
+def trigger_wb_schedule_now(db, user, sched_id: str, *, audit_fn=None) -> dict[str, Any]:
+    row = db.get(Record, sched_id)
+    if not live_record(row, 'crm_wb_schedule') or row.owner_id != user.id:
+        raise HTTPException(404, '定时同步规则不存在或无权触发')
+    p = row.payload or {}
+    lookback_days = int(p.get('lookback_days') or 0)
+    eff_since = (
+        (date.fromisoformat(business_today()) - timedelta(days=lookback_days)).isoformat()
+        if lookback_days > 0
+        else str(p.get('since_date') or '')
+    )
+    dispatch_via = 'workbuddy_mcp' if p.get('executor_mode') == 'workbuddy_mcp' else 'local_agent'
+    cmd = create_wb_command(
+        db,
+        user,
+        {
+            'dispatch_via': dispatch_via,
+            'target_mode': p.get('target_mode') or 'all',
+            'tags': p.get('tags') or [],
+            'contact_name': p.get('contact_name') or '',
+            'since_date': eff_since,
+            'include_groups': bool(p.get('include_groups', False)),
+            'save_dir': p.get('save_dir') or '',
+            'custom_prompt': p.get('custom_prompt') or '',
+            'schedule_id': row.id,
+            'schedule_name': p.get('name') or '',
+        },
+        audit_fn=audit_fn,
+    )
+    return {'ok': True, 'schedule': as_record(row), 'command': cmd}
+
+
+def record_wb_schedule_run(db, user, sched_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    row = db.get(Record, sched_id)
+    if not live_record(row, 'crm_wb_schedule') or row.owner_id != user.id:
+        raise HTTPException(404, '定时同步规则不存在或无权上报')
+    status = str(data.get('status') or 'succeeded').strip()
+    if status not in ('succeeded', 'failed', 'idle_no_files', 'needs_export_source'):
+        status = 'succeeded'
+    summary = str(data.get('summary') or '').strip()[:1500]
+    ts = now()
+    p = dict(row.payload or {})
+    p['last_run_at'] = ts
+    p['last_status'] = status
+    p['last_summary'] = summary
+    p['run_count'] = int(p.get('run_count') or 0) + 1
+    row.payload = p
+    row.updated_at = ts
+    db.flush()
+
+    cmd_id = str(data.get('command_id') or '').strip()
+    if cmd_id:
+        try:
+            report_wb_command_result(
+                db,
+                user,
+                cmd_id,
+                {
+                    'status': 'succeeded' if status in ('succeeded', 'idle_no_files') else 'failed',
+                    'result_summary': summary,
+                    'error_message': '' if status in ('succeeded', 'idle_no_files') else summary,
+                    'executor_source': str(data.get('executor_source') or 'local_agent_scheduler'),
+                    'synced_contacts': int(data.get('matched') or data.get('synced_contacts') or 0),
+                    'kb_docs_written': int(data.get('kb_docs') or data.get('kb_docs_written') or 0),
+                },
+            )
+        except HTTPException:
+            pass
+    else:
+        create_wb_command(
+            db,
+            user,
+            {
+                'dispatch_via': 'local_agent' if p.get('executor_mode') != 'workbuddy_mcp' else 'workbuddy_mcp',
+                'status': 'succeeded' if status in ('succeeded', 'idle_no_files') else 'failed',
+                'target_mode': p.get('target_mode') or 'all',
+                'tags': p.get('tags') or [],
+                'contact_name': p.get('contact_name') or '',
+                'since_date': str(data.get('since_date') or p.get('since_date') or ''),
+                'include_groups': bool(p.get('include_groups', False)),
+                'save_dir': str(data.get('save_dir') or p.get('save_dir') or ''),
+                'schedule_id': row.id,
+                'schedule_name': p.get('name') or '',
+                'executor_source': str(data.get('executor_source') or 'local_agent_scheduler'),
+                'result_summary': summary,
+                'error_message': '' if status in ('succeeded', 'idle_no_files') else summary,
+                'synced_contacts': int(data.get('matched') or data.get('synced_contacts') or 0),
+                'kb_docs_written': int(data.get('kb_docs') or data.get('kb_docs_written') or 0),
+            },
+        )
+    return {'ok': True, 'schedule': as_record(row)}

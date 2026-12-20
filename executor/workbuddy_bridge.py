@@ -8,18 +8,24 @@ Zero third-party dependencies (Python 3.9+ stdlib only).
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import stat
 import subprocess
 import sys
+import threading
+import time
 from typing import Any
+import urllib.error
+from urllib.parse import urlparse
+import urllib.request
 
-WORKBUDDY_SKILL_VERSION = "1.2.0"
+WORKBUDDY_SKILL_VERSION = "1.3.0"
 
 SYNC_TO_CRM_SCRIPT = r'''#!/usr/bin/env python3
 """Zero-dependency local WeChat archive -> CRM incremental pusher for WorkBuddy."""
@@ -370,6 +376,382 @@ if __name__ == "__main__":
 '''
 
 
+CRM_MCP_SERVER_SCRIPT = r'''#!/usr/bin/env python3
+"""Zero-dependency official stdio MCP Server for Tencent WorkBuddy (`crm-wechat-sync`).
+
+Registered automatically in `~/.workbuddy/mcp.json` under `mcpServers.crm-wechat-sync`.
+Reads live `server_url`, `sync_token`, and `archive_dir` from `~/.workbuddy/skills/crm-wechat-sync/config.json`
+so secrets are never stored in `mcp.json` and token rotations take effect immediately.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import urllib.error
+from urllib.parse import urlparse
+import urllib.request
+
+SERVER_INFO = {"name": "crm-wechat-sync", "version": "1.3.0"}
+DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+SKILL_DIR = Path(__file__).resolve().parent.parent
+CONFIG_PATH = SKILL_DIR / "config.json"
+SYNC_SCRIPT_PATH = Path(__file__).resolve().parent / "sync_to_crm.py"
+
+
+def _urlopen(req: urllib.request.Request, *, timeout: int = 60):
+    host = (urlparse(req.full_url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _load_cfg() -> dict:
+    if not CONFIG_PATH.is_file():
+        return {}
+    try:
+        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _api_json(method: str, path: str, payload: dict | None = None, *, timeout: int = 60) -> dict:
+    cfg = _load_cfg()
+    server = str(cfg.get("server_url") or "").strip().rstrip("/")
+    token = str(cfg.get("sync_token") or "").strip()
+    if not server or not token or token.startswith("<"):
+        raise RuntimeError(f"尚未完成 CRM 同步密钥配置，请在 CRM 页面点击「一键安装技能与 MCP」（配置文件：{CONFIG_PATH}）")
+    url = server + path
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {"X-CRM-Sync-Token": token}
+    if body is not None:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with _urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_text = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"CRM 服务端返回 HTTP {exc.code}: {err_text[:400]}") from exc
+
+
+TOOLS_SPEC = [
+    {
+        "name": "crm_pull_pending_commands",
+        "description": "从获客空间 CRM 网页端拉取待执行的微信导出/归纳指令（含标签、客户名/群名、起始日期、保存目录和完整提示词）以及生效中的定时同步规则。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dispatch_via": {
+                    "type": "string",
+                    "description": "拉取渠道过滤：workbuddy_mcp（默认）或 any",
+                    "default": "workbuddy_mcp",
+                },
+                "claim": {
+                    "type": "boolean",
+                    "description": "是否同时将拉取到的待办指令标记为执行中（默认 true）",
+                    "default": True,
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "单次最多拉取条数（默认 5）",
+                    "default": 5,
+                },
+            },
+        },
+    },
+    {
+        "name": "crm_report_command_result",
+        "description": "向 CRM 网页端回传指令执行结果（成功/失败、摘要、同步客户数与写入知识库篇数），实时更新网页端指令队列状态。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command_id": {"type": "string", "description": "指令 ID（来自 crm_pull_pending_commands）"},
+                "status": {"type": "string", "enum": ["succeeded", "failed"], "description": "执行结果状态"},
+                "result_summary": {"type": "string", "description": "向用户展示的执行结果摘要"},
+                "error_message": {"type": "string", "description": "失败时的错误详情（可选）"},
+                "synced_contacts": {"type": "integer", "description": "本次命中的客户数（可选）"},
+                "kb_docs_written": {"type": "integer", "description": "本次写入共享知识库 7-客户档案 的文档数（可选）"},
+            },
+            "required": ["command_id", "status", "result_summary"],
+        },
+    },
+    {
+        "name": "crm_push_wechat_chats",
+        "description": "将微信聊天记录推送至 CRM 共享知识库「7-客户档案/<微信名称>」并生成 AI 检阅摘要。支持三种输入：1) 直接传 wechat_name + raw_text 文本；2) 传单个 file_path 文件；3) 传本地导出目录 archive_dir 并按 tags/contact/since_date 筛选。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "wechat_name": {"type": "string", "description": "直接推送单条会话时的客户微信名或群名"},
+                "raw_text": {"type": "string", "description": "直接推送单条会话时的聊天记录正文（Markdown/纯文本）"},
+                "wechat_tags": {"type": "array", "items": {"type": "string"}, "description": "客户标签列表（可选）"},
+                "archive_dir": {"type": "string", "description": "本地微信导出目录路径（留空默认取 config.json 的 archive_dir）"},
+                "file_path": {"type": "string", "description": "单个聊天记录文件路径（.md/.txt/.csv）"},
+                "tags": {"type": "string", "description": "按标签筛选（逗号分隔，可选）"},
+                "contact": {"type": "string", "description": "按指定客户或群名筛选（可选）"},
+                "since_date": {"type": "string", "description": "起始日期 YYYY-MM-DD（可选）"},
+                "include_groups": {"type": "boolean", "description": "是否包含群聊（默认 false）", "default": False},
+                "force": {"type": "boolean", "description": "忽略增量游标强制重推（默认 true）", "default": True},
+            },
+        },
+    },
+    {
+        "name": "crm_query_customer_archive",
+        "description": "按客户姓名或微信名称查询 CRM 中的客户档案、跟进级别、下次跟进时间与已登记保单信息。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "wechat_name": {"type": "string", "description": "客户微信名称或姓名"},
+            },
+            "required": ["wechat_name"],
+        },
+    },
+    {
+        "name": "crm_list_schedules",
+        "description": "查询 CRM 网页端配置的所有微信定时同步规则（含标签、客户、起始回看天数、保存目录与上次执行状态）。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+def _handle_tool_call(name: str, args: dict) -> dict:
+    if name == "crm_pull_pending_commands":
+        return _api_json(
+            "POST",
+            "/api/crm/bot/commands/pull",
+            {
+                "dispatch_via": str(args.get("dispatch_via") or "workbuddy_mcp"),
+                "claim": bool(args.get("claim", True)),
+                "limit": int(args.get("limit") or 5),
+            },
+        )
+
+    if name == "crm_report_command_result":
+        cmd_id = str(args.get("command_id") or "").strip()
+        if not cmd_id:
+            raise ValueError("缺少 command_id")
+        return _api_json(
+            "POST",
+            f"/api/crm/bot/commands/{cmd_id}/report",
+            {
+                "status": str(args.get("status") or "succeeded"),
+                "result_summary": str(args.get("result_summary") or ""),
+                "error_message": str(args.get("error_message") or ""),
+                "executor_source": "workbuddy_mcp",
+                "synced_contacts": int(args.get("synced_contacts") or 0),
+                "kb_docs_written": int(args.get("kb_docs_written") or 0),
+            },
+        )
+
+    if name == "crm_query_customer_archive":
+        qname = str(args.get("wechat_name") or "").strip()
+        if not qname:
+            raise ValueError("请提供 wechat_name")
+        return _api_json("POST", "/api/crm/bot/query", {"wechat_name": qname})
+
+    if name == "crm_list_schedules":
+        return _api_json("GET", "/api/crm/bot/schedules")
+
+    if name == "crm_push_wechat_chats":
+        raw_text = str(args.get("raw_text") or "").strip()
+        wechat_name = str(args.get("wechat_name") or "").strip()
+        if raw_text and wechat_name:
+            tags_val = args.get("wechat_tags") if isinstance(args.get("wechat_tags"), list) else []
+            digest = hashlib.sha256(f"{wechat_name}\n{raw_text}".encode("utf-8")).hexdigest()
+            return _api_json(
+                "POST",
+                "/api/crm/wechat-sync/push",
+                {
+                    "channel": "workbuddy_mcp",
+                    "force": bool(args.get("force", True)),
+                    "skip_filter": True,
+                    "conversations": [
+                        {
+                            "wechat_name": wechat_name,
+                            "wechat_tags": [str(t).strip() for t in tags_val if str(t).strip()],
+                            "raw_text": raw_text[:150000],
+                            "file_name": f"{wechat_name}.md",
+                            "content_hash": digest,
+                        }
+                    ],
+                },
+                timeout=120,
+            )
+
+        cfg = _load_cfg()
+        cmd = [sys.executable, str(SYNC_SCRIPT_PATH), "--channel", "workbuddy_mcp"]
+        file_path = str(args.get("file_path") or "").strip()
+        if file_path:
+            cmd += ["--file", file_path]
+            if wechat_name:
+                cmd += ["--wechat-name", wechat_name]
+        else:
+            arch = str(args.get("archive_dir") or cfg.get("archive_dir") or "").strip()
+            if not arch:
+                raise ValueError("请传入 archive_dir、file_path 或 wechat_name + raw_text")
+            cmd += ["--archive-dir", arch]
+        if args.get("tags"):
+            cmd += ["--tags", str(args["tags"]), "--skip-filter"]
+        if args.get("contact"):
+            cmd += ["--contact", str(args["contact"]), "--skip-filter"]
+        if args.get("since_date"):
+            cmd += ["--since", str(args["since_date"])]
+        if args.get("include_groups"):
+            cmd.append("--include-groups")
+        if args.get("force", True):
+            cmd.append("--force")
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        out = (proc.stdout or "").strip()
+        for line in reversed(out.splitlines()):
+            if line.strip().startswith("{"):
+                try:
+                    parsed = json.loads(line.strip())
+                    if proc.returncode == 0 and parsed.get("ok"):
+                        return parsed
+                    raise RuntimeError(parsed.get("error") or out)
+                except json.JSONDecodeError:
+                    pass
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or out or "sync_to_crm.py 执行失败")[-400:])
+        return {"ok": True, "output": out}
+
+    raise ValueError(f"未知 MCP 工具: {name}")
+
+
+def _write_rpc(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _dispatch_message(msg: dict) -> None:
+    method = str(msg.get("method") or "")
+    msg_id = msg.get("id")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    # JSON-RPC notifications have no id and require no response
+    if msg_id is None:
+        return
+
+    try:
+        if method == "initialize":
+            client_ver = str(params.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION)
+            _write_rpc({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "protocolVersion": client_ver,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": SERVER_INFO,
+                },
+            })
+            return
+
+        if method == "ping":
+            _write_rpc({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+            return
+
+        if method == "tools/list":
+            _write_rpc({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS_SPEC}})
+            return
+
+        if method == "tools/call":
+            tool_name = str(params.get("name") or "")
+            tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            try:
+                data = _handle_tool_call(tool_name, tool_args)
+                _write_rpc({
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}],
+                        "isError": False,
+                    },
+                })
+            except Exception as exc:
+                _write_rpc({
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)}],
+                        "isError": True,
+                    },
+                })
+            return
+
+        _write_rpc({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        })
+    except Exception as exc:
+        _write_rpc({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32603, "message": str(exc)},
+        })
+
+
+def _serve_stdio() -> int:
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        raw = line.strip()
+        if not raw:
+            continue
+        # Support Content-Length framed clients if any
+        if raw.lower().startswith("content-length:"):
+            try:
+                length = int(raw.split(":", 1)[1].strip())
+            except ValueError:
+                continue
+            while True:
+                hdr = sys.stdin.readline()
+                if not hdr or hdr in ("\r\n", "\n"):
+                    break
+            body = sys.stdin.read(length)
+            if not body:
+                break
+            raw = body.strip()
+        try:
+            msg = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(msg, dict):
+            _dispatch_message(msg)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="WorkBuddy CRM WeChat Sync MCP Server")
+    parser.add_argument("--self-test", action="store_true", help="验证配置与 CRM 连通性")
+    args = parser.parse_args()
+    if args.self_test:
+        res = _api_json("GET", "/api/crm/bot/schedules")
+        print(json.dumps({"ok": True, "server_info": SERVER_INFO, "tools": [t["name"] for t in TOOLS_SPEC], "schedules_count": len(res.get("items") or [])}, ensure_ascii=False))
+        return 0
+    return _serve_stdio()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def build_workbuddy_recurring_mcp_prompt() -> str:
+    return (
+        "请调用 crm-wechat-sync MCP 的 crm_pull_pending_commands 工具检查 CRM 网页端是否有待执行的微信导出或同步指令。"
+        "如果没有待执行指令，直接回复「暂无新指令」即可结束；"
+        "如果有待执行指令，请严格按照指令中的 prompt、保存目录(save_dir)、标签(tags)、客户/群名(contact_name)与起始日期(since_date)执行导出和整理，"
+        "完成后调用 crm_push_wechat_chats 将聊天记录写入 CRM 共享知识库「7-客户档案」，"
+        "最后务必调用 crm_report_command_result 把 command_id、status 和执行摘要回报给 CRM 网页端。"
+    )
+
+
 def build_skill_markdown(server_url: str, default_archive_dir: str = "") -> str:
     clean_url = (server_url or "http://127.0.0.1:8787").rstrip("/")
     sample_dir = default_archive_dir or ("D:\\wx_archive" if platform.system().lower().startswith("win") else "~/wx_archive")
@@ -436,6 +818,7 @@ def build_skill_files_dict(
     return {
         "SKILL.md": build_skill_markdown(clean_url, default_dir),
         "scripts/sync_to_crm.py": SYNC_TO_CRM_SCRIPT,
+        "scripts/crm_mcp_server.py": CRM_MCP_SERVER_SCRIPT,
         "config.example.json": config_example,
     }
 
@@ -562,6 +945,21 @@ def get_workbuddy_local_status() -> dict[str, Any]:
 
     wb_app_found = wb_root.is_dir() or (sys_name == "darwin" and Path("/Applications/WorkBuddy.app").exists())
     wechat_cli = shutil.which("wechat-cli") or ""
+    mcp_cfg_path = wb_root / "mcp.json"
+    mcp_script_path = crm_skill_dir / "scripts" / "crm_mcp_server.py"
+    mcp_registered = False
+    mcp_enabled = False
+    mcp_command = ""
+    if mcp_cfg_path.is_file():
+        try:
+            mcp_doc = json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
+            entry = (mcp_doc.get("mcpServers") or {}).get("crm-wechat-sync")
+            if isinstance(entry, dict) and entry.get("command"):
+                mcp_registered = True
+                mcp_enabled = not bool(entry.get("disabled", False))
+                mcp_command = str(entry.get("command") or "")
+        except Exception:
+            pass
 
     cfg_data: dict[str, Any] = {}
     if crm_cfg_path.is_file():
@@ -573,11 +971,11 @@ def get_workbuddy_local_status() -> dict[str, Any]:
     has_token = bool(str(cfg_data.get("sync_token") or "").strip()) and not str(cfg_data.get("sync_token") or "").startswith("<")
     can_direct_export = bool((sys_name.startswith("win") and wx4_by_person.is_file()) or wechat_cli)
     if can_direct_export:
-        export_hint = "本机已具备直接导出本地微信聊天记录并推送的能力"
+        export_hint = "本机已具备直接导出本地微信聊天记录并推送的能力（支持执行端零积分定时调度 + WorkBuddy 官方 MCP 联动）"
     elif sys_name == "darwin":
-        export_hint = "当前为 macOS 设备：支持弹窗自选保存目录、一键安装 WorkBuddy 技能及将保存目录内已导出记录精准推送至知识库；直接解密微信 4.x 需在 Windows + 微信 4.x 端执行，或通过 WorkBuddy/微信导出的文件放入保存目录后一键归档。"
+        export_hint = "当前为 macOS 设备：已支持 WorkBuddy 官方 MCP 自动拉取网页指令、一键唤起 WorkBuddy、原生目录弹窗，以及定时监控保存目录中的导出文件自动归档至「7-客户档案」；直接解密本机微信 4.x 数据库需在 Windows + 微信 4.x 端执行。"
     else:
-        export_hint = "未检测到 wx4-chat-reader 或 wechat-cli；已支持扫描指定保存目录中的导出记录并同步至知识库。"
+        export_hint = "未检测到 wx4-chat-reader 或 wechat-cli；已支持 WorkBuddy 官方 MCP 联动及定时监控保存目录自动归档。"
 
     return {
         "os_platform": sys_name,
@@ -600,6 +998,202 @@ def get_workbuddy_local_status() -> dict[str, Any]:
         "wechat_cli_installed": bool(wechat_cli),
         "can_direct_export_wechat": can_direct_export,
         "export_capability_hint": export_hint,
+        "mcp_config_path": str(mcp_cfg_path),
+        "mcp_server_script": str(mcp_script_path),
+        "mcp_registered": mcp_registered and mcp_script_path.is_file(),
+        "mcp_enabled": mcp_registered and mcp_enabled and mcp_script_path.is_file(),
+        "mcp_command": mcp_command,
+        "workbuddy_recurring_prompt": build_workbuddy_recurring_mcp_prompt(),
+        "scheduler": get_local_scheduler_status(),
+    }
+
+
+def _find_python_for_mcp() -> str:
+    """Resolve a stable executable Python 3 interpreter (prefer WorkBuddy's own bundled Python)."""
+    wb_py_root = Path.home() / ".workbuddy" / "binaries" / "python"
+    if wb_py_root.is_dir():
+        cands = []
+        for cand in sorted(wb_py_root.rglob("python*")):
+            if not cand.is_file():
+                continue
+            if not re.fullmatch(r"python(\d+(\.\d+)?)?(\.exe)?", cand.name.lower()):
+                continue
+            if "man" in cand.parts or "share" in cand.parts:
+                continue
+            if not (cand.suffix.lower() == ".exe" or os.access(cand, os.X_OK)):
+                continue
+            cands.append(cand)
+        if cands:
+            return str(cands[-1])
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for mac_cand in ("/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"):
+        if Path(mac_cand).is_file():
+            return mac_cand
+    return sys.executable
+
+
+def _smoke_test_mcp_stdio(python_bin: str, script_path: Path) -> tuple[bool, list[str], str]:
+    """Spawn crm_mcp_server.py and verify standard JSON-RPC initialize + tools/list handshake."""
+    init_req = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "acq-smoke", "version": "1.0"}},
+    })
+    list_req = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    try:
+        proc = subprocess.run(
+            [python_bin, str(script_path)],
+            input=f"{init_req}\n{list_req}\n",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip().startswith("{")]
+        tools: list[str] = []
+        init_ok = False
+        for ln in lines:
+            obj = json.loads(ln)
+            if obj.get("id") == 1 and isinstance(obj.get("result"), dict):
+                init_ok = True
+            if obj.get("id") == 2 and isinstance(obj.get("result"), dict):
+                tools = [str(t.get("name") or "") for t in (obj["result"].get("tools") or []) if isinstance(t, dict)]
+        if init_ok and tools:
+            return True, tools, ""
+        return False, tools, (proc.stderr or proc.stdout or "MCP 握手响应异常")[:240]
+    except Exception as exc:
+        return False, [], str(exc)
+
+
+def register_workbuddy_mcp_server(
+    *,
+    server_url: str = "",
+    sync_token: str = "",
+    archive_dir: str = "",
+) -> dict[str, Any]:
+    """Ensure crm_mcp_server.py exists and safely merge `crm-wechat-sync` into `~/.workbuddy/mcp.json`."""
+    wb_root = Path.home() / ".workbuddy"
+    wb_root.mkdir(parents=True, exist_ok=True)
+    skill_dir = wb_root / "skills" / "crm-wechat-sync"
+    mcp_script = skill_dir / "scripts" / "crm_mcp_server.py"
+
+    # Always make sure skill scripts & config.json are up to date (avoid recursion via register_mcp=False)
+    install_workbuddy_crm_skill(
+        server_url=server_url,
+        sync_token=sync_token,
+        archive_dir=archive_dir,
+        register_mcp=False,
+    )
+
+    py_bin = _find_python_for_mcp()
+    mcp_cfg_path = wb_root / "mcp.json"
+    doc: dict[str, Any] = {}
+    if mcp_cfg_path.is_file():
+        try:
+            parsed = json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                doc = parsed
+        except Exception:
+            doc = {}
+    servers = doc.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+        doc["mcpServers"] = servers
+
+    servers["crm-wechat-sync"] = {
+        "type": "stdio",
+        "command": py_bin,
+        "args": [str(mcp_script)],
+        "disabled": False,
+    }
+    tmp_path = wb_root / ".mcp.json.tmp"
+    tmp_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, mcp_cfg_path)
+
+    verified, tool_names, err_msg = _smoke_test_mcp_stdio(py_bin, mcp_script)
+    return {
+        "ok": True,
+        "mcp_config_path": str(mcp_cfg_path),
+        "mcp_server_script": str(mcp_script),
+        "mcp_command": py_bin,
+        "mcp_verified": verified,
+        "tool_names": tool_names,
+        "verify_error": err_msg,
+        "restart_hint": "已写入 ~/.workbuddy/mcp.json；如 WorkBuddy 当前已打开，重启一次 WorkBuddy 即可在 MCP 工具列表中看到 crm-wechat-sync（共 5 个工具）。",
+        "status": get_workbuddy_local_status(),
+    }
+
+
+def launch_workbuddy_with_prompt(prompt: str = "") -> dict[str, Any]:
+    """Copy prompt to OS clipboard and bring Tencent WorkBuddy desktop app to the foreground."""
+    sys_name = platform.system().lower()
+    copied = False
+    clean_prompt = str(prompt or "").strip()
+    if clean_prompt:
+        try:
+            if sys_name == "darwin":
+                subprocess.run(["pbcopy"], input=clean_prompt, text=True, timeout=5, check=True)
+                copied = True
+            elif sys_name.startswith("win"):
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", "Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
+                    input=clean_prompt,
+                    text=True,
+                    timeout=5,
+                    check=True,
+                )
+                copied = True
+            else:
+                for clip_cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"]):
+                    if shutil.which(clip_cmd[0]):
+                        subprocess.run(clip_cmd, input=clean_prompt, text=True, timeout=5, check=True)
+                        copied = True
+                        break
+        except Exception:
+            copied = False
+
+    launched = False
+    launch_detail = ""
+    try:
+        if sys_name == "darwin":
+            if Path("/Applications/WorkBuddy.app").exists():
+                proc = subprocess.run(["open", "-a", "WorkBuddy"], capture_output=True, text=True, timeout=10)
+                launched = proc.returncode == 0
+                launch_detail = (proc.stderr or "").strip()
+            if not launched:
+                proc = subprocess.run(["open", "workbuddy://"], capture_output=True, text=True, timeout=10)
+                launched = proc.returncode == 0
+                launch_detail = (proc.stderr or "").strip()
+        elif sys_name.startswith("win"):
+            subprocess.Popen(["cmd", "/c", "start", "", "workbuddy://"], shell=False)
+            launched = True
+        else:
+            if shutil.which("xdg-open"):
+                subprocess.Popen(["xdg-open", "workbuddy://"])
+                launched = True
+    except Exception as exc:
+        launch_detail = str(exc)
+
+    paste_shortcut = "Cmd+V" if sys_name == "darwin" else "Ctrl+V"
+    msg = (
+        f"已将指令复制到剪贴板并唤起 WorkBuddy 客户端，直接在对话框按 {paste_shortcut} 回车即可执行"
+        if (launched and copied)
+        else (
+            "已唤起 WorkBuddy 客户端（请粘贴指令执行）"
+            if launched
+            else f"已复制指令到剪贴板，但未检测到已安装的 WorkBuddy 桌面客户端（{launch_detail or '请手动打开 WorkBuddy'}）"
+        )
+    )
+    return {
+        "ok": launched or copied,
+        "launched": launched,
+        "copied_to_clipboard": copied,
+        "message": msg,
     }
 
 
@@ -610,6 +1204,7 @@ def install_workbuddy_crm_skill(
     archive_dir: str = "",
     files: dict[str, str] | None = None,
     init_wx4_venv: bool = False,
+    register_mcp: bool = True,
 ) -> dict[str, Any]:
     """Install/update `~/.workbuddy/skills/crm-wechat-sync/` & write `config.json` in one step."""
     skills_root = Path.home() / ".workbuddy" / "skills"
@@ -676,21 +1271,39 @@ def install_workbuddy_crm_skill(
             except Exception as exc:
                 wx4_init_msg = f"wx4-chat-reader 初始化跳过：{exc}"
 
+    mcp_info: dict[str, Any] = {}
+    if register_mcp:
+        try:
+            mcp_info = register_workbuddy_mcp_server(
+                server_url=final_server,
+                sync_token=final_token,
+                archive_dir=final_dir,
+            )
+        except Exception as exc:
+            mcp_info = {"ok": False, "error": str(exc)}
+
     return {
         "ok": True,
         "skill_dir": str(skill_dir),
         "written_files": written,
         "wx4_init_message": wx4_init_msg,
+        "mcp_registered": bool(mcp_info.get("ok")) if register_mcp else False,
+        "mcp_verified": bool(mcp_info.get("mcp_verified")) if register_mcp else False,
+        "mcp_tool_names": mcp_info.get("tool_names") or [],
         "status": get_workbuddy_local_status(),
     }
 
 
 def ensure_bundled_skill_on_startup(server_url: str = "") -> None:
-    """Called when the desktop agent starts up so installer users get crm-wechat-sync automatically."""
+    """Called when the desktop agent starts up so installer users get crm-wechat-sync + MCP automatically."""
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("ACQ_SKIP_USER_ENV") == "1":
+        return
     try:
-        skill_script = Path.home() / ".workbuddy" / "skills" / "crm-wechat-sync" / "scripts" / "sync_to_crm.py"
-        if not skill_script.is_file():
-            install_workbuddy_crm_skill(server_url=server_url)
+        skill_dir = Path.home() / ".workbuddy" / "skills" / "crm-wechat-sync"
+        skill_script = skill_dir / "scripts" / "sync_to_crm.py"
+        mcp_script = skill_dir / "scripts" / "crm_mcp_server.py"
+        if not skill_script.is_file() or not mcp_script.is_file():
+            install_workbuddy_crm_skill(server_url=server_url, register_mcp=True)
     except Exception:
         pass
 
@@ -737,18 +1350,7 @@ def build_workbuddy_command_prompt(
 
 
 def _find_python_for_script() -> str:
-    if not getattr(sys, "frozen", False):
-        return sys.executable
-    for name in ("python3", "python"):
-        found = shutil.which(name)
-        if found:
-            return found
-    wb_py_root = Path.home() / ".workbuddy" / "binaries" / "python"
-    if wb_py_root.is_dir():
-        for cand in wb_py_root.rglob("python*"):
-            if cand.is_file() and cand.name in ("python", "python3", "python.exe"):
-                return str(cand)
-    return sys.executable
+    return _find_python_for_mcp()
 
 
 def _has_chat_files_in_dir(root: Path, *, include_groups: bool) -> int:
@@ -952,3 +1554,346 @@ def run_workbuddy_export_command(
             "workbuddy_prompt": prompt_text,
             "error": str(exc),
         }
+
+
+# ---------------------------------------------------------------------------
+# Scheme 3: Built-in Local Agent Scheduler (zero WorkBuddy UI / credits)
+# ---------------------------------------------------------------------------
+
+_SCHEDULER_LOCK = threading.Lock()
+_SCHEDULER_INSTANCE: "CrmWechatScheduler | None" = None
+
+
+def _http_bot_json(server_url: str, sync_token: str, method: str, path: str, payload: dict[str, Any] | None = None, *, timeout: int = 30) -> dict[str, Any]:
+    url = server_url.rstrip("/") + path
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {"X-CRM-Sync-Token": sync_token}
+    if body is not None:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    host = (urlparse(url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+class CrmWechatScheduler:
+    """Background scheduler inside vcat_agent v3.5+ executing CRM `local_agent` schedules & queued commands."""
+
+    def __init__(self, state_dir: Path | None = None, *, poll_interval_sec: float = 30.0) -> None:
+        self.state_dir = (
+            Path(state_dir).expanduser()
+            if state_dir is not None
+            else Path(os.environ.get("VCAT_STATE_DIR") or (Path.home() / ".acquisition-vcat-agent")).expanduser()
+        )
+        self.state_file = self.state_dir / "crm_scheduler_state.json"
+        self.poll_interval_sec = max(5.0, float(poll_interval_sec))
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self.running = False
+        self.last_tick_at: str | None = None
+        self.last_error: str | None = None
+        self.total_schedules = 0
+        self.active_local_schedules = 0
+        self.last_run: dict[str, Any] | None = None
+
+    def _load_persist(self) -> dict[str, Any]:
+        if self.state_file.is_file():
+            try:
+                data = json.loads(self.state_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        return {"last_fired_date": {}, "last_fired_ts": {}}
+
+    def _save_persist(self, data: dict[str, Any]) -> None:
+        try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_file.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.state_file)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _read_skill_cfg() -> tuple[str, str, str]:
+        cfg_path = Path.home() / ".workbuddy" / "skills" / "crm-wechat-sync" / "config.json"
+        if not cfg_path.is_file():
+            return "", "", ""
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            srv = str(cfg.get("server_url") or "").strip().rstrip("/")
+            tok = str(cfg.get("sync_token") or "").strip()
+            arch = str(cfg.get("archive_dir") or "").strip()
+            if not srv or not tok or tok.startswith("<"):
+                return "", "", ""
+            return srv, tok, arch
+        except Exception:
+            return "", "", ""
+
+    @staticmethod
+    def _parse_iso_local_ts(raw: str | None) -> float | None:
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            return dt.timestamp()
+        except Exception:
+            return None
+
+    def _is_schedule_due(self, sched: dict[str, Any], persist: dict[str, Any], now_dt: datetime) -> bool:
+        sid = str(sched.get("id") or "")
+        if not sid or not sched.get("enabled", True):
+            return False
+        if str(sched.get("executor_mode") or "local_agent") != "local_agent":
+            return False
+        stype = str(sched.get("schedule_type") or "daily")
+        now_ts = now_dt.timestamp()
+        created_ts = self._parse_iso_local_ts(sched.get("created_at"))
+
+        if stype == "daily":
+            today_str = now_dt.strftime("%Y-%m-%d")
+            if (persist.get("last_fired_date") or {}).get(sid) == today_str:
+                return False
+            raw_time = str(sched.get("run_time") or "21:00").strip()
+            m = re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", raw_time)
+            if not m:
+                return False
+            target_dt = now_dt.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+            if now_dt < target_dt:
+                return False
+            # Do not surprise-fire today if the rule was created strictly after today's scheduled minute
+            if created_ts is not None and created_ts > (target_dt.timestamp() + 59):
+                return False
+            return True
+
+        if stype == "interval_hours":
+            try:
+                hours = max(1, min(168, int(sched.get("interval_hours") or 6)))
+            except (TypeError, ValueError):
+                hours = 6
+            last_ts = (persist.get("last_fired_ts") or {}).get(sid)
+            if last_ts is None:
+                last_ts = self._parse_iso_local_ts(sched.get("last_run_at")) or created_ts or now_ts
+            return (now_ts - float(last_ts)) >= hours * 3600
+
+        return False
+
+    def _execute_export_and_summarize(
+        self,
+        *,
+        server_url: str,
+        sync_token: str,
+        default_dir: str,
+        target_mode: str,
+        tags: list[str],
+        contact_name: str,
+        since_date: str,
+        include_groups: bool,
+        save_dir: str,
+        force: bool,
+    ) -> tuple[str, str, int, int]:
+        res = run_workbuddy_export_command(
+            target_mode=target_mode,
+            tags=tags,
+            contact_name=contact_name,
+            since_date=since_date,
+            include_groups=include_groups,
+            save_dir=save_dir or default_dir,
+            server_url=server_url,
+            sync_token=sync_token,
+            force=force,
+        )
+        sync_res = res.get("sync_result") if isinstance(res.get("sync_result"), dict) else {}
+        matched = int(sync_res.get("matched") or 0)
+        kb_docs = int(sync_res.get("kb_docs") or 0)
+        if res.get("ok"):
+            summary = str(sync_res.get("message") or f"定时同步成功：命中 {matched} 位客户，写入知识库 {kb_docs} 篇")
+            return "succeeded", summary, matched, kb_docs
+        if res.get("needs_export_source"):
+            return "idle_no_files", f"保存目录 {res.get('save_dir') or save_dir or default_dir} 暂无新增聊天导出文件（待放入导出文件或在 Windows 微信端运行）", 0, 0
+        return "failed", str(res.get("error") or "本机执行端同步异常"), matched, kb_docs
+
+    def tick_once(self, *, now_dt: datetime | None = None) -> dict[str, Any]:
+        cur_dt = now_dt or datetime.now()
+        srv, tok, default_dir = self._read_skill_cfg()
+        with self._lock:
+            self.last_tick_at = cur_dt.isoformat(timespec="seconds")
+        if not srv or not tok:
+            return {"skipped": True, "reason": "unconfigured"}
+
+        executed = 0
+        try:
+            # 1. Pull any explicitly queued `local_agent` commands (e.g. triggered remotely from web UI)
+            pulled = _http_bot_json(srv, tok, "POST", "/api/crm/bot/commands/pull", {"dispatch_via": "local_agent", "claim": True, "limit": 2})
+            for cmd in (pulled.get("commands") or []):
+                cid = str(cmd.get("id") or "")
+                if not cid:
+                    continue
+                st, summary, matched, kb_docs = self._execute_export_and_summarize(
+                    server_url=srv,
+                    sync_token=tok,
+                    default_dir=default_dir,
+                    target_mode=str(cmd.get("target_mode") or "all"),
+                    tags=cmd.get("tags") if isinstance(cmd.get("tags"), list) else [],
+                    contact_name=str(cmd.get("contact_name") or ""),
+                    since_date=str(cmd.get("since_date") or ""),
+                    include_groups=bool(cmd.get("include_groups", False)),
+                    save_dir=str(cmd.get("save_dir") or default_dir),
+                    force=True,
+                )
+                if cmd.get("schedule_id"):
+                    _http_bot_json(
+                        srv,
+                        tok,
+                        "POST",
+                        f"/api/crm/bot/schedules/{cmd['schedule_id']}/run-log",
+                        {
+                            "command_id": cid,
+                            "status": st,
+                            "summary": summary,
+                            "matched": matched,
+                            "kb_docs": kb_docs,
+                            "save_dir": str(cmd.get("save_dir") or default_dir),
+                            "executor_source": "local_agent_scheduler",
+                        },
+                    )
+                else:
+                    _http_bot_json(
+                        srv,
+                        tok,
+                        "POST",
+                        f"/api/crm/bot/commands/{cid}/report",
+                        {
+                            "status": "succeeded" if st in ("succeeded", "idle_no_files") else "failed",
+                            "result_summary": summary,
+                            "error_message": "" if st in ("succeeded", "idle_no_files") else summary,
+                            "executor_source": "local_agent_scheduler",
+                            "synced_contacts": matched,
+                            "kb_docs_written": kb_docs,
+                        },
+                    )
+                executed += 1
+                with self._lock:
+                    self.last_run = {"at": cur_dt.isoformat(timespec="seconds"), "status": st, "summary": summary, "command_id": cid}
+
+            # 2. Check recurring `local_agent` schedules
+            sched_resp = _http_bot_json(srv, tok, "GET", "/api/crm/bot/schedules")
+            schedules = sched_resp.get("items") if isinstance(sched_resp.get("items"), list) else []
+            active_local = [s for s in schedules if s.get("enabled", True) and str(s.get("executor_mode") or "local_agent") == "local_agent"]
+            with self._lock:
+                self.total_schedules = len(schedules)
+                self.active_local_schedules = len(active_local)
+                self.last_error = None
+
+            persist = self._load_persist()
+            for sched in active_local:
+                if not self._is_schedule_due(sched, persist, cur_dt):
+                    continue
+                sid = str(sched["id"])
+                persist.setdefault("last_fired_date", {})[sid] = cur_dt.strftime("%Y-%m-%d")
+                persist.setdefault("last_fired_ts", {})[sid] = cur_dt.timestamp()
+                self._save_persist(persist)
+
+                lookback = int(sched.get("lookback_days") or 0)
+                eff_since = (cur_dt.date() - timedelta(days=lookback)).isoformat() if lookback > 0 else str(sched.get("since_date") or "")
+                st, summary, matched, kb_docs = self._execute_export_and_summarize(
+                    server_url=srv,
+                    sync_token=tok,
+                    default_dir=default_dir,
+                    target_mode=str(sched.get("target_mode") or "all"),
+                    tags=sched.get("tags") if isinstance(sched.get("tags"), list) else [],
+                    contact_name=str(sched.get("contact_name") or ""),
+                    since_date=eff_since,
+                    include_groups=bool(sched.get("include_groups", False)),
+                    save_dir=str(sched.get("save_dir") or default_dir),
+                    force=False,
+                )
+                _http_bot_json(
+                    srv,
+                    tok,
+                    "POST",
+                    f"/api/crm/bot/schedules/{sid}/run-log",
+                    {
+                        "status": st,
+                        "summary": summary,
+                        "matched": matched,
+                        "kb_docs": kb_docs,
+                        "since_date": eff_since,
+                        "save_dir": str(sched.get("save_dir") or default_dir),
+                        "executor_source": "local_agent_scheduler",
+                    },
+                )
+                executed += 1
+                with self._lock:
+                    self.last_run = {"at": cur_dt.isoformat(timespec="seconds"), "status": st, "summary": summary, "schedule_id": sid, "schedule_name": sched.get("name")}
+        except Exception as exc:
+            with self._lock:
+                self.last_error = str(exc)[:240]
+        return {"ok": True, "executed": executed}
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self.running = True
+
+            def _loop() -> None:
+                # Brief delay so local HTTP & server finish startup
+                self._stop_event.wait(4.0)
+                while not self._stop_event.is_set():
+                    try:
+                        self.tick_once()
+                    except Exception:
+                        pass
+                    self._stop_event.wait(self.poll_interval_sec)
+
+            self._thread = threading.Thread(target=_loop, daemon=True, name="crm-wechat-scheduler")
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            self.running = False
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "running": self.running,
+                "poll_interval_sec": self.poll_interval_sec,
+                "last_tick_at": self.last_tick_at,
+                "total_schedules": self.total_schedules,
+                "active_local_schedules": self.active_local_schedules,
+                "last_run": self.last_run,
+                "last_error": self.last_error,
+            }
+
+
+def start_crm_scheduler(state_dir: Path | None = None) -> CrmWechatScheduler:
+    global _SCHEDULER_INSTANCE
+    with _SCHEDULER_LOCK:
+        if _SCHEDULER_INSTANCE is None:
+            _SCHEDULER_INSTANCE = CrmWechatScheduler(state_dir=state_dir)
+        _SCHEDULER_INSTANCE.start()
+        return _SCHEDULER_INSTANCE
+
+
+def get_local_scheduler_status() -> dict[str, Any]:
+    with _SCHEDULER_LOCK:
+        if _SCHEDULER_INSTANCE is None:
+            return {
+                "running": False,
+                "poll_interval_sec": 30.0,
+                "last_tick_at": None,
+                "total_schedules": 0,
+                "active_local_schedules": 0,
+                "last_run": None,
+                "last_error": None,
+            }
+        return _SCHEDULER_INSTANCE.snapshot()

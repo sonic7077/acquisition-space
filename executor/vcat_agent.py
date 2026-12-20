@@ -11,11 +11,13 @@ Runs on the operator's computer alongside the browser and the local Xiaovmao des
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import ipaddress
 import json
 import logging
@@ -32,17 +34,60 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-try:
-    import workbuddy_bridge  # type: ignore
-except ImportError:
-    from . import workbuddy_bridge  # type: ignore
+AGENT_VERSION = "3.5.0"
 
-AGENT_VERSION = "3.4.0"
+_EMBEDDED_WORKBUDDY_BRIDGE_B64: str = ""  # __EMBED_WORKBUDDY_BRIDGE__
+
+
+def _load_workbuddy_bridge() -> Any | None:
+    """Load workbuddy_bridge from bundle, sibling file, or embedded single-file hot-upgrade payload.
+
+    Single-file GUI hot-upgrades drop only `runtime/vcat_agent.py` onto an older frozen desktop binary
+    (e.g. v3.2.2) that does not ship `workbuddy_bridge` inside its PyInstaller bundle. Failing to import
+    here would cause `desktop_app._load_vcat_agent_module()` to silently fall back to the old bundled
+    v3.2.2 binary; therefore this loader must never raise on missing external modules.
+    """
+    try:
+        import workbuddy_bridge as _wb  # type: ignore
+        return _wb
+    except Exception:
+        pass
+    try:
+        from . import workbuddy_bridge as _wb  # type: ignore
+        return _wb
+    except Exception:
+        pass
+    try:
+        _sibling = Path(__file__).resolve().parent / "workbuddy_bridge.py"
+        if _sibling.is_file():
+            _spec = importlib.util.spec_from_file_location("workbuddy_bridge", str(_sibling))
+            if _spec is not None and _spec.loader is not None:
+                _mod = importlib.util.module_from_spec(_spec)
+                sys.modules["workbuddy_bridge"] = _mod
+                _spec.loader.exec_module(_mod)
+                return _mod
+    except Exception:
+        pass
+    if _EMBEDDED_WORKBUDDY_BRIDGE_B64:
+        try:
+            _src = base64.b64decode(_EMBEDDED_WORKBUDDY_BRIDGE_B64.encode("ascii")).decode("utf-8")
+            _mod = types.ModuleType("workbuddy_bridge")
+            _mod.__file__ = str(Path(__file__).resolve().parent / "workbuddy_bridge.py")
+            sys.modules["workbuddy_bridge"] = _mod
+            exec(compile(_src, "<embedded:workbuddy_bridge.py>", "exec"), _mod.__dict__)
+            return _mod
+        except Exception:
+            sys.modules.pop("workbuddy_bridge", None)
+    return None
+
+
+workbuddy_bridge: Any | None = _load_workbuddy_bridge()
 
 
 def _raise_for_status(resp: Any) -> Any:
@@ -2233,7 +2278,9 @@ class VcatAgentRunner:
             ),
             "supports_self_uninstall": True,
             "supports_port_change": True,
-            "supports_workbuddy_bridge": True,
+            "supports_workbuddy_bridge": workbuddy_bridge is not None,
+            "supports_workbuddy_mcp": workbuddy_bridge is not None,
+            "supports_crm_scheduler": workbuddy_bridge is not None,
             "state_dir_hash": _state_dir_hash(self.state_dir),
             "node_id": self.node_id or None,
             "node_name": self.node_name or None,
@@ -3512,6 +3559,9 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                 return
 
             if self.path == "/local/pick-directory":
+                if workbuddy_bridge is None:
+                    self._send_json(501, {"detail": "当前执行端缺少 workbuddy_bridge 模块，请点击「一键升级」更新执行端"}, origin=origin)
+                    return
                 prompt_text = str(payload.get("prompt") or "请选择或新建微信聊天记录保存目录").strip()
                 initial_dir = str(payload.get("initial_dir") or "").strip()
                 try:
@@ -3522,6 +3572,9 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                 return
 
             if self.path == "/local/open-dir":
+                if workbuddy_bridge is None:
+                    self._send_json(501, {"detail": "当前执行端缺少 workbuddy_bridge 模块，请点击「一键升级」更新执行端"}, origin=origin)
+                    return
                 raw_path = str(payload.get("path") or "").strip()
                 if not raw_path:
                     self._send_json(422, {"detail": "请提供目录路径"}, origin=origin)
@@ -3531,6 +3584,9 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                 return
 
             if self.path == "/local/workbuddy/status":
+                if workbuddy_bridge is None:
+                    self._send_json(501, {"detail": "当前执行端缺少 workbuddy_bridge 模块，请点击「一键升级」更新执行端"}, origin=origin)
+                    return
                 try:
                     st = workbuddy_bridge.get_workbuddy_local_status()
                     self._send_json(200, {**st, "node_id": runner.node_id, "agent_version": AGENT_VERSION}, origin=origin)
@@ -3539,6 +3595,9 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                 return
 
             if self.path == "/local/workbuddy/install-skills":
+                if workbuddy_bridge is None:
+                    self._send_json(501, {"detail": "当前执行端缺少 workbuddy_bridge 模块，请点击「一键升级」更新执行端"}, origin=origin)
+                    return
                 try:
                     res = workbuddy_bridge.install_workbuddy_crm_skill(
                         server_url=str(payload.get("server_url") or runner.server_url or "").strip(),
@@ -3553,6 +3612,9 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                 return
 
             if self.path == "/local/workbuddy/run-export":
+                if workbuddy_bridge is None:
+                    self._send_json(501, {"detail": "当前执行端缺少 workbuddy_bridge 模块，请点击「一键升级」更新执行端"}, origin=origin)
+                    return
                 try:
                     res = workbuddy_bridge.run_workbuddy_export_command(
                         target_mode=str(payload.get("target_mode") or "all").strip(),
@@ -3570,9 +3632,52 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                     self._send_json(500, {"detail": str(exc)}, origin=origin)
                 return
 
+            if self.path == "/local/workbuddy/register-mcp":
+                if workbuddy_bridge is None:
+                    self._send_json(501, {"detail": "当前执行端缺少 workbuddy_bridge 模块，请点击「一键升级」更新执行端"}, origin=origin)
+                    return
+                try:
+                    res = workbuddy_bridge.register_workbuddy_mcp_server(
+                        server_url=str(payload.get("server_url") or runner.server_url or "").strip(),
+                        sync_token=str(payload.get("sync_token") or "").strip(),
+                        archive_dir=str(payload.get("archive_dir") or "").strip(),
+                    )
+                    self._send_json(200, {**res, "node_id": runner.node_id}, origin=origin)
+                except Exception as exc:
+                    self._send_json(500, {"detail": str(exc)}, origin=origin)
+                return
+
+            if self.path == "/local/workbuddy/launch":
+                if workbuddy_bridge is None:
+                    self._send_json(501, {"detail": "当前执行端缺少 workbuddy_bridge 模块，请点击「一键升级」更新执行端"}, origin=origin)
+                    return
+                try:
+                    res = workbuddy_bridge.launch_workbuddy_with_prompt(str(payload.get("prompt") or ""))
+                    self._send_json(200, {**res, "node_id": runner.node_id}, origin=origin)
+                except Exception as exc:
+                    self._send_json(500, {"detail": str(exc)}, origin=origin)
+                return
+
+            if self.path == "/local/workbuddy/scheduler-status":
+                if workbuddy_bridge is None:
+                    self._send_json(501, {"detail": "当前执行端缺少 workbuddy_bridge 模块，请点击「一键升级」更新执行端"}, origin=origin)
+                    return
+                try:
+                    st = workbuddy_bridge.get_local_scheduler_status()
+                    self._send_json(200, {**st, "node_id": runner.node_id, "agent_version": AGENT_VERSION}, origin=origin)
+                except Exception as exc:
+                    self._send_json(500, {"detail": str(exc)}, origin=origin)
+                return
+
             self._send_json(404, {"detail": "unknown endpoint"}, origin=origin)
 
-    workbuddy_bridge.ensure_bundled_skill_on_startup(runner.server_url or "")
+    if workbuddy_bridge is not None:
+        workbuddy_bridge.ensure_bundled_skill_on_startup(runner.server_url or "")
+        if not os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("ACQ_SKIP_USER_ENV") != "1":
+            try:
+                workbuddy_bridge.start_crm_scheduler(runner.state_dir)
+            except Exception:
+                pass
 
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", bind_port), Handler)

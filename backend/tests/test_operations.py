@@ -2052,7 +2052,7 @@ def test_agent_version_reporting_remote_self_upgrade_and_offline_script(tmp_path
     from backend.app.operations.agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
     from executor.vcat_agent import AGENT_VERSION
 
-    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.3.0"
+    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.5.0"
     expected_bytes, expected_sha = read_current_agent_script()
 
     mcp_srv, mcp_url, _ = start_mock_mcp_server()
@@ -2874,7 +2874,7 @@ def test_vcat_launch_repair_action_and_deploy_config_download_url(tmp_path, monk
     app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
     cfg = admin.get("/api/ops/agent/deploy-config").json()
     assert cfg["vcat_download_url"] == "https://baoteyun.com/vcat"
-    assert cfg["latest_agent_version"] == "3.3.0"
+    assert cfg["latest_agent_version"] == "3.5.0"
 
     monkeypatch.setenv("VCAT_DOWNLOAD_URL", "https://custom.example.com/vcat-download")
     cfg_custom = admin.get("/api/ops/agent/deploy-config").json()
@@ -3021,6 +3021,89 @@ def test_gui_app_upgrade_routes_to_installer_or_user_runtime_overlay(tmp_path, m
     finally:
         if orig_mod is not None:
             sys.modules["vcat_agent"] = orig_mod
+
+
+def test_gui_hot_upgrade_single_file_embeds_workbuddy_bridge_without_fallback(tmp_path, monkeypatch):
+    """Regression: hot-upgrading a frozen v3.2.2 GUI app with only runtime/vcat_agent.py must load v3.4.0 + workbuddy_bridge cleanly without falling back to v3.2.2."""
+    import io
+    import sys
+    import tarfile
+    import types
+    import zipfile
+    from backend.app.operations.agent_installer import (
+        CURRENT_AGENT_VERSION,
+        build_agent_package,
+        read_current_agent_script,
+    )
+    from executor import desktop_app as desktop_mod
+
+    raw_bytes, sha = read_current_agent_script()
+    assert len(sha) == 64
+    assert b"_EMBEDDED_WORKBUDDY_BRIDGE_B64" in raw_bytes
+
+    # Simulate an isolated state_dir containing ONLY runtime/vcat_agent.py (no workbuddy_bridge.py on disk)
+    iso_state = tmp_path / "frozen_v322_state"
+    runtime_dir = iso_state / "runtime"
+    runtime_dir.mkdir(parents=True)
+    (runtime_dir / "vcat_agent.py").write_bytes(raw_bytes)
+
+    # Simulate a frozen v3.2.2 bundled vcat_agent and block external workbuddy_bridge imports
+    fake_bundled = types.ModuleType("vcat_agent")
+    fake_bundled.AGENT_VERSION = "3.2.2"  # type: ignore[attr-defined]
+
+    class _BlockWorkbuddyFinder:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "workbuddy_bridge" or fullname.endswith(".workbuddy_bridge"):
+                raise ModuleNotFoundError(f"blocked external import: {fullname}")
+            return None
+
+    blocker = _BlockWorkbuddyFinder()
+    saved_vcat = sys.modules.get("vcat_agent")
+    saved_wb = sys.modules.pop("workbuddy_bridge", None)
+    saved_exec_wb = sys.modules.pop("executor.workbuddy_bridge", None)
+    sys.modules["vcat_agent"] = fake_bundled
+    sys.meta_path.insert(0, blocker)
+    try:
+        loaded = desktop_mod._load_vcat_agent_module(state_dir=iso_state)
+        assert loaded is not fake_bundled, "Overlay fell back to bundled v3.2.2!"
+        assert loaded.AGENT_VERSION == CURRENT_AGENT_VERSION == "3.5.0"
+        assert loaded.workbuddy_bridge is not None
+        assert callable(getattr(loaded.workbuddy_bridge, "open_native_directory_picker", None))
+        assert callable(getattr(loaded.workbuddy_bridge, "install_workbuddy_crm_skill", None))
+        assert callable(getattr(loaded.workbuddy_bridge, "run_workbuddy_export_command", None))
+        assert callable(getattr(loaded.workbuddy_bridge, "register_workbuddy_mcp_server", None))
+        assert callable(getattr(loaded.workbuddy_bridge, "start_crm_scheduler", None))
+        runner = loaded.VcatAgentRunner(
+            server_url="http://127.0.0.1:8787",
+            mcp_url="http://127.0.0.1:3199/mcp",
+            mcp_token="",
+            state_dir=tmp_path / "runner_state",
+        )
+        snap = runner.health_snapshot()
+        assert snap["supports_workbuddy_bridge"] is True
+        assert snap["supports_workbuddy_mcp"] is True
+        assert snap["supports_crm_scheduler"] is True
+    finally:
+        if blocker in sys.meta_path:
+            sys.meta_path.remove(blocker)
+        if saved_vcat is not None:
+            sys.modules["vcat_agent"] = saved_vcat
+        else:
+            sys.modules.pop("vcat_agent", None)
+        if saved_wb is not None:
+            sys.modules["workbuddy_bridge"] = saved_wb
+        else:
+            sys.modules.pop("workbuddy_bridge", None)
+        if saved_exec_wb is not None:
+            sys.modules["executor.workbuddy_bridge"] = saved_exec_wb
+
+    # Also verify CLI packages (.tar.gz and .zip) bundle workbuddy_bridge.py alongside vcat_agent.py
+    _, _, mac_tgz = build_agent_package("macos_arm64")
+    with tarfile.open(fileobj=io.BytesIO(mac_tgz), mode="r:gz") as tf:
+        assert "workbuddy_bridge.py" in tf.getnames()
+    _, _, win_zip = build_agent_package("windows_x64")
+    with zipfile.ZipFile(io.BytesIO(win_zip), "r") as zf:
+        assert "workbuddy_bridge.py" in zf.namelist()
 
 
 def test_persist_agent_env_skips_host_pollution_and_env_file_overrides_stale_vars(tmp_path, monkeypatch):

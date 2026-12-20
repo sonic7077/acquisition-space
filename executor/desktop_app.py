@@ -61,6 +61,9 @@ def _load_vcat_agent_module(state_dir: Path | None = None):
         bundled_ver = str(getattr(bundled_mod, "AGENT_VERSION", "0.0.0"))
         if not overlay_ver or _parse_semver_tuple(overlay_ver) <= _parse_semver_tuple(bundled_ver):
             return bundled_mod
+        overlay_dir = str(overlay_path.parent)
+        if overlay_dir not in sys.path:
+            sys.path.insert(0, overlay_dir)
         spec = importlib.util.spec_from_file_location("vcat_agent", str(overlay_path))
         if spec is None or spec.loader is None:
             return bundled_mod
@@ -68,7 +71,18 @@ def _load_vcat_agent_module(state_dir: Path | None = None):
         sys.modules["vcat_agent"] = mod
         spec.loader.exec_module(mod)
         return mod
-    except Exception:
+    except Exception as exc:
+        try:
+            import traceback
+            log_file = base_state / "logs" / "vcat_agent.log"
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_file, "a", encoding="utf-8") as fh:
+                fh.write(
+                    f"[desktop_app] 热升级覆盖层加载失败，已回退内置版本 v{getattr(bundled_mod, 'AGENT_VERSION', '?')}: "
+                    f"{exc!r}\n{traceback.format_exc()}\n"
+                )
+        except Exception:
+            pass
         sys.modules["vcat_agent"] = bundled_mod
         return bundled_mod
 

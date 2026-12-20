@@ -14,6 +14,8 @@ export type LocalAgentHealthProbe = {
   agent_version: string | null;
   os_platform?: string | null;
   supports_workbuddy_bridge?: boolean;
+  supports_workbuddy_mcp?: boolean;
+  supports_crm_scheduler?: boolean;
   local_port: number;
   probed_at: number;
 };
@@ -232,6 +234,8 @@ async function probeSingleLocalPort(port: number): Promise<LocalAgentHealthProbe
           ? data.os_platform.trim()
           : null,
       supports_workbuddy_bridge: Boolean(data.supports_workbuddy_bridge),
+      supports_workbuddy_mcp: Boolean(data.supports_workbuddy_mcp),
+      supports_crm_scheduler: Boolean(data.supports_crm_scheduler),
       local_port: resolvedPort,
       probed_at: Date.now(),
     };
@@ -514,7 +518,10 @@ export async function callLocalAgent<T = Row>(
     | "/local/open-dir"
     | "/local/workbuddy/status"
     | "/local/workbuddy/install-skills"
-    | "/local/workbuddy/run-export",
+    | "/local/workbuddy/run-export"
+    | "/local/workbuddy/register-mcp"
+    | "/local/workbuddy/launch"
+    | "/local/workbuddy/scheduler-status",
   body: Record<string, any>,
   existingTicket?: LocalAgentTicket,
 ): Promise<T> {

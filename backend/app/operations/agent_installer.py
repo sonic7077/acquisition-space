@@ -1,6 +1,7 @@
 """Agent packaging, one-click installer script generation, OS env persistence helpers, and local start."""
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 import hashlib
 import io
@@ -52,7 +53,7 @@ SUPPORTED_AGENT_OS: dict[str, dict[str, str]] = {
 
 DEFAULT_PROTOCOL_SCHEME = "acq-vcat-agent"
 DEFAULT_VCAT_DOWNLOAD_URL = "https://baoteyun.com/vcat"
-CURRENT_AGENT_VERSION = "3.3.0"
+CURRENT_AGENT_VERSION = "3.5.0"
 
 GUI_INSTALLER_SPECS: dict[str, dict[str, str]] = {
     "macos_arm64": {
@@ -327,8 +328,27 @@ def is_agent_version_outdated(ver: str | None) -> bool:
     return parse_agent_version(ver) < parse_agent_version(CURRENT_AGENT_VERSION)
 
 
+_WORKBUDDY_EMBED_MARKER = '_EMBEDDED_WORKBUDDY_BRIDGE_B64: str = ""  # __EMBED_WORKBUDDY_BRIDGE__'
+
+
 def read_current_agent_script() -> tuple[bytes, str]:
-    raw = _read_executor_asset("vcat_agent.py")
+    """Return a self-contained single-file vcat_agent.py for remote hot-upgrade and its SHA-256.
+
+    Embeds `executor/workbuddy_bridge.py` as ASCII base64 so older frozen GUI desktop apps
+    (e.g. v3.2.2) that hot-load only `runtime/vcat_agent.py` never fail with ModuleNotFoundError
+    or fall back to their older bundled version.
+    """
+    agent_text = _read_executor_asset("vcat_agent.py").decode("utf-8")
+    bridge_path = EXECUTOR_DIR / "workbuddy_bridge.py"
+    if bridge_path.is_file() and _WORKBUDDY_EMBED_MARKER in agent_text:
+        b64_payload = base64.b64encode(bridge_path.read_bytes()).decode("ascii")
+        agent_text = agent_text.replace(
+            _WORKBUDDY_EMBED_MARKER,
+            f'_EMBEDDED_WORKBUDDY_BRIDGE_B64: str = "{b64_payload}"  # __EMBED_WORKBUDDY_BRIDGE__',
+            1,
+        )
+    compile(agent_text, "vcat_agent.py", "exec")
+    raw = agent_text.encode("utf-8")
     return raw, hashlib.sha256(raw).hexdigest()
 
 
@@ -734,6 +754,7 @@ def build_agent_package(os_key: str) -> tuple[str, str, bytes]:
 
     files: dict[str, tuple[bytes, int]] = {
         "vcat_agent.py": (_read_executor_asset("vcat_agent.py"), 0o755),
+        "workbuddy_bridge.py": (_read_executor_asset("workbuddy_bridge.py"), 0o644),
         "requirements.txt": (_read_executor_asset("requirements.txt"), 0o644),
         "vcat_agent.env.example": (_read_executor_asset("vcat_agent.env.example"), 0o644),
     }

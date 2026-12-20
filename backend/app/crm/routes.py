@@ -27,21 +27,31 @@ from .service import (
     FOLLOW_LEVELS,
     POLICY_CATEGORIES,
     approve_review_item,
+    cancel_wb_command,
     create_customer,
     create_followup,
+    create_wb_command,
+    delete_wb_schedule,
     ensure_sync_token,
     find_customer_by_wechat,
     get_crm_dashboard_summary,
     get_sync_config_row,
     ingest_wechat_conversations,
+    list_wb_commands,
+    list_wb_schedules,
     public_sync_config,
+    pull_wb_commands_for_bot,
+    record_wb_schedule_run,
+    report_wb_command_result,
     require_crm_row,
     resolve_user_by_sync_token,
     rotate_sync_token,
     save_crm_binary_file,
     send_wecom_crm_reminders,
+    trigger_wb_schedule_now,
     update_customer,
     upsert_customer_kb_doc,
+    upsert_wb_schedule,
     visible_crm,
 )
 from .workbuddy_skill import (
@@ -882,6 +892,65 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             force=bool(data.get('force', True)),
         )
 
+    @app.post('/api/crm/wechat-sync/local-host/register-mcp')
+    def local_host_register_mcp(request: Request, data: dict, user=Depends(current), db=Depends(get_db)):
+        _require_loopback_host(request)
+        cfg_row = get_sync_config_row(db, user)
+        tok = ensure_sync_token(app, db, user)
+        archive_dir = str(data.get('archive_dir') or (cfg_row.payload or {}).get('local_export_dir') or '').strip()
+        base_url = str(request.base_url).rstrip('/')
+        res = workbuddy_bridge.register_workbuddy_mcp_server(
+            server_url=base_url,
+            sync_token=tok['sync_token'],
+            archive_dir=archive_dir,
+        )
+        audit(db, user, '本机自动注册WorkBuddy官方MCP配置', user.id)
+        return {**res, 'bridge_mode': 'local_host'}
+
+    @app.post('/api/crm/wechat-sync/local-host/launch-workbuddy')
+    def local_host_launch_workbuddy(request: Request, data: dict, user=Depends(current)):
+        _require_loopback_host(request)
+        prompt = str(data.get('prompt') or '').strip()
+        return {**workbuddy_bridge.launch_workbuddy_with_prompt(prompt), 'bridge_mode': 'local_host'}
+
+    @app.post('/api/crm/wechat-sync/local-host/scheduler-status')
+    def local_host_scheduler_status(request: Request, user=Depends(current)):
+        _require_loopback_host(request)
+        return {**workbuddy_bridge.get_local_scheduler_status(), 'bridge_mode': 'local_host'}
+
+    # --- Scheme 1 & 3: WorkBuddy Command Queue + Scheduled Sync Rules ---
+    @app.get('/api/crm/workbuddy/commands')
+    def get_workbuddy_commands(limit: int = 40, user=Depends(current), db=Depends(get_db)):
+        return list_wb_commands(db, user, limit=max(1, min(100, limit)))
+
+    @app.post('/api/crm/workbuddy/commands')
+    def post_workbuddy_command(data: dict, user=Depends(current), db=Depends(get_db)):
+        return create_wb_command(db, user, data, audit_fn=audit)
+
+    @app.post('/api/crm/workbuddy/commands/{cmd_id}/cancel')
+    def post_cancel_workbuddy_command(cmd_id: str, user=Depends(current), db=Depends(get_db)):
+        return cancel_wb_command(db, user, cmd_id)
+
+    @app.get('/api/crm/workbuddy/schedules')
+    def get_workbuddy_schedules(user=Depends(current), db=Depends(get_db)):
+        return {'items': list_wb_schedules(db, user)}
+
+    @app.post('/api/crm/workbuddy/schedules')
+    def post_workbuddy_schedule(data: dict, user=Depends(current), db=Depends(get_db)):
+        return upsert_wb_schedule(db, user, data, audit_fn=audit)
+
+    @app.put('/api/crm/workbuddy/schedules/{sched_id}')
+    def put_workbuddy_schedule(sched_id: str, data: dict, user=Depends(current), db=Depends(get_db)):
+        return upsert_wb_schedule(db, user, data, sched_id=sched_id, audit_fn=audit)
+
+    @app.delete('/api/crm/workbuddy/schedules/{sched_id}')
+    def del_workbuddy_schedule(sched_id: str, user=Depends(current), db=Depends(get_db)):
+        return delete_wb_schedule(db, user, sched_id)
+
+    @app.post('/api/crm/workbuddy/schedules/{sched_id}/trigger')
+    def post_trigger_workbuddy_schedule(sched_id: str, user=Depends(current), db=Depends(get_db)):
+        return trigger_wb_schedule_now(db, user, sched_id, audit_fn=audit)
+
     @app.get('/api/crm/wechat-sync/skill-package')
     def download_workbuddy_skill_package(request: Request, user=Depends(current), db=Depends(get_db)):
         cfg = public_sync_config(get_sync_config_row(db, user))
@@ -1096,3 +1165,31 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 for p in policies
             ],
         }
+
+    # --- Bot / WorkBuddy MCP / Local Agent Scheduler Endpoints (X-CRM-Sync-Token or Session) ---
+    @app.post('/api/crm/bot/commands/pull')
+    def crm_bot_pull_commands(request: Request, data: dict | None = None, db=Depends(get_db)):
+        user, _ = _auth_cookie_or_sync_token(request, db)
+        body = data if isinstance(data, dict) else {}
+        return pull_wb_commands_for_bot(
+            db,
+            user,
+            dispatch_via=str(body.get('dispatch_via') or 'any'),
+            claim=bool(body.get('claim', True)),
+            limit=int(body.get('limit') or 5),
+        )
+
+    @app.post('/api/crm/bot/commands/{cmd_id}/report')
+    def crm_bot_report_command(cmd_id: str, request: Request, data: dict, db=Depends(get_db)):
+        user, _ = _auth_cookie_or_sync_token(request, db)
+        return report_wb_command_result(db, user, cmd_id, data or {})
+
+    @app.get('/api/crm/bot/schedules')
+    def crm_bot_list_schedules(request: Request, db=Depends(get_db)):
+        user, _ = _auth_cookie_or_sync_token(request, db)
+        return {'ok': True, 'items': list_wb_schedules(db, user)}
+
+    @app.post('/api/crm/bot/schedules/{sched_id}/run-log')
+    def crm_bot_record_schedule_run(sched_id: str, request: Request, data: dict, db=Depends(get_db)):
+        user, _ = _auth_cookie_or_sync_token(request, db)
+        return record_wb_schedule_run(db, user, sched_id, data or {})

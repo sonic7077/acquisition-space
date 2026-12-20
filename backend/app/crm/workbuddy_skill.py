@@ -93,8 +93,10 @@ with zipfile.ZipFile(io.BytesIO(raw)) as zf:
     zf.extractall(skill_root)
 
 skill_dir = skill_root / "crm-wechat-sync"
-script_path = skill_dir / "scripts" / "sync_to_crm.py"
-os.chmod(script_path, os.stat(script_path).st_mode | stat.S_IXUSR | stat.S_IXGRP)
+for rel_script in ("scripts/sync_to_crm.py", "scripts/crm_mcp_server.py"):
+    sp = skill_dir / rel_script
+    if sp.is_file():
+        os.chmod(sp, os.stat(sp).st_mode | stat.S_IXUSR | stat.S_IXGRP)
 
 cfg_path = skill_dir / "config.json"
 cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -103,7 +105,26 @@ arch_dir.mkdir(parents=True, exist_ok=True)
 cfg["archive_dir"] = str(arch_dir)
 cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
 os.chmod(cfg_path, 0o600)
-print("[1/2] 已自动安装技能并写入密钥配置:", skill_dir)
+
+# Auto-register official WorkBuddy stdio MCP server in ~/.workbuddy/mcp.json
+import sys
+wb_root = Path.home() / ".workbuddy"
+mcp_cfg = wb_root / "mcp.json"
+doc = json.loads(mcp_cfg.read_text(encoding="utf-8")) if mcp_cfg.is_file() else {{}}
+if not isinstance(doc, dict):
+    doc = {{}}
+servers = doc.setdefault("mcpServers", {{}})
+if isinstance(servers, dict):
+    servers["crm-wechat-sync"] = {{
+        "type": "stdio",
+        "command": sys.executable,
+        "args": [str(skill_dir / "scripts" / "crm_mcp_server.py")],
+        "disabled": False,
+    }}
+    mcp_cfg.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
+
+print("[1/2] 已自动安装技能、写入密钥并注册 WorkBuddy 官方 MCP:", skill_dir)
+print("      MCP 配置文件:", mcp_cfg)
 print("      默认聊天保存目录:", arch_dir)
 PYEOF
 
@@ -131,9 +152,15 @@ read -r _
         "if ($cfg.archive_dir) { New-Item -ItemType Directory -Force -Path $cfg.archive_dir | Out-Null }; "
         "Write-Host '[1/3] 已自动安装 crm-wechat-sync 技能并写入个人同步密钥 ->' (Join-Path $skillRoot 'crm-wechat-sync'); "
         "Write-Host '      默认聊天保存目录 ->' $cfg.archive_dir; "
-        "$wxSetup = Join-Path $skillRoot 'wx4-chat-reader\\scripts\\setup_env.py'; "
         "$py = (Get-Command python -ErrorAction SilentlyContinue).Source; "
         "if (-not $py) { $wbPy = Get-ChildItem (Join-Path $env:USERPROFILE '.workbuddy\\binaries\\python') -Filter python.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1; if ($wbPy) { $py = $wbPy.FullName } }; "
+        "$mcpScript = Join-Path $skillRoot 'crm-wechat-sync\\scripts\\crm_mcp_server.py'; "
+        "$mcpCfgPath = Join-Path $env:USERPROFILE '.workbuddy\\mcp.json'; "
+        "if ($py -and (Test-Path $mcpScript)) { "
+        "  & $py -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text(encoding=\"utf-8\")) if p.is_file() else {}; d=d if isinstance(d,dict) else {}; s=d.setdefault(\"mcpServers\",{}); s[\"crm-wechat-sync\"]={\"type\":\"stdio\",\"command\":sys.argv[2],\"args\":[sys.argv[3]],\"disabled\":False}; p.write_text(json.dumps(d,ensure_ascii=False,indent=2)+\"\\n\",encoding=\"utf-8\")' $mcpCfgPath $py $mcpScript; "
+        "  Write-Host '      已自动注册 WorkBuddy 官方 MCP ->' $mcpCfgPath "
+        "}; "
+        "$wxSetup = Join-Path $skillRoot 'wx4-chat-reader\\scripts\\setup_env.py'; "
         "if ($py -and (Test-Path $wxSetup)) { Write-Host '[2/3] 检测到 wx4-chat-reader，正在初始化隔离运行环境...'; & $py $wxSetup } else { Write-Host '[2/3] 跳过 wx4-chat-reader 预检（如尚未安装，请在 WorkBuddy 技能库搜索 wx4-chat-reader 一键启用）' }; "
         "if ($py) { Write-Host '[3/3] 正在检测与系统服务端的连接与密钥...'; & $py (Join-Path $skillRoot 'crm-wechat-sync\\scripts\\sync_to_crm.py') --check } "
     )

@@ -337,3 +337,149 @@ def test_workbuddy_skill_bundle_oneclick_installers_and_commander_filters(tmp_pa
         by_contact = ns['collect_conversations'](sample_dir, contact_filter='王哥')
         assert len(by_contact) == 1
         assert by_contact[0]['wechat_name'] == '王哥_小红书'
+
+
+def test_scheme1_workbuddy_mcp_queue_and_scheme3_scheduler(tmp_path, monkeypatch):
+    """End-to-end test for Scheme 1 (CRM Command Queue + official WorkBuddy stdio MCP registration) & Scheme 3 (Scheduled Rules + Agent Scheduler)."""
+    from datetime import datetime
+    import json
+    from pathlib import Path
+    from executor import workbuddy_bridge
+
+    app = create_app(tmp_path / 'data')
+    with TestClient(app) as admin:
+        _login(admin)
+
+        # 1. Obtain sync token & verify bundle includes scripts/crm_mcp_server.py
+        bundle = admin.post('/api/crm/wechat-sync/skill-bundle', json={'archive_dir': str(tmp_path / 'wx_out')}).json()
+        token = bundle['sync_token']
+        assert 'scripts/crm_mcp_server.py' in bundle['files']
+        headers = {'X-CRM-Sync-Token': token}
+
+        # 2. Scheme 1: Dispatch a command from web UI -> WorkBuddy MCP pulls & claims -> reports result back
+        created = admin.post(
+            '/api/crm/workbuddy/commands',
+            json={
+                'dispatch_via': 'workbuddy_mcp',
+                'target_mode': 'tags',
+                'tags': ['抖音', '保险咨询'],
+                'since_date': '2026-12-10',
+                'save_dir': str(tmp_path / 'wx_out'),
+            },
+        )
+        assert created.status_code == 200, created.text
+        cmd = created.json()
+        assert cmd['status'] == 'pending'
+        assert cmd['id'] in cmd['prompt']
+
+        pulled = admin.post('/api/crm/bot/commands/pull', headers=headers, json={'dispatch_via': 'workbuddy_mcp', 'claim': True})
+        assert pulled.status_code == 200, pulled.text
+        p_body = pulled.json()
+        assert p_body['count'] == 1
+        assert p_body['commands'][0]['id'] == cmd['id']
+        assert p_body['commands'][0]['status'] == 'running'
+
+        # Pulling again does not return already-claimed command
+        pulled2 = admin.post('/api/crm/bot/commands/pull', headers=headers, json={'dispatch_via': 'workbuddy_mcp', 'claim': True})
+        assert pulled2.json()['count'] == 0
+
+        rep = admin.post(
+            f"/api/crm/bot/commands/{cmd['id']}/report",
+            headers=headers,
+            json={
+                'status': 'succeeded',
+                'result_summary': 'WorkBuddy 已完成导出并写入 2 位客户档案',
+                'executor_source': 'workbuddy_mcp',
+                'synced_contacts': 2,
+                'kb_docs_written': 2,
+            },
+        )
+        assert rep.status_code == 200, rep.text
+        assert rep.json()['status'] == 'succeeded'
+        assert rep.json()['kb_docs_written'] == 2
+
+        listed = admin.get('/api/crm/workbuddy/commands').json()
+        assert listed['counts']['succeeded'] == 1
+
+        # 3. Scheme 3: Create daily local_agent schedule, trigger now, record run log & verify scheduler due-check
+        sched_resp = admin.post(
+            '/api/crm/workbuddy/schedules',
+            json={
+                'name': '每日晚间自动同步',
+                'schedule_type': 'daily',
+                'run_time': '21:00',
+                'executor_mode': 'local_agent',
+                'target_mode': 'tags',
+                'tags': ['抖音'],
+                'lookback_days': 3,
+                'save_dir': str(tmp_path / 'wx_out'),
+            },
+        )
+        assert sched_resp.status_code == 200, sched_resp.text
+        sched = sched_resp.json()
+        assert sched['enabled'] is True
+        assert sched['executor_mode'] == 'local_agent'
+
+        bot_scheds = admin.get('/api/crm/bot/schedules', headers=headers).json()
+        assert len(bot_scheds['items']) == 1
+        assert bot_scheds['items'][0]['id'] == sched['id']
+
+        trig = admin.post(f"/api/crm/workbuddy/schedules/{sched['id']}/trigger").json()
+        assert trig['ok'] is True
+        assert trig['command']['dispatch_via'] == 'local_agent'
+
+        log_res = admin.post(
+            f"/api/crm/bot/schedules/{sched['id']}/run-log",
+            headers=headers,
+            json={
+                'command_id': trig['command']['id'],
+                'status': 'succeeded',
+                'summary': '执行端定时同步完成：写入 1 篇知识库文档',
+                'matched': 1,
+                'kb_docs': 1,
+            },
+        )
+        assert log_res.status_code == 200, log_res.text
+        assert log_res.json()['schedule']['run_count'] == 1
+        assert log_res.json()['schedule']['last_status'] == 'succeeded'
+
+        # Verify CrmWechatScheduler due calculation logic (daily & dedup)
+        scheduler = workbuddy_bridge.CrmWechatScheduler(state_dir=tmp_path / 'agent_state')
+        persist = {'last_fired_date': {}, 'last_fired_ts': {}}
+        sample_sched = {
+            'id': 's1',
+            'enabled': True,
+            'executor_mode': 'local_agent',
+            'schedule_type': 'daily',
+            'run_time': '21:00',
+            'created_at': '2026-12-20T08:00:00+08:00',
+        }
+        assert scheduler._is_schedule_due(sample_sched, persist, datetime(2026, 12, 20, 20, 59)) is False
+        assert scheduler._is_schedule_due(sample_sched, persist, datetime(2026, 12, 20, 21, 0)) is True
+        persist['last_fired_date']['s1'] = '2026-12-20'
+        assert scheduler._is_schedule_due(sample_sched, persist, datetime(2026, 12, 20, 21, 5)) is False
+
+        # 4. Verify WorkBuddy MCP registration into isolated fake HOME/.workbuddy/mcp.json + real JSON-RPC stdio smoke test
+        fake_home = tmp_path / 'fake_home'
+        (fake_home / '.workbuddy').mkdir(parents=True)
+        existing_mcp = {'mcpServers': {'existing-tool': {'type': 'http', 'url': 'https://example.com/mcp', 'disabled': False}}}
+        (fake_home / '.workbuddy' / 'mcp.json').write_text(json.dumps(existing_mcp), encoding='utf-8')
+        monkeypatch.setattr(Path, 'home', classmethod(lambda cls: fake_home))
+
+        reg = workbuddy_bridge.register_workbuddy_mcp_server(
+            server_url='http://127.0.0.1:8787',
+            sync_token=token,
+            archive_dir=str(tmp_path / 'wx_out'),
+        )
+        assert reg['ok'] is True
+        assert reg['mcp_verified'] is True, reg.get('verify_error')
+        assert 'crm_pull_pending_commands' in reg['tool_names']
+        assert 'crm_report_command_result' in reg['tool_names']
+        assert 'crm_push_wechat_chats' in reg['tool_names']
+
+        merged = json.loads((fake_home / '.workbuddy' / 'mcp.json').read_text(encoding='utf-8'))
+        # Existing MCP server preserved untouched!
+        assert 'existing-tool' in merged['mcpServers']
+        assert merged['mcpServers']['crm-wechat-sync']['type'] == 'stdio'
+        assert merged['mcpServers']['crm-wechat-sync']['disabled'] is False
+        assert 'crm_mcp_server.py' in merged['mcpServers']['crm-wechat-sync']['args'][0]
