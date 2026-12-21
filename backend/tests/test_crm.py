@@ -1875,4 +1875,12 @@ def test_sync_local_unpacks_zip_archives_into_policies_medical_reports_and_propo
         assert len(detail2['medical_reports']) == 2
         assert len(detail2['proposals']) == 1
 
+        # Reject future `since_date` later than today 00:00
+        bad_date = admin.post(
+            '/api/crm/wechat-sync/sync-daily',
+            json={'dir_path': str(export_root), 'since_date': '2099-01-05'},
+        )
+        assert bad_date.status_code == 422
+        assert '不能晚于当天' in bad_date.text
+
 

@@ -116,15 +116,17 @@ function buildWorkbuddyExportPrompt(opts: {
 }): string {
   const outDir = opts.saveDir.trim() || "~/wx_archive";
   const cleanTags = opts.tags.map((s) => s.trim()).filter(Boolean);
+  const todayStr = daysAgoDate(0);
+  const clampedSince = opts.sinceDate && opts.sinceDate > todayStr ? todayStr : opts.sinceDate;
   const timeDesc =
-    opts.timeMode === "since_date" && opts.sinceDate
-      ? `从 ${opts.sinceDate} 起至今`
+    opts.timeMode === "since_date" && clampedSince
+      ? `从 ${clampedSince} 00:00 起至今`
       : opts.lookbackDays === 1
         ? "最近 1 天（昨天至今天）"
         : `最近 ${opts.lookbackDays} 天`;
   const sinceArg =
-    opts.timeMode === "since_date" && opts.sinceDate
-      ? `--since ${opts.sinceDate}`
+    opts.timeMode === "since_date" && clampedSince
+      ? `--since ${clampedSince}`
       : `--since <今天往前推${opts.lookbackDays}天的YYYY-MM-DD日期>`;
 
   const scopeDesc =
@@ -175,12 +177,27 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [remoteMcpUrl, setRemoteMcpUrl] = useState<string>("");
 
   // Step 2: Simple export condition builder for WorkBuddy scheduled task (strictly WeChat Contact Tag based)
+  const todayDate = daysAgoDate(0);
   const [saveDir, setSaveDir] = useState("");
   const [timeMode, setTimeMode] = useState<"recent_days" | "since_date">("recent_days");
   const [lookbackDays, setLookbackDays] = useState<number>(1);
   const [sinceDate, setSinceDate] = useState<string>(() => daysAgoDate(7));
   const [selectedTags, setSelectedTags] = useState<string[]>(["抖音", "保险咨询"]);
   const [customTagInput, setCustomTagInput] = useState("");
+
+  function handleSinceDateChange(nextVal: string) {
+    const clean = String(nextVal || "").trim();
+    if (!clean) {
+      setSinceDate(todayDate);
+      return;
+    }
+    if (clean > todayDate) {
+      setSinceDate(todayDate);
+      c.notify(`起始日期不能晚于当天 0 点（已自动调整为 ${todayDate}）`);
+      return;
+    }
+    setSinceDate(clean);
+  }
 
   // Step 3: Real-time folder sync & AI thought/intent + daily import results
   const [dailySyncResult, setDailySyncResult] = useState<Row | null>(null);
@@ -847,15 +864,25 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                 <button
                   type="button"
                   className={timeMode === "since_date" ? "primary" : ""}
-                  onClick={() => setTimeMode("since_date")}
+                  onClick={() => {
+                    setTimeMode("since_date");
+                    if (!sinceDate || sinceDate > todayDate) {
+                      setSinceDate(todayDate);
+                    }
+                  }}
                 >
                   <Calendar size={13} /> 指定起始日期
                 </button>
               </div>
               {timeMode === "since_date" && (
-                <label className="wb-date-picker">
+                <label className="wb-date-picker" title={`起始日期不能晚于当天 0 点（最晚可选 ${todayDate}）`}>
                   <span>从：</span>
-                  <input type="date" value={sinceDate} onChange={(e) => setSinceDate(e.target.value)} />
+                  <input
+                    type="date"
+                    max={todayDate}
+                    value={sinceDate > todayDate ? todayDate : sinceDate}
+                    onChange={(e) => handleSinceDateChange(e.target.value)}
+                  />
                 </label>
               )}
             </div>

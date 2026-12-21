@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
+import re
 import threading
 import time
 from typing import Any
@@ -1198,6 +1199,17 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         audit(db, user, '本机一键安装配置WorkBuddy技能', user.id)
         return {**res, 'bridge_mode': 'local_host'}
 
+    def _validate_since_date(raw: str) -> str:
+        s = str(raw or '').strip()
+        if not s:
+            return ''
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', s):
+            raise HTTPException(422, '起始日期格式无效，请使用 YYYY-MM-DD')
+        today = business_today()
+        if s > today:
+            raise HTTPException(422, f'起始日期不能晚于当天 0 点（最晚可选 {today}）')
+        return s
+
     @app.post('/api/crm/wechat-sync/local-host/run-export')
     def local_host_run_export(request: Request, data: dict, user=Depends(current), db=Depends(get_db)):
         _require_loopback_host(request)
@@ -1215,7 +1227,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             target_mode=str(data.get('target_mode') or 'all').strip(),
             tags=data.get('tags') if isinstance(data.get('tags'), list) else [],
             contact_name=str(data.get('contact_name') or '').strip(),
-            since_date=str(data.get('since_date') or '').strip(),
+            since_date=_validate_since_date(str(data.get('since_date') or '')),
             include_groups=bool(data.get('include_groups', False)),
             save_dir=save_dir,
             server_url=base_url,
@@ -1346,7 +1358,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             db.flush()
 
         include_groups = bool(data.get('include_groups', False))
-        since_date = str(data.get('since_date') or '').strip()
+        since_date = _validate_since_date(str(data.get('since_date') or ''))
         contact_filter = str(data.get('contact_filter') or '').strip()
         raw_req_tags = data.get('required_tags')
         required_tags = [str(t).strip() for t in raw_req_tags if str(t).strip()] if isinstance(raw_req_tags, list) else []
@@ -1458,6 +1470,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         db=Depends(get_db),
     ):
         """Browser folder/ZIP/file upload fallback that also imports BY DAY into Customer Follow-ups + analyzes thoughts/intent."""
+        since_date = _validate_since_date(since_date)
         if not files:
             raise HTTPException(422, '请选择要导入的微信聊天记录文件或客户文件夹')
         uploads = [(f.filename or 'chat.md', await f.read()) for f in files]
