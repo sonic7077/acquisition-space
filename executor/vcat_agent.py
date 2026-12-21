@@ -40,7 +40,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.6.1"
+AGENT_VERSION = "3.6.2"
 
 _EMBEDDED_WORKBUDDY_BRIDGE_B64: str = ""  # __EMBED_WORKBUDDY_BRIDGE__
 
@@ -312,6 +312,160 @@ def detect_device_name() -> str:
         name = raw_host
     _CACHED_DEVICE_NAME = (name or "本机执行端")[:60]
     return _CACHED_DEVICE_NAME
+
+
+_INVALID_MACHINE_UUIDS = {
+    "00000000-0000-0000-0000-000000000000",
+    "ffffffff-ffff-ffff-ffff-ffffffffffff",
+    "00000000000000000000000000000000",
+    "ffffffffffffffffffffffffffffffff",
+}
+
+
+def _normalize_raw_hw_id(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = raw.strip().lower()
+    if len(cleaned) < 8 or cleaned in _INVALID_MACHINE_UUIDS:
+        return None
+    if set(cleaned.replace("-", "")) <= {"0"}:
+        return None
+    return cleaned
+
+
+def _hash_machine_id(source: str) -> str:
+    digest = hashlib.sha256(f"acq-vcat-machine-v1:{source}".encode("utf-8")).hexdigest()[:32]
+    return f"mach_{digest}"
+
+
+def detect_system_machine_id() -> str | None:
+    """Collect a stable OS-level hardware machine UUID:
+    - macOS: IOPlatformUUID via ioreg
+    - Windows: HKLM\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid
+    - Linux: /etc/machine-id (or /var/lib/dbus/machine-id)
+    Returns a normalized hash ('mach_<32hex>') or None if unavailable.
+    """
+    sys_name = platform.system().lower()
+    raw_id: str | None = None
+    if sys_name == "darwin":
+        try:
+            proc = subprocess.run(
+                ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                m = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', proc.stdout)
+                if m:
+                    raw_id = _normalize_raw_hw_id(m.group(1))
+        except Exception:
+            raw_id = None
+        if raw_id:
+            return _hash_machine_id(f"darwin:{raw_id}")
+        return None
+
+    if sys_name.startswith("win"):
+        try:
+            import winreg  # type: ignore
+
+            access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+            try:
+                key = winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SOFTWARE\Microsoft\Cryptography",
+                    0,
+                    access,
+                )
+            except OSError:
+                key = winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SOFTWARE\Microsoft\Cryptography",
+                    0,
+                    winreg.KEY_READ,
+                )
+            with key:
+                val, _ = winreg.QueryValueEx(key, "MachineGuid")
+                raw_id = _normalize_raw_hw_id(str(val or ""))
+        except Exception:
+            raw_id = None
+        if not raw_id:
+            try:
+                proc = subprocess.run(
+                    ["reg", "query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    m = re.search(r"MachineGuid\s+REG_\w+\s+(\S+)", proc.stdout, re.I)
+                    if m:
+                        raw_id = _normalize_raw_hw_id(m.group(1))
+            except Exception:
+                raw_id = None
+        if raw_id:
+            return _hash_machine_id(f"windows:{raw_id}")
+        return None
+
+    if sys_name == "linux":
+        for p_str in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+            try:
+                p = Path(p_str)
+                if p.is_file():
+                    lines = [ln.strip() for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+                    if lines:
+                        raw_id = _normalize_raw_hw_id(lines[0])
+                        if raw_id:
+                            return _hash_machine_id(f"linux:{raw_id}")
+            except Exception:
+                continue
+    return None
+
+
+def resolve_machine_id(state_dir: Path) -> str:
+    """Resolve a stable machine_id: prefer OS hardware UUID (cached into state_dir),
+    otherwise load or generate & persist a random machine_id in state_dir."""
+    state_path = Path(state_dir).expanduser()
+    id_file = state_path / "machine_id"
+
+    hw_id = detect_system_machine_id()
+    if hw_id:
+        try:
+            state_path.mkdir(parents=True, exist_ok=True)
+            existing = id_file.read_text(encoding="utf-8").strip() if id_file.is_file() else ""
+            if existing != hw_id:
+                id_file.write_text(hw_id + "\n", encoding="utf-8")
+                try:
+                    os.chmod(id_file, 0o600)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        return hw_id
+
+    if id_file.is_file():
+        try:
+            saved = "".join(
+                ch for ch in id_file.read_text(encoding="utf-8").strip() if ch.isprintable() and not ch.isspace()
+            )
+            if saved:
+                return saved[:128]
+        except Exception:
+            pass
+
+    generated = f"mach_{secrets.token_hex(16)}"
+    try:
+        state_path.mkdir(parents=True, exist_ok=True)
+        id_file.write_text(generated + "\n", encoding="utf-8")
+        try:
+            os.chmod(id_file, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        pass
+    return generated
 
 
 def detect_install_kind() -> str:
@@ -1568,6 +1722,7 @@ class VcatAgentRunner:
         node_secret: str = "",
         node_id: str = "",
         node_name: str = "",
+        machine_id: str | None = None,
         explicit_node_name: bool = False,
         local_port: int = 18899,
         min_interval_sec: float = 0.0,
@@ -1594,6 +1749,8 @@ class VcatAgentRunner:
         self.local_port = int(local_port)
         self.node_secret = node_secret
         self.node_id = node_id
+        explicit_mid = (machine_id or os.environ.get("VCAT_MACHINE_ID") or "").strip()
+        self.machine_id = explicit_mid[:128] if explicit_mid else resolve_machine_id(self.state_dir)
         self.min_interval_sec = max(0.0, float(min_interval_sec))
         self.poll_wait = (0.0 if server_http_client is not None else 25.0) if poll_wait is None else max(0.0, float(poll_wait))
         raw_fw = fast_workers if fast_workers is not None else int(os.environ.get("VCAT_FAST_WORKERS", "4") or "4")
@@ -1744,10 +1901,16 @@ class VcatAgentRunner:
     def wake_heartbeat(self) -> None:
         self._hb_wake.set()
 
-    def register(self, pair_code: str, node_name: str) -> dict[str, Any]:
+    def register(
+        self,
+        pair_code: str,
+        node_name: str,
+        *,
+        replace_node_id: str | None = None,
+    ) -> dict[str, Any]:
         if not self.server_url and self._server_client is None:
             raise ValueError("缺少获客空间服务地址 (VCAT_SERVER_URL)")
-        reg_body = {
+        reg_body: dict[str, Any] = {
             "pair_code": pair_code,
             "node_name": node_name,
             "vcat_version": "3.1.0",
@@ -1757,6 +1920,11 @@ class VcatAgentRunner:
             "install_kind": self.install_kind,
             "local_port": self.local_port,
         }
+        if self.machine_id:
+            reg_body["machine_id"] = self.machine_id
+        clean_replace_id = (replace_node_id or "").strip()
+        if clean_replace_id:
+            reg_body["replace_node_id"] = clean_replace_id
         if self._server_client is not None:
             resp = self._server_client.post("/internal/agents/register", json=reg_body)
         else:
@@ -1781,6 +1949,7 @@ class VcatAgentRunner:
         pair_code: str,
         node_name: str = "",
         mcp_token: str = "",
+        replace_node_id: str = "",
         sync_user_env: bool = True,
     ) -> dict[str, Any]:
         clean_server = _normalize_server_url(server_url)
@@ -1789,9 +1958,21 @@ class VcatAgentRunner:
             raise ValueError("缺少一次性配对码 (pair_code)")
         resolved_name = (node_name or self.node_name or detect_device_name()).strip()[:80]
         prev_server = self.server_url
+        prev_node_id = (self.node_id or "").strip()
+        effective_replace_id = (replace_node_id or "").strip()
+        if not effective_replace_id and prev_node_id and prev_server:
+            try:
+                if _normalize_server_url(prev_server) == clean_server:
+                    effective_replace_id = prev_node_id
+            except ValueError:
+                pass
         self.server_url = clean_server
         try:
-            reg_data = self.register(clean_code, resolved_name)
+            reg_data = self.register(
+                clean_code,
+                resolved_name,
+                replace_node_id=effective_replace_id or None,
+            )
         except Exception:
             self.server_url = prev_server
             raise
@@ -1818,6 +1999,8 @@ class VcatAgentRunner:
             "ok": True,
             "node_id": reg_data["node_id"],
             "node_name": reg_data.get("node_name") or resolved_name,
+            "machine_id": self.machine_id or None,
+            "reused": bool(reg_data.get("reused")),
             "server_url": clean_server,
             "heartbeat_ok": hb_ok,
             "heartbeat_error": hb_err,
@@ -2136,6 +2319,7 @@ class VcatAgentRunner:
             "os_platform": platform.system().lower(),
             "arch": platform.machine().lower(),
             "hostname": detect_device_name(),
+            "machine_id": self.machine_id or None,
             "pid": os.getpid(),
             "local_port": self.local_port,
             "agent_home": str(Path(__file__).resolve().parent),
@@ -2144,6 +2328,7 @@ class VcatAgentRunner:
             "mcp_ready": ready,
             "vcat_version": caps.get("server_version", "3.1.0"),
             "local_port": self.local_port,
+            "machine_id": self.machine_id or None,
             "capabilities": caps,
         }
         snapshot_digest: str | None = None
@@ -2282,6 +2467,7 @@ class VcatAgentRunner:
             "supports_workbuddy_mcp": workbuddy_bridge is not None,
             "supports_crm_scheduler": workbuddy_bridge is not None,
             "state_dir_hash": _state_dir_hash(self.state_dir),
+            "machine_id": self.machine_id or None,
             "node_id": self.node_id or None,
             "node_name": self.node_name or None,
             "server_url": self.server_url or None,
@@ -2492,6 +2678,7 @@ class VcatAgentRunner:
         server_url: str = "",
         pair_code: str = "",
         node_name: str = "",
+        replace_node_id: str = "",
         local_port: int | None = None,
         launch_id: str = "",
         launch_token: str = "",
@@ -2620,6 +2807,7 @@ class VcatAgentRunner:
                 pair_code=pair_code,
                 node_name=node_name,
                 mcp_token=mcp_token,
+                replace_node_id=replace_node_id,
                 sync_user_env=sync_user_env,
             )
             actions_done.append("已完成重新配对并立即上报心跳")
@@ -3421,6 +3609,7 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                         pair_code=str(payload.get("pair_code") or ""),
                         node_name=str(payload.get("node_name") or ""),
                         mcp_token=str(payload.get("mcp_token") or ""),
+                        replace_node_id=str(payload.get("replace_node_id") or ""),
                     )
                     self._send_json(200, res, origin=cors_origin)
                 except httpx.HTTPStatusError as exc:
@@ -3458,6 +3647,7 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                             server_url=str(payload.get("server_url") or raw_origin or runner.server_url or ""),
                             pair_code=str(payload.get("pair_code") or ""),
                             node_name=str(payload.get("node_name") or ""),
+                            replace_node_id=str(payload.get("replace_node_id") or ""),
                             local_port=_parse_port_value(payload.get("local_port") or payload.get("port")),
                             launch_id=str(payload.get("launch_id") or ""),
                             launch_token=str(payload.get("launch_token") or ""),
@@ -3895,6 +4085,7 @@ def handle_protocol_url_on_runner(runner: VcatAgentRunner, raw_url: str) -> dict
             pair_code=params.get("code") or params.get("pair_code") or "",
             node_name=params.get("name") or params.get("node_name") or "",
             mcp_token=params.get("mcp_token") or "",
+            replace_node_id=params.get("replace_node_id") or params.get("node_id") or "",
         )
     if action == "repair":
         sub = (params.get("action") or ("rebind_pair" if params.get("code") else "reconnect_heartbeat")).strip()
@@ -3904,6 +4095,7 @@ def handle_protocol_url_on_runner(runner: VcatAgentRunner, raw_url: str) -> dict
             pair_code=params.get("code") or params.get("pair_code") or "",
             node_name=params.get("name") or params.get("node_name") or "",
             mcp_token=params.get("mcp_token") or "",
+            replace_node_id=params.get("replace_node_id") or params.get("node_id") or "",
             local_port=_parse_port_value(params.get("port") or params.get("local_port")),
             launch_id=params.get("launch_id") or "",
             launch_token=params.get("launch_token") or "",
@@ -3961,6 +4153,7 @@ def forward_protocol_url_to_running_instance(
                         "pair_code": params.get("code") or params.get("pair_code") or "",
                         "node_name": params.get("name") or params.get("node_name") or "",
                         "mcp_token": params.get("mcp_token") or "",
+                        "replace_node_id": params.get("replace_node_id") or params.get("node_id") or "",
                         "force_rebind": True,
                     },
                 )
@@ -3976,6 +4169,7 @@ def forward_protocol_url_to_running_instance(
                         "pair_code": params.get("code") or params.get("pair_code") or "",
                         "node_name": params.get("name") or params.get("node_name") or "",
                         "mcp_token": params.get("mcp_token") or "",
+                        "replace_node_id": params.get("replace_node_id") or params.get("node_id") or "",
                         "local_port": _parse_port_value(params.get("port") or params.get("local_port")),
                         "launch_id": params.get("launch_id") or "",
                         "launch_token": params.get("launch_token") or "",
@@ -4318,7 +4512,11 @@ def main() -> int:
         fast_workers=args.fast_workers,
     )
     if args.pair_token:
-        runner.register(args.pair_token, (args.node_name or "").strip() or platform.node() or "local-agent")
+        runner.register(
+            args.pair_token,
+            (args.node_name or "").strip() or platform.node() or "local-agent",
+            replace_node_id=runner.node_id or None,
+        )
     if args.register_only:
         return 0
 

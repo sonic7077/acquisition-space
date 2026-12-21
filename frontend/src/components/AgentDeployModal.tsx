@@ -255,10 +255,20 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
     return detectedHost;
   };
 
+  const resolveReplaceNodeId = (): string | undefined => {
+    const rawId = typeof localHealth?.node_id === "string" ? localHealth.node_id.trim() : "";
+    if (!rawId) return undefined;
+    const srvOrigin = normalizeServerOrigin(localHealth?.server_url);
+    const curOrigin = typeof window !== "undefined" ? normalizeServerOrigin(window.location.origin) : "";
+    if (srvOrigin && curOrigin && srvOrigin !== curOrigin) return undefined;
+    return rawId;
+  };
+
   const triggerWebDirectPair = async () => {
     setPairingBusy(true);
     setPairMessage("");
     const effectiveLabel = resolveDeviceLabel();
+    const replaceNodeId = resolveReplaceNodeId();
     try {
       const pair = (await post("/ops/nodes/pair-code", {
         label: effectiveLabel,
@@ -284,6 +294,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
           pair_code: pair.pair_code,
           node_name: effectiveLabel,
           mcp_token: mcpTokenInput.trim() || undefined,
+          replace_node_id: replaceNodeId,
           force_rebind: true,
         }),
       });
@@ -320,6 +331,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
     setPairingBusy(true);
     setPairMessage("");
     const effectiveLabel = resolveDeviceLabel();
+    const replaceNodeId = resolveReplaceNodeId();
     try {
       const pair = (await post("/ops/nodes/pair-code", {
         label: effectiveLabel,
@@ -329,6 +341,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
         `${scheme}://pair?server=${encodeURIComponent(window.location.origin)}` +
         `&code=${encodeURIComponent(String(pair.pair_code || ""))}` +
         (effectiveLabel ? `&name=${encodeURIComponent(effectiveLabel)}` : "") +
+        (replaceNodeId ? `&replace_node_id=${encodeURIComponent(replaceNodeId)}` : "") +
         (mcpTokenInput.trim() ? `&mcp_token=${encodeURIComponent(mcpTokenInput.trim())}` : "");
       window.location.href = deepLink;
       setPairMessage(

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -364,16 +365,25 @@ def _setup_workspace(tmp_path):
 
 
 @contextmanager
-def start_paired_agent(app, user_client: TestClient, mcp_url: str, state_dir: Path, label: str = "测试本机"):
+def start_paired_agent(
+    app,
+    user_client: TestClient,
+    mcp_url: str,
+    state_dir: Path,
+    label: str = "测试本机",
+    machine_id: str | None = None,
+):
     """Pair a 1:1 local companion agent for user_client and run its command poll loop in background."""
     pair_resp = user_client.post("/api/ops/nodes/pair-code", json={"label": label})
     assert pair_resp.status_code == 200, pair_resp.text
     pair = pair_resp.json()
+    effective_mid = machine_id or f"test_mach_{hashlib.sha256(str(state_dir).encode()).hexdigest()[:16]}"
     runner = VcatAgentRunner(
         server_url="http://testserver",
         mcp_url=mcp_url,
         mcp_token="mock-mcp-token-secret",
         state_dir=state_dir,
+        machine_id=effective_mid,
         mode="client_local",
         min_interval_sec=0.0,
         poll_wait=0.0,
@@ -1032,6 +1042,7 @@ def test_one_to_one_agent_auto_revoke_and_deleted_routes(tmp_path):
             mcp_url=mcp_url,
             mcp_token="mock-mcp-token-secret",
             state_dir=tmp_path / "agent_a",
+            machine_id="mach_test_computer_a",
             min_interval_sec=0.0,
             poll_wait=0.0,
             server_http_client=TestClient(app),
@@ -1051,6 +1062,7 @@ def test_one_to_one_agent_auto_revoke_and_deleted_routes(tmp_path):
             mcp_url=mcp_url,
             mcp_token="mock-mcp-token-secret",
             state_dir=tmp_path / "agent_b",
+            machine_id="mach_test_computer_b",
             min_interval_sec=0.0,
             poll_wait=0.0,
             server_http_client=TestClient(app),
@@ -2052,7 +2064,7 @@ def test_agent_version_reporting_remote_self_upgrade_and_offline_script(tmp_path
     from backend.app.operations.agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
     from executor.vcat_agent import AGENT_VERSION
 
-    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.6.1"
+    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.6.2"
     expected_bytes, expected_sha = read_current_agent_script()
 
     mcp_srv, mcp_url, _ = start_mock_mcp_server()
@@ -2874,7 +2886,7 @@ def test_vcat_launch_repair_action_and_deploy_config_download_url(tmp_path, monk
     app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
     cfg = admin.get("/api/ops/agent/deploy-config").json()
     assert cfg["vcat_download_url"] == "https://baoteyun.com/vcat"
-    assert cfg["latest_agent_version"] == "3.6.1"
+    assert cfg["latest_agent_version"] == "3.6.2"
 
     monkeypatch.setenv("VCAT_DOWNLOAD_URL", "https://custom.example.com/vcat-download")
     cfg_custom = admin.get("/api/ops/agent/deploy-config").json()
@@ -3066,7 +3078,7 @@ def test_gui_hot_upgrade_single_file_embeds_workbuddy_bridge_without_fallback(tm
     try:
         loaded = desktop_mod._load_vcat_agent_module(state_dir=iso_state)
         assert loaded is not fake_bundled, "Overlay fell back to bundled v3.2.2!"
-        assert loaded.AGENT_VERSION == CURRENT_AGENT_VERSION == "3.6.1"
+        assert loaded.AGENT_VERSION == CURRENT_AGENT_VERSION == "3.6.2"
         assert loaded.workbuddy_bridge is not None
         assert callable(getattr(loaded.workbuddy_bridge, "open_native_directory_picker", None))
         assert callable(getattr(loaded.workbuddy_bridge, "install_workbuddy_crm_skill", None))

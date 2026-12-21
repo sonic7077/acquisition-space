@@ -461,6 +461,7 @@ def _node_dict(
         "provider": n.provider or "vcat",
         "node_scope": "client_local",
         "owner_user_id": n.owner_user_id,
+        "machine_id": getattr(n, "machine_id", None) or (str(caps.get("machine_id") or "").strip() or None),
         "transport_mode": "agent_relay",
         "status": effective_status,
         "agent_online": agent_online,
