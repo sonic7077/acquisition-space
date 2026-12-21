@@ -23,13 +23,21 @@ export default function PendingContentDialog({ item, run, onClose, onGenerated, 
   onTeleprompter?: () => void;
   canReview?: boolean;
 }) {
-  const [skills, setSkills] = useState<Format[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const occupied = new Set([
     ...(item.children || []).filter((child: Row) => child.parent_version === item.version),
     ...(item.jobs || []).filter((job: Row) => job.status === "queued" || job.status === "running"),
   ].map((entry: Row) => entry.skill));
+  const [skills, setSkills] = useState<Format[]>(() =>
+    Array.from(
+      new Set(
+        (item.jobs || [])
+          .filter((job: Row) => job.status === "failed" && job.skill in FORMAT_NAMES && !occupied.has(job.skill))
+          .map((job: Row) => job.skill as Format),
+      ),
+    ),
+  );
   const selected = skills.filter(skill => !occupied.has(skill));
   const canGenerate = !item.publish_derivative && !item.read_only;
 

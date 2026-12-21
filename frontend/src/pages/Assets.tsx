@@ -88,6 +88,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [localBusy, setLocalBusy] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState("");
   const [deletingAssetId, setDeletingAssetId] = useState("");
+  const [retryingJobId, setRetryingJobId] = useState("");
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [mediaMode, setMediaMode] = useState<"upload" | "generate">("upload");
   const [mediaSubTab, setMediaSubTab] = useState<"card" | "layout" | "cover">("card");
@@ -223,6 +224,25 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   function closePreview() {
     setPreview("");
     previewTrigger.current?.focus();
+  }
+
+  async function retryFailedJob(parent: Row, job: Row) {
+    if (retryingJobId) return;
+    setRetryingJobId(job.id);
+    try {
+      const result = await c.run(
+        () => post(`/assets/pending-content/${parent.id}/generate`, {
+          version: parent.version,
+          skills: [job.skill],
+        }),
+        `已重新提交「${formatName(job.skill)}」生成任务`,
+      );
+      if (result) {
+        setExpanded((prev) => (prev.includes(parent.id) ? prev : [...prev, parent.id]));
+      }
+    } finally {
+      setRetryingJobId("");
+    }
   }
 
   function openUpload(draftId: string) {
@@ -534,8 +554,14 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                           </div>
                         ) : <Badge value={job.status} />}
                       </td>
-                      <td>{job.status === "failed" && !parent.read_only && <button className="text-button" type="button" aria-haspopup="dialog"
-                          onClick={event => openPreview(parent.id, event.currentTarget)}>重新选择</button>}
+                      <td>{job.status === "failed" && !parent.read_only && <div className="pending-row-actions">
+                        <button className="text-button" type="button" disabled={retryingJobId === job.id}
+                          onClick={() => void retryFailedJob(parent, job)}>
+                          {retryingJobId === job.id ? "重试中…" : "重试生成"}
+                        </button>
+                        <button className="text-button" type="button" aria-haspopup="dialog"
+                          onClick={event => openPreview(parent.id, event.currentTarget)}>重新选择</button>
+                      </div>}
                       </td>
                     </tr>
                     );
