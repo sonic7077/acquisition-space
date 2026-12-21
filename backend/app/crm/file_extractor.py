@@ -1,0 +1,801 @@
+"""Universal attachment text extractor + local OCR / multimodal Vision LLM for CRM exchanged files & images."""
+from __future__ import annotations
+
+import html
+import io
+import json
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import tempfile
+from typing import Any
+import xml.etree.ElementTree as ET
+import zipfile
+
+MAX_ZIP_INNER_FILES = 25
+MAX_ZIP_INNER_IMAGES = 6
+MAX_ZIP_TOTAL_UNCOMPRESSED = 30 * 1024 * 1024
+MAX_DOC_UNCOMPRESSED = 80 * 1024 * 1024
+MAX_PDF_OCR_PAGES = 5
+MAX_PDF_OCR_IMAGES = 6
+
+IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'}
+TEXT_EXTENSIONS = {'.txt', '.md', '.csv', '.tsv', '.json'}
+EXTRACTABLE_FILE_EXTENSIONS = (
+    TEXT_EXTENSIONS
+    | IMAGE_EXTENSIONS
+    | {'.pdf', '.docx', '.doc', '.rtf', '.xlsx', '.xlsm', '.xls', '.pptx', '.zip'}
+)
+
+EXTRACT_METHOD_LABELS: dict[str, str] = {
+    'text': '纯文本/CSV提取',
+    'pdf_text': 'PDF 正文提取',
+    'pdf_ocr': '扫描 PDF 图像 OCR 识别',
+    'pdf_vision': '扫描 PDF 视觉模型识别',
+    'docx': 'Word (.docx) 正文与表格提取',
+    'doc_textutil': 'Word (.doc) 正文提取',
+    'doc_fallback': 'Word (.doc) 兼容文本提取',
+    'rtf': 'RTF 文档正文提取',
+    'xlsx': 'Excel 多工作表提取',
+    'xls_fallback': 'Excel (.xls) 兼容表格提取',
+    'pptx': 'PPT 幻灯片正文提取',
+    'zip_extract': 'ZIP 压缩包解包与内容提取',
+    'tesseract': '本地 OCR 文字识别',
+    'vision_llm': 'AI 视觉多模态识别',
+    'tesseract+vision_llm': '本地 OCR + AI 视觉补全',
+    'ocr_low_confidence': '图片文字较少或无可读文字',
+    'unsupported': '暂不支持正文解析的格式',
+    'empty': '未提取到可读文本',
+}
+
+_OS_JUNK_NAMES = {'.ds_store', 'thumbs.db', 'desktop.ini'}
+_TESSERACT_BIN_CACHE: str | None = None
+_TESSERACT_LANG_CACHE: str | None = None
+_TESSERACT_PROBED = False
+
+
+def _is_os_junk(rel_path: str) -> bool:
+    parts = PurePosixPath(rel_path.replace('\\', '/')).parts
+    if not parts:
+        return True
+    if any(p == '__MACOSX' or p.startswith('.') for p in parts):
+        return True
+    low = parts[-1].lower()
+    return low in _OS_JUNK_NAMES or low.startswith('._')
+
+
+def _decode_text_bytes(raw: bytes) -> str:
+    for enc in ('utf-8-sig', 'utf-8', 'gb18030'):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode('utf-8', errors='replace')
+
+
+def _decode_zip_filename(info: zipfile.ZipInfo) -> str:
+    """Fix GBK/GB18030 Chinese filenames inside Windows/WeChat ZIP archives lacking UTF-8 flag."""
+    raw_name = info.filename
+    if info.flag_bits & 0x800:
+        return raw_name
+    try:
+        return raw_name.encode('cp437').decode('gb18030')
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return raw_name
+
+
+def _verify_zip_uncompressed(z: zipfile.ZipFile, max_total: int) -> None:
+    total = 0
+    for info in z.infolist():
+        if info.is_dir():
+            continue
+        with z.open(info) as stream:
+            while chunk := stream.read(65536):
+                total += len(chunk)
+                if total > max_total:
+                    raise ValueError('压缩包/文档解压体积超限')
+
+
+def _meaningful_char_stats(text: str) -> tuple[int, int, float]:
+    """Return `(cjk_count, alnum_word_chars, quality_ratio)` for OCR & scan quality detection."""
+    if not text:
+        return 0, 0, 0.0
+    cjk_count = len(re.findall(r'[\u4e00-\u9fff]', text))
+    # Only count ASCII words/numbers of length >= 2 so isolated OCR noise letters ('e', 'i', 'r') don't inflate score
+    alnum_tokens = re.findall(r'[A-Za-z0-9]{2,}', text)
+    alnum_chars = sum(len(tok) for tok in alnum_tokens)
+    non_space = re.sub(r'\s+', '', text)
+    if not non_space:
+        return 0, 0, 0.0
+    # Common Chinese/English punctuation is acceptable alongside real words
+    good_chars = cjk_count + alnum_chars + len(re.findall(r'[，。！？：；、（）().,:%￥¥/\-+—–《》【】\[\]"\']', non_space))
+    ratio = good_chars / max(1, len(non_space))
+    return cjk_count, alnum_chars, ratio
+
+
+def _clean_ocr_text(raw: str) -> str:
+    """Normalize Tesseract output: drop pure noise lines and collapse spurious intra-CJK spaces."""
+    if not raw:
+        return ''
+    out_lines: list[str] = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        # Remove spaces inserted by Tesseract between adjacent Chinese characters
+        s = re.sub(r'(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])', '', s)
+        s = re.sub(r'\s{2,}', ' ', s)
+        # Drop pure symbol / pipe / single-char garbage lines
+        cjk, alnum, ratio = _meaningful_char_stats(s)
+        if (cjk + alnum) == 0:
+            continue
+        if len(s) <= 2 and cjk == 0:
+            continue
+        if cjk == 0 and alnum < 3 and ratio < 0.6:
+            continue
+        if ratio < 0.35 and cjk < 2:
+            continue
+        out_lines.append(s)
+    return '\n'.join(out_lines).strip()
+
+
+def _is_ocr_text_usable(text: str) -> bool:
+    """Decide whether local Tesseract output is already clean & rich enough without calling Vision LLM."""
+    if not text:
+        return False
+    cjk, alnum, ratio = _meaningful_char_stats(text)
+    if cjk >= 16 and ratio >= 0.52:
+        return True
+    if cjk >= 8 and (cjk + alnum) >= 24 and ratio >= 0.58:
+        return True
+    if alnum >= 30 and ratio >= 0.65:
+        return True
+    return False
+
+
+def _probe_tesseract() -> tuple[str | None, str]:
+    global _TESSERACT_BIN_CACHE, _TESSERACT_LANG_CACHE, _TESSERACT_PROBED
+    if _TESSERACT_PROBED:
+        return _TESSERACT_BIN_CACHE, (_TESSERACT_LANG_CACHE or 'eng')
+    _TESSERACT_PROBED = True
+    bin_path = shutil.which('tesseract')
+    if not bin_path:
+        for cand in ('/opt/homebrew/bin/tesseract', '/usr/local/bin/tesseract', '/usr/bin/tesseract'):
+            if Path(cand).is_file():
+                bin_path = cand
+                break
+    _TESSERACT_BIN_CACHE = bin_path
+    lang = 'eng'
+    if bin_path:
+        try:
+            r = subprocess.run([bin_path, '--list-langs'], capture_output=True, text=True, timeout=5)
+            langs = {ln.strip() for ln in (r.stdout + '\n' + r.stderr).splitlines() if ln.strip()}
+            if 'chi_sim' in langs and 'eng' in langs:
+                lang = 'chi_sim+eng'
+            elif 'chi_sim' in langs:
+                lang = 'chi_sim'
+        except Exception:
+            lang = 'eng'
+    _TESSERACT_LANG_CACHE = lang
+    return _TESSERACT_BIN_CACHE, lang
+
+
+def _prepare_image_bytes(raw_bytes: bytes, *, max_edge: int = 2000, min_width_upscale: int = 0, out_format: str = 'PNG') -> bytes | None:
+    """Validate and normalize an image with Pillow (RGB on white bg, optional upscale/downscale)."""
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            im.load()
+            if getattr(im, 'is_animated', False):
+                try:
+                    im.seek(0)
+                except Exception:
+                    pass
+            if im.mode in ('RGBA', 'LA') or (im.mode == 'P' and 'transparency' in im.info):
+                bg = Image.new('RGB', im.size, (255, 255, 255))
+                rgba = im.convert('RGBA')
+                bg.paste(rgba, mask=rgba.split()[3])
+                work = bg
+            elif im.mode != 'RGB':
+                work = im.convert('RGB')
+            else:
+                work = im.copy()
+            w, h = work.size
+            if w <= 0 or h <= 0:
+                return None
+            if min_width_upscale and w < min_width_upscale and max(w, h) < max_edge:
+                scale = min(2.0, min_width_upscale / float(w))
+                work = work.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+            elif max(w, h) > max_edge:
+                scale = max_edge / float(max(w, h))
+                work = work.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            if out_format == 'JPEG':
+                work.save(buf, format='JPEG', quality=82, optimize=True)
+            else:
+                work.save(buf, format='PNG')
+            return buf.getvalue()
+    except Exception:
+        return None
+
+
+def _ocr_image_tesseract(raw_bytes: bytes) -> str:
+    bin_path, lang = _probe_tesseract()
+    if not bin_path:
+        return ''
+    png_bytes = _prepare_image_bytes(raw_bytes, max_edge=2200, min_width_upscale=640, out_format='PNG')
+    if not png_bytes:
+        return ''
+    try:
+        proc = subprocess.run(
+            [bin_path, 'stdin', 'stdout', '-l', lang, '--psm', '6'],
+            input=png_bytes,
+            capture_output=True,
+            timeout=15,
+        )
+        if proc.returncode != 0:
+            return ''
+        return _clean_ocr_text(proc.stdout.decode('utf-8', errors='replace'))
+    except Exception:
+        return ''
+
+
+def extract_image_text(
+    app,
+    db,
+    *,
+    raw_bytes: bytes,
+    filename: str = 'image.png',
+    enable_vision: bool = True,
+    max_chars: int = 6000,
+) -> dict[str, Any]:
+    """Recognize text & visual facts from an image via local Tesseract OCR with Vision LLM fallback."""
+    ocr_text = _ocr_image_tesseract(raw_bytes)
+    if _is_ocr_text_usable(ocr_text):
+        return {
+            'text': ocr_text[:max_chars],
+            'method': 'tesseract',
+            'inner_files': [],
+            'pages_ocr': 1,
+        }
+
+    vision_text = ''
+    if enable_vision and app is not None and db is not None:
+        from .ai_pipeline import call_crm_vision_llm
+        jpeg_bytes = _prepare_image_bytes(raw_bytes, max_edge=1280, out_format='JPEG')
+        if jpeg_bytes:
+            vision_text = (call_crm_vision_llm(
+                app,
+                db,
+                image_bytes=jpeg_bytes,
+                mime_type='image/jpeg',
+                filename=filename,
+            ) or '').strip()
+
+    if vision_text:
+        method = 'tesseract+vision_llm' if ocr_text else 'vision_llm'
+        return {
+            'text': vision_text[:max_chars],
+            'method': method,
+            'inner_files': [],
+            'pages_ocr': 1,
+        }
+
+    # If Vision LLM is unavailable, keep Tesseract output only if it has some plausible words
+    cjk, alnum, ratio = _meaningful_char_stats(ocr_text)
+    if ocr_text and (cjk >= 6 or alnum >= 12) and ratio >= 0.48:
+        return {
+            'text': ocr_text[:max_chars],
+            'method': 'tesseract',
+            'inner_files': [],
+            'pages_ocr': 1,
+        }
+    return {
+        'text': '',
+        'method': 'ocr_low_confidence',
+        'inner_files': [],
+        'pages_ocr': 0,
+    }
+
+
+def _extract_pdf_text(
+    app,
+    db,
+    *,
+    filename: str,
+    raw_bytes: bytes,
+    enable_vision: bool,
+    max_chars: int,
+) -> dict[str, Any]:
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(raw_bytes))
+    if len(reader.pages) > 500:
+        raise ValueError('PDF页数超过500页')
+    page_texts = [(p.extract_text() or '').strip() for p in reader.pages]
+    combined = '\n\n'.join(t for t in page_texts if t).strip()
+    cjk, alnum, _ = _meaningful_char_stats(combined)
+    if (cjk + alnum) >= 40:
+        return {
+            'text': combined[:max_chars],
+            'method': 'pdf_text',
+            'inner_files': [],
+            'pages_ocr': 0,
+        }
+
+    # Scanned / image-only PDF fallback: inspect embedded page images via pypdf `page.images`
+    ocr_sections: list[str] = []
+    if combined:
+        ocr_sections.append(combined)
+    images_processed = 0
+    used_vision = False
+    for page_idx, page in enumerate(reader.pages[:MAX_PDF_OCR_PAGES], start=1):
+        if images_processed >= MAX_PDF_OCR_IMAGES:
+            break
+        try:
+            page_imgs = list(page.images)
+        except Exception:
+            continue
+        page_ocr_bits: list[str] = []
+        for img_obj in page_imgs:
+            if images_processed >= MAX_PDF_OCR_IMAGES:
+                break
+            data = getattr(img_obj, 'data', None)
+            if not isinstance(data, (bytes, bytearray)) or len(data) < 2048:
+                continue
+            images_processed += 1
+            res = extract_image_text(
+                app,
+                db,
+                raw_bytes=bytes(data),
+                filename=f'{filename}#p{page_idx}_{getattr(img_obj, "name", "img")}',
+                enable_vision=enable_vision,
+                max_chars=max(1500, max_chars // 2),
+            )
+            if res.get('method') in ('vision_llm', 'tesseract+vision_llm'):
+                used_vision = True
+            if res.get('text'):
+                page_ocr_bits.append(res['text'])
+        if page_ocr_bits:
+            ocr_sections.append(f'### 第 {page_idx} 页（扫描件识别）\n' + '\n'.join(page_ocr_bits))
+
+    final_txt = '\n\n'.join(ocr_sections).strip()
+    if final_txt and images_processed > 0:
+        return {
+            'text': final_txt[:max_chars],
+            'method': 'pdf_vision' if used_vision else 'pdf_ocr',
+            'inner_files': [],
+            'pages_ocr': images_processed,
+        }
+    return {
+        'text': combined[:max_chars],
+        'method': 'pdf_text' if combined else 'empty',
+        'inner_files': [],
+        'pages_ocr': 0,
+    }
+
+
+def _extract_docx_text(raw_bytes: bytes, max_chars: int) -> dict[str, Any]:
+    from docx import Document
+
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as z:
+        _verify_zip_uncompressed(z, MAX_DOC_UNCOMPRESSED)
+    doc = Document(io.BytesIO(raw_bytes))
+    lines: list[str] = []
+    for p in doc.paragraphs:
+        t = p.text.strip()
+        if t:
+            lines.append(t)
+    for tbl in doc.tables:
+        for row in tbl.rows:
+            cells = [c.text.strip().replace('\n', ' ') for c in row.cells]
+            if any(cells):
+                lines.append(' | '.join(cells))
+    text = '\n'.join(lines).strip()
+    return {'text': text[:max_chars], 'method': 'docx' if text else 'empty', 'inner_files': [], 'pages_ocr': 0}
+
+
+def _format_excel_cell(val: Any) -> str:
+    if val is None:
+        return ''
+    if isinstance(val, bool):
+        return '是' if val else '否'
+    if isinstance(val, float):
+        if val.is_integer():
+            return str(int(val))
+        return f'{val:.4f}'.rstrip('0').rstrip('.')
+    s = str(val).strip()
+    return re.sub(r'\s+', ' ', s)
+
+
+def _extract_xlsx_text(raw_bytes: bytes, max_chars: int) -> dict[str, Any]:
+    import openpyxl
+
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as z:
+        _verify_zip_uncompressed(z, MAX_DOC_UNCOMPRESSED)
+    wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+    sections: list[str] = []
+    total_len = 0
+    try:
+        for sheet_name in wb.sheetnames[:15]:
+            ws = wb[sheet_name]
+            rows_out: list[str] = []
+            for row in ws.iter_rows(values_only=True):
+                cells = [_format_excel_cell(c) for c in list(row)[:30]]
+                # Trim trailing empty cells
+                while cells and not cells[-1]:
+                    cells.pop()
+                if any(cells):
+                    rows_out.append(' | '.join(cells))
+                if len(rows_out) >= 250:
+                    rows_out.append('…（后续行已省略）')
+                    break
+            if rows_out:
+                block = f'### 工作表：{sheet_name}\n' + '\n'.join(rows_out)
+                sections.append(block)
+                total_len += len(block)
+                if total_len >= max_chars:
+                    break
+    finally:
+        wb.close()
+    text = '\n\n'.join(sections).strip()
+    return {'text': text[:max_chars], 'method': 'xlsx' if text else 'empty', 'inner_files': [], 'pages_ocr': 0}
+
+
+def _extract_html_table_fallback(decoded: str) -> str:
+    rows: list[str] = []
+    for tr in re.findall(r'<tr[^>]*>([\s\S]*?)</tr>', decoded, flags=re.I):
+        cells = [
+            re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', ' ', td))).strip()
+            for td in re.findall(r'<t[hd][^>]*>([\s\S]*?)</t[hd]>', tr, flags=re.I)
+        ]
+        if any(cells):
+            rows.append(' | '.join(cells))
+    if rows:
+        return '\n'.join(rows)
+    plain = re.sub(r'<[^>]+>', ' ', decoded)
+    return re.sub(r'\s+', ' ', html.unescape(plain)).strip()
+
+
+def _extract_ole_binary_strings(raw_bytes: bytes, max_chars: int) -> str:
+    """Safe pure-Python fallback to recover Chinese/English text runs from legacy OLE2 .doc/.xls files."""
+    chunks: list[str] = []
+    # UTF-16LE sequences (used natively by MS Word .doc & BIFF8 .xls Unicode strings)
+    for m in re.finditer(rb'(?:[\x20-\x7e]\x00|[\x00-\xff][\x4e-\x9f]|[\x00-\xff][\x30-\x30]){4,}', raw_bytes):
+        try:
+            s = m.group(0).decode('utf-16le', errors='ignore').strip()
+        except Exception:
+            continue
+        s = re.sub(r'\s+', ' ', s)
+        cjk, alnum, ratio = _meaningful_char_stats(s)
+        if (cjk >= 2 or alnum >= 6) and ratio >= 0.65 and not re.search(
+            r'^(Root Entry|Workbook|WordDocument|CompObj|SummaryInformation|Microsoft|Times New Roman|Calibri|SimSun|Arial)',
+            s,
+            flags=re.I,
+        ):
+            chunks.append(s)
+    deduped = list(dict.fromkeys(chunks))
+    return '\n'.join(deduped)[:max_chars].strip()
+
+
+def _extract_xls_text(raw_bytes: bytes, max_chars: int) -> dict[str, Any]:
+    # Some `.xls` files are actually XLSX zips, HTML tables, XML spreadsheets, or CSV/TSV
+    if raw_bytes[:2] == b'PK':
+        try:
+            return _extract_xlsx_text(raw_bytes, max_chars)
+        except Exception:
+            pass
+    head = raw_bytes[:1024].lstrip()
+    if head.startswith(b'<') or b'<table' in raw_bytes[:4096].lower():
+        decoded = _decode_text_bytes(raw_bytes)
+        txt = _extract_html_table_fallback(decoded)
+        if txt:
+            return {'text': txt[:max_chars], 'method': 'xls_fallback', 'inner_files': [], 'pages_ocr': 0}
+    if not raw_bytes.startswith(b'\xd0\xcf\x11\xe0'):
+        decoded = _decode_text_bytes(raw_bytes).strip()
+        cjk, alnum, ratio = _meaningful_char_stats(decoded[:2000])
+        if (cjk + alnum) >= 10 and ratio >= 0.55:
+            return {'text': decoded[:max_chars], 'method': 'xls_fallback', 'inner_files': [], 'pages_ocr': 0}
+    txt = _extract_ole_binary_strings(raw_bytes, max_chars)
+    return {'text': txt[:max_chars], 'method': 'xls_fallback' if txt else 'empty', 'inner_files': [], 'pages_ocr': 0}
+
+
+def _extract_pptx_xml_paragraphs(xml_bytes: bytes) -> list[str]:
+    root = ET.fromstring(xml_bytes)
+    lines: list[str] = []
+    # Collect paragraphs (`{...}p`) so text runs inside a bullet/line stay joined naturally
+    for elem in root.iter():
+        tag = elem.tag.split('}')[-1]
+        if tag == 'p':
+            runs = [
+                child.text
+                for child in elem.iter()
+                if child.tag.split('}')[-1] == 't' and child.text
+            ]
+            line = ''.join(runs).strip()
+            if line:
+                lines.append(line)
+    return lines
+
+
+def _extract_pptx_text(raw_bytes: bytes, max_chars: int) -> dict[str, Any]:
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as z:
+        _verify_zip_uncompressed(z, MAX_DOC_UNCOMPRESSED)
+        names = z.namelist()
+        slide_pairs: list[tuple[int, str]] = []
+        notes_map: dict[int, str] = {}
+        for nm in names:
+            m_slide = re.fullmatch(r'ppt/slides/slide(\d+)\.xml', nm)
+            if m_slide:
+                slide_pairs.append((int(m_slide.group(1)), nm))
+            m_note = re.fullmatch(r'ppt/notesSlides/notesSlide(\d+)\.xml', nm)
+            if m_note:
+                notes_map[int(m_note.group(1))] = nm
+        slide_pairs.sort(key=lambda x: x[0])
+
+        sections: list[str] = []
+        total_len = 0
+        for slide_no, slide_path in slide_pairs[:100]:
+            try:
+                lines = _extract_pptx_xml_paragraphs(z.read(slide_path))
+            except Exception:
+                lines = []
+            note_lines: list[str] = []
+            if slide_no in notes_map:
+                try:
+                    note_lines = _extract_pptx_xml_paragraphs(z.read(notes_map[slide_no]))
+                except Exception:
+                    note_lines = []
+            if lines or note_lines:
+                block_parts = [f'### 幻灯片第 {slide_no} 页']
+                if lines:
+                    block_parts.append('\n'.join(lines))
+                if note_lines:
+                    block_parts.append('【备注】' + ' '.join(note_lines))
+                block = '\n'.join(block_parts)
+                sections.append(block)
+                total_len += len(block)
+                if total_len >= max_chars:
+                    break
+    text = '\n\n'.join(sections).strip()
+    return {'text': text[:max_chars], 'method': 'pptx' if text else 'empty', 'inner_files': [], 'pages_ocr': 0}
+
+
+def _strip_rtf_pure_python(raw_bytes: bytes) -> str:
+    """Decode Chinese/English RTF without external tools."""
+    src = raw_bytes.decode('latin-1', errors='ignore')
+    # Remove known non-content header groups like fonttbl / colortbl / stylesheet / pict
+    src = re.sub(r'\{\\\*?(?:fonttbl|colortbl|stylesheet|info|pict|header|footer|object)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}', '', src, flags=re.I)
+
+    # Decode consecutive `\'hh` hex bytes as GB18030
+    def _decode_hex_run(m: re.Match[str]) -> str:
+        hex_pairs = re.findall(r"\\'([0-9a-fA-F]{2})", m.group(0))
+        b = bytes(int(h, 16) for h in hex_pairs)
+        return _decode_text_bytes(b)
+
+    src = re.sub(r"(?:\\'[0-9a-fA-F]{2})+", _decode_hex_run, src)
+    # Decode `\uNNNN?` Unicode escapes
+    def _decode_uni(m: re.Match[str]) -> str:
+        code = int(m.group(1))
+        if code < 0:
+            code += 65536
+        try:
+            return chr(code)
+        except ValueError:
+            return ''
+
+    src = re.sub(r'\\u(-?\d+)\??', _decode_uni, src)
+    src = re.sub(r'\\(?:par|line)\b\s?', '\n', src)
+    src = re.sub(r'\\tab\b\s?', '\t', src)
+    src = re.sub(r'\\[a-zA-Z]+-?\d*\s?', '', src)
+    src = src.replace('{', '').replace('}', '').replace('\\~', ' ')
+    lines = [re.sub(r'\s+', ' ', ln).strip() for ln in src.splitlines()]
+    return '\n'.join(ln for ln in lines if ln).strip()
+
+
+def _extract_doc_or_rtf_text(raw_bytes: bytes, ext: str, max_chars: int) -> dict[str, Any]:
+    if ext == '.doc' and raw_bytes[:2] == b'PK':
+        try:
+            return _extract_docx_text(raw_bytes, max_chars)
+        except Exception:
+            pass
+    is_rtf = ext == '.rtf' or raw_bytes[:8].lstrip().startswith(b'{\\rtf')
+    # Prefer macOS built-in `textutil` when available (handles .doc and .rtf accurately)
+    textutil_bin = shutil.which('textutil')
+    if textutil_bin:
+        suffix = '.rtf' if is_rtf else '.doc'
+        try:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
+                tmp.write(raw_bytes)
+                tmp.flush()
+                proc = subprocess.run(
+                    [textutil_bin, '-convert', 'txt', '-stdout', tmp.name],
+                    capture_output=True,
+                    timeout=15,
+                )
+                if proc.returncode == 0:
+                    txt = proc.stdout.decode('utf-8', errors='replace').strip()
+                    if txt:
+                        return {
+                            'text': txt[:max_chars],
+                            'method': 'rtf' if is_rtf else 'doc_textutil',
+                            'inner_files': [],
+                            'pages_ocr': 0,
+                        }
+        except Exception:
+            pass
+    # Linux `antiword` / `catdoc` fallback for `.doc`
+    if not is_rtf:
+        for tool in ('antiword', 'catdoc'):
+            tbin = shutil.which(tool)
+            if not tbin:
+                continue
+            try:
+                with tempfile.NamedTemporaryFile(suffix='.doc', delete=True) as tmp:
+                    tmp.write(raw_bytes)
+                    tmp.flush()
+                    proc = subprocess.run([tbin, tmp.name], capture_output=True, timeout=15)
+                    if proc.returncode == 0:
+                        txt = _decode_text_bytes(proc.stdout).strip()
+                        if txt:
+                            return {'text': txt[:max_chars], 'method': 'doc_textutil', 'inner_files': [], 'pages_ocr': 0}
+            except Exception:
+                pass
+    if is_rtf:
+        txt = _strip_rtf_pure_python(raw_bytes)
+        return {'text': txt[:max_chars], 'method': 'rtf' if txt else 'empty', 'inner_files': [], 'pages_ocr': 0}
+    if b'<html' in raw_bytes[:2048].lower() or b'<body' in raw_bytes[:2048].lower():
+        txt = _extract_html_table_fallback(_decode_text_bytes(raw_bytes))
+        return {'text': txt[:max_chars], 'method': 'doc_fallback' if txt else 'empty', 'inner_files': [], 'pages_ocr': 0}
+    txt = _extract_ole_binary_strings(raw_bytes, max_chars)
+    return {'text': txt[:max_chars], 'method': 'doc_fallback' if txt else 'empty', 'inner_files': [], 'pages_ocr': 0}
+
+
+def _extract_zip_text(
+    app,
+    db,
+    *,
+    filename: str,
+    raw_bytes: bytes,
+    enable_vision: bool,
+    max_chars: int,
+    depth: int,
+) -> dict[str, Any]:
+    if depth > 2:
+        return {'text': '', 'method': 'zip_extract', 'inner_files': [], 'pages_ocr': 0}
+    inner_files: list[str] = []
+    sections: list[str] = []
+    total_uncompressed = 0
+    total_ocr = 0
+    images_done = 0
+
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as z:
+        for info in z.infolist():
+            if info.is_dir():
+                continue
+            rel = _decode_zip_filename(info).replace('\\', '/').lstrip('/')
+            if not rel or '..' in PurePosixPath(rel).parts or _is_os_junk(rel):
+                continue
+            inner_files.append(rel)
+            if len(inner_files) > MAX_ZIP_INNER_FILES:
+                continue
+            inner_ext = PurePosixPath(rel).suffix.lower()
+            if inner_ext not in EXTRACTABLE_FILE_EXTENSIONS:
+                continue
+            if inner_ext in IMAGE_EXTENSIONS and images_done >= MAX_ZIP_INNER_IMAGES:
+                continue
+            remaining = MAX_ZIP_TOTAL_UNCOMPRESSED - total_uncompressed
+            if remaining <= 0:
+                break
+            try:
+                with z.open(info) as stream:
+                    inner_bytes = stream.read(min(15 * 1024 * 1024, remaining) + 1)
+            except Exception:
+                continue
+            if len(inner_bytes) > min(15 * 1024 * 1024, remaining):
+                continue
+            total_uncompressed += len(inner_bytes)
+            if inner_ext in IMAGE_EXTENSIONS:
+                images_done += 1
+            sub = extract_attachment_text(
+                app,
+                db,
+                filename=PurePosixPath(rel).name,
+                raw_bytes=inner_bytes,
+                enable_vision=enable_vision,
+                max_chars=max(1200, max_chars // 3),
+                _depth=depth + 1,
+            )
+            total_ocr += int(sub.get('pages_ocr') or 0)
+            sub_txt = str(sub.get('text') or '').strip()
+            if sub_txt:
+                tag = '（图片识别）' if inner_ext in IMAGE_EXTENSIONS else ''
+                sections.append(f'### 压缩包内文件：{rel}{tag}\n{sub_txt}')
+
+    header_lines: list[str] = []
+    if inner_files:
+        shown = inner_files[:MAX_ZIP_INNER_FILES]
+        header_lines.append(f'压缩包内文件清单（共 {len(inner_files)} 个）：')
+        for idx, nm in enumerate(shown, start=1):
+            header_lines.append(f'- {idx}. {nm}')
+        if len(inner_files) > MAX_ZIP_INNER_FILES:
+            header_lines.append(f'- …其余 {len(inner_files) - MAX_ZIP_INNER_FILES} 个文件已省略')
+    combined_parts = []
+    if header_lines:
+        combined_parts.append('\n'.join(header_lines))
+    combined_parts.extend(sections)
+    combined = '\n\n'.join(combined_parts).strip()
+    return {
+        'text': combined[:max_chars],
+        'method': 'zip_extract' if combined else 'empty',
+        'inner_files': inner_files[:50],
+        'pages_ocr': total_ocr,
+    }
+
+
+def extract_attachment_text(
+    app,
+    db,
+    *,
+    filename: str,
+    raw_bytes: bytes,
+    enable_vision: bool = True,
+    max_chars: int = 12000,
+    _depth: int = 0,
+) -> dict[str, Any]:
+    """Extract readable text from any supported CRM attachment (docs, spreadsheets, decks, ZIPs, scanned PDFs, images)."""
+    if not raw_bytes:
+        return {'text': '', 'method': 'empty', 'inner_files': [], 'pages_ocr': 0}
+    ext = PurePosixPath(str(filename or '').replace('\\', '/')).suffix.lower()
+    try:
+        if ext in IMAGE_EXTENSIONS:
+            return extract_image_text(
+                app,
+                db,
+                raw_bytes=raw_bytes,
+                filename=filename,
+                enable_vision=enable_vision,
+                max_chars=min(max_chars, 6000),
+            )
+        if ext in TEXT_EXTENSIONS:
+            txt = _decode_text_bytes(raw_bytes)
+            if ext == '.json':
+                try:
+                    txt = json.dumps(json.loads(txt), ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+            txt = txt.strip()
+            return {'text': txt[:max_chars], 'method': 'text' if txt else 'empty', 'inner_files': [], 'pages_ocr': 0}
+        if ext == '.pdf':
+            return _extract_pdf_text(
+                app,
+                db,
+                filename=filename,
+                raw_bytes=raw_bytes,
+                enable_vision=enable_vision,
+                max_chars=max_chars,
+            )
+        if ext == '.docx':
+            return _extract_docx_text(raw_bytes, max_chars)
+        if ext in ('.xlsx', '.xlsm'):
+            return _extract_xlsx_text(raw_bytes, max_chars)
+        if ext == '.xls':
+            return _extract_xls_text(raw_bytes, max_chars)
+        if ext == '.pptx':
+            return _extract_pptx_text(raw_bytes, max_chars)
+        if ext in ('.doc', '.rtf'):
+            return _extract_doc_or_rtf_text(raw_bytes, ext, max_chars)
+        if ext == '.zip':
+            return _extract_zip_text(
+                app,
+                db,
+                filename=filename,
+                raw_bytes=raw_bytes,
+                enable_vision=enable_vision,
+                max_chars=max_chars,
+                depth=_depth,
+            )
+        return {'text': '', 'method': 'unsupported', 'inner_files': [], 'pages_ocr': 0}
+    except Exception:
+        return {'text': '', 'method': 'empty', 'inner_files': [], 'pages_ocr': 0}

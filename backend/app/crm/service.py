@@ -43,6 +43,11 @@ from .ai_pipeline import (
     split_chat_text_by_day,
     summarize_medical_report,
 )
+from .file_extractor import (
+    EXTRACTABLE_FILE_EXTENSIONS,
+    EXTRACT_METHOD_LABELS,
+    extract_attachment_text,
+)
 
 FOLLOW_LEVELS = ('A-高意向', 'B-持续跟进', 'C-潜在培育', 'D-已成交老客', 'E-暂缓')
 CUSTOMER_SOURCES = ('抖音', '小红书', '视频号', '公众号', '转介绍', '缘故', '老客复购', '微信私域', '其他')
@@ -774,6 +779,9 @@ def save_crm_binary_file(app, db, user, *, filename: str, raw: bytes, customer_i
                     'ext': str(ep.get('ext') or ext),
                     'sha256': digest,
                     'reused': True,
+                    'extracted_text': ep.get('extracted_text'),
+                    'extract_method': ep.get('extract_method'),
+                    'inner_files': ep.get('inner_files') or [],
                 }
     file_id = uid()
     disk_name = f'{file_id}{ext}'
@@ -795,7 +803,41 @@ def save_crm_binary_file(app, db, user, *, filename: str, raw: bytes, customer_i
     )
     db.add(meta_row)
     db.flush()
-    return {'file_id': file_id, 'file_name': safe_name, 'bytes': len(raw), 'ext': ext, 'sha256': digest, 'reused': False}
+    return {
+        'file_id': file_id,
+        'file_name': safe_name,
+        'bytes': len(raw),
+        'ext': ext,
+        'sha256': digest,
+        'reused': False,
+        'extracted_text': None,
+        'extract_method': None,
+        'inner_files': [],
+    }
+
+
+def cache_crm_file_extraction(
+    db,
+    file_id: str | None,
+    *,
+    text: str,
+    method: str,
+    inner_files: list[str] | None = None,
+) -> None:
+    """Persist OCR / file text extraction onto the `crm_file` record to avoid redundant re-extraction."""
+    if not file_id:
+        return
+    row = db.get(Record, file_id)
+    if not live_record(row, 'crm_file'):
+        return
+    p = dict(row.payload or {})
+    p['extracted_text'] = (text or '')[:12000]
+    p['extract_method'] = str(method or '')
+    if inner_files:
+        p['inner_files'] = list(inner_files)[:50]
+    row.payload = p
+    row.updated_at = now()
+    db.flush()
 
 
 def enrich_kb_doc_category(dp: dict[str, Any]) -> dict[str, str]:
@@ -856,11 +898,33 @@ def archive_customer_exchange_media(
         )
 
     extracted_excerpt = ''
-    if ext not in MEDIA_IMAGE_EXTENSIONS and raw_bytes and ext in {'.pdf', '.docx', '.txt', '.md', '.csv'}:
-        try:
-            extracted_excerpt = text_from(safe_fname, raw_bytes)[:12000].strip()
-        except Exception:
-            extracted_excerpt = ''
+    extract_method = ''
+    inner_files: list[str] = []
+    cached_method = str((file_meta or {}).get('extract_method') or '').strip()
+    if cached_method:
+        extracted_excerpt = str((file_meta or {}).get('extracted_text') or '').strip()[:12000]
+        extract_method = cached_method
+        inner_files = list((file_meta or {}).get('inner_files') or [])
+    elif raw_bytes and ext in EXTRACTABLE_FILE_EXTENSIONS:
+        ex_res = extract_attachment_text(
+            app,
+            db,
+            filename=safe_fname,
+            raw_bytes=raw_bytes,
+            enable_vision=True,
+            max_chars=12000,
+        )
+        extracted_excerpt = str(ex_res.get('text') or '').strip()[:12000]
+        extract_method = str(ex_res.get('method') or '').strip()
+        inner_files = list(ex_res.get('inner_files') or [])
+        if file_meta and file_meta.get('file_id') and extract_method:
+            cache_crm_file_extraction(
+                db,
+                file_meta['file_id'],
+                text=extracted_excerpt,
+                method=extract_method,
+                inner_files=inner_files,
+            )
 
     cat_key, cat_label = classify_customer_exchange_file(
         safe_fname,
@@ -889,12 +953,15 @@ def archive_customer_exchange_media(
         f'- **发送时间**：{time_part}',
         f'- **文件类型**：{ext.lstrip(".").upper() or "FILE"}（{size_kb}）',
     ]
+    if extract_method and extract_method not in ('unsupported', 'empty'):
+        body_lines.append(f'- **内容解析方式**：{EXTRACT_METHOD_LABELS.get(extract_method, extract_method)}')
     if context_note:
         body_lines.append(f'- **关联聊天上下文**：{context_note}')
     if not file_meta:
         body_lines.append('- **原件状态**：微信聊天记录中已识别并分类该文件记录（本机微信未缓存原文件，可随时在客户档案补传原件）')
     if extracted_excerpt:
-        body_lines.extend(['', '## 文件内容摘录', extracted_excerpt])
+        heading = '## 图片文字识别（OCR / 视觉理解）' if media_kind == 'image' else '## 文件内容摘录'
+        body_lines.extend(['', heading, extracted_excerpt])
 
     kb_doc, dest = upsert_customer_kb_doc(
         db,
@@ -919,9 +986,169 @@ def archive_customer_exchange_media(
             'sender_label': sender_label,
             'sent_at': sent_at[:30],
             'context_note': context_note[:200],
+            'extract_method': extract_method[:40],
+            'has_extracted_text': bool(extracted_excerpt),
+            'extracted_excerpt': extracted_excerpt[:4000],
+            'inner_files': inner_files[:30],
         },
     )
-    return kb_doc, {**dest, 'file_category': cat_key, 'file_category_label': cat_label}
+    return kb_doc, {
+        **dest,
+        'file_category': cat_key,
+        'file_category_label': cat_label,
+        'extract_method': extract_method,
+        'has_extracted_text': bool(extracted_excerpt),
+    }
+
+
+def _extract_excerpt_from_kb_doc_payload(dp: dict[str, Any]) -> str:
+    direct = str(dp.get('extracted_excerpt') or '').strip()
+    if direct:
+        return direct
+    dtype = str(dp.get('crm_doc_type') or '').strip()
+    full_txt = str(dp.get('text') or '').strip()
+    if not full_txt:
+        return ''
+    for marker in ('## 图片文字识别（OCR / 视觉理解）', '## 文件内容摘录'):
+        if marker in full_txt:
+            return full_txt.split(marker, 1)[1].strip()
+    if dtype in ('medical_report', 'proposal'):
+        return full_txt[:2500]
+    return ''
+
+
+def collect_customer_kb_media_excerpts(
+    db,
+    user,
+    *,
+    customer_id: str,
+    category_id: str | None = None,
+    limit: int = 12,
+) -> list[dict[str, str]]:
+    """Gather extracted file & OCR'd image texts from a customer's `7-客户档案/<客户名>` KB folder for intent analysis."""
+    priority_cats = {'medical': 0, 'policy': 1, 'proposal': 2, 'identity_cert': 3, 'contract_finance': 4, 'spreadsheet': 5, 'image': 6}
+    candidates: list[tuple[int, str, dict[str, str]]] = []
+    for d in shared_documents(db, user):
+        dp = d.payload or {}
+        if dp.get('crm_doc_type') in DUPLICATE_CHAT_KB_DOC_TYPES or dp.get('crm_doc_type') == 'wechat_raw':
+            continue
+        if dp.get('crm_customer_id') != customer_id and (not category_id or dp.get('category_id') != category_id):
+            continue
+        excerpt = _extract_excerpt_from_kb_doc_payload(dp)
+        if not excerpt:
+            continue
+        cat_info = enrich_kb_doc_category(dp)
+        cat_key = cat_info['file_category']
+        sent_at = str(dp.get('sent_at') or d.updated_at or '')
+        candidates.append((
+            priority_cats.get(cat_key, 8),
+            sent_at,
+            {
+                'title': str(dp.get('title') or ''),
+                'file_name': str(dp.get('file_name') or dp.get('title') or '附件'),
+                'file_category': cat_key,
+                'file_category_label': cat_info['file_category_label'],
+                'sender_label': str(dp.get('sender_label') or ''),
+                'sent_at': str(dp.get('sent_at') or ''),
+                'excerpt': excerpt[:2000],
+            },
+        ))
+    # Prefer high-signal categories (medical/policy/proposal) and newest items first
+    candidates.sort(key=lambda x: (x[0], x[1]), reverse=False)
+    # Within same priority bucket, sort newest first
+    by_prio: dict[int, list[tuple[str, dict[str, str]]]] = {}
+    for prio, sent_at, item in candidates:
+        by_prio.setdefault(prio, []).append((sent_at, item))
+    ordered: list[dict[str, str]] = []
+    for prio in sorted(by_prio.keys()):
+        bucket = sorted(by_prio[prio], key=lambda x: x[0], reverse=True)
+        for _, item in bucket:
+            ordered.append(item)
+            if len(ordered) >= limit:
+                return ordered
+    return ordered
+
+
+def backfill_customer_media_extractions(app, db, user, cust: Record, *, max_items: int = 20) -> int:
+    """For legacy KB images/files archived prior to OCR/universal extraction, extract text on demand and cache it."""
+    cp = cust.payload or {}
+    cat_id = cp.get('kb_category_id')
+    folder = Path(app.state.data_dir) / 'crm-files'
+    updated_count = 0
+    for d in shared_documents(db, user):
+        if updated_count >= max_items:
+            break
+        dp = dict(d.payload or {})
+        if dp.get('crm_customer_id') != cust.id and (not cat_id or dp.get('category_id') != cat_id):
+            continue
+        if dp.get('crm_doc_type') in DUPLICATE_CHAT_KB_DOC_TYPES or dp.get('crm_doc_type') == 'wechat_raw':
+            continue
+        if dp.get('extract_method') or dp.get('extracted_excerpt'):
+            continue
+        file_id = dp.get('crm_file_id')
+        if not file_id:
+            continue
+        frow = db.get(Record, str(file_id))
+        if not live_record(frow, 'crm_file'):
+            continue
+        fp = frow.payload or {}
+        fname = str(dp.get('file_name') or fp.get('file_name') or '')
+        ext = PurePosixPath(fname).suffix.lower()
+        if ext not in EXTRACTABLE_FILE_EXTENSIONS:
+            continue
+
+        cached_method = str(fp.get('extract_method') or '').strip()
+        if cached_method:
+            extracted_excerpt = str(fp.get('extracted_text') or '').strip()[:12000]
+            extract_method = cached_method
+            inner_files = list(fp.get('inner_files') or [])
+        else:
+            disk_path = folder / str(fp.get('disk_name') or '')
+            if not disk_path.is_file():
+                continue
+            try:
+                raw_b = disk_path.read_bytes()
+            except OSError:
+                continue
+            ex_res = extract_attachment_text(
+                app,
+                db,
+                filename=fname,
+                raw_bytes=raw_b,
+                enable_vision=True,
+                max_chars=12000,
+            )
+            extracted_excerpt = str(ex_res.get('text') or '').strip()[:12000]
+            extract_method = str(ex_res.get('method') or '').strip()
+            inner_files = list(ex_res.get('inner_files') or [])
+            if extract_method:
+                cache_crm_file_extraction(
+                    db,
+                    frow.id,
+                    text=extracted_excerpt,
+                    method=extract_method,
+                    inner_files=inner_files,
+                )
+
+        if not extract_method:
+            continue
+        dp['extract_method'] = extract_method[:40]
+        dp['has_extracted_text'] = bool(extracted_excerpt)
+        dp['extracted_excerpt'] = extracted_excerpt[:4000]
+        if inner_files:
+            dp['inner_files'] = inner_files[:30]
+        body_txt = str(dp.get('text') or '')
+        if extracted_excerpt and '## 图片文字识别' not in body_txt and '## 文件内容摘录' not in body_txt:
+            heading = '## 图片文字识别（OCR / 视觉理解）' if dp.get('media_kind') == 'image' else '## 文件内容摘录'
+            method_line = f'\n- **内容解析方式**：{EXTRACT_METHOD_LABELS.get(extract_method, extract_method)}'
+            dp['text'] = f'{body_txt.rstrip()}{method_line}\n\n{heading}\n{extracted_excerpt}'
+            dp['hash'] = hashlib.sha256(dp['text'].encode('utf-8')).hexdigest()
+        d.payload = dp
+        d.updated_at = now()
+        updated_count += 1
+    if updated_count:
+        db.flush()
+    return updated_count
 
 
 def get_sync_config_row(db, user) -> Record:
@@ -1448,70 +1675,15 @@ def ingest_wechat_daily_to_followups(
         total_msgs = sum(b['message_count'] for b in daily_buckets)
         slice_start = 10 + int(85 * (idx - 1) / max(1, total_customers))
         slice_end = 10 + int(85 * idx / max(1, total_customers))
-        mid_pct = min(slice_end - 1, slice_start + max(2, int((slice_end - slice_start) * 0.68)))
-
-        _emit({
-            'percent': max(10, slice_start + 1),
-            'target_percent': max(slice_start + 2, mid_pct),
-            'stage': 'analyzing',
-            'message': f'正在分析第 {idx}/{total_customers} 位「{wname}」（{len(daily_buckets)} 天 / {total_msgs} 条消息）的想法思路与意图…',
-            'current_customer': wname,
-            'current_index': idx,
-            'total_customers': total_customers,
-            'completed_customers': idx - 1,
-            'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
-        })
+        media_pct = min(slice_end - 2, slice_start + max(1, int((slice_end - slice_start) * 0.35)))
+        mid_pct = min(slice_end - 1, slice_start + max(2, int((slice_end - slice_start) * 0.72)))
 
         existing_cust = find_customer_by_wechat(db, user, wname, conv.get('wechat_id', ''))
         is_new_customer = existing_cust is None
-
-        analysis = analyze_customer_mindset_and_daily_logs(
-            app,
-            db,
-            user,
-            wechat_name=wname,
-            daily_buckets=daily_buckets,
-            config=cfg,
-            owner_manual_text=owner_manual,
-            existing_customer=existing_cust.payload if existing_cust else None,
-            wechat_tags=conv.get('wechat_tags') or [],
-        )
-
-        _emit({
-            'percent': max(slice_start + 2, mid_pct),
-            'target_percent': slice_end,
-            'stage': 'writing_daily',
-            'message': f'正在按天导入「{wname}」的 {len(daily_buckets)} 天跟进记录并同步共享知识库…',
-            'current_customer': wname,
-            'current_index': idx,
-            'total_customers': total_customers,
-            'completed_customers': idx - 1,
-            'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
-        })
         latest_day = daily_buckets[-1]['date']
         ts_now = now()
-        insight_obj = {
-            'ai_mode': analysis.get('ai_mode') or 'heuristic',
-            'thought_process': analysis['thought_process'],
-            'intent_level': analysis['intent_level'],
-            'intent_signals': analysis['intent_signals'],
-            'key_concerns': analysis['key_concerns'],
-            'recommended_strategy': analysis['recommended_strategy'],
-            'customer_needs': analysis.get('customer_needs') or '',
-            'health_mentions': analysis.get('health_mentions') or '',
-            'family_mentions': analysis.get('family_mentions') or '',
-            'total_days': len(daily_buckets),
-            'total_messages': total_msgs,
-            'date_range': f"{daily_buckets[0]['date']} ~ {latest_day}" if len(daily_buckets) > 1 else latest_day,
-            'analyzed_at': ts_now,
-        }
-
         conv_tag_list = [str(t).strip() for t in (conv.get('wechat_tags') or []) if str(t).strip()]
-        tag_derived_source = (
-            infer_source_from_tags(conv_tag_list, cfg.get('source_tag_rules'))
-            if conv_tag_list
-            else (analysis.get('source_guess') or '微信私域')
-        )
+        initial_source = infer_source_from_tags(conv_tag_list, cfg.get('source_tag_rules')) if conv_tag_list else '微信私域'
 
         if existing_cust is None:
             cust = create_customer(
@@ -1523,31 +1695,14 @@ def ingest_wechat_daily_to_followups(
                     'wechat_remark': conv.get('wechat_remark') or '',
                     'wechat_id': conv.get('wechat_id') or '',
                     'wechat_tags': conv_tag_list,
-                    'source': tag_derived_source,
-                    'follow_level': analysis.get('suggested_follow_level') or 'B-持续跟进',
-                    'next_follow_up_at': analysis.get('suggested_next_follow_up') or '',
-                    'summary': analysis['thought_process'][:300],
+                    'source': initial_source,
+                    'follow_level': 'B-持续跟进',
+                    'last_contact_at': latest_day,
                 },
             )
-            cust.payload = {**(cust.payload or {}), 'ai_insight': insight_obj, 'last_contact_at': latest_day}
             stats['customers_created'] += 1
         else:
             cust = existing_cust
-            cp = dict(cust.payload or {})
-            merged_tags = list(dict.fromkeys([*(cp.get('wechat_tags') or []), *conv_tag_list]))
-            cp['wechat_tags'] = merged_tags[:20]
-            if merged_tags and cp.get('source') in ('', None, '微信私域'):
-                cp['source'] = infer_source_from_tags(merged_tags, cfg.get('source_tag_rules'))
-            if conv.get('wechat_id') and not cp.get('wechat_id'):
-                cp['wechat_id'] = conv['wechat_id']
-            if latest_day >= str(cp.get('last_contact_at') or ''):
-                cp['last_contact_at'] = latest_day
-            if not cp.get('summary'):
-                cp['summary'] = analysis['thought_process'][:300]
-            cp['ai_insight'] = insight_obj
-            cust.payload = cp
-            cust.updated_at = ts_now
-            db.flush()
 
         # Ensure customer directory exists under `7-客户档案/<微信名称>` and purge any legacy duplicate pure-chat text docs
         dest = ensure_customer_category(db, user, wname)
@@ -1557,78 +1712,19 @@ def ingest_wechat_daily_to_followups(
             cust.payload = {**(cust.payload or {}), 'kb_category_id': dest['category_id'], 'kb_category_path': dest['category_path']}
         purge_duplicate_chat_kb_docs(db, user, customer_id=cust.id, category_id=dest['category_id'])
 
-        # Index existing daily wechat follow-ups for this customer by `contact_date`
-        existing_by_day: dict[str, Record] = {}
-        for frow in visible_crm(db, user, 'crm_followup'):
-            fp = frow.payload or {}
-            if fp.get('customer_id') == cust.id and fp.get('record_type') in ('wechat_daily', 'wechat_ai'):
-                cdate = str(fp.get('contact_date') or '').strip()
-                if cdate and cdate not in existing_by_day:
-                    existing_by_day[cdate] = frow
+        _emit({
+            'percent': max(10, slice_start + 1),
+            'target_percent': max(slice_start + 2, media_pct),
+            'stage': 'extracting_media',
+            'message': f'正在归档并识别第 {idx}/{total_customers} 位「{wname}」的往来文件正文与图片 OCR…',
+            'current_customer': wname,
+            'current_index': idx,
+            'total_customers': total_customers,
+            'completed_customers': idx - 1,
+            'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
+        })
 
-        cust_days_created = 0
-        cust_days_updated = 0
-        cust_days_unchanged = 0
-        daily_notes = analysis.get('daily_notes') or {}
-
-        for bucket in daily_buckets:
-            day_str = bucket['date']
-            d_note = daily_notes.get(day_str) or {}
-            d_summary = str(d_note.get('summary') or f'{day_str} 微信沟通（{bucket["message_count"]} 条消息）').strip()
-            d_thought = str(d_note.get('thought_analysis') or '').strip()
-            d_intent = str(d_note.get('intent_analysis') or '').strip()
-            d_next = str(d_note.get('next_action') or '').strip()
-            source_ref = f'微信按天导入（{day_str} · {bucket["message_count"]}条消息）'
-
-            prev_fu = existing_by_day.get(day_str)
-            if prev_fu is not None:
-                prev_p = dict(prev_fu.payload or {})
-                if not force and prev_p.get('day_hash') == bucket['day_hash']:
-                    cust_days_unchanged += 1
-                    stats['days_unchanged'] += 1
-                    continue
-                # Same day received new messages -> update that day's follow-up in place (NO duplicate chat text written to KB!)
-                prev_p.update({
-                    'record_type': 'wechat_daily',
-                    'contact_date': day_str,
-                    'summary': d_summary,
-                    'thought_analysis': d_thought,
-                    'intent_analysis': d_intent,
-                    'next_action': d_next,
-                    'message_count': bucket['message_count'],
-                    'day_hash': bucket['day_hash'],
-                    'raw_content': bucket['raw_text'],
-                    'source_ref': source_ref,
-                    'kb_doc_id': None,
-                })
-                prev_fu.payload = prev_p
-                prev_fu.updated_at = ts_now
-                cust_days_updated += 1
-                stats['days_updated'] += 1
-            else:
-                create_followup(
-                    db,
-                    user,
-                    cust,
-                    {
-                        'record_type': 'wechat_daily',
-                        'contact_date': day_str,
-                        'summary': d_summary,
-                        'thought_analysis': d_thought,
-                        'intent_analysis': d_intent,
-                        'next_action': d_next,
-                        'next_follow_up_at': analysis.get('suggested_next_follow_up') if day_str == latest_day else '',
-                        'message_count': bucket['message_count'],
-                        'day_hash': bucket['day_hash'],
-                        'raw_content': bucket['raw_text'],
-                        'source_ref': source_ref,
-                        'sync_to_kb': False,
-                    },
-                )
-                cust_days_created += 1
-                stats['days_created'] += 1
-
-        # Archive ONLY exchanged images & files between user and customer into Shared KB `7-客户档案/<微信名称>`!
+        # Step 1: Archive exchanged images & files (with multi-format extraction + OCR/Vision) BEFORE intent analysis!
         earliest_day = daily_buckets[0]['date']
         eff_min_date = max(earliest_day, since_date) if (since_date and re.fullmatch(r'20\d{2}-\d{2}-\d{2}', since_date)) else earliest_day
         media_refs = extract_chat_media_references(conv['raw_text'])
@@ -1730,6 +1826,171 @@ def ingest_wechat_daily_to_followups(
             archived_filenames.add(fm_name.lower())
             cust_media_archived += 1
             stats['kb_docs_written'] += 1
+
+        media_excerpts = collect_customer_kb_media_excerpts(
+            db,
+            user,
+            customer_id=cust.id,
+            category_id=dest['category_id'],
+        )
+
+        _emit({
+            'percent': max(slice_start + 2, media_pct),
+            'target_percent': max(slice_start + 3, mid_pct),
+            'stage': 'analyzing',
+            'message': (
+                f'正在结合 {len(daily_buckets)} 天聊天与 {len(media_excerpts)} 份文件/图片内容剖析「{wname}」的想法与意图…'
+                if media_excerpts
+                else f'正在分析第 {idx}/{total_customers} 位「{wname}」（{len(daily_buckets)} 天 / {total_msgs} 条消息）的想法思路与意图…'
+            ),
+            'current_customer': wname,
+            'current_index': idx,
+            'total_customers': total_customers,
+            'completed_customers': idx - 1,
+            'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
+        })
+
+        # Step 2: Analyze customer mindset, intent & per-day summaries using BOTH chat logs AND extracted file/OCR contents
+        analysis = analyze_customer_mindset_and_daily_logs(
+            app,
+            db,
+            user,
+            wechat_name=wname,
+            daily_buckets=daily_buckets,
+            config=cfg,
+            owner_manual_text=owner_manual,
+            existing_customer=cust.payload if not is_new_customer else None,
+            wechat_tags=conv.get('wechat_tags') or [],
+            media_excerpts=media_excerpts,
+        )
+
+        _emit({
+            'percent': max(slice_start + 3, mid_pct),
+            'target_percent': slice_end,
+            'stage': 'writing_daily',
+            'message': f'正在按天导入「{wname}」的 {len(daily_buckets)} 天跟进记录…',
+            'current_customer': wname,
+            'current_index': idx,
+            'total_customers': total_customers,
+            'completed_customers': idx - 1,
+            'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
+        })
+        insight_obj = {
+            'ai_mode': analysis.get('ai_mode') or 'heuristic',
+            'thought_process': analysis['thought_process'],
+            'intent_level': analysis['intent_level'],
+            'intent_signals': analysis['intent_signals'],
+            'key_concerns': analysis['key_concerns'],
+            'recommended_strategy': analysis['recommended_strategy'],
+            'customer_needs': analysis.get('customer_needs') or '',
+            'health_mentions': analysis.get('health_mentions') or '',
+            'family_mentions': analysis.get('family_mentions') or '',
+            'total_days': len(daily_buckets),
+            'total_messages': total_msgs,
+            'analyzed_media_count': int(analysis.get('analyzed_media_count') or 0),
+            'date_range': f"{daily_buckets[0]['date']} ~ {latest_day}" if len(daily_buckets) > 1 else latest_day,
+            'analyzed_at': ts_now,
+        }
+
+        tag_derived_source = (
+            infer_source_from_tags(conv_tag_list, cfg.get('source_tag_rules'))
+            if conv_tag_list
+            else (analysis.get('source_guess') or '微信私域')
+        )
+
+        cp = dict(cust.payload or {})
+        if is_new_customer:
+            cp['source'] = tag_derived_source
+            cp['follow_level'] = analysis.get('suggested_follow_level') or 'B-持续跟进'
+            cp['next_follow_up_at'] = analysis.get('suggested_next_follow_up') or None
+            cp['summary'] = analysis['thought_process'][:300]
+            cp['last_contact_at'] = latest_day
+        else:
+            merged_tags = list(dict.fromkeys([*(cp.get('wechat_tags') or []), *conv_tag_list]))
+            cp['wechat_tags'] = merged_tags[:20]
+            if merged_tags and cp.get('source') in ('', None, '微信私域'):
+                cp['source'] = infer_source_from_tags(merged_tags, cfg.get('source_tag_rules'))
+            if conv.get('wechat_id') and not cp.get('wechat_id'):
+                cp['wechat_id'] = conv['wechat_id']
+            if latest_day >= str(cp.get('last_contact_at') or ''):
+                cp['last_contact_at'] = latest_day
+            if not cp.get('summary'):
+                cp['summary'] = analysis['thought_process'][:300]
+        cp['ai_insight'] = insight_obj
+        cust.payload = cp
+        cust.updated_at = ts_now
+        db.flush()
+
+        # Index existing daily wechat follow-ups for this customer by `contact_date`
+        existing_by_day: dict[str, Record] = {}
+        for frow in visible_crm(db, user, 'crm_followup'):
+            fp = frow.payload or {}
+            if fp.get('customer_id') == cust.id and fp.get('record_type') in ('wechat_daily', 'wechat_ai'):
+                cdate = str(fp.get('contact_date') or '').strip()
+                if cdate and cdate not in existing_by_day:
+                    existing_by_day[cdate] = frow
+
+        cust_days_created = 0
+        cust_days_updated = 0
+        cust_days_unchanged = 0
+        daily_notes = analysis.get('daily_notes') or {}
+
+        for bucket in daily_buckets:
+            day_str = bucket['date']
+            d_note = daily_notes.get(day_str) or {}
+            d_summary = str(d_note.get('summary') or f'{day_str} 微信沟通（{bucket["message_count"]} 条消息）').strip()
+            d_thought = str(d_note.get('thought_analysis') or '').strip()
+            d_intent = str(d_note.get('intent_analysis') or '').strip()
+            d_next = str(d_note.get('next_action') or '').strip()
+            source_ref = f'微信按天导入（{day_str} · {bucket["message_count"]}条消息）'
+
+            prev_fu = existing_by_day.get(day_str)
+            if prev_fu is not None:
+                prev_p = dict(prev_fu.payload or {})
+                if not force and prev_p.get('day_hash') == bucket['day_hash']:
+                    cust_days_unchanged += 1
+                    stats['days_unchanged'] += 1
+                    continue
+                # Same day received new messages -> update that day's follow-up in place (NO duplicate chat text written to KB!)
+                prev_p.update({
+                    'record_type': 'wechat_daily',
+                    'contact_date': day_str,
+                    'summary': d_summary,
+                    'thought_analysis': d_thought,
+                    'intent_analysis': d_intent,
+                    'next_action': d_next,
+                    'message_count': bucket['message_count'],
+                    'day_hash': bucket['day_hash'],
+                    'raw_content': bucket['raw_text'],
+                    'source_ref': source_ref,
+                    'kb_doc_id': None,
+                })
+                prev_fu.payload = prev_p
+                prev_fu.updated_at = ts_now
+                cust_days_updated += 1
+                stats['days_updated'] += 1
+            else:
+                create_followup(
+                    db,
+                    user,
+                    cust,
+                    {
+                        'record_type': 'wechat_daily',
+                        'contact_date': day_str,
+                        'summary': d_summary,
+                        'thought_analysis': d_thought,
+                        'intent_analysis': d_intent,
+                        'next_action': d_next,
+                        'next_follow_up_at': analysis.get('suggested_next_follow_up') if day_str == latest_day else '',
+                        'message_count': bucket['message_count'],
+                        'day_hash': bucket['day_hash'],
+                        'raw_content': bucket['raw_text'],
+                        'source_ref': source_ref,
+                        'sync_to_kb': False,
+                    },
+                )
+                cust_days_created += 1
+                stats['days_created'] += 1
 
         stats['customers_synced'] += 1
         stats['customers'].append({
@@ -1839,6 +2100,15 @@ def reanalyze_customer_intent(app, db, user, customer_row: Record, *, audit_fn=N
     cfg = dict(get_sync_config_row(db, user).payload or {})
     owner_manual = get_owner_manual_context(db, user)
 
+    # Backfill OCR / multi-format extraction on any legacy archived files/images before collecting excerpts
+    backfill_customer_media_extractions(app, db, user, customer_row)
+    media_excerpts = collect_customer_kb_media_excerpts(
+        db,
+        user,
+        customer_id=customer_row.id,
+        category_id=cp.get('kb_category_id'),
+    )
+
     analysis = analyze_customer_mindset_and_daily_logs(
         app,
         db,
@@ -1849,6 +2119,7 @@ def reanalyze_customer_intent(app, db, user, customer_row: Record, *, audit_fn=N
         owner_manual_text=owner_manual,
         existing_customer=cp,
         wechat_tags=cp.get('wechat_tags') or [],
+        media_excerpts=media_excerpts,
     )
     ts_now = now()
     insight_obj = {
@@ -1863,6 +2134,7 @@ def reanalyze_customer_intent(app, db, user, customer_row: Record, *, audit_fn=N
         'family_mentions': analysis.get('family_mentions') or '',
         'total_days': len(daily_buckets),
         'total_messages': sum(b['message_count'] for b in daily_buckets),
+        'analyzed_media_count': int(analysis.get('analyzed_media_count') or 0),
         'date_range': f"{daily_buckets[0]['date']} ~ {daily_buckets[-1]['date']}" if len(daily_buckets) > 1 else daily_buckets[0]['date'],
         'analyzed_at': ts_now,
     }

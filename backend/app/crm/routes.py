@@ -25,6 +25,7 @@ from .ai_pipeline import (
     scan_local_wechat_export_dir,
     summarize_medical_report,
 )
+from .file_extractor import extract_attachment_text
 from .service import (
     CUSTOMER_SOURCES,
     DEAL_STATUSES,
@@ -32,6 +33,7 @@ from .service import (
     POLICY_CATEGORIES,
     approve_review_item,
     archive_customer_exchange_media,
+    cache_crm_file_extraction,
     cancel_wb_command,
     create_customer,
     create_followup,
@@ -360,6 +362,9 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     'sender_label': dp.get('sender_label') or '',
                     'sent_at': dp.get('sent_at') or '',
                     'context_note': dp.get('context_note') or '',
+                    'extract_method': dp.get('extract_method') or '',
+                    'has_extracted_text': bool(dp.get('has_extracted_text') or dp.get('extracted_excerpt')),
+                    'inner_files': dp.get('inner_files') or [],
                     'characters': len(str(dp.get('text') or '')),
                     'updated_at': d.updated_at,
                 })
@@ -518,13 +523,29 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         if file and file.filename:
             raw = await file.read()
             file_meta = save_crm_binary_file(app, db, user, filename=file.filename, raw=raw, customer_id=customer_id, category='medical_report')
-            if not extracted_text and file_meta['ext'] in ('.pdf', '.docx', '.md', '.txt', '.csv', '.json'):
-                try:
-                    extracted_text = text_from(file.filename, raw)
-                except HTTPException:
-                    extracted_text = ''
             if not extracted_text:
-                extracted_text = f'已上传体检报告文件：{file_meta["file_name"]}（图片/扫描件，建议补充关键异常文字以便 AI 深度分析）'
+                if file_meta.get('extract_method'):
+                    extracted_text = str(file_meta.get('extracted_text') or '').strip()
+                else:
+                    ex_res = extract_attachment_text(
+                        app,
+                        db,
+                        filename=file.filename,
+                        raw_bytes=raw,
+                        enable_vision=True,
+                        max_chars=24000,
+                    )
+                    extracted_text = str(ex_res.get('text') or '').strip()
+                    if ex_res.get('method'):
+                        cache_crm_file_extraction(
+                            db,
+                            file_meta['file_id'],
+                            text=extracted_text,
+                            method=str(ex_res.get('method') or ''),
+                            inner_files=list(ex_res.get('inner_files') or []),
+                        )
+            if not extracted_text:
+                extracted_text = f'已上传体检报告文件：{file_meta["file_name"]}（未识别到清晰文字，建议补充关键异常指标以便 AI 深度分析）'
 
         if not extracted_text:
             raise HTTPException(422, '请上传体检报告文件或粘贴体检异常内容')

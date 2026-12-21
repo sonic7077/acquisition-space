@@ -1421,3 +1421,309 @@ def test_wechat_skill_merges_all_message_shards_and_keeps_numeric_wxid(tmp_path)
     assert [r['mc'] for r in rows] == ['message_13.db-a', 'message_13.db-b', 'message_14.db-a', 'message_14.db-b']
     assert len({r['key'] for r in rows}) == 4
     assert all(r['sender'] == session for r in rows)
+
+
+def _make_sample_xlsx(rows_by_sheet: dict[str, list[list[object]]]) -> bytes:
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    first = True
+    for sheet_name, rows in rows_by_sheet.items():
+        ws = wb.active if first else wb.create_sheet(sheet_name)
+        ws.title = sheet_name
+        first = False
+        for row in rows:
+            ws.append(row)
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()
+
+
+def _make_sample_pptx(slides: list[tuple[list[str], str]]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        for idx, (paras, note) in enumerate(slides, start=1):
+            p_xml = ''.join(f'<a:p><a:r><a:t>{p}</a:t></a:r></a:p>' for p in paras)
+            slide_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                f'<p:cSld><p:spTree><p:sp><p:txBody>{p_xml}</p:txBody></p:sp></p:spTree></p:cSld>'
+                '</p:sld>'
+            )
+            z.writestr(f'ppt/slides/slide{idx}.xml', slide_xml)
+            if note:
+                note_xml = (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                    f'<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{note}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>'
+                    '</p:notes>'
+                )
+                z.writestr(f'ppt/notesSlides/notesSlide{idx}.xml', note_xml)
+    return buf.getvalue()
+
+
+def _make_dummy_png(size: tuple[int, int] = (240, 140), color: tuple[int, int, int] = (240, 245, 250)) -> bytes:
+    from PIL import Image
+
+    im = Image.new('RGB', size, color)
+    buf = io.BytesIO()
+    im.save(buf, format='PNG')
+    return buf.getvalue()
+
+
+def _make_scanned_pdf_bytes() -> bytes:
+    from PIL import Image, ImageDraw
+
+    im = Image.new('RGB', (480, 320), (252, 252, 252))
+    draw = ImageDraw.Draw(im)
+    for y in range(20, 300, 16):
+        draw.rectangle((20, y, 460, y + 6), fill=(180, 190, 210))
+    buf = io.BytesIO()
+    im.save(buf, format='PDF')
+    return buf.getvalue()
+
+
+def test_universal_file_extractor_excel_pptx_rtf_zip_and_scanned_pdf(tmp_path):
+    """Verify multi-format CRM extraction: Excel, PPTX, RTF, GBK-Chinese ZIP recursion, and scanned PDF Vision OCR."""
+    import json
+    import httpx
+    from backend.app.crm.file_extractor import extract_attachment_text
+    from backend.app.db import Record
+
+    # 1. Excel (.xlsx) multi-sheet
+    xlsx_bytes = _make_sample_xlsx({
+        '家庭配置表': [['成员', '险种', '保额', '年保费'], ['本人', '重疾险', '50万', 6200], ['配偶', '百万医疗', '400万', 480]],
+        '核保备注': [['项目', '说明'], ['甲状腺结节', '4mm TI-RADS 3类 需走智核']],
+    })
+    res_xlsx = extract_attachment_text(None, None, filename='家庭保障计划.xlsx', raw_bytes=xlsx_bytes, enable_vision=False)
+    assert res_xlsx['method'] == 'xlsx'
+    assert '工作表：家庭配置表' in res_xlsx['text']
+    assert '甲状腺结节' in res_xlsx['text']
+    assert '6200' in res_xlsx['text']
+
+    # 2. PowerPoint (.pptx) slides + speaker notes
+    pptx_bytes = _make_sample_pptx([
+        (['家庭保障规划 1.0 方案', '总预算 1.5 万元/年'], '重点提醒先大人后小孩'),
+        (['医疗险对比', '蓝医保 vs 长相安 20 年保证续保'], ''),
+    ])
+    res_pptx = extract_attachment_text(None, None, filename='方案讲义.pptx', raw_bytes=pptx_bytes, enable_vision=False)
+    assert res_pptx['method'] == 'pptx'
+    assert '幻灯片第 1 页' in res_pptx['text']
+    assert '先大人后小孩' in res_pptx['text']
+    assert '20 年保证续保' in res_pptx['text']
+
+    # 3. RTF pure-Python Chinese escape decoding
+    rtf_bytes = b'{\\rtf1\\ansi {\\fonttbl{\\f0 SimSun;}} \\u20307?\\u26816?\\u25253?\\u21578?\\par TI-RADS 3 }'
+    res_rtf = extract_attachment_text(None, None, filename='病历摘要.rtf', raw_bytes=rtf_bytes, enable_vision=False)
+    assert res_rtf['method'] == 'rtf'
+    assert '体检报告' in res_rtf['text'] and 'TI-RADS 3' in res_rtf['text']
+
+    # 4. ZIP with genuine Windows GBK-encoded Chinese inner filename (flag_bits & 0x800 == 0) + nested Excel + text
+    class _GbkZipInfo(zipfile.ZipInfo):
+        def _encodeFilenameFlags(self):
+            return self.filename.encode('gb18030'), self.flag_bits & ~0x800
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr(_GbkZipInfo('体检资料/血液与超声.xlsx'), xlsx_bytes)
+        z.writestr('说明.txt', '本人2026年年度体检汇总，关注肺结节5mm复查情况。'.encode('utf-8'))
+    res_zip = extract_attachment_text(None, None, filename='打包资料.zip', raw_bytes=zbuf.getvalue(), enable_vision=False)
+    assert res_zip['method'] == 'zip_extract'
+    assert '体检资料/血液与超声.xlsx' in res_zip['inner_files']
+    assert '甲状腺结节' in res_zip['text']
+    assert '肺结节5mm' in res_zip['text']
+
+    # 5. Scanned image-only PDF falls back to Vision LLM when pypdf yields no selectable text
+    vision_hits = []
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode('utf-8'))
+        vision_hits.append(body)
+        return httpx.Response(
+            200,
+            json={'choices': [{'message': {'content': '体检报告扫描件：右叶甲状腺结节 4.2mm，建议半年复查彩超。'}}]},
+        )
+
+    app = create_app(tmp_path / 'scan_pdf_data')
+    app.state.integration_transport = httpx.MockTransport(_mock_handler)
+    with app.state.Session.begin() as db:
+        row = db.get(Record, 'system-settings')
+        model_cfg = {'base_url': 'https://mock.llm.local/v1', 'model': 'mock-vision', 'api_key': 'sk-test'}
+        if row is None:
+            db.add(Record(id='system-settings', kind='settings', ip_id=None, owner_id='admin', payload={'model': model_cfg}))
+        else:
+            row.payload = {**(row.payload or {}), 'model': model_cfg}
+    with app.state.Session() as db:
+        pdf_bytes = _make_scanned_pdf_bytes()
+        res_pdf = extract_attachment_text(app, db, filename='扫描体检单.pdf', raw_bytes=pdf_bytes, enable_vision=True)
+    assert res_pdf['method'] == 'pdf_vision'
+    assert res_pdf['pages_ocr'] >= 1
+    assert '甲状腺结节 4.2mm' in res_pdf['text']
+    assert len(vision_hits) == 1
+    assert any(
+        isinstance(m.get('content'), list) and any(p.get('type') == 'image_url' for p in m['content'])
+        for m in vision_hits[0]['messages']
+    )
+
+
+def test_extracted_files_and_ocr_feed_into_customer_intent_and_cache(tmp_path):
+    """Verify end-to-end:
+    1) Exchanged ZIP/Excel + image OCR are extracted & archived BEFORE intent analysis in `sync-daily`;
+    2) Generic ZIP filename is auto-classified into `体检与医疗` using unpacked inner content;
+    3) Both unpacked file excerpts & OCR'd image text are injected into the LLM intent prompt and heuristic fallback;
+    4) Re-syncing reuses SHA-256 cached extraction without re-invoking Vision LLM;
+    5) Uploading a ZIP medical report runs universal extraction before AI abnormality summarization;
+    6) `analyze-intent` backfills extraction for legacy un-extracted binary files and includes them in `ai_insight`.
+    """
+    import json
+    import httpx
+    from backend.app.db import Record
+
+    vision_calls = []
+    intent_prompts = []
+
+    def _mock_llm(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode('utf-8'))
+        msgs = body.get('messages') or []
+        user_content = msgs[-1].get('content') if msgs else ''
+        if isinstance(user_content, list):
+            vision_calls.append(body)
+            return httpx.Response(
+                200,
+                json={'choices': [{'message': {'content': '保单续保通知截图：保单号 H302315587，保费 908.0 元，重投宽限期截止 2026-12-23。'}}]},
+            )
+        text_prompt = str(user_content)
+        if '客户心理与沟通意图分析师' in text_prompt:
+            intent_prompts.append(text_prompt)
+            return httpx.Response(
+                200,
+                json={
+                    'choices': [
+                        {
+                            'message': {
+                                'content': json.dumps(
+                                    {
+                                        'thought_process': '客户已同步体检资料（甲状腺结节4mm）及既有保单H302315587缴费到期截图，核心诉求为核保评估与及时续保。',
+                                        'intent_level': '中高意向·方案比选期',
+                                        'intent_signals': '主动发送体检压缩包与保单到期截图，推进意愿明确。',
+                                        'key_concerns': ['甲状腺结节4mm核保结论', '保单H302315587宽限期缴费'],
+                                        'recommended_strategy': '先协助处理12月23日前的保单重投缴费，同步结合结节指标做智能核保预审。',
+                                        'customer_needs': '医疗险与重疾险核保配置、老保单续保',
+                                        'health_mentions': '甲状腺结节4mm（TI-RADS 3类）',
+                                        'family_mentions': '本人',
+                                        'suggested_follow_level': 'A-高意向',
+                                        'suggested_next_follow_up': '2026-12-22',
+                                        'daily_notes': {
+                                            '2026-12-21': {
+                                                'summary': '客户发来资料压缩包与保单截图请求协助查看。',
+                                                'thought_analysis': '关注体况核保与保单续保截止时间',
+                                                'intent_analysis': '主动提供关键资料，沟通意向较强',
+                                                'next_action': '核对保单缴费授权并准备智核方案',
+                                            }
+                                        },
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+        # Fallback for medical report summarizer -> return non-JSON so deterministic extractor runs cleanly
+        return httpx.Response(503, text='fallback')
+
+    # Build export folder for a tagged customer whose chat text is brief while ZIP & PNG hold the real business facts!
+    export_root = tmp_path / 'wx_archive_media_intent'
+    cdir = export_root / '陈女士'
+    (cdir / 'images').mkdir(parents=True)
+    (cdir / 'files').mkdir(parents=True)
+
+    xlsx_med = _make_sample_xlsx({
+        '体检异常汇总': [['检查项目', '结果', '建议'], ['甲状腺彩超', '甲状腺结节4mm TI-RADS 3类', '建议核保前复查']],
+    })
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('体检明细.xlsx', xlsx_med)
+    (cdir / 'files' / '20261221_100500_对方_客户资料包.zip').write_bytes(zbuf.getvalue())
+    (cdir / 'images' / '20261221_100600_对方.png').write_bytes(_make_dummy_png())
+    (cdir / '与陈女士聊天记录.md').write_text(
+        '# 与 陈女士 的聊天记录\n\n'
+        '> 会话：陈女士（wxid_chen_media）\n'
+        '> 微信标签：抖音, 保险咨询\n\n'
+        '## 2026-12-21\n'
+        '**陈女士** `10:05:00`  [文件] [客户资料包.zip](files/20261221_100500_对方_客户资料包.zip)\n'
+        '**陈女士** `10:06:00`  ![图片](images/20261221_100600_对方.png)\n'
+        '**陈女士** `10:06:30`  资料刚发你了，麻烦帮我看下\n',
+        encoding='utf-8',
+    )
+
+    app = create_app(tmp_path / 'crm_media_intent_data')
+    app.state.integration_transport = httpx.MockTransport(_mock_llm)
+    with app.state.Session.begin() as db:
+        row = db.get(Record, 'system-settings')
+        model_cfg = {'base_url': 'https://mock.llm.local/v1', 'model': 'mock-multimodal', 'api_key': 'sk-test'}
+        if row is None:
+            db.add(Record(id='system-settings', kind='settings', ip_id=None, owner_id='admin', payload={'model': model_cfg}))
+        else:
+            row.payload = {**(row.payload or {}), 'model': model_cfg}
+
+    with TestClient(app) as admin:
+        _login(admin)
+        sr = admin.post(
+            '/api/crm/wechat-sync/sync-daily',
+            json={'dir_path': str(export_root), 'strict_tag_only': True},
+        )
+        assert sr.status_code == 200, sr.text
+        sdata = sr.json()
+        assert sdata['customers_synced'] == 1
+        cust_id = sdata['customers'][0]['customer_id']
+
+        # Verify BOTH unpacked ZIP Excel AND OCR'd PNG text were injected into the intent LLM prompt!
+        assert len(vision_calls) == 1
+        assert len(intent_prompts) == 1
+        assert '甲状腺结节4mm' in intent_prompts[0]
+        assert 'H302315587' in intent_prompts[0]
+
+        detail = admin.get(f'/api/crm/customers/{cust_id}').json()
+        insight = detail['customer']['ai_insight']
+        assert insight['analyzed_media_count'] == 2
+        assert '甲状腺结节' in insight['health_mentions']
+        assert 'H302315587' in insight['thought_process']
+
+        kb_docs = detail['kb_docs']
+        zip_doc = next(d for d in kb_docs if d['file_name'].endswith('.zip'))
+        img_doc = next(d for d in kb_docs if d['media_kind'] == 'image')
+        # Generic name `客户资料包.zip` auto-classified as `体检与医疗` from unpacked Excel text!
+        assert zip_doc['file_category'] == 'medical'
+        assert zip_doc['has_extracted_text'] is True
+        assert '体检明细.xlsx' in zip_doc['inner_files']
+        assert img_doc['has_extracted_text'] is True
+        assert img_doc['extract_method'] == 'vision_llm'
+
+        # Re-syncing MUST hit SHA-256 extraction cache (zero extra Vision LLM calls!)
+        sr2 = admin.post(
+            '/api/crm/wechat-sync/sync-daily',
+            json={'dir_path': str(export_root), 'strict_tag_only': True, 'force': True},
+        )
+        assert sr2.status_code == 200
+        assert len(vision_calls) == 1, 'Expected cached extraction to avoid re-calling Vision LLM'
+
+        # Upload ZIP medical report -> universal extractor unpacks Excel & feeds real abnormalities into summarizer
+        med_r = admin.post(
+            f'/api/crm/customers/{cust_id}/medical-reports',
+            data={'member_name': '陈女士', 'relation': '本人', 'report_date': '2026-12-21'},
+            files={'file': ('体检打包.zip', zbuf.getvalue(), 'application/zip')},
+        )
+        assert med_r.status_code == 200, med_r.text
+        assert '甲状腺结节' in med_r.json()['ai_summary']
+
+        # Re-analyze endpoint (`POST /api/crm/customers/{id}/analyze-intent`) also passes media excerpts into LLM
+        re_r = admin.post(f'/api/crm/customers/{cust_id}/analyze-intent')
+        assert re_r.status_code == 200, re_r.text
+        assert re_r.json()['ai_insight']['analyzed_media_count'] >= 2
+        assert 'H302315587' in intent_prompts[-1]
+        assert '甲状腺结节4mm' in intent_prompts[-1]
+

@@ -1,6 +1,7 @@
 """AI pipeline & parsers for CRM: WeChat/WorkBuddy chat ingestion, medical reports, and product matching."""
 from __future__ import annotations
 
+import base64
 import csv
 from datetime import date, datetime, timedelta
 import hashlib
@@ -176,7 +177,7 @@ def classify_customer_exchange_file(
     if is_img:
         return 'image', EXCHANGE_FILE_CATEGORY_MAP['image']
 
-    primary_hay = f'{file_name or ""} {(extracted_text or "")[:800]}'.lower()
+    primary_hay = f'{file_name or ""} {(extracted_text or "")[:1500]}'.lower()
     ctx_hay = (context_note or '').lower()
 
     if re.search(r'(?<![a-z0-9])ct(?![a-z0-9])', primary_hay) and any(
@@ -272,6 +273,79 @@ def call_crm_llm(
                 return None
             data = resp.json()
             content = ((data.get('choices') or [{}])[0].get('message') or {}).get('content')
+            return str(content).strip() if content else None
+    except Exception:
+        return None
+
+
+def call_crm_vision_llm(
+    app,
+    db,
+    *,
+    image_bytes: bytes,
+    mime_type: str = 'image/jpeg',
+    filename: str = 'image.jpg',
+    prompt: str = '',
+    max_tokens: int = 900,
+    action_key: str = 'non_billable_crm_vision',
+) -> str | None:
+    """Invoke configured multimodal LLM to transcribe & understand an image; returns None if unsupported/unavailable."""
+    cfg = get_llm_config(app, db)
+    if not cfg or not image_bytes:
+        return None
+    from ..credits import post_chat_completions
+
+    b64 = base64.b64encode(image_bytes).decode('ascii')
+    user_prompt = prompt.strip() or (
+        f'请识别图片「{filename}」中的所有清晰可读文字，并在首行用一句话概括图片主题'
+        '（例如：保单续保/缴费提醒截图、体检报告单、保障计划书报价、证件材料、微信聊天/业务截图等）。\n'
+        '要求：\n'
+        '1. 原样保留所有关键数字、保单号、日期、金额、产品名、体检异常指标、姓名与公司名；\n'
+        '2. 若图片为表格或清单，按行整理清楚；\n'
+        '3. 若图片仅为表情包、装饰配图或不含可读文字，仅用不超过 30 字简要说明画面内容，不要编造任何不存在的文字。'
+    )
+    transport = getattr(app.state, 'integration_transport', None)
+    try:
+        with httpx.Client(
+            transport=transport,
+            timeout=httpx.Timeout(45.0, connect=10.0),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            resp = post_chat_completions(
+                None,
+                base_url=cfg['base_url'],
+                api_key=cfg['api_key'],
+                model=cfg['model'],
+                payload={
+                    'model': cfg['model'],
+                    'messages': [
+                        {
+                            'role': 'system',
+                            'content': '你是严谨的中文图片文字识别（OCR）与商业/保险资料视觉理解助手。忠实提取图片中的可见事实，绝不编造。',
+                        },
+                        {
+                            'role': 'user',
+                            'content': [
+                                {'type': 'text', 'text': user_prompt},
+                                {'type': 'image_url', 'image_url': {'url': f'data:{mime_type};base64,{b64}'}},
+                            ],
+                        },
+                    ],
+                    'max_tokens': max_tokens,
+                    'temperature': 0.1,
+                },
+                client=client,
+                action_key=action_key,
+            )
+            if not resp.is_success:
+                return None
+            data = resp.json()
+            content = ((data.get('choices') or [{}])[0].get('message') or {}).get('content')
+            if isinstance(content, list):
+                content = '\n'.join(
+                    str(part.get('text') or '') for part in content if isinstance(part, dict)
+                )
             return str(content).strip() if content else None
     except Exception:
         return None
@@ -1062,20 +1136,56 @@ def split_chat_text_by_day(
     return out
 
 
+def _format_media_excerpts_block(media_excerpts: list[dict[str, str]] | None, *, max_chars: int = 4200) -> tuple[str, int]:
+    """Build a compact structured block of archived exchanged files & OCR'd image texts for AI intent analysis."""
+    if not media_excerpts:
+        return '', 0
+    sections: list[str] = []
+    used = 0
+    count = 0
+    for item in media_excerpts:
+        excerpt = str(item.get('excerpt') or '').strip()
+        if not excerpt:
+            continue
+        cat_lbl = str(item.get('file_category_label') or '往来资料').strip()
+        fname = str(item.get('file_name') or item.get('title') or '附件').strip()
+        sender = str(item.get('sender_label') or '').strip()
+        sent_at = str(item.get('sent_at') or '').strip()
+        header = f'--- [{cat_lbl}] {fname}'
+        meta_bits = [x for x in (sender, sent_at) if x]
+        if meta_bits:
+            header += f'（{" · ".join(meta_bits)}）'
+        header += ' ---'
+        budget = min(900, max_chars - used - len(header) - 4)
+        if budget < 80:
+            break
+        snippet = excerpt[:budget].strip()
+        block = f'{header}\n{snippet}'
+        sections.append(block)
+        used += len(block) + 2
+        count += 1
+        if used >= max_chars or count >= 12:
+            break
+    return '\n\n'.join(sections), count
+
+
 def _heuristic_analyze_mindset_and_daily(
     wechat_name: str,
     daily_buckets: list[dict[str, Any]],
     source_guess: str,
+    media_excerpts: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Deterministic deep customer mindset, thought process & intent analyzer when LLM is not configured."""
     full_text = '\n'.join(b['raw_text'] for b in daily_buckets)
+    media_block, analyzed_media_count = _format_media_excerpts_block(media_excerpts, max_chars=4200)
+    combined_text = f'{full_text}\n\n{media_block}' if media_block else full_text
     total_msgs = sum(b['message_count'] for b in daily_buckets)
     base_heur = _heuristic_summarize_chat(
-        {'wechat_name': wechat_name, 'raw_text': full_text, 'message_count': total_msgs},
+        {'wechat_name': wechat_name, 'raw_text': combined_text, 'message_count': total_msgs},
         source_guess,
     )
 
-    # Extract customer's own utterances (excluding "**我**" / "我:")
+    # Extract customer's own utterances (excluding "**我**" / "我:") and append archived media/OCR text
     cust_lines: list[str] = []
     for ln in full_text.splitlines():
         s = ln.strip()
@@ -1083,6 +1193,8 @@ def _heuristic_analyze_mindset_and_daily(
             continue
         cust_lines.append(s)
     cust_corpus = '\n'.join(cust_lines) or full_text
+    if media_block:
+        cust_corpus = f'{cust_corpus}\n{media_block}'
 
     concerns: list[str] = []
     if any(w in cust_corpus for w in ('结节', '体检', '异常', '血压', '血糖', '住院', '手术', '健告', '核保', '除外', '拒保')):
@@ -1091,8 +1203,8 @@ def _heuristic_analyze_mindset_and_daily(
         concerns.append('对家庭总保费预算与性价比敏感')
     if any(w in cust_corpus for w in ('孩子', '宝宝', '老公', '老婆', '爱人', '父母', '一家', '丈母娘', '婆婆')):
         concerns.append('需要统筹家庭多成员保障优先级')
-    if any(w in cust_corpus for w in ('理赔', '条款', '大公司', '小公司', '等待期', '续保', '保证续保')):
-        concerns.append('注重条款确定性、续保稳定性与理赔确定性')
+    if any(w in cust_corpus for w in ('理赔', '条款', '大公司', '小公司', '等待期', '续保', '保证续保', '重投', '到期', '宽限期')):
+        concerns.append('注重条款确定性、续保/缴费稳定性与理赔确定性')
     if not concerns:
         concerns.append('处于信息了解阶段，核心预算与保障缺口待进一步锚定')
 
@@ -1101,9 +1213,13 @@ def _heuristic_analyze_mindset_and_daily(
         intent_level = '高意向·临近成交'
         intent_signals = '客户已主动询问投保/核保落地细节，决策意愿明确，处于临门一脚阶段。'
         strategy = '立即协助完成智能核保/预核保或确认投保信息，避免拖延导致决策冷却。'
-    elif any(w in cust_corpus for w in ('体检报告', '方案', '计划书', '报价', '预算', '对比', '看看哪款')):
+    elif any(w in cust_corpus for w in ('重投', '宽限期', '续保', '保费已到期', '未授权缴费')):
+        intent_level = '老客服务/加保跟进'
+        intent_signals = '往来记录/截图中出现既有保单续保、重投或缴费提醒线索，属于重要老客服务与加保触点。'
+        strategy = '优先协助客户确认保单续保/重投截止日期与缴费授权，顺势检视家庭保障缺口。'
+    elif any(w in cust_corpus for w in ('体检报告', '方案', '计划书', '报价', '预算', '对比', '看看哪款', '甲状腺结节', '乳腺结节', '肺结节')):
         intent_level = '中高意向·方案比选期'
-        intent_signals = '客户主动提供家庭情况、预算或体况线索并参与方案讨论，真实购买意图较强。'
+        intent_signals = '客户主动提供家庭情况、预算或体况/体检资料并参与方案讨论，真实购买意图较强。'
         strategy = '围绕客户最关心的体况核保和预算上限给出 1–2 套清晰对比结论，减少选择负担。'
     elif any(w in cust_corpus for w in ('重疾', '医疗险', '意外险', '养老', '年金', '储蓄', '保险', '咨询')):
         intent_level = '明确需求·初步沟通'
@@ -1115,9 +1231,14 @@ def _heuristic_analyze_mindset_and_daily(
         strategy = '保持自然互动，结合客户生活阶段或近期话题适度切入风险保障痛点。'
 
     voice_cnt = full_text.count('转写：')
-    voice_note = f'（含 {voice_cnt} 段语音深度沟通）' if voice_cnt else ''
+    extra_notes = []
+    if voice_cnt:
+        extra_notes.append(f'{voice_cnt} 段语音转写')
+    if analyzed_media_count:
+        extra_notes.append(f'{analyzed_media_count} 份往来文件/图片识别内容')
+    extra_clause = f'（含 {"、".join(extra_notes)}）' if extra_notes else ''
     thought_process = (
-        f"从 {len(daily_buckets)} 天共 {total_msgs} 条聊天{voice_note}来看："
+        f"从 {len(daily_buckets)} 天共 {total_msgs} 条聊天{extra_clause}来看："
         f"{base_heur['customer_needs']}。"
         + (f"{base_heur['family_mentions']}；" if base_heur['family_mentions'] else '')
         + (f"{base_heur['health_mentions']}；" if base_heur['health_mentions'] else '')
@@ -1162,6 +1283,7 @@ def _heuristic_analyze_mindset_and_daily(
         'suggested_next_follow_up': base_heur['suggested_next_follow_up'],
         'source_guess': source_guess,
         'daily_notes': daily_notes,
+        'analyzed_media_count': analyzed_media_count,
     }
 
 
@@ -1176,10 +1298,12 @@ def analyze_customer_mindset_and_daily_logs(
     owner_manual_text: str = '',
     existing_customer: dict[str, Any] | None = None,
     wechat_tags: list[str] | None = None,
+    media_excerpts: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Analyze a customer's overall thought process, true intent, concerns, AND per-day follow-up summaries."""
+    """Analyze a customer's overall thought process, true intent, concerns, AND per-day follow-up summaries (combining chat + archived files/images)."""
     cfg = config or {}
     full_text = '\n'.join(f"=== {b['date']} ({b['message_count']}条) ===\n{b['raw_text'][:2500]}" for b in daily_buckets[-14:])
+    media_block, analyzed_media_count = _format_media_excerpts_block(media_excerpts, max_chars=4200)
     source_guess = infer_source_from_text(
         wechat_name=wechat_name,
         wechat_remark=str((existing_customer or {}).get('wechat_remark') or ''),
@@ -1187,23 +1311,31 @@ def analyze_customer_mindset_and_daily_logs(
         raw_text=full_text,
         rules=cfg.get('source_tag_rules') or DEFAULT_SOURCE_TAG_RULES,
     )
-    fallback = _heuristic_analyze_mindset_and_daily(wechat_name, daily_buckets, source_guess)
+    fallback = _heuristic_analyze_mindset_and_daily(wechat_name, daily_buckets, source_guess, media_excerpts=media_excerpts)
 
     days_list_str = ', '.join(b['date'] for b in daily_buckets[-14:])
+    media_prompt_section = (
+        f"\n\n【往来文件与图片识别内容（共 {analyzed_media_count} 份，含体检报告/保单/方案/表格/压缩包/截图 OCR）】\n"
+        f"{media_block}\n"
+        if media_block
+        else ''
+    )
     llm_prompt = (
-        f"你是一位顶尖的私域客户心理与沟通意图分析师。请根据以下与客户「{wechat_name}」按天整理的微信聊天记录（包含语音转写文本），"
+        f"你是一位顶尖的私域客户心理与沟通意图分析师。请根据以下与客户「{wechat_name}」按天整理的微信聊天记录（包含语音转写文本）"
+        f"{'，并结合双方往来文件与图片文字识别内容（如保单续保截图、体检报告异常项、保障方案、证件/表格资料等）' if media_block else ''}，"
         f"深入剖析客户的【真实想法与决策思路】、【客户沟通意图与购买阶段】、【核心顾虑卡点】，并为每一天生成简洁结论性的 CRM 跟进摘要。\n\n"
         f"【业务背景】\n{owner_manual_text or '家庭保障规划、保险咨询与长期客户经营'}\n\n"
-        f"【按天聊天记录（涵盖日期：{days_list_str}）】\n{full_text[:11000]}\n\n"
+        f"【按天聊天记录（涵盖日期：{days_list_str}）】\n{full_text[:9500]}"
+        f"{media_prompt_section}\n"
         f"请只返回严格合法的 JSON 对象（不要 Markdown 代码围栏），结构如下：\n"
         f'{{\n'
-        f'  "thought_process": "深入剖析客户当前的真实想法、决策逻辑、家庭优先级与心理状态（80-180字）",\n'
+        f'  "thought_process": "深入剖析客户当前的真实想法、决策逻辑、家庭优先级与心理状态（80-180字；若往来文件/图片中有关键保单/体检/证明信息请融入分析）",\n'
         f'  "intent_level": "高意向·临近成交 | 中高意向·方案比选期 | 明确需求·初步沟通 | 关系培育·意向观察 | 老客服务/加保跟进",\n'
-        f'  "intent_signals": "从客户提问、语音表态、关注细节中提炼出的真实意图信号（50-120字）",\n'
+        f'  "intent_signals": "从客户提问、语音表态、往来文件/截图细节中提炼出的真实意图信号（50-120字）",\n'
         f'  "key_concerns": ["客户核心顾虑或卡点1", "顾虑2"],\n'
         f'  "recommended_strategy": "给顾问的下一步沟通破局策略与具体话术切入点（50-120字）",\n'
         f'  "customer_needs": "核心诉求与预算概括",\n'
-        f'  "health_mentions": "提及的体况/体检异常，无则空字符串",\n'
+        f'  "health_mentions": "提及或体检文件/截图中出现的体况与异常，无则空字符串",\n'
         f'  "family_mentions": "提及的家庭成员结构，无则空字符串",\n'
         f'  "suggested_follow_level": "A-高意向|B-持续跟进|C-潜在培育|D-已成交老客|E-暂缓",\n'
         f'  "suggested_next_follow_up": "YYYY-MM-DD（基于今日 {business_today()}）",\n'
@@ -1220,7 +1352,7 @@ def analyze_customer_mindset_and_daily_logs(
     llm_raw = call_crm_llm(
         app,
         db,
-        system_prompt='你是严谨、洞察力极强的 CRM 客户心理与意图分析专家。只输出合法 JSON，严格忠于聊天记录事实，不编造信息。',
+        system_prompt='你是严谨、洞察力极强的 CRM 客户心理与意图分析专家。只输出合法 JSON，严格忠于聊天记录与往来文件/图片识别事实，不编造信息。',
         user_prompt=llm_prompt,
         max_tokens=1800,
         temperature=0.2,
@@ -1265,6 +1397,7 @@ def analyze_customer_mindset_and_daily_logs(
         'suggested_next_follow_up': str(parsed.get('suggested_next_follow_up') or fallback['suggested_next_follow_up']).strip()[:20],
         'source_guess': source_guess,
         'daily_notes': merged_daily,
+        'analyzed_media_count': analyzed_media_count,
     }
 
 

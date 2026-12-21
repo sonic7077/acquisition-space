@@ -735,7 +735,7 @@ export default function CrmCustomers(
                 <>
                   <Card
                     title="AI 客户想法思路与沟通意图洞察"
-                    subtitle="基于本地微信按天沟通记录（含语音转写）与历史跟进，实时剖析客户的决策思路、真实购买意图与核心顾虑"
+                    subtitle="基于本地微信按天沟通记录（含语音转写）、往来文件正文（PDF/Word/Excel/PPT/ZIP）与图片 OCR 识别，实时剖析客户决策思路、真实意图与核心顾虑"
                     action={
                       !customer.read_only ? (
                         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -783,6 +783,11 @@ export default function CrmCustomers(
                             <span className="crm-row-sub">
                               涵盖日期：{customer.ai_insight.date_range}（共 {customer.ai_insight.total_days || 1} 天 /{" "}
                               {customer.ai_insight.total_messages || 0} 条消息）
+                            </span>
+                          )}
+                          {Number(customer.ai_insight.analyzed_media_count || 0) > 0 && (
+                            <span className="crm-chip good">
+                              已融合 {customer.ai_insight.analyzed_media_count} 份文件/图片内容
                             </span>
                           )}
                         </div>
@@ -1587,9 +1592,16 @@ export default function CrmCustomers(
                                   )}
                                   <div style={{ padding: "9px 10px", display: "grid", gap: 5, fontSize: 12 }}>
                                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
-                                      <span className={"crm-chip " + (img.sender_role === "self" ? "neutral" : "teal")}>
-                                        {img.sender_label || (img.sender_role === "self" ? "我发送" : "客户发送")}
-                                      </span>
+                                      <div style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+                                        <span className={"crm-chip " + (img.sender_role === "self" ? "neutral" : "teal")}>
+                                          {img.sender_label || (img.sender_role === "self" ? "我发送" : "客户发送")}
+                                        </span>
+                                        {img.has_extracted_text && (
+                                          <span className="crm-chip good" title="已识别图片文字并纳入 AI 意图分析">
+                                            已 OCR
+                                          </span>
+                                        )}
+                                      </div>
                                       {img.file_bytes > 0 && (
                                         <span className="crm-row-sub" style={{ margin: 0 }}>
                                           {formatBytes(img.file_bytes)}
@@ -1736,6 +1748,11 @@ export default function CrmCustomers(
                                         {d.file_ext && (
                                           <span className="crm-chip neutral">
                                             {String(d.file_ext).replace(".", "").toUpperCase()}
+                                          </span>
+                                        )}
+                                        {d.has_extracted_text && (
+                                          <span className="crm-chip good" title="已提取文件正文并纳入 AI 意图分析">
+                                            已提正文
                                           </span>
                                         )}
                                       </div>
