@@ -12,7 +12,7 @@ from .writer_profiles import get_writer, CONTENT_SKILLS
 from .default_writers import PREFIX,builtin
 from .rewrite import writer_context
 from .demand_analysis import labels,attach_demand
-from .integrations.transcript import video_identity
+from .integrations.transcript import progress_view, supported_identity, transcript_key, video_identity
 from .integrations.writing_skills import apply_writing_skill_strategy
 
 class MaterialInput(BaseModel):
@@ -46,11 +46,23 @@ class DirectDraftInput(BaseModel):
     allow_any_lead: bool = False
 
 
-def _job_for_dialog(row: Record, user) -> dict:
+def _is_manual_material_payload(payload: dict) -> bool:
+    if payload.get('is_manual') or payload.get('source_type') == 'manual':
+        return True
+    return (
+        not payload.get('collected_at')
+        and not payload.get('legacy_source')
+        and not payload.get('platform_id')
+        and not payload.get('author_id')
+        and not payload.get('source_type')
+    )
+
+
+def _job_for_dialog(row: Record, user, *, hide_reference: bool = False) -> dict:
     hidden = {'context'} if user.role == 'admin' or row.owner_id == user.id else {'context', 'raw_output'}
     out = {k: v for k, v in as_record(row).items() if k not in hidden}
     ctx = row.payload.get('context') or {}
-    if isinstance(ctx.get('reference'), str) and ctx.get('reference'):
+    if not hide_reference and isinstance(ctx.get('reference'), str) and ctx.get('reference'):
         out['reference_preview'] = ctx['reference']
     return out
 
@@ -77,7 +89,7 @@ def material_inputs_current(db,user,ctx):
 
 
 def register(app,get_db,current,audit):
-    def assemble(db,user,key,data,source_kind='materials'):
+    def assemble(db,user,key,data,source_kind='materials',*,allow_auto_transcript=True):
         generic = source_kind == 'materials' and data.ip_id is None
         if data.ip_id:
             require_ip(db,user,data.ip_id)
@@ -92,7 +104,20 @@ def register(app,get_db,current,audit):
             if data.source_version!=mat.payload.get('version'):raise HTTPException(409,'稿件已变更，请刷新')
             if skill in CONTENT_SKILLS:raise HTTPException(422,'此入口只作辅助分析，内容改编请使用适配改写')
         material_id=key if source_kind=='materials' else mat.payload.get('material_id')
-        if skill=='viral-rewrite-writer' and not generic and (not data.reference.strip() or not data.transcript_confirmed):raise HTTPException(422,'复刻口播须补充并确认逐字稿，作品描述不能代替全文')
+        effective_reference = data.reference
+        if source_kind == 'materials' and not effective_reference.strip():
+            identity = supported_identity(mat.payload or {})
+            if identity and allow_auto_transcript:
+                t_row = db.get(Record, transcript_key(mat.id, identity))
+                if (
+                    live_record(t_row, 'material_transcript')
+                    and progress_view(t_row.payload)['status'] == 'completed'
+                    and t_row.payload.get('text')
+                ):
+                    effective_reference = str(t_row.payload['text'])
+            elif not identity and (mat.payload or {}).get('body'):
+                effective_reference = str((mat.payload or {}).get('body') or '')
+        if skill=='viral-rewrite-writer' and not generic and (not effective_reference.strip() or not data.transcript_confirmed):raise HTTPException(422,'复刻口播须补充并确认逐字稿，作品描述不能代替全文')
         if generic and (data.comment_ids or data.evidence_ids):
             raise HTTPException(422, '素材改写仅接受当前作品所选需求')
         comments=[]
@@ -104,7 +129,7 @@ def register(app,get_db,current,audit):
             comments.append({'id':r.id,'body':r.payload.get('body','')[:2000],**labels(r.payload),'likes':r.payload.get('likes')})
         knowledge_query = '\n'.join([
             (mat.payload.get('body') or '')[:3000],
-            data.reference[:2000],
+            effective_reference[:2000],
             *(comment['body'][:500] for comment in comments[:5]),
         ])
         topic = mat.payload.get('title', '素材任务')
@@ -117,7 +142,7 @@ def register(app,get_db,current,audit):
         ctx['rule_ids'] = []
         source={k:mat.payload.get(k) for k in ('title','body','source','author_id','author','platform')}
         ctx.update(material_id=material_id,author_id=mat.payload.get('author_id'),comments=comments,
-                   reference=data.reference,transcript_confirmed=bool(data.reference.strip() and data.transcript_confirmed))
+                   reference=effective_reference,transcript_confirmed=bool(effective_reference.strip() and data.transcript_confirmed))
         if source_kind=='materials':
             ctx['material_snapshot']=source
         else:
@@ -133,9 +158,9 @@ def register(app,get_db,current,audit):
         ctx['evolution_evidence']=evidence
         ctx['prompt']+='\n素材参考数据（作品描述不是已确认逐字稿；经历不自动当作本次写作事实）：\n'+json.dumps(source,ensure_ascii=False)
         if generic:
-            ctx['prompt'] += '\n对标逐字稿（用于结构分析及相似度检查，事实另行核验）：\n' + data.reference
+            ctx['prompt'] += '\n对标逐字稿（用于结构分析及相似度检查，事实另行核验）：\n' + effective_reference
         else:
-            ctx['prompt']+=reference_context(data.reference,data.transcript_confirmed)
+            ctx['prompt']+=reference_context(effective_reference,data.transcript_confirmed)
         ctx['prompt']+='\n选择的原作品评论：\n'+json.dumps(comments,ensure_ascii=False)+'\n真实改稿对照证据：\n'+json.dumps(evidence,ensure_ascii=False)
         if skill=='writer-self-evolve' and len({d['root_id'] for d in evidence})<3:
             ctx['prompt']+='\n缺少3篇独立真实改稿证据，只能提候选建议，不得声称形成长期语感规律。'
@@ -200,7 +225,7 @@ def register(app,get_db,current,audit):
                 ctx,
                 skill=skill,
                 topic=f'{data.topic_title or ""} {topic}'.strip(),
-                reference_text=data.reference or str(mat.payload.get('body') or ''),
+                reference_text=effective_reference or str(mat.payload.get('body') or ''),
                 koubo_route=data.koubo_route,
                 world_name=data.world_name,
                 primary_style=data.primary_style,
@@ -310,14 +335,19 @@ def register(app,get_db,current,audit):
                 if j.payload.get('status') in ('completed', 'failed') and _is_recent_iso(j.updated_at or j.created_at, minutes=20):
                     recent = j
                     break
+        hide_ref = (
+            source_kind == 'materials'
+            and user.role != 'admin'
+            and (bool(supported_identity(mat.payload or {})) or not _is_manual_material_payload(mat.payload or {}))
+        )
         return {
-            'active_job': _job_for_dialog(active, user) if active else None,
-            'recent_job': _job_for_dialog(recent, user) if recent else None,
+            'active_job': _job_for_dialog(active, user, hide_reference=hide_ref) if active else None,
+            'recent_job': _job_for_dialog(recent, user, hide_reference=hide_ref) if recent else None,
         }
 
     @app.post('/api/materials/{key}/writing/context')
     def preview(key:str,data:MaterialInput,user=Depends(current),db=Depends(get_db)):
-        return assemble(db,user,key,data)
+        return assemble(db,user,key,data,allow_auto_transcript=(user.role == 'admin'))
 
     @app.post('/api/materials/{key}/writing')
     def submit(key:str,data:MaterialInput,user=Depends(current),db=Depends(get_db)):

@@ -9,6 +9,7 @@ import MaterialLeadsModal from './MaterialLeadsModal';
 import MaterialWriterDialog, { type WriterPreference } from './MaterialWriterDialog';
 import {
   authorMissingFollowers,
+  canOpenMaterialReport,
   canRefreshAuthorProfile,
   collectedTime,
   commentLabel,
@@ -598,7 +599,7 @@ export default function PendingMaterials(
                   : '重试提取'}
               </button>
             )}
-            {r.transcript_status === 'completed' && c.can('reports') && (
+            {canOpenMaterialReport(r, a) && c.can('reports') && (
               <button type="button" className="text-button" onClick={() => c.go('reports', r.id)}>
                 数据复盘
               </button>

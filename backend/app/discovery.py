@@ -343,6 +343,6 @@ def discovery_records(materials, authors, rules):
         author_row = author_rows.get(m.payload.get('author_id'))
         same_scope = author_row is not None and author_row.ip_id == m.ip_id and author_row.payload.get('platform') == m.payload.get('platform') and (m.ip_id or author_row.owner_id == m.owner_id)
         a = author_data.get(author_row.id) if same_scope else None
-        p = {**as_record(m), 'author_sample_count': a['sample_count'] if a else 0, 'author_sample_median_likes': a['sample_median_likes'] if a else None}
+        p = {**as_record(m), 'author_sample_count': a['sample_count'] if a else 0, 'author_sample_median_likes': a['sample_median_likes'] if a else None, 'author_is_own': bool(a and a.get('is_own'))}
         material_data.append({**p, 'discovery': score_material(p, a, rules)})
     return material_data, list(author_data.values())

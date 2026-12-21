@@ -94,7 +94,9 @@ export default function Reports(c: Ctx & { materialId?: string }) {
       {material && <Card title={material.title} subtitle={material.platform || "素材复盘"}
         action={c.can("materials") && <button onClick={() => c.go("materials")}>返回选题库</button>}>
         <p>赞 {material.likes ?? "—"} · 评论 {material.comments_count ?? "—"} · 收藏 {material.collects ?? "—"} · 分享 {material.shares ?? "—"}</p>
-        <details><summary>查看逐字稿</summary><p className="ip-profile-text">{material.transcript}</p></details>
+        {material.transcript && (
+          <details><summary>查看逐字稿</summary><p className="ip-profile-text">{material.transcript}</p></details>
+        )}
       </Card>}
       {!material?.read_only && <Card
         title="上传平台数据"

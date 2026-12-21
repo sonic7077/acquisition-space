@@ -14,6 +14,7 @@ import { type Ctx, useRows, useRowsState } from '../context';
 import {
   PLATFORMS,
   authorMissingFollowers,
+  canOpenMaterialReport,
   canRefreshAuthorProfile,
   collectedTime,
   commentLabel,
@@ -1488,7 +1489,7 @@ export default function Topics(
                   {isRowBusy && rowActionBusy?.action === 'retry_sync' ? <><Loader2 size={12} className="inline-spin" /> 同步中…</> : '重新同步'}
                 </button>
               )}
-              {r.transcript_status === 'completed' && c.can('reports') && <button className="text-button" onClick={() => c.go('reports', r.id)}>数据复盘</button>}
+              {canOpenMaterialReport(r, a) && c.can('reports') && <button className="text-button" onClick={() => c.go('reports', r.id)}>数据复盘</button>}
             </div>
           </td>
         </tr>;

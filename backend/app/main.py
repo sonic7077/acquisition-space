@@ -2011,11 +2011,12 @@ def create_app(data_dir=None):
         if kind == 'leads':
             payload = patch_labels({}, payload, rubric=get_user_eval_rubric(db, user))
         if kind == 'materials':
-            payload['is_manual'] = True
-            payload['source_type'] = 'manual'
-            creator_name = user.name or user.username
-            if not (payload.get('author') or '').strip():
-                payload['author'] = f'本人-{creator_name}'
+            if not payload.get('platform_id') and not payload.get('author_id') and not payload.get('collected_at'):
+                payload['is_manual'] = True
+                payload['source_type'] = 'manual'
+                creator_name = user.name or user.username
+                if not (payload.get('author') or '').strip():
+                    payload['author'] = f'本人-{creator_name}'
         row = Record(kind=kind, ip_id=data.get('ip_id') or None, owner_id=owner_id, payload=payload)
         db.add(row)
         db.flush()
@@ -3223,11 +3224,27 @@ def create_app(data_dir=None):
     def report_material(db, user, material_id, *, write=False):
         from .integrations.transcript import progress_view, supported_identity, transcript_key
         material = row_for(db, user, material_id, 'materials', write=write)
-        identity = supported_identity(material.payload)
+        p = material.payload or {}
+        author_id = p.get('author_id')
+        author_row = db.get(Record, author_id) if author_id else None
+        is_own_or_manual = bool(
+            is_manual_material(p)
+            or p.get('is_own')
+            or (live_record(author_row, 'authors') and (author_row.payload or {}).get('is_own'))
+        )
+        identity = supported_identity(p)
         transcript = db.get(Record, transcript_key(material.id, identity)) if identity else None
-        if not live_record(transcript, 'material_transcript') or progress_view(transcript.payload)['status'] != 'completed' or not transcript.payload.get('text'):
-            raise HTTPException(409, '素材逐字稿提取完成后可查看复盘')
-        return material, transcript.payload['text']
+        has_transcript = bool(
+            live_record(transcript, 'material_transcript')
+            and progress_view(transcript.payload)['status'] == 'completed'
+            and transcript.payload.get('text')
+        )
+        if has_transcript:
+            text = transcript.payload['text'] if (user.role == 'admin' or is_own_or_manual) else ''
+            return material, text
+        if is_own_or_manual:
+            return material, str(p.get('body') or '')
+        raise HTTPException(409, '素材逐字稿提取完成后可查看复盘')
 
     def matches_metrics(row, material):
         if linked := row.payload.get('material_id'):

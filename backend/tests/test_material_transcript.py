@@ -669,40 +669,132 @@ def test_local_asr_busy_lock_retries_automatically_without_immediate_failure(set
     assert done['status'] == 'completed' and done['text'] == '等待后本机转写成功。'
 
 
-def test_asr_llm_proofreading_fixes_typos_and_safely_falls_back(setup, monkeypatch):
+def test_transcript_has_no_llm_proofreading_and_hides_text_from_non_admin(setup, monkeypatch):
     from backend.app.integrations import transcript
 
-    app, client, _, _ip = setup
-    raw = '给孩子买百万一聊显和重及显先看免陪额和等待其别光看宝额数字'
+    app, admin, team, ip = setup
+    assert not hasattr(transcript, 'polish_asr_transcript')
 
-    # 1. When LLM model is disabled/unconfigured, returns raw text unchanged
-    assert transcript.polish_asr_transcript(app, raw, title='宝宝保险怎么买') == raw
-
-    # 2. Enable LLM model and verify typo proofreading works cleanly
-    assert client.put('/api/settings', json={
+    # Enable LLM model to verify transcription does NOT call LLM proofreading
+    assert admin.put('/api/settings', json={
         'model': {'base_url': 'https://example.org/v1', 'model': 'test-llm', 'api_key': 'secret-key', 'enabled': True},
     }).status_code == 200
 
-    corrected = '给孩子买百万医疗险和重疾险，先看免赔额和等待期，别光看保额数字。'
-    monkeypatch.setattr(
-        'backend.app.credits.post_chat_completions',
-        lambda *args, **kwargs: httpx.Response(200, json={'choices': [{'message': {'content': corrected}}]}),
-    )
-    assert transcript.polish_asr_transcript(app, raw, title='宝宝保险怎么买') == corrected
+    def fail_if_llm_called(*args, **kwargs):
+        raise AssertionError('ASR transcription must not invoke LLM proofreading')
 
-    # 3. If LLM tries to over-summarize (< 72% length), safety guard preserves original raw text
-    monkeypatch.setattr(
-        'backend.app.credits.post_chat_completions',
-        lambda *args, **kwargs: httpx.Response(200, json={'choices': [{'message': {'content': '买医疗险看免赔额。'}}]}),
-    )
-    assert transcript.polish_asr_transcript(app, raw, title='宝宝保险怎么买') == raw
+    monkeypatch.setattr('backend.app.credits.post_chat_completions', fail_if_llm_called)
 
-    # 4. If LLM fails with HTTP 500, silently falls back to raw text without raising
-    monkeypatch.setattr(
-        'backend.app.credits.post_chat_completions',
-        lambda *args, **kwargs: httpx.Response(500, text='server error'),
-    )
-    assert transcript.polish_asr_transcript(app, raw, title='宝宝保险怎么买') == raw
+    # Create a leader user with access to the same IP
+    assert admin.post('/api/users', json={
+        'username': 'tl-hide',
+        'name': '隐藏逐字稿团队长',
+        'role': 'leader',
+        'team_id': team['id'],
+        'ip_ids': [ip['id']],
+        'password': 'Leader-123456!',
+    }).status_code == 200
+    leader = TestClient(app)
+    assert leader.post('/api/auth/login', json={'username': 'tl-hide', 'password': 'Leader-123456!'}).is_success
+
+    material = add_material(leader, ip, title='非管理员转写素材')
+
+    def handler(request):
+        if request.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
+            return detail()
+        if request.url.host.endswith('.douyinvod.com'):
+            return httpx.Response(200, headers={'Content-Type': 'audio/wav'}, content=wav_body())
+        if request.url.host == 'asr.example':
+            return httpx.Response(200, json={'text': '这是仅后台可见的完整语音逐字稿内容。'})
+        raise AssertionError(request.url)
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    t_url = f'/api/materials/{material["id"]}/transcript'
+
+    # Synchronous POST by non-admin succeeds without LLM call and hides text & feishu
+    res = leader.post(t_url, json={})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body['status'] == 'completed'
+    assert body['has_text'] is True
+    assert 'text' not in body
+    assert 'feishu' not in body
+
+    # GET by non-admin also hides text & feishu
+    st_leader = leader.get(t_url).json()
+    assert st_leader['status'] == 'completed'
+    assert st_leader['has_text'] is True
+    assert 'text' not in st_leader
+    assert 'feishu' not in st_leader
+
+    # Admin can still view full text & feishu
+    st_admin = admin.get(t_url).json()
+    assert st_admin['status'] == 'completed'
+    assert st_admin['has_text'] is True
+    assert st_admin['text'] == '这是仅后台可见的完整语音逐字稿内容。'
+    assert 'feishu' in st_admin
+
+    # Non-admin previewing context with empty reference does NOT leak saved transcript
+    preview_res = leader.post(f'/api/materials/{material["id"]}/writing/context', json={
+        'writer_id': 'default:ip-writer-skill-builder',
+        'writer_version': 1,
+        'reference': '',
+    })
+    assert preview_res.status_code == 200, preview_res.text
+    assert '这是仅后台可见的完整语音逐字稿内容。' not in preview_res.json().get('prompt', '')
+
+    # Non-admin submitting writing job with empty reference automatically feeds saved transcript into the job
+    submit_res = leader.post(f'/api/materials/{material["id"]}/writing', json={
+        'writer_id': 'default:ip-writer-skill-builder',
+        'writer_version': 1,
+        'reference': '',
+        'request_id': 'req-non-admin-hidden-transcript',
+    })
+    assert submit_res.status_code == 200, submit_res.text
+    job_id = submit_res.json()['id']
+    with app.state.Session() as db:
+        job_row = db.get(Record, job_id)
+        assert job_row is not None
+        assert job_row.payload['context']['reference'] == '这是仅后台可见的完整语音逐字稿内容。'
+
+    # latest-job hides reference_preview for non-admin on non-manual material
+    latest = leader.get(f'/api/materials/{material["id"]}/writing/latest-job').json()
+    assert latest['active_job']['id'] == job_id
+    assert 'reference_preview' not in latest['active_job']
+
+
+def test_discovery_marks_author_is_own_and_reports_allow_manual_and_own_materials(setup):
+    _app, admin, _team, ip = setup
+
+    own_author = admin.post('/api/records/authors', json={
+        'title': '我的保险账号', 'ip_id': ip['id'], 'platform': '抖音', 'is_own': True,
+    }).json()
+    other_author = admin.post('/api/records/authors', json={
+        'title': '外部对标博主', 'ip_id': ip['id'], 'platform': '抖音', 'is_own': False,
+    }).json()
+
+    own_mat = add_material(admin, ip, title='自有账号作品', author_id=own_author['id'], platform_id='own-work-1')
+    other_mat = add_material(admin, ip, title='外部博主作品', author_id=other_author['id'], platform_id='other-work-1')
+    manual_mat = admin.post('/api/records/materials', json={
+        'title': '手工添加素材', 'body': '手工正文内容', 'ip_id': ip['id'], 'platform': '抖音', 'source_type': 'manual',
+    }).json()
+
+    rows = {r['id']: r for r in admin.get('/api/records/materials').json()}
+    assert rows[own_mat['id']]['author_is_own'] is True
+    assert rows[other_mat['id']]['author_is_own'] is False
+    assert rows[manual_mat['id']]['is_manual'] is True
+
+    # Manual material and own-account material can open reports without voice transcription
+    rep_manual = admin.get(f'/api/reports?material_id={manual_mat["id"]}')
+    assert rep_manual.status_code == 200, rep_manual.text
+    assert rep_manual.json()['material']['transcript'] == '手工正文内容'
+
+    rep_own = admin.get(f'/api/reports?material_id={own_mat["id"]}')
+    assert rep_own.status_code == 200, rep_own.text
+
+    # Third-party untranscribed material still requires transcript
+    rep_other = admin.get(f'/api/reports?material_id={other_mat["id"]}')
+    assert rep_other.status_code == 409
 
 
 def test_sensitive_words_excludes_child_term_and_dashboard_onboarding(setup):

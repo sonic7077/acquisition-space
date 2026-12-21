@@ -16,6 +16,14 @@ export function isManualMaterial(r: Row | undefined | null): boolean {
   );
 }
 
+export function canOpenMaterialReport(r: Row | undefined | null, author?: Row | null): boolean {
+  if (!r) return false;
+  return (
+    isManualMaterial(r)
+    || Boolean(author?.is_own || r.author_is_own || r.is_own || r.discovery?.excluded_reason === '本人账号')
+  );
+}
+
 export function manualAuthorDisplay(r: Row, currentUserName?: string): string {
   const fromServer = String(r.manual_author_label || '').trim();
   if (fromServer) return fromServer;
