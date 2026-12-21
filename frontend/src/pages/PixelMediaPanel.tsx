@@ -253,6 +253,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const formRef = useRef<HTMLFormElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [dismissedFailedJobId, setDismissedFailedJobId] = useState("");
   const [loadError, setLoadError] = useState("");
   const [reload, setReload] = useState(0);
   const [runtimeSetup, setRuntimeSetup] = useState<RuntimeSetup | null>(null);
@@ -346,6 +347,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   useEffect(() => {
     const controller = new AbortController();
     setLoadError("");
+    setError("");
+    setDismissedFailedJobId("");
     const options = { signal: controller.signal };
     Promise.all([
       api<PixelConfig>("/assets/pixel/config", options),
@@ -568,6 +571,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     if (busy || !config?.enabled || active || !canGenerateWithVoice
         || !canGenerateWithPerson || variant.available === false) return;
     setError("");
+    setDismissedFailedJobId("");
     setBusy(true);
     const payload = new FormData();
     payload.append("draft_id", draftId);
@@ -615,6 +619,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   async function recoverVideo() {
     if (job?.status !== "failed" || !job.recoverable || busy) return;
     setError("");
+    setDismissedFailedJobId("");
     setBusy(true);
     try {
       setJob(await post(`/assets/pixel/${job.id}/recover`, {}) as PixelJob);
@@ -715,14 +720,25 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     return () => window.cancelAnimationFrame(raf);
   }, [active]);
 
+  const formVisible = Boolean(accessReady && config?.enabled && (!previewReady || editing) && !active && !job?.recoverable);
+  const showFailedJobError = Boolean(job?.status === "failed" && job.id !== dismissedFailedJobId);
+  const activeErrorText = error || (showFailedJobError ? (job?.error || "生成失败，可以重新提交。") : "");
+  const clearVoiceRelatedErrors = () => {
+    setError("");
+    setCloneAuditionError("");
+    setChanjingAuditionError("");
+    if (job?.status === "failed" && job.id) {
+      setDismissedFailedJobId(job.id);
+    }
+  };
+
   return <section ref={sectionRef} className="pixel-media" aria-label="根据文案生成视频">
     {!accessReady && !loadError && <CartoonLoading compact text="正在读取生成配置，请稍等…" />}
     {loadError && <div role="alert" className="error-text">
       <p>{loadError}</p>
       {!active && <button type="button" onClick={() => setReload(attempt => attempt + 1)}>重新读取</button>}
     </div>}
-    {error && <p role="alert" className="error-text">{error}</p>}
-    {job?.status === "failed" && <p role="alert" className="error-text">{job.error || "生成失败，可以重新提交。"}</p>}
+    {!formVisible && activeErrorText && <p role="alert" className="error-text">{activeErrorText}</p>}
     {job?.recoverable && <div>
       <p>数字人已生成视频（任务 {job.video_task_id}），可以继续用原素材制作成片和封面。</p>
       <div className="pixel-media-actions">
@@ -764,7 +780,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         </ul>
       )}
     </div>}
-    {accessReady && config.enabled && (!previewReady || editing) && !active && !job?.recoverable && <form ref={formRef} onSubmit={generate}>
+    {formVisible && config && <form ref={formRef} onSubmit={generate}>
       <Field label="生成方案"><select value={selectedPlanKey} disabled={busy} onChange={event => {
         const val = event.target.value;
         if (val === "animation") {
@@ -991,8 +1007,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                 setVoice("");
                 setAudio(undefined);
                 setAuthorized(false);
-                setCloneAuditionError("");
-                setChanjingAuditionError("");
+                clearVoiceRelatedErrors();
               }}
             />
             MiniMax 音频{!minimaxAvailable ? "（未开通）" : ""}
@@ -1009,8 +1024,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                 setVoice("");
                 setAudio(undefined);
                 setAuthorized(false);
-                setCloneAuditionError("");
-                setChanjingAuditionError("");
+                clearVoiceRelatedErrors();
               }}
             />
             禅境音频{!chanjingAudioAvailable ? "（未开通）" : ""}
@@ -1022,6 +1036,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           </p>
         )}
       </fieldset>
+      {activeErrorText && (
+        <p role="alert" className="error-text" data-testid="voice-panel-error" style={{ margin: "4px 0 8px" }}>
+          {activeErrorText}
+        </p>
+      )}
 
       {audioProvider === "minimax" && (
         <Field label="选择 MiniMax 视频音频">
@@ -1032,7 +1051,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             aria-describedby={isFramevideo ? "pixel-framevideo-notice" : undefined}
             onChange={event => {
               const raw = event.target.value;
-              setCloneAuditionError("");
+              clearVoiceRelatedErrors();
               setAudio(undefined);
               setAuthorized(false);
               if (!raw) {
@@ -1086,7 +1105,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             aria-describedby={isFramevideo ? "pixel-framevideo-notice" : undefined}
             onChange={event => {
               const raw = event.target.value as Voice | "";
-              setChanjingAuditionError("");
+              clearVoiceRelatedErrors();
               if (!raw) {
                 setVoice("");
                 return;
@@ -1256,7 +1275,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         )}
         {usingUploadedClone && <>
           <Field label="参考音频"><input type="file" accept=".mp3,.m4a,.wav" required aria-describedby="minimax-reference-hint"
-            onChange={event => setAudio(event.target.files?.[0])} disabled={busy} /></Field>
+            onChange={event => { clearVoiceRelatedErrors(); setAudio(event.target.files?.[0]); }} disabled={busy} /></Field>
           {uploadAudioUrl && (
             <div className="pixel-voice-sample" data-testid="audio-audition-section">
               <span className="muted">试听已选参考音频</span>
