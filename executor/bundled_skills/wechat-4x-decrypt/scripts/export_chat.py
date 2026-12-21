@@ -368,6 +368,39 @@ def main():
         except Exception:
             images = {}
 
+    # 往来文件 manifest：若不存在则尝试自动调用同目录 prepare_files.py 提取本地已缓存原文件到 <out-dir>/files/
+    files_man_path = os.path.join(args.out_dir, "files", "manifest.json")
+    if not os.path.exists(files_man_path):
+        try:
+            import subprocess as _sp
+            prep_files_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prepare_files.py")
+            if os.path.isfile(prep_files_py):
+                pf_cmd = [
+                    sys.executable,
+                    prep_files_py,
+                    "--decrypted-dir",
+                    args.decrypted_dir,
+                    "--session",
+                    args.session,
+                    "--out-dir",
+                    args.out_dir,
+                ]
+                if args.self_wxid:
+                    pf_cmd += ["--self-wxid", args.self_wxid]
+                if args.since:
+                    pf_cmd += ["--since", args.since]
+                if args.until:
+                    pf_cmd += ["--until", args.until]
+                _sp.run(pf_cmd, capture_output=True, timeout=60)
+        except Exception:
+            pass
+    exported_files = {}
+    if os.path.exists(files_man_path):
+        try:
+            exported_files = json.load(open(files_man_path, encoding="utf-8")).get("files", {})
+        except Exception:
+            exported_files = {}
+
     t_from = t_to = None
     try:
         if args.since:
@@ -429,6 +462,12 @@ def main():
             if ent and ent.get("file"):
                 img_rel = "images/" + ent["file"]
                 img_done += 1
+
+        if kind == "file":
+            f_ent = exported_files.get(str(lid))
+            if f_ent and f_ent.get("file"):
+                orig_n = f_ent.get("orig_name") or f_ent["file"]
+                text = f"[文件: {orig_n}](files/{f_ent['file']})"
 
         msgs.append({
             "ts": ts,

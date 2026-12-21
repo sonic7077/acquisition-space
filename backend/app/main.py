@@ -1628,6 +1628,9 @@ def create_app(data_dir=None):
 
     @app.get('/api/knowledge')
     def knowledge(q: str = '', user=Depends(current), db=Depends(get_db)):
+        from .crm.service import purge_duplicate_chat_kb_docs
+
+        purge_duplicate_chat_kb_docs(db, user)
         return [
             {k: v for k, v in public_record(db, user, r).items() if k != 'text'}
             | {'characters': len(r.payload['text']), 'read_only': not can_record(db, user, r, write=True)}

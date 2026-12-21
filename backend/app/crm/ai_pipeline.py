@@ -46,6 +46,9 @@ DEFAULT_SUMMARY_SKILL_PROMPT = (
 )
 
 CHAT_EXTENSIONS = {'.md', '.txt', '.csv', '.json'}
+MEDIA_IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.gif'}
+MEDIA_FILE_EXTENSIONS = {'.pdf', '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt', '.csv', '.txt', '.md', '.zip'}
+MEDIA_ALL_EXTENSIONS = MEDIA_IMAGE_EXTENSIONS | MEDIA_FILE_EXTENSIONS
 IGNORED_EXPORT_FILENAMES = {
     'index.html',
     'search.html',
@@ -57,7 +60,7 @@ IGNORED_EXPORT_FILENAMES = {
     'all_keys.json',
     'manifest.json',
 }
-IGNORED_EXPORT_DIRS = {'decrypted', 'wcdb-key-tool', 'voice_wav', 'voice_days', 'images', '__pycache__', '.git'}
+IGNORED_EXPORT_DIRS = {'decrypted', 'wcdb-key-tool', 'voice_wav', 'voice_days', 'images', 'files', '__pycache__', '.git'}
 
 
 def get_llm_config(app, db) -> dict[str, str] | None:
@@ -315,6 +318,7 @@ def normalize_conversation_item(item: dict[str, Any]) -> dict[str, Any]:
         'raw_text': raw_text[:200_000],
         'file_name': file_name,
         'content_hash': str(item.get('content_hash') or digest),
+        'media_files': list(item.get('media_files') or []),
     }
 
 
@@ -419,27 +423,210 @@ def _parse_single_chat_entry(rel_path: str, raw_bytes: bytes, *, include_groups:
     ]
 
 
+def _is_exchange_media_subpath(rel_norm: str) -> bool:
+    p = PurePosixPath(rel_norm.replace('\\', '/'))
+    parts_low = [seg.lower() for seg in p.parts]
+    if any(seg.startswith('.') or seg == '__macosx' or seg in {'decrypted', 'wcdb-key-tool', 'voice_wav', 'voice_days', '__pycache__', '.git'} for seg in parts_low):
+        return False
+    if p.name.lower() in IGNORED_EXPORT_FILENAMES or p.name.lower().startswith('trans_'):
+        return False
+    ext = p.suffix.lower()
+    if 'images' in parts_low and ext in MEDIA_IMAGE_EXTENSIONS:
+        return True
+    if 'files' in parts_low and ext in MEDIA_ALL_EXTENSIONS:
+        return True
+    # Also accept standalone binary attachments (PDF/Office/Images) placed inside a customer subfolder
+    if ext in (MEDIA_IMAGE_EXTENSIONS | {'.pdf', '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt'}):
+        return True
+    return False
+
+
+def _contact_folder_key_for_rel(rel_norm: str) -> str:
+    p = PurePosixPath(rel_norm.replace('\\', '/'))
+    parts = [seg for seg in p.parts if seg and seg not in ('.', '..')]
+    for idx, seg in enumerate(parts):
+        if seg.lower() in ('images', 'files') and idx >= 1:
+            return parts[idx - 1].strip().lower()
+    if len(parts) >= 2:
+        return parts[0].strip().lower()
+    return ''
+
+
+def parse_media_filename_meta(file_name: str) -> dict[str, str]:
+    """Parse `20261221_111426_对方.png` or `20261220_151000_我_家庭方案.xlsx` from `wechat-4x-decrypt`."""
+    base = PurePosixPath(file_name.replace('\\', '/')).name
+    ext = PurePosixPath(base).suffix.lower()
+    stem = PurePosixPath(base).stem
+    m = re.match(r'^(20\d{2})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})_(我|对方)(?:_(.+))?$', stem)
+    if m:
+        y, mo, d, hh, mm, ss, who, rest = m.groups()
+        date_str = f'{y}-{mo}-{d}'
+        sent_at = f'{date_str} {hh}:{mm}:{ss}'
+        sender_role = 'self' if who == '我' else 'customer'
+        sender_label = '我发送' if who == '我' else '客户发送'
+        clean_display = f'{rest}{ext}' if (rest and not re.fullmatch(r'\d+', rest)) else base
+        return {
+            'date': date_str,
+            'sent_at': sent_at,
+            'sender_role': sender_role,
+            'sender_label': sender_label,
+            'display_name': clean_display,
+        }
+    return {
+        'date': '',
+        'sent_at': '',
+        'sender_role': 'customer',
+        'sender_label': '往来文件/图片',
+        'display_name': base,
+    }
+
+
+def extract_chat_media_references(raw_text: str) -> dict[str, Any]:
+    """Scan `wechat-4x-decrypt` Markdown chat text for `![图片](images/...)`, `[文件: ...](files/...)`, and `[文件] ...` lines,
+    capturing sender, timestamp, and neighboring text message context!
+    """
+    by_rel: dict[str, dict[str, str]] = {}
+    file_mentions: list[dict[str, str]] = []
+    if not raw_text:
+        return {'by_rel': by_rel, 'file_mentions': file_mentions}
+
+    lines = raw_text.splitlines()
+    cur_day = ''
+    msg_entries: list[dict[str, str]] = []
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        hm = _DAY_HEADING_RE.match(s)
+        if hm:
+            cur_day = _norm_ymd(hm.group(1), hm.group(2), hm.group(3))
+            continue
+        mm = re.match(r'^\*\*(.+?)\*\*\s+`(\d{1,2}:\d{2}(?::\d{2})?)`\s*(.*)$', s)
+        if mm:
+            msg_entries.append({
+                'day': cur_day,
+                'sender': mm.group(1).strip(),
+                'time': mm.group(2).strip(),
+                'body': mm.group(3).strip(),
+            })
+
+    def _neighbor_context(idx: int) -> str:
+        day = msg_entries[idx]['day']
+        snippets: list[str] = []
+        for offset in (-2, -1, 1, 2):
+            j = idx + offset
+            if 0 <= j < len(msg_entries) and msg_entries[j]['day'] == day:
+                b = msg_entries[j]['body']
+                if not b or b.startswith('![图片]') or b in ('[图片]', '[表情]') or b.startswith('[文件'):
+                    continue
+                b_clean = re.sub(r'^\[语音\s*\d*″?\]\s*转写[：:]\s*', '', b).strip()
+                if b_clean:
+                    snippets.append(f"{msg_entries[j]['sender']}：{b_clean[:70]}")
+                if len(snippets) >= 2:
+                    break
+        return ' ｜ '.join(snippets)[:160]
+
+    for idx, ent in enumerate(msg_entries):
+        body = ent['body']
+        sender = ent['sender']
+        is_me = sender in ('我', '本人', 'me', 'Me')
+        s_role = 'self' if is_me else 'customer'
+        s_label = '我发送' if is_me else '客户发送'
+        sent_at = f"{ent['day']} {ent['time']}".strip()
+
+        for img_m in re.finditer(r'!\[[^\]]*\]\(((?:images|files)/[^)]+)\)', body):
+            rel = img_m.group(1).strip().replace('\\', '/')
+            ctx_note = _neighbor_context(idx)
+            by_rel[rel] = {
+                'rel_path': rel,
+                'file_name': PurePosixPath(rel).name,
+                'day': ent['day'],
+                'sent_at': sent_at,
+                'sender_role': s_role,
+                'sender_label': s_label,
+                'context_note': ctx_note,
+            }
+            by_rel[PurePosixPath(rel).name] = by_rel[rel]
+
+        file_link_m = re.search(r'\[文件[：:]\s*([^\]]+)\]\(((?:files|images)/[^)]+)\)', body)
+        if file_link_m:
+            orig_title = file_link_m.group(1).strip()
+            rel = file_link_m.group(2).strip().replace('\\', '/')
+            ctx_note = _neighbor_context(idx)
+            info = {
+                'rel_path': rel,
+                'file_name': orig_title or PurePosixPath(rel).name,
+                'day': ent['day'],
+                'sent_at': sent_at,
+                'sender_role': s_role,
+                'sender_label': s_label,
+                'context_note': ctx_note,
+            }
+            by_rel[rel] = info
+            by_rel[PurePosixPath(rel).name] = info
+            continue
+
+        plain_file_m = re.match(r'^\[文件\]\s*(.+)$', body)
+        if plain_file_m:
+            fname = plain_file_m.group(1).strip()
+            # Strip trailing size/desc parentheses if empty or keep clean filename
+            clean_fname = re.sub(r'\s+\([^)]*\)\s*$', '', fname).strip() or fname
+            if clean_fname:
+                file_mentions.append({
+                    'file_name': clean_fname[:120],
+                    'day': ent['day'],
+                    'sent_at': sent_at,
+                    'sender_role': s_role,
+                    'sender_label': s_label,
+                    'context_note': _neighbor_context(idx),
+                })
+
+    return {'by_rel': by_rel, 'file_mentions': file_mentions}
+
+
 def parse_wechat_upload_files(
     files: list[tuple[str, bytes]],
     *,
     include_groups: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Parse uploaded wx4-chat-reader ZIP/folder/single chat exports into normalized conversations."""
+    """Parse uploaded wx4-chat-reader / wechat-4x-decrypt ZIP/folder/single chat exports (including `images/` & `files/`)."""
     conversations: list[dict[str, Any]] = []
+    media_by_folder: dict[str, list[dict[str, Any]]] = {}
+    loose_media: list[dict[str, Any]] = []
     ignored: list[dict[str, str]] = []
     total = 0
+
+    def _collect_entry(child_norm: str, data_bytes: bytes) -> None:
+        if _is_exchange_media_subpath(child_norm):
+            item = {
+                'rel_path': child_norm,
+                'file_name': PurePosixPath(child_norm).name,
+                'raw_bytes': data_bytes,
+            }
+            fkey = _contact_folder_key_for_rel(child_norm)
+            if fkey:
+                media_by_folder.setdefault(fkey, []).append(item)
+            else:
+                loose_media.append(item)
+            return
+        parsed = _parse_single_chat_entry(child_norm, data_bytes, include_groups=include_groups)
+        if parsed:
+            conversations.extend(parsed)
+        else:
+            ignored.append({'path': child_norm, 'reason': '非单聊文本记录或索引页，已跳过'})
+
     for name, raw in files:
         norm = safe_path(name)
         if len(raw) > MAX_FILE:
             raise HTTPException(422, f'单文件 {name} 超过 20MB 上限')
         total += len(raw)
-        if total > MAX_BATCH:
-            raise HTTPException(422, '单次导入总大小不能超过 80MB')
+        if total > MAX_BATCH * 2:
+            raise HTTPException(422, '单次导入总大小不能超过 160MB')
         if norm.lower().endswith('.zip'):
             try:
                 with zipfile.ZipFile(io.BytesIO(raw)) as zf:
                     infos = zf.infolist()
-                    if len(infos) > MAX_FILES * 4:
+                    if len(infos) > MAX_FILES * 8:
                         raise HTTPException(422, '压缩包内文件过多，请按个人会话分批导入')
                     extracted = 0
                     for info in infos:
@@ -449,23 +636,25 @@ def parse_wechat_upload_files(
                             raise HTTPException(422, '不接受包含符号链接的压缩包')
                         child = safe_path(info.filename)
                         data = zf.read(info)
+                        if len(data) > MAX_FILE:
+                            continue
                         extracted += len(data)
-                        if extracted > MAX_BATCH:
-                            raise HTTPException(422, '压缩包解压后超过 80MB 上限')
-                        parsed = _parse_single_chat_entry(child, data, include_groups=include_groups)
-                        if parsed:
-                            conversations.extend(parsed)
-                        else:
-                            ignored.append({'path': child, 'reason': '非单聊文本记录或索引页，已跳过'})
+                        if extracted > MAX_BATCH * 2:
+                            break
+                        _collect_entry(child, data)
             except zipfile.BadZipFile:
                 raise HTTPException(422, f'ZIP 文件无效：{name}')
         else:
-            parsed = _parse_single_chat_entry(norm, raw, include_groups=include_groups)
-            if parsed:
-                conversations.extend(parsed)
-            else:
-                ignored.append({'path': norm, 'reason': '格式不支持或空内容，已跳过'})
-    return _merge_same_contact_conversations(conversations), ignored
+            _collect_entry(norm, raw)
+
+    merged = _merge_same_contact_conversations(conversations)
+    for conv in merged:
+        c_folder = _contact_folder_key_for_rel(conv.get('file_name') or '') or conv['wechat_name'].strip().lower()
+        matched_media = list(media_by_folder.get(c_folder) or media_by_folder.get(conv['wechat_name'].strip().lower()) or [])
+        if len(merged) == 1 and loose_media:
+            matched_media.extend(loose_media)
+        conv['media_files'] = matched_media[:80]
+    return merged, ignored
 
 
 def _merge_same_contact_conversations(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -524,6 +713,39 @@ def scan_local_wechat_export_dir(
         if len(conversations) >= max_contacts * 2:
             break
     merged = _merge_same_contact_conversations(conversations)[:max_contacts]
+    # Attach local `images/` & `files/` media paths located inside each customer's export folder
+    for conv in merged:
+        rel_chat = str(conv.get('file_name') or '').replace('\\', '/')
+        chat_parent = (root / PurePosixPath(rel_chat).parent).resolve()
+        if not chat_parent.is_dir():
+            continue
+        # Only collect media from a customer-specific folder (or root if single-customer folder)
+        is_root_flat = chat_parent == root.resolve() and len(merged) > 1
+        if is_root_flat:
+            continue
+        media_items: list[dict[str, Any]] = []
+        for sub_name in ('files', 'images'):
+            sub_dir = chat_parent / sub_name
+            if not sub_dir.is_dir():
+                continue
+            allowed_exts = MEDIA_ALL_EXTENSIONS if sub_name == 'files' else MEDIA_IMAGE_EXTENSIONS
+            for mp in sorted(sub_dir.iterdir()):
+                if not mp.is_file() or mp.name.startswith('.') or mp.name.lower() in IGNORED_EXPORT_FILENAMES:
+                    continue
+                if mp.suffix.lower() not in allowed_exts:
+                    continue
+                try:
+                    sz = mp.stat().st_size
+                except OSError:
+                    continue
+                if 0 < sz <= MAX_FILE:
+                    media_items.append({
+                        'rel_path': f'{sub_name}/{mp.name}',
+                        'file_name': mp.name,
+                        'abs_path': str(mp),
+                        'bytes': sz,
+                    })
+        conv['media_files'] = media_items
     return merged, ignored
 
 
@@ -533,22 +755,54 @@ def parse_virtual_export_files(
     include_groups: bool = True,
     max_contacts: int = 200,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Parse `{rel_path, content}` entries read by the local companion agent from the user's export folder."""
+    """Parse `{rel_path, content / content_b64}` entries read by the local companion agent from the user's export folder."""
+    import base64 as _b64
+
     conversations: list[dict[str, Any]] = []
+    media_by_folder: dict[str, list[dict[str, Any]]] = {}
+    loose_media: list[dict[str, Any]] = []
     ignored: list[dict[str, str]] = []
-    for entry in file_entries[: max_contacts * 3]:
+    for entry in file_entries[: max_contacts * 10]:
         if not isinstance(entry, dict):
             continue
         rel = str(entry.get('rel_path') or entry.get('path') or '').strip()
+        if not rel:
+            continue
+        b64_data = str(entry.get('content_b64') or '').strip()
+        if b64_data and _is_exchange_media_subpath(rel):
+            try:
+                raw_b = _b64.b64decode(b64_data)
+            except Exception:
+                continue
+            if not raw_b or len(raw_b) > MAX_FILE:
+                continue
+            m_item = {
+                'rel_path': rel.replace('\\', '/'),
+                'file_name': PurePosixPath(rel.replace('\\', '/')).name,
+                'raw_bytes': raw_b,
+            }
+            fkey = _contact_folder_key_for_rel(rel)
+            if fkey:
+                media_by_folder.setdefault(fkey, []).append(m_item)
+            else:
+                loose_media.append(m_item)
+            continue
         content = str(entry.get('content') or '')
-        if not rel or not content.strip():
+        if not content.strip():
             continue
         parsed = _parse_single_chat_entry(rel, content.encode('utf-8'), include_groups=include_groups)
         if parsed:
             conversations.extend(parsed)
         else:
             ignored.append({'path': rel, 'reason': '非有效会话文件，已跳过'})
-    return _merge_same_contact_conversations(conversations)[:max_contacts], ignored
+    merged = _merge_same_contact_conversations(conversations)[:max_contacts]
+    for conv in merged:
+        c_folder = _contact_folder_key_for_rel(conv.get('file_name') or '') or conv['wechat_name'].strip().lower()
+        matched_media = list(media_by_folder.get(c_folder) or media_by_folder.get(conv['wechat_name'].strip().lower()) or [])
+        if len(merged) == 1 and loose_media:
+            matched_media.extend(loose_media)
+        conv['media_files'] = matched_media[:80]
+    return merged, ignored
 
 
 _DAY_HEADING_RE = re.compile(r'^#{2,4}\s*(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\s*$')

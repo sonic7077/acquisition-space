@@ -109,6 +109,7 @@ _SHARED_ROUTES = {
     '/api/writing/style-packs/custom': ('writers', 'drafts', 'materials'),
     '/api/writing/style-packs/custom/{pack_id}': ('writers',),
     '/api/crm/meta': ('crm-overview', 'crm-customers', 'crm-wechat-sync', 'crm-resources'),
+    '/api/crm/files/{file_id}': ('crm-customers', 'knowledge', 'crm-resources'),
 }
 
 

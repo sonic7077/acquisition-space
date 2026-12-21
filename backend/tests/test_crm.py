@@ -933,4 +933,99 @@ def test_strict_wechat_contact_tag_recognition_and_direct_paste_overview(tmp_pat
             assert crm_user.get('/api/ops/accounts').status_code == 403
 
 
+def test_kb_excludes_duplicate_chat_logs_and_archives_exchanged_files_and_images(tmp_path):
+    """Verify `7-客户档案/<客户名>` has ZERO duplicate daily chat text docs, purges legacy duplicate chat docs,
+    and automatically archives exchanged images (`images/`) & files (`files/` + direct `/kb-files` upload).
+    """
+    import base64
+    from backend.app.crm.service import upsert_customer_kb_doc
+    from backend.app.db import User
+
+    # Minimal valid 1x1 PNG
+    tiny_png = base64.b64decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    )
+
+    export_root = tmp_path / 'wx_media_archive'
+    cdir = export_root / '李先生'
+    (cdir / 'images').mkdir(parents=True)
+    (cdir / 'files').mkdir(parents=True)
+
+    # Image inside active chat window (2026-12-20, sent by customer) -> MUST be archived
+    (cdir / 'images' / '20261220_101500_对方.png').write_bytes(tiny_png)
+    # Old cached image outside exported chat window (2026-08-01) -> MUST be skipped
+    (cdir / 'images' / '20260801_090000_对方.png').write_bytes(tiny_png + b'old')
+    # Exchanged file in `files/` (sent by me) -> MUST be archived with extracted text
+    (cdir / 'files' / '20261220_151000_我_家庭保障测算表.csv').write_text('成员,险种,保费\n李先生,重疾险,6800\n', encoding='utf-8')
+
+    chat_md = (
+        '# 与 李先生 的聊天记录\n\n'
+        '> 会话：李先生（wxid_li_media）\n'
+        '> 微信标签：抖音\n\n'
+        '## 2026-12-20\n\n'
+        '**李先生** `10:14:20`  这是我的在职证明和体检截图，你帮我看看核保能不能过。\n\n'
+        '**李先生** `10:15:00`  ![图片](images/20261220_101500_对方.png)\n\n'
+        '**我** `15:10:00`  [文件: 家庭保障测算表.csv](files/20261220_151000_我_家庭保障测算表.csv)\n'
+    )
+    (cdir / '与李先生聊天记录.md').write_text(chat_md, encoding='utf-8')
+
+    app = create_app(tmp_path / 'data_media')
+    with TestClient(app) as admin:
+        _login(admin)
+        # Seed a legacy duplicate `wechat_daily` KB doc to prove automatic purge works
+        with app.state.Session() as db:
+            u = db.query(User).filter_by(username='admin').one()
+            upsert_customer_kb_doc(
+                db,
+                u,
+                wechat_name='李先生',
+                doc_title='李先生-微信按天记录-2026-12-19',
+                doc_path='微信按天记录_2026-12-19.md',
+                text='legacy duplicate chat text',
+                status='verified',
+                crm_doc_type='wechat_daily',
+            )
+            db.commit()
+
+        res = admin.post('/api/crm/wechat-sync/sync-daily', json={'dir_path': str(export_root)})
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body['customers_synced'] == 1
+        assert body['days_created'] == 1
+        # Only the 2 exchanged media items (1 image + 1 file) written to KB — ZERO duplicate chat text docs!
+        assert body['kb_docs_written'] == 2
+
+        cust_id = body['customers'][0]['customer_id']
+        detail = admin.get(f'/api/crm/customers/{cust_id}').json()
+        assert len(detail['followups']) == 1
+        kb_docs = detail['kb_docs']
+        assert len(kb_docs) == 2
+        assert all(d['crm_doc_type'] in ('wechat_image', 'wechat_file') for d in kb_docs)
+        assert not any('微信按天记录' in (d.get('path') or '') for d in kb_docs)
+
+        img_doc = next(d for d in kb_docs if d['media_kind'] == 'image')
+        assert img_doc['sender_role'] == 'customer'
+        assert img_doc['sender_label'] == '客户发送'
+        assert '在职证明和体检截图' in img_doc['context_note']
+        inline_resp = admin.get(f"/api/crm/files/{img_doc['crm_file_id']}?inline=true")
+        assert inline_resp.status_code == 200
+        assert inline_resp.headers['content-type'].startswith('image/png')
+
+        file_doc = next(d for d in kb_docs if d['media_kind'] == 'file')
+        assert file_doc['sender_role'] == 'self'
+        assert file_doc['file_name'] == '家庭保障测算表.csv'
+
+        # Direct upload of an additional exchanged file via `/kb-files`
+        up = admin.post(
+            f'/api/crm/customers/{cust_id}/kb-files',
+            data={'sender_role': 'customer', 'note': '客户补发的门诊病历'},
+            files=[('files', ('门诊病历.txt', '2026年门诊复查正常'.encode('utf-8'), 'text/plain'))],
+        )
+        assert up.status_code == 200, up.text
+        assert up.json()['uploaded'] == 1
+        detail2 = admin.get(f'/api/crm/customers/{cust_id}').json()
+        assert len(detail2['kb_docs']) == 3
+
+
+
 

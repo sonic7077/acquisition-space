@@ -879,8 +879,8 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                 <strong>{dailySyncResult.customers_created ?? 0}</strong> 位） · 按天新增跟进{" "}
                 <strong>{dailySyncResult.days_created ?? 0}</strong> 天 · 当日增量更新{" "}
                 <strong>{dailySyncResult.days_updated ?? 0}</strong> 天 · 未变化跳过{" "}
-                <strong>{dailySyncResult.days_unchanged ?? 0}</strong> 天 · 同步共享知识库{" "}
-                <strong>{dailySyncResult.kb_docs_written ?? 0}</strong> 篇
+                <strong>{dailySyncResult.days_unchanged ?? 0}</strong> 天 · 归档往来文件/图片至知识库{" "}
+                <strong>{dailySyncResult.kb_docs_written ?? 0}</strong> 份
                 {dailySyncResult.message && <div className="crm-row-sub" style={{ marginTop: 4 }}>{dailySyncResult.message}</div>}
               </div>
             </div>

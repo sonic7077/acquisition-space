@@ -14,16 +14,19 @@ import httpx
 from sqlalchemy import select
 
 from ..db import Record, User, as_record, business_today, live_record, mark_deleted, now, uid
-from ..knowledge import shared_documents
+from ..knowledge import shared_documents, text_from
 from ..knowledge_categories import ensure_customer_category, is_customer_category
 from ..security import can_record
 from .ai_pipeline import (
     DEFAULT_SOURCE_TAG_RULES,
     DEFAULT_SUMMARY_SKILL_PROMPT,
+    MEDIA_IMAGE_EXTENSIONS,
     analyze_customer_mindset_and_daily_logs,
+    extract_chat_media_references,
     generate_product_recommendation,
     get_owner_manual_context,
     normalize_conversation_item,
+    parse_media_filename_meta,
     process_wechat_conversation,
     split_chat_text_by_day,
     summarize_medical_report,
@@ -34,8 +37,12 @@ CUSTOMER_SOURCES = ('抖音', '小红书', '视频号', '公众号', '转介绍'
 DEAL_STATUSES = ('潜在沟通', '需求调研', '已出方案', '核保中', '已成交', '已流失')
 POLICY_CATEGORIES = ('医疗险', '重疾险', '意外险', '定期寿险', '终身寿险', '年金险', '护理险', '财产险', '其他')
 
-ALLOWED_CRM_FILE_EXTS = {'.pdf', '.docx', '.doc', '.xlsx', '.xls', '.csv', '.md', '.txt', '.png', '.jpg', '.jpeg', '.webp'}
+ALLOWED_CRM_FILE_EXTS = {
+    '.pdf', '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt',
+    '.csv', '.md', '.txt', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.zip',
+}
 MAX_CRM_FILE_BYTES = 20 * 1024 * 1024
+DUPLICATE_CHAT_KB_DOC_TYPES = frozenset({'wechat_daily', 'customer_intent_insight'})
 
 
 def visible_crm(db, user, kind: str) -> list[Record]:
@@ -63,6 +70,7 @@ def upsert_customer_kb_doc(
     status: str = 'pending',
     crm_customer_id: str | None = None,
     crm_doc_type: str = 'wechat_summary',
+    extra_meta: dict[str, Any] | None = None,
 ) -> tuple[Record, dict[str, Any]]:
     """Ensure `7-客户档案/<wechat_name>` exists in shared KB and create/update a document inside it."""
     dest = ensure_customer_category(db, user, wechat_name)
@@ -70,6 +78,7 @@ def upsert_customer_kb_doc(
     if not clean_text:
         raise HTTPException(422, '归档知识内容不能为空')
     content_hash = hashlib.sha256(clean_text.encode('utf-8')).hexdigest()
+    meta = dict(extra_meta or {})
     existing_docs = [
         d for d in shared_documents(db, user)
         if d.owner_id == user.id
@@ -80,14 +89,15 @@ def upsert_customer_kb_doc(
     if existing_docs:
         row = existing_docs[0]
         old_payload = dict(row.payload or {})
-        if old_payload.get('hash') == content_hash:
+        meta_changed = any(old_payload.get(k) != v for k, v in meta.items() if v is not None)
+        if old_payload.get('hash') == content_hash and not meta_changed:
             if status == 'verified' and old_payload.get('status') != 'verified':
                 row.payload = {**old_payload, 'status': 'verified'}
                 row.updated_at = ts
                 db.flush()
             return row, dest
         history = list(old_payload.get('history') or [])
-        if old_payload.get('text'):
+        if old_payload.get('text') and old_payload.get('hash') != content_hash:
             history.append({
                 'text': old_payload['text'],
                 'hash': old_payload.get('hash', ''),
@@ -107,6 +117,7 @@ def upsert_customer_kb_doc(
             'crm_doc_type': crm_doc_type,
             'crm_wechat_name': dest['name'],
             'history': history[-20:],
+            **meta,
         }
         row.updated_at = ts
         db.flush()
@@ -126,11 +137,52 @@ def upsert_customer_kb_doc(
         'crm_doc_type': crm_doc_type,
         'crm_wechat_name': dest['name'],
         'history': [],
+        **meta,
     }
     row = Record(kind='knowledge', ip_id=None, owner_id=user.id, payload=payload)
     db.add(row)
     db.flush()
     return row, dest
+
+
+def purge_duplicate_chat_kb_docs(
+    db,
+    user,
+    *,
+    customer_id: str | None = None,
+    category_id: str | None = None,
+) -> int:
+    """Remove legacy duplicate pure-chat text docs (`wechat_daily` / `customer_intent_insight`) from `7-客户档案`.
+
+    Daily chat logs & AI mindset/intent summaries live exclusively in `跟进与沟通纪要` (`crm_followup`),
+    while `7-客户档案/<客户名>` focuses on files & images exchanged between the user and the customer.
+    """
+    removed_ids: set[str] = set()
+    for d in shared_documents(db, user):
+        if not can_record(db, user, d, write=True):
+            continue
+        dp = d.payload or {}
+        if not is_customer_category(dp.get('category_id'), dp.get('category_path')):
+            continue
+        if customer_id and dp.get('crm_customer_id') != customer_id and (not category_id or dp.get('category_id') != category_id):
+            continue
+        dtype = str(dp.get('crm_doc_type') or '')
+        dpath = str(dp.get('path') or '')
+        is_dup_chat = (
+            dtype in DUPLICATE_CHAT_KB_DOC_TYPES
+            or dpath.startswith('微信按天记录_')
+            or dpath.endswith('_客户想法与意图分析.md')
+        )
+        if is_dup_chat and not dp.get('crm_file_id'):
+            mark_deleted(d, user.id)
+            removed_ids.add(d.id)
+    if removed_ids:
+        for frow in visible_crm(db, user, 'crm_followup'):
+            fp = frow.payload or {}
+            if fp.get('kb_doc_id') in removed_ids and can_record(db, user, frow, write=True):
+                frow.payload = {**fp, 'kb_doc_id': None}
+        db.flush()
+    return len(removed_ids)
 
 
 def find_customer_by_wechat(db, user, wechat_name: str, wechat_id: str = '') -> Record | None:
@@ -250,7 +302,7 @@ def create_followup(db, user, customer_row: Record, data: dict[str, Any]) -> Rec
     contact_date = str(data.get('contact_date') or business_today()).strip()[:20]
     next_follow_up = str(data.get('next_follow_up_at') or '').strip()[:20] or None
     kb_doc_id = data.get('kb_doc_id')
-    if data.get('sync_to_kb', record_type in ('meeting_minutes', 'wechat_ai', 'wechat_daily')) and not kb_doc_id:
+    if bool(data.get('sync_to_kb', False)) and not kb_doc_id:
         wechat_name = (customer_row.payload or {}).get('wechat_name') or (customer_row.payload or {}).get('name') or '微信客户'
         label = '沟通纪要' if record_type == 'meeting_minutes' else ('微信按天记录' if record_type == 'wechat_daily' else '跟进记录')
         thought_txt = str(data.get('thought_analysis') or '').strip()
@@ -324,10 +376,25 @@ def save_crm_binary_file(app, db, user, *, filename: str, raw: bytes, customer_i
     safe_name = PurePosixPath(filename.replace('\\', '/')).name or 'attachment.bin'
     ext = PurePosixPath(safe_name).suffix.lower()
     if ext not in ALLOWED_CRM_FILE_EXTS:
-        raise HTTPException(422, f'不支持的附件格式：{ext}，支持 PDF/Word/Excel/CSV/MD/TXT/图片')
-    file_id = uid()
+        raise HTTPException(422, f'不支持的附件格式：{ext}，支持 PDF/Word/Excel/PPT/CSV/MD/TXT/ZIP/图片')
+    digest = hashlib.sha256(raw).hexdigest()
     folder = Path(app.state.data_dir) / 'crm-files'
     folder.mkdir(parents=True, exist_ok=True)
+    # Deduplicate identical binary files for the same customer so repeated syncs never duplicate files on disk
+    for existing in visible_crm(db, user, 'crm_file'):
+        ep = existing.payload or {}
+        if ep.get('customer_id') == customer_id and ep.get('sha256') == digest:
+            existing_disk = folder / str(ep.get('disk_name') or '')
+            if existing_disk.is_file():
+                return {
+                    'file_id': existing.id,
+                    'file_name': str(ep.get('file_name') or safe_name),
+                    'bytes': int(ep.get('bytes') or len(raw)),
+                    'ext': str(ep.get('ext') or ext),
+                    'sha256': digest,
+                    'reused': True,
+                }
+    file_id = uid()
     disk_name = f'{file_id}{ext}'
     (folder / disk_name).write_bytes(raw)
     meta_row = Record(
@@ -342,12 +409,102 @@ def save_crm_binary_file(app, db, user, *, filename: str, raw: bytes, customer_i
             'disk_name': disk_name,
             'ext': ext,
             'bytes': len(raw),
-            'sha256': hashlib.sha256(raw).hexdigest(),
+            'sha256': digest,
         },
     )
     db.add(meta_row)
     db.flush()
-    return {'file_id': file_id, 'file_name': safe_name, 'bytes': len(raw), 'ext': ext}
+    return {'file_id': file_id, 'file_name': safe_name, 'bytes': len(raw), 'ext': ext, 'sha256': digest, 'reused': False}
+
+
+def archive_customer_exchange_media(
+    app,
+    db,
+    user,
+    cust: Record,
+    *,
+    file_name: str,
+    raw_bytes: bytes | None = None,
+    existing_file_meta: dict[str, Any] | None = None,
+    doc_type: str = 'wechat_file',
+    sender_role: str = 'customer',
+    sender_label: str = '客户发送',
+    sent_at: str = '',
+    context_note: str = '',
+    doc_path_override: str = '',
+) -> tuple[Record, dict[str, Any]]:
+    """Archive an exchanged file or image between user and customer into Shared KB `7-客户档案/<客户名>`."""
+    cp = cust.payload or {}
+    wname = str(cp.get('wechat_name') or cp.get('name') or '微信客户')
+    safe_fname = PurePosixPath(file_name.replace('\\', '/')).name or '往来附件'
+    ext = PurePosixPath(safe_fname).suffix.lower()
+    is_img = ext in MEDIA_IMAGE_EXTENSIONS
+    media_kind = 'image' if is_img else 'file'
+
+    file_meta = existing_file_meta
+    if file_meta is None and raw_bytes:
+        file_meta = save_crm_binary_file(
+            app,
+            db,
+            user,
+            filename=safe_fname,
+            raw=raw_bytes,
+            customer_id=cust.id,
+            category=doc_type,
+        )
+
+    extracted_excerpt = ''
+    if not is_img and raw_bytes and ext in {'.pdf', '.docx', '.txt', '.md', '.csv'}:
+        try:
+            extracted_excerpt = text_from(safe_fname, raw_bytes)[:12000].strip()
+        except Exception:
+            extracted_excerpt = ''
+
+    time_part = sent_at or business_today()
+    kind_cn = '往来图片' if is_img else '往来文件'
+    title = f'[{sender_label}] {safe_fname}' + (f'（{sent_at[:10]}）' if sent_at else '')
+    doc_path = doc_path_override or f"{'images' if is_img else 'files'}/{sent_at.replace(':', '').replace(' ', '_') + '_' if sent_at else ''}{safe_fname}.md"
+
+    size_kb = f"{round((file_meta['bytes'] if file_meta else len(raw_bytes or b'')) / 1024, 1)} KB" if (file_meta or raw_bytes) else '待缓存原件'
+    body_lines = [
+        f'# {kind_cn} — {safe_fname}',
+        '',
+        f'- **客户微信**：{wname}',
+        f'- **发送方向**：{sender_label}',
+        f'- **发送时间**：{time_part}',
+        f'- **文件类型**：{ext.lstrip(".").upper() or "FILE"}（{size_kb}）',
+    ]
+    if context_note:
+        body_lines.append(f'- **关联聊天上下文**：{context_note}')
+    if not file_meta:
+        body_lines.append('- **原件状态**：微信聊天记录中已识别该文件发送记录（本机微信未缓存原文件，可随时在客户档案补传原件）')
+    if extracted_excerpt:
+        body_lines.extend(['', '## 文件内容摘录', extracted_excerpt])
+
+    kb_doc, dest = upsert_customer_kb_doc(
+        db,
+        user,
+        wechat_name=wname,
+        doc_title=title[:120],
+        doc_path=doc_path[:180],
+        text='\n'.join(body_lines),
+        status='verified',
+        crm_customer_id=cust.id,
+        crm_doc_type=doc_type,
+        extra_meta={
+            'media_kind': media_kind,
+            'crm_file_id': file_meta['file_id'] if file_meta else None,
+            'has_binary': bool(file_meta),
+            'file_name': safe_fname[:120],
+            'file_ext': ext[:16],
+            'file_bytes': int(file_meta['bytes']) if file_meta else 0,
+            'sender_role': sender_role,
+            'sender_label': sender_label,
+            'sent_at': sent_at[:30],
+            'context_note': context_note[:200],
+        },
+    )
+    return kb_doc, dest
 
 
 def get_sync_config_row(db, user) -> Record:
@@ -945,23 +1102,13 @@ def ingest_wechat_daily_to_followups(
             cust.updated_at = ts_now
             db.flush()
 
-        # Write/update Customer Thought & Intent Profile doc in Shared KB `7-客户档案/<微信名称>`
-        _, dest = upsert_customer_kb_doc(
-            db,
-            user,
-            wechat_name=wname,
-            doc_title=f'{wname}-客户想法思路与意图分析',
-            doc_path=f'{wname}_客户想法与意图分析.md',
-            text=_format_customer_insight_kb_md(wname, insight_obj),
-            status='verified',
-            crm_customer_id=cust.id,
-            crm_doc_type='customer_intent_insight',
-        )
+        # Ensure customer directory exists under `7-客户档案/<微信名称>` and purge any legacy duplicate pure-chat text docs
+        dest = ensure_customer_category(db, user, wname)
         if dest.get('created'):
             stats['kb_dirs_created'] += 1
-        stats['kb_docs_written'] += 1
         if not (cust.payload or {}).get('kb_category_id'):
             cust.payload = {**(cust.payload or {}), 'kb_category_id': dest['category_id'], 'kb_category_path': dest['category_path']}
+        purge_duplicate_chat_kb_docs(db, user, customer_id=cust.id, category_id=dest['category_id'])
 
         # Index existing daily wechat follow-ups for this customer by `contact_date`
         existing_by_day: dict[str, Record] = {}
@@ -993,30 +1140,7 @@ def ingest_wechat_daily_to_followups(
                     cust_days_unchanged += 1
                     stats['days_unchanged'] += 1
                     continue
-                # Same day received new messages -> update that day's follow-up & KB archive in place
-                md_body = (
-                    f"# 微信按天记录 — {wname}（{day_str}）\n\n"
-                    f"## 当日沟通总结\n{d_summary}\n\n"
-                    + (
-                        f"## 客户想法与意图分析\n"
-                        + (f"- **客户想法与思路**：{d_thought}\n" if d_thought else '')
-                        + (f"- **当日沟通意图**：{d_intent}\n\n" if d_intent else '\n')
-                        if (d_thought or d_intent)
-                        else ''
-                    )
-                    + f"## 当日完整聊天记录（{bucket['message_count']} 条）\n{bucket['raw_text']}\n"
-                )
-                kb_doc, _ = upsert_customer_kb_doc(
-                    db,
-                    user,
-                    wechat_name=wname,
-                    doc_title=f'{wname}-微信按天记录-{day_str}',
-                    doc_path=f'微信按天记录_{day_str}.md',
-                    text=md_body,
-                    status='verified',
-                    crm_customer_id=cust.id,
-                    crm_doc_type='wechat_daily',
-                )
+                # Same day received new messages -> update that day's follow-up in place (NO duplicate chat text written to KB!)
                 prev_p.update({
                     'record_type': 'wechat_daily',
                     'contact_date': day_str,
@@ -1028,13 +1152,12 @@ def ingest_wechat_daily_to_followups(
                     'day_hash': bucket['day_hash'],
                     'raw_content': bucket['raw_text'],
                     'source_ref': source_ref,
-                    'kb_doc_id': kb_doc.id,
+                    'kb_doc_id': None,
                 })
                 prev_fu.payload = prev_p
                 prev_fu.updated_at = ts_now
                 cust_days_updated += 1
                 stats['days_updated'] += 1
-                stats['kb_docs_written'] += 1
             else:
                 create_followup(
                     db,
@@ -1052,12 +1175,104 @@ def ingest_wechat_daily_to_followups(
                         'day_hash': bucket['day_hash'],
                         'raw_content': bucket['raw_text'],
                         'source_ref': source_ref,
-                        'sync_to_kb': True,
+                        'sync_to_kb': False,
                     },
                 )
                 cust_days_created += 1
                 stats['days_created'] += 1
-                stats['kb_docs_written'] += 1
+
+        # Archive ONLY exchanged images & files between user and customer into Shared KB `7-客户档案/<微信名称>`!
+        earliest_day = daily_buckets[0]['date']
+        eff_min_date = max(earliest_day, since_date) if (since_date and re.fullmatch(r'20\d{2}-\d{2}-\d{2}', since_date)) else earliest_day
+        media_refs = extract_chat_media_references(conv['raw_text'])
+        ref_by_rel = media_refs['by_rel']
+        archived_filenames: set[str] = set()
+        cust_media_archived = 0
+
+        raw_media_list = list(conv.get('media_files') or [])
+        selected_media: list[tuple[dict[str, Any], dict[str, str]]] = []
+        for m_entry in raw_media_list:
+            rel_p = str(m_entry.get('rel_path') or '').replace('\\', '/')
+            fname = str(m_entry.get('file_name') or PurePosixPath(rel_p).name)
+            ref_hit = ref_by_rel.get(rel_p) or ref_by_rel.get(fname)
+            fn_meta = parse_media_filename_meta(fname)
+            item_date = (ref_hit.get('day') if ref_hit else '') or fn_meta['date']
+            is_in_files_dir = rel_p.startswith('files/') or '/files/' in rel_p
+            # Include if explicitly referenced in the exported chat window, in `files/`, or dated within active chat window
+            if ref_hit is None and not is_in_files_dir:
+                if item_date and item_date < eff_min_date:
+                    continue
+            merged_meta = {
+                'display_name': (ref_hit.get('file_name') if ref_hit and is_in_files_dir else '') or fn_meta['display_name'],
+                'sent_at': (ref_hit.get('sent_at') if ref_hit else '') or fn_meta['sent_at'],
+                'sender_role': (ref_hit.get('sender_role') if ref_hit else '') or fn_meta['sender_role'],
+                'sender_label': (ref_hit.get('sender_label') if ref_hit else '') or fn_meta['sender_label'],
+                'context_note': (ref_hit.get('context_note') if ref_hit else '') or '',
+            }
+            selected_media.append((m_entry, merged_meta))
+
+        # Keep up to 60 newest exchanged media items per customer sync so large folders sync briskly
+        for m_entry, m_meta in selected_media[-60:]:
+            raw_b = m_entry.get('raw_bytes')
+            if raw_b is None and m_entry.get('abs_path'):
+                try:
+                    raw_b = Path(str(m_entry['abs_path'])).read_bytes()
+                except OSError:
+                    continue
+            if not raw_b or len(raw_b) > MAX_CRM_FILE_BYTES:
+                continue
+            disp_name = m_meta['display_name']
+            ext_low = PurePosixPath(disp_name).suffix.lower()
+            if ext_low not in ALLOWED_CRM_FILE_EXTS:
+                continue
+            dtype = 'wechat_image' if ext_low in MEDIA_IMAGE_EXTENSIONS else 'wechat_file'
+            rel_key = str(m_entry.get('rel_path') or disp_name).replace('\\', '/')
+            archive_customer_exchange_media(
+                app,
+                db,
+                user,
+                cust,
+                file_name=disp_name,
+                raw_bytes=raw_b,
+                doc_type=dtype,
+                sender_role=m_meta['sender_role'],
+                sender_label=m_meta['sender_label'],
+                sent_at=m_meta['sent_at'],
+                context_note=m_meta['context_note'],
+                doc_path_override=f'{rel_key}.md',
+            )
+            archived_filenames.add(disp_name.lower())
+            archived_filenames.add(PurePosixPath(rel_key).name.lower())
+            cust_media_archived += 1
+            stats['kb_docs_written'] += 1
+
+        # Also record `[文件] xxx.pdf` mentions from chat text if WeChat hadn't cached the raw file on disk yet
+        for f_mention in media_refs['file_mentions'][-30:]:
+            if since_date and f_mention.get('day') and f_mention['day'] < since_date:
+                continue
+            fm_name = f_mention['file_name']
+            if fm_name.lower() in archived_filenames:
+                continue
+            fm_ext = PurePosixPath(fm_name).suffix.lower()
+            if fm_ext and fm_ext not in ALLOWED_CRM_FILE_EXTS:
+                continue
+            archive_customer_exchange_media(
+                app,
+                db,
+                user,
+                cust,
+                file_name=fm_name,
+                raw_bytes=None,
+                doc_type='wechat_file',
+                sender_role=f_mention['sender_role'],
+                sender_label=f_mention['sender_label'],
+                sent_at=f_mention['sent_at'],
+                context_note=f_mention['context_note'],
+                doc_path_override=f"files/{f_mention['sent_at'].replace(':', '').replace(' ', '_')}_{fm_name}.md",
+            )
+            archived_filenames.add(fm_name.lower())
+            cust_media_archived += 1
+            stats['kb_docs_written'] += 1
 
         stats['customers_synced'] += 1
         stats['customers'].append({
@@ -1069,6 +1284,7 @@ def ingest_wechat_daily_to_followups(
             'days_created': cust_days_created,
             'days_updated': cust_days_updated,
             'days_unchanged': cust_days_unchanged,
+            'media_archived': cust_media_archived,
             'message_count': total_msgs,
             'ai_insight': insight_obj,
         })
@@ -1195,18 +1411,7 @@ def reanalyze_customer_intent(app, db, user, customer_row: Record, *, audit_fn=N
     cp['ai_insight'] = insight_obj
     customer_row.payload = cp
     customer_row.updated_at = ts_now
-
-    upsert_customer_kb_doc(
-        db,
-        user,
-        wechat_name=wname,
-        doc_title=f'{wname}-客户想法思路与意图分析',
-        doc_path=f'{wname}_客户想法与意图分析.md',
-        text=_format_customer_insight_kb_md(wname, insight_obj),
-        status='verified',
-        crm_customer_id=customer_row.id,
-        crm_doc_type='customer_intent_insight',
-    )
+    purge_duplicate_chat_kb_docs(db, user, customer_id=customer_row.id, category_id=cp.get('kb_category_id'))
     db.flush()
     if audit_fn:
         audit_fn(db, user, f'刷新客户「{wname}」想法思路与沟通意图分析', customer_row.id)
@@ -1215,6 +1420,7 @@ def reanalyze_customer_intent(app, db, user, customer_row: Record, *, audit_fn=N
 
 def get_crm_dashboard_summary(db, user) -> dict[str, Any]:
     """Compute lightweight CRM metrics for both Workbench parallel entry card and CRM overview."""
+    purge_duplicate_chat_kb_docs(db, user)
     today = business_today()
     soon_cutoff = (date.fromisoformat(today) + timedelta(days=30)).isoformat()
     customers = visible_crm(db, user, 'crm_customer')

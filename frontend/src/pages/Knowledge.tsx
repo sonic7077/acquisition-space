@@ -1,7 +1,7 @@
 import { Pagination, usePagination, PaginatedList } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useState, useRef, useEffect } from "react";
-import { Search, Upload, FolderOpen, FolderInput } from "lucide-react";
+import { Search, Upload, FolderOpen, FolderInput, Download } from "lucide-react";
 import { api, post, patch, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
@@ -280,9 +280,9 @@ export default function Knowledge(
       {isCustomerDirectorySelected && (
         <div className="kb-crm-shared-banner">
           <div>
-            <strong>7-客户档案 · 获客空间与客户关系管理系统（CRM）共享主目录</strong>
+            <strong>7-客户档案 · 用户与客户往来文件及图片共享目录（CRM 联动）</strong>
             <p>
-              从本地 WorkBuddy / 微信聊天记录同步的客户会按微信名称自动在此建目录归档；该目录下私人客户资料默认已启用隐私隔离，不会被公域获客 AI 写手自动引用。
+              专门沉淀您与每位微信客户之间互发的文件（PDF / Word / Excel 等）、聊天图片、体检报告、保单及方案附件；日常微信文字沟通纪要独立保存在 CRM「跟进与沟通纪要」，不再重复入库。该目录默认启用隐私隔离，不会被公域获客 AI 写手自动引用。
             </p>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -478,9 +478,32 @@ export default function Knowledge(
                       />
                     </td>
                     <td>
-                      <strong className="table-title">{r.title}</strong>
-                      <small className="kb-category-path">归档：{r.category_path||"待归类"}</small>
-                      <small>原始路径：{r.path}</small>
+                      <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                        {r.crm_file_id && r.media_kind === "image" && (
+                          <img
+                            src={`/api/crm/files/${encodeURIComponent(r.crm_file_id)}?inline=1`}
+                            alt={r.title}
+                            loading="lazy"
+                            style={{
+                              width: 44,
+                              height: 44,
+                              objectFit: "cover",
+                              borderRadius: 6,
+                              border: "1px solid #e2e8f0",
+                              flexShrink: 0,
+                            }}
+                          />
+                        )}
+                        <div>
+                          <strong className="table-title">{r.title}</strong>
+                          <small className="kb-category-path">
+                            归档：{r.category_path || "待归类"}
+                            {r.sender_label ? ` · ${r.sender_label}` : ""}
+                            {r.sent_at ? ` · ${r.sent_at}` : ""}
+                          </small>
+                          <small>原始路径：{r.path}</small>
+                        </div>
+                      </div>
                     </td>
                     <td>
                       <Badge value={r.status} />
@@ -502,8 +525,18 @@ export default function Knowledge(
                             })
                           }
                         >
-                          查看内容
+                          {r.media_kind === "image" ? "预览大图" : "查看内容"}
                         </button>
+                        {r.crm_file_id && (
+                          <a
+                            className="text-button"
+                            href={`/api/crm/files/${encodeURIComponent(r.crm_file_id)}`}
+                            download
+                            style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 3 }}
+                          >
+                            <Download size={13} /> 下载原件
+                          </a>
+                        )}
                         {!r.read_only && (
                           <button
                             type="button"
@@ -582,7 +615,34 @@ export default function Knowledge(
       )}
       {doc && (
         <Modal title={doc.title} onClose={() => setDoc(null)}>
-          <p className="muted">归档目录：{doc.category_path||'待归类'}<br/>原始路径：{doc.path}</p>
+          <p className="muted">
+            归档目录：{doc.category_path||'待归类'}
+            {doc.sender_label ? ` · ${doc.sender_label}` : ""}
+            {doc.sent_at ? ` · ${doc.sent_at}` : ""}
+            <br/>原始路径：{doc.path}
+          </p>
+          {doc.crm_file_id && (
+            <div style={{ marginBottom: 12, display: "grid", gap: 8 }}>
+              {doc.media_kind === "image" && (
+                <div style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 10, padding: 10, textAlign: "center" }}>
+                  <img
+                    src={`/api/crm/files/${encodeURIComponent(doc.crm_file_id)}?inline=1`}
+                    alt={doc.file_name || doc.title}
+                    style={{ maxWidth: "100%", maxHeight: "55vh", borderRadius: 6, objectFit: "contain" }}
+                  />
+                </div>
+              )}
+              <div>
+                <a
+                  className="button-link primary"
+                  href={`/api/crm/files/${encodeURIComponent(doc.crm_file_id)}`}
+                  download
+                >
+                  <Download size={14} /> 下载原文件（{doc.file_name || doc.title}）
+                </a>
+              </div>
+            </div>
+          )}
           {c.me.role !== 'member' && <div className="kb-reclassify"><Field label="调整归档末级目录"><CategoryCombobox categories={categories} ariaLabel="调整归档末级目录" placeholder="输入关键字模糊筛选归档目录" value={doc._categoryChoice??doc.category_id??''} onChange={nextId=>setDoc({...doc,_categoryChoice:nextId})}/></Field><button disabled={!doc._categoryChoice||doc._categoryChoice===doc.category_id} onClick={()=>c.run(async()=>{const d=await patch('/knowledge/'+doc.id,{category_id:doc._categoryChoice});setDoc({...doc,category_id:d.category_id,category_path:d.category_path,_categoryChoice:d.category_id});},'归档目录已更新；内容及核验状态保留')}>更新归档目录</button></div>}
           <textarea
             className="document-text"

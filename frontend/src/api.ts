@@ -673,8 +673,11 @@ export async function syncLocalWechatFolderDaily(
   }
 
   let virtualFiles: Row[] | undefined;
-  const probe = await probeLocalAgentHealth(false).catch(() => null);
-  if (probe?.reachable && probe.paired && probe.supports_workbuddy_bridge) {
+  const isLoopback =
+    typeof window !== "undefined" &&
+    ["127.0.0.1", "localhost", "::1"].includes(window.location.hostname.toLowerCase());
+  const probe = isLoopback ? null : await probeLocalAgentHealth(false).catch(() => null);
+  if (!isLoopback && probe?.reachable && probe.paired && probe.supports_workbuddy_bridge) {
     try {
       if (!targetDir) {
         const st = await callLocalAgent<Row>("/local/workbuddy/status", {});

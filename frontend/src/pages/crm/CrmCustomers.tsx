@@ -18,6 +18,7 @@ import {
   CheckCircle2,
   MessageSquareText,
   Brain,
+  Image as ImageIcon,
 } from "lucide-react";
 import { api, del, patch, post, syncLocalWechatFolderDaily, type Row, type WechatDailySyncProgress } from "../../api";
 import { Badge, Card, Empty, Field, Modal, Notice, fmt, getError } from "../../components/ui";
@@ -81,6 +82,10 @@ export default function CrmCustomers(
   const [uploadPropTitle, setUploadPropTitle] = useState("");
   const [uploadPropFile, setUploadPropFile] = useState<File | null>(null);
   const [kbPreview, setKbPreview] = useState<Row | null>(null);
+  const [kbFilter, setKbFilter] = useState<"all" | "image" | "file">("all");
+  const [kbSenderRole, setKbSenderRole] = useState<"customer" | "self">("customer");
+  const [kbUploadNote, setKbUploadNote] = useState("");
+  const [kbUploading, setKbUploading] = useState(false);
   const [syncingFolder, setSyncingFolder] = useState(false);
   const [syncProgress, setSyncProgress] = useState<WechatDailySyncProgress | null>(null);
   const [syncScope, setSyncScope] = useState<"list" | "customer">("list");
@@ -383,6 +388,31 @@ export default function CrmCustomers(
     }
   }
 
+  async function handleUploadExchangeFiles(fileList: FileList | null, inputEl?: HTMLInputElement | null) {
+    if (!customer || !fileList || !fileList.length) return;
+    setKbUploading(true);
+    try {
+      const fd = new FormData();
+      for (const f of Array.from(fileList)) {
+        fd.append("files", f);
+      }
+      fd.append("sender_role", kbSenderRole);
+      fd.append("note", kbUploadNote.trim());
+      const res = await api<Row>(`/crm/customers/${encodeURIComponent(customer.id)}/kb-files`, {
+        method: "POST",
+        body: fd,
+      });
+      c.notify(`已归档 ${res.uploaded || fileList.length} 份往来文件/图片至共享知识库 ${customer.kb_category_path || "7-客户档案"}`);
+      setKbUploadNote("");
+      loadDetail(customer.id);
+    } catch (e) {
+      c.notify(getError(e));
+    } finally {
+      setKbUploading(false);
+      if (inputEl) inputEl.value = "";
+    }
+  }
+
   async function handleSyncWechatFolder(onlyCurrentCustomer = false) {
     setSyncScope(onlyCurrentCustomer ? "customer" : "list");
     setSyncingFolder(true);
@@ -632,7 +662,7 @@ export default function CrmCustomers(
                     ["family_medical", `家庭成员与体检报告 (${familyMembers.length}/${reports.length})`, HeartPulse],
                     ["policies", `家庭保单 (${policies.length})`, Shield],
                     ["proposals", `产品智能推荐与方案 (${proposals.length})`, Sparkles],
-                    ["kb", `共享知识库档案 (${kbDocs.length})`, BookOpen],
+                    ["kb", `往来文件与图片库 (${kbDocs.length})`, BookOpen],
                   ].map(([key, label, Icon]: any) => (
                     <button
                       key={key}
@@ -1258,62 +1288,320 @@ export default function CrmCustomers(
                 </>
               )}
 
-              {/* TAB 5: Shared Knowledge Base Archive */}
-              {tab === "kb" && (
-                <Card
-                  title={`共享知识库专属目录：${customer.kb_category_path || "7-客户档案"}`}
-                  subtitle="该客户所有微信聊天归纳、聊天原文、体检报告总结、沟通纪要及推荐方案均自动归档于共享知识库末尾「7-客户档案」主目录中"
-                  action={
-                    customer.kb_category_id && c.can("knowledge") ? (
-                      <button className="primary" onClick={() => c.go("knowledge", customer.kb_category_id)}>
-                        <BookOpen size={14} /> 在共享知识库中管理此目录
-                      </button>
-                    ) : null
-                  }
-                >
-                  <Notice>
-                    隐私保护已启用：<code>7-客户档案</code> 下的私人微信聊天与客户体检资料默认<strong>不会</strong>被公域获客 AI 写手自动引用，仅在 CRM 服务客户或人工显式置顶时使用。
-                  </Notice>
-                  {kbDocs.length ? (
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>知识文档标题</th>
-                          <th>归档目录</th>
-                          <th>状态</th>
-                          <th>字数</th>
-                          <th>更新时间</th>
-                          <th>操作</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {kbDocs.map((d) => (
-                          <tr key={d.id}>
-                            <td>
-                              <strong>{d.title}</strong>
-                            </td>
-                            <td>
-                              <code>{d.category_path}</code>
-                            </td>
-                            <td>
-                              <Badge value={d.status} />
-                            </td>
-                            <td>{d.characters}</td>
-                            <td>{fmt(d.updated_at)}</td>
-                            <td>
-                              <button className="text-button" onClick={() => void openKbDocPreview(d.id)}>
-                                查看全文
-                              </button>
-                            </td>
-                          </tr>
+              {/* TAB 5: Shared Knowledge Base Archive (Exchanged Files & Images) */}
+              {tab === "kb" && (() => {
+                const imgDocs = kbDocs.filter((d) => d.media_kind === "image");
+                const fileDocs = kbDocs.filter((d) => d.media_kind !== "image");
+                const filteredKb =
+                  kbFilter === "image" ? imgDocs : kbFilter === "file" ? fileDocs : kbDocs;
+                const formatBytes = (b?: number) => {
+                  if (!b || b <= 0) return "";
+                  return b >= 1024 * 1024
+                    ? `${(b / (1024 * 1024)).toFixed(1)} MB`
+                    : `${Math.max(1, Math.round(b / 1024))} KB`;
+                };
+                return (
+                  <Card
+                    title={`共享知识库往来文件与图片：${customer.kb_category_path || "7-客户档案"}`}
+                    subtitle="专用于沉淀您与该客户之间互发的微信图片、文件（PDF / Word / Excel 等）、体检报告、保单及方案附件；日常聊天文字纪要统一在「跟进与沟通纪要」按天查看，不在此重复入库"
+                    action={
+                      customer.kb_category_id && c.can("knowledge") ? (
+                        <button className="primary" onClick={() => c.go("knowledge", customer.kb_category_id)}>
+                          <BookOpen size={14} /> 在共享知识库中管理此目录
+                        </button>
+                      ) : null
+                    }
+                  >
+                    <Notice>
+                      职责清晰不重叠：文字沟通与想法意图归入「跟进与沟通纪要」；此处与共享知识库{" "}
+                      <code>{customer.kb_category_path || "7-客户档案"}</code> 专门记录双方互发的文件与图片，且已启用隐私隔离（不会被公域获客写手自动引用）。
+                    </Notice>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 10,
+                        marginTop: 12,
+                        marginBottom: 14,
+                        padding: "10px 12px",
+                        borderRadius: 10,
+                        background: "#f8fafc",
+                        border: "1px solid #e2e8f0",
+                      }}
+                    >
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        {[
+                          ["all", `全部 (${kbDocs.length})`],
+                          ["image", `往来图片 (${imgDocs.length})`],
+                          ["file", `往来文件与资料 (${fileDocs.length})`],
+                        ].map(([k, label]) => (
+                          <button
+                            key={k}
+                            type="button"
+                            className={kbFilter === k ? "primary" : ""}
+                            onClick={() => setKbFilter(k as "all" | "image" | "file")}
+                          >
+                            {label}
+                          </button>
                         ))}
-                      </tbody>
-                    </table>
-                  ) : (
-                    <Empty title="该客户知识库目录下暂无文档" body="同步微信聊天记录、上传体检报告或生成方案后，将自动沉淀到这里。" />
-                  )}
-                </Card>
-              )}
+                      </div>
+
+                      {!customer.read_only && (
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          <select
+                            value={kbSenderRole}
+                            onChange={(e) => setKbSenderRole(e.target.value as "customer" | "self")}
+                            aria-label="发送方向"
+                            style={{ width: "auto" }}
+                          >
+                            <option value="customer">客户发送给我</option>
+                            <option value="self">我发送给客户</option>
+                          </select>
+                          <input
+                            placeholder="备注说明（可选）"
+                            value={kbUploadNote}
+                            onChange={(e) => setKbUploadNote(e.target.value)}
+                            style={{ width: 160 }}
+                          />
+                          <label
+                            className="crm-btn-link primary"
+                            style={{
+                              cursor: kbUploading ? "not-allowed" : "pointer",
+                              background: "#2563eb",
+                              color: "#fff",
+                              borderColor: "#1d4ed8",
+                              padding: "6px 12px",
+                              borderRadius: 7,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              fontSize: 12,
+                            }}
+                          >
+                            <Upload size={13} /> {kbUploading ? "上传归档中…" : "上传往来文件 / 图片"}
+                            <input
+                              type="file"
+                              multiple
+                              hidden
+                              disabled={kbUploading}
+                              accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.csv,.txt,.md,.zip"
+                              onChange={(e) => void handleUploadExchangeFiles(e.target.files, e.target)}
+                            />
+                          </label>
+                        </div>
+                      )}
+                    </div>
+
+                    {!filteredKb.length ? (
+                      <Empty
+                        title="当前暂无往来文件或图片记录"
+                        body="点击「实时同步该客户聊天」自动采集微信导出目录中的往来图片（images/）与文件（files/），也可点击右上方「上传往来文件 / 图片」直接归档。"
+                      />
+                    ) : (
+                      <div style={{ display: "grid", gap: 16 }}>
+                        {/* Image Grid */}
+                        {(kbFilter === "all" || kbFilter === "image") && imgDocs.length > 0 && (
+                          <div>
+                            {kbFilter === "all" && (
+                              <strong style={{ display: "block", fontSize: 13.5, marginBottom: 10 }}>
+                                <ImageIcon size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                                双方互发图片（{imgDocs.length} 张）
+                              </strong>
+                            )}
+                            <div
+                              style={{
+                                display: "grid",
+                                gridTemplateColumns: "repeat(auto-fill, minmax(190px, 1fr))",
+                                gap: 12,
+                              }}
+                            >
+                              {imgDocs.map((img) => (
+                                <div
+                                  key={img.id}
+                                  style={{
+                                    border: "1px solid #e2e8f0",
+                                    borderRadius: 10,
+                                    overflow: "hidden",
+                                    background: "#fff",
+                                    display: "flex",
+                                    flexDirection: "column",
+                                  }}
+                                >
+                                  {img.crm_file_id ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => void openKbDocPreview(img.id)}
+                                      style={{
+                                        padding: 0,
+                                        border: 0,
+                                        borderRadius: 0,
+                                        background: "#f1f5f9",
+                                        height: 144,
+                                        width: "100%",
+                                        overflow: "hidden",
+                                      }}
+                                      title="点击查看大图与上下文"
+                                    >
+                                      <img
+                                        src={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}?inline=1`}
+                                        alt={img.file_name || img.title}
+                                        loading="lazy"
+                                        style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+                                      />
+                                    </button>
+                                  ) : (
+                                    <div
+                                      style={{
+                                        height: 144,
+                                        background: "#f8fafc",
+                                        display: "grid",
+                                        placeItems: "center",
+                                        color: "#94a3b8",
+                                      }}
+                                    >
+                                      <ImageIcon size={28} />
+                                    </div>
+                                  )}
+                                  <div style={{ padding: "9px 10px", display: "grid", gap: 5, fontSize: 12 }}>
+                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                                      <span className={"crm-chip " + (img.sender_role === "self" ? "neutral" : "teal")}>
+                                        {img.sender_label || (img.sender_role === "self" ? "我发送" : "客户发送")}
+                                      </span>
+                                      {img.file_bytes > 0 && (
+                                        <span className="crm-row-sub" style={{ margin: 0 }}>
+                                          {formatBytes(img.file_bytes)}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div
+                                      style={{
+                                        fontWeight: 600,
+                                        color: "#1e293b",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                      title={img.file_name || img.title}
+                                    >
+                                      {img.file_name || img.title}
+                                    </div>
+                                    {img.sent_at && (
+                                      <div className="crm-row-sub" style={{ margin: 0 }}>
+                                        {img.sent_at}
+                                      </div>
+                                    )}
+                                    {img.context_note && (
+                                      <div
+                                        className="crm-row-sub"
+                                        style={{
+                                          margin: 0,
+                                          display: "-webkit-box",
+                                          WebkitLineClamp: 2,
+                                          WebkitBoxOrient: "vertical",
+                                          overflow: "hidden",
+                                        }}
+                                        title={img.context_note}
+                                      >
+                                        {img.context_note}
+                                      </div>
+                                    )}
+                                    <div style={{ display: "flex", justifyContent: "space-between", gap: 6, marginTop: 2 }}>
+                                      <button
+                                        type="button"
+                                        className="text-button"
+                                        onClick={() => void openKbDocPreview(img.id)}
+                                      >
+                                        预览大图
+                                      </button>
+                                      {img.crm_file_id && (
+                                        <a
+                                          className="crm-btn-link small"
+                                          href={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}`}
+                                          download
+                                        >
+                                          <Download size={12} /> 下载
+                                        </a>
+                                      )}
+                                    </div>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Files & Structured Attachments Table */}
+                        {(kbFilter === "all" || kbFilter === "file") && fileDocs.length > 0 && (
+                          <div>
+                            {kbFilter === "all" && imgDocs.length > 0 && (
+                              <strong style={{ display: "block", fontSize: 13.5, marginBottom: 10 }}>
+                                <FileText size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                                往来文件、体检报告与方案资料（{fileDocs.length} 份）
+                              </strong>
+                            )}
+                            <table>
+                              <thead>
+                                <tr>
+                                  <th>文件 / 资料名称</th>
+                                  <th>方向 / 类型</th>
+                                  <th>时间</th>
+                                  <th>大小</th>
+                                  <th>操作</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {fileDocs.map((d) => (
+                                  <tr key={d.id}>
+                                    <td>
+                                      <strong>{d.file_name || d.title}</strong>
+                                      {d.context_note && <div className="crm-row-sub">{d.context_note}</div>}
+                                    </td>
+                                    <td>
+                                      <span className={"crm-chip " + (d.sender_role === "self" ? "neutral" : "teal")}>
+                                        {d.sender_label || (d.crm_doc_type === "medical_report" ? "体检报告" : "客户资料")}
+                                      </span>
+                                      {d.file_ext && (
+                                        <span className="crm-chip neutral" style={{ marginLeft: 4 }}>
+                                          {String(d.file_ext).replace(".", "").toUpperCase()}
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td>{d.sent_at || fmt(d.updated_at)}</td>
+                                    <td>{d.file_bytes ? formatBytes(d.file_bytes) : `${d.characters || 0} 字`}</td>
+                                    <td>
+                                      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                                        <button
+                                          type="button"
+                                          className="text-button"
+                                          onClick={() => void openKbDocPreview(d.id)}
+                                        >
+                                          查看详情
+                                        </button>
+                                        {d.crm_file_id && (
+                                          <a
+                                            className="crm-btn-link small"
+                                            href={`/api/crm/files/${encodeURIComponent(d.crm_file_id)}`}
+                                            download
+                                          >
+                                            <Download size={12} /> 下载原件
+                                          </a>
+                                        )}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </Card>
+                );
+              })()}
             </>
           )}
         </div>
@@ -1639,13 +1927,54 @@ export default function CrmCustomers(
         </Modal>
       )}
 
-      {/* Modal: Preview KB Doc */}
+      {/* Modal: Preview KB Doc / Exchanged Image or File */}
       {kbPreview && (
         <Modal title={kbPreview.title} onClose={() => setKbPreview(null)}>
-          <div style={{ display: "grid", gap: 10 }}>
-            <div className="crm-row-sub">
-              知识库路径：<code>{kbPreview.category_path}</code>
+          <div style={{ display: "grid", gap: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+              <div className="crm-row-sub">
+                知识库路径：<code>{kbPreview.category_path}</code>
+                {kbPreview.sender_label ? ` · ${kbPreview.sender_label}` : ""}
+                {kbPreview.sent_at ? ` · ${kbPreview.sent_at}` : ""}
+              </div>
+              {kbPreview.crm_file_id && (
+                <a
+                  className="crm-btn-link primary"
+                  href={`/api/crm/files/${encodeURIComponent(kbPreview.crm_file_id)}`}
+                  download
+                  style={{
+                    background: "#2563eb",
+                    color: "#fff",
+                    borderColor: "#1d4ed8",
+                    padding: "6px 12px",
+                    borderRadius: 7,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    fontSize: 12,
+                  }}
+                >
+                  <Download size={13} /> 下载原文件（{kbPreview.file_name || "附件"}）
+                </a>
+              )}
             </div>
+            {kbPreview.crm_file_id && kbPreview.media_kind === "image" && (
+              <div
+                style={{
+                  background: "#f8fafc",
+                  border: "1px solid #e2e8f0",
+                  borderRadius: 10,
+                  padding: 10,
+                  textAlign: "center",
+                }}
+              >
+                <img
+                  src={`/api/crm/files/${encodeURIComponent(kbPreview.crm_file_id)}?inline=1`}
+                  alt={kbPreview.file_name || kbPreview.title}
+                  style={{ maxWidth: "100%", maxHeight: "62vh", borderRadius: 6, objectFit: "contain" }}
+                />
+              </div>
+            )}
             <pre className="crm-code-pre">{kbPreview.text}</pre>
           </div>
         </Modal>

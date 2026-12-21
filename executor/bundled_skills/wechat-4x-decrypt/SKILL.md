@@ -19,7 +19,8 @@ agent_created: true
 - `scripts/query_messages.py` — 在解密结果中按关键词与时间窗检索并导出（纯标准库）
 - `scripts/export_chat.py` — 导出单个会话的完整记录（MD/CSV/HTML），**自动嵌入微信标签、语音回填转写文字、图片内嵌回消息位置**
 - `scripts/prepare_voices.py` — 语音解码（SILK_V3 + 新版 OPUS_RAW_V1）→ 按天拼接长音频 + 时间戳清单（供批量转录）
-- `scripts/prepare_images.py` — 图片 .dat(V2) 解密 → 转 PNG/JPG → 与消息配对并写 manifest（供内嵌）
+- `scripts/prepare_images.py` — 图片 .dat(V2) 解密 → 转 PNG/JPG → 与消息配对并写 manifest（供内嵌与 CRM 知识库归档）
+- `scripts/prepare_files.py` — 会话往来文件（PDF / Word / Excel 等）定位提取 → 拷贝原件至 `<out>/files/` 并写 manifest（`export_chat.py` 也会自动调用）
 
 > **默认规则：只要用户要求导出某个会话的聊天记录，就必须走语音转写 + 图片导出流程**（第 5 节），
 > 不能只留 `[语音]` / `[图片]` 占位。用户明确说"不要语音/跳过图片"时才可省略。

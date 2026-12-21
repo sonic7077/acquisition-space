@@ -1458,6 +1458,41 @@ def read_local_wechat_export_folder(
         if len(files_out) >= max_files:
             break
 
+    # Also attach recent exchanged media files (`images/` and `files/` inside each customer folder) as base64
+    import base64 as _b64
+
+    media_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".csv", ".txt", ".zip"}
+    seen_customer_dirs = {fp.parent for fp in candidates if fp.parent != root}
+    total_media_bytes = 0
+    for cdir in sorted(seen_customer_dirs):
+        for sub_name in ("files", "images"):
+            sub_dir = cdir / sub_name
+            if not sub_dir.is_dir():
+                continue
+            sub_files = [
+                mp for mp in sorted(sub_dir.iterdir())
+                if mp.is_file()
+                and not mp.name.startswith(".")
+                and mp.name.lower() not in _IGNORED_SCAN_FILES
+                and mp.suffix.lower() in media_exts
+            ]
+            # Keep newest 25 media items per subfolder so local->cloud HTTP payload stays compact
+            for mp in sub_files[-25:]:
+                try:
+                    m_raw = mp.read_bytes()
+                except OSError:
+                    continue
+                if not m_raw or len(m_raw) > 5 * 1024 * 1024:
+                    continue
+                if total_media_bytes + len(m_raw) > 25 * 1024 * 1024:
+                    break
+                total_media_bytes += len(m_raw)
+                files_out.append({
+                    "rel_path": mp.relative_to(root).as_posix(),
+                    "content_b64": _b64.b64encode(m_raw).decode("ascii"),
+                    "mtime": int(mp.stat().st_mtime),
+                })
+
     return {
         "ok": True,
         "exists": True,

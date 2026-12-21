@@ -1,7 +1,7 @@
 """FastAPI routes for the parallel CRM system (`/api/crm/*`)."""
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import threading
 import time
 from typing import Any
@@ -30,6 +30,7 @@ from .service import (
     FOLLOW_LEVELS,
     POLICY_CATEGORIES,
     approve_review_item,
+    archive_customer_exchange_media,
     cancel_wb_command,
     create_customer,
     create_followup,
@@ -45,6 +46,7 @@ from .service import (
     list_wb_schedules,
     public_sync_config,
     pull_wb_commands_for_bot,
+    purge_duplicate_chat_kb_docs,
     reanalyze_customer_intent,
     record_wb_schedule_run,
     report_wb_command_result,
@@ -325,6 +327,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             )
         ]
         kb_cat_id = (cust.payload or {}).get('kb_category_id')
+        purge_duplicate_chat_kb_docs(db, user, customer_id=customer_id, category_id=kb_cat_id)
         kb_docs = []
         for d in shared_documents(db, user):
             dp = d.payload or {}
@@ -336,9 +339,21 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     'status': dp.get('status'),
                     'category_id': dp.get('category_id'),
                     'category_path': dp.get('category_path'),
+                    'crm_doc_type': dp.get('crm_doc_type') or '',
+                    'media_kind': dp.get('media_kind') or '',
+                    'crm_file_id': dp.get('crm_file_id'),
+                    'has_binary': bool(dp.get('has_binary') or dp.get('crm_file_id')),
+                    'file_name': dp.get('file_name') or '',
+                    'file_ext': dp.get('file_ext') or '',
+                    'file_bytes': int(dp.get('file_bytes') or 0),
+                    'sender_role': dp.get('sender_role') or '',
+                    'sender_label': dp.get('sender_label') or '',
+                    'sent_at': dp.get('sent_at') or '',
+                    'context_note': dp.get('context_note') or '',
                     'characters': len(str(dp.get('text') or '')),
                     'updated_at': d.updated_at,
                 })
+        kb_docs.sort(key=lambda x: (x.get('sent_at') or '', x.get('updated_at') or ''), reverse=True)
         return {
             'customer': {**as_record(cust), 'read_only': not can_record(db, user, cust, write=True)},
             'followups': followups,
@@ -510,6 +525,20 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         )
 
         wechat_name = cp.get('wechat_name') or cp.get('name') or '微信客户'
+        med_extra = {}
+        if file_meta:
+            med_is_img = file_meta['ext'] in ('.png', '.jpg', '.jpeg', '.webp', '.gif')
+            med_extra = {
+                'media_kind': 'image' if med_is_img else 'file',
+                'crm_file_id': file_meta['file_id'],
+                'has_binary': True,
+                'file_name': file_meta['file_name'],
+                'file_ext': file_meta['ext'],
+                'file_bytes': file_meta['bytes'],
+                'sender_role': 'customer',
+                'sender_label': '体检报告附件',
+                'sent_at': report_date.strip() or business_today(),
+            }
         kb_doc, _ = upsert_customer_kb_doc(
             db,
             user,
@@ -520,6 +549,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             status='verified',
             crm_customer_id=customer_id,
             crm_doc_type='medical_report',
+            extra_meta=med_extra,
         )
 
         row = Record(
@@ -629,6 +659,20 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         if file and file.filename:
             raw = await file.read()
             file_meta = save_crm_binary_file(app, db, user, filename=file.filename, raw=raw, customer_id=customer_id, category='policy')
+            archive_customer_exchange_media(
+                app,
+                db,
+                user,
+                cust,
+                file_name=file_meta['file_name'],
+                raw_bytes=raw,
+                existing_file_meta=file_meta,
+                doc_type='policy_file',
+                sender_role='customer',
+                sender_label='家庭保单附件',
+                sent_at=effective_date.strip() or business_today(),
+                context_note=f"保单：{product_name.strip()}（被保人：{member_name.strip() or (cust.payload or {}).get('name') or '本人'}）",
+            )
         try:
             prem = float(annual_premium or 0)
         except ValueError:
@@ -754,6 +798,20 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         cp = cust.payload or {}
         raw = await file.read()
         file_meta = save_crm_binary_file(app, db, user, filename=file.filename or 'proposal.xlsx', raw=raw, customer_id=customer_id, category='proposal')
+        prop_kb_doc, _ = archive_customer_exchange_media(
+            app,
+            db,
+            user,
+            cust,
+            file_name=file_meta['file_name'],
+            raw_bytes=raw,
+            existing_file_meta=file_meta,
+            doc_type='proposal_file',
+            sender_role='self',
+            sender_label='我发送方案',
+            sent_at=business_today(),
+            context_note=title.strip() or demand_notes.strip() or '发送给客户的沟通配置方案',
+        )
         row = Record(
             kind='crm_proposal',
             ip_id=None,
@@ -770,7 +828,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 'file_id': file_meta['file_id'],
                 'file_name': file_meta['file_name'],
                 'file_bytes': file_meta['bytes'],
-                'kb_doc_id': None,
+                'kb_doc_id': prop_kb_doc.id,
             },
         )
         db.add(row)
@@ -786,14 +844,60 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         mark_deleted(row, user.id)
         return {'deleted': proposal_id}
 
+    @app.post('/api/crm/customers/{customer_id}/kb-files')
+    async def upload_customer_exchange_files(
+        customer_id: str,
+        files: list[UploadFile] = File(...),
+        sender_role: str = Form('customer'),
+        note: str = Form(''),
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        """Directly upload files or images exchanged between user and customer into `7-客户档案/<客户名>`."""
+        cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
+        if not files:
+            raise HTTPException(422, '请选择要归档的往来文件或图片')
+        s_role = 'self' if sender_role == 'self' else 'customer'
+        s_label = '我发送' if s_role == 'self' else '客户发送'
+        created_docs = []
+        for f in files[:30]:
+            raw = await f.read()
+            if not raw:
+                continue
+            fname = f.filename or 'attachment.bin'
+            ext = PurePosixPath(fname).suffix.lower()
+            dtype = 'wechat_image' if ext in ('.png', '.jpg', '.jpeg', '.webp', '.gif') else 'wechat_file'
+            kb_doc, _ = archive_customer_exchange_media(
+                app,
+                db,
+                user,
+                cust,
+                file_name=fname,
+                raw_bytes=raw,
+                doc_type=dtype,
+                sender_role=s_role,
+                sender_label=s_label,
+                sent_at=business_today(),
+                context_note=note.strip(),
+            )
+            created_docs.append(as_record(kb_doc))
+        audit(db, user, f'上传客户往来文件/图片至知识库（{len(created_docs)} 份）', customer_id)
+        return {'ok': True, 'uploaded': len(created_docs), 'items': created_docs}
+
     @app.get('/api/crm/files/{file_id}')
-    def download_crm_file(file_id: str, user=Depends(current), db=Depends(get_db)):
+    def download_crm_file(file_id: str, inline: bool = False, user=Depends(current), db=Depends(get_db)):
+        import mimetypes
+
         row = require_crm_row(db, user, file_id, 'crm_file')
         p = row.payload or {}
         path = Path(app.state.data_dir) / 'crm-files' / str(p.get('disk_name') or '')
         if not path.exists():
             raise HTTPException(404, '附件文件已不存在')
-        return FileResponse(path, filename=str(p.get('file_name') or path.name))
+        fname = str(p.get('file_name') or path.name)
+        guessed_mime, _ = mimetypes.guess_type(fname)
+        if inline:
+            return FileResponse(path, media_type=guessed_mime or 'application/octet-stream')
+        return FileResponse(path, filename=fname, media_type=guessed_mime or 'application/octet-stream')
 
     # --- AI Review Approval Queue (检阅审批) ---
     @app.get('/api/crm/review-queue')
