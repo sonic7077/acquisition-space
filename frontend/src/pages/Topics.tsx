@@ -1114,9 +1114,6 @@ export default function Topics(
                         {item.label}：{item.text}
                       </span>
                     ))}
-                    <span style={{ display: 'block', marginTop: 6, paddingTop: 6, borderTop: '1px solid rgba(255,255,255,0.18)', lineHeight: 1.5, color: '#cbd5e1' }}>
-                      默认轮循降级规则：第 1 轮未搜到素材时，自动每轮降低 20% 指标要求（粉丝上限同步放宽 20%，依次 80% → 60% → 40% → 20% → 兜底），直至满足规则搜到素材为止（复用候选，不额外消耗搜索额度）。
-                    </span>
                   </span>
                 </span>
               </div>
