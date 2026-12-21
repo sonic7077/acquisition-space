@@ -113,7 +113,8 @@ type PixelConfig = {
   clone_engine?: "spark" | "qwen";
   clone_unavailable_reason?: "spark_disabled" | "clone_runtime_missing" | null;
 };
-const fallbackSchemes: Scheme[] = [{ id: "pixel", name: "像素风讲解", aspect: "9:16",
+const fallbackSchemes: Scheme[] = [{ id: "pixel", name: "像素风讲解", aspect: "9:16 / 16:9",
+  supported_aspects: ["9:16", "16:9"], default_aspect: "9:16",
   variants: [{ id: "arcade", name: "街机闯关", description: "角色、章节进度与道具卡" }] }];
 const stage = {
   queued: "已排队",
@@ -214,7 +215,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [editing, setEditing] = useState(false);
   const [schemeId, setSchemeId] = useState("pixel");
   const [variantId, setVariantId] = useState("arcade");
-  const [aspectRatio, setAspectRatio] = useState<"16:9" | "9:16">("16:9");
+  const [aspectRatio, setAspectRatio] = useState<"16:9" | "9:16">("9:16");
   const [quality, setQuality] = useState<"ai" | "refined">("ai");
   const [transition, setTransition] = useState(false);
   const [digitalPerson, setDigitalPerson] = useState<DigitalPerson>("public");
@@ -342,7 +343,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       const nextSchemeObj = settings.schemes?.find(item => item.id === nextSchemeId) ?? firstScheme;
       setSchemeId(nextSchemeId);
       setVariantId(result.job?.variant ?? firstVariant?.id ?? "arcade");
-      setAspectRatio(result.job?.aspect_ratio ?? nextSchemeObj?.default_aspect ?? (nextSchemeId === "framevideo" ? "9:16" : "16:9"));
+      setAspectRatio(result.job?.aspect_ratio ?? nextSchemeObj?.default_aspect ?? (nextSchemeId === "lanshu" ? "16:9" : "9:16"));
       setQuality(result.job?.quality === "refined" ? "refined" : "ai");
       setTransition(Boolean(result.job?.transition_person));
       setDigitalPerson(result.job?.framevideo_self ? "self" : result.job?.transition_person ?? "public");
@@ -753,7 +754,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
             setSchemeId(next.id);
             setVariantId(nextVariant.id);
-            setAspectRatio(next.default_aspect ?? "16:9");
+            setAspectRatio(next.default_aspect ?? (next.id === "lanshu" ? "16:9" : "9:16"));
           }
           return;
         }
@@ -762,7 +763,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
           setSchemeId(next.id);
           setVariantId(nextVariant.id);
-          setAspectRatio(next.default_aspect ?? (next.id === "framevideo" ? "9:16" : "16:9"));
+          setAspectRatio(next.default_aspect ?? (next.id === "lanshu" ? "16:9" : "9:16"));
           if (next.id === "framevideo" && nextVariant.id === "agent") {
             setDigitalPerson("public");
           }
@@ -792,7 +793,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
               const nextSchemeObj = animationSchemes.find(item => item.id === nextSchemeId);
               if (nextSchemeId !== scheme.id) {
                 setSchemeId(nextSchemeId);
-                setAspectRatio(nextSchemeObj?.default_aspect ?? "16:9");
+                setAspectRatio(nextSchemeObj?.default_aspect ?? (nextSchemeId === "lanshu" ? "16:9" : "9:16"));
               }
               setVariantId(nextVariantId);
             }}>
@@ -848,14 +849,14 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           <legend>成片画幅</legend>
           <div className="media-mode-options">
             <label>
+              <input type="radio" name="pixel-aspect" checked={aspectRatio === "9:16"}
+                onChange={() => setAspectRatio("9:16")} />
+              9∶16 竖屏（短视频 720×1280，默认推荐）
+            </label>
+            <label>
               <input type="radio" name="pixel-aspect" checked={aspectRatio === "16:9"}
                 onChange={() => setAspectRatio("16:9")} />
               16∶9 横屏（官方完整像素画幅 1920×1080）
-            </label>
-            <label>
-              <input type="radio" name="pixel-aspect" checked={aspectRatio === "9:16"}
-                onChange={() => setAspectRatio("9:16")} />
-              9∶16 竖屏（短视频 720×1280）
             </label>
           </div>
         </fieldset>

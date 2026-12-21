@@ -128,7 +128,8 @@ def test_api_accepts_aspect_ratio_quality_freeform_prompt_and_exposes_diagnostic
     assert cfg['pixel_word_align_ready'] is True
     assert cfg['diagnostics']['lanshu_hyperframes_ready'] is True
     pixel_scheme = next(s for s in cfg['schemes'] if s['id'] == 'pixel')
-    assert pixel_scheme['supported_aspects'] == ['16:9', '9:16']
+    assert pixel_scheme['supported_aspects'] == ['9:16', '16:9']
+    assert pixel_scheme['default_aspect'] == '9:16'
 
     draft = short_draft(client, ip)
     queued = client.post('/api/assets/pixel', data={

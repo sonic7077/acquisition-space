@@ -56,8 +56,8 @@ def normalize_quality(quality: str | None) -> str:
 def catalog(*, framevideo_available=False, framevideo_description='需管理员启用数字人并配置运行环境',
             agent_available=False, agent_description='需管理员启用数字人并配置凭证'):
     return [
-        {'id': 'pixel', 'name': '像素风讲解', 'aspect': '16:9 / 9:16',
-         'supported_aspects': ['16:9', '9:16'], 'default_aspect': '16:9',
+        {'id': 'pixel', 'name': '像素风讲解', 'aspect': '9:16 / 16:9',
+         'supported_aspects': ['9:16', '16:9'], 'default_aspect': '9:16',
          'variants': [
              {'id': key, 'name': name, 'description': description}
              for key, (name, description) in PIXEL_STYLES.items()
