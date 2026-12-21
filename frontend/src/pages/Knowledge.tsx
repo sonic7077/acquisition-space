@@ -529,7 +529,6 @@ export default function Knowledge(
                   <th>知识条目 / 原始路径</th>
                   <th>状态</th>
                   <th>字符数</th>
-                  <th>有效期</th>
                   <th>操作</th>
                 </tr>
               </thead>
@@ -605,7 +604,6 @@ export default function Knowledge(
                       <Badge value={r.status} />
                     </td>
                     <td>{r.characters}</td>
-                    <td>{r.valid_until || "长期（需定期复核）"}</td>
                     <td>
                       <div className="button-row">
                         <button
