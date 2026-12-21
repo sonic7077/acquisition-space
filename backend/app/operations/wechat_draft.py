@@ -19,12 +19,13 @@ from pathlib import Path
 import re
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 WECHAT_API_BASE = "https://api.weixin.qq.com"
 
 _WECHAT_ERR_HINTS = {
     40001: "AppSecret 无效或凭证已过期，请核对公众号基本配置中的 AppSecret",
+    40007: "公众号封面或媒体素材 media_id 无效（微信草稿箱要求每条图文均具备有效的永久封面素材），请检查封面图后重试",
     40013: "AppID 无效，请核对公众号基本配置中的 AppID",
     40125: "AppSecret 无效，请核对公众号基本配置中的 AppSecret",
     40164: "服务器出口 IP 未加入微信公众平台 IP 白名单",
@@ -61,6 +62,7 @@ class WechatDraftResult:
     publish_id: str | None = None
     published_state: str = "draft"  # draft | submitted
     uploaded_body_images: int = 0
+    auto_cover_count: int = 0
     warning_message: str | None = None
     error_message: str | None = None
 
@@ -213,6 +215,136 @@ def _render_inline_md(escaped_text: str) -> str:
     return re.sub(r"\*\*([^*]{1,80})\*\*", r'<strong style="color:#111827;font-weight:700;">\1</strong>', escaped_text)
 
 
+_COVER_FONT_CANDIDATES = (
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+)
+
+
+def _find_cjk_font_path() -> str | None:
+    for cand in _COVER_FONT_CANDIDATES:
+        if Path(cand).is_file():
+            return cand
+    for base in (Path("/usr/share/fonts"), Path("/usr/local/share/fonts")):
+        if not base.is_dir():
+            continue
+        for pat in ("**/*CJK*.ttc", "**/*NotoSansSC*.otf", "**/*NotoSansSC*.ttf", "**/*wqy*.ttc"):
+            hit = next(base.glob(pat), None)
+            if hit and hit.is_file():
+                return str(hit)
+    return None
+
+
+def _parse_hex_rgb(value: str | None, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
+    raw = str(value or "").strip().lstrip("#")
+    if len(raw) == 3:
+        raw = "".join(ch * 2 for ch in raw)
+    if len(raw) != 6:
+        return fallback
+    try:
+        return (int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16))
+    except ValueError:
+        return fallback
+
+
+def _render_default_wechat_cover(
+    title: str,
+    *,
+    layout_config: dict | None = None,
+    author: str = "",
+) -> tuple[str, bytes, str]:
+    """Generate a clean 900x383 (2.35:1) editorial cover PNG matching the article's theme palette.
+
+    WeChat `/cgi-bin/draft/add` strictly requires a permanent `thumb_media_id` on every `news` article;
+    synthesizing a theme-matched cover prevents errcode=40007 when users push text-only drafts.
+    """
+    w, h = 900, 383
+    pal = (layout_config or {}).get("custom_palette") if isinstance(layout_config, dict) else None
+    if not isinstance(pal, dict):
+        pal = {}
+    primary = _parse_hex_rgb(pal.get("primary"), (26, 122, 90))
+    accent = _parse_hex_rgb(pal.get("accent"), (43, 174, 133))
+    bg_outer = _parse_hex_rgb(pal.get("bg_outer"), (234, 243, 239))
+    card_bg = _parse_hex_rgb(pal.get("bg_main"), (255, 255, 255))
+    ink = _parse_hex_rgb(pal.get("text_main"), (31, 41, 55))
+
+    img = Image.new("RGB", (w, h), bg_outer)
+    draw = ImageDraw.Draw(img)
+
+    # Outer soft frame + inner card (content stays well inside both 2.35:1 headline & central 1:1 share crop)
+    pad = 22
+    draw.rounded_rectangle((pad, pad, w - pad, h - pad), radius=18, fill=card_bg, outline=primary, width=2)
+    draw.rectangle((pad + 2, pad + 2, w - pad - 2, pad + 14), fill=primary)
+    draw.rectangle((pad + 2, pad + 14, w - pad - 2, pad + 18), fill=accent)
+
+    font_path = _find_cjk_font_path()
+    def _load_font(size: int):
+        if font_path:
+            try:
+                return ImageFont.truetype(font_path, size)
+            except OSError:
+                pass
+        return ImageFont.load_default()
+
+    clean_title = re.sub(r"\s+", " ", (title or "精选专栏文章")).strip()[:44]
+    title_font = _load_font(42 if len(clean_title) <= 22 else 36)
+    tag_font = _load_font(20)
+
+    # Wrap title to fit cleanly within central safe width (centered for 1:1 crop compatibility)
+    max_text_w = 720
+    lines: list[str] = []
+    cur = ""
+    for ch in clean_title:
+        trial = cur + ch
+        bbox = draw.textbbox((0, 0), trial, font=title_font)
+        if cur and (bbox[2] - bbox[0]) > max_text_w:
+            lines.append(cur)
+            cur = ch
+            if len(lines) >= 3:
+                break
+        else:
+            cur = trial
+    if cur and len(lines) < 3:
+        lines.append(cur)
+    if not lines:
+        lines = ["精选专栏文章"]
+
+    line_heights = []
+    line_widths = []
+    for ln in lines:
+        bb = draw.textbbox((0, 0), ln, font=title_font)
+        line_widths.append(bb[2] - bb[0])
+        line_heights.append(max(44, bb[3] - bb[1]))
+    gap = 14
+    total_h = sum(line_heights) + gap * max(0, len(lines) - 1)
+    y = max(pad + 54, (h - total_h) // 2 - 6)
+    for ln, lw, lh in zip(lines, line_widths, line_heights):
+        x = (w - lw) // 2
+        draw.text((x, y), ln, fill=ink, font=title_font)
+        y += lh + gap
+
+    # Subtle accent bar + theme/author caption at bottom
+    bar_w = 64
+    bar_y = min(h - pad - 48, y + 8)
+    draw.rounded_rectangle(((w - bar_w) // 2, bar_y, (w + bar_w) // 2, bar_y + 5), radius=3, fill=accent)
+    theme_label = str((layout_config or {}).get("theme_name") or "").strip() if isinstance(layout_config, dict) else ""
+    caption = " · ".join(part for part in ((author or "").strip()[:12], theme_label) if part) or "专栏精选"
+    cbb = draw.textbbox((0, 0), caption, font=tag_font)
+    cw = cbb[2] - cbb[0]
+    draw.text(((w - cw) // 2, min(h - pad - 34, bar_y + 12)), caption, fill=primary, font=tag_font)
+
+    buf = BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return "default-cover.png", buf.getvalue(), "image/png"
+
+
 def _compute_wechat_cover_crops(raw: bytes) -> tuple[str | None, str | None]:
     """Compute exact centered 2.35:1 (headline) and 1:1 (share/secondary) crop coordinates in [0,1].
 
@@ -324,7 +456,8 @@ def _build_wechat_article_payload(
     layout_config: dict | None = None,
     article_type: str = "news",
     blocks_assets: dict[str, Path] | None = None,
-) -> tuple[dict[str, object] | None, str | None, int]:
+    auto_default_cover: bool = False,
+) -> tuple[dict[str, object] | None, str | None, int, bool]:
     """Upload media assets and assemble one WeChat `draft/add` article dict (supports news & newspic)."""
     effective_type = "newspic" if str(article_type or "").strip().lower() == "newspic" else "news"
     if effective_type == "newspic":
@@ -337,7 +470,7 @@ def _build_wechat_article_payload(
                     seen_paths.add(key)
                     candidates.append(p)
         if not candidates:
-            return None, "小绿书图片消息至少需要 1 张图片素材", 0
+            return None, "小绿书图片消息至少需要 1 张图片素材", 0, False
         image_list: list[dict[str, str]] = []
         for img_path in candidates[:20]:
             fname, img_bytes, mime = _prepare_wechat_image(img_path, max_bytes=2 * 1024 * 1024)
@@ -351,7 +484,7 @@ def _build_wechat_article_payload(
             mid = str(up_data.get("media_id") or "")
             if not mid:
                 err_msg, _ = _format_wx_error("上传小绿书图片素材失败", up_data, (app_secret, access_token))
-                return None, err_msg, 0
+                return None, err_msg, 0, False
             image_list.append({"image_media_id": mid})
         article: dict[str, object] = {
             "article_type": "newspic",
@@ -361,14 +494,42 @@ def _build_wechat_article_payload(
             "only_fans_can_comment": 1 if only_fans_can_comment else 0,
             "image_info": {"image_list": image_list},
         }
-        return article, None, len(image_list)
+        return article, None, len(image_list), False
 
     # Standard long-form WeChat article (`news`)
+    effective_cover = cover_path if (cover_path and cover_path.is_file()) else None
+    # Fallback 1: if no explicit cover was attached, look for the first valid image asset in layout blocks
+    if effective_cover is None and isinstance(layout_config, dict) and blocks_assets:
+        for blk in (layout_config.get("blocks") or []):
+            if not isinstance(blk, dict):
+                continue
+            btype = str(blk.get("type") or "").lower()
+            cand_ids: list[str] = []
+            if btype == "image" and blk.get("asset_id"):
+                cand_ids.append(str(blk["asset_id"]).strip())
+            elif btype == "swipe_gallery" and isinstance(blk.get("asset_ids"), list):
+                cand_ids.extend(str(gid or "").strip() for gid in blk["asset_ids"])
+            for cid in cand_ids:
+                cp = blocks_assets.get(cid)
+                if cp and cp.is_file():
+                    effective_cover = cp
+                    break
+            if effective_cover is not None:
+                break
+
     thumb_media_id = ""
     crop_235: str | None = None
     crop_11: str | None = None
-    if cover_path and cover_path.is_file():
-        fname, img_bytes, mime = _prepare_wechat_image(cover_path, max_bytes=2 * 1024 * 1024)
+    used_auto_cover = False
+    cover_payload: tuple[str, bytes, str] | None = None
+    if effective_cover is not None:
+        cover_payload = _prepare_wechat_image(effective_cover, max_bytes=2 * 1024 * 1024)
+    elif auto_default_cover:
+        cover_payload = _render_default_wechat_cover(title, layout_config=layout_config, author=author)
+        used_auto_cover = True
+
+    if cover_payload is not None:
+        fname, img_bytes, mime = cover_payload
         crop_235, crop_11 = _compute_wechat_cover_crops(img_bytes)
         up_resp = client.post(
             f"{WECHAT_API_BASE}/cgi-bin/material/add_material",
@@ -380,7 +541,7 @@ def _build_wechat_article_payload(
         thumb_media_id = str(up_data.get("media_id") or "")
         if not thumb_media_id:
             err_msg, _ = _format_wx_error("上传公众号封面素材失败", up_data, (app_secret, access_token))
-            return None, err_msg, 0
+            return None, err_msg, 0, False
 
     def _upload_body_img(img_path: Path) -> tuple[str | None, str | None]:
         fname, img_bytes, mime = _prepare_wechat_image(img_path, max_bytes=950_000)
@@ -417,7 +578,7 @@ def _build_wechat_article_payload(
                     if aid not in uploaded_cache:
                         cdn_url, err = _upload_body_img(asset_map[aid])
                         if err:
-                            return None, err, uploaded_img_count
+                            return None, err, uploaded_img_count, False
                         uploaded_cache[aid] = cdn_url or ""
                         uploaded_img_count += 1
                     item["url"] = uploaded_cache[aid]
@@ -425,7 +586,7 @@ def _build_wechat_article_payload(
                 if aid not in uploaded_cache:
                     cdn_url, err = _upload_body_img(asset_map[aid])
                     if err:
-                        return None, err, uploaded_img_count
+                        return None, err, uploaded_img_count, False
                     uploaded_cache[aid] = cdn_url or ""
                     uploaded_img_count += 1
                 item["image_url"] = uploaded_cache[aid]
@@ -444,7 +605,7 @@ def _build_wechat_article_payload(
                 vmid = str(v_data.get("media_id") or "").strip()
                 if not vmid:
                     err_msg, _ = _format_wx_error("上传公众号正文视频素材失败", v_data, (app_secret, access_token))
-                    return None, err_msg, uploaded_img_count
+                    return None, err_msg, uploaded_img_count, False
                 item["video_media_id"] = vmid
             elif btype == "swipe_gallery":
                 gal_urls: list[str] = []
@@ -455,7 +616,7 @@ def _build_wechat_article_payload(
                     if gaid not in uploaded_cache:
                         cdn_url, err = _upload_body_img(asset_map[gaid])
                         if err:
-                            return None, err, uploaded_img_count
+                            return None, err, uploaded_img_count, False
                         uploaded_cache[gaid] = cdn_url or ""
                         uploaded_img_count += 1
                     if uploaded_cache[gaid]:
@@ -473,7 +634,7 @@ def _build_wechat_article_payload(
                 continue
             cdn_url, err = _upload_body_img(img_path)
             if err:
-                return None, err, uploaded_img_count
+                return None, err, uploaded_img_count, False
             if cdn_url:
                 body_urls.append(cdn_url)
                 uploaded_img_count += 1
@@ -497,7 +658,7 @@ def _build_wechat_article_payload(
             article["pic_crop_235_1"] = crop_235
         if crop_11:
             article["pic_crop_1_1"] = crop_11
-    return article, None, uploaded_img_count
+    return article, None, uploaded_img_count, used_auto_cover
 
 
 def push_official_account_draft(
@@ -518,6 +679,7 @@ def push_official_account_draft(
     article_type: str = "news",
     blocks_assets: dict[str, Path] | None = None,
     extra_articles: list[dict] | None = None,
+    auto_default_cover: bool = False,
 ) -> WechatDraftResult:
     app_id = (app_id or "").strip()
     app_secret = (app_secret or "").strip()
@@ -537,7 +699,7 @@ def push_official_account_draft(
                 return WechatDraftResult(ok=False, mode="official_api", error_message=err)
             access_token = token
 
-            primary_article, err, total_imgs = _build_wechat_article_payload(
+            primary_article, err, total_imgs, primary_auto_cover = _build_wechat_article_payload(
                 client,
                 access_token,
                 app_secret,
@@ -553,16 +715,18 @@ def push_official_account_draft(
                 layout_config=layout_config,
                 article_type=article_type,
                 blocks_assets=blocks_assets,
+                auto_default_cover=auto_default_cover,
             )
             if err or not primary_article:
                 return WechatDraftResult(ok=False, mode="official_api", error_message=err or "构造公众号草稿失败")
 
+            auto_cover_count = 1 if primary_auto_cover else 0
             articles_payload: list[dict[str, object]] = [primary_article]
             if primary_article.get("article_type") != "newspic" and extra_articles:
                 for extra in extra_articles[:7]:
                     if not isinstance(extra, dict):
                         continue
-                    sub_art, sub_err, sub_imgs = _build_wechat_article_payload(
+                    sub_art, sub_err, sub_imgs, sub_auto_cover = _build_wechat_article_payload(
                         client,
                         access_token,
                         app_secret,
@@ -578,11 +742,14 @@ def push_official_account_draft(
                         layout_config=extra.get("layout_config"),
                         article_type="news",
                         blocks_assets=extra.get("blocks_assets"),
+                        auto_default_cover=auto_default_cover,
                     )
                     if sub_err or not sub_art:
                         return WechatDraftResult(ok=False, mode="official_api", error_message=sub_err or "构造次条草稿失败")
                     articles_payload.append(sub_art)
                     total_imgs += sub_imgs
+                    if sub_auto_cover:
+                        auto_cover_count += 1
                 if len(articles_payload) > 1:
                     articles_payload[0]["digest"] = ""
 
@@ -617,6 +784,7 @@ def push_official_account_draft(
                         publish_id=publish_id,
                         published_state="submitted",
                         uploaded_body_images=total_imgs,
+                        auto_cover_count=auto_cover_count,
                     )
                 warn_msg, _ = _format_wx_error("草稿已入箱，但自动正式发表未成功", pub_data, (app_secret, access_token))
                 return WechatDraftResult(
@@ -626,6 +794,7 @@ def push_official_account_draft(
                     publish_id=None,
                     published_state="draft",
                     uploaded_body_images=total_imgs,
+                    auto_cover_count=auto_cover_count,
                     warning_message=warn_msg,
                 )
 
@@ -635,6 +804,7 @@ def push_official_account_draft(
                 media_id=media_id,
                 published_state="draft",
                 uploaded_body_images=total_imgs,
+                auto_cover_count=auto_cover_count,
             )
     except httpx.HTTPStatusError as exc:
         return WechatDraftResult(

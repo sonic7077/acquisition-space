@@ -303,3 +303,92 @@ def test_wechat_md2wechat_cards_inspect_and_title_suggest(tmp_path, monkeypatch)
         updated = client.get(f"/api/drafts/{draft['id']}").json()
         assert updated['title'] == chosen
         assert updated['approved_version'] == updated['version']
+
+
+def test_wechat_draft_auto_generates_theme_cover_and_falls_back_to_block_image(tmp_path, monkeypatch):
+    """Prevent errcode=40007 invalid media_id when primary or secondary WeChat news articles lack a cover."""
+    from io import BytesIO
+    from PIL import Image
+    from backend.app.operations.wechat_draft import _format_wx_error, _render_default_wechat_cover
+
+    # 1. Verify default cover PNG rendering matches 900x383 (2.35:1)
+    fname, raw_png, mime = _render_default_wechat_cover(
+        '给爸妈买医疗险，先分别查清两人的医保情况',
+        layout_config={
+            'theme_name': '薄荷清新',
+            'custom_palette': {'primary': '#1A7A5A', 'accent': '#2BAE85', 'bg_outer': '#D4ECE3'},
+        },
+        author='森系奶爸',
+    )
+    assert fname == 'default-cover.png' and mime == 'image/png' and len(raw_png) > 1000
+    with Image.open(BytesIO(raw_png)) as im:
+        assert im.size == (900, 383)
+
+    # 2. Verify friendly Chinese error hint for errcode=40007
+    msg, _ = _format_wx_error('推送公众号草稿箱失败', {'errcode': 40007, 'errmsg': 'invalid media_id'}, ())
+    assert '40007' in msg and '封面' in msg
+
+    # 3. Text-only primary + secondary with cover + secondary with block image only -> all get valid thumb_media_id
+    blk_img = tmp_path / 'block_only.png'
+    Image.new('RGB', (900, 600), (60, 120, 180)).save(blk_img, format='PNG')
+    uploaded_materials = []
+    draft_payloads = []
+
+    def handler(req: httpx.Request):
+        u = str(req.url)
+        if 'cgi-bin/stable_token' in u:
+            return httpx.Response(200, json={'access_token': 'TOK_AUTO_COV'})
+        if 'cgi-bin/material/add_material' in u:
+            uploaded_materials.append(req.content)
+            return httpx.Response(200, json={'media_id': f'PERM_COVER_{len(uploaded_materials)}'})
+        if 'cgi-bin/media/uploadimg' in u:
+            return httpx.Response(200, json={'url': 'https://mmbiz.qpic.cn/blk_img.png'})
+        if 'cgi-bin/draft/add' in u:
+            payload = json.loads(req.content.decode('utf-8'))
+            draft_payloads.append(payload)
+            # Simulate real WeChat validation: reject with 40007 if any news article lacks thumb_media_id!
+            for art in payload['articles']:
+                if not art.get('thumb_media_id'):
+                    return httpx.Response(200, json={'errcode': 40007, 'errmsg': 'invalid media_id'})
+            return httpx.Response(200, json={'media_id': 'DRAFT_AUTO_COV_OK'})
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+
+    def mock_client(*args, **kwargs):
+        kwargs['transport'] = httpx.MockTransport(handler)
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setattr('backend.app.operations.wechat_draft.httpx.Client', mock_client)
+    res = push_official_account_draft(
+        app_id='wx_auto_cov',
+        app_secret='sec_auto_cov',
+        title='给爸妈买医疗险，先分别查清两人的医保情况',
+        body='纯文本正文内容，没有预先上传封面图。',
+        cover_path=None,
+        layout_config={'theme_name': '薄荷清新', 'custom_palette': {'primary': '#1A7A5A'}},
+        extra_articles=[
+            {
+                'title': '次条仅有版块内配图',
+                'body': '正文内容。',
+                'cover_path': None,
+                'layout_config': {'blocks': [{'type': 'image', 'asset_id': 'a1'}]},
+                'blocks_assets': {'a1': blk_img},
+            },
+            {
+                'title': '次条纯文本无图',
+                'body': '另一条纯文本正文。',
+                'cover_path': None,
+            },
+        ],
+        auto_default_cover=True,
+    )
+    assert res.ok is True, res.error_message
+    assert res.media_id == 'DRAFT_AUTO_COV_OK'
+    # Primary (auto) + extra #1 (block image fallback, NOT auto) + extra #2 (auto) => 2 auto covers, 3 total covers!
+    assert res.auto_cover_count == 2
+    assert len(uploaded_materials) == 3
+    arts = draft_payloads[-1]['articles']
+    assert [a['thumb_media_id'] for a in arts] == ['PERM_COVER_1', 'PERM_COVER_2', 'PERM_COVER_3']
+    assert all(a.get('pic_crop_235_1') and a.get('pic_crop_1_1') for a in arts)
+

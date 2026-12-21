@@ -5694,7 +5694,8 @@ class VcatOperationsService:
                 a2.error_message = None
                 a2.verification_status = "verifying"
                 img_note = f"（含 {wres.uploaded_body_images} 张正文插图）" if wres.uploaded_body_images else ""
-                a2.verification_detail = f"已推送草稿并提交微信正式发表{img_note}，系统将自动核对发表状态并回填文章链接"
+                auto_cov_note = "（未设封面，已按当前排版主题自动生成默认封面）" if getattr(wres, "auto_cover_count", 0) else ""
+                a2.verification_detail = f"已推送草稿并提交微信正式发表{img_note}{auto_cov_note}，系统将自动核对发表状态并回填文章链接"
                 a2.last_verified_at = now()
                 t2.status = "PUBLISHING"
                 t2.vcat_draft_id = wres.media_id
@@ -5718,12 +5719,13 @@ class VcatOperationsService:
                 a2.state = "DRAFT_PUSHED"
                 a2.vendor_draft_id = wres.media_id or f"manual-{a2.id[:8]}"
                 img_note = f"（含 {wres.uploaded_body_images} 张正文插图）" if wres.uploaded_body_images else ""
+                auto_cov_note = "（未设封面，已按当前排版主题自动生成默认封面，可在微信草稿箱更换）" if getattr(wres, "auto_cover_count", 0) else ""
                 if wres.warning_message:
                     a2.error_message = wres.warning_message
                     a2.verification_detail = wres.warning_message
                 elif wres.mode == "official_api":
                     a2.error_message = None
-                    a2.verification_detail = f"已推送至微信公众号草稿箱{img_note}，可一键转正式发表或前往公众平台后台群发"
+                    a2.verification_detail = f"已推送至微信公众号草稿箱{img_note}{auto_cov_note}，可一键转正式发表或前往公众平台后台群发"
                 else:
                     a2.error_message = "已登记为公众号草稿待人工后台群发（未配置公众号API密钥）"
                     a2.verification_detail = a2.error_message
@@ -5868,6 +5870,21 @@ class VcatOperationsService:
                         p_img = self.app.state.data_dir / "assets" / aid
                         if p_img.is_file():
                             body_image_paths.append(p_img)
+                # If cover/images were not captured in the initial snapshot (e.g. user uploaded cover before clicking retry),
+                # dynamically inspect the live draft's attached server media so retry immediately picks it up.
+                if (not cover_path or not cover_path.is_file()) and draft is not None:
+                    live_media = self.schedule_media(db, owner, draft)
+                    live_cov = live_media.get("cover")
+                    if live_cov and (live_cov.payload or {}).get("storage_mode", "server") != "local_path":
+                        p_cov = self.app.state.data_dir / "assets" / live_cov.id
+                        if p_cov.is_file():
+                            cover_path = p_cov
+                    if not body_image_paths:
+                        for live_img in (live_media.get("images") or []):
+                            if (live_img.payload or {}).get("storage_mode", "server") != "local_path":
+                                p_img = self.app.state.data_dir / "assets" / live_img.id
+                                if p_img.is_file():
+                                    body_image_paths.append(p_img)
                 # WeChat draft/add requires a cover thumb_media_id; fallback to first body image if cover wasn't set
                 if (not cover_path or not cover_path.is_file()) and body_image_paths:
                     cover_path = body_image_paths[0]
@@ -5999,6 +6016,7 @@ class VcatOperationsService:
                         "article_type": article_type,
                         "blocks_assets": blocks_assets,
                         "extra_articles": extra_articles or None,
+                        "auto_default_cover": True,
                     },
                 }
 
