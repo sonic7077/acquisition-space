@@ -15,7 +15,9 @@ def test_lanshu_projects_use_all_upstream_kits_with_local_assets():
 
     assert set(lanshu_runtime.UPSTREAM_STYLES) == set(LANSHU_STYLES)
     assert set(lanshu_runtime.STYLE_FONTS) == set(LANSHU_STYLES)
-    assert len(set(lanshu_runtime.UPSTREAM_STYLES.values())) == 12
+    assert len(set(lanshu_runtime.UPSTREAM_STYLES.values())) == 10
+    assert 'cinematic' not in lanshu_runtime.UPSTREAM_STYLES
+    assert 'clay' not in lanshu_runtime.UPSTREAM_STYLES
     font_css = '@font-face { font-family: "Noto Sans SC"; src: url("assets/fonts/sans/local.woff2"); }'
     for name, kit in lanshu_runtime.UPSTREAM_STYLES.items():
         source = lanshu_runtime.SOURCES / 'kits' / kit / 'index.html'
@@ -27,7 +29,7 @@ def test_lanshu_projects_use_all_upstream_kits_with_local_assets():
         assert 'data-composition-id="main"' in html
         assert font_css in html
         assert 'upstream-style' in html
-    assert lanshu_runtime.STYLE_FONTS['clay'] == ('smiley', 'kuaile', 'geist-mono')
+    assert lanshu_runtime.STYLE_FONTS['notebook'] == ('xiaowei', 'long-cang', 'caveat')
 
 
 def test_lanshu_story_uses_approved_timing_and_closing_line():

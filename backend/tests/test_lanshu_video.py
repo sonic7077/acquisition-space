@@ -75,5 +75,5 @@ def test_lanshu_only_runtime_is_enough_to_queue_full_render(env, monkeypatch):
     assert config['enabled']
     schemes = {item['id']: item['variants'] for item in config['schemes']}
     assert all(variant['available'] is False for variant in schemes['pixel'])
-    assert sum(variant['available'] for variant in schemes['lanshu']) == 12
+    assert sum(variant['available'] for variant in schemes['lanshu']) == 10
     assert client.post(path, data={**form, 'scheme': 'lanshu', 'variant': 'notebook'}).status_code == 202

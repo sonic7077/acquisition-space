@@ -561,9 +561,14 @@ def _execute_writer_job(app, claimed):
 def main():
     from .integrations.transcript import run_next_transcript
     from .main import create_app
-    from .pixel_media import run_once as run_pixel_media
+    from .pixel_media import cloud_video_concurrency, run_once as run_pixel_media
     from .video_runtime_setup import ensure_full_video_runtime_async
     app = create_app()
+    try:
+        from scripts.lanshu_runtime import cleanup_hyperframes_history_cache
+        cleanup_hyperframes_history_cache()
+    except Exception:
+        pass
     ensure_full_video_runtime_async(app.state.data_dir)
 
     def consume(action, label, idle_seconds):
@@ -576,7 +581,21 @@ def main():
             time.sleep(1 if worked else idle_seconds)
 
     Thread(target=consume, args=(run_next_transcript, 'material-transcript', 1), name='material-transcript', daemon=True).start()
-    Thread(target=consume, args=(run_pixel_media, 'pixel-media', 5), name='pixel-media', daemon=True).start()
+    # Decouple local CPU rendering (pixel / lanshu, 1 slot) from cloud digital-human waiting (framevideo, N slots)
+    Thread(
+        target=consume,
+        args=(lambda a: run_pixel_media(a, lane='local', slot='local'), 'pixel-media-local', 3),
+        name='pixel-media-local',
+        daemon=True,
+    ).start()
+    for c_slot in range(1, cloud_video_concurrency() + 1):
+        slot_name = f'cloud-{c_slot}'
+        Thread(
+            target=consume,
+            args=(lambda a, s=slot_name: run_pixel_media(a, lane='cloud', slot=s), f'pixel-media-{slot_name}', 3),
+            name=f'pixel-media-{slot_name}',
+            daemon=True,
+        ).start()
     Thread(target=consume, args=(run_next_integration, 'integrations', 3), name='integrations', daemon=True).start()
     from .kb_images import run_due_image_schedules
     Thread(target=consume, args=(lambda a: bool(run_due_image_schedules(a)), 'kb-boss-image-scheduler', 60), name='kb-boss-image-scheduler', daemon=True).start()

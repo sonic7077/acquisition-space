@@ -185,6 +185,12 @@ def create_app(data_dir=None):
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        try:
+            from scripts.lanshu_runtime import cleanup_hyperframes_history_cache
+            if 'PYTEST_CURRENT_TEST' not in os.environ:
+                cleanup_hyperframes_history_cache()
+        except Exception:
+            pass
         ensure_full_video_runtime_async(folder)
         try:
             from scripts.style_demos import ensure_all_style_demos_async

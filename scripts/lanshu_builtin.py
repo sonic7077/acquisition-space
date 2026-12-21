@@ -1,7 +1,7 @@
-"""Built-in Pillow + PyAV 12-style Lanshu visual explainer renderer.
+"""Built-in Pillow + PyAV 10-style Lanshu 2D visual explainer renderer.
 
 Used automatically on headless servers where HyperFrames + Chromium are not
-installed, reading authentic colour tokens directly from the 12 upstream kit
+installed, reading authentic colour tokens directly from the 10 upstream 2D kit
 stylesheets under `scripts/lanshu_upstream/kits/`.
 """
 from __future__ import annotations
@@ -145,13 +145,6 @@ def _make_background(style: str, tokens: dict[str, tuple[int, int, int]], width:
                 draw.ellipse((x - r, y - r, x + r, y + r), fill=dot_c)
         pad = int(28 * s)
         draw.rectangle((pad, pad, width - pad, height - pad), outline=ink, width=max(3, int(7 * s)))
-    elif style == 'cinematic':
-        # Widescreen graphite cinema letterbox bars & warm ambient horizon
-        bar_h = int(76 * s)
-        draw.rectangle((0, 0, width, bar_h), fill=(4, 5, 7))
-        draw.rectangle((0, height - bar_h, width, height), fill=(4, 5, 7))
-        draw.line((0, bar_h, width, bar_h), fill=_mix(accent, bg, 0.6), width=max(1, int(2 * s)))
-        draw.line((0, height - bar_h, width, height - bar_h), fill=_mix(accent, bg, 0.6), width=max(1, int(2 * s)))
     elif style == 'drafting':
         # Blueprint drafting grid + technical border + scale ticks
         minor = _mix(accent2, bg, 0.88)
@@ -173,11 +166,6 @@ def _make_background(style: str, tokens: dict[str, tuple[int, int, int]], width:
         draw.rectangle((width - frame, 0, width, height), fill=wood)
         draw.rectangle((frame + int(10 * s), frame + int(10 * s), width - frame - int(10 * s), height - frame - int(10 * s)),
                        outline=_mix(ink, bg, 0.65), width=max(1, int(2 * s)))
-    elif style == 'clay':
-        # Soft pastel clay blobs in corners
-        r1 = int(260 * s)
-        draw.ellipse((-r1 // 2, -r1 // 2, r1, r1), fill=_mix(accent2, bg, 0.45))
-        draw.ellipse((width - r1, height - r1, width + r1 // 2, height + r1 // 2), fill=_mix(accent, bg, 0.55))
     elif style == 'reasoning':
         # Deep ink-blue dot grid canvas
         dot_c = _mix(accent2, bg, 0.72)
@@ -267,7 +255,7 @@ def _render_frame(
 
     # Top-left persistent gold-bordered luminous business card (when 老板说明书 persona is loaded)
     pad_x = int(96 * s)
-    top_y = int(42 * s) if style != 'cinematic' else int(88 * s)
+    top_y = int(42 * s)
     persona_name = display_text((persona or {}).get('name') or '')[:10]
     persona_role = display_text((persona or {}).get('role') or '')[:16]
     persona_display = display_text((persona or {}).get('display') or '')[:22]
@@ -332,7 +320,7 @@ def _render_frame(
 
     # Main visual stage region
     stage_top = top_y + th + int(38 * s)
-    cap_zone_h = int(170 * s) if style != 'cinematic' else int(215 * s)
+    cap_zone_h = int(170 * s)
     stage_bot = height - cap_zone_h
     stage_h = max(200, stage_bot - stage_top)
     slide_dy = int((1.0 - p) * 34 * s)
@@ -633,7 +621,7 @@ def _render_frame(
         cap_lines = list(wrap((cap_text,), cap_font, width - int(260 * s)))[:2]
         lh = int((56 if large_captions else 48) * s)
         box_h = len(cap_lines) * lh + int(28 * s)
-        cap_y1 = height - (int(94 * s) if style == 'cinematic' else int(34 * s))
+        cap_y1 = height - int(34 * s)
         cap_y0 = cap_y1 - box_h
         cap_box = (int(110 * s), cap_y0, width - int(110 * s), cap_y1)
         pill_bg = _mix(tokens['surface'], bg, 0.12)

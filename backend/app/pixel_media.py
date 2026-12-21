@@ -78,8 +78,44 @@ FRAMEVIDEO_SOURCES = ('narration.wav', 'presenter-source.mp4')
 TRANSITION_SOURCES = ('explainer-source.mp4', 'narration.wav', 'captions.json')
 FRAMEVIDEO_RENDER_TIMEOUT = 4650
 LANSHU_RENDER_TIMEOUT = 2400
+DEFAULT_CLOUD_VIDEO_CONCURRENCY = 2
 LANSHU_UNAVAILABLE = '请管理员启用视频生成，并检查蓝书 HyperFrames 运行环境和中文字体'
 LOG = logging.getLogger(__name__)
+_COMPOSE_THREAD_LOCK = __import__('threading').Lock()
+
+
+def cloud_video_concurrency() -> int:
+    raw = os.environ.get('ACQUISITION_CLOUD_VIDEO_CONCURRENCY', '').strip()
+    try:
+        val = int(raw) if raw else DEFAULT_CLOUD_VIDEO_CONCURRENCY
+    except ValueError:
+        val = DEFAULT_CLOUD_VIDEO_CONCURRENCY
+    return max(1, min(4, val))
+
+
+def job_lane(payload: dict | None) -> Literal['cloud', 'local']:
+    return 'cloud' if (payload or {}).get('scheme') == 'framevideo' else 'local'
+
+
+def lane_slots(lane: Literal['cloud', 'local']) -> tuple[str, ...]:
+    if lane == 'cloud':
+        return tuple(f'cloud-{idx}' for idx in range(1, cloud_video_concurrency() + 1))
+    return ('local',)
+
+
+def _slot_lock_path(data_dir: Path, slot: str) -> Path:
+    return data_dir / f'pixel-media-{slot}.lock'
+
+
+def _lock_file_free(lock_path: Path) -> bool:
+    """Non-blocking flock probe: True when no live worker holds this lock file."""
+    with lock_path.open('a') as probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        fcntl.flock(probe, fcntl.LOCK_UN)
+        return True
 
 
 COVER_KINDS = ('portrait', 'landscape')
@@ -1461,9 +1497,20 @@ def compose_framevideo(work, payload, stage):
     stage('rendering', 75)
     manifest = {key: payload[key] for key in ('title', 'cover', 'body', 'prompt', 'external_covers')}
     (work / 'job.json').write_text(json.dumps({**manifest, 'aspect_ratio': '9:16'}, ensure_ascii=False), encoding='utf-8')
-    run_command([sys.executable, str(ROOT / 'scripts/framevideo_compositor.py'), 'render', '--job-dir', str(work)],
-                work, FRAMEVIDEO_RENDER_TIMEOUT, '数字人视频合成失败，请联系管理员检查运行环境',
-                progress=lambda percent: stage('rendering', 75 + (percent - 45) * 23 // 53))
+    # Serialize only the brief local FFmpeg/PyAV mux step across concurrent cloud digital-human workers
+    # so multiple cloud waits remain parallel without spiking local CPU/RAM.
+    compose_lock_path = work.parent.parent / 'pixel-media-compose.lock' if work.parent.name == 'pixel-media' else None
+    with _COMPOSE_THREAD_LOCK:
+        if compose_lock_path is not None and compose_lock_path.parent.is_dir():
+            with compose_lock_path.open('a') as lock_f:
+                fcntl.flock(lock_f, fcntl.LOCK_EX)
+                run_command([sys.executable, str(ROOT / 'scripts/framevideo_compositor.py'), 'render', '--job-dir', str(work)],
+                            work, FRAMEVIDEO_RENDER_TIMEOUT, '数字人视频合成失败，请联系管理员检查运行环境',
+                            progress=lambda percent: stage('rendering', 75 + (percent - 45) * 23 // 53))
+        else:
+            run_command([sys.executable, str(ROOT / 'scripts/framevideo_compositor.py'), 'render', '--job-dir', str(work)],
+                        work, FRAMEVIDEO_RENDER_TIMEOUT, '数字人视频合成失败，请联系管理员检查运行环境',
+                        progress=lambda percent: stage('rendering', 75 + (percent - 45) * 23 // 53))
 
 
 def generate_transition(work, payload, stage, checkpoint, credentials):
@@ -1691,7 +1738,7 @@ def still_writable(db, row):
 def finish(row, status, error=None):
     row.payload = {key: val for key, val in row.payload.items()
                    if key not in ('reference_file', 'reference_text', 'reference_digest',
-                                  'lease_until', 'worker_lock')}
+                                  'lease_until', 'worker_lock', 'worker_slot')}
     row.payload = {**row.payload, 'status': status, 'error': error,
                    'progress': 100 if status == 'ready' else row.payload['progress']}
     row.updated_at = now()
@@ -1726,17 +1773,55 @@ def fail_job(row, work, error):
     finish(row, 'failed', error)
 
 
-def run_once(app):
-    # All workers for this data directory share the lock. The OS releases it if a worker exits.
-    with (app.state.data_dir / 'pixel-media.lock').open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False
-        return run_locked(app)
+def run_once(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str | None = None):
+    """Claim and run one queued video job in decoupled lanes.
+
+    - `lane='local'` (`pixel` / `lanshu`): strictly 1 concurrent local renderer (`pixel-media-local.lock`).
+    - `lane='cloud'` (`framevideo`): up to `cloud_video_concurrency()` concurrent cloud waits
+      (`pixel-media-cloud-1.lock`, `pixel-media-cloud-2.lock`, ...) fully decoupled from local rendering.
+    - `lane=None` (default, backwards-compatible): probes lanes with queued/running jobs in FIFO order.
+    """
+    if lane is not None:
+        slots = (slot,) if slot else lane_slots(lane)
+        for cand_slot in slots:
+            with _slot_lock_path(app.state.data_dir, cand_slot).open('a') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                return run_locked(app, lane=lane, slot=cand_slot)
+        return False
+
+    # lane=None: discover which lanes have queued or running work (preserving FIFO across lanes)
+    candidate_lanes: list[Literal['cloud', 'local']] = []
+    with app.state.Session() as db:
+        for row in db.scalars(jobs().where(Record.payload['status'].as_string() == 'queued')
+                              .order_by(Record.created_at, Record.id)):
+            row_lane = job_lane(row.payload)
+            if row_lane not in candidate_lanes:
+                candidate_lanes.append(row_lane)
+        for row in db.scalars(jobs().where(Record.payload['status'].as_string().in_(RUNNING))):
+            row_lane = job_lane(row.payload)
+            if row_lane not in candidate_lanes:
+                candidate_lanes.append(row_lane)
+    if not candidate_lanes:
+        return False
+
+    for cand_lane in candidate_lanes:
+        for cand_slot in lane_slots(cand_lane):
+            with _slot_lock_path(app.state.data_dir, cand_slot).open('a') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                if run_locked(app, lane=cand_lane, slot=cand_slot):
+                    return True
+                # Slot was free and checked this lane (e.g. reclaimed dead job or no queued item in lane)
+                break
+    return False
 
 
-def run_locked(app):
+def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str = 'local'):
     credits_svc = getattr(app.state, 'credits', None)
     stale_video_ops = []
     settled_video_ops = []
@@ -1745,10 +1830,27 @@ def run_locked(app):
     active_credits_op_id = None
     with app.state.Session.begin() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-        active = False
+        lane_blocked = False
         for running in db.scalars(jobs().where(Record.payload['status'].as_string().in_(RUNNING))):
-            # Jobs from an older deployment still rely on the expiration time.
-            if running.payload.get('worker_lock') or running.payload.get('lease_until', '') < now():
+            running_lane = job_lane(running.payload)
+            owner_slot = running.payload.get('worker_slot')
+            lease_expired = running.payload.get('lease_until', '') < now()
+            is_dead = False
+            if lease_expired:
+                is_dead = True
+            elif owner_slot == slot:
+                # We hold exclusive flock on `slot`, so any running job owned by `slot` crashed/restarted.
+                is_dead = True
+            elif running.payload.get('worker_lock'):
+                if owner_slot:
+                    # Only probe another slot when checking the same lane or general recovery
+                    if lane is None or running_lane == lane:
+                        is_dead = _lock_file_free(_slot_lock_path(app.state.data_dir, owner_slot))
+                else:
+                    # Legacy pre-slot job used global pixel-media.lock
+                    is_dead = _lock_file_free(app.state.data_dir / 'pixel-media.lock')
+
+            if is_dead:
                 running_work = job_root(app, running.id)
                 is_cover_stage = running.payload.get('status') == 'covering' or bool(running.payload.get('cover_only'))
                 if (
@@ -1761,7 +1863,7 @@ def run_locked(app):
                         settled_video_ops.append(running.payload.get('credits_op_id'))
                     next_payload = {
                         k: v for k, v in running.payload.items()
-                        if k not in ('lease_until', 'worker_lock')
+                        if k not in ('lease_until', 'worker_lock', 'worker_slot')
                     }
                     next_payload.update({
                         'status': 'queued',
@@ -1782,13 +1884,20 @@ def run_locked(app):
                     else '生成进程已中断'
                 )
                 fail_job(running, running_work, fail_msg)
-            else:
-                active = True
-        if active:
+            elif not running.payload.get('worker_lock') and (lane is None or running_lane == lane):
+                # Legacy lease-only deployment without flock still active in this lane
+                lane_blocked = True
+        if lane_blocked:
             return False
 
-        row = db.scalar(jobs().where(Record.payload['status'].as_string() == 'queued')
-                        .order_by(Record.created_at, Record.id).limit(1))
+        queued_rows = list(db.scalars(
+            jobs().where(Record.payload['status'].as_string() == 'queued')
+            .order_by(Record.created_at, Record.id)
+        ))
+        row = next(
+            (cand for cand in queued_rows if lane is None or job_lane(cand.payload) == lane),
+            None,
+        )
         if not row:
             return False
         key = row.id
@@ -1904,7 +2013,7 @@ def run_locked(app):
                     payload.update(runtime, clone_engine=engine, reference_audio=str(path), reference_text=transcript)
             if not early_failed:
                 row.payload = {**row.payload, 'status': 'covering' if cover_only else 'narrating', 'progress': 10,
-                               'worker_lock': True,
+                               'worker_lock': True, 'worker_slot': slot,
                                'lease_until': (datetime.now(timezone.utc) + timedelta(minutes=105 if framevideo or transition
                                                                                     else 65 if scheme == 'lanshu' else 50)).isoformat()}
                 lease = row.payload['lease_until']

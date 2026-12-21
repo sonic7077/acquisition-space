@@ -1,8 +1,8 @@
-"""Versioned, style-tailored showcase demo generator for Pixel (3 styles) and Lanshu (12 styles).
+"""Versioned, style-tailored showcase demo generator for Pixel (3 styles) and Lanshu (10 2D styles).
 
 Generates official-grade 1080p style preview clips using:
 - Native 16:9 Pixkit engine for Pixel styles (arcade / console / quest)
-- Real HyperFrames 1920x1080@30fps engine for all 12 Lanshu styles when ready (with builtin fallback)
+- Real HyperFrames 1920x1080@30fps engine for all 10 2D Lanshu styles when ready (with builtin fallback)
 
 Tracks each demo with a sidecar `.meta.json` (`DEMO_VERSION` + render engine) so stale pre-upgrade
 or fallback demos are automatically regenerated once full runtime (HyperFrames + Whisper) is ready.
@@ -322,17 +322,15 @@ def _make_pixel_demo(variant: str) -> tuple[str, str, list, dict]:
     return title, body, captions, sb
 
 
-# Tailored 3-beat layout triads showcasing each of the 12 official Lanshu visual kits
+# Tailored 3-beat layout triads showcasing each of the 10 official 2D Lanshu visual kits
 _LANSHU_PROFILES: dict[str, tuple[tuple[str, str, str], str]] = {
     'editorial': (('compare', 'receipt', 'steps'), '暖白纸与朱红重点，适合高信任专业解析'),
     'signal': (('bars', 'formula', 'steps'), '暗色科技遥测仪表盘，数据趋势一目了然'),
     'notebook': (('compare', 'steps', 'bars'), '方格纸手帐荧光笔标记，亲切好读易收藏'),
     'paper': (('compare', 'bars', 'steps'), '立体书折页弹出卡片，多层次视觉叙事'),
     'comic': (('compare', 'bars', 'steps'), '波普漫画网点冲击波，强节奏抓注意力'),
-    'cinematic': (('bars', 'compare', 'steps'), '深色 3D 空间镜头推进，沉浸感与质感兼备'),
     'drafting': (('formula', 'compare', 'steps'), '工程蓝图网格与公式标注，条理清晰严谨'),
     'chalkboard': (('formula', 'bars', 'steps'), '黑板粉笔板书推演，老师讲课式高信任感'),
-    'clay': (('compare', 'bars', 'steps'), '3D 黏土小城圆润道具，生活化场景更易懂'),
     'reasoning': (('formula', 'number', 'steps'), '逻辑公式与核心指标逐步推导，说服力强'),
     'casefile': (('receipt', 'compare', 'steps'), '软木板案卷证据清单配红章，深度拆解利器'),
     'sitcom': (('dialogue', 'receipt', 'steps'), '双人舞台对话配现场证据，还原客户真实问答'),
@@ -411,19 +409,37 @@ def _make_lanshu_demo(variant: str) -> tuple[str, str, list, dict]:
 
 
 def _cleanup_stale_demo_temps(demo_dir: Path, max_age_seconds: float = 1800.0) -> None:
-    """Remove orphaned `.demo-*` temporary directories left behind by interrupted builds."""
+    """Remove orphaned `.demo-*` temporary directories and retired style demo files."""
     if not demo_dir.is_dir():
         return
     import shutil
     cutoff = datetime.now(timezone.utc).timestamp() - max_age_seconds
+    valid_variants = set(PIXEL_STYLES) if demo_dir.name == 'pixel' else (
+        set(LANSHU_STYLES) if demo_dir.name == 'lanshu' else None
+    )
     for entry in demo_dir.iterdir():
-        if not entry.name.startswith('.demo-') or not entry.is_dir():
+        if entry.name.startswith('.demo-') and entry.is_dir():
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                pass
             continue
-        try:
-            if entry.stat().st_mtime < cutoff:
-                shutil.rmtree(entry, ignore_errors=True)
-        except OSError:
-            pass
+        if valid_variants is not None and entry.is_file():
+            stem = entry.name
+            if stem.endswith('.meta.json'):
+                var = stem[:-len('.meta.json')]
+            elif stem.endswith('.mp4'):
+                var = stem[:-len('.mp4')]
+            elif stem.startswith('.') and stem.endswith('.lock'):
+                var = stem[1:-len('.lock')]
+            else:
+                continue
+            if var and not var.startswith('.tmp-') and var not in valid_variants:
+                try:
+                    entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def ensure_style_demo(
@@ -625,6 +641,11 @@ def ensure_all_style_demos_async(
                     ensure_style_demo(data_path, scheme, variant, skill_dir=skill_dir, force=force)
                 except Exception as exc:
                     LOG.warning('Background style demo %s/%s failed: %s', scheme, variant, exc)
+            try:
+                from .lanshu_runtime import cleanup_hyperframes_history_cache
+                cleanup_hyperframes_history_cache()
+            except Exception:
+                pass
             with _WARM_LOCK:
                 _WARM_STATE.pop(key, None)
 

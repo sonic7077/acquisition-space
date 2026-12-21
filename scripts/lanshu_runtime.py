@@ -19,7 +19,6 @@ else:
 
 
 SOURCES = Path(__file__).resolve().parent / "lanshu_upstream"
-CLAY_BEATS = SOURCES.parent / "lanshu" / "clay_beats.js"
 HF_VERSION = "0.8.81"
 UPSTREAM_STYLES = {
     "editorial": "v1-editorial",
@@ -27,10 +26,8 @@ UPSTREAM_STYLES = {
     "notebook": "v3-notebook",
     "paper": "v4-paper",
     "comic": "v5-comic",
-    "cinematic": "v6-cinematic",
     "drafting": "v7-drafting",
     "chalkboard": "v8-chalkboard",
-    "clay": "v9-clay",
     "reasoning": "v10-reasoning",
     "casefile": "v11-casefile",
     "sitcom": "v12-sitcom",
@@ -41,10 +38,8 @@ STYLE_FONTS = {
     "notebook": ("xiaowei", "long-cang", "caveat"),
     "paper": ("kuaile", "archivo-black"),
     "comic": ("bangers",),
-    "cinematic": ("geist", "geist-mono"),
     "drafting": ("archivo", "jetbrains", "instrument"),
     "chalkboard": ("kuaile", "long-cang", "patrick"),
-    "clay": ("smiley", "kuaile", "geist-mono"),
     "reasoning": ("stix", "jetbrains"),
     "casefile": ("special-elite", "long-cang", "jetbrains"),
     "sitcom": ("jetbrains", "long-cang", "qingke"),
@@ -75,8 +70,7 @@ STAMPED_TAG = re.compile(r'<[a-z][^>]*\bdata-stamp="(story|narration)"[^>]*>')
 FONT_DECLARATION = re.compile(r"@font-face\s*\{[^{}]*?assets/fonts/[^{}]*?\}", re.S)
 RENDER_PERCENT = re.compile(r"^\s*[█░]+\s+(\d{1,3})%\s")
 DEPENDENCY_PATHS = (
-    "hyperframes/bin/hyperframes.mjs", "gsap/dist/gsap.min.js", "three/build/three.module.js",
-    "three/build/three.core.js", "three/examples/jsm/geometries/RoundedBoxGeometry.js",
+    "hyperframes/bin/hyperframes.mjs", "gsap/dist/gsap.min.js",
     f"{SMILEY_PACK}/result.css", *(f"{package}/index.css" for package in FONT_PACKS.values()),
 )
 OUTRO_GAP_SECONDS = 0.15
@@ -170,7 +164,7 @@ def runtime_settings():
             or not executable(node) or not executable(browser)
             or not all((root / "node_modules" / name).is_file() for name in DEPENDENCY_PATHS)
             or not all(find_tool(name) for name in ("ffmpeg", "ffprobe"))
-            or not CLAY_BEATS.is_file() or not (SOURCES / "performed_beats.js").is_file()):
+            or not (SOURCES / "performed_beats.js").is_file()):
         return None
     return root, node_command(node, mac_arch), browser
 
@@ -180,7 +174,8 @@ def runtime_ready():
 
 
 def style_background(style):
-    css = (SOURCES / "kits" / UPSTREAM_STYLES[style] / "kit.css").read_text(encoding="utf-8")
+    kit = UPSTREAM_STYLES.get(style, UPSTREAM_STYLES["editorial"])
+    css = (SOURCES / "kits" / kit / "kit.css").read_text(encoding="utf-8")
     return re.search(r"--kit-bg:\s*(#[0-9a-fA-F]{6});", css)[1]
 
 
@@ -449,11 +444,6 @@ def stage_web_dependencies(project, modules, style):
     assets = project / "assets"
     (assets / "vendor").mkdir(parents=True)
     shutil.copyfile(modules / "gsap/dist/gsap.min.js", assets / "vendor/gsap.min.js")
-    if style in {"cinematic", "clay"}:
-        three = modules / "three"
-        dest = assets / "vendor/three"
-        shutil.copytree(three / "build", dest / "build")
-        shutil.copytree(three / "examples/jsm", dest / "examples/jsm")
     font_styles = []
     for name in ("sans", "serif", *STYLE_FONTS[style]):
         dest = assets / "fonts" / name
@@ -478,7 +468,9 @@ def stage_web_dependencies(project, modules, style):
 def prepare_project(manifest, root):
     spec = json.loads(manifest.read_text(encoding="utf-8"))
     work = manifest.parent
-    style = spec["variant"]
+    style = spec.get("variant") or "editorial"
+    if style not in UPSTREAM_STYLES:
+        style = "editorial"
     kit = UPSTREAM_STYLES[style]
     options = render_options(spec.get("prompt", ""))
     storyboard = json.loads((work / "storyboard.json").read_text(encoding="utf-8"))
@@ -504,12 +496,12 @@ def prepare_project(manifest, root):
                                 ("ACQUISITION_PERSONA", persona)):
             stream.write(f"window.{var_name} = {json.dumps(value, allow_nan=False)};\n")
     custom_beats = work / "custom_beats.js"
-    if custom_beats.is_file() and style not in ("clay", "cinematic"):
+    if custom_beats.is_file():
         shutil.copyfile(custom_beats, project / "beats.js")
         beats_source = "ai_custom_beats"
     else:
-        shutil.copyfile(CLAY_BEATS if style == "clay" else SOURCES / "performed_beats.js", project / "beats.js")
-        beats_source = "clay_beats" if style == "clay" else "performed_beats"
+        shutil.copyfile(SOURCES / "performed_beats.js", project / "beats.js")
+        beats_source = "performed_beats"
     extra_css = (
         '\n.kit-ghost > span { color: rgba(237, 235, 230, 0.56) !important; }'
         if style == "drafting" else ''
@@ -574,7 +566,6 @@ def sound_bed(path, story, options, style="editorial"):
     if options.get("music", True):
         chords = {
             "signal": ((130.81, 196.0, 246.94), (110.0, 164.81, 220.0), (146.83, 220.0, 261.63), (98.0, 146.83, 196.0)),
-            "cinematic": ((110.0, 164.81, 220.0), (98.0, 146.83, 196.0), (87.31, 130.81, 174.61), (82.41, 123.47, 164.81)),
             "comic": ((174.61, 220.0, 261.63), (196.0, 246.94, 293.66), (164.81, 196.0, 246.94), (146.83, 196.0, 220.0)),
         }.get(style, ((130.81, 164.81, 196.0), (110.0, 130.81, 164.81), (146.83, 174.61, 220.0), (98.0, 123.47, 146.83)))
         bar_sec = 2.8
@@ -644,7 +635,7 @@ def sound_bed(path, story, options, style="editorial"):
             add_tone(at, 860.0, 0.11, 520.0, sweep=1.1, noise=0.45)
         elif style == "comic":
             add_tone(at, hz * 1.15, 0.15, 980.0, sweep=1.35 if layout != "warning" else 0.65)
-        elif style in ("signal", "reasoning", "cinematic"):
+        elif style in ("signal", "reasoning"):
             add_tone(at, hz * 1.25, 0.12, 740.0, sweep=1.08)
         else:
             add_tone(at, hz, 0.16, 780.0, sweep=1.04)
@@ -699,15 +690,143 @@ def _summarize_hf_check_failure(report, stderr_text, returncode):
     return "; ".join(parts)[:220]
 
 
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    try:
+        if path.is_file() or path.is_symlink():
+            return path.stat().st_size if path.is_file() else 0
+        for item in path.rglob("*"):
+            if item.is_file() and not item.is_symlink():
+                try:
+                    total += item.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _hyperframes_history_roots() -> list[Path]:
+    roots: list[Path] = []
+    seen: set[str] = set()
+    candidates = [Path.home() / ".cache" / "hyperframes" / "history"]
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        candidates.append(Path(xdg).expanduser() / "hyperframes" / "history")
+    base = managed_runtime_base()
+    if base:
+        candidates.append(base / "cache" / "hyperframes" / "history")
+    for cand in candidates:
+        try:
+            key = str(cand.resolve())
+        except OSError:
+            key = str(cand)
+        if key not in seen:
+            seen.add(key)
+            roots.append(cand)
+    return roots
+
+
+def cleanup_hyperframes_history_cache(
+    project_dir: Path | str | None = None,
+    *,
+    max_age_seconds: int = 1800,
+    roots: list[Path] | None = None,
+) -> dict[str, int]:
+    """Reclaim HyperFrames render history snapshots and stale extract caches without touching active jobs.
+
+    Deletes a history snapshot directory if ANY of the following holds:
+      1. Its `project.json` points to `project_dir` (just-finished render).
+      2. Its `project.json` points to a directory that no longer exists on disk (orphaned temp/job dir).
+      3. Its mtime is older than `max_age_seconds` (stale cache).
+    Also removes stale `hyperframes-extract-cache-*` directories in the system temp dir.
+    """
+    import tempfile
+    import time
+
+    now_ts = time.time()
+    cutoff = now_ts - max(0, int(max_age_seconds))
+    target_dir = None
+    if project_dir is not None:
+        try:
+            target_dir = str(Path(project_dir).expanduser().resolve())
+        except OSError:
+            target_dir = str(project_dir)
+
+    removed = 0
+    freed_bytes = 0
+    scan_roots = list(roots) if roots is not None else _hyperframes_history_roots()
+
+    for root in scan_roots:
+        if not root.is_dir():
+            continue
+        for entry in list(root.iterdir()):
+            if entry.name.startswith("."):
+                continue
+            should_remove = False
+            try:
+                if entry.is_dir():
+                    rec_file = entry / "project.json"
+                    recorded_dir = None
+                    if rec_file.is_file():
+                        try:
+                            rec = json.loads(rec_file.read_text(encoding="utf-8"))
+                            if isinstance(rec, dict) and isinstance(rec.get("dir"), str):
+                                recorded_dir = rec["dir"].strip()
+                        except (OSError, ValueError):
+                            recorded_dir = None
+                    if recorded_dir:
+                        try:
+                            resolved_rec = str(Path(recorded_dir).expanduser().resolve())
+                        except OSError:
+                            resolved_rec = recorded_dir
+                        if target_dir and resolved_rec == target_dir:
+                            should_remove = True
+                        elif not Path(recorded_dir).exists():
+                            should_remove = True
+                    if not should_remove and entry.stat().st_mtime <= cutoff:
+                        should_remove = True
+                elif entry.is_file() and entry.stat().st_mtime <= cutoff:
+                    should_remove = True
+            except OSError:
+                continue
+
+            if should_remove:
+                sz = _dir_size_bytes(entry)
+                try:
+                    if entry.is_dir() and not entry.is_symlink():
+                        shutil.rmtree(entry, ignore_errors=True)
+                    else:
+                        entry.unlink(missing_ok=True)
+                    if not entry.exists():
+                        removed += 1
+                        freed_bytes += sz
+                except OSError:
+                    pass
+
+    # Clean stale HyperFrames temp frame-extraction caches
+    if roots is None:
+        tmp_dir = Path(tempfile.gettempdir())
+        if tmp_dir.is_dir():
+            for entry in list(tmp_dir.glob("hyperframes-extract-cache-*")):
+                try:
+                    if entry.is_dir() and entry.stat().st_mtime <= cutoff:
+                        sz = _dir_size_bytes(entry)
+                        shutil.rmtree(entry, ignore_errors=True)
+                        if not entry.exists():
+                            removed += 1
+                            freed_bytes += sz
+                except OSError:
+                    pass
+
+    return {"removed": removed, "freed_bytes": freed_bytes}
+
+
 def _run_hf_check_detailed(cli, project, env, *, allow_advisory_visual=True, style=None):
-    is_webgl = style in {"cinematic", "clay"}
-    samples = "2" if is_webgl else "4"
-    nav_timeout_ms = "30000" if is_webgl else "18000"
-    proc_timeout = 180 if is_webgl else 120
-    cmd = [*cli, "check", "--json", "--samples", samples, "--timeout", nav_timeout_ms]
+    cmd = [*cli, "check", "--json", "--samples", "4", "--timeout", "18000"]
     if allow_advisory_visual:
         # Built-in official kits ignore advisory WCAG contrast heuristics; skipping full-frame
-        # contrast ReadPixels cuts check latency dramatically on software SwiftShader servers.
+        # contrast ReadPixels cuts check latency dramatically on headless servers.
         cmd.append("--no-contrast")
     proc = subprocess.Popen(
         cmd,
@@ -719,10 +838,10 @@ def _run_hf_check_detailed(cli, project, env, *, allow_advisory_visual=True, sty
         start_new_session=True,
     )
     try:
-        stdout_text, stderr_text = proc.communicate(timeout=proc_timeout)
+        stdout_text, stderr_text = proc.communicate(timeout=120)
     except subprocess.TimeoutExpired:
         _kill_pgroup(proc)
-        return False, f"check_timeout>{proc_timeout}s"
+        return False, "check_timeout>120s"
     except Exception:
         _kill_pgroup(proc)
         raise
@@ -762,71 +881,80 @@ def render_lanshu(manifest):
     manifest = Path(manifest).resolve()
     spec = json.loads(manifest.read_text(encoding="utf-8"))
     style = spec.get("variant", "editorial")
+    if style not in UPSTREAM_STYLES:
+        style = "editorial"
     project = prepare_project(manifest, root)
     env = {**safe_environment(), "HYPERFRAMES_BROWSER_PATH": str(browser)}
     cli = [*node_cli, str(root / "node_modules/hyperframes/bin/hyperframes.mjs")]
 
-    has_custom = (manifest.parent / "custom_beats.js").is_file()
-    ok, check_reason = _run_hf_check_detailed(cli, project, env, allow_advisory_visual=not has_custom, style=style)
-    if not ok and has_custom:
-        # Auto-fallback from LLM-authored custom_beats.js to upgraded rich performed_beats.js
-        shutil.copyfile(CLAY_BEATS if style == "clay" else SOURCES / "performed_beats.js", project / "beats.js")
-        meta_path = manifest.parent / "lanshu-render.json"
-        if meta_path.is_file():
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                meta["beats_source"] = "performed_beats_fallback"
-                meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-            except (OSError, ValueError):
-                pass
-        ok, check_reason = _run_hf_check_detailed(cli, project, env, allow_advisory_visual=True, style=style)
-    if not ok:
-        detail = f"（{check_reason}）" if check_reason else ""
-        raise RuntimeError(f"蓝书工程未通过 HyperFrames 检查{detail}")
-
-    print("PROGRESS 25", flush=True)
-    command = [*cli, "render", "--quality", "looks", "--fps", "30", "--workers", "1",
-               "--crf", "23", "--no-best-effort",
-               "--player-ready-timeout", "90000", "--protocol-timeout", "600000",
-               "-o", str(manifest.parent / "video.mp4")]
-    progress = 25
-    render = subprocess.Popen(
-        command,
-        cwd=project,
-        env=env,
-        stdout=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
-
-    def _on_sigterm(_signum, _frame):
-        _kill_pgroup(render)
-        raise SystemExit(143)
-
     try:
+        has_custom = (manifest.parent / "custom_beats.js").is_file()
+        ok, check_reason = _run_hf_check_detailed(cli, project, env, allow_advisory_visual=not has_custom, style=style)
+        if not ok and has_custom:
+            # Auto-fallback from LLM-authored custom_beats.js to upgraded rich performed_beats.js
+            shutil.copyfile(SOURCES / "performed_beats.js", project / "beats.js")
+            meta_path = manifest.parent / "lanshu-render.json"
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    meta["beats_source"] = "performed_beats_fallback"
+                    meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+                except (OSError, ValueError):
+                    pass
+            ok, check_reason = _run_hf_check_detailed(cli, project, env, allow_advisory_visual=True, style=style)
+        if not ok:
+            detail = f"（{check_reason}）" if check_reason else ""
+            raise RuntimeError(f"蓝书工程未通过 HyperFrames 检查{detail}")
+
+        print("PROGRESS 25", flush=True)
+        command = [*cli, "render", "--quality", "looks", "--fps", "30", "--workers", "1",
+                   "--crf", "23", "--no-best-effort",
+                   "--player-ready-timeout", "90000", "--protocol-timeout", "600000",
+                   "-o", str(manifest.parent / "video.mp4")]
+        progress = 25
+        render = subprocess.Popen(
+            command,
+            cwd=project,
+            env=env,
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def _on_sigterm(_signum, _frame):
+            _kill_pgroup(render)
+            raise SystemExit(143)
+
         try:
-            signal.signal(signal.SIGTERM, _on_sigterm)
-        except ValueError:
-            pass
-        assert render.stdout is not None
-        for line in render.stdout:
-            print(line, end="", flush=True)
-            match = RENDER_PERCENT.match(line)
-            if match:
-                current = 25 + 69 * min(100, int(match[1])) // 100
-                if current > progress:
-                    progress = current
-                    print(f"PROGRESS {progress}", flush=True)
-        if render.wait():
-            raise subprocess.CalledProcessError(render.returncode, command)
+            try:
+                signal.signal(signal.SIGTERM, _on_sigterm)
+            except ValueError:
+                pass
+            assert render.stdout is not None
+            for line in render.stdout:
+                print(line, end="", flush=True)
+                match = RENDER_PERCENT.match(line)
+                if match:
+                    current = 25 + 69 * min(100, int(match[1])) // 100
+                    if current > progress:
+                        progress = current
+                        print(f"PROGRESS {progress}", flush=True)
+            if render.wait():
+                raise subprocess.CalledProcessError(render.returncode, command)
+        finally:
+            _kill_pgroup(render)
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except ValueError:
+                pass
+        print("PROGRESS 94", flush=True)
     finally:
-        _kill_pgroup(render)
+        # Automatically reclaim HyperFrames render history snapshots for this project & orphaned jobs
         try:
-            signal.signal(signal.SIGTERM, prev_sigterm)
-        except ValueError:
+            cleanup_hyperframes_history_cache(project)
+        except Exception:
             pass
-    print("PROGRESS 94", flush=True)
 
 
 def main():

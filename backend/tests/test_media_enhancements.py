@@ -586,7 +586,7 @@ def test_builtin_lanshu_auto_demos_and_metaphor_query_fix(tmp_path, monkeypatch)
         }).status_code == 200
         cfg = admin.get('/api/assets/pixel/config').json()
         schemes = {s['id']: s['variants'] for s in cfg['schemes']}
-        assert len(schemes['lanshu']) == 12
+        assert len(schemes['lanshu']) == 10
         assert all(v['available'] and v.get('demo_url') for v in schemes['lanshu'])
         assert all(v['available'] and v.get('demo_url') for v in schemes['pixel'])
 

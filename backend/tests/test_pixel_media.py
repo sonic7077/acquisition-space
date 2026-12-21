@@ -378,7 +378,7 @@ def test_regeneration_keeps_previous_render_and_validates_plan(env, monkeypatch)
     assert client.post(endpoint, data={**data, 'scheme': 'lanshu', 'variant': 'unknown'}).status_code == 422
     catalog = client.get(endpoint + '/config').json()['schemes']
     lanshu = next(item for item in catalog if item['id'] == 'lanshu')
-    assert sum(variant.get('available', True) for variant in lanshu['variants']) == 12
+    assert sum(variant.get('available', True) for variant in lanshu['variants']) == 10
 
     payloads = []
 

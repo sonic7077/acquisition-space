@@ -293,11 +293,6 @@ LANSHU_KIT_GUIDES: dict[str, str] = {
         'api 提供: api.story, api.Kit, api.frame(line.i) -> {el,w,h}, api.sfx(text,parent,x,y,{size}), api.boom(t,amp,dur). '
         'Kit 组件: Kit.bars, Kit.number, Kit.formula, Kit.label, Kit.note, Kit.shout, Kit.balloon.'
     ),
-    'cinematic': (
-        'v6-cinematic「一镜到底」: Three.js 3D 深色舞台。'
-        'api 提供: api.story, api.THREE, api.stationOf(line.i) -> {group,fit,at}, api.text(str,w,h,{font,tint}), api.hot(u,pos). '
-        '注意：3D 标题宽度不可超出 x∈[-5.5, 5.5] 安全区。'
-    ),
     'drafting': (
         'v7-drafting「图纸与注脚」: 工程制图蓝图。'
         'api 提供: api.story, api.Kit, api.slot(line.i) -> {fig:{el}, zone:{x,y,w,h}}. '
@@ -307,10 +302,6 @@ LANSHU_KIT_GUIDES: dict[str, str] = {
         'v8-chalkboard「黑板报」: 粉笔板书与黑板。'
         'api 提供: api.story, api.Kit, api.slot(line.i) -> {P,x,y,w,h}, api.T(P,x,y,size,segs), api.wlen(text). '
         'Kit 组件: Kit.bars({rows,at:[P,x,y],t,w}), Kit.number({value,unit,caption,at:[P,x,y],t}), Kit.formula({terms,at:[P,x,y]}).'
-    ),
-    'clay': (
-        'v9-clay「黏土小城」: Three.js 黏土城镇。'
-        'api 提供: api.story, api.THREE, api.Kit, api.CL, api.C, api.V, api.M, api.rbox, api.mesh, api.slotOf(line.i), api.station(k), api.face(g), api.stick(label,fn).'
     ),
     'reasoning': (
         'v10-reasoning「推演」: 无限点阵画布与逻辑推导。'
@@ -485,7 +476,7 @@ def direct_storyboard(
     ]
 
     sys_prompt = (
-        '你是顶级知识短视频视觉导演（精通 pixel-explainer-video 与 lanshu 12套官方信息图套件）。\n'
+        '你是顶级知识短视频视觉导演（精通 pixel-explainer-video 与 lanshu 10套官方信息图套件）。\n'
         '请通读口播稿、字幕精确时间戳与用户导演要求，输出高信息密度、节奏变化丰富、画面绝不单调的【结构化分镜 JSON】。\n'
         '严格要求：\n'
         '1. 仅输出纯 JSON 对象（禁止 markdown 代码围栏、禁止解释文字、禁止 tool_calls）。\n'
@@ -590,12 +581,6 @@ def author_lanshu_beats_js(
     if not llm_director_ready(app):
         return None
     if variant not in LANSHU_KIT_GUIDES:
-        return None
-    # v9-clay and v6-cinematic are Three.js 3D worlds where our upgraded deterministic 3D
-    # choreographer is much safer & richer than arbitrary generated Three.js code; focus
-    # bespoke code authoring on the DOM/SVG editorial/chalkboard/casefile/comic/signal/reasoning kits,
-    # while still allowing refined storyboard data to drive 3D clay/cinematic scenes.
-    if variant in ('clay', 'cinematic'):
         return None
 
     kit_guide = LANSHU_KIT_GUIDES[variant]

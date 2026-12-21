@@ -64,17 +64,17 @@ def test_cover_prompt_references_generic_title_and_matches_animation_scheme():
     assert '黑板报' in p_chalk
     assert '粉笔' in p_chalk
 
-    p_clay = video_covers.cover_prompt(
+    p_notebook = video_covers.cover_prompt(
         '竖向 3:4',
         '医保报销顺序别弄错',
         '先走基本医保再核对商业医疗险免赔额。',
         media_type='video',
         reference_title='医保报销顺序别弄错',
         scheme='lanshu',
-        variant='clay',
+        variant='notebook',
     )
-    assert '黏土小城' in p_clay
-    assert p_arcade != p_chalk and p_chalk != p_clay
+    assert '手帐' in p_notebook
+    assert p_arcade != p_chalk and p_chalk != p_notebook
 
 
 def test_extract_owner_persona_from_owner_manual_and_reject_placeholder():
@@ -996,11 +996,182 @@ def test_lanshu_video_falls_back_to_builtin_when_hf_verify_fails(tmp_path, monke
     assert (tmp_path / 'video.mp4').read_bytes() == b'clean-builtin-output'
 
 
-def test_lanshu_3d_kits_include_software_webgl_fast_path():
-    from scripts.lanshu_runtime import SOURCES
+def test_lanshu_3d_templates_removed_and_rejected(env, monkeypatch):
+    from scripts import lanshu_runtime, video_schemes
 
-    for kit in ('v6-cinematic', 'v9-clay'):
-        src = (SOURCES / 'kits' / kit / 'kit.js').read_text(encoding='utf-8')
-        assert '_isSoftwareGL' in src
-        assert 'swiftshader' in src
-        assert 'EffectComposer' in src  # hardware GPU path kept intact
+    _, admin, ip, _ = env
+    monkeypatch.setattr(pixel_media, 'lanshu_runtime_ready', lambda: True)
+    assert admin.put('/api/settings', json={
+        'pixel_media': {'enabled': True},
+        'minimax_tts': {'enabled': True, 'api_key': 'sk-test-key'},
+    }).is_success
+
+    assert 'cinematic' not in video_schemes.LANSHU_STYLES
+    assert 'clay' not in video_schemes.LANSHU_STYLES
+    assert len(video_schemes.LANSHU_STYLES) == 10
+    assert set(lanshu_runtime.UPSTREAM_STYLES) == set(video_schemes.LANSHU_STYLES)
+    assert not (lanshu_runtime.SOURCES / 'kits' / 'v6-cinematic').exists()
+    assert not (lanshu_runtime.SOURCES / 'kits' / 'v9-clay').exists()
+
+    cfg = admin.get('/api/assets/pixel/config').json()
+    lanshu_variants = [v['id'] for s in cfg['schemes'] if s['id'] == 'lanshu' for v in s['variants']]
+    assert len(lanshu_variants) == 10
+    assert 'cinematic' not in lanshu_variants and 'clay' not in lanshu_variants
+
+    draft = admin.post('/api/drafts', json={
+        'ip_id': ip['id'], 'title': '短稿测试', 'body': '这是一段用于校验模板下线的短视频文案。',
+        'skill_id': 'original-video-writer',
+    }).json()
+    assert admin.post(f"/api/drafts/{draft['id']}/approve", json={'version': draft['version']}).is_success
+    for retired in ('cinematic', 'clay'):
+        resp = admin.post('/api/assets/pixel', data={
+            'draft_id': draft['id'], 'version': draft['version'],
+            'scheme': 'lanshu', 'variant': retired, 'voice': 'male',
+        })
+        assert resp.status_code == 422
+
+
+def test_cleanup_hyperframes_history_cache_reclaims_target_orphan_and_stale(tmp_path):
+    import os
+    import time
+    from scripts.lanshu_runtime import cleanup_hyperframes_history_cache
+
+    hist = tmp_path / 'history'
+    hist.mkdir()
+
+    # 1. Snapshot matching just-finished project_dir -> must be removed immediately
+    finished_proj = tmp_path / 'finished-project'
+    finished_proj.mkdir()
+    snap_current = hist / 'snap-current'
+    snap_current.mkdir()
+    (snap_current / 'project.json').write_text(json.dumps({'dir': str(finished_proj)}), encoding='utf-8')
+    (snap_current / 'blob.bin').write_bytes(b'x' * 4096)
+
+    # 2. Orphan snapshot whose project dir no longer exists -> must be removed immediately
+    snap_orphan = hist / 'snap-orphan'
+    snap_orphan.mkdir()
+    (snap_orphan / 'project.json').write_text(json.dumps({'dir': str(tmp_path / 'deleted-project')}), encoding='utf-8')
+    (snap_orphan / 'blob.bin').write_bytes(b'y' * 2048)
+
+    # 3. Stale snapshot older than max_age_seconds -> must be removed
+    other_live = tmp_path / 'other-live-old'
+    other_live.mkdir()
+    snap_stale = hist / 'snap-stale'
+    snap_stale.mkdir()
+    (snap_stale / 'project.json').write_text(json.dumps({'dir': str(other_live)}), encoding='utf-8')
+    (snap_stale / 'blob.bin').write_bytes(b'z' * 1024)
+    old_ts = time.time() - 7200
+    os.utime(snap_stale, (old_ts, old_ts))
+
+    # 4. Active fresh snapshot belonging to another existing project -> must be preserved
+    active_proj = tmp_path / 'active-other-project'
+    active_proj.mkdir()
+    snap_active = hist / 'snap-active'
+    snap_active.mkdir()
+    (snap_active / 'project.json').write_text(json.dumps({'dir': str(active_proj)}), encoding='utf-8')
+    (snap_active / 'blob.bin').write_bytes(b'w' * 512)
+
+    res = cleanup_hyperframes_history_cache(finished_proj, max_age_seconds=1800, roots=[hist])
+    assert res['removed'] == 3
+    assert res['freed_bytes'] >= 4096 + 2048 + 1024
+    assert not snap_current.exists()
+    assert not snap_orphan.exists()
+    assert not snap_stale.exists()
+    assert snap_active.exists()
+
+
+def test_cloud_framevideo_and_local_render_run_concurrently_decoupled(env, monkeypatch):
+    """Cloud digital-human waiting (framevideo) must run concurrently with local pixel/lanshu rendering,
+    while local rendering stays serialized at 1 concurrent slot."""
+    import threading
+
+    app, admin, ip, _ = env
+    monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'framevideo_runtime_ready', lambda: True)
+    assert admin.put('/api/settings', json={
+        'pixel_media': {'enabled': True},
+        'minimax_tts': {'enabled': True, 'api_key': 'sk-test-key'},
+        'framevideo': {'enabled': True, 'app_id': 'cj-app', 'secret_key': 'cj-sec'},
+    }).is_success
+
+    def mk_draft(title: str):
+        d = admin.post('/api/drafts', json={
+            'ip_id': ip['id'], 'title': title, 'body': f'{title}的口播测试文案。',
+            'skill_id': 'original-video-writer',
+        }).json()
+        assert admin.post(f"/api/drafts/{d['id']}/approve", json={'version': d['version']}).is_success
+        return d
+
+    d_local_1 = mk_draft('本地渲染一')
+    d_cloud_1 = mk_draft('云端数字人一')
+    d_cloud_2 = mk_draft('云端数字人二')
+    d_local_2 = mk_draft('本地渲染二')
+
+    j_local_1 = admin.post('/api/assets/pixel', data={
+        'draft_id': d_local_1['id'], 'version': d_local_1['version'], 'scheme': 'pixel', 'voice': 'male',
+    }).json()
+    j_cloud_1 = admin.post('/api/assets/pixel', data={
+        'draft_id': d_cloud_1['id'], 'version': d_cloud_1['version'], 'scheme': 'framevideo', 'voice': 'female',
+    }).json()
+    j_cloud_2 = admin.post('/api/assets/pixel', data={
+        'draft_id': d_cloud_2['id'], 'version': d_cloud_2['version'], 'scheme': 'framevideo', 'voice': 'female',
+    }).json()
+    j_local_2 = admin.post('/api/assets/pixel', data={
+        'draft_id': d_local_2['id'], 'version': d_local_2['version'], 'scheme': 'pixel', 'voice': 'male',
+    }).json()
+
+    barrier = threading.Barrier(3, timeout=10)
+    state_lock = threading.Lock()
+    stats = {'active': 0, 'peak': 0, 'local_active': 0, 'local_peak': 0, 'second_local_blocked': None}
+
+    def fake_local(work, payload, stage, **_kw):
+        with state_lock:
+            stats['active'] += 1
+            stats['peak'] = max(stats['peak'], stats['active'])
+            stats['local_active'] += 1
+            stats['local_peak'] = max(stats['local_peak'], stats['local_active'])
+        try:
+            if payload['title'] == '本地渲染一':
+                # Verify a second local worker cannot preempt local slot while local-1 holds it
+                stats['second_local_blocked'] = (pixel_media.run_once(app, lane='local', slot='local') is False)
+                barrier.wait()
+            for filename, _ in pixel_media.OUTPUTS.values():
+                (work / filename).write_bytes(b'local-video')
+        finally:
+            with state_lock:
+                stats['active'] -= 1
+                stats['local_active'] -= 1
+
+    def fake_cloud(work, payload, stage, checkpoint, *, credentials, **_kw):
+        with state_lock:
+            stats['active'] += 1
+            stats['peak'] = max(stats['peak'], stats['active'])
+        try:
+            barrier.wait()
+            for filename, _ in pixel_media.OUTPUTS.values():
+                (work / filename).write_bytes(b'cloud-video')
+        finally:
+            with state_lock:
+                stats['active'] -= 1
+
+    monkeypatch.setattr(pixel_media, 'generate', fake_local)
+    monkeypatch.setattr(pixel_media, 'generate_framevideo', fake_cloud)
+
+    t_local = threading.Thread(target=pixel_media.run_once, kwargs={'app': app, 'lane': 'local', 'slot': 'local'})
+    t_c1 = threading.Thread(target=pixel_media.run_once, kwargs={'app': app, 'lane': 'cloud', 'slot': 'cloud-1'})
+    t_c2 = threading.Thread(target=pixel_media.run_once, kwargs={'app': app, 'lane': 'cloud', 'slot': 'cloud-2'})
+    for th in (t_local, t_c1, t_c2):
+        th.start()
+    for th in (t_local, t_c1, t_c2):
+        th.join(timeout=12)
+
+    # All 3 (1 local + 2 cloud) ran simultaneously while local slot stayed strictly 1
+    assert stats['peak'] == 3, stats
+    assert stats['local_peak'] == 1, stats
+    assert stats['second_local_blocked'] is True
+
+    # Remaining second local job completes cleanly once local slot is freed
+    assert pixel_media.run_once(app, lane='local', slot='local') is True
+    for d in (d_local_1, d_cloud_1, d_cloud_2, d_local_2):
+        st = admin.get('/api/assets/pixel', params={'draft_id': d['id'], 'version': d['version']}).json()
+        assert st['job']['status'] == 'ready', st
