@@ -8297,6 +8297,127 @@ aside.is-crm .nav-group button.active:before {
 }
 
 /* Workbench Parallel Entry Cards */
+.onboarding-guide-card {
+  background: linear-gradient(135deg, #f8fbff 0%, #f1f5fe 100%);
+  border: 1px solid #dbeafe;
+  border-radius: 16px;
+  padding: 16px 20px;
+  margin-bottom: 18px;
+}
+.onboarding-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.onboarding-guide-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 14px;
+  color: #0f172a;
+}
+.onboarding-guide-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+}
+.onboarding-steps-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+.onboarding-step-item {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.onboarding-step-item.is-current {
+  border-color: #3b82f6;
+  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.12);
+}
+.onboarding-step-item.is-done {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+}
+.onboarding-step-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.onboarding-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 700;
+}
+.onboarding-step-item.is-current .onboarding-step-num {
+  background: #2563eb;
+  color: #ffffff;
+}
+.onboarding-step-item.is-done .onboarding-step-num {
+  background: #16a34a;
+  color: #ffffff;
+}
+.onboarding-step-status {
+  font-size: 11.5px;
+  color: #64748b;
+}
+.onboarding-step-item.is-done .onboarding-step-status {
+  color: #15803d;
+  font-weight: 600;
+}
+.onboarding-step-item.is-current .onboarding-step-status {
+  color: #1d4ed8;
+  font-weight: 600;
+}
+.onboarding-step-item h4 {
+  margin: 0;
+  font-size: 14px;
+  color: #0f172a;
+}
+.onboarding-step-item p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #475569;
+  flex: 1;
+}
+.onboarding-step-item button {
+  align-self: flex-start;
+  margin-top: 4px;
+}
+@media (max-width: 1024px) {
+  .onboarding-steps-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 600px) {
+  .onboarding-steps-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .parallel-systems-section {
   display: grid;
   gap: 14px;

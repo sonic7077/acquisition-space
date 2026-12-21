@@ -83,7 +83,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.language:
         kwargs['language'] = args.language
     else:
-        kwargs['initial_prompt'] = '如果是中文口播，请按原话使用简体中文逐字记录。'
+        kwargs['initial_prompt'] = (
+            '以下是简体中文口播，请按原话使用简体中文和规范标点逐字记录。'
+            '常见专业词：百万医疗险、重疾险、意外险、防癌险、癌症复发险、定期寿险、增额终身寿险、年金险、税优健康险、'
+            '免赔额、等待期、核保、健康告知、保额、保费、理赔、续保、保证续保、社保、医保、门诊、住院、豁免。'
+        )
 
     _emit_progress(1, '识别语音')
     try:

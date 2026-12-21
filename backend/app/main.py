@@ -3360,9 +3360,34 @@ def create_app(data_dir=None):
         def scoped(kind):
             return [r for r in visible(db, user, kind) if not ip_id or r.ip_id == ip_id]
         drafts = scoped('drafts')
+        knowledge_rows = visible(db, user, 'knowledge')
+        has_boss_manual = any(
+            (r.payload or {}).get('category_id') == 'owner-manual'
+            or str((r.payload or {}).get('category_path') or '').startswith('1-老板说明书')
+            for r in knowledge_rows
+        ) or bool(visible(db, user, 'writers'))
+        materials_count = len(scoped('materials'))
+        approved_drafts = sum(r.payload.get('status') == 'approved' for r in drafts)
+        media_or_publish_count = len(scoped('assets')) + len(scoped('schedules'))
         from .crm import get_crm_dashboard_summary
         crm_summary = get_crm_dashboard_summary(db, user) if has_feature(db, user, 'crm-overview') else None
-        return {'pending': sum(r.payload.get('status') != 'approved' for r in drafts), 'shooting': sum(r.payload.get('status') == 'approved' for r in drafts), 'knowledge': len(visible(db, user, 'knowledge')), 'leads': sum(r.payload.get('contactable', True) is not False for r in scoped('leads')), 'jobs': len(scoped('jobs')), 'integrations': '外部集成尚未真实验证', 'worker': (folder / 'worker-heartbeat').read_text() if (folder / 'worker-heartbeat').exists() else None, 'crm': crm_summary}
+        return {
+            'pending': sum(r.payload.get('status') != 'approved' for r in drafts),
+            'shooting': approved_drafts,
+            'knowledge': len(knowledge_rows),
+            'leads': sum(r.payload.get('contactable', True) is not False for r in scoped('leads')),
+            'jobs': len(scoped('jobs')),
+            'integrations': '外部集成尚未真实验证',
+            'worker': (folder / 'worker-heartbeat').read_text() if (folder / 'worker-heartbeat').exists() else None,
+            'crm': crm_summary,
+            'onboarding': {
+                'has_boss_manual': has_boss_manual,
+                'materials_count': materials_count,
+                'drafts_count': len(drafts),
+                'approved_drafts': approved_drafts,
+                'media_or_publish_count': media_or_publish_count,
+            },
+        }
 
     from .integrations.routes import register
     register(app, get_db, current, audit)

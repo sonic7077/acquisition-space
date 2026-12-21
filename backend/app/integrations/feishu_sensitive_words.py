@@ -14,6 +14,8 @@ SNAPSHOT_ID = 'feishu-sensitive-words'
 REFRESH_INTERVAL = 300
 _refresh_lock = Lock()
 FIELDS = {'title': '标题', 'cover': '封面字', 'body': '正文', 'publish_copy': '简述'}
+# Legitimate everyday domain terms explicitly excluded from Feishu sensitive-word blocking.
+IGNORED_SENSITIVE_WORDS: frozenset[str] = frozenset({'孩子'})
 
 
 def binding(settings):
@@ -54,7 +56,7 @@ def read_words(app, settings):
         for row in api.items(path + '/records'):
             cells = row.get('fields') or {}
             word = cell_text(cells.get('词'))
-            if word:
+            if word and normalize(word) not in IGNORED_SENSITIVE_WORDS:
                 words.setdefault(word, {'word': word, 'replacement': cell_text(cells.get('替换词')),
                                         'note': cell_text(cells.get('说明'))})
         return list(words.values())
@@ -104,6 +106,8 @@ def matches_in(payload, words):
     for item in words:
         # Words from Feishu are literal phrases, regardless of regex punctuation.
         needle = normalize(item['word'])
+        if not needle or needle in IGNORED_SENSITIVE_WORDS:
+            continue
         locations = [label for label, value in fields.items() if needle in value]
         if locations:
             matches.append({**item, 'fields': locations})

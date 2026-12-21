@@ -116,7 +116,7 @@ export default function Topics(
   const [pulse, setPulse] = useState(0),
     [service, setService] = useState<Row>({}),
     [keywords, setKeywords] = useState(''),
-    [advanced, setAdvanced] = useState(true),
+    [advanced, setAdvanced] = useState(false),
     [busy, setBusy] = useState(false),
     [platforms, setPlatforms] = useState(DEFAULT_PLATFORMS),
     [limitDrafts, setLimitDrafts] = useState(DEFAULT_LIMITS),
@@ -126,7 +126,7 @@ export default function Topics(
     [douyinSearchMode, setDouyinSearchMode] = useState<'video' | 'low_fan_v3' | 'general'>('general'),
     [douyinLabelType, setDouyinLabelType] = useState<'0' | '1' | '2' | '3' | '4'>('1'),
     [durationFilter, setDurationFilter] = useState<'all' | 'short' | 'medium' | 'long'>('all'),
-    [lowFanOnly, setLowFanOnly] = useState(false),
+    [lowFanOnly, setLowFanOnly] = useState(true),
     [publishMenuOpen, setPublishMenuOpen] = useState(false),
     [customDaysDraft, setCustomDaysDraft] = useState(''),
     [customDaysError, setCustomDaysError] = useState(''),
@@ -992,76 +992,127 @@ export default function Topics(
             </div>
           </div>
 
-          <div className="topic-api-params-row">
-            <div className="field">
-              <div className="topic-field-label-row">
-                <label htmlFor="topic-sort-type">搜索排序</label>
-                <span className="topic-field-tip-wrap" tabIndex={0} data-tip-for="sort_type" aria-label="查看搜索排序说明">
+          {!onlyDouyinV3 && (
+            <div className="topic-prefilter-panel" style={{ padding: '10px 14px', marginTop: 12 }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <label className="check-row" style={{ margin: 0 }}>
+                  <input
+                    type="checkbox"
+                    checked={lowFanOnly}
+                    onChange={(e) => setLowFanOnly(e.target.checked)}
+                  />
+                  <span><strong>优先筛选小号高赞爆款</strong>（推荐 · 普通人更好跟拍）</span>
+                </label>
+                <span
+                  className="topic-field-tip-wrap"
+                  tabIndex={0}
+                  data-tip-for="low-fan-only"
+                  aria-label="查看低粉爆款说明与系统配置"
+                >
                   <HelpCircle size={14} className="topic-field-tip-icon" />
                   <span className="topic-field-tip-pop tip-align-left tip-wide" role="tooltip">
-                    综合排序：按平台算法综合评估内容相关性、点赞、评论、完播与时效后的默认推荐排序，最贴近用户在 App 中直接搜索看到的结果；也可切换为最多点赞、最新发布、最多评论或最多收藏。
+                    <span style={{ display: 'block', lineHeight: 1.5, marginBottom: 6, color: '#e2e8f0' }}>
+                      优先挑选粉丝不多但点赞高的黑马爆款——不靠大 V 粉丝基数，新手照着拍更容易出效果。
+                    </span>
+                    <strong style={{ display: 'block', color: '#fff', fontSize: 11.5, marginBottom: 4 }}>系统设置 · 低粉爆款配置</strong>
+                    {lowFanPlatformSummary.map((item) => (
+                      <span key={item.id} style={{ display: 'block', lineHeight: 1.55 }}>
+                        {item.label}：{item.text}
+                      </span>
+                    ))}
                   </span>
                 </span>
               </div>
-              <select id="topic-sort-type" value={sortType} onChange={(e) => setSortType(e.target.value as any)}>
-                <option value="0">综合排序</option>
-                <option value="1">最多点赞（推荐找爆款）</option>
-                <option value="2">最新发布</option>
-                <option value="comment">最多评论</option>
-                <option value="collect">最多收藏</option>
-              </select>
             </div>
-            {platforms.includes('douyin') && (
+          )}
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginTop: 12 }}>
+            <button
+              type="button"
+              className="text-button topic-advanced-button"
+              style={{ margin: 0 }}
+              onClick={() => setAdvanced(!advanced)}
+              aria-expanded={advanced}
+              aria-controls="topic-options"
+            >
+              <SlidersHorizontal size={14} />
+              高级采集参数（默认推荐，新手无需修改）{advanced ? ' · 收起' : ' · 展开'}
+            </button>
+            {!advanced && (
+              <span className="muted" style={{ fontSize: 12 }}>
+                当前默认：{sortType === '0' ? '综合排序' : sortType === '1' ? '最多点赞' : sortType === '2' ? '最新发布' : sortType === 'comment' ? '最多评论' : '最多收藏'}
+                {' · '}每词 {limits.pages} 页 · {limits.max_videos} 作品 · {limits.comment_limit} 评论
+              </span>
+            )}
+          </div>
+          {showLimitErrors && invalidLimits.length > 0 && <p className="error-text" role="alert">请检查采集范围中的数字。</p>}
+          <div id="topic-options" className={'topic-options ' + (!advanced ? 'is-collapsed' : '')}>
+            <div className="topic-api-params-row" style={{ gridColumn: '1 / -1', marginTop: 4 }}>
               <div className="field">
                 <div className="topic-field-label-row">
-                  <label htmlFor="topic-douyin-mode">抖音搜索模式</label>
-                  <span className="topic-field-tip-wrap" tabIndex={0} data-tip-for="douyin_search_mode" aria-label="查看抖音搜索模式说明">
+                  <label htmlFor="topic-sort-type">搜索排序</label>
+                  <span className="topic-field-tip-wrap" tabIndex={0} data-tip-for="sort_type" aria-label="查看搜索排序说明">
                     <HelpCircle size={14} className="topic-field-tip-icon" />
-                    <span className="topic-field-tip-pop tip-wide" role="tooltip">
-                      综合搜索：抖音默认全量综合检索模式，召回范围最广、适合通用兜底；返回结果默认不带作者粉丝数，入库时会额外补查博主详情。「视频爆款搜」与「官方低粉爆款直搜」则自带粉丝数，更省额度。
+                    <span className="topic-field-tip-pop tip-align-left tip-wide" role="tooltip">
+                      综合排序：按平台算法综合评估内容相关性、点赞、评论、完播与时效后的默认推荐排序，最贴近用户在 App 中直接搜索看到的结果；也可切换为最多点赞、最新发布、最多评论或最多收藏。
                     </span>
                   </span>
                 </div>
-                <select
-                  id="topic-douyin-mode"
-                  value={douyinSearchMode}
-                  onChange={(e) => {
-                    const next = e.target.value as 'video' | 'low_fan_v3' | 'general';
-                    setDouyinSearchMode(next);
-                  }}
-                >
-                  <option value="general">综合搜索</option>
-                  <option value="video">视频爆款搜（自带粉丝，省额度）</option>
-                  <option value="low_fan_v3">官方低粉爆款直搜（抖音精选）</option>
+                <select id="topic-sort-type" value={sortType} onChange={(e) => setSortType(e.target.value as any)}>
+                  <option value="0">综合排序</option>
+                  <option value="1">最多点赞（推荐找爆款）</option>
+                  <option value="2">最新发布</option>
+                  <option value="comment">最多评论</option>
+                  <option value="collect">最多收藏</option>
                 </select>
               </div>
-            )}
-            {platforms.includes('douyin') && douyinSearchMode === 'low_fan_v3' && (
-              <Field label="抖音精选标签">
-                <select value={douyinLabelType} onChange={(e) => setDouyinLabelType(e.target.value as any)}>
-                  <option value="1">低粉爆款（官方认证）</option>
-                  <option value="4">高点赞率</option>
-                  <option value="2">高完播率</option>
-                  <option value="3">高涨粉率</option>
-                  <option value="0">不限标签</option>
-                </select>
-              </Field>
-            )}
-            {(platforms.includes('douyin') || platforms.includes('wechat_channels')) && (
-              <Field label="视频时长">
-                <select value={durationFilter} onChange={(e) => setDurationFilter(e.target.value as any)}>
-                  <option value="all">不限时长</option>
-                  <option value="short">短视频（1分钟以内）</option>
-                  <option value="medium">中长干货（1–5分钟）</option>
-                  <option value="long">深度长视频（5分钟以上）</option>
-                </select>
-              </Field>
-            )}
-          </div>
-
-          <button type="button" className="text-button topic-advanced-button" onClick={() => setAdvanced(!advanced)} aria-expanded={advanced} aria-controls="topic-options"><SlidersHorizontal size={14} />采集范围与入库前爆款过滤{advanced ? ' · 收起' : ' · 展开'}</button>
-          {showLimitErrors && invalidLimits.length > 0 && <p className="error-text" role="alert">请检查采集范围中的数字。</p>}
-          <div id="topic-options" className={'topic-options ' + (!advanced ? 'is-collapsed' : '')}>
+              {platforms.includes('douyin') && (
+                <div className="field">
+                  <div className="topic-field-label-row">
+                    <label htmlFor="topic-douyin-mode">抖音搜索模式</label>
+                    <span className="topic-field-tip-wrap" tabIndex={0} data-tip-for="douyin_search_mode" aria-label="查看抖音搜索模式说明">
+                      <HelpCircle size={14} className="topic-field-tip-icon" />
+                      <span className="topic-field-tip-pop tip-wide" role="tooltip">
+                        综合搜索：抖音默认全量综合检索模式，召回范围最广、适合通用兜底；返回结果默认不带作者粉丝数，入库时会额外补查博主详情。「视频爆款搜」与「官方低粉爆款直搜」则自带粉丝数，更省额度。
+                      </span>
+                    </span>
+                  </div>
+                  <select
+                    id="topic-douyin-mode"
+                    value={douyinSearchMode}
+                    onChange={(e) => {
+                      const next = e.target.value as 'video' | 'low_fan_v3' | 'general';
+                      setDouyinSearchMode(next);
+                    }}
+                  >
+                    <option value="general">综合搜索</option>
+                    <option value="video">视频爆款搜（自带粉丝，省额度）</option>
+                    <option value="low_fan_v3">官方低粉爆款直搜（抖音精选）</option>
+                  </select>
+                </div>
+              )}
+              {platforms.includes('douyin') && douyinSearchMode === 'low_fan_v3' && (
+                <Field label="抖音精选标签">
+                  <select value={douyinLabelType} onChange={(e) => setDouyinLabelType(e.target.value as any)}>
+                    <option value="1">低粉爆款（官方认证）</option>
+                    <option value="4">高点赞率</option>
+                    <option value="2">高完播率</option>
+                    <option value="3">高涨粉率</option>
+                    <option value="0">不限标签</option>
+                  </select>
+                </Field>
+              )}
+              {(platforms.includes('douyin') || platforms.includes('wechat_channels')) && (
+                <Field label="视频时长">
+                  <select value={durationFilter} onChange={(e) => setDurationFilter(e.target.value as any)}>
+                    <option value="all">不限时长</option>
+                    <option value="short">短视频（1分钟以内）</option>
+                    <option value="medium">中长干货（1–5分钟）</option>
+                    <option value="long">深度长视频（5分钟以上）</option>
+                  </select>
+                </Field>
+              )}
+            </div>
             {LIMIT_FIELDS.map((field) => {
               const { key, label, min, max, tip } = field;
               const id = 'topic-limit-' + key;
@@ -1088,37 +1139,6 @@ export default function Topics(
                 </small>
               </div>;
             })}
-
-            {!onlyDouyinV3 && (
-            <div className="topic-prefilter-panel" style={{ padding: '10px 14px' }}>
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                <label className="check-row" style={{ margin: 0 }}>
-                  <input
-                    type="checkbox"
-                    checked={lowFanOnly}
-                    onChange={(e) => setLowFanOnly(e.target.checked)}
-                  />
-                  <span>仅保留低粉高赞爆款</span>
-                </label>
-                <span
-                  className="topic-field-tip-wrap"
-                  tabIndex={0}
-                  data-tip-for="low-fan-only"
-                  aria-label="查看系统设置的低粉爆款筛选配置"
-                >
-                  <HelpCircle size={14} className="topic-field-tip-icon" />
-                  <span className="topic-field-tip-pop tip-align-left tip-wide" role="tooltip">
-                    <strong style={{ display: 'block', color: '#fff', fontSize: 11.5, marginBottom: 4 }}>系统设置 · 低粉爆款配置</strong>
-                    {lowFanPlatformSummary.map((item) => (
-                      <span key={item.id} style={{ display: 'block', lineHeight: 1.55 }}>
-                        {item.label}：{item.text}
-                      </span>
-                    ))}
-                  </span>
-                </span>
-              </div>
-            </div>
-            )}
           </div>
           <div className="topic-search-footer">
             <div className="topic-search-meta">

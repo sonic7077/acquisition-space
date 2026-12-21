@@ -667,3 +667,57 @@ def test_local_asr_busy_lock_retries_automatically_without_immediate_failure(set
     assert transcript.run_next_transcript(app)
     done = client.get(url).json()
     assert done['status'] == 'completed' and done['text'] == '等待后本机转写成功。'
+
+
+def test_asr_llm_proofreading_fixes_typos_and_safely_falls_back(setup, monkeypatch):
+    from backend.app.integrations import transcript
+
+    app, client, _, _ip = setup
+    raw = '给孩子买百万一聊显和重及显先看免陪额和等待其别光看宝额数字'
+
+    # 1. When LLM model is disabled/unconfigured, returns raw text unchanged
+    assert transcript.polish_asr_transcript(app, raw, title='宝宝保险怎么买') == raw
+
+    # 2. Enable LLM model and verify typo proofreading works cleanly
+    assert client.put('/api/settings', json={
+        'model': {'base_url': 'https://example.org/v1', 'model': 'test-llm', 'api_key': 'secret-key', 'enabled': True},
+    }).status_code == 200
+
+    corrected = '给孩子买百万医疗险和重疾险，先看免赔额和等待期，别光看保额数字。'
+    monkeypatch.setattr(
+        'backend.app.credits.post_chat_completions',
+        lambda *args, **kwargs: httpx.Response(200, json={'choices': [{'message': {'content': corrected}}]}),
+    )
+    assert transcript.polish_asr_transcript(app, raw, title='宝宝保险怎么买') == corrected
+
+    # 3. If LLM tries to over-summarize (< 72% length), safety guard preserves original raw text
+    monkeypatch.setattr(
+        'backend.app.credits.post_chat_completions',
+        lambda *args, **kwargs: httpx.Response(200, json={'choices': [{'message': {'content': '买医疗险看免赔额。'}}]}),
+    )
+    assert transcript.polish_asr_transcript(app, raw, title='宝宝保险怎么买') == raw
+
+    # 4. If LLM fails with HTTP 500, silently falls back to raw text without raising
+    monkeypatch.setattr(
+        'backend.app.credits.post_chat_completions',
+        lambda *args, **kwargs: httpx.Response(500, text='server error'),
+    )
+    assert transcript.polish_asr_transcript(app, raw, title='宝宝保险怎么买') == raw
+
+
+def test_sensitive_words_excludes_child_term_and_dashboard_onboarding(setup):
+    from backend.app.integrations.feishu_sensitive_words import matches_in
+
+    _app, client, _, _ip = setup
+    words = [
+        {'word': '孩子', 'replacement': '学生', 'note': '同上'},
+        {'word': '100%理赔', 'replacement': '按条款理赔', 'note': '违规承诺'},
+    ]
+    hits = matches_in({'title': '给孩子买保险指南', 'body': '孩子保障方案不承诺100%理赔。'}, words)
+    assert [m['word'] for m in hits] == ['100%理赔']
+
+    dash = client.get('/api/dashboard')
+    assert dash.status_code == 200
+    ob = dash.json().get('onboarding')
+    assert isinstance(ob, dict)
+    assert set(ob.keys()) >= {'has_boss_manual', 'materials_count', 'drafts_count', 'approved_drafts', 'media_or_publish_count'}
