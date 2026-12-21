@@ -130,10 +130,12 @@ def test_knowledge_custom_directories_crud_and_file_transfer(tmp_path):
         assert [c['name'] for c in cases_node['children']] == ['踩坑经验', '客户案例', '我的故事', '行业金句']
         # Custom child under 2-产品库 is preserved!
         assert any(c['id'] == cat_food_id for c in restored_resp['categories'])
-        # Built-in 高端医疗险 under 医疗险 is present and protected against deletion
+        # Built-in 高端医疗险 & 癌症复发险 under 医疗险 are present and protected against deletion
         med_node = next(n for n in next(x for x in restored_resp['tree'] if x['id'] == 'products')['children'] if n['id'] == 'product-medical')
         assert any(c['id'] == 'product-medical-high-end' and c['name'] == '高端医疗险' for c in med_node['children'])
+        assert any(c['id'] == 'product-medical-cancer-recurrence' and c['name'] == '癌症复发险' for c in med_node['children'])
         assert admin.delete('/api/knowledge/categories/product-medical-high-end').status_code == 422
+        assert admin.delete('/api/knowledge/categories/product-medical-cancer-recurrence').status_code == 422
 
         # Old built-in name 快返养老年金险 in persisted custom tree is migrated to 快返年金险
         with app.state.Session.begin() as db:

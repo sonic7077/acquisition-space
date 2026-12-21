@@ -169,7 +169,7 @@ def test_product_catalog_and_migration_preserve_document_and_manual_move(env):
     products = next(node for node in catalog['tree'] if node['id'] == 'products')
     assert {node['name']: [child['name'] for child in node['children']] for node in products['children']} == {
         '意外险': ['小意外险', '大意外险'],
-        '医疗险': ['常规医疗险', '简易健告医疗险', '免健告医疗险', '防癌医疗险', '税优医疗/防癌险', '高端医疗险'],
+        '医疗险': ['常规医疗险', '简易健告医疗险', '免健告医疗险', '防癌医疗险', '税优医疗/防癌险', '高端医疗险', '癌症复发险'],
         '重疾险': ['一年期重疾险', '长期/终身重疾险'],
         '定期寿险': [],
         '终身寿险': ['增额终身寿险', '杠杆终身寿险'],
@@ -177,12 +177,16 @@ def test_product_catalog_and_migration_preserve_document_and_manual_move(env):
         '护理险': ['常规护理险', '税优护理险'],
         '财产险': [],
     }
-    assert sum(node['leaf'] for node in catalog['categories'] if node['path'].startswith('2-产品库/')) == 19
+    assert sum(node['leaf'] for node in catalog['categories'] if node['path'].startswith('2-产品库/')) == 20
     assert infer('原库/产品库/医疗险/税优医疗/防癌险/条款.md')['category_id'] == 'product-medical-tax'
     assert infer('原库/产品库/医疗险/高端医疗险/条款.md')['category_id'] == 'product-medical-high-end'
+    assert infer('原库/产品库/医疗险/癌症复发险/条款.md')['category_id'] == 'product-medical-cancer-recurrence'
     high_end = next(node for node in catalog['categories'] if node['id'] == 'product-medical-high-end')
     assert high_end['builtin'] is True and high_end['deletable'] is False and high_end['leaf'] is True
     assert client.delete('/api/knowledge/categories/product-medical-high-end').status_code == 422
+    recurrence = next(node for node in catalog['categories'] if node['id'] == 'product-medical-cancer-recurrence')
+    assert recurrence['builtin'] is True and recurrence['deletable'] is False and recurrence['leaf'] is True
+    assert client.delete('/api/knowledge/categories/product-medical-cancer-recurrence').status_code == 422
 
     title = '医疗险直付绿通续保常问问题'
     with app.state.Session.begin() as db:
