@@ -5,7 +5,7 @@ test('知识目录树、强制末级导入、预览目的地、目录移动与�
   await page.route('**/api/ips', route => route.fulfill({json:[]}));
   await page.goto('/');await page.getByLabel("用户名").fill("admin");await page.getByLabel("密码",{exact:true}).fill("admin");await page.getByRole('button',{name:'进入工作台'}).click();await page.getByRole('button',{name:'知识库',exact:true}).click();
   await expect(page.getByLabel('目标IP',{exact:true})).toHaveCount(0);
-  await expect(page.getByRole('button',{name:'上传文件 / ZIP',exact:true})).toBeDisabled();
+  await expect(page.getByRole('button',{name:'上传文件',exact:true})).toBeDisabled();
   const tree=page.getByRole('navigation',{name:'知识库目录'});
   await expect(tree).toContainText('2-产品库');
   await expect(tree).toContainText('5-方法论库');
@@ -16,8 +16,8 @@ test('知识目录树、强制末级导入、预览目的地、目录移动与�
   await expect(page.getByRole('button',{name:'上传知识库目录',exact:true})).toBeDisabled();
   await page.getByRole('button',{name:'目录 2-产品库/重疾险/长期/终身重疾险',exact:true}).click();
   await expect(page.getByLabel('导入末级目录',{exact:true})).toHaveValue('product-critical-long-term');
-  await expect(page.getByRole('button',{name:'上传文件 / ZIP',exact:true})).toBeEnabled();
-  const chooser=page.waitForEvent('filechooser');await page.getByRole('button',{name:'上传文件 / ZIP',exact:true}).click();
+  await expect(page.getByRole('button',{name:'上传文件',exact:true})).toBeEnabled();
+  const chooser=page.waitForEvent('filechooser');await page.getByRole('button',{name:'上传文件',exact:true}).click();
   const previewRequest=page.waitForRequest(r=>r.url().endsWith('/api/knowledge/preview'));
   await(await chooser).setFiles({name:'保障说明.md',mimeType:'text/markdown',buffer:Buffer.from('重疾险保障责任必须核对实际合同条款。')});
   expect((await previewRequest).postData()).not.toContain('name="ip_id"');
@@ -72,7 +72,7 @@ test('自定义增减知识库目录并支持单条与批量转移已导入文�
 
   // 2. Import 2 files into the newly created custom directory
   const chooser = page.waitForEvent('filechooser');
-  await page.getByRole('button', { name: '上传文件 / ZIP', exact: true }).click();
+  await page.getByRole('button', { name: '上传文件', exact: true }).click();
   await (await chooser).setFiles([
     { name: '猫粮配料指南.md', mimeType: 'text/markdown', buffer: Buffer.from('猫粮配料表前三位优先鲜肉。') },
     { name: '幼犬喂养手册.md', mimeType: 'text/markdown', buffer: Buffer.from('幼犬少食多餐防软便。') },

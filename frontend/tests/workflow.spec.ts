@@ -73,7 +73,7 @@ test("管理员完成知识上传、写手、审稿、排期和模型设置", as
   await page.getByRole("button", { name: "知识库", exact: true }).click();
   await page.getByLabel("导入末级目录", { exact: true }).selectOption("product-medical-standard");
   const chooser = page.waitForEvent("filechooser");
-  await page.getByRole("button", { name: "上传文件 / ZIP" }).click();
+  await page.getByRole("button", { name: "上传文件" }).click();
   await (
     await chooser
   ).setFiles({

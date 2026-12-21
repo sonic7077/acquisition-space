@@ -25,7 +25,7 @@ from .db import (
     database, now, uid, as_record, business_today, live_record, mark_deleted,
 )
 from .security import password_hash, password_ok, public_user, admin_only, approver, active_ip, can_ip, require_ip, SecretStore, ROLES, can_access_owner, can_record, require_record, sharing_key
-from .knowledge import expand_uploads, MAX_BATCH, MAX_FILE, shared_documents, template_text, verified_document
+from .knowledge import expand_uploads, MAX_BATCH, MAX_FILE, MAX_FILES, shared_documents, template_text, verified_document
 from .writing import (
     DRAFT_LIMITS, DRAFT_TEXT_INSTRUCTION, SKILLS, build_context, clean_format_markers,
     draft_checks, is_generic_draft, length_instruction, reference_context, relative_length_ranges, transcript_available, video_publish_copy,
@@ -1563,23 +1563,24 @@ def create_app(data_dir=None):
         with Session() as db:
             auth_user = authenticated_user(request, db)
             destination = kb_leaf_for(db, auth_user, category_id)
-        if len(files) > 200:
-            raise HTTPException(422, '每批最多200个文件')
+        if len(files) > MAX_FILES * 5:
+            raise HTTPException(422, f'每次批量上传不超过 {MAX_FILES} 个文件')
         uploads = []
         total_upload_bytes = 0
         for file in files:
             remaining = MAX_BATCH - total_upload_bytes
             if remaining < 0:
-                raise HTTPException(422, '批次超过80MB或200个文件')
+                raise HTTPException(422, f'批次总大小超过限制（单文件上限 50MB，每批不超过 {MAX_FILES} 个文件）')
             raw = file.file.read(min(MAX_FILE, remaining) + 1)
             if len(raw) > MAX_FILE:
-                raise HTTPException(422, '单文件上限20MB')
+                raise HTTPException(422, f'文件「{file.filename or "未命名"}」超过单文件 50MB 上限，已禁止整批导入')
             total_upload_bytes += len(raw)
             if total_upload_bytes > MAX_BATCH:
-                raise HTTPException(422, '批次超过80MB或200个文件')
+                raise HTTPException(422, f'批次总大小超过限制（单文件上限 50MB，每批不超过 {MAX_FILES} 个文件）')
             uploads.append((file.filename or 'unknown', raw))
         ignored = []
-        items = expand_uploads(uploads, ignored)
+        kb_files_dir = app.state.data_dir / 'knowledge-files'
+        items = expand_uploads(uploads, ignored, file_store_dir=kb_files_dir)
         with Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             try:
@@ -1595,8 +1596,26 @@ def create_app(data_dir=None):
                 db.commit()
             except Exception:
                 db.rollback()
+                for item in items:
+                    fid = item.get('kb_file_id')
+                    if fid and Path(fid).name == fid:
+                        try:
+                            (kb_files_dir / fid).unlink(missing_ok=True)
+                        except OSError:
+                            pass
                 raise
-        return {'id': row_id, 'ip_id': row_ip_id, **destination, 'ignored': ignored, 'items': [{k: v for k, v in d.items() if k != 'text'} | {'preview': d['text'][:500]} for d in items]}
+        return {
+            'id': row_id,
+            'ip_id': row_ip_id,
+            **destination,
+            'ignored': ignored,
+            'items': [
+                {k: v for k, v in d.items() if k != 'text'}
+                | {'preview': d['text'][:500]}
+                | ({'preview_url': f'/api/knowledge/batch/{row_id}/file/{d["kb_file_id"]}'} if d.get('kb_file_id') else {})
+                for d in items
+            ],
+        }
 
     @app.post('/api/knowledge/confirm')
     def confirm(data: dict, user=Depends(current), db=Depends(get_db)):
@@ -1649,6 +1668,34 @@ def create_app(data_dir=None):
     from .writing_evolution import register as register_writing_evolution
     register_writing_evolution(app, get_db, current, audit)
 
+    @app.get('/api/knowledge/batch/{batch_id}/file/{file_id}')
+    def batch_knowledge_file(batch_id: str, file_id: str, user=Depends(current), db=Depends(get_db)):
+        batch = row_for(db, user, batch_id, 'import_batch')
+        if '/' in file_id or '\\' in file_id or '..' in file_id or Path(file_id).name != file_id:
+            raise HTTPException(404, '预览文件不存在')
+        item = next((it for it in (batch.payload.get('items') or []) if it.get('kb_file_id') == file_id), None)
+        if not item:
+            raise HTTPException(404, '预览文件不存在')
+        path = app.state.data_dir / 'knowledge-files' / file_id
+        if not path.is_file():
+            raise HTTPException(404, '预览文件不存在')
+        return FileResponse(path, media_type=item.get('mime_type') or 'application/octet-stream')
+
+    @app.get('/api/knowledge/{key}/file')
+    def document_file(key: str, inline: bool = False, user=Depends(current), db=Depends(get_db)):
+        row = row_for(db, user, key, 'knowledge')
+        fid = str((row.payload or {}).get('kb_file_id') or '').strip()
+        if not fid or '/' in fid or '\\' in fid or '..' in fid or Path(fid).name != fid:
+            raise HTTPException(404, '该知识资料无原始图片文件')
+        path = app.state.data_dir / 'knowledge-files' / fid
+        if not path.is_file():
+            raise HTTPException(404, '原始图片文件不存在')
+        mime = (row.payload or {}).get('mime_type') or 'application/octet-stream'
+        fname = (row.payload or {}).get('file_name') or f'{row.payload.get("title") or "image"}{path.suffix}'
+        if inline:
+            return FileResponse(path, media_type=mime)
+        return FileResponse(path, media_type=mime, filename=fname)
+
     @app.get('/api/knowledge/{key}')
     def document(key: str, user=Depends(current), db=Depends(get_db)):
         return public_record(db, user, row_for(db, user, key, 'knowledge'))
@@ -1680,8 +1727,20 @@ def create_app(data_dir=None):
     def delete_document(key: str, user=Depends(current), db=Depends(get_db)):
         approver(user)
         row = row_for(db, user, key, 'knowledge', write=True)
+        kb_file_id = str((row.payload or {}).get('kb_file_id') or '').strip()
         invalidate_knowledge_references(db, key, remove=True)
-        return delete_record(db, user, row, '知识资料')
+        result = delete_record(db, user, row, '知识资料')
+        if kb_file_id and Path(kb_file_id).name == kb_file_id:
+            still_used = any(
+                live_record(other, 'knowledge') and (other.payload or {}).get('kb_file_id') == kb_file_id
+                for other in db.scalars(select(Record).where(Record.kind == 'knowledge'))
+            )
+            if not still_used:
+                try:
+                    (app.state.data_dir / 'knowledge-files' / kb_file_id).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return result
 
     @app.patch('/api/knowledge/{key}')
     def update_document(key: str, data: dict, user=Depends(current), db=Depends(get_db)):
@@ -3184,8 +3243,9 @@ def create_app(data_dir=None):
             raise HTTPException(422, '报表平台须与当前作品一致')
         if ip_id:
             require_ip(db, user, ip_id)
-        raw = file.file.read(MAX_FILE + 1)
-        if len(raw) > MAX_FILE:
+        metrics_max_file = 20 * 1024 * 1024
+        raw = file.file.read(metrics_max_file + 1)
+        if len(raw) > metrics_max_file:
             raise HTTPException(422, '报表上限20MB')
         if platform not in ('抖音', '视频号', '小红书', '哔哩哔哩', '公众号'):
             raise HTTPException(422, '不支持的平台')

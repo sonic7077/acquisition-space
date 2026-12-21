@@ -8,6 +8,7 @@ import CartoonLoading from "../components/CartoonLoading";
 import { type Ctx, useRowsState, verifiedKnowledge } from "../context";
 import KnowledgeDirectories, { CategoryCombobox, type KnowledgeCategory, type CategoryInfo } from "./KnowledgeDirectories";
 import KnowledgeImageLibrary from "./KnowledgeImageLibrary";
+import { KB_INPUT_ACCEPT, validateKnowledgeUploadsBeforeSend } from "../utils/knowledgeUploadCheck";
 export default function Knowledge(
   c: Ctx & { initialCategoryId?: string; onConsumeInitialCategory?: () => void },
 ) {
@@ -23,6 +24,7 @@ export default function Knowledge(
     [batch, setBatch] = useState<Row | null>(null),
     [doc, setDoc] = useState<Row | null>(null),
     [busy, setBusy] = useState(false),
+    [uploadError, setUploadError] = useState(""),
     [addDirModal, setAddDirModal] = useState<{ parentId: string; name: string } | null>(null),
     [renameDirModal, setRenameDirModal] = useState<{ info: CategoryInfo; name: string } | null>(null),
     [delDirModal, setDelDirModal] = useState<{ info: CategoryInfo; moveTo: string } | null>(null),
@@ -204,19 +206,36 @@ export default function Knowledge(
   async function preview(files: FileList | null) {
     if (!files?.length) return;
     if (!categories.some(c=>c.id===category&&c.leaf)) {c.notify("请先选择对应的末级目录");return;}
-    setBusy(true);
-    const form = new FormData();
-    form.append("category_id",category);
-    Array.from(files).forEach((f) =>
-      form.append("files", f, f.webkitRelativePath || f.name),
-    );
-    const result = await c.run(() =>
-      api("/knowledge/preview", { method: "POST", body: form }),
-    );
-    if (result) setBatch(result);
-    setBusy(false);
+    const list = Array.from(files);
     if (normal.current) normal.current.value = "";
     if (directory.current) directory.current.value = "";
+    setUploadError("");
+    setBusy(true);
+    try {
+      const check = await validateKnowledgeUploadsBeforeSend(list);
+      if (!check.ok) {
+        const previewList = check.errors.slice(0, 6).join("；");
+        const suffix = check.errors.length > 6 ? `（另有 ${check.errors.length - 6} 项未列出）` : "";
+        const msg = `校验未通过，已禁止整批导入：${previewList}${suffix}`;
+        setUploadError(msg);
+        c.notify(msg);
+        return;
+      }
+      const form = new FormData();
+      form.append("category_id", category);
+      list.forEach((f) =>
+        form.append("files", f, f.webkitRelativePath || f.name),
+      );
+      const result = await c.run(() =>
+        api("/knowledge/preview", { method: "POST", body: form }),
+      );
+      if (result) {
+        setUploadError("");
+        setBatch(result);
+      }
+    } finally {
+      setBusy(false);
+    }
   }
   const baseShown = rows.filter(
     (r) =>
@@ -317,7 +336,7 @@ export default function Knowledge(
       )}
       <Card
         title="接入已有知识库"
-        subtitle="选择共享知识库的末级目录，再上传文件、文件夹或ZIP。"
+        subtitle="选择共享知识库的末级目录，再上传文件或文件夹。"
       >
         <div className="import-layout">
           <div className="upload-info">
@@ -327,9 +346,9 @@ export default function Knowledge(
             <div>
               <h3>让写手读懂你的业务积累</h3>
               <p>
-                支持 Markdown、TXT、PDF、Word、CSV、JSON。
+                支持 Markdown、TXT、PDF、Word、CSV、JSON 及图片（PNG、JPG、JPEG、WebP、GIF、BMP）。
                 <br />
-                单文件20MB，每批200个文件、解压后80MB。扫描PDF请先OCR。
+                单文件控制在 50MB 以内，每次批量上传不超过 10 个文件；上传 ZIP 压缩包时会在传入系统前优先解压遍历校验全部文件，任一文件不符合规范则整批禁止导入。
               </p>
             </div>
           </div>
@@ -350,7 +369,7 @@ export default function Knowledge(
             <div className="button-row">
               <button disabled={busy||!category} onClick={() => normal.current?.click()}>
                 <Upload size={16} />
-                上传文件 / ZIP
+                上传文件
               </button>
               <button
                 disabled={busy||!category}
@@ -368,7 +387,7 @@ export default function Knowledge(
           multiple
           ref={normal}
           type="file"
-          accept=".md,.txt,.pdf,.docx,.csv,.json,.zip"
+          accept={KB_INPUT_ACCEPT}
           onChange={(e) => preview(e.target.files)}
         />
         <input
@@ -379,7 +398,12 @@ export default function Knowledge(
           {...({ webkitdirectory: "", directory: "" } as any)}
           onChange={(e) => preview(e.target.files)}
         />
-        {busy && <CartoonLoading compact text="正在提取文件并生成导入预览，请稍等…" />}
+        {busy && <CartoonLoading compact text="正在校验并提取文件，生成导入预览，请稍等…" />}
+        {uploadError && (
+          <p role="alert" className="error-text" style={{ marginTop: 10 }}>
+            {uploadError}
+          </p>
+        )}
         <Notice>
           每批文件归入同一个末级目录。写手根据文体和任务从共享库检索相关的已核验、未过期资料。
         </Notice>
@@ -529,9 +553,13 @@ export default function Knowledge(
                     </td>
                     <td>
                       <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-                        {r.crm_file_id && r.media_kind === "image" && (
+                        {(r.crm_file_id || r.kb_file_id) && r.media_kind === "image" && (
                           <img
-                            src={`/api/crm/files/${encodeURIComponent(r.crm_file_id)}?inline=1`}
+                            src={
+                              r.crm_file_id
+                                ? `/api/crm/files/${encodeURIComponent(r.crm_file_id)}?inline=1`
+                                : `/api/knowledge/${encodeURIComponent(r.id)}/file?inline=1`
+                            }
                             alt={r.title}
                             loading="lazy"
                             style={{
@@ -595,7 +623,7 @@ export default function Knowledge(
                         >
                           {r.media_kind === "image" ? "预览大图" : "查看内容"}
                         </button>
-                        {r.crm_file_id && (
+                        {r.crm_file_id ? (
                           <a
                             className="text-button"
                             href={`/api/crm/files/${encodeURIComponent(r.crm_file_id)}`}
@@ -604,7 +632,16 @@ export default function Knowledge(
                           >
                             <Download size={13} /> 下载原件
                           </a>
-                        )}
+                        ) : r.kb_file_id ? (
+                          <a
+                            className="text-button"
+                            href={`/api/knowledge/${encodeURIComponent(r.id)}/file`}
+                            download
+                            style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 3 }}
+                          >
+                            <Download size={13} /> 下载原图
+                          </a>
+                        ) : null}
                         {!r.read_only && (
                           <button
                             type="button"
@@ -660,6 +697,15 @@ export default function Knowledge(
               <div key={offset + i}>
                 <strong>{r.path}</strong>
                 <Badge value={r.duplicate ? "已存在，将跳过" : r.status} />
+                {r.media_kind === "image" && r.preview_url && (
+                  <div style={{ margin: "6px 0", background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 8, padding: 6, textAlign: "center" }}>
+                    <img
+                      src={r.preview_url}
+                      alt={r.file_name || r.title}
+                      style={{ maxWidth: "100%", maxHeight: 160, borderRadius: 4, objectFit: "contain" }}
+                    />
+                  </div>
+                )}
                 <p>{r.preview}</p>
               </div>
             ))}
@@ -690,12 +736,16 @@ export default function Knowledge(
             {doc.sent_at ? ` · ${doc.sent_at}` : ""}
             <br/>原始路径：{doc.path}
           </p>
-          {doc.crm_file_id && (
+          {(doc.crm_file_id || doc.kb_file_id) && (
             <div style={{ marginBottom: 12, display: "grid", gap: 8 }}>
               {doc.media_kind === "image" && (
                 <div style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 10, padding: 10, textAlign: "center" }}>
                   <img
-                    src={`/api/crm/files/${encodeURIComponent(doc.crm_file_id)}?inline=1`}
+                    src={
+                      doc.crm_file_id
+                        ? `/api/crm/files/${encodeURIComponent(doc.crm_file_id)}?inline=1`
+                        : `/api/knowledge/${encodeURIComponent(doc.id)}/file?inline=1`
+                    }
                     alt={doc.file_name || doc.title}
                     style={{ maxWidth: "100%", maxHeight: "55vh", borderRadius: 6, objectFit: "contain" }}
                   />
@@ -704,10 +754,14 @@ export default function Knowledge(
               <div>
                 <a
                   className="button-link primary"
-                  href={`/api/crm/files/${encodeURIComponent(doc.crm_file_id)}`}
+                  href={
+                    doc.crm_file_id
+                      ? `/api/crm/files/${encodeURIComponent(doc.crm_file_id)}`
+                      : `/api/knowledge/${encodeURIComponent(doc.id)}/file`
+                  }
                   download
                 >
-                  <Download size={14} /> 下载原文件（{doc.file_name || doc.title}）
+                  <Download size={14} /> {doc.crm_file_id ? "下载原文件" : "下载原图"}（{doc.file_name || doc.title}）
                 </a>
               </div>
             </div>
