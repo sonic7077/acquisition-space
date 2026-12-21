@@ -338,7 +338,8 @@ def infer_source_from_tags(
         src = str(rule.get('source') or '').strip()
         if kw and src and kw in tag_haystack:
             return src
-    return clean_tags[0][:30]
+    # Tag does not map to a traffic channel (e.g. `保险顾问`): keep the tag on the customer, source stays 微信私域
+    return '微信私域'
 
 
 def infer_source_from_text(

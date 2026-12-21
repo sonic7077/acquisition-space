@@ -106,11 +106,11 @@ function buildWorkbuddyExportPrompt(opts: {
       : `curl -fsSL "${bUrl}" -o ~/.workbuddy/crm_bootstrap.py && python3 ~/.workbuddy/crm_bootstrap.py`
     : "";
   const precheckLine = autoBootstrapCmd
-    ? `0. 【缺失或旧版技能自动安装/升级】先检查本机 ~/.workbuddy/skills/wechat-4x-decrypt/scripts/prepare_files.py 是否存在且包含 \`SKILL_VERSION = "1.2.0"\`：若不存在或版本较旧，请先调用 MCP 工具 crm_install_wechat_decrypt_skill（传 force=true），或直接执行一次 \`${autoBootstrapCmd}\` 自动下载安装/升级至 v1.2.0 并补齐依赖后再继续；若已是 v1.2.0 则直接跳过本步。\n`
-    : `0. 【缺失或旧版技能自动安装/升级】若本机尚未安装最新版 wechat-4x-decrypt v1.2.0（含 scripts/query_contacts_by_tag.py 与十类文件自动归档 scripts/prepare_files.py），请先调用 MCP 工具 crm_install_wechat_decrypt_skill（force=true）自动拉取并升级该技能后再继续。\n`;
+    ? `0. 【缺失或旧版技能自动安装/升级】先检查本机 ~/.workbuddy/skills/wechat-4x-decrypt/scripts/prepare_files.py 是否存在且包含 \`SKILL_VERSION = "1.2.1"\`：若不存在或版本较旧，请先调用 MCP 工具 crm_install_wechat_decrypt_skill（传 force=true），或直接执行一次 \`${autoBootstrapCmd}\` 自动下载安装/升级至 v1.2.1 并补齐依赖后再继续；若已是 v1.2.1 则直接跳过本步。\n`
+    : `0. 【缺失或旧版技能自动安装/升级】若本机尚未安装最新版 wechat-4x-decrypt v1.2.1（含 scripts/query_contacts_by_tag.py 与十类文件自动归档 scripts/prepare_files.py），请先调用 MCP 工具 crm_install_wechat_decrypt_skill（force=true）自动拉取并升级该技能后再继续。\n`;
 
   return (
-    `请使用 wechat-4x-decrypt 技能（v1.2.0），在微信保持登录的状态下，严格只根据「微信通讯录标签」导出 ${timeDesc} 内 ${scopeDesc} 的微信聊天记录与往来文件：\n` +
+    `请使用 wechat-4x-decrypt 技能（v1.2.1），在微信保持登录的状态下，严格只根据「微信通讯录标签」导出 ${timeDesc} 内 ${scopeDesc} 的微信聊天记录与往来文件：\n` +
     precheckLine +
     `1. 【仅按微信标签精准识别】解密数据库后，必须运行 \`python scripts/query_contacts_by_tag.py --decrypted-dir decrypted ${tagQueryArg} --json\` 从 contact.db（contact_label 表 + contact.extra_buffer 标签关联）精确筛出打了对应微信标签的联系人 wxid 与标签列表；严禁使用 query_messages.py --keywords 搜索聊天内容关键词，严禁按备注名或昵称模糊匹配，也不要导出任何群聊或未打对应标签的联系人；\n` +
     `2. 【三大媒体完整处理：语音转写 + 图片解密 + 其他文件分类归类整理】对每位命中标签的联系人，依次执行：\n` +
@@ -560,8 +560,8 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
     <>
       {/* STEP 1: One-Click Install wechat-4x-decrypt Skill into WorkBuddy */}
       <Card
-        title="第 1 步：一键安装 / 升级微信 4.x 导出技能到本机 WorkBuddy（v1.2.0）"
-        subtitle="自动将跨平台 wechat-4x-decrypt v1.2.0 技能（语音自动转文字 + 图片解密内嵌 + 其他往来文件十类智能分类归档）部署到 WorkBuddy"
+        title="第 1 步：一键安装 / 升级微信 4.x 导出技能到本机 WorkBuddy（v1.2.1）"
+        subtitle="自动将跨平台 wechat-4x-decrypt v1.2.1 技能（语音自动转文字 + 图片解密内嵌 + 其他往来文件十类智能分类归档）部署到 WorkBuddy"
         action={
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button onClick={() => void detectBridgeAndStatus()}>
@@ -595,8 +595,8 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             <strong style={{ color: decryptInstalled ? (decryptNeedsUpdate ? "#b45309" : "#0f766e") : undefined }}>
               {decryptInstalled
                 ? decryptNeedsUpdate
-                  ? `已安装 v${decryptVersion}（可升级 v1.2.0）`
-                  : `wechat-4x-decrypt v${decryptVersion || "1.2.0"} 已就绪`
+                  ? `已安装 v${decryptVersion}（可升级 v1.2.1）`
+                  : `wechat-4x-decrypt v${decryptVersion || "1.2.1"} 已就绪`
                 : "待一键安装到 WorkBuddy"}
             </strong>
             <small>支持语音转写、图片解密与往来文件十类自动归类</small>
@@ -640,9 +640,9 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
               {installingSkill
                 ? "正在安装技能到 WorkBuddy…"
                 : decryptNeedsUpdate
-                  ? "立即升级到 v1.2.0（新增文件分类归档）"
+                  ? "立即升级到 v1.2.1（新增文件分类归档）"
                   : decryptInstalled
-                    ? "重新安装 / 更新 wechat-4x-decrypt (v1.2.0)"
+                    ? "重新安装 / 更新 wechat-4x-decrypt (v1.2.1)"
                     : "一键安装微信导出 Skill 到 WorkBuddy"}
             </button>
             <button

@@ -151,6 +151,8 @@ def load_transcripts(trans_dir):
                 hits = [t for (a, b, t) in segs if a < e and b > s]
             if hits:
                 out[lid] = "".join(hits).strip()
+                if seg.get("ts") is not None:
+                    out[(lid, int(seg["ts"]))] = out[lid]
     return out, len(manifest)
 
 
@@ -376,12 +378,17 @@ def main():
     ap.add_argument("--no-files", action="store_true", help="跳过往来文件自动提取与分类归档")
     args = ap.parse_args()
 
-    db, table = find_msg_table(args.decrypted_dir, args.session)
-    if not db:
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from msg_shards import find_session_shards, load_session_messages
+    except Exception as exc:  # pragma: no cover
+        print(f"[NG] 缺少 msg_shards.py（请升级到 wechat-4x-decrypt v1.2.1）：{exc}")
+        return 1
+    shards = find_session_shards(args.decrypted_dir, args.session)
+    if not shards:
         print(f"[NG] 找不到会话表 Msg_<md5> : {args.session}")
         return 1
 
-    id2name = load_name2id(db)
     display = load_display_names(args.decrypted_dir, args.session)
     name = args.name or display.get(args.session, args.session)
     transcripts, trans_days = load_transcripts(args.trans_dir) if args.trans_dir else ({}, 0)
@@ -445,27 +452,21 @@ def main():
         print("[NG] --since/--until 格式应为 YYYY-MM-DD")
         return 1
 
-    con = open_ro(db)
-    rows = con.execute(
-        f'SELECT local_id, create_time, local_type, real_sender_id, message_content, '
-        f'WCDB_CT_message_content FROM "{table}" ORDER BY create_time, sort_seq'
-    ).fetchall()
-    con.close()
+    # Merge messages from ALL message_N.db shards (local_id is only unique per shard -> key = `<shard>:<local_id>`)
+    rows = load_session_messages(args.decrypted_dir, args.session, t_from=t_from, t_to=t_to)
 
     msgs = []
     voice_total = voice_done = 0
     img_total = img_done = 0
-    for lid, ts, lt, sid, mc, ct in rows:
-        if t_from is not None and ts < t_from:
-            continue
-        if t_to is not None and ts > t_to:
-            continue
+    for m_row in rows:
+        lid, ts, lt, mc, ct = m_row["lid"], m_row["ts"], m_row["lt"], m_row["mc"], m_row["ct"]
+        mkey = m_row["key"]
         content = decompress(mc, ct)
         text, kind = render(lt, content)
         if kind == "system" and not text:
             continue
 
-        user = id2name.get(sid, "")
+        user = m_row["sender"]
         if args.self_wxid and user == args.self_wxid:
             sender, side = "我", "me"
         elif user == args.session:
@@ -478,7 +479,7 @@ def main():
             voice_total += 1
             m = re.search(r'voicelength="(\d+)"', content)
             sec = int(m.group(1)) / 1000 if m else 0
-            trans = transcripts.get(lid, "")
+            trans = transcripts.get((lid, ts)) or transcripts.get(lid, "")
             if trans:
                 voice_done += 1
                 text = f"[语音 {sec:.0f}″] 转写：{trans}"
@@ -491,7 +492,7 @@ def main():
         img_rel = ""
         if (lt & 0xFFFFFFFF) == 3:
             img_total += 1
-            ent = images.get(str(lid))
+            ent = images.get(mkey) or images.get(str(lid))
             if ent and ent.get("file"):
                 img_rel = "images/" + ent["file"]
                 img_done += 1
@@ -499,7 +500,7 @@ def main():
         file_rel = ""
         file_cat = ""
         file_orig = ""
-        f_ent = exported_files.get(str(lid))
+        f_ent = exported_files.get(mkey) or exported_files.get(str(lid))
         if f_ent:
             file_cat = f_ent.get("category_label") or ""
             file_orig = f_ent.get("orig_name") or f_ent.get("file") or ""

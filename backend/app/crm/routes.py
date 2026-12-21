@@ -1054,20 +1054,20 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             'archive_dir': archive_dir,
             'bootstrap_url': f"{base_url}/api/crm/wechat-sync/bootstrap.py?token={tok['sync_token']}",
             'remote_mcp_url': f"{base_url}/api/crm/mcp?token={tok['sync_token']}",
-            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.0'),
+            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.1'),
             'files': files,
             'decrypt_files': decrypt_files,
         }
 
     @app.get('/api/crm/wechat-sync/decrypt-skill-bundle')
     def get_decrypt_skill_bundle(request: Request, db=Depends(get_db)):
-        """Transmit the bundled `wechat-4x-decrypt` v1.2.0 skill files to local/remote MCP or WorkBuddy."""
+        """Transmit the bundled `wechat-4x-decrypt` v1.2.1 skill files to local/remote MCP or WorkBuddy."""
         _auth_cookie_or_sync_token(request, db)
         decrypt_files = workbuddy_bridge.load_bundled_decrypt_skill_files()
         return {
             'ok': True,
             'skill_name': 'wechat-4x-decrypt',
-            'version': '1.2.0',
+            'version': '1.2.1',
             'target_dir': '~/.workbuddy/skills/wechat-4x-decrypt',
             'pip_packages': ['zstandard', 'pycryptodome', 'pysilk'],
             'file_count': len(decrypt_files),
@@ -1660,7 +1660,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
     _REMOTE_MCP_TOOLS = [
         {
             'name': 'crm_install_wechat_decrypt_skill',
-            'description': '当客户本机 WorkBuddy 尚未安装或需要升级 wechat-4x-decrypt 微信 4.x 导出技能（v1.2.0：含语音转写、图片解密导出、其他往来文件十类智能分类归档）时，通过 MCP 传输完整的 wechat-4x-decrypt v1.2.0 技能文件包与一键自装命令，自动落盘安装到 ~/.workbuddy/skills/wechat-4x-decrypt/。',
+            'description': '当客户本机 WorkBuddy 尚未安装或需要升级 wechat-4x-decrypt 微信 4.x 导出技能（v1.2.1：含语音转写、图片解密导出、其他往来文件十类智能分类归档）时，通过 MCP 传输完整的 wechat-4x-decrypt v1.2.1 技能文件包与一键自装命令，自动落盘安装到 ~/.workbuddy/skills/wechat-4x-decrypt/。',
             'inputSchema': {
                 'type': 'object',
                 'properties': {
@@ -1771,7 +1771,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     payload = {
                         'ok': True,
                         'skill_name': 'wechat-4x-decrypt',
-                        'version': '1.2.0',
+                        'version': '1.2.1',
                         'target_dir': '~/.workbuddy/skills/wechat-4x-decrypt',
                         'configured_export_dir': (cfg_row.payload or {}).get('local_export_dir') or '~/wx_archive',
                         'pip_packages': ['zstandard', 'pycryptodome', 'pysilk'],

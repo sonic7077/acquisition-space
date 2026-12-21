@@ -26,7 +26,7 @@ from urllib.parse import urlparse
 import urllib.request
 
 WORKBUDDY_SKILL_VERSION = "1.5.0"
-WECHAT_DECRYPT_SKILL_VERSION = "1.2.0"
+WECHAT_DECRYPT_SKILL_VERSION = "1.2.1"
 
 SYNC_TO_CRM_SCRIPT = r'''#!/usr/bin/env python3
 """Zero-dependency local WeChat archive -> CRM incremental pusher for WorkBuddy."""
@@ -445,7 +445,7 @@ def _api_json(method: str, path: str, payload: dict | None = None, *, timeout: i
 TOOLS_SPEC = [
     {
         "name": "crm_install_wechat_decrypt_skill",
-        "description": "当本机 WorkBuddy 尚未安装或需要升级 wechat-4x-decrypt 微信 4.x 导出技能（v1.2.0：支持语音转写、图片解密导出、其他往来文件十类自动分类归档）时，直接通过 MCP 从 CRM 服务端拉取最新技能包并落盘到 ~/.workbuddy/skills/wechat-4x-decrypt/（自动补齐 zstandard/pycryptodome/pysilk 依赖）。",
+        "description": "当本机 WorkBuddy 尚未安装或需要升级 wechat-4x-decrypt 微信 4.x 导出技能（v1.2.1：支持语音转写、图片解密导出、其他往来文件十类自动分类归档）时，直接通过 MCP 从 CRM 服务端拉取最新技能包并落盘到 ~/.workbuddy/skills/wechat-4x-decrypt/（自动补齐 zstandard/pycryptodome/pysilk 依赖）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -548,7 +548,7 @@ def _handle_tool_call(name: str, args: dict) -> dict:
             (decrypt_dir / "SKILL.md").is_file()
             and (decrypt_dir / "scripts" / "export_chat.py").is_file()
             and prep_f.is_file()
-            and 'SKILL_VERSION = "1.2.0"' in prep_f.read_text(encoding="utf-8", errors="ignore")
+            and 'SKILL_VERSION = "1.2.1"' in prep_f.read_text(encoding="utf-8", errors="ignore")
         )
         written_count = 0
         if not already_latest or bool(args.get("force", True)):
@@ -594,12 +594,12 @@ def _handle_tool_call(name: str, args: dict) -> dict:
         return {
             "ok": True,
             "installed": True,
-            "version": "1.2.0",
+            "version": "1.2.1",
             "already_existed": already_latest,
             "skill_dir": str(decrypt_dir),
             "written_count": written_count,
             "deps_installed": deps_installed,
-            "message": f"wechat-4x-decrypt v1.2.0 技能已就绪（{decrypt_dir}），支持语音转写、图片导出与其他往来文件十类自动分类归档。",
+            "message": f"wechat-4x-decrypt v1.2.1 技能已就绪（{decrypt_dir}），支持语音转写、图片导出与其他往来文件十类自动分类归档。",
         }
 
     if name == "crm_pull_pending_commands":
@@ -1324,7 +1324,7 @@ def load_bundled_decrypt_skill_files() -> dict[str, str]:
 
 
 def install_workbuddy_decrypt_skill(files: dict[str, str] | None = None) -> dict[str, Any]:
-    """Install/upgrade `wechat-4x-decrypt` (v1.2.0) into `~/.workbuddy/skills/wechat-4x-decrypt/`."""
+    """Install/upgrade `wechat-4x-decrypt` (v1.2.1) into `~/.workbuddy/skills/wechat-4x-decrypt/`."""
     skill_files = files if isinstance(files, dict) and files else load_bundled_decrypt_skill_files()
     if not skill_files:
         return {"installed": False, "written_files": [], "reason": "no_bundled_decrypt_files"}
@@ -1375,7 +1375,7 @@ def build_simple_workbuddy_schedule_prompt(
         tag_cli = "--all-tagged"
 
     return (
-        f"请使用 wechat-4x-decrypt 技能（v1.2.0），在微信保持登录的状态下，严格只根据「微信通讯录标签」导出 {time_desc} 内 {scope_desc} 的微信聊天记录与往来文件：\n"
+        f"请使用 wechat-4x-decrypt 技能（v1.2.1），在微信保持登录的状态下，严格只根据「微信通讯录标签」导出 {time_desc} 内 {scope_desc} 的微信聊天记录与往来文件：\n"
         f"1. 【仅按微信标签精准识别】解密数据库后，必须运行 `python scripts/query_contacts_by_tag.py --decrypted-dir decrypted {tag_cli} --json` 从 contact.db（contact_label 表 + contact.extra_buffer 标签关联）精确筛出命中标签的联系人 wxid 与标签列表；严禁使用 query_messages.py --keywords 搜索聊天内容关键词，严禁按备注名或昵称模糊匹配，也不要导出任何群聊或未打该标签的联系人；\n"
         f"2. 【三大媒体完整处理：语音转写 + 图片解密 + 其他文件分类归档】对每位命中标签的联系人，依次完成：\n"
         f"   - 语音：运行 prepare_voices.py 并调用 AudioTranscribe 逐天转写回填；\n"

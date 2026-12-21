@@ -253,8 +253,30 @@ def _is_safe_dedicated_export_root(root: Path) -> bool:
     return resolved.exists() and resolved.is_dir()
 
 
+def _recycle_dir_for(export_root: Path) -> Path:
+    """Recoverable recycle area inside the export root (dot-prefixed so sync scanners ignore it)."""
+    stamp = now().replace(':', '').replace('-', '')[:15]
+    return export_root / '.crm_recycle' / stamp
+
+
+def _move_to_recycle(item: Path, export_root: Path) -> bool:
+    """Move a file/folder into `<export_root>/.crm_recycle/<ts>/` instead of permanently deleting it."""
+    try:
+        dest_dir = _recycle_dir_for(export_root)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / item.name
+        k = 2
+        while dest.exists():
+            dest = dest_dir / f'{item.name}_{k}'
+            k += 1
+        shutil.move(str(item), str(dest))
+        return True
+    except OSError:
+        return False
+
+
 def _remove_local_export_customer_artifacts(export_root: Path, names: set[str]) -> list[str]:
-    """Safely delete `<export_root>/<name>` folders and `与<name>聊天记录.*` root files for deleted customers."""
+    """Move `<export_root>/<name>` folders and `与<name>聊天记录.*` root files of deleted customers into the recoverable recycle area."""
     if not _is_safe_dedicated_export_root(export_root):
         return []
     root_res = export_root.resolve()
@@ -277,8 +299,8 @@ def _remove_local_export_customer_artifacts(export_root: Path, names: set[str]) 
             except OSError:
                 continue
             if sub_res != root_res and sub_res.is_relative_to(root_res) and sub_cand.is_dir():
-                shutil.rmtree(sub_cand, ignore_errors=True)
-                removed_paths.append(str(sub_cand))
+                if _move_to_recycle(sub_cand, export_root):
+                    removed_paths.append(str(sub_cand))
         for ext in ('md', 'csv', 'html', 'txt'):
             for f_cand in (export_root / f'与{v}聊天记录.{ext}', export_root / f'{v}.{ext}'):
                 try:
@@ -286,11 +308,8 @@ def _remove_local_export_customer_artifacts(export_root: Path, names: set[str]) 
                 except OSError:
                     continue
                 if f_res != root_res and f_res.is_relative_to(root_res) and f_cand.is_file():
-                    try:
-                        f_cand.unlink()
+                    if _move_to_recycle(f_cand, export_root):
                         removed_paths.append(str(f_cand))
-                    except OSError:
-                        pass
     return removed_paths
 
 
@@ -512,8 +531,8 @@ def purge_untagged_customers(
                             continue
                         # Scratch root folders from flat group exports (`images`, `voice_days`, `voice_wav`, `群聊`)
                         if low_dir in {'images', 'voice_days', 'voice_wav', '群聊', '公众号'}:
-                            shutil.rmtree(item, ignore_errors=True)
-                            totals['local_paths_deleted'].append(str(item))
+                            if _move_to_recycle(item, export_root):
+                                totals['local_paths_deleted'].append(str(item))
                             continue
                         # Check whether this customer subfolder has a `> 微信标签：` header on a personal contact
                         has_valid_tag = False
@@ -528,16 +547,13 @@ def purge_untagged_customers(
                             if re.search(r'^>\s*(?:微信)?标签[：:]\s*\S+', head_txt, flags=re.M):
                                 has_valid_tag = True
                         if not has_valid_tag:
-                            shutil.rmtree(item, ignore_errors=True)
-                            totals['local_paths_deleted'].append(str(item))
+                            if _move_to_recycle(item, export_root):
+                                totals['local_paths_deleted'].append(str(item))
                     elif item.is_file():
                         low_fn = item.name.lower()
                         if low_fn == '转写统计.txt' or (item.name.startswith('与') and '聊天记录.' in item.name):
-                            try:
-                                item.unlink()
+                            if _move_to_recycle(item, export_root):
                                 totals['local_paths_deleted'].append(str(item))
-                            except OSError:
-                                pass
 
     db.flush()
     if audit_fn:

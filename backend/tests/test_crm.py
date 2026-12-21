@@ -1236,7 +1236,7 @@ def test_wechat_decrypt_skill_v12_categorized_file_archiving_and_crm_classificat
     with TestClient(app) as admin:
         _login(admin)
         b_info = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
-        assert b_info['decrypt_skill_version'] == '1.2.0'
+        assert b_info['decrypt_skill_version'] == '1.2.1'
 
         sync_res = admin.post('/api/crm/wechat-sync/sync-daily', json={'files': bridged['files'], 'required_tags': ['抖音']})
         assert sync_res.status_code == 200, sync_res.text
@@ -1376,3 +1376,48 @@ def test_purge_untagged_customers_and_cascade_deletion(tmp_path):
 
 
 
+
+
+def test_wechat_skill_merges_all_message_shards_and_keeps_numeric_wxid(tmp_path):
+    """Regression: (1) a session's messages spread over multiple `message_N.db` shards must ALL be exported
+    (local_id repeats across shards); (2) `_clean_wxid` must only strip the 4-hex account suffix."""
+    import hashlib
+    import importlib
+    import sqlite3
+    import sys
+    from pathlib import Path
+
+    scripts_dir = Path(__file__).resolve().parents[2] / 'executor' / 'bundled_skills' / 'wechat-4x-decrypt' / 'scripts'
+    sys.path.insert(0, str(scripts_dir))
+    msg_shards = importlib.import_module('msg_shards')
+    prepare_files = importlib.import_module('prepare_files')
+
+    assert prepare_files._clean_wxid('wxid_4400664007112_f6ce') == 'wxid_4400664007112'
+    assert prepare_files._clean_wxid('wxid_4400664007112') == 'wxid_4400664007112'
+
+    session = 'wxid_shard_client'
+    tbl = 'Msg_' + hashlib.md5(session.encode()).hexdigest()
+    msg_dir = tmp_path / 'decrypted' / 'message'
+    msg_dir.mkdir(parents=True)
+    for shard, (base_ts, owner_rowid) in {'message_13.db': (1_774_900_000, 7), 'message_14.db': (1_797_500_000, 3)}.items():
+        con = sqlite3.connect(str(msg_dir / shard))
+        con.execute('CREATE TABLE Name2Id (user_name TEXT)')
+        for rid in range(1, owner_rowid):
+            con.execute('INSERT INTO Name2Id (rowid, user_name) VALUES (?, ?)', (rid, f'other_{rid}'))
+        con.execute('INSERT INTO Name2Id (rowid, user_name) VALUES (?, ?)', (owner_rowid, session))
+        con.execute(
+            f'CREATE TABLE "{tbl}" (local_id INTEGER, create_time INTEGER, sort_seq INTEGER, local_type INTEGER, '
+            'real_sender_id INTEGER, message_content TEXT, WCDB_CT_message_content INTEGER)'
+        )
+        # Same local_id 1..2 in both shards on purpose
+        con.executemany(
+            f'INSERT INTO "{tbl}" VALUES (?, ?, ?, 1, ?, ?, 0)',
+            [(1, base_ts, 1, owner_rowid, f'{shard}-a'), (2, base_ts + 60, 2, owner_rowid, f'{shard}-b')],
+        )
+        con.commit()
+        con.close()
+
+    rows = msg_shards.load_session_messages(str(tmp_path / 'decrypted'), session)
+    assert [r['mc'] for r in rows] == ['message_13.db-a', 'message_13.db-b', 'message_14.db-a', 'message_14.db-b']
+    assert len({r['key'] for r in rows}) == 4
+    assert all(r['sender'] == session for r in rows)

@@ -1,11 +1,11 @@
 ---
 name: wechat-4x-decrypt
-version: 1.2.0
+version: 1.2.1
 description: 在 Windows 和 macOS 上解密并检索微信 4.x（Weixin.exe / WeChat.app、xwechat_files、db_storage）的本地聊天数据库，用于导出、搜索、总结聊天记录，并把语音消息转成文字、把图片消息解密导出为可看图、把其他往来文件（PDF / Office / 视频 / 压缩包 / 链接等）按业务语义与文件类型自动分类归档整理。当用户要求"从微信里找/总结/导出聊天记录"、"导出某人的沟通记录"、"语音转文字"、"整理微信往来文件"、"解密微信数据库"、"读取微信本地消息"、"分析某个群最近的讨论"时使用。导出聊天记录默认包含语音转写 + 图片导出 + 其他文件分类归档整理（嵌回消息上下文并生成分类归档清单）。要求微信正在运行且已登录（密钥从进程内存提取）。微信 3.x 不适用，改用 pywxdump。
 agent_created: true
 ---
 
-> **出品**：skill 出品 · 周一 · 皮皮未来（v1.2.0 · 含语音转写 + 图片解密 + 往来文件十类智能归档）
+> **出品**：skill 出品 · 周一 · 皮皮未来（v1.2.1 · 含语音转写 + 图片解密 + 往来文件十类智能归档）
 
 # 微信 4.x 数据库解密与消息检索（Windows / macOS）
 
@@ -21,6 +21,7 @@ agent_created: true
 - `scripts/export_chat.py` — 导出单个会话的完整记录（MD/CSV/HTML），**自动嵌入微信标签、语音回填转写文字、图片内嵌回消息位置、往来文件自动按类别归档并内嵌带分类标签的链接**
 - `scripts/prepare_voices.py` — 语音解码（SILK_V3 + 新版 OPUS_RAW_V1）→ 按天拼接长音频 + 时间戳清单（供批量转录）
 - `scripts/prepare_images.py` — 图片 .dat(V2) 解密 → 转 PNG/JPG → 与消息配对并写 manifest（供内嵌与 CRM 知识库归档）
+- `scripts/msg_shards.py` — 合并会话在全部 `message_N.db` 分片中的消息（v1.2.1 修复：只读首个分片会漏掉近期消息）
 - `scripts/prepare_files.py` — **其他往来文件与视频/分享链接提取 + 十类智能分类归档整理** → 自动按「业务语义 + 文件类型」归入 `<out>/files/<分类目录>/`、写 `<out>/files/manifest.json` 并生成 `<out>/files/文件分类归档清单.md`（`export_chat.py` 也会默认自动调用）
 
 > **默认规则：只要用户要求导出某个会话的聊天记录，就必须完整走「语音转写 + 图片导出 + 其他文件分类归类整理」三大媒体流程**（第 5 节），
@@ -370,7 +371,7 @@ python scripts/export_chat.py --decrypted-dir decrypted \
 - 重复跑幂等：按旧 manifest 清掉旧图再生成
 - 只导本地有缓存的图；`no_local_cache` 的保留 `[图片]` 占位
 
-### 5.3 其他往来文件提取与分类归类整理细节（`prepare_files.py` · v1.2.0）
+### 5.3 其他往来文件提取与分类归类整理细节（`prepare_files.py` · v1.2.1）
 
 除了语音转文字与图片解密，微信会话中双方互发的 PDF、Word、Excel、PPT、压缩包、视频及分享链接都必须自动提取并按类别归档整理：
 
@@ -428,6 +429,7 @@ python scripts/export_chat.py --decrypted-dir decrypted \
 2. **ID 映射只认 `message_fts.db` 的 `name2id`**：不要用 `message_resource.db` 的 `ChatName2Id` / `SenderName2Id`，那两张表只覆盖部分会话，高位 ID 会解析成 `?sid1234`。
 3. **群名不要取 `SessionTable.summary`**：那是最后一条消息预览，拿来当群名会得到一堆聊天内容片段。
 4. `create_time` 为 Unix 秒。
+5. **同一会话的消息分散在多个 `message_N.db` 分片里**（实测某联系人 3 月的消息在 `message_13.db`、12 月的消息在 `message_14.db`）。只读第一个命中的分片会导致近期消息「无消息」。v1.2.1 起所有导出脚本统一通过 `scripts/msg_shards.py` 合并全部分片；各分片 `local_id` 会重复，manifest 键统一为 `<分片文件名>:<local_id>`，发言人用**同一分片**的 `Name2Id` 解析。
 
 ---
 

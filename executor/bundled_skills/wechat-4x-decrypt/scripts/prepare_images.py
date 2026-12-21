@@ -485,15 +485,11 @@ def main():
             by_md5.setdefault(info["md5"], []).append(b)
             by_len.setdefault(info["len"], []).append(b)
 
-    # ---------- 读图片消息（local_type 低 32 位 == 3） ----------
-    id2name = load_name2id(db)
-    con = open_ro(db)
-    rows = con.execute(
-        f'SELECT local_id, create_time, real_sender_id, message_content, '
-        f'WCDB_CT_message_content FROM "{table}" '
-        f'WHERE (local_type & 4294967295) = 3 ORDER BY create_time, sort_seq'
-    ).fetchall()
-    con.close()
+    # ---------- 读图片消息（local_type 低 32 位 == 3），合并全部 message_N.db 分片 ----------
+    from msg_shards import load_session_messages
+    shard_rows = load_session_messages(
+        args.decrypted_dir, args.session, where_sql="(local_type & 4294967295) = 3"
+    )
 
     img_dir = os.path.join(args.out_dir, "images")
     os.makedirs(img_dir, exist_ok=True)
@@ -513,12 +509,12 @@ def main():
 
     # 先建立 md5 / length -> 消息列表
     msg_list = []
-    for lid, ts, sid, mc, ct in rows:
-        content = decompress(mc, ct)
+    for r in shard_rows:
+        content = decompress(r["mc"], r["ct"])
         m_md5 = re.search(r'(?<![a-zA-Z])md5="([0-9a-fA-F]+)"', content)
         m_len = re.search(r'(?<![a-zA-Z])length="(\d+)"', content)
         msg_list.append({
-            "lid": lid, "ts": ts, "sid": sid,
+            "lid": r["lid"], "key": r["key"], "ts": r["ts"], "sender": r["sender"],
             "md5": m_md5.group(1).lower() if m_md5 else "",
             "length": int(m_len.group(1)) if m_len else 0,
             "content": content,
@@ -537,9 +533,8 @@ def main():
                     return b, "md5"
         return None, ""
 
-    def _who(sid):
-        u = id2name.get(sid, "")
-        return "我" if (self_wxid and u == self_wxid) else "对方"
+    def _who(sender_username):
+        return "我" if (self_wxid and sender_username == self_wxid) else "对方"
 
     images = {}
     used_bases = set()
@@ -555,7 +550,7 @@ def main():
             n_len += 1
 
         ts_str = dt.datetime.fromtimestamp(msg["ts"]).strftime("%Y%m%d_%H%M%S")
-        who = _who(msg["sid"])
+        who = _who(msg["sender"])
         stem = os.path.join(img_dir, f"{ts_str}_{who}")
         # 同名冲突（同秒同人）-> 加序号
         if os.path.exists(stem + ".png") or os.path.exists(stem + ".jpg"):
@@ -588,7 +583,7 @@ def main():
             continue
 
         used_bases.add(base)
-        images[str(msg["lid"])] = {
+        images[msg["key"]] = {
             "file": os.path.basename(out_path),
             "src": src,
             "match": method,

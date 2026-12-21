@@ -40,7 +40,7 @@ import shutil
 import sqlite3
 import sys
 
-SKILL_VERSION = "1.2.0"
+SKILL_VERSION = "1.2.1"
 
 try:
     import zstandard
@@ -253,8 +253,13 @@ def pick_xml(xml: str, *names: str) -> str:
 
 
 def _clean_wxid(name: str) -> str:
+    """Strip ONLY the 4-hex account-dir suffix (`wxid_xxx_f6ce` -> `wxid_xxx`).
+
+    NOTE: must be exactly 4 hex chars; a wider `{4,16}` wrongly turns `wxid_4400664007112` into `wxid`
+    (the numeric body is valid hex), which breaks cache-dir matching and 我/对方 detection.
+    """
     name = (name or "").rstrip("/\\")
-    m = re.match(r"^(.+)_[0-9a-fA-F]{4,16}$", name)
+    m = re.match(r"^(.+)_[0-9a-fA-F]{4}$", name)
     return m.group(1) if m else name
 
 
@@ -496,8 +501,8 @@ def main() -> int:
     ap.add_argument("--flat", action="store_true", help="禁用子目录分类，平铺到 files/ 根目录")
     args = ap.parse_args()
 
-    db, table = find_msg_table(args.decrypted_dir, args.session)
-    if not db:
+    from msg_shards import find_session_shards, load_session_messages
+    if not find_session_shards(args.decrypted_dir, args.session):
         print(f"[NG] 找不到会话表: {args.session}")
         return 1
 
@@ -518,13 +523,11 @@ def main() -> int:
     candidates_by_size, candidates_by_name, all_cached_files = _index_local_dir(file_dirs, skip_thumbs=False)
     vid_by_size, vid_by_name, all_cached_videos = _index_local_dir(video_dirs, skip_thumbs=True)
 
-    id2name = load_name2id(db)
-    con = open_ro(db)
-    rows = con.execute(
-        f'SELECT local_id, create_time, local_type, real_sender_id, message_content, '
-        f'WCDB_CT_message_content FROM "{table}" ORDER BY create_time, sort_seq'
-    ).fetchall()
-    con.close()
+    # Merge ALL message_N.db shards; row key = `<shard>:<local_id>` (local_id repeats across shards)
+    rows = [
+        (m["key"], m["ts"], m["lt"], m["sender"], m["mc"], m["ct"])
+        for m in load_session_messages(args.decrypted_dir, args.session)
+    ]
 
     out_files_dir = os.path.join(args.out_dir, "files")
     os.makedirs(out_files_dir, exist_ok=True)
@@ -628,7 +631,7 @@ def main() -> int:
         if t_to is not None and ts > t_to:
             continue
 
-        sender_wxid = id2name.get(sid, "")
+        sender_wxid = sid  # already resolved via the same shard's Name2Id
         who = "我" if (inferred_self and sender_wxid == inferred_self) else "对方"
         time_str = dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
         ts_prefix = dt.datetime.fromtimestamp(ts).strftime("%Y%m%d_%H%M%S")
