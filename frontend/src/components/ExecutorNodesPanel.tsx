@@ -157,7 +157,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   const localNodeState = useLocalNodeStatus(data, ctx.me?.id);
   const localProbeId = localNodeState.localProbe?.node_id || null;
   const isAdmin = ctx.me?.role === "admin";
-  const latestVersion = data?.latest_agent_version || "3.5.0";
+  const latestVersion = data?.latest_agent_version || "3.6.0";
 
   const myNodesCount = useMemo(
     () => nodes.filter((n) => n.owner_user_id === ctx.me?.id || (localProbeId && n.id === localProbeId)).length,

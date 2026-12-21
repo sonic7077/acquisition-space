@@ -40,7 +40,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.5.0"
+AGENT_VERSION = "3.6.0"
 
 _EMBEDDED_WORKBUDDY_BRIDGE_B64: str = ""  # __EMBED_WORKBUDDY_BRIDGE__
 
@@ -3604,11 +3604,27 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                         sync_token=str(payload.get("sync_token") or "").strip(),
                         archive_dir=str(payload.get("archive_dir") or "").strip(),
                         files=payload.get("files") if isinstance(payload.get("files"), dict) else None,
+                        decrypt_files=payload.get("decrypt_files") if isinstance(payload.get("decrypt_files"), dict) else None,
                         init_wx4_venv=bool(payload.get("init_wx4_venv", False)),
                     )
                     self._send_json(200, {**res, "node_id": runner.node_id}, origin=origin)
                 except Exception as exc:
                     self._send_json(500, {"detail": str(exc)}, origin=origin)
+                return
+
+            if self.path == "/local/workbuddy/read-export-dir":
+                if workbuddy_bridge is None:
+                    self._send_json(501, {"detail": "当前执行端缺少 workbuddy_bridge 模块，请点击「一键升级」更新执行端"}, origin=origin)
+                    return
+                try:
+                    res = workbuddy_bridge.read_local_wechat_export_folder(
+                        str(payload.get("dir_path") or "").strip(),
+                        include_groups=bool(payload.get("include_groups", True)),
+                        max_files=int(payload.get("max_files") or 150),
+                    )
+                    self._send_json(200, {**res, "node_id": runner.node_id}, origin=origin)
+                except Exception as exc:
+                    self._send_json(422, {"detail": str(exc)}, origin=origin)
                 return
 
             if self.path == "/local/workbuddy/run-export":

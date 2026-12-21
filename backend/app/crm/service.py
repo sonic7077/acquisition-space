@@ -20,10 +20,12 @@ from ..security import can_record
 from .ai_pipeline import (
     DEFAULT_SOURCE_TAG_RULES,
     DEFAULT_SUMMARY_SKILL_PROMPT,
+    analyze_customer_mindset_and_daily_logs,
     generate_product_recommendation,
     get_owner_manual_context,
     normalize_conversation_item,
     process_wechat_conversation,
+    split_chat_text_by_day,
     summarize_medical_report,
 )
 
@@ -216,7 +218,7 @@ def update_customer(db, user, customer_row: Record, data: dict[str, Any]) -> Rec
     allowed = (
         'name', 'wechat_name', 'wechat_remark', 'wechat_id', 'phone', 'source',
         'follow_level', 'deal_status', 'has_proposal', 'next_follow_up_at',
-        'last_contact_at', 'budget', 'summary', 'family_members',
+        'last_contact_at', 'budget', 'summary', 'family_members', 'ai_insight',
     )
     for k in allowed:
         if k in data:
@@ -243,25 +245,37 @@ def create_followup(db, user, customer_row: Record, data: dict[str, Any]) -> Rec
     if not summary and not raw_content:
         raise HTTPException(422, '请填写跟进总结或沟通纪要内容')
     record_type = str(data.get('record_type') or 'manual').strip()
-    if record_type not in ('manual', 'wechat_ai', 'meeting_minutes', 'proposal_comm'):
+    if record_type not in ('manual', 'wechat_ai', 'wechat_daily', 'meeting_minutes', 'proposal_comm'):
         record_type = 'manual'
     contact_date = str(data.get('contact_date') or business_today()).strip()[:20]
     next_follow_up = str(data.get('next_follow_up_at') or '').strip()[:20] or None
     kb_doc_id = data.get('kb_doc_id')
-    if data.get('sync_to_kb', record_type in ('meeting_minutes', 'wechat_ai')) and not kb_doc_id:
+    if data.get('sync_to_kb', record_type in ('meeting_minutes', 'wechat_ai', 'wechat_daily')) and not kb_doc_id:
         wechat_name = (customer_row.payload or {}).get('wechat_name') or (customer_row.payload or {}).get('name') or '微信客户'
-        label = '沟通纪要' if record_type == 'meeting_minutes' else '跟进记录'
+        label = '沟通纪要' if record_type == 'meeting_minutes' else ('微信按天记录' if record_type == 'wechat_daily' else '跟进记录')
+        thought_txt = str(data.get('thought_analysis') or '').strip()
+        intent_txt = str(data.get('intent_analysis') or '').strip()
+        extra_insight = ''
+        if thought_txt or intent_txt:
+            extra_insight = (
+                '## 客户想法与意图分析\n'
+                + (f'- **客户想法与思路**：{thought_txt}\n' if thought_txt else '')
+                + (f'- **当日沟通意图**：{intent_txt}\n' if intent_txt else '')
+                + '\n'
+            )
         md_body = (
             f"# {label} — {wechat_name}（{contact_date}）\n\n"
             f"## 沟通总结\n{summary or '详见沟通原文'}\n\n"
-            + (f"## 原始记录 / 纪要详情\n{raw_content}\n" if raw_content else '')
+            + extra_insight
+            + (f"## 原始记录 / 聊天全文\n{raw_content}\n" if raw_content else '')
         )
+        doc_path = f'微信按天记录_{contact_date}.md' if record_type == 'wechat_daily' else f'{label}_{contact_date}_{uid()[:6]}.md'
         kb_doc, dest = upsert_customer_kb_doc(
             db,
             user,
             wechat_name=wechat_name,
             doc_title=f'{wechat_name}-{label}-{contact_date}',
-            doc_path=f'{label}_{contact_date}_{uid()[:6]}.md',
+            doc_path=doc_path,
             text=md_body,
             status='verified',
             crm_customer_id=customer_row.id,
@@ -276,6 +290,10 @@ def create_followup(db, user, customer_row: Record, data: dict[str, Any]) -> Rec
         'record_type': record_type,
         'contact_date': contact_date,
         'summary': summary or raw_content[:260],
+        'thought_analysis': str(data.get('thought_analysis') or '').strip()[:400],
+        'intent_analysis': str(data.get('intent_analysis') or '').strip()[:400],
+        'message_count': int(data.get('message_count') or 0),
+        'day_hash': str(data.get('day_hash') or '').strip()[:80],
         'raw_content': raw_content,
         'next_action': str(data.get('next_action') or '').strip()[:300],
         'next_follow_up_at': next_follow_up,
@@ -734,6 +752,382 @@ def ingest_wechat_conversations(
     if audit_fn:
         audit_fn(db, user, f'微信聊天同步入库（{channel}，命中 {stats["business_matched"]} 位客户）', run_id)
     return stats
+
+
+def _format_customer_insight_kb_md(wechat_name: str, insight: dict[str, Any]) -> str:
+    concerns = insight.get('key_concerns') or []
+    concern_lines = '\n'.join(f'- {c}' for c in concerns) if concerns else '- 暂无明显卡点'
+    return (
+        f"# {wechat_name} — 客户想法思路与沟通意图洞察\n\n"
+        f"- **意图阶段**：{insight.get('intent_level') or '持续跟进'}\n"
+        f"- **建议跟进等级**：{insight.get('suggested_follow_level') or 'B-持续跟进'}\n"
+        f"- **涵盖天数 / 消息量**：{insight.get('total_days', 0)} 天 / {insight.get('total_messages', 0)} 条消息\n"
+        f"- **分析更新时间**：{insight.get('analyzed_at') or ''}\n\n"
+        f"## 一、客户真实想法与决策思路\n{insight.get('thought_process') or ''}\n\n"
+        f"## 二、沟通意图与购买信号\n{insight.get('intent_signals') or ''}\n\n"
+        f"## 三、核心顾虑与决策卡点\n{concern_lines}\n\n"
+        f"## 四、下一步跟进切入策略\n{insight.get('recommended_strategy') or ''}\n"
+    )
+
+
+def ingest_wechat_daily_to_followups(
+    app,
+    db,
+    user,
+    raw_conversations: list[dict[str, Any]],
+    *,
+    channel: str = 'folder_daily_sync',
+    since_date: str = '',
+    contact_filter: str = '',
+    force: bool = False,
+    audit_fn=None,
+) -> dict[str, Any]:
+    """Split exported customer chats by calendar day (`YYYY-MM-DD`), analyze mindset/intent, and import directly into Customer Follow-ups + Shared KB `7-客户档案`."""
+    cfg_row = get_sync_config_row(db, user)
+    cfg = dict(cfg_row.payload or {})
+    owner_manual = get_owner_manual_context(db, user)
+    contact_kw = (contact_filter or '').strip().lower()
+
+    run_id = uid()
+    stats: dict[str, Any] = {
+        'ok': True,
+        'run_id': run_id,
+        'channel': channel,
+        'scanned': len(raw_conversations),
+        'customers_synced': 0,
+        'customers_created': 0,
+        'days_created': 0,
+        'days_updated': 0,
+        'days_unchanged': 0,
+        'kb_docs_written': 0,
+        'kb_dirs_created': 0,
+        'customers': [],
+    }
+
+    for raw_item in raw_conversations:
+        conv = normalize_conversation_item(raw_item)
+        wname = conv['wechat_name'].strip()
+        if not wname or not conv['raw_text']:
+            continue
+        if contact_kw and contact_kw not in wname.lower() and contact_kw not in str(conv.get('file_name') or '').lower():
+            continue
+
+        daily_buckets = split_chat_text_by_day(conv['raw_text'], since_date=since_date)
+        if not daily_buckets:
+            continue
+
+        existing_cust = find_customer_by_wechat(db, user, wname, conv.get('wechat_id', ''))
+        is_new_customer = existing_cust is None
+
+        analysis = analyze_customer_mindset_and_daily_logs(
+            app,
+            db,
+            user,
+            wechat_name=wname,
+            daily_buckets=daily_buckets,
+            config=cfg,
+            owner_manual_text=owner_manual,
+            existing_customer=existing_cust.payload if existing_cust else None,
+            wechat_tags=conv.get('wechat_tags') or [],
+        )
+
+        total_msgs = sum(b['message_count'] for b in daily_buckets)
+        latest_day = daily_buckets[-1]['date']
+        ts_now = now()
+        insight_obj = {
+            'ai_mode': analysis.get('ai_mode') or 'heuristic',
+            'thought_process': analysis['thought_process'],
+            'intent_level': analysis['intent_level'],
+            'intent_signals': analysis['intent_signals'],
+            'key_concerns': analysis['key_concerns'],
+            'recommended_strategy': analysis['recommended_strategy'],
+            'customer_needs': analysis.get('customer_needs') or '',
+            'health_mentions': analysis.get('health_mentions') or '',
+            'family_mentions': analysis.get('family_mentions') or '',
+            'total_days': len(daily_buckets),
+            'total_messages': total_msgs,
+            'date_range': f"{daily_buckets[0]['date']} ~ {latest_day}" if len(daily_buckets) > 1 else latest_day,
+            'analyzed_at': ts_now,
+        }
+
+        if existing_cust is None:
+            cust = create_customer(
+                db,
+                user,
+                {
+                    'name': wname,
+                    'wechat_name': wname,
+                    'wechat_remark': conv.get('wechat_remark') or '',
+                    'wechat_id': conv.get('wechat_id') or '',
+                    'wechat_tags': conv.get('wechat_tags') or [],
+                    'source': analysis.get('source_guess') or '微信私域',
+                    'follow_level': analysis.get('suggested_follow_level') or 'B-持续跟进',
+                    'next_follow_up_at': analysis.get('suggested_next_follow_up') or '',
+                    'summary': analysis['thought_process'][:300],
+                },
+            )
+            cust.payload = {**(cust.payload or {}), 'ai_insight': insight_obj, 'last_contact_at': latest_day}
+            stats['customers_created'] += 1
+        else:
+            cust = existing_cust
+            cp = dict(cust.payload or {})
+            merged_tags = list(dict.fromkeys([*(cp.get('wechat_tags') or []), *(conv.get('wechat_tags') or [])]))
+            cp['wechat_tags'] = merged_tags[:20]
+            if conv.get('wechat_id') and not cp.get('wechat_id'):
+                cp['wechat_id'] = conv['wechat_id']
+            if latest_day >= str(cp.get('last_contact_at') or ''):
+                cp['last_contact_at'] = latest_day
+            if not cp.get('summary'):
+                cp['summary'] = analysis['thought_process'][:300]
+            cp['ai_insight'] = insight_obj
+            cust.payload = cp
+            cust.updated_at = ts_now
+            db.flush()
+
+        # Write/update Customer Thought & Intent Profile doc in Shared KB `7-客户档案/<微信名称>`
+        _, dest = upsert_customer_kb_doc(
+            db,
+            user,
+            wechat_name=wname,
+            doc_title=f'{wname}-客户想法思路与意图分析',
+            doc_path=f'{wname}_客户想法与意图分析.md',
+            text=_format_customer_insight_kb_md(wname, insight_obj),
+            status='verified',
+            crm_customer_id=cust.id,
+            crm_doc_type='customer_intent_insight',
+        )
+        if dest.get('created'):
+            stats['kb_dirs_created'] += 1
+        stats['kb_docs_written'] += 1
+        if not (cust.payload or {}).get('kb_category_id'):
+            cust.payload = {**(cust.payload or {}), 'kb_category_id': dest['category_id'], 'kb_category_path': dest['category_path']}
+
+        # Index existing daily wechat follow-ups for this customer by `contact_date`
+        existing_by_day: dict[str, Record] = {}
+        for frow in visible_crm(db, user, 'crm_followup'):
+            fp = frow.payload or {}
+            if fp.get('customer_id') == cust.id and fp.get('record_type') in ('wechat_daily', 'wechat_ai'):
+                cdate = str(fp.get('contact_date') or '').strip()
+                if cdate and cdate not in existing_by_day:
+                    existing_by_day[cdate] = frow
+
+        cust_days_created = 0
+        cust_days_updated = 0
+        cust_days_unchanged = 0
+        daily_notes = analysis.get('daily_notes') or {}
+
+        for bucket in daily_buckets:
+            day_str = bucket['date']
+            d_note = daily_notes.get(day_str) or {}
+            d_summary = str(d_note.get('summary') or f'{day_str} 微信沟通（{bucket["message_count"]} 条消息）').strip()
+            d_thought = str(d_note.get('thought_analysis') or '').strip()
+            d_intent = str(d_note.get('intent_analysis') or '').strip()
+            d_next = str(d_note.get('next_action') or '').strip()
+            source_ref = f'微信按天导入（{day_str} · {bucket["message_count"]}条消息）'
+
+            prev_fu = existing_by_day.get(day_str)
+            if prev_fu is not None:
+                prev_p = dict(prev_fu.payload or {})
+                if not force and prev_p.get('day_hash') == bucket['day_hash']:
+                    cust_days_unchanged += 1
+                    stats['days_unchanged'] += 1
+                    continue
+                # Same day received new messages -> update that day's follow-up & KB archive in place
+                md_body = (
+                    f"# 微信按天记录 — {wname}（{day_str}）\n\n"
+                    f"## 当日沟通总结\n{d_summary}\n\n"
+                    + (
+                        f"## 客户想法与意图分析\n"
+                        + (f"- **客户想法与思路**：{d_thought}\n" if d_thought else '')
+                        + (f"- **当日沟通意图**：{d_intent}\n\n" if d_intent else '\n')
+                        if (d_thought or d_intent)
+                        else ''
+                    )
+                    + f"## 当日完整聊天记录（{bucket['message_count']} 条）\n{bucket['raw_text']}\n"
+                )
+                kb_doc, _ = upsert_customer_kb_doc(
+                    db,
+                    user,
+                    wechat_name=wname,
+                    doc_title=f'{wname}-微信按天记录-{day_str}',
+                    doc_path=f'微信按天记录_{day_str}.md',
+                    text=md_body,
+                    status='verified',
+                    crm_customer_id=cust.id,
+                    crm_doc_type='wechat_daily',
+                )
+                prev_p.update({
+                    'record_type': 'wechat_daily',
+                    'contact_date': day_str,
+                    'summary': d_summary,
+                    'thought_analysis': d_thought,
+                    'intent_analysis': d_intent,
+                    'next_action': d_next,
+                    'message_count': bucket['message_count'],
+                    'day_hash': bucket['day_hash'],
+                    'raw_content': bucket['raw_text'],
+                    'source_ref': source_ref,
+                    'kb_doc_id': kb_doc.id,
+                })
+                prev_fu.payload = prev_p
+                prev_fu.updated_at = ts_now
+                cust_days_updated += 1
+                stats['days_updated'] += 1
+                stats['kb_docs_written'] += 1
+            else:
+                create_followup(
+                    db,
+                    user,
+                    cust,
+                    {
+                        'record_type': 'wechat_daily',
+                        'contact_date': day_str,
+                        'summary': d_summary,
+                        'thought_analysis': d_thought,
+                        'intent_analysis': d_intent,
+                        'next_action': d_next,
+                        'next_follow_up_at': analysis.get('suggested_next_follow_up') if day_str == latest_day else '',
+                        'message_count': bucket['message_count'],
+                        'day_hash': bucket['day_hash'],
+                        'raw_content': bucket['raw_text'],
+                        'source_ref': source_ref,
+                        'sync_to_kb': True,
+                    },
+                )
+                cust_days_created += 1
+                stats['days_created'] += 1
+                stats['kb_docs_written'] += 1
+
+        stats['customers_synced'] += 1
+        stats['customers'].append({
+            'customer_id': cust.id,
+            'wechat_name': wname,
+            'is_new': is_new_customer,
+            'kb_category_path': (cust.payload or {}).get('kb_category_path') or dest['category_path'],
+            'days': [b['date'] for b in daily_buckets],
+            'days_created': cust_days_created,
+            'days_updated': cust_days_updated,
+            'days_unchanged': cust_days_unchanged,
+            'message_count': total_msgs,
+            'ai_insight': insight_obj,
+        })
+
+    ts_end = now()
+    cfg_row.payload = {**cfg, 'last_sync_at': ts_end}
+    cfg_row.updated_at = ts_end
+
+    run_row = Record(
+        id=run_id,
+        kind='crm_wechat_sync_run',
+        ip_id=None,
+        owner_id=user.id,
+        payload={
+            'channel': channel,
+            'scanned': stats['scanned'],
+            'business_matched': stats['customers_synced'],
+            'kb_docs_written': stats['kb_docs_written'],
+            'kb_dirs_created': stats['kb_dirs_created'],
+            'skipped_duplicate': stats['days_unchanged'],
+            'skipped_irrelevant': 0,
+            'review_items_created': 0,
+            'auto_approved': stats['days_created'] + stats['days_updated'],
+            'days_created': stats['days_created'],
+            'days_updated': stats['days_updated'],
+            'synced_at': ts_end,
+        },
+    )
+    db.add(run_row)
+    db.flush()
+    if audit_fn:
+        audit_fn(
+            db,
+            user,
+            f'微信聊天按天导入客户跟进（{stats["customers_synced"]} 位客户，新增 {stats["days_created"]} 天 / 更新 {stats["days_updated"]} 天）',
+            run_id,
+        )
+    return stats
+
+
+def reanalyze_customer_intent(app, db, user, customer_row: Record, *, audit_fn=None) -> dict[str, Any]:
+    """Re-analyze a customer's thought process, mindset & true intent across all their follow-up & chat records."""
+    followups = [
+        r for r in visible_crm(db, user, 'crm_followup')
+        if (r.payload or {}).get('customer_id') == customer_row.id
+    ]
+    if not followups:
+        raise HTTPException(422, '该客户暂无聊天或跟进记录，请先同步微信聊天记录或添加一条沟通记录')
+    followups.sort(key=lambda r: ((r.payload or {}).get('contact_date') or '', r.created_at or ''))
+
+    by_day: dict[str, list[str]] = {}
+    msg_by_day: dict[str, int] = {}
+    for r in followups:
+        fp = r.payload or {}
+        day = str(fp.get('contact_date') or business_today())[:10]
+        body = str(fp.get('raw_content') or fp.get('summary') or '').strip()
+        if body:
+            by_day.setdefault(day, []).append(body)
+            msg_by_day[day] = msg_by_day.get(day, 0) + max(1, int(fp.get('message_count') or 1))
+
+    daily_buckets = [
+        {
+            'date': d,
+            'message_count': msg_by_day.get(d, 1),
+            'raw_text': '\n'.join(txts)[:60_000],
+            'day_hash': hashlib.sha256('\n'.join(txts).encode('utf-8')).hexdigest(),
+        }
+        for d, txts in sorted(by_day.items())
+    ]
+    cp = dict(customer_row.payload or {})
+    wname = str(cp.get('wechat_name') or cp.get('name') or '微信客户')
+    cfg = dict(get_sync_config_row(db, user).payload or {})
+    owner_manual = get_owner_manual_context(db, user)
+
+    analysis = analyze_customer_mindset_and_daily_logs(
+        app,
+        db,
+        user,
+        wechat_name=wname,
+        daily_buckets=daily_buckets,
+        config=cfg,
+        owner_manual_text=owner_manual,
+        existing_customer=cp,
+        wechat_tags=cp.get('wechat_tags') or [],
+    )
+    ts_now = now()
+    insight_obj = {
+        'ai_mode': analysis.get('ai_mode') or 'heuristic',
+        'thought_process': analysis['thought_process'],
+        'intent_level': analysis['intent_level'],
+        'intent_signals': analysis['intent_signals'],
+        'key_concerns': analysis['key_concerns'],
+        'recommended_strategy': analysis['recommended_strategy'],
+        'customer_needs': analysis.get('customer_needs') or '',
+        'health_mentions': analysis.get('health_mentions') or '',
+        'family_mentions': analysis.get('family_mentions') or '',
+        'total_days': len(daily_buckets),
+        'total_messages': sum(b['message_count'] for b in daily_buckets),
+        'date_range': f"{daily_buckets[0]['date']} ~ {daily_buckets[-1]['date']}" if len(daily_buckets) > 1 else daily_buckets[0]['date'],
+        'analyzed_at': ts_now,
+    }
+    cp['ai_insight'] = insight_obj
+    customer_row.payload = cp
+    customer_row.updated_at = ts_now
+
+    upsert_customer_kb_doc(
+        db,
+        user,
+        wechat_name=wname,
+        doc_title=f'{wname}-客户想法思路与意图分析',
+        doc_path=f'{wname}_客户想法与意图分析.md',
+        text=_format_customer_insight_kb_md(wname, insight_obj),
+        status='verified',
+        crm_customer_id=customer_row.id,
+        crm_doc_type='customer_intent_insight',
+    )
+    db.flush()
+    if audit_fn:
+        audit_fn(db, user, f'刷新客户「{wname}」想法思路与沟通意图分析', customer_row.id)
+    return {'ok': True, 'ai_insight': insight_obj, 'customer': as_record(customer_row)}
 
 
 def get_crm_dashboard_summary(db, user) -> dict[str, Any]:

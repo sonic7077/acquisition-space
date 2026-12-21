@@ -17,8 +17,9 @@ import {
   RefreshCw,
   CheckCircle2,
   MessageSquareText,
+  Brain,
 } from "lucide-react";
-import { api, del, patch, post, type Row } from "../../api";
+import { api, del, patch, post, syncLocalWechatFolderDaily, type Row } from "../../api";
 import { Badge, Card, Empty, Field, Modal, Notice, fmt, getError } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
 import type { Ctx } from "../../context";
@@ -74,6 +75,8 @@ export default function CrmCustomers(
   const [uploadPropTitle, setUploadPropTitle] = useState("");
   const [uploadPropFile, setUploadPropFile] = useState<File | null>(null);
   const [kbPreview, setKbPreview] = useState<Row | null>(null);
+  const [syncingFolder, setSyncingFolder] = useState(false);
+  const [analyzingIntent, setAnalyzingIntent] = useState(false);
 
   function loadList(keepSelection = true) {
     setLoading(true);
@@ -366,6 +369,46 @@ export default function CrmCustomers(
     }
   }
 
+  async function handleSyncWechatFolder(onlyCurrentCustomer = false) {
+    setSyncingFolder(true);
+    try {
+      const res = await syncLocalWechatFolderDaily({
+        contact_filter: onlyCurrentCustomer && customer?.wechat_name ? String(customer.wechat_name) : "",
+      });
+      if ((res?.customers_synced || 0) > 0) {
+        c.notify(
+          `同步成功：已分析 ${res.customers_synced} 位客户的想法与意图，按天导入 ${res.days_created || 0} 天新记录（更新 ${res.days_updated || 0} 天）！`,
+        );
+        loadList();
+        const nextId = selectedId || res.customers?.[0]?.customer_id || "";
+        if (nextId) {
+          setSelectedId(nextId);
+          loadDetail(nextId);
+        }
+      } else {
+        c.notify(res?.message || "保存目录中暂未发现新的聊天记录，可先前往「微信与 WorkBuddy 同步」选择目录");
+      }
+    } catch (e) {
+      c.notify(getError(e));
+    } finally {
+      setSyncingFolder(false);
+    }
+  }
+
+  async function handleReanalyzeCustomerIntent() {
+    if (!customer) return;
+    setAnalyzingIntent(true);
+    try {
+      await post(`/crm/customers/${encodeURIComponent(customer.id)}/analyze-intent`, {});
+      c.notify(`已根据全部按天聊天与跟进记录刷新「${customer.name || customer.wechat_name}」的想法思路与意图分析`);
+      loadDetail(customer.id);
+    } catch (e) {
+      c.notify(getError(e));
+    } finally {
+      setAnalyzingIntent(false);
+    }
+  }
+
   return (
     <>
       <div className="crm-master-detail">
@@ -375,7 +418,15 @@ export default function CrmCustomers(
             <div>
               <strong style={{ fontSize: 15 }}>客户列表（{customers.length}）</strong>
             </div>
-            <div style={{ display: "flex", gap: 6 }}>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <button
+                onClick={() => void handleSyncWechatFolder(false)}
+                disabled={syncingFolder}
+                title="实时读取约定文件夹中的客户微信聊天记录，分析客户想法意图并按天导入跟进"
+                data-testid="crm-sync-folder-btn"
+              >
+                <RefreshCw size={13} /> {syncingFolder ? "同步中…" : "同步本地聊天"}
+              </button>
               <button
                 className="primary"
                 onClick={() =>
@@ -577,7 +628,85 @@ export default function CrmCustomers(
 
               {/* TAB 1: Follow-ups & Meeting Minutes */}
               {tab === "followups" && (
-                <Card title="跟进时间轴与沟通纪要" subtitle="支持手工跟进、当日追加修改、录入腾讯会议/飞书录音豆纪要，及微信 AI 自动归纳">
+                <>
+                  <Card
+                    title="AI 客户想法思路与沟通意图洞察"
+                    subtitle="基于本地微信按天沟通记录（含语音转写）与历史跟进，实时剖析客户的决策思路、真实购买意图与核心顾虑"
+                    action={
+                      !customer.read_only ? (
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                          <button onClick={() => void handleSyncWechatFolder(true)} disabled={syncingFolder}>
+                            <RefreshCw size={13} /> {syncingFolder ? "正在读取目录…" : "实时同步该客户聊天"}
+                          </button>
+                          <button
+                            className="primary"
+                            onClick={() => void handleReanalyzeCustomerIntent()}
+                            disabled={analyzingIntent || followups.length === 0}
+                            data-testid="crm-analyze-intent-btn"
+                          >
+                            <Brain size={13} /> {analyzingIntent ? "正在深度分析…" : "重新分析想法与意图"}
+                          </button>
+                        </div>
+                      ) : null
+                    }
+                  >
+                    {customer.ai_insight ? (
+                      <div
+                        style={{
+                          display: "grid",
+                          gap: 10,
+                          padding: "12px 14px",
+                          borderRadius: 10,
+                          background: "#f0fdfa",
+                          border: "1px solid #99f6e4",
+                          fontSize: 13.5,
+                          lineHeight: 1.7,
+                        }}
+                      >
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          <span className="crm-chip teal" style={{ fontWeight: 600 }}>
+                            {customer.ai_insight.intent_level || "意图持续跟进"}
+                          </span>
+                          {customer.ai_insight.date_range && (
+                            <span className="crm-row-sub">
+                              涵盖日期：{customer.ai_insight.date_range}（共 {customer.ai_insight.total_days || 1} 天 /{" "}
+                              {customer.ai_insight.total_messages || 0} 条消息）
+                            </span>
+                          )}
+                        </div>
+                        <div>
+                          <strong>客户想法与决策思路：</strong>
+                          {customer.ai_insight.thought_process}
+                        </div>
+                        <div>
+                          <strong>真实沟通意图与信号：</strong>
+                          {customer.ai_insight.intent_signals}
+                        </div>
+                        {Array.isArray(customer.ai_insight.key_concerns) && customer.ai_insight.key_concerns.length > 0 && (
+                          <div>
+                            <strong>核心顾虑 / 卡点：</strong>
+                            {customer.ai_insight.key_concerns.map((kc: string, idx: number) => (
+                              <span key={idx} className="crm-chip neutral" style={{ marginRight: 6 }}>
+                                {kc}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {customer.ai_insight.recommended_strategy && (
+                          <div style={{ color: "#0f766e" }}>
+                            <strong>下一步沟通切入策略：</strong>
+                            {customer.ai_insight.recommended_strategy}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="crm-row-sub">
+                        暂未生成客户意图洞察。点击右上角「实时同步该客户聊天」从约定导出目录按天导入聊天记录，或在已有跟进记录后点击「重新分析想法与意图」即可一键生成。
+                      </div>
+                    )}
+                  </Card>
+
+                  <Card title="按天跟进时间轴与沟通纪要" subtitle="微信聊天记录按日期（YYYY-MM-DD）自动分天归档于此，同时支持手工跟进与会议纪要">
                   {!customer.read_only && (
                     <div className="crm-subform">
                       <div className="crm-form-row-3">
@@ -628,13 +757,15 @@ export default function CrmCustomers(
                             <div className="crm-row-title">
                               <strong>{fu.contact_date || fmt(fu.created_at)}</strong>
                               <span className="crm-chip teal">
-                                {fu.record_type === "wechat_ai"
-                                  ? "微信AI归纳"
-                                  : fu.record_type === "meeting_minutes"
-                                    ? "会议/录音纪要"
-                                    : fu.record_type === "proposal_comm"
-                                      ? "方案沟通"
-                                      : "人工跟进"}
+                                {fu.record_type === "wechat_daily"
+                                  ? `微信按天记录${fu.message_count ? ` · ${fu.message_count}条` : ""}`
+                                  : fu.record_type === "wechat_ai"
+                                    ? "微信AI归纳"
+                                    : fu.record_type === "meeting_minutes"
+                                      ? "会议/录音纪要"
+                                      : fu.record_type === "proposal_comm"
+                                        ? "方案沟通"
+                                        : "人工跟进"}
                               </span>
                               {fu.source_ref && <span className="crm-row-sub">{fu.source_ref}</span>}
                             </div>
@@ -667,10 +798,41 @@ export default function CrmCustomers(
                             </div>
                           </div>
                           <p className="crm-timeline-summary">{fu.summary}</p>
+                          {(fu.thought_analysis || fu.intent_analysis) && (
+                            <div
+                              style={{
+                                fontSize: 12.5,
+                                background: "#f8fafc",
+                                border: "1px solid #e2e8f0",
+                                borderRadius: 8,
+                                padding: "8px 10px",
+                                marginBottom: 6,
+                                display: "grid",
+                                gap: 4,
+                              }}
+                            >
+                              {fu.thought_analysis && (
+                                <div>
+                                  <strong>当日客户想法：</strong>
+                                  {fu.thought_analysis}
+                                </div>
+                              )}
+                              {fu.intent_analysis && (
+                                <div>
+                                  <strong>当日客户意图：</strong>
+                                  {fu.intent_analysis}
+                                </div>
+                              )}
+                            </div>
+                          )}
                           {fu.next_action && <p className="crm-row-sub">下一步建议：{fu.next_action}</p>}
                           {fu.raw_content && (
                             <details>
-                              <summary className="crm-details-summary">展开原始纪要 / 聊天节选</summary>
+                              <summary className="crm-details-summary">
+                                {fu.record_type === "wechat_daily"
+                                  ? `展开 ${fu.contact_date || "当日"} 完整微信聊天记录（含语音转写）`
+                                  : "展开原始纪要 / 聊天节选"}
+                              </summary>
                               <pre className="crm-code-pre">{fu.raw_content}</pre>
                             </details>
                           )}
@@ -678,9 +840,10 @@ export default function CrmCustomers(
                       ))}
                     </div>
                   ) : (
-                    <Empty title="暂无跟进记录" body="可在上方录入沟通跟进，或等待微信聊天同步后自动归纳生成。" />
+                    <Empty title="暂无跟进记录" body="点击上方「实时同步该客户聊天」按天导入微信聊天记录，或在表单录入沟通跟进。" />
                   )}
                 </Card>
+                </>
               )}
 
               {/* TAB 2: Family Members & Medical Reports */}

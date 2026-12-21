@@ -15,6 +15,7 @@ if str(_REPO_ROOT) not in sys.path:
 from executor.workbuddy_bridge import (  # noqa: E402
     WORKBUDDY_SKILL_VERSION,
     build_skill_files_dict,
+    load_bundled_decrypt_skill_files,
     suggest_default_archive_dir,
 )
 
@@ -26,15 +27,18 @@ def build_workbuddy_skill_zip(
     sync_token: str | None = None,
     archive_dir: str = '',
 ) -> bytes:
-    """Build a ready-to-install WorkBuddy Skill ZIP (`crm-wechat-sync/`)."""
+    """Build a ready-to-install WorkBuddy Skill ZIP containing BOTH `wechat-4x-decrypt/` and `crm-wechat-sync/`."""
     files = build_skill_files_dict(
         server_url=server_url,
         sync_token=sync_token or '',
         token_prefix=token_prefix,
         archive_dir=archive_dir,
     )
+    decrypt_files = load_bundled_decrypt_skill_files()
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        for rel_path, content in decrypt_files.items():
+            zf.writestr(f'wechat-4x-decrypt/{rel_path}', content.encode('utf-8'))
         for rel_path, content in files.items():
             zf.writestr(f'crm-wechat-sync/{rel_path}', content.encode('utf-8'))
         if sync_token:
@@ -96,6 +100,10 @@ skill_dir = skill_root / "crm-wechat-sync"
 for rel_script in ("scripts/sync_to_crm.py", "scripts/crm_mcp_server.py"):
     sp = skill_dir / rel_script
     if sp.is_file():
+        os.chmod(sp, os.stat(sp).st_mode | stat.S_IXUSR | stat.S_IXGRP)
+decrypt_dir = skill_root / "wechat-4x-decrypt" / "scripts"
+if decrypt_dir.is_dir():
+    for sp in decrypt_dir.glob("*.py"):
         os.chmod(sp, os.stat(sp).st_mode | stat.S_IXUSR | stat.S_IXGRP)
 
 cfg_path = skill_dir / "config.json"

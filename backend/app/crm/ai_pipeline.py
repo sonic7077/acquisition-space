@@ -46,7 +46,18 @@ DEFAULT_SUMMARY_SKILL_PROMPT = (
 )
 
 CHAT_EXTENSIONS = {'.md', '.txt', '.csv', '.json'}
-IGNORED_EXPORT_FILENAMES = {'index.html', 'search.html', 'split_index.json', 'readme.md', '汇总_按人统计.csv'}
+IGNORED_EXPORT_FILENAMES = {
+    'index.html',
+    'search.html',
+    'split_index.json',
+    'readme.md',
+    '汇总_按人统计.csv',
+    '转写统计.txt',
+    '待转录清单.txt',
+    'all_keys.json',
+    'manifest.json',
+}
+IGNORED_EXPORT_DIRS = {'decrypted', 'wcdb-key-tool', 'voice_wav', 'voice_days', 'images', '__pycache__', '.git'}
 
 
 def get_llm_config(app, db) -> dict[str, str] | None:
@@ -188,24 +199,54 @@ def infer_source_from_text(
     return '微信私域'
 
 
+def _extract_decrypt_header_meta(text: str) -> tuple[str, str]:
+    """Extract (display_name, wxid) from `wechat-4x-decrypt` Markdown header if present."""
+    if not text:
+        return '', ''
+    head = text[:1200]
+    m_sess = re.search(r'^>\s*会话[：:]\s*(.+?)(?:[（(]([^）)\n]+)[）)])?\s*$', head, flags=re.M)
+    if m_sess:
+        return m_sess.group(1).strip(), (m_sess.group(2) or '').strip()
+    m_title = re.search(r'^#\s*与\s+(.+?)\s+的聊天记录\s*$', head, flags=re.M)
+    if m_title:
+        return m_title.group(1).strip(), ''
+    return '', ''
+
+
+def _strip_chat_title_affixes(raw_name: str) -> str:
+    name = (raw_name or '').strip()
+    # Handle `与张三聊天记录` / `与 张三 的聊天记录` from wechat-4x-decrypt
+    m = re.match(r'^与\s*(.+?)\s*(?:的)?(?:聊天记录|微信记录|对话记录)$', name)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    name = re.sub(r'[_\-\s]*(聊天记录|微信记录|对话记录|20\d{2}[-_]?\d{2}[-_]?\d{2})$', '', name).strip()
+    return name
+
+
 def extract_wechat_name_from_path(rel_path: str, fallback_text: str = '') -> str:
-    """Infer WeChat display/remark name from wx4-chat-reader path like `个人/张三/张三.md` or `张三.md`."""
+    """Infer WeChat display/remark name from `wechat-4x-decrypt` or `wx4-chat-reader` paths."""
+    hdr_name, _ = _extract_decrypt_header_meta(fallback_text)
+    if hdr_name:
+        return hdr_name[:40]
     p = PurePosixPath(rel_path.replace('\\', '/'))
     parts = [part for part in p.parts if part and part not in ('.', '..')]
     stem = p.stem.strip()
+    cleaned_stem = _strip_chat_title_affixes(stem)
     # Skip generic monthly split filenames like 2026-12.md -> use parent folder name
     if re.fullmatch(r'20\d{2}-\d{2}', stem) and len(parts) >= 2:
         candidate = parts[-2].strip()
-    elif len(parts) >= 2 and parts[-2] not in ('个人', '群聊', '公众号', 'wx_archive', '微信聊天记录_按人分类', 'chats', 'exports'):
+    elif cleaned_stem != stem and cleaned_stem:
+        # e.g. `张三/与张三聊天记录.md` or `与张三聊天记录.md` -> `张三`
+        candidate = cleaned_stem
+    elif len(parts) >= 2 and parts[-2] not in ('个人', '群聊', '公众号', 'wx_archive', '微信聊天记录_按人分类', 'chats', 'exports', 'out'):
         candidate = parts[-2].strip()
     else:
-        candidate = stem
-    # Strip trailing date suffixes like _2026-12-20 or -聊天记录
-    candidate = re.sub(r'[_\-\s]*(聊天记录|微信记录|对话记录|20\d{2}[-_]?\d{2}[-_]?\d{2})$', '', candidate).strip()
+        candidate = cleaned_stem
+    candidate = _strip_chat_title_affixes(candidate)
     if not candidate and fallback_text:
         m = re.search(r'^#\s*(.+)$', fallback_text, flags=re.M)
         if m:
-            candidate = m.group(1).strip()
+            candidate = _strip_chat_title_affixes(m.group(1).strip())
     return (candidate or '微信客户')[:40]
 
 
@@ -225,11 +266,13 @@ def _csv_to_markdown(raw_text: str) -> tuple[str, int]:
 
 
 def normalize_conversation_item(item: dict[str, Any]) -> dict[str, Any]:
-    wechat_name = str(item.get('wechat_name') or item.get('contact_name') or item.get('name') or '').strip()
+    wechat_name = str(item.get('wechat_name') or item.get('contact_name') or item.get('display') or item.get('name') or '').strip()
     raw_text = str(item.get('raw_text') or item.get('text') or item.get('content') or '').strip()
     file_name = str(item.get('file_name') or item.get('path') or f'{wechat_name or "wechat"}.md').strip()
+    hdr_name, hdr_wxid = _extract_decrypt_header_meta(raw_text)
     if not wechat_name:
-        wechat_name = extract_wechat_name_from_path(file_name, raw_text)
+        wechat_name = hdr_name or extract_wechat_name_from_path(file_name, raw_text)
+    wechat_name = _strip_chat_title_affixes(wechat_name) or wechat_name
     wechat_remark = str(item.get('wechat_remark') or item.get('remark') or '').strip()
     raw_tags = item.get('wechat_tags') or item.get('tags') or []
     if isinstance(raw_tags, str):
@@ -244,7 +287,7 @@ def normalize_conversation_item(item: dict[str, Any]) -> dict[str, Any]:
     return {
         'wechat_name': wechat_name[:40],
         'wechat_remark': wechat_remark[:60],
-        'wechat_id': str(item.get('wechat_id') or item.get('wxid') or '').strip()[:64],
+        'wechat_id': str(item.get('wechat_id') or item.get('wxid') or item.get('session') or hdr_wxid or '').strip()[:64],
         'wechat_tags': wechat_tags[:20],
         'source_hint': str(item.get('source') or '').strip()[:30],
         'chat_date_range': chat_date_range[:40],
@@ -255,12 +298,38 @@ def normalize_conversation_item(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _parse_digest_txt_sessions(raw_text: str, rel_path: str) -> list[dict[str, Any]]:
+    """Parse `wechat-4x-decrypt/scripts/query_messages.py` multi-session `digest.txt` format."""
+    pattern = re.compile(r'={20,}\s*\n会话:\s*(.+?)\s+\(([^)]+)\)\s+命中\s+\d+\s+条\s*\n={20,}\s*\n')
+    matches = list(pattern.finditer(raw_text))
+    if not matches:
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, m in enumerate(matches):
+        display_name = m.group(1).strip()
+        session_id = m.group(2).strip()
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_text)
+        body = raw_text[start:end].strip()
+        if body:
+            out.append(
+                normalize_conversation_item({
+                    'wechat_name': display_name,
+                    'wechat_id': session_id,
+                    'raw_text': body,
+                    'file_name': rel_path,
+                })
+            )
+    return out
+
+
 def _parse_single_chat_entry(rel_path: str, raw_bytes: bytes, *, include_groups: bool = False) -> list[dict[str, Any]]:
     norm_path = safe_path(rel_path)
     p = PurePosixPath(norm_path)
-    if any(part.startswith('.') or part == '__MACOSX' for part in p.parts):
+    if any(part.startswith('.') or part == '__MACOSX' or part in IGNORED_EXPORT_DIRS for part in p.parts):
         return []
-    if p.name.lower() in IGNORED_EXPORT_FILENAMES:
+    low_name = p.name.lower()
+    if low_name in IGNORED_EXPORT_FILENAMES or low_name.startswith('trans_'):
         return []
     if not include_groups and any(part in ('群聊', '公众号', '系统', '系统消息') for part in p.parts):
         return []
@@ -270,15 +339,23 @@ def _parse_single_chat_entry(rel_path: str, raw_bytes: bytes, *, include_groups:
     raw_text = _decode_text_bytes(raw_bytes).strip()
     if not raw_text:
         return []
+    if low_name == 'digest.txt':
+        digest_sessions = _parse_digest_txt_sessions(raw_text, norm_path)
+        if digest_sessions:
+            if not include_groups:
+                digest_sessions = [s for s in digest_sessions if not str(s.get('wechat_id') or '').endswith('@chatroom')]
+            return digest_sessions
     if ext == '.json':
         try:
             parsed = json.loads(raw_text)
         except Exception:
             parsed = None
         if isinstance(parsed, list) and parsed and all(isinstance(x, dict) for x in parsed):
-            if any(k in parsed[0] for k in ('wechat_name', 'contact_name', 'raw_text', 'messages')):
+            if any(k in parsed[0] for k in ('wechat_name', 'contact_name', 'display', 'raw_text', 'messages')):
                 out = []
                 for entry in parsed:
+                    if not include_groups and str(entry.get('session') or entry.get('wechat_id') or '').endswith('@chatroom'):
+                        continue
                     if isinstance(entry.get('messages'), list):
                         lines = [
                             f"[{m.get('time', '')}] {m.get('sender', '')}: {m.get('content', '')}".strip()
@@ -287,14 +364,16 @@ def _parse_single_chat_entry(rel_path: str, raw_bytes: bytes, *, include_groups:
                         ]
                         entry = {**entry, 'raw_text': '\n'.join(lines), 'message_count': len(lines)}
                     if str(entry.get('raw_text') or entry.get('text') or entry.get('content') or '').strip():
-                        out.append(normalize_conversation_item(entry))
+                        out.append(normalize_conversation_item({**entry, 'file_name': norm_path}))
                 return out
         elif isinstance(parsed, dict) and isinstance(parsed.get('conversations'), list):
             return [
-                normalize_conversation_item(x)
+                normalize_conversation_item({**x, 'file_name': norm_path})
                 for x in parsed['conversations']
                 if isinstance(x, dict) and str(x.get('raw_text') or x.get('text') or x.get('content') or '').strip()
             ]
+        if low_name not in ('matches.json',) and 'chat' not in low_name and 'msg' not in low_name:
+            return []
         raw_text = json.dumps(parsed, ensure_ascii=False, indent=2) if parsed is not None else raw_text
     elif ext == '.csv':
         md_text, count = _csv_to_markdown(raw_text)
@@ -423,6 +502,325 @@ def scan_local_wechat_export_dir(
             break
     merged = _merge_same_contact_conversations(conversations)[:max_contacts]
     return merged, ignored
+
+
+def parse_virtual_export_files(
+    file_entries: list[dict[str, Any]],
+    *,
+    include_groups: bool = True,
+    max_contacts: int = 200,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Parse `{rel_path, content}` entries read by the local companion agent from the user's export folder."""
+    conversations: list[dict[str, Any]] = []
+    ignored: list[dict[str, str]] = []
+    for entry in file_entries[: max_contacts * 3]:
+        if not isinstance(entry, dict):
+            continue
+        rel = str(entry.get('rel_path') or entry.get('path') or '').strip()
+        content = str(entry.get('content') or '')
+        if not rel or not content.strip():
+            continue
+        parsed = _parse_single_chat_entry(rel, content.encode('utf-8'), include_groups=include_groups)
+        if parsed:
+            conversations.extend(parsed)
+        else:
+            ignored.append({'path': rel, 'reason': '非有效会话文件，已跳过'})
+    return _merge_same_contact_conversations(conversations)[:max_contacts], ignored
+
+
+_DAY_HEADING_RE = re.compile(r'^#{2,4}\s*(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\s*$')
+_INLINE_DATE_RE = re.compile(r'\b(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b')
+_DECRYPT_MSG_LINE_RE = re.compile(r'^\*\*(.+?)\*\*\s+`\d{1,2}:\d{2}(?::\d{2})?`')
+_META_BLOCKQUOTE_RE = re.compile(r'^>\s*(会话|时间范围|消息条数|语音转写|图片导出)[：:]')
+
+
+def _norm_ymd(y: str, m: str, d: str) -> str:
+    return f'{int(y):04d}-{int(m):02d}-{int(d):02d}'
+
+
+def _count_day_messages(lines: list[str]) -> int:
+    non_empty = [ln.strip() for ln in lines if ln.strip()]
+    if not non_empty:
+        return 0
+    decrypt_msgs = [ln for ln in non_empty if _DECRYPT_MSG_LINE_RE.match(ln)]
+    if decrypt_msgs:
+        return len(decrypt_msgs)
+    timed = [ln for ln in non_empty if re.search(r'\d{1,2}:\d{2}', ln)]
+    if timed:
+        return len(timed)
+    return len(non_empty)
+
+
+def split_chat_text_by_day(
+    raw_text: str,
+    *,
+    since_date: str = '',
+    fallback_date: str = '',
+) -> list[dict[str, Any]]:
+    """Split a customer's chat transcript into clean per-day (`YYYY-MM-DD`) buckets.
+
+    Supports `wechat-4x-decrypt` Markdown (`## YYYY-MM-DD` + `**sender** \\`HH:MM:SS\\` ...`),
+    CSV rows, `digest.txt` / `wx4-chat-reader` (`[YYYY-MM-DD HH:MM] sender: ...`), and plain text.
+    """
+    buckets: dict[str, list[str]] = {}
+    undated: list[str] = []
+    current_day = ''
+
+    for raw_ln in (raw_text or '').splitlines():
+        stripped = raw_ln.strip()
+        if not stripped:
+            continue
+        if stripped.startswith('# ') and ('聊天记录' in stripped or current_day == ''):
+            continue
+        if _META_BLOCKQUOTE_RE.match(stripped):
+            continue
+        m_head = _DAY_HEADING_RE.match(stripped)
+        if m_head:
+            current_day = _norm_ymd(m_head.group(1), m_head.group(2), m_head.group(3))
+            buckets.setdefault(current_day, [])
+            continue
+        m_inline = _INLINE_DATE_RE.search(stripped)
+        # Only switch current_day on inline date when line looks like a timestamped message prefix (not body mention of a past year)
+        if m_inline and m_inline.start() <= 14:
+            current_day = _norm_ymd(m_inline.group(1), m_inline.group(2), m_inline.group(3))
+            buckets.setdefault(current_day, []).append(stripped)
+            continue
+        if current_day:
+            buckets.setdefault(current_day, []).append(stripped)
+        else:
+            undated.append(stripped)
+
+    if not buckets and undated:
+        eff_fallback = fallback_date or business_today()
+        buckets[eff_fallback] = undated
+    elif buckets and undated:
+        first_day = sorted(buckets.keys())[0]
+        buckets[first_day] = undated + buckets[first_day]
+
+    clean_since = (since_date or '').strip()
+    out: list[dict[str, Any]] = []
+    for day in sorted(buckets.keys()):
+        if clean_since and re.fullmatch(r'20\d{2}-\d{2}-\d{2}', clean_since) and day < clean_since:
+            continue
+        lines = [ln for ln in buckets[day] if ln.strip()]
+        if not lines:
+            continue
+        day_text = '\n'.join(lines)
+        msg_cnt = max(1, _count_day_messages(lines))
+        day_hash = hashlib.sha256(f'{day}\n{day_text}'.encode('utf-8')).hexdigest()
+        out.append({
+            'date': day,
+            'message_count': msg_cnt,
+            'raw_text': day_text[:60_000],
+            'day_hash': day_hash,
+        })
+    return out
+
+
+def _heuristic_analyze_mindset_and_daily(
+    wechat_name: str,
+    daily_buckets: list[dict[str, Any]],
+    source_guess: str,
+) -> dict[str, Any]:
+    """Deterministic deep customer mindset, thought process & intent analyzer when LLM is not configured."""
+    full_text = '\n'.join(b['raw_text'] for b in daily_buckets)
+    total_msgs = sum(b['message_count'] for b in daily_buckets)
+    base_heur = _heuristic_summarize_chat(
+        {'wechat_name': wechat_name, 'raw_text': full_text, 'message_count': total_msgs},
+        source_guess,
+    )
+
+    # Extract customer's own utterances (excluding "**我**" / "我:")
+    cust_lines: list[str] = []
+    for ln in full_text.splitlines():
+        s = ln.strip()
+        if s.startswith('**我**') or re.match(r'^(\[[^\]]+\]\s*)?我[：:]', s):
+            continue
+        cust_lines.append(s)
+    cust_corpus = '\n'.join(cust_lines) or full_text
+
+    concerns: list[str] = []
+    if any(w in cust_corpus for w in ('结节', '体检', '异常', '血压', '血糖', '住院', '手术', '健告', '核保', '除外', '拒保')):
+        concerns.append('关注既往体况与核保结论（担心除外或拒保）')
+    if any(w in cust_corpus for w in ('预算', '多少钱', '保费', '贵', '划算', '性价比', '万以内', '一年几千')):
+        concerns.append('对家庭总保费预算与性价比敏感')
+    if any(w in cust_corpus for w in ('孩子', '宝宝', '老公', '老婆', '爱人', '父母', '一家', '丈母娘', '婆婆')):
+        concerns.append('需要统筹家庭多成员保障优先级')
+    if any(w in cust_corpus for w in ('理赔', '条款', '大公司', '小公司', '等待期', '续保', '保证续保')):
+        concerns.append('注重条款确定性、续保稳定性与理赔确定性')
+    if not concerns:
+        concerns.append('处于信息了解阶段，核心预算与保障缺口待进一步锚定')
+
+    # Intent level & signals
+    if any(w in cust_corpus for w in ('怎么买', '投保链接', '发我链接', '签约', '付款', '核保吧', '提交核保', '确定定这个')):
+        intent_level = '高意向·临近成交'
+        intent_signals = '客户已主动询问投保/核保落地细节，决策意愿明确，处于临门一脚阶段。'
+        strategy = '立即协助完成智能核保/预核保或确认投保信息，避免拖延导致决策冷却。'
+    elif any(w in cust_corpus for w in ('体检报告', '方案', '计划书', '报价', '预算', '对比', '看看哪款')):
+        intent_level = '中高意向·方案比选期'
+        intent_signals = '客户主动提供家庭情况、预算或体况线索并参与方案讨论，真实购买意图较强。'
+        strategy = '围绕客户最关心的体况核保和预算上限给出 1–2 套清晰对比结论，减少选择负担。'
+    elif any(w in cust_corpus for w in ('重疾', '医疗险', '意外险', '养老', '年金', '储蓄', '保险', '咨询')):
+        intent_level = '明确需求·初步沟通'
+        intent_signals = '客户已暴露出明确的险种或家庭风险关注点，但尚未进入具体方案敲定。'
+        strategy = '先用通俗框架帮客户理清家庭保障先后顺序（先大人后小孩、先保障后储蓄），引导补充家庭年龄与预算。'
+    else:
+        intent_level = '关系培育·意向观察'
+        intent_signals = '当前以日常互动或社群/话题交流为主，尚未直接进入具体产品配置讨论。'
+        strategy = '保持自然互动，结合客户生活阶段或近期话题适度切入风险保障痛点。'
+
+    voice_cnt = full_text.count('转写：')
+    voice_note = f'（含 {voice_cnt} 段语音深度沟通）' if voice_cnt else ''
+    thought_process = (
+        f"从 {len(daily_buckets)} 天共 {total_msgs} 条聊天{voice_note}来看："
+        f"{base_heur['customer_needs']}。"
+        + (f"{base_heur['family_mentions']}；" if base_heur['family_mentions'] else '')
+        + (f"{base_heur['health_mentions']}；" if base_heur['health_mentions'] else '')
+        + f"客户当前主要决策思路围绕「{concerns[0]}」展开。"
+    )
+
+    daily_notes: dict[str, dict[str, str]] = {}
+    for b in daily_buckets:
+        d_txt = b['raw_text']
+        d_heur = _heuristic_summarize_chat(
+            {'wechat_name': wechat_name, 'raw_text': d_txt, 'message_count': b['message_count']},
+            source_guess,
+        )
+        has_q = ('?' in d_txt or '？' in d_txt or '怎么' in d_txt or '能不能' in d_txt)
+        d_thought = (
+            f"客户当日重点关注：{d_heur['customer_needs'].replace('关注保障方向：', '')}"
+            + (f"（{d_heur['health_mentions']}）" if d_heur['health_mentions'] else '')
+        )
+        d_intent = (
+            '客户主动提问互动，表现出进一步了解与推进意愿'
+            if has_q
+            else f'保持沟通互动（当日 {b["message_count"]} 条消息），持续建立信任'
+        )
+        daily_notes[b['date']] = {
+            'summary': d_heur['summary'],
+            'thought_analysis': d_thought[:240],
+            'intent_analysis': d_intent[:240],
+            'next_action': d_heur['next_action'],
+        }
+
+    return {
+        'ai_mode': 'heuristic',
+        'thought_process': thought_process[:500],
+        'intent_level': intent_level,
+        'intent_signals': intent_signals[:400],
+        'key_concerns': concerns[:4],
+        'recommended_strategy': strategy[:400],
+        'customer_needs': base_heur['customer_needs'],
+        'health_mentions': base_heur['health_mentions'],
+        'family_mentions': base_heur['family_mentions'],
+        'suggested_follow_level': base_heur['suggested_follow_level'],
+        'suggested_next_follow_up': base_heur['suggested_next_follow_up'],
+        'source_guess': source_guess,
+        'daily_notes': daily_notes,
+    }
+
+
+def analyze_customer_mindset_and_daily_logs(
+    app,
+    db,
+    user,
+    *,
+    wechat_name: str,
+    daily_buckets: list[dict[str, Any]],
+    config: dict[str, Any] | None = None,
+    owner_manual_text: str = '',
+    existing_customer: dict[str, Any] | None = None,
+    wechat_tags: list[str] | None = None,
+) -> dict[str, Any]:
+    """Analyze a customer's overall thought process, true intent, concerns, AND per-day follow-up summaries."""
+    cfg = config or {}
+    full_text = '\n'.join(f"=== {b['date']} ({b['message_count']}条) ===\n{b['raw_text'][:2500]}" for b in daily_buckets[-14:])
+    source_guess = infer_source_from_text(
+        wechat_name=wechat_name,
+        wechat_remark=str((existing_customer or {}).get('wechat_remark') or ''),
+        wechat_tags=wechat_tags or (existing_customer or {}).get('wechat_tags') or [],
+        raw_text=full_text,
+        rules=cfg.get('source_tag_rules') or DEFAULT_SOURCE_TAG_RULES,
+    )
+    fallback = _heuristic_analyze_mindset_and_daily(wechat_name, daily_buckets, source_guess)
+
+    days_list_str = ', '.join(b['date'] for b in daily_buckets[-14:])
+    llm_prompt = (
+        f"你是一位顶尖的私域客户心理与沟通意图分析师。请根据以下与客户「{wechat_name}」按天整理的微信聊天记录（包含语音转写文本），"
+        f"深入剖析客户的【真实想法与决策思路】、【客户沟通意图与购买阶段】、【核心顾虑卡点】，并为每一天生成简洁结论性的 CRM 跟进摘要。\n\n"
+        f"【业务背景】\n{owner_manual_text or '家庭保障规划、保险咨询与长期客户经营'}\n\n"
+        f"【按天聊天记录（涵盖日期：{days_list_str}）】\n{full_text[:11000]}\n\n"
+        f"请只返回严格合法的 JSON 对象（不要 Markdown 代码围栏），结构如下：\n"
+        f'{{\n'
+        f'  "thought_process": "深入剖析客户当前的真实想法、决策逻辑、家庭优先级与心理状态（80-180字）",\n'
+        f'  "intent_level": "高意向·临近成交 | 中高意向·方案比选期 | 明确需求·初步沟通 | 关系培育·意向观察 | 老客服务/加保跟进",\n'
+        f'  "intent_signals": "从客户提问、语音表态、关注细节中提炼出的真实意图信号（50-120字）",\n'
+        f'  "key_concerns": ["客户核心顾虑或卡点1", "顾虑2"],\n'
+        f'  "recommended_strategy": "给顾问的下一步沟通破局策略与具体话术切入点（50-120字）",\n'
+        f'  "customer_needs": "核心诉求与预算概括",\n'
+        f'  "health_mentions": "提及的体况/体检异常，无则空字符串",\n'
+        f'  "family_mentions": "提及的家庭成员结构，无则空字符串",\n'
+        f'  "suggested_follow_level": "A-高意向|B-持续跟进|C-潜在培育|D-已成交老客|E-暂缓",\n'
+        f'  "suggested_next_follow_up": "YYYY-MM-DD（基于今日 {business_today()}）",\n'
+        f'  "daily_notes": {{\n'
+        f'    "YYYY-MM-DD": {{\n'
+        f'      "summary": "当日沟通要点结论（1-2句）",\n'
+        f'      "thought_analysis": "当日客户的想法与关注点",\n'
+        f'      "intent_analysis": "当日客户的意图信号与态度变化",\n'
+        f'      "next_action": "当日对应的后续动作建议"\n'
+        f'    }}\n'
+        f'  }}\n'
+        f'}}'
+    )
+    llm_raw = call_crm_llm(
+        app,
+        db,
+        system_prompt='你是严谨、洞察力极强的 CRM 客户心理与意图分析专家。只输出合法 JSON，严格忠于聊天记录事实，不编造信息。',
+        user_prompt=llm_prompt,
+        max_tokens=1800,
+        temperature=0.2,
+    )
+    parsed = extract_json_object(llm_raw)
+    if not parsed:
+        return fallback
+
+    merged_daily = dict(fallback['daily_notes'])
+    raw_daily = parsed.get('daily_notes')
+    if isinstance(raw_daily, dict):
+        for day_key, note in raw_daily.items():
+            if isinstance(note, dict) and day_key in merged_daily:
+                merged_daily[day_key] = {
+                    'summary': str(note.get('summary') or merged_daily[day_key]['summary']).strip()[:360],
+                    'thought_analysis': str(note.get('thought_analysis') or merged_daily[day_key]['thought_analysis']).strip()[:300],
+                    'intent_analysis': str(note.get('intent_analysis') or merged_daily[day_key]['intent_analysis']).strip()[:300],
+                    'next_action': str(note.get('next_action') or merged_daily[day_key]['next_action']).strip()[:240],
+                }
+
+    raw_concerns = parsed.get('key_concerns')
+    concerns = (
+        [str(x).strip()[:80] for x in raw_concerns if str(x).strip()][:5]
+        if isinstance(raw_concerns, list) and raw_concerns
+        else fallback['key_concerns']
+    )
+    lvl = str(parsed.get('suggested_follow_level') or fallback['suggested_follow_level']).strip()
+    if not any(lvl.startswith(prefix) for prefix in ('A-', 'B-', 'C-', 'D-', 'E-')):
+        lvl = fallback['suggested_follow_level']
+
+    return {
+        'ai_mode': 'llm',
+        'thought_process': str(parsed.get('thought_process') or fallback['thought_process']).strip()[:600],
+        'intent_level': str(parsed.get('intent_level') or fallback['intent_level']).strip()[:40],
+        'intent_signals': str(parsed.get('intent_signals') or fallback['intent_signals']).strip()[:500],
+        'key_concerns': concerns,
+        'recommended_strategy': str(parsed.get('recommended_strategy') or fallback['recommended_strategy']).strip()[:500],
+        'customer_needs': str(parsed.get('customer_needs') or fallback['customer_needs']).strip()[:300],
+        'health_mentions': str(parsed.get('health_mentions') or fallback['health_mentions']).strip()[:300],
+        'family_mentions': str(parsed.get('family_mentions') or fallback['family_mentions']).strip()[:240],
+        'suggested_follow_level': lvl,
+        'suggested_next_follow_up': str(parsed.get('suggested_next_follow_up') or fallback['suggested_next_follow_up']).strip()[:20],
+        'source_guess': source_guess,
+        'daily_notes': merged_daily,
+    }
 
 
 def get_owner_manual_context(db, user) -> str:

@@ -483,3 +483,110 @@ def test_scheme1_workbuddy_mcp_queue_and_scheme3_scheduler(tmp_path, monkeypatch
         assert merged['mcpServers']['crm-wechat-sync']['type'] == 'stdio'
         assert merged['mcpServers']['crm-wechat-sync']['disabled'] is False
         assert 'crm_mcp_server.py' in merged['mcpServers']['crm-wechat-sync']['args'][0]
+
+
+def test_wechat_4x_decrypt_daily_followup_import_and_customer_intent_analysis(tmp_path):
+    """Verify bundled `wechat-4x-decrypt` skill, multi-day `与<name>聊天记录.md` splitting, per-day idempotent follow-up import, and customer thought/intent analysis."""
+    import zipfile
+    import io
+    from executor import workbuddy_bridge
+
+    app = create_app(tmp_path / 'data')
+    with TestClient(app) as admin:
+        _login(admin)
+
+        # 1. Skill bundle & downloadable skill ZIP both carry full `wechat-4x-decrypt` skill files
+        bundle = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
+        assert 'SKILL.md' in bundle['decrypt_files']
+        assert 'scripts/export_chat.py' in bundle['decrypt_files']
+
+        pkg_resp = admin.get('/api/crm/wechat-sync/skill-package')
+        assert pkg_resp.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(pkg_resp.content)) as zf:
+            names = set(zf.namelist())
+            assert 'wechat-4x-decrypt/SKILL.md' in names
+            assert 'wechat-4x-decrypt/scripts/export_chat.py' in names
+
+        # 2. Simulate WorkBuddy `wechat-4x-decrypt` export folder with 2 customers across 3 days (including voice transcription & redundant .csv)
+        export_root = tmp_path / 'wx_archive'
+        cust_dir = export_root / '林总_抖音'
+        cust_dir.mkdir(parents=True)
+        md_content = (
+            '# 与 林总_抖音 的聊天记录\n\n'
+            '> 会话：林总_抖音（wxid_lin888）\n'
+            '> 时间范围：2026-12-18 09:10:00 — 2026-12-20 20:30:00\n'
+            '> 消息条数：6\n'
+            '> 语音转写：2 天素材已回填\n\n'
+            '## 2026-12-18\n\n'
+            '**林总_抖音** `09:10:00`  [语音 15″] 转写：你好，从抖音看到你们的家庭保障视频，想给一家三口做个重疾险和百万医疗规划。\n\n'
+            '**我** `09:14:20`  欢迎林总！家里大人和孩子目前有体检异常吗？\n\n'
+            '## 2026-12-19\n\n'
+            '**林总_抖音** `14:05:11`  我老婆去年体检有甲状腺结节 3 级，担心会被拒保或者除外，预算一年大概 2 万以内。\n\n'
+            '**我** `14:12:00`  3级结节我们可以走多家智能核保对比，争取标体或最优结论。\n\n'
+            '## 2026-12-20\n\n'
+            '**林总_抖音** `20:25:00`  方案我看完了，挺清晰的，怎么提交核保？需要把体检报告发你吗？\n\n'
+            '**我** `20:30:00`  对，把完整体检报告 PDF 发我就行。\n'
+        )
+        (cust_dir / '与林总_抖音聊天记录.md').write_text(md_content, encoding='utf-8')
+        # Auxiliary files from wechat-4x-decrypt should be cleanly ignored / deduplicated
+        (cust_dir / '与林总_抖音聊天记录.csv').write_text('时间,发送人,类型,内容\n2026-12-18 09:10:00,林总_抖音,text,dup\n', encoding='utf-8')
+        (cust_dir / '转写统计.txt').write_text('消息总数: 6\n', encoding='utf-8')
+        (cust_dir / 'voice_days').mkdir()
+        (cust_dir / 'voice_days' / 'trans_2026-12-18.txt').write_text('[0:0.1,0:5.0,0] voice\n', encoding='utf-8')
+
+        # Verify local agent folder reader deduplicates .csv and ignores 转写统计.txt & voice_days/
+        folder_read = workbuddy_bridge.read_local_wechat_export_folder(str(export_root))
+        assert folder_read['ok'] is True
+        assert folder_read['file_count'] == 1
+        assert folder_read['files'][0]['rel_path'] == '林总_抖音/与林总_抖音聊天记录.md'
+
+        # 3. Call real-time folder sync -> creates customer (named `林总_抖音`, NOT `与林总_抖音`!) + 3 daily follow-up records + thought/intent insight
+        sync1 = admin.post('/api/crm/wechat-sync/sync-daily', json={'dir_path': str(export_root)})
+        assert sync1.status_code == 200, sync1.text
+        r1 = sync1.json()
+        assert r1['customers_synced'] == 1
+        assert r1['customers_created'] == 1
+        assert r1['days_created'] == 3
+        assert r1['days_updated'] == 0
+
+        c_info = r1['customers'][0]
+        assert c_info['wechat_name'] == '林总_抖音'
+        assert c_info['days'] == ['2026-12-18', '2026-12-19', '2026-12-20']
+        assert c_info['ai_insight']['thought_process']
+        assert c_info['ai_insight']['intent_level']
+        assert c_info['ai_insight']['intent_signals']
+
+        # 4. Inspect Customer 360 Follow-ups -> 3 distinct daily `wechat_daily` records sorted newest-first
+        cust_id = c_info['customer_id']
+        detail = admin.get(f'/api/crm/customers/{cust_id}').json()
+        assert detail['customer']['wechat_name'] == '林总_抖音'
+        assert detail['customer']['wechat_id'] == 'wxid_lin888'
+        assert detail['customer']['ai_insight']['total_days'] == 3
+        fus = detail['followups']
+        assert [f['contact_date'] for f in fus] == ['2026-12-20', '2026-12-19', '2026-12-18']
+        assert all(f['record_type'] == 'wechat_daily' for f in fus)
+        assert all(f['thought_analysis'] and f['intent_analysis'] for f in fus)
+
+        # 5. Re-clicking sync with no file changes -> 0 duplicates (`days_unchanged == 3`)
+        r2 = admin.post('/api/crm/wechat-sync/sync-daily', json={'dir_path': str(export_root)}).json()
+        assert r2['days_created'] == 0
+        assert r2['days_updated'] == 0
+        assert r2['days_unchanged'] == 3
+
+        # 6. Appending a new message to 2026-12-20 updates ONLY 2026-12-20 in-place (still 3 daily records total!)
+        (cust_dir / '与林总_抖音聊天记录.md').write_text(
+            md_content + '\n**林总_抖音** `21:10:00`  体检报告发过来了，你帮我看看。\n',
+            encoding='utf-8',
+        )
+        r3 = admin.post('/api/crm/wechat-sync/sync-daily', json={'dir_path': str(export_root)}).json()
+        assert r3['days_created'] == 0
+        assert r3['days_updated'] == 1
+        assert r3['days_unchanged'] == 2
+        detail_after = admin.get(f'/api/crm/customers/{cust_id}').json()
+        assert len(detail_after['followups']) == 3
+        assert '体检报告发过来了' in detail_after['followups'][0]['raw_content']
+
+        # 7. One-click manual re-analyze intent endpoint works
+        re_resp = admin.post(f'/api/crm/customers/{cust_id}/analyze-intent')
+        assert re_resp.status_code == 200, re_resp.text
+        assert re_resp.json()['ai_insight']['thought_process']

@@ -942,6 +942,10 @@ def get_workbuddy_local_status() -> dict[str, Any]:
     wx4_venv_py = (
         Path.home() / ".wx_export_work" / "venv" / ("Scripts/python.exe" if sys_name.startswith("win") else "bin/python")
     )
+    decrypt_skill_dir = skills_root / "wechat-4x-decrypt"
+    decrypt_export_py = decrypt_skill_dir / "scripts" / "export_chat.py"
+    decrypt_skill_md = decrypt_skill_dir / "SKILL.md"
+    decrypt_installed = decrypt_export_py.is_file() and decrypt_skill_md.is_file()
 
     wb_app_found = wb_root.is_dir() or (sys_name == "darwin" and Path("/Applications/WorkBuddy.app").exists())
     wechat_cli = shutil.which("wechat-cli") or ""
@@ -969,13 +973,13 @@ def get_workbuddy_local_status() -> dict[str, Any]:
             cfg_data = {}
 
     has_token = bool(str(cfg_data.get("sync_token") or "").strip()) and not str(cfg_data.get("sync_token") or "").startswith("<")
-    can_direct_export = bool((sys_name.startswith("win") and wx4_by_person.is_file()) or wechat_cli)
-    if can_direct_export:
-        export_hint = "本机已具备直接导出本地微信聊天记录并推送的能力（支持执行端零积分定时调度 + WorkBuddy 官方 MCP 联动）"
-    elif sys_name == "darwin":
-        export_hint = "当前为 macOS 设备：已支持 WorkBuddy 官方 MCP 自动拉取网页指令、一键唤起 WorkBuddy、原生目录弹窗，以及定时监控保存目录中的导出文件自动归档至「7-客户档案」；直接解密本机微信 4.x 数据库需在 Windows + 微信 4.x 端执行。"
+    can_direct_export = bool(decrypt_installed or (sys_name.startswith("win") and wx4_by_person.is_file()) or wechat_cli)
+    if decrypt_installed:
+        export_hint = "已安装跨平台微信 4.x 导出技能 wechat-4x-decrypt（支持 Windows / macOS、语音转文字与图片内嵌）：在 WorkBuddy 定时任务添加导出指令后，点击 CRM 同步按钮即可按天导入客户跟进并分析客户想法与意图。"
+    elif can_direct_export:
+        export_hint = "本机已具备本地微信聊天记录导出能力，导出至保存目录后点击 CRM 同步按钮即可按天导入客户跟进。"
     else:
-        export_hint = "未检测到 wx4-chat-reader 或 wechat-cli；已支持 WorkBuddy 官方 MCP 联动及定时监控保存目录自动归档。"
+        export_hint = "请先点击「一键安装微信导出 Skill 到 WorkBuddy」，自动部署跨平台 wechat-4x-decrypt 技能。"
 
     return {
         "os_platform": sys_name,
@@ -984,6 +988,8 @@ def get_workbuddy_local_status() -> dict[str, Any]:
         "hostname": platform.node(),
         "workbuddy_installed": wb_app_found,
         "workbuddy_dir": str(wb_root),
+        "wechat_4x_decrypt_installed": decrypt_installed,
+        "wechat_4x_decrypt_dir": str(decrypt_skill_dir),
         "crm_skill_installed": crm_script.is_file(),
         "crm_skill_version": WORKBUDDY_SKILL_VERSION if crm_script.is_file() else "",
         "crm_skill_dir": str(crm_skill_dir),
@@ -1197,12 +1203,202 @@ def launch_workbuddy_with_prompt(prompt: str = "") -> dict[str, Any]:
     }
 
 
+def load_bundled_decrypt_skill_files() -> dict[str, str]:
+    """Load bundled `wechat-4x-decrypt` skill files from `executor/bundled_skills/wechat-4x-decrypt` if available."""
+    out: dict[str, str] = {}
+    try:
+        here = Path(__file__).resolve().parent
+    except Exception:
+        return out
+    candidates = [
+        here / "bundled_skills" / "wechat-4x-decrypt",
+        here.parent / "executor" / "bundled_skills" / "wechat-4x-decrypt",
+    ]
+    for root in candidates:
+        if root.is_dir() and (root / "SKILL.md").is_file():
+            for fp in sorted(root.rglob("*")):
+                if fp.is_file() and "__pycache__" not in fp.parts:
+                    rel = fp.relative_to(root).as_posix()
+                    try:
+                        out[rel] = fp.read_text(encoding="utf-8")
+                    except UnicodeDecodeError:
+                        continue
+            break
+    return out
+
+
+def install_workbuddy_decrypt_skill(files: dict[str, str] | None = None) -> dict[str, Any]:
+    """Install `wechat-4x-decrypt` (v1.1.0) into `~/.workbuddy/skills/wechat-4x-decrypt/`."""
+    skill_files = files if isinstance(files, dict) and files else load_bundled_decrypt_skill_files()
+    if not skill_files:
+        return {"installed": False, "written_files": [], "reason": "no_bundled_decrypt_files"}
+    skill_dir = Path.home() / ".workbuddy" / "skills" / "wechat-4x-decrypt"
+    written: list[str] = []
+    for rel_path, content in skill_files.items():
+        clean_rel = str(rel_path).replace("\\", "/").lstrip("/")
+        if not clean_rel or ".." in clean_rel.split("/"):
+            continue
+        target = skill_dir / clean_rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(content), encoding="utf-8")
+        if clean_rel.endswith(".py"):
+            try:
+                os.chmod(target, os.stat(target).st_mode | stat.S_IXUSR | stat.S_IXGRP)
+            except OSError:
+                pass
+        written.append(str(target))
+    return {"installed": True, "skill_dir": str(skill_dir), "written_files": written}
+
+
+def build_simple_workbuddy_schedule_prompt(
+    *,
+    save_dir: str,
+    time_mode: str = "recent_days",
+    lookback_days: int = 1,
+    since_date: str = "",
+    tags: list[str] | None = None,
+    targets: list[str] | None = None,
+) -> str:
+    """Build a concise, copy-paste-ready WorkBuddy scheduled task prompt for `wechat-4x-decrypt`."""
+    out_dir = (save_dir or suggest_default_archive_dir()).strip()
+    clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
+    clean_targets = [str(t).strip() for t in (targets or []) if str(t).strip()]
+
+    if time_mode == "since_date" and since_date:
+        time_desc = f"从 {since_date} 起至今"
+        since_arg_hint = f"--since {since_date}"
+    else:
+        days = max(1, int(lookback_days or 1))
+        time_desc = "最近 1 天（昨天至今天）" if days == 1 else f"最近 {days} 天"
+        since_arg_hint = f"--since <今天往前推{days}天的YYYY-MM-DD日期>"
+
+    scope_parts = []
+    if clean_targets:
+        scope_parts.append(f"指定客户或微信群「{'、'.join(clean_targets)}」")
+    if clean_tags:
+        scope_parts.append(f"备注名、标签或聊天内容命中「{'、'.join(clean_tags)}」的客户/群会话")
+    scope_desc = " 以及 ".join(scope_parts) if scope_parts else "所有近期有业务沟通的客户会话"
+
+    return (
+        f"请使用 wechat-4x-decrypt 技能，在微信保持登录的状态下导出 {time_desc} 内 {scope_desc} 的微信聊天记录：\n"
+        f"1. 若该会话包含语音消息，请按技能规范完成按天语音拼接与 AudioTranscribe 转写回填；\n"
+        f"2. 每个客户或微信群单独存放在导出根目录 \"{out_dir}\" 下的同名子文件夹中（即 \"{out_dir}/<客户或群显示名>/与<客户或群显示名>聊天记录.md\"，调用 export_chat.py 时传 {since_arg_hint} --out-dir \"{out_dir}/<客户或群显示名>\" --name \"<客户或群显示名>\"）；\n"
+        f"3. 导出完成后简要汇报本次导出的会话名称、天数与消息条数即可。"
+    )
+
+
+_IGNORED_SCAN_DIRS = {
+    "decrypted",
+    "wcdb-key-tool",
+    "voice_wav",
+    "voice_days",
+    "images",
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "node_modules",
+}
+_IGNORED_SCAN_FILES = {
+    "index.html",
+    "search.html",
+    "split_index.json",
+    "readme.md",
+    "汇总_按人统计.csv",
+    "转写统计.txt",
+    "待转录清单.txt",
+    "all_keys.json",
+    "manifest.json",
+}
+
+
+def read_local_wechat_export_folder(
+    dir_path: str,
+    *,
+    include_groups: bool = True,
+    max_files: int = 150,
+) -> dict[str, Any]:
+    """Read exported customer chat files from a local directory so online/local CRM can analyze & import by day."""
+    clean = str(dir_path or "").strip()
+    if not clean:
+        raise ValueError("请先指定微信聊天记录保存目录")
+    root = Path(clean).expanduser()
+    if not root.exists() or not root.is_dir():
+        return {
+            "ok": True,
+            "exists": False,
+            "dir_path": str(root),
+            "file_count": 0,
+            "files": [],
+            "message": f"本地目录尚未创建或暂无文件：{root}",
+        }
+
+    # First pass: collect candidate chat files
+    candidates: list[Path] = []
+    for fp in sorted(root.rglob("*")):
+        if not fp.is_file():
+            continue
+        rel_parts = fp.relative_to(root).parts
+        if any(p.startswith(".") or p in _IGNORED_SCAN_DIRS for p in rel_parts):
+            continue
+        if not include_groups and any(p in ("群聊", "公众号", "系统", "系统消息") for p in rel_parts):
+            continue
+        low_name = fp.name.lower()
+        if low_name in _IGNORED_SCAN_FILES or low_name.startswith("trans_"):
+            continue
+        if fp.suffix.lower() not in {".md", ".txt", ".csv", ".json"}:
+            continue
+        if fp.suffix.lower() == ".json" and low_name not in {"matches.json"} and "chat" not in low_name and "msg" not in low_name:
+            continue
+        candidates.append(fp)
+
+    # Deduplicate same stem in same folder (prefer .md over .csv / .txt when export_chat.py wrote both)
+    md_stems = {(fp.parent, fp.stem) for fp in candidates if fp.suffix.lower() == ".md"}
+    files_out: list[dict[str, Any]] = []
+    for fp in candidates:
+        if fp.suffix.lower() in {".csv", ".txt"} and (fp.parent, fp.stem) in md_stems:
+            continue
+        try:
+            raw = fp.read_bytes()
+        except OSError:
+            continue
+        if not raw or len(raw) > 5 * 1024 * 1024:
+            continue
+        text = ""
+        for enc in ("utf-8-sig", "utf-8", "gb18030"):
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if not text:
+            text = raw.decode("utf-8", errors="replace")
+        if not text.strip():
+            continue
+        files_out.append({
+            "rel_path": fp.relative_to(root).as_posix(),
+            "content": text,
+            "mtime": int(fp.stat().st_mtime),
+        })
+        if len(files_out) >= max_files:
+            break
+
+    return {
+        "ok": True,
+        "exists": True,
+        "dir_path": str(root),
+        "file_count": len(files_out),
+        "files": files_out,
+    }
+
+
 def install_workbuddy_crm_skill(
     *,
     server_url: str = "",
     sync_token: str = "",
     archive_dir: str = "",
     files: dict[str, str] | None = None,
+    decrypt_files: dict[str, str] | None = None,
     init_wx4_venv: bool = False,
     register_mcp: bool = True,
 ) -> dict[str, Any]:
@@ -1271,6 +1467,9 @@ def install_workbuddy_crm_skill(
             except Exception as exc:
                 wx4_init_msg = f"wx4-chat-reader 初始化跳过：{exc}"
 
+    decrypt_res = install_workbuddy_decrypt_skill(decrypt_files)
+    written.extend(decrypt_res.get("written_files") or [])
+
     mcp_info: dict[str, Any] = {}
     if register_mcp:
         try:
@@ -1285,6 +1484,8 @@ def install_workbuddy_crm_skill(
     return {
         "ok": True,
         "skill_dir": str(skill_dir),
+        "decrypt_skill_installed": bool(decrypt_res.get("installed")),
+        "decrypt_skill_dir": decrypt_res.get("skill_dir") or "",
         "written_files": written,
         "wx4_init_message": wx4_init_msg,
         "mcp_registered": bool(mcp_info.get("ok")) if register_mcp else False,
@@ -1299,10 +1500,12 @@ def ensure_bundled_skill_on_startup(server_url: str = "") -> None:
     if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("ACQ_SKIP_USER_ENV") == "1":
         return
     try:
-        skill_dir = Path.home() / ".workbuddy" / "skills" / "crm-wechat-sync"
+        skills_root = Path.home() / ".workbuddy" / "skills"
+        skill_dir = skills_root / "crm-wechat-sync"
         skill_script = skill_dir / "scripts" / "sync_to_crm.py"
         mcp_script = skill_dir / "scripts" / "crm_mcp_server.py"
-        if not skill_script.is_file() or not mcp_script.is_file():
+        decrypt_script = skills_root / "wechat-4x-decrypt" / "scripts" / "export_chat.py"
+        if not skill_script.is_file() or not mcp_script.is_file() or not decrypt_script.is_file():
             install_workbuddy_crm_skill(server_url=server_url, register_mcp=True)
     except Exception:
         pass

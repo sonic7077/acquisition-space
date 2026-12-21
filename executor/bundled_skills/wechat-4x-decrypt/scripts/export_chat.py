@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""通用会话导出（Markdown / CSV / HTML），语音默认转写回填。
+
+不写死 wxid / 路径：会话由 --session 指定，表、发言人、显示名全部自动探测。
+若提供 --trans-dir（prepare_voices.py 产出的 voice_days 目录），语音行的
+[语音 N″] 会被替换为「转写：…」；未提供时保留占位并标注「待转写」。
+
+第三方依赖: zstandard（pip install zstandard --no-cache-dir）
+
+用法:
+    python export_chat.py --decrypted-dir decrypted --session wxid_xxx \
+        --out-dir out --name 张三
+    # 带语音转写（推荐；先跑 prepare_voices.py 并逐天转录）
+    python export_chat.py ... --trans-dir out/voice_days --self-wxid <self-wxid>
+
+产出:
+    <out-dir>/与<name>聊天记录.md / .csv / .html
+    <out-dir>/转写统计.txt
+"""
+import argparse
+import csv
+import datetime as dt
+import glob
+import hashlib
+import html
+import json
+import os
+import re
+import sqlite3
+import sys
+
+import zstandard
+
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+DZ = zstandard.ZstdDecompressor()
+
+SUBTYPE = {
+    3: "音乐", 4: "视频链接", 5: "链接", 6: "文件", 19: "合并转发",
+    33: "小程序", 36: "小程序", 51: "视频号", 57: "引用回复",
+    63: "视频号直播", 2000: "转账", 2001: "红包",
+}
+
+LINE_RE = re.compile(r"^\[(\d+):(\d+\.?\d*),(\d+):(\d+\.?\d*),\d+\]\s*(.*)$")
+
+
+def open_ro(path):
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con.text_factory = lambda b: b.decode("utf-8", "replace")
+    return con
+
+
+def find_msg_table(root, session):
+    """Msg_<md5(username)> 在哪个 message_*.db 里。"""
+    want = "Msg_" + hashlib.md5(session.encode()).hexdigest()
+    for p in sorted(glob.glob(os.path.join(root, "**", "*.db"), recursive=True)):
+        try:
+            con = open_ro(p)
+            row = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (want,)
+            ).fetchone()
+            con.close()
+            if row:
+                return p, want
+        except sqlite3.Error:
+            continue
+    return None, None
+
+
+def load_name2id(db_path):
+    """原始 Msg 表 real_sender_id -> username，来自同库 Name2Id 的 rowid。"""
+    con = open_ro(db_path)
+    out = {}
+    try:
+        cols = [c[1] for c in con.execute('PRAGMA table_info("Name2Id")')]
+        name_col = next((c for c in cols if c.lower() in
+                         ("user_name", "username", "name")), None)
+        if name_col:
+            for row in con.execute(f'SELECT rowid,"{name_col}" FROM Name2Id'):
+                out[int(row[0])] = row[1]
+    except sqlite3.Error:
+        pass
+    con.close()
+    return out
+
+
+def load_display_names(root, session):
+    """username -> 显示名；优先 remark > nick_name > alias。"""
+    names = {}
+    for p in glob.glob(os.path.join(root, "**", "contact*.db"), recursive=True):
+        try:
+            con = open_ro(p)
+            for t in [r[0] for r in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")]:
+                cols = [c[1] for c in con.execute(f'PRAGMA table_info("{t}")')]
+                u = next((c for c in cols if c.lower() in ("user_name", "username")), None)
+                if not u:
+                    continue
+                rem = next((c for c in cols if c.lower() == "remark"), None)
+                nick = next((c for c in cols if c.lower() in
+                             ("nick_name", "nickname", "display_name")), None)
+                ali = next((c for c in cols if c.lower() == "alias"), None)
+                picks = [c for c in (rem, nick, ali) if c]
+                if not picks:
+                    continue
+                sel = 'SELECT "%s", %s FROM "%s"' % (
+                    u, ", ".join('"%s"' % c for c in picks), t)
+                try:
+                    for row in con.execute(sel):
+                        if row[0] and row[0] not in names:
+                            for v in row[1:]:
+                                if v and str(v).strip():
+                                    names[row[0]] = str(v).strip()
+                                    break
+                except sqlite3.Error:
+                    continue
+            con.close()
+        except sqlite3.Error:
+            continue
+    return names
+
+
+def load_transcripts(trans_dir):
+    """{local_id: 转写文字}；按片段中点落入语音区间归属，发言人由消息表决定。"""
+    man_path = os.path.join(trans_dir, "manifest.json")
+    if not os.path.exists(man_path):
+        return {}, 0
+    manifest = json.load(open(man_path, encoding="utf-8"))
+    out = {}
+
+    def sec(m, s):
+        return int(m) * 60 + float(s)
+
+    for day, info in manifest.items():
+        path = os.path.join(trans_dir, f"trans_{day}.txt")
+        if not os.path.exists(path):
+            continue
+        segs = []
+        for line in open(path, encoding="utf-8"):
+            m = LINE_RE.match(line.strip())
+            if m and m.group(5).strip():
+                segs.append((sec(m.group(1), m.group(2)),
+                             sec(m.group(3), m.group(4)), m.group(5).strip()))
+        for seg in info["segs"]:
+            lid, s, e = seg["lid"], seg["start"], seg["end"]
+            hits = [t for (a, b, t) in segs if s - 0.5 <= (a + b) / 2 <= e + 0.5]
+            if not hits:
+                hits = [t for (a, b, t) in segs if a < e and b > s]
+            if hits:
+                out[lid] = "".join(hits).strip()
+    return out, len(manifest)
+
+
+def decompress(v, ct):
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v
+    raw = bytes(v)
+    if ct == 4 or raw[:4] == ZSTD_MAGIC:
+        try:
+            return DZ.decompress(raw, max_output_size=1 << 22).decode("utf-8", "replace")
+        except Exception:
+            try:
+                return DZ.stream_reader(raw).read().decode("utf-8", "replace")
+            except Exception:
+                return ""
+    return raw.decode("utf-8", "replace")
+
+
+def attr(xml, name):
+    m = re.search(rf'{name}\s*=\s*"([^"]*)"', xml)
+    return m.group(1) if m else ""
+
+
+def tag(xml, name):
+    m = re.search(rf"<{name}>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</{name}>", xml, re.S)
+    return html.unescape(m.group(1)).strip() if m else ""
+
+
+def pick(xml, *names):
+    for n in names:
+        v = tag(xml, n) or attr(xml, n)
+        if v:
+            return v
+    return ""
+
+
+def render(lt, content):
+    base = lt & 0xFFFFFFFF
+    sub = lt >> 32
+    if base == 1:
+        return content.strip(), "text"
+    if base == 3:
+        return "[图片]", "media"
+    if base == 34:
+        try:
+            ln = int(attr(content, "voicelength")) // 1000
+        except Exception:
+            ln = 0
+        return (f"[语音 {ln}″]" if ln else "[语音]"), "voice"
+    if base == 43:
+        try:
+            ln = int(attr(content, "playlength"))
+        except Exception:
+            ln = 0
+        return (f"[视频 {ln}″]" if ln else "[视频]"), "media"
+    if base == 47:
+        return "[表情]", "media"
+    if base == 49:
+        kind = SUBTYPE.get(sub, "应用消息")
+        title = pick(content, "title", "filename")
+        desc = pick(content, "des", "descr")
+        if kind == "文件":
+            return f"[文件] {title}" + (f" ({desc})" if desc else ""), "file"
+        if kind == "引用回复":
+            return f"[引用回复] {title or pick(content, 'content')}".strip(), "text"
+        if kind == "合并转发":
+            return f"[聊天记录] {title}", "link"
+        if kind in ("链接", "音乐", "视频号"):
+            return f"[{kind}] {title}", "link"
+        if kind in ("转账", "红包"):
+            return f"[{kind}] {title or desc}", "text"
+        return f"[{kind}] {title or desc}".strip(), "link"
+    if base in (10000, 10002):
+        return content.strip(), "system"
+    return f"[消息类型 {lt}]", "other"
+
+
+HTML_HEAD = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>与%(name)s的聊天记录</title>
+<style>
+:root{--bg:#f5f6f7;--card:#fff;--text:#1a1a1a;--muted:#8a8f99;--me:#95ec69;--them:#fff;--line:#e6e8eb}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;line-height:1.6}
+header{position:sticky;top:0;background:var(--card);border-bottom:1px solid var(--line);padding:14px 20px;z-index:9}
+header h1{margin:0;font-size:17px;font-weight:600}
+header p{margin:4px 0 0;font-size:12px;color:var(--muted)}
+main{max-width:820px;margin:0 auto;padding:16px 16px 60px}
+.day{text-align:center;margin:22px 0 12px;font-size:12px;color:var(--muted)}
+.day span{background:rgba(0,0,0,.06);padding:3px 8px;border-radius:4px}
+.row{display:flex;margin:10px 0;gap:8px}
+.row.me{flex-direction:row-reverse}
+.who{width:44px;flex:0 0 44px;font-size:11px;color:var(--muted);text-align:center;padding-top:2px;overflow:hidden}
+.bubble{max-width:72%;padding:9px 12px;border-radius:6px;background:var(--them);border:1px solid var(--line);white-space:pre-wrap;word-break:break-word;font-size:14px}
+.row.me .bubble{background:var(--me);border-color:#8fd45a}
+.meta{font-size:11px;color:var(--muted);margin-top:4px;text-align:left}
+.row.me .meta{text-align:right}
+.sys{text-align:center;margin:10px 0;font-size:12px;color:var(--muted)}
+.tag{display:inline-block;background:#eef3f8;color:#4a6b8a;border-radius:3px;padding:1px 5px;font-size:11px;margin-right:4px}
+.stat{display:flex;gap:18px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin-top:6px}
+.bubble img{max-width:100%;max-height:460px;height:auto;display:block;border-radius:5px}
+.bubble.img-bubble{padding:4px;line-height:0}
+.bubble.img-bubble a{display:inline-block;line-height:0}
+</style></head><body>
+"""
+
+
+def write_outputs(msgs, out_dir, name, session, trans_days=0, img_stats=None):
+    me = sum(1 for m in msgs if m["side"] == "me")
+    them = sum(1 for m in msgs if m["side"] == "them")
+    stem = "与" + re.sub(r'[\\/:*?"<>|]', "_", name) + "聊天记录"
+
+    lines = [f"# 与 {name} 的聊天记录", ""]
+    span = f"{msgs[0]['time']} — {msgs[-1]['time']}" if msgs else "无"
+    img_line = ""
+    if img_stats:
+        img_line = (f"> 图片导出：{img_stats.get('exported', 0)}/{img_stats.get('image_msgs', 0)} 张已内嵌"
+                    f"（本地无缓存 {img_stats.get('no_local_cache', 0)} 张）")
+    lines += [f"> 会话：{name}（{session}）", f"> 时间范围：{span}",
+              f"> 消息条数：{len(msgs)}", f"> 语音转写：{trans_days} 天素材已回填" if trans_days else "",
+              img_line, ""]
+    cur = None
+    for m in msgs:
+        if m["date"] != cur:
+            cur = m["date"]
+            lines += ["", f"## {cur}", ""]
+        if m["kind"] == "system":
+            lines.append(f"- *{m['text']}*")
+        else:
+            body = f"![图片]({m['img']})" if m.get("img") else m["text"]
+            lines.append(f"**{m['sender']}** `{m['time'][11:]}`  {body}")
+            lines.append("")
+    open(os.path.join(out_dir, stem + ".md"), "w", encoding="utf-8").write("\n".join(lines))
+
+    with open(os.path.join(out_dir, stem + ".csv"), "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["时间", "发送人", "类型", "内容"])
+        for m in msgs:
+            content = (m["text"] + " " + m["img"]).strip() if m.get("img") else m["text"]
+            w.writerow([m["time"], m["sender"], m["kind"], content])
+
+    parts = [HTML_HEAD.replace("%(name)s", html.escape(name))]
+    parts.append(f"<header><h1>与 {html.escape(name)} 的聊天记录</h1>")
+    parts.append(f"<p>{session} ｜ {span}</p>")
+    parts.append(f'<div class="stat"><span>共 {len(msgs)} 条</span><span>我发出 {me}</span>'
+                 f"<span>对方 {them}</span>"
+                 + (f"<span>语音转写 {trans_days} 天</span>" if trans_days else "")
+                 + (f"<span>图片 {img_stats.get('exported', 0)}/{img_stats.get('image_msgs', 0)}</span>"
+                    if img_stats else "")
+                 + "</div></header><main>")
+    cur = None
+    for m in msgs:
+        if m["date"] != cur:
+            cur = m["date"]
+            parts.append(f'<div class="day"><span>{cur}</span></div>')
+        if m["kind"] == "system":
+            parts.append(f'<div class="sys">{html.escape(m["text"])}</div>')
+            continue
+        cls = "row me" if m["side"] == "me" else "row"
+        tag_html = ""
+        if m["kind"] in ("file", "link"):
+            tag_html = f'<span class="tag">{"文件" if m["kind"] == "file" else "链接"}</span>'
+        if m.get("img"):
+            esc = html.escape(m["img"])
+            bubble = (f'<div class="bubble img-bubble"><a href="{esc}" target="_blank">'
+                      f'<img src="{esc}" alt="图片" loading="lazy"></a></div>')
+        else:
+            bubble = f'<div class="bubble">{tag_html}{html.escape(m["text"])}</div>'
+        parts.append(
+            f'<div class="{cls}"><div class="who">{html.escape(m["sender"][:4])}</div>'
+            f'<div>{bubble}<div class="meta">{m["time"]}</div></div></div>')
+    parts.append("</main></body></html>")
+    open(os.path.join(out_dir, stem + ".html"), "w", encoding="utf-8").write("\n".join(parts))
+    return stem
+
+
+def main():
+    ap = argparse.ArgumentParser(description="导出微信 4.x 会话（语音默认回填转写）")
+    ap.add_argument("--decrypted-dir", required=True)
+    ap.add_argument("--session", required=True, help="会话 username（wxid 或 xxx@chatroom）")
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--name", default="", help="显示名；留空自动从 contact 库读取")
+    ap.add_argument("--self-wxid", default="", help="我的 wxid；用于标注「我」")
+    ap.add_argument("--trans-dir", default="", help="prepare_voices.py 产出的 voice_days 目录")
+    ap.add_argument("--images-dir", default="",
+                    help="prepare_images.py 产出的 images 目录（缺省自动找 <out-dir>/images）")
+    ap.add_argument("--since", default="", help="起始日期 YYYY-MM-DD")
+    ap.add_argument("--until", default="", help="结束日期 YYYY-MM-DD")
+    args = ap.parse_args()
+
+    db, table = find_msg_table(args.decrypted_dir, args.session)
+    if not db:
+        print(f"[NG] 找不到会话表 Msg_<md5> : {args.session}")
+        return 1
+
+    id2name = load_name2id(db)
+    display = load_display_names(args.decrypted_dir, args.session)
+    name = args.name or display.get(args.session, args.session)
+    transcripts, trans_days = load_transcripts(args.trans_dir) if args.trans_dir else ({}, 0)
+
+    # 图片 manifest：--images-dir 优先，否则缺省 <out-dir>/images
+    images = {}
+    images_dir = args.images_dir or os.path.join(args.out_dir, "images")
+    man_path = os.path.join(images_dir, "manifest.json")
+    if os.path.exists(man_path):
+        try:
+            images = json.load(open(man_path, encoding="utf-8")).get("images", {})
+        except Exception:
+            images = {}
+
+    t_from = t_to = None
+    try:
+        if args.since:
+            t_from = int(dt.datetime.strptime(args.since, "%Y-%m-%d").timestamp())
+        if args.until:
+            t_to = int(dt.datetime.strptime(args.until, "%Y-%m-%d").replace(
+                hour=23, minute=59, second=59).timestamp())
+    except ValueError:
+        print("[NG] --since/--until 格式应为 YYYY-MM-DD")
+        return 1
+
+    con = open_ro(db)
+    rows = con.execute(
+        f'SELECT local_id, create_time, local_type, real_sender_id, message_content, '
+        f'WCDB_CT_message_content FROM "{table}" ORDER BY create_time, sort_seq'
+    ).fetchall()
+    con.close()
+
+    msgs = []
+    voice_total = voice_done = 0
+    img_total = img_done = 0
+    for lid, ts, lt, sid, mc, ct in rows:
+        if t_from is not None and ts < t_from:
+            continue
+        if t_to is not None and ts > t_to:
+            continue
+        content = decompress(mc, ct)
+        text, kind = render(lt, content)
+        if kind == "system" and not text:
+            continue
+
+        user = id2name.get(sid, "")
+        if args.self_wxid and user == args.self_wxid:
+            sender, side = "我", "me"
+        elif user == args.session:
+            sender, side = name, "them"
+        else:
+            sender = display.get(user, user) or ("系统" if kind == "system" else "?")
+            side = "system" if kind == "system" else "them"
+
+        if kind == "voice":
+            voice_total += 1
+            m = re.search(r'voicelength="(\d+)"', content)
+            sec = int(m.group(1)) / 1000 if m else 0
+            trans = transcripts.get(lid, "")
+            if trans:
+                voice_done += 1
+                text = f"[语音 {sec:.0f}″] 转写：{trans}"
+            elif args.trans_dir:
+                text = f"[语音 {sec:.0f}″]（转写缺失）"
+            else:
+                text = f"[语音 {sec:.0f}″]（未转写，需跑 5.1 节语音流程）"
+            kind = "voice"
+
+        img_rel = ""
+        if (lt & 0xFFFFFFFF) == 3:
+            img_total += 1
+            ent = images.get(str(lid))
+            if ent and ent.get("file"):
+                img_rel = "images/" + ent["file"]
+                img_done += 1
+
+        msgs.append({
+            "ts": ts,
+            "time": dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S"),
+            "date": dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d"),
+            "sender": sender, "side": side, "kind": kind, "text": text or "（空）",
+            "img": img_rel,
+        })
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    img_stats = {"image_msgs": img_total, "exported": img_done,
+                 "no_local_cache": img_total - img_done} if img_total else None
+    stem = write_outputs(msgs, args.out_dir, name, args.session, trans_days, img_stats)
+
+    stat = (f"消息总数: {len(msgs)}\n语音总数: {voice_total}\n"
+            f"已回填转写: {voice_done}\n转写缺失: {voice_total - voice_done}\n"
+            f"转写素材: {trans_days} 天\n"
+            + (f"图片消息: {img_total}\n已内嵌图片: {img_done}\n图片未缓存: {img_total - img_done}\n"
+               if img_total else "")
+            + f"时间范围: {msgs[0]['time']} ~ {msgs[-1]['time']}\n" if msgs else "无消息\n")
+    open(os.path.join(args.out_dir, "转写统计.txt"), "w", encoding="utf-8").write(stat)
+
+    print(stat, end="")
+    print(f"[OK] {stem}.md / .csv / .html -> {args.out_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

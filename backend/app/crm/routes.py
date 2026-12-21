@@ -17,6 +17,7 @@ from .ai_pipeline import (
     DEFAULT_SUMMARY_SKILL_PROMPT,
     generate_product_recommendation,
     normalize_conversation_item,
+    parse_virtual_export_files,
     parse_wechat_upload_files,
     scan_local_wechat_export_dir,
     summarize_medical_report,
@@ -37,10 +38,12 @@ from .service import (
     get_crm_dashboard_summary,
     get_sync_config_row,
     ingest_wechat_conversations,
+    ingest_wechat_daily_to_followups,
     list_wb_commands,
     list_wb_schedules,
     public_sync_config,
     pull_wb_commands_for_bot,
+    reanalyze_customer_intent,
     record_wb_schedule_run,
     report_wb_command_result,
     require_crm_row,
@@ -236,6 +239,11 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         update_customer(db, user, cust, data)
         audit(db, user, '更新CRM客户档案', customer_id)
         return as_record(cust)
+
+    @app.post('/api/crm/customers/{customer_id}/analyze-intent')
+    def post_analyze_customer_intent(customer_id: str, user=Depends(current), db=Depends(get_db)):
+        cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
+        return reanalyze_customer_intent(app, db, user, cust, audit_fn=audit)
 
     @app.delete('/api/crm/customers/{customer_id}')
     def delete_customer(customer_id: str, user=Depends(current), db=Depends(get_db)):
@@ -775,12 +783,14 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             token_prefix=tok['sync_token_prefix'],
             archive_dir=archive_dir,
         )
+        decrypt_files = workbuddy_bridge.load_bundled_decrypt_skill_files()
         return {
             'server_url': base_url,
             'sync_token': tok['sync_token'],
             'sync_token_prefix': tok['sync_token_prefix'],
             'archive_dir': archive_dir,
             'files': files,
+            'decrypt_files': decrypt_files,
         }
 
     @app.get('/api/crm/wechat-sync/oneclick-installer')
@@ -1001,6 +1011,101 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 'message': '目录中未扫描到可导入的微信聊天记录（支持 .md/.txt/.csv/.json）',
             }
         res = ingest_wechat_conversations(app, db, user, convs, channel='local_dir_scan', force=force, audit_fn=audit)
+        res['ignored'] = ignored[:30]
+        return res
+
+    @app.post('/api/crm/wechat-sync/sync-daily')
+    def sync_wechat_folder_daily(data: dict, user=Depends(current), db=Depends(get_db)):
+        """One-click real-time folder sync: parse customer folders, analyze thoughts/intent, and import BY DAY into Customer Follow-ups."""
+        cfg_row = get_sync_config_row(db, user)
+        dir_path = str(data.get('dir_path') or (cfg_row.payload or {}).get('local_export_dir') or '').strip()
+        if dir_path:
+            cfg_row.payload = {**(cfg_row.payload or {}), 'local_export_dir': dir_path}
+            cfg_row.updated_at = now()
+            db.flush()
+
+        include_groups = bool(data.get('include_groups', True))
+        since_date = str(data.get('since_date') or '').strip()
+        contact_filter = str(data.get('contact_filter') or '').strip()
+        force = bool(data.get('force', False))
+
+        virtual_files = data.get('files')
+        if isinstance(virtual_files, list) and virtual_files:
+            convs, ignored = parse_virtual_export_files(virtual_files, include_groups=include_groups)
+        else:
+            if not dir_path:
+                raise HTTPException(422, '请先选择本地微信聊天记录保存目录')
+            root = Path(dir_path).expanduser()
+            if not root.exists() or not root.is_dir():
+                return {
+                    'ok': True,
+                    'scanned': 0,
+                    'customers_synced': 0,
+                    'customers_created': 0,
+                    'days_created': 0,
+                    'days_updated': 0,
+                    'days_unchanged': 0,
+                    'kb_docs_written': 0,
+                    'customers': [],
+                    'message': f'目录 {root} 尚未创建或暂无聊天记录文件，请先让 WorkBuddy 导出聊天记录到该目录。',
+                }
+            convs, ignored = scan_local_wechat_export_dir(str(root), include_groups=include_groups)
+
+        if not convs:
+            return {
+                'ok': True,
+                'scanned': 0,
+                'customers_synced': 0,
+                'customers_created': 0,
+                'days_created': 0,
+                'days_updated': 0,
+                'days_unchanged': 0,
+                'kb_docs_written': 0,
+                'customers': [],
+                'ignored': ignored[:30],
+                'message': '当前保存目录中暂无可读取的客户聊天记录文件（支持 wechat-4x-decrypt 导出的 .md/.csv/matches.json/digest.txt）',
+            }
+
+        res = ingest_wechat_daily_to_followups(
+            app,
+            db,
+            user,
+            convs,
+            channel='folder_daily_sync',
+            since_date=since_date,
+            contact_filter=contact_filter,
+            force=force,
+            audit_fn=audit,
+        )
+        res['ignored'] = ignored[:30]
+        return res
+
+    @app.post('/api/crm/wechat-sync/import-daily-files')
+    async def import_wechat_daily_files(
+        files: list[UploadFile] = File(...),
+        include_groups: bool = Form(True),
+        since_date: str = Form(''),
+        force: bool = Form(False),
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        """Browser folder/ZIP/file upload fallback that also imports BY DAY into Customer Follow-ups + analyzes thoughts/intent."""
+        if not files:
+            raise HTTPException(422, '请选择要导入的微信聊天记录文件或客户文件夹')
+        uploads = [(f.filename or 'chat.md', await f.read()) for f in files]
+        convs, ignored = parse_wechat_upload_files(uploads, include_groups=include_groups)
+        if not convs:
+            raise HTTPException(422, '未从所选文件中识别到有效的微信聊天文本记录')
+        res = ingest_wechat_daily_to_followups(
+            app,
+            db,
+            user,
+            convs,
+            channel='upload_daily_sync',
+            since_date=since_date,
+            force=force,
+            audit_fn=audit,
+        )
         res['ignored'] = ignored[:30]
         return res
 

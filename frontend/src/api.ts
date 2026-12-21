@@ -521,7 +521,8 @@ export async function callLocalAgent<T = Row>(
     | "/local/workbuddy/run-export"
     | "/local/workbuddy/register-mcp"
     | "/local/workbuddy/launch"
-    | "/local/workbuddy/scheduler-status",
+    | "/local/workbuddy/scheduler-status"
+    | "/local/workbuddy/read-export-dir",
   body: Record<string, any>,
   existingTicket?: LocalAgentTicket,
 ): Promise<T> {
@@ -559,4 +560,48 @@ export async function callLocalAgent<T = Row>(
     );
   }
   return data as T;
+}
+
+export async function syncLocalWechatFolderDaily(opts?: {
+  dir_path?: string;
+  since_date?: string;
+  contact_filter?: string;
+  force?: boolean;
+}): Promise<Row> {
+  let targetDir = String(opts?.dir_path || "").trim();
+  if (!targetDir) {
+    const cfg = await api<Row>("/crm/wechat-sync/config").catch(() => null);
+    targetDir = String(cfg?.local_export_dir || "").trim();
+  }
+
+  let virtualFiles: Row[] | undefined;
+  const probe = await probeLocalAgentHealth(false).catch(() => null);
+  if (probe?.reachable && probe.paired && probe.supports_workbuddy_bridge) {
+    try {
+      if (!targetDir) {
+        const st = await callLocalAgent<Row>("/local/workbuddy/status", {});
+        targetDir = String(st?.saved_archive_dir || st?.default_suggested_dir || "").trim();
+      }
+      if (targetDir) {
+        const readRes = await callLocalAgent<Row>("/local/workbuddy/read-export-dir", {
+          dir_path: targetDir,
+          include_groups: true,
+        });
+        if (Array.isArray(readRes?.files) && readRes.files.length > 0) {
+          virtualFiles = readRes.files;
+        }
+      }
+    } catch {
+      // Fall back to direct backend local path scan (e.g. local 127.0.0.1:8787 or agent < v3.6.0)
+    }
+  }
+
+  return post("/crm/wechat-sync/sync-daily", {
+    dir_path: targetDir,
+    files: virtualFiles,
+    since_date: opts?.since_date || "",
+    contact_filter: opts?.contact_filter || "",
+    include_groups: true,
+    force: Boolean(opts?.force),
+  });
 }
