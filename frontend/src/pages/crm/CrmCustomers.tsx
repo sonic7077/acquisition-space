@@ -442,10 +442,8 @@ export default function CrmCustomers(
         {/* Left pane: Customer Directory List */}
         <div className="card crm-list-pane">
           <div className="crm-list-pane-head">
-            <div>
-              <strong style={{ fontSize: 15 }}>客户列表（{customers.length}）</strong>
-            </div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <strong style={{ fontSize: 15 }}>客户列表（{customers.length}）</strong>
+            <div className="crm-list-pane-actions">
               <button
                 onClick={() => void handleSyncWechatFolder(false)}
                 disabled={syncingFolder}
@@ -523,9 +521,11 @@ export default function CrmCustomers(
             <div className="crm-customer-items">
               {customers.map((row) => (
                 <button
+                  type="button"
                   key={row.id}
                   className={"crm-customer-item " + (selectedId === row.id ? "active" : "")}
                   onClick={() => setSelectedId(row.id)}
+                  title={`${row.name || row.wechat_name}（微信：${row.wechat_name} · ${row.follow_level} · ${row.deal_status}）`}
                 >
                   <div className="crm-row-title">
                     <strong>{row.name || row.wechat_name}</strong>

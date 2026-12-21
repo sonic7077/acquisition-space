@@ -8514,13 +8514,18 @@ aside.is-crm .nav-group button.active:before {
 
 /* CRM Reusable Lists, Chips, Bars & Forms */
 .crm-list-stack {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
 }
+button.crm-list-row,
 .crm-list-row {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-shrink: 0;
+  min-height: auto;
+  height: auto;
   gap: 10px;
   width: 100%;
   padding: 11px 13px;
@@ -8609,39 +8614,59 @@ aside.is-crm .nav-group button.active:before {
 /* CRM Master-Detail Customer 360 */
 .crm-master-detail {
   display: grid;
-  grid-template-columns: 310px minmax(0, 1fr);
+  grid-template-columns: 340px minmax(0, 1fr);
   gap: 18px;
   align-items: start;
 }
 .crm-list-pane {
   padding: 16px;
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 12px;
   position: sticky;
   top: 84px;
   max-height: calc(100vh - 104px);
   overflow: hidden;
-  grid-template-rows: auto auto minmax(0, 1fr);
 }
 .crm-list-pane-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+}
+.crm-list-pane-head strong {
+  white-space: nowrap;
+}
+.crm-list-pane-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+.crm-list-pane-actions button {
+  padding: 6px 10px;
+  min-height: 31px;
+  font-size: 12px;
+  white-space: nowrap;
 }
 .crm-filter-stack {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
+  flex-shrink: 0;
 }
 .crm-search-box {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 0 10px;
+  min-height: 36px;
   background: #f8fafc;
   border: 1px solid var(--border);
   border-radius: 8px;
   color: #64748b;
+  flex-shrink: 0;
 }
 .crm-search-box input {
   border: 0;
@@ -8651,22 +8676,59 @@ aside.is-crm .nav-group button.active:before {
   outline: none;
 }
 .crm-customer-items {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
-  padding-right: 2px;
-  align-content: start;
+  padding-right: 4px;
 }
+button.crm-customer-item,
 .crm-customer-item {
-  display: grid;
-  gap: 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  flex-shrink: 0;
+  gap: 5px;
   width: 100%;
+  min-height: auto;
+  height: auto;
   padding: 11px 12px;
   text-align: left;
   background: #fff;
-  border: 1px solid #e7edf5;
-  border-radius: 9px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
   box-shadow: none;
+  overflow: hidden;
+}
+.crm-customer-item .crm-row-title {
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-width: 0;
+}
+.crm-customer-item .crm-row-title strong {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+  color: #0f172a;
+}
+.crm-customer-item .crm-row-title .crm-chip {
+  flex-shrink: 0;
+}
+.crm-customer-item .crm-row-sub {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: #64748b;
 }
 .crm-customer-item:hover:not(:disabled) {
   background: #f6fbfa;
