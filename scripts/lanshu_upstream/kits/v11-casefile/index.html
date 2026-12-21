@@ -86,15 +86,53 @@
         const PUNCT = /^[，。；：、！？,.;:!?…—「」『』（）()“”‘’"'《》〈〉【】]+$/;
         const LAT = /[A-Za-z0-9]/, CJK = /[⺀-鿿豈-﫿＀-￯　-〿]/;
         const PAD_T = 78, PAD_B = 70, PAD_X = 46, MIN_FONT = 40;
-        // Reserve enough height for every draft card at the smallest readable size, including its protruding tag.
-        // The board and camera expand with the content instead of packing oversized cards into fixed-height slots.
-        const useHeight = Math.max(650, ...linesOf.map((ids) => {
-          if (!ids.length) return 0;
-          const cols = ids.length <= 2 ? 1 : ids.length <= 4 ? 2 : 3, rows = Math.ceil(ids.length / cols), gap = 50;
-          const w = Math.min(1320, (1760 - (cols - 1) * gap) / cols);
-          const maxEm = Math.max(4, Math.floor((w - 2 * PAD_X - 40) / MIN_FONT));
-          const h = Math.max(...ids.map((i) => rowsOf(draftUnits(i).units, maxEm).length * Math.round(MIN_FONT * 1.42) + PAD_T + PAD_B + 26));
-          return rows * h + (rows - 1) * gap;
+        // Deduplicate consecutive lines sharing the same visual beat inside each chapter so the cork board
+        // never pins 4-6 identical copies of the same evidence card or overflows the tape timeline.
+        function beatSig(L) {
+          const v = (L && L.visual) || {};
+          const layout = String(v.layout || v.kind || "").trim();
+          const hl = String(v.headline || v.label || "").trim();
+          if (Number.isFinite(v.start) && Number.isFinite(v.end) && (layout || hl)) {
+            return `${Number(v.start).toFixed(2)}-${Number(v.end).toFixed(2)}|${layout}|${hl}`;
+          }
+          if (layout || hl) {
+            return `${layout}|${hl}|${String(v.subline || v.summary || "").trim()}`;
+          }
+          return `line-${L.i}`;
+        }
+        const beatGroupsOf = chapters.map((_, k) => {
+          const groups = [];
+          for (const id of linesOf[k]) {
+            const L = story.line(id);
+            const sig = beatSig(L);
+            const prev = groups[groups.length - 1];
+            if (prev && prev.sig === sig) {
+              prev.lineIds.push(id);
+              prev.lastLine = L;
+              prev.end = Math.max(prev.end, L.end);
+            } else {
+              const v = (L && L.visual) || {};
+              const rawTitle = String(v.headline || v.label || opening(id) || L.text.slice(0, 8)).trim();
+              groups.push({
+                k: k + 1,
+                idx: groups.length,
+                sig,
+                firstLine: L,
+                lastLine: L,
+                lineIds: [id],
+                start: L.start,
+                end: L.end,
+                label: rawTitle.slice(0, 12),
+              });
+            }
+          }
+          return groups;
+        });
+        // Size the station height from deduplicated beat cards (1-4 cards fit cleanly inside the standard 650px area).
+        const useHeight = Math.max(650, ...beatGroupsOf.map((gs) => {
+          if (gs.length <= 4) return 650;
+          const rows = Math.ceil(gs.length / 3);
+          return Math.max(650, rows * 310 + (rows - 1) * 44);
         }));
         const SW = 2000, SH = 1125 + useHeight - 650, GX = 220, GY = 170, S_ST = Math.min(1920 / SW, 1080 / SH);
         const USE = { x: 120, y: 150, w: 1760, h: useHeight };
@@ -147,17 +185,18 @@
         const B = K.desk($("stage"), { x0: ext.x, y0: ext.y, x1: ext.x + ext.w, y1: ext.y + ext.h, frame: 84 });
         const ink = K.svg(B.cards, ext.x, ext.y, ext.w, ext.h); // board coordinates, under every card (marker on the cork)
 
-        // slots for m cards inside a station's usable area (station-local px): 1–2 stacked, 3–4 in two rows of two,
-        // 5+ in rows of three
+        // slots for m cards inside a station's usable area (station-local px):
+        // 1 centerpiece, 2 side-by-side, 3 side-by-side, 4 in 2x2, 5+ in rows of 3
         function slotsFor(m) {
           if (!m) return [];
-          const cols = m <= 2 ? 1 : m <= 4 ? 2 : 3, rows = Math.ceil(m / cols), gap = 50;
-          const sh = (USE.h - (rows - 1) * gap) / rows;
+          const cols = m === 1 ? 1 : m === 2 ? 2 : m === 3 ? 3 : m === 4 ? 2 : 3;
+          const rows = Math.ceil(m / cols), gap = m <= 3 ? 46 : 44;
+          const sh = Math.min(590, (USE.h - (rows - 1) * gap) / rows);
           const top = USE.y + (USE.h - (rows * sh + (rows - 1) * gap)) / 2;
           const out = [];
           for (let r = 0; r < rows; r++) {
             const inRow = Math.min(cols, m - r * cols);
-            const sw = Math.min(1320, (USE.w - (inRow - 1) * gap) / inRow);
+            const sw = Math.min(m === 1 ? 1380 : 1280, (USE.w - (inRow - 1) * gap) / inRow);
             const left = USE.x + (USE.w - (inRow * sw + (inRow - 1) * gap)) / 2;
             for (let c = 0; c < inRow; c++) out.push({ x: left + c * (sw + gap), y: top + r * (sh + gap), w: sw, h: sh });
           }
@@ -166,14 +205,20 @@
         const stations = chapters.map((ch, k) => {
           const { x, y } = cell(k);
           const lines = linesOf[k], local = slotsFor(lines.length);
+          const beatGroups = beatGroupsOf[k], beatLocal = slotsFor(beatGroups.length);
           return {
-            k: k + 1, chapter: ch, x, y, w: SW, h: SH, lines, local,
+            k: k + 1, chapter: ch, x, y, w: SW, h: SH, lines, local, beatGroups, beatLocal,
             slots: local.map((s) => ({ x: x + s.x, y: y + s.y, w: s.w, h: s.h })),
             use: useAt({ x, y }), tapeRect: { x: x + TAPE.x, y: y + TAPE.y, w: TAPE.w, h: TAPE.h },
             view: K.view(x + SW / 2, y + SH / 2, S_ST),
             cards: [], entry: null, exit: null, ride: null, tape: true, marks: null,
           };
         });
+        function beatCardSlot(stationK, groupIdx) {
+          const st = stOf(stationK);
+          const slot = (st.beatLocal && st.beatLocal[groupIdx]) || { x: USE.x, y: USE.y, w: USE.w, h: USE.h };
+          return { st, x: Math.round(slot.x), y: Math.round(slot.y), cw: Math.round(slot.w), ch: Math.round(slot.h) };
+        }
         const stOf = (k) => stations[clampN(k, 1, NCH) - 1];
         const stAtPoint = (p) => { let best = 0, bd = 1e18; stations.forEach((st, j) => { const d = (p.x - st.x - SW / 2) ** 2 + (p.y - st.y - SH / 2) ** 2; if (d < bd) { bd = d; best = j; } }); return best + 1; };
 
@@ -424,7 +469,7 @@
           tapeline: (parent, o) => add(K.tapeline(parent, o)),
           station: stOf, stations,
           chapterOf: (i) => chapOf(i) + 1, lines: (k) => stOf(k).lines.slice(), isEnd,
-          beatNote, keyPhrase, cardPlan,
+          beatNote, keyPhrase, cardPlan, beatCardSlot, beatGroups: beatGroupsOf.flat(),
           focus, fit, lean, view: K.view, screen: SCREEN, safe: SAFE, camAt: (t) => (camRef ? camRef(t) : null),
           closing: END ? { at: END.at, view: END.view, title: END.title, dim: 0.5 } : null,
           keys,
@@ -447,14 +492,27 @@
           return [pa, pb];
         }
 
-        // ================= the tapes: T marks per narration line, under each station =================
+        // ================= the tapes: deduplicated beat marks under each station (never overcrowded) =================
         stations.forEach((st) => {
           if (st.tape === false) return;
           const ls = st.lines;
-          const marks = st.marks || ls.map((i) => ({ html: `<b>T${i}</b>${esc(opening(i))}`, t: story.line(i).start, until: story.line(i).end + 0.15 }));
+          const gs = st.beatGroups || [];
+          let marks = st.marks;
+          if (!marks) {
+            // Cap marks at 5 evenly distributed beats so labels always fit cleanly with zero horizontal overlap
+            const picked = gs.length <= 5 ? gs : Array.from({ length: 5 }, (_, idx) => gs[Math.round((idx * (gs.length - 1)) / 4)]);
+            const seen = new Set();
+            marks = picked
+              .filter((g) => { if (seen.has(g.idx)) return false; seen.add(g.idx); return true; })
+              .map((g, idx) => ({
+                html: `<b>${String(idx + 1).padStart(2, "0")}</b>${esc(g.label)}`,
+                t: g.start,
+                until: g.end + 0.15,
+              }));
+          }
           if (!marks.length) return;
           const first = ls.length ? story.line(ls[0]).start : st.chapter.start, last = ls.length ? story.line(ls[ls.length - 1]).end : st.chapter.end;
-          add(K.tapeline(B.cards, { x: st.tapeRect.x, y: st.tapeRect.y, w: st.tapeRect.w, h: st.tapeRect.h, marks, at: Math.max(0, st.chapter.start - 0.1), head: st.marks ? null : [first, last], rot: [-0.5, 0.4, -0.3, 0.6][(st.k - 1) % 4] }));
+          add(K.tapeline(B.cards, { x: st.tapeRect.x, y: st.tapeRect.y, w: st.tapeRect.w, h: st.tapeRect.h, marks, at: Math.max(0, st.chapter.start - 0.1), head: [first, last], rot: [-0.5, 0.4, -0.3, 0.6][(st.k - 1) % 4] }));
         });
 
         // ================= the closing line: typed on a lined sheet pinned over the pulled-back board =================
@@ -523,7 +581,22 @@
             const from = stOf(curSt), to = stOf(s.st);
             const ro = to.ride || {};
             if (((from.exit && to.entry) || (ro.a && ro.b)) && s.st === curSt + 1) {
-              const [a, b] = ro.a && ro.b ? [ro.a, ro.b] : threadEnds(from.exit, to.entry);
+              // Pick the nearest outer card pair between adjacent stations so right-to-left snake rows
+              // never slice a red string across an intermediate card's headline.
+              let pair = null;
+              if (ro.a && ro.b) {
+                pair = [ro.a, ro.b];
+              } else if (from.cards.length && to.cards.length) {
+                let bestD = 1e18;
+                for (const ca of from.cards) {
+                  for (const cb of to.cards) {
+                    const [pa, pb] = threadEnds(ca, cb);
+                    const d = Math.hypot(pa.x - pb.x, pa.y - pb.y);
+                    if (d < bestD) { bestD = d; pair = [pa, pb]; }
+                  }
+                }
+              }
+              const [a, b] = pair || threadEnds(from.exit, to.entry);
               const str = string(a, b, Object.assign({ at: s.at + 0.05, dur: s.d - 0.1, ease: "io3", ends: true }, ro, { a: undefined, b: undefined }));
               rides.push({ t0: s.at, t1: s.at + s.d, depth: s.travel ? 0.14 : 0.05, dip: { x: str.point(0.5).x - (a.x + b.x) / 2, y: str.point(0.5).y - (a.y + b.y) / 2 } });
             } else rides.push({ t0: s.at, t1: s.at + s.d, depth: s.travel ? 0.16 : 0, dip: null });

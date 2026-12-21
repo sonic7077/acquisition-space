@@ -155,7 +155,8 @@ svg.kit-ink path { fill: none; stroke-linecap: round; stroke-linejoin: round; }
 .kit-tl-tick { position: absolute; left: 0; top: 0; width: 3px; height: 34%; background: #6b5a44; }
 .kit-tl-l {
   position: absolute; left: 14px; top: 50%; transform: translateY(-46%);
-  font-family: var(--kit-font-label); font-weight: 700; font-size: 32px; line-height: 1; white-space: nowrap; color: var(--kit-muted);
+  font-family: var(--kit-font-label); font-weight: 700; font-size: 30px; line-height: 1.15;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--kit-muted);
 }
 .kit-tl-l b { font-family: var(--kit-font-mono); font-weight: 700; margin-right: 0.3em; }
 .kit-tl-dot { position: absolute; left: -10px; top: -24px; width: 22px; height: 22px; border-radius: 50%; background: var(--kit-accent); box-shadow: 1px 3px 2px rgba(42, 18, 5, 0.45); transform: scale(0); }

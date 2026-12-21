@@ -126,7 +126,7 @@
         if (ov > maxOv) { maxOv = ov; best = b; }
       }
     }
-    let cueTime = Number.isFinite(best.cue_at) ? best.cue_at : line.start + (line.end - line.start) * 0.34;
+    let cueTime = Number.isFinite(best.cue_at) ? best.cue_at : line.start + Math.min(1.4, (line.end - line.start) * 0.32);
     const emphasis = (line.emphasis || []).find(t => line.text.includes(t))
       || (best.keywords || []).find(t => line.text.includes(t));
     if (emphasis) {
@@ -466,7 +466,20 @@
       });
 
     } else if (data.layout === "formula") {
-      const parts = (data.formula && data.formula.parts) || [];
+      const f = data.formula || {};
+      let parts = Array.isArray(f.parts) ? f.parts : [];
+      if (!parts.length && (f.a || f.left || f.result)) {
+        parts = [
+          f.a || f.left ? { text: String(f.a || f.left), sub: String(f.a_sub || f.left_sub || "") } : null,
+          f.op ? { text: String(f.op), role: "op" } : null,
+          f.b || f.right ? { text: String(f.b || f.right), sub: String(f.b_sub || f.right_sub || "") } : null,
+          f.result ? { text: "=", role: "op" } : null,
+          f.result ? { text: String(f.result), sub: String(f.result_sub || ""), role: "res" } : null,
+        ].filter(Boolean);
+      }
+      if (!parts.length) {
+        parts = [{ text: data.subline || data.headline, role: "res" }];
+      }
       const row = el("div", body, {
         display: "flex", alignItems: "center", justifyContent: "center",
         flexWrap: "wrap", gap: (tiny ? 8 : 14) + "px",
@@ -799,8 +812,10 @@
     return {
       element: root,
       render(t) {
-        const age = t - line.start;
-        const reveal = ease((age + 0.12) / Math.min(0.28, total * 0.24));
+        const age = style === "v11-casefile" ? (t - (line.start - 0.08)) : (t - line.start);
+        const reveal = style === "v11-casefile"
+          ? ease(age / 0.22)
+          : ease((age + 0.12) / Math.min(0.28, total * 0.24));
         const tail = style === "v11-casefile" ? 1 : ease((line.end + 0.12 - t) / Math.min(0.28, total * 0.30));
         const visible = Math.min(reveal, tail);
         root.style.opacity = visible.toFixed(3);
@@ -821,7 +836,7 @@
         return { parent: api.station(api.chapterOf(line)), x: 220, y: 240, width: 1480, height: 575 };
       case "v3-notebook": {
         const p = api.cardPlan(i);
-        return { parent: p.st.el, x: p.slot.x, y: p.slot.y, width: p.slot.w, height: p.slot.h };
+        return { parent: p.st.el, x: 180, y: 170, width: 1680, height: 660 };
       }
       case "v4-paper": {
         const spot = api.spot(i);
@@ -844,10 +859,14 @@
         return { parent: s.station.el, x: s.rect.x, y: s.rect.y, width: s.rect.w, height: s.rect.h };
       }
       case "v11-casefile": {
-        const p = api.cardPlan(i);
+        const stationK = line._stationK ?? api.chapterOf(i);
+        const beatIdx = line._beatIdx ?? 0;
+        const p = typeof api.beatCardSlot === "function"
+          ? api.beatCardSlot(stationK, beatIdx)
+          : api.cardPlan(i);
         const card = api.card(p.st.k, {
           kind: "index", x: p.x, y: p.y, w: p.cw, h: p.ch,
-          at: line.start - 0.25, pin: "red", rot: i % 2 ? -1.1 : 1.1,
+          at: Math.max(0, line.start - 0.08), pin: "red", pinY: 20, rot: beatIdx % 2 ? -0.9 : 0.9,
         });
         const previous = caseCards.get(p.st.k);
         if (previous) {
@@ -855,7 +874,7 @@
           api.string(a, b, { at: line.start, dur: Math.min(0.55, (line.end - line.start) * 0.4), sound: false });
         }
         caseCards.set(p.st.k, card);
-        return { parent: card.el, x: 10, y: 8, width: p.cw - 20, height: p.ch - 16 };
+        return { parent: card.el, x: 16, y: 36, width: p.cw - 32, height: p.ch - 48 };
       }
     }
     throw new Error("Unmapped Lanshu scene " + style);
@@ -1064,13 +1083,58 @@
     };
   }
 
+  function mergeConsecutiveBeats(lines, api, story, style) {
+    const shouldMerge = style === "v11-casefile" || style === "v1-editorial" || style === "v2-signal" || style === "v3-notebook";
+    if (!shouldMerge) return lines;
+    const chapterIndexOf = (line) => {
+      if (typeof api.chapterOf === "function") {
+        try { return style === "v2-signal" ? api.chapterOf(line) : api.chapterOf(line.i); } catch { /* fallback */ }
+      }
+      return line.chapter || 1;
+    };
+    const sigOf = (line) => {
+      const v = line.visual || {};
+      const layout = String(v.layout || v.kind || "").trim();
+      const hl = String(v.headline || v.label || "").trim();
+      if (Number.isFinite(v.start) && Number.isFinite(v.end) && (layout || hl)) {
+        return `${Number(v.start).toFixed(2)}-${Number(v.end).toFixed(2)}|${layout}|${hl}`;
+      }
+      if (layout || hl) {
+        return `${layout}|${hl}|${String(v.subline || v.summary || "").trim()}`;
+      }
+      return `line-${line.i}`;
+    };
+    const merged = [];
+    const perStationCount = new Map();
+    for (const line of lines) {
+      const stKey = chapterIndexOf(line);
+      const sig = `${stKey}::${sigOf(line)}`;
+      const prev = merged[merged.length - 1];
+      if (prev && prev._beatSig === sig) {
+        prev.end = Math.max(prev.end, line.end);
+        continue;
+      }
+      const beatIdx = perStationCount.get(stKey) || 0;
+      perStationCount.set(stKey, beatIdx + 1);
+      merged.push({
+        ...line,
+        _beatSig: sig,
+        _stationK: stKey,
+        _beatIdx: beatIdx,
+      });
+    }
+    return merged;
+  }
+
   window.Beats = function (api) {
     const style = window.ACQUISITION_STYLE;
     const options = window.ACQUISITION_OPTIONS || {};
     const story = api.story;
     const closing = story.end ? story.end.line : null;
     const caseCards = new Map();
-    const items = story.lines.filter(line => line.i !== closing).map(line => {
+    const rawLines = story.lines.filter(line => line.i !== closing);
+    const activeLines = mergeConsecutiveBeats(rawLines, api, story, style);
+    const items = activeLines.map(line => {
       if (style === "v6-cinematic") return cinematic(api, line);
       if (style === "v12-sitcom") return sitcom(api, line);
       const box = layoutSlot(api, line, style, caseCards);

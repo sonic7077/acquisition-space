@@ -72,3 +72,45 @@ def test_render_node_preserves_managed_macos_architecture():
         '/usr/bin/arch', '-arm64', '/usr/local/bin/node',
     ]
     assert runtime_module().node_command(Path('/usr/local/bin/node'), None) == ['/usr/local/bin/node']
+
+
+def test_make_story_never_splits_visual_beat_across_chapters():
+    lanshu_runtime = runtime_module()
+    make_story = lanshu_runtime.make_story
+    # 38 lines mapped to 9 storyboard beats across 5 chapters (mirrors long-form casefile scripts)
+    captions = [[round(i * 1.4, 3), round((i + 1) * 1.4, 3), f'第{i + 1}句文案内容说明。'] for i in range(38)]
+    beat_ranges = [(0, 5), (6, 9), (10, 13), (14, 18), (19, 21), (22, 24), (25, 29), (30, 33), (34, 36)]
+    beats = [
+        {
+            'start': captions[a][0],
+            'end': captions[b][1],
+            'layout': 'compare',
+            'headline': f'分镜标题{idx + 1}',
+            'subline': f'分镜要点{idx + 1}',
+        }
+        for idx, (a, b) in enumerate(beat_ranges)
+    ]
+    storyboard = {
+        'source': 'ai_director',
+        'chapters': [{'title': f'章节{k + 1}'} for k in range(5)],
+        'beats': beats,
+    }
+    story = make_story('宝宝保险指南', captions, storyboard, captions[-1][1])
+    assert len(story['chapters']) == 5
+    # Verify every storyboard beat's lines belong to ONE single chapter (never split across chapters)
+    chapters_by_headline: dict[str, set[str]] = {}
+    for line in story['lines'][:-1]:  # exclude closing line
+        hl = line['visual']['headline']
+        chapters_by_headline.setdefault(hl, set()).add(line['chapter'])
+    for hl, ch_set in chapters_by_headline.items():
+        assert len(ch_set) == 1, f'Beat {hl} was split across chapters: {ch_set}'
+
+    # Verify v11-casefile and performed_beats.js contain beat deduplication & non-overlapping tape guards
+    casefile_html = (lanshu_runtime.SOURCES / 'kits' / 'v11-casefile' / 'index.html').read_text(encoding='utf-8')
+    casefile_js = (lanshu_runtime.SOURCES / 'kits' / 'v11-casefile' / 'kit.js').read_text(encoding='utf-8')
+    casefile_css = (lanshu_runtime.SOURCES / 'kits' / 'v11-casefile' / 'kit.css').read_text(encoding='utf-8')
+    performed_js = (lanshu_runtime.SOURCES / 'performed_beats.js').read_text(encoding='utf-8')
+    assert 'beatCardSlot' in casefile_html and 'beatGroupsOf' in casefile_html
+    assert 'labelMaxW' in casefile_js and 'maxWidth' in casefile_js
+    assert 'text-overflow: ellipsis' in casefile_css
+    assert 'mergeConsecutiveBeats' in performed_js

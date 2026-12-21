@@ -646,12 +646,15 @@
     root.style.transform = `rotate(${rot}deg)`;
     tape(root, 0, 0, w, h, 0).classList.add("kit-tl-tape");
     const pad = 22;
+    const slotW = n === 1 ? Math.floor(w * 0.84) : Math.floor((w * 0.90) / n);
+    const labelMaxW = Math.max(96, slotW - 34);
+    const labelFontPx = n >= 5 ? 24 : n === 4 ? 27 : 30;
     const marks = ms.map((m, k) => {
-      // n marks sit at the starts of n equal slots, the set centred on the tape (one mark: just left of the middle)
-      const x = m.p != null ? pad + m.p * (w - 2 * pad) : w * (0.06 + (0.84 * k) / n) + (n === 1 ? w * 0.3 : 0);
+      // n marks sit evenly spaced with guaranteed non-overlapping max-width truncation
+      const x = m.p != null ? pad + m.p * (w - 2 * pad) : (n === 1 ? w * 0.06 : w * (0.04 + (0.90 * k) / n));
       const me = el("div", "kit-tl-m", root, { left: x });
       el("i", "kit-tl-tick", me);
-      const lab = el("span", "kit-tl-l", me, null, m.html || esc(m.label || ""));
+      const lab = el("span", "kit-tl-l", me, { maxWidth: labelMaxW + "px", fontSize: labelFontPx + "px" }, m.html || esc(m.label || ""));
       // tape marks are board texture whenever the camera leans past them (they slide under the caption strip):
       // o.check: true keeps them in the layout / contrast checks
       for (const q of [lab, ...lab.querySelectorAll("*")]) {
@@ -679,7 +682,9 @@
           M.dot.style.transform = `scale(${E.back(lit).toFixed(3)})`;
         }
         if (headEl) {
-          const [t0, t1] = o.head, x0 = marks.length ? marks[0].x : pad, x1 = marks.length ? marks[marks.length - 1].x : w - pad;
+          const [t0, t1] = o.head;
+          const x0 = marks.length ? marks[0].x : pad;
+          const x1 = marks.length > 1 ? marks[marks.length - 1].x : (w - 60);
           const q = pr(t, t0, Math.max(0.01, t1 - t0));
           headEl.style.left = f(x0 + (x1 - x0) * q) + "px";
           headEl.style.visibility = t >= t0 ? "visible" : "hidden";
@@ -969,38 +974,40 @@
     const tagLines = tagText ? balanced(tagText, 11) : [];
     const fw = Math.round(Math.min(FWMAX, Math.max(460, ...tl.map((s) => LW(s) * tsize + 136), ...tagLines.map((s) => emOf(s) * 50 + 136))));
     const fh = Math.round(tl.length * tsize * 1.34 + (tagLines.length ? 14 + tagLines.length * 62 : 0) + 78);
-    const fold = card(mini, { kind: "manila", cls: "kit-recap-folder", x: CX - fw / 2, y: CY - fh / 2, w: fw, h: fh, tab: "案卷", rot: -0.8, pin: "red", at: at + 0.08, dur: 0.2, pinY: 26, from: { y: -60, scale: 1.08, rot: 4 } });
+    const avail = Math.max(1.8, endT - at);
+    const fold = card(mini, { kind: "manila", cls: "kit-recap-folder", x: CX - fw / 2, y: CY - fh / 2, w: fw, h: fh, tab: "案卷", rot: -0.8, pin: "red", at: at + 0.04, dur: 0.16, pinY: 26, from: { y: -60, scale: 1.08, rot: 4 } });
     fold.el.style.height = fh + "px";
     items.push(fold);
     const ttl = el("span", "kit-recap-title", fold.el, { fontSize: tsize });
-    tl.forEach((s, i) => items.push(type(el("span", "", el("span", "", ttl, { display: "block" }), null, esc(s)), { at: at + 0.36 + i * 0.12, cps: 40 })));
-    let tt = at + 0.62 + (tl.length - 1) * 0.12;
+    tl.forEach((s, i) => items.push(type(el("span", "", el("span", "", ttl, { display: "block" }), null, esc(s)), { at: at + 0.14 + i * 0.08, cps: 85 })));
+    let tt = at + 0.34 + (tl.length - 1) * 0.08;
     if (tagLines.length) {
       const tag = el("span", "kit-recap-tag", fold.el);
-      tagLines.forEach((s) => { const w = write(el("span", "", el("span", "", tag, { display: "block" }), null, esc(s)), { at: tt, dur: Math.min(0.45, s.length * 0.035 + 0.06) }); tt = w.end + 0.03; items.push(w); });
+      tagLines.forEach((s) => { const w = write(el("span", "", el("span", "", tag, { display: "block" }), null, esc(s)), { at: tt, dur: Math.min(0.24, s.length * 0.022 + 0.05) }); tt = w.end + 0.02; items.push(w); });
     }
 
-    // the points: index cards, each tied from the folder's nearest corner to its own corner facing the folder
+    // the points: index cards land in parallel with the tagline and complete typing with >= 0.7s crisp hold
     const FACE = { TL: ["tl", "br"], TR: ["tr", "bl"], BR: ["br", "tl"], BL: ["bl", "tr"], L: ["l", "r"], R: ["r", "l"], B: ["b", "t"] };
-    const t0 = tt + 0.06, step = n ? Math.min(0.34, Math.max(0.2, (endT - 1.9 - t0) / n)) : 0; // complete ≈ 1.5 s before the end
+    const t0 = at + 0.24;
+    const step = n > 1 ? Math.min(0.16, Math.max(0.07, (avail * 0.36) / (n - 1))) : 0;
     pts.forEach((pt, k) => {
       const sl = SLOTS[n][k], [x, cy] = slotXY(sl);
       const ls = balanced(pt.text || "", 15.5);
       const ch = 30 + 50 + 6 + ls.length * 46 + 30;
       const top = Math.round(cy - ch / 2);
       const ta = t0 + k * step;
-      const cd = card(mini, { kind: "index", cls: "kit-recap-card", x, y: top, w: CW, h: ch, rot: [-1.4, 1.2, -0.9, 1.5, -1.1, 0.8][k % 6], pin: ["yellow", "blue", "yellow", "blue", "yellow", "blue"][k % 6], pinY: 20, at: ta, dur: 0.16 });
+      const cd = card(mini, { kind: "index", cls: "kit-recap-card", x, y: top, w: CW, h: ch, rot: [-1.4, 1.2, -0.9, 1.5, -1.1, 0.8][k % 6], pin: ["yellow", "blue", "yellow", "blue", "yellow", "blue"][k % 6], pinY: 20, at: ta, dur: 0.14 });
       cd.el.style.height = ch + "px";
       const h = el("div", "kit-recap-h", cd.el);
       const nEl = el("span", "kit-recap-n", h, null, String(pt.n ?? k + 1).padStart(2, "0"));
       const hEl = el("span", "kit-recap-ht", h, null, esc(pt.title || ""));
       const [fa, ca] = FACE[sl];
-      items.push(cd, string(mini, fold.tie(fa, 20), cd.tie(ca, [26, 22]), { at: ta + 0.2, dur: 0.28, width: 4, sag: 22, ease: "o3", ends: ["red", "white"], endSize: 22 }),
-        type(nEl, { at: ta + 0.22, cps: 30, sound: false }), type(hEl, { at: ta + 0.26, cps: 36 }));
-      let lt = ta + 0.36;
-      ls.forEach((s) => { const w = type(el("span", "kit-recap-line", cd.el, null, esc(s)), { at: lt, cps: 64 }); lt = w.end; items.push(w); });
+      items.push(cd, string(mini, fold.tie(fa, 20), cd.tie(ca, [26, 22]), { at: ta + 0.10, dur: 0.20, width: 4, sag: 22, ease: "o3", ends: ["red", "white"], endSize: 22 }),
+        type(nEl, { at: ta + 0.10, cps: 60, sound: false }), type(hEl, { at: ta + 0.14, cps: 90 }));
+      let lt = ta + 0.20;
+      ls.forEach((s) => { const w = type(el("span", "kit-recap-line", cd.el, null, esc(s)), { at: lt, cps: 140 }); lt = w.end; items.push(w); });
     });
-    const sAt = Math.min(endT - 0.9, t0 + n * step + 0.25);
+    const sAt = Math.min(endT - 0.65, Math.max(tt + 0.08, t0 + Math.max(0, n - 1) * step + 0.42));
     const st = stamp(fold.el, { text: o.stampText || "结案", tone: "accent", place: { right: "-14px", bottom: "-34px" }, rot: -12, size: 46, at: sAt });
     items.push(st);
     event("recap", at, endT - at);

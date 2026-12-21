@@ -374,16 +374,73 @@ def make_story(title, captions, storyboard, duration, emphasis="", aligned_words
         previous_end = end
     closing = lines[-1] if len(lines) > 2 else None
     main_lines = lines[:-1] if closing else lines
-    size = max(3, math.ceil(len(main_lines) / 5))
-    chapters, points, notes = [], [], {}
+
+    def _line_beat_sig(line_item):
+        v = line_item.get("visual") if isinstance(line_item.get("visual"), dict) else {}
+        layout = str(v.get("layout") or v.get("kind") or "").strip()
+        hl = str(v.get("headline") or v.get("label") or "").strip()
+        if isinstance(v.get("start"), (int, float)) and isinstance(v.get("end"), (int, float)) and (layout or hl):
+            return f"{float(v['start']):.2f}-{float(v['end']):.2f}|{layout}|{hl}"
+        if layout or hl:
+            return f"{layout}|{hl}|{str(v.get('subline') or v.get('summary') or '').strip()}"
+        return f"line-{line_item['i']}"
+
+    # Group consecutive lines belonging to the same visual beat into atomic runs so chapter boundaries
+    # NEVER split a single storyboard beat across two adjacent chapters.
+    beat_runs = []
+    for line_item in main_lines:
+        sig = _line_beat_sig(line_item)
+        if beat_runs and beat_runs[-1][0] == sig:
+            beat_runs[-1][1].append(line_item)
+        else:
+            beat_runs.append((sig, [line_item]))
+
     story_chapters = storyboard.get("chapters") if isinstance(storyboard, dict) else None
-    for first in range(0, len(main_lines), size):
-        group = main_lines[first:first + size]
-        n = len(chapters) + 1
-        start = group[0]["start"] if first else 0
+    desired_chapters = (
+        min(5, len(story_chapters))
+        if isinstance(story_chapters, list) and len(story_chapters) >= 2
+        else min(5, max(1, math.ceil(len(main_lines) / max(3, math.ceil(len(main_lines) / 5)))))
+    )
+    num_chapters = max(1, min(desired_chapters, len(beat_runs)))
+
+    def _partition_runs(runs, k):
+        m = len(runs)
+        if k <= 1 or m <= 1:
+            return [[ln for _, grp in runs for ln in grp]]
+        if k >= m:
+            return [list(grp) for _, grp in runs]
+        weights = [len(grp) for _, grp in runs]
+        pref = [0]
+        for w in weights:
+            pref.append(pref[-1] + w)
+        target = pref[-1] / k
+        dp = [[float("inf")] * (m + 1) for _ in range(k + 1)]
+        parent = [[-1] * (m + 1) for _ in range(k + 1)]
+        dp[0][0] = 0.0
+        for parts in range(1, k + 1):
+            for end_idx in range(parts, m - (k - parts) + 1):
+                for split_idx in range(parts - 1, end_idx):
+                    cost = dp[parts - 1][split_idx] + (pref[end_idx] - pref[split_idx] - target) ** 2
+                    if cost < dp[parts][end_idx]:
+                        dp[parts][end_idx] = cost
+                        parent[parts][end_idx] = split_idx
+        bounds = []
+        cur = m
+        for parts in range(k, 0, -1):
+            prev = parent[parts][cur]
+            bounds.append((prev, cur))
+            cur = prev
+        bounds.reverse()
+        return [[ln for _, grp in runs[a:b] for ln in grp] for a, b in bounds]
+
+    chapter_groups = _partition_runs(beat_runs, num_chapters)
+    chapters, points, notes = [], [], {}
+    for ch_idx, group in enumerate(chapter_groups):
+        n = ch_idx + 1
+        start = group[0]["start"] if ch_idx else 0
         tail = (
-            main_lines[first + size]["start"]
-            if first + size < len(main_lines)
+            chapter_groups[ch_idx + 1][0]["start"]
+            if ch_idx + 1 < len(chapter_groups)
             else (closing["start"] if closing else duration)
         )
         custom_title = (
