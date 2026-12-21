@@ -562,12 +562,107 @@ export async function callLocalAgent<T = Row>(
   return data as T;
 }
 
-export async function syncLocalWechatFolderDaily(opts?: {
-  dir_path?: string;
-  since_date?: string;
-  contact_filter?: string;
-  force?: boolean;
-}): Promise<Row> {
+export type WechatDailySyncProgress = {
+  percent: number;
+  stage: string;
+  message: string;
+  current_customer?: string;
+  current_index?: number;
+  total_customers?: number;
+  completed_customers?: number;
+  days_processed?: number;
+  elapsed_sec?: number;
+  done?: boolean;
+};
+
+async function waitForWechatDailySyncJob(
+  initial: Row,
+  onProgress?: (p: WechatDailySyncProgress) => void,
+): Promise<Row> {
+  if (!initial?.async_job || !initial?.job_id) {
+    onProgress?.({
+      percent: 100,
+      stage: "done",
+      message: initial?.message || "同步已完成",
+      total_customers: initial?.customers_synced ?? 0,
+      completed_customers: initial?.customers_synced ?? 0,
+      done: true,
+    });
+    return initial;
+  }
+
+  const jobId = String(initial.job_id);
+  let shownPct = Math.max(5, Number(initial.percent || 8));
+  onProgress?.({
+    percent: shownPct,
+    stage: "queued",
+    message: String(initial.message || "正在准备分析客户聊天记录…"),
+    total_customers: Number(initial.total_customers || 0),
+    completed_customers: 0,
+  });
+
+  const startedMs = Date.now();
+  while (Date.now() - startedMs < 15 * 60 * 1000) {
+    await new Promise((r) => window.setTimeout(r, 450));
+    const snap = await api<Row>(`/crm/wechat-sync/sync-progress/${encodeURIComponent(jobId)}`);
+    if (snap?.status === "failed") {
+      throw new Error(String(snap.error || snap.message || "同步分析失败"));
+    }
+    const srvPct = Number(snap?.percent || 0);
+    const tgtPct = Number(snap?.target_percent || srvPct);
+    if (snap?.status === "succeeded") {
+      onProgress?.({
+        percent: 100,
+        stage: "done",
+        message: String(snap.message || "同步与客户意图分析已全部完成（100%）"),
+        current_customer: "",
+        current_index: Number(snap.total_customers || 0),
+        total_customers: Number(snap.total_customers || 0),
+        completed_customers: Number(snap.total_customers || 0),
+        days_processed: Number(snap.days_processed || 0),
+        elapsed_sec: Number(snap.elapsed_sec || 0),
+        done: true,
+      });
+      return snap.result || snap;
+    }
+
+    if (srvPct > shownPct) {
+      shownPct = srvPct;
+    } else if (shownPct < Math.min(96, tgtPct - 1)) {
+      shownPct += 1;
+    }
+
+    onProgress?.({
+      percent: Math.min(99, shownPct),
+      stage: String(snap?.stage || "analyzing"),
+      message: String(snap?.message || "正在分析客户想法与沟通意图…"),
+      current_customer: String(snap?.current_customer || ""),
+      current_index: Number(snap?.current_index || 0),
+      total_customers: Number(snap?.total_customers || 0),
+      completed_customers: Number(snap?.completed_customers || 0),
+      days_processed: Number(snap?.days_processed || 0),
+      elapsed_sec: Number(snap?.elapsed_sec || 0),
+      done: false,
+    });
+  }
+  throw new Error("同步分析超时，请稍后刷新查看已导入的客户跟进记录");
+}
+
+export async function syncLocalWechatFolderDaily(
+  opts?: {
+    dir_path?: string;
+    since_date?: string;
+    contact_filter?: string;
+    force?: boolean;
+  },
+  onProgress?: (p: WechatDailySyncProgress) => void,
+): Promise<Row> {
+  onProgress?.({
+    percent: 4,
+    stage: "reading_folder",
+    message: "正在扫描本地导出文件夹并读取客户聊天文件…",
+  });
+
   let targetDir = String(opts?.dir_path || "").trim();
   if (!targetDir) {
     const cfg = await api<Row>("/crm/wechat-sync/config").catch(() => null);
@@ -589,6 +684,11 @@ export async function syncLocalWechatFolderDaily(opts?: {
         });
         if (Array.isArray(readRes?.files) && readRes.files.length > 0) {
           virtualFiles = readRes.files;
+          onProgress?.({
+            percent: 8,
+            stage: "uploading",
+            message: `已读取本地 ${readRes.files.length} 个会话文件，正在提交 AI 分析…`,
+          });
         }
       }
     } catch {
@@ -596,12 +696,28 @@ export async function syncLocalWechatFolderDaily(opts?: {
     }
   }
 
-  return post("/crm/wechat-sync/sync-daily", {
+  const startRes = await post("/crm/wechat-sync/sync-daily", {
     dir_path: targetDir,
     files: virtualFiles,
     since_date: opts?.since_date || "",
     contact_filter: opts?.contact_filter || "",
     include_groups: true,
     force: Boolean(opts?.force),
+    async_job: true,
   });
+  return waitForWechatDailySyncJob(startRes, onProgress);
+}
+
+export async function uploadWechatDailyFilesWithProgress(
+  fd: FormData,
+  onProgress?: (p: WechatDailySyncProgress) => void,
+): Promise<Row> {
+  onProgress?.({
+    percent: 5,
+    stage: "uploading",
+    message: "正在上传所选聊天文件并解析日期分段…",
+  });
+  fd.set("async_job", "true");
+  const startRes = await api<Row>("/crm/wechat-sync/import-daily-files", { method: "POST", body: fd });
+  return waitForWechatDailySyncJob(startRes, onProgress);
 }

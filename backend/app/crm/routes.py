@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
+import time
 from typing import Any
 
 from fastapi import Depends, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 
-from ..db import Record, as_record, business_today, live_record, mark_deleted, now, uid
+from ..db import Record, User, as_record, business_today, live_record, mark_deleted, now, uid
 from ..knowledge import shared_documents, text_from
 from ..knowledge_categories import ensure_customer_category, is_customer_category
 from ..permissions import has_feature
@@ -68,6 +70,108 @@ from executor import workbuddy_bridge
 
 def register_crm(app, get_db, current, audit, authenticated_user):
     """Attach all parallel CRM routes to the FastAPI application."""
+    sync_jobs_lock = threading.Lock()
+    sync_jobs: dict[str, dict[str, Any]] = {}
+    app.state.crm_sync_jobs = sync_jobs
+
+    def _start_async_daily_sync_job(
+        *,
+        user_id: str,
+        convs: list[dict[str, Any]],
+        ignored: list[dict[str, str]],
+        channel: str,
+        since_date: str,
+        contact_filter: str,
+        force: bool,
+    ) -> dict[str, Any]:
+        job_id = uid()
+        started_ts = time.time()
+        job_state: dict[str, Any] = {
+            'job_id': job_id,
+            'owner_id': user_id,
+            'status': 'running',
+            'percent': 8,
+            'target_percent': 15,
+            'stage': 'queued',
+            'message': f'已读取 {len(convs)} 位客户聊天文件，正在启动 AI 想法与意图分析…',
+            'current_customer': '',
+            'current_index': 0,
+            'total_customers': len(convs),
+            'completed_customers': 0,
+            'days_processed': 0,
+            'started_ts': started_ts,
+            'finished_ts': None,
+            'result': None,
+            'error': None,
+        }
+        with sync_jobs_lock:
+            if len(sync_jobs) > 80:
+                oldest = sorted(sync_jobs.values(), key=lambda j: j.get('started_ts', 0))[:20]
+                for item in oldest:
+                    sync_jobs.pop(str(item.get('job_id')), None)
+            sync_jobs[job_id] = job_state
+
+        def _on_progress(p: dict[str, Any]) -> None:
+            with sync_jobs_lock:
+                cur = sync_jobs.get(job_id)
+                if not cur:
+                    return
+                cur['percent'] = max(int(cur.get('percent') or 0), min(100, int(p.get('percent') or 0)))
+                cur['target_percent'] = max(cur['percent'], min(100, int(p.get('target_percent') or cur['percent'])))
+                for key in ('stage', 'message', 'current_customer', 'current_index', 'total_customers', 'completed_customers', 'days_processed'):
+                    if key in p:
+                        cur[key] = p[key]
+
+        def _worker() -> None:
+            try:
+                with app.state.Session() as bg_db:
+                    bg_user = bg_db.get(User, user_id)
+                    if not bg_user:
+                        raise RuntimeError('当前登录用户不存在或会话已失效')
+                    res = ingest_wechat_daily_to_followups(
+                        app,
+                        bg_db,
+                        bg_user,
+                        convs,
+                        channel=channel,
+                        since_date=since_date,
+                        contact_filter=contact_filter,
+                        force=force,
+                        audit_fn=audit,
+                        progress_cb=_on_progress,
+                    )
+                    res['ignored'] = ignored[:30]
+                    bg_db.commit()
+                with sync_jobs_lock:
+                    cur = sync_jobs.get(job_id)
+                    if cur:
+                        cur['status'] = 'succeeded'
+                        cur['percent'] = 100
+                        cur['target_percent'] = 100
+                        cur['stage'] = 'done'
+                        cur['finished_ts'] = time.time()
+                        cur['result'] = res
+            except Exception as exc:
+                with sync_jobs_lock:
+                    cur = sync_jobs.get(job_id)
+                    if cur:
+                        cur['status'] = 'failed'
+                        cur['stage'] = 'failed'
+                        cur['finished_ts'] = time.time()
+                        cur['error'] = str(exc)[:400]
+                        cur['message'] = f'同步异常：{str(exc)[:200]}'
+
+        threading.Thread(target=_worker, daemon=True, name=f'crm-daily-sync-{job_id[:8]}').start()
+        return {
+            'ok': True,
+            'async_job': True,
+            'job_id': job_id,
+            'status': 'running',
+            'percent': 8,
+            'target_percent': 15,
+            'total_customers': len(convs),
+            'message': job_state['message'],
+        }
 
     def _auth_cookie_or_sync_token(request: Request, db):
         token = (
@@ -1108,6 +1212,19 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 'message': '当前保存目录中暂无可读取的客户聊天记录文件（支持 wechat-4x-decrypt 导出的 .md/.csv/matches.json/digest.txt）',
             }
 
+        if bool(data.get('async_job', False)):
+            user_id = str(user.id)
+            db.commit()
+            return _start_async_daily_sync_job(
+                user_id=user_id,
+                convs=convs,
+                ignored=ignored,
+                channel='folder_daily_sync',
+                since_date=since_date,
+                contact_filter=contact_filter,
+                force=force,
+            )
+
         res = ingest_wechat_daily_to_followups(
             app,
             db,
@@ -1122,12 +1239,39 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         res['ignored'] = ignored[:30]
         return res
 
+    @app.get('/api/crm/wechat-sync/sync-progress/{job_id}')
+    def get_wechat_daily_sync_progress(job_id: str, user=Depends(current)):
+        with sync_jobs_lock:
+            job = dict(sync_jobs.get(job_id) or {})
+        if not job or job.get('owner_id') != user.id:
+            raise HTTPException(404, '同步进度任务不存在或已过期')
+        end_t = float(job.get('finished_ts') or time.time())
+        elapsed = round(max(0.0, end_t - float(job.get('started_ts') or end_t)), 1)
+        return {
+            'ok': True,
+            'job_id': job['job_id'],
+            'status': job['status'],
+            'percent': job['percent'],
+            'target_percent': job['target_percent'],
+            'stage': job['stage'],
+            'message': job['message'],
+            'current_customer': job['current_customer'],
+            'current_index': job['current_index'],
+            'total_customers': job['total_customers'],
+            'completed_customers': job['completed_customers'],
+            'days_processed': job['days_processed'],
+            'elapsed_sec': elapsed,
+            'result': job['result'],
+            'error': job['error'],
+        }
+
     @app.post('/api/crm/wechat-sync/import-daily-files')
     async def import_wechat_daily_files(
         files: list[UploadFile] = File(...),
         include_groups: bool = Form(True),
         since_date: str = Form(''),
         force: bool = Form(False),
+        async_job: bool = Form(False),
         user=Depends(current),
         db=Depends(get_db),
     ):
@@ -1138,6 +1282,18 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         convs, ignored = parse_wechat_upload_files(uploads, include_groups=include_groups)
         if not convs:
             raise HTTPException(422, '未从所选文件中识别到有效的微信聊天文本记录')
+        if async_job:
+            user_id = str(user.id)
+            db.commit()
+            return _start_async_daily_sync_job(
+                user_id=user_id,
+                convs=convs,
+                ignored=ignored,
+                channel='upload_daily_sync',
+                since_date=since_date,
+                contact_filter='',
+                force=force,
+            )
         res = ingest_wechat_daily_to_followups(
             app,
             db,

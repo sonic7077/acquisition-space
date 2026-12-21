@@ -781,6 +781,7 @@ def ingest_wechat_daily_to_followups(
     contact_filter: str = '',
     force: bool = False,
     audit_fn=None,
+    progress_cb=None,
 ) -> dict[str, Any]:
     """Split exported customer chats by calendar day (`YYYY-MM-DD`), analyze mindset/intent, and import directly into Customer Follow-ups + Shared KB `7-客户档案`."""
     cfg_row = get_sync_config_row(db, user)
@@ -788,6 +789,28 @@ def ingest_wechat_daily_to_followups(
     owner_manual = get_owner_manual_context(db, user)
     contact_kw = (contact_filter or '').strip().lower()
 
+    def _emit(payload: dict[str, Any]) -> None:
+        if callable(progress_cb):
+            try:
+                progress_cb(payload)
+            except Exception:
+                pass
+
+    # Pre-filter & split conversations upfront so we know exact `total_customers` for accurate percentage!
+    prepared_items: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    for raw_item in raw_conversations:
+        conv = normalize_conversation_item(raw_item)
+        wname = conv['wechat_name'].strip()
+        if not wname or not conv['raw_text']:
+            continue
+        if contact_kw and contact_kw not in wname.lower() and contact_kw not in str(conv.get('file_name') or '').lower():
+            continue
+        daily_buckets = split_chat_text_by_day(conv['raw_text'], since_date=since_date)
+        if not daily_buckets:
+            continue
+        prepared_items.append((conv, daily_buckets))
+
+    total_customers = len(prepared_items)
     run_id = uid()
     stats: dict[str, Any] = {
         'ok': True,
@@ -804,17 +827,40 @@ def ingest_wechat_daily_to_followups(
         'customers': [],
     }
 
-    for raw_item in raw_conversations:
-        conv = normalize_conversation_item(raw_item)
-        wname = conv['wechat_name'].strip()
-        if not wname or not conv['raw_text']:
-            continue
-        if contact_kw and contact_kw not in wname.lower() and contact_kw not in str(conv.get('file_name') or '').lower():
-            continue
+    _emit({
+        'percent': 10 if total_customers > 0 else 100,
+        'target_percent': 15 if total_customers > 0 else 100,
+        'stage': 'prepared',
+        'message': (
+            f'已识别 {total_customers} 位客户/群会话，准备逐一按天切分并剖析客户想法与意图…'
+            if total_customers > 0
+            else '未筛选到符合条件的聊天记录'
+        ),
+        'current_customer': '',
+        'current_index': 0,
+        'total_customers': total_customers,
+        'completed_customers': 0,
+        'days_processed': 0,
+    })
 
-        daily_buckets = split_chat_text_by_day(conv['raw_text'], since_date=since_date)
-        if not daily_buckets:
-            continue
+    for idx, (conv, daily_buckets) in enumerate(prepared_items, start=1):
+        wname = conv['wechat_name'].strip()
+        total_msgs = sum(b['message_count'] for b in daily_buckets)
+        slice_start = 10 + int(85 * (idx - 1) / max(1, total_customers))
+        slice_end = 10 + int(85 * idx / max(1, total_customers))
+        mid_pct = min(slice_end - 1, slice_start + max(2, int((slice_end - slice_start) * 0.68)))
+
+        _emit({
+            'percent': max(10, slice_start + 1),
+            'target_percent': max(slice_start + 2, mid_pct),
+            'stage': 'analyzing',
+            'message': f'正在分析第 {idx}/{total_customers} 位「{wname}」（{len(daily_buckets)} 天 / {total_msgs} 条消息）的想法思路与意图…',
+            'current_customer': wname,
+            'current_index': idx,
+            'total_customers': total_customers,
+            'completed_customers': idx - 1,
+            'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
+        })
 
         existing_cust = find_customer_by_wechat(db, user, wname, conv.get('wechat_id', ''))
         is_new_customer = existing_cust is None
@@ -831,7 +877,17 @@ def ingest_wechat_daily_to_followups(
             wechat_tags=conv.get('wechat_tags') or [],
         )
 
-        total_msgs = sum(b['message_count'] for b in daily_buckets)
+        _emit({
+            'percent': max(slice_start + 2, mid_pct),
+            'target_percent': slice_end,
+            'stage': 'writing_daily',
+            'message': f'正在按天导入「{wname}」的 {len(daily_buckets)} 天跟进记录并同步共享知识库…',
+            'current_customer': wname,
+            'current_index': idx,
+            'total_customers': total_customers,
+            'completed_customers': idx - 1,
+            'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
+        })
         latest_day = daily_buckets[-1]['date']
         ts_now = now()
         insight_obj = {
@@ -1011,6 +1067,17 @@ def ingest_wechat_daily_to_followups(
             'message_count': total_msgs,
             'ai_insight': insight_obj,
         })
+        _emit({
+            'percent': slice_end,
+            'target_percent': min(98, slice_end + 2),
+            'stage': 'customer_done',
+            'message': f'已完成 {idx}/{total_customers}：「{wname}」（{insight_obj["intent_level"]}）',
+            'current_customer': wname,
+            'current_index': idx,
+            'total_customers': total_customers,
+            'completed_customers': idx,
+            'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
+        })
 
     ts_end = now()
     cfg_row.payload = {**cfg, 'last_sync_at': ts_end}
@@ -1045,6 +1112,17 @@ def ingest_wechat_daily_to_followups(
             f'微信聊天按天导入客户跟进（{stats["customers_synced"]} 位客户，新增 {stats["days_created"]} 天 / 更新 {stats["days_updated"]} 天）',
             run_id,
         )
+    _emit({
+        'percent': 100,
+        'target_percent': 100,
+        'stage': 'done',
+        'message': f'同步完成！共分析 {stats["customers_synced"]} 位客户，按天新增 {stats["days_created"]} 天 / 更新 {stats["days_updated"]} 天跟进记录。',
+        'current_customer': '',
+        'current_index': total_customers,
+        'total_customers': total_customers,
+        'completed_customers': total_customers,
+        'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
+    })
     return stats
 
 

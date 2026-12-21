@@ -29,11 +29,14 @@ import {
   probeLocalAgentHealth,
   put,
   syncLocalWechatFolderDaily,
+  uploadWechatDailyFilesWithProgress,
   type LocalAgentHealthProbe,
   type Row,
+  type WechatDailySyncProgress,
 } from "../../api";
 import { Badge, Card, Empty, Field, fmt, getError } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
+import WechatSyncProgressBar from "../../components/WechatSyncProgressBar";
 import type { Ctx } from "../../context";
 
 const CHANNEL_LABEL: Record<string, string> = {
@@ -145,6 +148,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
 
   // Step 3: Real-time folder sync & AI thought/intent + daily import results
   const [dailySyncResult, setDailySyncResult] = useState<Row | null>(null);
+  const [syncProgress, setSyncProgress] = useState<WechatDailySyncProgress | null>(null);
   const [forceResync, setForceResync] = useState(false);
 
   // Advanced / fallback tools
@@ -391,12 +395,20 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
       return;
     }
     setSyncingDaily(true);
+    setSyncProgress({
+      percent: 4,
+      stage: "reading_folder",
+      message: "正在扫描本地导出文件夹并读取客户聊天文件…",
+    });
     try {
-      const res = await syncLocalWechatFolderDaily({
-        dir_path: targetDir,
-        since_date: timeMode === "since_date" ? sinceDate : "",
-        force: forceResync,
-      });
+      const res = await syncLocalWechatFolderDaily(
+        {
+          dir_path: targetDir,
+          since_date: timeMode === "since_date" ? sinceDate : "",
+          force: forceResync,
+        },
+        (p) => setSyncProgress(p),
+      );
       setDailySyncResult(res);
       if ((res?.customers_synced || 0) > 0) {
         c.notify(
@@ -407,6 +419,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         c.notify(res?.message || "该目录下暂未发现新的客户聊天记录，请先让 WorkBuddy 执行一次导出");
       }
     } catch (e) {
+      setSyncProgress(null);
       c.notify(getError(e));
     } finally {
       setSyncingDaily(false);
@@ -416,6 +429,11 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   async function handleDailyFolderUpload(fileList: FileList | null) {
     if (!fileList || !fileList.length) return;
     setSyncingDaily(true);
+    setSyncProgress({
+      percent: 5,
+      stage: "uploading",
+      message: "正在上传所选聊天文件并解析日期分段…",
+    });
     try {
       const fd = new FormData();
       for (const file of Array.from(fileList)) {
@@ -425,7 +443,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
       fd.append("include_groups", "true");
       fd.append("since_date", timeMode === "since_date" ? sinceDate : "");
       fd.append("force", String(forceResync));
-      const res = await api<Row>("/crm/wechat-sync/import-daily-files", { method: "POST", body: fd });
+      const res = await uploadWechatDailyFilesWithProgress(fd, (p) => setSyncProgress(p));
       setDailySyncResult(res);
       if ((res?.customers_synced || 0) > 0) {
         c.notify(
@@ -434,6 +452,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         loadAll();
       }
     } catch (e) {
+      setSyncProgress(null);
       c.notify(getError(e));
     } finally {
       setSyncingDaily(false);
@@ -829,7 +848,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             >
               <Brain size={16} />{" "}
               {syncingDaily
-                ? "正在读取聊天记录并分析客户想法与意图…"
+                ? `正在读取聊天记录并分析客户想法与意图… ${Math.round(syncProgress?.percent ?? 4)}%`
                 : "实时获取聊天记录 · 分析客户想法意图并按天导入跟进"}
             </button>
             <button type="button" onClick={() => dirInputRef.current?.click()} disabled={syncingDaily}>
@@ -840,6 +859,8 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             </button>
           </div>
         </div>
+
+        <WechatSyncProgressBar progress={syncProgress} />
 
         {dailySyncResult && (
           <div style={{ marginTop: 16, display: "grid", gap: 12 }}>

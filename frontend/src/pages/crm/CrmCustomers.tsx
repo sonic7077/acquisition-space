@@ -19,9 +19,10 @@ import {
   MessageSquareText,
   Brain,
 } from "lucide-react";
-import { api, del, patch, post, syncLocalWechatFolderDaily, type Row } from "../../api";
+import { api, del, patch, post, syncLocalWechatFolderDaily, type Row, type WechatDailySyncProgress } from "../../api";
 import { Badge, Card, Empty, Field, Modal, Notice, fmt, getError } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
+import WechatSyncProgressBar from "../../components/WechatSyncProgressBar";
 import type { Ctx } from "../../context";
 
 const SOURCES = ["抖音", "小红书", "视频号", "公众号", "转介绍", "缘故", "老客复购", "微信私域", "其他"];
@@ -76,6 +77,8 @@ export default function CrmCustomers(
   const [uploadPropFile, setUploadPropFile] = useState<File | null>(null);
   const [kbPreview, setKbPreview] = useState<Row | null>(null);
   const [syncingFolder, setSyncingFolder] = useState(false);
+  const [syncProgress, setSyncProgress] = useState<WechatDailySyncProgress | null>(null);
+  const [syncScope, setSyncScope] = useState<"list" | "customer">("list");
   const [analyzingIntent, setAnalyzingIntent] = useState(false);
 
   function loadList(keepSelection = true) {
@@ -370,11 +373,20 @@ export default function CrmCustomers(
   }
 
   async function handleSyncWechatFolder(onlyCurrentCustomer = false) {
+    setSyncScope(onlyCurrentCustomer ? "customer" : "list");
     setSyncingFolder(true);
+    setSyncProgress({
+      percent: 4,
+      stage: "reading_folder",
+      message: "正在扫描本地导出文件夹并读取客户聊天文件…",
+    });
     try {
-      const res = await syncLocalWechatFolderDaily({
-        contact_filter: onlyCurrentCustomer && customer?.wechat_name ? String(customer.wechat_name) : "",
-      });
+      const res = await syncLocalWechatFolderDaily(
+        {
+          contact_filter: onlyCurrentCustomer && customer?.wechat_name ? String(customer.wechat_name) : "",
+        },
+        (p) => setSyncProgress(p),
+      );
       if ((res?.customers_synced || 0) > 0) {
         c.notify(
           `同步成功：已分析 ${res.customers_synced} 位客户的想法与意图，按天导入 ${res.days_created || 0} 天新记录（更新 ${res.days_updated || 0} 天）！`,
@@ -388,7 +400,11 @@ export default function CrmCustomers(
       } else {
         c.notify(res?.message || "保存目录中暂未发现新的聊天记录，可先前往「微信与 WorkBuddy 同步」选择目录");
       }
+      window.setTimeout(() => {
+        setSyncProgress((cur) => (cur?.done ? null : cur));
+      }, 3500);
     } catch (e) {
+      setSyncProgress(null);
       c.notify(getError(e));
     } finally {
       setSyncingFolder(false);
@@ -425,7 +441,8 @@ export default function CrmCustomers(
                 title="实时读取约定文件夹中的客户微信聊天记录，分析客户想法意图并按天导入跟进"
                 data-testid="crm-sync-folder-btn"
               >
-                <RefreshCw size={13} /> {syncingFolder ? "同步中…" : "同步本地聊天"}
+                <RefreshCw size={13} />{" "}
+                {syncingFolder ? `同步中 ${Math.round(syncProgress?.percent ?? 4)}%` : "同步本地聊天"}
               </button>
               <button
                 className="primary"
@@ -481,6 +498,8 @@ export default function CrmCustomers(
               </select>
             </div>
           </div>
+
+          {syncScope === "list" && syncProgress && <WechatSyncProgressBar progress={syncProgress} />}
 
           {loading ? (
             <CartoonLoading compact text="加载客户中…" />
@@ -636,7 +655,10 @@ export default function CrmCustomers(
                       !customer.read_only ? (
                         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                           <button onClick={() => void handleSyncWechatFolder(true)} disabled={syncingFolder}>
-                            <RefreshCw size={13} /> {syncingFolder ? "正在读取目录…" : "实时同步该客户聊天"}
+                            <RefreshCw size={13} />{" "}
+                            {syncingFolder
+                              ? `正在同步 ${Math.round(syncProgress?.percent ?? 4)}%`
+                              : "实时同步该客户聊天"}
                           </button>
                           <button
                             className="primary"
@@ -650,6 +672,11 @@ export default function CrmCustomers(
                       ) : null
                     }
                   >
+                    {syncScope === "customer" && syncProgress && (
+                      <div style={{ marginBottom: 12 }}>
+                        <WechatSyncProgressBar progress={syncProgress} />
+                      </div>
+                    )}
                     {customer.ai_insight ? (
                       <div
                         style={{

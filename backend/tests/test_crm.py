@@ -693,3 +693,79 @@ def test_missing_skill_transmission_via_remote_http_mcp_and_bootstrap(tmp_path, 
         assert (fake_home / '.workbuddy' / 'skills' / 'crm-wechat-sync' / 'scripts' / 'crm_mcp_server.py').is_file()
         mcp_doc = json.loads((fake_home / '.workbuddy' / 'mcp.json').read_text(encoding='utf-8'))
         assert 'crm-wechat-sync' in mcp_doc['mcpServers']
+
+
+def test_wechat_daily_sync_async_progress_job(tmp_path):
+    """Verify `async_job=True` background execution and real-time `sync-progress/{job_id}` percentage reporting."""
+    import time
+
+    app = create_app(tmp_path)
+    export_root = tmp_path / 'wx_archive_progress'
+    for cname, msg in [
+        ('陈总-团险咨询', '## 2026-12-19\n**陈总-团险咨询** `09:30:00`  想给公司30人配补充医疗险和意外险，预算每年5万。\n'),
+        ('王女士-重疾规划', '## 2026-12-20\n**王女士-重疾规划** `14:15:00`  想给老公和孩子配重疾险，麻烦发两套方案对比。\n'),
+    ]:
+        cdir = export_root / cname
+        cdir.mkdir(parents=True)
+        (cdir / f'与{cname}聊天记录.md').write_text(msg, encoding='utf-8')
+
+    with TestClient(app) as admin:
+        _login(admin)
+        start = admin.post(
+            '/api/crm/wechat-sync/sync-daily',
+            json={'dir_path': str(export_root), 'async_job': True},
+        )
+        assert start.status_code == 200, start.text
+        body = start.json()
+        assert body['async_job'] is True
+        assert body['total_customers'] == 2
+        assert 0 < body['percent'] <= 100
+        job_id = body['job_id']
+
+        snap = None
+        for _ in range(80):
+            prog = admin.get(f'/api/crm/wechat-sync/sync-progress/{job_id}')
+            assert prog.status_code == 200, prog.text
+            snap = prog.json()
+            assert 0 <= snap['percent'] <= 100
+            if snap['status'] in ('succeeded', 'failed'):
+                break
+            time.sleep(0.05)
+
+        assert snap is not None
+        assert snap['status'] == 'succeeded', snap
+        assert snap['percent'] == 100
+        assert snap['completed_customers'] == 2
+        assert snap['total_customers'] == 2
+        assert snap['result']['customers_synced'] == 2
+        assert snap['result']['days_created'] == 2
+
+        # Also verify multipart file upload with `async_job=true`
+        up_start = admin.post(
+            '/api/crm/wechat-sync/import-daily-files',
+            data={'async_job': 'true', 'include_groups': 'true'},
+            files=[
+                (
+                    'files',
+                    (
+                        '赵先生/与赵先生聊天记录.md',
+                        '## 2026-12-21\n**赵先生** `11:00:00`  想了解年金险养老规划，年交10万。\n'.encode('utf-8'),
+                        'text/markdown',
+                    ),
+                )
+            ],
+        )
+        assert up_start.status_code == 200, up_start.text
+        up_job_id = up_start.json()['job_id']
+        up_snap = None
+        for _ in range(80):
+            up_prog = admin.get(f'/api/crm/wechat-sync/sync-progress/{up_job_id}')
+            assert up_prog.status_code == 200
+            up_snap = up_prog.json()
+            if up_snap['status'] in ('succeeded', 'failed'):
+                break
+            time.sleep(0.05)
+        assert up_snap is not None and up_snap['status'] == 'succeeded'
+        assert up_snap['percent'] == 100
+        assert up_snap['result']['customers_synced'] == 1
+
