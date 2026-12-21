@@ -3,7 +3,8 @@ import fcntl
 import json
 import logging
 import os
-from threading import Lock, Thread, get_ident
+import signal
+from threading import Event, Lock, Thread, get_ident
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
@@ -154,8 +155,45 @@ def run_once(app):
 
 _CLAIM_THREAD_LOCK = Lock()
 _INTEGRATION_CLAIM_LOCK = Lock()
+_ACTIVE_WRITER_JOBS_LOCK = Lock()
+_ACTIVE_WRITER_JOBS: dict[str, str] = {}
+_SHUTTING_DOWN = Event()
 DEFAULT_WRITER_CONCURRENCY = 6
 DEFAULT_INTEGRATION_CONCURRENCY = 3
+
+
+def requeue_active_writer_jobs_on_shutdown(app) -> int:
+    """Gracefully re-queue active in-flight writer jobs on worker SIGTERM so deploys do not lose user copywriting."""
+    with _ACTIVE_WRITER_JOBS_LOCK:
+        snapshot = list(_ACTIVE_WRITER_JOBS.items())
+    if not snapshot:
+        return 0
+    requeued = 0
+    try:
+        with app.state.Session() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            for job_id, lease_until in snapshot:
+                row = db.get(Record, job_id)
+                if not row or row.payload.get('status') != 'running' or row.payload.get('lease_until') != lease_until:
+                    continue
+                retries = int(row.payload.get('restart_retries') or 0)
+                if retries >= 2:
+                    continue
+                next_payload = {k: v for k, v in row.payload.items() if k != 'lease_until'}
+                next_payload.update({
+                    'status': 'queued',
+                    'progress': 5,
+                    'stage': '服务重启，已自动重新排队生成',
+                    'restart_retries': retries + 1,
+                    'error': None,
+                })
+                row.payload = next_payload
+                row.updated_at = now()
+                requeued += 1
+            db.commit()
+    except Exception as exc:
+        logging.getLogger(__name__).warning('Failed to requeue active writer jobs on shutdown: %s', exc)
+    return requeued
 
 
 def _writer_concurrency() -> int:
@@ -420,6 +458,8 @@ def _execute_writer_job(app, claimed):
     op_cm = credits_svc.recorder.use_op(op_state) if (credits_svc is not None and op_state is not None) else None
     if op_cm is not None:
         op_cm.__enter__()
+    with _ACTIVE_WRITER_JOBS_LOCK:
+        _ACTIVE_WRITER_JOBS[job_id] = lease_until
     body = None
     parsed = None
     try:
@@ -590,6 +630,9 @@ def _execute_writer_job(app, claimed):
 
     if op_cm is not None:
         op_cm.__exit__(None, None, None)
+    with _ACTIVE_WRITER_JOBS_LOCK:
+        if _ACTIVE_WRITER_JOBS.get(job_id) == lease_until:
+            _ACTIVE_WRITER_JOBS.pop(job_id, None)
     settled_final = False
     with Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
@@ -666,9 +709,21 @@ def _execute_writer_job(app, claimed):
 def main():
     from .integrations.transcript import run_next_transcript
     from .main import create_app
-    from .pixel_media import cloud_video_concurrency, run_once as run_pixel_media
+    from .pixel_media import (
+        cloud_video_concurrency,
+        requeue_active_jobs_on_shutdown,
+        run_once as run_pixel_media,
+    )
     from .video_runtime_setup import ensure_full_video_runtime_async
     app = create_app()
+    _SHUTTING_DOWN.clear()
+
+    def _handle_shutdown(signum, _frame):
+        logging.getLogger(__name__).info('Worker received signal %s; starting graceful shutdown', signum)
+        _SHUTTING_DOWN.set()
+
+    signal.signal(signal.SIGTERM, _handle_shutdown)
+    signal.signal(signal.SIGINT, _handle_shutdown)
     try:
         from scripts.lanshu_runtime import cleanup_hyperframes_history_cache
         cleanup_hyperframes_history_cache()
@@ -677,13 +732,13 @@ def main():
     ensure_full_video_runtime_async(app.state.data_dir)
 
     def consume(action, label, idle_seconds):
-        while True:
+        while not _SHUTTING_DOWN.is_set():
             try:
                 worked = action(app)
             except Exception:
                 logging.getLogger(__name__).exception('%s worker failed; will check the queue again', label)
                 worked = False
-            time.sleep(1 if worked else idle_seconds)
+            _SHUTTING_DOWN.wait(1 if worked else idle_seconds)
 
     Thread(target=consume, args=(run_next_transcript, 'material-transcript', 1), name='material-transcript', daemon=True).start()
     # Decouple local CPU rendering (pixel / lanshu, 1 slot) from cloud digital-human waiting (framevideo, N slots)
@@ -711,15 +766,19 @@ def main():
     from .kb_images import run_due_image_schedules
     Thread(target=consume, args=(lambda a: bool(run_due_image_schedules(a)), 'kb-boss-image-scheduler', 60), name='kb-boss-image-scheduler', daemon=True).start()
     writer_workers = _writer_concurrency()
-    for slot in range(1, writer_workers):
+    for slot in range(writer_workers):
         Thread(target=consume, args=(run_next_writer_job, f'writer-{slot + 1}', 1.0), name=f'writer-{slot + 1}', daemon=True).start()
-    while True:
-        try:
-            worked = run_next_writer_job(app)
-        except Exception:
-            logging.getLogger(__name__).exception('writer-1 worker failed; will check the queue again')
-            worked = False
-        time.sleep(0.5 if worked else 1.5)
+    try:
+        while not _SHUTTING_DOWN.is_set():
+            _SHUTTING_DOWN.wait(1.0)
+    finally:
+        video_requeued = requeue_active_jobs_on_shutdown(app)
+        writer_requeued = requeue_active_writer_jobs_on_shutdown(app)
+        if video_requeued or writer_requeued:
+            logging.getLogger(__name__).info(
+                'Graceful shutdown requeued %d video job(s) and %d writer job(s) for automatic resume',
+                video_requeued, writer_requeued,
+            )
 
 
 if __name__ == '__main__':

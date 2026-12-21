@@ -1,5 +1,6 @@
 """Server-side client for the 蝉镜 OpenAPI and its independent TTS/video flow."""
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 import os
@@ -437,13 +438,45 @@ class ChanjingClient:
             'pitch': 0 if is_custom_openapi else 1,
             'text': {'text': cleaned, 'plain_text': cleaned},
         }
-        data, meta = self._call('POST', '/create_audio_task', json=audio_payload)
-        audio_task_id = object_data(data, '/create_audio_task').get('task_id')
-        if not nonempty_text(audio_task_id):
-            raise ChanjingError('禅境音频服务未返回语音任务 ID', **meta)
-        if on_progress:
-            on_progress(45)
-        audio, _ = self._poll(AUDIO_POLL, audio_task_id, self._audio_ready, json={'task_id': audio_task_id})
+        req_sig = hashlib.sha256(f"{voice['id']}|{speed}|{cleaned}".encode('utf-8')).hexdigest()[:24]
+        ckpt_path = work / 'chanjing_audio_task.json'
+        resumed_task_id = ''
+        if ckpt_path.is_file():
+            try:
+                ckpt = json.loads(ckpt_path.read_text(encoding='utf-8'))
+                if isinstance(ckpt, dict) and ckpt.get('sig') == req_sig and nonempty_text(ckpt.get('task_id')):
+                    resumed_task_id = str(ckpt['task_id']).strip()
+            except (OSError, ValueError):
+                resumed_task_id = ''
+
+        audio = None
+        if resumed_task_id:
+            if on_progress:
+                on_progress(45)
+            try:
+                audio, _ = self._poll(AUDIO_POLL, resumed_task_id, self._audio_ready, json={'task_id': resumed_task_id})
+            except ChanjingError:
+                try:
+                    ckpt_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                audio = None
+
+        if audio is None:
+            data, meta = self._call('POST', '/create_audio_task', json=audio_payload)
+            audio_task_id = object_data(data, '/create_audio_task').get('task_id')
+            if not nonempty_text(audio_task_id):
+                raise ChanjingError('禅境音频服务未返回语音任务 ID', **meta)
+            try:
+                ckpt_path.write_text(
+                    json.dumps({'task_id': str(audio_task_id).strip(), 'sig': req_sig}, ensure_ascii=False),
+                    encoding='utf-8',
+                )
+            except OSError:
+                pass
+            if on_progress:
+                on_progress(45)
+            audio, _ = self._poll(AUDIO_POLL, audio_task_id, self._audio_ready, json={'task_id': audio_task_id})
         audio_url = self._verify_url(audio['full']['url'])
         audio_duration = duration(audio['full'].get('duration'), AUDIO_POLL.path)
         if on_progress:
@@ -452,6 +485,10 @@ class ChanjingClient:
         self._probe('audio', audio_url, wav_path)
         actual_duration = self._ensure_pcm_wav_duration(wav_path, audio_duration)
         self._save_captions(work, audio, actual_duration, fallback_text=cleaned)
+        try:
+            ckpt_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         if on_progress:
             on_progress(100)
         return actual_duration

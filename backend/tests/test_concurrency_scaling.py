@@ -385,3 +385,262 @@ def test_pixel_media_queue_position_per_lane(tmp_path, monkeypatch):
         assert j_cq2_full['queue_ahead'] == 2
         assert j_cq2_full['queue_running'] == 5
         assert j_cq2_full['queue_capacity'] == 5
+
+
+def _write_valid_wav(path, seconds: float = 1.0):
+    import wave
+    with wave.open(str(path), 'wb') as wf:
+        wf.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+        wf.writeframes(b'\x00\x00' * int(16000 * seconds))
+
+
+def test_interrupted_video_job_auto_resumes_from_narration_checkpoint_without_re_tts(tmp_path, monkeypatch):
+    from backend.app import pixel_media
+    from backend.app.db import Record, User, now, uid
+    from backend.app.main import create_app
+
+    app = create_app(data_dir=tmp_path)
+    monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'lanshu_engine_mode', lambda: 'hyperframes')
+    monkeypatch.setattr(pixel_media, 'llm_director_ready', lambda _app: True)
+
+    with app.state.Session() as db:
+        admin = db.query(User).filter(User.role == 'admin').first()
+        ip = Record(id=uid(), kind='ips', owner_id=admin.id, payload={'name': '测试IP', 'status': 'active'})
+        db.add(ip)
+        db.flush()
+        settings_row = db.get(Record, 'system-settings')
+        if settings_row is None:
+            settings_row = Record(id='system-settings', kind='settings', owner_id=admin.id, payload={})
+            db.add(settings_row)
+        settings_row.payload = {
+            **(settings_row.payload or {}),
+            'pixel_media': {'enabled': True},
+            'minimax_tts': {'enabled': True, 'api_key_encrypted': app.state.secrets.encrypt('sk-mm-test'), 'model': 'speech-2.8-hd'},
+        }
+        draft_id = uid()
+        db.add(Record(
+            id=draft_id,
+            kind='drafts',
+            ip_id=ip.id,
+            owner_id=admin.id,
+            payload={
+                'title': '爸妈55岁重疾险',
+                'body': '爸妈55岁配置重疾险前，先把百万医疗险和意外险配齐。',
+                'skill': 'original-video-writer',
+                'version': 1,
+                'approved_version': 1,
+                'status': 'approved',
+                'fact_status': 'verified',
+            },
+        ))
+        job_id = uid()
+        db.add(Record(
+            id=job_id,
+            kind=pixel_media.KIND,
+            ip_id=ip.id,
+            owner_id=admin.id,
+            payload={
+                'draft_id': draft_id,
+                'version': 1,
+                'requested_by': admin.id,
+                'status': 'rendering',
+                'progress': 65,
+                'scheme': 'lanshu',
+                'variant': 'drafting',
+                'aspect_ratio': '16:9',
+                'quality': 'ai',
+                'voice': 'male',
+                'cover_ratios': [],
+                'worker_lock': True,
+                'worker_slot': 'local',
+                'lease_until': now(),
+            },
+        ))
+        db.commit()
+
+    work = pixel_media.job_root(app, job_id)
+    work.mkdir(parents=True, exist_ok=True)
+    _write_valid_wav(work / 'narration.wav', 1.2)
+    (work / 'captions.json').write_text(json.dumps([[0.0, 1.2, '爸妈55岁配置重疾险。']], ensure_ascii=False), encoding='utf-8')
+    (work / 'script_orchestration.json').write_text(
+        json.dumps({'applied': True, 'body': '编排后的正文。', 'persona': None}, ensure_ascii=False),
+        encoding='utf-8',
+    )
+    (work / 'storyboard.json').write_text(
+        json.dumps({'beats': [{'start': 0.0, 'end': 1.2, 'text': '爸妈55岁'}]}, ensure_ascii=False),
+        encoding='utf-8',
+    )
+
+    # None of TTS, script orchestration, or storyboard should be re-called on checkpoint resume!
+    monkeypatch.setattr(pixel_media, 'orchestrate_video_script', lambda *a, **kw: pytest.fail('should reuse script_orchestration.json'))
+    monkeypatch.setattr(pixel_media, 'generate_minimax_narration', lambda *a, **kw: pytest.fail('should reuse narration.wav'))
+    monkeypatch.setattr(pixel_media, 'direct_storyboard', lambda *a, **kw: pytest.fail('should reuse storyboard.json'))
+
+    rendered_manifests = []
+
+    def fake_run_command(cmd, work_dir, *a, **kw):
+        rendered_manifests.append(json.loads((work_dir / 'job.json').read_text(encoding='utf-8')))
+        (work_dir / 'video.mp4').write_bytes(b'fake-mp4-video-content')
+
+    monkeypatch.setattr(pixel_media, 'run_command', fake_run_command)
+
+    assert pixel_media.run_once(app, lane='local', slot='local') is True
+    assert len(rendered_manifests) == 1
+    assert rendered_manifests[0]['body'] == '编排后的正文。'
+
+    with app.state.Session() as db:
+        rec = db.get(Record, job_id)
+        assert rec.payload['status'] == 'ready'
+        assert rec.payload['restart_retries'] == 1
+        assert rec.payload.get('error') is None
+
+
+def test_interrupted_video_job_caps_restart_retries_to_prevent_crash_loops(tmp_path):
+    from backend.app import pixel_media
+    from backend.app.db import Record, User, now, uid
+    from backend.app.main import create_app
+
+    app = create_app(data_dir=tmp_path)
+    with app.state.Session() as db:
+        admin = db.query(User).filter(User.role == 'admin').first()
+        job_id = uid()
+        db.add(Record(
+            id=job_id,
+            kind=pixel_media.KIND,
+            owner_id=admin.id,
+            payload={
+                'draft_id': uid(),
+                'version': 1,
+                'requested_by': admin.id,
+                'status': 'rendering',
+                'progress': 50,
+                'scheme': 'lanshu',
+                'variant': 'drafting',
+                'voice': 'male',
+                'worker_lock': True,
+                'worker_slot': 'local',
+                'lease_until': now(),
+                'restart_retries': pixel_media.MAX_RESTART_RETRIES,
+            },
+        ))
+        db.commit()
+
+    work = pixel_media.job_root(app, job_id)
+    work.mkdir(parents=True, exist_ok=True)
+    _write_valid_wav(work / 'narration.wav', 1.0)
+    (work / 'captions.json').write_text(json.dumps([[0.0, 1.0, '测试']]), encoding='utf-8')
+
+    pixel_media.run_once(app, lane='local', slot='local')
+    with app.state.Session() as db:
+        rec = db.get(Record, job_id)
+        assert rec.payload['status'] == 'failed'
+        assert '服务多次重启' in rec.payload['error']
+
+
+def test_graceful_shutdown_requeues_active_video_and_writer_jobs(tmp_path):
+    from backend.app import pixel_media, worker
+    from backend.app.db import Record, User, now, uid
+    from backend.app.main import create_app
+
+    app = create_app(data_dir=tmp_path)
+    video_lease = '2099-01-01T00:00:00+00:00'
+    writer_lease = '2099-01-01T00:00:00+00:00'
+    with app.state.Session() as db:
+        admin = db.query(User).filter(User.role == 'admin').first()
+        v_id = uid()
+        w_id = uid()
+        db.add(Record(
+            id=v_id,
+            kind=pixel_media.KIND,
+            owner_id=admin.id,
+            payload={
+                'draft_id': uid(),
+                'version': 1,
+                'requested_by': admin.id,
+                'status': 'narrating',
+                'progress': 22,
+                'scheme': 'lanshu',
+                'variant': 'drafting',
+                'voice': 'chanjing',
+                'worker_lock': True,
+                'worker_slot': 'local',
+                'lease_until': video_lease,
+            },
+        ))
+        db.add(Record(
+            id=w_id,
+            kind='jobs',
+            owner_id=admin.id,
+            payload={
+                'status': 'running',
+                'progress': 42,
+                'stage': '正在调用大模型生成稿件',
+                'lease_until': writer_lease,
+                'context': {'skill': 'gzh-writer', 'topic': '重疾险'},
+            },
+        ))
+        db.commit()
+
+    with pixel_media._ACTIVE_STATE_LOCK:
+        pixel_media._ACTIVE_JOBS[v_id] = video_lease
+    with worker._ACTIVE_WRITER_JOBS_LOCK:
+        worker._ACTIVE_WRITER_JOBS[w_id] = writer_lease
+    try:
+        assert pixel_media.requeue_active_jobs_on_shutdown(app) == 1
+        assert worker.requeue_active_writer_jobs_on_shutdown(app) == 1
+    finally:
+        with pixel_media._ACTIVE_STATE_LOCK:
+            pixel_media._ACTIVE_JOBS.pop(v_id, None)
+        with worker._ACTIVE_WRITER_JOBS_LOCK:
+            worker._ACTIVE_WRITER_JOBS.pop(w_id, None)
+
+    with app.state.Session() as db:
+        vrow = db.get(Record, v_id)
+        assert vrow.payload['status'] == 'queued'
+        assert vrow.payload['restart_retries'] == 1
+        assert vrow.payload['graceful_restart'] is True
+        assert 'lease_until' not in vrow.payload
+
+        wrow = db.get(Record, w_id)
+        assert wrow.payload['status'] == 'queued'
+        assert wrow.payload['restart_retries'] == 1
+        assert 'lease_until' not in wrow.payload
+
+
+def test_chanjing_synthesize_narration_resumes_cached_audio_task_without_duplicate_create(tmp_path):
+    import hashlib
+    from backend.app.integrations.chanjing import ChanjingClient, NARRATION_SPEED
+
+    text = '爸妈55岁配置重疾险前，先把百万医疗险配齐。'
+    voice_id = 'C-Audio-test-123'
+    req_sig = hashlib.sha256(f'{voice_id}|{NARRATION_SPEED}|{text}'.encode('utf-8')).hexdigest()[:24]
+    ckpt_path = tmp_path / 'chanjing_audio_task.json'
+    ckpt_path.write_text(json.dumps({'task_id': 'task-cached-999', 'sig': req_sig}), encoding='utf-8')
+
+    with ChanjingClient('app-id', 'secret-key') as client:
+        polled_ids = []
+
+        def fail_create(method, path, **kwargs):
+            pytest.fail(f'Should not call {method} {path} when valid audio task checkpoint exists')
+
+        def fake_poll(spec, task_id, ready_fn, **kwargs):
+            polled_ids.append(task_id)
+            return {'full': {'url': 'https://cdn.chanjing.cc/audio.wav', 'duration': 1.2}}, 1.0
+
+        def fake_probe(kind, url, target=None):
+            _write_valid_wav(target, 1.2)
+            return {'duration': 1.2}
+
+        client._call = fail_create
+        client._poll = fake_poll
+        client._probe = fake_probe
+        client._verify_url = lambda u: u
+
+        dur = client.synthesize_narration(tmp_path, text, voice_id=voice_id, voice_source=0)
+        assert dur >= 1.0
+        assert polled_ids == ['task-cached-999']
+        assert (tmp_path / 'narration.wav').is_file()
+        assert (tmp_path / 'captions.json').is_file()
+        assert not ckpt_path.exists()
+

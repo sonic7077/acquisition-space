@@ -80,9 +80,13 @@ FRAMEVIDEO_RENDER_TIMEOUT = 4650
 LANSHU_RENDER_TIMEOUT = 2400
 DEFAULT_CLOUD_VIDEO_CONCURRENCY = 5
 MAX_CLOUD_VIDEO_CONCURRENCY = 8
+MAX_RESTART_RETRIES = 2
 LANSHU_UNAVAILABLE = '请管理员启用视频生成，并检查蓝书 HyperFrames 运行环境和中文字体'
 LOG = logging.getLogger(__name__)
 _COMPOSE_THREAD_LOCK = __import__('threading').Lock()
+_ACTIVE_STATE_LOCK = __import__('threading').Lock()
+_ACTIVE_JOBS: dict[str, str] = {}
+_ACTIVE_PROCS: set[subprocess.Popen] = set()
 
 
 def cloud_video_concurrency() -> int:
@@ -1225,6 +1229,8 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
     with log_path.open('ab') as log, log_path.open('rb') as reader:
         reader.seek(0, os.SEEK_END)
         proc = subprocess.Popen(command, cwd=work, env=env, stdout=log, stderr=log, start_new_session=True)
+        with _ACTIVE_STATE_LOCK:
+            _ACTIVE_PROCS.add(proc)
         try:
             while True:
                 remaining = deadline - monotonic()
@@ -1252,6 +1258,8 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
                         if values:
                             progress(45 + min(100, max(values)) * 53 // 100)
         finally:
+            with _ACTIVE_STATE_LOCK:
+                _ACTIVE_PROCS.discard(proc)
             if proc.poll() is None:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -1712,8 +1720,156 @@ def _call_video_covers(work, image_settings, secrets, title, body, requested_cov
     return fn(work, image_settings, secrets, title, body, requested_covers, **kwargs)
 
 
+def _saved_narration_valid(work: Path) -> bool:
+    """Return True when narration.wav and captions.json from a previous run are intact and reusable."""
+    wav_path = work / 'narration.wav'
+    cap_path = work / 'captions.json'
+    if not (wav_path.is_file() and cap_path.is_file() and wav_path.stat().st_size > 1024 and cap_path.stat().st_size > 2):
+        return False
+    try:
+        with wave.open(str(wav_path), 'rb') as wf:
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            if not rate or (frames / rate) < 0.2:
+                return False
+        caps = json.loads(cap_path.read_text(encoding='utf-8'))
+        return isinstance(caps, list) and len(caps) > 0
+    except (OSError, ValueError, wave.Error, EOFError):
+        return False
+
+
+def _has_resume_checkpoint(work: Path) -> bool:
+    """Return True when the job work directory holds any durable progress checkpoint worth resuming."""
+    if not work.is_dir():
+        return False
+    if files_ready(work, ('video.mp4',)):
+        return True
+    if _saved_narration_valid(work):
+        return True
+    if (work / 'chanjing_audio_task.json').is_file() and (work / 'chanjing_audio_task.json').stat().st_size > 10:
+        return True
+    if (work / 'script_orchestration.json').is_file() and (work / 'script_orchestration.json').stat().st_size > 2:
+        return True
+    return False
+
+
+def _can_auto_resume_job(job_payload: dict, work: Path, *, graceful: bool = False) -> bool:
+    """Decide whether an interrupted video job can be safely re-queued without double-billing digital humans."""
+    if int(job_payload.get('restart_retries') or 0) >= MAX_RESTART_RETRIES:
+        return False
+    # Never auto-requeue while an unknown paid cloud digital-human video task is in-flight
+    if job_payload.get('cloud_pending'):
+        return False
+    if (job_payload.get('scheme') == 'framevideo' or job_payload.get('transition_person')) and job_payload.get('video_task_id'):
+        return False
+    if graceful or job_payload.get('graceful_restart'):
+        return True
+    return _has_resume_checkpoint(work)
+
+
+def requeue_active_jobs_on_shutdown(app) -> int:
+    """Gracefully re-queue active in-flight video jobs on worker SIGTERM and stop child renderers cleanly."""
+    with _ACTIVE_STATE_LOCK:
+        active_snapshot = list(_ACTIVE_JOBS.items())
+        procs_snapshot = list(_ACTIVE_PROCS)
+    requeued = 0
+    settled_video_ops: list[str] = []
+    if active_snapshot:
+        try:
+            with app.state.Session.begin() as db:
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                for job_id, lease in active_snapshot:
+                    row = db.get(Record, job_id)
+                    if not row or row.payload.get('status') not in RUNNING or row.payload.get('lease_until') != lease:
+                        continue
+                    work = job_root(app, job_id)
+                    is_cover_stage = row.payload.get('status') == 'covering' or bool(row.payload.get('cover_only'))
+                    if is_cover_stage and files_ready(work, ('video.mp4',)) and int(row.payload.get('cover_restart_retries') or 0) < 1:
+                        if not row.payload.get('cover_only') and row.payload.get('credits_op_id'):
+                            settled_video_ops.append(row.payload['credits_op_id'])
+                        next_payload = {
+                            k: v for k, v in row.payload.items()
+                            if k not in ('lease_until', 'worker_lock', 'worker_slot')
+                        }
+                        next_payload.update({
+                            'status': 'queued',
+                            'cover_only': True,
+                            'cover_restart_retries': int(row.payload.get('cover_restart_retries') or 0) + 1,
+                            'cover_error': None,
+                            'error': None,
+                        })
+                        row.payload = next_payload
+                        row.updated_at = now()
+                        requeued += 1
+                    elif completed_cloud_video(row.payload) and int(row.payload.get('restart_retries') or 0) < MAX_RESTART_RETRIES:
+                        next_payload = {
+                            k: v for k, v in row.payload.items()
+                            if k not in ('lease_until', 'worker_lock', 'worker_slot')
+                        }
+                        next_payload.update({
+                            'status': 'queued',
+                            'progress': 0,
+                            'recovering': True,
+                            'restart_retries': int(row.payload.get('restart_retries') or 0) + 1,
+                            'graceful_restart': True,
+                            'error': None,
+                        })
+                        row.payload = next_payload
+                        row.updated_at = now()
+                        requeued += 1
+                    elif _can_auto_resume_job(row.payload, work, graceful=True):
+                        next_payload = {
+                            k: v for k, v in row.payload.items()
+                            if k not in ('lease_until', 'worker_lock', 'worker_slot')
+                        }
+                        next_payload.update({
+                            'status': 'queued',
+                            'progress': 0,
+                            'restart_retries': int(row.payload.get('restart_retries') or 0) + 1,
+                            'graceful_restart': True,
+                            'error': None,
+                        })
+                        row.payload = next_payload
+                        row.updated_at = now()
+                        requeued += 1
+        except Exception as exc:
+            LOG.warning('Failed to gracefully requeue active video jobs on shutdown: %s', exc)
+    credits_svc = getattr(app.state, 'credits', None)
+    for sop_id in settled_video_ops:
+        if credits_svc is not None:
+            try:
+                credits_svc.settle_by_op_id(sop_id, success=True)
+            except Exception:
+                pass
+    # Terminate active renderer process groups AFTER DB leases are cleared so unwinding threads exit quietly.
+    for proc in procs_snapshot:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    deadline = monotonic() + 2.0
+    for proc in procs_snapshot:
+        rem = deadline - monotonic()
+        if proc.poll() is None and rem > 0:
+            try:
+                proc.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    return requeued
+
+
 def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=None, secrets=None, app=None):
-    if payload.get('voice') in CHANJING_AUDIO_VOICES:
+    resuming = bool(payload.get('_resuming'))
+    if resuming and _saved_narration_valid(work):
+        LOG.info('Resuming pixel media job %s: reusing saved narration.wav & captions.json', Path(work).name)
+        stage('rendering', 40)
+    elif payload.get('voice') in CHANJING_AUDIO_VOICES:
         generate_chanjing_narration(work, payload, chanjing_audio_creds, stage)
     else:
         generate_minimax_narration(work, payload, minimax_config or {}, secrets, stage)
@@ -1722,23 +1878,35 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
         try:
             captions = json.loads(captions_path.read_text(encoding='utf-8'))
             stage('rendering', 40)
-            directed = direct_storyboard(
-                app,
-                title=payload.get('title') or '',
-                body=payload.get('body') or '',
-                captions=captions,
-                scheme=payload.get('scheme', 'pixel'),
-                variant=payload.get('variant', 'arcade'),
-                aspect_ratio=payload.get('aspect_ratio') or ('16:9' if payload.get('scheme') == 'lanshu' else '9:16'),
-                prompt=payload.get('prompt', ''),
-                quality=payload.get('quality', 'ai'),
-                owner_persona=payload.get('owner_persona'),
-                generic_title=payload.get('generic_title') or '',
-            )
-            (work / 'storyboard.json').write_text(json.dumps(directed, ensure_ascii=False), encoding='utf-8')
+            storyboard_path = work / 'storyboard.json'
+            directed = None
+            if resuming and storyboard_path.is_file():
+                try:
+                    cached_sb = json.loads(storyboard_path.read_text(encoding='utf-8'))
+                    if isinstance(cached_sb, dict) and isinstance(cached_sb.get('beats'), list) and cached_sb['beats']:
+                        directed = cached_sb
+                        LOG.info('Resuming pixel media job %s: reusing saved storyboard.json', Path(work).name)
+                except (OSError, ValueError):
+                    directed = None
+            if directed is None:
+                directed = direct_storyboard(
+                    app,
+                    title=payload.get('title') or '',
+                    body=payload.get('body') or '',
+                    captions=captions,
+                    scheme=payload.get('scheme', 'pixel'),
+                    variant=payload.get('variant', 'arcade'),
+                    aspect_ratio=payload.get('aspect_ratio') or ('16:9' if payload.get('scheme') == 'lanshu' else '9:16'),
+                    prompt=payload.get('prompt', ''),
+                    quality=payload.get('quality', 'ai'),
+                    owner_persona=payload.get('owner_persona'),
+                    generic_title=payload.get('generic_title') or '',
+                )
+                storyboard_path.write_text(json.dumps(directed, ensure_ascii=False), encoding='utf-8')
             if (payload.get('scheme') == 'lanshu'
                     and payload.get('quality') == 'refined'
-                    and lanshu_engine_mode() == 'hyperframes'):
+                    and lanshu_engine_mode() == 'hyperframes'
+                    and not (resuming and (work / 'custom_beats.js').is_file())):
                 stage('rendering', 43)
                 custom_js = author_lanshu_beats_js(
                     app,
@@ -1780,7 +1948,7 @@ def still_writable(db, row):
 def finish(row, status, error=None):
     row.payload = {key: val for key, val in row.payload.items()
                    if key not in ('reference_file', 'reference_text', 'reference_digest',
-                                  'lease_until', 'worker_lock', 'worker_slot')}
+                                  'lease_until', 'worker_lock', 'worker_slot', 'graceful_restart')}
     row.payload = {**row.payload, 'status': status, 'error': error,
                    'progress': 100 if status == 'ready' else row.payload['progress']}
     row.updated_at = now()
@@ -1905,7 +2073,7 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                         settled_video_ops.append(running.payload.get('credits_op_id'))
                     next_payload = {
                         k: v for k, v in running.payload.items()
-                        if k not in ('lease_until', 'worker_lock', 'worker_slot')
+                        if k not in ('lease_until', 'worker_lock', 'worker_slot', 'graceful_restart')
                     }
                     next_payload.update({
                         'status': 'queued',
@@ -1917,13 +2085,55 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                     running.payload = next_payload
                     running.updated_at = now()
                     continue
+                if (
+                    completed_cloud_video(running.payload)
+                    and int(running.payload.get('restart_retries') or 0) < MAX_RESTART_RETRIES
+                ):
+                    next_retries = int(running.payload.get('restart_retries') or 0) + 1
+                    next_payload = {
+                        k: v for k, v in running.payload.items()
+                        if k not in ('lease_until', 'worker_lock', 'worker_slot', 'graceful_restart')
+                    }
+                    next_payload.update({
+                        'status': 'queued',
+                        'progress': 0,
+                        'recovering': True,
+                        'restart_retries': next_retries,
+                        'error': None,
+                    })
+                    running.payload = next_payload
+                    running.updated_at = now()
+                    LOG.warning('Auto-requeued completed cloud video job %s after restart (attempt %d/%d)',
+                                running.id, next_retries, MAX_RESTART_RETRIES)
+                    continue
+                if _can_auto_resume_job(running.payload, running_work):
+                    next_retries = int(running.payload.get('restart_retries') or 0) + 1
+                    next_payload = {
+                        k: v for k, v in running.payload.items()
+                        if k not in ('lease_until', 'worker_lock', 'worker_slot', 'graceful_restart')
+                    }
+                    next_payload.update({
+                        'status': 'queued',
+                        'progress': 0,
+                        'restart_retries': next_retries,
+                        'error': None,
+                    })
+                    running.payload = next_payload
+                    running.updated_at = now()
+                    LOG.warning('Auto-requeued interrupted video job %s from checkpoint (attempt %d/%d)',
+                                running.id, next_retries, MAX_RESTART_RETRIES)
+                    continue
                 op_key = 'cover_credits_op_id' if running.payload.get('cover_only') else 'credits_op_id'
                 if running.payload.get(op_key):
                     stale_video_ops.append(running.payload.get(op_key))
                 fail_msg = (
                     '服务重启导致封面生成中断，视频已完整保存，点击「重试生成高清封面」即可补生成'
                     if is_cover_stage and files_ready(running_work, ('video.mp4',))
-                    else '生成进程已中断'
+                    else (
+                        '服务多次重启导致视频生成中断，请点击重新生成'
+                        if int(running.payload.get('restart_retries') or 0) >= MAX_RESTART_RETRIES
+                        else '生成进程已中断'
+                    )
                 )
                 fail_job(running, running_work, fail_msg)
             elif not running.payload.get('worker_lock') and (lane is None or running_lane == lane):
@@ -2054,6 +2264,8 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                     transcript = row.payload['reference_text']
                     payload.update(runtime, clone_engine=engine, reference_audio=str(path), reference_text=transcript)
             if not early_failed:
+                resuming_job = int(row.payload.get('restart_retries') or 0) > 0
+                payload['_resuming'] = resuming_job
                 row.payload = {**row.payload, 'status': 'covering' if cover_only else 'narrating', 'progress': 10,
                                'worker_lock': True, 'worker_slot': slot,
                                'lease_until': (datetime.now(timezone.utc) + timedelta(minutes=105 if framevideo or transition
@@ -2121,11 +2333,26 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
     op_cm = credits_svc.recorder.use_op(op_state) if (credits_svc is not None and op_state is not None) else None
     if op_cm is not None:
         op_cm.__enter__()
+    with _ACTIVE_STATE_LOCK:
+        _ACTIVE_JOBS[key] = lease
     error = None
     cover_error = None
     try:
         if not cover_only:
-            if not recovering and llm_director_ready(app):
+            orch_path = work / 'script_orchestration.json'
+            if not recovering and payload.get('_resuming') and orch_path.is_file():
+                try:
+                    cached_orch = json.loads(orch_path.read_text(encoding='utf-8'))
+                    if isinstance(cached_orch, dict):
+                        if cached_orch.get('applied') and cached_orch.get('body'):
+                            payload['raw_body'] = payload['body']
+                            payload['body'] = cached_orch['body']
+                        if cached_orch.get('persona'):
+                            payload['owner_persona'] = cached_orch['persona']
+                        LOG.info('Resuming pixel media job %s: reusing saved script_orchestration.json', work.name)
+                except (OSError, ValueError):
+                    pass
+            elif not recovering and llm_director_ready(app):
                 try:
                     stage('narrating', 12)
                     orch = orchestrate_video_script(
@@ -2138,7 +2365,7 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                         prompt=payload.get('prompt', ''),
                         owner_persona=payload.get('owner_persona'),
                     )
-                    (work / 'script_orchestration.json').write_text(
+                    orch_path.write_text(
                         json.dumps(orch, ensure_ascii=False), encoding='utf-8',
                     )
                     if orch.get('applied') and orch.get('body'):
@@ -2226,6 +2453,9 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         LOG.warning('Pixel media task %s failed (%s)', key, type(exc).__name__)
         error = '视频生成遇到错误，请检查运行环境后重试'
     finally:
+        with _ACTIVE_STATE_LOCK:
+            if _ACTIVE_JOBS.get(key) == lease:
+                _ACTIVE_JOBS.pop(key, None)
         if op_cm is not None:
             op_cm.__exit__(None, None, None)
 
