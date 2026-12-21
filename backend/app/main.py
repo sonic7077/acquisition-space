@@ -61,6 +61,7 @@ from .video_runtime_setup import (
     runtime_status as video_runtime_status,
 )
 from . import writer_learning
+from . import career_growth
 from .system_metrics import MetricsTracker
 
 KINDS = {'materials', 'authors', 'needs', 'leads', 'metrics', 'rules'}
@@ -69,6 +70,10 @@ KINDS = {'materials', 'authors', 'needs', 'leads', 'metrics', 'rules'}
 class Credentials(BaseModel):
     username: str = Field(min_length=1, max_length=60)
     password: str = Field(min_length=1, max_length=256)
+
+
+class LoginCredentials(Credentials):
+    career_stage: str | None = Field(default=None, max_length=32)
 
 
 class ChangePasswordInput(BaseModel):
@@ -513,7 +518,12 @@ def create_app(data_dir=None):
         elif user.role == 'leader' and user.team_id:
             scope = sorted(db.scalars(select(User.id).where(User.team_id == user.team_id, User.role == 'member')))
         revision = hashlib.sha256('|'.join(scope).encode()).hexdigest()
-        return {**public_user(user), 'features': user_features(db, user), 'data_revision': revision}
+        return {
+            **public_user(user),
+            'features': user_features(db, user),
+            'data_revision': revision,
+            'career': career_growth.get_user_career_summary(db, user),
+        }
 
     def _cookie_secure(request: Request) -> bool:
         raw = os.environ.get('SECURE_COOKIE', 'auto').strip().lower()
@@ -525,7 +535,7 @@ def create_app(data_dir=None):
         return fwd_proto == 'https' or request.url.scheme == 'https'
 
     @app.post('/api/auth/login')
-    def login(data: Credentials, request: Request, db=Depends(get_db)):
+    def login(data: LoginCredentials, request: Request, db=Depends(get_db)):
         client_ip = (request.client.host if request.client else '') or 'unknown'
         now_mono = time.monotonic()
         with login_ip_lock:
@@ -563,6 +573,8 @@ def create_app(data_dir=None):
         db.execute(delete(LoginSession).where(LoginSession.expires_at <= now()))
         raw = secrets.token_urlsafe(40)
         db.add(LoginSession(id=hashlib.sha256(raw.encode()).hexdigest(), user_id=user.id, expires_at=(datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()))
+        if data.career_stage and career_growth.normalize_career_stage(data.career_stage):
+            career_growth.upsert_career_stage(db, user, data.career_stage, reason='登录时选择当前职业级别')
         audit(db, user, '登录')
         response = JSONResponse(session_profile(db, user))
         response.set_cookie('session', raw, httponly=True, samesite='strict', secure=_cookie_secure(request), max_age=43200)
@@ -3404,6 +3416,7 @@ def create_app(data_dir=None):
                 'approved_drafts': approved_drafts,
                 'media_or_publish_count': media_or_publish_count,
             },
+            'career': career_growth.get_user_career_summary(db, user),
         }
 
     from .integrations.routes import register
@@ -3411,6 +3424,7 @@ def create_app(data_dir=None):
 
     from .writer_profiles import register as register_writers
     register_writers(app, get_db, current, audit)
+    career_growth.register(app, get_db, current, audit)
     from .writer_style import register as register_writer_style
     register_writer_style(app, authenticated_user, audit)
     from .demand_analysis import register as register_demands

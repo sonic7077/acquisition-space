@@ -1,9 +1,16 @@
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowRight, Check, Copy, HelpCircle, Pencil, Plus, Sparkles } from 'lucide-react';
+import { ArrowRight, Check, Copy, HelpCircle, MessageSquarePlus, Pencil, Plus, Sparkles, Wand2 } from 'lucide-react';
 import { api, patch, post, type Row } from '../api';
 import { Card, Field, Modal, getError } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
+import {
+  CAREER_STAGE_LIST,
+  CareerGrowthModal,
+  CareerStageIcon,
+  getCareerStageMeta,
+  type CareerStageId,
+} from '../components/CareerStageKit';
 import { useRows, type Ctx } from '../context';
 
 const STATUS: Record<string, string> = {
@@ -124,16 +131,19 @@ function QuestionHint({
 interface WriterForm {
   name: string;
   industry: string;
+  career_stage: CareerStageId;
   answers: string[];
 }
 
-function writerForm(writer?: Row): WriterForm {
+function writerForm(writer?: Row, fallbackStage: CareerStageId = 'novice', stageDefaults?: Record<string, string>): WriterForm {
+  const stage = (writer?.career_stage as CareerStageId | undefined) || fallbackStage;
   return {
     name: writer?.name || '',
     industry: writer?.industry || '',
+    career_stage: stage,
     answers: Array.from({ length: 12 }, (_, index) => {
       if (writer) return writer?.answers?.[index] || '';
-      return DEFAULT_NEW_ANSWERS[index] ?? '';
+      return stageDefaults?.[String(index)] ?? DEFAULT_NEW_ANSWERS[index] ?? '';
     }),
   };
 }
@@ -157,11 +167,29 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
   const [optionalOpen, setOptionalOpen] = useState(false);
   const [skillEditor, setSkillEditor] = useState<{ id: string; version: number; text: string } | null>(null);
   const [skillError, setSkillError] = useState('');
+  const [activeStage, setActiveStage] = useState<CareerStageId>(
+    () => ((c.me.career?.stage as CareerStageId | undefined) || 'novice'),
+  );
+  const [stageQuestions, setStageQuestions] = useState<string[] | null>(null);
+  const [stageReqIndices, setStageReqIndices] = useState<number[] | null>(null);
+  const [stageOptIndices, setStageOptIndices] = useState<number[] | null>(null);
+  const [stageRecOptIndices, setStageRecOptIndices] = useState<number[]>([]);
+  const [stageSwitching, setStageSwitching] = useState(false);
+  const [starterLoading, setStarterLoading] = useState(false);
+  const [hotQuestionsLoading, setHotQuestionsLoading] = useState(false);
+  const [growthModalOpen, setGrowthModalOpen] = useState(false);
 
   useEffect(() => {
     let active = true;
-    api<Row>('/writers/reference').then(result => {
-      if (active) setRefs(result);
+    const initStage = (c.me.career?.stage as CareerStageId | undefined) || activeStage;
+    api<Row>(`/writers/reference?career_stage=${encodeURIComponent(initStage)}`).then(result => {
+      if (!active) return;
+      setRefs(result);
+      if (result?.career_stage) setActiveStage(result.career_stage as CareerStageId);
+      if (Array.isArray(result?.questions)) setStageQuestions(result.questions);
+      if (Array.isArray(result?.required_indices)) setStageReqIndices(result.required_indices);
+      if (Array.isArray(result?.optional_indices)) setStageOptIndices(result.optional_indices);
+      if (Array.isArray(result?.recommended_optional_indices)) setStageRecOptIndices(result.recommended_optional_indices);
     }).catch(() => {
       if (active) c.notify('老板档案问题库加载失败，请刷新重试');
     });
@@ -175,13 +203,18 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
   const canEdit = !current || (!current.read_only && current.status !== 'archived' && (canManage || current.created_by === c.me.id && !current.approved_by));
   const canEditSkill = canEdit && current?.skill_text && ['active', 'compiled'].includes(current.status);
   const readyToUse = current?.status === 'active' && !changes;
-  const data = changes?.fields ?? writerForm(current);
-  const coreIndices: readonly number[] = Array.isArray(refs?.required_indices) && refs.required_indices.length
-    ? refs.required_indices
-    : CORE_REQUIRED_INDICES;
-  const optionalIndices: readonly number[] = Array.isArray(refs?.optional_indices) && refs.optional_indices.length
-    ? refs.optional_indices
-    : OPTIONAL_INDICES;
+  const stageDefaultsMap: Record<string, string> | undefined =
+    refs?.career_stages?.find((s: Row) => s.id === activeStage)?.default_answers || refs?.default_answers;
+  const data = changes?.fields ?? writerForm(current, activeStage, stageDefaultsMap);
+  const coreIndices: readonly number[] = (stageReqIndices && stageReqIndices.length)
+    ? stageReqIndices
+    : (Array.isArray(refs?.required_indices) && refs.required_indices.length ? refs.required_indices : CORE_REQUIRED_INDICES);
+  const optionalIndices: readonly number[] = (stageOptIndices && stageOptIndices.length)
+    ? stageOptIndices
+    : (Array.isArray(refs?.optional_indices) && refs.optional_indices.length ? refs.optional_indices : OPTIONAL_INDICES);
+  const effectiveQuestions: string[] = (stageQuestions && stageQuestions.length === 12)
+    ? stageQuestions
+    : (Array.isArray(refs?.questions) ? refs.questions : []);
   const coreCompleted = coreIndices.filter(idx => (data.answers[idx] || '').trim()).length;
   const optionalCompleted = optionalIndices.filter(idx => (data.answers[idx] || '').trim()).length;
   const lengthLimit = (data.answers[10] || '').trim();
@@ -189,26 +222,33 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
   const questionGuides: QuestionGuide[] = activeGuides ?? (Array.isArray(refs?.question_guides) ? refs.question_guides : []);
   const trimmedIndustry = data.industry.trim();
   const industryDirty = Boolean(trimmedIndustry) && trimmedIndustry !== confirmedIndustry;
+  const activeStageMeta = getCareerStageMeta(activeStage);
+  const userCareer = c.me.career || refs?.user_career || null;
 
   async function applyIndustryGuides(
     industryText: string,
-    opts?: { notify?: boolean; openSection?: boolean },
+    opts?: { notify?: boolean; openSection?: boolean; stageOverride?: CareerStageId },
   ) {
     const clean = industryText.trim();
-    if (!clean) {
-      setActiveGuides(null);
-      setConfirmedIndustry('');
-      if (opts?.notify) c.notify('已恢复通用行业填写提示');
-      return;
-    }
+    const targetStage = opts?.stageOverride || activeStage;
     setGuidesLoading(true);
     try {
-      const res = await post('/writers/question-guides', { industry: clean });
+      const res = await post('/writers/question-guides', { industry: clean, career_stage: targetStage });
       if (Array.isArray(res?.guides) && res.guides.length === 12) {
         setActiveGuides(res.guides);
         setConfirmedIndustry(clean);
+        if (Array.isArray(res?.questions) && res.questions.length === 12) setStageQuestions(res.questions);
+        if (Array.isArray(res?.required_indices)) setStageReqIndices(res.required_indices);
+        if (Array.isArray(res?.optional_indices)) setStageOptIndices(res.optional_indices);
+        if (Array.isArray(res?.recommended_optional_indices)) setStageRecOptIndices(res.recommended_optional_indices);
         if (opts?.openSection) setDetailsOpen(true);
-        if (opts?.notify) c.notify(`已按「${clean}」更新 12 项填写提示与参考示例`);
+        if (opts?.notify) {
+          c.notify(
+            clean
+              ? `已按「${clean} · ${getCareerStageMeta(targetStage).label}」更新填写提示与参考示例`
+              : `已按「${getCareerStageMeta(targetStage).label}」切换老板人设问题与提示`,
+          );
+        }
       }
     } catch (err) {
       if (opts?.notify) c.notify(getError(err));
@@ -217,24 +257,124 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
     }
   }
 
+  async function switchCareerStage(nextStage: CareerStageId) {
+    if (stageSwitching || busy) return;
+    setStageSwitching(true);
+    setActiveStage(nextStage);
+    try {
+      await api('/career/stage', {
+        method: 'PUT',
+        body: JSON.stringify({ stage: nextStage, reason: '在老板档案页面切换职业级别' }),
+      });
+      const stageCfg = refs?.career_stages?.find((s: Row) => s.id === nextStage);
+      const defaults: Record<string, string> = stageCfg?.default_answers || {};
+      const nextAnswers = [...data.answers];
+      let filledDefault = false;
+      Object.entries(defaults).forEach(([k, val]) => {
+        const idx = Number(k);
+        if (Number.isInteger(idx) && idx >= 0 && idx < 12 && !nextAnswers[idx]?.trim() && val) {
+          nextAnswers[idx] = val;
+          filledDefault = true;
+        }
+      });
+      if (canEdit && (filledDefault || data.career_stage !== nextStage)) {
+        changeFields({ career_stage: nextStage, answers: nextAnswers });
+      }
+      await applyIndustryGuides(data.industry, { stageOverride: nextStage, openSection: true });
+      const meta = getCareerStageMeta(nextStage);
+      c.notify(`已切换为「Lv.${meta.level} ${meta.label} · ${meta.personaMode}」`);
+      // Refresh global career badge
+      await c.run(async () => true);
+    } catch (err) {
+      c.notify(getError(err));
+    } finally {
+      setStageSwitching(false);
+    }
+  }
+
+  async function applyStarterTemplate() {
+    if (!canEdit || busy || starterLoading) return;
+    setStarterLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        stage: activeStage,
+        industry: data.industry.trim(),
+      });
+      const res = await api<Row>(`/career/starter-template?${qs.toString()}`);
+      if (Array.isArray(res?.answers) && res.answers.length === 12) {
+        const merged = data.answers.map((cur, idx) => (cur.trim() ? cur : (res.answers[idx] || '')));
+        changeFields({
+          name: data.name.trim() ? data.name : (res.suggested_name || c.me.name || '我的老板档案'),
+          industry: data.industry.trim() ? data.industry : (res.industry && res.industry !== '通用行业' ? res.industry : data.industry),
+          career_stage: activeStage,
+          answers: merged,
+        });
+        setDetailsOpen(true);
+        c.notify(res.notice || `已按「${activeStageMeta.label}」补充空白参考项，请按自身情况调整后生成`);
+      }
+    } catch (err) {
+      c.notify(getError(err));
+    } finally {
+      setStarterLoading(false);
+    }
+  }
+
+  async function pullHotQuestionsToQ5() {
+    if (!canEdit || busy || hotQuestionsLoading) return;
+    setHotQuestionsLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        industry: data.industry.trim(),
+        limit: '6',
+      });
+      const res = await api<Row>(`/writers/hot-questions?${qs.toString()}`);
+      const list: string[] = Array.isArray(res?.questions) ? res.questions : [];
+      if (!list.length) {
+        c.notify('暂未获取到高频客户问题，请先在选题库采集评论或手动输入');
+        return;
+      }
+      const existing = (data.answers[4] || '').trim();
+      const snippet = list.join('\n');
+      const nextValue = existing
+        ? `${existing}\n${list.filter((item) => !existing.includes(item.replace(/[？?]$/, ''))).join('\n')}`.trim()
+        : snippet;
+      changeFields({
+        answers: data.answers.map((ans, idx) => (idx === 4 ? nextValue : ans)),
+      });
+      if (Number(res.real_lead_count || 0) > 0) {
+        c.notify(`已从选题库 ${res.leads_scanned} 条评论中提取 ${res.real_lead_count} 条真实客户痛点并填入第 5 问`);
+      } else {
+        c.notify(`选题库暂无评论，已为您匹配 ${list.length} 个行业高频客户痛点并填入第 5 问`);
+      }
+    } catch (err) {
+      c.notify(getError(err));
+    } finally {
+      setHotQuestionsLoading(false);
+    }
+  }
+
   useEffect(() => {
     const savedIndustry = String(current?.industry || '').trim();
-    if (!savedIndustry) {
-      setActiveGuides(null);
-      setConfirmedIndustry('');
-      return;
+    const targetStage = (current?.career_stage as CareerStageId | undefined) || activeStage;
+    if (current?.career_stage && current.career_stage !== activeStage) {
+      setActiveStage(current.career_stage as CareerStageId);
     }
     let active = true;
-    post('/writers/question-guides', { industry: savedIndustry })
+    post('/writers/question-guides', { industry: savedIndustry, career_stage: targetStage })
       .then((res) => {
-        if (active && Array.isArray(res?.guides) && res.guides.length === 12) {
+        if (!active) return;
+        if (Array.isArray(res?.guides) && res.guides.length === 12) {
           setActiveGuides(res.guides);
           setConfirmedIndustry(savedIndustry);
         }
+        if (Array.isArray(res?.questions) && res.questions.length === 12) setStageQuestions(res.questions);
+        if (Array.isArray(res?.required_indices)) setStageReqIndices(res.required_indices);
+        if (Array.isArray(res?.optional_indices)) setStageOptIndices(res.optional_indices);
+        if (Array.isArray(res?.recommended_optional_indices)) setStageRecOptIndices(res.recommended_optional_indices);
       })
       .catch(() => {});
     return () => { active = false; };
-  }, [current?.id, current?.industry]);
+  }, [current?.id, current?.industry, current?.career_stage]);
 
   function selectWriter(id: string) {
     setSelected(id);
@@ -290,6 +430,7 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
     const fields = {
       name: data.name,
       industry: data.industry,
+      career_stage: activeStage,
       answers: data.answers,
     };
     const version = changes?.version ?? current?.version;
@@ -338,6 +479,70 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
       </div>
     }>
       <form aria-label="老板档案配置" className="ip-skill-form" onSubmit={submit}>
+        {/* Career Seniority Tier Switcher & Growth Analysis Bar */}
+        <section className="boss-stage-selector" aria-label="职业资历级别与人设模式">
+          <div className="boss-stage-head">
+            <div>
+              <strong>职业资历阶段 · 差异化老板人设</strong>
+              <p className="muted">
+                按你当前的行业资历自动调整问题难度与口吻边界；后续系统会根据你参与的内容沉淀分析并提示升级为更资深人设。
+              </p>
+            </div>
+            <div className="button-row">
+              {canEdit && (
+                <button
+                  type="button"
+                  disabled={busy || starterLoading || stageSwitching}
+                  onClick={() => void applyStarterTemplate()}
+                  title="仅填充当前空白必填项，绝不覆盖已写内容"
+                >
+                  <Wand2 size={14} />
+                  {starterLoading ? '生成草稿中…' : `填入「${activeStageMeta.label}」参考草稿`}
+                </button>
+              )}
+              <button
+                type="button"
+                className={userCareer?.can_upgrade ? 'primary' : ''}
+                disabled={busy}
+                onClick={() => setGrowthModalOpen(true)}
+              >
+                <Sparkles size={14} />
+                {userCareer?.can_upgrade
+                  ? `内容沉淀达标 · 升级至「${userCareer.recommended_label}」`
+                  : '内容分析与成长升级'}
+              </button>
+            </div>
+          </div>
+          <div className="boss-stage-grid" role="radiogroup" aria-label="切换老板人设资历级别">
+            {CAREER_STAGE_LIST.map((stage) => {
+              const selected = activeStage === stage.id;
+              const recommended = userCareer?.can_upgrade && userCareer?.recommended_stage === stage.id;
+              return (
+                <button
+                  key={stage.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  disabled={busy || stageSwitching}
+                  className={`boss-stage-card tone-${stage.badgeTone}${selected ? ' is-active' : ''}`}
+                  onClick={() => void switchCareerStage(stage.id)}
+                >
+                  <div className="boss-stage-card-head">
+                    <span className="boss-stage-icon">
+                      <CareerStageIcon stage={stage.id} size={15} />
+                    </span>
+                    <strong>{stage.label}</strong>
+                    <span className="boss-stage-lv">Lv.{stage.level}</span>
+                    {recommended && <span className="badge good">推荐升级</span>}
+                  </div>
+                  <div className="boss-stage-mode">{stage.personaMode}</div>
+                  <small>{stage.summary}</small>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
         {choices.length > 0 && (
           <div className="ip-skill-select">
             <Field label="已有老板档案">
@@ -397,6 +602,10 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
             <span>
               老板内容完善（核心必填 {coreCompleted}/{coreIndices.length} 项 · 进阶选填 {optionalCompleted}/{optionalIndices.length} 项）
             </span>
+            <span className={`career-stage-pill tone-${activeStageMeta.badgeTone} is-compact`}>
+              <CareerStageIcon stage={activeStageMeta.id} size={12} />
+              {activeStageMeta.label} · {activeStageMeta.personaMode}
+            </span>
             {confirmedIndustry && <span className="industry-aligned-pill">已按「{confirmedIndustry}」对齐提示</span>}
           </summary>
           <p className="muted writer-q-intro">
@@ -409,9 +618,10 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
           {!refs && <CartoonLoading compact text="正在读取老板档案问题，请稍等…" />}
           {refs && (() => {
             const renderQuestionField = (index: number, displayNo: number, required: boolean) => {
-              const question: string = refs.questions[index] || '';
+              const question: string = effectiveQuestions[index] || refs.questions[index] || '';
               const inputId = `boss-q-${index + 1}`;
               const guide = questionGuides[index];
+              const isRecommendedOpt = !required && stageRecOptIndices.includes(index);
               const fieldPlaceholder = index === 10
                 ? '留空不限制，根据原始文案改写生成'
                 : (guide?.placeholder || (guide?.example ? `例如：${guide.example}` : ''));
@@ -430,13 +640,28 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
                     <label htmlFor={inputId}>
                       {`${displayNo}. ${question}`}
                       {required && <span className="writer-req-star" aria-hidden="true">*</span>}
+                      {isRecommendedOpt && <span className="badge" style={{ marginLeft: 6 }}>本阶段推荐补充</span>}
                     </label>
-                    <QuestionHint
-                      index={index}
-                      guide={guide}
-                      industryLabel={confirmedIndustry || undefined}
-                      onCopySuccess={c.notify}
-                    />
+                    <div className="writer-q-head-actions">
+                      {index === 4 && canEdit && (
+                        <button
+                          type="button"
+                          className="q-hot-fill-btn"
+                          disabled={busy || hotQuestionsLoading}
+                          onClick={() => void pullHotQuestionsToQ5()}
+                          title="从选题库真实客户热门评论中自动提取高频痛点填入（无评论时匹配行业高频问题）"
+                        >
+                          <MessageSquarePlus size={13} />
+                          {hotQuestionsLoading ? '提取中…' : '从选题库热门评论一键填入'}
+                        </button>
+                      )}
+                      <QuestionHint
+                        index={index}
+                        guide={guide}
+                        industryLabel={confirmedIndustry ? `${confirmedIndustry} · ${activeStageMeta.label}` : activeStageMeta.label}
+                        onCopySuccess={c.notify}
+                      />
+                    </div>
                   </div>
                   {index === 10 ? (
                     <input
@@ -529,6 +754,23 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
         {current?.status === 'stale' && <p className="muted">档案配置已变更，重新生成老板说明书后将同步更新知识库与默认规则。</p>}
       </form>
     </Card>
+    <CareerGrowthModal
+      c={c}
+      open={growthModalOpen}
+      onClose={() => setGrowthModalOpen(false)}
+      writerId={current?.id}
+      writerVersion={current?.version}
+      onApplied={({ profile, writer }) => {
+        if (profile?.stage) {
+          const next = profile.stage as CareerStageId;
+          setActiveStage(next);
+          void applyIndustryGuides(writer?.industry || data.industry, { stageOverride: next });
+        }
+        if (writer) {
+          acceptWriter(writer);
+        }
+      }}
+    />
     {skillEditor && <Modal title="编辑老板说明书" onClose={() => { if (!busy) setSkillEditor(null); }}>
       <form onSubmit={saveSkill}>
         <p className="muted">保存后将同步更新知识库「老板说明书」及默认写手首条规则。重新生成老板说明书会根据 12 问重新生成正文。</p>

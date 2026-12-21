@@ -1,0 +1,184 @@
+"""Tests for 4-tier career stages, tiered Boss Manual templates, Q5 hot questions, and growth auto-upgrade."""
+from fastapi.testclient import TestClient
+
+from backend.app.db import Record
+from backend.app.main import create_app
+
+
+def _setup(tmp_path):
+    app = create_app(tmp_path)
+    admin = TestClient(app)
+    assert admin.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'}).is_success
+    team = admin.post('/api/teams', json={'name': '新人成长组'}).json()
+    ip = admin.post('/api/ips', json={'name': '保险新人IP', 'team_id': team['id']}).json()
+    assert admin.post('/api/users', json={
+        'username': 'rookie1',
+        'name': '小林',
+        'role': 'leader',
+        'team_id': team['id'],
+        'ip_ids': [ip['id']],
+        'password': 'Rookie-123456!',
+    }).status_code == 200
+    rookie = TestClient(app)
+    return app, admin, rookie, team, ip
+
+
+def test_login_stage_selection_and_tiered_boss_manual(tmp_path):
+    app, _admin, rookie, _team, ip = _setup(tmp_path)
+
+    # 1. Public stages endpoint exposes 4 ordered tiers
+    stages_res = rookie.get('/api/career/stages')
+    assert stages_res.status_code == 200
+    stages = stages_res.json()['stages']
+    assert [s['id'] for s in stages] == ['novice', 'rising', 'veteran', 'master']
+    assert [s['label'] for s in stages] == ['初出茅庐', '渐入佳境', '久经打拼', '独当一面']
+    assert [len(s['required_indices']) for s in stages] == [4, 5, 6, 6]
+
+    # 2. Login choosing 'novice' persists initial stage
+    login_res = rookie.post('/api/auth/login', json={
+        'username': 'rookie1',
+        'password': 'Rookie-123456!',
+        'career_stage': 'novice',
+    })
+    assert login_res.status_code == 200, login_res.text
+    career = login_res.json()['career']
+    assert career['stage'] == 'novice'
+    assert career['label'] == '初出茅庐'
+    assert career['chosen'] is True
+
+    # Re-login without career_stage preserves previously saved stage
+    relogin = rookie.post('/api/auth/login', json={'username': 'rookie1', 'password': 'Rookie-123456!'})
+    assert relogin.status_code == 200
+    assert relogin.json()['career']['stage'] == 'novice'
+
+    # 3. Reference endpoint adapts Q1 wording and required count for novice vs veteran
+    ref_novice = rookie.get('/api/writers/reference?career_stage=novice').json()
+    assert ref_novice['required_indices'] == [0, 1, 4, 7]
+    assert '无需年限和历史案例' in ref_novice['questions'][0]
+
+    ref_vet = rookie.get('/api/writers/reference?career_stage=veteran').json()
+    assert ref_vet['required_indices'] == [0, 1, 2, 4, 6, 7]
+    assert '年限' in ref_vet['questions'][0]
+
+    # 4. Novice user can generate Boss Manual with ONLY 4 core answers (no years/case history)
+    novice_answers = [''] * 12
+    novice_answers[0] = '保险条款翻译官，专注帮新手爸妈避坑百万医疗险和重疾险'
+    novice_answers[1] = '28-36 岁第一次给宝宝和家庭买保险的新手爸妈，怕看不懂条款花冤枉钱'
+    novice_answers[4] = '百万医疗和惠民保有什么区别？预算 5000 一家三口怎么买？'
+    novice_answers[7] = '真诚平视、说大白话。原话：“没写进合同的承诺，咱们一律别轻信。”'
+
+    gen_res = rookie.post('/api/writers/generate', json={
+        'name': '小林',
+        'industry': '保险与家庭保障',
+        'career_stage': 'novice',
+        'answers': novice_answers,
+    })
+    assert gen_res.status_code == 200, gen_res.text
+    writer = gen_res.json()
+    assert writer['status'] == 'active'
+    assert writer['career_stage'] == 'novice'
+    assert '初出茅庐' in writer['skill_text']
+    assert '当前资历阶段与口吻边界' in writer['skill_text']
+    assert '不编造从业年限' in writer['skill_text']  # safe default Q7 applied
+
+    # Same 4 answers should fail under veteran (requires 6 items)
+    vet_fail = rookie.post('/api/writers/generate', json={
+        'name': '老手校验',
+        'industry': '保险与家庭保障',
+        'career_stage': 'veteran',
+        'answers': novice_answers,
+    })
+    assert vet_fail.status_code == 422
+
+    # 5. Hot questions pulls from real leads when available
+    mat = rookie.post('/api/records/materials', json={
+        'title': '父母医疗险对比', 'body': '测试素材', 'ip_id': ip['id'], 'platform': '抖音',
+    }).json()
+    for body_text in (
+        '请问 60 岁父母有高血压还能买百万医疗险吗？',
+        '预算 4000 给爸妈买防癌医疗险怎么选划算？',
+        '体检查出肺结节健康告知怎么填才不会被拒赔？',
+    ):
+        r = rookie.post('/api/records/leads', json={
+            'ip_id': ip['id'], 'material_id': mat['id'], 'title': '客户咨询', 'body': body_text, 'likes': 15,
+        })
+        assert r.status_code == 200, r.text
+
+    hot = rookie.get('/api/writers/hot-questions?industry=保险').json()
+    assert hot['real_lead_count'] >= 3
+    assert hot['source'] == 'leads'
+    assert any('高血压' in q for q in hot['questions'])
+
+
+def test_content_growth_analysis_and_auto_upgrade_from_novice_to_veteran(tmp_path):
+    app, _admin, rookie, _team, ip = _setup(tmp_path)
+    assert rookie.post('/api/auth/login', json={
+        'username': 'rookie1', 'password': 'Rookie-123456!', 'career_stage': 'novice',
+    }).is_success
+    me_id = rookie.get('/api/auth/me').json()['id']
+
+    # Create initial novice boss manual
+    novice_answers = [''] * 12
+    novice_answers[0] = '新手保险条款拆解员，专注百万医疗险避坑'
+    novice_answers[1] = '给父母买保险的上班族'
+    novice_answers[4] = '百万医疗险怎么选？'
+    novice_answers[7] = '真诚实在，原话：“先把条款看明白再掏钱。”'
+    writer = rookie.post('/api/writers/generate', json={
+        'name': '小林',
+        'industry': '保险与家庭保障',
+        'career_stage': 'novice',
+        'answers': novice_answers,
+    }).json()
+
+    # Before participating in enough content, cannot upgrade yet
+    before = rookie.get('/api/career/profile').json()
+    assert before['stage'] == 'novice'
+    assert before['can_upgrade'] is False
+    assert before['next_stage'] == 'rising'
+
+    # Simulate real user participation: 4 approved drafts (with manual edits), 2 assets, materials & knowledge
+    with app.state.Session.begin() as db:
+        for i in range(4):
+            db.add(Record(kind='drafts', ip_id=ip['id'], owner_id=me_id, payload={
+                'title': f'给60岁父母配百万医疗险和重疾险避坑指南第{i + 1}篇',
+                'body': '先把父母医保和体检报告拿出来核对，再看百万医疗险免赔额和续保条款。别听口头承诺，一切以合同白纸黑字为准。',
+                'status': 'approved',
+                'approved_version': 2,
+                'version': 2,
+                'history': [{'version': 1, 'body': '原始草稿正文，未修改。'}],
+            }))
+        for i in range(2):
+            db.add(Record(kind='assets', ip_id=ip['id'], owner_id=me_id, payload={
+                'title': f'百万医疗险口播视频{i + 1}', 'status': 'ready',
+            }))
+
+    # Now internal analysis detects earned upgrade to 'rising'
+    analysis = rookie.post('/api/career/analyze', json={'use_llm': False}).json()
+    assert analysis['stage'] == 'novice'
+    assert analysis['can_upgrade'] is True
+    assert analysis['recommended_stage'] == 'rising'
+    assert analysis['metrics']['drafts_approved'] == 4
+    assert analysis['metrics']['manual_edits_count'] == 4
+    assert any('百万医疗险' in t for t in analysis['top_topics'])
+    assert analysis['upgrade_proposal']['target_stage'] == 'rising'
+    assert '0' in analysis['upgrade_proposal']['suggested_answers']
+
+    # Apply upgrade and regenerate upgraded Boss Manual
+    applied = rookie.post('/api/career/apply-upgrade', json={
+        'target_stage': 'rising',
+        'writer_id': writer['id'],
+        'expected_version': writer['version'],
+        'answers_patch': {
+            '0': analysis['upgrade_proposal']['suggested_answers']['0'],
+            '2': '家庭基础保障规划、父母医疗险对比与核保预审，预算 5000–15000 元/年',
+            '3': analysis['upgrade_proposal']['suggested_answers']['3'],
+        },
+        'regenerate_manual': True,
+    })
+    assert applied.status_code == 200, applied.text
+    res_body = applied.json()
+    assert res_body['profile']['stage'] == 'rising'
+    assert res_body['profile']['label'] == '渐入佳境'
+    assert len(res_body['profile']['stage_history']) >= 2
+    assert res_body['writer']['career_stage'] == 'rising'
+    assert '渐入佳境' in res_body['writer']['skill_text']

@@ -19,10 +19,12 @@ import {
 import { api, saveText, type Row } from "../api";
 import { Badge, Empty, Card, Notice, fmt, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
+import { CareerGrowthModal, CareerStageBadge, getCareerStageMeta } from "../components/CareerStageKit";
 import { type Ctx, useRows } from "../context";
 
 export default function Dashboard(c: Ctx) {
   const [data, setData] = useState<Row | null>(null);
+  const [growthOpen, setGrowthOpen] = useState(false);
   const [guideCollapsed, setGuideCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem("acq_dashboard_guide_collapsed") === "1";
@@ -43,6 +45,8 @@ export default function Dashboard(c: Ctx) {
   const stats = data || {};
   const crm = stats.crm || {};
   const ob = stats.onboarding || {};
+  const career = stats.career || c.me.career || null;
+  const careerMeta = getCareerStageMeta(career?.stage);
   const toggleGuide = () => {
     setGuideCollapsed((prev) => {
       const next = !prev;
@@ -171,6 +175,68 @@ export default function Dashboard(c: Ctx) {
           </div>
         )}
       </section>
+
+      {/* Career Stage & Content-Driven Growth Progression Banner */}
+      {career && (
+        <section
+          className={`career-growth-banner tone-${careerMeta.badgeTone}${career.can_upgrade ? " is-upgradable" : ""}`}
+          data-testid="dashboard-career-growth"
+        >
+          <div className="career-growth-main">
+            <div className="career-growth-title-row">
+              <CareerStageBadge stage={career.stage} canUpgrade={Boolean(career.can_upgrade)} />
+              <strong>{careerMeta.personaMode}</strong>
+              {career.can_upgrade ? (
+                <span className="career-upgrade-callout">
+                  <Sparkles size={13} /> 已具备升级至「{career.recommended_label}」的实战沉淀
+                </span>
+              ) : career.next_label ? (
+                <span className="muted">
+                  成长值 {career.growth_score ?? 0} 分 · 距离「{career.next_label}」进度 {career.progress_percent ?? 0}%
+                </span>
+              ) : (
+                <span className="muted">成长值 {career.growth_score ?? 0} 分 · 已达最高资历阶段</span>
+              )}
+            </div>
+            <div className="career-growth-progress-row">
+              <progress className="career-progress-bar" max={100} value={career.progress_percent ?? 0} />
+              <div className="career-growth-mini-stats">
+                <span>过审稿件 <strong>{career.metrics?.drafts_approved ?? 0}</strong></span>
+                <span>手改打磨 <strong>{career.metrics?.manual_edits_count ?? 0}</strong></span>
+                <span>媒体/发布 <strong>{career.metrics?.published_or_assets_count ?? 0}</strong></span>
+                {Array.isArray(career.top_topics) && career.top_topics.length > 0 && (
+                  <span className="career-mini-topics">
+                    深耕：{career.top_topics.slice(0, 3).join(" / ")}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+          <div className="career-growth-actions">
+            <button
+              type="button"
+              className={career.can_upgrade ? "primary" : ""}
+              onClick={() => setGrowthOpen(true)}
+            >
+              <Sparkles size={14} /> {career.can_upgrade ? "立即分析并升级人设" : "内容成长分析"}
+            </button>
+            {c.can("writers") && (
+              <button type="button" onClick={() => c.go("writers")}>
+                调整老板人设 <ArrowRight size={14} />
+              </button>
+            )}
+          </div>
+        </section>
+      )}
+
+      <CareerGrowthModal
+        c={c}
+        open={growthOpen}
+        onClose={() => setGrowthOpen(false)}
+        onApplied={() => {
+          api("/dashboard").then(setData).catch(() => {});
+        }}
+      />
 
       {/* Parallel Systems Entry Cards */}
       <div className="parallel-systems-section">

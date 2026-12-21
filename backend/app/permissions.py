@@ -68,6 +68,7 @@ _SHARED_ROUTES = {
     '/api/jobs/{key}': ('materials', 'drafts', 'writers', 'assets'),
     '/api/drafts/options': ('assets', 'ops-calendar', 'ops-tasks'),
     '/api/writers/options': ('materials', 'drafts'),
+    '/api/writers/hot-questions': ('writers', 'materials'),
     '/api/default-writers/options': ('writers', 'materials', 'drafts'),
     '/api/schedules/options': ('ops-tasks', 'ops-calendar'),
     '/api/schedules/content-options': ('ops-calendar', 'ops-tasks'),

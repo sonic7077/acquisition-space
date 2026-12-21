@@ -1,0 +1,1196 @@
+"""Career seniority stages, tiered Boss Manual presets, and internal content-driven growth analysis."""
+from __future__ import annotations
+
+from collections import Counter
+import copy
+import json
+import re
+from typing import Any
+
+from fastapi import Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from .db import Record, User, live_record, now
+from .demand_analysis import labels as lead_labels
+from .integrations.common import client as http_client, config as integration_config
+from .security import can_record
+from .writer_examples import INDUSTRY_PACKS, build_question_guides
+
+CAREER_STAGE_ORDER: tuple[str, ...] = ('novice', 'rising', 'veteran', 'master')
+
+CAREER_STAGES: dict[str, dict[str, Any]] = {
+    'novice': {
+        'id': 'novice',
+        'level': 1,
+        'label': '初出茅庐',
+        'tagline': '行业新人 · 真诚拆解起步',
+        'badge_tone': 'emerald',
+        'summary': '刚入行或暂无历史成交案例，用「条款翻译官 / 避坑陪伴者」平视口吻快速起号。',
+        'persona_mode': '极简新人版（仅需 4 项核心必填）',
+        'required_indices': [0, 1, 4, 7],
+        'recommended_optional_indices': [],
+        'min_score': 0,
+        'min_approved_drafts': 0,
+        'min_practice_actions': 0,
+        'requires_boss_manual': False,
+        'default_answers': {
+            6: '不泄露客户真实隐私，不编造从业年限、理赔或成交案例，不承诺保证收益或绝对理赔，不拉踩同行品牌。',
+            11: '视频号、抖音、小红书、公众号',
+        },
+        'question_overrides': {
+            0: '你是谁？你的身份标签 + 最想帮哪类人解决什么具体问题（无需年限和历史案例）',
+            2: '你主推什么服务或内容方向？（选填，新手可先写免费科普/方案梳理）',
+            3: '观众凭什么信你？（选填：如认真研读条款、真实踩坑经历或学习笔记，无需历史案例数）',
+            4: '目标客户最常纠结的 3–5 个高频问题是什么？（可一键从选题库热门评论填入）',
+            6: '有没有不能讲的话题或合规底线？（选填，系统已预置通用合规红线）',
+            7: '你平时说话什么风格？给两三句像跟朋友聊天一样的原话',
+        },
+        'guide_overrides': {
+            0: {
+                'tip': '【初出茅庐版】不用写年限和做了多少单！写清「你的身份标签 + 最想帮哪类人避什么坑」即可，真诚平视最容易赢得新人期的第一批信任。',
+                'example': '刚深耕家庭保障的“条款翻译官”，专注帮同样怕踩坑的新手爸妈和普通上班族，把百万医疗、重疾险条款讲成一听就懂的大白话。',
+            },
+            1: {
+                'tip': '挑一类你最熟悉、最有共鸣的人群（比如宝妈、刚工作的年轻人、给父母买保险的子女），写清他们最头疼的一件事。',
+                'example': '25–38 岁第一次研究家庭保险的新手爸妈或上班族，最怕看不懂专业术语、被推销员牵着走花冤枉钱。',
+            },
+            2: {
+                'tip': '新手期选填；可以先写你目前能提供的入门服务（如免费条款解读、家庭风险清单梳理、主流产品横向对比）。',
+                'example': '免费保单条款翻译、新手家庭保障避坑梳理与主流产品横向对比（按家庭真实预算量身搭配，不强推）。',
+            },
+            3: {
+                'tip': '新手期选填，千万不要编造虚构案例！可以写你的专业学习背景、逐字对比几十份条款的认真态度，或自己的亲身投保避坑经历。',
+                'example': '自己曾花 3 个月逐字拆解 30+ 款主流产品条款，整理出小白也能看懂的避坑清单，坚持只讲写进合同里的事实。',
+            },
+            4: {
+                'tip': '还没接触太多客户？直接点击右侧「从选题库热门评论一键填入」，10 秒拉取真实用户高频痛点！',
+                'example': '预算 5000 元一家三口怎么买？百万医疗和惠民保有什么区别？体检查出结节还能不能买？给父母买防癌险还是医疗险？',
+            },
+            7: {
+                'tip': '保持真诚、耐心、不装专家的「同行者」语气，写 2–3 句你平时真实会说出口的话。',
+                'example': '真诚、接地气、像懂行的朋友一起做功课。原话：“其实我刚开始研究条款的时候也一脸懵，今天用大白话帮你拆明白。”“没写进合同的承诺，咱们一律别轻信。”',
+            },
+        },
+        'voice_boundary_rules': [
+            '- 当前资历阶段：【Lv.1 初出茅庐（行业新人）】。',
+            '- 口吻定位：采用「真诚同行者 / 条款翻译官 / 避坑功课整理者」平视视角，把复杂专业问题拆成大白话，不端专家架子。',
+            '- 严守边界：严禁自称“深耕多年”“资深大咖”或编造未核实的从业年限、历史成交数、理赔案例数；优先用“我帮你把条款/方案拆开看”“做功课一定要核对这三点”建立专业信任。',
+        ],
+    },
+    'rising': {
+        'id': 'rising',
+        'level': 2,
+        'label': '渐入佳境',
+        'tagline': '成长期 · 已有真实答疑沉淀',
+        'badge_tone': 'blue',
+        'summary': '已积累一批真实客户咨询与内容产出，主打「清晰方法论 + 常见场景实战拆解」。',
+        'persona_mode': '成长进阶版（5 项核心必填）',
+        'required_indices': [0, 1, 2, 4, 7],
+        'recommended_optional_indices': [6],
+        'min_score': 100,
+        'min_approved_drafts': 3,
+        'min_practice_actions': 0,
+        'requires_boss_manual': True,
+        'default_answers': {
+            6: '不泄露客户真实隐私，不编造未核实的案例与收益承诺，不拉踩同行品牌；坚持按条款与实际需求给建议。',
+            11: '视频号、抖音、小红书、公众号',
+        },
+        'question_overrides': {
+            0: '你是谁？身份定位 + 擅长解决的典型场景或已沉淀的实战方向',
+            3: '观众凭什么信你？（选填：真实服务过的典型咨询场景、已沉淀的方法清单或专业资质）',
+            4: '客户最常问你的 3–5 个高频问题是什么？（支持从选题库热门评论补充）',
+            6: '有没有不能讲的话题或不做业务？（选填，系统已预置合规底线）',
+        },
+        'guide_overrides': {
+            0: {
+                'tip': '【渐入佳境版】重点突出你的清晰定位 + 已经跑通的典型服务场景或内容专长，不必夸大年限，重在体现“做过、懂门道”。',
+                'example': '专注普通家庭与带病体核保规划的保险顾问，日常持续拆解主流产品条款，已帮几十组家庭理清过保单缺口与避坑清单。',
+            },
+            1: {
+                'tip': '结合你近期实际聊过的客户或评论区咨询人群，写清他们的年龄、家庭角色与最迫切的痛点。',
+                'example': '28–42 岁关注家庭风险的年轻父母与职场主力，最纠结预算有限怎么搭配、体检有小毛病怕被拒保。',
+            },
+            2: {
+                'tip': '写明你当前主打的服务或产品组合及常规预算区间，让内容能自然承接咨询。',
+                'example': '家庭基础保障方案定制、保单体检与带病体核保预审；主力家庭年缴预算 5000–18000 元。',
+            },
+            3: {
+                'tip': '写 1–3 条真实可出示的积累（如执业证、已整理的对比表、真实咨询答疑总结），有啥写啥。',
+                'example': '1. 持证合规展业；2. 沉淀了覆盖常见结节/三高人群的核保实操笔记；3. 每份方案附带条款关键免责对照表。',
+            },
+            7: {
+                'tip': '保持清晰、务实、重逻辑的顾问口吻，附上 2–3 句你回复客户时常用的原话。',
+                'example': '条理清晰、直击重点、不兜圈子。原话：“先盘清你家现有保单和最怕的风险，再决定花多少钱。”“同一笔预算，顺序配对了保障能差出一倍。”',
+            },
+        },
+        'voice_boundary_rules': [
+            '- 当前资历阶段：【Lv.2 渐入佳境（成长期实战者）】。',
+            '- 口吻定位：采用「务实顾问 + 方法论拆解者」口吻，善用结构化步骤、常见误区对比与真实高频问题切入。',
+            '- 严守边界：只引用真实沉淀的内容与可核验资质，不虚构夸大的服务年限或成交量；结尾自然引导读者核对自身情况或咨询梳理。',
+        ],
+    },
+    'veteran': {
+        'id': 'veteran',
+        'level': 3,
+        'label': '久经打拼',
+        'tagline': '实战老手 · 案例与立场鲜明',
+        'badge_tone': 'amber',
+        'summary': '深耕行业多年、实战案例扎实，主打「鲜明观点 + 一线案例复盘 + 高信任成交」。',
+        'persona_mode': '完整实战版（6 项核心必填 + 建议补全背书）',
+        'required_indices': [0, 1, 2, 4, 6, 7],
+        'recommended_optional_indices': [3, 5],
+        'min_score': 300,
+        'min_approved_drafts': 10,
+        'min_practice_actions': 3,
+        'requires_boss_manual': True,
+        'default_answers': {
+            11: '视频号、抖音、小红书、公众号',
+        },
+        'question_overrides': {},
+        'guide_overrides': {
+            0: {
+                'tip': '【久经打拼版】用一句话亮出你的从业年限、核心身份与可核验的实战体量，一眼建立专业信任。',
+                'example': '深耕家庭保障与理赔协助 8 年的资深保险经纪人，累计为 500+ 户家庭做过保单架构规划与实战理赔跟进。',
+            },
+            3: {
+                'tip': '【老手加分项】强烈建议填 2–3 条硬核背书（真实协助理赔案例、复购转介绍率、合作保司库或专业资质）。',
+                'example': '1. 持证从业 8 年；2. 累计协助客户落地 40+ 起医疗与重疾理赔；3. 老客户转介绍占比超 45%。',
+            },
+            5: {
+                'tip': '【老手加分项】亮出你在一线最看不惯的行业误导话术，形成有记忆点的专业反差立场。',
+                'example': '最看不惯“只推高佣金捆绑险”“回避免责和等待期”“诱导客户隐瞒健康告知”这类埋雷做法。',
+            },
+        },
+        'voice_boundary_rules': [
+            '- 当前资历阶段：【Lv.3 久经打拼（资深实战老手）】。',
+            '- 口吻定位：自信干练、直击本质、有明确专业判断与一线视角；善用“对比拆账”“一针见血指避坑点”“站在客户立场算总账”建立权威信任。',
+            '- 严守边界：所有年限、案例、理赔与资质数据仍须严格来自《老板说明书》与已核验知识库，绝不凭空编造新数字。',
+        ],
+    },
+    'master': {
+        'id': 'master',
+        'level': 4,
+        'label': '独当一面',
+        'tagline': '行业标杆 · 个人专家 IP',
+        'badge_tone': 'violet',
+        'summary': '具备深度方法论、强个人风格印记与高客单/团队影响力，输出标杆观点与顶层决策框架。',
+        'persona_mode': '旗舰专家版（6 项核心 + 推荐完善全量 12 问 IP 体系）',
+        'required_indices': [0, 1, 2, 4, 6, 7],
+        'recommended_optional_indices': [3, 5, 8, 9],
+        'min_score': 700,
+        'min_approved_drafts': 25,
+        'min_practice_actions': 8,
+        'requires_boss_manual': True,
+        'default_answers': {
+            11: '视频号、抖音、小红书、公众号',
+        },
+        'question_overrides': {
+            0: '你是谁？核心头衔、深耕年限、代表性战绩与行业标杆定位',
+            3: '观众凭什么信你？核心权威背书（代表案例、理赔/交付记录、荣誉资质或团队规模）',
+            5: '你最鲜明的行业洞察与反共识立场是什么？',
+            8: '你的个人记忆点（固定金句、口头禅或品牌签名）',
+        },
+        'guide_overrides': {
+            0: {
+                'tip': '【独当一面版】凝练你的核心行业标签、多年代表战绩与不可替代的价值定位，打造高辨识度专家 IP。',
+                'example': '从业 12 年的家庭资产与风险架构主理人，带领专业经纪团队累计服务 1500+ 中高净值及企业主家庭，专注全周期保障与理赔护航。',
+            },
+            3: {
+                'tip': '列出最能代表专业壁垒的 3 项硬核事实（大额理赔实录、长期续保/转介绍口碑、行业专业认证或独创配置框架）。',
+                'example': '1. 12 年一线实战与团队管理经验；2. 累计协助理赔金额破千万（按实填写）；3. 独创「家庭四象限风险隔离配置法」服务千余家庭。',
+            },
+            5: {
+                'tip': '输出你的高维专业判断：指出行业普遍认知误区，给出更本质的底层决策标准。',
+                'example': '反对把保险当成单品比价游戏，更反对脱离家庭现金流与法律架构盲目买高保费储蓄险。',
+            },
+            8: {
+                'tip': '固定一句有传播力的个人金句或片尾落款，让老粉一听就能认出你。',
+                'example': '固定结尾：“保险买的是出事那天的确定性，把底层逻辑想透，再签字不迟。”',
+            },
+        },
+        'voice_boundary_rules': [
+            '- 当前资历阶段：【Lv.4 独当一面（行业标杆专家 IP）】。',
+            '- 口吻定位：沉稳笃定、有顶层框架感与鲜明个人金句印记；擅长从现象穿透底层逻辑，给出清晰决策标准与高信赖度专业背书。',
+            '- 严守边界：严守合规底线，所有战绩、数据、案例均以《老板说明书》及知识库已核验记录为准，不夸大、不违规承诺。',
+        ],
+    },
+}
+
+
+class SetCareerStageInput(BaseModel):
+    stage: str = Field(min_length=1, max_length=32)
+    reason: str = Field(default='', max_length=200)
+
+
+class AnalyzeGrowthInput(BaseModel):
+    use_llm: bool = False
+    target_stage: str | None = Field(default=None, max_length=32)
+
+
+class ApplyUpgradeInput(BaseModel):
+    target_stage: str = Field(min_length=1, max_length=32)
+    writer_id: str | None = Field(default=None, max_length=100)
+    expected_version: int | None = Field(default=None, ge=1)
+    answers_patch: dict[str, str] = Field(default_factory=dict)
+    regenerate_manual: bool = True
+
+
+def normalize_career_stage(stage: str | None, *, default: str | None = None) -> str | None:
+    raw = str(stage or '').strip().lower()
+    if raw in CAREER_STAGES:
+        return raw
+    return default
+
+
+def stage_meta(stage: str | None) -> dict[str, Any]:
+    key = normalize_career_stage(stage, default='veteran') or 'veteran'
+    return CAREER_STAGES[key]
+
+
+def stage_index(stage: str | None) -> int:
+    key = normalize_career_stage(stage, default='novice') or 'novice'
+    return CAREER_STAGE_ORDER.index(key)
+
+
+def public_stage_list() -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for sid in CAREER_STAGE_ORDER:
+        cfg = CAREER_STAGES[sid]
+        out.append({
+            'id': cfg['id'],
+            'level': cfg['level'],
+            'label': cfg['label'],
+            'tagline': cfg['tagline'],
+            'badge_tone': cfg['badge_tone'],
+            'summary': cfg['summary'],
+            'persona_mode': cfg['persona_mode'],
+            'required_indices': list(cfg['required_indices']),
+            'recommended_optional_indices': list(cfg['recommended_optional_indices']),
+            'min_score': cfg['min_score'],
+            'min_approved_drafts': cfg['min_approved_drafts'],
+            'min_practice_actions': cfg['min_practice_actions'],
+            'default_answers': {str(k): v for k, v in cfg.get('default_answers', {}).items()},
+            'question_overrides': {str(k): v for k, v in cfg.get('question_overrides', {}).items()},
+        })
+    return out
+
+
+def career_record_id(user_id: str) -> str:
+    return f'career-profile-{user_id}'
+
+
+def get_career_record(db, user_id: str) -> Record | None:
+    row = db.get(Record, career_record_id(user_id))
+    return row if live_record(row, 'user_career_profile') else None
+
+
+def upsert_career_stage(db, user: User, stage: str, *, reason: str = '', metrics_snapshot: dict | None = None) -> Record:
+    clean = normalize_career_stage(stage)
+    if not clean:
+        raise HTTPException(422, '不支持的职业级别，请选择：初出茅庐、渐入佳境、久经打拼或独当一面')
+    ts = now()
+    row = get_career_record(db, user.id)
+    if row is None:
+        payload = {
+            'stage': clean,
+            'initial_stage': clean,
+            'chosen': True,
+            'chosen_at': ts,
+            'updated_at': ts,
+            'stage_history': [{
+                'from_stage': None,
+                'to_stage': clean,
+                'reason': reason or '登录选择初始职业级别',
+                'at': ts,
+                'metrics_snapshot': metrics_snapshot or {},
+            }],
+        }
+        row = Record(id=career_record_id(user.id), kind='user_career_profile', ip_id=None, owner_id=user.id, payload=payload)
+        db.add(row)
+        db.flush()
+        return row
+    prev_stage = normalize_career_stage((row.payload or {}).get('stage'))
+    history = list((row.payload or {}).get('stage_history') or [])
+    if prev_stage != clean:
+        history.append({
+            'from_stage': prev_stage,
+            'to_stage': clean,
+            'reason': reason or '手动调整职业级别',
+            'at': ts,
+            'metrics_snapshot': metrics_snapshot or {},
+        })
+    row.payload = {
+        **(row.payload or {}),
+        'stage': clean,
+        'initial_stage': (row.payload or {}).get('initial_stage') or prev_stage or clean,
+        'chosen': True,
+        'updated_at': ts,
+        'stage_history': history[-20:],
+    }
+    row.updated_at = ts
+    db.flush()
+    return row
+
+
+def stage_questions(base_questions: list[str], career_stage: str | None) -> list[str]:
+    clean = normalize_career_stage(career_stage)
+    if not clean:
+        return list(base_questions)
+    overrides = CAREER_STAGES[clean].get('question_overrides') or {}
+    return [overrides.get(i, q) for i, q in enumerate(base_questions)]
+
+
+def stage_required_indices(career_stage: str | None, default_indices: tuple[int, ...]) -> tuple[int, ...]:
+    clean = normalize_career_stage(career_stage)
+    if not clean:
+        return default_indices
+    return tuple(CAREER_STAGES[clean]['required_indices'])
+
+
+def stage_optional_indices(career_stage: str | None, total_questions: int = 12) -> tuple[int, ...]:
+    req = set(stage_required_indices(career_stage, (0, 1, 2, 4, 6, 7)))
+    return tuple(i for i in range(total_questions) if i not in req)
+
+
+def apply_stage_guides(guides: list[dict[str, str]], career_stage: str | None) -> list[dict[str, str]]:
+    clean = normalize_career_stage(career_stage)
+    if not clean:
+        return guides
+    overrides = CAREER_STAGES[clean].get('guide_overrides') or {}
+    merged: list[dict[str, str]] = []
+    for idx, item in enumerate(guides):
+        ov = overrides.get(idx)
+        if ov:
+            ex = str(ov.get('example') or item.get('example') or '').strip()
+            tip = str(ov.get('tip') or item.get('tip') or '').strip()
+            placeholder = ex if idx == 10 else (f'例如：{ex}' if ex else tip)
+            merged.append({'tip': tip, 'example': ex, 'placeholder': placeholder})
+        else:
+            merged.append(dict(item))
+    return merged
+
+
+def build_stage_starter_answers(career_stage: str | None, *, industry: str = '', user_name: str = '') -> dict[str, Any]:
+    """Build editable starter reference answers tailored to a career stage and industry."""
+    stage_key = normalize_career_stage(career_stage, default='novice') or 'novice'
+    cfg = CAREER_STAGES[stage_key]
+    ind = (industry or '').strip()
+    guide_bundle = build_question_guides(ind)
+    guides = apply_stage_guides(guide_bundle['guides'], stage_key)
+    answers = [''] * 12
+    for idx in cfg['required_indices']:
+        answers[idx] = guides[idx]['example']
+    for idx_int, default_val in (cfg.get('default_answers') or {}).items():
+        if not answers[int(idx_int)]:
+            answers[int(idx_int)] = default_val
+    for idx in cfg.get('recommended_optional_indices', []):
+        if not answers[idx]:
+            answers[idx] = guides[idx]['example']
+    return {
+        'stage': stage_key,
+        'label': cfg['label'],
+        'industry': ind or guide_bundle.get('matched_label') or '通用行业',
+        'suggested_name': (user_name or '').strip() or '我的老板档案',
+        'answers': answers,
+        'notice': f'已按「{cfg["label"]} · {cfg["persona_mode"]}」生成参考起步草稿，请将内容替换为你的真实情况后再生成《老板说明书》。',
+    }
+
+
+def _collect_user_records(db, user: User, kind: str) -> list[Record]:
+    rows = list(db.scalars(select(Record).where(Record.kind == kind).order_by(Record.created_at.desc())))
+    out = []
+    for r in rows:
+        if not live_record(r, kind):
+            continue
+        if r.owner_id == user.id or (r.payload or {}).get('created_by') == user.id:
+            out.append(r)
+    return out
+
+
+_DOMAIN_KEYWORDS = (
+    '百万医疗险', '百万医疗', '重疾险', '防癌险', '癌症复发险', '意外险', '定期寿险', '增额终身寿',
+    '年金险', '养老金', '惠民保', '医保', '社保', '父母保险', '老人保险', '宝宝保险', '少儿保险',
+    '儿童保险', '带病投保', '健康告知', '核保', '结节', '糖尿病', '高血压', '理赔', '免赔额',
+    '等待期', '保单体检', '家庭保障', '返还型', '续保', '医疗险', '寿险', '教育金', '企业团险',
+    '宠物喂养', '猫粮', '狗粮', '洗护美容', '财税咨询', '装修避坑', '获客转化', '私域运营',
+)
+
+
+def _extract_top_topics(drafts: list[Record], materials: list[Record], leads: list[Record], limit: int = 6) -> list[str]:
+    counts: Counter[str] = Counter()
+    corpus_pieces: list[str] = []
+    for d in drafts[:60]:
+        p = d.payload or {}
+        t = str(p.get('title') or '').strip()
+        b = str(p.get('body') or '')[:600]
+        if t:
+            corpus_pieces.append(t)
+            corpus_pieces.append(t)  # boost title weight
+        if b:
+            corpus_pieces.append(b)
+    for m in materials[:60]:
+        p = m.payload or {}
+        for kw in (p.get('keywords') or []):
+            clean_kw = str(kw or '').strip()
+            if 2 <= len(clean_kw) <= 16:
+                counts[clean_kw] += 3
+        single_kw = str(p.get('keyword') or '').strip()
+        if 2 <= len(single_kw) <= 16:
+            counts[single_kw] += 2
+        if p.get('title'):
+            corpus_pieces.append(str(p.get('title'))[:120])
+    for l in leads[:60]:
+        p = l.payload or {}
+        if p.get('body'):
+            corpus_pieces.append(str(p.get('body'))[:160])
+
+    joined = '\n'.join(corpus_pieces)
+    for term in _DOMAIN_KEYWORDS:
+        hits = joined.count(term)
+        if hits > 0:
+            counts[term] += hits * 2
+
+    # Deduplicate substrings (e.g. avoid keeping both '百万医疗' and '百万医疗险' when identical)
+    ranked: list[str] = []
+    for kw, _score in counts.most_common(25):
+        if any(kw != existing and kw in existing for existing in ranked):
+            continue
+        ranked.append(kw)
+        if len(ranked) >= limit:
+            break
+    return ranked
+
+
+def extract_hot_customer_questions(db, user: User, *, industry: str = '', limit: int = 6) -> dict[str, Any]:
+    """Pull real high-frequency customer questions from visible topic leads, falling back to industry pack."""
+    rows = list(db.scalars(select(Record).where(Record.kind == 'leads').order_by(Record.created_at.desc()).limit(400)))
+    candidates: list[tuple[int, int, str]] = []
+    seen_norm: set[str] = set()
+    leads_scanned = 0
+
+    for row in rows:
+        if not live_record(row, 'leads') or not can_record(db, user, row):
+            continue
+        leads_scanned += 1
+        p = row.payload or {}
+        raw_body = str(p.get('body') or p.get('title') or '').strip()
+        if not raw_body:
+            continue
+        clean = re.sub(r'\s+', ' ', raw_body).strip()
+        clean = re.sub(r'^[回复@\s]+[^\s:：]{1,24}[:：\s]+', '', clean).strip()
+        if len(clean) < 5 or len(clean) > 90:
+            continue
+        norm = re.sub(r'[^\w\u4e00-\u9fff]+', '', clean).lower()
+        if len(norm) < 4 or norm in seen_norm:
+            continue
+        lbl = lead_labels(p)
+        is_effective = bool(p.get('effective_demand') or lbl.get('effective_demand'))
+        is_question = ('?' in clean or '？' in clean or any(w in clean for w in ('怎么', '多少', '能不能', '可以买', '适合', '区别', '划算', '怎么选', '推荐', '求')))
+        if not (is_effective or is_question):
+            continue
+        seen_norm.add(norm)
+        priority = (20 if is_effective else 0) + (8 if is_question else 0)
+        likes = int(p.get('likes') or 0)
+        if not clean.endswith(('？', '?')) and is_question:
+            clean = clean.rstrip('。！!.,，') + '？'
+        candidates.append((priority, likes, clean))
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    questions = [item[2] for item in candidates[:limit]]
+    real_count = len(questions)
+
+    ind_clean = (industry or '').strip()
+    if not ind_clean:
+        # Try inferring industry from the user's own boss profiles
+        for w in _collect_user_records(db, user, 'writers'):
+            wi = str((w.payload or {}).get('industry') or '').strip()
+            if wi:
+                ind_clean = wi
+                break
+
+    fallback_used = False
+    if len(questions) < min(4, limit):
+        pack = None
+        if ind_clean:
+            for item in INDUSTRY_PACKS:
+                if any(kw in ind_clean for kw in item['keywords']):
+                    pack = item
+                    break
+        if pack is None:
+            # Default to insurance pack since this workspace's primary vertical is insurance, else general
+            pack = next((item for item in INDUSTRY_PACKS if item['key'] == 'insurance'), None)
+        pool = list(pack['top10']) if pack else [
+            '预算有限怎么选最划算？',
+            '适合什么情况的人？',
+            '有哪些容易踩坑的地方？',
+            '售后或后续服务怎么保障？',
+        ]
+        for q in pool:
+            q_text = q if q.endswith(('？', '?')) else f'{q}？'
+            norm = re.sub(r'[^\w\u4e00-\u9fff]+', '', q_text).lower()
+            if norm not in seen_norm:
+                seen_norm.add(norm)
+                questions.append(q_text)
+                fallback_used = True
+            if len(questions) >= limit:
+                break
+
+    source = 'leads' if real_count >= 3 else ('leads+industry' if real_count > 0 else 'industry_fallback')
+    return {
+        'questions': questions[:limit],
+        'joined_text': '\n'.join(f'{i}. {q}' for i, q in enumerate(questions[:limit], 1)),
+        'real_lead_count': real_count,
+        'leads_scanned': leads_scanned,
+        'fallback_used': fallback_used,
+        'source': source,
+        'industry': ind_clean,
+    }
+
+
+def compute_growth_metrics(db, user: User) -> dict[str, Any]:
+    """Compute real, auditable participation & growth metrics for the user."""
+    writers = _collect_user_records(db, user, 'writers')
+    active_writers = [w for w in writers if (w.payload or {}).get('status') != 'archived']
+    drafts = _collect_user_records(db, user, 'drafts')
+    materials = _collect_user_records(db, user, 'materials')
+    assets = _collect_user_records(db, user, 'assets')
+    schedules = _collect_user_records(db, user, 'schedules')
+    knowledge_rows = _collect_user_records(db, user, 'knowledge')
+    leads = [
+        r for r in db.scalars(select(Record).where(Record.kind == 'leads').order_by(Record.created_at.desc()).limit(300))
+        if live_record(r, 'leads') and can_record(db, user, r)
+    ]
+
+    has_boss_manual = bool(active_writers) or any(
+        (k.payload or {}).get('category_id') == 'owner-manual'
+        or str((k.payload or {}).get('category_path') or '').startswith('1-老板说明书')
+        for k in knowledge_rows
+    )
+    non_manual_knowledge = [
+        k for k in knowledge_rows
+        if (k.payload or {}).get('category_id') != 'owner-manual'
+        and not str((k.payload or {}).get('category_path') or '').startswith('1-老板说明书')
+    ]
+    drafts_approved = [
+        d for d in drafts
+        if (d.payload or {}).get('status') == 'approved' or (d.payload or {}).get('approved_version')
+    ]
+    manual_edits = [
+        d for d in drafts
+        if any(
+            isinstance(h, dict) and h.get('body') and h.get('body') != (d.payload or {}).get('body')
+            for h in ((d.payload or {}).get('history') or [])
+        )
+    ]
+    adopted_rules_count = sum(
+        sum(1 for r in ((w.payload or {}).get('rules') or []) if r.get('status') == 'adopted')
+        for w in active_writers
+    )
+    reviewed_leads_count = sum(
+        1 for l in leads
+        if l.owner_id == user.id or (l.payload or {}).get('manual_labels') or (l.payload or {}).get('ai_review')
+    )
+    crm_customers_count = 0
+    try:
+        from .db import CrmCustomer
+        crm_customers_count = len(
+            list(db.scalars(select(CrmCustomer.id).where(CrmCustomer.owner_user_id == user.id)))
+        )
+    except Exception:
+        crm_customers_count = 0
+
+    published_or_assets_count = len(assets) + len(schedules)
+    practice_actions = len(manual_edits) + published_or_assets_count
+
+    score = (
+        (25 if has_boss_manual else 0)
+        + min(len(materials) * 3, 45)
+        + min(len(drafts) * 8, 160)
+        + len(drafts_approved) * 22
+        + len(manual_edits) * 20
+        + published_or_assets_count * 25
+        + min(len(non_manual_knowledge) * 10, 100)
+        + adopted_rules_count * 30
+        + min((reviewed_leads_count + crm_customers_count) * 4, 80)
+    )
+
+    # Determine highest unlocked stage earned by real content practice
+    recommended = 'novice'
+    for sid in CAREER_STAGE_ORDER[1:]:
+        cfg = CAREER_STAGES[sid]
+        if (
+            score >= cfg['min_score']
+            and len(drafts_approved) >= cfg['min_approved_drafts']
+            and practice_actions >= cfg['min_practice_actions']
+            and (not cfg['requires_boss_manual'] or has_boss_manual)
+        ):
+            recommended = sid
+
+    top_topics = _extract_top_topics(drafts_approved or drafts, materials, leads, limit=6)
+
+    # Pick latest editable boss profile (if any)
+    latest_writer = active_writers[0] if active_writers else None
+    latest_industry = str((latest_writer.payload or {}).get('industry') or '').strip() if latest_writer else ''
+
+    return {
+        'score': score,
+        'recommended_stage': recommended,
+        'has_boss_manual': has_boss_manual,
+        'materials_count': len(materials),
+        'drafts_total': len(drafts),
+        'drafts_approved': len(drafts_approved),
+        'manual_edits_count': len(manual_edits),
+        'published_or_assets_count': published_or_assets_count,
+        'practice_actions': practice_actions,
+        'knowledge_docs_count': len(non_manual_knowledge),
+        'adopted_rules_count': adopted_rules_count,
+        'reviewed_leads_count': reviewed_leads_count,
+        'crm_customers_count': crm_customers_count,
+        'top_topics': top_topics,
+        'latest_writer': latest_writer,
+        'latest_industry': latest_industry,
+        '_drafts': drafts,
+        '_approved_drafts': drafts_approved,
+        '_manual_edits': manual_edits,
+    }
+
+
+def _milestones_for_next(current_stage: str, metrics: dict[str, Any]) -> tuple[str | None, int, list[dict[str, Any]]]:
+    idx = stage_index(current_stage)
+    if idx >= len(CAREER_STAGE_ORDER) - 1:
+        return None, 100, [{
+            'label': '已达到最高资历等级「独当一面」',
+            'current': metrics['score'],
+            'target': CAREER_STAGES['master']['min_score'],
+            'done': True,
+        }]
+    next_id = CAREER_STAGE_ORDER[idx + 1]
+    nxt = CAREER_STAGES[next_id]
+    cur_min = CAREER_STAGES[current_stage]['min_score']
+    span = max(1, nxt['min_score'] - cur_min)
+    score_pct = max(0, min(100, round(((metrics['score'] - cur_min) / span) * 100)))
+
+    checks: list[dict[str, Any]] = [
+        {
+            'label': f'累计成长值达 {nxt["min_score"]} 分',
+            'current': metrics['score'],
+            'target': nxt['min_score'],
+            'done': metrics['score'] >= nxt['min_score'],
+        },
+        {
+            'label': f'审稿通过内容 ≥ {nxt["min_approved_drafts"]} 篇',
+            'current': metrics['drafts_approved'],
+            'target': nxt['min_approved_drafts'],
+            'done': metrics['drafts_approved'] >= nxt['min_approved_drafts'],
+        },
+    ]
+    if nxt['min_practice_actions'] > 0:
+        checks.append({
+            'label': f'手改打磨 + 媒体/发布实战 ≥ {nxt["min_practice_actions"]} 次',
+            'current': metrics['practice_actions'],
+            'target': nxt['min_practice_actions'],
+            'done': metrics['practice_actions'] >= nxt['min_practice_actions'],
+        })
+    if nxt['requires_boss_manual']:
+        checks.append({
+            'label': '已建立首份《老板说明书》',
+            'current': 1 if metrics['has_boss_manual'] else 0,
+            'target': 1,
+            'done': bool(metrics['has_boss_manual']),
+        })
+    # Blend score progress and checklist completion smoothly
+    done_ratio = sum(1 for c in checks if c['done']) / max(1, len(checks))
+    progress_pct = 100 if all(c['done'] for c in checks) else min(99, round(score_pct * 0.65 + done_ratio * 35))
+    return next_id, progress_pct, checks
+
+
+def get_user_career_summary(db, user: User) -> dict[str, Any]:
+    """Fast career status summary for /api/auth/me, /api/auth/login, and /api/dashboard."""
+    rec = get_career_record(db, user.id)
+    metrics = compute_growth_metrics(db, user)
+    if rec is not None and normalize_career_stage((rec.payload or {}).get('stage')):
+        current_stage = normalize_career_stage((rec.payload or {}).get('stage')) or 'novice'
+        chosen = bool((rec.payload or {}).get('chosen', True))
+    else:
+        # Sensible non-intrusive default for legacy accounts that haven't picked a stage yet
+        current_stage = 'veteran' if metrics['has_boss_manual'] else 'novice'
+        chosen = False
+    cur_cfg = CAREER_STAGES[current_stage]
+    rec_stage = metrics['recommended_stage']
+    can_upgrade = stage_index(rec_stage) > stage_index(current_stage)
+    next_id, progress_pct, milestones = _milestones_for_next(current_stage, metrics)
+    return {
+        'stage': current_stage,
+        'level': cur_cfg['level'],
+        'label': cur_cfg['label'],
+        'tagline': cur_cfg['tagline'],
+        'badge_tone': cur_cfg['badge_tone'],
+        'persona_mode': cur_cfg['persona_mode'],
+        'chosen': chosen,
+        'growth_score': metrics['score'],
+        'recommended_stage': rec_stage,
+        'recommended_label': CAREER_STAGES[rec_stage]['label'],
+        'can_upgrade': can_upgrade,
+        'next_stage': next_id,
+        'next_label': CAREER_STAGES[next_id]['label'] if next_id else None,
+        'progress_percent': progress_pct,
+        'milestones': milestones,
+        'top_topics': metrics['top_topics'],
+        'metrics': {
+            'materials_count': metrics['materials_count'],
+            'drafts_total': metrics['drafts_total'],
+            'drafts_approved': metrics['drafts_approved'],
+            'manual_edits_count': metrics['manual_edits_count'],
+            'published_or_assets_count': metrics['published_or_assets_count'],
+            'knowledge_docs_count': metrics['knowledge_docs_count'],
+            'adopted_rules_count': metrics['adopted_rules_count'],
+            'reviewed_leads_count': metrics['reviewed_leads_count'],
+            'crm_customers_count': metrics['crm_customers_count'],
+        },
+        'stage_history': list((rec.payload or {}).get('stage_history') or []) if rec else [],
+        'last_analyzed_at': (rec.payload or {}).get('last_analyzed_at') if rec else None,
+    }
+
+
+def _extract_style_sentences(drafts: list[Record], limit: int = 2) -> list[str]:
+    picks: list[str] = []
+    for d in drafts[:10]:
+        body = str((d.payload or {}).get('body') or '').strip()
+        if not body:
+            continue
+        for sent in re.split(r'[。！？\n]+', body):
+            s = sent.strip().strip('“”"\'')
+            if 10 <= len(s) <= 32 and not re.search(r'(?:待核|http|#|【)', s):
+                picks.append(f'“{s}。”')
+                if len(picks) >= limit:
+                    return picks
+    return picks
+
+
+def _build_deterministic_upgrade_proposal(
+    db,
+    user: User,
+    current_stage: str,
+    target_stage: str,
+    metrics: dict[str, Any],
+) -> dict[str, Any]:
+    target_cfg = CAREER_STAGES[target_stage]
+    writer = metrics.get('latest_writer')
+    cur_answers = list(((writer.payload or {}).get('answers') or []) if writer else [])
+    cur_answers = [str(cur_answers[i] if i < len(cur_answers) else '').strip() for i in range(12)]
+    industry = metrics.get('latest_industry') or '保险与家庭保障'
+    topics = metrics.get('top_topics') or []
+    topics_str = '、'.join(topics[:4]) if topics else f'{industry}核心场景'
+    hot_q = extract_hot_customer_questions(db, user, industry=industry, limit=5)
+
+    approved = metrics['drafts_approved']
+    edits = metrics['manual_edits_count']
+    pub = metrics['published_or_assets_count']
+    kb = metrics['knowledge_docs_count']
+    leads = metrics['reviewed_leads_count']
+
+    suggested: dict[int, str] = {}
+
+    # Q1: Upgrade positioning without fabricating years or unverified claim numbers
+    if target_stage == 'rising':
+        suggested[0] = (
+            f'专注{topics_str}方向的实战成长期顾问，围绕真实客户高频疑问持续输出拆解与避坑方法论，'
+            f'已沉淀 {max(approved, metrics["drafts_total"])} 篇系统内容，帮客户把复杂方案讲清楚再做选择。'
+        )
+    elif target_stage == 'veteran':
+        suggested[0] = (
+            f'深耕{topics_str}方向的实战主理人，累计产出 {approved} 篇审定专业内容与 {edits + pub} 次实战打磨/发布沉淀，'
+            f'擅长结合真实需求拆解方案利弊与避坑底线。'
+        )
+    elif target_stage == 'master':
+        suggested[0] = (
+            f'{industry}领域聚焦{topics_str}的资深主理人，已形成完整内容方法论与个人表达体系'
+            f'（沉淀 {approved} 篇精品定稿与 {kb} 份专业资料库），专注高信任深度咨询与长期规划。'
+        )
+    else:
+        suggested[0] = (
+            f'专注{topics_str}的真诚拆解顾问，用大白话帮同样怕踩坑的朋友把条款与核心思路讲明白。'
+        )
+
+    # Q4: Factual, auditable evidence from system usage
+    evidence_items: list[str] = []
+    if approved > 0:
+        evidence_items.append(f'已独立沉淀 {approved} 篇通过合规体检与审校的实战内容，聚焦「{topics_str}」')
+    if edits > 0:
+        evidence_items.append(f'完成 {edits} 篇人工深度手改打磨，逐步形成稳定个人表达风格')
+    if kb > 0:
+        evidence_items.append(f'在知识库归档 {kb} 份专业条款与业务参考资料，所有结论均有据可查')
+    if leads > 0 or metrics['crm_customers_count'] > 0:
+        evidence_items.append(f'累计梳理 {leads + metrics["crm_customers_count"]} 条真实客户咨询与需求档案')
+    if evidence_items:
+        suggested[3] = '；'.join(f'{i}. {e}' for i, e in enumerate(evidence_items[:3], 1)) + '。'
+    elif not cur_answers[3]:
+        suggested[3] = '持续整理并核验行业条款与真实客户问答，坚持每一条结论都有合同或公开资料依据。'
+
+    # Q5: Hot customer questions
+    if hot_q['questions']:
+        suggested[4] = ' '.join(hot_q['questions'][:5])
+
+    # Q8: Speaking style refined from actual edited drafts / adopted rules
+    sample_sents = _extract_style_sentences(metrics['_manual_edits'] or metrics['_approved_drafts'] or metrics['_drafts'], limit=2)
+    if sample_sents:
+        base_tone = (
+            '真诚平视、把专业词讲成大白话' if target_stage == 'novice'
+            else '清晰务实、按步骤拆解痛点' if target_stage == 'rising'
+            else '直击重点、先讲底线再给判断' if target_stage == 'veteran'
+            else '沉稳笃定、穿透底层逻辑、金句收尾'
+        )
+        suggested[7] = f'{base_tone}。常用原话：{"".join(sample_sents)}'
+
+    return {
+        'current_stage': current_stage,
+        'target_stage': target_stage,
+        'target_label': target_cfg['label'],
+        'target_persona_mode': target_cfg['persona_mode'],
+        'suggested_answers': {str(k): v for k, v in suggested.items()},
+        'source': 'local_content_analysis',
+    }
+
+
+def _try_llm_upgrade_refinement(
+    app,
+    user: User,
+    current_stage: str,
+    target_stage: str,
+    metrics: dict[str, Any],
+    base_proposal: dict[str, Any],
+) -> dict[str, Any]:
+    """Optionally refine upgrade suggestions via enabled LLM using only real user drafts/edits."""
+    if app is None:
+        return base_proposal
+    try:
+        model_cfg = integration_config(app, 'model')
+    except Exception:
+        return base_proposal
+    if not (
+        isinstance(model_cfg, dict)
+        and model_cfg.get('enabled')
+        and model_cfg.get('api_key_encrypted')
+        and model_cfg.get('base_url')
+        and model_cfg.get('model')
+    ):
+        return base_proposal
+    try:
+        api_key = app.state.secrets.decrypt(model_cfg['api_key_encrypted'])
+    except Exception:
+        return base_proposal
+    if not api_key:
+        return base_proposal
+
+    draft_samples = []
+    for d in (metrics['_manual_edits'] or metrics['_approved_drafts'] or metrics['_drafts'])[:6]:
+        p = d.payload or {}
+        draft_samples.append({
+            'title': str(p.get('title') or '')[:80],
+            'excerpt': str(p.get('body') or '')[:260],
+        })
+    if not draft_samples:
+        return base_proposal
+
+    from .credits import post_chat_completions
+    from .worker import model_body
+
+    cur_cfg = CAREER_STAGES[current_stage]
+    tgt_cfg = CAREER_STAGES[target_stage]
+    sys_prompt = (
+        '你是老板人设进化分析助手。请仅根据用户真实参与过的内容样本与统计指标，帮助用户将老板档案从'
+        f'「{cur_cfg["label"]}」平滑升级为「{tgt_cfg["label"]}」。\n'
+        '严格要求：\n'
+        '1. 绝对不得编造用户未提供的从业年限、成交金额、理赔案例数或虚假头衔。\n'
+        '2. 仅输出 JSON 对象，包含键 "0"（升级后的一句话定位）、"3"（基于真实沉淀的信任背书）、'
+        '"4"（5 个高频客户问题）、"7"（贴合用户内容特征的说话风格与 2 句代表原话）以及 "insight"（一句 40 字以内的成长评语）。\n'
+        '3. 语言自然克制、像真人表达，不要 AI 套话。'
+    )
+    user_payload = {
+        'current_stage': cur_cfg['label'],
+        'target_stage': tgt_cfg['label'],
+        'top_topics': metrics['top_topics'],
+        'stats': {
+            'drafts_approved': metrics['drafts_approved'],
+            'manual_edits': metrics['manual_edits_count'],
+            'published_or_assets': metrics['published_or_assets_count'],
+            'knowledge_docs': metrics['knowledge_docs_count'],
+            'leads_reviewed': metrics['reviewed_leads_count'],
+        },
+        'recent_draft_samples': draft_samples,
+        'fallback_draft': base_proposal['suggested_answers'],
+    }
+    try:
+        with http_client(app, timeout=25) as c:
+            resp = post_chat_completions(
+                app,
+                base_url=model_cfg['base_url'],
+                api_key=api_key,
+                model=model_cfg['model'],
+                payload={
+                    'model': model_cfg['model'],
+                    'temperature': 0.25,
+                    'max_tokens': 1200,
+                    'messages': [
+                        {'role': 'system', 'content': sys_prompt},
+                        {'role': 'user', 'content': json.dumps(user_payload, ensure_ascii=False)},
+                    ],
+                },
+                client=c,
+                action_key='non_billable_career_growth_analyze',
+            )
+            if not resp.is_success:
+                return base_proposal
+            raw = (model_body(resp) or '').strip()
+            match = re.search(r'\{[\s\S]*\}', raw)
+            if not match:
+                return base_proposal
+            parsed = json.loads(match.group(0))
+            merged = dict(base_proposal['suggested_answers'])
+            for k in ('0', '3', '4', '7'):
+                val = str(parsed.get(k) or '').strip()
+                if 8 <= len(val) <= 600:
+                    merged[k] = val
+            out = {
+                **base_proposal,
+                'suggested_answers': merged,
+                'source': 'ai_content_analysis',
+            }
+            if isinstance(parsed.get('insight'), str) and parsed['insight'].strip():
+                out['ai_insight'] = parsed['insight'].strip()[:120]
+            return out
+    except Exception:
+        return base_proposal
+
+
+def analyze_user_growth(db, user: User, *, app=None, use_llm: bool = False, target_stage: str | None = None) -> dict[str, Any]:
+    summary = get_user_career_summary(db, user)
+    metrics = compute_growth_metrics(db, user)
+    current_stage = summary['stage']
+    cur_idx = stage_index(current_stage)
+    rec_stage = summary['recommended_stage']
+
+    chosen_target = normalize_career_stage(target_stage)
+    if not chosen_target:
+        if stage_index(rec_stage) > cur_idx:
+            chosen_target = rec_stage
+        elif cur_idx < len(CAREER_STAGE_ORDER) - 1:
+            chosen_target = CAREER_STAGE_ORDER[cur_idx + 1]
+        else:
+            chosen_target = current_stage
+
+    proposal = _build_deterministic_upgrade_proposal(db, user, current_stage, chosen_target, metrics)
+    if use_llm:
+        proposal = _try_llm_upgrade_refinement(app, user, current_stage, chosen_target, metrics, proposal)
+
+    writer = metrics.get('latest_writer')
+    cur_answers = list(((writer.payload or {}).get('answers') or []) if writer else [])
+    cur_answers = [str(cur_answers[i] if i < len(cur_answers) else '').strip() for i in range(12)]
+    q_labels = {
+        '0': '第 1 问 · 身份定位',
+        '3': '第 4 问 · 信任背书',
+        '4': '第 5 问 · 客户高频问题',
+        '7': '第 8 问 · 个人说话风格',
+    }
+    diff_items = []
+    for k in ('0', '3', '4', '7'):
+        after_text = proposal['suggested_answers'].get(k, '')
+        if not after_text:
+            continue
+        diff_items.append({
+            'index': int(k),
+            'label': q_labels[k],
+            'before': cur_answers[int(k)] or '（暂未填写）',
+            'after': after_text,
+        })
+
+    strengths: list[str] = []
+    if metrics['drafts_approved'] > 0:
+        strengths.append(f'已产出并过审 {metrics["drafts_approved"]} 篇内容，正在形成稳定专业输出节奏。')
+    if metrics['manual_edits_count'] > 0:
+        strengths.append(f'完成 {metrics["manual_edits_count"]} 篇人工手改打磨，已具备提炼个人语感的基础。')
+    if metrics['top_topics']:
+        strengths.append(f'高频深耕方向集中在「{"、".join(metrics["top_topics"][:4])}」，定位边界越来越清晰。')
+    if metrics['published_or_assets_count'] > 0:
+        strengths.append(f'已完成 {metrics["published_or_assets_count"]} 次媒体生成/发布实战，跑通了内容获客闭环。')
+    if not strengths:
+        strengths.append('当前处于起步积累阶段，先完成首份《老板说明书》并跑通前 3 篇过审稿件即可快速迈入「渐入佳境」。')
+
+    next_actions: list[str] = []
+    if not metrics['has_boss_manual']:
+        next_actions.append('先填写当前资历对应的核心问题，生成首份《老板说明书》（+25 成长值）。')
+    if metrics['drafts_approved'] < 3:
+        next_actions.append(f'去「选题库」挑 3 条小号高赞爆款调用写手并在「审稿」通过（当前 {metrics["drafts_approved"]}/3 篇）。')
+    if metrics['manual_edits_count'] < 3:
+        next_actions.append('在「审稿」中按自己的口语习惯手改几句正文，系统可据此提炼你的个人说话风格。')
+    if metrics['published_or_assets_count'] == 0:
+        next_actions.append('在「待发布任务」将过审稿生成视频或安排发布，加速向实战老手升级。')
+
+    analyzed_at = now()
+    report = {
+        **summary,
+        'analyzed_at': analyzed_at,
+        'writer_id': writer.id if writer else None,
+        'writer_version': (writer.payload or {}).get('version') if writer else None,
+        'writer_name': (writer.payload or {}).get('name') if writer else None,
+        'strengths': strengths,
+        'next_actions': next_actions,
+        'upgrade_proposal': {
+            **proposal,
+            'diff_items': diff_items,
+        },
+    }
+
+    # Cache last analysis timestamp/summary on career record if it exists
+    rec = get_career_record(db, user.id)
+    if rec is not None:
+        rec.payload = {
+            **(rec.payload or {}),
+            'last_analyzed_at': analyzed_at,
+            'last_growth_score': summary['growth_score'],
+            'last_recommended_stage': summary['recommended_stage'],
+        }
+        rec.updated_at = analyzed_at
+        db.flush()
+
+    return report
+
+
+def register(app, get_db, current, audit):
+    @app.get('/api/career/stages')
+    def list_career_stages():
+        return {'stages': public_stage_list()}
+
+    @app.get('/api/career/profile')
+    def get_career_profile(user=Depends(current), db=Depends(get_db)):
+        return {
+            **get_user_career_summary(db, user),
+            'stages': public_stage_list(),
+        }
+
+    @app.put('/api/career/stage')
+    def set_career_stage(data: SetCareerStageInput, user=Depends(current), db=Depends(get_db)):
+        metrics = compute_growth_metrics(db, user)
+        snapshot = {
+            'score': metrics['score'],
+            'drafts_approved': metrics['drafts_approved'],
+            'manual_edits_count': metrics['manual_edits_count'],
+        }
+        upsert_career_stage(db, user, data.stage, reason=data.reason or '主动切换职业级别', metrics_snapshot=snapshot)
+        audit(db, user, f'切换职业级别为{stage_meta(data.stage)["label"]}', user.id)
+        return {
+            **get_user_career_summary(db, user),
+            'stages': public_stage_list(),
+        }
+
+    @app.post('/api/career/analyze')
+    def analyze_career(data: AnalyzeGrowthInput, user=Depends(current), db=Depends(get_db)):
+        return analyze_user_growth(
+            db,
+            user,
+            app=app,
+            use_llm=bool(data.use_llm),
+            target_stage=data.target_stage,
+        )
+
+    @app.get('/api/career/starter-template')
+    def starter_template(stage: str = 'novice', industry: str = '', user=Depends(current)):
+        return build_stage_starter_answers(stage, industry=industry, user_name=user.name or user.username)
+
+    @app.post('/api/career/apply-upgrade')
+    def apply_career_upgrade(data: ApplyUpgradeInput, user=Depends(current), db=Depends(get_db)):
+        from .writer_profiles import (
+            change,
+            compiled_fields,
+            editable,
+            get_writer,
+            revision,
+            sync_owner_manual_knowledge,
+            validate_answers,
+            writer_view,
+        )
+
+        target = normalize_career_stage(data.target_stage)
+        if not target:
+            raise HTTPException(422, '目标职业级别无效')
+
+        metrics = compute_growth_metrics(db, user)
+        snapshot = {
+            'score': metrics['score'],
+            'drafts_approved': metrics['drafts_approved'],
+            'manual_edits_count': metrics['manual_edits_count'],
+            'published_or_assets_count': metrics['published_or_assets_count'],
+        }
+        upsert_career_stage(
+            db,
+            user,
+            target,
+            reason=f'基于内容沉淀分析升级至「{CAREER_STAGES[target]["label"]}」',
+            metrics_snapshot=snapshot,
+        )
+
+        updated_writer = None
+        writer_row = None
+        if data.writer_id:
+            writer_row = get_writer(db, user, data.writer_id, write=True)
+            editable(user, writer_row)
+            if data.expected_version is not None:
+                revision(writer_row, data.expected_version)
+        elif metrics.get('latest_writer') is not None:
+            cand = metrics['latest_writer']
+            if can_record(db, user, cand, write=True) and (cand.payload or {}).get('status') != 'archived':
+                try:
+                    editable(user, cand)
+                    writer_row = cand
+                except HTTPException:
+                    writer_row = None
+
+        if writer_row is not None and (data.answers_patch or (writer_row.payload or {}).get('career_stage') != target):
+            cur_payload = writer_row.payload or {}
+            cur_answers = list(cur_payload.get('answers') or [])
+            merged_answers = [str(cur_answers[i] if i < len(cur_answers) else '').strip() for i in range(12)]
+            for k, val in (data.answers_patch or {}).items():
+                try:
+                    idx = int(k)
+                except ValueError:
+                    continue
+                if 0 <= idx < 12 and isinstance(val, str) and val.strip():
+                    merged_answers[idx] = val.strip()[:5000]
+            # Fill stage defaults only for blank entries
+            for d_idx, d_val in (CAREER_STAGES[target].get('default_answers') or {}).items():
+                if not merged_answers[int(d_idx)]:
+                    merged_answers[int(d_idx)] = d_val
+
+            validated, limit = validate_answers(merged_answers, complete=False, career_stage=target)
+            patch_fields: dict[str, Any] = {
+                'answers': validated,
+                'word_limit': limit,
+                'career_stage': target,
+            }
+            req_indices = stage_required_indices(target, (0, 1, 2, 4, 6, 7))
+            can_compile = bool(data.regenerate_manual and all(validated[i] for i in req_indices))
+            if can_compile:
+                active = user.role in ('admin', 'leader')
+                patch_fields['status'] = 'active' if active else 'compiled'
+                if active:
+                    patch_fields['approved_by'] = user.id
+                patch_fields.update(
+                    compiled_fields(
+                        db,
+                        db.get(User, writer_row.owner_id) or user,
+                        writer_row.id,
+                        {**cur_payload, **patch_fields},
+                    )
+                )
+            else:
+                patch_fields['status'] = 'stale' if cur_payload.get('skill_text') else 'draft'
+            change(writer_row, patch_fields)
+            sync_owner_manual_knowledge(db, writer_row)
+            updated_writer = writer_view(db, user, writer_row)
+
+        audit(db, user, f'升级老板人设至{CAREER_STAGES[target]["label"]}', writer_row.id if writer_row else user.id)
+        return {
+            'profile': get_user_career_summary(db, user),
+            'writer': updated_writer,
+        }

@@ -46,6 +46,7 @@ import {
 import AgentDeployModal from "./components/AgentDeployModal";
 import NodeCommandsModal from "./components/NodeCommandsModal";
 import { useLocalNodeStatus } from "./components/LocalNodeDeployBanner";
+import { CareerStageBadge, getCareerStageMeta } from "./components/CareerStageKit";
 import { probeLocalAgentHealth } from "./api";
 import Login from "./pages/Login";
 import { canUseFeature, clearRowsCache } from "./context";
@@ -327,7 +328,8 @@ export default function App() {
         if (!active) return;
         setMe(current => current && current.id === user.id &&
           current.role === user.role && current.data_revision === user.data_revision &&
-          JSON.stringify(current.features) === JSON.stringify(user.features) ? current : user);
+          JSON.stringify(current.features) === JSON.stringify(user.features) &&
+          JSON.stringify(current.career) === JSON.stringify(user.career) ? current : user);
       }).catch(() => {}).finally(() => {
         inFlight = false;
       });
@@ -632,11 +634,14 @@ export default function App() {
   if (!me)
     return (
       <Login
-        onLogin={(u) => {
+        onLogin={(u, pickedStage) => {
           const rawHash = location.hash.slice(1).split("?")[0];
           const requested = rawHash ? currentPage() : "";
           const canKeepRequested = Boolean(requested && canUseFeature(u, requested));
-          if (u.role !== "admin" && (!rawHash || rawHash === "dashboard" || !canKeepRequested)) {
+          if (pickedStage && canUseFeature(u, "writers") && (!rawHash || rawHash === "dashboard")) {
+            location.hash = "writers";
+            setPage("writers");
+          } else if (u.role !== "admin" && (!rawHash || rawHash === "dashboard" || !canKeepRequested)) {
             const landing = canUseFeature(u, "help")
               ? "help"
               : (ALL.find(([id]) => canUseFeature(u, id as string))?.[0] as string | undefined);
@@ -652,6 +657,10 @@ export default function App() {
             }
           }
           setMe(u);
+          if (pickedStage) {
+            const meta = getCareerStageMeta(pickedStage);
+            notify(`已按「${meta.label}」匹配${meta.personaMode}，可立即查看或生成专属老板说明书`);
+          }
         }}
       />
     );
@@ -1067,6 +1076,14 @@ export default function App() {
               <RefreshCw size={17} className={refreshing ? "spin" : undefined} />
             </button>
             <span className="header-divider" />
+            {me.career?.stage && (
+              <CareerStageBadge
+                stage={me.career.stage}
+                canUpgrade={Boolean(me.career.can_upgrade)}
+                compact
+                onClick={can("writers") ? () => go("writers") : undefined}
+              />
+            )}
             <div className="avatar">{me.name.slice(0, 1)}</div>
             <div className="user-summary">
               {me.name}
