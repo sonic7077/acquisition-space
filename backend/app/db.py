@@ -74,6 +74,7 @@ class ExecutorNode(Base):
     provider: Mapped[str] = mapped_column(String, default='vcat')
     node_scope: Mapped[str] = mapped_column(String, index=True)  # server_direct | server_relay | client_local
     owner_user_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    machine_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     transport_mode: Mapped[str] = mapped_column(String)  # direct_http | agent_relay
     mcp_url: Mapped[str | None] = mapped_column(String, nullable=True)
     token_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -448,6 +449,7 @@ def database(path):
         added_cols: set[tuple[str, str]] = set()
         for table, column, col_type in (
             ('executor_nodes', 'owner_user_id', 'TEXT'),
+            ('executor_nodes', 'machine_id', 'TEXT'),
             ('executor_nodes', 'last_heartbeat_at', 'TEXT'),
             ('executor_nodes', 'created_at', 'TEXT'),
             ('executor_nodes', 'updated_at', 'TEXT'),
@@ -513,6 +515,8 @@ def database(path):
             if column not in cols:
                 conn.exec_driver_sql(f'ALTER TABLE {table} ADD COLUMN {column} {col_type}')
                 added_cols.add((table, column))
+        if ('executor_nodes', 'machine_id') in added_cols:
+            conn.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_executor_nodes_machine_id ON executor_nodes (machine_id)')
         # Migrate legacy platform_accounts where node_id had NOT NULL constraint
         pa_info = conn.exec_driver_sql('PRAGMA table_info(platform_accounts)').fetchall()
         node_id_col = next((row for row in pa_info if row[1] == 'node_id'), None)

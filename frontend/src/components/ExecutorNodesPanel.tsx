@@ -347,6 +347,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
           `acq-vcat-agent://repair?server=${encodeURIComponent(window.location.origin)}` +
           `&code=${encodeURIComponent(String(pair.pair_code || ""))}` +
           `&name=${encodeURIComponent(String(repairNode.name || "本机执行端"))}` +
+          `&replace_node_id=${encodeURIComponent(String(repairNode.id || ""))}` +
           `&action=rebind_pair`;
         window.location.href = url;
         setLocalCheck((prev) => ({
@@ -375,6 +376,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
             pair_code: pair.pair_code,
             node_name: repairNode.name || "本机执行端",
             mcp_token: repairMcpToken.trim() || undefined,
+            replace_node_id: repairNode.id,
             force_rebind: true,
           }),
         });

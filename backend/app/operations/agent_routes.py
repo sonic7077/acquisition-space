@@ -40,6 +40,8 @@ class AgentRegisterInput(BaseModel):
     supports_self_uninstall: bool | None = Field(default=None)
     install_kind: str | None = Field(default=None, max_length=32)
     local_port: int | None = Field(default=None, ge=1024, le=65535)
+    machine_id: str | None = Field(default=None, max_length=128)
+    replace_node_id: str | None = Field(default=None, max_length=120)
 
 
 class AgentHeartbeatInput(BaseModel):
@@ -49,6 +51,16 @@ class AgentHeartbeatInput(BaseModel):
     node_name: str | None = Field(default=None, max_length=80)
     local_port: int | None = Field(default=None, ge=1024, le=65535)
     accounts_snapshot: list[dict[str, Any]] | None = None
+    machine_id: str | None = Field(default=None, max_length=128)
+
+
+def _normalize_machine_id(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = "".join(ch for ch in raw.strip() if ch.isprintable() and not ch.isspace())
+    if not cleaned:
+        return None
+    return cleaned[:128]
 
 
 class AgentProgressInput(BaseModel):
@@ -186,7 +198,10 @@ def register_agent_routes(app):
     @app.post("/internal/agents/register")
     def register_agent(data: AgentRegisterInput):
         code_hash = hashlib.sha256(data.pair_code.strip().encode()).hexdigest()
+        clean_machine_id = _normalize_machine_id(data.machine_id)
+        clean_replace_id = (data.replace_node_id or "").strip() or None
         revoked_ids: list[str] = []
+        notify_ids: list[str] = []
         with app.state.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             pair = db.scalar(select(AgentPairCode).where(AgentPairCode.code_hash == code_hash))
@@ -195,21 +210,64 @@ def register_agent_routes(app):
 
             owner_id = pair.owner_user_id or pair.created_by
             node_scope = (getattr(pair, "node_scope", None) or "client_local").strip() or "client_local"
-            # User ↔ ExecutorNode is 1:N: allow multiple local nodes across devices without revoking existing ones.
-            # If the user has no default active client_local node yet, mark this newly registered node as default.
+            ts = now()
+
+            # 1. Explicit replace_node_id (rebind_pair / protocol_repair): reuse in-place when owned by same user
+            #    and not conflicting with a different known physical machine.
+            reused_node: ExecutorNode | None = None
+            if clean_replace_id and owner_id:
+                cand = db.get(ExecutorNode, clean_replace_id)
+                if (
+                    cand is not None
+                    and cand.transport_mode == "agent_relay"
+                    and cand.node_scope == node_scope
+                    and cand.owner_user_id == owner_id
+                    and (not cand.machine_id or not clean_machine_id or cand.machine_id == clean_machine_id)
+                ):
+                    reused_node = cand
+
+            # 2. Idempotent reuse by (owner_user_id, machine_id): same user re-pairing on the same physical machine
+            #    rotates credentials in-place instead of inserting duplicate ExecutorNode records.
+            if reused_node is None and owner_id and clean_machine_id:
+                same_machine_rows = list(
+                    db.scalars(
+                        select(ExecutorNode).where(
+                            ExecutorNode.owner_user_id == owner_id,
+                            ExecutorNode.node_scope == node_scope,
+                            ExecutorNode.transport_mode == "agent_relay",
+                            ExecutorNode.machine_id == clean_machine_id,
+                        )
+                    )
+                )
+                if same_machine_rows:
+                    same_machine_rows.sort(
+                        key=lambda row: (
+                            1 if row.status != "revoked" else 0,
+                            1 if row.is_default else 0,
+                            row.last_heartbeat_at or "",
+                            row.created_at or "",
+                        ),
+                        reverse=True,
+                    )
+                    reused_node = same_machine_rows[0]
+
+            # User ↔ ExecutorNode is 1:N across distinct machines: keep other machines active.
+            # If the user has no other active default client_local node yet, mark this node as default.
             has_default = False
             if owner_id and node_scope == "client_local":
-                existing_default = db.scalar(
-                    select(ExecutorNode.id).where(
-                        ExecutorNode.owner_user_id == owner_id,
-                        ExecutorNode.node_scope == "client_local",
-                        ExecutorNode.status != "revoked",
-                        ExecutorNode.is_default.is_(True),
-                    ).limit(1)
+                default_stmt = select(ExecutorNode.id).where(
+                    ExecutorNode.owner_user_id == owner_id,
+                    ExecutorNode.node_scope == "client_local",
+                    ExecutorNode.status != "revoked",
+                    ExecutorNode.is_default.is_(True),
                 )
+                if reused_node is not None:
+                    default_stmt = default_stmt.where(ExecutorNode.id != reused_node.id)
+                existing_default = db.scalar(default_stmt.limit(1))
                 has_default = existing_default is not None
 
             raw_secret = "vcat_node_" + secrets.token_urlsafe(32)
+            new_secret_hash = hashlib.sha256(raw_secret.encode()).hexdigest()
             caps: dict[str, Any] = {}
             if data.local_port:
                 caps["local_port"] = int(data.local_port)
@@ -221,32 +279,60 @@ def register_agent_routes(app):
                 caps["supports_self_uninstall"] = bool(data.supports_self_uninstall)
             if data.install_kind:
                 caps["install_kind"] = data.install_kind.strip()[:32]
-            node = ExecutorNode(
-                id=uid(),
-                name=(data.node_name or pair.label or "本机执行端").strip()[:80],
-                node_scope=node_scope,
-                owner_user_id=owner_id,
-                transport_mode="agent_relay",
-                secret_hash=hashlib.sha256(raw_secret.encode()).hexdigest(),
-                status="online",
-                vcat_version=data.vcat_version,
-                capabilities_json=caps,
-                is_default=(bool(owner_id) and node_scope == "client_local" and not has_default),
-                last_heartbeat_at=now(),
-            )
-            pair.used_at = now()
-            db.add(node)
+            if clean_machine_id:
+                caps["machine_id"] = clean_machine_id
+
+            if reused_node is not None:
+                incoming_name = (data.node_name or "").strip()
+                if incoming_name and (not reused_node.name or incoming_name != "本机执行端"):
+                    reused_node.name = incoming_name[:80]
+                elif not reused_node.name:
+                    reused_node.name = (pair.label or "本机执行端").strip()[:80]
+                if clean_machine_id:
+                    reused_node.machine_id = clean_machine_id
+                reused_node.secret_hash = new_secret_hash
+                reused_node.status = "online"
+                reused_node.revoked_at = None
+                reused_node.vcat_version = data.vcat_version
+                merged_caps = dict(reused_node.capabilities_json or {})
+                merged_caps.update(caps)
+                reused_node.capabilities_json = merged_caps
+                if owner_id and node_scope == "client_local" and not has_default:
+                    reused_node.is_default = True
+                reused_node.last_heartbeat_at = ts
+                reused_node.updated_at = ts
+                node = reused_node
+                notify_ids.append(node.id)
+            else:
+                node = ExecutorNode(
+                    id=uid(),
+                    name=(data.node_name or pair.label or "本机执行端").strip()[:80],
+                    node_scope=node_scope,
+                    owner_user_id=owner_id,
+                    machine_id=clean_machine_id,
+                    transport_mode="agent_relay",
+                    secret_hash=new_secret_hash,
+                    status="online",
+                    vcat_version=data.vcat_version,
+                    capabilities_json=caps,
+                    is_default=(bool(owner_id) and node_scope == "client_local" and not has_default),
+                    last_heartbeat_at=ts,
+                )
+                db.add(node)
+            pair.used_at = ts
             db.commit()
             result = {
                 "node_id": node.id,
                 "node_name": node.name,
                 "node_scope": node.node_scope,
                 "owner_user_id": node.owner_user_id,
+                "machine_id": node.machine_id,
                 "node_secret": raw_secret,
                 "is_default": bool(node.is_default),
+                "reused": bool(reused_node is not None),
                 "revoked_old_nodes": len(revoked_ids),
             }
-        for rid in revoked_ids:
+        for rid in [*revoked_ids, *notify_ids]:
             relay_bus.notify_command(rid)
         return result
 
@@ -266,6 +352,9 @@ def register_agent_routes(app):
             row.vcat_version = data.vcat_version
             row.last_heartbeat_at = now()
             incoming_caps = data.capabilities if isinstance(data.capabilities, dict) else {}
+            incoming_machine_id = _normalize_machine_id(data.machine_id or incoming_caps.get("machine_id"))
+            if incoming_machine_id:
+                row.machine_id = incoming_machine_id
             merged_caps = dict(row.capabilities_json or {})
             if incoming_caps:
                 merged_caps.update(incoming_caps)
@@ -275,6 +364,10 @@ def register_agent_routes(app):
                 merged_caps["supports_self_uninstall"] = bool(incoming_caps.get("supports_self_uninstall", False))
                 if "agent_version" not in incoming_caps:
                     merged_caps.pop("agent_version", None)
+            if incoming_machine_id:
+                merged_caps["machine_id"] = incoming_machine_id
+            elif row.machine_id:
+                merged_caps["machine_id"] = row.machine_id
             merged_caps["mcp_ready"] = bool(data.mcp_ready)
             if data.mcp_ready:
                 merged_caps["mcp_error"] = None
@@ -334,6 +427,7 @@ def register_agent_routes(app):
                 "node_id": row.id,
                 "node_name": row.name,
                 "status": row.status,
+                "machine_id": row.machine_id,
                 "accounts_synced": synced_accounts,
                 "accounts_changed": status_changed,
             }
