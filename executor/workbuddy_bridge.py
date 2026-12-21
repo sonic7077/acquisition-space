@@ -1238,14 +1238,20 @@ def launch_workbuddy_with_prompt(prompt: str = "") -> dict[str, Any]:
     clean_prompt = str(prompt or "").strip()
     if clean_prompt:
         try:
+            utf8_bytes = clean_prompt.encode("utf-8")
             if sys_name == "darwin":
-                subprocess.run(["pbcopy"], input=clean_prompt, text=True, timeout=5, check=True)
+                clip_env = {**os.environ, "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8", "LC_CTYPE": "UTF-8"}
+                subprocess.run(["pbcopy"], input=utf8_bytes, env=clip_env, timeout=5, check=True)
                 copied = True
             elif sys_name.startswith("win"):
                 subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", "Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
-                    input=clean_prompt,
-                    text=True,
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+                    ],
+                    input=utf8_bytes,
                     timeout=5,
                     check=True,
                 )
@@ -1253,7 +1259,7 @@ def launch_workbuddy_with_prompt(prompt: str = "") -> dict[str, Any]:
             else:
                 for clip_cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"]):
                     if shutil.which(clip_cmd[0]):
-                        subprocess.run(clip_cmd, input=clean_prompt, text=True, timeout=5, check=True)
+                        subprocess.run(clip_cmd, input=utf8_bytes, timeout=5, check=True)
                         copied = True
                         break
         except Exception:

@@ -71,6 +71,40 @@ function daysAgoDate(days: number): string {
   return d.toLocaleDateString("en-CA", { timeZone: "Asia/Shanghai" });
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  const value = String(text || "");
+  if (!value) return false;
+  if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+      // Fallback to DOM textarea copy below
+    }
+  }
+  if (typeof document !== "undefined") {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = value;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.left = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, value.length);
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (ok) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
 function buildWorkbuddyExportPrompt(opts: {
   saveDir: string;
   timeMode: "recent_days" | "since_date";
@@ -95,8 +129,8 @@ function buildWorkbuddyExportPrompt(opts: {
 
   const scopeDesc =
     cleanTags.length > 0
-      ? `微信通讯录标签为「${cleanTags.join("、")}」的联系人`
-      : "微信通讯录中打有任意客户标签的联系人";
+      ? `微信通讯录标签为「${cleanTags.join("、")}」的个人联系人`
+      : "微信通讯录中打有任意客户标签的个人联系人";
   const tagQueryArg = cleanTags.length > 0 ? `--tags "${cleanTags.join(",")}"` : "--all-tagged";
 
   const bUrl = (opts.bootstrapUrl || "").trim();
@@ -110,15 +144,15 @@ function buildWorkbuddyExportPrompt(opts: {
     : `0. 【缺失或旧版技能自动安装/升级】若本机尚未安装最新版 wechat-4x-decrypt v1.2.1（含 scripts/query_contacts_by_tag.py 与十类文件自动归档 scripts/prepare_files.py），请先调用 MCP 工具 crm_install_wechat_decrypt_skill（force=true）自动拉取并升级该技能后再继续。\n`;
 
   return (
-    `请使用 wechat-4x-decrypt 技能（v1.2.1），在微信保持登录的状态下，严格只根据「微信通讯录标签」导出 ${timeDesc} 内 ${scopeDesc} 的微信聊天记录与往来文件：\n` +
+    `请使用 wechat-4x-decrypt 技能（v1.2.1），在微信保持登录的状态下，严格只根据「微信通讯录标签」导出 ${timeDesc} 内 ${scopeDesc} 的微信聊天记录、图片与分类往来文件：\n` +
     precheckLine +
-    `1. 【仅按微信标签精准识别】解密数据库后，必须运行 \`python scripts/query_contacts_by_tag.py --decrypted-dir decrypted ${tagQueryArg} --json\` 从 contact.db（contact_label 表 + contact.extra_buffer 标签关联）精确筛出打了对应微信标签的联系人 wxid 与标签列表；严禁使用 query_messages.py --keywords 搜索聊天内容关键词，严禁按备注名或昵称模糊匹配，也不要导出任何群聊或未打对应标签的联系人；\n` +
-    `2. 【三大媒体完整处理：语音转写 + 图片解密 + 其他文件分类归类整理】对每位命中标签的联系人，依次执行：\n` +
+    `1. 【仅按微信通讯录标签筛选个人客户，严禁按聊天关键词或导出群聊】解密数据库后，必须运行 \`python scripts/query_contacts_by_tag.py --decrypted-dir decrypted ${tagQueryArg} --json\` 从 contact.db（contact_label 表 + contact.extra_buffer 标签关联）精确筛出打了对应微信标签的个人联系人 wxid 与标签列表；严禁使用 query_messages.py --keywords 搜索聊天内容关键词，严禁按备注名或昵称模糊匹配，严禁导出任何微信群聊（*@chatroom）或未打对应标签的联系人；若无命中个人联系人则直接结束汇报，绝不退回关键词搜索；\n` +
+    `2. 【三大媒体完整处理：语音转写 + 图片解密 + 其他往来文件十类分类提取】对每位命中标签的个人联系人（不得传 --flat 或 --no-files），依次执行：\n` +
     `   - 语音转文字：若含语音消息，运行 \`prepare_voices.py\` 并调用 \`AudioTranscribe\` 按天转写回填；\n` +
-    `   - 图片解密配对：运行 \`prepare_images.py\` 解密 .dat(V2) 图片到 \`"${outDir}/<客户显示名>/images/"\`；\n` +
-    `   - 其他往来文件分类整理：运行 \`prepare_files.py ${sinceArg} --out-dir "${outDir}/<客户显示名>"\`，自动提取 PDF/Office/视频/压缩包/分享链接并按十类业务与文件类型归入 \`"${outDir}/<客户显示名>/files/<分类目录>/"\` 及生成 \`文件分类归档清单.md\`；\n` +
-    `3. 每位命中标签的客户单独存放在目录 "${outDir}" 下的同名子文件夹中（调用 export_chat.py 时传 ${sinceArg} --out-dir "${outDir}/<客户显示名>" --name "<客户显示名>" --tags "<该客户命中的微信标签>"）；\n` +
-    `4. 导出完成后简要汇报本次按微信标签命中的客户名称、对应微信标签、消息条数以及分类归档的图片与文件概况即可。`
+    `   - 图片解密配对：运行 \`prepare_images.py --decrypted-dir decrypted --session <该联系人wxid> --out-dir "${outDir}/<客户显示名>"\` 解密 .dat(V2) 图片到 \`"${outDir}/<客户显示名>/images/"\`（供 CRM 自动 OCR 识别）；\n` +
+    `   - 往来文件分类下载整理：运行 \`prepare_files.py --decrypted-dir decrypted --session <该联系人wxid> ${sinceArg} --out-dir "${outDir}/<客户显示名>"\`，自动提取微信已缓存的 PDF/Word/Excel/PPT/ZIP/音视频/分享链接，并按十类（体检与医疗、保单与核保理赔、方案与计划书、身份与资质证件、合同与财务票据、表格与数据、演示与讲义、文档与资料、音视频与媒体、压缩包与附件）归类存至 \`"${outDir}/<客户显示名>/files/<分类目录>/"\` 及生成 \`文件分类归档清单.md\`；\n` +
+    `3. 每位命中标签的个人客户单独存放在目录 "${outDir}" 下的同名子文件夹中（调用 export_chat.py 时传 \`--decrypted-dir decrypted --session <该联系人wxid> ${sinceArg} --out-dir "${outDir}/<客户显示名>" --name "<客户显示名>" --tags "<该客户命中的微信标签>"\`）；\n` +
+    `4. 导出完成后简要汇报本次按微信标签命中的个人客户名称、对应微信标签、消息条数、各类文件归档数量（如存在微信本地尚未点开下载的原件文件也请一并列出提醒）。`
   );
 }
 
@@ -130,6 +164,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [syncingDaily, setSyncingDaily] = useState(false);
   const [installingSkill, setInstallingSkill] = useState(false);
   const [pickingDir, setPickingDir] = useState(false);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
 
   // Local OS & bridge detection
   const [clientOs, setClientOs] = useState<"windows" | "macos">(() => detectClientOs());
@@ -268,22 +303,44 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   }, [bootstrapUrl, clientOs]);
 
   async function handleCopyMcpInstallPrompt() {
+    const copiedInBrowser = await copyTextToClipboard(mcpInstallPrompt);
+    const shortcut = clientOs === "windows" ? "Ctrl+V" : "Cmd+V";
     try {
       if (bridgeSource === "agent" && agentProbe?.supports_workbuddy_mcp) {
-        const res = await callLocalAgent<Row>("/local/workbuddy/launch", { prompt: mcpInstallPrompt });
-        c.notify(res?.message || "已复制自动安装指令并唤起 WorkBuddy，直接粘贴发送即可让 WorkBuddy 自动装好技能！");
+        const res = await callLocalAgent<Row>("/local/workbuddy/launch", {
+          prompt: copiedInBrowser ? "" : mcpInstallPrompt,
+        });
+        const okCopy = copiedInBrowser || Boolean(res?.copied_to_clipboard);
+        c.notify(
+          okCopy
+            ? `已复制自动安装指令到剪贴板并唤起 WorkBuddy，直接按 ${shortcut} 粘贴发送即可自动装好技能！`
+            : "已唤起 WorkBuddy，但剪贴板写入受限，请手动复制指令发送给 WorkBuddy",
+        );
         return;
       }
       if (isLoopbackPage()) {
-        const res = await post("/crm/wechat-sync/local-host/launch-workbuddy", { prompt: mcpInstallPrompt });
-        c.notify(res?.message || "已复制自动安装指令并唤起 WorkBuddy，直接粘贴发送即可让 WorkBuddy 自动装好技能！");
+        const res = await post("/crm/wechat-sync/local-host/launch-workbuddy", {
+          prompt: copiedInBrowser ? "" : mcpInstallPrompt,
+        });
+        const okCopy = copiedInBrowser || Boolean(res?.copied_to_clipboard);
+        c.notify(
+          okCopy
+            ? `已复制自动安装指令到剪贴板并唤起 WorkBuddy，直接按 ${shortcut} 粘贴发送即可自动装好技能！`
+            : "已唤起 WorkBuddy，但剪贴板写入受限，请手动复制指令发送给 WorkBuddy",
+        );
         return;
       }
-      await navigator.clipboard?.writeText(mcpInstallPrompt);
-      c.notify("已复制一句话安装指令！直接发给 WorkBuddy，它会自动通过 MCP/自举脚本安装好 wechat-4x-decrypt 技能");
+      c.notify(
+        copiedInBrowser
+          ? "已复制一句话安装指令！直接发给 WorkBuddy，它会自动通过 MCP/自举脚本安装好 wechat-4x-decrypt 技能"
+          : "浏览器限制自动复制，请手动全选指令复制发给 WorkBuddy",
+      );
     } catch {
-      void navigator.clipboard?.writeText(mcpInstallPrompt);
-      c.notify("已复制一句话安装指令，直接发给本机 WorkBuddy 即可自动完成安装");
+      c.notify(
+        copiedInBrowser
+          ? `已复制一句话安装指令到剪贴板，打开本机 WorkBuddy 按 ${shortcut} 粘贴即可自动完成安装`
+          : "未能自动复制指令，请手动全选下方指令后复制",
+      );
     }
   }
 
@@ -374,27 +431,74 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
     }
   }
 
+  function flashCopiedBadge() {
+    setCopiedPrompt(true);
+    window.setTimeout(() => setCopiedPrompt(false), 2500);
+  }
+
+  async function handleCopyPromptOnly() {
+    const ok = await copyTextToClipboard(schedulePrompt);
+    if (ok) {
+      flashCopiedBadge();
+      c.notify("已复制定时任务指令到剪贴板");
+    } else {
+      c.notify("当前页面无法自动写入剪贴板，请直接选中下方指令框复制");
+    }
+  }
+
   async function handleCopyAndOpenWorkbuddy() {
+    // 1. Copy IMMEDIATELY inside the browser click gesture BEFORE any await or WorkBuddy stealing focus!
+    const copiedInBrowser = await copyTextToClipboard(schedulePrompt);
+    if (copiedInBrowser) {
+      flashCopiedBadge();
+    }
+    const shortcut = clientOs === "windows" ? "Ctrl+V" : "Cmd+V";
+
+    // 2. Save user preferences in background without blocking clipboard/launch
+    void put("/crm/wechat-sync/config", {
+      local_export_dir: saveDir.trim() || undefined,
+      whitelist_tags: selectedTags,
+    }).catch(() => {});
+
+    // 3. Bring WorkBuddy to foreground (only ask local bridge to write clipboard if browser copy failed!)
     try {
-      await put("/crm/wechat-sync/config", {
-        local_export_dir: saveDir.trim() || undefined,
-        whitelist_tags: selectedTags,
-      }).catch(() => {});
       if (bridgeSource === "agent" && agentProbe?.supports_workbuddy_mcp) {
-        const res = await callLocalAgent<Row>("/local/workbuddy/launch", { prompt: schedulePrompt });
-        c.notify(res?.message || "已复制定时指令并打开 WorkBuddy，请粘贴到 WorkBuddy「定时任务」保存");
+        const res = await callLocalAgent<Row>("/local/workbuddy/launch", {
+          prompt: copiedInBrowser ? "" : schedulePrompt,
+        });
+        const okCopy = copiedInBrowser || Boolean(res?.copied_to_clipboard);
+        if (okCopy && !copiedInBrowser) flashCopiedBadge();
+        c.notify(
+          okCopy
+            ? `已复制定时指令到剪贴板并打开 WorkBuddy，请直接按 ${shortcut} 粘贴到 WorkBuddy「定时任务」保存`
+            : "已打开 WorkBuddy，但自动复制未生效，请点击「仅复制指令」或手动选中下方文案复制",
+        );
         return;
       }
       if (isLoopbackPage()) {
-        const res = await post("/crm/wechat-sync/local-host/launch-workbuddy", { prompt: schedulePrompt });
-        c.notify(res?.message || "已复制定时指令并打开 WorkBuddy，请粘贴到 WorkBuddy「定时任务」保存");
+        const res = await post("/crm/wechat-sync/local-host/launch-workbuddy", {
+          prompt: copiedInBrowser ? "" : schedulePrompt,
+        });
+        const okCopy = copiedInBrowser || Boolean(res?.copied_to_clipboard);
+        if (okCopy && !copiedInBrowser) flashCopiedBadge();
+        c.notify(
+          okCopy
+            ? `已复制定时指令到剪贴板并打开 WorkBuddy，请直接按 ${shortcut} 粘贴到 WorkBuddy「定时任务」保存`
+            : "已打开 WorkBuddy，但自动复制未生效，请点击「仅复制指令」或手动选中下方文案复制",
+        );
         return;
       }
-      await navigator.clipboard?.writeText(schedulePrompt);
-      c.notify("已复制定时导出指令！请打开本机 WorkBuddy，粘贴到「定时任务」或对话框中即可");
+      c.notify(
+        copiedInBrowser
+          ? `已复制定时导出指令到剪贴板！请打开本机 WorkBuddy，按 ${shortcut} 粘贴到「定时任务」或对话框中即可`
+          : "浏览器限制自动写入剪贴板，请直接全选下方指令框按快捷键复制",
+      );
     } catch {
-      void navigator.clipboard?.writeText(schedulePrompt);
-      c.notify("已复制定时导出指令，请粘贴到本机 WorkBuddy「定时任务」中");
+      c.notify(
+        copiedInBrowser
+          ? `已复制定时导出指令到剪贴板，请手动打开本机 WorkBuddy 按 ${shortcut} 粘贴到「定时任务」中`
+          : "未能自动复制并打开 WorkBuddy，请直接全选下方指令框复制",
+      );
     }
   }
 
@@ -802,15 +906,19 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
               <div style={{ display: "flex", gap: 8 }}>
                 <button
                   type="button"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(schedulePrompt);
-                    c.notify("已复制定时任务指令");
-                  }}
+                  onClick={() => void handleCopyPromptOnly()}
+                  data-testid="wb-copy-prompt-only-btn"
                 >
-                  <Copy size={13} /> 仅复制指令
+                  {copiedPrompt ? <CheckCircle2 size={13} /> : <Copy size={13} />}{" "}
+                  {copiedPrompt ? "已复制指令" : "仅复制指令"}
                 </button>
-                <button type="button" className="primary" onClick={() => void handleCopyAndOpenWorkbuddy()}>
-                  <ExternalLink size={13} /> 复制指令并打开 WorkBuddy
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => void handleCopyAndOpenWorkbuddy()}
+                  data-testid="wb-copy-and-open-btn"
+                >
+                  <ExternalLink size={13} /> {copiedPrompt ? "已复制并打开 WorkBuddy" : "复制指令并打开 WorkBuddy"}
                 </button>
               </div>
             </div>
