@@ -202,11 +202,26 @@ export default function CrmCustomers(
   }
 
   async function handleDeleteCustomer(id: string) {
-    if (!confirm("确定删除该客户档案吗？（共享知识库已归档的文档将保留）")) return;
-    await c.run(() => del(`/crm/customers/${encodeURIComponent(id)}`), "已删除客户档案");
+    if (!confirm("确定彻底删除该客户档案吗？（将同步删除关联的跟进沟通文字、知识库 7-客户档案 专属文件夹、往来文件以及本地导出目录）")) return;
+    await c.run(() => del(`/crm/customers/${encodeURIComponent(id)}`), "已彻底删除该客户及关联文件夹、文件与沟通记录");
     setSelectedId("");
     setDetail(null);
     loadList(false);
+  }
+
+  async function handlePurgeUntaggedCustomers() {
+    if (!confirm("确定一键清理所有来源为非微信标签的客户（含群聊与无标签联系人），以及与之关联的知识库文件夹、往来文件、跟进沟通文字和本地导出目录吗？")) {
+      return;
+    }
+    const res = await c.run(
+      () => post("/crm/customers/purge-untagged", { remove_local_export_dir: true }),
+      "已彻底清理所有非微信标签客户及关联文件夹与文字记录",
+    );
+    if (res) {
+      setSelectedId("");
+      setDetail(null);
+      loadList(false);
+    }
   }
 
   async function submitFollowup() {
@@ -443,6 +458,7 @@ export default function CrmCustomers(
       const res = await syncLocalWechatFolderDaily(
         {
           contact_filter: onlyCurrentCustomer && customer?.wechat_name ? String(customer.wechat_name) : "",
+          strict_tag_only: true,
         },
         (p) => setSyncProgress(p),
       );
@@ -484,6 +500,13 @@ export default function CrmCustomers(
     }
   }
 
+  const untaggedCount = customers.filter(
+    (r) =>
+      String(r.wechat_id || "").toLowerCase().endsWith("@chatroom") ||
+      !Array.isArray(r.wechat_tags) ||
+      r.wechat_tags.length === 0,
+  ).length;
+
   return (
     <>
       <div className="crm-master-detail">
@@ -492,10 +515,20 @@ export default function CrmCustomers(
           <div className="crm-list-pane-head">
             <strong style={{ fontSize: 15 }}>客户列表（{customers.length}）</strong>
             <div className="crm-list-pane-actions">
+              {untaggedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handlePurgeUntaggedCustomers()}
+                  title="一键清理非微信标签来源的客户（含群聊与未打标签会话）及关联文件夹、文件与沟通记录"
+                  style={{ color: "#b91c1c", borderColor: "#fecaca", background: "#fef2f2" }}
+                >
+                  <Trash2 size={13} /> 清理非标签 ({untaggedCount})
+                </button>
+              )}
               <button
                 onClick={() => void handleSyncWechatFolder(false)}
                 disabled={syncingFolder}
-                title="实时读取约定文件夹中的客户微信聊天记录，分析客户想法意图并按天导入跟进"
+                title="仅按微信通讯录标签实时读取约定文件夹中的客户聊天记录，分析想法意图并按天导入跟进"
                 data-testid="crm-sync-folder-btn"
               >
                 <RefreshCw size={13} />{" "}
@@ -577,7 +610,11 @@ export default function CrmCustomers(
                 >
                   <div className="crm-row-title">
                     <strong>{row.name || row.wechat_name}</strong>
-                    <span className="crm-chip teal">{row.source || "微信私域"}</span>
+                    <span className="crm-chip teal">
+                      {Array.isArray(row.wechat_tags) && row.wechat_tags.length > 0
+                        ? row.wechat_tags[0]
+                        : row.source || "微信私域"}
+                    </span>
                   </div>
                   <div className="crm-row-sub">
                     微信：{row.wechat_name} · {row.follow_level} · {row.deal_status}

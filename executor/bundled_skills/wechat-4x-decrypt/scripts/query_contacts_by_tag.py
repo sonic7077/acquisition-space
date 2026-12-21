@@ -415,7 +415,7 @@ def main() -> int:
     if not wanted and not args.all_tagged:
         ap.error("请通过 --tags 指定至少一个微信标签，或传 --all-tagged / --list-tags")
 
-    wanted_low = {w.lower(): w for w in wanted}
+    wanted_low = [w.lower() for w in wanted]
     matched_contacts: list[dict[str, Any]] = []
     for c in contacts:
         ctags = c["all_tags"]
@@ -424,7 +424,11 @@ def main() -> int:
         if args.all_tagged and not wanted_low:
             hits = list(ctags)
         else:
-            hits = [t for t in ctags if t.lower() in wanted_low]
+            # Match strictly against WeChat Contact Label names only (supports e.g. `--tags 抖音` matching label `抖音` or `抖音客户`)
+            hits = [
+                t for t in ctags
+                if any(t.lower() == w or w in t.lower() for w in wanted_low)
+            ]
         if not hits:
             continue
         matched_contacts.append(

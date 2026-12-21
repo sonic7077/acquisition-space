@@ -7,6 +7,7 @@ import hmac
 from pathlib import Path, PurePosixPath
 import re
 import secrets
+import shutil
 from typing import Any
 
 from fastapi import HTTPException
@@ -15,7 +16,14 @@ from sqlalchemy import select
 
 from ..db import Record, User, as_record, business_today, live_record, mark_deleted, now, uid
 from ..knowledge import shared_documents, text_from
-from ..knowledge_categories import ensure_customer_category, is_customer_category
+from ..knowledge_categories import (
+    CUSTOMER_ROOT_ID,
+    ensure_customer_category,
+    get_user_tree,
+    is_customer_category,
+    sanitize_customer_dir_name,
+    save_user_tree,
+)
 from ..security import can_record
 from .ai_pipeline import (
     DEFAULT_SOURCE_TAG_RULES,
@@ -28,6 +36,7 @@ from .ai_pipeline import (
     extract_chat_media_references,
     generate_product_recommendation,
     get_owner_manual_context,
+    infer_source_from_tags,
     normalize_conversation_item,
     parse_media_filename_meta,
     process_wechat_conversation,
@@ -189,6 +198,356 @@ def purge_duplicate_chat_kb_docs(
                 frow.payload = {**fp, 'kb_doc_id': None}
         db.flush()
     return len(removed_ids)
+
+
+def is_tag_sourced_customer(payload: dict[str, Any] | None) -> bool:
+    """Return True iff the customer is a personal contact carrying at least one WeChat Contact Label."""
+    p = payload or {}
+    wxid = str(p.get('wechat_id') or '').strip().lower()
+    if wxid.endswith('@chatroom'):
+        return False
+    tags = [str(t).strip() for t in (p.get('wechat_tags') or []) if str(t).strip()]
+    return len(tags) > 0
+
+
+def _remove_customer_kb_tree_nodes(
+    db,
+    user,
+    *,
+    remove_ids: set[str],
+    remove_names_low: set[str],
+) -> list[str]:
+    """Remove specified child folder nodes under `7-客户档案` in `knowledge_tree` (keeping `customers-unassigned`)."""
+    if not remove_ids and not remove_names_low:
+        return []
+    tree = get_user_tree(db, user)
+    removed: list[str] = []
+    changed = False
+    for top in tree:
+        if top.get('id') != CUSTOMER_ROOT_ID:
+            continue
+        kept_children = []
+        for child in top.get('children') or []:
+            cid = str(child.get('id') or '')
+            cname_low = str(child.get('name') or '').strip().lower()
+            if cid != 'customers-unassigned' and (cid in remove_ids or cname_low in remove_names_low):
+                removed.append(cid)
+                changed = True
+                continue
+            kept_children.append(child)
+        if changed:
+            top['children'] = kept_children
+    if changed:
+        save_user_tree(db, user, tree)
+    return removed
+
+
+def _is_safe_dedicated_export_root(root: Path) -> bool:
+    try:
+        resolved = root.resolve()
+    except OSError:
+        return False
+    home_res = Path.home().resolve()
+    if resolved in (Path('/'), home_res, home_res / 'Documents', home_res / 'Desktop', home_res / 'Downloads'):
+        return False
+    return resolved.exists() and resolved.is_dir()
+
+
+def _remove_local_export_customer_artifacts(export_root: Path, names: set[str]) -> list[str]:
+    """Safely delete `<export_root>/<name>` folders and `与<name>聊天记录.*` root files for deleted customers."""
+    if not _is_safe_dedicated_export_root(export_root):
+        return []
+    root_res = export_root.resolve()
+    removed_paths: list[str] = []
+    variants: set[str] = set()
+    for raw in names:
+        s = str(raw or '').strip()
+        if not s:
+            continue
+        variants.add(s)
+        variants.add(sanitize_customer_dir_name(s))
+        variants.add(re.sub(r'[\\/:*?"<>|]', '_', s))
+
+    for v in sorted(variants):
+        if not v or v in ('.', '..') or '/' in v or '\\' in v:
+            continue
+        for sub_cand in (export_root / v, export_root / '个人' / v, export_root / '群聊' / v):
+            try:
+                sub_res = sub_cand.resolve()
+            except OSError:
+                continue
+            if sub_res != root_res and sub_res.is_relative_to(root_res) and sub_cand.is_dir():
+                shutil.rmtree(sub_cand, ignore_errors=True)
+                removed_paths.append(str(sub_cand))
+        for ext in ('md', 'csv', 'html', 'txt'):
+            for f_cand in (export_root / f'与{v}聊天记录.{ext}', export_root / f'{v}.{ext}'):
+                try:
+                    f_res = f_cand.resolve()
+                except OSError:
+                    continue
+                if f_res != root_res and f_res.is_relative_to(root_res) and f_cand.is_file():
+                    try:
+                        f_cand.unlink()
+                        removed_paths.append(str(f_cand))
+                    except OSError:
+                        pass
+    return removed_paths
+
+
+def delete_customer_cascade(
+    app,
+    db,
+    user,
+    cust: Record,
+    *,
+    remove_local_export_dir: bool = True,
+) -> dict[str, Any]:
+    """Delete a customer AND cascade-delete all associated follow-up texts, medical/policy/proposal records,
+    KB documents, `7-客户档案/<客户名>` KB folder, `crm_file` binaries on disk, and local export folder/files.
+    """
+    cp = dict(cust.payload or {})
+    cust_id = cust.id
+    wname = str(cp.get('wechat_name') or cp.get('name') or '').strip()
+    cname = str(cp.get('name') or wname).strip()
+    clean_wname = sanitize_customer_dir_name(wname) if wname else ''
+    kb_cat_id = str(cp.get('kb_category_id') or '').strip()
+    kb_cat_path = str(cp.get('kb_category_path') or (f'7-客户档案/{clean_wname}' if clean_wname else '')).strip()
+
+    counts = {
+        'followups_deleted': 0,
+        'kb_docs_deleted': 0,
+        'kb_dirs_deleted': 0,
+        'files_deleted': 0,
+        'medical_deleted': 0,
+        'policies_deleted': 0,
+        'proposals_deleted': 0,
+        'reviews_deleted': 0,
+        'local_paths_deleted': [],
+    }
+    referenced_file_ids: set[str] = set()
+
+    for kind, stat_key in (
+        ('crm_followup', 'followups_deleted'),
+        ('crm_medical_report', 'medical_deleted'),
+        ('crm_policy', 'policies_deleted'),
+        ('crm_proposal', 'proposals_deleted'),
+    ):
+        for row in visible_crm(db, user, kind):
+            rp = row.payload or {}
+            if rp.get('customer_id') == cust_id and can_record(db, user, row, write=True):
+                if rp.get('file_id'):
+                    referenced_file_ids.add(str(rp['file_id']))
+                mark_deleted(row, user.id)
+                counts[stat_key] += 1
+
+    for rrow in visible_crm(db, user, 'crm_review_item'):
+        rp = rrow.payload or {}
+        if (
+            rp.get('matched_customer_id') == cust_id
+            or (wname and str(rp.get('wechat_name') or '').strip().lower() == wname.lower())
+        ) and can_record(db, user, rrow, write=True):
+            mark_deleted(rrow, user.id)
+            counts['reviews_deleted'] += 1
+
+    for drow in list(shared_documents(db, user)):
+        dp = drow.payload or {}
+        d_cat_id = str(dp.get('category_id') or '')
+        d_cat_path = str(dp.get('category_path') or '')
+        matches_cust = (
+            dp.get('crm_customer_id') == cust_id
+            or (kb_cat_id and d_cat_id == kb_cat_id)
+            or (kb_cat_path and (d_cat_path == kb_cat_path or d_cat_path.startswith(kb_cat_path + '/')))
+        )
+        if matches_cust and can_record(db, user, drow, write=True):
+            if dp.get('crm_file_id'):
+                referenced_file_ids.add(str(dp['crm_file_id']))
+            mark_deleted(drow, user.id)
+            counts['kb_docs_deleted'] += 1
+
+    # Soft-delete `crm_file` records and unlink physical binary files when unreferenced
+    deleted_disk_names: set[str] = set()
+    for frow in visible_crm(db, user, 'crm_file'):
+        fp = frow.payload or {}
+        if (fp.get('customer_id') == cust_id or frow.id in referenced_file_ids) and can_record(db, user, frow, write=True):
+            if fp.get('disk_name'):
+                deleted_disk_names.add(str(fp['disk_name']))
+            mark_deleted(frow, user.id)
+            counts['files_deleted'] += 1
+
+    mark_deleted(cust, user.id)
+    db.flush()
+
+    if deleted_disk_names and app is not None and hasattr(app.state, 'data_dir'):
+        still_used_disk = {
+            str((r.payload or {}).get('disk_name') or '')
+            for r in db.scalars(select(Record).where(Record.kind == 'crm_file'))
+            if live_record(r, 'crm_file')
+        }
+        files_dir = Path(app.state.data_dir) / 'crm-files'
+        for dname in deleted_disk_names - still_used_disk:
+            if dname and '/' not in dname and '\\' not in dname:
+                p_disk = files_dir / dname
+                if p_disk.is_file():
+                    try:
+                        p_disk.unlink()
+                    except OSError:
+                        pass
+
+    # Remove `7-客户档案/<客户名>` directory node from `knowledge_tree`
+    rem_ids = {kb_cat_id} if kb_cat_id else set()
+    rem_names = {clean_wname.lower()} if clean_wname else set()
+    removed_tree_ids = _remove_customer_kb_tree_nodes(db, user, remove_ids=rem_ids, remove_names_low=rem_names)
+    counts['kb_dirs_deleted'] = len(removed_tree_ids)
+
+    # Clean `synced_hashes` entry in `crm_wechat_sync_config`
+    cfg_row = get_sync_config_row(db, user)
+    cfg_p = dict(cfg_row.payload or {})
+    sh = dict(cfg_p.get('synced_hashes') or {})
+    sh_changed = False
+    for k in list(sh.keys()):
+        if k.strip().lower() in {x.lower() for x in (wname, cname, clean_wname) if x}:
+            sh.pop(k, None)
+            sh_changed = True
+    if sh_changed:
+        cfg_p['synced_hashes'] = sh
+        cfg_row.payload = cfg_p
+        cfg_row.updated_at = now()
+
+    if remove_local_export_dir:
+        local_dir = str(cfg_p.get('local_export_dir') or '').strip()
+        if local_dir:
+            counts['local_paths_deleted'] = _remove_local_export_customer_artifacts(
+                Path(local_dir).expanduser(),
+                {x for x in (wname, cname, clean_wname) if x},
+            )
+
+    db.flush()
+    return {'deleted': cust_id, 'wechat_name': wname or cname, **counts}
+
+
+def purge_untagged_customers(
+    app,
+    db,
+    user,
+    *,
+    remove_local_export_dir: bool = True,
+    audit_fn=None,
+) -> dict[str, Any]:
+    """Purge ALL customers that were not recognized via WeChat Contact Labels (group chats or untagged contacts),
+    along with all their follow-up texts, KB docs, `7-客户档案/<名称>` folders, binary attachments, and local export folders.
+    """
+    all_writable = [r for r in visible_crm(db, user, 'crm_customer') if can_record(db, user, r, write=True)]
+    untagged_rows = [r for r in all_writable if not is_tag_sourced_customer(r.payload)]
+    kept_rows = [r for r in all_writable if is_tag_sourced_customer(r.payload)]
+
+    removed_names: list[str] = []
+    totals = {
+        'customers_deleted': 0,
+        'followups_deleted': 0,
+        'kb_docs_deleted': 0,
+        'kb_dirs_deleted': 0,
+        'files_deleted': 0,
+        'local_paths_deleted': [],
+    }
+    for urow in untagged_rows:
+        res = delete_customer_cascade(app, db, user, urow, remove_local_export_dir=remove_local_export_dir)
+        removed_names.append(res['wechat_name'])
+        totals['customers_deleted'] += 1
+        totals['followups_deleted'] += res['followups_deleted']
+        totals['kb_docs_deleted'] += res['kb_docs_deleted']
+        totals['kb_dirs_deleted'] += res['kb_dirs_deleted']
+        totals['files_deleted'] += res['files_deleted']
+        totals['local_paths_deleted'].extend(res['local_paths_deleted'])
+
+    # Also prune any orphan `7-客户档案/<目录>` nodes & orphan KB docs that don't belong to any remaining tagged customer
+    kept_cat_ids = {str((r.payload or {}).get('kb_category_id') or '').strip() for r in kept_rows} - {''}
+    kept_names_low = {
+        sanitize_customer_dir_name(str((r.payload or {}).get('wechat_name') or (r.payload or {}).get('name') or '')).lower()
+        for r in kept_rows
+    } - {''}
+
+    tree = get_user_tree(db, user)
+    orphan_cat_ids: set[str] = set()
+    for top in tree:
+        if top.get('id') != CUSTOMER_ROOT_ID:
+            continue
+        for child in top.get('children') or []:
+            cid = str(child.get('id') or '')
+            cname_low = str(child.get('name') or '').strip().lower()
+            if cid != 'customers-unassigned' and cid not in kept_cat_ids and cname_low not in kept_names_low:
+                orphan_cat_ids.add(cid)
+
+    if orphan_cat_ids:
+        for drow in list(shared_documents(db, user)):
+            dp = drow.payload or {}
+            if str(dp.get('category_id') or '') in orphan_cat_ids and can_record(db, user, drow, write=True):
+                mark_deleted(drow, user.id)
+                totals['kb_docs_deleted'] += 1
+        pruned = _remove_customer_kb_tree_nodes(db, user, remove_ids=orphan_cat_ids, remove_names_low=set())
+        totals['kb_dirs_deleted'] += len(pruned)
+
+    # Clean remaining untagged / `@chatroom` folders & loose root chat files inside `local_export_dir`
+    if remove_local_export_dir:
+        cfg_row = get_sync_config_row(db, user)
+        local_dir = str((cfg_row.payload or {}).get('local_export_dir') or '').strip()
+        if local_dir:
+            export_root = Path(local_dir).expanduser()
+            if _is_safe_dedicated_export_root(export_root):
+                root_res = export_root.resolve()
+                kept_raw_names_low = kept_names_low | {
+                    str((r.payload or {}).get('wechat_name') or '').strip().lower() for r in kept_rows
+                }
+                for item in sorted(export_root.iterdir()):
+                    if item.name.startswith('.'):
+                        continue
+                    try:
+                        ires = item.resolve()
+                    except OSError:
+                        continue
+                    if ires == root_res or not ires.is_relative_to(root_res):
+                        continue
+                    if item.is_dir():
+                        low_dir = item.name.strip().lower()
+                        if low_dir in kept_raw_names_low:
+                            continue
+                        # Scratch root folders from flat group exports (`images`, `voice_days`, `voice_wav`, `群聊`)
+                        if low_dir in {'images', 'voice_days', 'voice_wav', '群聊', '公众号'}:
+                            shutil.rmtree(item, ignore_errors=True)
+                            totals['local_paths_deleted'].append(str(item))
+                            continue
+                        # Check whether this customer subfolder has a `> 微信标签：` header on a personal contact
+                        has_valid_tag = False
+                        for md_fp in item.glob('*.md'):
+                            try:
+                                head_txt = md_fp.read_text(encoding='utf-8', errors='replace')[:1800]
+                            except OSError:
+                                continue
+                            if '@chatroom' in head_txt:
+                                has_valid_tag = False
+                                break
+                            if re.search(r'^>\s*(?:微信)?标签[：:]\s*\S+', head_txt, flags=re.M):
+                                has_valid_tag = True
+                        if not has_valid_tag:
+                            shutil.rmtree(item, ignore_errors=True)
+                            totals['local_paths_deleted'].append(str(item))
+                    elif item.is_file():
+                        low_fn = item.name.lower()
+                        if low_fn == '转写统计.txt' or (item.name.startswith('与') and '聊天记录.' in item.name):
+                            try:
+                                item.unlink()
+                                totals['local_paths_deleted'].append(str(item))
+                            except OSError:
+                                pass
+
+    db.flush()
+    if audit_fn:
+        audit_fn(db, user, f'清理非微信标签来源客户及关联目录文件（共 {totals["customers_deleted"]} 位）', user.id)
+    return {
+        'ok': True,
+        'removed_customers': removed_names,
+        'remaining_tagged_customers': len(kept_rows),
+        **totals,
+    }
 
 
 def find_customer_by_wechat(db, user, wechat_name: str, wechat_id: str = '') -> Record | None:
@@ -979,6 +1338,7 @@ def ingest_wechat_daily_to_followups(
     since_date: str = '',
     contact_filter: str = '',
     required_tags: list[str] | None = None,
+    strict_tag_only: bool = False,
     force: bool = False,
     audit_fn=None,
     progress_cb=None,
@@ -989,6 +1349,7 @@ def ingest_wechat_daily_to_followups(
     owner_manual = get_owner_manual_context(db, user)
     contact_kw = (contact_filter or '').strip().lower()
     wanted_tag_set = {str(t).strip().lower() for t in (required_tags or []) if str(t).strip()}
+    enforce_tags = bool(strict_tag_only or wanted_tag_set)
 
     def _emit(payload: dict[str, Any]) -> None:
         if callable(progress_cb):
@@ -1004,11 +1365,29 @@ def ingest_wechat_daily_to_followups(
         wname = conv['wechat_name'].strip()
         if not wname or not conv['raw_text']:
             continue
+        wxid_low = str(conv.get('wechat_id') or '').strip().lower()
+        if enforce_tags and wxid_low.endswith('@chatroom'):
+            continue
         if contact_kw and contact_kw not in wname.lower() and contact_kw not in str(conv.get('file_name') or '').lower():
             continue
         conv_tags = [str(t).strip() for t in (conv.get('wechat_tags') or []) if str(t).strip()]
-        if wanted_tag_set and conv_tags and not any(t.lower() in wanted_tag_set for t in conv_tags):
+        existing_for_tag = find_customer_by_wechat(db, user, wname, conv.get('wechat_id', ''))
+        existing_tags = (
+            [str(t).strip() for t in ((existing_for_tag.payload or {}).get('wechat_tags') or []) if str(t).strip()]
+            if (existing_for_tag and is_tag_sourced_customer(existing_for_tag.payload))
+            else []
+        )
+        effective_tags = list(dict.fromkeys([*conv_tags, *existing_tags]))
+        if wanted_tag_set:
+            if not effective_tags or not any(
+                t.lower() in wanted_tag_set or any(w in t.lower() for w in wanted_tag_set)
+                for t in effective_tags
+            ):
+                continue
+        elif strict_tag_only and not effective_tags:
             continue
+        if effective_tags and not conv_tags:
+            conv['wechat_tags'] = effective_tags
         daily_buckets = split_chat_text_by_day(conv['raw_text'], since_date=since_date)
         if not daily_buckets:
             continue
@@ -1111,6 +1490,13 @@ def ingest_wechat_daily_to_followups(
             'analyzed_at': ts_now,
         }
 
+        conv_tag_list = [str(t).strip() for t in (conv.get('wechat_tags') or []) if str(t).strip()]
+        tag_derived_source = (
+            infer_source_from_tags(conv_tag_list, cfg.get('source_tag_rules'))
+            if conv_tag_list
+            else (analysis.get('source_guess') or '微信私域')
+        )
+
         if existing_cust is None:
             cust = create_customer(
                 db,
@@ -1120,8 +1506,8 @@ def ingest_wechat_daily_to_followups(
                     'wechat_name': wname,
                     'wechat_remark': conv.get('wechat_remark') or '',
                     'wechat_id': conv.get('wechat_id') or '',
-                    'wechat_tags': conv.get('wechat_tags') or [],
-                    'source': analysis.get('source_guess') or '微信私域',
+                    'wechat_tags': conv_tag_list,
+                    'source': tag_derived_source,
                     'follow_level': analysis.get('suggested_follow_level') or 'B-持续跟进',
                     'next_follow_up_at': analysis.get('suggested_next_follow_up') or '',
                     'summary': analysis['thought_process'][:300],
@@ -1132,8 +1518,10 @@ def ingest_wechat_daily_to_followups(
         else:
             cust = existing_cust
             cp = dict(cust.payload or {})
-            merged_tags = list(dict.fromkeys([*(cp.get('wechat_tags') or []), *(conv.get('wechat_tags') or [])]))
+            merged_tags = list(dict.fromkeys([*(cp.get('wechat_tags') or []), *conv_tag_list]))
             cp['wechat_tags'] = merged_tags[:20]
+            if merged_tags and cp.get('source') in ('', None, '微信私域'):
+                cp['source'] = infer_source_from_tags(merged_tags, cfg.get('source_tag_rules'))
             if conv.get('wechat_id') and not cp.get('wechat_id'):
                 cp['wechat_id'] = conv['wechat_id']
             if latest_day >= str(cp.get('last_contact_at') or ''):

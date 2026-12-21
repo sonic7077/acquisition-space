@@ -36,6 +36,7 @@ from .service import (
     create_customer,
     create_followup,
     create_wb_command,
+    delete_customer_cascade,
     delete_wb_schedule,
     enrich_kb_doc_category,
     ensure_sync_token,
@@ -44,11 +45,13 @@ from .service import (
     get_sync_config_row,
     ingest_wechat_conversations,
     ingest_wechat_daily_to_followups,
+    is_tag_sourced_customer,
     list_wb_commands,
     list_wb_schedules,
     public_sync_config,
     pull_wb_commands_for_bot,
     purge_duplicate_chat_kb_docs,
+    purge_untagged_customers,
     reanalyze_customer_intent,
     record_wb_schedule_run,
     report_wb_command_result,
@@ -87,6 +90,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         since_date: str,
         contact_filter: str,
         required_tags: list[str] | None = None,
+        strict_tag_only: bool = False,
         force: bool,
     ) -> dict[str, Any]:
         job_id = uid()
@@ -142,6 +146,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                         since_date=since_date,
                         contact_filter=contact_filter,
                         required_tags=required_tags,
+                        strict_tag_only=strict_tag_only,
                         force=force,
                         audit_fn=audit,
                         progress_cb=_on_progress,
@@ -382,12 +387,28 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
         return reanalyze_customer_intent(app, db, user, cust, audit_fn=audit)
 
+    @app.post('/api/crm/customers/purge-untagged')
+    def post_purge_untagged_customers(data: dict | None = None, user=Depends(current), db=Depends(get_db)):
+        body = data if isinstance(data, dict) else {}
+        return purge_untagged_customers(
+            app,
+            db,
+            user,
+            remove_local_export_dir=bool(body.get('remove_local_export_dir', True)),
+            audit_fn=audit,
+        )
+
     @app.delete('/api/crm/customers/{customer_id}')
-    def delete_customer(customer_id: str, user=Depends(current), db=Depends(get_db)):
+    def delete_customer(
+        customer_id: str,
+        remove_local_dir: bool = True,
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
         cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
-        mark_deleted(cust, user.id)
-        audit(db, user, '删除CRM客户档案', customer_id)
-        return {'deleted': customer_id}
+        res = delete_customer_cascade(app, db, user, cust, remove_local_export_dir=remove_local_dir)
+        audit(db, user, '删除CRM客户档案及关联文件夹/文件/纪要', customer_id)
+        return res
 
     # --- Family Members ---
     @app.post('/api/crm/customers/{customer_id}/family-members')
@@ -1304,6 +1325,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         contact_filter = str(data.get('contact_filter') or '').strip()
         raw_req_tags = data.get('required_tags')
         required_tags = [str(t).strip() for t in raw_req_tags if str(t).strip()] if isinstance(raw_req_tags, list) else []
+        strict_tag_only = bool(data.get('strict_tag_only', False))
         force = bool(data.get('force', False))
 
         virtual_files = data.get('files')
@@ -1354,6 +1376,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 since_date=since_date,
                 contact_filter=contact_filter,
                 required_tags=required_tags,
+                strict_tag_only=strict_tag_only,
                 force=force,
             )
 
@@ -1366,6 +1389,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             since_date=since_date,
             contact_filter=contact_filter,
             required_tags=required_tags,
+            strict_tag_only=strict_tag_only,
             force=force,
             audit_fn=audit,
         )

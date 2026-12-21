@@ -1416,7 +1416,7 @@ _IGNORED_SCAN_FILES = {
 def read_local_wechat_export_folder(
     dir_path: str,
     *,
-    include_groups: bool = True,
+    include_groups: bool = False,
     max_files: int = 150,
 ) -> dict[str, Any]:
     """Read exported customer chat files from a local directory so online/local CRM can analyze & import by day."""

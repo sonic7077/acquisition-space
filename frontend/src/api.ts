@@ -654,6 +654,7 @@ export async function syncLocalWechatFolderDaily(
     since_date?: string;
     contact_filter?: string;
     required_tags?: string[];
+    strict_tag_only?: boolean;
     include_groups?: boolean;
     force?: boolean;
   },
@@ -708,6 +709,7 @@ export async function syncLocalWechatFolderDaily(
     since_date: opts?.since_date || "",
     contact_filter: opts?.contact_filter || "",
     required_tags: opts?.required_tags || [],
+    strict_tag_only: opts?.strict_tag_only ?? true,
     include_groups: includeGroups,
     force: Boolean(opts?.force),
     async_job: true,

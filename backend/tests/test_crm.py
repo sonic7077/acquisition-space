@@ -1271,6 +1271,108 @@ def test_wechat_decrypt_skill_v12_categorized_file_archiving_and_crm_classificat
         }
 
 
+def test_purge_untagged_customers_and_cascade_deletion(tmp_path):
+    """Verify `/api/crm/customers/purge-untagged`, `DELETE /api/crm/customers/{id}` cascade cleanup,
+    and `strict_tag_only=True` rejecting untagged contacts & `@chatroom` group chats.
+    """
+    export_root = tmp_path / 'wx_purge_test'
+
+    # 1. Tagged customer (`抖音客户`)
+    d_tagged = export_root / '张先生_标签客户'
+    (d_tagged / 'files' / '方案与计划书').mkdir(parents=True)
+    (d_tagged / 'files' / '方案与计划书' / '20261220_100000_我_家庭方案.txt').write_text('家庭重疾方案内容', encoding='utf-8')
+    (d_tagged / '与张先生_标签客户聊天记录.md').write_text(
+        '# 与 张先生_标签客户 的聊天记录\n\n> 会话：张先生_标签客户（wxid_zhang_tag）\n> 微信标签：抖音客户\n\n'
+        '## 2026-12-20\n**张先生_标签客户** `10:05:00`  收到方案了，准备投保。\n',
+        encoding='utf-8',
+    )
+
+    # 2. Untagged personal contact (NO `> 微信标签：`)
+    d_untagged = export_root / '路人甲_无标签'
+    (d_untagged / 'files' / '文档与资料').mkdir(parents=True)
+    (d_untagged / 'files' / '文档与资料' / '20261220_110000_对方_闲聊资料.txt').write_text('无关附件内容', encoding='utf-8')
+    (d_untagged / '与路人甲_无标签聊天记录.md').write_text(
+        '# 与 路人甲_无标签 的聊天记录\n\n> 会话：路人甲_无标签（wxid_passerby）\n\n'
+        '## 2026-12-20\n**路人甲_无标签** `11:05:00`  今天天气不错。\n',
+        encoding='utf-8',
+    )
+
+    # 3. Group chat (`@chatroom`)
+    d_group = export_root / '闲聊大群'
+    d_group.mkdir(parents=True)
+    (d_group / '与闲聊大群聊天记录.md').write_text(
+        '# 与 闲聊大群 的聊天记录\n\n> 会话：闲聊大群（99887766@chatroom）\n\n'
+        '## 2026-12-20\n**群友** `12:00:00`  抖音今天有什么热点？\n',
+        encoding='utf-8',
+    )
+
+    data_dir = tmp_path / 'data_purge'
+    app = create_app(data_dir)
+    with TestClient(app) as admin:
+        _login(admin)
+        # Seed legacy state where both tagged, untagged, and group were imported
+        seed = admin.post('/api/crm/wechat-sync/sync-daily', json={'dir_path': str(export_root), 'include_groups': True})
+        assert seed.status_code == 200
+        assert len(admin.get('/api/crm/customers').json()) == 3
+
+        # Purge all non-tag customers + associated KB folders, KB docs, follow-up texts, binaries & local export folders
+        p_res = admin.post('/api/crm/customers/purge-untagged', json={'remove_local_export_dir': True})
+        assert p_res.status_code == 200, p_res.text
+        p_body = p_res.json()
+        assert p_body['customers_deleted'] == 2
+        assert p_body['remaining_tagged_customers'] == 1
+        assert set(p_body['removed_customers']) == {'路人甲_无标签', '闲聊大群'}
+
+        # Verify only `张先生_标签客户` remains in CRM customers, KB tree, KB docs, and `export_root`
+        rem_custs = admin.get('/api/crm/customers').json()
+        assert len(rem_custs) == 1
+        assert rem_custs[0]['wechat_name'] == '张先生_标签客户'
+        assert rem_custs[0]['wechat_tags'] == ['抖音客户']
+        assert rem_custs[0]['source'] == '抖音'
+
+        cats = admin.get('/api/knowledge/categories').json()
+        cust_tree = next(n for n in cats['tree'] if n['id'] == 'customers')
+        child_names = [c['name'] for c in cust_tree['children']]
+        assert '张先生_标签客户' in child_names
+        assert '路人甲_无标签' not in child_names
+        assert '闲聊大群' not in child_names
+
+        kb_all = admin.get('/api/knowledge').json()
+        assert not any('路人甲_无标签' in (r.get('category_path') or '') for r in kb_all)
+        assert not any('闲聊大群' in (r.get('category_path') or '') for r in kb_all)
+        assert any('张先生_标签客户' in (r.get('category_path') or '') for r in kb_all)
+
+        assert d_tagged.exists()
+        assert not d_untagged.exists()
+        assert not d_group.exists()
+
+        # Verify `strict_tag_only=True` blocks any new untagged folder from entering CRM
+        d_new_untagged = export_root / '新无标签联系人'
+        d_new_untagged.mkdir(parents=True)
+        (d_new_untagged / '与新无标签联系人聊天记录.md').write_text(
+            '# 与 新无标签联系人 的聊天记录\n\n> 会话：新无标签联系人（wxid_new_untagged）\n\n'
+            '## 2026-12-21\n**新无标签联系人** `09:00:00`  咨询一下。\n',
+            encoding='utf-8',
+        )
+        strict_sync = admin.post(
+            '/api/crm/wechat-sync/sync-daily',
+            json={'dir_path': str(export_root), 'strict_tag_only': True},
+        ).json()
+        assert strict_sync['customers_synced'] == 1
+        assert len(admin.get('/api/crm/customers').json()) == 1
+
+        # Verify single-customer `DELETE /api/crm/customers/{id}` also cascade-deletes KB folder, docs, followups & export dir
+        tagged_id = rem_custs[0]['id']
+        del_res = admin.delete(f'/api/crm/customers/{tagged_id}')
+        assert del_res.status_code == 200
+        assert admin.get('/api/crm/customers').json() == []
+        cats_after = admin.get('/api/knowledge/categories').json()
+        cust_tree_after = next(n for n in cats_after['tree'] if n['id'] == 'customers')
+        assert '张先生_标签客户' not in [c['name'] for c in cust_tree_after['children']]
+        assert not d_tagged.exists()
+
+
+
 
 
 

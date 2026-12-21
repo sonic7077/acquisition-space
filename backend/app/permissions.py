@@ -110,6 +110,9 @@ _SHARED_ROUTES = {
     '/api/writing/style-packs/custom/{pack_id}': ('writers',),
     '/api/crm/meta': ('crm-overview', 'crm-customers', 'crm-wechat-sync', 'crm-resources'),
     '/api/crm/files/{file_id}': ('crm-customers', 'knowledge', 'crm-resources'),
+    '/api/crm/wechat-sync/sync-daily': ('crm-wechat-sync', 'crm-customers'),
+    '/api/crm/wechat-sync/sync-progress/{job_id}': ('crm-wechat-sync', 'crm-customers'),
+    '/api/crm/customers/purge-untagged': ('crm-customers', 'crm-wechat-sync'),
 }
 
 

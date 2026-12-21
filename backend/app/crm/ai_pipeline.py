@@ -323,6 +323,24 @@ def _estimate_message_count(text: str) -> int:
     return max(1, len([ln for ln in lines if not ln.startswith('#') and not ln.startswith('---')]))
 
 
+def infer_source_from_tags(
+    wechat_tags: list[str] | None = None,
+    rules: list[dict[str, str]] | None = None,
+) -> str:
+    """Derive customer source strictly from WeChat Contact Tags (never from chat text)."""
+    clean_tags = [str(t).strip() for t in (wechat_tags or []) if str(t).strip()]
+    if not clean_tags:
+        return '微信私域'
+    effective_rules = rules if rules else DEFAULT_SOURCE_TAG_RULES
+    tag_haystack = ' '.join(clean_tags).lower()
+    for rule in effective_rules:
+        kw = str(rule.get('keyword') or '').strip().lower()
+        src = str(rule.get('source') or '').strip()
+        if kw and src and kw in tag_haystack:
+            return src
+    return clean_tags[0][:30]
+
+
 def infer_source_from_text(
     *,
     wechat_name: str = '',
@@ -901,7 +919,7 @@ def scan_local_wechat_export_dir(
 def parse_virtual_export_files(
     file_entries: list[dict[str, Any]],
     *,
-    include_groups: bool = True,
+    include_groups: bool = False,
     max_contacts: int = 200,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Parse `{rel_path, content / content_b64}` entries read by the local companion agent from the user's export folder."""
