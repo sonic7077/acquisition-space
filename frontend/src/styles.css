@@ -9015,7 +9015,8 @@ button.crm-customer-item,
 .crm-btn-link {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  gap: 5px;
   padding: 8px 14px;
   border-radius: 8px;
   border: 1px solid var(--border);
@@ -9024,13 +9025,63 @@ button.crm-customer-item,
   font-size: 12.5px;
   font-weight: 500;
   text-decoration: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1.25;
+}
+.crm-btn-link svg {
+  flex-shrink: 0;
 }
 .crm-btn-link:hover {
   background: #f1f5f9;
 }
 .crm-btn-link.small {
-  padding: 5px 9px;
-  font-size: 11.5px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+.crm-kb-file-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+.crm-kb-file-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.crm-kb-file-table th {
+  white-space: nowrap;
+}
+.crm-kb-file-table td {
+  vertical-align: middle;
+}
+.crm-kb-file-table .crm-kb-col-name {
+  min-width: 180px;
+  word-break: break-word;
+}
+.crm-kb-file-table .crm-kb-col-tags {
+  min-width: 150px;
+}
+.crm-kb-file-table .crm-kb-col-time,
+.crm-kb-file-table .crm-kb-col-size,
+.crm-kb-file-table .crm-kb-col-actions {
+  white-space: nowrap;
+  width: 1%;
+  font-variant-numeric: tabular-nums;
+}
+.crm-kb-file-table .crm-kb-col-actions {
+  text-align: right;
+}
+.crm-kb-actions-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+.crm-kb-actions-row .text-button {
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 4px 2px;
 }
 .crm-toolbar {
   display: flex;

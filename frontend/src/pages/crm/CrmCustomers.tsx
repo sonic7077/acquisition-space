@@ -1703,86 +1703,90 @@ export default function CrmCustomers(
                                 </button>
                               )}
                             </div>
-                            <table>
-                              <thead>
-                                <tr>
-                                  <th>文件 / 资料名称</th>
-                                  <th>归类 / 方向</th>
-                                  <th>时间</th>
-                                  <th>大小</th>
-                                  <th>操作</th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {group.items.map((d) => (
-                                  <tr key={d.id}>
-                                    <td>
-                                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                                        {d.crm_file_id && d.media_kind === "image" && (
-                                          <img
-                                            src={`/api/crm/files/${encodeURIComponent(d.crm_file_id)}?inline=1`}
-                                            alt={d.file_name || d.title}
-                                            loading="lazy"
-                                            style={{
-                                              width: 36,
-                                              height: 36,
-                                              objectFit: "cover",
-                                              borderRadius: 6,
-                                              border: "1px solid #e2e8f0",
-                                              flexShrink: 0,
-                                            }}
-                                          />
-                                        )}
-                                        <div>
-                                          <strong>{d.file_name || d.title}</strong>
-                                          {d.context_note && <div className="crm-row-sub">{d.context_note}</div>}
-                                        </div>
-                                      </div>
-                                    </td>
-                                    <td>
-                                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
-                                        {renderCatBadge(getDocCatKey(d), getDocCatLabel(d))}
-                                        <span className={"crm-chip " + (d.sender_role === "self" ? "neutral" : "teal")}>
-                                          {d.sender_label || (d.crm_doc_type === "medical_report" ? "体检报告" : "客户资料")}
-                                        </span>
-                                        {d.file_ext && (
-                                          <span className="crm-chip neutral">
-                                            {String(d.file_ext).replace(".", "").toUpperCase()}
-                                          </span>
-                                        )}
-                                        {d.has_extracted_text && (
-                                          <span className="crm-chip good" title="已提取文件正文并纳入 AI 意图分析">
-                                            已提正文
-                                          </span>
-                                        )}
-                                      </div>
-                                    </td>
-                                    <td>{d.sent_at || fmt(d.updated_at)}</td>
-                                    <td>{d.file_bytes ? formatBytes(d.file_bytes) : `${d.characters || 0} 字`}</td>
-                                    <td>
-                                      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                                        <button
-                                          type="button"
-                                          className="text-button"
-                                          onClick={() => void openKbDocPreview(d.id)}
-                                        >
-                                          查看详情
-                                        </button>
-                                        {d.crm_file_id && (
-                                          <a
-                                            className="crm-btn-link small"
-                                            href={`/api/crm/files/${encodeURIComponent(d.crm_file_id)}`}
-                                            download
-                                          >
-                                            <Download size={12} /> 下载原件
-                                          </a>
-                                        )}
-                                      </div>
-                                    </td>
+                            <div className="crm-kb-file-table-wrap">
+                              <table className="crm-kb-file-table">
+                                <thead>
+                                  <tr>
+                                    <th className="crm-kb-col-name">文件 / 资料名称</th>
+                                    <th className="crm-kb-col-tags">归类 / 方向</th>
+                                    <th className="crm-kb-col-time">时间</th>
+                                    <th className="crm-kb-col-size">大小</th>
+                                    <th className="crm-kb-col-actions">操作</th>
                                   </tr>
-                                ))}
-                              </tbody>
-                            </table>
+                                </thead>
+                                <tbody>
+                                  {group.items.map((d) => (
+                                    <tr key={d.id}>
+                                      <td className="crm-kb-col-name">
+                                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                                          {d.crm_file_id && d.media_kind === "image" && (
+                                            <img
+                                              src={`/api/crm/files/${encodeURIComponent(d.crm_file_id)}?inline=1`}
+                                              alt={d.file_name || d.title}
+                                              loading="lazy"
+                                              style={{
+                                                width: 36,
+                                                height: 36,
+                                                objectFit: "cover",
+                                                borderRadius: 6,
+                                                border: "1px solid #e2e8f0",
+                                                flexShrink: 0,
+                                              }}
+                                            />
+                                          )}
+                                          <div style={{ minWidth: 0 }}>
+                                            <strong>{d.file_name || d.title}</strong>
+                                            {d.context_note && <div className="crm-row-sub">{d.context_note}</div>}
+                                          </div>
+                                        </div>
+                                      </td>
+                                      <td className="crm-kb-col-tags">
+                                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
+                                          {renderCatBadge(getDocCatKey(d), getDocCatLabel(d))}
+                                          <span className={"crm-chip " + (d.sender_role === "self" ? "neutral" : "teal")}>
+                                            {d.sender_label || (d.crm_doc_type === "medical_report" ? "体检报告" : "客户资料")}
+                                          </span>
+                                          {d.file_ext && (
+                                            <span className="crm-chip neutral">
+                                              {String(d.file_ext).replace(".", "").toUpperCase()}
+                                            </span>
+                                          )}
+                                          {d.has_extracted_text && (
+                                            <span className="crm-chip good" title="已提取文件正文并纳入 AI 意图分析">
+                                              已提正文
+                                            </span>
+                                          )}
+                                        </div>
+                                      </td>
+                                      <td className="crm-kb-col-time">{d.sent_at || fmt(d.updated_at)}</td>
+                                      <td className="crm-kb-col-size">
+                                        {d.file_bytes ? formatBytes(d.file_bytes) : `${d.characters || 0} 字`}
+                                      </td>
+                                      <td className="crm-kb-col-actions">
+                                        <div className="crm-kb-actions-row">
+                                          <button
+                                            type="button"
+                                            className="text-button"
+                                            onClick={() => void openKbDocPreview(d.id)}
+                                          >
+                                            查看详情
+                                          </button>
+                                          {d.crm_file_id && (
+                                            <a
+                                              className="crm-btn-link small"
+                                              href={`/api/crm/files/${encodeURIComponent(d.crm_file_id)}`}
+                                              download
+                                            >
+                                              <Download size={12} /> 下载原件
+                                            </a>
+                                          )}
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
                           </div>
                         ))}
                       </div>
