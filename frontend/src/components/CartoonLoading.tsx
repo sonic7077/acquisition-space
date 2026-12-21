@@ -1,3 +1,44 @@
+import { useLayoutEffect, useRef, useSyncExternalStore } from "react";
+
+type LoaderEntry = {
+  id: number;
+  priority: number;
+};
+
+let nextLoaderId = 1;
+const activeEntries = new Map<number, LoaderEntry>();
+const loaderListeners = new Set<() => void>();
+let currentActiveLoaderId: number | null = null;
+
+function recomputeActiveLoader() {
+  let winner: LoaderEntry | null = null;
+  for (const entry of activeEntries.values()) {
+    if (
+      !winner ||
+      entry.priority > winner.priority ||
+      (entry.priority === winner.priority && entry.id < winner.id)
+    ) {
+      winner = entry;
+    }
+  }
+  const nextId = winner ? winner.id : null;
+  if (nextId !== currentActiveLoaderId) {
+    currentActiveLoaderId = nextId;
+    loaderListeners.forEach((listener) => listener());
+  }
+}
+
+function subscribeActiveLoader(listener: () => void) {
+  loaderListeners.add(listener);
+  return () => {
+    loaderListeners.delete(listener);
+  };
+}
+
+function getActiveLoaderSnapshot() {
+  return currentActiveLoaderId;
+}
+
 export default function CartoonLoading({
   text = "加载中，请稍等…",
   compact = false,
@@ -7,6 +48,33 @@ export default function CartoonLoading({
   compact?: boolean;
   floating?: boolean;
 }) {
+  const idRef = useRef<number>(0);
+  if (idRef.current === 0) {
+    idRef.current = nextLoaderId++;
+  }
+  const anchorRef = useRef<HTMLSpanElement | null>(null);
+  const activeId = useSyncExternalStore(
+    subscribeActiveLoader,
+    getActiveLoaderSnapshot,
+    getActiveLoaderSnapshot,
+  );
+
+  useLayoutEffect(() => {
+    const id = idRef.current;
+    const inModal = Boolean(anchorRef.current?.closest('.modal, [role="dialog"]'));
+    const priority = floating ? 3 : inModal ? 2 : 1;
+    activeEntries.set(id, { id, priority });
+    recomputeActiveLoader();
+    return () => {
+      activeEntries.delete(id);
+      recomputeActiveLoader();
+    };
+  }, [floating]);
+
+  if (activeId !== idRef.current) {
+    return <span ref={anchorRef} hidden aria-hidden="true" />;
+  }
+
   return (
     <div
       className={
@@ -17,6 +85,7 @@ export default function CartoonLoading({
       role="status"
       aria-live="polite"
     >
+      <span ref={anchorRef} hidden aria-hidden="true" />
       <div className="cartoon-track" aria-hidden="true">
         <span className="cartoon-sun" />
         <span className="cartoon-cloud cartoon-cloud-1" />

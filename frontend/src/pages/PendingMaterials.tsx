@@ -736,7 +736,7 @@ export default function PendingMaterials(
         </div>
 
         {materialsLoading && !materials.length ? (
-          <CartoonLoading text="正在加载已生成文案素材，请稍等…" />
+          <p className="muted" style={{ padding: '16px 0' }}>正在同步已生成文案素材…</p>
         ) : shownGenerated.length ? (
           <div className="table-scroll">
             <table className="topics-table">

@@ -331,6 +331,14 @@ export default function MaterialWriterDialog({
   }
 
   const transcriptDone = Boolean(transcript.text || transcript.has_text || transcript.status === 'completed');
+  const showTranscriptLoader = extract && transcriptPending && !transcriptDone;
+  const topLoadingText = showTranscriptLoader
+    ? ''
+    : checkingJob
+      ? '正在检查该素材是否有进行中的写手任务…'
+      : anyWritersLoading && !chosen
+        ? '正在加载初始化写手，请稍等…'
+        : '';
   const canSubmit = isManual && !hideTranscriptSection
     ? Boolean(reference.trim() || String(material.body || '').trim())
     : (!!chosen && (!isMaterial || (hideTranscriptSection ? (!extract || transcriptDone) : !!reference.trim())));
@@ -340,7 +348,7 @@ export default function MaterialWriterDialog({
     <p>{material.title}{sourceKind==='materials'&&material.source?.startsWith('https://')&&(
       <> · <a href={material.source} target="_blank" rel="noreferrer">查看原作品</a></>
     )}</p>
-    {checkingJob && <CartoonLoading compact text="正在检查该素材是否有进行中的写手任务…" />}
+    {topLoadingText && <CartoonLoading compact text={topLoadingText} />}
     {!job && recentJob && (
       <div className={`writer-recent-banner${recentJob.status === 'failed' ? ' is-failed' : ''}`}>
         <span>
@@ -377,7 +385,6 @@ export default function MaterialWriterDialog({
         </select>
       </Field>
     )}
-    {anyWritersLoading && !chosen && <CartoonLoading compact text="正在加载初始化写手，请稍等…" />}
     {activeWriterError && !chosen && <div className="button-row"><p className="error-text" role="alert">写手配置读取失败：{activeWriterError}</p><button type="button" onClick={reloadActiveWriters}>重新加载</button></div>}
     {!isMaterial && (
       <Notice>{aux?'此能力输出辅助分析报告，不生成可发表稿件；建议须单独审核后才能成为规则。':'此能力生成独立待审稿，并匹配共享库里与文体和任务相关的已核验资料。'}{chosen?.knowledge?` 当前有效知识 ${chosen.knowledge.count} 条。`:''}</Notice>
@@ -390,7 +397,7 @@ export default function MaterialWriterDialog({
         </div>
         <progress aria-label="逐字稿提取进度" max={100} value={transcriptDone ? 100 : transcript.progress ?? 0}/>
       </>}
-      {transcriptPending && !transcriptDone && <CartoonLoading compact text={transcript.stage || '正在后台提取逐字稿，请稍等…'} />}
+      {showTranscriptLoader && <CartoonLoading compact text={transcript.stage || '正在后台提取逐字稿，请稍等…'} />}
       {!hideTranscriptSection && transcript.text && <p>视频语音已转写{transcript.cached ? ' · 已复用转写结果' : ''}。可对照原视频修改。</p>}
       {transcriptError && <>
         <p className="error-text" role="alert">{transcriptError}</p>
