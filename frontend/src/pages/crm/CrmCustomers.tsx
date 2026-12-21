@@ -979,11 +979,17 @@ export default function CrmCustomers(
               )}
 
               {/* TAB 2: Family Members & Medical Reports */}
-              {tab === "family_medical" && (
+              {tab === "family_medical" && (() => {
+                const medicalKbDocs = kbDocs.filter((d) => String(d.file_category || "") === "medical");
+                const medicalZipDocs = medicalKbDocs.filter((d) => String(d.file_ext || "").toLowerCase() === ".zip");
+                const medicalItemDocs = medicalKbDocs.filter((d) => String(d.file_ext || "").toLowerCase() !== ".zip");
+                const medicalImgDocs = medicalItemDocs.filter((d) => d.media_kind === "image");
+                const medicalFileDocs = medicalItemDocs.filter((d) => d.media_kind !== "image");
+                return (
                 <>
                   <Card
                     title="家庭成员档案"
-                    subtitle="按家庭成员维护年龄、职业与基础体况，方便体检报告和保单按人挂接"
+                    subtitle="按家庭成员维护年龄、职业与基础体况，体检异常会自动同步回填至成员体况备注"
                     action={
                       !customer.read_only ? (
                         <button
@@ -1006,7 +1012,14 @@ export default function CrmCustomers(
                             {m.age && <span className="crm-row-sub">{m.age}岁</span>}
                           </div>
                           <p className="crm-row-sub">职业：{m.occupation || "未填写"}</p>
-                          <p className="crm-row-sub">体况备注：{m.health_notes || "暂无异常备注"}</p>
+                          <p className="crm-row-sub">
+                            体况备注：
+                            {m.health_notes ? (
+                              <strong style={{ color: "#b45309", fontWeight: 600 }}>{m.health_notes}</strong>
+                            ) : (
+                              "暂无异常备注"
+                            )}
+                          </p>
                           {!customer.read_only && (
                             <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
                               <button className="text-button" onClick={() => setMemberModal({ ...m })}>
@@ -1035,47 +1048,11 @@ export default function CrmCustomers(
                   </Card>
 
                   <Card
-                    title="体检报告上传与 AI 异常结构化总结"
-                    subtitle="上传 PDF/Word/文本或粘贴异常指标，自动按核保结构生成异常分级与健康告知关注点，并支持后续复查增量更新"
+                    title={`体检报告 AI 异常总结与归类原件（${reports.length} 份总结 · ${medicalKbDocs.length} 份归类文件）`}
+                    subtitle="微信同步及压缩包解压出的体检报告、病理单、复查影像自动归类于此，支持直接预览大图、查看 OCR 文字与下载原件"
                   >
-                    {!customer.read_only && (
-                      <div className="crm-subform">
-                        <div className="crm-form-row-3">
-                          <select value={medMemberId} onChange={(e) => setMedMemberId(e.target.value)}>
-                            {familyMembers.map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.name}（{m.relation}）
-                              </option>
-                            ))}
-                          </select>
-                          <input
-                            type="date"
-                            value={medDate}
-                            onChange={(e) => setMedDate(e.target.value)}
-                            title="体检日期"
-                          />
-                          <input
-                            type="file"
-                            accept=".pdf,.docx,.md,.txt,.png,.jpg,.jpeg"
-                            onChange={(e) => setMedFile(e.target.files?.[0] || null)}
-                          />
-                        </div>
-                        <textarea
-                          rows={3}
-                          placeholder="粘贴体检报告异常结论（如：甲状腺右叶见4mm结节 TI-RADS 3级，轻度脂肪肝，甘油三酯偏高…）"
-                          value={medText}
-                          onChange={(e) => setMedText(e.target.value)}
-                        />
-                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                          <button className="primary" onClick={() => void submitMedicalReport()}>
-                            <HeartPulse size={14} /> 上传并生成体检异常总结
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
                     {reports.length ? (
-                      <div className="crm-timeline">
+                      <div className="crm-timeline" style={{ marginBottom: 16 }}>
                         {reports.map((rep) => (
                           <div className="crm-timeline-item" key={rep.id}>
                             <div className="crm-timeline-head">
@@ -1088,10 +1065,10 @@ export default function CrmCustomers(
                                   已更新 {rep.updated_count || 1} 版 · {rep.report_date}
                                 </span>
                               </div>
-                              <div style={{ display: "flex", gap: 6 }}>
+                              <div style={{ display: "flex", gap: 6, flexWrap: "nowrap", alignItems: "center" }}>
                                 {rep.file_id && (
                                   <a className="crm-btn-link small" href={`/api/crm/files/${rep.file_id}`} download>
-                                    <Download size={12} /> 原件
+                                    <Download size={12} /> 下载原件
                                   </a>
                                 )}
                                 {!customer.read_only && (
@@ -1142,12 +1119,230 @@ export default function CrmCustomers(
                           </div>
                         ))}
                       </div>
-                    ) : (
-                      <Empty title="暂无体检报告" body="上传家庭成员体检报告后，AI 将按核保维度沉淀结构化异常总结。" />
+                    ) : !medicalKbDocs.length ? (
+                      <Empty title="暂无体检报告" body="同步微信含体检报告压缩包或手动上传家庭成员体检报告后，AI 将自动解压归类并沉淀结构化异常总结。" />
+                    ) : null}
+
+                    {/* Categorized Medical Original Files & Images right inside Medical Reports Tab */}
+                    {medicalKbDocs.length > 0 && (
+                      <div
+                        style={{
+                          border: "1px solid #fecaca",
+                          borderRadius: 10,
+                          background: "#fff",
+                          overflow: "hidden",
+                          marginBottom: 16,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            flexWrap: "wrap",
+                            gap: 8,
+                            padding: "10px 14px",
+                            background: "#fef2f2",
+                            borderBottom: "1px solid #fecaca",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <HeartPulse size={15} style={{ color: "#b91c1c" }} />
+                            <strong style={{ fontSize: 13.5, color: "#b91c1c" }}>
+                              已归类体检与病历原件（共 {medicalItemDocs.length || medicalKbDocs.length} 份
+                              {medicalZipDocs.length > 0 ? ` · 含 ${medicalZipDocs.length} 个原始压缩包` : ""}）
+                            </strong>
+                          </div>
+                          {medicalZipDocs.length > 0 && (
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                              {medicalZipDocs.map((z) =>
+                                z.crm_file_id ? (
+                                  <a
+                                    key={z.id}
+                                    className="crm-btn-link small"
+                                    href={`/api/crm/files/${encodeURIComponent(z.crm_file_id)}`}
+                                    download
+                                  >
+                                    <Download size={12} /> 打包下载 {z.file_name}
+                                  </a>
+                                ) : null,
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        <div style={{ padding: 12, display: "grid", gap: 12 }}>
+                          {medicalImgDocs.length > 0 && (
+                            <div
+                              style={{
+                                display: "grid",
+                                gridTemplateColumns: "repeat(auto-fill, minmax(168px, 1fr))",
+                                gap: 10,
+                              }}
+                            >
+                              {medicalImgDocs.map((img) => (
+                                <div
+                                  key={img.id}
+                                  style={{
+                                    border: "1px solid #e2e8f0",
+                                    borderRadius: 8,
+                                    overflow: "hidden",
+                                    background: "#fff",
+                                    display: "flex",
+                                    flexDirection: "column",
+                                  }}
+                                >
+                                  {img.crm_file_id ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => void openKbDocPreview(img.id)}
+                                      style={{
+                                        padding: 0,
+                                        border: 0,
+                                        borderRadius: 0,
+                                        background: "#f8fafc",
+                                        height: 118,
+                                        width: "100%",
+                                        overflow: "hidden",
+                                      }}
+                                      title="点击查看大图与 OCR 识别文字"
+                                    >
+                                      <img
+                                        src={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}?inline=1`}
+                                        alt={img.file_name || img.title}
+                                        loading="lazy"
+                                        style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+                                      />
+                                    </button>
+                                  ) : null}
+                                  <div style={{ padding: "7px 8px", display: "grid", gap: 4, fontSize: 12 }}>
+                                    <div
+                                      style={{
+                                        fontWeight: 600,
+                                        color: "#1e293b",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                      title={img.file_name || img.title}
+                                    >
+                                      {img.file_name || img.title}
+                                    </div>
+                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                                      <button
+                                        type="button"
+                                        className="text-button"
+                                        style={{ padding: 0, fontSize: 11.5 }}
+                                        onClick={() => void openKbDocPreview(img.id)}
+                                      >
+                                        {img.has_extracted_text ? "看图/OCR" : "查看大图"}
+                                      </button>
+                                      {img.crm_file_id && (
+                                        <a
+                                          className="crm-btn-link small"
+                                          href={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}`}
+                                          download
+                                        >
+                                          <Download size={11} /> 下载
+                                        </a>
+                                      )}
+                                    </div>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {medicalFileDocs.length > 0 && (
+                            <div className="crm-kb-file-table-wrap">
+                              <table className="crm-kb-file-table">
+                                <thead>
+                                  <tr>
+                                    <th className="crm-kb-col-name">体检 / 病历文件</th>
+                                    <th className="crm-kb-col-time">时间</th>
+                                    <th className="crm-kb-col-actions">操作</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {medicalFileDocs.map((d) => (
+                                    <tr key={d.id}>
+                                      <td className="crm-kb-col-name">
+                                        <strong>{d.file_name || d.title}</strong>
+                                        {d.context_note && <div className="crm-row-sub">{d.context_note}</div>}
+                                      </td>
+                                      <td className="crm-kb-col-time">{d.sent_at || fmt(d.updated_at)}</td>
+                                      <td className="crm-kb-col-actions">
+                                        <div className="crm-kb-actions-row">
+                                          <button
+                                            type="button"
+                                            className="text-button"
+                                            onClick={() => void openKbDocPreview(d.id)}
+                                          >
+                                            查看详情
+                                          </button>
+                                          {d.crm_file_id && (
+                                            <a
+                                              className="crm-btn-link small"
+                                              href={`/api/crm/files/${encodeURIComponent(d.crm_file_id)}`}
+                                              download
+                                            >
+                                              <Download size={12} /> 下载原件
+                                            </a>
+                                          )}
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {!customer.read_only && (
+                      <div className="crm-subform">
+                        <div style={{ fontWeight: 600, fontSize: 13, color: "#334155" }}>
+                          手动补充上传体检报告（支持 PDF / Word / Excel / ZIP 压缩包 / 体检照片）
+                        </div>
+                        <div className="crm-form-row-3">
+                          <select value={medMemberId} onChange={(e) => setMedMemberId(e.target.value)}>
+                            {familyMembers.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.name}（{m.relation}）
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="date"
+                            value={medDate}
+                            onChange={(e) => setMedDate(e.target.value)}
+                            title="体检日期"
+                          />
+                          <input
+                            type="file"
+                            accept=".pdf,.docx,.doc,.xlsx,.xls,.zip,.md,.txt,.rtf,.png,.jpg,.jpeg,.webp"
+                            onChange={(e) => setMedFile(e.target.files?.[0] || null)}
+                          />
+                        </div>
+                        <textarea
+                          rows={3}
+                          placeholder="粘贴体检报告异常结论（如：甲状腺右叶见4mm结节 TI-RADS 3级，轻度脂肪肝，甘油三酯偏高…）"
+                          value={medText}
+                          onChange={(e) => setMedText(e.target.value)}
+                        />
+                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                          <button className="primary" onClick={() => void submitMedicalReport()}>
+                            <HeartPulse size={14} /> 上传并生成体检异常总结
+                          </button>
+                        </div>
+                      </div>
                     )}
                   </Card>
                 </>
-              )}
+                );
+              })()}
 
               {/* TAB 3: Family Policies */}
               {tab === "policies" && (

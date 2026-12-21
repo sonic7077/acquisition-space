@@ -26,6 +26,7 @@ from .ai_pipeline import (
     scan_local_wechat_export_dir,
     summarize_medical_report,
 )
+from .archive_dispatcher import _sync_member_health_notes
 from .file_extractor import extract_attachment_text
 from .service import (
     CUSTOMER_SOURCES,
@@ -631,6 +632,15 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         )
         db.add(row)
         db.flush()
+        _sync_member_health_notes(
+            db,
+            cust,
+            member_id=member_id or None,
+            member_name=resolved_member,
+            relation=resolved_relation,
+            abnormal_items=ai_res.get('abnormal_items') or [],
+            report_date=report_date.strip() or business_today(),
+        )
         audit(db, user, '上传体检报告并生成异常总结', row.id)
         return as_record(row)
 
@@ -676,6 +686,15 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         }
         row.updated_at = now()
         db.flush()
+        _sync_member_health_notes(
+            db,
+            cust,
+            member_id=p.get('member_id'),
+            member_name=str(p.get('member_name') or '本人'),
+            relation=str(p.get('relation') or '本人'),
+            abnormal_items=ai_res.get('abnormal_items') or [],
+            report_date=str(data.get('report_date') or p.get('report_date') or business_today()),
+        )
         return as_record(row)
 
     @app.delete('/api/crm/medical-reports/{report_id}')

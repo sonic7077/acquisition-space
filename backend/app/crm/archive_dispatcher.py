@@ -570,6 +570,55 @@ def upsert_auto_policy_record(
     return row, True
 
 
+def _sync_member_health_notes(
+    db,
+    cust: Record,
+    *,
+    member_id: str | None,
+    member_name: str,
+    relation: str,
+    abnormal_items: list[dict[str, Any]] | None,
+    report_date: str,
+) -> None:
+    """Auto-populate family member `health_notes` from parsed medical abnormalities without overwriting manual notes."""
+    items = [it for it in (abnormal_items or []) if isinstance(it, dict) and str(it.get('item') or '').strip()]
+    if not items:
+        return
+    high = [str(it['item']).strip() for it in items if str(it.get('severity') or '') == '高关注']
+    other = [str(it['item']).strip() for it in items if str(it.get('severity') or '') != '高关注']
+    parts: list[str] = []
+    if high:
+        parts.append('高关注：' + '、'.join(dict.fromkeys(high))[:80])
+    if other:
+        parts.append('关注项：' + '、'.join(dict.fromkeys(other))[:80])
+    if not parts:
+        return
+    auto_note = f'{"；".join(parts)}（{report_date or business_today()} 体检自动归类）'
+
+    cp = dict(cust.payload or {})
+    members = list(cp.get('family_members') or [])
+    changed = False
+    for m in members:
+        matched = (
+            (member_id and m.get('id') == member_id)
+            or (relation == '本人' and str(m.get('relation') or '') == '本人')
+            or (member_name and str(m.get('name') or '').strip() == member_name)
+        )
+        if not matched:
+            continue
+        cur = str(m.get('health_notes') or '').strip()
+        if not cur or '体检自动归类' in cur or cur.startswith(('高关注：', '关注项：')):
+            if cur != auto_note:
+                m['health_notes'] = auto_note[:200]
+                changed = True
+        break
+    if changed:
+        cp['family_members'] = members
+        cust.payload = cp
+        cust.updated_at = now()
+        db.flush()
+
+
 def upsert_auto_medical_report_record(
     app,
     db,
@@ -585,6 +634,7 @@ def upsert_auto_medical_report_record(
     file_id: str | None,
     file_name: str,
     kb_doc_id: str | None = None,
+    source_files: list[dict[str, Any]] | None = None,
     source_zip_name: str = '',
     visible_crm_fn,
 ) -> tuple[Record, bool]:
@@ -594,8 +644,26 @@ def upsert_auto_medical_report_record(
         if (r.payload or {}).get('customer_id') == cust.id
     ]
     for row in existing:
-        ep = row.payload or {}
+        ep = dict(row.payload or {})
         if ep.get('source_key') == source_key or (file_id and ep.get('file_id') == file_id and ep.get('title') == title):
+            # Backfill attached source_files list & member health_notes on existing records cleanly
+            changed = False
+            if source_files and not ep.get('source_files'):
+                ep['source_files'] = source_files[:50]
+                changed = True
+            if changed:
+                row.payload = ep
+                row.updated_at = now()
+                db.flush()
+            _sync_member_health_notes(
+                db,
+                cust,
+                member_id=ep.get('member_id'),
+                member_name=str(ep.get('member_name') or member_name or '本人'),
+                relation=str(ep.get('relation') or relation or '本人'),
+                abnormal_items=ep.get('abnormal_items') or [],
+                report_date=str(ep.get('report_date') or report_date or ''),
+            )
             return row, False
 
     cp = cust.payload or {}
@@ -638,6 +706,7 @@ def upsert_auto_medical_report_record(
             'raw_text': clean_text[:40000],
             'file_id': file_id,
             'file_name': file_name[:120],
+            'source_files': (source_files or [])[:50],
             'ai_summary': ai_res['ai_summary'],
             'abnormal_items': ai_res['abnormal_items'],
             'underwriting_notes': ai_res['underwriting_notes'],
@@ -652,6 +721,15 @@ def upsert_auto_medical_report_record(
     )
     db.add(row)
     db.flush()
+    _sync_member_health_notes(
+        db,
+        cust,
+        member_id=member_id,
+        member_name=resolved_member,
+        relation=resolved_relation,
+        abnormal_items=ai_res.get('abnormal_items') or [],
+        report_date=eff_date,
+    )
     return row, True
 
 
@@ -804,6 +882,13 @@ def dispatch_single_file_to_crm_modules(
             file_id=file_meta.get('file_id'),
             file_name=file_name,
             kb_doc_id=kb_doc_id,
+            source_files=[{
+                'file_id': file_meta.get('file_id'),
+                'file_name': file_name,
+                'inner_path': file_name,
+                'kb_doc_id': kb_doc_id,
+                'media_kind': 'image' if PurePosixPath(file_name).suffix.lower() in MEDIA_IMAGE_EXTENSIONS else 'file',
+            }],
             source_zip_name=source_zip_name,
             visible_crm_fn=visible_crm_fn,
         )
@@ -1034,6 +1119,16 @@ def unpack_and_dispatch_zip_archive(
         newest_date = max(detected_dates) if detected_dates else (_normalize_date_str(sent_at) or business_today())
         combined_med_text = '\n\n'.join(sections)[:35000]
         med_title = f'{default_member}体检与医疗记录（解压自 {zip_stem} · {len(items)} 份）'
+        attached_files = [
+            {
+                'file_id': it['file_meta'].get('file_id'),
+                'file_name': it['file_name'],
+                'inner_path': it['inner_path'],
+                'kb_doc_id': it.get('kb_doc_id'),
+                'media_kind': 'image' if PurePosixPath(it['file_name']).suffix.lower() in MEDIA_IMAGE_EXTENSIONS else 'file',
+            }
+            for it in items
+        ]
         _, created = upsert_auto_medical_report_record(
             app,
             db,
@@ -1048,6 +1143,7 @@ def unpack_and_dispatch_zip_archive(
             file_id=(zip_file_meta or {}).get('file_id') or items[0]['file_meta'].get('file_id'),
             file_name=zip_name,
             kb_doc_id=items[0].get('kb_doc_id'),
+            source_files=attached_files,
             source_zip_name=zip_name,
             visible_crm_fn=visible_crm_fn,
         )
