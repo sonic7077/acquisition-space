@@ -299,6 +299,16 @@ def extract_image_text(
     }
 
 
+def _clean_pdf_text(raw: str) -> str:
+    if not raw:
+        return ''
+    cleaned = raw.replace('\ufffd', '')
+    cleaned = re.sub(r'[·.。…_\-—]{8,}', ' ', cleaned)
+    cleaned = re.sub(r'[ \t]{2,}', ' ', cleaned)
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    return '\n'.join(lines).strip()
+
+
 def _extract_pdf_text(
     app,
     db,
@@ -313,8 +323,16 @@ def _extract_pdf_text(
     reader = PdfReader(io.BytesIO(raw_bytes))
     if len(reader.pages) > 500:
         raise ValueError('PDF页数超过500页')
-    page_texts = [(p.extract_text() or '').strip() for p in reader.pages]
-    combined = '\n\n'.join(t for t in page_texts if t).strip()
+    page_texts: list[str] = []
+    acc_len = 0
+    for p in reader.pages:
+        t = _clean_pdf_text(p.extract_text() or '')
+        if t:
+            page_texts.append(t)
+            acc_len += len(t)
+            if acc_len >= max_chars + 2000:
+                break
+    combined = '\n\n'.join(page_texts).strip()
     cjk, alnum, _ = _meaningful_char_stats(combined)
     if (cjk + alnum) >= 40:
         return {

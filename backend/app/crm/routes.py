@@ -32,6 +32,7 @@ from .service import (
     FOLLOW_LEVELS,
     POLICY_CATEGORIES,
     approve_review_item,
+    archive_and_dispatch_exchange_media,
     archive_customer_exchange_media,
     cache_crm_file_extraction,
     cancel_wb_command,
@@ -922,6 +923,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         s_label = '我发送' if s_role == 'self' else '客户发送'
         cat_choice = str(file_category or 'auto').strip()
         created_docs = []
+        dispatch_totals = {'unpacked_files': 0, 'policies_created': 0, 'medical_reports_created': 0, 'proposals_created': 0}
         for f in files[:30]:
             raw = await f.read()
             if not raw:
@@ -930,7 +932,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             ext = PurePosixPath(fname).suffix.lower()
             is_pure_image = ext in ('.png', '.jpg', '.jpeg', '.webp', '.gif') and cat_choice in ('auto', '', 'image')
             dtype = 'wechat_image' if is_pure_image else 'wechat_file'
-            kb_doc, _ = archive_customer_exchange_media(
+            kb_doc, _, disp_stats = archive_and_dispatch_exchange_media(
                 app,
                 db,
                 user,
@@ -944,9 +946,11 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 context_note=note.strip(),
                 category_hint='' if cat_choice == 'auto' else cat_choice,
             )
+            for k in dispatch_totals:
+                dispatch_totals[k] += int(disp_stats.get(k) or 0)
             created_docs.append(as_record(kb_doc))
         audit(db, user, f'上传并分类归档客户往来文件/图片至知识库（{len(created_docs)} 份）', customer_id)
-        return {'ok': True, 'uploaded': len(created_docs), 'items': created_docs}
+        return {'ok': True, 'uploaded': len(created_docs), 'items': created_docs, **dispatch_totals}
 
     @app.get('/api/crm/files/{file_id}')
     def download_crm_file(file_id: str, inline: bool = False, user=Depends(current), db=Depends(get_db)):

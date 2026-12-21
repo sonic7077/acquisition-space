@@ -1689,9 +1689,12 @@ def test_extracted_files_and_ocr_feed_into_customer_intent_and_cache(tmp_path):
 
         detail = admin.get(f'/api/crm/customers/{cust_id}').json()
         insight = detail['customer']['ai_insight']
-        assert insight['analyzed_media_count'] == 2
+        assert insight['analyzed_media_count'] >= 2
         assert '甲状腺结节' in insight['health_mentions']
         assert 'H302315587' in insight['thought_process']
+        # Unpacked medical ZIP also automatically populates `家庭成员与体检报告`!
+        assert len(detail['medical_reports']) == 1
+        assert '甲状腺结节' in detail['medical_reports'][0]['ai_summary']
 
         kb_docs = detail['kb_docs']
         zip_doc = next(d for d in kb_docs if d['file_name'].endswith('.zip'))
@@ -1726,4 +1729,150 @@ def test_extracted_files_and_ocr_feed_into_customer_intent_and_cache(tmp_path):
         assert re_r.json()['ai_insight']['analyzed_media_count'] >= 2
         assert 'H302315587' in intent_prompts[-1]
         assert '甲状腺结节4mm' in intent_prompts[-1]
+
+
+def test_sync_local_unpacks_zip_archives_into_policies_medical_reports_and_proposals(tmp_path):
+    """Verify clicking '同步本地聊天' unpacks customer ZIP archives, categorizes every inner file,
+    and automatically dispatches policies -> 家庭保单, medical reports -> 体检报告 (grouped by member),
+    proposals -> 方案, and other files -> corresponding KB categories, with full idempotency on re-sync.
+    """
+    export_root = tmp_path / 'wx_archive_zip_dispatch'
+    cdir = export_root / '马女士'
+    (cdir / 'files').mkdir(parents=True)
+
+    # 1. Policy ZIP: 1 single electronic policy doc + 1 multi-row family policy Excel schedule
+    policy_xlsx = _make_sample_xlsx({
+        '保单汇总': [
+            ['类别', '保额', '保障期限', '缴费期', '产品名称', '年缴保费', '投保时间', '承保公司', '备注'],
+            ['定期寿险-自己的', '100万', '60周岁', '30年', '弘康大白定期寿险', 1100, '2018.2.7', '弘康人寿保险有限公司', '身故全残'],
+            ['重疾险-自己的', '30万', '终身', '30年', '如意人生守护（典藏版）重大疾病保险', 4320, '2021.1.29', '信泰人寿保险股份有限公司', '重疾+轻症'],
+        ]
+    })
+    pol_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(pol_zip_buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr(
+            '本人/意外险-自己的.txt',
+            (
+                '友邦人寿保险有限公司\n'
+                '保险合同编号：A967119720\n'
+                '被保险人姓名：马小娜\n'
+                '保险品种：欣安益（2023）意外伤害保险\n'
+                '合同生效日：2025年11月09日\n'
+                '基本保险金额：100万元\n'
+                '保险费合计：908.00元\n'
+            ).encode('utf-8'),
+        )
+        # Regression: an electronic medical insurance policy whose health-disclosure clauses mention 住院/门诊/甲状腺结节
+        # MUST still be classified as `policy` (never misclassified as `medical`!)
+        z.writestr(
+            '本人/好医保·长期医疗(20年版)-电子保单.txt',
+            (
+                '中国人民健康保险股份有限公司\n'
+                '保单号码：20210128035693E\n'
+                '投保人：马小娜 被保险人：马小娜\n'
+                '险种名称：人保健康悠优保医疗保险（费率可调）\n'
+                '基本保险金额：400万元 保险费：322.56元 合同生效日：2023年01月29日\n'
+                '健康告知提示：是否曾患甲状腺结节、乳腺结节或近2年住院门诊手术。\n'
+            ).encode('utf-8'),
+        )
+        z.writestr('本人/家庭保险明细.xlsx', policy_xlsx)
+    (cdir / 'files' / '20261221_120323_对方_本人保单.zip').write_bytes(pol_zip_buf.getvalue())
+
+    # 2. Medical ZIP with 2 member subfolders (`本人/` with 2 files + `配偶/` with 1 file)
+    med_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(med_zip_buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('本人/20-12-10病理1.txt', '病理报告：右叶甲状腺结节4mm，TI-RADS 3类，建议复查。'.encode('utf-8'))
+        z.writestr('本人/26-5-30复查1.txt', '2026-05-30复查彩超：乳腺结节 BI-RADS 3类，大小稳定。'.encode('utf-8'))
+        z.writestr('配偶/2026体检报告.txt', '2026-06-15体检结论：轻度脂肪肝，肝功能正常。'.encode('utf-8'))
+    (cdir / 'files' / '20261221_123028_对方_本人体检报告.zip').write_bytes(med_zip_buf.getvalue())
+
+    # 3. Mixed ZIP containing a Proposal Excel + an Identity Certificate
+    prop_xlsx = _make_sample_xlsx({
+        '一家三口配置方案': [
+            ['成员', '推荐险种', '保额', '年保费'],
+            ['本人', '百万医疗险', '400万', 480],
+            ['配偶', '重疾险', '50万', 5600],
+        ]
+    })
+    mixed_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(mixed_zip_buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('方案/一家三口保障配置方案1.0.xlsx', prop_xlsx)
+        z.writestr('证件/在职证明-马小娜.txt', '兹证明马小娜在我公司任职，用于资质认证。'.encode('utf-8'))
+    (cdir / 'files' / '20261221_130000_我_家庭综合资料.zip').write_bytes(mixed_zip_buf.getvalue())
+
+    (cdir / '与马女士聊天记录.md').write_text(
+        '# 与 马女士 的聊天记录\n\n'
+        '> 会话：马女士（wxid_ma_zip）\n'
+        '> 微信标签：抖音\n\n'
+        '## 2026-12-21\n'
+        '**马女士** `12:03:23`  [文件] [本人保单.zip](files/20261221_120323_对方_本人保单.zip)\n'
+        '**马女士** `12:30:28`  [文件] [本人体检报告.zip](files/20261221_123028_对方_本人体检报告.zip)\n'
+        '**我** `13:00:00`  [文件] [家庭综合资料.zip](files/20261221_130000_我_家庭综合资料.zip)\n'
+        '**马女士** `13:05:00`  资料都在压缩包里了，麻烦你按类别整理下\n',
+        encoding='utf-8',
+    )
+
+    app = create_app(tmp_path / 'crm_zip_dispatch_data')
+    with TestClient(app) as admin:
+        _login(admin)
+        sr = admin.post(
+            '/api/crm/wechat-sync/sync-daily',
+            json={'dir_path': str(export_root), 'strict_tag_only': True},
+        )
+        assert sr.status_code == 200, sr.text
+        sdata = sr.json()
+        assert sdata['customers_synced'] == 1
+        assert sdata['zip_unpacked_files'] == 8
+        assert sdata['policies_imported'] == 4
+        assert sdata['medical_reports_imported'] == 2
+        assert sdata['proposals_imported'] == 1
+
+        cust_id = sdata['customers'][0]['customer_id']
+        detail = admin.get(f'/api/crm/customers/{cust_id}').json()
+
+        # Verify Policies tab populated with all 4 policies & downloadable links
+        policies = detail['policies']
+        assert len(policies) == 4
+        prod_names = {p['product_name'] for p in policies}
+        assert '欣安益（2023）意外伤害保险' in prod_names
+        assert '人保健康悠优保医疗保险（费率可调）' in prod_names
+        assert '弘康大白定期寿险' in prod_names
+        assert '如意人生守护（典藏版）重大疾病保险' in prod_names
+        aia_pol = next(p for p in policies if '欣安益' in p['product_name'])
+        assert aia_pol['policy_no'] == 'A967119720'
+        assert aia_pol['annual_premium'] == 908.0
+        assert aia_pol['file_id']
+
+        # Verify Medical Reports tab populated with 2 grouped member reports (本人 + 配偶) & 配偶 added to family_members!
+        meds = detail['medical_reports']
+        assert len(meds) == 2
+        assert any('甲状腺结节' in m['ai_summary'] and '乳腺结节' in m['ai_summary'] for m in meds)
+        assert any('脂肪肝' in m['ai_summary'] and m['relation'] == '配偶' for m in meds)
+        relations = {m['relation'] for m in detail['customer']['family_members']}
+        assert {'本人', '配偶'}.issubset(relations)
+
+        # Verify Proposals tab populated
+        props = detail['proposals']
+        assert len(props) == 1
+        assert '一家三口保障配置方案1.0' in props[0]['title']
+        assert detail['customer']['has_proposal'] is True
+
+        # Verify KB docs categorized across policy, medical, proposal, identity_cert
+        kb_cats = {d['file_category'] for d in detail['kb_docs']}
+        assert {'policy', 'medical', 'proposal', 'identity_cert'}.issubset(kb_cats)
+
+        # Re-sync MUST be 100% idempotent (zero duplicate policies, medical reports, or proposals!)
+        sr2 = admin.post(
+            '/api/crm/wechat-sync/sync-daily',
+            json={'dir_path': str(export_root), 'strict_tag_only': True, 'force': True},
+        )
+        assert sr2.status_code == 200
+        assert sr2.json()['policies_imported'] == 0
+        assert sr2.json()['medical_reports_imported'] == 0
+        assert sr2.json()['proposals_imported'] == 0
+        detail2 = admin.get(f'/api/crm/customers/{cust_id}').json()
+        assert len(detail2['policies']) == 4
+        assert len(detail2['medical_reports']) == 2
+        assert len(detail2['proposals']) == 1
+
 

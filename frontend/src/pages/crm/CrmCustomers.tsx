@@ -435,8 +435,17 @@ export default function CrmCustomers(
         method: "POST",
         body: fd,
       });
-      c.notify(`已自动分类并归档 ${res.uploaded || fileList.length} 份往来文件/图片至共享知识库 ${customer.kb_category_path || "7-客户档案"}`);
+      const extraBits: string[] = [];
+      if (Number(res.unpacked_files || 0) > 0) extraBits.push(`自动解压 ${res.unpacked_files} 份压缩包文件`);
+      if (Number(res.policies_created || 0) > 0) extraBits.push(`归入家庭保单 ${res.policies_created} 条`);
+      if (Number(res.medical_reports_created || 0) > 0) extraBits.push(`归入体检报告 ${res.medical_reports_created} 份`);
+      if (Number(res.proposals_created || 0) > 0) extraBits.push(`归入方案 ${res.proposals_created} 份`);
+      const extraText = extraBits.length ? `（${extraBits.join("、")}）` : "";
+      c.notify(
+        `已自动分类并归档 ${res.uploaded || fileList.length} 份往来文件/图片至共享知识库 ${customer.kb_category_path || "7-客户档案"}${extraText}`,
+      );
       setKbUploadNote("");
+      loadList();
       loadDetail(customer.id);
     } catch (e) {
       c.notify(getError(e));
@@ -463,8 +472,14 @@ export default function CrmCustomers(
         (p) => setSyncProgress(p),
       );
       if ((res?.customers_synced || 0) > 0) {
+        const dispatchBits: string[] = [];
+        if (Number(res.zip_unpacked_files || 0) > 0) dispatchBits.push(`解压拆解 ${res.zip_unpacked_files} 份压缩包文件`);
+        if (Number(res.policies_imported || 0) > 0) dispatchBits.push(`归入保单 ${res.policies_imported} 条`);
+        if (Number(res.medical_reports_imported || 0) > 0) dispatchBits.push(`归入体检报告 ${res.medical_reports_imported} 份`);
+        if (Number(res.proposals_imported || 0) > 0) dispatchBits.push(`归入方案 ${res.proposals_imported} 份`);
+        const dispatchSuffix = dispatchBits.length ? `；${dispatchBits.join("、")}` : "";
         c.notify(
-          `同步成功：已分析 ${res.customers_synced} 位客户的想法与意图，按天导入 ${res.days_created || 0} 天新记录（更新 ${res.days_updated || 0} 天）！`,
+          `同步成功：已分析 ${res.customers_synced} 位客户的想法与意图，按天导入 ${res.days_created || 0} 天新记录（更新 ${res.days_updated || 0} 天）${dispatchSuffix}！`,
         );
         loadList();
         const nextId = selectedId || res.customers?.[0]?.customer_id || "";

@@ -89,8 +89,8 @@ _EXCHANGE_BUSINESS_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
     (
         'medical',
         (
-            '体检', '病历', '门诊', '住院', '出院', '小结', '超声', 'b超', '彩超',
-            '核磁', 'mri', '病理', '胃镜', '肠镜', '血常规', '尿常规', '生化',
+            '体检', '病历', '门诊', '住院', '入院', '出院', '小结', '超声', 'b超', '彩超',
+            '核磁', 'mri', '病理', '活检', '穿刺', '乳癌', '胃镜', '肠镜', '血常规', '尿常规', '生化',
             '肝功', '肾功', '甲功', '甲状腺', '乳腺', '肺结节', '结节', '囊肿',
             '息肉', '肌瘤', '心电图', '化验', '检查单', '检查报告', '影像报告',
             '健康报告', '医学报告', '复查', '诊断', '处方', '就诊', '美年',
@@ -100,13 +100,13 @@ _EXCHANGE_BUSINESS_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
     (
         'policy',
         (
-            '保单', '电子保单', '保险合同', '批单', '保全', '理赔', '核保',
+            '保单', '电子保单', '保险单', '保险合同', '保险明细', '批单', '保全', '理赔', '核保',
             '投保单', '投保确认', '健告', '健康告知', '免责', '保险条款',
             '产品条款', '条款', '费率表', '现金价值', '退保', '续保', '回执',
             '受益人', '赔付', '拒赔', '除外', '加费', '平安e生保', '蓝医保',
             '好医保', '长相安', '尊享e生', '金医保', '人寿', '太平洋保险',
-            '友邦', '同方全球', '中意人寿', '复星联合', '众安', '泰康',
-            '新华保险', '人保',
+            '友邦', '信泰', '弘康', '同方全球', '中意人寿', '复星联合', '众安', '泰康',
+            '新华保险', '人保', '意外险', '重疾险', '医疗险', '定期寿险', '终身寿险', '年金险',
         ),
     ),
     (
@@ -177,18 +177,43 @@ def classify_customer_exchange_file(
     if is_img:
         return 'image', EXCHANGE_FILE_CATEGORY_MAP['image']
 
-    primary_hay = f'{file_name or ""} {(extracted_text or "")[:1500]}'.lower()
+    fname_low = str(file_name or '').lower()
+    text_low = (extracted_text or '')[:2200].lower()
     ctx_hay = (context_note or '').lower()
 
-    if re.search(r'(?<![a-z0-9])ct(?![a-z0-9])', primary_hay) and any(
-        w in primary_hay for w in ('报告', '检查', '影像', '肺', '胸', '头', '腹', '医院')
+    # Pass 1: Explicit filename keywords take top precedence so health-disclosure clauses inside policy PDFs
+    # (which routinely mention 住院/门诊/结节) never override an explicit policy/proposal/certificate filename!
+    fname_order = ('proposal', 'policy', 'medical', 'identity_cert', 'contract_finance')
+    kw_by_cat = dict(_EXCHANGE_BUSINESS_KEYWORDS)
+    if re.search(r'(?<![a-z0-9])ct(?![a-z0-9])', fname_low) and any(
+        w in fname_low for w in ('报告', '检查', '影像', '肺', '胸', '头', '腹', '医院')
     ):
         return 'medical', EXCHANGE_FILE_CATEGORY_MAP['medical']
-
-    for cat_key, kw_tuple in _EXCHANGE_BUSINESS_KEYWORDS:
-        if any(kw in primary_hay for kw in kw_tuple):
+    for cat_key in fname_order:
+        if any(kw in fname_low for kw in kw_by_cat[cat_key]):
             return cat_key, EXCHANGE_FILE_CATEGORY_MAP[cat_key]
 
+    # Pass 2: Extracted content analysis — detect insurance policy contracts BEFORE generic medical words
+    # because electronic insurance policies routinely list medical conditions in health-disclosure / exclusion sections!
+    if text_low:
+        strong_policy_markers = (
+            '电子保单', '保险单', '保险合同', '保单号码', '保险合同编号', '保单资料',
+            '基本保险金额', '承保公司', '年缴保费', '被保险人姓名', '投保人姓名', '险种名称', '保险品种',
+        )
+        if any(m in text_low for m in strong_policy_markers) or (
+            '投保人' in text_low and ('被保险人' in text_low or '受益人' in text_low or '保险费' in text_low)
+        ):
+            return 'policy', EXCHANGE_FILE_CATEGORY_MAP['policy']
+
+        if re.search(r'(?<![a-z0-9])ct(?![a-z0-9])', text_low) and any(
+            w in text_low for w in ('报告', '检查', '影像', '肺', '胸', '头', '腹', '医院')
+        ):
+            return 'medical', EXCHANGE_FILE_CATEGORY_MAP['medical']
+        for cat_key, kw_tuple in _EXCHANGE_BUSINESS_KEYWORDS:
+            if any(kw in text_low for kw in kw_tuple):
+                return cat_key, EXCHANGE_FILE_CATEGORY_MAP[cat_key]
+
+    # Pass 3: Chat context note fallback
     if ctx_hay:
         for cat_key, kw_tuple in _EXCHANGE_BUSINESS_KEYWORDS:
             if any(kw in ctx_hay for kw in kw_tuple):
@@ -248,7 +273,7 @@ def call_crm_llm(
     try:
         with httpx.Client(
             transport=transport,
-            timeout=httpx.Timeout(45.0, connect=10.0),
+            timeout=httpx.Timeout(65.0, connect=10.0),
             follow_redirects=False,
             trust_env=False,
         ) as client:
@@ -308,7 +333,7 @@ def call_crm_vision_llm(
     try:
         with httpx.Client(
             transport=transport,
-            timeout=httpx.Timeout(45.0, connect=10.0),
+            timeout=httpx.Timeout(65.0, connect=10.0),
             follow_redirects=False,
             trust_env=False,
         ) as client:

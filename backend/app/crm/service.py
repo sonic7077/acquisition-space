@@ -48,6 +48,11 @@ from .file_extractor import (
     EXTRACT_METHOD_LABELS,
     extract_attachment_text,
 )
+from .archive_dispatcher import (
+    dispatch_single_file_to_crm_modules,
+    infer_member_hint_from_path,
+    unpack_and_dispatch_zip_archive,
+)
 
 FOLLOW_LEVELS = ('A-高意向', 'B-持续跟进', 'C-潜在培育', 'D-已成交老客', 'E-暂缓')
 CUSTOMER_SOURCES = ('抖音', '小红书', '视频号', '公众号', '转介绍', '缘故', '老客复购', '微信私域', '其他')
@@ -998,7 +1003,168 @@ def archive_customer_exchange_media(
         'file_category_label': cat_label,
         'extract_method': extract_method,
         'has_extracted_text': bool(extracted_excerpt),
+        'file_meta': file_meta,
+        'extracted_excerpt': extracted_excerpt,
     }
+
+
+def archive_and_dispatch_exchange_media(
+    app,
+    db,
+    user,
+    cust: Record,
+    *,
+    file_name: str,
+    raw_bytes: bytes | None = None,
+    doc_type: str = 'wechat_file',
+    sender_role: str = 'customer',
+    sender_label: str = '客户发送',
+    sent_at: str = '',
+    context_note: str = '',
+    category_hint: str = '',
+    rel_path_hint: str = '',
+) -> tuple[Record, dict[str, Any], dict[str, Any]]:
+    """Archive an exchanged file/image into Shared KB, unpack ZIP archives into per-category inner files,
+    and automatically dispatch policies, medical reports & proposals into the customer's structured CRM modules.
+    """
+    dispatch_stats: dict[str, Any] = {
+        'unpacked_files': 0,
+        'policies_created': 0,
+        'medical_reports_created': 0,
+        'proposals_created': 0,
+        'categories': {},
+    }
+    safe_fname = PurePosixPath(file_name.replace('\\', '/')).name or '往来附件'
+    ext_low = PurePosixPath(safe_fname).suffix.lower()
+
+    if ext_low == '.zip' and raw_bytes:
+        zip_file_meta = save_crm_binary_file(
+            app,
+            db,
+            user,
+            filename=safe_fname,
+            raw=raw_bytes,
+            customer_id=cust.id,
+            category=doc_type,
+        )
+        parent_cat_key, _ = classify_customer_exchange_file(
+            safe_fname,
+            crm_doc_type=doc_type,
+            media_kind='file',
+            rel_path=rel_path_hint,
+            category_hint=category_hint,
+            context_note=context_note,
+        )
+        zip_res = unpack_and_dispatch_zip_archive(
+            app,
+            db,
+            user,
+            cust,
+            zip_name=safe_fname,
+            zip_bytes=raw_bytes,
+            zip_file_meta=zip_file_meta,
+            parent_category=parent_cat_key,
+            sender_role=sender_role,
+            sender_label=sender_label,
+            sent_at=sent_at,
+            context_note=context_note,
+            allowed_exts=ALLOWED_CRM_FILE_EXTS,
+            save_binary_fn=save_crm_binary_file,
+            cache_extract_fn=cache_crm_file_extraction,
+            archive_media_fn=archive_customer_exchange_media,
+            visible_crm_fn=visible_crm,
+            upsert_customer_kb_doc_fn=upsert_customer_kb_doc,
+        )
+        dispatch_stats['unpacked_files'] = int(zip_res.get('unpacked_files') or 0)
+        dispatch_stats['policies_created'] = int(zip_res.get('policies_created') or 0)
+        dispatch_stats['medical_reports_created'] = int(zip_res.get('medical_reports_created') or 0)
+        dispatch_stats['proposals_created'] = int(zip_res.get('proposals_created') or 0)
+        dispatch_stats['categories'] = dict(zip_res.get('categories') or {})
+
+        combined_excerpt = str(zip_res.get('combined_excerpt') or '').strip()
+        inner_files = list(zip_res.get('inner_files') or [])
+        if combined_excerpt or inner_files:
+            cache_crm_file_extraction(
+                db,
+                zip_file_meta['file_id'],
+                text=combined_excerpt,
+                method='zip_extract',
+                inner_files=inner_files,
+            )
+            zip_file_meta['extracted_text'] = combined_excerpt
+            zip_file_meta['extract_method'] = 'zip_extract'
+            zip_file_meta['inner_files'] = inner_files
+
+        dispatch_bits: list[str] = []
+        if dispatch_stats['unpacked_files']:
+            dispatch_bits.append(f'已自动解压 {dispatch_stats["unpacked_files"]} 份文件')
+        if dispatch_stats['policies_created']:
+            dispatch_bits.append(f'归入家庭保单 {dispatch_stats["policies_created"]} 条')
+        if dispatch_stats['medical_reports_created']:
+            dispatch_bits.append(f'归入体检报告 {dispatch_stats["medical_reports_created"]} 份')
+        if dispatch_stats['proposals_created']:
+            dispatch_bits.append(f'归入方案 {dispatch_stats["proposals_created"]} 份')
+        enriched_note = context_note
+        if dispatch_bits:
+            suffix = '；'.join(dispatch_bits)
+            enriched_note = f'{context_note}（{suffix}）' if context_note else suffix
+
+        kb_doc, arch_dest = archive_customer_exchange_media(
+            app,
+            db,
+            user,
+            cust,
+            file_name=safe_fname,
+            raw_bytes=raw_bytes,
+            existing_file_meta=zip_file_meta,
+            doc_type=doc_type,
+            sender_role=sender_role,
+            sender_label=sender_label,
+            sent_at=sent_at,
+            context_note=enriched_note,
+            category_hint=category_hint,
+            rel_path_hint=rel_path_hint,
+        )
+        return kb_doc, arch_dest, dispatch_stats
+
+    kb_doc, arch_dest = archive_customer_exchange_media(
+        app,
+        db,
+        user,
+        cust,
+        file_name=safe_fname,
+        raw_bytes=raw_bytes,
+        doc_type=doc_type,
+        sender_role=sender_role,
+        sender_label=sender_label,
+        sent_at=sent_at,
+        context_note=context_note,
+        category_hint=category_hint,
+        rel_path_hint=rel_path_hint,
+    )
+    cat_key = str(arch_dest.get('file_category') or '')
+    if raw_bytes and cat_key in ('policy', 'medical', 'proposal') and doc_type == 'wechat_file':
+        mem_hint, rel_hint = infer_member_hint_from_path(rel_path_hint or safe_fname, safe_fname)
+        sub = dispatch_single_file_to_crm_modules(
+            app,
+            db,
+            user,
+            cust,
+            file_name=safe_fname,
+            file_category=cat_key,
+            extracted_text=str(arch_dest.get('extracted_excerpt') or ''),
+            file_meta=arch_dest.get('file_meta'),
+            kb_doc_id=kb_doc.id,
+            sent_at=sent_at,
+            member_hint=mem_hint,
+            relation_hint=rel_hint,
+            visible_crm_fn=visible_crm,
+            upsert_customer_kb_doc_fn=upsert_customer_kb_doc,
+        )
+        dispatch_stats['policies_created'] = sub['policies']
+        dispatch_stats['medical_reports_created'] = sub['medical_reports']
+        dispatch_stats['proposals_created'] = sub['proposals']
+    return kb_doc, arch_dest, dispatch_stats
 
 
 def _extract_excerpt_from_kb_doc_payload(dp: dict[str, Any]) -> str:
@@ -1650,6 +1816,10 @@ def ingest_wechat_daily_to_followups(
         'days_unchanged': 0,
         'kb_docs_written': 0,
         'kb_dirs_created': 0,
+        'zip_unpacked_files': 0,
+        'policies_imported': 0,
+        'medical_reports_imported': 0,
+        'proposals_imported': 0,
         'file_categories': {},
         'customers': [],
     }
@@ -1756,6 +1926,10 @@ def ingest_wechat_daily_to_followups(
             selected_media.append((m_entry, merged_meta))
 
         cust_file_categories: dict[str, int] = {}
+        cust_zip_unpacked = 0
+        cust_policies_imported = 0
+        cust_medical_imported = 0
+        cust_proposals_imported = 0
         # Keep up to 60 newest exchanged media items per customer sync so large folders sync briskly
         for m_entry, m_meta in selected_media[-60:]:
             raw_b = m_entry.get('raw_bytes')
@@ -1773,7 +1947,19 @@ def ingest_wechat_daily_to_followups(
             rel_key = str(m_entry.get('rel_path') or disp_name).replace('\\', '/')
             is_in_files = rel_key.startswith('files/') or '/files/' in rel_key
             dtype = 'wechat_image' if (ext_low in MEDIA_IMAGE_EXTENSIONS and not is_in_files) else 'wechat_file'
-            _, arch_dest = archive_customer_exchange_media(
+            if ext_low == '.zip':
+                _emit({
+                    'percent': max(10, slice_start + 1),
+                    'target_percent': max(slice_start + 2, media_pct),
+                    'stage': 'unpacking_zip',
+                    'message': f'正在解压并智能归类「{wname}」的压缩包「{disp_name}」（自动分派保单/体检报告/方案）…',
+                    'current_customer': wname,
+                    'current_index': idx,
+                    'total_customers': total_customers,
+                    'completed_customers': idx - 1,
+                    'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
+                })
+            _, arch_dest, disp_stats = archive_and_dispatch_exchange_media(
                 app,
                 db,
                 user,
@@ -1791,10 +1977,25 @@ def ingest_wechat_daily_to_followups(
             cat_lbl = arch_dest.get('file_category_label') or '往来资料'
             cust_file_categories[cat_lbl] = cust_file_categories.get(cat_lbl, 0) + 1
             stats['file_categories'][cat_lbl] = stats['file_categories'].get(cat_lbl, 0) + 1
+            for sub_cat, sub_cnt in (disp_stats.get('categories') or {}).items():
+                cust_file_categories[sub_cat] = cust_file_categories.get(sub_cat, 0) + int(sub_cnt)
+                stats['file_categories'][sub_cat] = stats['file_categories'].get(sub_cat, 0) + int(sub_cnt)
+            unpacked_n = int(disp_stats.get('unpacked_files') or 0)
+            pol_n = int(disp_stats.get('policies_created') or 0)
+            med_n = int(disp_stats.get('medical_reports_created') or 0)
+            prop_n = int(disp_stats.get('proposals_created') or 0)
+            cust_zip_unpacked += unpacked_n
+            cust_policies_imported += pol_n
+            cust_medical_imported += med_n
+            cust_proposals_imported += prop_n
+            stats['zip_unpacked_files'] += unpacked_n
+            stats['policies_imported'] += pol_n
+            stats['medical_reports_imported'] += med_n
+            stats['proposals_imported'] += prop_n
+            stats['kb_docs_written'] += 1 + unpacked_n
             archived_filenames.add(disp_name.lower())
             archived_filenames.add(PurePosixPath(rel_key).name.lower())
-            cust_media_archived += 1
-            stats['kb_docs_written'] += 1
+            cust_media_archived += 1 + unpacked_n
 
         # Also record `[文件] xxx.pdf` mentions from chat text if WeChat hadn't cached the raw file on disk yet
         for f_mention in media_refs['file_mentions'][-30:]:
@@ -2003,6 +2204,10 @@ def ingest_wechat_daily_to_followups(
             'days_updated': cust_days_updated,
             'days_unchanged': cust_days_unchanged,
             'media_archived': cust_media_archived,
+            'zip_unpacked_files': cust_zip_unpacked,
+            'policies_imported': cust_policies_imported,
+            'medical_reports_imported': cust_medical_imported,
+            'proposals_imported': cust_proposals_imported,
             'file_categories': cust_file_categories,
             'message_count': total_msgs,
             'ai_insight': insight_obj,
@@ -2052,11 +2257,21 @@ def ingest_wechat_daily_to_followups(
             f'微信聊天按天导入客户跟进（{stats["customers_synced"]} 位客户，新增 {stats["days_created"]} 天 / 更新 {stats["days_updated"]} 天）',
             run_id,
         )
+    extra_dispatch_bits: list[str] = []
+    if stats['zip_unpacked_files']:
+        extra_dispatch_bits.append(f'解压拆解 {stats["zip_unpacked_files"]} 份压缩包文件')
+    if stats['policies_imported']:
+        extra_dispatch_bits.append(f'新增家庭保单 {stats["policies_imported"]} 条')
+    if stats['medical_reports_imported']:
+        extra_dispatch_bits.append(f'归入体检报告 {stats["medical_reports_imported"]} 份')
+    if stats['proposals_imported']:
+        extra_dispatch_bits.append(f'归入方案 {stats["proposals_imported"]} 份')
+    extra_suffix = ('；' + '、'.join(extra_dispatch_bits)) if extra_dispatch_bits else ''
     _emit({
         'percent': 100,
         'target_percent': 100,
         'stage': 'done',
-        'message': f'同步完成！共分析 {stats["customers_synced"]} 位客户，按天新增 {stats["days_created"]} 天 / 更新 {stats["days_updated"]} 天跟进记录。',
+        'message': f'同步完成！共分析 {stats["customers_synced"]} 位客户，按天新增 {stats["days_created"]} 天 / 更新 {stats["days_updated"]} 天跟进记录{extra_suffix}。',
         'current_customer': '',
         'current_index': total_customers,
         'total_customers': total_customers,
