@@ -36,6 +36,7 @@ import {
 } from "../../api";
 import { Badge, Card, Empty, Field, fmt, getError } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
+import ExecutorNodesPanel from "../../components/ExecutorNodesPanel";
 import WechatSyncProgressBar from "../../components/WechatSyncProgressBar";
 import type { Ctx } from "../../context";
 
@@ -224,7 +225,10 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         if (bundleData?.bootstrap_url) setBootstrapUrl(String(bundleData.bootstrap_url));
         if (bundleData?.remote_mcp_url) setRemoteMcpUrl(String(bundleData.remote_mcp_url));
       })
-      .catch((e) => c.notify(getError(e)));
+      .catch((e) => {
+        setCfg((cur) => cur ?? {});
+        c.notify(getError(e));
+      });
   }
 
   useEffect(() => {
@@ -1059,6 +1063,14 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           </div>
         </details>
       </Card>
+
+      {/* Same Local Agent Upgrade / Probe / Deploy / Repair Panel as OpsAccounts (#ops-accounts) */}
+      <ExecutorNodesPanel
+        ctx={c}
+        onChanged={() => {
+          void detectBridgeAndStatus();
+        }}
+      />
     </>
   );
 }

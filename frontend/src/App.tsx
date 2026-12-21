@@ -264,7 +264,7 @@ export default function App() {
     [creditAlert, setCreditAlert] = useState<Row | null>(null);
   const can = (feature: string) =>
     canUseFeature(me, feature) || (feature === "ops-calendar" && canUseFeature(me, "ops-tasks"));
-  const canManageAccounts = can("ops-accounts");
+  const canManageAccounts = can("ops-accounts") || can("crm-wechat-sync");
   const canAnyCrm =
     can("crm-overview") ||
     can("crm-customers") ||

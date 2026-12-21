@@ -74,8 +74,8 @@ _SHARED_ROUTES = {
     '/api/ops/schedule-accounts': ('ops-calendar', 'ops-tasks'),
     '/api/ops/my-agent/local-ticket': ('assets', 'ops-accounts', 'ops-tasks', 'ops-calendar', 'crm-wechat-sync'),
     '/api/ops/agent/deploy-config': ('assets', 'ops-accounts', 'ops-tasks', 'ops-calendar', 'crm-wechat-sync'),
-    '/api/ops/agent/launch-session': ('assets', 'ops-accounts', 'ops-tasks', 'ops-calendar'),
-    '/api/ops/agent/launch-session/{launch_id}': ('assets', 'ops-accounts', 'ops-tasks', 'ops-calendar'),
+    '/api/ops/agent/launch-session': ('assets', 'ops-accounts', 'ops-tasks', 'ops-calendar', 'crm-wechat-sync'),
+    '/api/ops/agent/launch-session/{launch_id}': ('assets', 'ops-accounts', 'ops-tasks', 'ops-calendar', 'crm-wechat-sync'),
     '/api/ops/publish-options/{platform}': ('ops-tasks', 'ops-calendar'),
     '/api/ops/calendar': ('ops-calendar', 'ops-tasks'),
     '/api/ops/calendar/filters': ('ops-calendar', 'ops-tasks'),
@@ -163,7 +163,12 @@ def check_feature_request(db, user, request):
         feature = _FEATURE_BY_OPS_RESOURCE.get(parts[0])
         if parts[0] == 'accounts' and parts[-2:] in (['stats', 'refresh'], ['posts', 'sync']):
             feature = 'ops-posts'
-        required = (feature,)
+        if parts[0] in ('nodes', 'agent'):
+            required = ('ops-accounts', 'crm-wechat-sync')
+        elif parts[0] == 'my-agent':
+            required = ('assets', 'ops-accounts', 'crm-wechat-sync')
+        else:
+            required = (feature,)
     elif resource == 'crm' and parts:
         required = (_FEATURE_BY_CRM_RESOURCE.get(parts[0]),)
     elif path == '/api/ips/{key}' and request.method == 'PATCH':

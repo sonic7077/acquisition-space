@@ -908,4 +908,29 @@ def test_strict_wechat_contact_tag_recognition_and_direct_paste_overview(tmp_pat
         assert pr['customers_synced'] == 1
         assert pr['days_created'] == 1
 
+        # Verify a user with ONLY `crm-wechat-sync` (without `ops-accounts`) can view & upgrade local Agent nodes directly on #crm-wechat-sync
+        team = admin.post('/api/teams', json={'name': 'CRM顾问组'}).json()
+        admin.post(
+            '/api/users',
+            json={
+                'username': 'crm_only_user',
+                'name': '纯CRM顾问',
+                'password': 'Local-123456!',
+                'role': 'member',
+                'team_id': team['id'],
+                'ip_ids': [],
+            },
+        )
+        assert admin.put('/api/users/role-permissions/member', json={'enabled': ['crm-wechat-sync']}).status_code == 200
+        with TestClient(app) as crm_user:
+            _login(crm_user, 'crm_only_user', 'Local-123456!')
+            nodes_res = crm_user.get('/api/ops/nodes')
+            assert nodes_res.status_code == 200, nodes_res.text
+            assert 'latest_agent_version' in nodes_res.json()
+            pair_res = crm_user.post('/api/ops/nodes/pair-code', json={'label': 'CRM顾问电脑'})
+            assert pair_res.status_code == 200, pair_res.text
+            # Still blocked from unrelated ops endpoints like `/api/ops/accounts`
+            assert crm_user.get('/api/ops/accounts').status_code == 403
+
+
 
