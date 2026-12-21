@@ -695,7 +695,7 @@ def enrich_writing_strategy_with_llm(
     transport = getattr(app.state, 'llm_routing_transport', None) or getattr(app.state, 'integration_transport', None)
     own_client = client is None
     http_client = client or httpx.Client(
-        timeout=httpx.Timeout(18.0, connect=5.0),
+        timeout=httpx.Timeout(25.0, connect=10.0),
         follow_redirects=False,
         trust_env=False,
         transport=transport,

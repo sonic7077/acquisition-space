@@ -140,6 +140,145 @@ def record_chat_response(
     )
 
 
+def _assemble_sse_response(
+    resp: httpx.Response,
+    *,
+    request: httpx.Request,
+) -> httpx.Response:
+    """Read an OpenAI-compatible text/event-stream response and reconstruct a standard JSON Response."""
+    import json as _json
+
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+    func_call: dict[str, str] = {}
+    finish_reason: str | None = None
+    usage: dict[str, Any] | None = None
+    sse_error: Any = None
+    resp_id = ''
+    resp_model = ''
+    saw_data = False
+
+    for line in resp.iter_lines():
+        if not line:
+            continue
+        if isinstance(line, bytes):
+            line = line.decode('utf-8', errors='replace')
+        if not line.startswith('data:'):
+            continue
+        raw = line[5:].strip()
+        if not raw:
+            continue
+        if raw == '[DONE]':
+            break
+        try:
+            chunk = _json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        saw_data = True
+        if chunk.get('error') is not None:
+            sse_error = chunk['error']
+        if chunk.get('id') and not resp_id:
+            resp_id = str(chunk['id'])
+        if chunk.get('model') and not resp_model:
+            resp_model = str(chunk['model'])
+        if isinstance(chunk.get('usage'), dict):
+            usage = chunk['usage']
+        choices = chunk.get('choices')
+        if not isinstance(choices, list) or not choices:
+            continue
+        c0 = choices[0] if isinstance(choices[0], dict) else {}
+        if c0.get('finish_reason'):
+            finish_reason = str(c0['finish_reason'])
+        delta = c0.get('delta') if isinstance(c0.get('delta'), dict) else {}
+        if isinstance(delta.get('content'), str) and delta['content']:
+            content_parts.append(delta['content'])
+        if isinstance(delta.get('reasoning_content'), str) and delta['reasoning_content']:
+            reasoning_parts.append(delta['reasoning_content'])
+        if isinstance(delta.get('tool_calls'), list):
+            for tc in delta['tool_calls']:
+                if not isinstance(tc, dict):
+                    continue
+                idx = int(tc.get('index', 0) or 0)
+                slot = tool_calls_by_idx.setdefault(
+                    idx, {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}},
+                )
+                if tc.get('id'):
+                    slot['id'] = str(tc['id'])
+                if tc.get('type'):
+                    slot['type'] = str(tc['type'])
+                fn = tc.get('function') if isinstance(tc.get('function'), dict) else {}
+                if fn.get('name'):
+                    slot['function']['name'] += str(fn['name'])
+                if fn.get('arguments'):
+                    slot['function']['arguments'] += str(fn['arguments'])
+        if isinstance(delta.get('function_call'), dict):
+            fc = delta['function_call']
+            if fc.get('name'):
+                func_call['name'] = func_call.get('name', '') + str(fc['name'])
+            if fc.get('arguments'):
+                func_call['arguments'] = func_call.get('arguments', '') + str(fc['arguments'])
+
+    if not saw_data:
+        raise httpx.RemoteProtocolError('Empty SSE stream from model gateway')
+    if sse_error is not None and not content_parts and not tool_calls_by_idx and not func_call:
+        raise httpx.RemoteProtocolError(f'Upstream SSE error event: {str(sse_error)[:160]}')
+
+    message: dict[str, Any] = {
+        'role': 'assistant',
+        'content': ''.join(content_parts) if content_parts else None,
+    }
+    if reasoning_parts:
+        message['reasoning_content'] = ''.join(reasoning_parts)
+    if tool_calls_by_idx:
+        message['tool_calls'] = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
+    if func_call:
+        message['function_call'] = func_call
+
+    assembled: dict[str, Any] = {
+        'id': resp_id,
+        'object': 'chat.completion',
+        'model': resp_model,
+        'choices': [{'index': 0, 'message': message, 'finish_reason': finish_reason or 'stop'}],
+    }
+    if usage is not None:
+        assembled['usage'] = usage
+
+    out_headers = {'content-type': 'application/json'}
+    for hk in ('x-request-id', 'x-api-request-id'):
+        if resp.headers.get(hk):
+            out_headers[hk] = resp.headers[hk]
+    return httpx.Response(200, json=assembled, headers=out_headers, request=request)
+
+
+def _post_via_stream(
+    cli: httpx.Client,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+) -> httpx.Response:
+    """Execute chat completion over SSE stream to prevent proxy idle-read disconnects on long outputs."""
+    stream_payload = {**payload, 'stream': True, 'stream_options': {'include_usage': True}}
+    for attempt_payload in (stream_payload, {**payload, 'stream': True}):
+        with cli.stream('POST', url, headers=headers, json=attempt_payload) as resp:
+            ctype = (resp.headers.get('content-type') or '').lower()
+            if resp.status_code == 200 and 'text/event-stream' in ctype:
+                return _assemble_sse_response(resp, request=resp.request)
+            raw = resp.read()
+            # Some OpenAI-compatible gateways reject stream_options with 400/422; retry once without it
+            if (
+                attempt_payload is stream_payload
+                and resp.status_code in (400, 422)
+                and b'stream_options' in raw.lower()
+            ):
+                continue
+            out_headers = {k: v for k, v in resp.headers.items() if k.lower() not in ('content-encoding', 'transfer-encoding', 'content-length')}
+            return httpx.Response(resp.status_code, content=raw, headers=out_headers, request=resp.request)
+    raise httpx.RemoteProtocolError('Streaming request did not produce a response')
+
+
 def post_chat_completions(
     app,
     *,
@@ -149,6 +288,7 @@ def post_chat_completions(
     payload: dict[str, Any],
     timeout: float = 90.0,
     client: httpx.Client | None = None,
+    stream: bool = False,
     op_id: str | None = None,
     user_id: str = 'system',
     user_role: str = 'member',
@@ -167,7 +307,10 @@ def post_chat_completions(
     body_json = None
     req_id = ''
     try:
-        resp = cli.post(url, headers=headers, json=payload)
+        if stream and callable(getattr(cli, 'stream', None)):
+            resp = _post_via_stream(cli, url, headers, payload)
+        else:
+            resp = cli.post(url, headers=headers, json=payload)
         status = resp.status_code
         req_id = resp.headers.get('x-request-id') or resp.headers.get('x-api-request-id') or ''
         try:

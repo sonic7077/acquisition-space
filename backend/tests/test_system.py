@@ -507,6 +507,208 @@ def test_worker_recovers_from_tool_call_arguments_and_single_retry(env, monkeypa
     assert res2['status'] == 'completed' and res2.get('draft_id') and len(calls_2) == 2
 
 
+def test_worker_retries_transient_disconnect_and_5xx_and_succeeds(env, monkeypatch):
+    import httpx
+    import backend.app.worker as worker
+
+    app, admin, users, ip, _ = env
+    admin.put('/api/settings', json={'model': {
+        'base_url': 'https://example.org/v1', 'model': 'relay-model', 'api_key': 'local-test', 'enabled': True,
+    }}).raise_for_status()
+    member = users['member']
+
+    # Case 1: RemoteProtocolError on attempt 1 -> auto-retries with fresh client and succeeds
+    calls_1 = []
+    client_instances_1 = []
+
+    class DisconnectThenSucceedClient:
+        def __init__(self, **kwargs):
+            client_instances_1.append(self)
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def post(self, url, **kwargs):
+            calls_1.append(url)
+            if len(calls_1) == 1:
+                raise httpx.RemoteProtocolError('Server disconnected without sending a response.')
+            return httpx.Response(200, json={'choices': [{
+                'finish_reason': 'stop',
+                'message': {'content': '爸妈55岁配置重疾险前，先把百万医疗险和意外险配齐。'},
+            }]}, request=httpx.Request('POST', url))
+
+    job1 = member.post('/api/writing/generate', json={
+        'ip_id': ip['id'], 'topic': '55岁父母重疾险', 'skill': 'gzh-writer',
+    }).raise_for_status().json()
+    monkeypatch.setattr(worker.httpx, 'Client', DisconnectThenSucceedClient)
+    assert worker.run_once(app)
+    res1 = member.get('/api/jobs/' + job1['id']).raise_for_status().json()
+    assert res1['status'] == 'completed' and res1.get('draft_id')
+    assert len(calls_1) == 2 and len(client_instances_1) == 2
+
+    # Case 2: ReadError on attempt 1, HTTP 502 on attempt 2, 200 OK on attempt 3 -> succeeds
+    calls_2 = []
+
+    class ReadErrorThen502ThenSucceedClient:
+        def __init__(self, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def post(self, url, **kwargs):
+            calls_2.append(url)
+            if len(calls_2) == 1:
+                raise httpx.ReadError('Connection reset by peer')
+            if len(calls_2) == 2:
+                return httpx.Response(502, text='Bad Gateway', request=httpx.Request('POST', url))
+            return httpx.Response(200, json={'choices': [{
+                'finish_reason': 'stop',
+                'message': {'content': '先核对健康告知和保费倒挂，再决定是否补充防癌险。'},
+            }]}, request=httpx.Request('POST', url))
+
+    job2 = member.post('/api/writing/generate', json={
+        'ip_id': ip['id'], 'topic': '父母防癌险对比', 'skill': 'gzh-writer',
+    }).raise_for_status().json()
+    monkeypatch.setattr(worker.httpx, 'Client', ReadErrorThen502ThenSucceedClient)
+    assert worker.run_once(app)
+    res2 = member.get('/api/jobs/' + job2['id']).raise_for_status().json()
+    assert res2['status'] == 'completed' and res2.get('draft_id')
+    assert len(calls_2) == 3
+
+    # Case 3: Persistent RemoteProtocolError across all 3 attempts -> safe error message mentioning auto-retry
+    calls_3 = []
+
+    class PersistentDisconnectClient:
+        def __init__(self, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def post(self, url, **kwargs):
+            calls_3.append(url)
+            raise httpx.RemoteProtocolError('upstream-secret-disconnect-detail')
+
+    job3 = member.post('/api/writing/generate', json={
+        'ip_id': ip['id'], 'topic': '持续断连测试', 'skill': 'gzh-writer',
+    }).raise_for_status().json()
+    monkeypatch.setattr(worker.httpx, 'Client', PersistentDisconnectClient)
+    assert worker.run_once(app)
+    res3 = member.get('/api/jobs/' + job3['id']).raise_for_status().json()
+    assert res3['status'] == 'failed'
+    assert '自动重试后仍未恢复' in res3['error']
+    assert 'upstream-secret-disconnect-detail' not in res3['error']
+    assert len(calls_3) == 3
+
+
+def test_ai_gateway_streams_sse_and_handles_stream_options_fallback():
+    import contextlib
+    import json as _json
+    import httpx
+    from backend.app.credits.ai_gateway import post_chat_completions
+
+    class FakeStreamResponse:
+        def __init__(self, status_code, *, headers, lines=None, raw=b'', url='https://example.org/v1/chat/completions'):
+            self.status_code = status_code
+            self.headers = headers
+            self._lines = list(lines or [])
+            self._raw = raw
+            self.request = httpx.Request('POST', url)
+
+        def iter_lines(self):
+            for line in self._lines:
+                yield line
+
+        def read(self):
+            return self._raw
+
+    # Case 1: Normal multi-chunk SSE response with usage and [DONE]
+    seen_payloads = []
+
+    class SSEClient:
+        @contextlib.contextmanager
+        def stream(self, method, url, headers=None, json=None):
+            seen_payloads.append(json)
+            chunks = [
+                'data: {"id":"chatcmpl-1","model":"gpt-6.3-astra","choices":[{"index":0,"delta":{"role":"assistant","content":"爸妈55岁，"}}]}',
+                '',
+                'data: {"id":"chatcmpl-1","model":"gpt-6.3-astra","choices":[{"index":0,"delta":{"content":"重疾险先放放。"},"finish_reason":"stop"}]}',
+                'data: {"id":"chatcmpl-1","model":"gpt-6.3-astra","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":45,"total_tokens":165}}',
+                'data: [DONE]',
+            ]
+            yield FakeStreamResponse(200, headers={'content-type': 'text/event-stream; charset=utf-8', 'x-request-id': 'req-sse-1'}, lines=chunks, url=url)
+
+    resp = post_chat_completions(
+        None,
+        base_url='https://example.org/v1',
+        api_key='sk-test',
+        model='gpt-6.3-astra',
+        payload={'model': 'gpt-6.3-astra', 'messages': [{'role': 'user', 'content': 'hi'}]},
+        client=SSEClient(),
+        stream=True,
+    )
+    assert resp.status_code == 200
+    assert resp.headers.get('x-request-id') == 'req-sse-1'
+    data = resp.json()
+    assert data['choices'][0]['message']['content'] == '爸妈55岁，重疾险先放放。'
+    assert data['choices'][0]['finish_reason'] == 'stop'
+    assert data['usage']['total_tokens'] == 165
+    assert seen_payloads[0]['stream'] is True and seen_payloads[0]['stream_options'] == {'include_usage': True}
+
+    # Case 2: Gateway rejects stream_options with 400 -> automatically retries stream without stream_options
+    fallback_payloads = []
+
+    class FallbackSSEClient:
+        @contextlib.contextmanager
+        def stream(self, method, url, headers=None, json=None):
+            fallback_payloads.append(json)
+            if 'stream_options' in json:
+                yield FakeStreamResponse(
+                    400,
+                    headers={'content-type': 'application/json'},
+                    raw=b'{"error":{"message":"unknown parameter: stream_options"}}',
+                    url=url,
+                )
+            else:
+                yield FakeStreamResponse(
+                    200,
+                    headers={'content-type': 'text/event-stream'},
+                    lines=[
+                        'data: {"id":"chatcmpl-2","choices":[{"index":0,"delta":{"content":"降级成功"},"finish_reason":"stop"}]}',
+                        'data: [DONE]',
+                    ],
+                    url=url,
+                )
+
+    resp2 = post_chat_completions(
+        None,
+        base_url='https://example.org/v1',
+        api_key='sk-test',
+        model='compat-model',
+        payload={'model': 'compat-model', 'messages': [{'role': 'user', 'content': 'hi'}]},
+        client=FallbackSSEClient(),
+        stream=True,
+    )
+    assert resp2.status_code == 200
+    assert resp2.json()['choices'][0]['message']['content'] == '降级成功'
+    assert len(fallback_payloads) == 2 and 'stream_options' not in fallback_payloads[1]
+
+    # Case 3: Mid-stream SSE error event without content raises RemoteProtocolError for worker retry
+    class ErrorSSEClient:
+        @contextlib.contextmanager
+        def stream(self, method, url, headers=None, json=None):
+            yield FakeStreamResponse(
+                200,
+                headers={'content-type': 'text/event-stream'},
+                lines=['data: ' + _json.dumps({'error': {'message': 'upstream overloaded'}})],
+                url=url,
+            )
+
+    with pytest.raises(httpx.RemoteProtocolError):
+        post_chat_completions(
+            None,
+            base_url='https://example.org/v1',
+            api_key='sk-test',
+            model='gpt-6.3-astra',
+            payload={'model': 'gpt-6.3-astra', 'messages': [{'role': 'user', 'content': 'hi'}]},
+            client=ErrorSSEClient(),
+            stream=True,
+        )
+
+
 def test_overlap_counts_every_occurrence_without_double_count():
     from backend.app.writing import checks
     p = {'title': '重复覆盖', 'body': 'abcdefghijk abcdefghijk', 'reference': 'abcdefghijk', 'skill': 'viral-rewrite-writer', 'fact_status': 'none'}
