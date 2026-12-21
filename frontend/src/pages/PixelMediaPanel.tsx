@@ -54,6 +54,12 @@ type PixelJob = {
   chanjing_voice_name?: string;
   recoverable?: boolean;
   video_task_id?: string;
+  queue_position?: number | null;
+  queue_ahead?: number | null;
+  queue_total?: number | null;
+  queue_lane?: "cloud" | "local";
+  queue_running?: number | null;
+  queue_capacity?: number | null;
 };
 type Variant = { id: string; name: string; description: string; available?: boolean; demo_url?: string; aspect?: string };
 type Scheme = {
@@ -253,7 +259,21 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [runtimeInstallBusy, setRuntimeInstallBusy] = useState(false);
   const [pronCalibration, setPronCalibration] = useState<PronunciationCalibration | null>(null);
   const query = "/assets/pixel?" + new URLSearchParams({ draft_id: draftId, version: String(version) });
-  const progressStage = job && job.status in stage ? stage[job.status as keyof typeof stage] : undefined;
+  const progressStage = (() => {
+    if (!job || !(job.status in stage)) return undefined;
+    if (job.status === "queued") {
+      const ahead = typeof job.queue_ahead === "number" ? job.queue_ahead : null;
+      const pos = typeof job.queue_position === "number" ? job.queue_position : null;
+      if (ahead !== null && ahead > 0) {
+        return `排队中 · 前方还有 ${ahead} 个任务`;
+      }
+      if (pos !== null && pos > 1) {
+        return `排队中 · 前方还有 ${pos - 1} 个任务`;
+      }
+      return "排队中 · 即将开始";
+    }
+    return stage[job.status as keyof typeof stage];
+  })();
 
   const schemes = config?.schemes ?? fallbackSchemes;
   const animationSchemes = schemes.filter(item => ANIMATION_SCHEME_IDS.has(item.id));
@@ -1295,12 +1315,16 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     />}
     {job && progressStage && (() => {
       const percent = Math.max(0, Math.min(100, Math.round(job.progress ?? 0)));
+      const laneHint = job.status === "queued" && typeof job.queue_position === "number"
+        ? `${job.queue_lane === "cloud" ? `云端数字人通道（${job.queue_capacity ?? 5} 并发）` : "本机渲染通道"} · 当前排第 ${job.queue_position} 位${typeof job.queue_running === "number" && job.queue_running > 0 ? `（${job.queue_running} 个任务执行中）` : ""}`
+        : "";
       return <div className="pixel-media-progress">
         <div className="pixel-media-progress-head">
           <p role="status">{progressStage}，可以关闭面板，稍后回来查看。</p>
           <strong>{percent}%</strong>
         </div>
         <progress max={100} value={percent} aria-label="视频生成进度" aria-valuetext={`${progressStage} ${percent}%`} />
+        {laneHint && <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{laneHint}</p>}
       </div>;
     })()}
     {preview && <div className="pixel-media-result">

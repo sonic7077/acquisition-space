@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta, timezone
+import os
+from threading import get_ident
 import httpx
 from sqlalchemy import select
 from ..db import Record, User, uid, now, as_record, business_today
@@ -60,7 +62,16 @@ def lease():
 
 
 def update(app, key, **patch):
-    (app.state.data_dir / 'worker-heartbeat').write_text(now())
+    target = app.state.data_dir / 'worker-heartbeat'
+    tmp = app.state.data_dir / f'.worker-heartbeat.{os.getpid()}.{get_ident()}.tmp'
+    try:
+        tmp.write_text(now(), encoding='utf-8')
+        tmp.replace(target)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     with app.state.Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         row = db.get(Record, key)
@@ -128,3 +139,35 @@ def pending(app):
         item = next((as_record(r) for r in rows if r.payload.get('status') == 'queued'), None)
         db.commit()
         return item
+
+
+def claim_next(app):
+    """Atomically reap expired integration runs and claim the next queued run for concurrent workers."""
+    with app.state.Session() as db:
+        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        current_ts = now()
+        rows = list(
+            db.scalars(
+                select(Record)
+                .where(Record.kind == 'collection_runs')
+                .order_by(Record.created_at, Record.id)
+            )
+        )
+        for row in rows:
+            if row.payload.get('status') == 'running' and row.payload.get('lease_until', '') < current_ts:
+                row.payload = {**row.payload, 'status': 'partial', 'error': '执行中断，请核对后手动重试；已完成的数据保留'}
+                row.updated_at = current_ts
+        claimed = None
+        for row in rows:
+            if row.payload.get('status') != 'queued':
+                continue
+            if not authorized(db, row):
+                row.payload = {**row.payload, 'status': 'failed', 'error': '提交者权限已变更，任务已取消'}
+                row.updated_at = current_ts
+                continue
+            row.payload = {**row.payload, 'status': 'running', 'started_at': current_ts, 'lease_until': lease()}
+            row.updated_at = current_ts
+            claimed = {**as_record(row), 'owner_id': row.owner_id}
+            break
+        db.commit()
+        return claimed

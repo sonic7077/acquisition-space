@@ -1059,8 +1059,8 @@ def refresh_baselines(app, ip_id, db=None):
         session.commit()
 
 
-def run_collection_job(app, key):
-    run = claim(app, key, 'collection')
+def run_collection_job(app, key, *, claimed=None):
+    run = claimed if claimed is not None else claim(app, key, 'collection')
     if not run:
         return
     credits_svc = getattr(app.state, 'credits', None)

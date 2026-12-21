@@ -740,64 +740,94 @@ def local_asr_timeout(audio):
     return min(MAX_LOCAL_ASR_TIMEOUT, max(MIN_LOCAL_ASR_TIMEOUT, ceil(seconds * 1.2)))
 
 
-def transcribe_locally(spec, audio, folder, progress, *, language=None, model_dir=None, stage_progress=None):
+def transcribe_locally(
+    spec,
+    audio,
+    folder,
+    progress,
+    *,
+    language=None,
+    model_dir=None,
+    stage_progress=None,
+    lock_dir=None,
+    lock_timeout=180.0,
+):
+    from scripts.whisper_lock import WhisperLockTimeout, acquire_whisper_lock
+
     if not LOCAL_ASR.acquire(timeout=3):
         raise RetryableTranscriptError('本机正在转写另一条视频，等待自动重试')
     binary, model = spec
     try:
-        if binary == 'faster-whisper':
-            try:
-                return _transcribe_faster_whisper(
-                    model, audio, folder, progress, language=language, model_dir=model_dir, stage_progress=stage_progress,
-                )
-            except (HTTPException, IntegrationError):
-                raise
-            except (OSError, subprocess.SubprocessError, UnicodeError, RuntimeError, ValueError) as exc:
-                LOGGER.warning('faster-whisper transcription failed (%s: %s)', type(exc).__name__, exc)
-                raise IntegrationError('本机 Whisper 转写失败，请手工补充逐字稿') from None
-        timeout = local_asr_timeout(audio)
-        command = [str(binary), str(audio), '--model', str(model), '--device', 'cpu',
-                   '--output_dir', str(folder), '--output_format', 'txt', '--task', 'transcribe',
-                   '--fp16', 'False', '--verbose', 'False', '--threads', '4',
-                   '--temperature', '0', '--temperature_increment_on_fallback', 'None']
-        if language:
-            command.extend(['--language', language, '--condition_on_previous_text', 'False'])
-        else:
-            command.extend(['--initial_prompt', '如果是中文口播，请按原话使用简体中文逐字记录。'])
-        stderr_path = folder / 'whisper-progress.log'
-        with stderr_path.open('wb') as writer, stderr_path.open('rb') as reader:
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=writer)
-            try:
-                deadline = time.monotonic() + timeout
-                unfinished = b''
-                last_percent = -1
-                while True:
-                    return_code = process.poll()
-                    # Whisper writes tqdm progress lines separated by carriage returns.
-                    lines = re.split(rb'[\r\n]', unfinished + reader.read())
-                    unfinished = lines[-1]
-                    for line in lines:
-                        if match := re.match(rb'[ \t]*(\d{1,3})%\|', line):
-                            percent = int(match.group(1))
-                            if last_percent < percent <= 100:
-                                progress(percent)
-                                last_percent = percent
-                    if return_code is not None:
-                        if return_code:
-                            raise subprocess.CalledProcessError(return_code, command)
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise subprocess.TimeoutExpired(command, timeout)
-                    try:
-                        process.wait(timeout=min(remaining, 0.1))
-                    except subprocess.TimeoutExpired:
-                        pass
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                process.wait()
-        return transcript_text((folder / (audio.stem + '.txt')).read_text(encoding='utf-8'))
+        def _notify_wait():
+            if stage_progress:
+                stage_progress(61, '等待本机 Whisper 语音通道释放')
+
+        try:
+            whisper_guard = acquire_whisper_lock(
+                data_dir=lock_dir,
+                timeout=lock_timeout,
+                on_wait=_notify_wait,
+            )
+            whisper_guard.__enter__()
+        except WhisperLockTimeout:
+            raise RetryableTranscriptError('本机 Whisper 正在执行视频对齐或另一条转写，等待自动重试') from None
+
+        try:
+            if binary == 'faster-whisper':
+                try:
+                    return _transcribe_faster_whisper(
+                        model, audio, folder, progress, language=language, model_dir=model_dir, stage_progress=stage_progress,
+                    )
+                except (HTTPException, IntegrationError):
+                    raise
+                except (OSError, subprocess.SubprocessError, UnicodeError, RuntimeError, ValueError) as exc:
+                    LOGGER.warning('faster-whisper transcription failed (%s: %s)', type(exc).__name__, exc)
+                    raise IntegrationError('本机 Whisper 转写失败，请手工补充逐字稿') from None
+            timeout = local_asr_timeout(audio)
+            command = [str(binary), str(audio), '--model', str(model), '--device', 'cpu',
+                       '--output_dir', str(folder), '--output_format', 'txt', '--task', 'transcribe',
+                       '--fp16', 'False', '--verbose', 'False', '--threads', '4',
+                       '--temperature', '0', '--temperature_increment_on_fallback', 'None']
+            if language:
+                command.extend(['--language', language, '--condition_on_previous_text', 'False'])
+            else:
+                command.extend(['--initial_prompt', '如果是中文口播，请按原话使用简体中文逐字记录。'])
+            stderr_path = folder / 'whisper-progress.log'
+            with stderr_path.open('wb') as writer, stderr_path.open('rb') as reader:
+                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=writer)
+                try:
+                    deadline = time.monotonic() + timeout
+                    unfinished = b''
+                    last_percent = -1
+                    while True:
+                        return_code = process.poll()
+                        # Whisper writes tqdm progress lines separated by carriage returns.
+                        lines = re.split(rb'[\r\n]', unfinished + reader.read())
+                        unfinished = lines[-1]
+                        for line in lines:
+                            if match := re.match(rb'[ \t]*(\d{1,3})%\|', line):
+                                percent = int(match.group(1))
+                                if last_percent < percent <= 100:
+                                    progress(percent)
+                                    last_percent = percent
+                        if return_code is not None:
+                            if return_code:
+                                raise subprocess.CalledProcessError(return_code, command)
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(command, timeout)
+                        try:
+                            process.wait(timeout=min(remaining, 0.1))
+                        except subprocess.TimeoutExpired:
+                            pass
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait()
+            return transcript_text((folder / (audio.stem + '.txt')).read_text(encoding='utf-8'))
+        finally:
+            whisper_guard.__exit__(None, None, None)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         raise IntegrationError('本机 Whisper 转写失败，请手工补充逐字稿') from None
     finally:
@@ -1205,14 +1235,16 @@ def execute_transcript(app, key, prepared, audit):
 
     def _transcribe_single_audio(http, audio_path: Path, work_dir: Path, pct_callback, stage_cb):
         if whisper:
+            from scripts.whisper_lock import whisper_lock_dir
             try:
-                if whisper[0] == 'faster-whisper':
-                    return transcribe_locally(
-                        whisper, audio_path, work_dir, pct_callback,
-                        model_dir=app.state.data_dir / 'whisper-models',
-                        stage_progress=stage_cb,
-                    )
-                return transcribe_locally(whisper, audio_path, work_dir, pct_callback)
+                with whisper_lock_dir(app.state.data_dir):
+                    if whisper[0] == 'faster-whisper':
+                        return transcribe_locally(
+                            whisper, audio_path, work_dir, pct_callback,
+                            model_dir=app.state.data_dir / 'whisper-models',
+                            stage_progress=stage_cb,
+                        )
+                    return transcribe_locally(whisper, audio_path, work_dir, pct_callback)
             except RetryableTranscriptError:
                 raise
             except IntegrationError:

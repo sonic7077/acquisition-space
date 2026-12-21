@@ -344,7 +344,7 @@ def offline_lanshu_words(work, narration, duration):
             subprocess.run(
                 [sys.executable, str(transcribe), str(narration), temp, "--model", str(model)],
                 env={**os.environ, "HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1"},
-                check=True, capture_output=True, timeout=max(90, min(240, duration * 3)),
+                check=True, capture_output=True, timeout=max(180, min(360, duration * 3)),
             )
             return json.loads((Path(temp) / "words.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, subprocess.SubprocessError):

@@ -442,7 +442,7 @@ def offline_timeline(px, skill_dir, voice, body, duration):
                 env={**os.environ, 'HF_HUB_OFFLINE': '1', 'HF_HUB_DISABLE_TELEMETRY': '1'},
                 check=True,
                 capture_output=True,
-                timeout=max(120, min(300, duration * 3)),
+                timeout=max(180, min(360, duration * 3)),
             )
             timeline = px.Timeline(Path(temp) / 'words.json')
         approved = ''.join(char for char in body if char.isalnum())

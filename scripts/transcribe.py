@@ -9,6 +9,7 @@ Supports system ffmpeg, imageio_ffmpeg, or PyAV fallback for PCM decoding.
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,11 @@ import subprocess
 import sys
 
 import numpy as np
+
+try:
+    from scripts.whisper_lock import acquire_whisper_lock
+except ImportError:
+    from whisper_lock import acquire_whisper_lock  # type: ignore
 
 
 def find_ffmpeg() -> str | None:
@@ -67,19 +73,24 @@ def transcribe_words(
     out = Path(outdir)
     out.mkdir(parents=True, exist_ok=True)
     audio = decode_audio_16k_mono(audio_path)
-    whisper = WhisperModel(model, device='cpu', compute_type='int8')
-    segs, _ = whisper.transcribe(
-        audio,
-        language=language,
-        word_timestamps=True,
-        initial_prompt=prompt or None,
-    )
     words: list[list] = []
     lines: list[str] = []
-    for seg in segs:
-        for w in seg.words or ():
-            words.append([round(float(w.start), 2), round(float(w.end), 2), str(w.word)])
-        lines.append(f'{seg.start:7.2f}-{seg.end:7.2f} {seg.text.strip()}')
+    with acquire_whisper_lock(timeout=300):
+        whisper = WhisperModel(model, device='cpu', compute_type='int8')
+        try:
+            segs, _ = whisper.transcribe(
+                audio,
+                language=language,
+                word_timestamps=True,
+                initial_prompt=prompt or None,
+            )
+            for seg in segs:
+                for w in seg.words or ():
+                    words.append([round(float(w.start), 2), round(float(w.end), 2), str(w.word)])
+                lines.append(f'{seg.start:7.2f}-{seg.end:7.2f} {seg.text.strip()}')
+        finally:
+            del whisper
+            gc.collect()
     (out / 'words.json').write_text(json.dumps(words, ensure_ascii=False), encoding='utf-8')
     (out / 'segments.txt').write_text('\n'.join(lines), encoding='utf-8')
     return words

@@ -153,7 +153,9 @@ def run_once(app):
 
 
 _CLAIM_THREAD_LOCK = Lock()
-DEFAULT_WRITER_CONCURRENCY = 4
+_INTEGRATION_CLAIM_LOCK = Lock()
+DEFAULT_WRITER_CONCURRENCY = 6
+DEFAULT_INTEGRATION_CONCURRENCY = 3
 
 
 def _writer_concurrency() -> int:
@@ -162,7 +164,16 @@ def _writer_concurrency() -> int:
         val = int(raw) if raw else DEFAULT_WRITER_CONCURRENCY
     except ValueError:
         val = DEFAULT_WRITER_CONCURRENCY
-    return max(1, min(8, val))
+    return max(1, min(10, val))
+
+
+def _integration_concurrency() -> int:
+    raw = os.environ.get('ACQUISITION_INTEGRATION_CONCURRENCY', '').strip()
+    try:
+        val = int(raw) if raw else DEFAULT_INTEGRATION_CONCURRENCY
+    except ValueError:
+        val = DEFAULT_INTEGRATION_CONCURRENCY
+    return max(1, min(6, val))
 
 
 def _write_heartbeat(data_dir):
@@ -179,21 +190,23 @@ def _write_heartbeat(data_dir):
 
 
 def run_next_integration(app):
-    """Run one pending collection/feishu integration job under its own lock (does not block writer jobs)."""
-    with (app.state.data_dir / 'worker-integrations.lock').open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False
-        _write_heartbeat(app.state.data_dir)
-        from .integrations.common import pending
-        from .integrations.collection import run_collection_job
-        from .integrations.feishu import run_sync_job
-        integration = pending(app)
-        if not integration:
-            return False
-        (run_collection_job if integration['task'] == 'collection' else run_sync_job)(app, integration['id'])
-        return True
+    """Atomically claim and run one pending collection/feishu job so multiple integration workers execute concurrently."""
+    from .integrations.common import claim_next
+    from .integrations.collection import run_collection_job
+    from .integrations.feishu import run_sync_job
+
+    with _INTEGRATION_CLAIM_LOCK:
+        with (app.state.data_dir / 'worker-integrations-claim.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _write_heartbeat(app.state.data_dir)
+            integration = claim_next(app)
+    if not integration:
+        return False
+    if integration['task'] == 'collection':
+        run_collection_job(app, integration['id'], claimed=integration)
+    else:
+        run_sync_job(app, integration['id'], claimed=integration)
+    return True
 
 
 def _claim_next_writer_job(app):
@@ -688,7 +701,13 @@ def main():
             name=f'pixel-media-{slot_name}',
             daemon=True,
         ).start()
-    Thread(target=consume, args=(run_next_integration, 'integrations', 3), name='integrations', daemon=True).start()
+    for i_slot in range(1, _integration_concurrency() + 1):
+        Thread(
+            target=consume,
+            args=(run_next_integration, f'integrations-{i_slot}', 2),
+            name=f'integrations-{i_slot}',
+            daemon=True,
+        ).start()
     from .kb_images import run_due_image_schedules
     Thread(target=consume, args=(lambda a: bool(run_due_image_schedules(a)), 'kb-boss-image-scheduler', 60), name='kb-boss-image-scheduler', daemon=True).start()
     writer_workers = _writer_concurrency()

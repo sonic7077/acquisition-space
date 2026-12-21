@@ -1,6 +1,7 @@
 """AI media generation for WeChat Official Account (公众号) and web image matching for 图文贴."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import logging
 import mimetypes
@@ -20,7 +21,30 @@ from .security import can_record, require_record
 from scripts import social_cards
 
 LOG = logging.getLogger(__name__)
+DEFAULT_MEDIA_AI_CONCURRENCY = 4
+MEDIA_AI_SEMAPHORE = threading.BoundedSemaphore(DEFAULT_MEDIA_AI_CONCURRENCY)
 WECHAT_JOB_KIND = 'wechat_image_jobs'
+
+
+@contextmanager
+def _media_ai_slot(app, job_id: str):
+    """Bound concurrent image/cover/card generation jobs to prevent CPU saturation and upstream 429s."""
+    acquired = MEDIA_AI_SEMAPHORE.acquire(blocking=False)
+    if not acquired:
+        try:
+            with app.state.Session() as db:
+                row = db.get(Record, job_id)
+                if row and row.payload.get('status') == 'queued':
+                    row.payload = {**row.payload, 'stage': '任务排队中，等待可用生成通道'}
+                    row.updated_at = now()
+                    db.commit()
+        except Exception:
+            pass
+        MEDIA_AI_SEMAPHORE.acquire()
+    try:
+        yield
+    finally:
+        MEDIA_AI_SEMAPHORE.release()
 COVER_JOB_KIND = 'ai_cover_jobs'
 SOCIAL_CARD_JOB_KIND = 'social_card_jobs'
 CoverRatioLiteral = Literal['portrait', 'landscape', 'wechat_banner', 'square', 'wide']
@@ -196,6 +220,42 @@ def _run_social_card_job(
     cover_photo: bytes | None,
     actor_name: str,
 ):
+    with _media_ai_slot(app, job_id):
+        return _execute_social_card_job(
+            app,
+            job_id,
+            mode=mode,
+            title=title,
+            body=body,
+            style=style,
+            palette=palette,
+            page_count=page_count,
+            info_count=info_count,
+            info_ratio=info_ratio,
+            cover_title=cover_title,
+            short_title=short_title,
+            cover_photo=cover_photo,
+            actor_name=actor_name,
+        )
+
+
+def _execute_social_card_job(
+    app,
+    job_id: str,
+    *,
+    mode: str,
+    title: str,
+    body: str,
+    style: str,
+    palette: str,
+    page_count: int,
+    info_count: int,
+    info_ratio: str,
+    cover_title: str,
+    short_title: str,
+    cover_photo: bytes | None,
+    actor_name: str,
+):
     work: Path = app.state.data_dir / 'social-cards' / job_id
     work.mkdir(parents=True, exist_ok=True)
 
@@ -338,6 +398,35 @@ def _latest_video_scheme_for_draft(db, draft_id: str, version: int) -> tuple[str
 
 
 def _run_cover_job(
+    app,
+    job_id: str,
+    cfg: dict,
+    title: str,
+    body: str,
+    ratios: list[str],
+    actor_name: str,
+    media_type: str = 'video',
+    reference_title: str = '',
+    scheme: str = '',
+    variant: str = '',
+):
+    with _media_ai_slot(app, job_id):
+        return _execute_cover_job(
+            app,
+            job_id,
+            cfg,
+            title,
+            body,
+            ratios,
+            actor_name,
+            media_type,
+            reference_title,
+            scheme,
+            variant,
+        )
+
+
+def _execute_cover_job(
     app,
     job_id: str,
     cfg: dict,
@@ -495,6 +584,11 @@ def _next_image_sort_order(db, draft_id: str, draft_version: int) -> int:
 
 
 def _run_wechat_job(app, job_id: str, cfg: dict, title: str, body: str, opts: dict, actor_name: str):
+    with _media_ai_slot(app, job_id):
+        return _execute_wechat_job(app, job_id, cfg, title, body, opts, actor_name)
+
+
+def _execute_wechat_job(app, job_id: str, cfg: dict, title: str, body: str, opts: dict, actor_name: str):
     folder: Path = app.state.data_dir / 'assets'
     folder.mkdir(parents=True, exist_ok=True)
     credits_svc = getattr(app.state, 'credits', None)

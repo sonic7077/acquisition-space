@@ -460,8 +460,8 @@ def sync_rows(db,kind,run):
     return rows
 
 
-def run_sync_job(app, key):
-    run = claim(app, key, 'feishu_sync')
+def run_sync_job(app, key, *, claimed=None):
+    run = claimed if claimed is not None else claim(app, key, 'feishu_sync')
     if not run:
         return
     api = None

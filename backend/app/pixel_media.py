@@ -78,7 +78,8 @@ FRAMEVIDEO_SOURCES = ('narration.wav', 'presenter-source.mp4')
 TRANSITION_SOURCES = ('explainer-source.mp4', 'narration.wav', 'captions.json')
 FRAMEVIDEO_RENDER_TIMEOUT = 4650
 LANSHU_RENDER_TIMEOUT = 2400
-DEFAULT_CLOUD_VIDEO_CONCURRENCY = 2
+DEFAULT_CLOUD_VIDEO_CONCURRENCY = 5
+MAX_CLOUD_VIDEO_CONCURRENCY = 8
 LANSHU_UNAVAILABLE = '请管理员启用视频生成，并检查蓝书 HyperFrames 运行环境和中文字体'
 LOG = logging.getLogger(__name__)
 _COMPOSE_THREAD_LOCK = __import__('threading').Lock()
@@ -90,7 +91,7 @@ def cloud_video_concurrency() -> int:
         val = int(raw) if raw else DEFAULT_CLOUD_VIDEO_CONCURRENCY
     except ValueError:
         val = DEFAULT_CLOUD_VIDEO_CONCURRENCY
-    return max(1, min(4, val))
+    return max(1, min(MAX_CLOUD_VIDEO_CONCURRENCY, val))
 
 
 def job_lane(payload: dict | None) -> Literal['cloud', 'local']:
@@ -388,7 +389,40 @@ def completed_cloud_video(payload):
     return payload.get('progress', 0) >= 75
 
 
-def job_view(row):
+def queue_info_for_job(db, row) -> dict:
+    """Compute per-lane FIFO queue rank and tasks ahead for a queued video generation job."""
+    payload = row.payload or {}
+    if payload.get('status') != 'queued':
+        return {}
+    lane = job_lane(payload)
+    capacity = len(lane_slots(lane))
+    queued_in_lane = [
+        cand for cand in db.scalars(
+            jobs().where(Record.payload['status'].as_string() == 'queued')
+            .order_by(Record.created_at, Record.id)
+        )
+        if job_lane(cand.payload) == lane
+    ]
+    running_in_lane = sum(
+        1 for cand in db.scalars(jobs().where(Record.payload['status'].as_string().in_(RUNNING)))
+        if job_lane(cand.payload) == lane
+    )
+    pos = next((idx for idx, cand in enumerate(queued_in_lane, start=1) if cand.id == row.id), None)
+    if pos is None:
+        pos = len(queued_in_lane) + 1
+    free_slots = max(0, capacity - running_in_lane)
+    ahead = max(0, pos - free_slots)
+    return {
+        'queue_position': pos,
+        'queue_ahead': ahead,
+        'queue_total': max(len(queued_in_lane), pos),
+        'queue_lane': lane,
+        'queue_running': running_in_lane,
+        'queue_capacity': capacity,
+    }
+
+
+def job_view(row, *, db=None):
     fields = ('draft_id', 'version', 'status', 'progress', 'error', 'cover', 'covers', 'cover_ratios',
               'scheme', 'variant', 'aspect_ratio', 'quality', 'director_mode', 'render_engine',
               'beats_source', 'word_timing', 'voice', 'prompt', 'replace_job_id',
@@ -397,6 +431,8 @@ def job_view(row):
               'chanjing_voice_name', 'cover_source', 'cover_error')
     payload = row.payload
     view = {'id': row.id, 'saved_voice': bool(payload.get('saved_voice')), **{field: payload[field] for field in fields if field in payload}}
+    if db is not None and payload.get('status') == 'queued':
+        view.update(queue_info_for_job(db, row))
     if payload['status'] == 'failed' and completed_cloud_video(payload):
         view.update(recoverable=True, video_task_id=payload['video_task_id'])
     return view
@@ -769,7 +805,7 @@ def register(app, get_db, current, audit):
         row = current_job(db, draft_id, version)
         if not row:
             return {'job': None, 'pronunciation_calibration': calibration}
-        job = job_view(row)
+        job = job_view(row, db=db)
         if row.payload['status'] == 'attached' and not package_assets(db, app, user, draft, row):
             job = {**job, 'status': 'failed', 'error': '已关联媒体已被删除，可以重新生成'}
         previous = db.scalar(jobs().where(
@@ -803,7 +839,7 @@ def register(app, get_db, current, audit):
         if existing and (existing.payload.get('recovering')
                          or (existing.payload['status'] == 'failed' and completed_cloud_video(existing.payload))):
             if existing.payload['status'] in RUNNING | {'queued'}:
-                return job_view(existing)
+                return job_view(existing, db=db)
             if existing.payload['status'] == 'failed':
                 raise HTTPException(409, '数字人已生成视频，请先恢复现有任务')
         saved = settings(db)
@@ -904,14 +940,14 @@ def register(app, get_db, current, audit):
                 raise HTTPException(409, f'上一笔数字人任务状态待核对{suffix}，请管理员先核对，避免重复扣费')
         if replace_job_id:
             if existing and existing.payload.get('replace_job_id') == replace_job_id and existing.payload['status'] != 'failed':
-                return job_view(existing)
+                return job_view(existing, db=db)
             if not existing or existing.id != replace_job_id:
                 raise HTTPException(409, '生成记录已更新，请刷新后重试')
             if existing.payload['status'] in RUNNING | {'queued'}:
                 raise HTTPException(409, '当前视频仍在生成')
         elif existing and existing.payload['status'] != 'failed':
             if existing.payload['status'] != 'attached' or package_assets(db, app, user, draft, existing):
-                return job_view(existing)
+                return job_view(existing, db=db)
             finish(existing, 'failed', '已关联媒体已被删除')
         if db.scalar(jobs().where(
             Record.payload['status'].as_string() == 'queued',
@@ -1013,8 +1049,9 @@ def register(app, get_db, current, audit):
             payload['credits_op_id'] = hold.op_id
         row = Record(id=key, kind=KIND, owner_id=draft.owner_id, ip_id=draft.ip_id, payload=payload)
         db.add(row)
+        db.flush()
         audit(db, user, '重新生成视频' if replace_job_id else '提交视频生成', draft_id)
-        return job_view(row)
+        return job_view(row, db=db)
 
     def require_job(key, db, user, *, write=False):
         row = db.get(Record, key)
@@ -1052,7 +1089,7 @@ def register(app, get_db, current, audit):
         row.updated_at = now()
         audit(db, user, '提交高清封面生成', draft.id)
         db.commit()
-        return job_view(row)
+        return job_view(row, db=db)
 
     @app.post('/api/assets/pixel/{key}/recover', status_code=202)
     def recover(key: str, user=Depends(current), db=Depends(get_db)):
@@ -1061,7 +1098,7 @@ def register(app, get_db, current, audit):
         if current_job(db, draft.id, payload['version']).id != row.id:
             raise HTTPException(409, '已有更新的生成任务，请刷新后查看')
         if payload['status'] in RUNNING | {'queued', 'ready', 'attached'} and payload.get('recovering'):
-            return job_view(row)
+            return job_view(row, db=db)
         if payload['status'] != 'failed' or not completed_cloud_video(payload):
             raise HTTPException(409, '这条任务没有可恢复的数字人成片')
         if not still_writable(db, row):
@@ -1085,7 +1122,7 @@ def register(app, get_db, current, audit):
                        'status': 'queued', 'progress': 0, 'error': None}
         row.updated_at = now()
         db.commit()
-        return job_view(row)
+        return job_view(row, db=db)
 
     @app.post('/api/assets/pixel/{key}/attach')
     def attach(key: str, data: AttachInput, user=Depends(current), db=Depends(get_db)):
@@ -1167,12 +1204,14 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
     env = {key: os.environ[key] for key in (
         'PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME',
         'HF_HOME', 'HF_HUB_OFFLINE', 'PIXKIT_FONT', 'PIXKIT_FFMPEG', 'IMAGEIO_FFMPEG_EXE',
-        'ACQUISITION_DATA_DIR', 'ACQUISITION_VIDEO_RUNTIME_DIR',
+        'ACQUISITION_DATA_DIR', 'ACQUISITION_VIDEO_RUNTIME_DIR', 'ACQUISITION_WHISPER_LOCK',
         'HYPERFRAMES_FFMPEG_PATH', 'HYPERFRAMES_FFPROBE_PATH',
         'ACQUISITION_PRESENTER_FONT', 'ACQUISITION_LANSHU_RUNTIME', 'ACQUISITION_LANSHU_FONT',
         'ACQUISITION_PIXEL_TTS_DIR', 'ACQUISITION_PIXEL_SKILL',
         'FRAMEVIDEO_RUNTIME_DIR', 'FRAMEVIDEO_BROWSER_PATH', 'PYTHONPATH',
     ) if key in os.environ}
+    if 'ACQUISITION_WHISPER_LOCK' not in env and Path(work).parent.name == 'pixel-media':
+        env['ACQUISITION_WHISPER_LOCK'] = str((Path(work).parent.parent / 'whisper.lock').resolve())
     runtime_dir = env.get('ACQUISITION_VIDEO_RUNTIME_DIR', '').strip()
     if runtime_dir:
         extra_bins = [str(p) for p in (Path(runtime_dir) / 'node' / 'bin', Path(runtime_dir) / 'bin') if p.is_dir()]
@@ -1237,10 +1276,13 @@ def generate_narration(work, payload):
             raise RenderError('无法读取参考录音，请重新上传至少 2 秒的清晰人声') from None
         if not reference_text:
             try:
+                from scripts.whisper_lock import whisper_lock_dir
                 with TemporaryDirectory(prefix='reference-asr-', dir=work) as folder:
-                    reference_text = transcript.transcribe_locally(
-                        whisper, prepared, Path(folder), lambda _: None, language='zh',
-                    )
+                    lock_base = Path(work).parent.parent if Path(work).parent.name == 'pixel-media' else None
+                    with whisper_lock_dir(lock_base):
+                        reference_text = transcript.transcribe_locally(
+                            whisper, prepared, Path(folder), lambda _: None, language='zh',
+                        )
             except (IntegrationError, HTTPException):
                 raise RenderError('本机 Whisper 未能转写参考录音，请填写参考录音逐字稿后重试') from None
             if len(reference_text) > 500:
