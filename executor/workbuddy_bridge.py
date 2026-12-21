@@ -1334,10 +1334,9 @@ def build_simple_workbuddy_schedule_prompt(
     tags: list[str] | None = None,
     targets: list[str] | None = None,
 ) -> str:
-    """Build a concise, copy-paste-ready WorkBuddy scheduled task prompt for `wechat-4x-decrypt`."""
+    """Build a concise, copy-paste-ready WorkBuddy scheduled task prompt for `wechat-4x-decrypt` (strictly tag-based)."""
     out_dir = (save_dir or suggest_default_archive_dir()).strip()
     clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
-    clean_targets = [str(t).strip() for t in (targets or []) if str(t).strip()]
 
     if time_mode == "since_date" and since_date:
         time_desc = f"从 {since_date} 起至今"
@@ -1347,18 +1346,19 @@ def build_simple_workbuddy_schedule_prompt(
         time_desc = "最近 1 天（昨天至今天）" if days == 1 else f"最近 {days} 天"
         since_arg_hint = f"--since <今天往前推{days}天的YYYY-MM-DD日期>"
 
-    scope_parts = []
-    if clean_targets:
-        scope_parts.append(f"指定客户或微信群「{'、'.join(clean_targets)}」")
     if clean_tags:
-        scope_parts.append(f"备注名、标签或聊天内容命中「{'、'.join(clean_tags)}」的客户/群会话")
-    scope_desc = " 以及 ".join(scope_parts) if scope_parts else "所有近期有业务沟通的客户会话"
+        scope_desc = f"微信通讯录标签为「{'、'.join(clean_tags)}」的联系人"
+        tag_cli = f'--tags "{",".join(clean_tags)}"'
+    else:
+        scope_desc = "微信通讯录中打有任意客户标签的联系人"
+        tag_cli = "--all-tagged"
 
     return (
-        f"请使用 wechat-4x-decrypt 技能，在微信保持登录的状态下导出 {time_desc} 内 {scope_desc} 的微信聊天记录：\n"
-        f"1. 若该会话包含语音消息，请按技能规范完成按天语音拼接与 AudioTranscribe 转写回填；\n"
-        f"2. 每个客户或微信群单独存放在导出根目录 \"{out_dir}\" 下的同名子文件夹中（即 \"{out_dir}/<客户或群显示名>/与<客户或群显示名>聊天记录.md\"，调用 export_chat.py 时传 {since_arg_hint} --out-dir \"{out_dir}/<客户或群显示名>\" --name \"<客户或群显示名>\"）；\n"
-        f"3. 导出完成后简要汇报本次导出的会话名称、天数与消息条数即可。"
+        f"请使用 wechat-4x-decrypt 技能，在微信保持登录的状态下，严格只根据「微信通讯录标签」导出 {time_desc} 内 {scope_desc} 的微信聊天记录：\n"
+        f"1. 【仅按微信标签精准识别】解密数据库后，必须运行 `python scripts/query_contacts_by_tag.py --decrypted-dir decrypted {tag_cli} --json` 从 contact.db（contact_label 表 + contact.extra_buffer 标签关联）精确筛出命中标签的联系人 wxid 与标签列表；严禁使用 query_messages.py --keywords 搜索聊天内容关键词，严禁按备注名或昵称模糊匹配，也不要导出任何群聊或未打该标签的联系人；\n"
+        f"2. 若命中联系人的会话包含语音消息，请按技能规范完成按天语音拼接与 AudioTranscribe 转写回填；\n"
+        f"3. 每位命中标签的客户单独存放在导出根目录 \"{out_dir}\" 下的同名子文件夹中（即 \"{out_dir}/<客户显示名>/与<客户显示名>聊天记录.md\"，调用 export_chat.py 时传 {since_arg_hint} --out-dir \"{out_dir}/<客户显示名>\" --name \"<客户显示名>\" --tags \"<该客户命中的微信标签>\"）；\n"
+        f"4. 导出完成后简要汇报本次按标签命中的客户名称、对应微信标签与消息条数即可。"
     )
 
 
@@ -1580,7 +1580,8 @@ def ensure_bundled_skill_on_startup(server_url: str = "") -> None:
         skill_script = skill_dir / "scripts" / "sync_to_crm.py"
         mcp_script = skill_dir / "scripts" / "crm_mcp_server.py"
         decrypt_script = skills_root / "wechat-4x-decrypt" / "scripts" / "export_chat.py"
-        if not skill_script.is_file() or not mcp_script.is_file() or not decrypt_script.is_file():
+        tag_script = skills_root / "wechat-4x-decrypt" / "scripts" / "query_contacts_by_tag.py"
+        if not skill_script.is_file() or not mcp_script.is_file() or not decrypt_script.is_file() or not tag_script.is_file():
             install_workbuddy_crm_skill(server_url=server_url, register_mcp=True)
     except Exception:
         pass

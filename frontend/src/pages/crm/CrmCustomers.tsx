@@ -33,13 +33,18 @@ const POLICY_CATS = ["医疗险", "重疾险", "意外险", "定期寿险", "终
 type DetailTab = "followups" | "family_medical" | "policies" | "proposals" | "kb";
 
 export default function CrmCustomers(
-  c: Ctx & { initialCustomerId?: string; onConsumeInitialCustomer?: () => void },
+  c: Ctx & {
+    initialCustomerId?: string;
+    onConsumeInitialCustomer?: () => void;
+    initialLevelFilter?: string;
+    onConsumeInitialLevel?: () => void;
+  },
 ) {
   const [customers, setCustomers] = useState<Row[]>([]);
   const [loading, setLoading] = useState(true);
   const [q, setQ] = useState("");
   const [sourceFilter, setSourceFilter] = useState("");
-  const [levelFilter, setLevelFilter] = useState("");
+  const [levelFilter, setLevelFilter] = useState(c.initialLevelFilter || "");
   const [selectedId, setSelectedId] = useState<string>(c.initialCustomerId || "");
   const [detail, setDetail] = useState<Row | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -127,6 +132,13 @@ export default function CrmCustomers(
   }, [c.initialCustomerId]);
 
   useEffect(() => {
+    if (c.initialLevelFilter) {
+      setLevelFilter(c.initialLevelFilter);
+      c.onConsumeInitialLevel?.();
+    }
+  }, [c.initialLevelFilter]);
+
+  useEffect(() => {
     loadList();
   }, [q, sourceFilter, levelFilter, c.version]);
 
@@ -140,7 +152,6 @@ export default function CrmCustomers(
   const reports: Row[] = detail?.medical_reports || [];
   const policies: Row[] = detail?.policies || [];
   const proposals: Row[] = detail?.proposals || [];
-  const pendingReviews: Row[] = detail?.pending_reviews || [];
   const kbDocs: Row[] = detail?.kb_docs || [];
   const familyMembers: Row[] = customer?.family_members || [];
   const totalPremium = policies.reduce((acc, p) => acc + Number(p.annual_premium || 0), 0);
@@ -614,17 +625,6 @@ export default function CrmCustomers(
                     )}
                   </div>
                 </div>
-
-                {pendingReviews.length > 0 && (
-                  <div className="crm-pending-banner">
-                    <span>
-                      该客户有 <strong>{pendingReviews.length}</strong> 条最新微信聊天 AI 归纳待检阅审批
-                    </span>
-                    <button className="primary" onClick={() => c.go("crm-inbox")}>
-                      <CheckCircle2 size={14} /> 立即检阅采纳
-                    </button>
-                  </div>
-                )}
 
                 <div className="crm-tabs">
                   {[

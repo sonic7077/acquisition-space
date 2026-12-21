@@ -22,7 +22,6 @@ FEATURES = {
     'help': ('使用说明', '内容基础'),
     'crm-overview': ('客户看板', '客户关系管理'),
     'crm-customers': ('客户档案与跟进', '客户关系管理'),
-    'crm-inbox': ('AI检阅审批', '客户关系管理'),
     'crm-wechat-sync': ('微信与WorkBuddy同步', '客户关系管理'),
     'crm-resources': ('客户常用资料', '客户关系管理'),
 }
@@ -61,7 +60,7 @@ _FEATURE_BY_CRM_RESOURCE = {
     'policies': 'crm-customers',
     'proposals': 'crm-customers',
     'files': 'crm-customers',
-    'review-queue': 'crm-inbox',
+    'review-queue': 'crm-customers',
     'wechat-sync': 'crm-wechat-sync',
     'resources': 'crm-resources',
 }
@@ -109,7 +108,7 @@ _SHARED_ROUTES = {
     '/api/writing/style-dna/analyze': ('writers',),
     '/api/writing/style-packs/custom': ('writers', 'drafts', 'materials'),
     '/api/writing/style-packs/custom/{pack_id}': ('writers',),
-    '/api/crm/meta': ('crm-overview', 'crm-customers', 'crm-inbox', 'crm-wechat-sync', 'crm-resources'),
+    '/api/crm/meta': ('crm-overview', 'crm-customers', 'crm-wechat-sync', 'crm-resources'),
 }
 
 

@@ -653,6 +653,8 @@ export async function syncLocalWechatFolderDaily(
     dir_path?: string;
     since_date?: string;
     contact_filter?: string;
+    required_tags?: string[];
+    include_groups?: boolean;
     force?: boolean;
   },
   onProgress?: (p: WechatDailySyncProgress) => void,
@@ -663,6 +665,7 @@ export async function syncLocalWechatFolderDaily(
     message: "正在扫描本地导出文件夹并读取客户聊天文件…",
   });
 
+  const includeGroups = Boolean(opts?.include_groups);
   let targetDir = String(opts?.dir_path || "").trim();
   if (!targetDir) {
     const cfg = await api<Row>("/crm/wechat-sync/config").catch(() => null);
@@ -680,14 +683,14 @@ export async function syncLocalWechatFolderDaily(
       if (targetDir) {
         const readRes = await callLocalAgent<Row>("/local/workbuddy/read-export-dir", {
           dir_path: targetDir,
-          include_groups: true,
+          include_groups: includeGroups,
         });
         if (Array.isArray(readRes?.files) && readRes.files.length > 0) {
           virtualFiles = readRes.files;
           onProgress?.({
             percent: 8,
             stage: "uploading",
-            message: `已读取本地 ${readRes.files.length} 个会话文件，正在提交 AI 分析…`,
+            message: `已读取本地 ${readRes.files.length} 个客户会话文件，正在提交 AI 分析…`,
           });
         }
       }
@@ -701,7 +704,8 @@ export async function syncLocalWechatFolderDaily(
     files: virtualFiles,
     since_date: opts?.since_date || "",
     contact_filter: opts?.contact_filter || "",
-    include_groups: true,
+    required_tags: opts?.required_tags || [],
+    include_groups: includeGroups,
     force: Boolean(opts?.force),
     async_job: true,
   });
@@ -717,6 +721,7 @@ export async function uploadWechatDailyFilesWithProgress(
     stage: "uploading",
     message: "正在上传所选聊天文件并解析日期分段…",
   });
+  fd.set("include_groups", fd.get("include_groups") ? String(fd.get("include_groups")) : "false");
   fd.set("async_job", "true");
   const startRes = await api<Row>("/crm/wechat-sync/import-daily-files", { method: "POST", body: fd });
   return waitForWechatDailySyncJob(startRes, onProgress);

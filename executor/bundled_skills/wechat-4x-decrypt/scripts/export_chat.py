@@ -257,7 +257,7 @@ main{max-width:820px;margin:0 auto;padding:16px 16px 60px}
 """
 
 
-def write_outputs(msgs, out_dir, name, session, trans_days=0, img_stats=None):
+def write_outputs(msgs, out_dir, name, session, trans_days=0, img_stats=None, wechat_tags=None):
     me = sum(1 for m in msgs if m["side"] == "me")
     them = sum(1 for m in msgs if m["side"] == "them")
     stem = "与" + re.sub(r'[\\/:*?"<>|]', "_", name) + "聊天记录"
@@ -268,9 +268,16 @@ def write_outputs(msgs, out_dir, name, session, trans_days=0, img_stats=None):
     if img_stats:
         img_line = (f"> 图片导出：{img_stats.get('exported', 0)}/{img_stats.get('image_msgs', 0)} 张已内嵌"
                     f"（本地无缓存 {img_stats.get('no_local_cache', 0)} 张）")
-    lines += [f"> 会话：{name}（{session}）", f"> 时间范围：{span}",
-              f"> 消息条数：{len(msgs)}", f"> 语音转写：{trans_days} 天素材已回填" if trans_days else "",
-              img_line, ""]
+    tags_clean = [str(t).strip() for t in (wechat_tags or []) if str(t).strip()]
+    tag_line = f"> 微信标签：{', '.join(tags_clean)}" if tags_clean else ""
+    lines += [line for line in [
+        f"> 会话：{name}（{session}）",
+        tag_line,
+        f"> 时间范围：{span}",
+        f"> 消息条数：{len(msgs)}",
+        f"> 语音转写：{trans_days} 天素材已回填" if trans_days else "",
+        img_line,
+    ] if line] + [""]
     cur = None
     for m in msgs:
         if m["date"] != cur:
@@ -338,6 +345,7 @@ def main():
                     help="prepare_images.py 产出的 images 目录（缺省自动找 <out-dir>/images）")
     ap.add_argument("--since", default="", help="起始日期 YYYY-MM-DD")
     ap.add_argument("--until", default="", help="结束日期 YYYY-MM-DD")
+    ap.add_argument("--tags", default="", help="联系人微信通讯录标签（逗号分隔；留空自动从 contact.db 解析）")
     args = ap.parse_args()
 
     db, table = find_msg_table(args.decrypted_dir, args.session)
@@ -433,7 +441,16 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     img_stats = {"image_msgs": img_total, "exported": img_done,
                  "no_local_cache": img_total - img_done} if img_total else None
-    stem = write_outputs(msgs, args.out_dir, name, args.session, trans_days, img_stats)
+    explicit_tags = [t.strip() for t in re.split(r"[,，、;；]+", args.tags or "") if t.strip()]
+    auto_tags = []
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from query_contacts_by_tag import get_tags_for_session
+        auto_tags = get_tags_for_session(args.decrypted_dir, args.session)
+    except Exception:
+        auto_tags = []
+    merged_tags = list(dict.fromkeys([*auto_tags, *explicit_tags]))
+    stem = write_outputs(msgs, args.out_dir, name, args.session, trans_days, img_stats, wechat_tags=merged_tags)
 
     stat = (f"消息总数: {len(msgs)}\n语音总数: {voice_total}\n"
             f"已回填转写: {voice_done}\n转写缺失: {voice_total - voice_done}\n"

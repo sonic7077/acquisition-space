@@ -23,7 +23,6 @@ import {
   MessagesSquare,
   Activity,
   Coins,
-  Inbox,
   MessageSquareText,
   FolderHeart,
   Briefcase,
@@ -75,7 +74,6 @@ import OpsInteractions from "./pages/ops/OpsInteractions";
 import OpsMonitors from "./pages/ops/OpsMonitors";
 import CrmOverview from "./pages/crm/CrmOverview";
 import CrmCustomers from "./pages/crm/CrmCustomers";
-import CrmInbox from "./pages/crm/CrmInbox";
 import CrmWechatSync from "./pages/crm/CrmWechatSync";
 import CrmResources from "./pages/crm/CrmResources";
 
@@ -128,7 +126,6 @@ const CRM_GROUPS = [
     items: [
       ["crm-overview", "客户看板", Briefcase],
       ["crm-customers", "客户档案与跟进", Users],
-      ["crm-inbox", "AI 检阅审批", Inbox],
     ],
   },
   {
@@ -167,7 +164,6 @@ const ALL = [
 const CRM_PAGE_IDS = new Set([
   "crm-overview",
   "crm-customers",
-  "crm-inbox",
   "crm-wechat-sync",
   "crm-resources",
 ]);
@@ -194,6 +190,7 @@ function currentPage() {
   if (hash === "needs" || hash === "leads") return "materials";
   if (hash === "schedules") return "ops-tasks";
   if (hash === "crm") return "crm-overview";
+  if (hash === "crm-inbox") return "crm-customers";
   return ALL.some(([id]) => id === hash) ? hash : "dashboard";
 }
 function hashParam(param: string, targetPage: string) {
@@ -216,6 +213,9 @@ function knowledgeDirSelection() {
 function crmCustomerSelection() {
   return hashParam("customer", "crm-customers");
 }
+function crmLevelSelection() {
+  return hashParam("level", "crm-customers");
+}
 
 export default function App() {
   const [me, setMe] = useState<Row | null>(null),
@@ -228,7 +228,7 @@ export default function App() {
     [selectedMaterialId, setSelectedMaterialId] = useState(() => materialSelection()),
     [selectedKnowledgeDirId, setSelectedKnowledgeDirId] = useState(() => knowledgeDirSelection()),
     [selectedCrmCustomerId, setSelectedCrmCustomerId] = useState(() => crmCustomerSelection()),
-    [crmPendingReviewCount, setCrmPendingReviewCount] = useState(0),
+    [selectedCrmLevel, setSelectedCrmLevel] = useState(() => crmLevelSelection()),
     [preferredWriter, setPreferredWriter] = useState<WriterPreference | null>(null),
     [selectedDraftId, setSelectedDraftId] = useState<string>(),
     [selectedScheduleId, setSelectedScheduleId] = useState<string>(),
@@ -268,7 +268,6 @@ export default function App() {
   const canAnyCrm =
     can("crm-overview") ||
     can("crm-customers") ||
-    can("crm-inbox") ||
     can("crm-wechat-sync") ||
     can("crm-resources");
   const unreadInteractionsCount = unreadDmCount + unreadCommentCount;
@@ -565,30 +564,19 @@ export default function App() {
       setSelectedMaterialId(materialSelection());
       setSelectedKnowledgeDirId(knowledgeDirSelection());
       setSelectedCrmCustomerId(crmCustomerSelection());
+      setSelectedCrmLevel(crmLevelSelection());
     };
     cb();
     window.addEventListener("hashchange", cb);
     return () => window.removeEventListener("hashchange", cb);
   }, []);
   useEffect(() => {
-    if (!sessionId || !can("crm-overview")) {
-      setCrmPendingReviewCount(0);
-      return;
-    }
-    let active = true;
-    api<Row>("/crm/overview", { cache: "no-store", retries: 0 })
-      .then((res) => {
-        if (active && res) setCrmPendingReviewCount(Number(res.pending_reviews_count || 0));
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [sessionId, version, page]);
-  useEffect(() => {
     if (page !== "materials") setPreferredWriter(null);
   }, [page]);
   const go = (next: string, selectedId?: string) => {
+    const isCrmLevelArg = next === "crm-customers" && Boolean(selectedId && selectedId.startsWith("level:"));
+    const crmLevelVal = isCrmLevelArg ? selectedId!.slice("level:".length) : undefined;
+    const crmCustVal = next === "crm-customers" && !isCrmLevelArg ? selectedId : undefined;
     setSelectedDraftId(next === "drafts" || next === "assets" ? selectedId : undefined);
     setSelectedScheduleId(next === "ops-tasks" ? selectedId : undefined);
     setPublishDraftId(next === "ops-tasks/new" ? selectedId : undefined);
@@ -597,21 +585,25 @@ export default function App() {
     setReportMaterialId(next === "reports" ? selectedId : undefined);
     setSelectedMaterialId(next === "materials" || next === "pending-materials" ? selectedId : undefined);
     setSelectedKnowledgeDirId(next === "knowledge" ? selectedId : undefined);
-    setSelectedCrmCustomerId(next === "crm-customers" ? selectedId : undefined);
-    const destination = next === "ops-tasks/new" ? "ops-tasks" : next;
+    setSelectedCrmCustomerId(crmCustVal);
+    setSelectedCrmLevel(crmLevelVal);
+    const destination = next === "ops-tasks/new" ? "ops-tasks" : next === "crm-inbox" ? "crm-customers" : next;
     if (CRM_PAGE_IDS.has(destination)) setActiveSystem("crm");
     else if (ACQUISITION_ONLY_PAGE_IDS.has(destination)) setActiveSystem("acquisition");
     const hasMaterialQuery = (next === "reports" || next === "materials" || next === "pending-materials") && selectedId;
     const hasKbDirQuery = next === "knowledge" && selectedId;
-    const hasCrmCustomerQuery = next === "crm-customers" && selectedId;
+    const hasCrmCustomerQuery = Boolean(crmCustVal);
+    const hasCrmLevelQuery = Boolean(crmLevelVal);
     location.hash = hasMaterialQuery
-      ? destination + "?material=" + encodeURIComponent(selectedId)
+      ? destination + "?material=" + encodeURIComponent(selectedId!)
       : hasKbDirQuery
-        ? destination + "?dir=" + encodeURIComponent(selectedId)
+        ? destination + "?dir=" + encodeURIComponent(selectedId!)
         : hasCrmCustomerQuery
-          ? destination + "?customer=" + encodeURIComponent(selectedId)
-          : destination;
-    if (destination !== page && !hasMaterialQuery && !hasKbDirQuery && !hasCrmCustomerQuery) {
+          ? destination + "?customer=" + encodeURIComponent(crmCustVal!)
+          : hasCrmLevelQuery
+            ? destination + "?level=" + encodeURIComponent(crmLevelVal!)
+            : destination;
+    if (destination !== page && !hasMaterialQuery && !hasKbDirQuery && !hasCrmCustomerQuery && !hasCrmLevelQuery) {
       window.scrollTo({ top: 0, behavior: "auto" });
     }
     setPage(destination);
@@ -793,15 +785,6 @@ export default function App() {
                         aria-hidden="true"
                       >
                         {unreadInteractionsCount > 99 ? "99+" : unreadInteractionsCount}
-                      </span>
-                    )}
-                    {id === "crm-inbox" && crmPendingReviewCount > 0 && (
-                      <span
-                        className="nav-alert-badge"
-                        data-testid="crm-pending-review-badge"
-                        aria-hidden="true"
-                      >
-                        {crmPendingReviewCount > 99 ? "99+" : crmPendingReviewCount}
                       </span>
                     )}
                     {page === id && <ChevronRight size={14} />}
@@ -1129,10 +1112,9 @@ export default function App() {
                     "my-credits": "查看当前可用积分、进行中冻结、消费与充值流水，以及个人凭证操作明细。",
                     credits: "全平台成员与操作项积分消耗统计、外部供应商只读余额对账与规则配置。",
                     writers: "完善老板档案并生成老板说明书存入知识库，统一管理默认写手表达规则。",
-                    "crm-overview": "掌控私域客户来源分布、今日待跟进清单、30天续保预警与微信 AI 归纳队列。",
-                    "crm-customers": "维护客户 360° 档案、家庭成员、体检报告 AI 异常总结、保单与基于 2-产品库的智能推荐方案。",
-                    "crm-inbox": "WorkBuddy 与微信聊天记录已自动完成筛选与归纳，顾问只需检阅审批即可入库。",
-                    "crm-wechat-sync": "集成客户本地 WorkBuddy 客户端、wx4-chat-reader 导出目录与手动上传，按微信名称自动归档到知识库「7-客户档案」。",
+                    "crm-overview": "掌控私域客户来源分布、A级高意向客户、今日待跟进清单与30天续保预警。",
+                    "crm-customers": "维护客户 360° 档案、按天微信沟通与想法意图洞察、家庭成员、体检报告 AI 总结、保单与智能推荐方案。",
+                    "crm-wechat-sync": "按微信通讯录标签精准导出客户聊天记录，AI 分析客户想法与意图并按天导入客户档案与知识库「7-客户档案」。",
                     "crm-resources": "从共享知识库收藏高频发客资料，一键复制发送给客户。",
                   } as Row
                 )[page] || "每一步有记录，让团队协作更清晰。"}
@@ -1211,9 +1193,12 @@ export default function App() {
                 setSelectedCrmCustomerId(undefined);
                 if (location.hash.includes("?customer=")) history.replaceState(null, "", "#crm-customers");
               }}
+              initialLevelFilter={selectedCrmLevel}
+              onConsumeInitialLevel={() => {
+                setSelectedCrmLevel(undefined);
+                if (location.hash.includes("?level=")) history.replaceState(null, "", "#crm-customers");
+              }}
             />
-          ) : page === "crm-inbox" ? (
-            <CrmInbox {...ctx} />
           ) : page === "crm-wechat-sync" ? (
             <CrmWechatSync {...ctx} onOpenDeploy={() => setDeployOpen(true)} />
           ) : page === "crm-resources" ? (

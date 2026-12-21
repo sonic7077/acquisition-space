@@ -769,3 +769,143 @@ def test_wechat_daily_sync_async_progress_job(tmp_path):
         assert up_snap['percent'] == 100
         assert up_snap['result']['customers_synced'] == 1
 
+
+def _encode_pb_varint(val: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _encode_pb_string_field(field_num: int, text: str) -> bytes:
+    raw = text.encode('utf-8')
+    return _encode_pb_varint((field_num << 3) | 2) + _encode_pb_varint(len(raw)) + raw
+
+
+def test_strict_wechat_contact_tag_recognition_and_direct_paste_overview(tmp_path):
+    """Verify:
+    1) `query_contacts_by_tag.py` parses WeChat 4.x `contact.db` (`contact_label` + `contact.extra_buffer` Field 30)
+       and ONLY matches real WeChat Contact Labels (ignoring remark/nickname keywords and `@chatroom` groups);
+    2) `sync-daily` parses `> 微信标签：...`, skips `@chatroom` group chats by default, filters by `required_tags`,
+       and maps tag -> customer `source` & `wechat_tags`;
+    3) `import-text` directly imports by day into `crm_followup` (`wechat_daily`) and `/api/crm/overview` reports `high_intent_count`.
+    """
+    import json
+    from pathlib import Path
+    import sqlite3
+    import subprocess
+    import sys
+
+    dec_dir = tmp_path / 'decrypted' / 'contact'
+    dec_dir.mkdir(parents=True)
+    db_path = dec_dir / 'contact.db'
+    con = sqlite3.connect(str(db_path))
+    con.execute('CREATE TABLE contact_label (label_id_ INTEGER PRIMARY KEY, label_name_ TEXT, sort_order_ INTEGER)')
+    con.executemany(
+        'INSERT INTO contact_label (label_id_, label_name_, sort_order_) VALUES (?, ?, ?)',
+        [(1, '抖音', 1), (2, '小红书', 2), (3, '保险顾问', 3)],
+    )
+    con.execute(
+        'CREATE TABLE contact (username TEXT PRIMARY KEY, remark TEXT, nick_name TEXT, alias TEXT, delete_flag INTEGER, extra_buffer BLOB)'
+    )
+    # Contact 1: tagged `抖音` + `保险顾问` via Protobuf Field 30 (`"1,3"`)
+    pb_lin = _encode_pb_string_field(1, 'misc') + _encode_pb_string_field(30, '1,3')
+    # Contact 2: remark mentions "抖音" and "保险顾问", but has NO WeChat tag -> MUST NOT match!
+    pb_untagged = _encode_pb_string_field(1, '抖音过来的但没打标签')
+    # Contact 3: tagged `小红书` (`",2,"`) -> MUST NOT match when querying `--tags "抖音,保险顾问"`
+    pb_xhs = _encode_pb_string_field(30, ',2,')
+    # Contact 4: group chat `@chatroom` -> MUST NEVER match!
+    pb_grp = _encode_pb_string_field(30, '1')
+    con.executemany(
+        'INSERT INTO contact (username, remark, nick_name, alias, delete_flag, extra_buffer) VALUES (?, ?, ?, ?, ?, ?)',
+        [
+            ('wxid_tagged_lin', '林女士', 'Lin', 'lin_wx', 0, pb_lin),
+            ('wxid_remark_only', '抖音保险顾问李哥', '李哥', 'lige_wx', 0, pb_untagged),
+            ('wxid_tagged_xhs', '王小姐', 'Wang', 'wang_wx', 0, pb_xhs),
+            ('55667788@chatroom', '抖音交流群', '抖音交流群', '', 0, pb_grp),
+        ],
+    )
+    con.commit()
+    con.close()
+
+    script_path = Path(__file__).resolve().parents[2] / 'executor' / 'bundled_skills' / 'wechat-4x-decrypt' / 'scripts' / 'query_contacts_by_tag.py'
+    proc = subprocess.run(
+        [sys.executable, str(script_path), '--decrypted-dir', str(tmp_path / 'decrypted'), '--tags', '抖音,保险顾问', '--json'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    tag_res = json.loads(proc.stdout)
+    assert tag_res['ok'] is True
+    assert tag_res['count'] == 1
+    assert tag_res['contacts'][0]['username'] == 'wxid_tagged_lin'
+    assert tag_res['contacts'][0]['display_name'] == '林女士'
+    assert tag_res['contacts'][0]['matched_tags'] == ['抖音', '保险顾问']
+
+    # Verify folder sync skips `@chatroom` group exports & filters strictly by `required_tags` when `> 微信标签：` is present
+    export_root = tmp_path / 'wx_archive_tags'
+    for folder, body in [
+        (
+            '林女士',
+            '# 与 林女士 的聊天记录\n\n> 会话：林女士（wxid_tagged_lin）\n> 微信标签：抖音, 保险顾问\n\n'
+            '## 2026-12-20\n**林女士** `10:00:00`  想给全家配重疾险和医疗险，预算2万，发方案我就投保。\n',
+        ),
+        (
+            '王小姐',
+            '# 与 王小姐 的聊天记录\n\n> 会话：王小姐（wxid_tagged_xhs）\n> 微信标签：小红书\n\n'
+            '## 2026-12-20\n**王小姐** `11:00:00`  小红书看到的，先了解一下。\n',
+        ),
+        (
+            'ozon跨境群',
+            '# 与 ozon跨境群 的聊天记录\n\n> 会话：ozon跨境群（55667788@chatroom）\n\n'
+            '## 2026-12-20\n**群友A** `12:00:00`  今天抖音流量怎么样？\n',
+        ),
+    ]:
+        d = export_root / folder
+        d.mkdir(parents=True)
+        (d / f'与{folder}聊天记录.md').write_text(body, encoding='utf-8')
+
+    app = create_app(tmp_path / 'crm_data')
+    with TestClient(app) as admin:
+        _login(admin)
+        sync_res = admin.post(
+            '/api/crm/wechat-sync/sync-daily',
+            json={'dir_path': str(export_root), 'required_tags': ['抖音', '保险顾问']},
+        )
+        assert sync_res.status_code == 200, sync_res.text
+        sr = sync_res.json()
+        assert sr['customers_synced'] == 1
+        assert sr['customers'][0]['wechat_name'] == '林女士'
+
+        cust_id = sr['customers'][0]['customer_id']
+        cust_detail = admin.get(f'/api/crm/customers/{cust_id}').json()['customer']
+        assert '抖音' in cust_detail['wechat_tags']
+        assert '保险顾问' in cust_detail['wechat_tags']
+        assert cust_detail['source'] == '抖音'
+
+        # Mark customer A-高意向 and verify `high_intent_count` in `/api/crm/overview`
+        admin.patch(f'/api/crm/customers/{cust_id}', json={'follow_level': 'A-高意向'})
+        ov = admin.get('/api/crm/overview').json()
+        assert ov['high_intent_count'] >= 1
+
+        # Verify unified `import-text` goes directly into daily follow-ups (`wechat_daily`) with zero review queue detour
+        paste_res = admin.post(
+            '/api/crm/wechat-sync/import-text',
+            json={
+                'wechat_name': '孙先生_粘贴直达',
+                'wechat_tags': '抖音,高意向',
+                'raw_text': '## 2026-12-21\n**孙先生_粘贴直达** `09:15:00`  想买终身寿险做养老补充，年交5万。\n',
+            },
+        )
+        assert paste_res.status_code == 200, paste_res.text
+        pr = paste_res.json()
+        assert pr['customers_synced'] == 1
+        assert pr['days_created'] == 1
+
+

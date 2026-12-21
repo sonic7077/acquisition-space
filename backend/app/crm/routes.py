@@ -82,6 +82,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         channel: str,
         since_date: str,
         contact_filter: str,
+        required_tags: list[str] | None = None,
         force: bool,
     ) -> dict[str, Any]:
         job_id = uid()
@@ -136,6 +137,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                         channel=channel,
                         since_date=since_date,
                         contact_filter=contact_filter,
+                        required_tags=required_tags,
                         force=force,
                         audit_fn=audit,
                         progress_cb=_on_progress,
@@ -1170,9 +1172,11 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             cfg_row.updated_at = now()
             db.flush()
 
-        include_groups = bool(data.get('include_groups', True))
+        include_groups = bool(data.get('include_groups', False))
         since_date = str(data.get('since_date') or '').strip()
         contact_filter = str(data.get('contact_filter') or '').strip()
+        raw_req_tags = data.get('required_tags')
+        required_tags = [str(t).strip() for t in raw_req_tags if str(t).strip()] if isinstance(raw_req_tags, list) else []
         force = bool(data.get('force', False))
 
         virtual_files = data.get('files')
@@ -1222,6 +1226,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 channel='folder_daily_sync',
                 since_date=since_date,
                 contact_filter=contact_filter,
+                required_tags=required_tags,
                 force=force,
             )
 
@@ -1233,6 +1238,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             channel='folder_daily_sync',
             since_date=since_date,
             contact_filter=contact_filter,
+            required_tags=required_tags,
             force=force,
             audit_fn=audit,
         )
@@ -1339,7 +1345,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             'raw_text': raw_text,
             'file_name': f'{wechat_name}.md',
         })
-        return ingest_wechat_conversations(
+        return ingest_wechat_daily_to_followups(
             app,
             db,
             user,

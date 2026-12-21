@@ -184,7 +184,14 @@ def infer_source_from_text(
     rules: list[dict[str, str]] | None = None,
 ) -> str:
     effective_rules = rules if rules else DEFAULT_SOURCE_TAG_RULES
-    meta_haystack = ' '.join([wechat_name, wechat_remark, *(wechat_tags or [])]).lower()
+    tag_haystack = ' '.join(wechat_tags or []).lower()
+    if tag_haystack:
+        for rule in effective_rules:
+            kw = str(rule.get('keyword') or '').strip().lower()
+            src = str(rule.get('source') or '').strip()
+            if kw and src and kw in tag_haystack:
+                return src
+    meta_haystack = ' '.join([wechat_name, wechat_remark]).lower()
     for rule in effective_rules:
         kw = str(rule.get('keyword') or '').strip().lower()
         src = str(rule.get('source') or '').strip()
@@ -197,6 +204,17 @@ def infer_source_from_text(
         if kw and src and kw in sample:
             return src
     return '微信私域'
+
+
+def _extract_decrypt_header_tags(text: str) -> list[str]:
+    """Extract `> 微信标签：抖音, 保险顾问` from `wechat-4x-decrypt` Markdown header if present."""
+    if not text:
+        return []
+    head = text[:1500]
+    m = re.search(r'^>\s*(?:微信)?标签[：:]\s*(.+?)\s*$', head, flags=re.M)
+    if not m:
+        return []
+    return [t.strip() for t in re.split(r'[,，、;；]+', m.group(1)) if t.strip()][:20]
 
 
 def _extract_decrypt_header_meta(text: str) -> tuple[str, str]:
@@ -274,6 +292,7 @@ def normalize_conversation_item(item: dict[str, Any]) -> dict[str, Any]:
         wechat_name = hdr_name or extract_wechat_name_from_path(file_name, raw_text)
     wechat_name = _strip_chat_title_affixes(wechat_name) or wechat_name
     wechat_remark = str(item.get('wechat_remark') or item.get('remark') or '').strip()
+    hdr_tags = _extract_decrypt_header_tags(raw_text)
     raw_tags = item.get('wechat_tags') or item.get('tags') or []
     if isinstance(raw_tags, str):
         wechat_tags = [t.strip() for t in re.split(r'[,，、;\s]+', raw_tags) if t.strip()]
@@ -281,6 +300,7 @@ def normalize_conversation_item(item: dict[str, Any]) -> dict[str, Any]:
         wechat_tags = [str(t).strip() for t in raw_tags if str(t).strip()]
     else:
         wechat_tags = []
+    wechat_tags = list(dict.fromkeys([*hdr_tags, *wechat_tags]))
     chat_date_range = str(item.get('chat_date_range') or '').strip() or _extract_date_range(raw_text)
     msg_count = int(item.get('message_count') or 0) or _estimate_message_count(raw_text)
     digest = hashlib.sha256(f'{wechat_name}\n{raw_text}'.encode('utf-8')).hexdigest()
@@ -338,6 +358,9 @@ def _parse_single_chat_entry(rel_path: str, raw_bytes: bytes, *, include_groups:
         return []
     raw_text = _decode_text_bytes(raw_bytes).strip()
     if not raw_text:
+        return []
+    _, hdr_wxid = _extract_decrypt_header_meta(raw_text)
+    if not include_groups and hdr_wxid.lower().endswith('@chatroom'):
         return []
     if low_name == 'digest.txt':
         digest_sessions = _parse_digest_txt_sessions(raw_text, norm_path)
@@ -531,7 +554,7 @@ def parse_virtual_export_files(
 _DAY_HEADING_RE = re.compile(r'^#{2,4}\s*(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\s*$')
 _INLINE_DATE_RE = re.compile(r'\b(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b')
 _DECRYPT_MSG_LINE_RE = re.compile(r'^\*\*(.+?)\*\*\s+`\d{1,2}:\d{2}(?::\d{2})?`')
-_META_BLOCKQUOTE_RE = re.compile(r'^>\s*(会话|时间范围|消息条数|语音转写|图片导出)[：:]')
+_META_BLOCKQUOTE_RE = re.compile(r'^>\s*(会话|微信标签|标签|时间范围|消息条数|语音转写|图片导出)[：:]')
 
 
 def _norm_ymd(y: str, m: str, d: str) -> str:

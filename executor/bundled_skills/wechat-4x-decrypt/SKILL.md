@@ -15,8 +15,9 @@ agent_created: true
 
 本目录脚本：
 - `scripts/find_wechat.py` — 自动探测版本 / 进程 / 数据目录 / 活跃账号（纯标准库）
+- `scripts/query_contacts_by_tag.py` — **按微信通讯录标签精准筛出联系人**（解析 `contact.db` 的 `contact_label` 表与 `contact.extra_buffer` 标签关联，纯标准库，不搜聊天关键词或备注）
 - `scripts/query_messages.py` — 在解密结果中按关键词与时间窗检索并导出（纯标准库）
-- `scripts/export_chat.py` — 导出单个会话的完整记录（MD/CSV/HTML），**语音回填转写文字、图片内嵌回消息位置**
+- `scripts/export_chat.py` — 导出单个会话的完整记录（MD/CSV/HTML），**自动嵌入微信标签、语音回填转写文字、图片内嵌回消息位置**
 - `scripts/prepare_voices.py` — 语音解码（SILK_V3 + 新版 OPUS_RAW_V1）→ 按天拼接长音频 + 时间戳清单（供批量转录）
 - `scripts/prepare_images.py` — 图片 .dat(V2) 解密 → 转 PNG/JPG → 与消息配对并写 manifest（供内嵌）
 
@@ -183,6 +184,22 @@ sudo python3 wcdb_key_tool_macos.py decrypt \
 ---
 
 ## 5. 检索与导出
+
+### 5.0 按「微信通讯录标签」精准筛出联系人（CRM 按标签导出必用）
+
+当用户要求“只导出某个/某些**微信标签**（如 `抖音`、`保险顾问`）的客户聊天记录”时，**严禁使用 `query_messages.py --keywords` 搜索聊天正文，也严禁按 `remark LIKE` 模糊匹配备注名或导出群聊**！必须直接调用 `query_contacts_by_tag.py` 解析 `contact.db`（`contact_label` 表 + `contact.extra_buffer` Protobuf Field 30）：
+
+```bash
+# 查看当前微信全部通讯录标签及对应人数
+python scripts/query_contacts_by_tag.py --decrypted-dir decrypted --list-tags
+
+# 严格只按微信通讯录标签筛出目标联系人（输出 JSON：含 username/wxid、display_name、matched_tags、all_tags）
+python scripts/query_contacts_by_tag.py --decrypted-dir decrypted --tags "抖音,保险顾问" --json
+```
+
+拿到命中联系人的 `username`（`wxid_xxx`）后，逐人按 5.1 节导出到各自独立子目录（`export_chat.py` 会自动把 `> 微信标签：...` 写入 `.md` 头部）。
+
+### 5.0b 按消息正文关键词检索（仅当用户明确要求搜聊天内容时使用）
 
 ```bash
 # 先看有哪些会话（不导出正文）

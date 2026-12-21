@@ -50,7 +50,7 @@ const CHANNEL_LABEL: Record<string, string> = {
   manual_paste: "手动粘贴聊天记录",
 };
 
-const QUICK_TAGS = ["抖音", "小红书", "视频号", "保险咨询", "高意向", "老客", "VIP"];
+const QUICK_TAGS = ["抖音", "小红书", "视频号", "保险咨询", "保险顾问", "高意向", "老客", "VIP"];
 
 function detectClientOs(): "windows" | "macos" {
   if (typeof navigator === "undefined") return "macos";
@@ -76,15 +76,11 @@ function buildWorkbuddyExportPrompt(opts: {
   lookbackDays: number;
   sinceDate: string;
   tags: string[];
-  targetsText: string;
   bootstrapUrl?: string;
   clientOs?: "windows" | "macos";
 }): string {
   const outDir = opts.saveDir.trim() || "~/wx_archive";
-  const targets = opts.targetsText
-    .split(/[,，、;；\n]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const cleanTags = opts.tags.map((s) => s.trim()).filter(Boolean);
   const timeDesc =
     opts.timeMode === "since_date" && opts.sinceDate
       ? `从 ${opts.sinceDate} 起至今`
@@ -96,10 +92,11 @@ function buildWorkbuddyExportPrompt(opts: {
       ? `--since ${opts.sinceDate}`
       : `--since <今天往前推${opts.lookbackDays}天的YYYY-MM-DD日期>`;
 
-  const scopeParts: string[] = [];
-  if (targets.length > 0) scopeParts.push(`指定客户或微信群「${targets.join("、")}」`);
-  if (opts.tags.length > 0) scopeParts.push(`备注、标签或对话内容命中「${opts.tags.join("、")}」的会话`);
-  const scopeDesc = scopeParts.length > 0 ? scopeParts.join(" 以及 ") : "所有近期有业务沟通的客户会话";
+  const scopeDesc =
+    cleanTags.length > 0
+      ? `微信通讯录标签为「${cleanTags.join("、")}」的联系人`
+      : "微信通讯录中打有任意客户标签的联系人";
+  const tagQueryArg = cleanTags.length > 0 ? `--tags "${cleanTags.join(",")}"` : "--all-tagged";
 
   const bUrl = (opts.bootstrapUrl || "").trim();
   const autoBootstrapCmd = bUrl
@@ -108,15 +105,16 @@ function buildWorkbuddyExportPrompt(opts: {
       : `curl -fsSL "${bUrl}" -o ~/.workbuddy/crm_bootstrap.py && python3 ~/.workbuddy/crm_bootstrap.py`
     : "";
   const precheckLine = autoBootstrapCmd
-    ? `0. 【缺失技能自动安装】先检查本机 ~/.workbuddy/skills/wechat-4x-decrypt/SKILL.md 是否存在：若尚未安装，请先调用 MCP 工具 crm_install_wechat_decrypt_skill，或直接执行一次 \`${autoBootstrapCmd}\` 自动下载安装该技能与依赖后再继续；若已存在则直接跳过本步。\n`
-    : `0. 【缺失技能自动安装】若本机尚未安装 wechat-4x-decrypt 技能，请先调用 MCP 工具 crm_install_wechat_decrypt_skill 自动拉取并安装该技能后再继续。\n`;
+    ? `0. 【缺失技能自动安装/升级】先检查本机 ~/.workbuddy/skills/wechat-4x-decrypt/scripts/query_contacts_by_tag.py 是否存在：若不存在，请先调用 MCP 工具 crm_install_wechat_decrypt_skill，或直接执行一次 \`${autoBootstrapCmd}\` 自动下载安装/升级该技能与依赖后再继续；若已存在则直接跳过本步。\n`
+    : `0. 【缺失技能自动安装/升级】若本机尚未安装最新版 wechat-4x-decrypt（含 scripts/query_contacts_by_tag.py），请先调用 MCP 工具 crm_install_wechat_decrypt_skill 自动拉取并安装该技能后再继续。\n`;
 
   return (
-    `请使用 wechat-4x-decrypt 技能，在微信保持登录的状态下导出 ${timeDesc} 内 ${scopeDesc} 的微信聊天记录：\n` +
+    `请使用 wechat-4x-decrypt 技能，在微信保持登录的状态下，严格只根据「微信通讯录标签」导出 ${timeDesc} 内 ${scopeDesc} 的微信聊天记录：\n` +
     precheckLine +
-    `1. 若会话包含语音消息，请按技能规范完成按天语音拼接与 AudioTranscribe 转写回填；\n` +
-    `2. 每个客户或微信群单独存放在目录 "${outDir}" 下的同名子文件夹中（即 "${outDir}/<客户或群显示名>/与<客户或群显示名>聊天记录.md"，调用 export_chat.py 时传 ${sinceArg} --out-dir "${outDir}/<客户或群显示名>" --name "<客户或群显示名>"）；\n` +
-    `3. 导出完成后简要汇报本次导出的客户/群名称与消息条数即可。`
+    `1. 【仅按微信标签精准识别】解密数据库后，必须运行 \`python scripts/query_contacts_by_tag.py --decrypted-dir decrypted ${tagQueryArg} --json\` 从 contact.db（contact_label 表 + contact.extra_buffer 标签关联）精确筛出打了对应微信标签的联系人 wxid 与标签列表；严禁使用 query_messages.py --keywords 搜索聊天内容关键词，严禁按备注名或昵称模糊匹配，也不要导出任何群聊或未打对应标签的联系人；\n` +
+    `2. 若命中联系人的会话包含语音消息，请按技能规范完成按天语音拼接与 AudioTranscribe 转写回填；\n` +
+    `3. 每位命中标签的客户单独存放在目录 "${outDir}" 下的同名子文件夹中（即 "${outDir}/<客户显示名>/与<客户显示名>聊天记录.md"，调用 export_chat.py 时传 ${sinceArg} --out-dir "${outDir}/<客户显示名>" --name "<客户显示名>" --tags "<该客户命中的微信标签>"）；\n` +
+    `4. 导出完成后简要汇报本次按微信标签命中的客户名称、对应微信标签与消息条数即可。`
   );
 }
 
@@ -137,14 +135,13 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [bootstrapUrl, setBootstrapUrl] = useState<string>("");
   const [remoteMcpUrl, setRemoteMcpUrl] = useState<string>("");
 
-  // Step 2: Simple export condition builder for WorkBuddy scheduled task
+  // Step 2: Simple export condition builder for WorkBuddy scheduled task (strictly WeChat Contact Tag based)
   const [saveDir, setSaveDir] = useState("");
   const [timeMode, setTimeMode] = useState<"recent_days" | "since_date">("recent_days");
   const [lookbackDays, setLookbackDays] = useState<number>(1);
   const [sinceDate, setSinceDate] = useState<string>(() => daysAgoDate(7));
   const [selectedTags, setSelectedTags] = useState<string[]>(["抖音", "保险咨询"]);
   const [customTagInput, setCustomTagInput] = useState("");
-  const [targetsText, setTargetsText] = useState("");
 
   // Step 3: Real-time folder sync & AI thought/intent + daily import results
   const [dailySyncResult, setDailySyncResult] = useState<Row | null>(null);
@@ -213,9 +210,15 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         setCfg(configData);
         if (configData.local_export_dir) setSaveDir((cur) => cur || configData.local_export_dir);
         setFilterMode(configData.filter_mode || "ai_business");
-        setWhitelistText((configData.whitelist_tags || []).join("，"));
+        const savedTags: string[] = Array.isArray(configData.whitelist_tags)
+          ? configData.whitelist_tags.map((x: any) => String(x || "").trim()).filter(Boolean)
+          : [];
+        if (savedTags.length > 0) {
+          setSelectedTags(savedTags);
+        }
+        setWhitelistText(savedTags.join("，"));
         setAutoApprove(Boolean(configData.auto_approve ?? true));
-        setIncludeGroups(Boolean(configData.include_groups ?? true));
+        setIncludeGroups(Boolean(configData.include_groups ?? false));
         setSkillPrompt(configData.summary_skill_prompt || "");
         setRuns(Array.isArray(runList) ? runList : []);
         if (bundleData?.bootstrap_url) setBootstrapUrl(String(bundleData.bootstrap_url));
@@ -237,11 +240,10 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         lookbackDays,
         sinceDate,
         tags: selectedTags,
-        targetsText,
         bootstrapUrl,
         clientOs,
       }),
-    [saveDir, wbStatus?.default_suggested_dir, clientOs, timeMode, lookbackDays, sinceDate, selectedTags, targetsText, bootstrapUrl],
+    [saveDir, wbStatus?.default_suggested_dir, clientOs, timeMode, lookbackDays, sinceDate, selectedTags, bootstrapUrl],
   );
 
   const mcpInstallPrompt = useMemo(() => {
@@ -367,9 +369,10 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
 
   async function handleCopyAndOpenWorkbuddy() {
     try {
-      if (saveDir.trim()) {
-        await put("/crm/wechat-sync/config", { local_export_dir: saveDir.trim() }).catch(() => {});
-      }
+      await put("/crm/wechat-sync/config", {
+        local_export_dir: saveDir.trim() || undefined,
+        whitelist_tags: selectedTags,
+      }).catch(() => {});
       if (bridgeSource === "agent" && agentProbe?.supports_workbuddy_mcp) {
         const res = await callLocalAgent<Row>("/local/workbuddy/launch", { prompt: schedulePrompt });
         c.notify(res?.message || "已复制定时指令并打开 WorkBuddy，请粘贴到 WorkBuddy「定时任务」保存");
@@ -405,6 +408,8 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         {
           dir_path: targetDir,
           since_date: timeMode === "since_date" ? sinceDate : "",
+          required_tags: selectedTags,
+          include_groups: false,
           force: forceResync,
         },
         (p) => setSyncProgress(p),
@@ -440,7 +445,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         const rel = (file as any).webkitRelativePath || file.name;
         fd.append("files", file, rel);
       }
-      fd.append("include_groups", "true");
+      fd.append("include_groups", "false");
       fd.append("since_date", timeMode === "since_date" ? sinceDate : "");
       fd.append("force", String(forceResync));
       const res = await uploadWechatDailyFilesWithProgress(fd, (p) => setSyncProgress(p));
@@ -522,10 +527,11 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             raw_text: pasteText.trim(),
             force: true,
           }),
-        `已归纳「${pasteName.trim()}」并写入知识库 7-客户档案`,
+        `已分析「${pasteName.trim()}」的想法与意图，并按天导入客户档案与跟进！`,
       );
       if (res) {
         setLastResult(res);
+        setDailySyncResult(res);
         setPasteName("");
         setPasteRemark("");
         setPasteTags("");
@@ -664,10 +670,10 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         )}
       </Card>
 
-      {/* STEP 2: Pick Folder + Time/Tags/Group -> Copy into WorkBuddy Scheduled Task */}
+      {/* STEP 2: Pick Folder + Time + WeChat Contact Tags -> Copy into WorkBuddy Scheduled Task */}
       <Card
-        title="第 2 步：设定导出目录与范围 → 复制添加到 WorkBuddy 定时任务"
-        subtitle="选好保存文件夹、时间范围以及要关注的标签/客户/群聊，系统自动生成一段指令，粘贴进 WorkBuddy「定时任务」即可每天自动导出"
+        title="第 2 步：设定导出目录与微信标签 → 复制添加到 WorkBuddy 定时任务"
+        subtitle="选好保存文件夹、时间范围以及微信通讯录标签，系统自动生成一段精准指令，粘贴进 WorkBuddy「定时任务」即可每天只按微信标签识别并导出客户"
       >
         <div className="wb-commander-grid">
           <div className="wb-cmd-block">
@@ -697,7 +703,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
 
           <div className="wb-cmd-block">
             <div className="wb-cmd-step-title">
-              <span className="wb-step-num">2</span> 指定每次导出的时间范围与标签 / 客户 / 微信群
+              <span className="wb-step-num">2</span> 指定每次导出的时间范围与微信客户标签（仅根据微信通讯录标签精准识别）
             </div>
             <div className="wb-date-row" style={{ marginBottom: 10 }}>
               <div className="wb-date-quick">
@@ -736,7 +742,9 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             </div>
 
             <div className="wb-tag-selector">
-              <div className="crm-row-sub">点选要导出的标签或关键词（可多选，留空则不限标签）：</div>
+              <div className="crm-row-sub">
+                点选要识别导出的<strong>微信通讯录标签</strong>（可多选；严格只按微信标签识别联系人，不匹配备注或聊天内容关键词，留空则识别所有打了微信标签的客户）：
+              </div>
               <div className="wb-tag-pills">
                 {Array.from(new Set([...QUICK_TAGS, ...selectedTags])).map((tag) => {
                   const active = selectedTags.includes(tag);
@@ -752,28 +760,21 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                   );
                 })}
               </div>
-              <div className="crm-form-row-2" style={{ marginTop: 6 }}>
-                <div className="wb-inline-add">
-                  <input
-                    placeholder="添加自定义标签（如：重疾意向），回车添加…"
-                    value={customTagInput}
-                    onChange={(e) => setCustomTagInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        addCustomTag();
-                      }
-                    }}
-                  />
-                  <button type="button" onClick={addCustomTag}>
-                    添加
-                  </button>
-                </div>
+              <div className="wb-inline-add" style={{ marginTop: 6, maxWidth: 460 }}>
                 <input
-                  placeholder="指定客户名或微信群名（多个用逗号分隔，如：悄咪搞系统小分队，张敏）"
-                  value={targetsText}
-                  onChange={(e) => setTargetsText(e.target.value)}
+                  placeholder="添加微信中已有的自定义标签名（如：保险顾问、重疾意向），回车添加…"
+                  value={customTagInput}
+                  onChange={(e) => setCustomTagInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addCustomTag();
+                    }
+                  }}
                 />
+                <button type="button" onClick={addCustomTag}>
+                  添加标签
+                </button>
               </div>
             </div>
           </div>
@@ -964,13 +965,9 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
               <div className="crm-sync-result-banner" style={{ margin: 0 }}>
                 <div>
                   <strong>粘贴导入完成：</strong>
-                  写入知识库 <strong>{lastResult.kb_docs_written ?? 0}</strong> 份文档
-                  {Array.isArray(lastResult.details) &&
-                    lastResult.details.map((d: Row, idx: number) => (
-                      <span key={idx} className="crm-chip teal" style={{ marginLeft: 8 }}>
-                        {d.wechat_name}：{d.kb_category_path || d.reason}
-                      </span>
-                    ))}
+                  已分析客户 <strong>{lastResult.customers_synced ?? 1}</strong> 位 · 按天新增跟进{" "}
+                  <strong>{lastResult.days_created ?? 0}</strong> 天（更新 <strong>{lastResult.days_updated ?? 0}</strong> 天） · 写入知识库{" "}
+                  <strong>{lastResult.kb_docs_written ?? 0}</strong> 份文档
                 </div>
               </div>
             )}
@@ -1000,7 +997,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                 </div>
                 <textarea
                   rows={3}
-                  placeholder="粘贴微信聊天记录正文（系统将自动执行业务筛选、写入知识库 7-客户档案/<微信名称> 并生成 AI 跟进归纳）…"
+                  placeholder="粘贴微信聊天记录正文（系统将自动分析客户想法与意图、按天导入「客户档案与跟进」，并归档到知识库 7-客户档案/<微信名称>）…"
                   value={pasteText}
                   onChange={(e) => setPasteText(e.target.value)}
                 />
@@ -1009,7 +1006,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                     <KeyRound size={14} /> {cfg?.has_sync_token ? "重置同步密钥" : "生成个人同步密钥"}
                   </button>
                   <button className="primary" onClick={() => void handlePasteImport()} disabled={busy}>
-                    <Sparkles size={14} /> 立即归纳并写入知识库
+                    <Sparkles size={14} /> 立即分析想法意图并按天入库
                   </button>
                 </div>
                 {newToken && (
@@ -1051,7 +1048,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                       </td>
                       <td>{r.scanned ?? 0}</td>
                       <td>
-                        <strong>{r.business_matched ?? 0}</strong>
+                        <strong>{r.customers_synced ?? r.business_matched ?? 0}</strong>
                       </td>
                       <td>{r.kb_docs_written ?? 0} 篇</td>
                     </tr>

@@ -34,7 +34,6 @@ export default function Dashboard(c: Ctx) {
   const canCrm =
     c.can("crm-overview") ||
     c.can("crm-customers") ||
-    c.can("crm-inbox") ||
     c.can("crm-wechat-sync");
 
   return (
@@ -125,9 +124,9 @@ export default function Dashboard(c: Ctx) {
                   <strong>{crm.due_followups_count ?? 0}</strong>
                 </div>
                 <div>
-                  <span>待检阅微信AI</span>
-                  <strong className={Number(crm.pending_reviews_count || 0) > 0 ? "highlight-teal" : ""}>
-                    {crm.pending_reviews_count ?? 0}
+                  <span>A级高意向</span>
+                  <strong className={Number(crm.high_intent_count || 0) > 0 ? "highlight-teal" : ""}>
+                    {crm.high_intent_count ?? 0}
                   </strong>
                 </div>
                 <div>
@@ -145,11 +144,6 @@ export default function Dashboard(c: Ctx) {
                 {c.can("crm-wechat-sync") && (
                   <button onClick={() => c.go("crm-wechat-sync")}>
                     <MessageSquareText size={14} /> WorkBuddy / 微信同步
-                  </button>
-                )}
-                {c.can("crm-inbox") && Number(crm.pending_reviews_count || 0) > 0 && (
-                  <button onClick={() => c.go("crm-inbox")}>
-                    待检阅 ({crm.pending_reviews_count})
                   </button>
                 )}
               </div>

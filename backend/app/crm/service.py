@@ -779,6 +779,7 @@ def ingest_wechat_daily_to_followups(
     channel: str = 'folder_daily_sync',
     since_date: str = '',
     contact_filter: str = '',
+    required_tags: list[str] | None = None,
     force: bool = False,
     audit_fn=None,
     progress_cb=None,
@@ -788,6 +789,7 @@ def ingest_wechat_daily_to_followups(
     cfg = dict(cfg_row.payload or {})
     owner_manual = get_owner_manual_context(db, user)
     contact_kw = (contact_filter or '').strip().lower()
+    wanted_tag_set = {str(t).strip().lower() for t in (required_tags or []) if str(t).strip()}
 
     def _emit(payload: dict[str, Any]) -> None:
         if callable(progress_cb):
@@ -804,6 +806,9 @@ def ingest_wechat_daily_to_followups(
         if not wname or not conv['raw_text']:
             continue
         if contact_kw and contact_kw not in wname.lower() and contact_kw not in str(conv.get('file_name') or '').lower():
+            continue
+        conv_tags = [str(t).strip() for t in (conv.get('wechat_tags') or []) if str(t).strip()]
+        if wanted_tag_set and conv_tags and not any(t.lower() in wanted_tag_set for t in conv_tags):
             continue
         daily_buckets = split_chat_text_by_day(conv['raw_text'], since_date=since_date)
         if not daily_buckets:
@@ -1272,9 +1277,11 @@ def get_crm_dashboard_summary(db, user) -> dict[str, Any]:
     renewals.sort(key=lambda x: x['renewal_date'])
 
     pending_reviews = [r for r in reviews if (r.payload or {}).get('status') == 'pending']
+    high_intent_count = int(level_counts.get('A-高意向', 0))
     return {
         'total_customers': len(customers),
         'due_followups_count': len(due_followups),
+        'high_intent_count': high_intent_count,
         'pending_reviews_count': len(pending_reviews),
         'renewals_30d_count': len(renewals),
         'total_policies': len(policies),
@@ -1311,7 +1318,7 @@ def send_wecom_crm_reminders(app, db, user) -> dict[str, Any]:
     summary = get_crm_dashboard_summary(db, user)
     lines = [
         f"【客户关系管理 CRM 每日主动提醒 · {business_today()}】",
-        f"• 客户总数：{summary['total_customers']} 位｜待检阅微信 AI 归纳：{summary['pending_reviews_count']} 条",
+        f"• 客户总数：{summary['total_customers']} 位｜A级高意向客户：{summary['high_intent_count']} 位",
         f"• 今日/逾期需跟进：{summary['due_followups_count']} 位｜30天内续保预警：{summary['renewals_30d_count']} 单",
     ]
     if summary['due_followups']:

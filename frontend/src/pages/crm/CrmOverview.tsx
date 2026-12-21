@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import {
   Users,
   Clock,
-  Inbox,
   ShieldAlert,
   ArrowRight,
   RefreshCw,
@@ -18,10 +17,13 @@ import CartoonLoading from "../../components/CartoonLoading";
 import type { Ctx } from "../../context";
 
 const CHANNEL_LABEL: Record<string, string> = {
+  folder_daily_sync: "本地文件夹按天导入跟进",
+  upload_daily_sync: "手动选文件夹按天导入",
+  workbuddy_mcp: "WorkBuddy MCP 同步",
   workbuddy_skill: "WorkBuddy Skill 推送",
   local_dir_scan: "本地导出目录扫描",
   manual_upload: "手动文件导入",
-  manual_paste: "手动文本粘贴",
+  manual_paste: "手动粘贴按天导入",
 };
 
 export default function CrmOverview(c: Ctx) {
@@ -74,7 +76,7 @@ export default function CrmOverview(c: Ctx) {
           </h2>
           <p>
             与「获客空间」共用同一套知识库：自动读取 <code>1-老板说明书</code> 与 <code>2-产品库</code>，
-            微信聊天记录按微信名称自动归档到 <code>7-客户档案</code>，顾问只需检阅审批与专业决策。
+            微信聊天记录按微信通讯录标签精准识别、AI 剖析想法与意图，并按天自动导入客户跟进与 <code>7-客户档案</code>。
           </p>
           <div className="crm-hero-actions">
             {c.can("crm-customers") && (
@@ -144,16 +146,16 @@ export default function CrmOverview(c: Ctx) {
             <Clock size={22} />
           </span>
         </button>
-        <button className="stat card" onClick={() => c.go("crm-inbox")}>
+        <button className="stat card" onClick={() => c.go("crm-customers", "level:A-高意向")}>
           <div>
-            <span>待检阅 AI 归纳</span>
+            <span>A级高意向客户</span>
             <strong>
-              {stats.pending_reviews_count ?? 0}
-              <small>条</small>
+              {stats.high_intent_count ?? 0}
+              <small>位</small>
             </strong>
           </div>
           <span className="stat-icon">
-            <Inbox size={22} />
+            <Sparkles size={22} />
           </span>
         </button>
         <button className="stat card" onClick={() => c.go("crm-customers")}>
@@ -274,14 +276,14 @@ export default function CrmOverview(c: Ctx) {
               ))}
             </div>
           ) : (
-            <Empty title="暂无意向分级数据" body="可在客户档案或微信 AI 检阅审批时调整跟进等级。" />
+            <Empty title="暂无意向分级数据" body="同步微信客户或新建客户档案后，系统自动识别并统计各意向等级。" />
           )}
         </Card>
       </div>
 
       <Card
         title="最近 WorkBuddy / 微信聊天同步记录"
-        subtitle="每次同步自动按微信名称写入共享知识库「7-客户档案」并推送至 AI 检阅队列"
+        subtitle="每次同步自动按微信标签识别客户、分析想法与意图，并按天导入「客户档案与跟进」及共享知识库「7-客户档案」"
         action={
           c.can("crm-wechat-sync") ? (
             <button onClick={() => c.go("crm-wechat-sync")}>
@@ -297,10 +299,9 @@ export default function CrmOverview(c: Ctx) {
                 <th>同步时间</th>
                 <th>接入通道</th>
                 <th>扫描会话</th>
-                <th>业务命中</th>
+                <th>同步客户</th>
+                <th>按天跟进记录</th>
                 <th>写入知识库</th>
-                <th>待检阅 / 自动入库</th>
-                <th>跳过（重复 / 非业务）</th>
               </tr>
             </thead>
             <tbody>
@@ -312,16 +313,13 @@ export default function CrmOverview(c: Ctx) {
                   </td>
                   <td>{r.scanned ?? 0}</td>
                   <td>
-                    <strong>{r.business_matched ?? 0}</strong>
+                    <strong>{r.customers_synced ?? r.business_matched ?? 0}</strong> 位
+                  </td>
+                  <td>
+                    新增 {r.days_created ?? r.auto_approved ?? 0} 天
+                    {Number(r.days_updated || 0) > 0 ? ` / 更新 ${r.days_updated} 天` : ""}
                   </td>
                   <td>{r.kb_docs_written ?? 0} 份</td>
-                  <td>
-                    {r.review_items_created ?? 0} 条
-                    {Number(r.auto_approved || 0) > 0 ? `（已自动采纳 ${r.auto_approved}）` : ""}
-                  </td>
-                  <td>
-                    {r.skipped_duplicate ?? 0} / {r.skipped_irrelevant ?? 0}
-                  </td>
                 </tr>
               ))}
             </tbody>
