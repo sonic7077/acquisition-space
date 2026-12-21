@@ -17,6 +17,7 @@ from ..security import can_record
 from .ai_pipeline import (
     DEFAULT_SOURCE_TAG_RULES,
     DEFAULT_SUMMARY_SKILL_PROMPT,
+    EXCHANGE_FILE_CATEGORIES,
     generate_product_recommendation,
     normalize_conversation_item,
     parse_virtual_export_files,
@@ -36,6 +37,7 @@ from .service import (
     create_followup,
     create_wb_command,
     delete_wb_schedule,
+    enrich_kb_doc_category,
     ensure_sync_token,
     find_customer_by_wechat,
     get_crm_dashboard_summary,
@@ -332,6 +334,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         for d in shared_documents(db, user):
             dp = d.payload or {}
             if (kb_cat_id and dp.get('category_id') == kb_cat_id) or dp.get('crm_customer_id') == customer_id:
+                cat_info = enrich_kb_doc_category(dp)
                 kb_docs.append({
                     'id': d.id,
                     'title': dp.get('title'),
@@ -341,6 +344,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     'category_path': dp.get('category_path'),
                     'crm_doc_type': dp.get('crm_doc_type') or '',
                     'media_kind': dp.get('media_kind') or '',
+                    'file_category': cat_info['file_category'],
+                    'file_category_label': cat_info['file_category_label'],
                     'crm_file_id': dp.get('crm_file_id'),
                     'has_binary': bool(dp.get('has_binary') or dp.get('crm_file_id')),
                     'file_name': dp.get('file_name') or '',
@@ -362,6 +367,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             'proposals': proposals,
             'pending_reviews': pending_reviews,
             'kb_docs': kb_docs,
+            'file_categories': [{'key': k, 'label': lbl} for k, lbl in EXCHANGE_FILE_CATEGORIES],
         }
 
     @app.patch('/api/crm/customers/{customer_id}')
@@ -525,20 +531,24 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         )
 
         wechat_name = cp.get('wechat_name') or cp.get('name') or '微信客户'
-        med_extra = {}
+        med_extra: dict[str, Any] = {
+            'file_category': 'medical',
+            'file_category_label': '体检与医疗',
+            'sender_role': 'customer',
+            'sender_label': '体检报告',
+            'sent_at': report_date.strip() or business_today(),
+        }
         if file_meta:
             med_is_img = file_meta['ext'] in ('.png', '.jpg', '.jpeg', '.webp', '.gif')
-            med_extra = {
+            med_extra.update({
                 'media_kind': 'image' if med_is_img else 'file',
                 'crm_file_id': file_meta['file_id'],
                 'has_binary': True,
                 'file_name': file_meta['file_name'],
                 'file_ext': file_meta['ext'],
                 'file_bytes': file_meta['bytes'],
-                'sender_role': 'customer',
                 'sender_label': '体检报告附件',
-                'sent_at': report_date.strip() or business_today(),
-            }
+            })
         kb_doc, _ = upsert_customer_kb_doc(
             db,
             user,
@@ -753,11 +763,19 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             user,
             wechat_name=wechat_name,
             doc_title=title,
-            doc_path=f'产品推荐方案_{business_today()}_{uid()[:6]}.md',
+            doc_path=f'files/方案与计划书/产品推荐方案_{business_today()}_{uid()[:6]}.md',
             text=rec['content_md'],
             status='verified',
             crm_customer_id=customer_id,
             crm_doc_type='proposal',
+            extra_meta={
+                'media_kind': 'file',
+                'file_category': 'proposal',
+                'file_category_label': '方案与计划书',
+                'sender_role': 'self',
+                'sender_label': 'AI推荐方案',
+                'sent_at': business_today(),
+            },
         )
         row = Record(
             kind='crm_proposal',
@@ -849,16 +867,18 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         customer_id: str,
         files: list[UploadFile] = File(...),
         sender_role: str = Form('customer'),
+        file_category: str = Form('auto'),
         note: str = Form(''),
         user=Depends(current),
         db=Depends(get_db),
     ):
-        """Directly upload files or images exchanged between user and customer into `7-客户档案/<客户名>`."""
+        """Directly upload files or images exchanged between user and customer into `7-客户档案/<客户名>` with auto/explicit classification."""
         cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
         if not files:
             raise HTTPException(422, '请选择要归档的往来文件或图片')
         s_role = 'self' if sender_role == 'self' else 'customer'
         s_label = '我发送' if s_role == 'self' else '客户发送'
+        cat_choice = str(file_category or 'auto').strip()
         created_docs = []
         for f in files[:30]:
             raw = await f.read()
@@ -866,7 +886,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 continue
             fname = f.filename or 'attachment.bin'
             ext = PurePosixPath(fname).suffix.lower()
-            dtype = 'wechat_image' if ext in ('.png', '.jpg', '.jpeg', '.webp', '.gif') else 'wechat_file'
+            is_pure_image = ext in ('.png', '.jpg', '.jpeg', '.webp', '.gif') and cat_choice in ('auto', '', 'image')
+            dtype = 'wechat_image' if is_pure_image else 'wechat_file'
             kb_doc, _ = archive_customer_exchange_media(
                 app,
                 db,
@@ -879,9 +900,10 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 sender_label=s_label,
                 sent_at=business_today(),
                 context_note=note.strip(),
+                category_hint='' if cat_choice == 'auto' else cat_choice,
             )
             created_docs.append(as_record(kb_doc))
-        audit(db, user, f'上传客户往来文件/图片至知识库（{len(created_docs)} 份）', customer_id)
+        audit(db, user, f'上传并分类归档客户往来文件/图片至知识库（{len(created_docs)} 份）', customer_id)
         return {'ok': True, 'uploaded': len(created_docs), 'items': created_docs}
 
     @app.get('/api/crm/files/{file_id}')
@@ -1011,19 +1033,20 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             'archive_dir': archive_dir,
             'bootstrap_url': f"{base_url}/api/crm/wechat-sync/bootstrap.py?token={tok['sync_token']}",
             'remote_mcp_url': f"{base_url}/api/crm/mcp?token={tok['sync_token']}",
+            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.0'),
             'files': files,
             'decrypt_files': decrypt_files,
         }
 
     @app.get('/api/crm/wechat-sync/decrypt-skill-bundle')
     def get_decrypt_skill_bundle(request: Request, db=Depends(get_db)):
-        """Transmit the bundled `wechat-4x-decrypt` v1.1.0 skill files to local/remote MCP or WorkBuddy."""
+        """Transmit the bundled `wechat-4x-decrypt` v1.2.0 skill files to local/remote MCP or WorkBuddy."""
         _auth_cookie_or_sync_token(request, db)
         decrypt_files = workbuddy_bridge.load_bundled_decrypt_skill_files()
         return {
             'ok': True,
             'skill_name': 'wechat-4x-decrypt',
-            'version': '1.1.0',
+            'version': '1.2.0',
             'target_dir': '~/.workbuddy/skills/wechat-4x-decrypt',
             'pip_packages': ['zstandard', 'pycryptodome', 'pysilk'],
             'file_count': len(decrypt_files),
@@ -1613,7 +1636,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
     _REMOTE_MCP_TOOLS = [
         {
             'name': 'crm_install_wechat_decrypt_skill',
-            'description': '当客户本机 WorkBuddy 尚未安装 wechat-4x-decrypt 微信 4.x 导出技能时，通过 MCP 传输完整的 wechat-4x-decrypt v1.1.0 技能文件包与一键自装命令，让 WorkBuddy 自动将该技能落盘安装到 ~/.workbuddy/skills/wechat-4x-decrypt/。',
+            'description': '当客户本机 WorkBuddy 尚未安装或需要升级 wechat-4x-decrypt 微信 4.x 导出技能（v1.2.0：含语音转写、图片解密导出、其他往来文件十类智能分类归档）时，通过 MCP 传输完整的 wechat-4x-decrypt v1.2.0 技能文件包与一键自装命令，自动落盘安装到 ~/.workbuddy/skills/wechat-4x-decrypt/。',
             'inputSchema': {
                 'type': 'object',
                 'properties': {
@@ -1724,7 +1747,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     payload = {
                         'ok': True,
                         'skill_name': 'wechat-4x-decrypt',
-                        'version': '1.1.0',
+                        'version': '1.2.0',
                         'target_dir': '~/.workbuddy/skills/wechat-4x-decrypt',
                         'configured_export_dir': (cfg_row.payload or {}).get('local_export_dir') or '~/wx_archive',
                         'pip_packages': ['zstandard', 'pycryptodome', 'pysilk'],

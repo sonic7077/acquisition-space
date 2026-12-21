@@ -31,6 +31,21 @@ const LEVELS = ["A-高意向", "B-持续跟进", "C-潜在培育", "D-已成交�
 const DEAL_STATUSES = ["潜在沟通", "需求调研", "已出方案", "核保中", "已成交", "已流失"];
 const POLICY_CATS = ["医疗险", "重疾险", "意外险", "定期寿险", "终身寿险", "年金险", "护理险", "财产险", "其他"];
 
+const EXCHANGE_FILE_CATEGORIES: Array<{ key: string; label: string; bg: string; fg: string; border: string }> = [
+  { key: "image", label: "往来图片", bg: "#ecfeff", fg: "#0f766e", border: "#99f6e4" },
+  { key: "medical", label: "体检与医疗", bg: "#fef2f2", fg: "#b91c1c", border: "#fecaca" },
+  { key: "policy", label: "保单与核保理赔", bg: "#ecfdf5", fg: "#047857", border: "#a7f3d0" },
+  { key: "proposal", label: "方案与计划书", bg: "#eff6ff", fg: "#1d4ed8", border: "#bfdbfe" },
+  { key: "identity_cert", label: "身份与资质证件", bg: "#fffbeb", fg: "#b45309", border: "#fde68a" },
+  { key: "contract_finance", label: "合同与财务票据", bg: "#eef2ff", fg: "#4338ca", border: "#c7d2fe" },
+  { key: "spreadsheet", label: "表格与数据", bg: "#f0fdf4", fg: "#15803d", border: "#bbf7d0" },
+  { key: "presentation", label: "演示与讲义", bg: "#fff7ed", fg: "#c2410c", border: "#fed7aa" },
+  { key: "document", label: "文档与资料", bg: "#f1f5f9", fg: "#334155", border: "#cbd5e1" },
+  { key: "media_av", label: "音视频与媒体", bg: "#faf5ff", fg: "#7e22ce", border: "#e9d5ff" },
+  { key: "archive_other", label: "压缩包与附件", bg: "#f8fafc", fg: "#475569", border: "#e2e8f0" },
+];
+const EXCHANGE_CAT_STYLE_BY_KEY = Object.fromEntries(EXCHANGE_FILE_CATEGORIES.map((x) => [x.key, x]));
+
 type DetailTab = "followups" | "family_medical" | "policies" | "proposals" | "kb";
 
 export default function CrmCustomers(
@@ -82,8 +97,9 @@ export default function CrmCustomers(
   const [uploadPropTitle, setUploadPropTitle] = useState("");
   const [uploadPropFile, setUploadPropFile] = useState<File | null>(null);
   const [kbPreview, setKbPreview] = useState<Row | null>(null);
-  const [kbFilter, setKbFilter] = useState<"all" | "image" | "file">("all");
+  const [kbFilter, setKbFilter] = useState<string>("all");
   const [kbSenderRole, setKbSenderRole] = useState<"customer" | "self">("customer");
+  const [kbUploadCategory, setKbUploadCategory] = useState<string>("auto");
   const [kbUploadNote, setKbUploadNote] = useState("");
   const [kbUploading, setKbUploading] = useState(false);
   const [syncingFolder, setSyncingFolder] = useState(false);
@@ -148,6 +164,7 @@ export default function CrmCustomers(
   }, [q, sourceFilter, levelFilter, c.version]);
 
   useEffect(() => {
+    setKbFilter("all");
     if (selectedId) loadDetail(selectedId);
     else setDetail(null);
   }, [selectedId, c.version]);
@@ -397,12 +414,13 @@ export default function CrmCustomers(
         fd.append("files", f);
       }
       fd.append("sender_role", kbSenderRole);
+      fd.append("file_category", kbUploadCategory);
       fd.append("note", kbUploadNote.trim());
       const res = await api<Row>(`/crm/customers/${encodeURIComponent(customer.id)}/kb-files`, {
         method: "POST",
         body: fd,
       });
-      c.notify(`已归档 ${res.uploaded || fileList.length} 份往来文件/图片至共享知识库 ${customer.kb_category_path || "7-客户档案"}`);
+      c.notify(`已自动分类并归档 ${res.uploaded || fileList.length} 份往来文件/图片至共享知识库 ${customer.kb_category_path || "7-客户档案"}`);
       setKbUploadNote("");
       loadDetail(customer.id);
     } catch (e) {
@@ -1288,22 +1306,68 @@ export default function CrmCustomers(
                 </>
               )}
 
-              {/* TAB 5: Shared Knowledge Base Archive (Exchanged Files & Images) */}
+              {/* TAB 5: Shared Knowledge Base Archive (Exchanged Files & Images with 10-Category Classification) */}
               {tab === "kb" && (() => {
-                const imgDocs = kbDocs.filter((d) => d.media_kind === "image");
-                const fileDocs = kbDocs.filter((d) => d.media_kind !== "image");
-                const filteredKb =
-                  kbFilter === "image" ? imgDocs : kbFilter === "file" ? fileDocs : kbDocs;
+                const getDocCatKey = (d: Row) =>
+                  String(d.file_category || (d.media_kind === "image" ? "image" : "document"));
+                const getDocCatLabel = (d: Row) =>
+                  String(
+                    d.file_category_label ||
+                      EXCHANGE_CAT_STYLE_BY_KEY[getDocCatKey(d)]?.label ||
+                      (d.media_kind === "image" ? "往来图片" : "文档与资料"),
+                  );
+                const imgDocs = kbDocs.filter((d) => getDocCatKey(d) === "image");
+                const fileDocs = kbDocs.filter((d) => getDocCatKey(d) !== "image");
+
+                // Count per non-image file category in canonical order
+                const nonImageCatsWithCounts = EXCHANGE_FILE_CATEGORIES.filter((cat) => cat.key !== "image")
+                  .map((cat) => ({
+                    ...cat,
+                    items: fileDocs.filter((d) => getDocCatKey(d) === cat.key),
+                  }))
+                  .filter((cat) => cat.items.length > 0);
+
+                const shownImgDocs = kbFilter === "all" || kbFilter === "image" ? imgDocs : [];
+                const shownFileGroups =
+                  kbFilter === "image"
+                    ? []
+                    : kbFilter === "all" || kbFilter === "file"
+                      ? nonImageCatsWithCounts
+                      : nonImageCatsWithCounts.filter((g) => g.key === kbFilter);
+                const totalShownCount =
+                  shownImgDocs.length + shownFileGroups.reduce((acc, g) => acc + g.items.length, 0);
+
                 const formatBytes = (b?: number) => {
                   if (!b || b <= 0) return "";
                   return b >= 1024 * 1024
                     ? `${(b / (1024 * 1024)).toFixed(1)} MB`
                     : `${Math.max(1, Math.round(b / 1024))} KB`;
                 };
+                const renderCatBadge = (catKey: string, catLabel: string) => {
+                  const st = EXCHANGE_CAT_STYLE_BY_KEY[catKey] || EXCHANGE_CAT_STYLE_BY_KEY.document;
+                  return (
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        padding: "2px 8px",
+                        borderRadius: 999,
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        background: st.bg,
+                        color: st.fg,
+                        border: `1px solid ${st.border}`,
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {catLabel}
+                    </span>
+                  );
+                };
                 return (
                   <Card
-                    title={`共享知识库往来文件与图片：${customer.kb_category_path || "7-客户档案"}`}
-                    subtitle="专用于沉淀您与该客户之间互发的微信图片、文件（PDF / Word / Excel 等）、体检报告、保单及方案附件；日常聊天文字纪要统一在「跟进与沟通纪要」按天查看，不在此重复入库"
+                    title={`共享知识库往来文件与图片分类库：${customer.kb_category_path || "7-客户档案"}`}
+                    subtitle="自动将微信互发图片、文件（PDF / Office / 视频 / 压缩包）及体检报告、保单、方案按业务语义与文件类型十类归档整理；日常聊天文字纪要统一在「跟进与沟通纪要」按天查看，绝不重复"
                     action={
                       customer.kb_category_id && c.can("knowledge") ? (
                         <button className="primary" onClick={() => c.go("knowledge", customer.kb_category_id)}>
@@ -1313,16 +1377,13 @@ export default function CrmCustomers(
                     }
                   >
                     <Notice>
-                      职责清晰不重叠：文字沟通与想法意图归入「跟进与沟通纪要」；此处与共享知识库{" "}
-                      <code>{customer.kb_category_path || "7-客户档案"}</code> 专门记录双方互发的文件与图片，且已启用隐私隔离（不会被公域获客写手自动引用）。
+                      智能分类归档：除语音自动转文字与图片解密外，所有往来文件均按「体检与医疗 / 保单与核保理赔 / 方案与计划书 / 身份与资质证件 / 合同与财务票据 / 表格与数据 / 演示与讲义 / 文档与资料 / 音视频与媒体 / 压缩包与附件」自动归类至{" "}
+                      <code>{customer.kb_category_path || "7-客户档案"}</code>，且启用隐私隔离。
                     </Notice>
 
                     <div
                       style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        flexWrap: "wrap",
+                        display: "grid",
                         gap: 10,
                         marginTop: 12,
                         marginBottom: 14,
@@ -1332,17 +1393,18 @@ export default function CrmCustomers(
                         border: "1px solid #e2e8f0",
                       }}
                     >
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                         {[
                           ["all", `全部 (${kbDocs.length})`],
                           ["image", `往来图片 (${imgDocs.length})`],
-                          ["file", `往来文件与资料 (${fileDocs.length})`],
+                          ["file", `全部文件 (${fileDocs.length})`],
+                          ...nonImageCatsWithCounts.map((g) => [g.key, `${g.label} (${g.items.length})`]),
                         ].map(([k, label]) => (
                           <button
                             key={k}
                             type="button"
                             className={kbFilter === k ? "primary" : ""}
-                            onClick={() => setKbFilter(k as "all" | "image" | "file")}
+                            onClick={() => setKbFilter(k)}
                           >
                             {label}
                           </button>
@@ -1350,7 +1412,16 @@ export default function CrmCustomers(
                       </div>
 
                       {!customer.read_only && (
-                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            gap: 8,
+                            alignItems: "center",
+                            flexWrap: "wrap",
+                            paddingTop: 8,
+                            borderTop: "1px dashed #cbd5e1",
+                          }}
+                        >
                           <select
                             value={kbSenderRole}
                             onChange={(e) => setKbSenderRole(e.target.value as "customer" | "self")}
@@ -1360,11 +1431,24 @@ export default function CrmCustomers(
                             <option value="customer">客户发送给我</option>
                             <option value="self">我发送给客户</option>
                           </select>
+                          <select
+                            value={kbUploadCategory}
+                            onChange={(e) => setKbUploadCategory(e.target.value)}
+                            aria-label="文件归档分类"
+                            style={{ width: "auto" }}
+                          >
+                            <option value="auto">智能自动归类（推荐）</option>
+                            {EXCHANGE_FILE_CATEGORIES.map((cat) => (
+                              <option key={cat.key} value={cat.key}>
+                                归入：{cat.label}
+                              </option>
+                            ))}
+                          </select>
                           <input
                             placeholder="备注说明（可选）"
                             value={kbUploadNote}
                             onChange={(e) => setKbUploadNote(e.target.value)}
-                            style={{ width: 160 }}
+                            style={{ width: 170 }}
                           />
                           <label
                             className="crm-btn-link primary"
@@ -1381,13 +1465,13 @@ export default function CrmCustomers(
                               fontSize: 12,
                             }}
                           >
-                            <Upload size={13} /> {kbUploading ? "上传归档中…" : "上传往来文件 / 图片"}
+                            <Upload size={13} /> {kbUploading ? "上传并分类中…" : "上传往来文件 / 图片"}
                             <input
                               type="file"
                               multiple
                               hidden
                               disabled={kbUploading}
-                              accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.csv,.txt,.md,.zip"
+                              accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.csv,.txt,.md,.rtf,.ofd,.mp4,.mov,.mp3,.m4a,.wav,.zip,.rar,.7z"
                               onChange={(e) => void handleUploadExchangeFiles(e.target.files, e.target)}
                             />
                           </label>
@@ -1395,22 +1479,21 @@ export default function CrmCustomers(
                       )}
                     </div>
 
-                    {!filteredKb.length ? (
+                    {!totalShownCount ? (
                       <Empty
-                        title="当前暂无往来文件或图片记录"
-                        body="点击「实时同步该客户聊天」自动采集微信导出目录中的往来图片（images/）与文件（files/），也可点击右上方「上传往来文件 / 图片」直接归档。"
+                        title="当前分类下暂无往来文件或图片"
+                        body="点击右上角「实时同步该客户聊天」自动采集并按十类归档微信导出目录中的图片（images/）与往来文件（files/<分类目录>/），也可直接点击「上传往来文件 / 图片」智能归类。"
                       />
                     ) : (
-                      <div style={{ display: "grid", gap: 16 }}>
+                      <div style={{ display: "grid", gap: 18 }}>
                         {/* Image Grid */}
-                        {(kbFilter === "all" || kbFilter === "image") && imgDocs.length > 0 && (
+                        {shownImgDocs.length > 0 && (
                           <div>
-                            {kbFilter === "all" && (
-                              <strong style={{ display: "block", fontSize: 13.5, marginBottom: 10 }}>
-                                <ImageIcon size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-                                双方互发图片（{imgDocs.length} 张）
-                              </strong>
-                            )}
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
+                              <ImageIcon size={15} style={{ color: "#0f766e" }} />
+                              <strong style={{ fontSize: 13.5 }}>双方互发图片（{shownImgDocs.length} 张）</strong>
+                              {renderCatBadge("image", "往来图片")}
+                            </div>
                             <div
                               style={{
                                 display: "grid",
@@ -1418,7 +1501,7 @@ export default function CrmCustomers(
                                 gap: 12,
                               }}
                             >
-                              {imgDocs.map((img) => (
+                              {shownImgDocs.map((img) => (
                                 <div
                                   key={img.id}
                                   style={{
@@ -1533,41 +1616,92 @@ export default function CrmCustomers(
                           </div>
                         )}
 
-                        {/* Files & Structured Attachments Table */}
-                        {(kbFilter === "all" || kbFilter === "file") && fileDocs.length > 0 && (
-                          <div>
-                            {kbFilter === "all" && imgDocs.length > 0 && (
-                              <strong style={{ display: "block", fontSize: 13.5, marginBottom: 10 }}>
-                                <FileText size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-                                往来文件、体检报告与方案资料（{fileDocs.length} 份）
-                              </strong>
-                            )}
+                        {/* Categorized Files & Attachments Grouped by Category */}
+                        {shownFileGroups.map((group) => (
+                          <div
+                            key={group.key}
+                            style={{
+                              border: `1px solid ${group.border}`,
+                              borderRadius: 10,
+                              overflow: "hidden",
+                              background: "#fff",
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                padding: "9px 14px",
+                                background: group.bg,
+                                borderBottom: `1px solid ${group.border}`,
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                                <FileText size={14} style={{ color: group.fg }} />
+                                <strong style={{ fontSize: 13.5, color: group.fg }}>
+                                  {group.label}（{group.items.length} 份）
+                                </strong>
+                              </div>
+                              {kbFilter !== group.key && (
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  style={{ fontSize: 12 }}
+                                  onClick={() => setKbFilter(group.key)}
+                                >
+                                  仅看此类
+                                </button>
+                              )}
+                            </div>
                             <table>
                               <thead>
                                 <tr>
                                   <th>文件 / 资料名称</th>
-                                  <th>方向 / 类型</th>
+                                  <th>归类 / 方向</th>
                                   <th>时间</th>
                                   <th>大小</th>
                                   <th>操作</th>
                                 </tr>
                               </thead>
                               <tbody>
-                                {fileDocs.map((d) => (
+                                {group.items.map((d) => (
                                   <tr key={d.id}>
                                     <td>
-                                      <strong>{d.file_name || d.title}</strong>
-                                      {d.context_note && <div className="crm-row-sub">{d.context_note}</div>}
+                                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                                        {d.crm_file_id && d.media_kind === "image" && (
+                                          <img
+                                            src={`/api/crm/files/${encodeURIComponent(d.crm_file_id)}?inline=1`}
+                                            alt={d.file_name || d.title}
+                                            loading="lazy"
+                                            style={{
+                                              width: 36,
+                                              height: 36,
+                                              objectFit: "cover",
+                                              borderRadius: 6,
+                                              border: "1px solid #e2e8f0",
+                                              flexShrink: 0,
+                                            }}
+                                          />
+                                        )}
+                                        <div>
+                                          <strong>{d.file_name || d.title}</strong>
+                                          {d.context_note && <div className="crm-row-sub">{d.context_note}</div>}
+                                        </div>
+                                      </div>
                                     </td>
                                     <td>
-                                      <span className={"crm-chip " + (d.sender_role === "self" ? "neutral" : "teal")}>
-                                        {d.sender_label || (d.crm_doc_type === "medical_report" ? "体检报告" : "客户资料")}
-                                      </span>
-                                      {d.file_ext && (
-                                        <span className="crm-chip neutral" style={{ marginLeft: 4 }}>
-                                          {String(d.file_ext).replace(".", "").toUpperCase()}
+                                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
+                                        {renderCatBadge(getDocCatKey(d), getDocCatLabel(d))}
+                                        <span className={"crm-chip " + (d.sender_role === "self" ? "neutral" : "teal")}>
+                                          {d.sender_label || (d.crm_doc_type === "medical_report" ? "体检报告" : "客户资料")}
                                         </span>
-                                      )}
+                                        {d.file_ext && (
+                                          <span className="crm-chip neutral">
+                                            {String(d.file_ext).replace(".", "").toUpperCase()}
+                                          </span>
+                                        )}
+                                      </div>
                                     </td>
                                     <td>{d.sent_at || fmt(d.updated_at)}</td>
                                     <td>{d.file_bytes ? formatBytes(d.file_bytes) : `${d.characters || 0} 字`}</td>
@@ -1596,7 +1730,7 @@ export default function CrmCustomers(
                               </tbody>
                             </table>
                           </div>
-                        )}
+                        ))}
                       </div>
                     )}
                   </Card>
@@ -1934,6 +2068,7 @@ export default function CrmCustomers(
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
               <div className="crm-row-sub">
                 知识库路径：<code>{kbPreview.category_path}</code>
+                {kbPreview.file_category_label ? ` · 分类：${kbPreview.file_category_label}` : ""}
                 {kbPreview.sender_label ? ` · ${kbPreview.sender_label}` : ""}
                 {kbPreview.sent_at ? ` · ${kbPreview.sent_at}` : ""}
               </div>
@@ -1972,6 +2107,22 @@ export default function CrmCustomers(
                   src={`/api/crm/files/${encodeURIComponent(kbPreview.crm_file_id)}?inline=1`}
                   alt={kbPreview.file_name || kbPreview.title}
                   style={{ maxWidth: "100%", maxHeight: "62vh", borderRadius: 6, objectFit: "contain" }}
+                />
+              </div>
+            )}
+            {kbPreview.crm_file_id && (kbPreview.file_ext === ".mp4" || kbPreview.file_ext === ".mov") && (
+              <div
+                style={{
+                  background: "#0f172a",
+                  borderRadius: 10,
+                  padding: 8,
+                  textAlign: "center",
+                }}
+              >
+                <video
+                  src={`/api/crm/files/${encodeURIComponent(kbPreview.crm_file_id)}?inline=1`}
+                  controls
+                  style={{ maxWidth: "100%", maxHeight: "55vh", borderRadius: 6 }}
                 />
               </div>
             )}

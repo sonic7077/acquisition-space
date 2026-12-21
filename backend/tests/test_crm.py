@@ -1025,6 +1025,251 @@ def test_kb_excludes_duplicate_chat_logs_and_archives_exchanged_files_and_images
         assert up.json()['uploaded'] == 1
         detail2 = admin.get(f'/api/crm/customers/{cust_id}').json()
         assert len(detail2['kb_docs']) == 3
+        med_txt_doc = next(d for d in detail2['kb_docs'] if d['file_name'] == '门诊病历.txt')
+        assert med_txt_doc['file_category'] == 'medical'
+        assert med_txt_doc['file_category_label'] == '体检与医疗'
+
+
+def test_wechat_decrypt_skill_v12_categorized_file_archiving_and_crm_classification(tmp_path):
+    """Verify `wechat-4x-decrypt` v1.2.0 `prepare_files.py` categorizes files/videos/links into `files/<分类>/` + `文件分类归档清单.md`,
+    `read_local_wechat_export_folder` reads nested `files/<分类>/` without misparsing them as chat transcripts,
+    and CRM `/sync-daily` + `/knowledge` preserves all 10-category classifications.
+    """
+    import datetime as dt
+    import hashlib
+    import json
+    from pathlib import Path
+    import sqlite3
+    import subprocess
+    import sys
+    from executor.workbuddy_bridge import read_local_wechat_export_folder
+
+    session_wxid = 'wxid_cat_client'
+    self_wxid = 'wxid_advisor'
+    tbl_name = 'Msg_' + hashlib.md5(session_wxid.encode()).hexdigest()
+
+    dec_dir = tmp_path / 'decrypted' / 'message'
+    dec_dir.mkdir(parents=True)
+    msg_db = dec_dir / 'message_0.db'
+
+    wx_root = tmp_path / 'wx_data_root'
+    file_cache_dir = wx_root / 'xwechat_files' / f'{self_wxid}_a1b2' / 'msg' / 'file' / '2026-12'
+    video_cache_dir = wx_root / 'xwechat_files' / f'{self_wxid}_a1b2' / 'msg' / 'video' / '2026-12'
+    file_cache_dir.mkdir(parents=True)
+    video_cache_dir.mkdir(parents=True)
+
+    # Create cached files & video on disk
+    med_bytes = '2026年度体检报告：甲状腺右叶结节3级'.encode('utf-8')
+    (file_cache_dir / '2026年度体检报告.txt').write_bytes(med_bytes)
+    med_md5 = hashlib.md5(med_bytes).hexdigest()
+
+    prop_bytes = '成员,险种,保费\n本人,百万医疗险,480\n配偶,重疾险,6200\n'.encode('utf-8')
+    (file_cache_dir / '一家三口保障配置方案1.0.csv').write_bytes(prop_bytes)
+    prop_md5 = hashlib.md5(prop_bytes).hexdigest()
+
+    # Generic filename `scan_01.txt`, classified via neighboring chat message ("这是我现在的平安e生保电子保单")
+    pol_bytes = '保险单号：PA2026001'.encode('utf-8')
+    (file_cache_dir / 'scan_01.txt').write_bytes(pol_bytes)
+    pol_md5 = hashlib.md5(pol_bytes).hexdigest()
+
+    vid_bytes = b'\x00\x00\x00\x18ftypmp42fake_wechat_video_payload'
+    vid_md5 = hashlib.md5(vid_bytes).hexdigest()
+    (video_cache_dir / f'{vid_md5}.mp4').write_bytes(vid_bytes)
+
+    base_ts = int(dt.datetime(2026, 12, 20, 10, 0, 0).timestamp())
+    con = sqlite3.connect(str(msg_db))
+    con.execute('CREATE TABLE Name2Id (user_name TEXT)')
+    con.execute('INSERT INTO Name2Id (rowid, user_name) VALUES (1, ?), (2, ?)', (self_wxid, session_wxid))
+    con.execute(
+        f'CREATE TABLE "{tbl_name}" ('
+        'local_id INTEGER PRIMARY KEY, create_time INTEGER, sort_seq INTEGER, '
+        'local_type INTEGER, real_sender_id INTEGER, message_content TEXT, WCDB_CT_message_content INTEGER)'
+    )
+    file_lt = (6 << 32) | 49
+    link_lt = (5 << 32) | 49
+    rows_to_insert = [
+        (1, base_ts, 1, 1, 2, '你好，先把我今年的体检报告发你看看', 0),
+        (
+            2,
+            base_ts + 15,
+            2,
+            file_lt,
+            2,
+            f'<msg><appmsg><title>2026年度体检报告.txt</title><totallen>{len(med_bytes)}</totallen><md5>{med_md5}</md5></appmsg></msg>',
+            0,
+        ),
+        (3, base_ts + 60, 3, 1, 2, '另外这个文件是我现在的平安e生保电子保单', 0),
+        (
+            4,
+            base_ts + 70,
+            4,
+            file_lt,
+            2,
+            f'<msg><appmsg><title>scan_01.txt</title><totallen>{len(pol_bytes)}</totallen><md5>{pol_md5}</md5></appmsg></msg>',
+            0,
+        ),
+        (
+            5,
+            base_ts + 180,
+            5,
+            file_lt,
+            1,
+            f'<msg><appmsg><title>一家三口保障配置方案1.0.csv</title><totallen>{len(prop_bytes)}</totallen><md5>{prop_md5}</md5></appmsg></msg>',
+            0,
+        ),
+        # Uncached file mention (`在职证明.pdf` not downloaded locally)
+        (
+            6,
+            base_ts + 240,
+            6,
+            file_lt,
+            2,
+            '<msg><appmsg><title>在职证明盖章件.pdf</title><totallen>204800</totallen><md5>deadbeef</md5></appmsg></msg>',
+            0,
+        ),
+        # Locally cached WeChat video message (`base == 43`)
+        (
+            7,
+            base_ts + 300,
+            7,
+            43,
+            2,
+            f'<msg><videomsg md5="{vid_md5}" rawmd5="{vid_md5}" length="{len(vid_bytes)}" rawlength="{len(vid_bytes)}" playlength="9" /></msg>',
+            0,
+        ),
+        # Shared product link (`base == 49, sub == 5`)
+        (
+            8,
+            base_ts + 360,
+            8,
+            link_lt,
+            1,
+            '<msg><appmsg><title>蓝医保长期医疗险条款解读</title><des>20年保证续保条款说明</des><url>https://example.com/clause</url></appmsg></msg>',
+            0,
+        ),
+    ]
+    con.executemany(f'INSERT INTO "{tbl_name}" VALUES (?, ?, ?, ?, ?, ?, ?)', rows_to_insert)
+    con.commit()
+    con.close()
+
+    export_root = tmp_path / 'wx_v12_archive'
+    cust_out = export_root / '赵总_分类测试'
+    cust_out.mkdir(parents=True)
+
+    prep_script = Path(__file__).resolve().parents[2] / 'executor' / 'bundled_skills' / 'wechat-4x-decrypt' / 'scripts' / 'prepare_files.py'
+    export_script = Path(__file__).resolve().parents[2] / 'executor' / 'bundled_skills' / 'wechat-4x-decrypt' / 'scripts' / 'export_chat.py'
+
+    r_prep = subprocess.run(
+        [
+            sys.executable,
+            str(prep_script),
+            '--decrypted-dir',
+            str(tmp_path / 'decrypted'),
+            '--session',
+            session_wxid,
+            '--out-dir',
+            str(cust_out),
+            '--self-wxid',
+            self_wxid,
+            '--wechat-root',
+            str(wx_root),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert '已分类提取原件: 4' in r_prep.stdout
+
+    # Verify categorized subfolders and `文件分类归档清单.md` on disk
+    assert any((cust_out / 'files' / '体检与医疗').glob('*_2026年度体检报告.txt'))
+    assert any((cust_out / 'files' / '保单与核保理赔').glob('*_scan_01.txt'))
+    assert any((cust_out / 'files' / '方案与计划书').glob('*_一家三口保障配置方案1.0.csv'))
+    assert any((cust_out / 'files' / '音视频与媒体').glob('*_微信视频_9s.mp4'))
+    index_md = (cust_out / 'files' / '文件分类归档清单.md').read_text(encoding='utf-8')
+    assert '体检与医疗' in index_md
+    assert '保单与核保理赔' in index_md
+    assert '方案与计划书' in index_md
+    assert '身份与资质证件' in index_md
+    assert '蓝医保长期医疗险条款解读' in index_md
+
+    # Run `export_chat.py` (--no-files since we already ran prepare_files with custom --wechat-root)
+    subprocess.run(
+        [
+            sys.executable,
+            str(export_script),
+            '--decrypted-dir',
+            str(tmp_path / 'decrypted'),
+            '--session',
+            session_wxid,
+            '--out-dir',
+            str(cust_out),
+            '--name',
+            '赵总_分类测试',
+            '--self-wxid',
+            self_wxid,
+            '--tags',
+            '抖音,高意向',
+            '--no-files',
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    exported_md = (cust_out / '与赵总_分类测试聊天记录.md').read_text(encoding='utf-8')
+    assert '> 文件分类归档：' in exported_md
+    assert '[文件·体检与医疗: 2026年度体检报告.txt](files/体检与医疗/' in exported_md
+    assert '[文件·保单与核保理赔: scan_01.txt](files/保单与核保理赔/' in exported_md
+    assert '[文件·方案与计划书: 一家三口保障配置方案1.0.csv](files/方案与计划书/' in exported_md
+    assert '[文件·身份与资质证件] 在职证明盖章件.pdf' in exported_md
+    assert '[链接: 蓝医保长期医疗险条款解读](https://example.com/clause)' in exported_md
+
+    # Verify `read_local_wechat_export_folder` transmits nested `files/<分类>/` as `content_b64` and never misparses them as chat text!
+    bridged = read_local_wechat_export_folder(str(export_root))
+    text_entries = [f for f in bridged['files'] if f.get('content')]
+    b64_entries = [f for f in bridged['files'] if f.get('content_b64')]
+    assert len(text_entries) == 1
+    assert text_entries[0]['rel_path'].endswith('与赵总_分类测试聊天记录.md')
+    assert len(b64_entries) == 4
+
+    # Sync into CRM and verify all 5 file records (4 cached binaries + 1 uncached mention) carry exact 10-category labels!
+    app = create_app(tmp_path / 'data_v12')
+    with TestClient(app) as admin:
+        _login(admin)
+        b_info = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
+        assert b_info['decrypt_skill_version'] == '1.2.0'
+
+        sync_res = admin.post('/api/crm/wechat-sync/sync-daily', json={'files': bridged['files'], 'required_tags': ['抖音']})
+        assert sync_res.status_code == 200, sync_res.text
+        sbody = sync_res.json()
+        assert sbody['customers_synced'] == 1
+        assert sbody['file_categories']['体检与医疗'] == 1
+        assert sbody['file_categories']['保单与核保理赔'] == 1
+        assert sbody['file_categories']['方案与计划书'] == 1
+        assert sbody['file_categories']['身份与资质证件'] == 1
+        assert sbody['file_categories']['音视频与媒体'] == 1
+
+        cid = sbody['customers'][0]['customer_id']
+        det = admin.get(f'/api/crm/customers/{cid}').json()
+        by_fname = {d['file_name']: d for d in det['kb_docs']}
+        assert by_fname['2026年度体检报告.txt']['file_category'] == 'medical'
+        assert by_fname['scan_01.txt']['file_category'] == 'policy'
+        assert by_fname['一家三口保障配置方案1.0.csv']['file_category'] == 'proposal'
+        assert by_fname['在职证明盖章件.pdf']['file_category'] == 'identity_cert'
+        assert by_fname['在职证明盖章件.pdf']['has_binary'] is False
+        assert by_fname['微信视频_9s.mp4']['file_category'] == 'media_av'
+
+        # Verify `/api/knowledge` also exposes `file_category` & `file_category_label`
+        all_kb = admin.get('/api/knowledge').json()
+        cust_kb = [r for r in all_kb if r.get('category_path') == '7-客户档案/赵总_分类测试']
+        assert len(cust_kb) == 5
+        assert {r['file_category_label'] for r in cust_kb} == {
+            '体检与医疗',
+            '保单与核保理赔',
+            '方案与计划书',
+            '身份与资质证件',
+            '音视频与媒体',
+        }
+
 
 
 

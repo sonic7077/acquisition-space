@@ -1,14 +1,15 @@
 ---
 name: wechat-4x-decrypt
-description: 在 Windows 和 macOS 上解密并检索微信 4.x（Weixin.exe / WeChat.app、xwechat_files、db_storage）的本地聊天数据库，用于导出、搜索、总结聊天记录，并把语音消息转成文字、把图片消息导出为可看图。当用户要求"从微信里找/总结/导出聊天记录"、"导出某人的沟通记录"、"语音转文字"、"解密微信数据库"、"读取微信本地消息"、"分析某个群最近的讨论"时使用。导出聊天记录默认包含语音转写与图片导出（嵌回消息上下文）。要求微信正在运行且已登录（密钥从进程内存提取）。微信 3.x 不适用，改用 pywxdump。
+version: 1.2.0
+description: 在 Windows 和 macOS 上解密并检索微信 4.x（Weixin.exe / WeChat.app、xwechat_files、db_storage）的本地聊天数据库，用于导出、搜索、总结聊天记录，并把语音消息转成文字、把图片消息解密导出为可看图、把其他往来文件（PDF / Office / 视频 / 压缩包 / 链接等）按业务语义与文件类型自动分类归档整理。当用户要求"从微信里找/总结/导出聊天记录"、"导出某人的沟通记录"、"语音转文字"、"整理微信往来文件"、"解密微信数据库"、"读取微信本地消息"、"分析某个群最近的讨论"时使用。导出聊天记录默认包含语音转写 + 图片导出 + 其他文件分类归档整理（嵌回消息上下文并生成分类归档清单）。要求微信正在运行且已登录（密钥从进程内存提取）。微信 3.x 不适用，改用 pywxdump。
 agent_created: true
 ---
 
-> **出品**：skill 出品 · 周一 · 皮皮未来
+> **出品**：skill 出品 · 周一 · 皮皮未来（v1.2.0 · 含语音转写 + 图片解密 + 往来文件十类智能归档）
 
 # 微信 4.x 数据库解密与消息检索（Windows / macOS）
 
-流程：`探测环境 → 装依赖 → 提密钥 → 解密 → 检索导出（含语音转写 + 图片）`。
+流程：`探测环境 → 装依赖 → 提密钥 → 解密 → 检索导出（语音转写 + 图片导出 + 其他文件分类归类整理）`。
 
 > 两个平台共用同一套 `find_wechat.py` / `prepare_*.py` / `export_chat.py`，脚本会按系统自动切换路径与进程识别。
 > 只有**提取密钥工具不同**：Windows 用 `wcdb_key_tool_windows.py`，macOS 用 `wcdb_key_tool_macos.py`（见第 2–3 节）。
@@ -17,14 +18,14 @@ agent_created: true
 - `scripts/find_wechat.py` — 自动探测版本 / 进程 / 数据目录 / 活跃账号（纯标准库）
 - `scripts/query_contacts_by_tag.py` — **按微信通讯录标签精准筛出联系人**（解析 `contact.db` 的 `contact_label` 表与 `contact.extra_buffer` 标签关联，纯标准库，不搜聊天关键词或备注）
 - `scripts/query_messages.py` — 在解密结果中按关键词与时间窗检索并导出（纯标准库）
-- `scripts/export_chat.py` — 导出单个会话的完整记录（MD/CSV/HTML），**自动嵌入微信标签、语音回填转写文字、图片内嵌回消息位置**
+- `scripts/export_chat.py` — 导出单个会话的完整记录（MD/CSV/HTML），**自动嵌入微信标签、语音回填转写文字、图片内嵌回消息位置、往来文件自动按类别归档并内嵌带分类标签的链接**
 - `scripts/prepare_voices.py` — 语音解码（SILK_V3 + 新版 OPUS_RAW_V1）→ 按天拼接长音频 + 时间戳清单（供批量转录）
 - `scripts/prepare_images.py` — 图片 .dat(V2) 解密 → 转 PNG/JPG → 与消息配对并写 manifest（供内嵌与 CRM 知识库归档）
-- `scripts/prepare_files.py` — 会话往来文件（PDF / Word / Excel 等）定位提取 → 拷贝原件至 `<out>/files/` 并写 manifest（`export_chat.py` 也会自动调用）
+- `scripts/prepare_files.py` — **其他往来文件与视频/分享链接提取 + 十类智能分类归档整理** → 自动按「业务语义 + 文件类型」归入 `<out>/files/<分类目录>/`、写 `<out>/files/manifest.json` 并生成 `<out>/files/文件分类归档清单.md`（`export_chat.py` 也会默认自动调用）
 
-> **默认规则：只要用户要求导出某个会话的聊天记录，就必须走语音转写 + 图片导出流程**（第 5 节），
-> 不能只留 `[语音]` / `[图片]` 占位。用户明确说"不要语音/跳过图片"时才可省略。
-> 图片本地没缓存（微信只存部分）的条目会保留 `[图片]` 占位，这是数据源限制，不是漏做。
+> **默认规则：只要用户要求导出某个会话的聊天记录，就必须完整走「语音转写 + 图片导出 + 其他文件分类归类整理」三大媒体流程**（第 5 节），
+> 不能只留 `[语音]` / `[图片]` / 未归类的 `[文件]` 占位。用户明确说"不要语音/跳过图片/跳过文件"时才可省略。
+> 图片或文件在微信本地未下载缓存的条目会保留分类标注（并在 `文件分类归档清单.md` 中列明未缓存状态），这是数据源限制，不是漏做。
 
 ---
 
@@ -287,7 +288,16 @@ python scripts/prepare_images.py --decrypted-dir decrypted \
 会打印 `图片消息: 269 | 已导出: 37 (md5 25 / length 12) | 本地无缓存: 232`——
 **没缓存的那部分（本地没图片文件）是常态**，微信只缓存看过的一部分图，保留 `[图片]` 占位即可，不是失败。
 
-**第 5 步：导出并回填转写 + 内嵌图片**：
+**第 5 步：其他往来文件提取与分类归类整理**（默认必做，细节见 5.3）：
+
+```bash
+python scripts/prepare_files.py --decrypted-dir decrypted \
+  --session wxid_xxxxxxxxxxxx12 --out-dir out --self-wxid <self-wxid>
+```
+
+自动扫描会话中的文件消息（`base==49, sub==6`）、本地缓存视频消息（`base==43`）与分享链接/小程序/合并转发记录，结合**文件名 + XML 描述 + 前后相邻聊天上下文 + 文件后缀**双层规则自动归入 `<out>/files/<分类目录>/`，并生成 `<out>/files/manifest.json` 与 `<out>/files/文件分类归档清单.md`（若漏跑此步，`export_chat.py` 也会默认自动触发执行）。
+
+**第 6 步：导出并回填语音转写 + 内嵌图片 + 内嵌分类文件链接**：
 
 ```bash
 python scripts/export_chat.py --decrypted-dir decrypted \
@@ -297,14 +307,14 @@ python scripts/export_chat.py --decrypted-dir decrypted \
 
 `--trans-dir` 一给，语音行变为 `[语音 8″] 转写：…`。
 图片 manifest 缺省自动读 `<out-dir>/images/manifest.json`（也可 `--images-dir` 显式指），
-有图的 `[图片]` 会变成：
-- MD：`![图片](images/xxx.png)`
-- HTML：气泡内直接显示图片（点击放原图，`max-height:460px`）
-- CSV：`[图片] images/xxx.png`
+往来文件 manifest 缺省自动读/刷新 `<out-dir>/files/manifest.json`：
+- 图片消息（MD）：`![图片](images/xxx.png)`
+- 往来文件（MD）：`[文件·方案与计划书: 一家三口方案.xlsx](files/方案与计划书/20261220_163500_我_一家三口方案.xlsx)`（未下载原件则标注 `[文件·体检与医疗] 体检报告.pdf`）
+- 分享链接（MD）：`[链接: 文章或条款标题](https://...)`
+- HTML：气泡内直接显示图片或带分类角标的可点击文件链接
 
-产出 `out/与<name>聊天记录.md / .csv / .html` + `out/转写统计.txt`。
-核对 `转写统计.txt` 里"转写缺失"必须为 0、"已内嵌图片"="图片消息"能对上 `prepare_images` 的导出行数；
-对不上就回查哪天缺 `trans_*.txt` / 哪张图转图失败。
+产出 `out/与<name>聊天记录.md / .csv / .html` + `out/files/文件分类归档清单.md` + `out/转写统计.txt`。
+核对 `转写统计.txt` 里"转写缺失"必须为 0、图片与往来文件分类统计能与 `prepare_images.py` / `prepare_files.py` 输出对齐。
 
 > **speaker 编号不可信**：`AudioTranscribe` 的 `[0]`/`[1]` 是它自己分的声轨，
 > 与真实说话人不一定一致。发言人一律以消息表的 `real_sender_id` 为准，
@@ -359,6 +369,35 @@ python scripts/export_chat.py --decrypted-dir decrypted \
 - `manifest.json`：`{"images": {"<local_id>": {"file","src","match","w","h","md5"}}, "stats": {...}}`
 - 重复跑幂等：按旧 manifest 清掉旧图再生成
 - 只导本地有缓存的图；`no_local_cache` 的保留 `[图片]` 占位
+
+### 5.3 其他往来文件提取与分类归类整理细节（`prepare_files.py` · v1.2.0）
+
+除了语音转文字与图片解密，微信会话中双方互发的 PDF、Word、Excel、PPT、压缩包、视频及分享链接都必须自动提取并按类别归档整理：
+
+**本地原件位置（明文未加密）**
+- 往来文件：`<微信数据根>/xwechat_files/<账号>/msg/file/<YYYY-MM>/`（兼容 `FileStorage/File/` 与 `msg/attach/<md5>/<YYYY-MM>/File/`）
+- 往来视频：`<微信数据根>/xwechat_files/<账号>/msg/video/<YYYY-MM>/*.mp4`（默认提取 `<= 50MB` 的本地已缓存视频，可通过 `--max-video-mb` 调整）
+- 配对策略：优先 `totallen`（字节大小）+ `md5` 精确校验，兼顾微信重名文件自动加 `(1)` 后缀场景，零误配。
+
+**十类双层自动归档体系（优先按文件名/描述/前后聊天上下文的业务语义归类，兜底按文件形态归类）**
+
+| 分类目录名 | 分类 Key | 归入规则（示例） |
+|---|---|---|
+| `体检与医疗` | `medical` | 体检报告、门诊/住院/出院病历、超声/CT/核磁/病理/血常规/甲功/结节复查单等 |
+| `保单与核保理赔` | `policy` | 电子保单、保险合同、批单、产品条款、健康告知、核保结论、理赔回执等 |
+| `方案与计划书` | `proposal` | 家庭保障配置方案、计划书、建议书、保费测算表、产品对比表、预算规划等 |
+| `身份与资质证件` | `identity_cert` | 身份证、户口本、出生证明、在职/收入证明、银行流水、营业执照、执业证书等 |
+| `合同与财务票据` | `contract_finance` | 合作协议、合同、电子发票、收据、报价单、账单、付款回单、完税证明等 |
+| `表格与数据` | `spreadsheet` | 未命中特定业务语义的 `.xlsx / .xls / .csv / .tsv / .numbers` 表格数据 |
+| `演示与讲义` | `presentation` | `.pptx / .ppt / .key` 课件与演示文稿 |
+| `文档与资料` | `document` | 通用 `.pdf / .docx / .doc / .txt / .md / .rtf / .ofd` 文档资料 |
+| `音视频与媒体` | `media_av` | 会话本地缓存视频消息及 `.mp4 / .mov / .mp3 / .m4a / .wav` 音视频文件 |
+| `压缩包与附件` | `archive_other` | `.zip / .rar / .7z / .tar / .gz` 压缩包及其他格式附件 |
+
+**产出结构（幂等更新，重复运行自动清理旧副本并迁移到对应分类子目录）**
+- `<out>/files/<分类目录>/<YYYYMMDD_HHMMSS>_<我|对方>_<原文件名>`
+- `<out>/files/文件分类归档清单.md`（按十类分组汇总发送时间、发送方向、原件相对链接、文件大小、未缓存标记及聊天上下文，末尾附分享链接与合并转发清单）
+- `<out>/files/manifest.json`（供 `export_chat.py` 内嵌分类链接及 CRM 知识库 `7-客户档案` 自动按类归档）
 
 ---
 

@@ -28,6 +28,7 @@ export default function Knowledge(
     [delDirModal, setDelDirModal] = useState<{ info: CategoryInfo; moveTo: string } | null>(null),
     [moveModal, setMoveModal] = useState<{ ids: string[]; label: string; currentPath?: string; targetId: string } | null>(null),
     [selectedDocIds, setSelectedDocIds] = useState<string[]>([]),
+    [customerFileCat, setCustomerFileCat] = useState<string>("all"),
     [dirBusy, setDirBusy] = useState(false);
   const normal = useRef<HTMLInputElement>(null),
     directory = useRef<HTMLInputElement>(null);
@@ -69,6 +70,7 @@ export default function Knowledge(
   }, [rows]);
   function selectDirectory(id:string) {
     setSelected(id);
+    setCustomerFileCat("all");
     setCategory(categories.find(c=>c.id===id)?.leaf?id:'');
   }
   function docsUnderPath(path?: string) {
@@ -216,13 +218,27 @@ export default function Knowledge(
     if (normal.current) normal.current.value = "";
     if (directory.current) directory.current.value = "";
   }
-  const shown = rows.filter(
+  const baseShown = rows.filter(
     (r) =>
       (status === "all" || r.status === status) &&
       (selected === "all" || selectedPath && (r.category_path === selectedPath || r.category_path?.startsWith(selectedPath+"/"))) &&
-      (r.title + r.path + (r.category_path||"")).includes(q),
+      (r.title + r.path + (r.category_path||"") + (r.file_category_label || "")).includes(q),
   );
-  const knowledgePage = usePagination(shown, JSON.stringify([selected, status, q]));
+  const customerCatCounts: Array<[string, number]> = isCustomerDirectorySelected
+    ? (() => {
+        const m = new Map<string, number>();
+        for (const r of baseShown) {
+          const lbl = String(r.file_category_label || "");
+          if (lbl) m.set(lbl, (m.get(lbl) || 0) + 1);
+        }
+        return Array.from(m.entries());
+      })()
+    : [];
+  const shown =
+    isCustomerDirectorySelected && customerFileCat !== "all"
+      ? baseShown.filter((r) => r.file_category_label === customerFileCat)
+      : baseShown;
+  const knowledgePage = usePagination(shown, JSON.stringify([selected, status, q, customerFileCat]));
   return (
     <>
       <div className="mini-stats">
@@ -400,6 +416,40 @@ export default function Knowledge(
             </button>
           ))}
         </div>
+        {isCustomerDirectorySelected && customerCatCounts.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              gap: 6,
+              flexWrap: "wrap",
+              alignItems: "center",
+              marginBottom: 10,
+              padding: "8px 10px",
+              background: "#f8fafc",
+              border: "1px solid #e2e8f0",
+              borderRadius: 8,
+            }}
+          >
+            <span style={{ fontSize: 12, color: "#64748b", fontWeight: 600 }}>文件分类筛选：</span>
+            <button
+              type="button"
+              className={customerFileCat === "all" ? "primary" : ""}
+              onClick={() => setCustomerFileCat("all")}
+            >
+              全部分类 ({baseShown.length})
+            </button>
+            {customerCatCounts.map(([catLbl, cnt]) => (
+              <button
+                key={catLbl}
+                type="button"
+                className={customerFileCat === catLbl ? "primary" : ""}
+                onClick={() => setCustomerFileCat(catLbl)}
+              >
+                {catLbl} ({cnt})
+              </button>
+            ))}
+          </div>
+        )}
         {selectedDocIds.length > 0 && (
           <div className="kb-batch-bar">
             <span>已选中 <strong>{selectedDocIds.length}</strong> 份资料</span>
@@ -495,7 +545,25 @@ export default function Knowledge(
                           />
                         )}
                         <div>
-                          <strong className="table-title">{r.title}</strong>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <strong className="table-title">{r.title}</strong>
+                            {r.file_category_label && (
+                              <span
+                                style={{
+                                  display: "inline-flex",
+                                  padding: "1px 7px",
+                                  borderRadius: 999,
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                  background: "#eff6ff",
+                                  color: "#1d4ed8",
+                                  border: "1px solid #bfdbfe",
+                                }}
+                              >
+                                {r.file_category_label}
+                              </span>
+                            )}
+                          </div>
                           <small className="kb-category-path">
                             归档：{r.category_path || "待归类"}
                             {r.sender_label ? ` · ${r.sender_label}` : ""}
@@ -617,6 +685,7 @@ export default function Knowledge(
         <Modal title={doc.title} onClose={() => setDoc(null)}>
           <p className="muted">
             归档目录：{doc.category_path||'待归类'}
+            {doc.file_category_label ? ` · 文件分类：${doc.file_category_label}` : ""}
             {doc.sender_label ? ` · ${doc.sender_label}` : ""}
             {doc.sent_at ? ` · ${doc.sent_at}` : ""}
             <br/>原始路径：{doc.path}

@@ -1,12 +1,30 @@
 #!/usr/bin/env python3
-"""聊天往来文件提取（prepare_files.py）：定位会话中互发的文件消息 -> 从 xwechat_files/<账号>/msg/file/<YYYY-MM>/ 匹配原文件 -> 拷贝至 <out-dir>/files/ 并写 manifest.json。
+"""聊天往来文件提取与智能分类归档（prepare_files.py · v1.2.0）：
+定位会话中互发的文件消息、视频消息与分享链接 -> 按「业务语义 + 文件类型」双层规则自动分类 ->
+从 xwechat_files/<账号>/msg/{file,video}/ 提取本地已缓存原件 ->
+按类别归入 <out-dir>/files/<分类目录>/，并产出 <out-dir>/files/manifest.json 与 <out-dir>/files/文件分类归档清单.md。
 
 原理（微信 4.x Windows / macOS 通用）：
   * 文件消息：(local_type & 0xFFFFFFFF) == 49 且 (local_type >> 32) == 6
-  * 消息 XML 中包含 <title>原文件名</title>、<totallen>字节数</totallen>、<md5>文件md5</md5>
-  * 本地缓存原文件（明文未加密）位于：<微信数据根>/xwechat_files/<账号>/msg/file/<YYYY-MM>/
-  * 拷贝至：<out-dir>/files/<YYYYMMDD_HHMMSS>_<我|对方>_<安全文件名>
-  * 产出：<out-dir>/files/manifest.json（供 export_chat.py 内嵌链接及 CRM 自动归档至 7-客户档案）
+    XML 含 <title>原文件名</title>、<totallen>字节数</totallen>、<md5>文件md5</md5>、<des>说明</des>
+    原件缓存：<微信数据根>/xwechat_files/<账号>/msg/file/<YYYY-MM>/（明文未加密）
+  * 视频消息：(local_type & 0xFFFFFFFF) == 43
+    XML 含 <videomsg md5="..." rawmd5="..." length="..." rawlength="..." playlength="..." />
+    原件缓存：<微信数据根>/xwechat_files/<账号>/msg/video/<YYYY-MM>/*.mp4
+  * 链接/小程序/合并转发：(local_type & 0xFFFFFFFF) == 49 且 sub in (5, 19, 33, 36, 51)
+    自动提取标题、URL、摘要并按业务类别归入清单。
+
+十类归档目录（优先按业务语义识别，兜底按文件形态归类）：
+  1. 体检与医疗     (medical)          — 体检报告、病历、门诊/出院小结、超声/CT/核磁/化验单、复查记录
+  2. 保单与核保理赔 (policy)           — 电子保单、保险合同、批单、条款、健告、核保结论、理赔材料
+  3. 方案与计划书   (proposal)         — 保障配置方案、计划书、保费测算表、产品对比表、家庭保障规划
+  4. 身份与资质证件 (identity_cert)    — 身份证、户口本、出生证、在职/收入证明、流水、营业执照、认证材料
+  5. 合同与财务票据 (contract_finance) — 协议合同、发票、收据、账单、报价单、付款回单、税单
+  6. 表格与数据     (spreadsheet)      — .xlsx / .xls / .csv / .tsv / .numbers / .et
+  7. 演示与讲义     (presentation)     — .pptx / .ppt / .key / .dps
+  8. 文档与资料     (document)         — .pdf / .docx / .doc / .txt / .md / .rtf / .wps / .ofd / .pages
+  9. 音视频与媒体   (media_av)         — 聊天视频消息及 .mp4 / .mov / .avi / .mkv / .mp3 / .m4a / .wav
+  10. 压缩包与附件  (archive_other)    — .zip / .rar / .7z / .tar / .gz 及其他未知格式附件
 """
 from __future__ import annotations
 
@@ -22,6 +40,8 @@ import shutil
 import sqlite3
 import sys
 
+SKILL_VERSION = "1.2.0"
+
 try:
     import zstandard
     DZ = zstandard.ZstdDecompressor()
@@ -32,6 +52,139 @@ ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+
+CATEGORY_ORDER: list[tuple[str, str]] = [
+    ("medical", "体检与医疗"),
+    ("policy", "保单与核保理赔"),
+    ("proposal", "方案与计划书"),
+    ("identity_cert", "身份与资质证件"),
+    ("contract_finance", "合同与财务票据"),
+    ("spreadsheet", "表格与数据"),
+    ("presentation", "演示与讲义"),
+    ("document", "文档与资料"),
+    ("media_av", "音视频与媒体"),
+    ("archive_other", "压缩包与附件"),
+]
+CATEGORY_LABELS: dict[str, str] = dict(CATEGORY_ORDER)
+
+BUSINESS_KEYWORD_RULES: list[tuple[str, tuple[str, ...]]] = [
+    (
+        "medical",
+        (
+            "体检", "病历", "门诊", "住院", "出院", "小结", "超声", "b超", "彩超",
+            "核磁", "mri", "病理", "胃镜", "肠镜", "血常规", "尿常规", "生化",
+            "肝功", "肾功", "甲功", "甲状腺", "乳腺", "肺结节", "结节", "囊肿",
+            "息肉", "肌瘤", "心电图", "化验", "检查单", "检查报告", "影像报告",
+            "健康报告", "医学报告", "复查", "诊断", "处方", "就诊", "美年",
+            "爱康", "慈铭", "瑞慈", "胸部ct", "头颅ct", "低剂量ct",
+        ),
+    ),
+    (
+        "policy",
+        (
+            "保单", "电子保单", "保险合同", "批单", "保全", "理赔", "核保",
+            "投保单", "投保确认", "健告", "健康告知", "免责", "保险条款",
+            "产品条款", "条款", "费率表", "现金价值", "退保", "续保", "回执",
+            "受益人", "赔付", "拒赔", "除外", "加费", "平安e生保", "蓝医保",
+            "好医保", "长相安", "尊享e生", "金医保", "人寿", "太平洋保险",
+            "友邦", "同方全球", "中意人寿", "复星联合", "众安", "泰康",
+            "新华保险", "人保",
+        ),
+    ),
+    (
+        "proposal",
+        (
+            "方案", "计划书", "建议书", "保障配置", "家庭配置", "配置表",
+            "测算", "保费测算", "对比表", "产品对比", "保障清单", "保障规划",
+            "家庭保障", "报价方案", "预算规划", "1.0方案", "2.0方案", "配置建议",
+        ),
+    ),
+    (
+        "identity_cert",
+        (
+            "身份证", "户口", "护照", "通行证", "出生证明", "出生医学证明",
+            "结婚证", "营业执照", "在职证明", "工作证明", "收入证明",
+            "银行流水", "工资流水", "银行卡", "资质", "执业证", "资格证",
+            "证书", "认证材料", "授权书", "委托书", "监管截图",
+        ),
+    ),
+    (
+        "contract_finance",
+        (
+            "合同", "协议", "合作协议", "服务协议", "发票", "电子发票",
+            "收据", "账单", "对账单", "报价单", "结算单", "付款回单",
+            "转账凭证", "报销单", "完税证明", "税单",
+        ),
+    ),
+]
+
+SPREADSHEET_EXTS = {".xlsx", ".xls", ".csv", ".tsv", ".numbers", ".et"}
+PRESENTATION_EXTS = {".pptx", ".ppt", ".key", ".dps"}
+MEDIA_AV_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".mp3", ".m4a", ".wav", ".aac", ".flac", ".ogg"}
+ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz", ".dmg", ".pkg", ".exe", ".apk"}
+DOCUMENT_EXTS = {
+    ".pdf", ".docx", ".doc", ".txt", ".md", ".rtf", ".wps", ".pages", ".ofd",
+    ".epub", ".html", ".htm", ".json", ".xml", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+}
+
+LINK_SUBTYPES = {
+    4: "视频链接",
+    5: "链接",
+    19: "合并转发",
+    33: "小程序",
+    36: "小程序",
+    51: "视频号",
+}
+
+
+def classify_wechat_file(
+    file_name: str,
+    *,
+    desc: str = "",
+    context: str = "",
+    msg_kind: str = "file",
+) -> tuple[str, str]:
+    """Classify a WeChat exchanged file/video/link into `(category_key, category_label)`.
+
+    Priority:
+      1. Filename + XML description matches business domain keywords (high precision)
+      2. Neighboring chat context matches business domain keywords (when filename is generic like `scan01.pdf` or `文档.xlsx`)
+      3. File extension / message kind fallback (`spreadsheet`, `presentation`, `media_av`, `archive_other`, `document`)
+    """
+    ext = os.path.splitext(file_name or "")[1].lower()
+    primary_text = f"{file_name or ''} {desc or ''}".lower()
+    context_text = (context or "").lower()
+
+    # Check explicit CT medical scan mention in filename/desc
+    if re.search(r"(?<![a-z0-9])ct(?![a-z0-9])", primary_text) and any(
+        w in primary_text for w in ("报告", "检查", "影像", "肺", "胸", "头", "腹", "医院")
+    ):
+        return "medical", CATEGORY_LABELS["medical"]
+
+    for cat_key, kw_tuple in BUSINESS_KEYWORD_RULES:
+        if any(kw in primary_text for kw in kw_tuple):
+            return cat_key, CATEGORY_LABELS[cat_key]
+
+    # Secondary check on neighboring chat messages if filename itself was generic
+    if context_text:
+        for cat_key, kw_tuple in BUSINESS_KEYWORD_RULES:
+            if any(kw in context_text for kw in kw_tuple):
+                # Do not override pure video message to text doc category unless filename also exists
+                if msg_kind == "video" and cat_key not in ("medical", "policy", "identity_cert"):
+                    break
+                return cat_key, CATEGORY_LABELS[cat_key]
+
+    if msg_kind == "video" or ext in MEDIA_AV_EXTS:
+        return "media_av", CATEGORY_LABELS["media_av"]
+    if ext in SPREADSHEET_EXTS:
+        return "spreadsheet", CATEGORY_LABELS["spreadsheet"]
+    if ext in PRESENTATION_EXTS:
+        return "presentation", CATEGORY_LABELS["presentation"]
+    if ext in ARCHIVE_EXTS:
+        return "archive_other", CATEGORY_LABELS["archive_other"]
+    if ext in DOCUMENT_EXTS or msg_kind == "link":
+        return "document", CATEGORY_LABELS["document"]
+    return "archive_other", CATEGORY_LABELS["archive_other"]
 
 
 def open_ro(path: str) -> sqlite3.Connection:
@@ -105,44 +258,75 @@ def _clean_wxid(name: str) -> str:
     return m.group(1) if m else name
 
 
-def find_file_dirs(wechat_root: str = "", self_wxid: str = "") -> list[tuple[str, str]]:
-    """Locate `(<account_dir>/msg/file, <self_wxid>)` directories across WeChat 4.x data roots."""
-    roots: list[str] = []
+def _discover_wechat_roots(wechat_root: str = "") -> list[str]:
     if wechat_root:
-        roots = [os.path.expanduser(wechat_root)]
-    else:
-        try:
-            import find_wechat
-            roots = list(find_wechat.data_roots())
-        except Exception:
-            roots = []
-        fallbacks = (
-            (
-                "~/Library/Containers/com.tencent.xinWeChat/Data/Documents",
-                "~/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat",
-                "~/Documents",
-            )
-            if sys.platform == "darwin"
-            else (r"D:\WeChat\信息存储", "~/Documents")
+        return [os.path.expanduser(wechat_root)]
+    roots: list[str] = []
+    try:
+        import find_wechat
+        roots = list(find_wechat.data_roots())
+    except Exception:
+        roots = []
+    fallbacks = (
+        (
+            "~/Library/Containers/com.tencent.xinWeChat/Data/Documents",
+            "~/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat",
+            "~/Documents",
         )
-        for d in fallbacks:
-            ed = os.path.expanduser(d)
-            if os.path.isdir(ed) and ed not in roots:
-                roots.append(ed)
+        if sys.platform == "darwin"
+        else (r"D:\WeChat\信息存储", "~/Documents")
+    )
+    for d in fallbacks:
+        ed = os.path.expanduser(d)
+        if os.path.isdir(ed) and ed not in roots:
+            roots.append(ed)
+    return roots
 
+
+def find_media_cache_dirs(
+    wechat_root: str = "",
+    self_wxid: str = "",
+    session: str = "",
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Locate `(file_dirs, video_dirs)` across WeChat 4.x data roots."""
+    roots = _discover_wechat_roots(wechat_root)
     clean_self = _clean_wxid(self_wxid) if self_wxid else ""
-    found: list[tuple[str, str]] = []
-    seen = set()
+    sess_md5 = hashlib.md5(session.encode()).hexdigest() if session else ""
+
+    file_dirs: list[tuple[str, str]] = []
+    video_dirs: list[tuple[str, str]] = []
+    seen_f: set[str] = set()
+    seen_v: set[str] = set()
+
     for r in roots:
         for acc in sorted(glob.glob(os.path.join(r, "xwechat_files", "*"))):
             acc_wxid = _clean_wxid(os.path.basename(acc))
             if clean_self and acc_wxid != clean_self:
                 continue
-            for cand in (os.path.join(acc, "msg", "file"), os.path.join(acc, "FileStorage", "File")):
-                if os.path.isdir(cand) and cand not in seen:
-                    seen.add(cand)
-                    found.append((cand, acc_wxid))
-    return found
+            f_cands = [
+                os.path.join(acc, "msg", "file"),
+                os.path.join(acc, "FileStorage", "File"),
+            ]
+            v_cands = [
+                os.path.join(acc, "msg", "video"),
+                os.path.join(acc, "FileStorage", "Video"),
+            ]
+            if sess_md5:
+                att_base = os.path.join(acc, "msg", "attach", sess_md5)
+                if os.path.isdir(att_base):
+                    for sub_f in glob.glob(os.path.join(att_base, "*", "File")):
+                        f_cands.append(sub_f)
+                    for sub_v in glob.glob(os.path.join(att_base, "*", "Video")):
+                        v_cands.append(sub_v)
+            for cand in f_cands:
+                if os.path.isdir(cand) and cand not in seen_f:
+                    seen_f.add(cand)
+                    file_dirs.append((cand, acc_wxid))
+            for cand in v_cands:
+                if os.path.isdir(cand) and cand not in seen_v:
+                    seen_v.add(cand)
+                    video_dirs.append((cand, acc_wxid))
+    return file_dirs, video_dirs
 
 
 def safe_filename(name: str) -> str:
@@ -158,15 +342,158 @@ def file_md5(path: str) -> str:
     return h.hexdigest().lower()
 
 
+def _format_size(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return "未知大小"
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{max(1, round(num_bytes / 1024))} KB"
+
+
+def _index_local_dir(dir_tuples: list[tuple[str, str]], *, skip_thumbs: bool = False):
+    by_size: dict[int, list[str]] = {}
+    by_name: dict[str, list[str]] = {}
+    all_files: list[str] = []
+    for fdir, _ in dir_tuples:
+        for root_d, _, fnames in os.walk(fdir):
+            for fn in fnames:
+                if fn.startswith("."):
+                    continue
+                low_fn = fn.lower()
+                if skip_thumbs and ("_thumb" in low_fn or low_fn.endswith(".jpg") or low_fn.endswith(".png")):
+                    continue
+                full_p = os.path.join(root_d, fn)
+                try:
+                    sz = os.path.getsize(full_p)
+                except OSError:
+                    continue
+                if sz <= 0:
+                    continue
+                all_files.append(full_p)
+                by_size.setdefault(sz, []).append(full_p)
+                by_name.setdefault(low_fn, []).append(full_p)
+    return by_size, by_name, all_files
+
+
+def _cleanup_previous_manifest_files(out_files_dir: str) -> None:
+    """Idempotently remove previously copied files tracked by old `files/manifest.json` so re-runs don't duplicate."""
+    old_man_path = os.path.join(out_files_dir, "manifest.json")
+    if not os.path.isfile(old_man_path):
+        return
+    try:
+        old_doc = json.load(open(old_man_path, encoding="utf-8"))
+        for ent in (old_doc.get("files") or {}).values():
+            for key in ("rel_path", "file"):
+                rel = ent.get(key)
+                if rel:
+                    p = os.path.join(out_files_dir, rel)
+                    if os.path.isfile(p):
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+        # Remove any empty category directories left behind
+        for entry in os.listdir(out_files_dir):
+            sub_p = os.path.join(out_files_dir, entry)
+            if os.path.isdir(sub_p) and not os.listdir(sub_p):
+                try:
+                    os.rmdir(sub_p)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+def _write_categorized_index_md(
+    out_files_dir: str,
+    *,
+    session: str,
+    manifest_files: dict[str, dict],
+    manifest_links: dict[str, dict],
+    by_category: dict[str, dict[str, int]],
+    stats: dict[str, int],
+) -> str:
+    """Write `<out-dir>/files/文件分类归档清单.md` summarizing all categorized files, videos & shared links."""
+    lines = [
+        f"# 会话往来文件分类归档清单（{session}）",
+        "",
+        f"> 生成时间：{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ｜ Skill 版本：v{SKILL_VERSION}",
+        f"> 往来文件/视频总数：{stats['file_msgs'] + stats['video_msgs']} 份（已提取原件 {stats['exported']} 份，本地未缓存 {stats['no_local_cache']} 份）"
+        + (f" ｜ 分享链接/转发：{stats['link_msgs']} 条" if stats["link_msgs"] else ""),
+        "",
+    ]
+
+    if by_category:
+        lines.append("## 分类统计总览")
+        lines.append("")
+        lines.append("| 分类目录 | 总数 | 已提取原件 | 本地未下载缓存 |")
+        lines.append("|---|---:|---:|---:|")
+        for _, cat_label in CATEGORY_ORDER:
+            c_stat = by_category.get(cat_label)
+            if not c_stat:
+                continue
+            lines.append(
+                f"| **{cat_label}** | {c_stat['total']} | {c_stat['exported']} | {c_stat['uncached']} |"
+            )
+        lines.append("")
+
+    # Group file entries by category order
+    grouped: dict[str, list[dict]] = {}
+    for item in manifest_files.values():
+        grouped.setdefault(item["category_label"], []).append(item)
+
+    for _, cat_label in CATEGORY_ORDER:
+        items = grouped.get(cat_label)
+        if not items:
+            continue
+        lines.append(f"## {cat_label}（{len(items)} 份）")
+        lines.append("")
+        for it in items:
+            who_tag = "我发送" if it["sender"] == "我" else "对方发送"
+            sz_str = _format_size(int(it.get("bytes") or 0))
+            if it.get("cached") and it.get("rel_path"):
+                link_part = f"[{it['orig_name']}]({it['rel_path']})"
+                status_part = f"已归档原件（{sz_str}）"
+            else:
+                link_part = f"**{it['orig_name']}**"
+                status_part = f"微信未下载缓存（记录大小：{sz_str}）"
+            ctx_part = f" — 上下文：{it['context']}" if it.get("context") else ""
+            lines.append(f"- `{it['time']}` [{who_tag}] {link_part} · {status_part}{ctx_part}")
+        lines.append("")
+
+    if manifest_links:
+        lines.append(f"## 分享链接与合并转发记录（{len(manifest_links)} 条）")
+        lines.append("")
+        for lk in manifest_links.values():
+            who_tag = "我发送" if lk["sender"] == "我" else "对方发送"
+            title_txt = lk.get("title") or lk.get("kind_label") or "分享内容"
+            url = lk.get("url") or ""
+            head = f"[{title_txt}]({url})" if url else f"**{title_txt}**"
+            desc_part = f"（{lk['desc'][:80]}）" if lk.get("desc") else ""
+            lines.append(
+                f"- `{lk['time']}` [{who_tag} · {lk['kind_label']} · {lk['category_label']}] {head}{desc_part}"
+            )
+        lines.append("")
+
+    idx_path = os.path.join(out_files_dir, "文件分类归档清单.md")
+    with open(idx_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines).strip() + "\n")
+    return idx_path
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="提取微信 4.x 会话中互发的本地缓存文件（PDF/Office/图片等）")
+    ap = argparse.ArgumentParser(
+        description="提取并按业务与类型自动分类归档微信 4.x 会话中的往来文件、视频与分享链接（v1.2.0）"
+    )
     ap.add_argument("--decrypted-dir", required=True)
-    ap.add_argument("--session", required=True, help="会话 username（wxid）")
+    ap.add_argument("--session", required=True, help="会话 username（wxid 或 xxx@chatroom）")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--self-wxid", default="", help="我的 wxid（可选，自动识别）")
     ap.add_argument("--wechat-root", default="", help="含 xwechat_files 的根目录（可选）")
     ap.add_argument("--since", default="", help="起始日期 YYYY-MM-DD（可选）")
     ap.add_argument("--until", default="", help="结束日期 YYYY-MM-DD（可选）")
+    ap.add_argument("--max-video-mb", type=int, default=50, help="单个缓存视频提取上限 MB（默认 50MB，0 跳过视频提取）")
+    ap.add_argument("--flat", action="store_true", help="禁用子目录分类，平铺到 files/ 根目录")
     args = ap.parse_args()
 
     db, table = find_msg_table(args.decrypted_dir, args.session)
@@ -181,28 +508,15 @@ def main() -> int:
         else None
     )
 
-    file_dirs = find_file_dirs(args.wechat_root, args.self_wxid)
-    inferred_self = _clean_wxid(args.self_wxid) or (file_dirs[0][1] if file_dirs else "")
+    file_dirs, video_dirs = find_media_cache_dirs(args.wechat_root, args.self_wxid, args.session)
+    inferred_self = (
+        _clean_wxid(args.self_wxid)
+        or (file_dirs[0][1] if file_dirs else "")
+        or (video_dirs[0][1] if video_dirs else "")
+    )
 
-    # Index all local cached files under `msg/file/**`
-    candidates_by_size: dict[int, list[str]] = {}
-    candidates_by_name: dict[str, list[str]] = {}
-    all_cached_files: list[str] = []
-    for fdir, _ in file_dirs:
-        for root_d, _, fnames in os.walk(fdir):
-            for fn in fnames:
-                if fn.startswith("."):
-                    continue
-                full_p = os.path.join(root_d, fn)
-                try:
-                    sz = os.path.getsize(full_p)
-                except OSError:
-                    continue
-                if sz <= 0:
-                    continue
-                all_cached_files.append(full_p)
-                candidates_by_size.setdefault(sz, []).append(full_p)
-                candidates_by_name.setdefault(fn.lower(), []).append(full_p)
+    candidates_by_size, candidates_by_name, all_cached_files = _index_local_dir(file_dirs, skip_thumbs=False)
+    vid_by_size, vid_by_name, all_cached_videos = _index_local_dir(video_dirs, skip_thumbs=True)
 
     id2name = load_name2id(db)
     con = open_ro(db)
@@ -214,11 +528,46 @@ def main() -> int:
 
     out_files_dir = os.path.join(args.out_dir, "files")
     os.makedirs(out_files_dir, exist_ok=True)
+    _cleanup_previous_manifest_files(out_files_dir)
+
+    # Pre-decode plain text messages so we can attach neighboring chat context (±2 messages on the same day)
+    decoded_rows = []
+    for lid, ts, lt, sid, mc, ct in rows:
+        base = lt & 0xFFFFFFFF
+        sub = lt >> 32
+        text_preview = ""
+        raw_xml = ""
+        if base == 1:
+            raw_xml = decompress(mc, ct).strip()
+            text_preview = raw_xml[:100]
+        elif (base == 49 and sub in (6, *LINK_SUBTYPES.keys())) or base == 43:
+            if (t_from is None or ts >= t_from) and (t_to is None or ts <= t_to):
+                raw_xml = decompress(mc, ct)
+        decoded_rows.append((lid, ts, lt, base, sub, sid, raw_xml, text_preview))
+
+    def _neighbor_text(idx: int) -> str:
+        _, ts0, *_ = decoded_rows[idx]
+        day0 = dt.datetime.fromtimestamp(ts0).strftime("%Y-%m-%d")
+        parts: list[str] = []
+        for off in (-2, -1, 1, 2):
+            j = idx + off
+            if 0 <= j < len(decoded_rows):
+                _, ts_j, _, _, _, _, _, tp = decoded_rows[j]
+                if tp and dt.datetime.fromtimestamp(ts_j).strftime("%Y-%m-%d") == day0:
+                    parts.append(tp.replace("\n", " ").strip())
+                if len(parts) >= 2:
+                    break
+        return " ｜ ".join(parts)[:160]
 
     manifest_files: dict[str, dict] = {}
+    manifest_links: dict[str, dict] = {}
+    by_category: dict[str, dict[str, int]] = {}
     total_file_msgs = 0
+    total_video_msgs = 0
+    total_link_msgs = 0
     exported_count = 0
     md5_cache: dict[str, str] = {}
+    max_video_bytes = max(0, int(args.max_video_mb)) * 1024 * 1024
 
     def _get_md5(p: str) -> str:
         if p not in md5_cache:
@@ -228,90 +577,264 @@ def main() -> int:
                 md5_cache[p] = ""
         return md5_cache[p]
 
-    for lid, ts, lt, sid, mc, ct in rows:
+    def _match_cached_binary(
+        title: str,
+        want_md5: str,
+        want_len: int,
+        by_sz: dict[int, list[str]],
+        by_nm: dict[str, list[str]],
+        all_pool: list[str],
+    ) -> str | None:
+        matched = None
+        if want_len > 0 and want_len in by_sz:
+            same_sz = by_sz[want_len]
+            if want_md5:
+                for cand in same_sz:
+                    if _get_md5(cand) == want_md5:
+                        matched = cand
+                        break
+            if not matched and title:
+                stem_low = os.path.splitext(title)[0].lower()
+                if stem_low:
+                    for cand in same_sz:
+                        if os.path.basename(cand).lower().startswith(stem_low):
+                            matched = cand
+                            break
+            if not matched and len(same_sz) == 1:
+                matched = same_sz[0]
+
+        if not matched and title and title.lower() in by_nm:
+            cands = by_nm[title.lower()]
+            if want_md5:
+                matched = next((c for c in cands if _get_md5(c) == want_md5), None)
+            if not matched:
+                matched = cands[-1]
+
+        if not matched and want_md5:
+            # Also try `<md5>.mp4` direct filename match before full scan
+            md5_mp4 = f"{want_md5}.mp4"
+            if md5_mp4 in by_nm:
+                matched = by_nm[md5_mp4][-1]
+            else:
+                for cand in all_pool:
+                    if _get_md5(cand) == want_md5:
+                        matched = cand
+                        break
+        return matched
+
+    for idx, (lid, ts, lt, base, sub, sid, xml, _) in enumerate(decoded_rows):
         if t_from is not None and ts < t_from:
             continue
         if t_to is not None and ts > t_to:
             continue
-        base = lt & 0xFFFFFFFF
-        sub = lt >> 32
-        if not (base == 49 and sub == 6):
-            continue
-        total_file_msgs += 1
-        xml = decompress(mc, ct)
-        title = pick_xml(xml, "title", "filename") or f"file_{lid}"
-        want_md5 = pick_xml(xml, "md5").lower()
-        try:
-            want_len = int(pick_xml(xml, "totallen") or 0)
-        except ValueError:
-            want_len = 0
-
-        matched_src = None
-        if want_len > 0 and want_len in candidates_by_size:
-            same_sz = candidates_by_size[want_len]
-            if want_md5:
-                for cand in same_sz:
-                    if _get_md5(cand) == want_md5:
-                        matched_src = cand
-                        break
-            if not matched_src:
-                # Match by stem prefix (handles WeChat duplicate suffix like `方案(1).pdf`)
-                stem_low = os.path.splitext(title)[0].lower()
-                for cand in same_sz:
-                    if os.path.basename(cand).lower().startswith(stem_low):
-                        matched_src = cand
-                        break
-            if not matched_src and len(same_sz) == 1:
-                matched_src = same_sz[0]
-
-        if not matched_src and title.lower() in candidates_by_name:
-            cands = candidates_by_name[title.lower()]
-            if want_md5:
-                matched_src = next((c for c in cands if _get_md5(c) == want_md5), None)
-            if not matched_src:
-                matched_src = cands[-1]
-
-        if not matched_src and want_md5:
-            for cand in all_cached_files:
-                if _get_md5(cand) == want_md5:
-                    matched_src = cand
-                    break
-
-        if not matched_src:
-            continue
 
         sender_wxid = id2name.get(sid, "")
         who = "我" if (inferred_self and sender_wxid == inferred_self) else "对方"
+        time_str = dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
         ts_prefix = dt.datetime.fromtimestamp(ts).strftime("%Y%m%d_%H%M%S")
-        dest_name = f"{ts_prefix}_{who}_{safe_filename(title)}"
-        dest_path = os.path.join(out_files_dir, dest_name)
-        try:
-            shutil.copy2(matched_src, dest_path)
-            exported_count += 1
+
+        # Case 1: Standard WeChat File Attachment (`base == 49, sub == 6`)
+        if base == 49 and sub == 6:
+            total_file_msgs += 1
+            title = pick_xml(xml, "title", "filename") or f"file_{lid}"
+            file_ext_tag = pick_xml(xml, "fileext")
+            if file_ext_tag and not os.path.splitext(title)[1]:
+                title = f"{title}.{file_ext_tag.lstrip('.')}"
+            desc = pick_xml(xml, "des", "descr")
+            want_md5 = pick_xml(xml, "md5").lower()
+            try:
+                want_len = int(pick_xml(xml, "totallen") or 0)
+            except ValueError:
+                want_len = 0
+
+            ctx = _neighbor_text(idx)
+            cat_key, cat_label = classify_wechat_file(title, desc=desc, context=ctx, msg_kind="file")
+            cat_stat = by_category.setdefault(cat_label, {"total": 0, "exported": 0, "uncached": 0})
+            cat_stat["total"] += 1
+
+            matched_src = _match_cached_binary(
+                title, want_md5, want_len, candidates_by_size, candidates_by_name, all_cached_files
+            )
+            ext_low = os.path.splitext(title)[1].lower()
+            if matched_src:
+                dest_dir = out_files_dir if args.flat else os.path.join(out_files_dir, cat_label)
+                os.makedirs(dest_dir, exist_ok=True)
+                dest_name = f"{ts_prefix}_{who}_{safe_filename(title)}"
+                dest_path = os.path.join(dest_dir, dest_name)
+                rel_path = dest_name if args.flat else f"{cat_label}/{dest_name}"
+                try:
+                    shutil.copy2(matched_src, dest_path)
+                    actual_bytes = os.path.getsize(dest_path)
+                    exported_count += 1
+                    cat_stat["exported"] += 1
+                    manifest_files[str(lid)] = {
+                        "file": dest_name,
+                        "rel_path": rel_path,
+                        "orig_name": title,
+                        "ext": ext_low,
+                        "category_key": cat_key,
+                        "category_label": cat_label,
+                        "msg_kind": "file",
+                        "cached": True,
+                        "sender": who,
+                        "time": time_str,
+                        "bytes": actual_bytes,
+                        "md5": want_md5,
+                        "context": ctx,
+                    }
+                    continue
+                except OSError:
+                    pass
+
+            # Record uncached file metadata + classification so manifest & index remain complete
+            cat_stat["uncached"] += 1
             manifest_files[str(lid)] = {
-                "file": dest_name,
+                "file": "",
+                "rel_path": "",
                 "orig_name": title,
+                "ext": ext_low,
+                "category_key": cat_key,
+                "category_label": cat_label,
+                "msg_kind": "file",
+                "cached": False,
                 "sender": who,
-                "time": dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S"),
-                "bytes": os.path.getsize(dest_path),
+                "time": time_str,
+                "bytes": want_len,
+                "md5": want_md5,
+                "context": ctx,
             }
-        except OSError:
-            continue
+
+        # Case 2: WeChat Video Message (`base == 43`)
+        elif base == 43 and max_video_bytes > 0:
+            want_md5 = (pick_xml(xml, "rawmd5") or pick_xml(xml, "md5")).lower()
+            alt_md5 = pick_xml(xml, "md5").lower()
+            try:
+                raw_len = int(pick_xml(xml, "rawlength") or 0)
+            except ValueError:
+                raw_len = 0
+            try:
+                comp_len = int(pick_xml(xml, "length") or 0)
+            except ValueError:
+                comp_len = 0
+            try:
+                play_sec = int(pick_xml(xml, "playlength") or 0)
+            except ValueError:
+                play_sec = 0
+
+            matched_vid = None
+            if raw_len or want_md5:
+                matched_vid = _match_cached_binary("", want_md5, raw_len, vid_by_size, vid_by_name, all_cached_videos)
+            if not matched_vid and (comp_len or alt_md5):
+                matched_vid = _match_cached_binary("", alt_md5, comp_len, vid_by_size, vid_by_name, all_cached_videos)
+
+            # Only count & archive video messages that are locally cached (or within size cap)
+            if matched_vid:
+                try:
+                    v_sz = os.path.getsize(matched_vid)
+                except OSError:
+                    v_sz = 0
+                if 0 < v_sz <= max_video_bytes:
+                    total_video_msgs += 1
+                    ctx = _neighbor_text(idx)
+                    v_title = f"微信视频_{play_sec}s.mp4" if play_sec else "微信视频.mp4"
+                    cat_key, cat_label = classify_wechat_file(v_title, context=ctx, msg_kind="video")
+                    cat_stat = by_category.setdefault(cat_label, {"total": 0, "exported": 0, "uncached": 0})
+                    cat_stat["total"] += 1
+                    dest_dir = out_files_dir if args.flat else os.path.join(out_files_dir, cat_label)
+                    os.makedirs(dest_dir, exist_ok=True)
+                    dest_name = f"{ts_prefix}_{who}_{v_title}"
+                    dest_path = os.path.join(dest_dir, dest_name)
+                    rel_path = dest_name if args.flat else f"{cat_label}/{dest_name}"
+                    try:
+                        shutil.copy2(matched_vid, dest_path)
+                        exported_count += 1
+                        cat_stat["exported"] += 1
+                        manifest_files[str(lid)] = {
+                            "file": dest_name,
+                            "rel_path": rel_path,
+                            "orig_name": v_title,
+                            "ext": ".mp4",
+                            "category_key": cat_key,
+                            "category_label": cat_label,
+                            "msg_kind": "video",
+                            "cached": True,
+                            "sender": who,
+                            "time": time_str,
+                            "bytes": v_sz,
+                            "md5": want_md5 or alt_md5,
+                            "context": ctx,
+                        }
+                    except OSError:
+                        cat_stat["uncached"] += 1
+
+        # Case 3: Shared Articles / Links / Mini-Programs / Merged Chat Records (`base == 49, sub in LINK_SUBTYPES`)
+        elif base == 49 and sub in LINK_SUBTYPES:
+            kind_label = LINK_SUBTYPES[sub]
+            title = pick_xml(xml, "title")
+            desc = pick_xml(xml, "des", "descr")
+            url = pick_xml(xml, "url")
+            if not (title or url):
+                continue
+            total_link_msgs += 1
+            ctx = _neighbor_text(idx)
+            cat_key, cat_label = classify_wechat_file(title or kind_label, desc=desc, context=ctx, msg_kind="link")
+            manifest_links[str(lid)] = {
+                "kind_label": kind_label,
+                "title": title or kind_label,
+                "desc": desc[:200],
+                "url": url,
+                "category_key": cat_key,
+                "category_label": cat_label,
+                "sender": who,
+                "time": time_str,
+                "context": ctx,
+            }
+
+    total_tracked = total_file_msgs + total_video_msgs
+    stats = {
+        "file_msgs": total_file_msgs,
+        "video_msgs": total_video_msgs,
+        "link_msgs": total_link_msgs,
+        "exported": exported_count,
+        "no_local_cache": max(0, total_tracked - exported_count),
+    }
 
     manifest = {
+        "skill_version": SKILL_VERSION,
+        "session": args.session,
+        "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "files": manifest_files,
-        "stats": {
-            "file_msgs": total_file_msgs,
-            "exported": exported_count,
-            "no_local_cache": total_file_msgs - exported_count,
-        },
+        "links": manifest_links,
+        "by_category": by_category,
+        "stats": stats,
     }
-    with open(os.path.join(out_files_dir, "manifest.json"), "w", encoding="utf-8") as f:
+    man_path = os.path.join(out_files_dir, "manifest.json")
+    with open(man_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
 
-    print(
-        f"文件消息: {total_file_msgs} | 已导出原件: {exported_count} | 本地未下载缓存: {total_file_msgs - exported_count}"
+    idx_md_path = ""
+    if manifest_files or manifest_links:
+        idx_md_path = _write_categorized_index_md(
+            out_files_dir,
+            session=args.session,
+            manifest_files=manifest_files,
+            manifest_links=manifest_links,
+            by_category=by_category,
+            stats=stats,
+        )
+
+    cat_summary = "、".join(
+        f"{lbl} {by_category[lbl]['exported']}/{by_category[lbl]['total']}"
+        for _, lbl in CATEGORY_ORDER
+        if lbl in by_category
     )
+    print(
+        f"文件消息: {total_file_msgs} | 缓存视频: {total_video_msgs} | 分享链接/转发: {total_link_msgs} | "
+        f"已分类提取原件: {exported_count} | 本地未下载缓存: {stats['no_local_cache']}"
+        + (f"\n分类归档明细: {cat_summary}" if cat_summary else "")
+    )
+    if idx_md_path:
+        print(f"[OK] 分类归档目录: {out_files_dir}（清单: {idx_md_path}）")
     return 0
 
 

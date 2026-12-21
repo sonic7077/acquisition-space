@@ -20,8 +20,11 @@ from ..security import can_record
 from .ai_pipeline import (
     DEFAULT_SOURCE_TAG_RULES,
     DEFAULT_SUMMARY_SKILL_PROMPT,
+    EXCHANGE_FILE_CATEGORIES,
+    EXCHANGE_FILE_CATEGORY_MAP,
     MEDIA_IMAGE_EXTENSIONS,
     analyze_customer_mindset_and_daily_logs,
+    classify_customer_exchange_file,
     extract_chat_media_references,
     generate_product_recommendation,
     get_owner_manual_context,
@@ -39,7 +42,10 @@ POLICY_CATEGORIES = ('医疗险', '重疾险', '意外险', '定期寿险', '终
 
 ALLOWED_CRM_FILE_EXTS = {
     '.pdf', '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt',
-    '.csv', '.md', '.txt', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.zip',
+    '.csv', '.md', '.txt', '.rtf', '.ofd',
+    '.png', '.jpg', '.jpeg', '.webp', '.gif',
+    '.mp4', '.mov', '.mp3', '.m4a', '.wav',
+    '.zip', '.rar', '.7z',
 }
 MAX_CRM_FILE_BYTES = 20 * 1024 * 1024
 DUPLICATE_CHAT_KB_DOC_TYPES = frozenset({'wechat_daily', 'customer_intent_insight'})
@@ -417,6 +423,25 @@ def save_crm_binary_file(app, db, user, *, filename: str, raw: bytes, customer_i
     return {'file_id': file_id, 'file_name': safe_name, 'bytes': len(raw), 'ext': ext, 'sha256': digest, 'reused': False}
 
 
+def enrich_kb_doc_category(dp: dict[str, Any]) -> dict[str, str]:
+    """Resolve `(file_category, file_category_label)` for any customer KB record (stored or legacy fallback)."""
+    stored_key = str(dp.get('file_category') or '').strip()
+    if stored_key in EXCHANGE_FILE_CATEGORY_MAP:
+        return {
+            'file_category': stored_key,
+            'file_category_label': str(dp.get('file_category_label') or EXCHANGE_FILE_CATEGORY_MAP[stored_key]),
+        }
+    cat_key, cat_label = classify_customer_exchange_file(
+        str(dp.get('file_name') or dp.get('title') or ''),
+        crm_doc_type=str(dp.get('crm_doc_type') or ''),
+        media_kind=str(dp.get('media_kind') or ''),
+        rel_path=str(dp.get('path') or ''),
+        extracted_text=str(dp.get('text') or '')[:800],
+        context_note=str(dp.get('context_note') or ''),
+    )
+    return {'file_category': cat_key, 'file_category_label': cat_label}
+
+
 def archive_customer_exchange_media(
     app,
     db,
@@ -432,14 +457,16 @@ def archive_customer_exchange_media(
     sent_at: str = '',
     context_note: str = '',
     doc_path_override: str = '',
+    category_hint: str = '',
+    rel_path_hint: str = '',
 ) -> tuple[Record, dict[str, Any]]:
-    """Archive an exchanged file or image between user and customer into Shared KB `7-客户档案/<客户名>`."""
+    """Archive an exchanged file or image between user and customer into Shared KB `7-客户档案/<客户名>` with automatic categorization."""
     cp = cust.payload or {}
     wname = str(cp.get('wechat_name') or cp.get('name') or '微信客户')
     safe_fname = PurePosixPath(file_name.replace('\\', '/')).name or '往来附件'
     ext = PurePosixPath(safe_fname).suffix.lower()
-    is_img = ext in MEDIA_IMAGE_EXTENSIONS
-    media_kind = 'image' if is_img else 'file'
+    is_img = ext in MEDIA_IMAGE_EXTENSIONS and 'files/' not in rel_path_hint.replace('\\', '/') and doc_type == 'wechat_image'
+    media_kind = 'image' if (ext in MEDIA_IMAGE_EXTENSIONS) else 'file'
 
     file_meta = existing_file_meta
     if file_meta is None and raw_bytes:
@@ -454,22 +481,35 @@ def archive_customer_exchange_media(
         )
 
     extracted_excerpt = ''
-    if not is_img and raw_bytes and ext in {'.pdf', '.docx', '.txt', '.md', '.csv'}:
+    if ext not in MEDIA_IMAGE_EXTENSIONS and raw_bytes and ext in {'.pdf', '.docx', '.txt', '.md', '.csv'}:
         try:
             extracted_excerpt = text_from(safe_fname, raw_bytes)[:12000].strip()
         except Exception:
             extracted_excerpt = ''
 
+    cat_key, cat_label = classify_customer_exchange_file(
+        safe_fname,
+        crm_doc_type=doc_type,
+        media_kind='image' if is_img else 'file',
+        rel_path=rel_path_hint or doc_path_override,
+        category_hint=category_hint,
+        extracted_text=extracted_excerpt,
+        context_note=context_note,
+    )
+
     time_part = sent_at or business_today()
-    kind_cn = '往来图片' if is_img else '往来文件'
-    title = f'[{sender_label}] {safe_fname}' + (f'（{sent_at[:10]}）' if sent_at else '')
-    doc_path = doc_path_override or f"{'images' if is_img else 'files'}/{sent_at.replace(':', '').replace(' ', '_') + '_' if sent_at else ''}{safe_fname}.md"
+    kind_cn = '往来图片' if cat_key == 'image' else f'往来文件 · {cat_label}'
+    title_tag = f'{sender_label}·{cat_label}' if cat_key != 'image' else sender_label
+    title = f'[{title_tag}] {safe_fname}' + (f'（{sent_at[:10]}）' if sent_at else '')
+    sent_slug = (sent_at.replace(':', '').replace(' ', '_') + '_') if sent_at else ''
+    doc_path = doc_path_override or f"{'images' if cat_key == 'image' else f'files/{cat_label}'}/{sent_slug}{safe_fname}.md"
 
     size_kb = f"{round((file_meta['bytes'] if file_meta else len(raw_bytes or b'')) / 1024, 1)} KB" if (file_meta or raw_bytes) else '待缓存原件'
     body_lines = [
         f'# {kind_cn} — {safe_fname}',
         '',
         f'- **客户微信**：{wname}',
+        f'- **归档分类**：{cat_label}',
         f'- **发送方向**：{sender_label}',
         f'- **发送时间**：{time_part}',
         f'- **文件类型**：{ext.lstrip(".").upper() or "FILE"}（{size_kb}）',
@@ -477,7 +517,7 @@ def archive_customer_exchange_media(
     if context_note:
         body_lines.append(f'- **关联聊天上下文**：{context_note}')
     if not file_meta:
-        body_lines.append('- **原件状态**：微信聊天记录中已识别该文件发送记录（本机微信未缓存原文件，可随时在客户档案补传原件）')
+        body_lines.append('- **原件状态**：微信聊天记录中已识别并分类该文件记录（本机微信未缓存原文件，可随时在客户档案补传原件）')
     if extracted_excerpt:
         body_lines.extend(['', '## 文件内容摘录', extracted_excerpt])
 
@@ -493,6 +533,8 @@ def archive_customer_exchange_media(
         crm_doc_type=doc_type,
         extra_meta={
             'media_kind': media_kind,
+            'file_category': cat_key,
+            'file_category_label': cat_label,
             'crm_file_id': file_meta['file_id'] if file_meta else None,
             'has_binary': bool(file_meta),
             'file_name': safe_fname[:120],
@@ -504,7 +546,7 @@ def archive_customer_exchange_media(
             'context_note': context_note[:200],
         },
     )
-    return kb_doc, dest
+    return kb_doc, {**dest, 'file_category': cat_key, 'file_category_label': cat_label}
 
 
 def get_sync_config_row(db, user) -> Record:
@@ -986,6 +1028,7 @@ def ingest_wechat_daily_to_followups(
         'days_unchanged': 0,
         'kb_docs_written': 0,
         'kb_dirs_created': 0,
+        'file_categories': {},
         'customers': [],
     }
 
@@ -1204,6 +1247,7 @@ def ingest_wechat_daily_to_followups(
                     continue
             merged_meta = {
                 'display_name': (ref_hit.get('file_name') if ref_hit and is_in_files_dir else '') or fn_meta['display_name'],
+                'category_label': (ref_hit.get('category_label') if ref_hit else '') or '',
                 'sent_at': (ref_hit.get('sent_at') if ref_hit else '') or fn_meta['sent_at'],
                 'sender_role': (ref_hit.get('sender_role') if ref_hit else '') or fn_meta['sender_role'],
                 'sender_label': (ref_hit.get('sender_label') if ref_hit else '') or fn_meta['sender_label'],
@@ -1211,6 +1255,7 @@ def ingest_wechat_daily_to_followups(
             }
             selected_media.append((m_entry, merged_meta))
 
+        cust_file_categories: dict[str, int] = {}
         # Keep up to 60 newest exchanged media items per customer sync so large folders sync briskly
         for m_entry, m_meta in selected_media[-60:]:
             raw_b = m_entry.get('raw_bytes')
@@ -1225,9 +1270,10 @@ def ingest_wechat_daily_to_followups(
             ext_low = PurePosixPath(disp_name).suffix.lower()
             if ext_low not in ALLOWED_CRM_FILE_EXTS:
                 continue
-            dtype = 'wechat_image' if ext_low in MEDIA_IMAGE_EXTENSIONS else 'wechat_file'
             rel_key = str(m_entry.get('rel_path') or disp_name).replace('\\', '/')
-            archive_customer_exchange_media(
+            is_in_files = rel_key.startswith('files/') or '/files/' in rel_key
+            dtype = 'wechat_image' if (ext_low in MEDIA_IMAGE_EXTENSIONS and not is_in_files) else 'wechat_file'
+            _, arch_dest = archive_customer_exchange_media(
                 app,
                 db,
                 user,
@@ -1239,8 +1285,12 @@ def ingest_wechat_daily_to_followups(
                 sender_label=m_meta['sender_label'],
                 sent_at=m_meta['sent_at'],
                 context_note=m_meta['context_note'],
-                doc_path_override=f'{rel_key}.md',
+                category_hint=m_meta.get('category_label') or '',
+                rel_path_hint=rel_key,
             )
+            cat_lbl = arch_dest.get('file_category_label') or '往来资料'
+            cust_file_categories[cat_lbl] = cust_file_categories.get(cat_lbl, 0) + 1
+            stats['file_categories'][cat_lbl] = stats['file_categories'].get(cat_lbl, 0) + 1
             archived_filenames.add(disp_name.lower())
             archived_filenames.add(PurePosixPath(rel_key).name.lower())
             cust_media_archived += 1
@@ -1256,7 +1306,7 @@ def ingest_wechat_daily_to_followups(
             fm_ext = PurePosixPath(fm_name).suffix.lower()
             if fm_ext and fm_ext not in ALLOWED_CRM_FILE_EXTS:
                 continue
-            archive_customer_exchange_media(
+            _, arch_dest = archive_customer_exchange_media(
                 app,
                 db,
                 user,
@@ -1268,8 +1318,11 @@ def ingest_wechat_daily_to_followups(
                 sender_label=f_mention['sender_label'],
                 sent_at=f_mention['sent_at'],
                 context_note=f_mention['context_note'],
-                doc_path_override=f"files/{f_mention['sent_at'].replace(':', '').replace(' ', '_')}_{fm_name}.md",
+                category_hint=f_mention.get('category_label') or '',
             )
+            cat_lbl = arch_dest.get('file_category_label') or '往来资料'
+            cust_file_categories[cat_lbl] = cust_file_categories.get(cat_lbl, 0) + 1
+            stats['file_categories'][cat_lbl] = stats['file_categories'].get(cat_lbl, 0) + 1
             archived_filenames.add(fm_name.lower())
             cust_media_archived += 1
             stats['kb_docs_written'] += 1
@@ -1285,6 +1338,7 @@ def ingest_wechat_daily_to_followups(
             'days_updated': cust_days_updated,
             'days_unchanged': cust_days_unchanged,
             'media_archived': cust_media_archived,
+            'file_categories': cust_file_categories,
             'message_count': total_msgs,
             'ai_insight': insight_obj,
         })

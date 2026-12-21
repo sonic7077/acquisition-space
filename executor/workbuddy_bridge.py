@@ -25,7 +25,8 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
-WORKBUDDY_SKILL_VERSION = "1.4.0"
+WORKBUDDY_SKILL_VERSION = "1.5.0"
+WECHAT_DECRYPT_SKILL_VERSION = "1.2.0"
 
 SYNC_TO_CRM_SCRIPT = r'''#!/usr/bin/env python3
 """Zero-dependency local WeChat archive -> CRM incremental pusher for WorkBuddy."""
@@ -444,14 +445,14 @@ def _api_json(method: str, path: str, payload: dict | None = None, *, timeout: i
 TOOLS_SPEC = [
     {
         "name": "crm_install_wechat_decrypt_skill",
-        "description": "当本机 WorkBuddy 尚未安装 wechat-4x-decrypt 微信 4.x 导出技能时，直接通过 MCP 从 CRM 服务端拉取该技能包并自动落盘安装到 ~/.workbuddy/skills/wechat-4x-decrypt/（同时自动检查并补齐 zstandard/pycryptodome/pysilk 依赖）。",
+        "description": "当本机 WorkBuddy 尚未安装或需要升级 wechat-4x-decrypt 微信 4.x 导出技能（v1.2.0：支持语音转写、图片解密导出、其他往来文件十类自动分类归档）时，直接通过 MCP 从 CRM 服务端拉取最新技能包并落盘到 ~/.workbuddy/skills/wechat-4x-decrypt/（自动补齐 zstandard/pycryptodome/pysilk 依赖）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "force": {
                     "type": "boolean",
-                    "description": "即使已安装也强制覆盖更新为最新版（默认 false）",
-                    "default": False,
+                    "description": "即使已安装也强制覆盖升级为最新版（默认 true）",
+                    "default": True,
                 },
                 "install_deps": {
                     "type": "boolean",
@@ -542,9 +543,15 @@ TOOLS_SPEC = [
 def _handle_tool_call(name: str, args: dict) -> dict:
     if name == "crm_install_wechat_decrypt_skill":
         decrypt_dir = SKILL_DIR.parent / "wechat-4x-decrypt"
-        already_existed = (decrypt_dir / "SKILL.md").is_file() and (decrypt_dir / "scripts" / "export_chat.py").is_file()
+        prep_f = decrypt_dir / "scripts" / "prepare_files.py"
+        already_latest = (
+            (decrypt_dir / "SKILL.md").is_file()
+            and (decrypt_dir / "scripts" / "export_chat.py").is_file()
+            and prep_f.is_file()
+            and 'SKILL_VERSION = "1.2.0"' in prep_f.read_text(encoding="utf-8", errors="ignore")
+        )
         written_count = 0
-        if not already_existed or bool(args.get("force", False)):
+        if not already_latest or bool(args.get("force", True)):
             bundle = _api_json("GET", "/api/crm/wechat-sync/decrypt-skill-bundle", timeout=60)
             files_map = bundle.get("files") if isinstance(bundle.get("files"), dict) else {}
             if not files_map:
@@ -587,11 +594,12 @@ def _handle_tool_call(name: str, args: dict) -> dict:
         return {
             "ok": True,
             "installed": True,
-            "already_existed": already_existed,
+            "version": "1.2.0",
+            "already_existed": already_latest,
             "skill_dir": str(decrypt_dir),
             "written_count": written_count,
             "deps_installed": deps_installed,
-            "message": f"wechat-4x-decrypt 技能已就绪（{decrypt_dir}），现在可直接阅读 SKILL.md 执行微信 4.x 聊天记录导出。",
+            "message": f"wechat-4x-decrypt v1.2.0 技能已就绪（{decrypt_dir}），支持语音转写、图片导出与其他往来文件十类自动分类归档。",
         }
 
     if name == "crm_pull_pending_commands":
@@ -1020,7 +1028,17 @@ def get_workbuddy_local_status() -> dict[str, Any]:
     decrypt_skill_dir = skills_root / "wechat-4x-decrypt"
     decrypt_export_py = decrypt_skill_dir / "scripts" / "export_chat.py"
     decrypt_skill_md = decrypt_skill_dir / "SKILL.md"
+    decrypt_prep_files_py = decrypt_skill_dir / "scripts" / "prepare_files.py"
     decrypt_installed = decrypt_export_py.is_file() and decrypt_skill_md.is_file()
+    decrypt_version = ""
+    if decrypt_installed:
+        try:
+            pf_txt = decrypt_prep_files_py.read_text(encoding="utf-8", errors="ignore") if decrypt_prep_files_py.is_file() else ""
+            m_ver = re.search(r'SKILL_VERSION\s*=\s*"([^"]+)"', pf_txt)
+            decrypt_version = m_ver.group(1) if m_ver else "1.1.0"
+        except Exception:
+            decrypt_version = "1.1.0"
+    decrypt_needs_update = bool(decrypt_installed and decrypt_version != WECHAT_DECRYPT_SKILL_VERSION)
 
     wb_app_found = wb_root.is_dir() or (sys_name == "darwin" and Path("/Applications/WorkBuddy.app").exists())
     wechat_cli = shutil.which("wechat-cli") or ""
@@ -1050,7 +1068,7 @@ def get_workbuddy_local_status() -> dict[str, Any]:
     has_token = bool(str(cfg_data.get("sync_token") or "").strip()) and not str(cfg_data.get("sync_token") or "").startswith("<")
     can_direct_export = bool(decrypt_installed or (sys_name.startswith("win") and wx4_by_person.is_file()) or wechat_cli)
     if decrypt_installed:
-        export_hint = "已安装跨平台微信 4.x 导出技能 wechat-4x-decrypt（支持 Windows / macOS、语音转文字与图片内嵌）：在 WorkBuddy 定时任务添加导出指令后，点击 CRM 同步按钮即可按天导入客户跟进并分析客户想法与意图。"
+        export_hint = f"已安装跨平台微信 4.x 导出技能 wechat-4x-decrypt v{decrypt_version}（支持 Windows / macOS、语音转文字、图片解密与其他文件十类智能归档）：在 WorkBuddy 定时任务添加导出指令后，点击 CRM 同步按钮即可按天导入跟进并将往来文件分类归入知识库。"
     elif can_direct_export:
         export_hint = "本机已具备本地微信聊天记录导出能力，导出至保存目录后点击 CRM 同步按钮即可按天导入客户跟进。"
     else:
@@ -1064,6 +1082,9 @@ def get_workbuddy_local_status() -> dict[str, Any]:
         "workbuddy_installed": wb_app_found,
         "workbuddy_dir": str(wb_root),
         "wechat_4x_decrypt_installed": decrypt_installed,
+        "wechat_4x_decrypt_version": decrypt_version,
+        "wechat_4x_decrypt_latest_version": WECHAT_DECRYPT_SKILL_VERSION,
+        "wechat_4x_decrypt_needs_update": decrypt_needs_update,
         "wechat_4x_decrypt_dir": str(decrypt_skill_dir),
         "crm_skill_installed": crm_script.is_file(),
         "crm_skill_version": WORKBUDDY_SKILL_VERSION if crm_script.is_file() else "",
@@ -1303,7 +1324,7 @@ def load_bundled_decrypt_skill_files() -> dict[str, str]:
 
 
 def install_workbuddy_decrypt_skill(files: dict[str, str] | None = None) -> dict[str, Any]:
-    """Install `wechat-4x-decrypt` (v1.1.0) into `~/.workbuddy/skills/wechat-4x-decrypt/`."""
+    """Install/upgrade `wechat-4x-decrypt` (v1.2.0) into `~/.workbuddy/skills/wechat-4x-decrypt/`."""
     skill_files = files if isinstance(files, dict) and files else load_bundled_decrypt_skill_files()
     if not skill_files:
         return {"installed": False, "written_files": [], "reason": "no_bundled_decrypt_files"}
@@ -1354,11 +1375,14 @@ def build_simple_workbuddy_schedule_prompt(
         tag_cli = "--all-tagged"
 
     return (
-        f"请使用 wechat-4x-decrypt 技能，在微信保持登录的状态下，严格只根据「微信通讯录标签」导出 {time_desc} 内 {scope_desc} 的微信聊天记录：\n"
+        f"请使用 wechat-4x-decrypt 技能（v1.2.0），在微信保持登录的状态下，严格只根据「微信通讯录标签」导出 {time_desc} 内 {scope_desc} 的微信聊天记录与往来文件：\n"
         f"1. 【仅按微信标签精准识别】解密数据库后，必须运行 `python scripts/query_contacts_by_tag.py --decrypted-dir decrypted {tag_cli} --json` 从 contact.db（contact_label 表 + contact.extra_buffer 标签关联）精确筛出命中标签的联系人 wxid 与标签列表；严禁使用 query_messages.py --keywords 搜索聊天内容关键词，严禁按备注名或昵称模糊匹配，也不要导出任何群聊或未打该标签的联系人；\n"
-        f"2. 若命中联系人的会话包含语音消息，请按技能规范完成按天语音拼接与 AudioTranscribe 转写回填；\n"
-        f"3. 每位命中标签的客户单独存放在导出根目录 \"{out_dir}\" 下的同名子文件夹中（即 \"{out_dir}/<客户显示名>/与<客户显示名>聊天记录.md\"，调用 export_chat.py 时传 {since_arg_hint} --out-dir \"{out_dir}/<客户显示名>\" --name \"<客户显示名>\" --tags \"<该客户命中的微信标签>\"）；\n"
-        f"4. 导出完成后简要汇报本次按标签命中的客户名称、对应微信标签与消息条数即可。"
+        f"2. 【三大媒体完整处理：语音转写 + 图片解密 + 其他文件分类归档】对每位命中标签的联系人，依次完成：\n"
+        f"   - 语音：运行 prepare_voices.py 并调用 AudioTranscribe 逐天转写回填；\n"
+        f"   - 图片：运行 prepare_images.py 解密 .dat(V2) 图片到 `<客户目录>/images/`；\n"
+        f"   - 其他文件分类整理：运行 prepare_files.py 提取 PDF/Office/视频/压缩包/分享链接，自动按十类业务与文件形态归入 `<客户目录>/files/<分类目录>/` 并生成 `files/文件分类归档清单.md`；\n"
+        f"3. 每位命中标签的客户单独存放在导出根目录 \"{out_dir}\" 下的同名子文件夹中（调用 export_chat.py 时传 {since_arg_hint} --out-dir \"{out_dir}/<客户显示名>\" --name \"<客户显示名>\" --tags \"<该客户命中的微信标签>\"）；\n"
+        f"4. 导出完成后简要汇报本次按标签命中的客户名称、微信标签、消息条数以及分类归档的图片与文件概况即可。"
     )
 
 
@@ -1368,6 +1392,7 @@ _IGNORED_SCAN_DIRS = {
     "voice_wav",
     "voice_days",
     "images",
+    "files",
     ".git",
     "__pycache__",
     ".venv",
@@ -1382,6 +1407,7 @@ _IGNORED_SCAN_FILES = {
     "汇总_按人统计.csv",
     "转写统计.txt",
     "待转录清单.txt",
+    "文件分类归档清单.md",
     "all_keys.json",
     "manifest.json",
 }
@@ -1461,7 +1487,13 @@ def read_local_wechat_export_folder(
     # Also attach recent exchanged media files (`images/` and `files/` inside each customer folder) as base64
     import base64 as _b64
 
-    media_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".csv", ".txt", ".zip"}
+    media_exts = {
+        ".png", ".jpg", ".jpeg", ".webp", ".gif",
+        ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
+        ".csv", ".txt", ".md", ".rtf", ".ofd",
+        ".mp4", ".mov", ".mp3", ".m4a", ".wav",
+        ".zip", ".rar", ".7z",
+    }
     seen_customer_dirs = {fp.parent for fp in candidates if fp.parent != root}
     total_media_bytes = 0
     for cdir in sorted(seen_customer_dirs):
@@ -1470,7 +1502,7 @@ def read_local_wechat_export_folder(
             if not sub_dir.is_dir():
                 continue
             sub_files = [
-                mp for mp in sorted(sub_dir.iterdir())
+                mp for mp in sorted(sub_dir.rglob("*"))
                 if mp.is_file()
                 and not mp.name.startswith(".")
                 and mp.name.lower() not in _IGNORED_SCAN_FILES
@@ -1616,7 +1648,19 @@ def ensure_bundled_skill_on_startup(server_url: str = "") -> None:
         mcp_script = skill_dir / "scripts" / "crm_mcp_server.py"
         decrypt_script = skills_root / "wechat-4x-decrypt" / "scripts" / "export_chat.py"
         tag_script = skills_root / "wechat-4x-decrypt" / "scripts" / "query_contacts_by_tag.py"
-        if not skill_script.is_file() or not mcp_script.is_file() or not decrypt_script.is_file() or not tag_script.is_file():
+        prep_files_script = skills_root / "wechat-4x-decrypt" / "scripts" / "prepare_files.py"
+        has_latest_decrypt = (
+            prep_files_script.is_file()
+            and f'SKILL_VERSION = "{WECHAT_DECRYPT_SKILL_VERSION}"'
+            in prep_files_script.read_text(encoding="utf-8", errors="ignore")
+        )
+        if (
+            not skill_script.is_file()
+            or not mcp_script.is_file()
+            or not decrypt_script.is_file()
+            or not tag_script.is_file()
+            or not has_latest_decrypt
+        ):
             install_workbuddy_crm_skill(server_url=server_url, register_mcp=True)
     except Exception:
         pass

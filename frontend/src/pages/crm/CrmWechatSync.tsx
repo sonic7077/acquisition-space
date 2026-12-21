@@ -106,16 +106,19 @@ function buildWorkbuddyExportPrompt(opts: {
       : `curl -fsSL "${bUrl}" -o ~/.workbuddy/crm_bootstrap.py && python3 ~/.workbuddy/crm_bootstrap.py`
     : "";
   const precheckLine = autoBootstrapCmd
-    ? `0. 【缺失技能自动安装/升级】先检查本机 ~/.workbuddy/skills/wechat-4x-decrypt/scripts/query_contacts_by_tag.py 是否存在：若不存在，请先调用 MCP 工具 crm_install_wechat_decrypt_skill，或直接执行一次 \`${autoBootstrapCmd}\` 自动下载安装/升级该技能与依赖后再继续；若已存在则直接跳过本步。\n`
-    : `0. 【缺失技能自动安装/升级】若本机尚未安装最新版 wechat-4x-decrypt（含 scripts/query_contacts_by_tag.py），请先调用 MCP 工具 crm_install_wechat_decrypt_skill 自动拉取并安装该技能后再继续。\n`;
+    ? `0. 【缺失或旧版技能自动安装/升级】先检查本机 ~/.workbuddy/skills/wechat-4x-decrypt/scripts/prepare_files.py 是否存在且包含 \`SKILL_VERSION = "1.2.0"\`：若不存在或版本较旧，请先调用 MCP 工具 crm_install_wechat_decrypt_skill（传 force=true），或直接执行一次 \`${autoBootstrapCmd}\` 自动下载安装/升级至 v1.2.0 并补齐依赖后再继续；若已是 v1.2.0 则直接跳过本步。\n`
+    : `0. 【缺失或旧版技能自动安装/升级】若本机尚未安装最新版 wechat-4x-decrypt v1.2.0（含 scripts/query_contacts_by_tag.py 与十类文件自动归档 scripts/prepare_files.py），请先调用 MCP 工具 crm_install_wechat_decrypt_skill（force=true）自动拉取并升级该技能后再继续。\n`;
 
   return (
-    `请使用 wechat-4x-decrypt 技能，在微信保持登录的状态下，严格只根据「微信通讯录标签」导出 ${timeDesc} 内 ${scopeDesc} 的微信聊天记录：\n` +
+    `请使用 wechat-4x-decrypt 技能（v1.2.0），在微信保持登录的状态下，严格只根据「微信通讯录标签」导出 ${timeDesc} 内 ${scopeDesc} 的微信聊天记录与往来文件：\n` +
     precheckLine +
     `1. 【仅按微信标签精准识别】解密数据库后，必须运行 \`python scripts/query_contacts_by_tag.py --decrypted-dir decrypted ${tagQueryArg} --json\` 从 contact.db（contact_label 表 + contact.extra_buffer 标签关联）精确筛出打了对应微信标签的联系人 wxid 与标签列表；严禁使用 query_messages.py --keywords 搜索聊天内容关键词，严禁按备注名或昵称模糊匹配，也不要导出任何群聊或未打对应标签的联系人；\n` +
-    `2. 若命中联系人的会话包含语音消息，请按技能规范完成按天语音拼接与 AudioTranscribe 转写回填；\n` +
-    `3. 每位命中标签的客户单独存放在目录 "${outDir}" 下的同名子文件夹中（即 "${outDir}/<客户显示名>/与<客户显示名>聊天记录.md"，调用 export_chat.py 时传 ${sinceArg} --out-dir "${outDir}/<客户显示名>" --name "<客户显示名>" --tags "<该客户命中的微信标签>"）；\n` +
-    `4. 导出完成后简要汇报本次按微信标签命中的客户名称、对应微信标签与消息条数即可。`
+    `2. 【三大媒体完整处理：语音转写 + 图片解密 + 其他文件分类归类整理】对每位命中标签的联系人，依次执行：\n` +
+    `   - 语音转文字：若含语音消息，运行 \`prepare_voices.py\` 并调用 \`AudioTranscribe\` 按天转写回填；\n` +
+    `   - 图片解密配对：运行 \`prepare_images.py\` 解密 .dat(V2) 图片到 \`"${outDir}/<客户显示名>/images/"\`；\n` +
+    `   - 其他往来文件分类整理：运行 \`prepare_files.py ${sinceArg} --out-dir "${outDir}/<客户显示名>"\`，自动提取 PDF/Office/视频/压缩包/分享链接并按十类业务与文件类型归入 \`"${outDir}/<客户显示名>/files/<分类目录>/"\` 及生成 \`文件分类归档清单.md\`；\n` +
+    `3. 每位命中标签的客户单独存放在目录 "${outDir}" 下的同名子文件夹中（调用 export_chat.py 时传 ${sinceArg} --out-dir "${outDir}/<客户显示名>" --name "<客户显示名>" --tags "<该客户命中的微信标签>"）；\n` +
+    `4. 导出完成后简要汇报本次按微信标签命中的客户名称、对应微信标签、消息条数以及分类归档的图片与文件概况即可。`
   );
 }
 
@@ -549,14 +552,16 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
 
   const osDisplay = clientOs === "windows" ? "Windows" : "macOS";
   const decryptInstalled = Boolean(wbStatus?.wechat_4x_decrypt_installed);
+  const decryptVersion = String(wbStatus?.wechat_4x_decrypt_version || "");
+  const decryptNeedsUpdate = Boolean(wbStatus?.wechat_4x_decrypt_needs_update);
   const oneclickInstallerUrl = `/api/crm/wechat-sync/oneclick-installer?os_type=${clientOs}&archive_dir=${encodeURIComponent(saveDir.trim())}`;
 
   return (
     <>
       {/* STEP 1: One-Click Install wechat-4x-decrypt Skill into WorkBuddy */}
       <Card
-        title="第 1 步：一键安装微信 4.x 导出技能到本机 WorkBuddy（只需一次）"
-        subtitle="自动将跨平台 wechat-4x-decrypt 技能（支持 Windows / macOS、语音自动转文字、图片内嵌）安装到 WorkBuddy，无需配置任何密钥或接口"
+        title="第 1 步：一键安装 / 升级微信 4.x 导出技能到本机 WorkBuddy（v1.2.0）"
+        subtitle="自动将跨平台 wechat-4x-decrypt v1.2.0 技能（语音自动转文字 + 图片解密内嵌 + 其他往来文件十类智能分类归档）部署到 WorkBuddy"
         action={
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button onClick={() => void detectBridgeAndStatus()}>
@@ -587,10 +592,14 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             <span className="wb-status-label">
               <Sparkles size={14} /> 微信 4.x 导出技能
             </span>
-            <strong style={{ color: decryptInstalled ? "#0f766e" : undefined }}>
-              {decryptInstalled ? "wechat-4x-decrypt 已安装" : "待一键安装到 WorkBuddy"}
+            <strong style={{ color: decryptInstalled ? (decryptNeedsUpdate ? "#b45309" : "#0f766e") : undefined }}>
+              {decryptInstalled
+                ? decryptNeedsUpdate
+                  ? `已安装 v${decryptVersion}（可升级 v1.2.0）`
+                  : `wechat-4x-decrypt v${decryptVersion || "1.2.0"} 已就绪`
+                : "待一键安装到 WorkBuddy"}
             </strong>
-            <small>支持单聊/群聊导出、SILK/OPUS 语音转文字</small>
+            <small>支持语音转写、图片解密与往来文件十类自动归类</small>
           </div>
           <div className="wb-status-tile">
             <span className="wb-status-label">
@@ -630,9 +639,11 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
               <Wand2 size={15} />{" "}
               {installingSkill
                 ? "正在安装技能到 WorkBuddy…"
-                : decryptInstalled
-                  ? "重新安装 / 更新 wechat-4x-decrypt 技能"
-                  : "一键安装微信导出 Skill 到 WorkBuddy"}
+                : decryptNeedsUpdate
+                  ? "立即升级到 v1.2.0（新增文件分类归档）"
+                  : decryptInstalled
+                    ? "重新安装 / 更新 wechat-4x-decrypt (v1.2.0)"
+                    : "一键安装微信导出 Skill 到 WorkBuddy"}
             </button>
             <button
               type="button"
@@ -879,8 +890,17 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                 <strong>{dailySyncResult.customers_created ?? 0}</strong> 位） · 按天新增跟进{" "}
                 <strong>{dailySyncResult.days_created ?? 0}</strong> 天 · 当日增量更新{" "}
                 <strong>{dailySyncResult.days_updated ?? 0}</strong> 天 · 未变化跳过{" "}
-                <strong>{dailySyncResult.days_unchanged ?? 0}</strong> 天 · 归档往来文件/图片至知识库{" "}
+                <strong>{dailySyncResult.days_unchanged ?? 0}</strong> 天 · 分类归档往来文件/图片至知识库{" "}
                 <strong>{dailySyncResult.kb_docs_written ?? 0}</strong> 份
+                {dailySyncResult.file_categories && Object.keys(dailySyncResult.file_categories).length > 0 && (
+                  <div className="crm-sync-detail-chips" style={{ marginTop: 6 }}>
+                    {Object.entries(dailySyncResult.file_categories as Record<string, number>).map(([catLbl, cnt]) => (
+                      <span key={catLbl} className="crm-chip teal">
+                        {catLbl} {cnt}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {dailySyncResult.message && <div className="crm-row-sub" style={{ marginTop: 4 }}>{dailySyncResult.message}</div>}
               </div>
             </div>

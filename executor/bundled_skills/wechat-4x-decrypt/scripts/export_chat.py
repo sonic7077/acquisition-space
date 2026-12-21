@@ -29,10 +29,14 @@ import re
 import sqlite3
 import sys
 
-import zstandard
+try:
+    import zstandard
+    DZ = zstandard.ZstdDecompressor()
+except ImportError:
+    zstandard = None
+    DZ = None
 
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
-DZ = zstandard.ZstdDecompressor()
 
 SUBTYPE = {
     3: "音乐", 4: "视频链接", 5: "链接", 6: "文件", 19: "合并转发",
@@ -157,6 +161,9 @@ def decompress(v, ct):
         return v
     raw = bytes(v)
     if ct == 4 or raw[:4] == ZSTD_MAGIC:
+        if DZ is None:
+            print("[NG] 遇到 zstd 压缩消息但当前解释器未安装 zstandard，请先执行: python -m pip install zstandard --no-cache-dir", file=sys.stderr)
+            sys.exit(1)
         try:
             return DZ.decompress(raw, max_output_size=1 << 22).decode("utf-8", "replace")
         except Exception:
@@ -215,8 +222,12 @@ def render(lt, content):
         if kind == "引用回复":
             return f"[引用回复] {title or pick(content, 'content')}".strip(), "text"
         if kind == "合并转发":
-            return f"[聊天记录] {title}", "link"
-        if kind in ("链接", "音乐", "视频号"):
+            d_clean = " ".join((desc or "").split())[:120]
+            return f"[聊天记录] {title}" + (f"（{d_clean}）" if d_clean else ""), "link"
+        if kind in ("链接", "视频链接", "音乐", "视频号"):
+            url = pick(content, "url")
+            if url and url.startswith(("http://", "https://")):
+                return f"[{kind}: {title or url}]({url})", "link"
             return f"[{kind}] {title}", "link"
         if kind in ("转账", "红包"):
             return f"[{kind}] {title or desc}", "text"
@@ -257,7 +268,7 @@ main{max-width:820px;margin:0 auto;padding:16px 16px 60px}
 """
 
 
-def write_outputs(msgs, out_dir, name, session, trans_days=0, img_stats=None, wechat_tags=None):
+def write_outputs(msgs, out_dir, name, session, trans_days=0, img_stats=None, wechat_tags=None, file_stats=None, file_by_cat=None):
     me = sum(1 for m in msgs if m["side"] == "me")
     them = sum(1 for m in msgs if m["side"] == "them")
     stem = "与" + re.sub(r'[\\/:*?"<>|]', "_", name) + "聊天记录"
@@ -268,6 +279,15 @@ def write_outputs(msgs, out_dir, name, session, trans_days=0, img_stats=None, we
     if img_stats:
         img_line = (f"> 图片导出：{img_stats.get('exported', 0)}/{img_stats.get('image_msgs', 0)} 张已内嵌"
                     f"（本地无缓存 {img_stats.get('no_local_cache', 0)} 张）")
+    file_line = ""
+    if file_stats and (file_stats.get("file_msgs", 0) + file_stats.get("video_msgs", 0)) > 0:
+        tot_f = file_stats.get("file_msgs", 0) + file_stats.get("video_msgs", 0)
+        cat_desc = "、".join(f"{k} {v.get('total', 0)}份" for k, v in (file_by_cat or {}).items() if v.get("total"))
+        file_line = (
+            f"> 文件分类归档：共 {tot_f} 份（已提取原件 {file_stats.get('exported', 0)} 份"
+            + (f" ｜ {cat_desc}" if cat_desc else "")
+            + "）"
+        )
     tags_clean = [str(t).strip() for t in (wechat_tags or []) if str(t).strip()]
     tag_line = f"> 微信标签：{', '.join(tags_clean)}" if tags_clean else ""
     lines += [line for line in [
@@ -277,6 +297,7 @@ def write_outputs(msgs, out_dir, name, session, trans_days=0, img_stats=None, we
         f"> 消息条数：{len(msgs)}",
         f"> 语音转写：{trans_days} 天素材已回填" if trans_days else "",
         img_line,
+        file_line,
     ] if line] + [""]
     cur = None
     for m in msgs:
@@ -323,6 +344,12 @@ def write_outputs(msgs, out_dir, name, session, trans_days=0, img_stats=None, we
             esc = html.escape(m["img"])
             bubble = (f'<div class="bubble img-bubble"><a href="{esc}" target="_blank">'
                       f'<img src="{esc}" alt="图片" loading="lazy"></a></div>')
+        elif m.get("file_rel"):
+            f_esc = html.escape(m["file_rel"])
+            cat_esc = html.escape(m.get("file_cat") or "文件")
+            name_esc = html.escape(m.get("file_orig") or m["text"])
+            bubble = (f'<div class="bubble"><span class="tag">{cat_esc}</span>'
+                      f'<a href="{f_esc}" target="_blank">{name_esc}</a></div>')
         else:
             bubble = f'<div class="bubble">{tag_html}{html.escape(m["text"])}</div>'
         parts.append(
@@ -346,6 +373,7 @@ def main():
     ap.add_argument("--since", default="", help="起始日期 YYYY-MM-DD")
     ap.add_argument("--until", default="", help="结束日期 YYYY-MM-DD")
     ap.add_argument("--tags", default="", help="联系人微信通讯录标签（逗号分隔；留空自动从 contact.db 解析）")
+    ap.add_argument("--no-files", action="store_true", help="跳过往来文件自动提取与分类归档")
     args = ap.parse_args()
 
     db, table = find_msg_table(args.decrypted_dir, args.session)
@@ -368,9 +396,9 @@ def main():
         except Exception:
             images = {}
 
-    # 往来文件 manifest：若不存在则尝试自动调用同目录 prepare_files.py 提取本地已缓存原文件到 <out-dir>/files/
+    # 往来文件自动提取与分类归档：默认调用同目录 prepare_files.py 将原件按类别归入 <out-dir>/files/<分类>/ 并刷新 manifest.json
     files_man_path = os.path.join(args.out_dir, "files", "manifest.json")
-    if not os.path.exists(files_man_path):
+    if not args.no_files:
         try:
             import subprocess as _sp
             prep_files_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prepare_files.py")
@@ -391,13 +419,18 @@ def main():
                     pf_cmd += ["--since", args.since]
                 if args.until:
                     pf_cmd += ["--until", args.until]
-                _sp.run(pf_cmd, capture_output=True, timeout=60)
+                _sp.run(pf_cmd, capture_output=True, timeout=90)
         except Exception:
             pass
     exported_files = {}
+    file_stats = None
+    file_by_cat = None
     if os.path.exists(files_man_path):
         try:
-            exported_files = json.load(open(files_man_path, encoding="utf-8")).get("files", {})
+            f_doc = json.load(open(files_man_path, encoding="utf-8"))
+            exported_files = f_doc.get("files", {})
+            file_stats = f_doc.get("stats")
+            file_by_cat = f_doc.get("by_category")
         except Exception:
             exported_files = {}
 
@@ -463,11 +496,22 @@ def main():
                 img_rel = "images/" + ent["file"]
                 img_done += 1
 
-        if kind == "file":
-            f_ent = exported_files.get(str(lid))
-            if f_ent and f_ent.get("file"):
-                orig_n = f_ent.get("orig_name") or f_ent["file"]
-                text = f"[文件: {orig_n}](files/{f_ent['file']})"
+        file_rel = ""
+        file_cat = ""
+        file_orig = ""
+        f_ent = exported_files.get(str(lid))
+        if f_ent:
+            file_cat = f_ent.get("category_label") or ""
+            file_orig = f_ent.get("orig_name") or f_ent.get("file") or ""
+            rel_in_files = f_ent.get("rel_path") or f_ent.get("file") or ""
+            is_vid = f_ent.get("msg_kind") == "video"
+            prefix_tag = (f"视频·{file_cat}" if file_cat else "视频") if is_vid else (f"文件·{file_cat}" if file_cat else "文件")
+            if f_ent.get("cached") and rel_in_files:
+                file_rel = f"files/{rel_in_files}"
+                text = f"[{prefix_tag}: {file_orig or rel_in_files}]({file_rel})"
+                kind = "file"
+            elif kind == "file" and file_orig:
+                text = f"[{prefix_tag}] {file_orig}"
 
         msgs.append({
             "ts": ts,
@@ -475,6 +519,9 @@ def main():
             "date": dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d"),
             "sender": sender, "side": side, "kind": kind, "text": text or "（空）",
             "img": img_rel,
+            "file_rel": file_rel,
+            "file_cat": file_cat,
+            "file_orig": file_orig,
         })
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -489,13 +536,34 @@ def main():
     except Exception:
         auto_tags = []
     merged_tags = list(dict.fromkeys([*auto_tags, *explicit_tags]))
-    stem = write_outputs(msgs, args.out_dir, name, args.session, trans_days, img_stats, wechat_tags=merged_tags)
+    stem = write_outputs(
+        msgs,
+        args.out_dir,
+        name,
+        args.session,
+        trans_days,
+        img_stats,
+        wechat_tags=merged_tags,
+        file_stats=file_stats,
+        file_by_cat=file_by_cat,
+    )
+
+    f_stat_txt = ""
+    if file_stats and (file_stats.get("file_msgs", 0) + file_stats.get("video_msgs", 0)) > 0:
+        cat_txt = "、".join(f"{k}:{v.get('exported', 0)}/{v.get('total', 0)}" for k, v in (file_by_cat or {}).items())
+        f_stat_txt = (
+            f"往来文件消息: {file_stats.get('file_msgs', 0)}\n"
+            f"已分类提取原件: {file_stats.get('exported', 0)}\n"
+            f"文件未下载缓存: {file_stats.get('no_local_cache', 0)}\n"
+            + (f"文件分类明细: {cat_txt}\n" if cat_txt else "")
+        )
 
     stat = (f"消息总数: {len(msgs)}\n语音总数: {voice_total}\n"
             f"已回填转写: {voice_done}\n转写缺失: {voice_total - voice_done}\n"
             f"转写素材: {trans_days} 天\n"
             + (f"图片消息: {img_total}\n已内嵌图片: {img_done}\n图片未缓存: {img_total - img_done}\n"
                if img_total else "")
+            + f_stat_txt
             + f"时间范围: {msgs[0]['time']} ~ {msgs[-1]['time']}\n" if msgs else "无消息\n")
     open(os.path.join(args.out_dir, "转写统计.txt"), "w", encoding="utf-8").write(stat)
 

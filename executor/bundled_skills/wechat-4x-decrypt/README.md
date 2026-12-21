@@ -6,6 +6,7 @@
 
 - **语音消息自动转文字**（SILK_V3 与新版 OPUS_RAW_V1 均支持）
 - **图片消息解密并内嵌回原消息位置**（`.dat` V2 → PNG/JPG）
+- **其他往来文件自动提取与十类智能分类归档整理**（PDF / Word / Excel / PPT / 视频 / 压缩包 / 分享链接 → 按业务语义与文件类型自动归入 `files/<分类目录>/` 并生成 `files/文件分类归档清单.md`）
 
 > ⚠️ 仅支持 **Windows / macOS + 微信 4.x**。微信 3.x 请改用 [pywxdump](https://github.com/xaoyaoo/PyWxDump)。
 > ⚠️ 全流程需保持微信运行且已登录——密钥只存在于进程内存，退出即失效。
@@ -95,7 +96,11 @@ python scripts/prepare_voices.py --decrypted-dir decrypted \
 python scripts/prepare_images.py --decrypted-dir decrypted \
   --session <session> --out-dir out --self-wxid <你的 wxid>
 
-# 7. 导出（MD / CSV / HTML，自动回填语音转写 + 内嵌图片）
+# 7. 提取其他往来文件并按业务/类型自动分类归档（export_chat.py 也会默认自动执行）
+python scripts/prepare_files.py --decrypted-dir decrypted \
+  --session <session> --out-dir out --self-wxid <你的 wxid>
+
+# 8. 导出（MD / CSV / HTML，自动回填语音转写 + 内嵌图片 + 内嵌分类文件链接）
 python scripts/export_chat.py --decrypted-dir decrypted \
   --session <session> --out-dir out --name 备注名 \
   --self-wxid <你的 wxid> --trans-dir out/voice_days
@@ -109,7 +114,8 @@ out/
 ├── 转写统计.txt
 ├── voice_wav/        # 逐条解码后的 WAV + index.json
 ├── voice_days/       # 按天拼接的长音频 + manifest.json + trans_*.txt
-└── images/           # 解密后的图片 + manifest.json
+├── images/           # 解密后的图片 + manifest.json
+└── files/            # 按十类自动归档的往来文件子目录（体检与医疗 / 方案与计划书 / 保单与核保理赔 / …）+ 文件分类归档清单.md + manifest.json
 ```
 
 `转写统计.txt` 中「转写缺失」应为 0；「已内嵌图片」与 `prepare_images.py` 报告的「已导出」一致；本地未缓存的图片保留 `[图片]` 占位（微信只缓存看过的一部分图，属正常）。
@@ -121,10 +127,12 @@ out/
 | 脚本 | 作用 |
 |---|---|
 | `scripts/find_wechat.py` | 自动探测微信版本、进程、数据目录、活跃账号（纯标准库） |
+| `scripts/query_contacts_by_tag.py` | 从 `contact.db` 按微信通讯录标签精准筛出目标联系人（纯标准库） |
 | `scripts/query_messages.py` | 在解密结果中按关键词/时间窗列出会话与检索导出（纯标准库） |
 | `scripts/prepare_voices.py` | 解码语音（SILK_V3 ↔ OPUS_RAW_V1）→ 按天拼接长音频 + 时间戳清单 |
 | `scripts/prepare_images.py` | 图片 `.dat` V2 解密 → 转 PNG/JPG → 与消息配对写 manifest |
-| `scripts/export_chat.py` | 导出单会话完整记录（MD/CSV/HTML），回填语音转写、内嵌图片 |
+| `scripts/prepare_files.py` | 其他往来文件/视频/链接提取 → 按十类业务与文件形态归入 `files/<分类>/` 并生成 `文件分类归档清单.md` |
+| `scripts/export_chat.py` | 导出单会话完整记录（MD/CSV/HTML），回填语音转写、内嵌图片与分类文件链接 |
 
 ---
 

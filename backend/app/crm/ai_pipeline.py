@@ -47,7 +47,12 @@ DEFAULT_SUMMARY_SKILL_PROMPT = (
 
 CHAT_EXTENSIONS = {'.md', '.txt', '.csv', '.json'}
 MEDIA_IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.gif'}
-MEDIA_FILE_EXTENSIONS = {'.pdf', '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt', '.csv', '.txt', '.md', '.zip'}
+MEDIA_FILE_EXTENSIONS = {
+    '.pdf', '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt',
+    '.csv', '.txt', '.md', '.rtf', '.ofd',
+    '.mp4', '.mov', '.mp3', '.m4a', '.wav',
+    '.zip', '.rar', '.7z',
+}
 MEDIA_ALL_EXTENSIONS = MEDIA_IMAGE_EXTENSIONS | MEDIA_FILE_EXTENSIONS
 IGNORED_EXPORT_FILENAMES = {
     'index.html',
@@ -57,10 +62,150 @@ IGNORED_EXPORT_FILENAMES = {
     '汇总_按人统计.csv',
     '转写统计.txt',
     '待转录清单.txt',
+    '文件分类归档清单.md',
     'all_keys.json',
     'manifest.json',
 }
 IGNORED_EXPORT_DIRS = {'decrypted', 'wcdb-key-tool', 'voice_wav', 'voice_days', 'images', 'files', '__pycache__', '.git'}
+
+EXCHANGE_FILE_CATEGORIES: list[tuple[str, str]] = [
+    ('image', '往来图片'),
+    ('medical', '体检与医疗'),
+    ('policy', '保单与核保理赔'),
+    ('proposal', '方案与计划书'),
+    ('identity_cert', '身份与资质证件'),
+    ('contract_finance', '合同与财务票据'),
+    ('spreadsheet', '表格与数据'),
+    ('presentation', '演示与讲义'),
+    ('document', '文档与资料'),
+    ('media_av', '音视频与媒体'),
+    ('archive_other', '压缩包与附件'),
+]
+EXCHANGE_FILE_CATEGORY_MAP: dict[str, str] = dict(EXCHANGE_FILE_CATEGORIES)
+EXCHANGE_LABEL_TO_KEY: dict[str, str] = {lbl: key for key, lbl in EXCHANGE_FILE_CATEGORIES}
+
+_EXCHANGE_BUSINESS_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
+    (
+        'medical',
+        (
+            '体检', '病历', '门诊', '住院', '出院', '小结', '超声', 'b超', '彩超',
+            '核磁', 'mri', '病理', '胃镜', '肠镜', '血常规', '尿常规', '生化',
+            '肝功', '肾功', '甲功', '甲状腺', '乳腺', '肺结节', '结节', '囊肿',
+            '息肉', '肌瘤', '心电图', '化验', '检查单', '检查报告', '影像报告',
+            '健康报告', '医学报告', '复查', '诊断', '处方', '就诊', '美年',
+            '爱康', '慈铭', '瑞慈', '胸部ct', '头颅ct', '低剂量ct',
+        ),
+    ),
+    (
+        'policy',
+        (
+            '保单', '电子保单', '保险合同', '批单', '保全', '理赔', '核保',
+            '投保单', '投保确认', '健告', '健康告知', '免责', '保险条款',
+            '产品条款', '条款', '费率表', '现金价值', '退保', '续保', '回执',
+            '受益人', '赔付', '拒赔', '除外', '加费', '平安e生保', '蓝医保',
+            '好医保', '长相安', '尊享e生', '金医保', '人寿', '太平洋保险',
+            '友邦', '同方全球', '中意人寿', '复星联合', '众安', '泰康',
+            '新华保险', '人保',
+        ),
+    ),
+    (
+        'proposal',
+        (
+            '方案', '计划书', '建议书', '保障配置', '家庭配置', '配置表',
+            '测算', '保费测算', '对比表', '产品对比', '保障清单', '保障规划',
+            '家庭保障', '报价方案', '预算规划', '1.0方案', '2.0方案', '配置建议',
+        ),
+    ),
+    (
+        'identity_cert',
+        (
+            '身份证', '户口', '护照', '通行证', '出生证明', '出生医学证明',
+            '结婚证', '营业执照', '在职证明', '工作证明', '收入证明',
+            '银行流水', '工资流水', '银行卡', '资质', '执业证', '资格证',
+            '证书', '认证材料', '授权书', '委托书', '监管截图',
+        ),
+    ),
+    (
+        'contract_finance',
+        (
+            '合同', '协议', '合作协议', '服务协议', '发票', '电子发票',
+            '收据', '账单', '对账单', '报价单', '结算单', '付款回单',
+            '转账凭证', '报销单', '完税证明', '税单',
+        ),
+    ),
+]
+
+
+def classify_customer_exchange_file(
+    file_name: str,
+    *,
+    crm_doc_type: str = '',
+    media_kind: str = '',
+    rel_path: str = '',
+    category_hint: str = '',
+    extracted_text: str = '',
+    context_note: str = '',
+) -> tuple[str, str]:
+    """Classify an exchanged customer file or image into `(file_category, file_category_label)`."""
+    hint = str(category_hint or '').strip()
+    if hint and hint != 'auto':
+        if hint in EXCHANGE_FILE_CATEGORY_MAP:
+            return hint, EXCHANGE_FILE_CATEGORY_MAP[hint]
+        if hint in EXCHANGE_LABEL_TO_KEY:
+            k = EXCHANGE_LABEL_TO_KEY[hint]
+            return k, EXCHANGE_FILE_CATEGORY_MAP[k]
+
+    dtype = str(crm_doc_type or '').strip()
+    if dtype == 'medical_report':
+        return 'medical', EXCHANGE_FILE_CATEGORY_MAP['medical']
+    if dtype in ('policy_file', 'policy_attachment'):
+        return 'policy', EXCHANGE_FILE_CATEGORY_MAP['policy']
+    if dtype in ('proposal', 'proposal_file', 'proposal_attachment', 'product_proposal'):
+        return 'proposal', EXCHANGE_FILE_CATEGORY_MAP['proposal']
+
+    # Check categorized subfolder from `wechat-4x-decrypt` v1.2.0 (`files/<分类目录>/...`)
+    if rel_path:
+        for seg in PurePosixPath(rel_path.replace('\\', '/')).parts:
+            seg_clean = seg.strip()
+            if seg_clean in EXCHANGE_LABEL_TO_KEY:
+                k = EXCHANGE_LABEL_TO_KEY[seg_clean]
+                return k, EXCHANGE_FILE_CATEGORY_MAP[k]
+
+    ext = PurePosixPath(str(file_name or '').replace('\\', '/')).suffix.lower()
+    is_img = media_kind == 'image' or dtype == 'wechat_image' or (ext in MEDIA_IMAGE_EXTENSIONS and 'files/' not in rel_path.replace('\\', '/'))
+    if is_img:
+        return 'image', EXCHANGE_FILE_CATEGORY_MAP['image']
+
+    primary_hay = f'{file_name or ""} {(extracted_text or "")[:800]}'.lower()
+    ctx_hay = (context_note or '').lower()
+
+    if re.search(r'(?<![a-z0-9])ct(?![a-z0-9])', primary_hay) and any(
+        w in primary_hay for w in ('报告', '检查', '影像', '肺', '胸', '头', '腹', '医院')
+    ):
+        return 'medical', EXCHANGE_FILE_CATEGORY_MAP['medical']
+
+    for cat_key, kw_tuple in _EXCHANGE_BUSINESS_KEYWORDS:
+        if any(kw in primary_hay for kw in kw_tuple):
+            return cat_key, EXCHANGE_FILE_CATEGORY_MAP[cat_key]
+
+    if ctx_hay:
+        for cat_key, kw_tuple in _EXCHANGE_BUSINESS_KEYWORDS:
+            if any(kw in ctx_hay for kw in kw_tuple):
+                if ext in {'.mp4', '.mov', '.mp3', '.m4a', '.wav'} and cat_key not in ('medical', 'policy', 'identity_cert'):
+                    break
+                return cat_key, EXCHANGE_FILE_CATEGORY_MAP[cat_key]
+
+    if ext in {'.mp4', '.mov', '.avi', '.mkv', '.mp3', '.m4a', '.wav', '.aac'}:
+        return 'media_av', EXCHANGE_FILE_CATEGORY_MAP['media_av']
+    if ext in {'.xlsx', '.xls', '.csv', '.tsv', '.numbers', '.et'}:
+        return 'spreadsheet', EXCHANGE_FILE_CATEGORY_MAP['spreadsheet']
+    if ext in {'.pptx', '.ppt', '.key', '.dps'}:
+        return 'presentation', EXCHANGE_FILE_CATEGORY_MAP['presentation']
+    if ext in {'.zip', '.rar', '.7z', '.tar', '.gz'}:
+        return 'archive_other', EXCHANGE_FILE_CATEGORY_MAP['archive_other']
+    if ext in {'.pdf', '.docx', '.doc', '.txt', '.md', '.rtf', '.ofd', '.pages', '.wps'} or ext in MEDIA_IMAGE_EXTENSIONS:
+        return 'document', EXCHANGE_FILE_CATEGORY_MAP['document']
+    return 'archive_other', EXCHANGE_FILE_CATEGORY_MAP['archive_other']
 
 
 def get_llm_config(app, db) -> dict[str, str] | None:
@@ -548,14 +693,16 @@ def extract_chat_media_references(raw_text: str) -> dict[str, Any]:
             }
             by_rel[PurePosixPath(rel).name] = by_rel[rel]
 
-        file_link_m = re.search(r'\[文件[：:]\s*([^\]]+)\]\(((?:files|images)/[^)]+)\)', body)
+        file_link_m = re.search(r'\[(?:文件|视频)(?:·([^:\]：]+))?[：:]\s*([^\]]+)\]\(((?:files|images)/[^)]+)\)', body)
         if file_link_m:
-            orig_title = file_link_m.group(1).strip()
-            rel = file_link_m.group(2).strip().replace('\\', '/')
+            cat_hint = (file_link_m.group(1) or '').strip()
+            orig_title = file_link_m.group(2).strip()
+            rel = file_link_m.group(3).strip().replace('\\', '/')
             ctx_note = _neighbor_context(idx)
             info = {
                 'rel_path': rel,
                 'file_name': orig_title or PurePosixPath(rel).name,
+                'category_label': cat_hint,
                 'day': ent['day'],
                 'sent_at': sent_at,
                 'sender_role': s_role,
@@ -566,14 +713,16 @@ def extract_chat_media_references(raw_text: str) -> dict[str, Any]:
             by_rel[PurePosixPath(rel).name] = info
             continue
 
-        plain_file_m = re.match(r'^\[文件\]\s*(.+)$', body)
+        plain_file_m = re.match(r'^\[(?:文件|视频)(?:·([^\]：:]+))?\]\s*(.+)$', body)
         if plain_file_m:
-            fname = plain_file_m.group(1).strip()
+            cat_hint = (plain_file_m.group(1) or '').strip()
+            fname = plain_file_m.group(2).strip()
             # Strip trailing size/desc parentheses if empty or keep clean filename
             clean_fname = re.sub(r'\s+\([^)]*\)\s*$', '', fname).strip() or fname
             if clean_fname:
                 file_mentions.append({
                     'file_name': clean_fname[:120],
+                    'category_label': cat_hint,
                     'day': ent['day'],
                     'sent_at': sent_at,
                     'sender_role': s_role,
@@ -729,7 +878,7 @@ def scan_local_wechat_export_dir(
             if not sub_dir.is_dir():
                 continue
             allowed_exts = MEDIA_ALL_EXTENSIONS if sub_name == 'files' else MEDIA_IMAGE_EXTENSIONS
-            for mp in sorted(sub_dir.iterdir()):
+            for mp in sorted(sub_dir.rglob('*')):
                 if not mp.is_file() or mp.name.startswith('.') or mp.name.lower() in IGNORED_EXPORT_FILENAMES:
                     continue
                 if mp.suffix.lower() not in allowed_exts:
@@ -740,7 +889,7 @@ def scan_local_wechat_export_dir(
                     continue
                 if 0 < sz <= MAX_FILE:
                     media_items.append({
-                        'rel_path': f'{sub_name}/{mp.name}',
+                        'rel_path': mp.relative_to(chat_parent).as_posix(),
                         'file_name': mp.name,
                         'abs_path': str(mp),
                         'bytes': sz,
@@ -808,7 +957,7 @@ def parse_virtual_export_files(
 _DAY_HEADING_RE = re.compile(r'^#{2,4}\s*(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\s*$')
 _INLINE_DATE_RE = re.compile(r'\b(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b')
 _DECRYPT_MSG_LINE_RE = re.compile(r'^\*\*(.+?)\*\*\s+`\d{1,2}:\d{2}(?::\d{2})?`')
-_META_BLOCKQUOTE_RE = re.compile(r'^>\s*(会话|微信标签|标签|时间范围|消息条数|语音转写|图片导出)[：:]')
+_META_BLOCKQUOTE_RE = re.compile(r'^>\s*(会话|微信标签|标签|时间范围|消息条数|语音转写|图片导出|文件分类归档)[：:]')
 
 
 def _norm_ymd(y: str, m: str, d: str) -> str:
