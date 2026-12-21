@@ -185,3 +185,137 @@ read -r _
         "pause\r\n"
     )
     return 'install-workbuddy-crm-sync-Windows.bat', bat.encode('utf-8')
+
+
+def build_workbuddy_bootstrap_python_script(
+    *,
+    server_url: str,
+    sync_token: str,
+    archive_dir: str = '',
+) -> str:
+    """Build a self-contained Python 3 bootstrap script that WorkBuddy can fetch & run in 1 command
+    whenever a customer has NOT installed `wechat-4x-decrypt` or configured MCP yet.
+    """
+    clean_url = (server_url or 'http://127.0.0.1:8787').rstrip('/')
+    zip_bytes = build_workbuddy_skill_zip(
+        server_url=clean_url,
+        sync_token=sync_token,
+        archive_dir=archive_dir,
+    )
+    zip_b64 = base64.b64encode(zip_bytes).decode('ascii')
+    remote_mcp_url = f'{clean_url}/api/crm/mcp'
+
+    return f'''#!/usr/bin/env python3
+"""Zero-manual CRM <-> WorkBuddy Bootstrap: installs `wechat-4x-decrypt` + `crm-wechat-sync` + official MCP."""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import zipfile
+
+ZIP_B64 = "{zip_b64}"
+SERVER_URL = {json.dumps(clean_url)}
+REMOTE_MCP_URL = {json.dumps(remote_mcp_url)}
+SYNC_TOKEN = {json.dumps(sync_token)}
+
+
+def main() -> int:
+    wb_root = Path.home() / ".workbuddy"
+    skill_root = wb_root / "skills"
+    skill_root.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(ZIP_B64))) as zf:
+        zf.extractall(skill_root)
+
+    decrypt_dir = skill_root / "wechat-4x-decrypt"
+    crm_dir = skill_root / "crm-wechat-sync"
+    for py_file in list(decrypt_dir.rglob("*.py")) + list(crm_dir.rglob("*.py")):
+        try:
+            os.chmod(py_file, os.stat(py_file).st_mode | stat.S_IXUSR | stat.S_IXGRP)
+        except OSError:
+            pass
+
+    cfg_path = crm_dir / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {{}}
+    arch_raw = str(cfg.get("archive_dir") or "").strip()
+    if not arch_raw or arch_raw.startswith("<"):
+        arch_path = Path("D:/wx_archive") if os.name == "nt" and Path("D:/").exists() else (Path.home() / "wx_archive")
+    else:
+        arch_path = Path(arch_raw).expanduser()
+    try:
+        arch_path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    cfg["server_url"] = SERVER_URL
+    cfg["sync_token"] = SYNC_TOKEN
+    cfg["archive_dir"] = str(arch_path)
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
+    try:
+        os.chmod(cfg_path, 0o600)
+    except OSError:
+        pass
+
+    # Merge official stdio MCP (`crm-wechat-sync`) into ~/.workbuddy/mcp.json without touching existing servers
+    mcp_cfg_path = wb_root / "mcp.json"
+    doc = {{}}
+    if mcp_cfg_path.is_file():
+        try:
+            parsed = json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                doc = parsed
+        except Exception:
+            doc = {{}}
+    servers = doc.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {{}}
+        doc["mcpServers"] = servers
+    servers["crm-wechat-sync"] = {{
+        "type": "stdio",
+        "command": sys.executable,
+        "args": [str(crm_dir / "scripts" / "crm_mcp_server.py")],
+        "disabled": False,
+    }}
+    mcp_cfg_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
+
+    # Best-effort install Python deps required by wechat-4x-decrypt export scripts
+    missing_pkgs = []
+    for mod_name, pkg_name in (("zstandard", "zstandard"), ("Crypto", "pycryptodome"), ("pysilk", "pysilk")):
+        try:
+            __import__(mod_name)
+        except ImportError:
+            missing_pkgs.append(pkg_name)
+    deps_installed = []
+    if missing_pkgs:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--quiet", "--no-cache-dir", *missing_pkgs],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode == 0:
+                deps_installed = missing_pkgs
+        except Exception:
+            pass
+
+    print(json.dumps({{
+        "ok": True,
+        "wechat_4x_decrypt_dir": str(decrypt_dir),
+        "crm_skill_dir": str(crm_dir),
+        "archive_dir": str(arch_path),
+        "mcp_config_path": str(mcp_cfg_path),
+        "deps_installed": deps_installed,
+        "message": "已成功安装 wechat-4x-decrypt 与 crm-wechat-sync 技能并注册 WorkBuddy 官方 MCP！现在可直接读取 ~/.workbuddy/skills/wechat-4x-decrypt/SKILL.md 执行导出任务。",
+    }}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''

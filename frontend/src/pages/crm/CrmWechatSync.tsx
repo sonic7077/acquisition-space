@@ -74,6 +74,8 @@ function buildWorkbuddyExportPrompt(opts: {
   sinceDate: string;
   tags: string[];
   targetsText: string;
+  bootstrapUrl?: string;
+  clientOs?: "windows" | "macos";
 }): string {
   const outDir = opts.saveDir.trim() || "~/wx_archive";
   const targets = opts.targetsText
@@ -96,8 +98,19 @@ function buildWorkbuddyExportPrompt(opts: {
   if (opts.tags.length > 0) scopeParts.push(`备注、标签或对话内容命中「${opts.tags.join("、")}」的会话`);
   const scopeDesc = scopeParts.length > 0 ? scopeParts.join(" 以及 ") : "所有近期有业务沟通的客户会话";
 
+  const bUrl = (opts.bootstrapUrl || "").trim();
+  const autoBootstrapCmd = bUrl
+    ? opts.clientOs === "windows"
+      ? `curl.exe -fsSL "${bUrl}" -o "%USERPROFILE%\\.workbuddy\\crm_bootstrap.py" && python "%USERPROFILE%\\.workbuddy\\crm_bootstrap.py"`
+      : `curl -fsSL "${bUrl}" -o ~/.workbuddy/crm_bootstrap.py && python3 ~/.workbuddy/crm_bootstrap.py`
+    : "";
+  const precheckLine = autoBootstrapCmd
+    ? `0. 【缺失技能自动安装】先检查本机 ~/.workbuddy/skills/wechat-4x-decrypt/SKILL.md 是否存在：若尚未安装，请先调用 MCP 工具 crm_install_wechat_decrypt_skill，或直接执行一次 \`${autoBootstrapCmd}\` 自动下载安装该技能与依赖后再继续；若已存在则直接跳过本步。\n`
+    : `0. 【缺失技能自动安装】若本机尚未安装 wechat-4x-decrypt 技能，请先调用 MCP 工具 crm_install_wechat_decrypt_skill 自动拉取并安装该技能后再继续。\n`;
+
   return (
     `请使用 wechat-4x-decrypt 技能，在微信保持登录的状态下导出 ${timeDesc} 内 ${scopeDesc} 的微信聊天记录：\n` +
+    precheckLine +
     `1. 若会话包含语音消息，请按技能规范完成按天语音拼接与 AudioTranscribe 转写回填；\n` +
     `2. 每个客户或微信群单独存放在目录 "${outDir}" 下的同名子文件夹中（即 "${outDir}/<客户或群显示名>/与<客户或群显示名>聊天记录.md"，调用 export_chat.py 时传 ${sinceArg} --out-dir "${outDir}/<客户或群显示名>" --name "<客户或群显示名>"）；\n` +
     `3. 导出完成后简要汇报本次导出的客户/群名称与消息条数即可。`
@@ -118,6 +131,8 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [agentProbe, setAgentProbe] = useState<LocalAgentHealthProbe | null>(null);
   const [wbStatus, setWbStatus] = useState<Row | null>(null);
   const [bridgeSource, setBridgeSource] = useState<"agent" | "local_host" | "none">("none");
+  const [bootstrapUrl, setBootstrapUrl] = useState<string>("");
+  const [remoteMcpUrl, setRemoteMcpUrl] = useState<string>("");
 
   // Step 2: Simple export condition builder for WorkBuddy scheduled task
   const [saveDir, setSaveDir] = useState("");
@@ -185,8 +200,12 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   }
 
   function loadAll() {
-    Promise.all([api<Row>("/crm/wechat-sync/config"), api<Row[]>("/crm/wechat-sync/runs")])
-      .then(([configData, runList]) => {
+    Promise.all([
+      api<Row>("/crm/wechat-sync/config"),
+      api<Row[]>("/crm/wechat-sync/runs"),
+      post("/crm/wechat-sync/skill-bundle", {}).catch(() => null),
+    ])
+      .then(([configData, runList, bundleData]) => {
         setCfg(configData);
         if (configData.local_export_dir) setSaveDir((cur) => cur || configData.local_export_dir);
         setFilterMode(configData.filter_mode || "ai_business");
@@ -195,6 +214,8 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         setIncludeGroups(Boolean(configData.include_groups ?? true));
         setSkillPrompt(configData.summary_skill_prompt || "");
         setRuns(Array.isArray(runList) ? runList : []);
+        if (bundleData?.bootstrap_url) setBootstrapUrl(String(bundleData.bootstrap_url));
+        if (bundleData?.remote_mcp_url) setRemoteMcpUrl(String(bundleData.remote_mcp_url));
       })
       .catch((e) => c.notify(getError(e)));
   }
@@ -213,9 +234,45 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         sinceDate,
         tags: selectedTags,
         targetsText,
+        bootstrapUrl,
+        clientOs,
       }),
-    [saveDir, wbStatus?.default_suggested_dir, clientOs, timeMode, lookbackDays, sinceDate, selectedTags, targetsText],
+    [saveDir, wbStatus?.default_suggested_dir, clientOs, timeMode, lookbackDays, sinceDate, selectedTags, targetsText, bootstrapUrl],
   );
+
+  const mcpInstallPrompt = useMemo(() => {
+    const bUrl = bootstrapUrl.trim();
+    const cmd =
+      clientOs === "windows"
+        ? `curl.exe -fsSL "${bUrl}" -o "%USERPROFILE%\\.workbuddy\\crm_bootstrap.py" && python "%USERPROFILE%\\.workbuddy\\crm_bootstrap.py"`
+        : `curl -fsSL "${bUrl}" -o ~/.workbuddy/crm_bootstrap.py && python3 ~/.workbuddy/crm_bootstrap.py`;
+    return (
+      `请帮我在本机安装 CRM 微信 4.x 导出技能（wechat-4x-decrypt）并接入 CRM 官方 MCP：\n` +
+      `1. 若你已连接 crm-wechat-sync / crm-wechat-remote MCP，请直接调用工具 crm_install_wechat_decrypt_skill 自动拉取并安装该技能；\n` +
+      `2. 若尚未接入该 MCP，请直接执行一次命令：\`${cmd}\`（会自动将 wechat-4x-decrypt 装入 ~/.workbuddy/skills/、补齐依赖并注册 ~/.workbuddy/mcp.json）；\n` +
+      `3. 完成后告诉我安装目录与就绪状态即可。`
+    );
+  }, [bootstrapUrl, clientOs]);
+
+  async function handleCopyMcpInstallPrompt() {
+    try {
+      if (bridgeSource === "agent" && agentProbe?.supports_workbuddy_mcp) {
+        const res = await callLocalAgent<Row>("/local/workbuddy/launch", { prompt: mcpInstallPrompt });
+        c.notify(res?.message || "已复制自动安装指令并唤起 WorkBuddy，直接粘贴发送即可让 WorkBuddy 自动装好技能！");
+        return;
+      }
+      if (isLoopbackPage()) {
+        const res = await post("/crm/wechat-sync/local-host/launch-workbuddy", { prompt: mcpInstallPrompt });
+        c.notify(res?.message || "已复制自动安装指令并唤起 WorkBuddy，直接粘贴发送即可让 WorkBuddy 自动装好技能！");
+        return;
+      }
+      await navigator.clipboard?.writeText(mcpInstallPrompt);
+      c.notify("已复制一句话安装指令！直接发给 WorkBuddy，它会自动通过 MCP/自举脚本安装好 wechat-4x-decrypt 技能");
+    } catch {
+      void navigator.clipboard?.writeText(mcpInstallPrompt);
+      c.notify("已复制一句话安装指令，直接发给本机 WorkBuddy 即可自动完成安装");
+    }
+  }
 
   async function handleOneClickInstallSkill() {
     setInstallingSkill(true);
@@ -519,7 +576,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             </span>
             <strong>
               {bridgeSource === "agent"
-                ? `在线 v${agentProbe?.agent_version || "3.6.0"}`
+                ? `在线 v${agentProbe?.agent_version || "3.6.1"}`
                 : bridgeSource === "local_host"
                   ? "本机直连已就绪"
                   : "可选（支持直接选文件夹）"}
@@ -548,6 +605,14 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                   ? "重新安装 / 更新 wechat-4x-decrypt 技能"
                   : "一键安装微信导出 Skill 到 WorkBuddy"}
             </button>
+            <button
+              type="button"
+              onClick={() => void handleCopyMcpInstallPrompt()}
+              disabled={!bootstrapUrl}
+              data-testid="wb-mcp-bootstrap-btn"
+            >
+              <Copy size={14} /> 复制一句话让 WorkBuddy 通过 MCP 自动安装
+            </button>
             <a className="crm-btn-link" href="/api/crm/wechat-sync/skill-package" download>
               <Download size={14} /> 下载 Skill 压缩包 (.zip)
             </a>
@@ -556,6 +621,28 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             </a>
           </div>
         </div>
+
+        {remoteMcpUrl && (
+          <details style={{ marginTop: 10 }}>
+            <summary className="crm-details-summary">
+              客户未装任何本地组件？展开查看远程 Streamable HTTP MCP 接入地址（让 WorkBuddy 通过纯 MCP 协议拉取并安装技能）
+            </summary>
+            <div style={{ marginTop: 8, display: "grid", gap: 6 }}>
+              <div className="crm-row-sub">
+                在客户 WorkBuddy 的 <code>~/.workbuddy/mcp.json</code> 中添加以下远程 HTTP MCP 后，WorkBuddy 即可在无任何本地前置脚本的情况下直接调用{" "}
+                <code>crm_install_wechat_decrypt_skill</code> 通过 MCP 协议传输并落盘安装 <code>wechat-4x-decrypt</code> 技能（第 2 步定时指令也已内置缺失技能首跑自动安装，跳过第 1 步也能自动补装）：
+              </div>
+              <pre className="crm-code-pre" style={{ margin: 0 }}>{`{
+  "mcpServers": {
+    "crm-wechat-remote": {
+      "type": "streamableHttp",
+      "url": "${remoteMcpUrl}"
+    }
+  }
+}`}</pre>
+            </div>
+          </details>
+        )}
       </Card>
 
       {/* STEP 2: Pick Folder + Time/Tags/Group -> Copy into WorkBuddy Scheduled Task */}

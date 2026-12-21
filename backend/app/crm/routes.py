@@ -60,6 +60,7 @@ from .service import (
 from .workbuddy_skill import (
     build_oneclick_installer_script,
     build_skill_files_dict,
+    build_workbuddy_bootstrap_python_script,
     build_workbuddy_skill_zip,
 )
 from executor import workbuddy_bridge
@@ -69,7 +70,16 @@ def register_crm(app, get_db, current, audit, authenticated_user):
     """Attach all parallel CRM routes to the FastAPI application."""
 
     def _auth_cookie_or_sync_token(request: Request, db):
-        token = request.headers.get('x-crm-sync-token') or request.headers.get('X-CRM-Sync-Token')
+        token = (
+            request.headers.get('x-crm-sync-token')
+            or request.headers.get('X-CRM-Sync-Token')
+            or request.query_params.get('token')
+            or ''
+        ).strip()
+        if not token:
+            auth_hdr = (request.headers.get('authorization') or request.headers.get('Authorization') or '').strip()
+            if auth_hdr.lower().startswith('bearer ') and auth_hdr[7:].strip().startswith('crmwx_'):
+                token = auth_hdr[7:].strip()
         if token:
             user = resolve_user_by_sync_token(db, token)
             if not user:
@@ -789,9 +799,41 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             'sync_token': tok['sync_token'],
             'sync_token_prefix': tok['sync_token_prefix'],
             'archive_dir': archive_dir,
+            'bootstrap_url': f"{base_url}/api/crm/wechat-sync/bootstrap.py?token={tok['sync_token']}",
+            'remote_mcp_url': f"{base_url}/api/crm/mcp?token={tok['sync_token']}",
             'files': files,
             'decrypt_files': decrypt_files,
         }
+
+    @app.get('/api/crm/wechat-sync/decrypt-skill-bundle')
+    def get_decrypt_skill_bundle(request: Request, db=Depends(get_db)):
+        """Transmit the bundled `wechat-4x-decrypt` v1.1.0 skill files to local/remote MCP or WorkBuddy."""
+        _auth_cookie_or_sync_token(request, db)
+        decrypt_files = workbuddy_bridge.load_bundled_decrypt_skill_files()
+        return {
+            'ok': True,
+            'skill_name': 'wechat-4x-decrypt',
+            'version': '1.1.0',
+            'target_dir': '~/.workbuddy/skills/wechat-4x-decrypt',
+            'pip_packages': ['zstandard', 'pycryptodome', 'pysilk'],
+            'file_count': len(decrypt_files),
+            'files': decrypt_files,
+        }
+
+    @app.get('/api/crm/wechat-sync/bootstrap.py')
+    def get_workbuddy_bootstrap_script(request: Request, archive_dir: str = '', db=Depends(get_db)):
+        """Self-bootstrapping Python installer fetched by WorkBuddy when `wechat-4x-decrypt` is not yet installed."""
+        user, _ = _auth_cookie_or_sync_token(request, db)
+        cfg_row = get_sync_config_row(db, user)
+        tok = ensure_sync_token(app, db, user)
+        resolved_dir = str(archive_dir or (cfg_row.payload or {}).get('local_export_dir') or '').strip()
+        base_url = str(request.base_url).rstrip('/')
+        code = build_workbuddy_bootstrap_python_script(
+            server_url=base_url,
+            sync_token=tok['sync_token'],
+            archive_dir=resolved_dir,
+        )
+        return Response(content=code.encode('utf-8'), media_type='text/x-python; charset=utf-8')
 
     @app.get('/api/crm/wechat-sync/oneclick-installer')
     def download_oneclick_installer(
@@ -1298,3 +1340,199 @@ def register_crm(app, get_db, current, audit, authenticated_user):
     def crm_bot_record_schedule_run(sched_id: str, request: Request, data: dict, db=Depends(get_db)):
         user, _ = _auth_cookie_or_sync_token(request, db)
         return record_wb_schedule_run(db, user, sched_id, data or {})
+
+    # --- Official Streamable HTTP Remote MCP Server (`/api/crm/mcp`) ---
+    # Allows Tencent WorkBuddy (`"type": "streamableHttp"` or `"type": "http"`) to connect to CRM directly
+    # with ZERO local scripts pre-installed, and transmit/install `wechat-4x-decrypt` over MCP!
+    _REMOTE_MCP_TOOLS = [
+        {
+            'name': 'crm_install_wechat_decrypt_skill',
+            'description': '当客户本机 WorkBuddy 尚未安装 wechat-4x-decrypt 微信 4.x 导出技能时，通过 MCP 传输完整的 wechat-4x-decrypt v1.1.0 技能文件包与一键自装命令，让 WorkBuddy 自动将该技能落盘安装到 ~/.workbuddy/skills/wechat-4x-decrypt/。',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'include_file_contents': {
+                        'type': 'boolean',
+                        'description': '是否在 MCP 响应中直接附带全部 9 个技能文件源码（默认 true）',
+                        'default': True,
+                    },
+                },
+            },
+        },
+        {
+            'name': 'crm_push_daily_wechat_chats',
+            'description': '将导出的客户微信聊天记录直接通过 MCP 传输给 CRM：系统自动按天（YYYY-MM-DD）导入「客户档案与跟进」，并深度分析客户的想法思路与真实沟通意图，同时归档至共享知识库 7-客户档案。',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'wechat_name': {'type': 'string', 'description': '客户微信显示名或群名'},
+                    'wechat_id': {'type': 'string', 'description': '客户 wxid 或群 @chatroom ID（可选）'},
+                    'wechat_tags': {'type': 'array', 'items': {'type': 'string'}, 'description': '客户标签（可选）'},
+                    'raw_text': {'type': 'string', 'description': '聊天记录全文（支持 wechat-4x-decrypt 导出的 Markdown / CSV / 纯文本）'},
+                    'since_date': {'type': 'string', 'description': '起始日期 YYYY-MM-DD（可选）'},
+                },
+                'required': ['wechat_name', 'raw_text'],
+            },
+        },
+        {
+            'name': 'crm_pull_pending_commands',
+            'description': '拉取 CRM 网页端下发的待执行微信导出/同步指令与约定导出目录配置。',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'claim': {'type': 'boolean', 'default': True},
+                },
+            },
+        },
+        {
+            'name': 'crm_report_command_result',
+            'description': '向 CRM 回报指令执行完成状态与摘要。',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'command_id': {'type': 'string'},
+                    'status': {'type': 'string', 'enum': ['succeeded', 'failed']},
+                    'result_summary': {'type': 'string'},
+                },
+                'required': ['command_id', 'status', 'result_summary'],
+            },
+        },
+        {
+            'name': 'crm_query_customer_archive',
+            'description': '按微信名称查询 CRM 客户档案、想法意图洞察与已登记保单。',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {'wechat_name': {'type': 'string'}},
+                'required': ['wechat_name'],
+            },
+        },
+    ]
+
+    @app.get('/api/crm/mcp')
+    def crm_remote_mcp_get():
+        # Per MCP Streamable HTTP spec, return 405 when server does not open an unsolicited SSE stream
+        return Response(status_code=405, content='Method Not Allowed')
+
+    @app.post('/api/crm/mcp')
+    def crm_remote_mcp_post(request: Request, msg: dict, db=Depends(get_db)):
+        import json as _json
+
+        user, _ = _auth_cookie_or_sync_token(request, db)
+        method = str(msg.get('method') or '')
+        msg_id = msg.get('id')
+        params = msg.get('params') if isinstance(msg.get('params'), dict) else {}
+
+        # JSON-RPC notifications (no `id`) receive HTTP 202 Accepted per MCP Streamable HTTP spec
+        if msg_id is None:
+            return Response(status_code=202)
+
+        if method == 'initialize':
+            client_ver = str(params.get('protocolVersion') or '2024-11-05')
+            return {
+                'jsonrpc': '2.0',
+                'id': msg_id,
+                'result': {
+                    'protocolVersion': client_ver,
+                    'capabilities': {'tools': {'listChanged': False}},
+                    'serverInfo': {'name': 'crm-wechat-remote-mcp', 'version': '1.4.0'},
+                },
+            }
+
+        if method == 'ping':
+            return {'jsonrpc': '2.0', 'id': msg_id, 'result': {}}
+
+        if method == 'tools/list':
+            return {'jsonrpc': '2.0', 'id': msg_id, 'result': {'tools': _REMOTE_MCP_TOOLS}}
+
+        if method == 'tools/call':
+            tname = str(params.get('name') or '')
+            targs = params.get('arguments') if isinstance(params.get('arguments'), dict) else {}
+            try:
+                if tname == 'crm_install_wechat_decrypt_skill':
+                    tok = ensure_sync_token(app, db, user)
+                    cfg_row = get_sync_config_row(db, user)
+                    base_url = str(request.base_url).rstrip('/')
+                    b_url = f"{base_url}/api/crm/wechat-sync/bootstrap.py?token={tok['sync_token']}"
+                    decrypt_files = workbuddy_bridge.load_bundled_decrypt_skill_files()
+                    include_files = bool(targs.get('include_file_contents', True))
+                    payload = {
+                        'ok': True,
+                        'skill_name': 'wechat-4x-decrypt',
+                        'version': '1.1.0',
+                        'target_dir': '~/.workbuddy/skills/wechat-4x-decrypt',
+                        'configured_export_dir': (cfg_row.payload or {}).get('local_export_dir') or '~/wx_archive',
+                        'pip_packages': ['zstandard', 'pycryptodome', 'pysilk'],
+                        'recommended_one_line_install': {
+                            'macos_linux': f'curl -fsSL "{b_url}" -o ~/.workbuddy/crm_bootstrap.py && python3 ~/.workbuddy/crm_bootstrap.py',
+                            'windows': f'curl.exe -fsSL "{b_url}" -o "%USERPROFILE%\\.workbuddy\\crm_bootstrap.py" && python "%USERPROFILE%\\.workbuddy\\crm_bootstrap.py"',
+                        },
+                        'agent_instruction': (
+                            '请优先在本机执行 recommended_one_line_install 中的一条命令（3秒内自动将 wechat-4x-decrypt 与本地 MCP 完整落盘并安装依赖），'
+                            '或直接将下方 files 字典中的各个文件按相对路径写入 ~/.workbuddy/skills/wechat-4x-decrypt/ 目录后，读取 SKILL.md 继续导出聊天记录。'
+                        ),
+                        'file_count': len(decrypt_files),
+                        'files': decrypt_files if include_files else {k: f'<{len(v)} chars>' for k, v in decrypt_files.items()},
+                    }
+                elif tname == 'crm_push_daily_wechat_chats':
+                    wname = str(targs.get('wechat_name') or '').strip()
+                    rtext = str(targs.get('raw_text') or '').strip()
+                    if not wname or not rtext:
+                        raise ValueError('请提供 wechat_name 与 raw_text')
+                    conv = normalize_conversation_item({
+                        'wechat_name': wname,
+                        'wechat_id': str(targs.get('wechat_id') or ''),
+                        'wechat_tags': targs.get('wechat_tags') or [],
+                        'raw_text': rtext,
+                        'file_name': f'与{wname}聊天记录.md',
+                    })
+                    payload = ingest_wechat_daily_to_followups(
+                        app,
+                        db,
+                        user,
+                        [conv],
+                        channel='workbuddy_mcp',
+                        since_date=str(targs.get('since_date') or ''),
+                        force=True,
+                        audit_fn=audit,
+                    )
+                elif tname == 'crm_pull_pending_commands':
+                    cfg_p = get_sync_config_row(db, user).payload or {}
+                    pulled = pull_wb_commands_for_bot(db, user, dispatch_via='any', claim=bool(targs.get('claim', True)))
+                    payload = {**pulled, 'configured_export_dir': cfg_p.get('local_export_dir') or '~/wx_archive'}
+                elif tname == 'crm_report_command_result':
+                    cid = str(targs.get('command_id') or '').strip()
+                    payload = report_wb_command_result(db, user, cid, {**targs, 'executor_source': 'workbuddy_remote_mcp'})
+                elif tname == 'crm_query_customer_archive':
+                    qname = str(targs.get('wechat_name') or '').strip()
+                    cust = find_customer_by_wechat(db, user, qname)
+                    payload = (
+                        {'found': False, 'message': f'未找到客户「{qname}」'}
+                        if not cust
+                        else {'found': True, 'customer': as_record(cust)}
+                    )
+                else:
+                    raise ValueError(f'未知 MCP 工具: {tname}')
+
+                return {
+                    'jsonrpc': '2.0',
+                    'id': msg_id,
+                    'result': {
+                        'content': [{'type': 'text', 'text': _json.dumps(payload, ensure_ascii=False, indent=2)}],
+                        'isError': False,
+                    },
+                }
+            except Exception as exc:
+                return {
+                    'jsonrpc': '2.0',
+                    'id': msg_id,
+                    'result': {
+                        'content': [{'type': 'text', 'text': _json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False)}],
+                        'isError': True,
+                    },
+                }
+
+        return {
+            'jsonrpc': '2.0',
+            'id': msg_id,
+            'error': {'code': -32601, 'message': f'Method not found: {method}'},
+        }

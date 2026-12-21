@@ -2052,7 +2052,7 @@ def test_agent_version_reporting_remote_self_upgrade_and_offline_script(tmp_path
     from backend.app.operations.agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
     from executor.vcat_agent import AGENT_VERSION
 
-    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.6.0"
+    assert AGENT_VERSION == CURRENT_AGENT_VERSION == "3.6.1"
     expected_bytes, expected_sha = read_current_agent_script()
 
     mcp_srv, mcp_url, _ = start_mock_mcp_server()
@@ -2874,7 +2874,7 @@ def test_vcat_launch_repair_action_and_deploy_config_download_url(tmp_path, monk
     app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
     cfg = admin.get("/api/ops/agent/deploy-config").json()
     assert cfg["vcat_download_url"] == "https://baoteyun.com/vcat"
-    assert cfg["latest_agent_version"] == "3.6.0"
+    assert cfg["latest_agent_version"] == "3.6.1"
 
     monkeypatch.setenv("VCAT_DOWNLOAD_URL", "https://custom.example.com/vcat-download")
     cfg_custom = admin.get("/api/ops/agent/deploy-config").json()
@@ -3066,7 +3066,7 @@ def test_gui_hot_upgrade_single_file_embeds_workbuddy_bridge_without_fallback(tm
     try:
         loaded = desktop_mod._load_vcat_agent_module(state_dir=iso_state)
         assert loaded is not fake_bundled, "Overlay fell back to bundled v3.2.2!"
-        assert loaded.AGENT_VERSION == CURRENT_AGENT_VERSION == "3.6.0"
+        assert loaded.AGENT_VERSION == CURRENT_AGENT_VERSION == "3.6.1"
         assert loaded.workbuddy_bridge is not None
         assert callable(getattr(loaded.workbuddy_bridge, "open_native_directory_picker", None))
         assert callable(getattr(loaded.workbuddy_bridge, "install_workbuddy_crm_skill", None))

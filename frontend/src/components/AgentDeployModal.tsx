@@ -532,7 +532,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
               </div>
               {installerMeta?.sha256 && (
                 <small className="muted">
-                  版本 v{installerMeta.version || config?.latest_agent_version || "3.6.0"} · SHA-256: <code>{String(installerMeta.sha256).slice(0, 16)}…</code>
+                  版本 v{installerMeta.version || config?.latest_agent_version || "3.6.1"} · SHA-256: <code>{String(installerMeta.sha256).slice(0, 16)}…</code>
                 </small>
               )}
             </div>

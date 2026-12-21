@@ -590,3 +590,106 @@ def test_wechat_4x_decrypt_daily_followup_import_and_customer_intent_analysis(tm
         re_resp = admin.post(f'/api/crm/customers/{cust_id}/analyze-intent')
         assert re_resp.status_code == 200, re_resp.text
         assert re_resp.json()['ai_insight']['thought_process']
+
+
+def test_missing_skill_transmission_via_remote_http_mcp_and_bootstrap(tmp_path, monkeypatch):
+    """Verify how CRM transmits & installs `wechat-4x-decrypt` into WorkBuddy when a customer has NOT installed the skill yet:
+    1) Remote Streamable HTTP MCP (`/api/crm/mcp?token=...`) `crm_install_wechat_decrypt_skill` & `crm_push_daily_wechat_chats`
+    2) Local MCP pull endpoint (`/api/crm/wechat-sync/decrypt-skill-bundle`)
+    3) Self-bootstrapping script (`/api/crm/wechat-sync/bootstrap.py?token=...`) installing into fresh `~/.workbuddy/`
+    """
+    import json
+    from pathlib import Path
+    import subprocess
+
+    app = create_app(tmp_path / 'data')
+    with TestClient(app) as admin:
+        _login(admin)
+        bundle = admin.post('/api/crm/wechat-sync/skill-bundle', json={'archive_dir': str(tmp_path / 'wx_box')}).json()
+        token = bundle['sync_token']
+        assert f'/api/crm/mcp?token={token}' in bundle['remote_mcp_url']
+        assert f'/api/crm/wechat-sync/bootstrap.py?token={token}' in bundle['bootstrap_url']
+
+        # 1. Unauthenticated client using ONLY `?token=` hits Remote Streamable HTTP MCP `/api/crm/mcp`
+        anon = TestClient(app)
+        init_res = anon.post(
+            f'/api/crm/mcp?token={token}',
+            json={'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26'}},
+        )
+        assert init_res.status_code == 200
+        assert init_res.json()['result']['serverInfo']['name'] == 'crm-wechat-remote-mcp'
+
+        # Notification without `id` -> HTTP 202 Accepted per Streamable HTTP MCP spec
+        notif_res = anon.post(f'/api/crm/mcp?token={token}', json={'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+        assert notif_res.status_code == 202
+
+        tools_res = anon.post(f'/api/crm/mcp?token={token}', json={'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
+        tool_names = [t['name'] for t in tools_res.json()['result']['tools']]
+        assert 'crm_install_wechat_decrypt_skill' in tool_names
+        assert 'crm_push_daily_wechat_chats' in tool_names
+
+        # Call `crm_install_wechat_decrypt_skill` over Remote HTTP MCP -> receives full 9-file `wechat-4x-decrypt` package!
+        call_install = anon.post(
+            f'/api/crm/mcp?token={token}',
+            json={
+                'jsonrpc': '2.0',
+                'id': 3,
+                'method': 'tools/call',
+                'params': {'name': 'crm_install_wechat_decrypt_skill', 'arguments': {'include_file_contents': True}},
+            },
+        )
+        assert call_install.status_code == 200
+        install_payload = json.loads(call_install.json()['result']['content'][0]['text'])
+        assert install_payload['ok'] is True
+        assert install_payload['skill_name'] == 'wechat-4x-decrypt'
+        assert install_payload['file_count'] >= 9
+        assert 'SKILL.md' in install_payload['files']
+        assert 'scripts/export_chat.py' in install_payload['files']
+
+        # Call `crm_push_daily_wechat_chats` over Remote HTTP MCP -> splits by day & creates daily follow-ups + intent insight!
+        call_push = anon.post(
+            f'/api/crm/mcp?token={token}',
+            json={
+                'jsonrpc': '2.0',
+                'id': 4,
+                'method': 'tools/call',
+                'params': {
+                    'name': 'crm_push_daily_wechat_chats',
+                    'arguments': {
+                        'wechat_name': '周总_MCP直传',
+                        'raw_text': (
+                            '## 2026-12-19\n**周总_MCP直传** `10:00:00`  想咨询企业团险和家庭重疾险，预算3万。\n'
+                            '## 2026-12-20\n**周总_MCP直传** `15:20:00`  发一下对比方案吧，合适下周投保。\n'
+                        ),
+                    },
+                },
+            },
+        )
+        push_payload = json.loads(call_push.json()['result']['content'][0]['text'])
+        assert push_payload['customers_synced'] == 1
+        assert push_payload['days_created'] == 2
+
+        # 2. Verify `/api/crm/wechat-sync/decrypt-skill-bundle` for local stdio MCP pull
+        dsb = anon.get('/api/crm/wechat-sync/decrypt-skill-bundle', headers={'X-CRM-Sync-Token': token})
+        assert dsb.status_code == 200
+        assert 'scripts/export_chat.py' in dsb.json()['files']
+
+        # 3. Verify `bootstrap.py` on a clean fake HOME with NO skills installed yet
+        boot_resp = anon.get(f'/api/crm/wechat-sync/bootstrap.py?token={token}')
+        assert boot_resp.status_code == 200
+        fake_home = tmp_path / 'fresh_customer_home'
+        fake_home.mkdir()
+        boot_file = tmp_path / 'crm_bootstrap.py'
+        boot_file.write_text(boot_resp.text, encoding='utf-8')
+
+        monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: type('R', (), {'returncode': 0, 'stdout': '', 'stderr': ''})())
+        monkeypatch.setattr(Path, 'home', classmethod(lambda cls: fake_home))
+        ns: dict = {'__name__': '__not_main__'}
+        exec(compile(boot_resp.text, 'crm_bootstrap.py', 'exec'), ns)
+        rc = ns['main']()
+        assert rc == 0
+        assert (fake_home / '.workbuddy' / 'skills' / 'wechat-4x-decrypt' / 'SKILL.md').is_file()
+        assert (fake_home / '.workbuddy' / 'skills' / 'wechat-4x-decrypt' / 'scripts' / 'export_chat.py').is_file()
+        assert (fake_home / '.workbuddy' / 'skills' / 'crm-wechat-sync' / 'scripts' / 'crm_mcp_server.py').is_file()
+        mcp_doc = json.loads((fake_home / '.workbuddy' / 'mcp.json').read_text(encoding='utf-8'))
+        assert 'crm-wechat-sync' in mcp_doc['mcpServers']

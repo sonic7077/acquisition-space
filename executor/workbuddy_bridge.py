@@ -25,7 +25,7 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
-WORKBUDDY_SKILL_VERSION = "1.3.0"
+WORKBUDDY_SKILL_VERSION = "1.4.0"
 
 SYNC_TO_CRM_SCRIPT = r'''#!/usr/bin/env python3
 """Zero-dependency local WeChat archive -> CRM incremental pusher for WorkBuddy."""
@@ -388,14 +388,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
-SERVER_INFO = {"name": "crm-wechat-sync", "version": "1.3.0"}
+SERVER_INFO = {"name": "crm-wechat-sync", "version": "1.4.0"}
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SKILL_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = SKILL_DIR / "config.json"
@@ -440,6 +442,25 @@ def _api_json(method: str, path: str, payload: dict | None = None, *, timeout: i
 
 
 TOOLS_SPEC = [
+    {
+        "name": "crm_install_wechat_decrypt_skill",
+        "description": "当本机 WorkBuddy 尚未安装 wechat-4x-decrypt 微信 4.x 导出技能时，直接通过 MCP 从 CRM 服务端拉取该技能包并自动落盘安装到 ~/.workbuddy/skills/wechat-4x-decrypt/（同时自动检查并补齐 zstandard/pycryptodome/pysilk 依赖）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "force": {
+                    "type": "boolean",
+                    "description": "即使已安装也强制覆盖更新为最新版（默认 false）",
+                    "default": False,
+                },
+                "install_deps": {
+                    "type": "boolean",
+                    "description": "自动安装缺失的 Python 导出依赖包（默认 true）",
+                    "default": True,
+                },
+            },
+        },
+    },
     {
         "name": "crm_pull_pending_commands",
         "description": "从获客空间 CRM 网页端拉取待执行的微信导出/归纳指令（含标签、客户名/群名、起始日期、保存目录和完整提示词）以及生效中的定时同步规则。",
@@ -519,6 +540,60 @@ TOOLS_SPEC = [
 
 
 def _handle_tool_call(name: str, args: dict) -> dict:
+    if name == "crm_install_wechat_decrypt_skill":
+        decrypt_dir = SKILL_DIR.parent / "wechat-4x-decrypt"
+        already_existed = (decrypt_dir / "SKILL.md").is_file() and (decrypt_dir / "scripts" / "export_chat.py").is_file()
+        written_count = 0
+        if not already_existed or bool(args.get("force", False)):
+            bundle = _api_json("GET", "/api/crm/wechat-sync/decrypt-skill-bundle", timeout=60)
+            files_map = bundle.get("files") if isinstance(bundle.get("files"), dict) else {}
+            if not files_map:
+                raise RuntimeError("CRM 服务端返回的 wechat-4x-decrypt 技能包为空")
+            for rel_path, content in files_map.items():
+                clean_rel = str(rel_path).replace("\\", "/").lstrip("/")
+                if not clean_rel or ".." in clean_rel.split("/"):
+                    continue
+                target = decrypt_dir / clean_rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(str(content), encoding="utf-8")
+                if clean_rel.endswith(".py"):
+                    try:
+                        os.chmod(target, os.stat(target).st_mode | stat.S_IXUSR | stat.S_IXGRP)
+                    except OSError:
+                        pass
+                written_count += 1
+
+        deps_installed = []
+        if bool(args.get("install_deps", True)):
+            missing = []
+            for mod_name, pkg_name in (("zstandard", "zstandard"), ("Crypto", "pycryptodome"), ("pysilk", "pysilk")):
+                try:
+                    __import__(mod_name)
+                except ImportError:
+                    missing.append(pkg_name)
+            if missing:
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, "-m", "pip", "install", "--quiet", "--no-cache-dir", *missing],
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                    if proc.returncode == 0:
+                        deps_installed = missing
+                except Exception:
+                    pass
+
+        return {
+            "ok": True,
+            "installed": True,
+            "already_existed": already_existed,
+            "skill_dir": str(decrypt_dir),
+            "written_count": written_count,
+            "deps_installed": deps_installed,
+            "message": f"wechat-4x-decrypt 技能已就绪（{decrypt_dir}），现在可直接阅读 SKILL.md 执行微信 4.x 聊天记录导出。",
+        }
+
     if name == "crm_pull_pending_commands":
         return _api_json(
             "POST",
