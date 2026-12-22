@@ -21,7 +21,7 @@ from executor import vcat_agent
 
 
 def test_version_alignment_and_single_file_hot_upgrade_embeds_skill_runtime(tmp_path: Path):
-    assert vcat_agent.AGENT_VERSION == CURRENT_AGENT_VERSION == "3.7.0"
+    assert vcat_agent.AGENT_VERSION == CURRENT_AGENT_VERSION == "3.7.1"
 
     raw_bytes, sha256_hex = read_current_agent_script()
     assert len(raw_bytes) > 50_000
@@ -42,7 +42,7 @@ def test_version_alignment_and_single_file_hot_upgrade_embeds_skill_runtime(tmp_
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        assert mod.AGENT_VERSION == "3.7.0"
+        assert mod.AGENT_VERSION == "3.7.1"
         assert mod._skill_runtime is not None
         pm = mod._skill_runtime.PluginManager(tmp_path / "state")
         assert pm.list_installed() == {}

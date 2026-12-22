@@ -23,6 +23,17 @@ from ..db import AgentCommand, AgentPairCode, ExecutorNode, PlatformAccount, Pub
 from ..local_workshop.demo_storage import get_workshop_cos_client
 from ..local_workshop.packs import PACK_DOWNLOAD_SEMAPHORE, load_pack_catalog, parse_range_header, resolve_pack_artifact
 from .agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
+from .node_dedup import (
+    collect_duplicate_nodes_for,
+    find_legacy_offline_match,
+    merge_duplicate_nodes_into,
+    node_priority_key,
+    normalize_arch,
+    normalize_hostname,
+    normalize_machine_id,
+    normalize_os_platform,
+    reconcile_all_duplicate_nodes,
+)
 from .service import _apply_account_login_status
 from .transport import (
     VALID_COMMAND_LANES,
@@ -44,6 +55,9 @@ class AgentRegisterInput(BaseModel):
     local_port: int | None = Field(default=None, ge=1024, le=65535)
     machine_id: str | None = Field(default=None, max_length=128)
     replace_node_id: str | None = Field(default=None, max_length=120)
+    hostname: str | None = Field(default=None, max_length=120)
+    os_platform: str | None = Field(default=None, max_length=32)
+    arch: str | None = Field(default=None, max_length=32)
 
 
 class AgentHeartbeatInput(BaseModel):
@@ -56,13 +70,7 @@ class AgentHeartbeatInput(BaseModel):
     machine_id: str | None = Field(default=None, max_length=128)
 
 
-def _normalize_machine_id(raw: Any) -> str | None:
-    if not isinstance(raw, str):
-        return None
-    cleaned = "".join(ch for ch in raw.strip() if ch.isprintable() and not ch.isspace())
-    if not cleaned:
-        return None
-    return cleaned[:128]
+_normalize_machine_id = normalize_machine_id
 
 
 class AgentProgressInput(BaseModel):
@@ -112,6 +120,10 @@ def register_agent_routes(app):
     if not hasattr(app.state, "relay_bus"):
         app.state.relay_bus = RelayEventBus()
     relay_bus: RelayEventBus = app.state.relay_bus
+    try:
+        reconcile_all_duplicate_nodes(app.state.Session, relay_bus=relay_bus)
+    except Exception:
+        logger.warning("Startup duplicate ExecutorNode reconciliation skipped due to error", exc_info=True)
 
     def agent_auth(authorization: str | None = Header(default=None)):
         if not authorization or not authorization.startswith("Bearer "):
@@ -204,8 +216,12 @@ def register_agent_routes(app):
         code_hash = hashlib.sha256(data.pair_code.strip().encode()).hexdigest()
         clean_machine_id = _normalize_machine_id(data.machine_id)
         clean_replace_id = (data.replace_node_id or "").strip() or None
+        clean_hostname = normalize_hostname(data.hostname)
+        clean_os_platform = normalize_os_platform(data.os_platform)
+        clean_arch = normalize_arch(data.arch)
         revoked_ids: list[str] = []
         notify_ids: list[str] = []
+        merged_ids: list[str] = []
         with app.state.Session() as db:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             pair = db.scalar(select(AgentPairCode).where(AgentPairCode.code_hash == code_hash))
@@ -245,15 +261,23 @@ def register_agent_routes(app):
                 )
                 if same_machine_rows:
                     same_machine_rows.sort(
-                        key=lambda row: (
-                            1 if row.status != "revoked" else 0,
-                            1 if row.is_default else 0,
-                            row.last_heartbeat_at or "",
-                            row.created_at or "",
-                        ),
+                        key=lambda row: node_priority_key(row, relay_bus=relay_bus),
                         reverse=True,
                     )
                     reused_node = same_machine_rows[0]
+
+            # 3. Legacy fallback reuse: offline/revoked legacy row (machine_id IS NULL) owned by same user
+            #    matching exact distinctive hardware signature (hostname + os_platform + arch).
+            if reused_node is None and owner_id and clean_hostname and clean_os_platform and clean_arch:
+                reused_node = find_legacy_offline_match(
+                    db,
+                    owner_user_id=owner_id,
+                    node_scope=node_scope,
+                    hostname=clean_hostname,
+                    os_platform=clean_os_platform,
+                    arch=clean_arch,
+                    relay_bus=relay_bus,
+                )
 
             # User ↔ ExecutorNode is 1:N across distinct machines: keep other machines active.
             # If the user has no other active default client_local node yet, mark this node as default.
@@ -285,6 +309,12 @@ def register_agent_routes(app):
                 caps["install_kind"] = data.install_kind.strip()[:32]
             if clean_machine_id:
                 caps["machine_id"] = clean_machine_id
+            if clean_hostname:
+                caps["hostname"] = clean_hostname
+            if clean_os_platform:
+                caps["os_platform"] = clean_os_platform
+            if clean_arch:
+                caps["arch"] = clean_arch
 
             if reused_node is not None:
                 incoming_name = (data.node_name or "").strip()
@@ -323,6 +353,12 @@ def register_agent_routes(app):
                     last_heartbeat_at=ts,
                 )
                 db.add(node)
+                db.flush()
+
+            # Sweep any remaining same-machine duplicate rows (extra same machine_id or offline legacy rows).
+            extra_dups = collect_duplicate_nodes_for(db, keep=node, relay_bus=relay_bus)
+            if extra_dups:
+                merged_ids = merge_duplicate_nodes_into(db, node, extra_dups, reason="agent_register", ts=ts)
             pair.used_at = ts
             db.commit()
             result = {
@@ -334,9 +370,10 @@ def register_agent_routes(app):
                 "node_secret": raw_secret,
                 "is_default": bool(node.is_default),
                 "reused": bool(reused_node is not None),
+                "merged_old_nodes": len(merged_ids),
                 "revoked_old_nodes": len(revoked_ids),
             }
-        for rid in [*revoked_ids, *notify_ids]:
+        for rid in [*revoked_ids, *notify_ids, *merged_ids]:
             relay_bus.notify_command(rid)
         return result
 
@@ -380,6 +417,11 @@ def register_agent_routes(app):
             row.capabilities_json = merged_caps
             ts = now()
             row.updated_at = ts
+            merged_ids: list[str] = []
+            if row.owner_user_id and row.node_scope == "client_local" and row.machine_id:
+                extra_dups = collect_duplicate_nodes_for(db, keep=row, relay_bus=relay_bus)
+                if extra_dups:
+                    merged_ids = merge_duplicate_nodes_into(db, row, extra_dups, reason="agent_heartbeat", ts=ts)
             synced_accounts = 0
             status_changed = 0
             if data.mcp_ready and isinstance(data.accounts_snapshot, list) and data.accounts_snapshot:
@@ -426,15 +468,19 @@ def register_agent_routes(app):
                             acc.login_checked_at = ts
                         synced_accounts += 1
             db.commit()
-            return {
+            res_body = {
                 "ok": True,
                 "node_id": row.id,
                 "node_name": row.name,
                 "status": row.status,
                 "machine_id": row.machine_id,
+                "merged_old_nodes": len(merged_ids),
                 "accounts_synced": synced_accounts,
                 "accounts_changed": status_changed,
             }
+        for rid in merged_ids:
+            relay_bus.notify_command(rid)
+        return res_body
 
     def _mark_long_poll(node_id: str) -> None:
         with app.state.Session() as db:

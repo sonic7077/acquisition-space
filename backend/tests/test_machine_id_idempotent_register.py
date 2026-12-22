@@ -1,6 +1,8 @@
 """Tests for stable machine_id fingerprinting, idempotent host reuse, and replace_node_id rebinding."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+import hashlib
 import subprocess
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -8,8 +10,19 @@ from urllib.parse import urlencode
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
-from backend.app.db import ExecutorNode
+from backend.app.db import (
+    AgentCommand,
+    AuthChallenge,
+    ExecutorNode,
+    PlatformAccount,
+    PromoterAccount,
+    PublishAttempt,
+    VcatActionLog,
+    uid,
+)
+from backend.app.operations.node_dedup import reconcile_all_duplicate_nodes
 from backend.tests.test_operations import _setup_workspace, start_mock_mcp_server
 from executor import vcat_agent
 from executor.vcat_agent import (
@@ -287,3 +300,368 @@ def test_explicit_replace_node_id_and_heartbeat_backfill(tmp_path):
         assert reg_diff["node_id"] not in (legacy_id, hb_node_id)
     finally:
         mcp_srv.shutdown()
+
+
+def test_register_reuses_offline_legacy_node_by_hw_signature_and_backfills_machine_id(tmp_path):
+    """Re-pairing v3.7.1 without replace_node_id reuses offline v3.6.1 node (machine_id IS NULL) via hw signature."""
+    app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
+    client = TestClient(app)
+    stale_ts = (datetime.now(timezone.utc) - timedelta(hours=23)).isoformat()
+    legacy_id = uid()
+    with app.state.Session() as db:
+        from backend.app.db import User
+        owner_id = db.scalar(select(User.id).where(User.username == "admin"))
+        assert owner_id
+        db.add(
+            ExecutorNode(
+                id=legacy_id,
+                name="zhangweiar的MacBook Air",
+                node_scope="client_local",
+                owner_user_id=owner_id,
+                machine_id=None,
+                transport_mode="agent_relay",
+                secret_hash=hashlib.sha256(b"legacy-secret-361").hexdigest(),
+                status="online",
+                vcat_version="3.1.0",
+                capabilities_json={
+                    "agent_version": "3.6.1",
+                    "hostname": "zhangweiar的MacBook Air",
+                    "os_platform": "darwin",
+                    "arch": "arm64",
+                    "local_port": 18900,
+                },
+                is_default=True,
+                last_heartbeat_at=stale_ts,
+            )
+        )
+        db.commit()
+
+    pair = admin.post("/api/ops/nodes/pair-code", json={"label": "zhangweiar的MacBook Air"}).json()
+    reg = client.post(
+        "/internal/agents/register",
+        json={
+            "pair_code": pair["pair_code"],
+            "node_name": "zhangweiar的MacBook Air",
+            "agent_version": "3.7.1",
+            "local_port": 18900,
+            "machine_id": "mach_zhangwei_air_001",
+            "hostname": "zhangweiar的MacBook Air",
+            "os_platform": "darwin",
+            "arch": "arm64",
+        },
+    )
+    assert reg.status_code == 200
+    body = reg.json()
+    assert body["reused"] is True
+    assert body["node_id"] == legacy_id
+    assert body["machine_id"] == "mach_zhangwei_air_001"
+    assert body["is_default"] is True
+
+    nodes = [n for n in admin.get("/api/ops/nodes").json()["nodes"] if n["owner_user_id"] == owner_id]
+    assert len(nodes) == 1
+    assert nodes[0]["id"] == legacy_id
+    assert nodes[0]["machine_id"] == "mach_zhangwei_air_001"
+    assert nodes[0]["agent_version"] == "3.7.1"
+    assert nodes[0]["is_default"] is True
+
+
+def test_heartbeat_merges_existing_legacy_and_preserves_safety_guards(tmp_path):
+    """Heartbeat on newer node merges offline same-machine legacy row losslessly without touching live or generic rows."""
+    app, admin, _, _, _, _, _, _ = _setup_workspace(tmp_path)
+    client = TestClient(app)
+    from backend.app.db import User
+    with app.state.Session() as db:
+        owner_id = db.scalar(select(User.id).where(User.username == "admin"))
+    assert owner_id
+    stale_ts = (datetime.now(timezone.utc) - timedelta(hours=23)).isoformat()
+    recent_ts = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+
+    old_legacy_id = uid()
+    live_legacy_id = uid()
+    generic_legacy_id = uid()
+    new_node_id = uid()
+    new_secret = "vcat_node_live_secret_for_merge"
+    acc_id = uid()
+    promoter_id = uid()
+    attempt_id = uid()
+    cmd_id = uid()
+    challenge_id = uid()
+
+    with app.state.Session() as db:
+        db.add_all(
+            [
+                ExecutorNode(
+                    id=old_legacy_id,
+                    name="zhangweiar的MacBook Air",
+                    node_scope="client_local",
+                    owner_user_id=owner_id,
+                    machine_id=None,
+                    transport_mode="agent_relay",
+                    secret_hash=hashlib.sha256(b"old-secret-361").hexdigest(),
+                    status="online",
+                    vcat_version="3.1.0",
+                    capabilities_json={
+                        "agent_version": "3.6.1",
+                        "hostname": "zhangweiar的MacBook Air",
+                        "os_platform": "darwin",
+                        "arch": "arm64",
+                        "local_port": 18900,
+                    },
+                    is_default=True,
+                    last_heartbeat_at=stale_ts,
+                ),
+                ExecutorNode(
+                    id=live_legacy_id,
+                    name="zhangweiar的MacBook Air",
+                    node_scope="client_local",
+                    owner_user_id=owner_id,
+                    machine_id=None,
+                    transport_mode="agent_relay",
+                    secret_hash=hashlib.sha256(b"live-other-secret").hexdigest(),
+                    status="online",
+                    vcat_version="3.1.0",
+                    capabilities_json={
+                        "agent_version": "3.6.1",
+                        "hostname": "zhangweiar的MacBook Air",
+                        "os_platform": "darwin",
+                        "arch": "arm64",
+                        "local_port": 18899,
+                    },
+                    is_default=False,
+                    last_heartbeat_at=recent_ts,
+                ),
+                ExecutorNode(
+                    id=generic_legacy_id,
+                    name="本机执行端",
+                    node_scope="client_local",
+                    owner_user_id=owner_id,
+                    machine_id=None,
+                    transport_mode="agent_relay",
+                    secret_hash=hashlib.sha256(b"generic-secret").hexdigest(),
+                    status="offline",
+                    vcat_version="3.1.0",
+                    capabilities_json={
+                        "agent_version": "3.6.1",
+                        "hostname": "本机执行端",
+                        "os_platform": "darwin",
+                        "arch": "arm64",
+                    },
+                    is_default=False,
+                    last_heartbeat_at=stale_ts,
+                ),
+                ExecutorNode(
+                    id=new_node_id,
+                    name="zhangweiar的MacBook Air",
+                    node_scope="client_local",
+                    owner_user_id=owner_id,
+                    machine_id="mach_zhangwei_air_002",
+                    transport_mode="agent_relay",
+                    secret_hash=hashlib.sha256(new_secret.encode()).hexdigest(),
+                    status="online",
+                    vcat_version="3.1.0",
+                    capabilities_json={
+                        "agent_version": "3.6.3",
+                        "hostname": "zhangweiar的MacBook Air",
+                        "os_platform": "darwin",
+                        "arch": "arm64",
+                        "local_port": 18900,
+                    },
+                    is_default=False,
+                    last_heartbeat_at=recent_ts,
+                ),
+                PromoterAccount(
+                    id=promoter_id,
+                    node_id=old_legacy_id,
+                    owner_user_id=owner_id,
+                    nickname="张伟推广器",
+                ),
+                PlatformAccount(
+                    id=acc_id,
+                    node_id=old_legacy_id,
+                    promoter_account_id=promoter_id,
+                    owner_user_id=None,
+                    vendor_uid="vuid_merge_test_001",
+                    platform="Douyin",
+                    nickname="测试抖音号",
+                ),
+                PublishAttempt(
+                    id=attempt_id,
+                    target_id="target_merge_test_001",
+                    attempt_no=1,
+                    idempotency_key=f"idem-{attempt_id}",
+                    state="QUEUED",
+                    node_id=old_legacy_id,
+                ),
+                AgentCommand(
+                    id=cmd_id,
+                    action_id=f"act-{cmd_id}",
+                    node_id=old_legacy_id,
+                    tool_name="vcat_list_accounts",
+                    status="queued",
+                ),
+                AuthChallenge(
+                    id=challenge_id,
+                    node_id=old_legacy_id,
+                    platform="Douyin",
+                    challenge_type="new_account_iframe",
+                    status="WAITING_SCAN",
+                    expires_at=(datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
+                ),
+            ]
+        )
+        db.commit()
+
+    hb = client.post(
+        "/internal/agents/heartbeat",
+        headers={"Authorization": f"Bearer {new_secret}"},
+        json={
+            "mcp_ready": True,
+            "vcat_version": "3.1.0",
+            "machine_id": "mach_zhangwei_air_002",
+            "local_port": 18900,
+            "capabilities": {
+                "agent_version": "3.7.1",
+                "hostname": "zhangweiar的MacBook Air",
+                "os_platform": "darwin",
+                "arch": "arm64",
+            },
+        },
+    )
+    assert hb.status_code == 200
+    assert hb.json()["merged_old_nodes"] == 1
+
+    with app.state.Session() as db:
+        assert db.get(ExecutorNode, old_legacy_id) is None
+        kept = db.get(ExecutorNode, new_node_id)
+        assert kept is not None
+        assert kept.is_default is True
+        # Live second legacy node & generic-hostname legacy node must NOT be touched
+        assert db.get(ExecutorNode, live_legacy_id) is not None
+        assert db.get(ExecutorNode, generic_legacy_id) is not None
+        # All references migrated losslessly
+        acc = db.get(PlatformAccount, acc_id)
+        assert acc is not None and acc.node_id == new_node_id and acc.owner_user_id == owner_id
+        pa = db.get(PromoterAccount, promoter_id)
+        assert pa is not None and pa.node_id == new_node_id
+        att = db.get(PublishAttempt, attempt_id)
+        assert att is not None and att.node_id == new_node_id and att.node_name_snapshot == "zhangweiar的MacBook Air"
+        cmd = db.get(AgentCommand, cmd_id)
+        assert cmd is not None and cmd.status == "expired"
+        ch = db.get(AuthChallenge, challenge_id)
+        assert ch is not None and ch.node_id == new_node_id
+        logs = list(
+            db.scalars(
+                select(VcatActionLog).where(
+                    VcatActionLog.node_id == new_node_id,
+                    VcatActionLog.action_type == "merge_duplicate_node",
+                )
+            )
+        )
+        assert len(logs) == 1
+        assert old_legacy_id in (logs[0].request_summary_json or {}).get("merged_node_ids", [])
+
+
+def test_startup_reconcile_merges_same_machine_id_and_legacy_duplicates(tmp_path):
+    """Startup reconciliation idempotently converges both same-machine_id and legacy offline duplicates per user."""
+    app, admin, member, _, _, _, _, _ = _setup_workspace(tmp_path)
+    from backend.app.db import User
+    with app.state.Session() as db:
+        admin_id = db.scalar(select(User.id).where(User.username == "admin"))
+        member_id = db.scalar(select(User.id).where(User.username == "member1"))
+    assert admin_id and member_id
+    stale_ts = (datetime.now(timezone.utc) - timedelta(hours=12)).isoformat()
+    recent_ts = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+
+    n_mid_new = uid()
+    n_mid_old = uid()
+    n_leg_new = uid()
+    n_leg_old = uid()
+    n_member = uid()
+
+    with app.state.Session() as db:
+        db.add_all(
+            [
+                ExecutorNode(
+                    id=n_mid_new,
+                    name="主机A-新",
+                    node_scope="client_local",
+                    owner_user_id=admin_id,
+                    machine_id="mach_startup_dup_001",
+                    transport_mode="agent_relay",
+                    secret_hash=hashlib.sha256(b"s1").hexdigest(),
+                    status="online",
+                    capabilities_json={"hostname": "Admin-MBP-A", "os_platform": "darwin", "arch": "arm64"},
+                    is_default=False,
+                    last_heartbeat_at=recent_ts,
+                ),
+                ExecutorNode(
+                    id=n_mid_old,
+                    name="主机A-旧",
+                    node_scope="client_local",
+                    owner_user_id=admin_id,
+                    machine_id="mach_startup_dup_001",
+                    transport_mode="agent_relay",
+                    secret_hash=hashlib.sha256(b"s2").hexdigest(),
+                    status="offline",
+                    capabilities_json={"hostname": "Admin-MBP-A", "os_platform": "darwin", "arch": "arm64"},
+                    is_default=True,
+                    last_heartbeat_at=stale_ts,
+                ),
+                ExecutorNode(
+                    id=n_leg_new,
+                    name="主机B-新",
+                    node_scope="client_local",
+                    owner_user_id=admin_id,
+                    machine_id="mach_startup_dup_002",
+                    transport_mode="agent_relay",
+                    secret_hash=hashlib.sha256(b"s3").hexdigest(),
+                    status="online",
+                    capabilities_json={"hostname": "Alice-MacBook-Pro", "os_platform": "darwin", "arch": "arm64"},
+                    is_default=False,
+                    last_heartbeat_at=recent_ts,
+                ),
+                ExecutorNode(
+                    id=n_leg_old,
+                    name="主机B-旧",
+                    node_scope="client_local",
+                    owner_user_id=admin_id,
+                    machine_id=None,
+                    transport_mode="agent_relay",
+                    secret_hash=hashlib.sha256(b"s4").hexdigest(),
+                    status="online",
+                    capabilities_json={"hostname": "Alice-MacBook-Pro", "os_platform": "darwin", "arch": "arm64"},
+                    is_default=False,
+                    last_heartbeat_at=stale_ts,
+                ),
+                ExecutorNode(
+                    id=n_member,
+                    name="队员同机",
+                    node_scope="client_local",
+                    owner_user_id=member_id,
+                    machine_id="mach_startup_dup_001",
+                    transport_mode="agent_relay",
+                    secret_hash=hashlib.sha256(b"s5").hexdigest(),
+                    status="online",
+                    capabilities_json={"hostname": "Admin-MBP-A", "os_platform": "darwin", "arch": "arm64"},
+                    is_default=True,
+                    last_heartbeat_at=stale_ts,
+                ),
+            ]
+        )
+        db.commit()
+
+    stats = reconcile_all_duplicate_nodes(app.state.Session)
+    assert stats["merged_nodes"] == 2
+    assert stats["merged_groups"] == 2
+
+    with app.state.Session() as db:
+        kept_a = db.get(ExecutorNode, n_mid_new)
+        assert kept_a is not None and kept_a.is_default is True
+        assert db.get(ExecutorNode, n_mid_old) is None
+        assert db.get(ExecutorNode, n_leg_new) is not None
+        assert db.get(ExecutorNode, n_leg_old) is None
+        assert db.get(ExecutorNode, n_member) is not None
+
+    # Idempotent second run
+    stats2 = reconcile_all_duplicate_nodes(app.state.Session)
+    assert stats2["merged_nodes"] == 0

@@ -50,7 +50,12 @@ import NodeCommandsModal from "./components/NodeCommandsModal";
 import { useLocalNodeStatus } from "./components/LocalNodeDeployBanner";
 import { CareerStageBadge, getCareerStageMeta } from "./components/CareerStageKit";
 import OnboardingTour, { isTourAutoOnDashboard, isTourCompleted } from "./components/OnboardingTour";
-import { probeLocalAgentHealth } from "./api";
+import {
+  isDifferentServerOrigin,
+  notifyExecutorNodesUpdated,
+  probeLocalAgentHealth,
+  subscribeExecutorNodesUpdated,
+} from "./api";
 import Login from "./pages/Login";
 import { canUseFeature, clearRowsCache } from "./context";
 import Dashboard from "./pages/Dashboard";
@@ -503,6 +508,9 @@ export default function App() {
         });
     };
     fetchExec();
+    const unsubNodes = subscribeExecutorNodesUpdated((next) => {
+      if (active) setExecInfo(next);
+    });
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         fetchExec();
@@ -510,11 +518,43 @@ export default function App() {
     }, 60000);
     return () => {
       active = false;
+      unsubNodes();
       controller?.abort();
       window.clearInterval(timer);
     };
   }, [canManageAccounts, version]);
   const localNodeState = useLocalNodeStatus(execInfo, me?.id, canManageAccounts ? 30000 : 0);
+  const lastUnmatchedProbeNodeIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!canManageAccounts || !execInfo) return;
+    const probe = localNodeState.localProbe;
+    const probeId = probe?.reachable && probe.paired && !isDifferentServerOrigin(probe.server_url) ? probe.node_id : null;
+    if (!probeId) {
+      lastUnmatchedProbeNodeIdRef.current = null;
+      return;
+    }
+    const knownNodes: Row[] = Array.isArray(execInfo.nodes) ? execInfo.nodes : [];
+    const matched = knownNodes.some((n) => n.id === probeId && n.status !== "revoked");
+    if (matched) {
+      lastUnmatchedProbeNodeIdRef.current = null;
+      return;
+    }
+    if (lastUnmatchedProbeNodeIdRef.current === probeId) return;
+    lastUnmatchedProbeNodeIdRef.current = probeId;
+    api<Row>("/ops/nodes", { retries: 1 })
+      .then((res) => {
+        setExecInfo(res);
+        notifyExecutorNodesUpdated(res);
+      })
+      .catch(() => {});
+  }, [
+    canManageAccounts,
+    execInfo,
+    localNodeState.localProbe?.reachable,
+    localNodeState.localProbe?.paired,
+    localNodeState.localProbe?.node_id,
+    localNodeState.localProbe?.server_url,
+  ]);
   const handleManualRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);

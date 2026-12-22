@@ -8,11 +8,13 @@ export type LocalAgentHealthProbe = {
   node_id: string | null;
   node_name: string | null;
   hostname?: string | null;
+  machine_id?: string | null;
   server_url?: string | null;
   mcp_ready: boolean;
   mcp_error: string | null;
   agent_version: string | null;
   os_platform?: string | null;
+  arch?: string | null;
   supports_workbuddy_bridge?: boolean;
   supports_workbuddy_mcp?: boolean;
   supports_crm_scheduler?: boolean;
@@ -162,6 +164,25 @@ let cachedLocalProbe: LocalAgentHealthProbe | null = loadPersistedLocalProbe();
 let consecutiveProbeFailures = 0;
 let inflightLocalProbe: Promise<LocalAgentHealthProbe> | null = null;
 const localProbeListeners = new Set<(probe: LocalAgentHealthProbe) => void>();
+const executorNodesListeners = new Set<(nodesInfo: Row) => void>();
+
+export function subscribeExecutorNodesUpdated(listener: (nodesInfo: Row) => void): () => void {
+  executorNodesListeners.add(listener);
+  return () => {
+    executorNodesListeners.delete(listener);
+  };
+}
+
+export function notifyExecutorNodesUpdated(nodesInfo: Row): void {
+  if (!nodesInfo || typeof nodesInfo !== "object") return;
+  executorNodesListeners.forEach((fn) => {
+    try {
+      fn(nodesInfo);
+    } catch {
+      // ignore subscriber errors
+    }
+  });
+}
 
 export function getCachedLocalAgentProbe(): LocalAgentHealthProbe | null {
   return cachedLocalProbe;
@@ -222,6 +243,7 @@ async function probeSingleLocalPort(port: number): Promise<LocalAgentHealthProbe
       node_id: paired ? nodeId : null,
       node_name: typeof data.node_name === "string" && data.node_name.trim() ? data.node_name.trim() : null,
       hostname: typeof data.hostname === "string" && data.hostname.trim() ? data.hostname.trim() : null,
+      machine_id: typeof data.machine_id === "string" && data.machine_id.trim() ? data.machine_id.trim() : null,
       server_url: serverUrl,
       mcp_ready: Boolean(data.mcp_ready ?? data.mcp_online ?? true),
       mcp_error: typeof data.mcp_error === "string" && data.mcp_error.trim() ? data.mcp_error.trim() : null,
@@ -232,6 +254,10 @@ async function probeSingleLocalPort(port: number): Promise<LocalAgentHealthProbe
       os_platform:
         typeof data.os_platform === "string" && data.os_platform.trim()
           ? data.os_platform.trim()
+          : null,
+      arch:
+        typeof data.arch === "string" && data.arch.trim()
+          ? data.arch.trim()
           : null,
       supports_workbuddy_bridge: Boolean(data.supports_workbuddy_bridge),
       supports_workbuddy_mcp: Boolean(data.supports_workbuddy_mcp),

@@ -40,7 +40,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.7.0"
+AGENT_VERSION = "3.7.1"
 
 _EMBEDDED_WORKBUDDY_BRIDGE_B64: str = ""  # __EMBED_WORKBUDDY_BRIDGE__
 _EMBEDDED_SKILL_RUNTIME_B64: str = ""  # __EMBED_SKILL_RUNTIME__
@@ -2119,6 +2119,9 @@ class VcatAgentRunner:
             "supports_self_uninstall": True,
             "install_kind": self.install_kind,
             "local_port": self.local_port,
+            "hostname": detect_device_name(),
+            "os_platform": platform.system().lower(),
+            "arch": platform.machine().lower(),
         }
         if self.machine_id:
             reg_body["machine_id"] = self.machine_id

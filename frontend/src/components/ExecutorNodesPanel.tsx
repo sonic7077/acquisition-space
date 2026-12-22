@@ -10,7 +10,7 @@ import {
   CheckCircle2,
   ExternalLink,
 } from "lucide-react";
-import { api, post, probeLocalAgentHealth, rememberLocalAgentPort, type Row } from "../api";
+import { api, notifyExecutorNodesUpdated, post, probeLocalAgentHealth, rememberLocalAgentPort, type Row } from "../api";
 import { Card, Field, Modal, Notice } from "./ui";
 import AgentDeployModal from "./AgentDeployModal";
 import NodeCommandsModal from "./NodeCommandsModal";
@@ -129,6 +129,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
     return api<Row>("/ops/nodes")
       .then((res) => {
         setData(res);
+        notifyExecutorNodesUpdated(res);
         onChanged?.(res);
       })
       .catch(() => {});
@@ -157,7 +158,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   const localNodeState = useLocalNodeStatus(data, ctx.me?.id);
   const localProbeId = localNodeState.localProbe?.node_id || null;
   const isAdmin = ctx.me?.role === "admin";
-  const latestVersion = data?.latest_agent_version || "3.6.1";
+  const latestVersion = data?.latest_agent_version || "3.7.1";
 
   const myNodesCount = useMemo(
     () => nodes.filter((n) => n.owner_user_id === ctx.me?.id || (localProbeId && n.id === localProbeId)).length,
@@ -533,6 +534,23 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                   n.capabilities?.hostname ||
                   (isCurrentLocal ? localNodeState.localProbe?.hostname : null) ||
                   "";
+                const localProbe = localNodeState.localProbe;
+                const nodeMachineId = String(n.machine_id || n.capabilities?.machine_id || "").trim();
+                const probeMachineId = String(localProbe?.machine_id || "").trim();
+                const nodeOsRaw = String(n.os_platform || n.capabilities?.os_platform || "").trim().toLowerCase();
+                const probeOsRaw = String(localProbe?.os_platform || "").trim().toLowerCase();
+                const probeHost = String(localProbe?.hostname || "").trim();
+                const isSameMachineLegacy = Boolean(
+                  !isCurrentLocal &&
+                    n.owner_user_id === ctx.me?.id &&
+                    ((nodeMachineId && probeMachineId && nodeMachineId === probeMachineId) ||
+                      (!nodeMachineId &&
+                        !agentOnline &&
+                        deviceHost &&
+                        probeHost &&
+                        deviceHost.trim().toLowerCase() === probeHost.toLowerCase() &&
+                        (!nodeOsRaw || !probeOsRaw || nodeOsRaw === probeOsRaw))),
+                );
                 const deviceOs = formatDeviceOs(
                   n.os_platform || n.capabilities?.os_platform,
                   n.arch || n.capabilities?.arch,
@@ -551,8 +569,8 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
                         {n.is_default && <span className="badge">默认定时</span>}
                         {n.owner_user_id === ctx.me?.id ? (
                           !isCurrentLocal && (
-                            <span className="badge">
-                              {isConfirmedOtherMachine ? "其他电脑" : "我的设备"}
+                            <span className={`badge${isSameMachineLegacy ? " warn" : ""}`}>
+                              {isSameMachineLegacy ? "本机旧记录" : isConfirmedOtherMachine ? "其他电脑" : "我的设备"}
                             </span>
                           )
                         ) : (
@@ -1010,6 +1028,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
             void api<Row>("/ops/nodes")
               .then((res) => {
                 setData(res);
+                notifyExecutorNodesUpdated(res);
                 onChanged?.(res);
               })
               .catch(() => {});
