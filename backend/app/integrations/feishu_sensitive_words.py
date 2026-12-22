@@ -1,6 +1,7 @@
 """Read the review dictionary from the configured Base and keep a local snapshot."""
 import hashlib
 import json
+import threading
 from threading import Lock
 import time
 import unicodedata
@@ -11,8 +12,10 @@ from .feishu import Feishu
 from .feishu_target import default_url
 
 SNAPSHOT_ID = 'feishu-sensitive-words'
-REFRESH_INTERVAL = 300
+REFRESH_INTERVAL = 1800
 _refresh_lock = Lock()
+_bg_lock = Lock()
+_bg_running: set[int] = set()
 FIELDS = {'title': '标题', 'cover': '封面字', 'body': '正文', 'publish_copy': '简述'}
 # Legitimate everyday domain terms explicitly excluded from Feishu sensitive-word blocking.
 IGNORED_SENSITIVE_WORDS: frozenset[str] = frozenset({'孩子'})
@@ -89,6 +92,36 @@ def refresh(app, *, force=False):
             else:
                 db.add(Record(id=SNAPSHOT_ID, kind='review_word_snapshot', payload=payload))
         return {'status': 'synced', 'count': len(words)}
+
+
+def schedule_refresh(app):
+    """Return cached snapshot status immediately; refresh Feishu dictionary in a single background thread if stale."""
+    settings = config(app, 'feishu')
+    source = binding(settings)
+    if not source:
+        return {'status': 'disabled'}
+    with app.state.Session() as db:
+        previous = snapshot_in(db, source)
+    prev_count = len(previous.get('words', [])) if previous else 0
+    if previous and time.time() - previous['synced_at'] < REFRESH_INTERVAL:
+        return {'status': 'synced', 'count': prev_count}
+    app_key = id(app)
+    with _bg_lock:
+        if app_key in _bg_running:
+            return {'status': 'refreshing', 'count': prev_count}
+        _bg_running.add(app_key)
+
+    def _run():
+        try:
+            refresh(app, force=False)
+        except Exception:
+            pass
+        finally:
+            with _bg_lock:
+                _bg_running.discard(app_key)
+
+    threading.Thread(target=_run, name='feishu-sensitive-words-refresh', daemon=True).start()
+    return {'status': 'refreshing', 'count': prev_count}
 
 
 def review_dictionary(db):

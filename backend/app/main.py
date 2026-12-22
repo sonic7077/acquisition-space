@@ -2221,11 +2221,14 @@ def create_app(data_dir=None):
         return output
 
     @app.post('/api/drafts/sensitive-words/refresh')
-    def refresh_draft_words(request: Request, force: bool = False):
-        from .integrations.feishu_sensitive_words import refresh
+    def refresh_draft_words(request: Request, force: bool = False, background: bool = False):
+        from .integrations.feishu_sensitive_words import refresh, schedule_refresh
         with Session() as db:
             user = authenticated_user(request, db)
-        return refresh(app, force=bool(force and user.role == 'admin'))
+        effective_force = bool(force and user.role == 'admin')
+        if background and not effective_force:
+            return schedule_refresh(app)
+        return refresh(app, force=effective_force)
 
     @app.post('/api/drafts/checks')
     def preview_draft_checks(data: ReviewCheckInput, request: Request):

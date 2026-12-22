@@ -18,12 +18,14 @@ const INTERACTION_WINDOW_MS = 320;
 const MIN_BUSY_VISIBLE_MS = 220;
 const MAX_BUSY_SAFETY_MS = 35_000;
 
-// Background polling routes should not attach busy spinners to unrelated recently-clicked buttons.
-const BACKGROUND_POLL_RE = /^\/(notifications|ops\/nodes|ops\/messages\/heartbeat|auth\/me)(\?|$)/;
+// Background polling / fire-and-forget maintenance routes should never attach busy spinners to clicked buttons.
+const BACKGROUND_POLL_RE =
+  /^\/(notifications|ops\/nodes|ops\/messages\/heartbeat|auth\/me|drafts\/sensitive-words\/refresh)(\?|$)/;
 
 // Pure navigation, tab, filter, and tree-selection buttons should never morph into light busy spinners on GET page loads.
 const NO_BUSY_ON_GET_SELECTOR =
   '.nav-group button, .tabs button, [role="tab"], .ops-filter-pill, .kb-directory-leaf, .kb-directory-branch summary button, .kb-cat-combo-option, .kb-cat-combo-clear, .kb-cat-combo-toggle, button[data-no-busy="true"]';
+const ALWAYS_NO_BUSY_SELECTOR = '.nav-group button, button[data-no-busy="true"]';
 
 let installed = false;
 let lastInteraction: TrackedInteraction | null = null;
@@ -130,7 +132,10 @@ export function trackButtonApiRequest(path: string, method: string): (() => void
   if (age > INTERACTION_WINDOW_MS || !button.isConnected) return null;
 
   const isMutation = method !== "GET" && method !== "HEAD";
-  if (!isMutation && (BACKGROUND_POLL_RE.test(path) || button.matches(NO_BUSY_ON_GET_SELECTOR))) {
+  if (BACKGROUND_POLL_RE.test(path) || button.matches(ALWAYS_NO_BUSY_SELECTOR)) {
+    return null;
+  }
+  if (!isMutation && button.matches(NO_BUSY_ON_GET_SELECTOR)) {
     return null;
   }
 

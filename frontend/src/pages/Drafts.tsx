@@ -16,8 +16,6 @@ const PUBLISH_COPY_LIMIT = 500;
 export default function Drafts(c: Ctx & { initialDraftId?: string }) {
   const { rows, loading: draftsLoading } = useRowsState("/drafts", c.version),
     skills = useRows("/skills", c.version),
-    knowledge = useRows(c.can("knowledge") ? "/knowledge" : "", c.version),
-    materials = useRows(c.can("materials") ? "/records/materials" : "", c.version),
     [selected, setSelected] = useState(c.initialDraftId || ""),
     [q, setQ] = useState(""),
     [edit, setEdit] = useState<Row | null>(null),
@@ -25,11 +23,16 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     [saveError, setSaveError] = useState(""),
     [approving, setApproving] = useState(false),
     [approveWarnings, setApproveWarnings] = useState<UnifiedWarningItem[] | null>(null),
-    [rewrite, setRewrite] = useState<Row | null>(null);
+    [rewrite, setRewrite] = useState<Row | null>(null),
+    knowledge = useRows(c.can("knowledge") && (rows.length > 0 || Boolean(edit)) ? "/knowledge" : "", c.version),
+    materials = useRows(c.can("materials") && rows.length > 0 ? "/records/materials" : "", c.version);
 
+  const sensitiveRefreshTriggered = useRef(false);
   useEffect(() => {
-    void post("/drafts/sensitive-words/refresh?force=false", {}).catch(() => {});
-  }, []);
+    if (rows.length === 0 || sensitiveRefreshTriggered.current) return;
+    sensitiveRefreshTriggered.current = true;
+    void post("/drafts/sensitive-words/refresh?force=false&background=true", {}).catch(() => {});
+  }, [rows.length]);
   useEffect(() => {
     if (c.initialDraftId) setSelected(c.initialDraftId);
   }, [c.initialDraftId]);

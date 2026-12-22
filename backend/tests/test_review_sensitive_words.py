@@ -63,3 +63,34 @@ def test_generic_review_checks_feishu_words_and_keeps_formal_fact_rule(setup):
     formal_review = client.get('/api/drafts/' + formal['id']).json()
     assert 'facts' not in {c['id']: c for c in formal_review['checks']}
     assert client.post('/api/drafts/' + formal['id'] + '/approve', json={'version': 1}).is_success
+
+
+def test_background_refresh_returns_immediately_without_blocking(setup, monkeypatch):
+    app, client, _ip, _ = setup
+    assert client.put('/api/settings', json={'feishu': {
+        'url': 'https://example.feishu.cn/base/ExampleBase',
+        'app_id': 'test-app', 'app_secret': 'test-secret', 'enabled': True,
+    }}).is_success
+    import time
+    from backend.app.integrations import feishu_sensitive_words as fsw
+
+    started = []
+
+    def slow_read_words(_app, _settings):
+        started.append(True)
+        time.sleep(0.4)
+        return [{'word': '包赔', 'replacement': '按条款', 'note': ''}]
+
+    monkeypatch.setattr(fsw, 'read_words', slow_read_words)
+    t0 = time.perf_counter()
+    res = client.post('/api/drafts/sensitive-words/refresh?force=false&background=true', json={})
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert res.status_code == 200
+    assert res.json()['status'] == 'refreshing'
+    assert elapsed_ms < 250
+    # Wait briefly for daemon thread to finish cleanly before tmp_path teardown
+    time.sleep(0.55)
+    assert started == [True]
+    res2 = client.post('/api/drafts/sensitive-words/refresh?force=false&background=true', json={})
+    assert res2.status_code == 200
+    assert res2.json() == {'status': 'synced', 'count': 1}
