@@ -182,3 +182,61 @@ def test_content_growth_analysis_and_auto_upgrade_from_novice_to_veteran(tmp_pat
     assert len(res_body['profile']['stage_history']) >= 2
     assert res_body['writer']['career_stage'] == 'rising'
     assert '渐入佳境' in res_body['writer']['skill_text']
+
+
+def test_koubo_route_locked_before_lv2_and_unlocked_at_lv2(tmp_path):
+    app, _admin, rookie, _team, ip = _setup(tmp_path)
+    assert rookie.post('/api/auth/login', json={
+        'username': 'rookie1', 'password': 'Rookie-123456!', 'career_stage': 'novice',
+    }).is_success
+    me_id = rookie.get('/api/auth/me').json()['id']
+
+    novice_answers = [''] * 12
+    novice_answers[0] = '新手条款翻译官'
+    novice_answers[1] = '新手爸妈'
+    novice_answers[4] = '百万医疗怎么买？'
+    novice_answers[7] = '大白话沟通'
+    writer = rookie.post('/api/writers/generate', json={
+        'name': '小林', 'industry': '保险与家庭保障', 'career_stage': 'novice', 'answers': novice_answers,
+    }).json()
+
+    with app.state.Session.begin() as db:
+        draft = Record(kind='drafts', ip_id=ip['id'], owner_id=me_id, payload={
+            'title': '给爸妈买医疗险避坑',
+            'body': '先看免赔额和续保条款，再看预算。',
+            'reference': '对标逐字稿：先核对父母医保和体检报告再选百万医疗险。',
+            'status': 'pending',
+            'version': 1,
+            'history': [],
+        })
+        db.add(draft)
+        db.flush()
+        draft_id = draft.id
+
+    payload = {
+        'version': 1,
+        'writer_id': writer['id'],
+        'writer_version': writer['version'],
+        'skill': 'viral-rewrite-writer',
+        'reference': '对标逐字稿：先核对父母医保和体检报告再选百万医疗险。',
+        'transcript_confirmed': True,
+        'koubo_route': 'A',
+        'world_name': '测试世界镇',
+    }
+
+    # Under Lv.1 novice, manual koubo_route='A' & world_name are locked to system auto-decision
+    locked_ctx = rookie.post(f'/api/drafts/{draft_id}/rewrite/context', json=payload)
+    assert locked_ctx.status_code == 200, locked_ctx.text
+    locked_body = locked_ctx.json()
+    assert locked_body.get('strategy_routing_pending', {}).get('mode') == 'koubo'
+    assert locked_body.get('strategy_routing_pending', {}).get('world_name') == ''
+    assert locked_body['writing_strategy']['koubo']['auto_detected'] is True
+
+    # After moving to Lv.2 rising, manual koubo_route='A' & world_name are unlocked
+    assert rookie.put('/api/career/stage', json={'stage': 'rising'}).status_code == 200
+    unlocked_ctx = rookie.post(f'/api/drafts/{draft_id}/rewrite/context', json=payload)
+    assert unlocked_ctx.status_code == 200, unlocked_ctx.text
+    unlocked_body = unlocked_ctx.json()
+    assert unlocked_body['writing_strategy']['koubo']['route'] == 'A'
+    assert unlocked_body['writing_strategy']['koubo']['auto_detected'] is False
+    assert '测试世界镇' in unlocked_body['prompt']

@@ -159,7 +159,7 @@ export default function RewriteDialog({
   const [writerId, setWriterId] = useState('');
   const [personalSkill, setPersonalSkill] = useState(initialSkill);
   const [reference, setReference] = useState(draft.reference || '');
-  const [confirmed, setConfirmed] = useState(false);
+  const [confirmed, setConfirmed] = useState(() => initialSkill === 'viral-rewrite-writer');
   const [instructions, setInstructions] = useState('');
   const [commentIds, setCommentIds] = useState<string[]>([]);
   const [strategy, setStrategy] = useState<WritingStrategyValue>(() => emptyWritingStrategy(initialSkill));
@@ -176,6 +176,13 @@ export default function RewriteDialog({
   const chosen = writers.find((w) => w.id === writerId);
   const skill = chosen?.is_system ? chosen.skill : personalSkill;
   const fallbackId = (personal.find((w) => w.is_default) || personal[0] || defaults.find((w) => w.skill === initialSkill) || defaults[0])?.id;
+  const kouboLocked = Boolean(c.me.career?.chosen && Number(c.me.career?.level || 0) < 2);
+
+  useEffect(() => {
+    if (skill === 'viral-rewrite-writer') {
+      setConfirmed(true);
+    }
+  }, [skill]);
 
   useEffect(() => {
     if (!writerId && fallbackId) setWriterId(fallbackId);
@@ -270,8 +277,8 @@ export default function RewriteDialog({
           need_id: selectedNeedId || null,
           instructions,
           request_id: requestId,
-          koubo_route: strategy.koubo_route || null,
-          world_name: strategy.world_name.trim(),
+          koubo_route: kouboLocked ? 'auto' : (strategy.koubo_route || null),
+          world_name: kouboLocked ? '' : strategy.world_name.trim(),
           primary_style: strategy.primary_style || null,
           secondary_style: strategy.secondary_style || null,
         }),
@@ -354,7 +361,7 @@ export default function RewriteDialog({
           maxLength={20000}
           disabled={!!job}
           value={reference}
-          onChange={(e) => { setReference(e.target.value); setConfirmed(false); invalidate(); }}
+          onChange={(e) => { setReference(e.target.value); if (skill !== 'viral-rewrite-writer') setConfirmed(false); invalidate(); }}
           placeholder="粘贴已核对的口播全文；视频标题、描述不能代替逐字稿。"
         />
       </Field>
@@ -385,6 +392,7 @@ export default function RewriteDialog({
         reference={reference || String(draft.body || '')}
         value={strategy}
         disabled={!!job}
+        kouboLocked={kouboLocked}
         onChange={(next) => { setStrategy(next); invalidate(); }}
       />
       <LeadDemandSelect

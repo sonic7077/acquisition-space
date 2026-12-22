@@ -13,6 +13,7 @@ from .knowledge import shared_documents
 from .writer_profiles import CONTENT_SKILLS, FORMAT_REFERENCE_HEADING, get_writer, revision
 from .writing import DRAFT_LIMITS, ORAL_SKILLS, PUBLISH_COPY_INSTRUCTION, attach_knowledge, build_context, is_generic_draft, length_instruction, reference_context, relative_length_ranges, video_publish_copy
 from .demand_analysis import attach_demand, labels
+from .career_growth import is_koubo_route_locked
 from .writer_learning import attach_learning
 from .integrations.writing_skills import apply_writing_skill_strategy
 
@@ -234,14 +235,15 @@ def register(app,get_db,current,audit):
         ctx['prompt']+='\n已选择的评论（只作洞察，不作为事实证据）：\n'+json.dumps(comments,ensure_ascii=False)+'\n改编要求：'+data.instructions
         attach_demand(db,user,ctx,data.need_id if 'need_id' in data.model_fields_set else (None if generic else row.payload.get('need_id')))
         ctx = writer_context(db,user,ctx,data.writer_id,data.writer_version,knowledge_query=knowledge_query)
+        koubo_locked = is_koubo_route_locked(db, user)
         try:
             apply_writing_skill_strategy(
                 ctx,
                 skill=data.skill,
                 topic=topic,
                 reference_text=data.reference or str(row.payload.get('body') or ''),
-                koubo_route=data.koubo_route,
-                world_name=data.world_name,
+                koubo_route='auto' if koubo_locked else data.koubo_route,
+                world_name='' if koubo_locked else data.world_name,
                 primary_style=data.primary_style,
                 secondary_style=data.secondary_style,
                 db=db,

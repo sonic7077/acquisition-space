@@ -59,6 +59,7 @@ export default function MaterialWriterDialog({
   initialTopicTitle?: string;
 }) {
   const isAdmin = c.me.role === 'admin';
+  const kouboLocked = Boolean(c.me.career?.chosen && Number(c.me.career?.level || 0) < 2);
   const isMaterial = sourceKind === 'materials';
   const isManual = isMaterial && isManualMaterial(material);
   const extract = sourceKind === 'materials' && material.transcript_supported === true;
@@ -272,8 +273,8 @@ export default function MaterialWriterDialog({
         allow_any_lead: allowAnyLead,
         topic_title: allowAnyLead ? topicTitle.trim() : '',
         request_id: requestId,
-        koubo_route: isAdmin ? (strategy.koubo_route || 'auto') : 'auto',
-        world_name: isAdmin ? strategy.world_name.trim() : '',
+        koubo_route: (isAdmin && !kouboLocked) ? (strategy.koubo_route || 'auto') : 'auto',
+        world_name: (isAdmin && !kouboLocked) ? strategy.world_name.trim() : '',
         primary_style: isAdmin ? (strategy.primary_style || null) : null,
         secondary_style: isAdmin ? (strategy.secondary_style || null) : null,
       };
@@ -469,6 +470,7 @@ export default function MaterialWriterDialog({
         reference={reference || String(material.body || '')}
         value={strategy}
         disabled={!!job}
+        kouboLocked={kouboLocked}
         onChange={(next) => { setStrategy(next); invalidate(); }}
       />
     )}

@@ -285,6 +285,18 @@ def get_career_record(db, user_id: str) -> Record | None:
     return row if live_record(row, 'user_career_profile') else None
 
 
+def is_koubo_route_locked(db, user: User) -> bool:
+    """Lock oral route manual override when user chose a stage before Lv.2 (Lv.1 novice)."""
+    rec = get_career_record(db, user.id)
+    if rec is None:
+        return False
+    payload = rec.payload or {}
+    if not payload.get('chosen', True):
+        return False
+    stage = normalize_career_stage(payload.get('stage'))
+    return bool(stage and CAREER_STAGES[stage]['level'] < 2)
+
+
 def upsert_career_stage(db, user: User, stage: str, *, reason: str = '', metrics_snapshot: dict | None = None) -> Record:
     clean = normalize_career_stage(stage)
     if not clean:

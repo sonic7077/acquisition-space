@@ -12,6 +12,7 @@ from .writer_profiles import get_writer, CONTENT_SKILLS
 from .default_writers import PREFIX,builtin
 from .rewrite import writer_context
 from .demand_analysis import labels,attach_demand
+from .career_growth import is_koubo_route_locked
 from .integrations.transcript import progress_view, supported_identity, transcript_key, video_identity
 from .integrations.writing_skills import apply_writing_skill_strategy
 
@@ -220,14 +221,15 @@ def register(app,get_db,current,audit):
             )
         if data.enhancement_version is not None and ctx['writer_snapshot'].get('is_system') and ctx['writer_snapshot']['enhancement_version']!=data.enhancement_version:
             raise HTTPException(409,'写手增强规则已变更，请刷新后重新预览')
+        koubo_locked = is_koubo_route_locked(db, user)
         try:
             apply_writing_skill_strategy(
                 ctx,
                 skill=skill,
                 topic=f'{data.topic_title or ""} {topic}'.strip(),
                 reference_text=effective_reference or str(mat.payload.get('body') or ''),
-                koubo_route=data.koubo_route,
-                world_name=data.world_name,
+                koubo_route='auto' if koubo_locked else data.koubo_route,
+                world_name='' if koubo_locked else data.world_name,
                 primary_style=data.primary_style,
                 secondary_style=data.secondary_style,
                 db=db,

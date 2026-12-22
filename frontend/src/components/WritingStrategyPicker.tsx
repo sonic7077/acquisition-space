@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Compass, Layers, Sparkles } from "lucide-react";
-import { api, post, type Row } from "../api";
+import { Compass, Layers, Lock, Sparkles } from "lucide-react";
+import { api, type Row } from "../api";
 import { Field } from "./ui";
 
 export interface WritingStrategyValue {
@@ -67,23 +67,24 @@ export function emptyWritingStrategy(skill?: string): WritingStrategyValue {
 
 export default function WritingStrategyPicker({
   skill,
-  topic,
-  reference = "",
   value,
   disabled = false,
+  kouboLocked = false,
+  kouboLockReason = "",
   onChange,
 }: {
   skill: string;
-  topic: string;
+  topic?: string;
   reference?: string;
   value: WritingStrategyValue;
   disabled?: boolean;
+  kouboLocked?: boolean;
+  kouboLockReason?: string;
   onChange: (next: WritingStrategyValue) => void;
 }) {
   const isOral = ORAL_SKILLS.has(skill);
   const isArticle = ARTICLE_SKILLS.has(skill);
   const [meta, setMeta] = useState<SkillsMetaPayload | null>(cachedMeta);
-  const [detected, setDetected] = useState<Row | null>(null);
 
   useEffect(() => {
     if (!isOral && !isArticle) return;
@@ -103,41 +104,14 @@ export default function WritingStrategyPicker({
     };
   }, [isOral, isArticle]);
 
-  // Live auto-route classification preview for oral scripts
-  useEffect(() => {
-    if (!isOral || (value.koubo_route && value.koubo_route !== "auto")) {
-      setDetected(null);
-      return;
-    }
-    const cleanTopic = (topic || "").trim();
-    const cleanRef = (reference || "").trim().slice(0, 600);
-    if (!cleanTopic && !cleanRef) {
-      setDetected(null);
-      return;
-    }
-    let active = true;
-    const timer = window.setTimeout(() => {
-      post("/writing/classify-route", { topic: cleanTopic, reference: cleanRef })
-        .then((res) => {
-          if (active) setDetected(res);
-        })
-        .catch(() => {});
-    }, 260);
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [isOral, value.koubo_route, topic, reference]);
-
   if (!isOral && !isArticle) return null;
   if (!meta) return null;
 
   if (isOral && meta.koubo_skill?.installed) {
     const routes = meta.koubo_skill.routes || [];
-    const selectedId = value.koubo_route || "auto";
+    const selectedId = kouboLocked ? "auto" : (value.koubo_route || "auto");
     const activeRoute = routes.find((r) => r.id === selectedId) || routes[0];
-    const effectiveId = selectedId === "auto" ? String(detected?.route || "") : selectedId;
-    const needsWorld = effectiveId === "A" || effectiveId === "E";
+    const needsWorld = !kouboLocked && (selectedId === "A" || selectedId === "E");
 
     return (
       <div
@@ -156,25 +130,17 @@ export default function WritingStrategyPicker({
           <strong style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}>
             <Compass size={14} /> 视频口播专属规范
           </strong>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {selectedId === "auto" && detected?.short_label && (
-              <span className="badge good">
-                智能分流预判：{detected.short_label}
-              </span>
-            )}
-            {selectedId === "auto" && (
-              <span className="badge">
-                <Sparkles size={11} style={{ marginRight: 3 }} />
-                生成时由大模型深度研判
-              </span>
-            )}
-          </div>
+          {kouboLocked && (
+            <span className="badge" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              <Lock size={11} /> 系统自动判定（Lv.2 起可手动修改）
+            </span>
+          )}
         </div>
         <div className="form-grid">
           <Field label="口播骨架分型">
             <select
               aria-label="口播骨架分型"
-              disabled={disabled}
+              disabled={disabled || kouboLocked}
               value={selectedId}
               onChange={(e) => onChange({ ...value, koubo_route: e.target.value, primary_style: "", secondary_style: "" })}
             >
@@ -187,7 +153,7 @@ export default function WritingStrategyPicker({
             <Field label="专属类比世界名（仅解释/混合型）">
               <input
                 aria-label="专属类比世界名"
-                disabled={disabled}
+                disabled={disabled || kouboLocked}
                 maxLength={40}
                 value={value.world_name}
                 placeholder={`留空默认「${meta.koubo_skill.default_world_name || "守夜镇"}」，禁用他人品牌词`}
@@ -197,10 +163,9 @@ export default function WritingStrategyPicker({
           )}
         </div>
         <p className="muted" style={{ margin: 0, fontSize: 12, lineHeight: 1.5 }}>
-          {selectedId === "auto" && detected?.reason
-            ? String(detected.reason)
-            : activeRoute?.description}
-          {" "}视频口播统一执行口播规范（五分法骨架、0 分号、避「核」字、价格量级+摊月、5 道门控与配音易错词）；未指定分型时将由大模型结合标题与正文自动匹配最契合路线。
+          {kouboLocked
+            ? (kouboLockReason || "当前处于 Lv.2 之前的资历阶段，口播骨架分型默认锁定并由系统结合标题与正文自动判定；升至 Lv.2 渐入佳境后可手动调整。")
+            : `${activeRoute?.description || ""} 视频口播统一执行口播规范（五分法骨架、0 分号、避「核」字、价格量级+摊月、5 道门控与配音易错词）；未指定分型时将由大模型结合标题与正文自动匹配最契合路线。`}
         </p>
       </div>
     );
