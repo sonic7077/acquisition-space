@@ -824,7 +824,7 @@ export default function Topics(
         <form className="topic-search" onSubmit={collect}>
           <p className="muted">关键词建议：业务词（你提供什么）、客户问题词（客户会问什么）、场景词（何时何地使用）。每次1至5词，以逗号、顿号或换行分隔；英文短语中的空格保留。</p>
           <fieldset className="topic-platforms"><legend>搜索平台（可多选）</legend>{PLATFORMS.map(([id, name]) => <label className="check-row" key={id}><input type="checkbox" checked={platforms.includes(id)} onChange={(e) => setPlatforms((p) => e.target.checked ? [...p, id] : p.filter((x) => x !== id))} />{name}</label>)}</fieldset>
-          <div className="topic-search-row">
+          <div className="topic-search-row" data-tour="topics-search-area">
             <Field label="搜索关键词"><input ref={keywordInputRef} placeholder="多个词用逗号分隔，如：老人保险怎么买，孩子保险配置" value={keywords} onChange={(e) => setKeywords(e.target.value)} required maxLength={300} /></Field>
             <div className="field publish-time-field" ref={publishMenuRef}>
               <label htmlFor="topic-publish-time-trigger">发布时间</label>

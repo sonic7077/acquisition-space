@@ -289,7 +289,6 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
     : (Array.isArray(refs?.questions) ? refs.questions : []);
   const coreCompleted = coreIndices.filter((idx) => (data.answers[idx] || '').trim()).length;
   const visibleCompleted = visibleIndices.filter((idx) => (data.answers[idx] || '').trim()).length;
-  const hiddenCount = Math.max(0, 12 - visibleIndices.length);
   const lengthLimit = (data.answers[10] || '').trim();
   const validLimit = !lengthLimit || (/^[0-9]+$/.test(lengthLimit) && Number(lengthLimit) >= 1 && Number(lengthLimit) <= 10000);
   const questionGuides: QuestionGuide[] = activeGuides ?? (Array.isArray(refs?.question_guides) ? refs.question_guides : []);
@@ -591,7 +590,7 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
   }
 
   const cardAction = current ? (
-    <div className="button-row">
+    <div className="button-row" data-tour="boss-card-actions">
       {isEditing ? (
         <button
           type="button"
@@ -753,17 +752,19 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
           )}
 
           <div className="ip-skill-essentials">
-            <Field label="老板名称">
-              <input
-                required
-                disabled={!isEditingForm || busy}
-                maxLength={80}
-                value={data.name}
-                placeholder="例如：张总、李总"
-                onChange={(event) => changeFields({ name: event.target.value })}
-              />
-            </Field>
-            <div className="field">
+            <div data-tour="boss-name-input">
+              <Field label="老板名称">
+                <input
+                  required
+                  disabled={!isEditingForm || busy}
+                  maxLength={80}
+                  value={data.name}
+                  placeholder="例如：张总、李总"
+                  onChange={(event) => changeFields({ name: event.target.value })}
+                />
+              </Field>
+            </div>
+            <div className="field" data-tour="boss-industry-row">
               <label className="field-label" htmlFor="boss-industry-input">所属行业</label>
               <div className="industry-confirm-row">
                 <input
@@ -860,7 +861,7 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
                     <div className="writer-q-head">
                       <label htmlFor={inputId}>
                         {`${displayNo}. ${question}`}
-                        {required && <span className="writer-req-star" aria-hidden="true">*</span>}
+                        {required && <span className="writer-req-star" aria-hidden="true">{'\u2060'}*</span>}
                         {isNewUnlocked && <span className="badge good" style={{ marginLeft: 6 }}>本阶解锁</span>}
                       </label>
                       <div className="writer-q-head-actions">
@@ -956,20 +957,12 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
                       renderQuestionField(idx, pos + 1, coreIndices.includes(idx)),
                     )}
                   </div>
-                  {hiddenCount > 0 && (
-                    <div className="writer-locked-stage-hint">
-                      <Lock size={14} />
-                      <span>
-                        其余 {hiddenCount} 项高阶人设维度已按当前阶段自动隐藏；后续随你的内容产出与实战沉淀达标，系统将在「内容分析与成长升级」中分阶段解锁并引领填写。
-                      </span>
-                    </div>
-                  )}
                 </>
               );
             })()}
           </details>
 
-          <div className="button-row ip-skill-footer">
+          <div className="button-row ip-skill-footer" data-tour="boss-generate-btn">
             {isEditingForm && (
               <>
                 <button

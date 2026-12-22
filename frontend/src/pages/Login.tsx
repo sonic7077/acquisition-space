@@ -82,7 +82,7 @@ export default function Login({
             <div className="login-stage-head">
               <label htmlFor="login-career-stage-select">
                 当前职业资历阶段
-                {stageRequired ? <strong className="login-stage-req-tag">请先选择</strong> : "（匹配专属老板人设）"}
+                {stageRequired && <strong className="login-stage-req-tag">请先选择</strong>}
               </label>
               <small className={stageRequired ? "login-stage-req-hint" : "muted"}>
                 {stageRequired ? (
@@ -90,7 +90,7 @@ export default function Login({
                     <AlertCircle size={13} /> 该账号尚未设定老板人设，请先在下拉框中选择资历阶段后再进入工作台
                   </>
                 ) : (
-                  "已有老板设定可直接登录（系统自动评估资历）；未设定账号需先选择"
+                  "已有老板设定可直接登录，未设定账号需先选择"
                 )}
               </small>
             </div>
@@ -107,7 +107,7 @@ export default function Login({
                 setError("");
               }}
             >
-              <option value="">请选择职业资历阶段（已有老板设定可留空直接登录）</option>
+              <option value="">请选择职业资历阶段</option>
               {CAREER_STAGE_LIST.map((stage) => (
                 <option key={stage.id} value={stage.id}>
                   Lv.{stage.level} {stage.label} · {stage.personaMode}

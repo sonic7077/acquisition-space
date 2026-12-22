@@ -27,6 +27,7 @@ import {
   FolderHeart,
   Briefcase,
   Rocket,
+  Compass,
 } from "lucide-react";
 import { api, post, type Row } from "./api";
 
@@ -47,6 +48,7 @@ import AgentDeployModal from "./components/AgentDeployModal";
 import NodeCommandsModal from "./components/NodeCommandsModal";
 import { useLocalNodeStatus } from "./components/LocalNodeDeployBanner";
 import { CareerStageBadge, getCareerStageMeta } from "./components/CareerStageKit";
+import OnboardingTour, { isTourCompleted } from "./components/OnboardingTour";
 import { probeLocalAgentHealth } from "./api";
 import Login from "./pages/Login";
 import { canUseFeature, clearRowsCache } from "./context";
@@ -243,6 +245,7 @@ export default function App() {
     [execInfo, setExecInfo] = useState<Row | null>(null),
     [execOpen, setExecOpen] = useState(false),
     [deployOpen, setDeployOpen] = useState(false),
+    [tourOpen, setTourOpen] = useState(false),
     [commandsModalNode, setCommandsModalNode] = useState<{ id: string; name: string } | null>(null),
     [notifItems, setNotifItems] = useState<Row[]>([]),
     [notifUnread, setNotifUnread] = useState(0),
@@ -625,6 +628,16 @@ export default function App() {
       }
     }
   };
+  useEffect(() => {
+    if (!me?.id) {
+      setTourOpen(false);
+      return;
+    }
+    if (isTourCompleted(String(me.id))) return;
+    const timer = window.setTimeout(() => setTourOpen(true), 420);
+    return () => window.clearTimeout(timer);
+  }, [me?.id]);
+
   if (!ready)
     return (
       <div className="login-wrap">
@@ -744,6 +757,7 @@ export default function App() {
                   <button
                     className={page === id ? "active" : ""}
                     key={id as string}
+                    data-tour={`nav-${id as string}`}
                     aria-label={id === "users" && me.role === "leader" ? "数据分享" : label as string}
                     title={
                       id === "assets" && pendingPublishCount > 0
@@ -1070,6 +1084,15 @@ export default function App() {
             <button
               type="button"
               className="icon-button"
+              onClick={() => setTourOpen(true)}
+              title="新手操作引导"
+              aria-label="新手操作引导"
+            >
+              <Compass size={17} />
+            </button>
+            <button
+              type="button"
+              className="icon-button"
               onClick={() => void handleManualRefresh()}
               disabled={refreshing}
               title={refreshing ? "正在刷新…" : "刷新当前页面与通知数据"}
@@ -1334,6 +1357,17 @@ export default function App() {
           {toast}
         </div>
       )}
+      <OnboardingTour
+        open={tourOpen}
+        userId={String(me.id || "")}
+        currentPage={page}
+        can={can}
+        go={(target) => {
+          if (activeSystem !== "acquisition") setActiveSystem("acquisition");
+          go(target);
+        }}
+        onClose={() => setTourOpen(false)}
+      />
     </div>
     </AccountHealthProvider>
   );
