@@ -115,6 +115,28 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 
 const DECRYPT_SKILL_VERSION = "1.2.2";
 
+function parseSemver(version: string): number[] {
+  const cleaned = String(version || "").trim().replace(/^v/i, "");
+  if (!cleaned) return [0];
+  return cleaned.split(".").map((seg) => {
+    const m = /^(\d+)/.exec(seg.trim());
+    return m ? parseInt(m[1], 10) : 0;
+  });
+}
+
+function isSemverOlder(installed: string, target: string): boolean {
+  if (!String(installed || "").trim()) return true;
+  const a = parseSemver(installed);
+  const b = parseSemver(target);
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i += 1) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    if (av !== bv) return av < bv;
+  }
+  return false;
+}
+
 function buildWorkbuddyExportPrompt(opts: {
   saveDir: string;
   timeMode: "recent_days" | "since_date";
@@ -731,7 +753,17 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const osDisplay = clientOs === "windows" ? "Windows" : "macOS";
   const decryptInstalled = Boolean(wbStatus?.wechat_4x_decrypt_installed);
   const decryptVersion = String(wbStatus?.wechat_4x_decrypt_version || "");
-  const decryptNeedsUpdate = Boolean(wbStatus?.wechat_4x_decrypt_needs_update);
+  const reportedLatestVersion = String(wbStatus?.wechat_4x_decrypt_latest_version || "");
+  const decryptTargetVersion =
+    reportedLatestVersion && isSemverOlder(DECRYPT_SKILL_VERSION, reportedLatestVersion)
+      ? reportedLatestVersion
+      : DECRYPT_SKILL_VERSION;
+  const decryptNeedsUpdate = Boolean(
+    decryptInstalled &&
+      (decryptVersion
+        ? isSemverOlder(decryptVersion, decryptTargetVersion)
+        : wbStatus?.wechat_4x_decrypt_needs_update),
+  );
   const oneclickInstallerUrl = `/api/crm/wechat-sync/oneclick-installer?os_type=${clientOs}&archive_dir=${encodeURIComponent(saveDir.trim())}`;
 
   return (
@@ -773,8 +805,8 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             <strong style={{ color: decryptInstalled ? (decryptNeedsUpdate ? "#b45309" : "#0f766e") : undefined }}>
               {decryptInstalled
                 ? decryptNeedsUpdate
-                  ? `已安装 v${decryptVersion}（可升级 v${DECRYPT_SKILL_VERSION}）`
-                  : `wechat-4x-decrypt v${decryptVersion || DECRYPT_SKILL_VERSION} 已就绪`
+                  ? `已安装 v${decryptVersion}（可升级 v${decryptTargetVersion}）`
+                  : `wechat-4x-decrypt v${decryptVersion || decryptTargetVersion} 已就绪`
                 : "待一键安装到 WorkBuddy"}
             </strong>
             <small>支持语音转写、图片解密与往来文件十类自动归类</small>
@@ -818,9 +850,9 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
               {installingSkill
                 ? "正在安装技能到 WorkBuddy…"
                 : decryptNeedsUpdate
-                  ? `立即升级到 v${DECRYPT_SKILL_VERSION}（标签包含关键字筛选）`
+                  ? `立即升级到 v${decryptTargetVersion}（标签包含关键字筛选）`
                   : decryptInstalled
-                    ? `重新安装 / 更新 wechat-4x-decrypt (v${DECRYPT_SKILL_VERSION})`
+                    ? `重新安装 / 更新 wechat-4x-decrypt (v${decryptTargetVersion})`
                     : "一键安装微信导出 Skill 到 WorkBuddy"}
             </button>
             <button

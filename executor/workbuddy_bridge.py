@@ -28,6 +28,29 @@ import urllib.request
 WORKBUDDY_SKILL_VERSION = "1.5.0"
 WECHAT_DECRYPT_SKILL_VERSION = "1.2.2"
 
+
+def _parse_semver(version: str) -> tuple[int, ...]:
+    cleaned = str(version or "").strip().lstrip("vV")
+    if not cleaned:
+        return (0,)
+    parts: list[int] = []
+    for seg in cleaned.split("."):
+        m = re.match(r"(\d+)", seg.strip())
+        parts.append(int(m.group(1)) if m else 0)
+    return tuple(parts) or (0,)
+
+
+def is_semver_older(installed: str, target: str) -> bool:
+    """Return True strictly when `installed` is semantically older than `target` (never prompts downgrades)."""
+    if not str(installed or "").strip():
+        return True
+    a = _parse_semver(installed)
+    b = _parse_semver(target)
+    size = max(len(a), len(b))
+    a_pad = a + (0,) * (size - len(a))
+    b_pad = b + (0,) * (size - len(b))
+    return a_pad < b_pad
+
 SYNC_TO_CRM_SCRIPT = r'''#!/usr/bin/env python3
 """Zero-dependency local WeChat archive -> CRM incremental pusher for WorkBuddy."""
 from __future__ import annotations
@@ -1052,7 +1075,7 @@ def get_workbuddy_local_status() -> dict[str, Any]:
             decrypt_version = m_ver.group(1) if m_ver else "1.1.0"
         except Exception:
             decrypt_version = "1.1.0"
-    decrypt_needs_update = bool(decrypt_installed and decrypt_version != WECHAT_DECRYPT_SKILL_VERSION)
+    decrypt_needs_update = bool(decrypt_installed and is_semver_older(decrypt_version, WECHAT_DECRYPT_SKILL_VERSION))
 
     wb_app_found = wb_root.is_dir() or (sys_name == "darwin" and Path("/Applications/WorkBuddy.app").exists())
     wechat_cli = shutil.which("wechat-cli") or ""
@@ -1669,10 +1692,18 @@ def ensure_bundled_skill_on_startup(server_url: str = "") -> None:
         decrypt_script = skills_root / "wechat-4x-decrypt" / "scripts" / "export_chat.py"
         tag_script = skills_root / "wechat-4x-decrypt" / "scripts" / "query_contacts_by_tag.py"
         prep_files_script = skills_root / "wechat-4x-decrypt" / "scripts" / "prepare_files.py"
-        has_latest_decrypt = (
+        installed_decrypt_ver = ""
+        if prep_files_script.is_file():
+            m_ver = re.search(
+                r'SKILL_VERSION\s*=\s*"([^"]+)"',
+                prep_files_script.read_text(encoding="utf-8", errors="ignore"),
+            )
+            if m_ver:
+                installed_decrypt_ver = m_ver.group(1)
+        has_latest_decrypt = bool(
             prep_files_script.is_file()
-            and f'SKILL_VERSION = "{WECHAT_DECRYPT_SKILL_VERSION}"'
-            in prep_files_script.read_text(encoding="utf-8", errors="ignore")
+            and installed_decrypt_ver
+            and not is_semver_older(installed_decrypt_ver, WECHAT_DECRYPT_SKILL_VERSION)
         )
         if (
             not skill_script.is_file()
