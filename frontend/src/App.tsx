@@ -660,6 +660,8 @@ export default function App() {
           if (pickedStage) {
             const meta = getCareerStageMeta(pickedStage);
             notify(`已按「${meta.label}」匹配${meta.personaMode}，可立即查看或生成专属老板说明书`);
+          } else if (u?.career_auto_assessed?.reason) {
+            notify(String(u.career_auto_assessed.reason));
           }
         }}
       />

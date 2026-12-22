@@ -13,13 +13,17 @@ from .security import require_ip, require_record, can_record, approver
 from .career_growth import (
     CAREER_STAGES,
     apply_stage_guides,
+    evaluate_stage_from_boss_manual,
     extract_hot_customer_questions,
+    find_user_boss_manual,
+    get_career_record,
     get_user_career_summary,
     normalize_career_stage,
     public_stage_list,
     stage_optional_indices,
     stage_questions,
     stage_required_indices,
+    upsert_career_stage,
 )
 from .writer_examples import GENERAL_QUESTION_GUIDES, build_question_guides
 from .writing import SKILLS, ROOT
@@ -537,6 +541,13 @@ def register(app,get_db,current,audit):
             db.add(row)
             db.flush()
         sync_owner_manual_knowledge(db, row)
+        if fields.get('career_stage'):
+            upsert_career_stage(db, user, fields['career_stage'], reason='生成老板说明书同步职业级别', extra={'evaluated_from_manual': True, 'manual_source_id': row.id})
+        elif get_career_record(db, user.id) is None:
+            m_info = find_user_boss_manual(db, user)
+            if m_info is not None:
+                assessed = evaluate_stage_from_boss_manual(db, user, m_info)
+                upsert_career_stage(db, user, assessed['stage'], reason=assessed['reason'], extra={'evaluated_from_manual': True, 'manual_source_id': row.id, 'evaluation_basis': assessed['basis']})
         audit(db,user,'生成并启用老板说明书' if active else '生成老板说明书待确认',row.id)
         return writer_view(db,user,row)
 

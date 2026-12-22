@@ -240,3 +240,88 @@ def test_koubo_route_locked_before_lv2_and_unlocked_at_lv2(tmp_path):
     assert unlocked_body['writing_strategy']['koubo']['route'] == 'A'
     assert unlocked_body['writing_strategy']['koubo']['auto_detected'] is False
     assert '测试世界镇' in unlocked_body['prompt']
+
+
+def test_login_gate_requires_stage_without_boss_manual_and_auto_evaluates_existing_manual(tmp_path):
+    app, admin, rookie, team, ip = _setup(tmp_path)
+
+    # 1. Account with NO Boss Manual clicking login without career_stage is blocked with 428
+    blocked = rookie.post('/api/auth/login', json={
+        'username': 'rookie1',
+        'password': 'Rookie-123456!',
+        'enforce_career_stage': True,
+    })
+    assert blocked.status_code == 428, blocked.text
+    detail = blocked.json()['detail']
+    assert detail['code'] == 'CAREER_STAGE_REQUIRED'
+    assert 'session' not in blocked.cookies
+
+    # 2. Selecting a career_stage on login succeeds immediately
+    ok_pick = rookie.post('/api/auth/login', json={
+        'username': 'rookie1',
+        'password': 'Rookie-123456!',
+        'career_stage': 'novice',
+        'enforce_career_stage': True,
+    })
+    assert ok_pick.status_code == 200, ok_pick.text
+    assert ok_pick.json()['career']['stage'] == 'novice'
+
+    # 3. Account that ALREADY has an active Boss Manual (e.g. 9 years, 600+ families) with no prior career record
+    assert admin.post('/api/users', json={
+        'username': 'vet1',
+        'name': '张总',
+        'role': 'leader',
+        'team_id': team['id'],
+        'ip_ids': [ip['id']],
+        'password': 'Veteran-123456!',
+    }).status_code == 200
+    vet = TestClient(app)
+    assert vet.post('/api/auth/login', json={'username': 'vet1', 'password': 'Veteran-123456!'}).is_success
+    vet_id = vet.get('/api/auth/me').json()['id']
+
+    # Seed an existing Boss Manual directly (simulating legacy account before career_stage existed)
+    with app.state.Session.begin() as db:
+        db.add(Record(kind='writers', ip_id=None, owner_id=vet_id, payload={
+            'name': '张总',
+            'industry': '保险与家庭保障',
+            'status': 'active',
+            'version': 1,
+            'answers': [
+                '从事家庭风险与保障规划 9 年的独立顾问，累计为 600+ 户家庭做过保单体检与方案配置。',
+                '30–45 岁已婚有娃家庭支柱',
+                '家庭全险定制规划与保单托管服务',
+                '持证执业，近三年协助完成 47 起理赔',
+                '预算 1 万一家三口怎么配？结节能买吗？',
+                '反感只推高佣金不讲免责的话术',
+                '不泄露客户隐私，不承诺刚兑收益',
+                '直接耐心，像给老朋友拆账',
+                '', '', '', '视频号、抖音',
+            ],
+            'skill_text': '# 张总 · 老板说明书',
+            'rules': [],
+            'history': [],
+        }))
+
+    # Fresh client logs in WITHOUT clicking career_stage -> auto-evaluates as veteran & enters directly!
+    vet_fresh = TestClient(app)
+    auto_login = vet_fresh.post('/api/auth/login', json={
+        'username': 'vet1',
+        'password': 'Veteran-123456!',
+        'enforce_career_stage': True,
+    })
+    assert auto_login.status_code == 200, auto_login.text
+    body = auto_login.json()
+    assert body['career']['stage'] == 'veteran'
+    assert body['career']['label'] == '久经打拼'
+    assert body['career_auto_assessed']['stage'] == 'veteran'
+    assert '张总' in body['career_auto_assessed']['reason']
+
+    # Subsequent login without career_stage also enters directly (already evaluated)
+    again = vet_fresh.post('/api/auth/login', json={
+        'username': 'vet1',
+        'password': 'Veteran-123456!',
+        'enforce_career_stage': True,
+    })
+    assert again.status_code == 200, again.text
+    assert again.json()['career']['stage'] == 'veteran'
+    assert 'career_auto_assessed' not in again.json()

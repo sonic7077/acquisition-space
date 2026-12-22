@@ -297,7 +297,15 @@ def is_koubo_route_locked(db, user: User) -> bool:
     return bool(stage and CAREER_STAGES[stage]['level'] < 2)
 
 
-def upsert_career_stage(db, user: User, stage: str, *, reason: str = '', metrics_snapshot: dict | None = None) -> Record:
+def upsert_career_stage(
+    db,
+    user: User,
+    stage: str,
+    *,
+    reason: str = '',
+    metrics_snapshot: dict | None = None,
+    extra: dict[str, Any] | None = None,
+) -> Record:
     clean = normalize_career_stage(stage)
     if not clean:
         raise HTTPException(422, '不支持的职业级别，请选择：初出茅庐、渐入佳境、久经打拼或独当一面')
@@ -310,6 +318,7 @@ def upsert_career_stage(db, user: User, stage: str, *, reason: str = '', metrics
             'chosen': True,
             'chosen_at': ts,
             'updated_at': ts,
+            **(extra or {}),
             'stage_history': [{
                 'from_stage': None,
                 'to_stage': clean,
@@ -338,11 +347,228 @@ def upsert_career_stage(db, user: User, stage: str, *, reason: str = '', metrics
         'initial_stage': (row.payload or {}).get('initial_stage') or prev_stage or clean,
         'chosen': True,
         'updated_at': ts,
+        **(extra or {}),
         'stage_history': history[-20:],
     }
     row.updated_at = ts
     db.flush()
     return row
+
+
+def find_user_boss_manual(db, user: User) -> dict[str, Any] | None:
+    """Locate the user's own substantive Boss Profile or 老板说明书 knowledge doc."""
+    writers = _collect_user_records(db, user, 'writers')
+    status_rank = {'active': 3, 'compiled': 2, 'stale': 2, 'draft': 1}
+    best_writer: Record | None = None
+    best_rank = -1
+    for w in writers:
+        p = w.payload or {}
+        if p.get('status') == 'archived':
+            continue
+        answers = [str(x or '').strip() for x in (p.get('answers') or [])]
+        filled = sum(1 for a in answers if a)
+        skill_text = str(p.get('skill_text') or '').strip()
+        if not skill_text and filled < 2:
+            continue
+        rank = status_rank.get(str(p.get('status') or 'draft'), 0) * 100 + filled
+        if rank > best_rank:
+            best_rank = rank
+            best_writer = w
+
+    if best_writer is not None:
+        p = best_writer.payload or {}
+        return {
+            'source_kind': 'writers',
+            'id': best_writer.id,
+            'name': str(p.get('name') or '老板档案').strip() or '老板档案',
+            'status': str(p.get('status') or 'draft'),
+            'career_stage': normalize_career_stage(p.get('career_stage')),
+            'answers': [str(x or '').strip() for x in (p.get('answers') or [])],
+            'skill_text': str(p.get('skill_text') or '').strip(),
+            'rules': list(p.get('rules') or []),
+        }
+
+    # Fallback: directly uploaded/synced owner-manual doc in Knowledge Base
+    kb_rows = _collect_user_records(db, user, 'knowledge')
+    for doc in kb_rows:
+        p = doc.payload or {}
+        is_manual_doc = (
+            p.get('category_id') == 'owner-manual'
+            or str(p.get('category_path') or '').startswith('1-老板说明书')
+        )
+        text = str(p.get('text') or '').strip()
+        if is_manual_doc and len(text) >= 20:
+            return {
+                'source_kind': 'knowledge',
+                'id': doc.id,
+                'name': str(p.get('title') or '老板说明书').strip() or '老板说明书',
+                'status': str(p.get('status') or 'verified'),
+                'career_stage': None,
+                'answers': [],
+                'skill_text': text,
+                'rules': [],
+            }
+    return None
+
+
+def evaluate_stage_from_boss_manual(db, user: User, manual_info: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate a user's seniority tier from their existing Boss Manual content + real activity."""
+    answers: list[str] = list(manual_info.get('answers') or [])
+    q1 = answers[0] if len(answers) > 0 else ''
+    q4 = answers[3] if len(answers) > 3 else ''
+    q6 = answers[5] if len(answers) > 5 else ''
+    skill_text = str(manual_info.get('skill_text') or '')
+    primary_bio = '\n'.join(part for part in (q1, q4) if part and '待核实' not in part)
+    eval_text = primary_bio or ('\n'.join(line for line in skill_text.splitlines() if '待核实' not in line))
+
+    score = 0
+    basis: list[str] = []
+
+    # 1. Years of experience signal
+    years_found = 0.0
+    for m in re.finditer(r'(?:从业|深耕|经验|规划|顾问|经纪|主理|服务|实战|干了|做了|入行|行业)[^\n。！？；，]{0,12}?(\d+(?:\.\d+)?)\s*(?:\+|多|余)?\s*年', eval_text):
+        years_found = max(years_found, float(m.group(1)))
+    for m in re.finditer(r'(\d+(?:\.\d+)?)\s*(?:\+|多|余)?\s*年(?:从业|深耕|经验|实战|一线|行业|服务|规划|顾问|经纪)', eval_text):
+        years_found = max(years_found, float(m.group(1)))
+    if years_found == 0.0 and q1 and '待核实' not in q1:
+        for m in re.finditer(r'(\d+(?:\.\d+)?)\s*(?:\+|多|余)?\s*年', q1):
+            val = float(m.group(1))
+            if 1 <= val <= 45:
+                years_found = max(years_found, val)
+    if years_found >= 10:
+        score += 45
+        basis.append(f'{int(years_found)} 年深耕经验')
+    elif years_found >= 5:
+        score += 32
+        basis.append(f'{int(years_found)} 年行业经验')
+    elif years_found >= 2:
+        score += 18
+        basis.append(f'{int(years_found)} 年实战经验')
+    elif years_found > 0:
+        score += 6
+
+    # 2. Client / case volume & leadership signal
+    max_clients = 0
+    for m in re.finditer(r'(\d{2,5})\s*\+?\s*(?:户|位|个|组|家|起|单|名)', eval_text):
+        val = int(m.group(1))
+        if val < 20000:
+            max_clients = max(max_clients, val)
+    has_master_scale = bool(re.search(r'千余|上千|破千万|千万理赔|带领.{0,8}团队|创始人|领军', eval_text))
+    if max_clients >= 1000 or has_master_scale:
+        score += 38
+        basis.append(f'{max_clients}+ 规模/团队级战绩' if max_clients >= 1000 else '千级客群/团队主理规模')
+    elif max_clients >= 200:
+        score += 26
+        basis.append(f'{max_clients}+ 真实服务规模')
+    elif max_clients >= 30:
+        score += 16
+        basis.append(f'{max_clients}+ 实战案例沉淀')
+    elif max_clients >= 10:
+        score += 8
+
+    # 3. Authority vs beginner cues
+    auth_hits = len(re.findall(r'独创|顶层|架构主理|高净值|企业主|首席|资深|独立顾问|转介绍|协助理赔|执业证|保单托管|保单体检', eval_text))
+    if auth_hits:
+        score += min(18, auth_hits * 6)
+    beginner_hits = len(re.findall(r'新手|新人|刚入行|刚转行|小白|零经验|0经验|条款翻译官|初出茅庐|暂无.{0,6}案例', q1 + '\n' + q4))
+    if beginner_hits and years_found < 2 and max_clients < 30:
+        score -= 25
+        basis.append('新人起步定位')
+
+    # 4. Profile completeness & adopted rules
+    real_filled = sum(1 for a in answers if a and '请替换为本人资料' not in a)
+    if real_filled >= 8:
+        score += 12
+    elif real_filled >= 5:
+        score += 8
+    elif real_filled >= 4:
+        score += 4
+    elif not answers and len(skill_text) >= 200:
+        score += 12
+
+    if q4 and '待核实' not in q4:
+        score += 8
+    if q6 and '请人工核对' not in q6:
+        score += 5
+    adopted_rules = sum(1 for r in (manual_info.get('rules') or []) if r.get('status') == 'adopted')
+    if adopted_rules > 0:
+        score += 8
+        basis.append(f'{adopted_rules} 条已采纳语感规则')
+
+    # Determine tier from content score
+    if score >= 96 and (years_found >= 10 or max_clients >= 1000 or has_master_scale):
+        assessed = 'master'
+    elif score >= 45:
+        assessed = 'veteran'
+    elif score >= 18:
+        assessed = 'rising'
+    else:
+        assessed = 'novice'
+
+    # Respect explicit career_stage saved on the Boss Manual if present (and never below real earned content stage)
+    explicit_stage = manual_info.get('career_stage')
+    if explicit_stage and explicit_stage in CAREER_STAGES:
+        assessed = explicit_stage
+        basis.insert(0, f'老板档案已设定为「{CAREER_STAGES[explicit_stage]["label"]}」')
+
+    metrics = compute_growth_metrics(db, user)
+    earned_stage = metrics['recommended_stage']
+    if stage_index(earned_stage) > stage_index(assessed):
+        assessed = earned_stage
+        basis.append(f'结合系统内 {metrics["drafts_approved"]} 篇过审内容沉淀')
+
+    stage_cfg = CAREER_STAGES[assessed]
+    manual_name = manual_info.get('name') or '老板说明书'
+    basis_str = '、'.join(basis[:3]) if basis else '已建立老板档案设定'
+    reason = f'已根据您的老板设定「{manual_name}」（{basis_str}）自动评估当前资历为「Lv.{stage_cfg["level"]} {stage_cfg["label"]}」'
+    return {
+        'stage': assessed,
+        'level': stage_cfg['level'],
+        'label': stage_cfg['label'],
+        'score': score,
+        'basis': basis,
+        'manual_id': manual_info['id'],
+        'manual_name': manual_name,
+        'reason': reason,
+    }
+
+
+def resolve_login_without_stage(db, user: User, *, enforce: bool = False) -> dict[str, Any]:
+    """Handle login when the user did NOT click a career stage card on the login page.
+
+    - If the account already has a Boss Manual (老板设定), ensure its career stage has been
+      evaluated from the manual content and allow direct entry.
+    - If the account has NO Boss Manual yet and `enforce=True`, block entry and require
+      explicit stage selection on the login page.
+    """
+    manual_info = find_user_boss_manual(db, user)
+    rec = get_career_record(db, user.id)
+    if manual_info is not None:
+        rec_payload = (rec.payload or {}) if rec is not None else {}
+        already_assessed = bool(
+            rec is not None
+            and normalize_career_stage(rec_payload.get('stage'))
+            and (rec_payload.get('chosen') or rec_payload.get('evaluated_from_manual'))
+        )
+        if already_assessed:
+            return {'require_selection': False, 'auto_assessed': None}
+        assessed = evaluate_stage_from_boss_manual(db, user, manual_info)
+        upsert_career_stage(
+            db,
+            user,
+            assessed['stage'],
+            reason=assessed['reason'],
+            extra={
+                'evaluated_from_manual': True,
+                'manual_source_id': manual_info['id'],
+                'evaluation_basis': assessed['basis'],
+            },
+        )
+        return {'require_selection': False, 'auto_assessed': assessed}
+
+    if enforce:
+        return {'require_selection': True, 'auto_assessed': None}
+    return {'require_selection': False, 'auto_assessed': None}
 
 
 def stage_questions(base_questions: list[str], career_stage: str | None) -> list[str]:

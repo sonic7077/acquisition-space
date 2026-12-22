@@ -413,8 +413,8 @@ export async function api<T = any>(
       }
       throw new Error(String(data.detail.message || "积分不足，请联系管理员充值或重置"));
     }
-    if (!response.ok)
-      throw new Error(
+    if (!response.ok) {
+      const err = new Error(
         typeof data.detail === "string"
           ? data.detail
           : typeof data.detail?.message === "string"
@@ -424,7 +424,13 @@ export async function api<T = any>(
               : response.status >= 500
                 ? `服务端异常（HTTP ${response.status}），请稍后重试或查看后端日志`
                 : "请检查输入字段或重新登录",
-      );
+      ) as Error & { code?: string; status?: number };
+      if (data?.detail && typeof data.detail === "object" && typeof data.detail.code === "string") {
+        err.code = data.detail.code;
+      }
+      err.status = response.status;
+      throw err;
+    }
     return data;
   } finally {
     if (

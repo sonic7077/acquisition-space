@@ -74,6 +74,7 @@ class Credentials(BaseModel):
 
 class LoginCredentials(Credentials):
     career_stage: str | None = Field(default=None, max_length=32)
+    enforce_career_stage: bool = False
 
 
 class ChangePasswordInput(BaseModel):
@@ -570,13 +571,30 @@ def create_app(data_dir=None):
             login_ip_failures.pop(client_ip, None)
         user.failures = 0
         user.locked_until = None
+        career_auto_assessed = None
+        if data.career_stage and career_growth.normalize_career_stage(data.career_stage):
+            career_growth.upsert_career_stage(db, user, data.career_stage, reason='登录时选择当前职业级别')
+        else:
+            resolution = career_growth.resolve_login_without_stage(
+                db, user, enforce=bool(data.enforce_career_stage)
+            )
+            if resolution.get('require_selection'):
+                raise HTTPException(
+                    428,
+                    {
+                        'code': 'CAREER_STAGE_REQUIRED',
+                        'message': '检测到该账号尚未设定老板人设，请先在下方选择您的职业资历阶段后再进入工作台。',
+                    },
+                )
+            career_auto_assessed = resolution.get('auto_assessed')
         db.execute(delete(LoginSession).where(LoginSession.expires_at <= now()))
         raw = secrets.token_urlsafe(40)
         db.add(LoginSession(id=hashlib.sha256(raw.encode()).hexdigest(), user_id=user.id, expires_at=(datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()))
-        if data.career_stage and career_growth.normalize_career_stage(data.career_stage):
-            career_growth.upsert_career_stage(db, user, data.career_stage, reason='登录时选择当前职业级别')
         audit(db, user, '登录')
-        response = JSONResponse(session_profile(db, user))
+        profile_out = session_profile(db, user)
+        if career_auto_assessed:
+            profile_out['career_auto_assessed'] = career_auto_assessed
+        response = JSONResponse(profile_out)
         response.set_cookie('session', raw, httponly=True, samesite='strict', secure=_cookie_secure(request), max_age=43200)
         return response
 

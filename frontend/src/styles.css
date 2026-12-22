@@ -10131,3 +10131,27 @@ button.career-stage-pill:hover {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+.login-stage-section.is-required {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1.5px solid #f59e0b;
+  background: #fffbeb;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.14);
+}
+.login-stage-req-tag {
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #f59e0b;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+}
+.login-stage-req-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #b45309;
+  font-weight: 600;
+}
