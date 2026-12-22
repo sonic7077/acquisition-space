@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import {
   LayoutDashboard,
   Lightbulb,
@@ -48,7 +48,7 @@ import AgentDeployModal from "./components/AgentDeployModal";
 import NodeCommandsModal from "./components/NodeCommandsModal";
 import { useLocalNodeStatus } from "./components/LocalNodeDeployBanner";
 import { CareerStageBadge, getCareerStageMeta } from "./components/CareerStageKit";
-import OnboardingTour, { isTourCompleted } from "./components/OnboardingTour";
+import OnboardingTour, { isTourAutoOnDashboard, isTourCompleted } from "./components/OnboardingTour";
 import { probeLocalAgentHealth } from "./api";
 import Login from "./pages/Login";
 import { canUseFeature, clearRowsCache } from "./context";
@@ -246,6 +246,9 @@ export default function App() {
     [execOpen, setExecOpen] = useState(false),
     [deployOpen, setDeployOpen] = useState(false),
     [tourOpen, setTourOpen] = useState(false),
+    tourOpenRef = useRef(false),
+    prevPageRef = useRef<string | null>(null),
+    tourInitUserRef = useRef<string>(""),
     [commandsModalNode, setCommandsModalNode] = useState<{ id: string; name: string } | null>(null),
     [notifItems, setNotifItems] = useState<Row[]>([]),
     [notifUnread, setNotifUnread] = useState(0),
@@ -513,6 +516,9 @@ export default function App() {
     clearRowsCache();
     setVersion((v) => v + 1);
     setNotifPulse((n) => n + 1);
+    if (me?.id && page === "dashboard" && !tourOpenRef.current && isTourAutoOnDashboard(String(me.id))) {
+      window.setTimeout(() => setTourOpen(true), 240);
+    }
     try {
       const checkNewBuild = (async () => {
         try {
@@ -629,14 +635,41 @@ export default function App() {
     }
   };
   useEffect(() => {
+    tourOpenRef.current = tourOpen;
+  }, [tourOpen]);
+
+  useEffect(() => {
     if (!me?.id) {
       setTourOpen(false);
+      tourInitUserRef.current = "";
+      prevPageRef.current = null;
       return;
     }
-    if (isTourCompleted(String(me.id))) return;
-    const timer = window.setTimeout(() => setTourOpen(true), 420);
-    return () => window.clearTimeout(timer);
-  }, [me?.id]);
+    const uid = String(me.id);
+    const isInitialEntry = tourInitUserRef.current !== uid;
+    const prevPage = prevPageRef.current;
+    prevPageRef.current = page;
+
+    if (isInitialEntry) {
+      tourInitUserRef.current = uid;
+      const shouldOpenOnInit =
+        (page === "dashboard" && isTourAutoOnDashboard(uid)) || !isTourCompleted(uid);
+      if (!shouldOpenOnInit) return;
+      const timer = window.setTimeout(() => setTourOpen(true), 420);
+      return () => window.clearTimeout(timer);
+    }
+
+    if (
+      prevPage !== null &&
+      prevPage !== "dashboard" &&
+      page === "dashboard" &&
+      !tourOpenRef.current &&
+      isTourAutoOnDashboard(uid)
+    ) {
+      const timer = window.setTimeout(() => setTourOpen(true), 260);
+      return () => window.clearTimeout(timer);
+    }
+  }, [me?.id, page]);
 
   if (!ready)
     return (

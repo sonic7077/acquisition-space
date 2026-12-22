@@ -26,6 +26,7 @@ import {
   CareerStageIcon,
   getCareerStageMeta,
 } from "../components/CareerStageKit";
+import { isTourAutoOnDashboard, setTourAutoOnDashboard } from "../components/OnboardingTour";
 import { type Ctx, useRows } from "../context";
 
 export default function Dashboard(c: Ctx) {
@@ -38,6 +39,21 @@ export default function Dashboard(c: Ctx) {
       return false;
     }
   });
+  const [autoTourOnDashboard, setAutoTourOnDashboard] = useState<boolean>(() =>
+    isTourAutoOnDashboard(String(c.me.id || "")),
+  );
+  useEffect(() => {
+    setAutoTourOnDashboard(isTourAutoOnDashboard(String(c.me.id || "")));
+  }, [c.me.id]);
+  const toggleAutoTour = (checked: boolean) => {
+    setAutoTourOnDashboard(checked);
+    setTourAutoOnDashboard(String(c.me.id || ""), checked);
+    c.notify(
+      checked
+        ? "已开启：每次进入或刷新工作台将自动弹出新手引导"
+        : "已关闭：进入或刷新工作台不再自动弹出新手引导",
+    );
+  };
   useEffect(() => {
     api("/dashboard")
       .then(setData)
@@ -132,18 +148,31 @@ export default function Dashboard(c: Ctx) {
                 : `跟着做，10 分钟跑通第一条获客内容（已完成 ${completedSteps} / 4 步）`}
             </strong>
           </div>
-          <button
-            type="button"
-            className="text-button"
-            onClick={toggleGuide}
-            aria-expanded={!guideCollapsed}
-          >
-            {guideCollapsed ? (
-              <>展开指引 <ChevronDown size={14} /></>
-            ) : (
-              <>收起指引 <ChevronUp size={14} /></>
-            )}
-          </button>
+          <div className="onboarding-guide-controls">
+            <label
+              className="onboarding-auto-tour-toggle"
+              title="勾选后，每次进入或刷新工作台页面（#dashboard）都会重新弹出全流程操作引导"
+            >
+              <input
+                type="checkbox"
+                checked={autoTourOnDashboard}
+                onChange={(e) => toggleAutoTour(e.target.checked)}
+              />
+              <span>每次进入/刷新工作台开启新手引导</span>
+            </label>
+            <button
+              type="button"
+              className="text-button"
+              onClick={toggleGuide}
+              aria-expanded={!guideCollapsed}
+            >
+              {guideCollapsed ? (
+                <>展开指引 <ChevronDown size={14} /></>
+              ) : (
+                <>收起指引 <ChevronUp size={14} /></>
+              )}
+            </button>
+          </div>
         </div>
         {!guideCollapsed && (
           <div className="onboarding-steps-grid">

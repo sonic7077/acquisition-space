@@ -76,6 +76,27 @@ export function tourStorageKey(userId: string) {
   return `acq_onboarding_tour_v1_${userId}`;
 }
 
+export function tourAutoOnDashboardKey(userId: string) {
+  return `acq_onboarding_tour_auto_dashboard_v1_${userId}`;
+}
+
+export function isTourAutoOnDashboard(userId: string): boolean {
+  try {
+    const val = window.localStorage.getItem(tourAutoOnDashboardKey(userId));
+    return val === null ? true : val !== '0';
+  } catch {
+    return true;
+  }
+}
+
+export function setTourAutoOnDashboard(userId: string, enabled: boolean) {
+  try {
+    window.localStorage.setItem(tourAutoOnDashboardKey(userId), enabled ? '1' : '0');
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function isTourCompleted(userId: string): boolean {
   try {
     return window.localStorage.getItem(tourStorageKey(userId)) === 'done';

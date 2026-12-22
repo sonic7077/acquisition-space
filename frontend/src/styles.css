@@ -10547,3 +10547,36 @@ button.career-stage-pill:hover {
   padding: 5px 12px;
   font-size: 12.5px;
 }
+
+.onboarding-guide-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.onboarding-auto-tour-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #dbe2ee;
+  background: #ffffff;
+  font-size: 12px;
+  font-weight: 500;
+  color: #334155;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.onboarding-auto-tour-toggle:hover {
+  border-color: #93c5fd;
+  background: #f8fbff;
+}
+.onboarding-auto-tour-toggle input[type="checkbox"] {
+  margin: 0;
+  width: 14px;
+  height: 14px;
+  accent-color: #2563eb;
+  cursor: pointer;
+}
