@@ -27,6 +27,13 @@ from .ai_pipeline import (
     summarize_medical_report,
 )
 from .archive_dispatcher import _sync_member_health_notes
+from .auto_import import (
+    auto_import_settings,
+    claim_auto_import,
+    is_auto_import_due,
+    run_auto_import_in_background,
+    server_can_read_dir,
+)
 from .file_extractor import extract_attachment_text
 from .service import (
     CUSTOMER_SOURCES,
@@ -1053,6 +1060,13 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             p['auto_approve'] = bool(data['auto_approve'])
         if 'auto_scan_enabled' in data:
             p['auto_scan_enabled'] = bool(data['auto_scan_enabled'])
+        if 'auto_import_enabled' in data:
+            p['auto_import_enabled'] = bool(data['auto_import_enabled'])
+        if 'auto_import_time' in data:
+            raw_t = str(data['auto_import_time'] or '').strip()
+            if not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', raw_t):
+                raise HTTPException(422, '自动导入时间格式需为 HH:MM（例如 09:30）')
+            p['auto_import_time'] = raw_t
         if 'auto_scan_interval_minutes' in data:
             try:
                 p['auto_scan_interval_minutes'] = max(15, min(1440, int(data['auto_scan_interval_minutes'])))
@@ -1067,6 +1081,26 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         db.flush()
         audit(db, user, '更新CRM微信与WorkBuddy同步配置', row.id)
         return public_sync_config(row)
+
+    @app.post('/api/crm/wechat-sync/auto-import/run-now')
+    def post_auto_import_run_now(user=Depends(current), db=Depends(get_db)):
+        """Manually trigger the scheduled auto-import once (server reads the folder when it can)."""
+        cfg = dict(get_sync_config_row(db, user).payload or {})
+        dir_path = str(cfg.get('local_export_dir') or '').strip()
+        if not dir_path:
+            raise HTTPException(422, '请先在第 2 步设置微信聊天记录保存目录')
+        if not server_can_read_dir(dir_path):
+            return {
+                'ok': True,
+                'started': False,
+                'reason': 'agent_required',
+                'message': f'当前服务器无法直接读取 {dir_path}，将由本机执行端在设定时间读取并推送；也可点击「实时获取聊天记录」立即导入。',
+            }
+        claim_auto_import(db, user, trigger='manual_run_now')
+        user_id = str(user.id)
+        db.commit()
+        run_auto_import_in_background(app, user_id, convs=None, trigger='manual_run_now')
+        return {'ok': True, 'started': True, 'message': '已开始执行自动导入（仅打标签客户，增量），完成后刷新查看结果'}
 
     @app.post('/api/crm/wechat-sync/token')
     def post_rotate_sync_token(user=Depends(current), db=Depends(get_db)):
@@ -1705,6 +1739,41 @@ def register_crm(app, get_db, current, audit, authenticated_user):
     def crm_bot_list_schedules(request: Request, db=Depends(get_db)):
         user, _ = _auth_cookie_or_sync_token(request, db)
         return {'ok': True, 'items': list_wb_schedules(db, user)}
+
+    @app.get('/api/crm/bot/auto-import')
+    def crm_bot_auto_import_status(request: Request, db=Depends(get_db)):
+        """Local agent asks whether today's auto-import is due and whether this server can read the folder itself."""
+        user, _ = _auth_cookie_or_sync_token(request, db)
+        cfg = dict(get_sync_config_row(db, user).payload or {})
+        s = auto_import_settings(cfg)
+        return {
+            'ok': True,
+            **s,
+            'due': is_auto_import_due(cfg),
+            'server_can_read_dir': server_can_read_dir(s['dir']),
+        }
+
+    @app.post('/api/crm/bot/auto-import/run')
+    def crm_bot_auto_import_run(request: Request, data: dict, db=Depends(get_db)):
+        """Local agent pushes the export folder contents; the server imports tag-only customers in the background."""
+        user, _ = _auth_cookie_or_sync_token(request, db)
+        body = data if isinstance(data, dict) else {}
+        cfg = dict(get_sync_config_row(db, user).payload or {})
+        if not bool(body.get('force', False)) and not is_auto_import_due(cfg):
+            return {'ok': True, 'started': False, 'reason': 'not_due'}
+        files = body.get('files') if isinstance(body.get('files'), list) else []
+        claim_auto_import(db, user, trigger='local_agent')
+        if not files:
+            msg = str(body.get('message') or '') or f'本机保存目录 {cfg.get("local_export_dir") or ""} 暂无聊天导出文件'
+            row = get_sync_config_row(db, user)
+            row.payload = {**(row.payload or {}), 'last_auto_import_status': 'dir_missing', 'last_auto_import_summary': msg[:300]}
+            db.commit()
+            return {'ok': True, 'started': False, 'reason': 'no_files'}
+        convs, _ = parse_virtual_export_files(files, include_groups=False)
+        user_id = str(user.id)
+        db.commit()
+        run_auto_import_in_background(app, user_id, convs=convs, trigger='local_agent')
+        return {'ok': True, 'started': True, 'conversations': len(convs)}
 
     @app.post('/api/crm/bot/schedules/{sched_id}/run-log')
     def crm_bot_record_schedule_run(sched_id: str, request: Request, data: dict, db=Depends(get_db)):

@@ -214,6 +214,11 @@ def create_app(data_dir=None):
         except Exception:
             pass
         try:
+            from .crm.auto_import import start_crm_auto_import_loop
+            start_crm_auto_import_loop(_app)
+        except Exception:
+            pass
+        try:
             _app.state.credits.start_background_tasks()
             if 'PYTEST_CURRENT_TEST' not in os.environ:
                 from threading import Thread

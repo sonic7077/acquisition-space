@@ -2196,6 +2196,36 @@ class CrmWechatScheduler:
                 executed += 1
                 with self._lock:
                     self.last_run = {"at": cur_dt.isoformat(timespec="seconds"), "status": st, "summary": summary, "schedule_id": sid, "schedule_name": sched.get("name")}
+
+            # 3. Daily CRM auto-import: when the server cannot read the export folder itself (online deployment),
+            #    read the local folder here and push it so CRM imports tag-only customers incrementally.
+            try:
+                ai_cfg = _http_bot_json(srv, tok, "GET", "/api/crm/bot/auto-import")
+            except Exception:
+                ai_cfg = {}
+            if ai_cfg.get("enabled") and ai_cfg.get("due") and not ai_cfg.get("server_can_read_dir"):
+                target_dir = str(ai_cfg.get("dir") or default_dir or "").strip()
+                folder: dict[str, Any] = {}
+                try:
+                    folder = read_local_wechat_export_folder(target_dir, include_groups=False) if target_dir else {}
+                except Exception as exc:
+                    folder = {"exists": False, "files": [], "message": str(exc)[:200]}
+                files = folder.get("files") or []
+                resp = _http_bot_json(
+                    srv,
+                    tok,
+                    "POST",
+                    "/api/crm/bot/auto-import/run",
+                    {"files": files, "message": str(folder.get("message") or "")},
+                    timeout=180,
+                )
+                executed += 1
+                with self._lock:
+                    self.last_run = {
+                        "at": cur_dt.isoformat(timespec="seconds"),
+                        "status": "auto_import_started" if resp.get("started") else str(resp.get("reason") or "skipped"),
+                        "summary": f"CRM 自动导入：推送 {len(files)} 个文件（目录 {target_dir}）",
+                    }
         except Exception as exc:
             with self._lock:
                 self.last_error = str(exc)[:240]

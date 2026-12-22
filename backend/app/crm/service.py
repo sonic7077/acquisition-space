@@ -1352,10 +1352,12 @@ def public_sync_config(row: Record) -> dict[str, Any]:
     p.pop('sync_token_hash', None)
     p.pop('sync_token_encrypted', None)
     synced_hashes = p.pop('synced_hashes', {})
+    auto_fps = p.pop('auto_import_fingerprints', {})
     return {
         **p,
         'has_sync_token': bool((row.payload or {}).get('sync_token_hash')),
         'tracked_contacts_count': len(synced_hashes) if isinstance(synced_hashes, dict) else 0,
+        'auto_import_tracked_count': len(auto_fps) if isinstance(auto_fps, dict) else 0,
         'updated_at': row.updated_at,
     }
 
@@ -2790,7 +2792,7 @@ def upsert_wb_schedule(db, user, data: dict[str, Any], *, sched_id: str | None =
     since_date = str(data.get('since_date', prev.get('since_date') or '')).strip()
     if since_date and not _DATE_RE.match(since_date):
         raise HTTPException(422, '起始日期格式需为 YYYY-MM-DD')
-    include_groups = bool(data.get('include_groups', prev.get('include_groups', False)))
+    include_groups = False  # CRM only syncs WeChat-tagged personal customers; group chats are never scheduled
     save_dir = str(data.get('save_dir', prev.get('save_dir') or '')).strip()[:500]
     custom_prompt = str(data.get('custom_prompt', prev.get('custom_prompt') or '')).strip()[:2000]
     enabled = bool(data.get('enabled', prev.get('enabled', True)))

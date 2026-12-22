@@ -1884,3 +1884,125 @@ def test_sync_local_unpacks_zip_archives_into_policies_medical_reports_and_propo
         assert '不能晚于当天' in bad_date.text
 
 
+
+
+def test_daily_auto_import_tag_only_incremental_and_workbuddy_rule_dispatch(tmp_path):
+    """Verify the scheduled CRM auto-import:
+    1) runs at the configured time, imports ONLY WeChat-tagged personal customers (groups skipped);
+    2) never runs twice on the same day and skips unchanged folders on later days;
+    3) picks up new chat days incrementally;
+    4) bot endpoints let the local agent ask/push when the server cannot read the folder;
+    5) due `workbuddy_mcp` rules are turned into queued commands exactly once per day (no group chats).
+    """
+    from datetime import datetime
+    import time as _time
+    from zoneinfo import ZoneInfo
+
+    from backend.app.crm.auto_import import dispatch_due_workbuddy_schedules, run_due_auto_imports
+    from executor.workbuddy_bridge import read_local_wechat_export_folder
+
+    tz = ZoneInfo('Asia/Shanghai')
+    export_root = tmp_path / 'wx_auto'
+    tagged_dir = export_root / '周女士'
+    group_dir = export_root / '闲聊大群'
+    tagged_dir.mkdir(parents=True)
+    group_dir.mkdir(parents=True)
+    tagged_md = tagged_dir / '与周女士聊天记录.md'
+    tagged_md.write_text(
+        '# 与 周女士 的聊天记录\n\n> 会话：周女士（wxid_zhou_auto）\n> 微信标签：抖音\n\n'
+        '## 2026-12-20\n**周女士** `10:00:00`  想了解重疾险，预算一年八千。\n',
+        encoding='utf-8',
+    )
+    (group_dir / '与闲聊大群聊天记录.md').write_text(
+        '# 与 闲聊大群 的聊天记录\n\n> 会话：闲聊大群（99887766@chatroom）\n\n'
+        '## 2026-12-20\n**群友** `11:00:00`  今天保险咨询的人多吗\n',
+        encoding='utf-8',
+    )
+
+    app = create_app(tmp_path / 'auto_import_data')
+    with TestClient(app) as admin:
+        _login(admin)
+        token = admin.post('/api/crm/wechat-sync/token').json()['sync_token']
+        headers = {'X-CRM-Sync-Token': token}
+        bad_time = admin.put('/api/crm/wechat-sync/config', json={'auto_import_time': '25:00'})
+        assert bad_time.status_code == 422
+        cfg = admin.put(
+            '/api/crm/wechat-sync/config',
+            json={'local_export_dir': str(export_root), 'auto_import_enabled': True, 'auto_import_time': '09:30'},
+        ).json()
+        assert cfg['auto_import_enabled'] is True and cfg['auto_import_time'] == '09:30'
+
+        # Before 09:30 -> not due
+        assert run_due_auto_imports(app, now_dt=datetime(2026, 12, 22, 9, 0, tzinfo=tz)) == 0
+        assert admin.get('/api/crm/customers').json() == []
+
+        # 09:31 -> runs once, imports only the tagged personal customer
+        day1 = datetime(2026, 12, 22, 9, 31, tzinfo=tz)
+        assert run_due_auto_imports(app, now_dt=day1) == 1
+        custs = admin.get('/api/crm/customers').json()
+        assert [c['wechat_name'] for c in custs] == ['周女士']
+        cfg = admin.get('/api/crm/wechat-sync/config').json()
+        assert cfg['last_auto_import_status'] == 'succeeded'
+        assert cfg['last_auto_import_date'] == '2026-12-22'
+        assert 'auto_import_fingerprints' not in cfg
+        assert run_due_auto_imports(app, now_dt=datetime(2026, 12, 22, 15, 0, tzinfo=tz)) == 0
+
+        # Next day with no changes -> skipped cheaply
+        assert run_due_auto_imports(app, now_dt=datetime(2026, 12, 23, 9, 40, tzinfo=tz)) == 1
+        assert admin.get('/api/crm/wechat-sync/config').json()['last_auto_import_status'] == 'no_changes'
+
+        # New chat day appended -> imported incrementally the following day
+        tagged_md.write_text(
+            tagged_md.read_text(encoding='utf-8') + '\n## 2026-12-23\n**周女士** `20:00:00`  方案发我看看，可以的话这周投保。\n',
+            encoding='utf-8',
+        )
+        assert run_due_auto_imports(app, now_dt=datetime(2026, 12, 24, 9, 35, tzinfo=tz)) == 1
+        cfg = admin.get('/api/crm/wechat-sync/config').json()
+        assert cfg['last_auto_import_status'] == 'succeeded'
+        cid = custs[0]['id']
+        days = sorted(f['contact_date'] for f in admin.get(f'/api/crm/customers/{cid}').json()['followups'])
+        assert days == ['2026-12-20', '2026-12-23']
+
+        # Bot endpoints (local agent path)
+        st = admin.get('/api/crm/bot/auto-import', headers=headers).json()
+        assert st['enabled'] is True and st['server_can_read_dir'] is True and st['run_time'] == '09:30'
+        admin.put('/api/crm/wechat-sync/config', json={'auto_import_enabled': False})
+        assert admin.get('/api/crm/bot/auto-import', headers=headers).json()['due'] is False
+        not_due = admin.post('/api/crm/bot/auto-import/run', headers=headers, json={'files': []}).json()
+        assert not_due['started'] is False and not_due['reason'] == 'not_due'
+        admin.put('/api/crm/wechat-sync/config', json={'auto_import_enabled': True})
+        folder = read_local_wechat_export_folder(str(export_root))
+        pushed = admin.post(
+            '/api/crm/bot/auto-import/run', headers=headers, json={'files': folder['files'], 'force': True}
+        ).json()
+        assert pushed['started'] is True
+        for _ in range(60):
+            cur = admin.get('/api/crm/wechat-sync/config').json()
+            if cur['last_auto_import_status'] in ('succeeded', 'no_changes', 'failed'):
+                break
+            _time.sleep(0.05)
+        assert cur['last_auto_import_trigger'] == 'local_agent'
+        assert cur['last_auto_import_status'] == 'no_changes'
+
+        # WorkBuddy MCP rule -> queued command exactly once per day, never for group chats
+        sched = admin.post(
+            '/api/crm/workbuddy/schedules',
+            json={
+                'name': '每日标签客户同步',
+                'schedule_type': 'daily',
+                'run_time': '00:00',
+                'executor_mode': 'workbuddy_mcp',
+                'target_mode': 'tags',
+                'tags': ['抖音'],
+                'include_groups': True,
+                'lookback_days': 3,
+            },
+        ).json()
+        assert sched['include_groups'] is False
+        far_future = datetime(2099, 1, 2, 8, 0, tzinfo=tz)
+        assert dispatch_due_workbuddy_schedules(app, now_dt=far_future) == 1
+        assert dispatch_due_workbuddy_schedules(app, now_dt=far_future) == 0
+        cmds = admin.get('/api/crm/workbuddy/commands').json()['items']
+        wb = [c for c in cmds if c.get('schedule_id') == sched['id']]
+        assert len(wb) == 1 and wb[0]['status'] == 'pending' and wb[0]['dispatch_via'] == 'workbuddy_mcp'
+        assert wb[0]['include_groups'] is False and wb[0]['since_date'] == '2098-12-30'

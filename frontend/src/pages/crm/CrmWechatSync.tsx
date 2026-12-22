@@ -53,6 +53,14 @@ const CHANNEL_LABEL: Record<string, string> = {
 
 const QUICK_TAGS = ["抖音", "小红书", "视频号", "保险咨询", "保险顾问", "高意向", "老客", "VIP"];
 
+const AUTO_IMPORT_STATUS_LABEL: Record<string, string> = {
+  succeeded: "导入成功",
+  no_changes: "无新增，已跳过",
+  running: "执行中",
+  failed: "执行失败",
+  dir_missing: "目录不可读/无文件",
+};
+
 function detectClientOs(): "windows" | "macos" {
   if (typeof navigator === "undefined") return "macos";
   const ua = `${navigator.userAgent} ${(navigator as any).platform || ""}`.toLowerCase();
@@ -203,6 +211,52 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [dailySyncResult, setDailySyncResult] = useState<Row | null>(null);
   const [syncProgress, setSyncProgress] = useState<WechatDailySyncProgress | null>(null);
   const [forceResync, setForceResync] = useState(false);
+  const [autoImportTime, setAutoImportTime] = useState("09:30");
+  const [savingAutoImport, setSavingAutoImport] = useState(false);
+
+  async function saveAutoImport(patch: Row) {
+    setSavingAutoImport(true);
+    try {
+      const body: Row = { ...patch };
+      if (saveDir.trim()) body.local_export_dir = saveDir.trim();
+      if (patch.auto_import_enabled && !cfg?.auto_import_time) body.auto_import_time = autoImportTime || "09:30";
+      const next = await put("/crm/wechat-sync/config", body);
+      setCfg(next);
+      if (next?.auto_import_time) setAutoImportTime(String(next.auto_import_time));
+      c.notify(
+        next?.auto_import_enabled
+          ? `已开启每日 ${next.auto_import_time || autoImportTime} 自动导入（仅打标签客户）`
+          : "已关闭每日自动导入",
+      );
+    } catch (e) {
+      c.notify(getError(e));
+    } finally {
+      setSavingAutoImport(false);
+    }
+  }
+
+  async function handleAutoImportRunNow() {
+    setSavingAutoImport(true);
+    try {
+      if (saveDir.trim() && saveDir.trim() !== cfg?.local_export_dir) {
+        await put("/crm/wechat-sync/config", { local_export_dir: saveDir.trim() }).catch(() => {});
+      }
+      const res = await post("/crm/wechat-sync/auto-import/run-now", {});
+      c.notify(res?.message || (res?.started ? "已开始执行自动导入" : "未能启动自动导入"));
+      if (res?.started) {
+        window.setTimeout(() => {
+          api<Row>("/crm/wechat-sync/config").then(setCfg).catch(() => {});
+        }, 4000);
+        window.setTimeout(() => {
+          api<Row>("/crm/wechat-sync/config").then(setCfg).catch(() => {});
+        }, 20000);
+      }
+    } catch (e) {
+      c.notify(getError(e));
+    } finally {
+      setSavingAutoImport(false);
+    }
+  }
 
   // Advanced / fallback tools
   const [filterMode, setFilterMode] = useState("ai_business");
@@ -264,6 +318,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
     ])
       .then(([configData, runList, bundleData]) => {
         setCfg(configData);
+        if (configData.auto_import_time) setAutoImportTime(String(configData.auto_import_time));
         if (configData.local_export_dir) setSaveDir((cur) => cur || configData.local_export_dir);
         setFilterMode(configData.filter_mode || "ai_business");
         const savedTags: string[] = Array.isArray(configData.whitelist_tags)
@@ -1012,6 +1067,83 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         </div>
 
         <WechatSyncProgressBar progress={syncProgress} />
+
+        {/* Scheduled daily auto-import */}
+        <div
+          data-testid="crm-auto-import-panel"
+          style={{
+            marginTop: 14,
+            padding: "12px 14px",
+            borderRadius: 10,
+            border: "1px solid #bae6fd",
+            background: "#f0f9ff",
+            display: "grid",
+            gap: 8,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <Clock size={15} style={{ color: "#0369a1" }} />
+              <strong style={{ fontSize: 13.5, color: "#0c4a6e" }}>每日定时自动导入</strong>
+              <label className="crm-checkbox-label" style={{ margin: 0 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg?.auto_import_enabled)}
+                  disabled={savingAutoImport}
+                  onChange={(e) => void saveAutoImport({ auto_import_enabled: e.target.checked })}
+                  data-testid="crm-auto-import-toggle"
+                />
+                <span>{cfg?.auto_import_enabled ? "已开启" : "未开启"}</span>
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#334155" }}>
+                每天
+                <input
+                  type="time"
+                  value={autoImportTime}
+                  disabled={savingAutoImport}
+                  onChange={(e) => setAutoImportTime(e.target.value)}
+                  onBlur={() => {
+                    if (autoImportTime && autoImportTime !== (cfg?.auto_import_time || "09:30")) {
+                      void saveAutoImport({ auto_import_time: autoImportTime });
+                    }
+                  }}
+                  style={{ width: 110 }}
+                />
+                执行
+              </label>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleAutoImportRunNow()}
+              disabled={savingAutoImport || !saveDir.trim()}
+              title="按自动导入规则立即执行一次（仅打标签客户、增量）"
+            >
+              <RefreshCw size={13} /> 立即执行一次
+            </button>
+          </div>
+          <div className="crm-row-sub" style={{ margin: 0, lineHeight: 1.6 }}>
+            到点自动读取上方保存目录，<strong>只导入打了微信标签的个人客户</strong>（自动忽略群聊），且只处理有新增聊天或文件的客户。建议设在 WorkBuddy
+            导出任务之后约 30 分钟（如导出 09:00 → 导入 09:30）。本地部署由服务端直接执行；线上版由本机执行端（Agent v3.6.3+）读取目录后推送。
+          </div>
+          {cfg?.last_auto_import_at && (
+            <div style={{ fontSize: 12.5, color: "#0f172a", display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <span className="crm-row-sub" style={{ margin: 0 }}>上次自动导入：{fmt(cfg.last_auto_import_at)}</span>
+              <span
+                className={
+                  "crm-chip " +
+                  (cfg.last_auto_import_status === "succeeded" || cfg.last_auto_import_status === "no_changes"
+                    ? "good"
+                    : cfg.last_auto_import_status === "running"
+                      ? "teal"
+                      : "warn")
+                }
+              >
+                {AUTO_IMPORT_STATUS_LABEL[String(cfg.last_auto_import_status || "")] || cfg.last_auto_import_status || "—"}
+              </span>
+              {cfg.last_auto_import_summary && <span>{cfg.last_auto_import_summary}</span>}
+            </div>
+          )}
+        </div>
 
         {dailySyncResult && (
           <div style={{ marginTop: 16, display: "grid", gap: 12 }}>
