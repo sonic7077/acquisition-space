@@ -56,6 +56,7 @@ MEDIA_FILE_EXTENSIONS = {
 }
 MEDIA_ALL_EXTENSIONS = MEDIA_IMAGE_EXTENSIONS | MEDIA_FILE_EXTENSIONS
 IGNORED_EXPORT_FILENAMES = {
+    '.chat_history.json',
     'index.html',
     'search.html',
     'split_index.json',

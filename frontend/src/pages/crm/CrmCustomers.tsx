@@ -106,6 +106,9 @@ export default function CrmCustomers(
   const [syncProgress, setSyncProgress] = useState<WechatDailySyncProgress | null>(null);
   const [syncScope, setSyncScope] = useState<"list" | "customer">("list");
   const [analyzingIntent, setAnalyzingIntent] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Row | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [lastListSyncAt, setLastListSyncAt] = useState<string>("");
 
   function loadList(keepSelection = true) {
     setLoading(true);
@@ -164,6 +167,12 @@ export default function CrmCustomers(
   }, [q, sourceFilter, levelFilter, c.version]);
 
   useEffect(() => {
+    api<Row>("/crm/wechat-sync/config")
+      .then((cfg) => setLastListSyncAt(String(cfg?.last_sync_local_at || "")))
+      .catch(() => {});
+  }, [c.version]);
+
+  useEffect(() => {
     setKbFilter("all");
     if (selectedId) loadDetail(selectedId);
     else setDetail(null);
@@ -201,12 +210,30 @@ export default function CrmCustomers(
     }
   }
 
-  async function handleDeleteCustomer(id: string) {
-    if (!confirm("确定彻底删除该客户档案吗？（将同步删除关联的跟进沟通文字、知识库 7-客户档案 专属文件夹、往来文件以及本地导出目录）")) return;
-    await c.run(() => del(`/crm/customers/${encodeURIComponent(id)}`), "已彻底删除该客户及关联文件夹、文件与沟通记录");
-    setSelectedId("");
-    setDetail(null);
-    loadList(false);
+  function handleDeleteCustomer(id: string) {
+    const target = customers.find((r) => r.id === id) || (customer && customer.id === id ? customer : null);
+    setDeleteTarget(target || { id });
+  }
+
+  async function confirmDeleteCustomer() {
+    if (!deleteTarget?.id) return;
+    setDeleting(true);
+    try {
+      const id = String(deleteTarget.id);
+      let ok = false;
+      await c.run(async () => {
+        await del(`/crm/customers/${encodeURIComponent(id)}`);
+        ok = true;
+      }, "已彻底删除该客户及关联文件夹、文件与沟通记录");
+      if (ok) {
+        setDeleteTarget(null);
+        setSelectedId("");
+        setDetail(null);
+        loadList(false);
+      }
+    } finally {
+      setDeleting(false);
+    }
   }
 
   async function handlePurgeUntaggedCustomers() {
@@ -471,6 +498,7 @@ export default function CrmCustomers(
         },
         (p) => setSyncProgress(p),
       );
+      if (res?.sync_started_at) setLastListSyncAt(String(res.sync_started_at));
       if ((res?.customers_synced || 0) > 0) {
         const dispatchBits: string[] = [];
         if (Number(res.zip_unpacked_files || 0) > 0) dispatchBits.push(`解压拆解 ${res.zip_unpacked_files} 份压缩包文件`);
@@ -479,7 +507,7 @@ export default function CrmCustomers(
         if (Number(res.proposals_imported || 0) > 0) dispatchBits.push(`归入方案 ${res.proposals_imported} 份`);
         const dispatchSuffix = dispatchBits.length ? `；${dispatchBits.join("、")}` : "";
         c.notify(
-          `同步成功：已分析 ${res.customers_synced} 位客户的想法与意图，按天导入 ${res.days_created || 0} 天新记录（更新 ${res.days_updated || 0} 天）${dispatchSuffix}！`,
+          `同步成功（${res.sync_started_at || ""}）：已增量分析 ${res.customers_synced} 位有新聊天的客户，按天导入 ${res.days_created || 0} 天新记录（追加更新 ${res.days_updated || 0} 天${Number(res.customers_unchanged || 0) > 0 ? `，${res.customers_unchanged} 位无新内容已跳过` : ""}）${dispatchSuffix}！`,
         );
         loadList();
         const nextId = selectedId || res.customers?.[0]?.customer_id || "";
@@ -543,7 +571,7 @@ export default function CrmCustomers(
               <button
                 onClick={() => void handleSyncWechatFolder(false)}
                 disabled={syncingFolder}
-                title="仅按微信通讯录标签实时读取约定文件夹中的客户聊天记录，分析想法意图并按天导入跟进"
+                title={`仅按微信通讯录标签增量读取约定文件夹中的客户聊天：只导入上次同步之后的新内容${lastListSyncAt ? `（上次同步：${lastListSyncAt}）` : ""}`}
                 data-testid="crm-sync-folder-btn"
               >
                 <RefreshCw size={13} />{" "}
@@ -606,6 +634,12 @@ export default function CrmCustomers(
 
           {syncScope === "list" && syncProgress && <WechatSyncProgressBar progress={syncProgress} />}
 
+          <div className="crm-row-sub" style={{ margin: "0 0 8px", fontSize: 12 }} data-testid="crm-last-sync-at">
+            {lastListSyncAt
+              ? `上次同步：${lastListSyncAt}（下次同步只导入该时间之后的新聊天）`
+              : "尚未同步：首次同步将导入文件夹中全部已打标签客户的聊天"}
+          </div>
+
           {loading ? (
             <CartoonLoading compact text="加载客户中…" />
           ) : !customers.length ? (
@@ -630,6 +664,11 @@ export default function CrmCustomers(
                         ? row.wechat_tags[0]
                         : row.source || "微信私域"}
                     </span>
+                    {row.is_own === false && row.owner_name && (
+                      <span className="crm-chip neutral" title="该客户档案属于其他账号（各账号分别同步与分析，数据互相独立）">
+                        账号：{row.owner_name}
+                      </span>
+                    )}
                   </div>
                   <div className="crm-row-sub">
                     微信：{row.wechat_name} · {row.follow_level} · {row.deal_status}
@@ -673,7 +712,14 @@ export default function CrmCustomers(
                       <span className="crm-chip teal">{customer.source || "微信私域"}</span>
                       <span className="crm-chip neutral">{customer.follow_level}</span>
                       <Badge value={customer.deal_status || "潜在沟通"} />
-                      {customer.has_proposal && <span className="crm-chip good">已出方案</span>}
+                      {customer.has_proposal && customer.deal_status !== "已出方案" && (
+                        <span className="crm-chip good">已生成方案</span>
+                      )}
+                      {customer.is_own === false && customer.owner_name && (
+                        <span className="crm-chip neutral" title="该档案属于其他账号，跟进、家庭成员与 AI 分析由该账号独立同步生成">
+                          所属账号：{customer.owner_name}
+                        </span>
+                      )}
                     </div>
                     <p className="crm-row-sub" style={{ marginTop: 6 }}>
                       微信名称：<strong>{customer.wechat_name}</strong>
@@ -683,6 +729,8 @@ export default function CrmCustomers(
                     </p>
                     <p className="crm-row-sub">
                       共享知识库专属目录：<code>{customer.kb_category_path || "7-客户档案"}</code>
+                      {customer.last_chat_sync_at && <> · 上次同步：{customer.last_chat_sync_at}</>}
+                      {customer.last_chat_msg_at && <> · 已导入至：{customer.last_chat_msg_at}</>}
                       {Array.isArray(customer.wechat_tags) && customer.wechat_tags.length > 0 && (
                         <>
                           {" "}
@@ -1647,9 +1695,9 @@ export default function CrmCustomers(
                     >
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                         {[
-                          ["all", `全部 (${kbDocs.length})`],
+                          ["all", `全部资料 (${kbDocs.length})`],
                           ["image", `往来图片 (${imgDocs.length})`],
-                          ["file", `全部文件 (${fileDocs.length})`],
+                          ["file", `往来文件 (${fileDocs.length})`],
                           ...nonImageCatsWithCounts.map((g) => [g.key, `${g.label} (${g.items.length})`]),
                         ].map(([k, label]) => (
                           <button
@@ -1661,6 +1709,11 @@ export default function CrmCustomers(
                             {label}
                           </button>
                         ))}
+                      </div>
+                      <div className="crm-row-sub" style={{ margin: 0, fontSize: 12 }}>
+                        全部资料 {kbDocs.length} 份 = 往来图片 {imgDocs.length} 张 + 往来文件 {fileDocs.length} 份
+                        {nonImageCatsWithCounts.length > 0 &&
+                          `（文件按类别：${nonImageCatsWithCounts.map((g) => `${g.label} ${g.items.length}`).join(" + ")}）`}
                       </div>
 
                       {!customer.read_only && (
@@ -2131,6 +2184,45 @@ export default function CrmCustomers(
               <button onClick={() => setCustModal(null)}>取消</button>
               <button className="primary" onClick={() => void saveCustomerModal()}>
                 保存客户
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* Modal: Confirm Delete Customer (二次确认) */}
+      {deleteTarget && (
+        <Modal title="确认删除客户" onClose={() => (deleting ? undefined : setDeleteTarget(null))}>
+          <div style={{ display: "grid", gap: 12 }} data-testid="crm-delete-confirm">
+            <div style={{ fontSize: 14, lineHeight: 1.7 }}>
+              是否确定删除客户「<strong>{deleteTarget.name || deleteTarget.wechat_name || "该客户"}</strong>」？
+            </div>
+            <div
+              style={{
+                fontSize: 12.5,
+                lineHeight: 1.7,
+                color: "#b91c1c",
+                background: "#fef2f2",
+                border: "1px solid #fecaca",
+                borderRadius: 8,
+                padding: "8px 10px",
+              }}
+            >
+              删除后将同步清除该客户的跟进与沟通纪要、家庭成员与体检报告、家庭保单、方案、知识库「7-客户档案」专属文件夹中的往来文件/图片，以及本地导出目录，且无法恢复。
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" onClick={() => setDeleteTarget(null)} disabled={deleting}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary"
+                style={{ background: "#dc2626", borderColor: "#dc2626" }}
+                onClick={() => void confirmDeleteCustomer()}
+                disabled={deleting}
+                data-testid="crm-delete-confirm-btn"
+              >
+                <Trash2 size={14} /> {deleting ? "正在删除…" : "确定删除"}
               </button>
             </div>
           </div>

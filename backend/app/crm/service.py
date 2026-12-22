@@ -75,6 +75,70 @@ def visible_crm(db, user, kind: str) -> list[Record]:
     return [r for r in rows if live_record(r, kind) and can_record(db, user, r)]
 
 
+# --- Incremental chat sync helpers (per-customer second-precision watermark + lossless per-day merge) ---
+_CHAT_MSG_START_RE = re.compile(r'^\*\*(.+?)\*\*\s+`(\d{1,2}:\d{2}(?::\d{2})?)`')
+_CHAT_INLINE_TS_RE = re.compile(r'^\[?\s*20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}[ T](\d{1,2}:\d{2}(?::\d{2})?)')
+
+
+def local_now_seconds() -> str:
+    """Current Asia/Shanghai wall-clock time with second precision (`YYYY-MM-DD HH:MM:SS`)."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    return datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _norm_hms(t: str) -> str:
+    parts = t.split(':')
+    if len(parts) == 2:
+        parts.append('00')
+    return ':'.join(p.zfill(2) for p in parts[:3])
+
+
+def split_day_message_blocks(day: str, raw: str) -> list[tuple[str, str]]:
+    """Split one day's chat text into `[("YYYY-MM-DD HH:MM:SS", block_text)]` keeping continuation lines with their message."""
+    blocks: list[list[Any]] = []
+    cur: list[Any] | None = None
+    for ln in (raw or '').splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        m = _CHAT_MSG_START_RE.match(s) or _CHAT_INLINE_TS_RE.match(s)
+        if m:
+            t = m.group(m.lastindex or 1)
+            cur = [f'{day} {_norm_hms(t)}', [s]]
+            blocks.append(cur)
+        elif cur is None:
+            cur = [f'{day} 00:00:00', [s]]
+            blocks.append(cur)
+        else:
+            cur[1].append(s)
+    return [(k, '\n'.join(lines)) for k, lines in blocks]
+
+
+def merge_day_chat_text(day: str, prev_raw: str, new_raw: str) -> str:
+    """Losslessly union a stored day transcript with a newly exported one (dedupe identical messages, keep time order)."""
+    seen: set[tuple[str, str]] = set()
+    merged: list[tuple[str, str]] = []
+    for key_t, txt in [*split_day_message_blocks(day, prev_raw), *split_day_message_blocks(day, new_raw)]:
+        sig = (key_t, re.sub(r'\s+', ' ', txt))
+        if sig in seen:
+            continue
+        seen.add(sig)
+        merged.append((key_t, txt))
+    merged.sort(key=lambda kv: kv[0])
+    return '\n'.join(t for _, t in merged)
+
+
+def latest_message_time(day: str, raw: str) -> str:
+    keys = [k for k, _ in split_day_message_blocks(day, raw) if not k.endswith(' 00:00:00')]
+    return max(keys) if keys else f'{day} 00:00:00'
+
+
+def _day_hash(day: str, text: str) -> str:
+    return hashlib.sha256(f'{day}\n{text}'.encode('utf-8')).hexdigest()
+
+
 def require_crm_row(db, user, key: str, kind: str, *, write: bool = False) -> Record:
     row = db.get(Record, key)
     if not live_record(row, kind):
@@ -1825,6 +1889,10 @@ def ingest_wechat_daily_to_followups(
         'proposals_imported': 0,
         'file_categories': {},
         'customers': [],
+        'customers_unchanged': 0,
+        'unchanged_customers': [],
+        'sync_started_at': local_now_seconds(),
+        'previous_sync_at': str(cfg.get('last_sync_local_at') or ''),
     }
 
     _emit({
@@ -1877,6 +1945,89 @@ def ingest_wechat_daily_to_followups(
         else:
             cust = existing_cust
 
+        # Incremental plan: index this customer's stored per-day follow-ups, then decide which days really changed.
+        existing_by_day: dict[str, Record] = {}
+        if not is_new_customer:
+            for frow in visible_crm(db, user, 'crm_followup'):
+                fp = frow.payload or {}
+                if fp.get('customer_id') == cust.id and fp.get('record_type') in ('wechat_daily', 'wechat_ai'):
+                    cdate = str(fp.get('contact_date') or '').strip()
+                    if cdate and cdate not in existing_by_day:
+                        existing_by_day[cdate] = frow
+        prev_cp = dict(cust.payload or {})
+        watermark = '' if (force or is_new_customer) else str(prev_cp.get('last_chat_msg_at') or '').strip()
+        wm_date = watermark[:10] if re.fullmatch(r'20\d{2}-\d{2}-\d{2}.*', watermark) else ''
+        day_plan: list[tuple[dict[str, Any], Record | None]] = []
+        cust_days_unchanged = 0
+        for bucket in daily_buckets:
+            day_str = bucket['date']
+            prev_fu = existing_by_day.get(day_str)
+            if wm_date and day_str < wm_date and prev_fu is not None:
+                # Days fully before the last synced message were already imported -> never re-process / overwrite them
+                cust_days_unchanged += 1
+                continue
+            if prev_fu is not None:
+                prev_p = prev_fu.payload or {}
+                prev_raw = str(prev_p.get('raw_content') or '')
+                merged_raw = merge_day_chat_text(day_str, prev_raw, bucket['raw_text']) if prev_raw else bucket['raw_text']
+                new_hash = _day_hash(day_str, merged_raw)
+                if not force and (merged_raw == prev_raw or new_hash == prev_p.get('day_hash')):
+                    cust_days_unchanged += 1
+                    continue
+                merged_cnt = len([k for k, _ in split_day_message_blocks(day_str, merged_raw) if not k.endswith(' 00:00:00')])
+                day_plan.append((
+                    {
+                        **bucket,
+                        'raw_text': merged_raw[:60_000],
+                        'day_hash': new_hash,
+                        'message_count': max(int(bucket.get('message_count') or 0), merged_cnt, int(prev_p.get('message_count') or 0)),
+                    },
+                    prev_fu,
+                ))
+            else:
+                day_plan.append((bucket, None))
+
+        sync_clock = local_now_seconds()
+        if not day_plan:
+            # Nothing new since the last synced message -> skip media unpacking & AI analysis entirely (no repeated fetching)
+            cust.payload = {**prev_cp, 'last_chat_sync_at': sync_clock}
+            cust.updated_at = now()
+            stats['customers_unchanged'] += 1
+            stats['days_unchanged'] += cust_days_unchanged
+            stats['unchanged_customers'].append(wname)
+            _emit({
+                'percent': slice_end,
+                'target_percent': min(98, slice_end + 2),
+                'stage': 'customer_done',
+                'message': f'「{wname}」自上次同步以来没有新聊天，已跳过（{idx}/{total_customers}）',
+                'current_customer': wname,
+                'current_index': idx,
+                'total_customers': total_customers,
+                'completed_customers': idx,
+                'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
+            })
+            continue
+
+        # Full history (stored days overlaid by changed days) for consistent customer-level intent analysis
+        hist_map: dict[str, dict[str, Any]] = {}
+        for d_key, frow in existing_by_day.items():
+            fp = frow.payload or {}
+            raw_c = str(fp.get('raw_content') or '')
+            if raw_c:
+                hist_map[d_key] = {
+                    'date': d_key,
+                    'message_count': int(fp.get('message_count') or 1),
+                    'raw_text': raw_c,
+                    'day_hash': str(fp.get('day_hash') or ''),
+                }
+        for b in daily_buckets:
+            hist_map.setdefault(b['date'], b)
+        for b, _ in day_plan:
+            hist_map[b['date']] = b
+        analysis_buckets = [hist_map[k] for k in sorted(hist_map.keys())]
+        latest_day = analysis_buckets[-1]['date']
+        total_msgs = sum(int(b.get('message_count') or 0) for b in analysis_buckets)
+
         # Ensure customer directory exists under `7-客户档案/<微信名称>` and purge any legacy duplicate pure-chat text docs
         dest = ensure_customer_category(db, user, wname)
         if dest.get('created'):
@@ -1914,6 +2065,9 @@ def ingest_wechat_daily_to_followups(
             fn_meta = parse_media_filename_meta(fname)
             item_date = (ref_hit.get('day') if ref_hit else '') or fn_meta['date']
             is_in_files_dir = rel_p.startswith('files/') or '/files/' in rel_p
+            if wm_date and item_date and item_date < wm_date:
+                # Already archived during an earlier sync (before the last synced message) -> don't re-unpack/re-archive
+                continue
             # Include if explicitly referenced in the exported chat window, in `files/`, or dated within active chat window
             if ref_hit is None and not is_in_files_dir:
                 if item_date and item_date < eff_min_date:
@@ -2004,6 +2158,8 @@ def ingest_wechat_daily_to_followups(
         for f_mention in media_refs['file_mentions'][-30:]:
             if since_date and f_mention.get('day') and f_mention['day'] < since_date:
                 continue
+            if wm_date and f_mention.get('day') and f_mention['day'] < wm_date:
+                continue
             fm_name = f_mention['file_name']
             if fm_name.lower() in archived_filenames:
                 continue
@@ -2043,9 +2199,9 @@ def ingest_wechat_daily_to_followups(
             'target_percent': max(slice_start + 3, mid_pct),
             'stage': 'analyzing',
             'message': (
-                f'正在结合 {len(daily_buckets)} 天聊天与 {len(media_excerpts)} 份文件/图片内容剖析「{wname}」的想法与意图…'
+                f'正在结合 {len(analysis_buckets)} 天聊天与 {len(media_excerpts)} 份文件/图片内容剖析「{wname}」的想法与意图…'
                 if media_excerpts
-                else f'正在分析第 {idx}/{total_customers} 位「{wname}」（{len(daily_buckets)} 天 / {total_msgs} 条消息）的想法思路与意图…'
+                else f'正在分析第 {idx}/{total_customers} 位「{wname}」（{len(analysis_buckets)} 天 / {total_msgs} 条消息）的想法思路与意图…'
             ),
             'current_customer': wname,
             'current_index': idx,
@@ -2060,7 +2216,7 @@ def ingest_wechat_daily_to_followups(
             db,
             user,
             wechat_name=wname,
-            daily_buckets=daily_buckets,
+            daily_buckets=analysis_buckets,
             config=cfg,
             owner_manual_text=owner_manual,
             existing_customer=cust.payload if not is_new_customer else None,
@@ -2072,7 +2228,7 @@ def ingest_wechat_daily_to_followups(
             'percent': max(slice_start + 3, mid_pct),
             'target_percent': slice_end,
             'stage': 'writing_daily',
-            'message': f'正在按天导入「{wname}」的 {len(daily_buckets)} 天跟进记录…',
+            'message': f'正在按天导入「{wname}」的 {len(day_plan)} 天新增/变化跟进记录…',
             'current_customer': wname,
             'current_index': idx,
             'total_customers': total_customers,
@@ -2089,10 +2245,10 @@ def ingest_wechat_daily_to_followups(
             'customer_needs': analysis.get('customer_needs') or '',
             'health_mentions': analysis.get('health_mentions') or '',
             'family_mentions': analysis.get('family_mentions') or '',
-            'total_days': len(daily_buckets),
+            'total_days': len(analysis_buckets),
             'total_messages': total_msgs,
             'analyzed_media_count': int(analysis.get('analyzed_media_count') or 0),
-            'date_range': f"{daily_buckets[0]['date']} ~ {latest_day}" if len(daily_buckets) > 1 else latest_day,
+            'date_range': f"{analysis_buckets[0]['date']} ~ {latest_day}" if len(analysis_buckets) > 1 else latest_day,
             'analyzed_at': ts_now,
         }
 
@@ -2125,21 +2281,12 @@ def ingest_wechat_daily_to_followups(
         cust.updated_at = ts_now
         db.flush()
 
-        # Index existing daily wechat follow-ups for this customer by `contact_date`
-        existing_by_day: dict[str, Record] = {}
-        for frow in visible_crm(db, user, 'crm_followup'):
-            fp = frow.payload or {}
-            if fp.get('customer_id') == cust.id and fp.get('record_type') in ('wechat_daily', 'wechat_ai'):
-                cdate = str(fp.get('contact_date') or '').strip()
-                if cdate and cdate not in existing_by_day:
-                    existing_by_day[cdate] = frow
-
         cust_days_created = 0
         cust_days_updated = 0
-        cust_days_unchanged = 0
         daily_notes = analysis.get('daily_notes') or {}
+        stats['days_unchanged'] += cust_days_unchanged
 
-        for bucket in daily_buckets:
+        for bucket, prev_fu in day_plan:
             day_str = bucket['date']
             d_note = daily_notes.get(day_str) or {}
             d_summary = str(d_note.get('summary') or f'{day_str} 微信沟通（{bucket["message_count"]} 条消息）').strip()
@@ -2148,13 +2295,8 @@ def ingest_wechat_daily_to_followups(
             d_next = str(d_note.get('next_action') or '').strip()
             source_ref = f'微信按天导入（{day_str} · {bucket["message_count"]}条消息）'
 
-            prev_fu = existing_by_day.get(day_str)
             if prev_fu is not None:
                 prev_p = dict(prev_fu.payload or {})
-                if not force and prev_p.get('day_hash') == bucket['day_hash']:
-                    cust_days_unchanged += 1
-                    stats['days_unchanged'] += 1
-                    continue
                 # Same day received new messages -> update that day's follow-up in place (NO duplicate chat text written to KB!)
                 prev_p.update({
                     'record_type': 'wechat_daily',
@@ -2196,13 +2338,19 @@ def ingest_wechat_daily_to_followups(
                 cust_days_created += 1
                 stats['days_created'] += 1
 
+        # Record per-customer sync clock (second precision) + watermark of the latest imported message
+        new_wm = max([watermark, *(latest_message_time(b['date'], b['raw_text']) for b, _ in day_plan)])
+        cust.payload = {**(cust.payload or {}), 'last_chat_sync_at': sync_clock, 'last_chat_msg_at': new_wm}
+        cust.updated_at = now()
+        db.flush()
+
         stats['customers_synced'] += 1
         stats['customers'].append({
             'customer_id': cust.id,
             'wechat_name': wname,
             'is_new': is_new_customer,
             'kb_category_path': (cust.payload or {}).get('kb_category_path') or dest['category_path'],
-            'days': [b['date'] for b in daily_buckets],
+            'days': [b['date'] for b, _ in day_plan],
             'days_created': cust_days_created,
             'days_updated': cust_days_updated,
             'days_unchanged': cust_days_unchanged,
@@ -2228,8 +2376,13 @@ def ingest_wechat_daily_to_followups(
         })
 
     ts_end = now()
-    cfg_row.payload = {**cfg, 'last_sync_at': ts_end}
+    cfg_row.payload = {**(cfg_row.payload or {}), 'last_sync_at': ts_end, 'last_sync_local_at': stats['sync_started_at']}
     cfg_row.updated_at = ts_end
+    if stats['customers_synced'] == 0 and stats['customers_unchanged'] > 0:
+        prev_txt = f'上次同步 {stats["previous_sync_at"]}' if stats['previous_sync_at'] else '上次同步'
+        stats['message'] = (
+            f'自{prev_txt}以来没有新的聊天内容，已跳过 {stats["customers_unchanged"]} 位客户（本次同步时间 {stats["sync_started_at"]}）'
+        )
 
     run_row = Record(
         id=run_id,

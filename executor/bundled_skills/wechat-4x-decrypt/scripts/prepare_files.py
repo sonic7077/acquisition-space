@@ -40,7 +40,7 @@ import shutil
 import sqlite3
 import sys
 
-SKILL_VERSION = "1.2.2"
+SKILL_VERSION = "1.2.3"
 
 try:
     import zstandard
@@ -380,14 +380,49 @@ def _index_local_dir(dir_tuples: list[tuple[str, str]], *, skip_thumbs: bool = F
     return by_size, by_name, all_files
 
 
-def _cleanup_previous_manifest_files(out_files_dir: str) -> None:
-    """Idempotently remove previously copied files tracked by old `files/manifest.json` so re-runs don't duplicate."""
+def _entry_ts(ent: dict) -> int | None:
+    try:
+        return int(dt.datetime.strptime(str(ent.get("time") or "")[:19], "%Y-%m-%d %H:%M:%S").timestamp())
+    except ValueError:
+        return None
+
+
+def _in_window(ent: dict, t_from: int | None, t_to: int | None) -> bool:
+    ts = _entry_ts(ent)
+    if ts is None:
+        return True
+    return (t_from is None or ts >= t_from) and (t_to is None or ts <= t_to)
+
+
+def _load_previous_manifest(out_files_dir: str) -> dict:
+    old_man_path = os.path.join(out_files_dir, "manifest.json")
+    if not os.path.isfile(old_man_path):
+        return {}
+    try:
+        doc = json.load(open(old_man_path, encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except Exception:
+        return {}
+
+
+def _cleanup_previous_manifest_files(
+    out_files_dir: str,
+    t_from: int | None = None,
+    t_to: int | None = None,
+) -> None:
+    """Idempotently remove previously copied files that THIS run will re-export (inside the current time window).
+
+    v1.2.3 incremental: files from earlier runs outside the current `--since/--until` window are KEPT, so a daily
+    "last 1 day" scheduled export never wipes previously archived files.
+    """
     old_man_path = os.path.join(out_files_dir, "manifest.json")
     if not os.path.isfile(old_man_path):
         return
     try:
         old_doc = json.load(open(old_man_path, encoding="utf-8"))
         for ent in (old_doc.get("files") or {}).values():
+            if not _in_window(ent, t_from, t_to):
+                continue
             for key in ("rel_path", "file"):
                 rel = ent.get(key)
                 if rel:
@@ -499,6 +534,11 @@ def main() -> int:
     ap.add_argument("--until", default="", help="结束日期 YYYY-MM-DD（可选）")
     ap.add_argument("--max-video-mb", type=int, default=50, help="单个缓存视频提取上限 MB（默认 50MB，0 跳过视频提取）")
     ap.add_argument("--flat", action="store_true", help="禁用子目录分类，平铺到 files/ 根目录")
+    ap.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="覆盖模式：丢弃以前导出的文件清单（默认增量合并，保留时间窗口之外已归档的文件）",
+    )
     args = ap.parse_args()
 
     from msg_shards import find_session_shards, load_session_messages
@@ -531,7 +571,11 @@ def main() -> int:
 
     out_files_dir = os.path.join(args.out_dir, "files")
     os.makedirs(out_files_dir, exist_ok=True)
-    _cleanup_previous_manifest_files(out_files_dir)
+    prev_manifest = {} if args.overwrite else _load_previous_manifest(out_files_dir)
+    if args.overwrite:
+        _cleanup_previous_manifest_files(out_files_dir)
+    else:
+        _cleanup_previous_manifest_files(out_files_dir, t_from, t_to)
 
     # Pre-decode plain text messages so we can attach neighboring chat context (±2 messages on the same day)
     decoded_rows = []
@@ -792,6 +836,38 @@ def main() -> int:
                 "time": time_str,
                 "context": ctx,
             }
+
+    # v1.2.3 incremental merge: keep earlier archived entries outside this run's time window
+    if prev_manifest:
+        kept_files = {
+            k: v for k, v in (prev_manifest.get("files") or {}).items()
+            if isinstance(v, dict) and k not in manifest_files and not _in_window(v, t_from, t_to)
+        }
+        kept_links = {
+            k: v for k, v in (prev_manifest.get("links") or {}).items()
+            if isinstance(v, dict) and k not in manifest_links and not _in_window(v, t_from, t_to)
+        }
+        if kept_files or kept_links:
+            manifest_files = {**kept_files, **manifest_files}
+            manifest_links = {**kept_links, **manifest_links}
+            by_category = {}
+            total_file_msgs = total_video_msgs = exported_count = 0
+            for ent in manifest_files.values():
+                c_lbl = ent.get("category_label") or "压缩包与附件"
+                c_stat = by_category.setdefault(c_lbl, {"total": 0, "exported": 0, "uncached": 0})
+                c_stat["total"] += 1
+                if ent.get("cached"):
+                    c_stat["exported"] += 1
+                    exported_count += 1
+                else:
+                    c_stat["uncached"] += 1
+                if ent.get("msg_kind") == "video":
+                    total_video_msgs += 1
+                else:
+                    total_file_msgs += 1
+            total_link_msgs = len(manifest_links)
+        manifest_files = dict(sorted(manifest_files.items(), key=lambda kv: str(kv[1].get("time") or "")))
+        manifest_links = dict(sorted(manifest_links.items(), key=lambda kv: str(kv[1].get("time") or "")))
 
     total_tracked = total_file_msgs + total_video_msgs
     stats = {

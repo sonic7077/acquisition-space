@@ -1278,7 +1278,7 @@ def test_wechat_decrypt_skill_v12_categorized_file_archiving_and_crm_classificat
     with TestClient(app) as admin:
         _login(admin)
         b_info = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
-        assert b_info['decrypt_skill_version'] == '1.2.2'
+        assert b_info['decrypt_skill_version'] == '1.2.3'
 
         sync_res = admin.post('/api/crm/wechat-sync/sync-daily', json={'files': bridged['files'], 'required_tags': ['抖音']})
         assert sync_res.status_code == 200, sync_res.text
@@ -1400,7 +1400,9 @@ def test_purge_untagged_customers_and_cascade_deletion(tmp_path):
             '/api/crm/wechat-sync/sync-daily',
             json={'dir_path': str(export_root), 'strict_tag_only': True},
         ).json()
-        assert strict_sync['customers_synced'] == 1
+        # Tagged customer has no new chat since last sync -> skipped incrementally (no repeated import / analysis)
+        assert strict_sync['customers_synced'] == 0
+        assert strict_sync['customers_unchanged'] == 1
         assert len(admin.get('/api/crm/customers').json()) == 1
 
         # Verify single-customer `DELETE /api/crm/customers/{id}` also cascade-deletes KB folder, docs, followups & export dir
@@ -2048,3 +2050,91 @@ def test_daily_auto_import_tag_only_incremental_and_workbuddy_rule_dispatch(tmp_
         wb = [c for c in cmds if c.get('schedule_id') == sched['id']]
         assert len(wb) == 1 and wb[0]['status'] == 'pending' and wb[0]['dispatch_via'] == 'workbuddy_mcp'
         assert wb[0]['include_groups'] is False and wb[0]['since_date'] == '2098-12-30'
+
+
+def test_incremental_sync_watermark_merge_and_skill_incremental_export(tmp_path):
+    """Verify:
+    1) `export_chat.py` merges newly exported messages with previously exported history (never overwrites);
+    2) `prepare_files.py` keeps archived files outside the current `--since` window;
+    3) CRM folder sync is incremental per customer: records a second-precision sync time + watermark, skips customers
+       without new chat (no repeated fetching), and merges same-day new messages without losing earlier ones.
+    """
+    import importlib.util
+    from pathlib import Path
+
+    scripts_dir = Path(__file__).resolve().parents[2] / 'executor' / 'bundled_skills' / 'wechat-4x-decrypt' / 'scripts'
+
+    # 1) export_chat incremental merge (history from legacy CSV + new run)
+    spec = importlib.util.spec_from_file_location('export_chat_mod', scripts_dir / 'export_chat.py')
+    ec = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ec)
+    out_dir = tmp_path / 'cust_out'
+    out_dir.mkdir()
+    (out_dir / '与王总聊天记录.csv').write_text(
+        '时间,发送人,类型,内容\n2026-12-20 10:00:00,王总,text,想了解重疾险\n2026-12-20 10:05:00,我,text,好的我整理方案\n',
+        encoding='utf-8-sig',
+    )
+    prev = ec._load_previous_history(str(out_dir), '与王总聊天记录')
+    assert len(prev) == 2 and prev[1]['side'] == 'me'
+    new_run = [
+        {'ts': 1797904800, 'time': '2026-12-20 10:05:00', 'date': '2026-12-20', 'sender': '我', 'side': 'me', 'kind': 'text', 'text': '好的我整理方案', 'img': ''},
+        {'ts': 1797991200, 'time': '2026-12-21 10:00:00', 'date': '2026-12-21', 'sender': '王总', 'side': 'them', 'kind': 'text', 'text': '方案收到了', 'img': ''},
+    ]
+    merged = ec.merge_incremental_messages(prev, new_run)
+    assert [m['time'] for m in merged] == ['2026-12-20 10:00:00', '2026-12-20 10:05:00', '2026-12-21 10:00:00']
+    ec.save_history(str(out_dir), 'wxid_wang', merged)
+    assert len(ec._load_previous_history(str(out_dir), '与王总聊天记录')) == 3
+
+    # 2) prepare_files keeps entries outside the current window
+    spec2 = importlib.util.spec_from_file_location('prepare_files_mod', scripts_dir / 'prepare_files.py')
+    pf = importlib.util.module_from_spec(spec2)
+    spec2.loader.exec_module(pf)
+    assert pf.SKILL_VERSION == '1.2.3'
+    from datetime import datetime as _dt
+    t_from = int(_dt(2026, 12, 21).timestamp())
+    assert pf._in_window({'time': '2026-12-21 09:00:00'}, t_from, None) is True
+    assert pf._in_window({'time': '2026-12-20 09:00:00'}, t_from, None) is False
+
+    # 3) CRM incremental sync with watermark
+    export_root = tmp_path / 'wx_archive_inc'
+    cdir = export_root / '王总'
+    cdir.mkdir(parents=True)
+    md = cdir / '与王总聊天记录.md'
+    header = '# 与 王总 的聊天记录\n\n> 会话：王总（wxid_wang）\n> 微信标签：抖音客户\n\n'
+    md.write_text(
+        header + '## 2026-12-20\n\n**王总** `10:00:00`  想了解重疾险\n\n**我** `10:05:00`  好的我整理方案\n\n'
+        '## 2026-12-21\n\n**王总** `09:00:00`  预算一年两万\n',
+        encoding='utf-8',
+    )
+    app = create_app(tmp_path / 'data_inc')
+    with TestClient(app) as admin:
+        _login(admin)
+        r1 = admin.post('/api/crm/wechat-sync/sync-daily', json={'dir_path': str(export_root), 'strict_tag_only': True}).json()
+        assert r1['customers_synced'] == 1 and r1['days_created'] == 2
+        assert len(r1['sync_started_at']) == 19
+        cid = r1['customers'][0]['customer_id']
+        cust = admin.get(f'/api/crm/customers/{cid}').json()['customer']
+        assert cust['last_chat_msg_at'] == '2026-12-21 09:00:00'
+        assert len(cust['last_chat_sync_at']) == 19
+        cfg = admin.get('/api/crm/wechat-sync/config').json()
+        assert cfg['last_sync_local_at'] == r1['sync_started_at']
+
+        # Clicking sync again without new chat -> skipped (no repeated import/analysis)
+        r2 = admin.post('/api/crm/wechat-sync/sync-daily', json={'dir_path': str(export_root), 'strict_tag_only': True}).json()
+        assert r2['customers_synced'] == 0 and r2['customers_unchanged'] == 1
+        assert '没有新的聊天内容' in r2['message']
+
+        # Old-style overwritten export (only 12-21 with a NEW later message) -> 12-20 kept, 12-21 merged (not replaced)
+        md.write_text(
+            header + '## 2026-12-21\n\n**王总** `09:00:00`  预算一年两万\n\n**王总** `20:30:15`  明天可以视频聊方案\n',
+            encoding='utf-8',
+        )
+        r3 = admin.post('/api/crm/wechat-sync/sync-daily', json={'dir_path': str(export_root), 'strict_tag_only': True}).json()
+        assert r3['customers_synced'] == 1 and r3['days_updated'] == 1 and r3['days_created'] == 0
+        det = admin.get(f'/api/crm/customers/{cid}').json()
+        by_day = {f['contact_date']: f for f in det['followups'] if f.get('record_type') == 'wechat_daily'}
+        assert set(by_day) == {'2026-12-20', '2026-12-21'}
+        assert '想了解重疾险' in by_day['2026-12-20']['raw_content']
+        assert '预算一年两万' in by_day['2026-12-21']['raw_content']
+        assert '明天可以视频聊方案' in by_day['2026-12-21']['raw_content']
+        assert det['customer']['last_chat_msg_at'] == '2026-12-21 20:30:15'

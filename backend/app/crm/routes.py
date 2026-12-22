@@ -279,6 +279,12 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 prop_counts[cid] = prop_counts.get(cid, 0) + 1
 
         q_low = q.strip().lower()
+        owner_names: dict[str, str] = {}
+        for row in customers:
+            oid = row.owner_id or ''
+            if oid and oid not in owner_names:
+                ou = db.get(User, oid)
+                owner_names[oid] = (ou.name or ou.username) if ou else ''
         out = []
         for row in customers:
             p = row.payload or {}
@@ -302,6 +308,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             out.append({
                 **as_record(row),
                 'read_only': not can_record(db, user, row, write=True),
+                'is_own': row.owner_id == user.id,
+                'owner_name': owner_names.get(row.owner_id or '', ''),
                 'followup_count': fu_counts.get(row.id, 0),
                 'policy_count': pol_counts.get(row.id, 0),
                 'medical_report_count': rep_counts.get(row.id, 0),
@@ -379,8 +387,14 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     'updated_at': d.updated_at,
                 })
         kb_docs.sort(key=lambda x: (x.get('sent_at') or '', x.get('updated_at') or ''), reverse=True)
+        owner_u = db.get(User, cust.owner_id) if cust.owner_id else None
         return {
-            'customer': {**as_record(cust), 'read_only': not can_record(db, user, cust, write=True)},
+            'customer': {
+                **as_record(cust),
+                'read_only': not can_record(db, user, cust, write=True),
+                'is_own': cust.owner_id == user.id,
+                'owner_name': (owner_u.name or owner_u.username) if owner_u else '',
+            },
             'followups': followups,
             'medical_reports': reports,
             'policies': policies,
@@ -1133,7 +1147,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             'archive_dir': archive_dir,
             'bootstrap_url': f"{base_url}/api/crm/wechat-sync/bootstrap.py?token={tok['sync_token']}",
             'remote_mcp_url': f"{base_url}/api/crm/mcp?token={tok['sync_token']}",
-            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.2'),
+            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.3'),
             'files': files,
             'decrypt_files': decrypt_files,
         }
@@ -1146,7 +1160,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         return {
             'ok': True,
             'skill_name': 'wechat-4x-decrypt',
-            'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.2'),
+            'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.3'),
             'target_dir': '~/.workbuddy/skills/wechat-4x-decrypt',
             'pip_packages': ['zstandard', 'pycryptodome', 'pysilk'],
             'file_count': len(decrypt_files),
@@ -1786,7 +1800,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
     _REMOTE_MCP_TOOLS = [
         {
             'name': 'crm_install_wechat_decrypt_skill',
-            'description': '当客户本机 WorkBuddy 尚未安装或需要升级 wechat-4x-decrypt 微信 4.x 导出技能（v1.2.2：含微信标签包含关键字筛选、语音转写、图片解密导出、其他往来文件十类智能分类归档）时，通过 MCP 传输完整的 wechat-4x-decrypt v1.2.2 技能文件包与一键自装命令，自动落盘安装到 ~/.workbuddy/skills/wechat-4x-decrypt/。',
+            'description': '当客户本机 WorkBuddy 尚未安装或需要升级 wechat-4x-decrypt 微信 4.x 导出技能（v1.2.3：含增量合并导出不覆盖历史、微信标签包含关键字筛选、语音转写、图片解密导出、其他往来文件十类智能分类归档）时，通过 MCP 传输完整的 wechat-4x-decrypt v1.2.3 技能文件包与一键自装命令，自动落盘安装到 ~/.workbuddy/skills/wechat-4x-decrypt/。',
             'inputSchema': {
                 'type': 'object',
                 'properties': {
@@ -1897,7 +1911,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     payload = {
                         'ok': True,
                         'skill_name': 'wechat-4x-decrypt',
-                        'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.2'),
+                        'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.3'),
                         'target_dir': '~/.workbuddy/skills/wechat-4x-decrypt',
                         'configured_export_dir': (cfg_row.payload or {}).get('local_export_dir') or '~/wx_archive',
                         'pip_packages': ['zstandard', 'pycryptodome', 'pysilk'],

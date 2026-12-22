@@ -362,6 +362,101 @@ def write_outputs(msgs, out_dir, name, session, trans_days=0, img_stats=None, we
     return stem
 
 
+HISTORY_FILE = ".chat_history.json"
+
+
+def _msg_key(m):
+    return (
+        str(m.get("time") or ""),
+        str(m.get("sender") or ""),
+        str(m.get("kind") or ""),
+        re.sub(r"\s+", " ", str(m.get("text") or ""))[:200],
+    )
+
+
+def _load_previous_history(out_dir, stem):
+    """v1.2.3 incremental: load messages exported by earlier runs (history json first, then legacy CSV)."""
+    hist_path = os.path.join(out_dir, HISTORY_FILE)
+    if os.path.isfile(hist_path):
+        try:
+            doc = json.load(open(hist_path, encoding="utf-8"))
+            items = doc.get("messages") if isinstance(doc, dict) else None
+            if isinstance(items, list):
+                return [m for m in items if isinstance(m, dict) and m.get("time")]
+        except Exception:
+            pass
+    csv_path = os.path.join(out_dir, stem + ".csv")
+    if not os.path.isfile(csv_path):
+        return []
+    out = []
+    try:
+        with open(csv_path, encoding="utf-8-sig", newline="") as f:
+            rd = csv.reader(f)
+            next(rd, None)
+            for row in rd:
+                if len(row) < 4 or not re.match(r"^20\d{2}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$", row[0].strip()):
+                    continue
+                t_str, sender, kind, content = row[0].strip(), row[1], row[2] or "text", row[3]
+                img = ""
+                m_img = re.search(r"(?:^|\s)(images/\S+)$", content)
+                if kind == "image" and m_img:
+                    img = m_img.group(1)
+                    content = content[: m_img.start()].strip() or "[图片]"
+                try:
+                    ts = int(dt.datetime.strptime(t_str, "%Y-%m-%d %H:%M:%S").timestamp())
+                except ValueError:
+                    continue
+                out.append({
+                    "ts": ts, "time": t_str, "date": t_str[:10], "sender": sender,
+                    "side": "me" if sender == "我" else "them", "kind": kind,
+                    "text": content or "（空）", "img": img,
+                    "file_rel": "", "file_cat": "", "file_orig": "",
+                })
+    except Exception:
+        return []
+    return out
+
+
+def merge_incremental_messages(prev_msgs, new_msgs):
+    """Union previous + newly exported messages (new ones win on identical keys), sorted by time."""
+    merged = {}
+    for m in prev_msgs or []:
+        merged[_msg_key(m)] = m
+    for m in new_msgs or []:
+        merged[_msg_key(m)] = m
+    return sorted(merged.values(), key=lambda m: (int(m.get("ts") or 0), str(m.get("time") or "")))
+
+
+def save_history(out_dir, session, msgs):
+    keep = ("ts", "time", "date", "sender", "side", "kind", "text", "img", "file_rel", "file_cat", "file_orig")
+    doc = {
+        "session": session,
+        "updated": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "messages": [{k: m.get(k) for k in keep} for m in msgs],
+    }
+    with open(os.path.join(out_dir, HISTORY_FILE), "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False)
+
+
+def warn_if_stale_snapshot(decrypted_dir, max_age_hours=2.0):
+    """Warn when the decrypted DB snapshot is old: re-decrypt is needed to see today's new messages."""
+    newest = 0.0
+    for root, _dirs, files in os.walk(decrypted_dir):
+        for fn in files:
+            if fn.endswith(".db"):
+                try:
+                    newest = max(newest, os.path.getmtime(os.path.join(root, fn)))
+                except OSError:
+                    pass
+    if newest <= 0:
+        return
+    age_h = (dt.datetime.now().timestamp() - newest) / 3600.0
+    if age_h > max_age_hours:
+        snap = dt.datetime.fromtimestamp(newest).strftime("%Y-%m-%d %H:%M:%S")
+        print(f"[WARN] 解密快照生成于 {snap}（距今 {age_h:.1f} 小时），快照之后的新消息不会被导出；"
+              f"请先重新执行「提取密钥 + 解密」刷新 decrypted 目录后再导出。")
+
+
 def main():
     ap = argparse.ArgumentParser(description="导出微信 4.x 会话（语音默认回填转写）")
     ap.add_argument("--decrypted-dir", required=True)
@@ -376,13 +471,16 @@ def main():
     ap.add_argument("--until", default="", help="结束日期 YYYY-MM-DD")
     ap.add_argument("--tags", default="", help="联系人微信通讯录标签（逗号分隔；留空自动从 contact.db 解析）")
     ap.add_argument("--no-files", action="store_true", help="跳过往来文件自动提取与分类归档")
+    ap.add_argument("--overwrite", action="store_true",
+                    help="覆盖模式：只保留本次导出的消息（默认增量合并，保留以前导出的聊天记录）")
     args = ap.parse_args()
+    warn_if_stale_snapshot(args.decrypted_dir)
 
     try:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from msg_shards import find_session_shards, load_session_messages
     except Exception as exc:  # pragma: no cover
-        print(f"[NG] 缺少 msg_shards.py（请升级到 wechat-4x-decrypt v1.2.1）：{exc}")
+        print(f"[NG] 缺少 msg_shards.py（请升级到 wechat-4x-decrypt v1.2.3）：{exc}")
         return 1
     shards = find_session_shards(args.decrypted_dir, args.session)
     if not shards:
@@ -537,6 +635,14 @@ def main():
     except Exception:
         auto_tags = []
     merged_tags = list(dict.fromkeys([*auto_tags, *explicit_tags]))
+    new_count = len(msgs)
+    prev_count = 0
+    if not args.overwrite:
+        stem_guess = "与" + re.sub(r'[\\/:*?"<>|]', "_", name) + "聊天记录"
+        prev_msgs = _load_previous_history(args.out_dir, stem_guess)
+        prev_count = len(prev_msgs)
+        msgs = merge_incremental_messages(prev_msgs, msgs)
+    save_history(args.out_dir, args.session, msgs)
     stem = write_outputs(
         msgs,
         args.out_dir,
@@ -570,6 +676,8 @@ def main():
 
     print(stat, end="")
     print(f"[OK] {stem}.md / .csv / .html -> {args.out_dir}")
+    if not args.overwrite:
+        print(f"[增量合并] 本次导出 {new_count} 条，历史已有 {prev_count} 条，合并去重后共 {len(msgs)} 条（不会覆盖以前导出的聊天记录）")
     return 0
 
 

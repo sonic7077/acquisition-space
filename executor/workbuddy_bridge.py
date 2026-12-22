@@ -26,7 +26,7 @@ from urllib.parse import urlparse
 import urllib.request
 
 WORKBUDDY_SKILL_VERSION = "1.5.0"
-WECHAT_DECRYPT_SKILL_VERSION = "1.2.2"
+WECHAT_DECRYPT_SKILL_VERSION = "1.2.3"
 
 
 def _parse_semver(version: str) -> tuple[int, ...]:
@@ -482,7 +482,7 @@ def _api_json(method: str, path: str, payload: dict | None = None, *, timeout: i
 TOOLS_SPEC = [
     {
         "name": "crm_install_wechat_decrypt_skill",
-        "description": "当本机 WorkBuddy 尚未安装或需要升级 wechat-4x-decrypt 微信 4.x 导出技能（v1.2.2：支持按微信标签包含关键字筛选、语音转写、图片解密导出、其他往来文件十类自动分类归档）时，直接通过 MCP 从 CRM 服务端拉取最新技能包并落盘到 ~/.workbuddy/skills/wechat-4x-decrypt/（自动补齐 zstandard/pycryptodome/pysilk 依赖）。",
+        "description": "当本机 WorkBuddy 尚未安装或需要升级 wechat-4x-decrypt 微信 4.x 导出技能（v1.2.3：支持增量合并导出不覆盖历史、按微信标签包含关键字筛选、语音转写、图片解密导出、其他往来文件十类自动分类归档）时，直接通过 MCP 从 CRM 服务端拉取最新技能包并落盘到 ~/.workbuddy/skills/wechat-4x-decrypt/（自动补齐 zstandard/pycryptodome/pysilk 依赖）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -585,7 +585,7 @@ def _handle_tool_call(name: str, args: dict) -> dict:
             (decrypt_dir / "SKILL.md").is_file()
             and (decrypt_dir / "scripts" / "export_chat.py").is_file()
             and prep_f.is_file()
-            and 'SKILL_VERSION = "1.2.2"' in prep_f.read_text(encoding="utf-8", errors="ignore")
+            and 'SKILL_VERSION = "1.2.3"' in prep_f.read_text(encoding="utf-8", errors="ignore")
         )
         written_count = 0
         if not already_latest or bool(args.get("force", True)):
@@ -631,12 +631,12 @@ def _handle_tool_call(name: str, args: dict) -> dict:
         return {
             "ok": True,
             "installed": True,
-            "version": "1.2.2",
+            "version": "1.2.3",
             "already_existed": already_latest,
             "skill_dir": str(decrypt_dir),
             "written_count": written_count,
             "deps_installed": deps_installed,
-            "message": f"wechat-4x-decrypt v1.2.2 技能已就绪（{decrypt_dir}），支持按微信标签包含关键字筛选个人客户、语音转写、图片导出与其他往来文件十类自动分类归档。",
+            "message": f"wechat-4x-decrypt v1.2.3 技能已就绪（{decrypt_dir}），支持增量合并导出（不覆盖历史聊天记录）、按微信标签包含关键字筛选个人客户、语音转写、图片导出与其他往来文件十类自动分类归档。",
         }
 
     if name == "crm_pull_pending_commands":
@@ -1367,7 +1367,7 @@ def load_bundled_decrypt_skill_files() -> dict[str, str]:
 
 
 def install_workbuddy_decrypt_skill(files: dict[str, str] | None = None) -> dict[str, Any]:
-    """Install/upgrade `wechat-4x-decrypt` (v1.2.2) into `~/.workbuddy/skills/wechat-4x-decrypt/`."""
+    """Install/upgrade `wechat-4x-decrypt` (v1.2.3) into `~/.workbuddy/skills/wechat-4x-decrypt/`."""
     skill_files = files if isinstance(files, dict) and files else load_bundled_decrypt_skill_files()
     if not skill_files:
         return {"installed": False, "written_files": [], "reason": "no_bundled_decrypt_files"}
@@ -1419,13 +1419,15 @@ def build_simple_workbuddy_schedule_prompt(
 
     return (
         f"请使用 wechat-4x-decrypt 技能（v{WECHAT_DECRYPT_SKILL_VERSION}），在微信保持登录的状态下，严格只根据「微信通讯录标签包含关键字」导出 {time_desc} 内 {scope_desc} 的微信聊天记录与往来文件：\n"
-        f"1. 【仅按微信通讯录标签包含关键字识别个人客户】解密数据库后，必须运行 `python scripts/query_contacts_by_tag.py --decrypted-dir decrypted {tag_cli} --json` 从 contact.db（contact_label 表 + contact.extra_buffer 标签关联）筛出微信标签名包含上述任一关键字的个人联系人 wxid 与标签列表（例如关键字「抖音」自动命中「抖音」「抖音客户」「抖音高意向」等标签，不要再按标签全名二次精确过滤）；严禁使用 query_messages.py --keywords 搜索聊天内容关键词，严禁按备注名或昵称匹配，严禁导出任何群聊（*@chatroom）或未打对应标签的联系人；\n"
-        f"2. 【三大媒体完整处理：语音转写 + 图片解密 + 其他文件分类归档】对每位命中标签的个人联系人，依次完成：\n"
+        f"1. 【每次重新解密获取当日最新消息】每次执行都必须重新「提取密钥 + 解密」生成最新 decrypted 快照，不要复用旧的 decrypted 目录（旧快照里没有之后的新消息）；\n"
+        f"2. 【仅按微信通讯录标签包含关键字识别个人客户】解密数据库后，必须运行 `python scripts/query_contacts_by_tag.py --decrypted-dir decrypted {tag_cli} --json` 从 contact.db（contact_label 表 + contact.extra_buffer 标签关联）筛出微信标签名包含上述任一关键字的个人联系人 wxid 与标签列表（例如关键字「抖音」自动命中「抖音」「抖音客户」「抖音高意向」等标签，不要再按标签全名二次精确过滤）；严禁使用 query_messages.py --keywords 搜索聊天内容关键词，严禁按备注名或昵称匹配，严禁导出任何群聊（*@chatroom）或未打对应标签的联系人；\n"
+        f"3. 【三大媒体完整处理：语音转写 + 图片解密 + 其他文件分类归档】对每位命中标签的个人联系人，依次完成：\n"
         f"   - 语音：运行 prepare_voices.py 并调用 AudioTranscribe 逐天转写回填；\n"
         f"   - 图片：运行 prepare_images.py 解密 .dat(V2) 图片到 `<客户目录>/images/`；\n"
         f"   - 其他文件分类整理：运行 prepare_files.py 提取 PDF/Office/视频/压缩包/分享链接，自动按十类业务与文件形态归入 `<客户目录>/files/<分类目录>/` 并生成 `files/文件分类归档清单.md`；\n"
-        f"3. 每位命中标签的个人客户单独存放在导出根目录 \"{out_dir}\" 下的同名子文件夹中（调用 export_chat.py 时传 {since_arg_hint} --out-dir \"{out_dir}/<客户显示名>\" --name \"<客户显示名>\" --tags \"<该客户实际命中的微信标签>\"）；\n"
-        f"4. 导出完成后简要汇报本次按标签关键字命中的个人客户名称、实际微信标签、消息条数以及分类归档的图片与文件概况即可。"
+        f"4. 每位命中标签的个人客户单独存放在导出根目录 \"{out_dir}\" 下的同名子文件夹中（调用 export_chat.py 时传 {since_arg_hint} --out-dir \"{out_dir}/<客户显示名>\" --name \"<客户显示名>\" --tags \"<该客户实际命中的微信标签>\"）；\n"
+        f"5. 【增量保存不覆盖历史】export_chat.py / prepare_files.py 默认把本次新消息与该客户目录里以前导出的记录和文件去重合并，只追加新增内容；严禁删除或清空客户目录、严禁传 --overwrite；\n"
+        f"6. 导出完成后简要汇报本次按标签关键字命中的个人客户名称、实际微信标签、消息条数以及分类归档的图片与文件概况即可。"
     )
 
 
@@ -1443,6 +1445,7 @@ _IGNORED_SCAN_DIRS = {
     "node_modules",
 }
 _IGNORED_SCAN_FILES = {
+    ".chat_history.json",
     "index.html",
     "search.html",
     "split_index.json",
