@@ -9574,6 +9574,9 @@ button.crm-customer-item,
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
+.login-stage-card:first-child {
+  grid-column: 1 / -1;
+}
 .login-stage-card {
   display: flex;
   flex-direction: column;
@@ -9597,6 +9600,7 @@ button.crm-customer-item,
   box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
   border-color: #2563eb;
 }
+.login-stage-card.tone-teal.is-selected { border-color: #0d9488; box-shadow: 0 0 0 2px rgba(13, 148, 136, 0.18); background: #f0fdfa; }
 .login-stage-card.tone-emerald.is-selected { border-color: #059669; box-shadow: 0 0 0 2px rgba(5, 150, 105, 0.18); background: #ecfdf5; }
 .login-stage-card.tone-blue.is-selected { border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18); background: #eff6ff; }
 .login-stage-card.tone-amber.is-selected { border-color: #d97706; box-shadow: 0 0 0 2px rgba(217, 119, 6, 0.18); background: #fffbeb; }
@@ -9622,6 +9626,7 @@ button.crm-customer-item,
   color: #334155;
   flex-shrink: 0;
 }
+.login-stage-card.tone-teal .login-stage-icon { background: #ccfbf1; color: #0f766e; }
 .login-stage-card.tone-emerald .login-stage-icon { background: #d1fae5; color: #047857; }
 .login-stage-card.tone-blue .login-stage-icon { background: #dbeafe; color: #1d4ed8; }
 .login-stage-card.tone-amber .login-stage-icon { background: #fef3c7; color: #b45309; }
@@ -9672,6 +9677,7 @@ button.career-stage-pill:hover {
   padding: 3px 9px;
   font-size: 11.5px;
 }
+.career-stage-pill.tone-teal { background: #f0fdfa; color: #0f766e; border-color: #99f6e4; }
 .career-stage-pill.tone-emerald { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
 .career-stage-pill.tone-blue { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
 .career-stage-pill.tone-amber { background: #fffbeb; color: #b45309; border-color: #fde68a; }
@@ -9790,7 +9796,7 @@ button.career-stage-pill:hover {
 }
 .boss-stage-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
   gap: 10px;
 }
 .boss-stage-card {
@@ -9813,6 +9819,7 @@ button.career-stage-pill:hover {
 .boss-stage-card.is-active {
   border-width: 1.5px;
 }
+.boss-stage-card.tone-teal.is-active { border-color: #0d9488; background: #f0fdfa; box-shadow: 0 2px 10px rgba(13, 148, 136, 0.12); }
 .boss-stage-card.tone-emerald.is-active { border-color: #059669; background: #ecfdf5; box-shadow: 0 2px 10px rgba(5, 150, 105, 0.12); }
 .boss-stage-card.tone-blue.is-active { border-color: #2563eb; background: #eff6ff; box-shadow: 0 2px 10px rgba(37, 99, 235, 0.12); }
 .boss-stage-card.tone-amber.is-active { border-color: #d97706; background: #fffbeb; box-shadow: 0 2px 10px rgba(217, 119, 6, 0.12); }
@@ -9838,6 +9845,7 @@ button.career-stage-pill:hover {
   background: #f1f5f9;
   color: #334155;
 }
+.boss-stage-card.tone-teal .boss-stage-icon { background: #ccfbf1; color: #0f766e; }
 .boss-stage-card.tone-emerald .boss-stage-icon { background: #d1fae5; color: #047857; }
 .boss-stage-card.tone-blue .boss-stage-icon { background: #dbeafe; color: #1d4ed8; }
 .boss-stage-card.tone-amber .boss-stage-icon { background: #fef3c7; color: #b45309; }
@@ -10154,4 +10162,192 @@ button.career-stage-pill:hover {
   gap: 4px;
   color: #b45309;
   font-weight: 600;
+}
+
+/* Login dropdown stage selector & preview */
+.login-stage-head label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+}
+.login-stage-select {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  font-size: 13.5px;
+  color: #0f172a;
+}
+.login-stage-select:focus {
+  outline: none;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+}
+.login-stage-preview {
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid #dbe2ee;
+  background: #f8fafc;
+  display: grid;
+  gap: 4px;
+}
+.login-stage-preview.tone-teal { border-color: #99f6e4; background: #f0fdfa; }
+.login-stage-preview.tone-emerald { border-color: #a7f3d0; background: #ecfdf5; }
+.login-stage-preview.tone-blue { border-color: #bfdbfe; background: #eff6ff; }
+.login-stage-preview.tone-amber { border-color: #fde68a; background: #fffbeb; }
+.login-stage-preview.tone-violet { border-color: #ddd6fe; background: #f5f3ff; }
+.login-stage-preview-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.login-stage-preview small {
+  font-size: 12px;
+  line-height: 1.48;
+  color: #475569;
+}
+
+/* Dashboard 5-stage career ladder */
+.career-stage-ladder {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.career-ladder-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+  font-size: 12px;
+  color: #64748b;
+}
+.career-ladder-step strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+.career-ladder-lv {
+  font-size: 11px;
+  opacity: 0.78;
+}
+.career-ladder-icon {
+  display: inline-flex;
+  align-items: center;
+}
+.career-ladder-step.is-passed {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+  color: #15803d;
+}
+.career-ladder-step.is-upcoming {
+  opacity: 0.68;
+}
+.career-ladder-step.is-current {
+  font-weight: 700;
+  border-width: 1.5px;
+}
+.career-ladder-step.is-current.tone-teal { border-color: #0d9488; background: #ccfbf1; color: #0f766e; }
+.career-ladder-step.is-current.tone-emerald { border-color: #059669; background: #d1fae5; color: #047857; }
+.career-ladder-step.is-current.tone-blue { border-color: #2563eb; background: #dbeafe; color: #1d4ed8; }
+.career-ladder-step.is-current.tone-amber { border-color: #d97706; background: #fef3c7; color: #b45309; }
+.career-ladder-step.is-current.tone-violet { border-color: #7c3aed; background: #ede9fe; color: #6d28d9; }
+
+/* Boss stage 5-tier locked / passed / deregister states */
+.boss-stage-grid-5 {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+.boss-stage-card.is-locked {
+  opacity: 0.62;
+  background: #f8fafc;
+  cursor: not-allowed;
+}
+.boss-stage-card.is-passed {
+  border-color: #bbf7d0;
+  background: #f7fef9;
+}
+.boss-stage-card:disabled {
+  cursor: default;
+}
+.boss-stage-lock {
+  display: inline-flex;
+  align-items: center;
+  color: #94a3b8;
+}
+.writer-locked-stage-hint {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px dashed #cbd5e1;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 12.5px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  line-height: 1.55;
+}
+.writer-locked-stage-hint svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: #64748b;
+}
+.career-locked-notice {
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid #fde68a;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 12.5px;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  line-height: 1.5;
+}
+.career-locked-notice svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.deregister-warning-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1.5px solid #fecaca;
+  background: #fef2f2;
+  color: #991b1b;
+  margin-bottom: 16px;
+}
+.deregister-warning-box svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: #dc2626;
+}
+.deregister-warning-box strong {
+  display: block;
+  font-size: 14px;
+  margin-bottom: 4px;
+}
+.deregister-warning-box p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #7f1d1d;
+}
+@media (max-width: 1180px) {
+  .boss-stage-grid-5 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 720px) {
+  .boss-stage-grid-5 {
+    grid-template-columns: 1fr;
+  }
 }

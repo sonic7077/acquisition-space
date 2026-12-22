@@ -19,7 +19,13 @@ import {
 import { api, saveText, type Row } from "../api";
 import { Badge, Empty, Card, Notice, fmt, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
-import { CareerGrowthModal, CareerStageBadge, getCareerStageMeta } from "../components/CareerStageKit";
+import {
+  CAREER_STAGE_LIST,
+  CareerGrowthModal,
+  CareerStageBadge,
+  CareerStageIcon,
+  getCareerStageMeta,
+} from "../components/CareerStageKit";
 import { type Ctx, useRows } from "../context";
 
 export default function Dashboard(c: Ctx) {
@@ -62,10 +68,10 @@ export default function Dashboard(c: Ctx) {
     {
       num: 1,
       title: "建立你的专业人设",
-      desc: "去「规则管理」填写 6 个核心问题生成《老板说明书》，写手与选题自动贴合你的业务。",
+      desc: "去「规则管理」填写姓名与所属行业并确认，按当前阶段（如 Lv.0 破土萌芽仅需 2 项核心）生成《老板说明书》。",
       done: Boolean(ob.has_boss_manual),
       statusText: ob.has_boss_manual ? "已建立老板说明书" : "建议第 1 步完成",
-      cta: ob.has_boss_manual ? "查看 / 完善" : "去建老板说明书",
+      cta: ob.has_boss_manual ? "查看 / 管理档案" : "去建老板说明书",
       canGo: c.can("writers"),
       onGo: () => c.go("writers"),
     },
@@ -197,6 +203,25 @@ export default function Dashboard(c: Ctx) {
               ) : (
                 <span className="muted">成长值 {career.growth_score ?? 0} 分 · 已达最高资历阶段</span>
               )}
+            </div>
+            <div className="career-stage-ladder" aria-label="职业资历进阶路径">
+              {CAREER_STAGE_LIST.map((stage) => {
+                const isCur = stage.id === careerMeta.id;
+                const isPassed = stage.level < careerMeta.level;
+                return (
+                  <div
+                    key={stage.id}
+                    className={`career-ladder-step tone-${stage.badgeTone}${isCur ? " is-current" : isPassed ? " is-passed" : " is-upcoming"}`}
+                    title={`${stage.label} · ${stage.personaMode}：${stage.summary}`}
+                  >
+                    <span className="career-ladder-icon">
+                      <CareerStageIcon stage={stage.id} size={13} />
+                    </span>
+                    <span className="career-ladder-lv">Lv.{stage.level}</span>
+                    <strong>{stage.label}</strong>
+                  </div>
+                );
+              })}
             </div>
             <div className="career-growth-progress-row">
               <progress className="career-progress-bar" max={100} value={career.progress_percent ?? 0} />

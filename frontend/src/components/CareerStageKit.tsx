@@ -5,6 +5,8 @@ import {
   CheckCircle2,
   Circle,
   Crown,
+  Leaf,
+  Lock,
   Sparkles,
   Sprout,
   TrendingUp,
@@ -15,29 +17,42 @@ import { Modal, getError } from './ui';
 import CartoonLoading from './CartoonLoading';
 import type { Ctx } from '../context';
 
-export type CareerStageId = 'novice' | 'rising' | 'veteran' | 'master';
+export type CareerStageId = 'starter' | 'novice' | 'rising' | 'veteran' | 'master';
 
 export interface CareerStageMeta {
   id: CareerStageId;
   level: number;
   label: string;
   tagline: string;
-  badgeTone: 'emerald' | 'blue' | 'amber' | 'violet';
+  badgeTone: 'teal' | 'emerald' | 'blue' | 'amber' | 'violet';
   summary: string;
   personaMode: string;
+  visibleCount: number;
   requiredCount: number;
 }
 
 export const CAREER_STAGE_LIST: CareerStageMeta[] = [
+  {
+    id: 'starter',
+    level: 0,
+    label: '破土萌芽',
+    tagline: '零基础起号 · 填姓名与行业即可起步',
+    badgeTone: 'teal',
+    summary: '只需填写姓名和所属行业并确认，系统同步加载 2 项核心问题即可生成入门版《老板说明书》。',
+    personaMode: '破土起步版（2 项核心）',
+    visibleCount: 2,
+    requiredCount: 1,
+  },
   {
     id: 'novice',
     level: 1,
     label: '初出茅庐',
     tagline: '行业新人 · 真诚拆解',
     badgeTone: 'emerald',
-    summary: '无历史案例也能起号，仅需 4 项核心问题即可生成新人版老板说明书。',
-    personaMode: '极简新人版（4 项核心）',
-    requiredCount: 4,
+    summary: '解锁目标客户画像与个人说话风格，共 4 项核心设定，用真诚平视口吻建立初步信任。',
+    personaMode: '新人拆解版（4 项核心）',
+    visibleCount: 4,
+    requiredCount: 3,
   },
   {
     id: 'rising',
@@ -45,9 +60,10 @@ export const CAREER_STAGE_LIST: CareerStageMeta[] = [
     label: '渐入佳境',
     tagline: '实战成长 · 沉淀方法',
     badgeTone: 'blue',
-    summary: '已有初步咨询答疑与内容产出，5 项核心问题聚焦方法论与常见避坑。',
-    personaMode: '成长进阶版（5 项核心）',
-    requiredCount: 5,
+    summary: '解锁客户高频痛点、合规红线与发布平台，共 7 项进阶设定，主打清晰方法论。',
+    personaMode: '成长进阶版（7 项进阶）',
+    visibleCount: 7,
+    requiredCount: 6,
   },
   {
     id: 'veteran',
@@ -55,9 +71,10 @@ export const CAREER_STAGE_LIST: CareerStageMeta[] = [
     label: '久经打拼',
     tagline: '经验老手 · 案例说话',
     badgeTone: 'amber',
-    summary: '深耕行业多年、实战案例扎实，6 项核心 + 背书立场打造高信任人设。',
-    personaMode: '完整实战版（6 项核心）',
-    requiredCount: 6,
+    summary: '解锁真实信任背书与鲜明行业立场，共 9 项实战设定，打造高信任专业人设。',
+    personaMode: '实战老手版（9 项实战）',
+    visibleCount: 9,
+    requiredCount: 7,
   },
   {
     id: 'master',
@@ -65,19 +82,26 @@ export const CAREER_STAGE_LIST: CareerStageMeta[] = [
     label: '独当一面',
     tagline: '行业标杆 · 专家 IP',
     badgeTone: 'violet',
-    summary: '具备顶层决策框架与强个人风格印记，完善全量 12 问打造标杆专家 IP。',
-    personaMode: '旗舰专家版（全量 IP 体系）',
-    requiredCount: 6,
+    summary: '解锁个人金句、称呼边界与口播节奏，完善全量 12 问打造行业标杆专家 IP。',
+    personaMode: '旗舰专家版（全量 12 问 IP）',
+    visibleCount: 12,
+    requiredCount: 8,
   },
 ];
 
 export function getCareerStageMeta(stage?: string | null): CareerStageMeta {
-  const found = CAREER_STAGE_LIST.find((s) => s.id === stage);
+  const norm = stage === 'sprout' ? 'starter' : stage;
+  const found = CAREER_STAGE_LIST.find((s) => s.id === norm);
   return found || CAREER_STAGE_LIST[0];
 }
 
 export function CareerStageIcon({ stage, size = 15 }: { stage?: string | null; size?: number }) {
-  switch (stage) {
+  const norm = stage === 'sprout' ? 'starter' : stage;
+  switch (norm) {
+    case 'starter':
+      return <Sprout size={size} />;
+    case 'novice':
+      return <Leaf size={size} />;
     case 'rising':
       return <TrendingUp size={size} />;
     case 'veteran':
@@ -187,9 +211,13 @@ export function CareerGrowthModal({
   if (!open) return null;
 
   const curMeta = getCareerStageMeta(report?.stage || c.me.career?.stage);
+  const recMeta = getCareerStageMeta(report?.recommended_stage || curMeta.id);
   const targetMeta = getCareerStageMeta(targetStage);
+  const isAdmin = c.me.role === 'admin';
+  const maxUnlockedLevel = Math.max(curMeta.level, recMeta.level);
+  const targetLocked = !isAdmin && targetMeta.level > maxUnlockedLevel;
   const metrics: Row = report?.metrics || {};
-  const diffItems: Array<{ index: number; label: string; before: string; after: string }> =
+  const diffItems: Array<{ index: number; label: string; is_new?: boolean; before: string; after: string }> =
     report?.upgrade_proposal?.diff_items || [];
   const milestones: Array<{ label: string; current: number; target: number; done: boolean }> =
     report?.milestones || [];
@@ -375,14 +403,26 @@ export function CareerGrowthModal({
                     void runAnalyze({ stageOverride: next });
                   }}
                 >
-                  {CAREER_STAGE_LIST.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      Lv.{s.level} {s.label} · {s.personaMode}
-                    </option>
-                  ))}
+                  {CAREER_STAGE_LIST.map((s) => {
+                    const locked = !isAdmin && s.level > maxUnlockedLevel;
+                    return (
+                      <option key={s.id} value={s.id} disabled={locked}>
+                        Lv.{s.level} {s.label} · {s.personaMode}{locked ? '（待成长解锁）' : ''}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
             </div>
+
+            {targetLocked && (
+              <div className="career-locked-notice">
+                <Lock size={14} />
+                <span>
+                  「Lv.{targetMeta.level} {targetMeta.label}」尚未达成成长里程碑，下方仅展示下一阶段将解锁的维度预览；完成上方晋级里程碑后即可由系统引导填写并升级。
+                </span>
+              </div>
+            )}
 
             {diffItems.length > 0 && (
               <div className="career-diff-list">
@@ -395,9 +435,11 @@ export function CareerGrowthModal({
                         <input
                           type="checkbox"
                           checked={checked}
+                          disabled={targetLocked || applying}
                           onChange={(e) => setSelectedKeys((prev) => ({ ...prev, [key]: e.target.checked }))}
                         />
                         <strong>{item.label}</strong>
+                        {item.is_new && <span className="badge good">本阶新解锁</span>}
                       </label>
                       <div className="career-diff-before">
                         <span>原内容：</span>
@@ -405,7 +447,7 @@ export function CareerGrowthModal({
                       </div>
                       <textarea
                         rows={2}
-                        disabled={!checked || applying}
+                        disabled={!checked || targetLocked || applying}
                         value={editedAnswers[key] ?? item.after}
                         onChange={(e) => setEditedAnswers((prev) => ({ ...prev, [key]: e.target.value }))}
                       />
@@ -442,15 +484,17 @@ export function CareerGrowthModal({
             <button
               type="button"
               className="primary"
-              disabled={applying || loading || aiLoading}
+              disabled={applying || loading || aiLoading || targetLocked}
               onClick={() => void applyUpgrade()}
             >
-              <Sparkles size={15} />
+              {targetLocked ? <Lock size={15} /> : <Sparkles size={15} />}
               {applying
                 ? '正在升级并同步说明书…'
-                : targetStage === curMeta.id
-                  ? `更新「${targetMeta.label}」老板人设`
-                  : `升级至「${targetMeta.label}」并同步人设`}
+                : targetLocked
+                  ? `待达成里程碑后解锁「${targetMeta.label}」`
+                  : targetStage === curMeta.id
+                    ? `更新「${targetMeta.label}」老板人设`
+                    : `升级至「${targetMeta.label}」并同步人设`}
             </button>
           </div>
         </div>

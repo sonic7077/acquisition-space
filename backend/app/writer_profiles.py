@@ -13,6 +13,8 @@ from .security import require_ip, require_record, can_record, approver
 from .career_growth import (
     CAREER_STAGES,
     apply_stage_guides,
+    blank_guides_without_industry,
+    build_stage_autofill_answers,
     evaluate_stage_from_boss_manual,
     extract_hot_customer_questions,
     find_user_boss_manual,
@@ -20,9 +22,12 @@ from .career_growth import (
     get_user_career_summary,
     normalize_career_stage,
     public_stage_list,
+    reset_career_record,
     stage_optional_indices,
     stage_questions,
     stage_required_indices,
+    stage_visible_indices,
+    stage_index,
     upsert_career_stage,
 )
 from .writer_examples import GENERAL_QUESTION_GUIDES, build_question_guides
@@ -447,16 +452,22 @@ def register(app,get_db,current,audit):
         user_career = get_user_career_summary(db, user)
         stage_key = normalize_career_stage(career_stage) or (user_career['stage'] if user_career.get('chosen') else None)
         q_list = stage_questions(QUESTIONS, stage_key)
-        guide_bundle = build_question_guides(industry, questions=q_list, app=app)
-        guides = apply_stage_guides(guide_bundle['guides'], stage_key)
+        clean_ind = (industry or '').strip()
+        guide_bundle = build_question_guides(clean_ind, questions=q_list, app=app)
+        guides = apply_stage_guides(guide_bundle['guides'], stage_key, industry=clean_ind)
+        if not clean_ind:
+            guides = blank_guides_without_industry(guides)
+        vis_indices = list(stage_visible_indices(stage_key)) if stage_key else list(range(len(QUESTIONS)))
         req_indices = list(stage_required_indices(stage_key, REQUIRED_ANSWER_INDICES))
         opt_indices = list(stage_optional_indices(stage_key, len(QUESTIONS))) if stage_key else list(OPTIONAL_ANSWER_INDICES)
         stage_defaults = {**DEFAULT_ANSWERS, **(CAREER_STAGES[stage_key].get('default_answers') or {})} if stage_key else DEFAULT_ANSWERS
         return {
             'questions': q_list,
             'question_guides': guides,
+            'visible_indices': vis_indices,
             'required_indices': req_indices,
             'optional_indices': opt_indices,
+            'new_indices': list(CAREER_STAGES[stage_key].get('new_indices', [])) if stage_key else [],
             'recommended_optional_indices': list(CAREER_STAGES[stage_key].get('recommended_optional_indices', [])) if stage_key else [],
             'career_stage': stage_key or user_career['stage'],
             'career_stages': public_stage_list(),
@@ -474,17 +485,25 @@ def register(app,get_db,current,audit):
     def question_guides(data: QuestionGuidesInput, user=Depends(current)):
         stage_key = normalize_career_stage(data.career_stage)
         q_list = stage_questions(QUESTIONS, stage_key)
-        guide_bundle = build_question_guides(data.industry, questions=q_list, app=app)
-        guides = apply_stage_guides(guide_bundle['guides'], stage_key)
+        clean_ind = (data.industry or '').strip()
+        guide_bundle = build_question_guides(clean_ind, questions=q_list, app=app)
+        guides = apply_stage_guides(guide_bundle['guides'], stage_key, industry=clean_ind)
+        if not clean_ind:
+            guides = blank_guides_without_industry(guides)
+        vis_indices = list(stage_visible_indices(stage_key)) if stage_key else list(range(len(QUESTIONS)))
         req_indices = list(stage_required_indices(stage_key, REQUIRED_ANSWER_INDICES))
         opt_indices = list(stage_optional_indices(stage_key, len(QUESTIONS))) if stage_key else list(OPTIONAL_ANSWER_INDICES)
+        auto_fill = build_stage_autofill_answers(stage_key, industry=clean_ind, guides=guides) if clean_ind else {}
         return {
             **guide_bundle,
             'guides': guides,
             'questions': q_list,
+            'visible_indices': vis_indices,
             'required_indices': req_indices,
             'optional_indices': opt_indices,
+            'new_indices': list(CAREER_STAGES[stage_key].get('new_indices', [])) if stage_key else [],
             'recommended_optional_indices': list(CAREER_STAGES[stage_key].get('recommended_optional_indices', [])) if stage_key else [],
+            'auto_fill_answers': auto_fill,
             'career_stage': stage_key,
         }
 
@@ -515,13 +534,29 @@ def register(app,get_db,current,audit):
         if (data.writer_id is None) != (data.expected_version is None):
             raise HTTPException(422,'更新写手时须同时提供写手编号和版本')
         fields = input_fields(data)
+        req_stage = fields.get('career_stage')
+        if user.role != 'admin' and req_stage:
+            rec = get_career_record(db, user.id)
+            cur_stage = normalize_career_stage((rec.payload or {}).get('stage')) if (rec and (rec.payload or {}).get('chosen')) else None
+            if cur_stage and stage_index(req_stage) > stage_index(cur_stage):
+                raise HTTPException(403, '职业阶段将随系统内容沉淀自动进阶解锁，暂不支持手动跨级填写')
+        existing_row = None
         if data.writer_id:
             row = get_writer(db, user, data.writer_id, write=True)
             editable(user, row)
             revision(row, data.expected_version)
             if row.payload['status'] == 'archived':
                 raise HTTPException(409,'已归档写手不可重新生成')
+            existing_row = row
             fields['knowledge_ids'] = row.payload.get('knowledge_ids', [])
+        if user.role != 'admin' and req_stage and fields.get('answers'):
+            vis_set = set(stage_visible_indices(req_stage))
+            prev_ans = list(((existing_row.payload or {}).get('answers') or []) if existing_row else [])
+            sanitized = [
+                fields['answers'][i] if i in vis_set else (str(prev_ans[i]).strip() if i < len(prev_ans) else '')
+                for i in range(len(QUESTIONS))
+            ]
+            fields['answers'], fields['word_limit'] = validate_answers(sanitized, career_stage=req_stage)
         if not data.writer_id or 'knowledge_ids' in data.model_fields_set:
             fields['knowledge_ids'] = selected_knowledge(db, user, data.knowledge_ids)
 
@@ -572,13 +607,21 @@ def register(app,get_db,current,audit):
         return writer_view(db,user,get_writer(db,user,key))
 
     @app.delete('/api/writers/{key}')
-    def delete_writer(key: str, version: int, user=Depends(current), db=Depends(get_db)):
-        approver(user)
+    def delete_writer(key: str, version: int, reset_career: bool = False, user=Depends(current), db=Depends(get_db)):
         row = get_writer(db, user, key, write=True)
+        if user.role not in ('admin', 'leader') and row.owner_id != user.id:
+            approver(user)
         revision(row, version)
         remove_owner_manual_knowledge(db, row, user.id)
         mark_deleted(row, user.id)
-        audit(db, user, '删除老板档案', key)
+        if reset_career and row.owner_id:
+            remaining = [
+                r for r in db.scalars(select(Record).where(Record.kind == 'writers', Record.owner_id == row.owner_id))
+                if live_record(r, 'writers') and r.id != row.id and (r.payload or {}).get('status') != 'archived'
+            ]
+            if not remaining:
+                reset_career_record(db, row.owner_id, user.id)
+        audit(db, user, '注销老板档案' if reset_career else '删除老板档案', key)
         return {'ok': True}
 
     @app.patch('/api/writers/{key}')
@@ -593,9 +636,24 @@ def register(app,get_db,current,audit):
             clean_stage = normalize_career_stage(patch['career_stage'])
             if not clean_stage:
                 raise HTTPException(422, '职业级别无效')
+            if user.role != 'admin':
+                rec = get_career_record(db, user.id)
+                cur_stage = normalize_career_stage((rec.payload or {}).get('stage')) if (rec and (rec.payload or {}).get('chosen')) else normalize_career_stage((row.payload or {}).get('career_stage'))
+                if cur_stage and stage_index(clean_stage) > stage_index(cur_stage):
+                    raise HTTPException(403, '职业阶段将随系统内容沉淀自动进阶解锁，暂不支持手动跨级切换')
             patch['career_stage'] = clean_stage
         effective_stage = patch.get('career_stage') or (row.payload or {}).get('career_stage')
-        if 'answers' in patch:patch['answers'],patch['word_limit']=validate_answers(patch['answers'], career_stage=effective_stage)
+        if 'answers' in patch:
+            validated_ans, validated_limit = validate_answers(patch['answers'], career_stage=effective_stage)
+            if user.role != 'admin' and effective_stage and validated_ans:
+                vis_set = set(stage_visible_indices(effective_stage))
+                prev_ans = list((row.payload or {}).get('answers') or [])
+                sanitized = [
+                    validated_ans[i] if i in vis_set else (str(prev_ans[i]).strip() if i < len(prev_ans) else '')
+                    for i in range(len(QUESTIONS))
+                ]
+                validated_ans, validated_limit = validate_answers(sanitized, career_stage=effective_stage)
+            patch['answers'], patch['word_limit'] = validated_ans, validated_limit
         if 'knowledge_ids' in patch:patch['knowledge_ids']=selected_knowledge(db,user,patch['knowledge_ids'])
         change(row,{**patch,'status':'stale' if row.payload.get('skill_text') else 'draft','is_default':False})
         sync_owner_manual_knowledge(db, row)

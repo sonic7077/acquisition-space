@@ -5,7 +5,7 @@ import MaterialWriterDialog, { type WriterPreference } from './MaterialWriterDia
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Search, Plus, ExternalLink, RefreshCw, ArrowUpRight, SlidersHorizontal,
-  Link2, ChevronDown, Check, HelpCircle, MessageSquareText, RotateCcw, Trash2, Loader2, Sparkles, ShieldCheck,
+  Link2, ChevronDown, Check, HelpCircle, MessageSquareText, RotateCcw, Trash2, Loader2, Sparkles,
 } from 'lucide-react';
 import { api, post, patch, type Row } from '../api';
 import { Card, Field, Notice, Badge, Empty, Modal, fmt } from '../components/ui';
@@ -899,16 +899,6 @@ export default function Topics(
                 <Sparkles size={15} style={{ color: '#2563eb', flexShrink: 0 }} />
                 <strong>当前角色人设预判：</strong>
                 <span className="badge good">{personaCtx?.source_label || '正在读取人设…'}</span>
-                {service.backup_configured && (
-                  <span
-                    className="badge"
-                    title="主源 TikHub 出现超时或异常时将自动切换至备源继续采集"
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                  >
-                    <ShieldCheck size={12} />
-                    备源容灾：{service.backup_label}
-                  </span>
-                )}
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <button
@@ -921,11 +911,6 @@ export default function Topics(
                   {calibratingPersona ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
                   {calibratingPersona ? '人设分析中…' : '按人设校准搜索词'}
                 </button>
-                {personaCtx && !personaCtx.has_owner_manual && c.can('writers') && (
-                  <button type="button" className="text-button" onClick={() => c.go('writers')}>
-                    去完善老板档案 <ArrowUpRight size={13} />
-                  </button>
-                )}
               </div>
             </div>
 

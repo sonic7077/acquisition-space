@@ -30,7 +30,7 @@ import {
 } from "lucide-react";
 import { api, post, type Row } from "./api";
 
-import { ROLE, Empty, Card, Badge, Modal } from "./components/ui";
+import { Empty, Card, Badge, Modal } from "./components/ui";
 import CartoonLoading from "./components/CartoonLoading";
 import NotificationBell, { type TranscriptQueue } from "./components/NotificationBell";
 import {
@@ -1089,7 +1089,6 @@ export default function App() {
             <div className="avatar">{me.name.slice(0, 1)}</div>
             <div className="user-summary">
               {me.name}
-              <small>{ROLE[me.role]}</small>
             </div>
             <button
               className="icon-button"
