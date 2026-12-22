@@ -40,7 +40,7 @@ import shutil
 import sqlite3
 import sys
 
-SKILL_VERSION = "1.2.1"
+SKILL_VERSION = "1.2.2"
 
 try:
     import zstandard

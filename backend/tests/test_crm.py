@@ -338,6 +338,23 @@ def test_workbuddy_skill_bundle_oneclick_installers_and_commander_filters(tmp_pa
         assert len(by_contact) == 1
         assert by_contact[0]['wechat_name'] == '王哥_小红书'
 
+        # When explicit `> 微信标签：` header is present, match strictly by WeChat tag containing keyword (not chat text!)
+        tagged_dir = tmp_path / 'sample_wx_tagged'
+        (tagged_dir / '李总').mkdir(parents=True)
+        (tagged_dir / '李总' / '与李总聊天记录.md').write_text(
+            '# 与 李总 的聊天记录\n\n> 微信标签：抖音客户, 高意向\n\n## 2026-12-20\n**李总** `10:00:00` 咨询重疾险\n',
+            encoding='utf-8',
+        )
+        (tagged_dir / '陈女士').mkdir(parents=True)
+        (tagged_dir / '陈女士' / '与陈女士聊天记录.md').write_text(
+            '# 与 陈女士 的聊天记录\n\n> 微信标签：小红书客户\n\n## 2026-12-20\n**陈女士** `10:00:00` 今天刷抖音看到新闻\n',
+            encoding='utf-8',
+        )
+        by_tag_kw = ns['collect_conversations'](tagged_dir, tags=['抖音'])
+        assert len(by_tag_kw) == 1
+        assert by_tag_kw[0]['wechat_name'] == '李总'
+        assert by_tag_kw[0]['wechat_tags'] == ['抖音客户']
+
 
 def test_scheme1_workbuddy_mcp_queue_and_scheme3_scheduler(tmp_path, monkeypatch):
     """End-to-end test for Scheme 1 (CRM Command Queue + official WorkBuddy stdio MCP registration) & Scheme 3 (Scheduled Rules + Agent Scheduler)."""
@@ -809,16 +826,16 @@ def test_strict_wechat_contact_tag_recognition_and_direct_paste_overview(tmp_pat
     con.execute('CREATE TABLE contact_label (label_id_ INTEGER PRIMARY KEY, label_name_ TEXT, sort_order_ INTEGER)')
     con.executemany(
         'INSERT INTO contact_label (label_id_, label_name_, sort_order_) VALUES (?, ?, ?)',
-        [(1, '抖音', 1), (2, '小红书', 2), (3, '保险顾问', 3)],
+        [(1, '抖音客户', 1), (2, '小红书客户', 2), (3, '资深保险顾问', 3)],
     )
     con.execute(
         'CREATE TABLE contact (username TEXT PRIMARY KEY, remark TEXT, nick_name TEXT, alias TEXT, delete_flag INTEGER, extra_buffer BLOB)'
     )
-    # Contact 1: tagged `抖音` + `保险顾问` via Protobuf Field 30 (`"1,3"`)
+    # Contact 1: tagged `抖音客户` + `资深保险顾问` via Protobuf Field 30 (`"1,3"`) -> MUST match `--tags "抖音,保险顾问"` via tag-contains-keyword!
     pb_lin = _encode_pb_string_field(1, 'misc') + _encode_pb_string_field(30, '1,3')
     # Contact 2: remark mentions "抖音" and "保险顾问", but has NO WeChat tag -> MUST NOT match!
     pb_untagged = _encode_pb_string_field(1, '抖音过来的但没打标签')
-    # Contact 3: tagged `小红书` (`",2,"`) -> MUST NOT match when querying `--tags "抖音,保险顾问"`
+    # Contact 3: tagged `小红书客户` (`",2,"`) -> MUST NOT match when querying `--tags "抖音,保险顾问"`
     pb_xhs = _encode_pb_string_field(30, ',2,')
     # Contact 4: group chat `@chatroom` -> MUST NEVER match!
     pb_grp = _encode_pb_string_field(30, '1')
@@ -843,22 +860,47 @@ def test_strict_wechat_contact_tag_recognition_and_direct_paste_overview(tmp_pat
     )
     tag_res = json.loads(proc.stdout)
     assert tag_res['ok'] is True
+    assert tag_res['match_mode'] == 'contains'
     assert tag_res['count'] == 1
+    assert set(tag_res['matched_labels']) == {'抖音客户', '资深保险顾问'}
     assert tag_res['contacts'][0]['username'] == 'wxid_tagged_lin'
     assert tag_res['contacts'][0]['display_name'] == '林女士'
-    assert tag_res['contacts'][0]['matched_tags'] == ['抖音', '保险顾问']
+    assert tag_res['contacts'][0]['matched_tags'] == ['抖音客户', '资深保险顾问']
+    assert tag_res['contacts'][0]['matched_keywords'] == ['抖音', '保险顾问']
 
-    # Verify folder sync skips `@chatroom` group exports & filters strictly by `required_tags` when `> 微信标签：` is present
+    # Verify optional `--exact` mode requires full tag equality
+    proc_exact_miss = subprocess.run(
+        [sys.executable, str(script_path), '--decrypted-dir', str(tmp_path / 'decrypted'), '--tags', '抖音', '--exact', '--json'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    exact_miss = json.loads(proc_exact_miss.stdout)
+    assert exact_miss['match_mode'] == 'exact'
+    assert exact_miss['count'] == 0
+
+    proc_exact_hit = subprocess.run(
+        [sys.executable, str(script_path), '--decrypted-dir', str(tmp_path / 'decrypted'), '--tags', '抖音客户', '--exact', '--json'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    exact_hit = json.loads(proc_exact_hit.stdout)
+    assert exact_hit['match_mode'] == 'exact'
+    assert exact_hit['count'] == 1
+    assert exact_hit['contacts'][0]['matched_tags'] == ['抖音客户']
+
+    # Verify folder sync skips `@chatroom` group exports & filters by tag-contains-keyword when `> 微信标签：` is present
     export_root = tmp_path / 'wx_archive_tags'
     for folder, body in [
         (
             '林女士',
-            '# 与 林女士 的聊天记录\n\n> 会话：林女士（wxid_tagged_lin）\n> 微信标签：抖音, 保险顾问\n\n'
+            '# 与 林女士 的聊天记录\n\n> 会话：林女士（wxid_tagged_lin）\n> 微信标签：抖音客户, 资深保险顾问\n\n'
             '## 2026-12-20\n**林女士** `10:00:00`  想给全家配重疾险和医疗险，预算2万，发方案我就投保。\n',
         ),
         (
             '王小姐',
-            '# 与 王小姐 的聊天记录\n\n> 会话：王小姐（wxid_tagged_xhs）\n> 微信标签：小红书\n\n'
+            '# 与 王小姐 的聊天记录\n\n> 会话：王小姐（wxid_tagged_xhs）\n> 微信标签：小红书客户\n\n'
             '## 2026-12-20\n**王小姐** `11:00:00`  小红书看到的，先了解一下。\n',
         ),
         (
@@ -885,8 +927,8 @@ def test_strict_wechat_contact_tag_recognition_and_direct_paste_overview(tmp_pat
 
         cust_id = sr['customers'][0]['customer_id']
         cust_detail = admin.get(f'/api/crm/customers/{cust_id}').json()['customer']
-        assert '抖音' in cust_detail['wechat_tags']
-        assert '保险顾问' in cust_detail['wechat_tags']
+        assert '抖音客户' in cust_detail['wechat_tags']
+        assert '资深保险顾问' in cust_detail['wechat_tags']
         assert cust_detail['source'] == '抖音'
 
         # Mark customer A-高意向 and verify `high_intent_count` in `/api/crm/overview`
@@ -1236,7 +1278,7 @@ def test_wechat_decrypt_skill_v12_categorized_file_archiving_and_crm_classificat
     with TestClient(app) as admin:
         _login(admin)
         b_info = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
-        assert b_info['decrypt_skill_version'] == '1.2.1'
+        assert b_info['decrypt_skill_version'] == '1.2.2'
 
         sync_res = admin.post('/api/crm/wechat-sync/sync-daily', json={'files': bridged['files'], 'required_tags': ['抖音']})
         assert sync_res.status_code == 200, sync_res.text

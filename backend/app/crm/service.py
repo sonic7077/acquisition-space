@@ -1790,8 +1790,9 @@ def ingest_wechat_daily_to_followups(
         )
         effective_tags = list(dict.fromkeys([*conv_tags, *existing_tags]))
         if wanted_tag_set:
+            # Match personal contacts whose WeChat Contact Label contains any requested tag keyword (case-insensitive)
             if not effective_tags or not any(
-                t.lower() in wanted_tag_set or any(w in t.lower() for w in wanted_tag_set)
+                any(w in t.lower() for w in wanted_tag_set)
                 for t in effective_tags
             ):
                 continue

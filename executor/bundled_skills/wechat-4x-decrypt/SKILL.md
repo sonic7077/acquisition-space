@@ -1,11 +1,11 @@
 ---
 name: wechat-4x-decrypt
-version: 1.2.1
+version: 1.2.2
 description: 在 Windows 和 macOS 上解密并检索微信 4.x（Weixin.exe / WeChat.app、xwechat_files、db_storage）的本地聊天数据库，用于导出、搜索、总结聊天记录，并把语音消息转成文字、把图片消息解密导出为可看图、把其他往来文件（PDF / Office / 视频 / 压缩包 / 链接等）按业务语义与文件类型自动分类归档整理。当用户要求"从微信里找/总结/导出聊天记录"、"导出某人的沟通记录"、"语音转文字"、"整理微信往来文件"、"解密微信数据库"、"读取微信本地消息"、"分析某个群最近的讨论"时使用。导出聊天记录默认包含语音转写 + 图片导出 + 其他文件分类归档整理（嵌回消息上下文并生成分类归档清单）。要求微信正在运行且已登录（密钥从进程内存提取）。微信 3.x 不适用，改用 pywxdump。
 agent_created: true
 ---
 
-> **出品**：skill 出品 · 周一 · 皮皮未来（v1.2.1 · 含语音转写 + 图片解密 + 往来文件十类智能归档）
+> **出品**：skill 出品 · 周一 · 皮皮未来（v1.2.2 · 含微信标签关键字包含筛选 + 语音转写 + 图片解密 + 往来文件十类智能归档）
 
 # 微信 4.x 数据库解密与消息检索（Windows / macOS）
 
@@ -16,7 +16,7 @@ agent_created: true
 
 本目录脚本：
 - `scripts/find_wechat.py` — 自动探测版本 / 进程 / 数据目录 / 活跃账号（纯标准库）
-- `scripts/query_contacts_by_tag.py` — **按微信通讯录标签精准筛出联系人**（解析 `contact.db` 的 `contact_label` 表与 `contact.extra_buffer` 标签关联，纯标准库，不搜聊天关键词或备注）
+- `scripts/query_contacts_by_tag.py` — **按微信通讯录标签包含关键字筛出个人联系人**（解析 `contact.db` 的 `contact_label` 表与 `contact.extra_buffer` 标签关联，纯标准库；默认只要微信标签名包含任一关键字即命中，如 `抖音` 自动命中 `抖音客户`、`抖音高意向`，支持 `--exact` 切回精确匹配；严格不搜聊天正文或备注，不导群聊）
 - `scripts/query_messages.py` — 在解密结果中按关键词与时间窗检索并导出（纯标准库）
 - `scripts/export_chat.py` — 导出单个会话的完整记录（MD/CSV/HTML），**自动嵌入微信标签、语音回填转写文字、图片内嵌回消息位置、往来文件自动按类别归档并内嵌带分类标签的链接**
 - `scripts/prepare_voices.py` — 语音解码（SILK_V3 + 新版 OPUS_RAW_V1）→ 按天拼接长音频 + 时间戳清单（供批量转录）
@@ -188,19 +188,24 @@ sudo python3 wcdb_key_tool_macos.py decrypt \
 
 ## 5. 检索与导出
 
-### 5.0 按「微信通讯录标签」精准筛出联系人（CRM 按标签导出必用）
+### 5.0 按「微信通讯录标签包含关键字」筛出个人客户（CRM 按标签导出必用）
 
-当用户要求“只导出某个/某些**微信标签**（如 `抖音`、`保险顾问`）的客户聊天记录”时，**严禁使用 `query_messages.py --keywords` 搜索聊天正文，也严禁按 `remark LIKE` 模糊匹配备注名或导出群聊**！必须直接调用 `query_contacts_by_tag.py` 解析 `contact.db`（`contact_label` 表 + `contact.extra_buffer` Protobuf Field 30）：
+当用户要求“只导出微信通讯录标签包含某些关键字（如 `抖音`、`视频号`、`保险顾问`）的客户聊天记录”时，**严禁使用 `query_messages.py --keywords` 搜索聊天正文，也严禁按 `remark LIKE` 模糊匹配备注名或导出群聊**！必须直接调用 `query_contacts_by_tag.py` 解析 `contact.db`（`contact_label` 表 + `contact.extra_buffer` Protobuf Field 30）：
 
 ```bash
 # 查看当前微信全部通讯录标签及对应人数
 python scripts/query_contacts_by_tag.py --decrypted-dir decrypted --list-tags
 
-# 严格只按微信通讯录标签筛出目标联系人（输出 JSON：含 username/wxid、display_name、matched_tags、all_tags）
+# 按微信通讯录标签名「包含关键字」筛出目标个人联系人（默认大小写不敏感包含匹配，
+# 例如 --tags "抖音,视频号" 自动命中标签为「抖音」「抖音客户」「抖音高意向」「视频号客户」的个人联系人；
+# 输出 JSON 含 match_mode、matched_labels、username/wxid、display_name、matched_tags、all_tags）
 python scripts/query_contacts_by_tag.py --decrypted-dir decrypted --tags "抖音,保险顾问" --json
+
+# 如确需按标签名完全一致匹配，可附加 --exact
+python scripts/query_contacts_by_tag.py --decrypted-dir decrypted --tags "抖音客户" --exact --json
 ```
 
-拿到命中联系人的 `username`（`wxid_xxx`）后，逐人按 5.1 节导出到各自独立子目录（`export_chat.py` 会自动把 `> 微信标签：...` 写入 `.md` 头部）。
+拿到命中联系人的 `username`（`wxid_xxx`）后，直接对 JSON 中返回的全部命中个人联系人逐人按 5.1 节导出到各自独立子目录（不要再二次过滤掉包含关键字的子标签；`export_chat.py` 会自动把 `> 微信标签：...` 写入 `.md` 头部）。
 
 ### 5.0b 按消息正文关键词检索（仅当用户明确要求搜聊天内容时使用）
 

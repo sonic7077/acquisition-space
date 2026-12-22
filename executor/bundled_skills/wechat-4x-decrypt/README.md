@@ -127,7 +127,7 @@ out/
 | 脚本 | 作用 |
 |---|---|
 | `scripts/find_wechat.py` | 自动探测微信版本、进程、数据目录、活跃账号（纯标准库） |
-| `scripts/query_contacts_by_tag.py` | 从 `contact.db` 按微信通讯录标签精准筛出目标联系人（纯标准库） |
+| `scripts/query_contacts_by_tag.py` | 从 `contact.db` 按微信通讯录标签包含关键字筛出目标个人联系人（支持 `--exact`，纯标准库） |
 | `scripts/query_messages.py` | 在解密结果中按关键词/时间窗列出会话与检索导出（纯标准库） |
 | `scripts/prepare_voices.py` | 解码语音（SILK_V3 ↔ OPUS_RAW_V1）→ 按天拼接长音频 + 时间戳清单 |
 | `scripts/prepare_images.py` | 图片 `.dat` V2 解密 → 转 PNG/JPG → 与消息配对写 manifest |
